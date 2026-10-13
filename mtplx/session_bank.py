@@ -36,6 +36,7 @@ from .checkpoint_anchors import AnchorPlan, default_tail_backoff, retain_checkpo
 from .runtime import MTPLXRuntime
 from .token_ids import TokenTuple, as_token_tuple
 from .runtime_options import block_prefix_restore_enabled
+from .token_prefix import common_prefix_len
 
 
 def _policy_uses_committed_history(policy: str | None) -> bool:
@@ -315,14 +316,6 @@ def token_prefix_hash(token_ids: list[int] | tuple[int, ...]) -> str:
     for token in token_ids:
         h.update(int(token).to_bytes(8, byteorder="little", signed=True))
     return h.hexdigest()
-
-
-def common_prefix_len(left: list[int] | tuple[int, ...], right: list[int] | tuple[int, ...]) -> int:
-    limit = min(len(left), len(right))
-    for index in range(limit):
-        if int(left[index]) != int(right[index]):
-            return index
-    return limit
 
 
 _SHARED_LEN_MEMO_MAX = 128
