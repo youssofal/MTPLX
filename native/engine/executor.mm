@@ -220,6 +220,7 @@ std::string Engine::init() {
       return "no_command_queue";
     }
     queue_.label = @"mtplx.engine";
+    register_own_queue((__bridge void*)queue_);
     gpu_name = device_.name.UTF8String ?: "";
     if (@available(macOS 14.0, *)) {
       gpu_arch = device_.architecture.name.UTF8String ?: "";
@@ -666,9 +667,21 @@ std::string Engine::can_run(
       }
     }
     if (program.buffers[(size_t)b].clobbered) {
-      // The program writes into this input.  That is only safe when the
-      // caller's array is the last holder of its data: the same test MLX
-      // applies before it reuses an input's buffer for an output.
+      // The program writes into this input's buffer, and not only where the
+      // array is.  MLX frees an input the moment its last use is evaluated
+      // and hands the buffer to a later launch of the same evaluation as
+      // working memory; a view of a longer buffer (a request's first round)
+      // is then written far past the array's own end.  So every byte of the
+      // recorded buffer must exist in the buffer handed in now: a smaller one
+      // (a plain copy of the array, say) would be written past its end.
+      const int64_t recorded = (int64_t)program.buffers[(size_t)b].nbytes;
+      const int64_t length = (int64_t)metal_buffer(first.buffer()).length;
+      if (shift < 0 || recorded + shift > length) {
+        return "input_buffer_small";
+      }
+      // That is also only safe when the caller's array is the last holder of
+      // its data: the same test MLX applies before it reuses an input's
+      // buffer for an output.
       if (members.size() != 1) {
         return "state_shared";
       }
@@ -949,11 +962,25 @@ std::string Engine::run(
   RunStats stats;
   AllocScope all_allocations;
 
+  if (stuck_ && !recovered()) {
+    count_refusal("engine_stuck");
+    return "engine_stuck";
+  }
+  // MLX's queue and ours are not ordered against each other, and a buffer an
+  // input views can still be written by MLX work that carries another
+  // array's event.  So everything MLX has committed must have run before our
+  // launches read anything.
+  if (!options.skip_drain && !wait_for_mlx(wait_floor_ns_)) {
+    count_refusal("mlx_busy");
+    return "mlx_busy";
+  }
   std::string reason = can_run(program, inputs, true, !options.skip_drain);
   if (!reason.empty()) {
     count_refusal(reason);
     return reason;
   }
+  const uint64_t bound = wait_bound(program);
+  id<MTLCommandBuffer> timed_out = nil;
 
   // Hold every input for the length of the run.  This is taken after the
   // sole-holder test above, which must see only the caller's references.
@@ -1030,9 +1057,12 @@ std::string Engine::run(
           id<MTLCommandBuffer> buffer = [queue_ commandBufferWithUnretainedReferences];
           fence_index = 0;
           encode_passes(program, buffer, s, s + 1, single, &fence_index, &stats);
-          [buffer commit];
-          [buffer waitUntilCompleted];
           stats.command_buffers += 1;
+          if (!commit_and_wait(buffer, bound)) {
+            timed_out = buffer;
+            failure = "failed:timeout: launch " + std::to_string(s) + " did not complete";
+            break;
+          }
           if (buffer.status != MTLCommandBufferStatusCompleted) {
             failure = std::string("failed:command_buffer: ") +
                 (buffer.error.localizedDescription.UTF8String ?: "unknown");
@@ -1054,10 +1084,16 @@ std::string Engine::run(
             options.split > 0 ? [NSMutableArray array] : nil;
         id<MTLCommandBuffer> last_buffer = nil;
         id<MTLCommandBuffer> first_buffer = nil;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
         for (size_t s = 0; s < n_steps; s += chunk) {
           const size_t end = std::min(n_steps, s + chunk);
           id<MTLCommandBuffer> buffer = [queue_ commandBufferWithUnretainedReferences];
           encode_passes(program, buffer, s, end, options, &fence_index, &stats);
+          if (end == n_steps) {
+            [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+              dispatch_semaphore_signal(done);
+            }];
+          }
           [buffer commit];
           stats.command_buffers += 1;
           [all addObject:buffer];
@@ -1068,9 +1104,16 @@ std::string Engine::run(
         }
         const uint64_t committed_at = now_ns();
         stats.encode_ns = committed_at - encode_start;
-        // The thread sleeps here until the GPU is done: no polling, no timer.
-        [last_buffer waitUntilCompleted];
+        // The thread sleeps here until the GPU is done: no polling.  The wait
+        // is bounded: a launch that never ends must not hold the caller.
+        const bool completed =
+            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)bound)) == 0;
         stats.wait_ns = now_ns() - committed_at;
+        if (!completed) {
+          timed_out = last_buffer;
+          failure = "failed:timeout: no completion within " +
+              std::to_string(bound / 1'000'000ull) + " ms";
+        }
         id<MTLCommandBuffer> bad = nil;
         if (last_buffer.status != MTLCommandBufferStatusCompleted) {
           bad = last_buffer;
@@ -1081,7 +1124,9 @@ std::string Engine::run(
             break;
           }
         }
-        if (bad != nil) {
+        if (!completed) {
+          // Reported above; nothing of this run may be read.
+        } else if (bad != nil) {
           failure = std::string("failed:command_buffer: ") +
               (bad.error.localizedDescription.UTF8String ?: "unknown");
         } else {
@@ -1143,6 +1188,11 @@ std::string Engine::run(
       failure = std::string("failed:outputs: ") + error.what();
     }
   }
+  if (timed_out != nil) {
+    // The GPU may still be writing this run's buffers: nothing is freed or
+    // reused until the command buffer has left it.
+    abandon(timed_out);
+  }
   // Anything allocated for an output that no array took over goes back.
   for (auto& buffer : fresh_) {
     if (buffer.ptr() != nullptr) {
@@ -1170,6 +1220,9 @@ std::string Engine::run(
   if (failure.empty()) {
     runs_ += 1;
     program.runs += 1;
+    if (stats.gpu_ns > 0 && (program.best_gpu_ns == 0 || stats.gpu_ns < program.best_gpu_ns)) {
+      program.best_gpu_ns = stats.gpu_ns;
+    }
     program.settle_was_futile = false;
     total_.launches += stats.launches;
     total_.command_buffers += stats.command_buffers;
@@ -1203,12 +1256,76 @@ Engine::Peek Engine::peek(const Program& program, int index) const {
   return peek;
 }
 
+bool Engine::commit_and_wait(id<MTLCommandBuffer> buffer, uint64_t bound_ns) {
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+    dispatch_semaphore_signal(done);
+  }];
+  [buffer commit];
+  return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)bound_ns)) == 0;
+}
+
+uint64_t Engine::wait_bound(const Program& program) const {
+  return std::max(wait_floor_ns_, 50 * program.best_gpu_ns);
+}
+
+void Engine::abandon(id<MTLCommandBuffer> buffer) {
+  stuck_ = true;
+  stuck_buffer_ = buffer;
+  for (auto& array : held_) {
+    parked_held_.push_back(std::move(array));
+  }
+  held_.clear();
+  for (auto& made : fresh_) {
+    if (made.ptr() != nullptr) {
+      parked_fresh_.push_back(made);
+      made = mx::allocator::Buffer{nullptr};
+    }
+  }
+  count_refusal("timeout");
+}
+
+bool Engine::recovered() {
+  if (stuck_buffer_ != nil && stuck_buffer_.status < MTLCommandBufferStatusCompleted) {
+    return false;
+  }
+  for (auto& made : parked_fresh_) {
+    mx::allocator::free(made);
+  }
+  parked_fresh_.clear();
+  parked_held_.clear();
+  stuck_buffer_ = nil;
+  stuck_ = false;
+  return true;
+}
+
+bool Engine::stuck() {
+  std::lock_guard lock(mutex_);
+  return stuck_ && !recovered();
+}
+
+mx::array Engine::clone_layout(const mx::array& source) {
+  wait_for_mlx(wait_floor_ns_);
+  if (!source.is_available()) {
+    const_cast<mx::array&>(source).wait();
+  }
+  id<MTLBuffer> from = metal_buffer(source.buffer());
+  const size_t length = (size_t)from.length;
+  mx::allocator::Buffer made = mx::allocator::malloc(length);
+  std::memcpy(metal_buffer(made).contents, from.contents, length);
+  mx::array out(source.shape(), source.dtype(), nullptr, {});
+  out.set_data(
+      made, source.data_size(), source.strides(), source.flags(), source.offset(),
+      mx::allocator::free);
+  out.set_status(mx::array::Status::available);
+  return out;
+}
+
 void Engine::synchronize() {
   std::lock_guard lock(mutex_);
   @autoreleasepool {
     id<MTLCommandBuffer> buffer = [queue_ commandBuffer];
-    [buffer commit];
-    [buffer waitUntilCompleted];
+    commit_and_wait(buffer, wait_floor_ns_);
   }
 }
 

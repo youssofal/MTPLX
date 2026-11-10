@@ -162,7 +162,9 @@ def build_ir(
     id_of: dict[int, int] = {}  # trace buffer -> program buffer id
     id_by_ptr: dict[int, int] = {}
     for trace_id in order:
-        _tid, ptr, length, snapshot = trace_buffers[trace_id]
+        row = trace_buffers[trace_id]
+        _tid, ptr, length, snapshot = row[:4]
+        changed = bool(row[4]) if len(row) > 4 else False
         ptr = int(ptr)
         length = int(length)
         new_id = len(buffers)
@@ -201,6 +203,18 @@ def build_ir(
                     )
                 buf = BufferIR(new_id, "seed", length, data=bytes(snapshot))
             else:
+                if changed:
+                    # Nothing recorded writes this buffer, and yet it held
+                    # other bytes at the end of the recording than at its
+                    # first bind: the host rewrites it, or work outside the
+                    # recording was still writing it.  Baked in, either set of
+                    # bytes would be a wrong program that could pass a check.
+                    raise Refused(
+                        "const_changed",
+                        f"{where_first(trace_id)} reads an undeclared buffer of {length} bytes "
+                        "whose bytes changed during the recording though no recorded launch "
+                        "writes it: declare it as an input or pin it",
+                    )
                 data = None
                 if length <= limit:
                     data = bytes(snapshot) if snapshot is not None else read_buffer(trace_id, limit)

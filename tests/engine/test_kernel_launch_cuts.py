@@ -23,9 +23,11 @@ from mtplx.kernels import (
     gdn_conv_norm,
     launch_cuts,
     moe_shared,
+    qsa_block_topk,
     qsa_epilogue,
     qsa_indexer_prepare,
     qsa_pooled_row,
+    qsa_rows_attend,
     qwen4_m4_rope,
     topk_select,
 )
@@ -61,6 +63,8 @@ def test_switch_default_is_every_class_a_cut_and_zero_is_none(monkeypatch):
         "qsa_idx_f32",
         "moe_shared",
         "qsa_pooled_inplace",
+        "qsa_rows_attend",
+        "qsa_block_topk",
     } <= set(names)
     for name in names:
         assert launch_cuts.requested(name)
@@ -87,6 +91,28 @@ def test_every_requested_cut_is_proven_on_this_gpu():
     for name, entry in report.items():
         if entry["requested"]:
             assert entry["proven"] is True, (name, entry["off_reason"])
+
+
+def test_no_cut_is_served_probed_or_remembered_off_the_gpu():
+    """A process that makes arrays on the CPU runs another lowering (its sigmoid
+    differs from the GPU's fused one), so a cut must not serve there, and a table
+    made there must never reach a later GPU forward."""
+
+    previous = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        qsa_epilogue.gate_table.cache_clear()
+        for name in launch_cuts.CUTS:
+            assert not launch_cuts.serves(name), name
+        assert launch_cuts.report()["qsa_epilogue"]["proven"] is None
+        assert qsa_epilogue.gate_table.cache_info().currsize == 0
+    finally:
+        mx.set_default_device(previous)
+    assert launch_cuts.serves("qsa_epilogue")
+    table = mx.view(qsa_epilogue.gate_table(mx.bfloat16), mx.uint16)
+    qsa_epilogue.gate_table.cache_clear()
+    fresh = mx.view(qsa_epilogue.gate_table(mx.bfloat16), mx.uint16)
+    assert bool(mx.all(table == fresh).item())
 
 
 def test_a_failed_probe_leaves_the_stock_path(monkeypatch):
@@ -460,6 +486,124 @@ def test_top_k_geometry_keeps_every_rank_loop_short():
         assert length * per_group * groups >= vocab
         assert groups <= max(4096, vocab // 256 + 1)
         assert 32 * max(length, per_group) <= 1024
+
+
+# ------------------------------------------ rows-gather attention from the bank
+
+
+@pytest.mark.parametrize("rows", (2, 3, 4, 5, 8, 13, 25))
+@pytest.mark.parametrize("position", (37, 1202, 4060))
+@pytest.mark.parametrize("compiled", (False, True))
+def test_rows_attention_from_the_bank_equals_the_stock_chain(rows, position, compiled):
+    # 37: most selected blocks are not visible yet (invalid slots); 1202: a partly
+    # visible tail on some rows; 4060: every block visible.
+    assert qsa_rows_attend.check(rows=rows, position=position, seed=rows, compiled=compiled) is None
+
+
+@pytest.mark.parametrize("spread", (0.01, 30.0))
+def test_rows_attention_from_the_bank_at_other_magnitudes(spread):
+    assert qsa_rows_attend.check(rows=4, position=3001, seed=41, spread=spread, compiled=True) is None
+
+
+def test_rows_attention_from_the_bank_serves_float16():
+    assert qsa_rows_attend.check(rows=4, position=3001, seed=5, dtype=mx.float16, compiled=True) is None
+
+
+def _rows_attention_case(rows: int = 4, capacity: int = 4096, seed: int = 77):
+    keys = mx.random.split(mx.random.key(seed), 5)
+    q = mx.random.normal((1, 24, rows, 256), key=keys[0]).astype(mx.bfloat16)
+    bank_k = mx.random.normal((1, 2, capacity, 256), key=keys[1]).astype(mx.bfloat16)
+    bank_v = mx.random.normal((1, 2, capacity, 256), key=keys[2]).astype(mx.bfloat16)
+    idx, ok = qsa_rows_attend.token_lists(2222, rows, 512, capacity, keys[3])
+    probs = mx.softmax(mx.random.normal((1, 2, 12, rows, 2052), key=keys[4]) * 3.0, axis=-1)
+    return q, bank_k, bank_v, idx, ok, probs
+
+
+def test_rows_attention_rows_do_not_depend_on_the_other_rows():
+    q, bank_k, bank_v, idx, ok, _probs = _rows_attention_case(rows=4)
+    whole = qsa_rows_attend.attention(q, bank_k, bank_v, idx, ok, 0.0625)
+    part = qsa_rows_attend.attention(q[:, :, :2], bank_k, bank_v, idx[:2], ok[:2], 0.0625)
+    mx.eval(whole, part)
+    assert _bits(mx.contiguous(whole[:, :, :2]), part)
+
+
+def test_rows_attention_thread_layouts_keep_the_bits():
+    q, bank_k, bank_v, idx, _ok, probs = _rows_attention_case()
+    want = qsa_rows_attend.scores(q, bank_k, idx, heads_per_thread=1)
+    for heads in (2, 3, 4, 6, 12):
+        assert _bits(want, qsa_rows_attend.scores(q, bank_k, idx, heads_per_thread=heads)), heads
+    want = qsa_rows_attend.values(probs, bank_v, idx, heads=24, dtype=mx.bfloat16, columns=4, simdgroups=2)
+    for columns, simdgroups in ((1, 8), (8, 1), (16, 1), (16, 2), (32, 1)):
+        got = qsa_rows_attend.values(
+            probs, bank_v, idx, heads=24, dtype=mx.bfloat16, columns=columns, simdgroups=simdgroups
+        )
+        assert _bits(want, got), (columns, simdgroups)
+
+
+def test_rows_attention_reads_a_bank_larger_than_its_token_lists_reach():
+    # The same rows inside a larger bank (another capacity: other strides between the K/V heads).
+    q, bank_k, bank_v, idx, ok, _probs = _rows_attention_case(capacity=4096)
+    pad = mx.zeros((1, 2, 4096, 256), dtype=mx.bfloat16)
+    want = qsa_rows_attend.attention(q, bank_k, bank_v, idx, ok, 0.0625)
+    got = qsa_rows_attend.attention(
+        q, mx.concatenate([bank_k, pad], axis=2), mx.concatenate([bank_v, pad], axis=2), idx, ok, 0.0625
+    )
+    mx.eval(want, got)
+    assert _bits(want, got)
+
+
+def test_rows_attention_declines_what_it_was_not_written_for():
+    q, bank_k, _bank_v, idx, _ok, _probs = _rows_attention_case()
+    assert qsa_rows_attend.serves(q, bank_k, idx, 4)
+    assert not qsa_rows_attend.serves(q, bank_k, idx, 8)  # another block size
+    assert not qsa_rows_attend.serves(q[:, :, :1], bank_k, idx[:1], 4)  # one row has its own lane
+    assert not qsa_rows_attend.serves(q[:, :2], bank_k, idx, 4)  # no head groups
+    assert not qsa_rows_attend.serves(q, bank_k, idx[:, :2050], 4)  # not whole blocks
+    assert not qsa_rows_attend.serves(q.astype(mx.float32), bank_k, idx, 4)
+
+
+def test_rows_attention_without_the_library_templates_keeps_the_stock_chain(monkeypatch):
+    monkeypatch.setattr(qsa_rows_attend, "_GEMV_HEADER", "mlx/backend/metal/kernels/not_there.h")
+    qsa_rows_attend._library_templates.cache_clear()
+    try:
+        why = qsa_rows_attend._probe()
+        assert why is not None and "not usable" in why
+    finally:
+        qsa_rows_attend._library_templates.cache_clear()
+
+
+# -------------------------------------------- block selection of a long bank
+
+
+@pytest.mark.parametrize(
+    "rows,blocks,top",
+    ((4, 16, 512), (4, 3, 512), (2, 32, 512), (5, 2, 64), (1, 5, 512), (8, 4, 2048), (3, 64, 512), (4, 4, 1)),
+)
+@pytest.mark.parametrize("compiled", (False, True))
+def test_block_selection_equals_the_last_columns_of_the_stock_sort(rows, blocks, top, compiled):
+    # Random scores, exact ties (also at the cut), masked rows, signed zeros, NaN,
+    # and every selected value in one block.
+    width = blocks * qsa_block_topk.BLOCK
+    assert qsa_block_topk.check(rows=rows, width=width, top=top, seed=blocks, compiled=compiled) is None
+
+
+def test_block_selection_rows_do_not_depend_on_the_other_rows():
+    width = 16 * qsa_block_topk.BLOCK
+    scores = mx.round(mx.random.normal((4, width), key=mx.random.key(61)) * 8.0) / 8.0
+    whole = qsa_block_topk.last_k(scores, 512)
+    for row in range(4):
+        alone = qsa_block_topk.last_k(mx.concatenate([scores[row : row + 1]] * 2, axis=0), 512)
+        mx.eval(whole, alone)
+        assert _bits(mx.contiguous(whole[row : row + 1]), mx.contiguous(alone[:1])), row
+
+
+def test_block_selection_declines_what_it_was_not_written_for():
+    block = qsa_block_topk.BLOCK
+    assert qsa_block_topk.serves(mx.zeros((4, 16 * block), dtype=mx.float32), 512)
+    assert not qsa_block_topk.serves(mx.zeros((4, block), dtype=mx.float32), 512)  # one block: the stock sort is one launch
+    assert not qsa_block_topk.serves(mx.zeros((4, 3 * block + 4), dtype=mx.float32), 512)
+    assert not qsa_block_topk.serves(mx.zeros((4, 16 * block), dtype=mx.float32), block + 1)
+    assert not qsa_block_topk.serves(mx.zeros((4, 16 * block), dtype=mx.bfloat16), 512)
 
 
 # ------------------------------------------------------------ the M1 to M4 path

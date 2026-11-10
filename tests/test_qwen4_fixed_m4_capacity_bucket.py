@@ -312,7 +312,11 @@ def test_the_bucket_rounds_a_rows_gather_capacity_to_its_edge():
         )
 
 
-def test_the_dense_lane_ignores_the_bucket():
+def test_the_dense_lane_ignores_the_bucket(monkeypatch):
+    # The 8,192-row bucket is the rows-gather lane's. The dense lane's own
+    # rounding (inside an attention class, on with the native executor) is
+    # tests/engine/test_dense_capacity_classes.py; here it is off.
+    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "0")
     rule = graphbank.TensorOffsetQSACache._bank_capacity
     for needed in (45, 4_577, 9_024, 16_866):
         assert rule(needed, 4, 256, rows_gather=False, bucket=8192) == 4 * math.ceil(needed / 4)

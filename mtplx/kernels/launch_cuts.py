@@ -73,10 +73,31 @@ def requested(name: str) -> bool:
     return on
 
 
+def on_gpu() -> bool:
+    """True when arrays are made on the GPU by default (what every serving process does)."""
+
+    import mlx.core as mx
+
+    try:
+        return bool(mx.metal.is_available()) and mx.default_device() == mx.gpu
+    except Exception:  # noqa: BLE001 - no Metal: the stock path serves
+        return False
+
+
 def serves(name: str) -> bool:
-    """True when ``name`` is asked for and proven on this GPU (probing once)."""
+    """True when ``name`` is asked for and proven on this GPU (probing once).
+
+    A cut is a Metal kernel proven against the chain the GPU runs, and some
+    read tables of that chain's own results (a gate's sigmoid at every input).
+    With another default device the stock chain is another lowering (the CPU's
+    sigmoid differs from the GPU's fused one at 777 of 65,536 bfloat16 inputs),
+    so nothing is served, probed or remembered there: a table made on the CPU
+    must never reach a later GPU forward of the same process.
+    """
 
     if name not in CUTS or not requested(name):
+        return False
+    if not on_gpu():
         return False
     if name not in _VERDICT:
         try:
@@ -137,6 +158,8 @@ HOMES = (
     "mtplx.kernels.qsa_indexer_prepare",
     "mtplx.kernels.moe_shared",
     "mtplx.kernels.qsa_pooled_row",
+    "mtplx.kernels.qsa_rows_attend",
+    "mtplx.kernels.qsa_block_topk",
 )
 
 

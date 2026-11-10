@@ -43,6 +43,14 @@ struct KernelInfo {
 // Installs the hooks on the classes this device hands out.  Returns "" or the
 // reason they could not be installed.  Safe to call more than once.
 std::string install_hooks(id<MTLDevice> device);
+
+// MLX's own command queue and ours are not ordered against each other.  Every
+// command buffer MLX commits is counted, and this waits until all of them have
+// completed (or the bound passes: false).  It costs one comparison when MLX
+// has nothing in flight.
+bool wait_for_mlx(uint64_t timeout_ns);
+// A command queue of ours: its buffers are not MLX's work.
+void register_own_queue(void* queue);
 bool hooks_installed();
 std::string encoder_class_name();
 std::string device_class_name();
@@ -83,6 +91,10 @@ struct TraceBuffer {
   uint64_t length = 0;
   bool has_snapshot = false;
   std::vector<uint8_t> snapshot;
+  // The bytes at the end of the recording differ from the snapshot taken at
+  // the first bind.  For a buffer no recorded launch writes, that means the
+  // host or work outside the recording wrote it: not a constant.
+  bool changed = false;
 };
 
 struct Trace {

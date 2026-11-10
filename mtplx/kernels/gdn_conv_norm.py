@@ -167,11 +167,23 @@ def _rows_kernel():
     )
 
 
-def fused_gdn_conv_norm_rows(qkv_rows, conv_state, conv_w):
+def fused_gdn_conv_norm_rows(qkv_rows, conv_state, conv_w, *, in_place: bool = False):
     """qkv_rows [S, 10240] (post in_proj, pre conv, S<=6); conv_state
     [3, 10240]; conv_w [10240, 4] (or [10240, 4, 1]). Returns
     (q [S, 2048] normed+scaled, k [S, 2048] normed, v [S, 6144] silu,
-    new_state [3, 10240])."""
+    new_state [3, 10240]).
+
+    This is the one function the model's rows branch calls.  ``in_place``
+    (launch cut ``gdn_qkv_view``, proven by the caller) reads the rows where
+    the projection wrote them instead of flattening them first; the default is
+    the shipped call."""
+    if in_place:
+        return fused_gdn_conv_norm_rows_view(qkv_rows, conv_state, conv_w)
+    return _flattened_gdn_conv_norm_rows(qkv_rows, conv_state, conv_w)
+
+
+def _flattened_gdn_conv_norm_rows(qkv_rows, conv_state, conv_w):
+    """The shipped rows kernel on flattened rows (also the cut's reference)."""
     s_rows = int(qkv_rows.shape[0])
     cw = conv_w.reshape(10240, 4)
     k = _rows_kernel()
@@ -256,7 +268,7 @@ def _rows_view_probe():
             state = mx.random.normal((3, 10240), key=mx.random.split(key, 2)[0]).astype(dtype)
             cw = (mx.random.normal((10240, 4), key=mx.random.split(key, 2)[1]) * 0.5).astype(dtype)
             sliced = wide[:, :10240]
-            stock = fused_gdn_conv_norm_rows(sliced, state, cw)
+            stock = _flattened_gdn_conv_norm_rows(sliced, state, cw)
             for name, rows_in in (("slice", sliced), ("flat", mx.contiguous(sliced))):
                 got = fused_gdn_conv_norm_rows_view(rows_in, state, cw)
                 mx.eval(*stock, *got)

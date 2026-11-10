@@ -863,12 +863,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--rounds", type=int, default=6)
         parser.add_argument("--widths", default="1,2,3,5,6,7,8,9,13,17,25")
         parser.add_argument("--image", action="store_true", help="an image turn (rows spliced in, M-RoPE delta)")
+        parser.add_argument(
+            "--prompt-tokens",
+            type=int,
+            default=48,
+            help="context length; 16,384 or more puts the fixed bank on the rows-gather attention lane",
+        )
         args = parser.parse_args(argv[1:])
         from mtplx.engine.tools import census
 
         census.refuse_if_held()
         widths = tuple(int(v) for v in args.widths.split(",") if v.strip())
-        result = fingerprint(rounds=args.rounds, widths=widths, image=args.image)
+        result = fingerprint(rounds=args.rounds, widths=widths, image=args.image, prompt_tokens=args.prompt_tokens)
         Path(args.out).write_text(json.dumps(result))
         print(json.dumps({"records": len(result["records"]), "tokens": len(result["tokens"]),
                           "positions": result["positions"],
@@ -885,6 +891,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--layers", type=int, default=48)
     parser.add_argument("--vocab", type=int, default=248_320)
     parser.add_argument("--max-tokens", type=int, default=16)
+    parser.add_argument("--prompt-tokens", type=int, default=48)
     args = parser.parse_args(argv)
     from mtplx.engine.tools import census
 
@@ -892,7 +899,7 @@ def main(argv: list[str] | None = None) -> int:
     import mlx.core as mx
 
     rt, report = load_runtime(layers=args.layers, vocab=args.vocab)
-    out = generate(rt, max_tokens=args.max_tokens)
+    out = generate(rt, max_tokens=args.max_tokens, prompt_tokens=args.prompt_tokens)
     stats = out.stats
     bank = (getattr(stats, "graphbank", None) or {}).get("compiled_verify") or {}
     print(json.dumps({

@@ -215,9 +215,10 @@ class ProgramIR:
         MLX's allocator decides which physical buffer a temporary lands in, and
         that can differ between two evaluations of the same graph.  So the hash
         names a temporary by the step that last wrote it (its definition), not
-        by its buffer.  Declared, pinned and constant buffers are named by what
-        they are.  Kernel names, binding slots, offsets, inline bytes, grids and
-        barriers all count.
+        by its buffer.  Declared inputs, pinned and constant buffers are named
+        by what they are; a declared output by the launch that last wrote it.
+        Kernel names, binding slots, offsets, inline bytes, grids and barriers
+        all count.
         """
 
         digest = hashlib.blake2b(digest_size=16)
@@ -262,8 +263,6 @@ class ProgramIR:
         def stable_name(buf: BufferIR) -> tuple[Any, ...]:
             if buf.role == "input":
                 return ("input", buf.index, int(buf.clobbered))
-            if buf.role == "output":
-                return ("output", buf.index)
             if buf.role == "pinned":
                 return ("pinned", buf.index)
             content = hashlib.blake2b(buf.data or b"", digest_size=8).digest()
@@ -285,12 +284,18 @@ class ProgramIR:
             for index, buffer_id, offset, access in ordered:
                 buf = by_id[buffer_id]
                 feed("bind", index, access)
-                if buf.role == "temp":
+                if buf.role in ("temp", "output"):
+                    # MLX recycles buffers inside one evaluation: the buffer
+                    # that ends as a declared output may be working memory
+                    # earlier, in one recording and not in another.  So both
+                    # roles are named alike here, by the launch that made
+                    # what is read; which launch feeds which declared output
+                    # is hashed once, below.
                     if access == READ:
-                        feed("temp", offset, position - last_writer.get(buffer_id, position + 1))
+                        feed("made", offset, position - last_writer.get(buffer_id, position + 1))
                     else:
-                        feed("temp", offset)
-                elif buf.role in ("output", "seed"):
+                        feed("made", offset)
+                elif buf.role == "seed":
                     feed(offset, *stable_name(buf))
                     if access == READ:
                         feed(position - last_writer.get(buffer_id, position + 1))
@@ -299,6 +304,14 @@ class ProgramIR:
             for _index, buffer_id, _offset, access in ordered:
                 if access == WRITE:
                     last_writer[buffer_id] = position
+        for index, arr in enumerate(self.outputs):
+            writer = last_writer.get(arr.buffer)
+            feed(
+                "out-from",
+                index,
+                -1 if writer is None else len(self.steps) - writer,
+                arr.offset - base.get(arr.buffer, 0),
+            )
         return digest.hexdigest()
 
     # ------------------------------------------------------------------- JSON

@@ -658,6 +658,268 @@ def test_drain_order_between_mlx_queue_and_ours():
     assert bits(outputs[0]) == expected
 
 
+def test_signature_does_not_depend_on_which_buffer_becomes_an_output():
+    """MLX may reuse, for a declared output, a buffer that was working memory
+    earlier in the same evaluation.  Two recordings that differ only in that
+    hash the same; a different producer for the output does not."""
+
+    from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
+
+    def program(recycled: bool, producer: int = 2) -> ProgramIR:
+        # step 0: in -> t0 ; step 1: t0 -> t1 ; step 2: t1 -> out
+        # recycled: the output lands in t0's buffer (dead after step 1).
+        buffers = [
+            BufferIR(0, "input", 256, index=0),
+            BufferIR(1, "output" if recycled else "temp", 256, index=0 if recycled else -1),
+            BufferIR(2, "temp", 256),
+        ]
+        out_buffer = 1
+        if not recycled:
+            buffers.append(BufferIR(3, "output", 256, index=0))
+            out_buffer = 3
+        grid = ("threads", (64, 1, 1), (64, 1, 1))
+        steps = [
+            StepIR(0, "k_a", [(0, 0, 0, "r"), (1, 1, 0, "w")], [], grid),
+            StepIR(1, "k_b", [(0, 1, 0, "r"), (1, 2, 0, "w")], [], grid, barrier_before=True),
+            StepIR(2, "k_c", [(0, 2 if producer == 2 else 0, 0, "r"), (1, out_buffer, 0, "w")], [],
+                   grid, barrier_before=True),
+        ]
+        arr = dict(offset=0, shape=(64,), dtype="float32", strides=(1,), nbytes=256, data_size=64, flags=7)
+        return ProgramIR(
+            name="recycle",
+            buffers=buffers,
+            steps=steps,
+            inputs=[ArrayIR(buffer=0, **arr)],
+            outputs=[ArrayIR(buffer=out_buffer, **arr)],
+            output_alias={},
+        )
+
+    plain, recycled = program(False), program(True)
+    assert plain.check() == [] and recycled.check() == [], (plain.check(), recycled.check())
+    assert plain.signature() == recycled.signature()
+    assert program(False, producer=0).signature() != plain.signature()
+
+
+def test_a_replay_that_does_not_finish_is_abandoned_within_its_bound():
+    """No wait is unbounded: a launch that runs past the bound fails the run,
+    the engine declines further runs while the GPU still holds that work, and
+    serves again once it has left."""
+
+    import time
+
+    spin = mx.fast.metal_kernel(
+        name="engine_test_spin",
+        input_names=["x", "count"],
+        output_names=["y"],
+        source="""
+            uint i = thread_position_in_grid.x;
+            float acc = x[i];
+            uint n = (uint)count[0];
+            for (uint k = 0; k < n; ++k) {
+                acc = acc * 1.0000001f + 0.0000001f * float(k & 7u);
+            }
+            y[i] = acc;
+        """,
+    )
+
+    def fn(x, count):
+        (y,) = spin(inputs=[x, count], grid=(x.size, 1, 1), threadgroup=(64, 1, 1),
+                    output_shapes=[x.shape], output_dtypes=[mx.float32])
+        return [y]
+
+    def make(seed, count=64.0):
+        return [_rand(seed, (4096,)), mx.array([count], dtype=mx.float32)]
+
+    engine = _engine()
+    program, _trace, _ir = record(engine, fn, lambda s: make(s), name="spin")
+    problem = check(engine, program, fn, lambda s: make(s))
+    assert problem == "", problem
+
+    # How many iterations keep the GPU busy for a second and a half: found on
+    # a warm kernel, best of two, so a slow first launch does not shorten it
+    # (a replay that ends just after its bound would be served again at once).
+    def seconds_for(iterations: float) -> float:
+        best = 1e9
+        for _ in range(2):
+            probe = fn(*make(3, iterations))
+            started = time.perf_counter()
+            mx.eval(*probe)
+            best = min(best, time.perf_counter() - started)
+        return best
+
+    count = 2.0e6
+    seconds = seconds_for(count)
+    while seconds < 0.15 and count < 1.0e9:
+        count *= 4
+        seconds = seconds_for(count)
+    long_count = min(4.0e9, count * (1.5 / max(seconds, 1e-3)))
+
+    # Everything the checks after the timeout need is made before the long
+    # run: MLX work started while the GPU still runs the abandoned launch can
+    # wait behind it, and by then the engine would have recovered.
+    inputs = make(5, long_count)
+    again = make(6)
+    mx.eval(*inputs, *again)
+    engine.set_wait_floor_ms(100)
+    try:
+        started = time.perf_counter()
+        try:
+            engine.try_run(program, inputs, extra_refs=0)
+            raise AssertionError("the long replay returned")
+        except runtime.EngineError as error:
+            assert "failed:timeout" in str(error), error
+        waited = time.perf_counter() - started
+        assert waited < 0.6, f"returned after {waited:.3f} s, bound 0.1 s"
+        assert engine.stuck(), "not marked stuck after the timeout"
+        outputs, reason = engine.try_run(program, again, extra_refs=0)
+        assert outputs is None and reason == "engine_stuck", f"served or other reason: {reason!r}"
+        del again, inputs
+        deadline = time.perf_counter() + 20.0
+        outputs = None
+        while outputs is None and time.perf_counter() < deadline:
+            time.sleep(0.1)
+            fresh = make(7)
+            mx.eval(*fresh)
+            outputs, reason = engine.try_run(program, fresh, extra_refs=0)
+            del fresh
+        assert outputs is not None, f"never served again: {reason}"
+        assert not engine.stuck(), "still marked stuck after serving again"
+    finally:
+        engine.set_wait_floor_ms(2000)
+    expected = fn(*make(7))
+    mx.eval(*expected)
+    assert bits(outputs[0]) == bits(expected[0]), "bits differ after the engine served again"
+    assert engine.counters()["refused"].get("timeout", 0) >= 1, engine.counters()["refused"]
+
+
+def test_a_view_input_and_its_layout_keeping_clone():
+    """A program recorded on a strided view of a longer buffer serves another
+    such view and a clone that keeps the layout, and declines a plain copy."""
+
+    def fn(v):
+        return [v * 2.0 + 1.0, v.sum(axis=1)]
+
+    def view(seed):
+        parent = _rand(seed, (2, 64, 32))
+        mx.eval(parent)
+        cut = parent[:, :7, :]  # 7 of 64 rows of each half: not row-contiguous
+        mx.eval(cut)
+        return cut
+
+    engine = _engine()
+    program, _trace, ir = record(engine, fn, lambda s: [view(s)], name="view")
+    assert tuple(ir.inputs[0].strides) == (2048, 32, 1), ir.inputs[0].strides
+
+    for seed in (21, 22):
+        expected = fn(view(seed))
+        mx.eval(*expected)
+        inputs = [view(seed)]
+        outputs, reason = engine.try_run(program, inputs, extra_refs=0)
+        assert reason == "", reason
+        assert [bits(x) for x in outputs] == [bits(x) for x in expected]
+
+        clone = [engine.clone_layout(view(seed))]
+        assert tuple(clone[0].shape) == (2, 7, 32)
+        outputs, reason = engine.try_run(program, clone, extra_refs=0)
+        assert reason == "", reason
+        assert [bits(x) for x in outputs] == [bits(x) for x in expected]
+
+    plain = [mx.contiguous(view(23))]
+    mx.eval(*plain)
+    outputs, reason = engine.try_run(program, plain, extra_refs=0)
+    assert outputs is None and reason == "input_strides", reason
+
+
+def test_a_constant_that_changed_during_the_recording_is_refused():
+    """Nothing recorded writes the buffer, and yet its bytes at the end of the
+    recording are not those of its first bind: not a constant."""
+
+    from mtplx.engine import builder
+
+    def exported(changed: bool) -> dict:
+        step = (0, "k_mul", True, "", [(0, 0, 0, "r"), (1, 1, 0, "r"), (2, 2, 0, "w")], [], [],
+                True, (64, 1, 1), (64, 1, 1), False, "", [])
+        return {
+            "unsupported": "",
+            "steps": [step],
+            "buffers": [
+                (0, 1000, 256, None, False),          # the declared input
+                (1, 2000, 8, b"\x00" * 8, changed),   # read, never written, not declared
+                (2, 3000, 256, None, False),          # the output
+            ],
+        }
+
+    def ref(ptr):
+        return builder.ArrayRef(ptr=ptr, offset=0, shape=(64,), dtype="float32", strides=(1,),
+                                data_size=64, flags=7, nbytes=256, itemsize=4, buffer_length=256)
+
+    kwargs = dict(read_buffer=lambda _i, _n: None, pin_slot=lambda _p: -1,
+                  inputs=[ref(1000)], outputs=[ref(3000)])
+    ir = builder.build_ir(exported(False), **kwargs)
+    assert [buf.role for buf in ir.buffers] == ["input", "const", "output"]
+    try:
+        builder.build_ir(exported(True), **kwargs)
+        raise AssertionError("built with a constant that changed")
+    except builder.Refused as refused:
+        assert refused.code == "const_changed", refused.code
+
+
+def test_an_input_buffer_used_as_working_memory_must_be_as_long_as_recorded():
+    """A program recorded on a view of a longer buffer may write that whole
+    buffer (MLX recycles a dead input's buffer as working memory inside the
+    same evaluation).  Handed a plain copy of the array, it must decline:
+    writing past the end of the smaller buffer is what made a first-round
+    program compute wrong bits, or never return."""
+
+    def fn(state, row):
+        state[1:2, :] = row * 2.0
+        return [state, state.sum(axis=0)]
+
+    def view(seed):
+        parent = _rand(seed, (64, 64))
+        mx.eval(parent)
+        cut = parent[:4, :]  # the first 4 of 64 rows: contiguous, in a 16 KiB buffer
+        mx.eval(cut)
+        del parent
+        return cut
+
+    make = lambda s: [view(s), _rand(s + 50, (1, 64))]
+    engine = _engine()
+    program, _trace, ir = record(engine, fn, make, name="view_written")
+    assert 0 in program.clobbered_inputs, program.clobbered_inputs
+    written = next(buf for buf in ir.buffers if buf.role == "input" and buf.index == 0)
+    assert written.nbytes >= 64 * 64 * 4, written.nbytes
+
+    # The same kind of view: served, same bits.
+    expected = fn(*make(31))
+    mx.eval(*expected)
+    inputs = make(31)
+    mx.eval(*inputs)
+    outputs, reason = engine.try_run(program, inputs, extra_refs=0)
+    del inputs
+    assert reason == "", reason
+    assert [bits(x) for x in outputs] == [bits(x) for x in expected]
+
+    # A layout-keeping clone has the whole parent: served.
+    inputs = make(32)
+    mx.eval(*inputs)
+    inputs[0] = engine.clone_layout(inputs[0])
+    outputs, reason = engine.try_run(program, inputs, extra_refs=0)
+    del inputs
+    assert reason == "", reason
+
+    # A plain copy of the 4 rows sits in a buffer of its own size: declined.
+    inputs = make(33)
+    plain = inputs[0] + 0.0
+    mx.eval(plain, inputs[1])
+    small = [plain, inputs[1]]
+    del inputs, plain
+    described = engine.describe(small)
+    if described[0].buffer_length < written.nbytes:
+        outputs, reason = engine.try_run(program, small, extra_refs=0)
+        assert outputs is None and reason == "input_buffer_small", reason
+
+
 # ------------------------------------------------------------- run as script
 
 

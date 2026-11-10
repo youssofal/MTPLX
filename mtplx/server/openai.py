@@ -33958,6 +33958,26 @@ class _ThinkingContentStreamSplitter:
         )
 
     @staticmethod
+    def _thinking_emit_len(pending: str, keep: int) -> int:
+        """How much reasoning text can go out now.
+
+        Every marker the reasoning channel must not split (a reasoning tag,
+        a tool-call opener, a chat-template sentinel) begins with ``<``, so
+        only a ``<`` in the last ``keep`` characters can be the start of one
+        that is still arriving.  With MTPLX_STREAM_REASONING_MARKER_HOLD=1
+        text before it flows at once and without one nothing is held.  Unset,
+        the tail is held unconditionally as before: 32 characters, about
+        three decode rounds before the first visible word of every reasoning
+        turn.
+        """
+
+        start = max(0, len(pending) - keep)
+        if os.environ.get("MTPLX_STREAM_REASONING_MARKER_HOLD", "").strip() != "1":
+            return start
+        marker_at = pending.find("<", start)
+        return len(pending) if marker_at < 0 else marker_at
+
+    @staticmethod
     def _reasoning_control_marker_has_partial_prefix(text: str) -> bool:
         text_lower = text.lower()
         if not text_lower.startswith("<"):
@@ -34249,7 +34269,7 @@ class _ThinkingContentStreamSplitter:
                     emit_len = (
                         len(self._pending)
                         if final
-                        else max(0, len(self._pending) - keep)
+                        else self._thinking_emit_len(self._pending, keep)
                     )
                     if emit_len <= 0:
                         break

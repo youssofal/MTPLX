@@ -193,7 +193,11 @@ nb::dict export_trace(const Trace& trace) {
       snapshot = nb::bytes((const char*)buffer.snapshot.data(), buffer.snapshot.size());
     }
     buffers.append(nb::make_tuple(
-        (int)b, (uint64_t)(uintptr_t)(__bridge void*)buffer.buffer, buffer.length, snapshot));
+        (int)b,
+        (uint64_t)(uintptr_t)(__bridge void*)buffer.buffer,
+        buffer.length,
+        snapshot,
+        buffer.changed));
   }
   nb::dict out;
   out["label"] = trace.label;
@@ -508,12 +512,41 @@ NB_MODULE(_engine, m) {
       .def(
           "record_begin",
           [](PyEngine&, const std::string& label) {
+            // What MLX still has in flight must have run before the first
+            // launch is recorded: a buffer's bytes are read at its first
+            // bind, and work in flight could still be writing them.
+            bool idle;
+            {
+              nb::gil_scoped_release release;
+              idle = wait_for_mlx(2'000'000'000ull);
+            }
+            if (!idle) {
+              throw std::runtime_error("record_begin: mlx_busy");
+            }
             std::string problem = record_begin(label);
             if (!problem.empty()) {
               throw std::runtime_error("record_begin: " + problem);
             }
           },
           "label"_a = "")
+      .def(
+          "clone_layout",
+          [](PyEngine& self, nb::handle array) {
+            return nb::cast(self.engine->clone_layout(*as_array(array)));
+          },
+          "array"_a)
+      .def(
+          "set_wait_floor_ms",
+          [](PyEngine& self, uint64_t ms) { self.engine->set_wait_floor_ms(ms); },
+          "ms"_a)
+      .def("stuck", [](PyEngine& self) { return self.engine->stuck(); })
+      .def(
+          "wait_for_mlx",
+          [](PyEngine&, uint64_t timeout_ms) {
+            nb::gil_scoped_release release;
+            return wait_for_mlx(timeout_ms * 1'000'000ull);
+          },
+          "timeout_ms"_a = 2000)
       .def(
           "record_mark",
           [](PyEngine&, const std::string& label) {

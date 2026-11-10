@@ -847,10 +847,11 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                 # not contiguous at more than one row): read in place, no
                 # flattening copy.  Same kernel arithmetic, same bits.
                 launch_cuts.engaged("gdn_qkv_view")
-                q_f, k_f, v_f, new_state = gdn_conv_norm.fused_gdn_conv_norm_rows_view(
+                q_f, k_f, v_f, new_state = gdn_conv_norm.fused_gdn_conv_norm_rows(
                     qkv.squeeze(0),
                     conv_state.reshape(self.conv_kernel_size - 1, self.conv_dim),
                     self.conv1d.weight,
+                    in_place=True,
                 )
             else:
                 q_f, k_f, v_f, new_state = gdn_conv_norm.fused_gdn_conv_norm_rows(
@@ -1573,8 +1574,13 @@ class _FusedGateUpSwitchGLU(nn.Module):
         (mtplx.moe_sorted_gather.swiglu_rows, bit-identical to the gather, split
         and ``nn.silu(gate) * up`` chain it replaces)."""
 
+        from mtplx.kernels import prefill_moe_tiles
+
         tokens, row_map, idx, inv_order = moe_sorted_gather.sort_rows(x, indices)
-        h = moe_sorted_gather.swiglu_rows(
+        # Prefill chunks: either product on per-expert tiles when its switch is
+        # set (mtplx.kernels.prefill_moe_tiles; None, the shipped call, otherwise).
+        h = prefill_moe_tiles.switch_gate_up(self, tokens, row_map, idx)
+        h = h if h is not None else moe_sorted_gather.swiglu_rows(
             tokens,
             row_map,
             self.gu_weight,
@@ -1585,7 +1591,9 @@ class _FusedGateUpSwitchGLU(nn.Module):
             bits=self.bits,
             mode=self.mode,
         )
-        y = moe_sorted_gather.switch_linear(self.down_proj, h, idx, sorted_indices=True)
+        y = prefill_moe_tiles.switch_down(self.down_proj, h, idx)
+        if y is None:
+            y = moe_sorted_gather.switch_linear(self.down_proj, h, idx, sorted_indices=True)
         return y, inv_order
 
     def sorted_experts(self, x, indices):
@@ -2210,6 +2218,13 @@ def _expert_count_harvest(cache) -> None:
         expert_count.harvest_cache(cache)
 
 
+#: Set by the dense attention exit while launch cut ``qsa_epilogue`` will take
+#: the SDPA head chunks: ``_verify_sdpa`` then returns them unconcatenated.
+_VERIFY_SDPA_AS_PARTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "qwen4_exp_verify_sdpa_as_parts", default=False
+)
+
+
 def _verify_sdpa_parts(q, k, v, *, scale, mask) -> list:
     """``_verify_sdpa`` before its concatenation: the head chunks, in head order.
 
@@ -2243,6 +2258,20 @@ def _verify_sdpa_parts(q, k, v, *, scale, mask) -> list:
     return [mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)]
 
 
+def _attention_epilogue_takes_parts(gate_heads: mx.array) -> bool:
+    """True when launch cut ``qsa_epilogue`` is on for this forward (it reads
+    the SDPA head chunks one by one; otherwise SDPA concatenates them itself,
+    as shipped)."""
+
+    if current_attention_phase() != "decode_verify" or not (
+        gate_heads.dtype == mx.bfloat16 or in_compiled_step_body()
+    ):
+        return False
+    from mtplx.kernels import launch_cuts, qsa_epilogue
+
+    return launch_cuts.serves(qsa_epilogue.CUT)
+
+
 def _attention_epilogue(
     parts: list, gate_heads: mx.array, gate: mx.array, B: int, S: int
 ) -> mx.array:
@@ -2256,17 +2285,14 @@ def _attention_epilogue(
     bit; everything else runs the chain below, which is the shipped one.
     """
 
-    if current_attention_phase() == "decode_verify" and (
-        gate_heads.dtype == mx.bfloat16 or in_compiled_step_body()
-    ):
+    if _attention_epilogue_takes_parts(gate_heads):
         from mtplx.kernels import launch_cuts, qsa_epilogue
 
-        if launch_cuts.serves(qsa_epilogue.CUT):
-            why = qsa_epilogue.serves(parts, gate_heads)
-            if why is None:
-                launch_cuts.engaged(qsa_epilogue.CUT)
-                return qsa_epilogue.gated_output(parts, gate_heads)
-            launch_cuts.declined(qsa_epilogue.CUT, why)
+        why = qsa_epilogue.serves(parts, gate_heads)
+        if why is None:
+            launch_cuts.engaged(qsa_epilogue.CUT)
+            return qsa_epilogue.gated_output(parts, gate_heads)
+        launch_cuts.declined(qsa_epilogue.CUT, why)
     out = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
     out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
     return attention_gate(out, gate)
@@ -2282,8 +2308,15 @@ def _verify_sdpa(q, k, v, *, scale, mask):
     GQA-expands k/v -- the term that tips a 262K-context decode over the Metal
     limit (kIOGPUCommandBufferCallbackErrorOutOfMemory).  Splitting the query
     heads keeps every dispatch on the bounded fused kernel with no O(T) plane.
+
+    This is the one function every dense attention exit calls.  When the exit
+    has set ``_VERIFY_SDPA_AS_PARTS`` (launch cut ``qsa_epilogue`` is about to
+    read the head chunks where SDPA wrote them) it returns the list of chunks
+    instead of their concatenation; the SDPA calls are the same.
     """
 
+    if _VERIFY_SDPA_AS_PARTS.get():
+        return _verify_sdpa_parts(q, k, v, scale=scale, mask=mask)
     n_q_heads = q.shape[1]
     S = q.shape[2]
     n_kv_heads = k.shape[1]
@@ -3756,13 +3789,24 @@ class QSAIndexer(nn.Module):
             ratio=self.ratio,
             topk=self.block_topk,
         )
-        part = mx.argpartition(masked, kth=nb_total - k_eff, axis=-1)
         if rows_gather:
+            from mtplx.kernels import qsa_block_topk
+
+            # Launch cut qsa_block_topk: the token lists read only the last
+            # k_eff columns of the sort; a long bank gets them from the
+            # library's block sort and one rank launch (same columns, same
+            # order) instead of the full merge sort.
+            scores_2d = masked.reshape(S, nb_total)
+            if k_eff == self.block_topk and qsa_block_topk.serves(scores_2d, k_eff):
+                part = qsa_block_topk.last_k(scores_2d, k_eff)
+            else:
+                part = mx.argpartition(masked, kth=nb_total - k_eff, axis=-1)
             qsa_verify_select.note_engaged(S, "rows-gather")
             token_idx, token_ok = qsa_verify_select.token_lists(
                 part, pos_start, ratio=self.ratio, topk=self.block_topk
             )
             return ("gather_rows", token_idx, token_ok)
+        part = mx.argpartition(masked, kth=nb_total - k_eff, axis=-1)
         qsa_verify_select.note_engaged(S, "dense")
         return qsa_verify_select.dense_mask(
             part, pos_start, ratio=self.ratio, topk=self.block_topk
@@ -5169,6 +5213,25 @@ class Attention(nn.Module):
                 )
 
             def _qsa_flash_call():
+                if os.environ.get("MTPLX_QWEN4_PREFILL_SPARSE_GROUPS"):
+                    # Groups of neighbouring rows from the union of their
+                    # blocks (mtplx.kernels.prefill_sparse_groups, class C,
+                    # off unless the switch names a group size); it declines
+                    # with None and the per-row kernel below serves.
+                    from mtplx.kernels import prefill_sparse_groups
+
+                    grouped = prefill_sparse_groups.attend(
+                        q,
+                        cache.kv.keys,
+                        cache.kv.values,
+                        block_ids,
+                        block_valid,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        scale=self.scale,
+                    )
+                    if grouped is not None:
+                        return grouped
                 return qsa_prefill_flash(
                     q,
                     cache.kv.keys,
@@ -5262,15 +5325,36 @@ class Attention(nn.Module):
             # through a dense [S, T] mask. See _qsa_rows_gather_attention
             # (adapting community PR #380 by @maceip).
             _, tok_idx, tok_ok = sel_mask
-            out = _qsa_rows_gather_attention(
-                q,
-                k,
-                v,
-                tok_idx,
-                tok_ok,
-                self.scale,
-                _qsa_rows_gather_kv_route(cache, S),
+            from mtplx.kernels import qsa_rows_attend
+
+            # Launch cut qsa_rows_attend: the two products read the listed
+            # rows in the bank itself, so the gathered K/V copies are never
+            # made. A fixed bank on this lane hands its whole leaves over; any
+            # other cache's ``k``/``v`` are strided slices of its backing
+            # arrays, and the token lists index those backings directly.
+            bank_k, bank_v = (
+                (k, v)
+                if fixed
+                else (getattr(cache.kv, "keys", None), getattr(cache.kv, "values", None))
             )
+            if (
+                isinstance(bank_k, mx.array)
+                and isinstance(bank_v, mx.array)
+                and tuple(bank_v.shape) == tuple(bank_k.shape)
+                and int(bank_k.shape[2]) >= int(T)
+                and qsa_rows_attend.serves(q, bank_k, tok_idx, self.indexer.ratio)
+            ):
+                out = qsa_rows_attend.attention(q, bank_k, bank_v, tok_idx, tok_ok, self.scale)
+            else:
+                out = _qsa_rows_gather_attention(
+                    q,
+                    k,
+                    v,
+                    tok_idx,
+                    tok_ok,
+                    self.scale,
+                    _qsa_rows_gather_kv_route(cache, S),
+                )
             return self.o_proj(_attention_epilogue([out], gate_heads, gate, B, S))
 
         if sel_mask is not None and sel_mask.ndim == 1:
@@ -5311,8 +5395,14 @@ class Attention(nn.Module):
             from mtplx.kernels.qsa_dense_band_sdpa import dense_band_sdpa
 
             parts = [dense_band_sdpa(q, k, v, scale=self.scale, mask=mask)]
+        elif _attention_epilogue_takes_parts(gate_heads):
+            token = _VERIFY_SDPA_AS_PARTS.set(True)
+            try:
+                parts = _verify_sdpa(q, k, v, scale=self.scale, mask=mask)
+            finally:
+                _VERIFY_SDPA_AS_PARTS.reset(token)
         else:
-            parts = _verify_sdpa_parts(q, k, v, scale=self.scale, mask=mask)
+            parts = [_verify_sdpa(q, k, v, scale=self.scale, mask=mask)]
         return _linear(self.o_proj, _attention_epilogue(parts, gate_heads, gate, B, S))
 
 

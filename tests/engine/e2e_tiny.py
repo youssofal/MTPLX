@@ -184,6 +184,12 @@ def generate(
 
     _smoke, _model, rows, _restore = pack
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", compiled)
+    # These tests count a key's calls: record on its second call, unless a
+    # test asks for the product's own wait.
+    if "MTPLX_NATIVE_ENGINE_WARM_CALLS" not in os.environ:
+        monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "1")
+    if "MTPLX_NATIVE_ENGINE_QUIET_TOKENS" not in os.environ:
+        monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
     debug_dump = os.environ.get("ENGINE_TEST_DUMP_DIR")
     if debug_dump and "MTPLX_NATIVE_ENGINE_DUMP" not in os.environ:
         # For reading a refusal after the fact: every program of the run, and

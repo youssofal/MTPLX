@@ -52,15 +52,53 @@ from .ir import ProgramIR
 REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never replay
 PROFILE_ENV = "MTPLX_NATIVE_ENGINE_PROFILE"  # "1": per-step GPU times, once per key, into the dump folder
 MIXED_ENV = "MTPLX_NATIVE_ENGINE_MIXED"  # QA: "<seed>" serves live rounds from either path at random
-PROGRAMS_ENV = "MTPLX_NATIVE_ENGINE_PROGRAMS"  # programs a site keeps (each owns working memory)
+PROGRAMS_ENV = "MTPLX_NATIVE_ENGINE_PROGRAMS"  # most programs a site keeps, whatever their size
+PROGRAM_BYTES_ENV = "MTPLX_NATIVE_ENGINE_PROGRAM_MB"  # working memory all of a site's programs may own, in MiB
+QUIET_ENV = "MTPLX_NATIVE_ENGINE_QUIET_TOKENS"  # tokens of an answer before a recording or a check (tests: 0)
 DUMP_DATA_ENV = "MTPLX_NATIVE_ENGINE_DUMP_DATA"  # "1": keep constant bytes in the dumped IR
 WARM_ENV = "MTPLX_NATIVE_ENGINE_WARM_CALLS"  # measurement: calls of a key MLX serves before one is recorded
+DIAGNOSE_ENV = "MTPLX_NATIVE_ENGINE_DIAGNOSE"  # "1" with a dump folder: on a mismatch, name the launch (slow; one run)
 
-# Calls of a key the MLX path serves before one is recorded.
-WARM_CALLS = 1
-_DEFAULT_PROGRAMS = 4
+# Calls of a key the MLX path serves before one is recorded. A new geometry
+# costs about a tenth of a second on the real pack (the recorded call, the
+# program's working memory, the checked call with its second forward and the
+# comparison of two 1,200-launch recordings), and a native round saves a
+# millisecond or two. So a key is recorded only once it has shown it is
+# long-lived: a short answer or a tool call never pays, and a turn's first
+# token is out before the first recording (measured 10 Nov, real pack,
+# recording on the second call: first delta 0.26 s later on a cold turn).
+WARM_CALLS = 24
+# Tokens of an answer before a site may record a program or make a first-use
+# check on one of its calls. Either costs a few rounds' time once per geometry,
+# so neither ever falls before a request's first text or inside a short answer
+# (64 tokens and a margin). A program that is already live serves from the
+# first round: that is what a geometry that recurs buys.
+QUIET_TOKENS = 96
+_DEFAULT_PROGRAMS = 32
+# A program owns its working memory (the temporaries of one evaluation, its
+# sealed constants and its output buffers): 130 to 200 MiB for the Flash-Next
+# verify step at any context (10 Nov recordings: outputs 120 MiB, temporaries
+# 6 MiB under 16K and 78 MiB at the 16K key). The budget is what a site may
+# add to the process for all its programs; the least recently used go first.
+_DEFAULT_PROGRAM_BYTES = 1024 << 20
 _REMEMBERED_REFUSALS = 256
 _TIMING_SAMPLES = 8192  # native calls whose times are kept for the percentiles
+# One native call, start to end:
+#   pre          the caller before it asks the site (window reservation, the
+#                auxiliary rows, binding the program)
+#   inputs       evaluating what is still pending in the inputs (a commit
+#                after a rejection), and the layout key
+#   site         the rest of this class and its caller around the executor
+#   engine_wall  the executor's clock around one replay; inside it:
+#     encode       host time writing the launches (the GPU has nothing yet)
+#     gpu          the GPU's time for the command buffer
+#     wait         engine_wall - encode - gpu: the commit, the wake-up, and
+#                  any wait for an input MLX had not let go of
+#   post         from the outputs' return to the caller's last word
+#                (installing the state leaves and captures)
+#   whole        all of it: what the round pays for its verify forward
+_NATIVE_COLUMNS = ("engine_wall", "gpu", "encode", "wait", "pre", "inputs", "site", "post", "whole")
+_CHECK_COLUMNS = ("engine_wall", "gpu", "encode")
 _CHECK_RETRIES = 3  # checks that could not run (not this call) before a key is refused
 _RECHECKS = 3  # checks repeated because one recording had more launches than the other
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -76,6 +114,16 @@ RECORD_ONLY = "record_only"
 SHADOW = "shadow"
 MIXED = "mixed"
 VERIFY_MEMORY = "verify_memory"
+REQUEST_START = "request_start"  # a recording or a check put off: the request's first rounds
+# A FENCE (10 Nov, 06:25), not a design: a program recorded on a call whose
+# inputs are strided views (a request's first verify round: the K and V banks
+# arrive as views of the longer buffers the prefill left) replayed wrong on
+# the next such call (bit mismatch at first use, fail-closed) and, three times
+# in eight runs, never returned from the GPU. The MLX path's own result on
+# those calls is a pure function of its inputs (checked), so the fault is on
+# the replay's side and is agent A's to find. Until it is, such a call is one
+# MLX serves: it is one round a request, counted under this reason.
+STRIDED_INPUTS = "strided_inputs"
 
 
 def _env_flag(name: str) -> bool:
@@ -96,6 +144,17 @@ def load_early() -> None:
             _runtime.available()
     except Exception:  # noqa: BLE001 - loading the engine must never stop a model load
         pass
+
+
+def quiet_start(tokens: int) -> bool:
+    """True while an answer of ``tokens`` tokens is too short to record or check on."""
+
+    raw = os.environ.get(QUIET_ENV, "").strip()
+    try:
+        limit = max(0, int(raw)) if raw else QUIET_TOKENS
+    except ValueError:
+        limit = QUIET_TOKENS
+    return max(0, int(tokens)) < limit
 
 
 def replay_allowed() -> bool:
@@ -265,6 +324,12 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
         return f"{len(first.steps)} launches against {len(second.steps)}"
     if len(first.inputs) != len(second.inputs) or len(first.outputs) != len(second.outputs):
         return "declared inputs or outputs differ in number"
+    if (first.steps == second.steps and first.inputs == second.inputs
+            and first.outputs == second.outputs
+            and [(b.role, b.index, b.data) for b in first.buffers]
+            == [(b.role, b.index, b.data) for b in second.buffers]):
+        # The common case: the allocator made the same choices both times.
+        return None
     for name, left, right in (("input", first.inputs, second.inputs),
                               ("output", first.outputs, second.outputs)):
         for index, (a, b) in enumerate(zip(left, right)):
@@ -279,6 +344,7 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
             "writer": {},
         })
     one, two = programs
+    digests: dict[int, bytes] = {}
 
     def held(program: dict, buffer_id: int, offset: int) -> tuple:
         buf = program["by_id"][buffer_id]
@@ -291,10 +357,28 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
         if buf.role == "pinned":
             return ("pinned", buf.index, relative)
         if buf.role in ("const", "seed"):
-            return (buf.role, hashlib.blake2b(buf.data or b"", digest_size=8).digest(), relative)
+            digest = digests.get(id(buf))
+            if digest is None:
+                digest = digests[id(buf)] = hashlib.blake2b(buf.data or b"", digest_size=8).digest()
+            return (buf.role, digest, relative)
         return ("unwritten", relative)
 
+    writer_one, writer_two = one["writer"], two["writer"]
     for position, (a, b) in enumerate(zip(first.steps, second.steps)):
+        if a == b:
+            # Same kernel, arguments and buffer ids: the same launch whenever
+            # every buffer it reads means the same thing in both recordings.
+            same = True
+            for _slot, buffer_id, offset, access in a.bindings:
+                if access == "r" and held(one, buffer_id, offset) != held(two, buffer_id, offset):
+                    same = False
+                    break
+            if same:
+                for _slot, buffer_id, _offset, access in a.bindings:
+                    if access != "r":
+                        writer_one[buffer_id] = position
+                        writer_two[buffer_id] = position
+                continue
         where = f"launch {position} ({a.kernel_name})"
         if a.kernel_name != b.kernel_name:
             return f"launch {position}: kernel {a.kernel_name} against {b.kernel_name}"
@@ -347,11 +431,12 @@ class _Entry:
     __slots__ = (
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
+        "owned_bytes",
     )
 
     def __init__(self, digest: str) -> None:
         self.calls = 0
-        self.state = "warming"  # warming | recorded | live | refused | record_only
+        self.state = "warming"  # warming | recorded | live | refused | record_only | fenced
         self.program: Any = None
         self.ir: ProgramIR | None = None
         self.signature = ""
@@ -363,13 +448,15 @@ class _Entry:
         self.digest = digest
         self.check_blocked = 0
         self.rechecks = 0
+        self.owned_bytes = 0
 
 
 class Ticket:
     """One call of a site. ``native`` says which path produced the outputs."""
 
     __slots__ = ("site", "entry", "kind", "native", "outputs", "reason",
-                 "_replayed", "_described", "_started", "_key")
+                 "_replayed", "_described", "_started", "_key", "_sample", "_returned",
+                 "_pristine")
 
     def __init__(self, site: "ReplaySite", entry: _Entry | None, kind: str, reason: str) -> None:
         self.site = site
@@ -382,16 +469,22 @@ class Ticket:
         self._described: list | None = None
         self._started = 0.0
         self._key: Any = None
+        self._sample: tuple | None = None
+        self._returned = 0.0
+        self._pristine: Any = None  # the call's inputs as they arrived (diagnosis runs only)
 
     def finish(self, outputs: Any) -> None:
-        """After the MLX path ran and its outputs are installed.
+        """After the outputs are installed (and, on the MLX path, handed to MLX).
 
-        A no-op for a native round and for a plain fallback round. For a
-        recorded or checked round it waits for the outputs, closes the
-        recording, builds or compares, and moves the key on.
+        A native round closes its timing sample here; a plain fallback round
+        does nothing. A recorded or checked round waits for the outputs,
+        closes the recording, builds or compares, and moves the key on.
         """
 
-        if self.kind in ("native", "fallback"):
+        if self.kind == "native":
+            self.site._close_native(self)
+            return
+        if self.kind == "fallback":
             return
         self.site._finish(self, list(outputs))
 
@@ -414,6 +507,7 @@ class ReplaySite:
         self._open: Ticket | None = None
         self._pins: list = []
         self._pin_sources: list[Callable[[], list]] = []
+        self._pin_live: list[Callable[[], list]] = []
         self._pinned = False
         self._output_names = output_names
         self._log = log or (lambda line: print(line, file=sys.stderr, flush=True))
@@ -446,11 +540,11 @@ class ReplaySite:
             "cpu_ns": 0,
         }
         self.last_refusal: dict[str, Any] | None = None
-        # Per native call: (engine wall, GPU, encode, site overhead) in ns.
-        self._samples: "deque[tuple[int, int, int, int]]" = deque(maxlen=_TIMING_SAMPLES)
-        # The same for replays made beside the MLX path (first-use and shadow
-        # checks, on private copies); their site column is not meaningful.
-        self._check_samples: "deque[tuple[int, int, int, int]]" = deque(maxlen=_TIMING_SAMPLES)
+        # Per native call, in ns: see _NATIVE_COLUMNS.
+        self._samples: "deque[tuple]" = deque(maxlen=_TIMING_SAMPLES)
+        # Replays made beside the MLX path (first-use and shadow checks, on
+        # private copies): the executor's own three figures.
+        self._check_samples: "deque[tuple]" = deque(maxlen=_TIMING_SAMPLES)
 
     # ------------------------------------------------------------ configuration
 
@@ -465,6 +559,13 @@ class ReplaySite:
 
         self._pin_sources.append(source)
         self._pinned = False
+
+    def pin_before_each_recording(self, source: Callable[[], list]) -> None:
+        """Like ``pin_from``, asked again before every recording: for a set of
+        long-lived arrays that grows (small persistent operands a trace makes
+        the first time it needs one). Pinning an array twice is harmless."""
+
+        self._pin_live.append(source)
 
     def _resolve_engine(self) -> Any:
         if self._engine is not None:
@@ -535,6 +636,10 @@ class ReplaySite:
             "programs_refused": delta("programs_refused"),
             "programs_evicted": delta("programs_evicted"),
             "programs_held": sum(1 for e in self._entries.values() if e.program is not None),
+            "programs_mb": round(
+                sum(e.owned_bytes for e in self._entries.values() if e.program is not None) / 2**20, 1
+            ),
+            "programs_budget_mb": self._program_budget() >> 20,
             "keys": len(self._entries),
         }
         unavailable = self._engine_error or (
@@ -552,10 +657,10 @@ class ReplaySite:
             for name in ("encode_ns", "gpu_ns", "cpu_ns"):
                 report[f"{name[:-3]}_ms_per_run"] = round(delta(name) / native / 1e6, 4)
             report["native_wall_ms_per_run"] = round(delta("native_wall_s") / native * 1e3, 4)
-            timing = self._timing(self._samples, delta("timed"), ("engine_wall", "gpu", "encode", "site"))
+            timing = self._timing(self._samples, delta("timed"), _NATIVE_COLUMNS)
             if timing:
                 report["timing_ms"] = timing
-        timing = self._timing(self._check_samples, delta("check_timed"), ("engine_wall", "gpu", "encode"))
+        timing = self._timing(self._check_samples, delta("check_timed"), _CHECK_COLUMNS)
         if timing:
             report["check_timing_ms"] = timing
         for name in ("stability_checked", "stability_not_comparable", "programs_rerecorded", "rechecks"):
@@ -572,14 +677,8 @@ class ReplaySite:
 
     @staticmethod
     def _timing(samples: Any, newest: int, columns: tuple[str, ...]) -> dict[str, Any] | None:
-        """Mean, median and 95th percentile over the newest replays, in ms.
-
-        ``engine_wall`` is the executor's own clock around one replay (encode,
-        commit, wait); ``gpu`` is the GPU's time for its command buffers;
-        ``encode`` is the host time spent writing launches; ``site`` is what
-        this class and its caller add around the executor on that call
-        (gathering the inputs, evaluating what is pending in them, the key).
-        """
+        """Mean, median and 95th percentile over the newest replays, in ms
+        (the columns are described at ``_NATIVE_COLUMNS``)."""
 
         count = min(int(newest), len(samples))
         if count <= 0:
@@ -621,6 +720,8 @@ class ReplaySite:
         admit: Callable[[int], bool] | None = None,
         extra_refs: int = 1,
         started: float | None = None,
+        entered: float | None = None,
+        quiet: bool = False,
     ) -> Ticket:
         """Decide which path serves this call.
 
@@ -632,11 +733,19 @@ class ReplaySite:
         into (the cache entry it lives in, a caller's list): the executor
         refuses to write into an array anyone else could still be reading.
         ``started`` is the caller's ``time.perf_counter()`` from before it
-        gathered the inputs, so the site's reported overhead includes that.
+        gathered the inputs, so the site's reported overhead includes that;
+        ``entered`` is the caller's clock at the start of its whole call.
+        ``quiet`` says this call is one of a request's first rounds: a live
+        program still serves it, but no recording and no check is made on it
+        (they cost tens of milliseconds, and a request's first text must
+        never wait for them); MLX serves and the call is counted
+        ``request_start``.
         """
 
         if started is None:
             started = time.perf_counter()
+        if entered is None:
+            entered = started
         counters = self.counters
         counters["calls"] += 1
         mode = _runtime.mode()
@@ -654,8 +763,10 @@ class ReplaySite:
             # Whatever is still pending in an input (a commit after a
             # rejection, gathered rows) is not part of the function, and an
             # array has its real strides only once it is evaluated.
+            before_inputs = time.perf_counter()
             mx.eval(*inputs)
             key = (key, self._layout_key(engine, inputs))
+            inputs_s = time.perf_counter() - before_inputs
         except Exception as exc:  # noqa: BLE001 - the MLX path raises it again, in its own words
             self._count("input_error")
             self._say("input", f"inputs could not be evaluated: {exc!r}")
@@ -668,6 +779,12 @@ class ReplaySite:
             self._entries[key] = entry
             self._trim_entries()
             entry.calls = 1
+            if self._strided(engine, inputs) and not (mode == "shadow" and _env_flag(DIAGNOSE_ENV)):
+                # (A shadow run with the diagnosis on is the one place the
+                # fence is lifted: that run exists to catch this case.)
+                entry.state = "fenced"
+                self._count(STRIDED_INPUTS)
+                return Ticket(self, entry, "fallback", STRIDED_INPUTS)
             reason = WARMING if first_key else KEY_NEW
             self._count(reason)
             return Ticket(self, entry, "fallback", reason)
@@ -675,6 +792,9 @@ class ReplaySite:
         entry.calls += 1
 
         state = entry.state
+        if state == "fenced":
+            self._count(STRIDED_INPUTS)
+            return Ticket(self, entry, "fallback", STRIDED_INPUTS)
         if state == "refused":
             reason = f"refused:{entry.refused}"
             self._count(reason)
@@ -686,8 +806,14 @@ class ReplaySite:
             if entry.calls <= self._warm_calls():
                 self._count(WARMING)
                 return Ticket(self, entry, "fallback", WARMING)
+            if quiet:
+                self._count(REQUEST_START)
+                return Ticket(self, entry, "fallback", REQUEST_START)
             return self._begin_record(engine, key, entry, inputs)
         if state == "recorded":
+            if quiet:
+                self._count(REQUEST_START)
+                return Ticket(self, entry, "fallback", REQUEST_START)
             if not replay_allowed():
                 # Dump-only: the program is built and written; profile it once
                 # on private copies when asked, and keep serving from MLX.
@@ -702,7 +828,21 @@ class ReplaySite:
         if self._mixed_declines():
             self._count(MIXED)
             return Ticket(self, entry, "fallback", MIXED)
-        return self._begin_native(engine, entry, inputs, extra_refs, started)
+        return self._begin_native(engine, entry, inputs, extra_refs, started, entered, inputs_s)
+
+    @staticmethod
+    def _strided(engine: Any, inputs: list) -> bool:
+        """True when some input is not laid out row by row (see STRIDED_INPUTS)."""
+
+        try:
+            described = engine.describe(inputs)
+        except Exception:  # noqa: BLE001 - the recording would say why; this only fences
+            return False
+        for ref in described:
+            flags = getattr(ref, "flags", None)
+            if flags is not None and getattr(ref, "nbytes", 1) and not int(flags) & 2:
+                return True
+        return False
 
     @staticmethod
     def _layout_key(engine: Any, inputs: list) -> Any:
@@ -740,12 +880,19 @@ class ReplaySite:
         if pending:
             self._say("pin", f"{len(pending)} arrays not evaluated yet were not pinned", limit=1)
 
+    def _pin_grown(self, engine: Any) -> None:
+        for source in self._pin_live:
+            arrays = [a for a in source() if a is not None]
+            if arrays:
+                engine.pin(arrays)
+
     def _begin_record(self, engine: Any, key: Any, entry: _Entry, inputs: list) -> Ticket:
         ticket = Ticket(self, entry, "record", RECORDING)
         ticket._key = key
         ticket._started = time.perf_counter()
         try:
             self._ensure_pinned(engine)
+            self._pin_grown(engine)
             self._settle(engine, inputs)
             ticket._described = engine.describe(inputs)
             engine.record_begin(label=f"{self.name}:{entry.digest}", inputs=ticket._described)
@@ -767,6 +914,12 @@ class ReplaySite:
         ticket._key = key
         ticket._started = time.perf_counter()
         try:
+            if _env_flag(DIAGNOSE_ENV) and _runtime.dump_dir() is not None:
+                # Agent A's diagnosis: every input copied before anything runs
+                # on it, so a mismatch can be stepped launch by launch.
+                from . import diagnose as _diagnose
+
+                ticket._pristine = _diagnose.Pristine(inputs)
             replay_inputs = self._replay_inputs(entry, inputs, admit)
             if replay_inputs is None:
                 # No room for the private copies now: the MLX path serves and
@@ -800,6 +953,7 @@ class ReplaySite:
             self._sample(engine, self._check_samples, "check_timed", None)
             if kind == "verify":
                 # The second recording: the MLX path of this very call.
+                self._pin_grown(engine)
                 self._settle(engine, inputs)
                 ticket._described = engine.describe(inputs)
                 engine.record_begin(
@@ -833,7 +987,8 @@ class ReplaySite:
         return replay_inputs
 
     def _begin_native(
-        self, engine: Any, entry: _Entry, inputs: list, extra_refs: int, started: float
+        self, engine: Any, entry: _Entry, inputs: list, extra_refs: int, started: float,
+        entered: float, inputs_s: float,
     ) -> Ticket:
         try:
             outputs, illegal = engine.try_run(entry.program, inputs, extra_refs=extra_refs)
@@ -855,26 +1010,54 @@ class ReplaySite:
         counters = self.counters
         counters["native"] += 1
         entry.native_runs += 1
-        last = self._sample(engine, self._samples, "timed", started)
+        try:
+            last = engine.last_run()
+        except Exception:  # noqa: BLE001 - times are a report, never a reason to fail a call
+            last = None
+        now = time.perf_counter()
         if last:
             for name in ("launches", "command_buffers", "encode_ns", "gpu_ns", "cpu_ns"):
                 counters[name] += int(last.get(name, 0) or 0)
-        counters["native_wall_s"] += time.perf_counter() - started
+            wall = int(last.get("wall_ns", 0) or 0)
+            gpu = int(last.get("gpu_ns", 0) or 0)
+            encode = int(last.get("encode_ns", 0) or 0)
+            inputs_ns = int(inputs_s * 1e9)
+            ticket._sample = (
+                wall, gpu, encode, max(0, wall - gpu - encode),
+                max(0, int((started - entered) * 1e9)), inputs_ns,
+                max(0, int((now - started) * 1e9) - wall - inputs_ns),
+            )
+        counters["native_wall_s"] += now - started
+        ticket._started = entered
+        ticket._returned = now
         return ticket
 
-    def _sample(self, engine: Any, samples: Any, counter: str, started: float | None) -> dict | None:
-        """Keep the executor's times for the replay it just made."""
+    def _close_native(self, ticket: Ticket) -> None:
+        """The caller has installed a native round's outputs: close its times."""
 
+        sample, ticket._sample = ticket._sample, None
+        if sample is None:
+            return
+        now = time.perf_counter()
+        self._samples.append((
+            *sample, max(0, int((now - ticket._returned) * 1e9)),
+            max(0, int((now - ticket._started) * 1e9)),
+        ))
+        self.counters["timed"] += 1
+
+    def _sample(self, engine: Any, samples: Any, counter: str, started: float | None) -> dict | None:
+        """Keep the executor's times for a replay made beside the MLX path."""
+
+        del started
         try:
             last = engine.last_run()
         except Exception:  # noqa: BLE001 - times are a report, never a reason to fail a call
             return None
         if not last:
             return None
-        wall = int(last.get("wall_ns", 0) or 0)
-        around = 0 if started is None else max(0, int((time.perf_counter() - started) * 1e9) - wall)
         samples.append((
-            wall, int(last.get("gpu_ns", 0) or 0), int(last.get("encode_ns", 0) or 0), around,
+            int(last.get("wall_ns", 0) or 0), int(last.get("gpu_ns", 0) or 0),
+            int(last.get("encode_ns", 0) or 0),
         ))
         self.counters[counter] += 1
         return last
@@ -947,7 +1130,9 @@ class ReplaySite:
         difference = compare_outputs(ticket._replayed or [], outputs)
         if difference is not None:
             self._dump_mismatch(entry, ticket, ir, outputs)
+            self._diagnose(engine, entry, ticket, ir, outputs)
         ticket._replayed = None
+        ticket._pristine = None
         if ticket.kind == "shadow":
             self.counters["shadow_checks"] += 1
             if difference is not None:
@@ -1003,9 +1188,6 @@ class ReplaySite:
 
         first = entry.ir
         same_layout = first.input_layout() == ir.input_layout()
-        if same_layout and first.signature() == ir.signature():
-            self.counters["stability_checked"] += 1
-            return "same"
         was, now = len(first.steps), len(ir.steps)
         if was != now:
             entry.rechecks += 1
@@ -1045,11 +1227,14 @@ class ReplaySite:
             if problems:
                 raise _runtime.BuildRefused("ir_malformed", "; ".join(problems[:3]))
             entry.ir = ir
-            entry.signature = ir.signature()
+            entry.signature = ""  # hashed only when a dump asks for it (tens of ms in Python)
             by_id = {buf.id: buf for buf in ir.buffers}
             entry.clobbered = tuple(
                 index for index, arr in enumerate(ir.inputs)
                 if by_id[arr.buffer].clobbered
+            )
+            entry.owned_bytes = sum(
+                int(buf.nbytes) for buf in ir.buffers if buf.role in ("temp", "output", "const", "seed")
             )
             self._dump(entry, ticket._key)
             entry.program = engine.seal(ir)
@@ -1104,13 +1289,24 @@ class ReplaySite:
         except ValueError:
             return _DEFAULT_PROGRAMS
 
-    def _evict_programs(self) -> None:
-        """Keep the most recently used programs; an evicted key starts again."""
+    def _program_budget(self) -> int:
+        raw = os.environ.get(PROGRAM_BYTES_ENV, "").strip()
+        try:
+            return max(1, int(raw)) << 20 if raw else _DEFAULT_PROGRAM_BYTES
+        except ValueError:
+            return _DEFAULT_PROGRAM_BYTES
 
-        limit = self._program_limit()
+    def _evict_programs(self) -> None:
+        """Keep the most recently used programs inside the byte budget (and
+        the count limit); an evicted key starts again. The newest stays."""
+
+        limit, budget = self._program_limit(), self._program_budget()
         holders = [key for key, e in self._entries.items() if e.program is not None]
-        for key in holders[: max(0, len(holders) - limit)]:
+        owned = sum(self._entries[key].owned_bytes for key in holders)
+        while len(holders) > 1 and (len(holders) > limit or owned > budget):
+            key = holders.pop(0)
             entry = self._entries.pop(key)
+            owned -= entry.owned_bytes
             if entry.state == "live":
                 self.counters["programs_live"] -= 1
             entry.program = None
@@ -1147,6 +1343,7 @@ class ReplaySite:
         if path is None or entry.ir is None:
             return
         ir = entry.ir
+        entry.signature = ir.signature()
         obj = ir.to_obj()
         if not _env_flag(DUMP_DATA_ENV):
             # Constants can be megabytes of weights; tools need their size and
@@ -1238,6 +1435,28 @@ class ReplaySite:
             self._say("mismatch", f"mismatch of {entry.digest} written to {path}")
         except Exception as exc:  # noqa: BLE001 - a report never fails a round
             self._say("mismatch", f"mismatch report of {entry.digest} failed: {exc!r}")
+
+    def _diagnose(self, engine: Any, entry: _Entry, ticket: Ticket, ir: ProgramIR | None, outputs: list) -> None:
+        """MTPLX_NATIVE_ENGINE_DIAGNOSE=1: agent A's stepped replays name the
+        launch behind a mismatch (`<key>.diagnosis.json`, one log line)."""
+
+        pristine = ticket._pristine
+        if pristine is None:
+            return
+        try:
+            from . import diagnose as _diagnose
+
+            report = _diagnose.explain(
+                engine, entry.ir, pristine,
+                second=ir,  # this call's own recording; None in shadow mode
+                reference=outputs,  # the MLX path's outputs of this call
+                name=f"{self.name}:{entry.digest}",
+            )
+            path = self._dump_path(entry, "diagnosis.json")
+            _diagnose.write_report(report, path)
+            self._say("diagnosis", f"{entry.digest}: {_diagnose.summary(report)} ({path})", limit=8)
+        except Exception as exc:  # noqa: BLE001 - a diagnosis never fails a round
+            self._say("diagnosis", f"diagnosis of {entry.digest} failed: {exc!r}", limit=8)
 
     def _maybe_profile(
         self, engine: Any, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None

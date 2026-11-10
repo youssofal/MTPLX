@@ -14332,7 +14332,38 @@ def generate_mtpk(
             _sc_hiddens: list[mx.array] = []
             _sc_offsets: list[int | None] = []
             _sc_cache_offsets: list[int] = []
-            for _sc_depth in range(cycle_depth):
+            # MTPLX_NATIVE_ENGINE_DRAFT_CHAIN=1 (off by default): every depth
+            # of the round as one pure function of arrays, replayed by the
+            # native executor when it is on (mtplx/engine/draft_chain.py). It
+            # leaves the head's cache exactly as the loop below leaves it, and
+            # returns None when it declines the round; the loop below then
+            # runs unchanged.
+            _sc_served = None
+            if (
+                os.environ.get("MTPLX_NATIVE_ENGINE_DRAFT_CHAIN", "").strip() == "1"
+                and mtp_position_offset_for_cache(mtp_cache) is None
+            ):
+                from .engine import draft_chain as _draft_chain_module
+
+                _sc_native = _draft_chain_module.for_runtime(rt)
+                if _sc_native is not None:
+                    _sc_served = _sc_native.run(
+                        draft_hidden,
+                        int(next_token),
+                        _sc_uniforms,
+                        mtp_cache,
+                        cycle_depth,
+                        _sampled_chain_plan,
+                        mtp_hidden_variant,
+                    )
+            if _sc_served is not None:
+                _sc_supports = _sc_served["supports"]
+                _sc_predicted = _sc_served["predicted"]
+                _sc_hiddens = _sc_served["hiddens"]
+                _sc_offsets = [None] * cycle_depth
+                _sc_cache_offsets = _sc_served["cache_offsets"]
+                _sc_hidden = _sc_hiddens[-1]
+            for _sc_depth in range(0 if _sc_served is not None else cycle_depth):
                 _sc_cache_offsets.append(_mtp_cache_offset(mtp_cache))
                 _sc_offset = mtp_position_offset_for_cache(mtp_cache)
                 _sc_offsets.append(_sc_offset)

@@ -15,6 +15,10 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -365,10 +369,52 @@ void h_end_encoding(id obj, SEL sel) {
   o_end_encoding(obj, sel);
 }
 
+// MLX's committed and completed command buffers, counted.  Never destroyed: a
+// completion handler may run while the process exits.
+struct MlxFlight {
+  std::mutex mutex;
+  std::condition_variable done;
+  uint64_t committed = 0;
+  uint64_t completed = 0;
+  std::vector<void*> own_queues;
+};
+
+MlxFlight& mlx_flight() {
+  static MlxFlight* flight = new MlxFlight();
+  return *flight;
+}
+
 void h_commit(id obj, SEL sel) {
   if (Recorder* r = active_any_thread_state()) {
     r->trace->calls[kCommit]++;
     r->trace->mlx_command_buffers++;
+  }
+  id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)obj;
+  void* queue = (__bridge void*)buffer.commandQueue;
+  MlxFlight& flight = mlx_flight();
+  bool own = false;
+  uint64_t serial = 0;
+  {
+    std::lock_guard lock(flight.mutex);
+    for (void* mine : flight.own_queues) {
+      own = own || mine == queue;
+    }
+    if (!own) {
+      serial = ++flight.committed;
+    }
+  }
+  if (!own) {
+    // A queue completes its buffers in the order they were committed.
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+      MlxFlight& state = mlx_flight();
+      {
+        std::lock_guard lock(state.mutex);
+        if (serial > state.completed) {
+          state.completed = serial;
+        }
+      }
+      state.done.notify_all();
+    }];
   }
   o_commit(obj, sel);
 }
@@ -643,9 +689,37 @@ std::string record_end(std::unique_ptr<Trace>* out) {
   }
   g_open.fetch_sub(1, std::memory_order_release);
   t_recorder = nullptr;
+  // Once everything the recording launched has run, a buffer nothing in the
+  // recording writes must still hold what it held at its first bind.
+  if (wait_for_mlx(2'000'000'000ull)) {
+    for (TraceBuffer& buffer : recorder->trace->buffers) {
+      if (buffer.has_snapshot && buffer.buffer.contents != nullptr) {
+        buffer.changed = std::memcmp(
+            buffer.snapshot.data(), buffer.buffer.contents, buffer.snapshot.size()) != 0;
+      }
+    }
+  }
   *out = std::move(recorder->trace);
   delete recorder;
   return "";
+}
+
+bool wait_for_mlx(uint64_t timeout_ns) {
+  MlxFlight& flight = mlx_flight();
+  std::unique_lock lock(flight.mutex);
+  const uint64_t target = flight.committed;
+  if (flight.completed >= target) {
+    return true;
+  }
+  return flight.done.wait_for(lock, std::chrono::nanoseconds(timeout_ns), [&flight, target] {
+    return flight.completed >= target;
+  });
+}
+
+void register_own_queue(void* queue) {
+  MlxFlight& flight = mlx_flight();
+  std::lock_guard lock(flight.mutex);
+  flight.own_queues.push_back(queue);
 }
 
 bool recording_on_this_thread() {

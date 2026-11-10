@@ -41,10 +41,10 @@ class _Driver:
         self.mlx_calls = 0
         self.kinds: list[str] = []
 
-    def call(self, key, inputs, admit=None):
+    def call(self, key, inputs, admit=None, quiet=False):
         expected = list(self.fn(list(inputs)))
         mx.eval(*expected)
-        ticket = self.site.begin(key, list(inputs), admit=admit)
+        ticket = self.site.begin(key, list(inputs), admit=admit, quiet=quiet)
         if ticket.native:
             outputs = ticket.outputs
         else:
@@ -63,9 +63,12 @@ def _switch(monkeypatch):
         "MTPLX_NATIVE_ENGINE", "MTPLX_NATIVE_ENGINE_DUMP", "MTPLX_NATIVE_ENGINE_REPLAY",
         "MTPLX_NATIVE_ENGINE_PROFILE", "MTPLX_NATIVE_ENGINE_MIXED",
         "MTPLX_NATIVE_ENGINE_PROGRAMS", "MTPLX_NATIVE_ENGINE_DUMP_DATA",
-        "MTPLX_NATIVE_ENGINE_WARM_CALLS",
+        "MTPLX_NATIVE_ENGINE_WARM_CALLS", "MTPLX_NATIVE_ENGINE_PROGRAM_MB",
     ):
         monkeypatch.delenv(name, raising=False)
+    # These tests walk a key through its states call by call: record on the
+    # second call (the product default waits longer; see the test below).
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "1")
 
 
 def _site(engine, **kwargs):
@@ -565,7 +568,10 @@ def test_the_report_times_native_calls():
     # The stand-in reports 9000 ns of wall, 5000 of GPU and 2000 of encode.
     assert timing["engine_wall"] == {"mean": 0.009, "p50": 0.009, "p95": 0.009}
     assert timing["gpu"]["p95"] == 0.005 and timing["encode"]["mean"] == 0.002
-    assert timing["site"]["p95"] >= timing["site"]["p50"] > 0
+    assert timing["wait"]["p50"] == 0.002  # wall less GPU less encode
+    for phase in ("pre", "inputs", "site", "post", "whole"):
+        assert timing[phase]["p95"] >= timing[phase]["p50"] >= 0
+    assert timing["whole"]["p50"] >= timing["engine_wall"]["p50"]
     assert driver.site.report()["timing_ms"]["samples"] == 20
     assert driver.site.report(since=driver.site.snapshot()).get("timing_ms") is None
     # The replay of the first-use check is timed too, apart.
@@ -584,6 +590,18 @@ def test_shadow_rounds_report_the_replays_times(monkeypatch):
     assert report["check_timing_ms"]["samples"] == report["shadow_checks"] + 1 == 8
 
 
+def test_by_default_a_key_is_recorded_only_once_it_has_shown_it_is_long_lived(monkeypatch):
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_WARM_CALLS")
+    engine = FakeEngine(_fn)
+    driver = _Driver(_site(engine))
+    warm = site_module.WARM_CALLS
+    assert warm >= 8
+    for step in range(warm + 3):
+        driver.call("k", _inputs(step))
+    assert driver.kinds == ["fallback"] * warm + ["record", "verify", "native"]
+    assert engine.recordings == 2 and driver.site.report()["fallback"]["warming"] == warm
+
+
 def test_more_warm_calls_put_off_the_recording(monkeypatch):
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "3")
     engine = FakeEngine(_fn)
@@ -591,6 +609,70 @@ def test_more_warm_calls_put_off_the_recording(monkeypatch):
     for step in range(6):
         driver.call("k", _inputs(step))
     assert driver.kinds == ["fallback", "fallback", "fallback", "record", "verify", "native"]
+
+
+def test_a_requests_first_rounds_are_never_recorded_or_checked():
+    """A request's first text must not wait for a recording or a first-use check."""
+
+    engine = FakeEngine(_fn)
+    driver = _Driver(_site(engine))
+    # A new geometry, already past its warm calls, at the start of a request.
+    for step in range(5):
+        driver.call("k", _inputs(step), quiet=True)
+    assert driver.kinds == ["fallback"] * 5 and engine.recordings == 0 and engine.runs == 0
+    assert driver.site.report()["fallback"] == {"warming": 1, "request_start": 4}
+    # Later in the request it is recorded...
+    driver.call("k", _inputs(5))
+    assert driver.kinds[-1] == "record" and engine.recordings == 1
+    # ...and the next request's first rounds do not run the check either.
+    driver.call("k", _inputs(6), quiet=True)
+    assert driver.kinds[-1] == "fallback" and engine.recordings == 1 and engine.runs == 0
+    driver.call("k", _inputs(7))
+    driver.call("k", _inputs(8))
+    assert driver.kinds[-2:] == ["verify", "native"]
+    # A live program serves a request's first rounds: that is the point of keeping it.
+    mlx_before = driver.mlx_calls
+    for step in range(9, 12):
+        driver.call("k", _inputs(step), quiet=True)
+    assert driver.kinds[-3:] == ["native"] * 3 and driver.mlx_calls == mlx_before
+    assert driver.site.report()["fallback"]["request_start"] == 5
+
+
+def test_programs_are_kept_by_the_memory_they_own(monkeypatch):
+    engine = FakeEngine(_fn)
+    driver = _Driver(_site(engine))
+    for step in range(4):
+        driver.call("a", _inputs(step))
+    report = driver.site.report()
+    # The stand-in program owns two 64-byte outputs and a 4,096-byte constant.
+    assert report["programs_held"] == 1 and report["programs_budget_mb"] == 1024
+    assert driver.site._entries[next(iter(driver.site._entries))].owned_bytes == 4224
+    # Room for two such programs, not three: the least recently used goes.
+    monkeypatch.setattr(site_module, "_DEFAULT_PROGRAM_BYTES", 2 * 4224)
+    for step in range(4):
+        driver.call("b", _inputs(step, width=6))
+    assert driver.site.report()["programs_held"] == 2
+    driver.call("a", _inputs(9))  # "a" is the most recently used now
+    for step in range(4):
+        driver.call("c", _inputs(step, width=8))
+    report = driver.site.report()
+    assert report["programs_held"] == 2 and report["programs_evicted"] == 1
+    assert driver.call("a", _inputs(10)).kind == "native"
+    assert driver.call("b", _inputs(10, width=6)).kind == "fallback"  # starts again
+    # One program larger than the whole budget is still kept: the newest always stays.
+    monkeypatch.setattr(site_module, "_DEFAULT_PROGRAM_BYTES", 16)
+    for step in range(4):
+        driver.call("d", _inputs(step, width=10))
+    assert driver.site.report()["programs_held"] == 1
+    assert driver.call("d", _inputs(5, width=10)).kind == "native"
+
+
+def test_the_program_budget_setting(monkeypatch):
+    site = _site(FakeEngine(_fn))
+    assert site._program_budget() == 1024 << 20
+    for raw, expected in (("256", 256 << 20), ("0", 1 << 20), ("junk", 1024 << 20)):
+        monkeypatch.setenv("MTPLX_NATIVE_ENGINE_PROGRAM_MB", raw)
+        assert site._program_budget() == expected, raw
 
 
 def test_declined_counts_the_call_and_asks_nothing_of_the_caller(monkeypatch):
@@ -601,6 +683,33 @@ def test_declined_counts_the_call_and_asks_nothing_of_the_caller(monkeypatch):
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
     assert site.declined() is True
     assert site.report()["calls"] == 1 and site.report()["fallback"] == {"disabled": 1}
+
+
+def test_a_call_with_strided_inputs_is_left_to_mlx_and_counted():
+    """The fence of 10 Nov: no program is recorded on inputs that are views."""
+
+    from types import SimpleNamespace
+
+    engine = FakeEngine(_fn)
+    views = {"on": True}
+    engine.layout_key = lambda arrays: hash(("view" if views["on"] else "plain", len(arrays)))
+    engine.describe = lambda arrays: [
+        SimpleNamespace(flags=0 if views["on"] and index == 1 else 3, nbytes=16, shape=tuple(a.shape), dtype=str(a.dtype))
+        for index, a in enumerate(arrays)
+    ]
+    built = engine.build
+    engine.build = lambda trace, *, inputs, outputs, name="": built(
+        trace, inputs=[(i, r.shape, r.dtype) for i, r in enumerate(inputs)], outputs=outputs, name=name)
+    driver = _Driver(_site(engine))
+    for step in range(5):
+        driver.call("k", _inputs(step))
+    assert driver.kinds == ["fallback"] * 5 and engine.recordings == 0
+    assert driver.site.report()["fallback"] == {"strided_inputs": 5}
+    views["on"] = False
+    for step in range(5, 9):
+        driver.call("k", _inputs(step))
+    assert driver.kinds[5:] == ["fallback", "record", "verify", "native"]
+    assert driver.site.report()["programs_refused"] == {}
 
 
 def test_site_module_exports():

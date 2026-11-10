@@ -913,13 +913,13 @@ class TensorOffsetQSACache:
         lane reduces over every row of the bank, and its last float32 bit
         already depends on the padded length (capacity 28 and capacity 64
         differ from the stock cache by 2e-8 on the tiny test geometry), so
-        its capacity is left exactly as it was.
+        the parent's grant on that lane is exact to the ratio.
 
         ``bucket`` (the strict fixed-M4 bank's, _fixed_m4_capacity_bucket)
         rounds a rows-gather capacity further up to a multiple of that many
         rows, itself rounded up to the step, so a growing session keeps one
-        compiled verify trace across turns. The dense lane ignores it, for a
-        reason beyond the last bit above: MLX 0.32.2 picks the vector SDPA
+        compiled verify trace across turns. The dense lane does not take
+        that rounding, for a reason beyond the last bit above: MLX 0.32.2 picks the vector SDPA
         kernel (one pass or two) and its number of key blocks from the key
         length, which here is the capacity
         (mlx/backend/metal/scaled_dot_product_attention.cpp 487-517, 875-877),
@@ -931,6 +931,12 @@ class TensorOffsetQSACache:
         to 59% under the Ultra class, while the rows-gather lane was bit-equal
         in every cell. The compiled-verify form of the rows-gather invariant is
         tests/test_qwen4_fixed_m4_capacity_bucket.py.
+
+        What the dense lane does take (10 Nov 2026): a bank that may be
+        bucketed (``bucket`` > 0) rounds up inside its attention class, never
+        across one of those key-length thresholds (``_dense_lane_rows``; off
+        unless ``_fixed_m4_dense_bucket`` says a width). Both receipts above
+        straddle a threshold; inside a class no bit depends on the rows.
         """
 
         quantum = max(1, int(ratio))
@@ -939,7 +945,12 @@ class TensorOffsetQSACache:
             bucket = int(bucket)
             if bucket > 0:
                 quantum *= (bucket + quantum - 1) // quantum
-        return ((max(1, int(needed)) + quantum - 1) // quantum) * quantum
+        rows = ((max(1, int(needed)) + quantum - 1) // quantum) * quantum
+        if not rows_gather and int(bucket) > 0:
+            # A bank that may be bucketed, on the dense lane: up to the edge
+            # of its own attention class and no further (_dense_lane_rows).
+            rows = _dense_lane_rows(rows, quantum)
+        return rows
 
     @staticmethod
     def _fixed_bank(value: mx.array, capacity: int, axis: int) -> mx.array:
@@ -1167,8 +1178,18 @@ class TensorOffsetQSACache:
         from .models.qwen4_exp import _qsa_score_tile_rows
 
         tile = _qsa_score_tile_rows()
-        if rows == 1 or not self.fixed_rows_gather or 0 < tile < rows:
+        if rows == 1 or 0 < tile < rows:
             return self.dense_capacity
+        if not self.fixed_rows_gather:
+            # The dense lane. A verify window (2 to 8 rows) is served by MLX's
+            # small-query attention, whose arithmetic is the same for every
+            # key length of one class: it reads the whole bank, whose rows
+            # are the parent's rounded up inside the parent's class
+            # (_dense_lane_rows), so its shapes recur across requests. A
+            # wider forward (a context-copy block) goes through the matrix
+            # path, whose rounding follows the key length row by row, and
+            # reads the parent's own width like the single row above.
+            return self.capacity if rows <= _SMALL_QUERY_MAX_ROWS else self.dense_capacity
         return self.capacity
 
     def selector_pooled(self, pooled: mx.array, rows: int) -> mx.array:
@@ -2137,7 +2158,8 @@ def _fixed_m4_capacity_bucket() -> int:
     lane's memory gate prices (generation._qwen4_fixed_m4_lane_fits).
 
     Rows-gather only; see ``TensorOffsetQSACache._bank_capacity`` for why the
-    dense lane keeps its exact capacity. 0 turns the bucket off (the 256-row
+    dense lane cannot take this rounding (its own, narrower one is
+    ``_fixed_m4_dense_bucket``). 0 turns the bucket off (the 256-row
     step alone); a value that is not a multiple of the step is rounded up to
     one. 8,192 rows by default, at most 7,936 rows over the 256-row step
     (215 MiB at the Flash-Next geometry's 28,416 bytes a row). Replaying the
@@ -2158,6 +2180,88 @@ def _fixed_m4_capacity_bucket() -> int:
         return max(0, int(raw))
     except (TypeError, ValueError):
         return _FIXED_M4_CAPACITY_BUCKET
+
+
+#: Rows a strict fixed-M4 bank on the dense lane (under the rows-gather
+#: context) is rounded up to; see _fixed_m4_dense_bucket.
+_FIXED_M4_DENSE_BUCKET = 1024
+
+#: The widest query MLX 0.32.2 serves with its small-query attention; the
+#: classes below are that kernel family's.
+_SMALL_QUERY_MAX_ROWS = 8
+
+# Key lengths at which MLX 0.32.2's attention for a query of at most 8 rows
+# changes its arithmetic, over every GPU class it knows: it reduces the keys
+# in parallel blocks (key i in block i modulo their count) and takes its
+# kernel (one pass or two) and the count from the key length. A class starts
+# at each FROM value and ends at each UP_TO value; inside one, the kernel and
+# the count are fixed, a masked key adds an exact zero to its block, and the
+# output does not depend on the key length.
+_DENSE_CLASS_FROM = (1024, 4096, 16384, 65536)
+_DENSE_CLASS_UP_TO = (1024, 8192, 32768, 65536)
+
+
+def _fixed_m4_dense_bucket() -> int:
+    """Rows a strict fixed-M4 bank on the dense lane is rounded up to.
+
+    Under the rows-gather context (16,384 tokens) the bank was sized prompt +
+    reserve to the token, so no two requests shared a capacity: the compiled
+    verify step traced again in every request, the bank of the turn before
+    was never adopted, and a program of the native executor
+    (mtplx/engine/site.py), which is recorded for one key length, never
+    served a second request. Rounded up inside its attention class
+    (``_dense_lane_rows``) the capacity recurs across requests and turns and
+    every output keeps its bits: a verify window reads the whole bank, a
+    single row and a forward wider than 8 rows keep reading the exact width
+    (``TensorOffsetQSACache.attention_capacity``), and the exact width still
+    follows the parent's grants (``reserve_fixed_m4_window``), so the bank
+    grows when the parent's would. At most 1,020 rows over the exact width:
+    27.6 MiB a conversation at the Flash-Next geometry's 28,416 bytes a row,
+    priced by the lane's memory gate through ``FixedM4CapacityPlan.rows``.
+
+    ``MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET`` sets the rows (0: the exact
+    width). Unset, it follows the native executor: 1,024 rows where the
+    executor is on, the exact width where it is off or cannot load, so a
+    process without the executor allocates what 2.12.3 allocated.
+    """
+
+    raw = str(os.environ.get("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "")).strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            pass
+    from .engine import runtime as engine_runtime
+
+    return _FIXED_M4_DENSE_BUCKET if engine_runtime.enabled() else 0
+
+
+def _dense_lane_rows(rows: int, quantum: int) -> int:
+    """``rows`` rounded up to the dense bucket, never out of its attention class.
+
+    The dense lane's verify rows attend over every row of the bank, so the
+    bank's rows are the key length MLX sees. Two capacities give the same
+    bits when no threshold of ``_DENSE_CLASS_FROM`` / ``_DENSE_CLASS_UP_TO``
+    lies between them; the 2026-09-27 receipt in ``_bank_capacity`` measured
+    pairs on both sides of one and found half the outputs changed.
+    ``tests/engine/test_dense_capacity_classes.py`` holds the proof at the
+    Flash-Next head geometry under each GPU class.
+    """
+
+    bucket = _fixed_m4_dense_bucket()
+    quantum = max(1, int(quantum))
+    rows = int(rows)
+    if bucket <= 0:
+        return rows
+    bucket = quantum * ((bucket + quantum - 1) // quantum)
+    top = ((rows + bucket - 1) // bucket) * bucket
+    last_rows = [((start - 1) // quantum) * quantum for start in _DENSE_CLASS_FROM]
+    last_rows += list(_DENSE_CLASS_UP_TO)
+    for last in sorted(last_rows):
+        if rows <= last < top:
+            top = last
+            break
+    return max(rows, top)
 
 
 @dataclass
@@ -3398,6 +3502,7 @@ class CompiledVerifyBank:
     ):
         dispatch = self._fixed_m4_dispatch
         assert dispatch is not None
+        entered = time.perf_counter()
         # A verify round replays four rows (its reservation keeps the lazy
         # bonus row too); a copy window replays its own width.
         width = _decode_length(input_ids)
@@ -3454,7 +3559,14 @@ class CompiledVerifyBank:
             committed_count,
         )
         t1 = clock()
-        if boundary in ("both", "pre"):
+        # The native executor's site, when the switch is on and the module is
+        # there: it evaluates what is pending in the inputs itself, before it
+        # decides, so the pre-dispatch evaluation below is not made (it would
+        # only make every bank it is handed have a second owner for a while).
+        native_site = getattr(self, "_native_site", None)
+        if native_site is not None and native_site.declined():
+            native_site = None
+        if native_site is None and boundary in ("both", "pre"):
             # A pending evaluation holds every array it is handed until it
             # completes, and the compiled step's bank writes are encoded right
             # after: a K, V or raw bank held then is copied, not written in
@@ -3473,7 +3585,14 @@ class CompiledVerifyBank:
         # ticket carries the round's outputs and ``fn`` is not called; any
         # other ticket leaves the call below exactly as it was and is told
         # the outputs once they are installed (``native.finish``).
-        native = self._native_begin(dispatch, width, input_ids, compiled_aux, state_in)
+        native = (
+            self._native_begin(
+                native_site, dispatch, width, input_ids, compiled_aux, state_in, entered,
+                committed_count,
+            )
+            if native_site is not None
+            else None
+        )
         with compiled_dispatch(identity):
             if native is not None and native.native:
                 outputs = native.outputs
@@ -3538,10 +3657,12 @@ class CompiledVerifyBank:
         if donate:
             state_in = None
             self._held_state_refs.clear()
-            mx.async_eval(*outputs)
+            if native is None or not native.native:
+                # (A native round's outputs are already computed.)
+                mx.async_eval(*outputs)
         if native is not None:
             # A recorded or checked round closes here, after MLX was free to
-            # write its state in place; a native or plain round does nothing.
+            # write its state in place; a native round closes its times.
             native.finish(outputs)
         host_split["encode"] += clock() - t3
 
@@ -3557,18 +3678,19 @@ class CompiledVerifyBank:
         self.stats["buckets"]["0"] = self.stats["buckets"].get("0", 0) + 1
         return logits, hidden, {}
 
-    def _native_begin(self, dispatch, width: int, input_ids, compiled_aux, state_in):
+    def _native_begin(
+        self, site, dispatch, width: int, input_ids, compiled_aux, state_in, entered: float,
+        committed_count: int,
+    ):
         """Ask the native executor's site which path serves this verify call.
 
-        None when no site is bound (parity2). The inputs are handed over in
-        the trace's order and the site keeps no reference to them.
+        The inputs are handed over in the trace's order and the site keeps no
+        reference to them.
         """
 
-        site = getattr(self, "_native_site", None)
-        if site is None or site.declined():
-            return None
         started = time.perf_counter()
         from .attention_context import exact_verify_required
+        from .engine.site import quiet_start
         from .engine.sites_qwen4 import verify_key
 
         inputs = [input_ids, compiled_aux, *dispatch["rope_args"], *state_in]
@@ -3589,6 +3711,10 @@ class CompiledVerifyBank:
             # drops before the outputs are used.
             extra_refs=2,
             started=started,
+            entered=entered,
+            # The start of an answer: its first text is not out yet, and a
+            # short answer must never pay for a recording.
+            quiet=quiet_start(committed_count),
         )
 
     def _probe_fixed_m4_donation(self, dispatch) -> None:

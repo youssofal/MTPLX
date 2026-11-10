@@ -619,6 +619,26 @@ class Engine:
             return None, str(reason)
         return outputs, ""
 
+    def clone_layout(self, array: Any) -> Any:
+        """The same bytes, shape, strides and offset in a buffer of its own:
+        the whole parent buffer is copied, so a view stays the same view.
+        For diagnosis (a private copy that the executor accepts where it
+        accepted the original)."""
+
+        return self._native.clone_layout(array)
+
+    def set_wait_floor_ms(self, ms: int) -> None:
+        """The shortest bound on any wait for the GPU (default 2,000 ms; the
+        bound of a replay is the larger of this and 50 times the program's
+        best GPU time).  A replay that passes its bound raises ``EngineError``
+        ("failed:timeout"), and the engine declines every run with
+        ``engine_stuck`` until that command buffer has left the GPU."""
+
+        self._native.set_wait_floor_ms(int(ms))
+
+    def stuck(self) -> bool:
+        return bool(self._native.stuck())
+
     def peek(self, program: Program, buffer: int, offset: int = 0, length: int = -1) -> bytes:
         """Bytes of buffer ``buffer`` (its position in ``program.ir.buffers``)
         from ``offset`` of the recorded buffer.  Only inside ``after_step``."""

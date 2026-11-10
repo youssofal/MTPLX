@@ -390,7 +390,11 @@ def run_isolated(
         "--work", str(work), "--engine", engine, "--executor", executor,
         "--phase", str(phase), "--out", str(out),
     ]
-    for key, value in (env or {}).items():
+    # The scenarios' turns are short: record on a key's second call (the
+    # product waits longer), unless the caller says otherwise.
+    for key, value in {
+        "MTPLX_NATIVE_ENGINE_WARM_CALLS": "1", "MTPLX_NATIVE_ENGINE_QUIET_TOKENS": "0", **(env or {})
+    }.items():
         command += ["--env", f"{key}={value}"]
     cwd = work / "cwd"
     cwd.mkdir(parents=True, exist_ok=True)

@@ -36,12 +36,28 @@ def model_arrays(runtime: Any) -> list:
     return arrays
 
 
+def persistent_operands() -> list:
+    """The small arrays a trace reads from memory and the process keeps for
+    good (``mtplx/float32_operand.py``: the block-score divisor and its like).
+
+    Pinned, a launch binds the array's own buffer. Unpinned, such a buffer is
+    a constant of the program whose bytes are a snapshot taken while
+    recording, and on 10 Nov that snapshot was seen to hold other bytes than
+    the array did (the 8-byte divisor: 0.48 and 0.42 for sqrt(128) twice).
+    """
+
+    from .. import float32_operand
+
+    return list(float32_operand._BUFFERS.values())
+
+
 def _site(runtime: Any, attribute: str, name: str, output_names=None) -> ReplaySite:
     site = getattr(runtime, attribute, None)
     if site is None:
         site = ReplaySite(name, output_names=output_names)
         ref = weakref.ref(runtime)
         site.pin_from(lambda: model_arrays(ref()))
+        site.pin_before_each_recording(persistent_operands)
         setattr(runtime, attribute, site)
         _SITES.add(site)
     return site

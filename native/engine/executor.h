@@ -169,6 +169,7 @@ class Program {
   uint64_t const_bytes = 0;
   uint64_t runs = 0;
   bool settle_was_futile = false;
+  uint64_t best_gpu_ns = 0;  // shortest GPU time of a completed run (0: none yet)
   Engine* engine = nullptr;
 };
 
@@ -275,6 +276,22 @@ class Engine {
   };
   Peek peek(const Program& program, int index) const;
 
+  // The same bytes, shape, strides and offset in a buffer of its own: the
+  // whole parent buffer is copied, so a view stays the same view.  Diagnosis.
+  mx::array clone_layout(const mx::array& source);
+
+  // No wait of the engine is unbounded.  A replay that has not completed
+  // after max(floor, 50 x the program's best GPU time) is abandoned: the run
+  // fails with "failed:timeout", and the engine refuses every run
+  // ("engine_stuck") until that command buffer has left the GPU, because its
+  // buffers are still being written.
+  void set_wait_floor_ms(uint64_t ms) {
+    wait_floor_ns_ = ms * 1'000'000ull;
+  }
+  // True while the GPU still holds an abandoned replay (asks the command
+  // buffer each time, so it turns false by itself).
+  bool stuck();
+
   const std::vector<StepTime>& last_profile() const {
     return profile_;
   }
@@ -326,8 +343,19 @@ class Engine {
       size_t* fence_index,
       RunStats* stats);
 
+  // Commits `buffer` and sleeps until it completes or `bound_ns` passes.
+  bool commit_and_wait(id<MTLCommandBuffer> buffer, uint64_t bound_ns);
+  uint64_t wait_bound(const Program& program) const;
+  void abandon(id<MTLCommandBuffer> buffer);
+  bool recovered();
+
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
+  uint64_t wait_floor_ns_ = 2'000'000'000ull;
+  bool stuck_ = false;
+  id<MTLCommandBuffer> stuck_buffer_ = nil;
+  std::vector<mx::array> parked_held_;
+  std::vector<mx::allocator::Buffer> parked_fresh_;
   std::mutex mutex_;
   std::vector<mx::array> pins_;
   std::unordered_map<const void*, int> pin_by_buffer_;

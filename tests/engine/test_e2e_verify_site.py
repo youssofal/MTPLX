@@ -97,18 +97,17 @@ class _LogitTap:
         return rounds
 
 
-def _first_round_keys(executor: str) -> int:
-    """Geometries a request's FIRST verify round adds to its later rounds.
+def _first_round(executor: str) -> dict:
+    """What a request's FIRST verify round is counted as, besides its key.
 
-    On its first round the state arrives as views of the buffers the prefill
-    left, and MLX launches other kernels for a view than for the contiguous
-    arrays the verify step itself returns. The compiled executor sees that
-    layout and keys on it, so the first round of a request is a geometry of
-    its own (warmed, recorded and checked over three requests). The stand-in
+    On its first round the state arrives as strided views of the buffers the
+    prefill left. The compiled executor sees that layout: it is a geometry of
+    its own, and since 10 Nov it is fenced (``site.STRIDED_INPUTS``): MLX
+    serves that one round of every request and it is counted. The stand-in
     executor cannot see strides.
     """
 
-    return 1 if executor == "native" else 0
+    return {"strided_inputs": 1} if executor == "native" else {}
 
 
 def _reference(pack, monkeypatch, tap, **request):
@@ -139,12 +138,12 @@ def test_engine_on_gives_the_tokens_and_logits_of_engine_off(pack, monkeypatch, 
     # were the first call, the recorded call and the checked call (and with
     # the compiled executor the request's first round, a geometry of its own).
     assert report["calls"] == bank["compiled_calls"] >= 8
-    first = _first_round_keys(executor)
-    expected = {"warming": 1, "recording": 1, "verifying": 1}
-    if first:
-        expected["key_new"] = first
+    first = _first_round(executor)
+    # (With a fenced first round before it, the steady geometry is not the
+    # site's first key: its first call is counted key_new, not warming.)
+    expected = {"key_new" if first else "warming": 1, "recording": 1, "verifying": 1, **first}
     assert report["fallback"] == expected
-    assert report["native"] == report["calls"] - 3 - first
+    assert report["native"] == report["calls"] - 3 - len(first)
     assert report["programs_built"] == 1 and report["programs_refused"] == {}
     assert bank["fallback_calls"] == 0
 
@@ -160,19 +159,12 @@ def test_a_second_request_of_the_same_geometry_is_native_from_its_first_round(
     second = generate(pack, rt, monkeypatch)
     assert first.tokens == off.tokens and second.tokens == off.tokens
     report = native_report(second)
-    if _first_round_keys(executor):
-        # Rounds two onward are native at once; the first round's own
-        # geometry is recorded on this request, checked on the next, and
-        # native from the fourth.
-        assert report["fallback"] == {"recording": 1}
-        assert report["native"] == report["calls"] - 1
-        third = generate(pack, rt, monkeypatch)
-        assert native_report(third)["fallback"] == {"verifying": 1}
-        fourth = generate(pack, rt, monkeypatch)
-        assert third.tokens == off.tokens and fourth.tokens == off.tokens
-        report = native_report(fourth)
-    assert report["fallback"] == {} and report["native_share"] == 1.0
-    assert report["programs_built"] == 0  # the earlier requests' programs served
+    first = _first_round(executor)
+    # Native from the first round the program can serve: every round but the
+    # fenced first one.
+    assert report["fallback"] == first
+    assert report["native"] == report["calls"] - len(first)
+    assert report["programs_built"] == 0  # the first request's program served
 
 
 @pytest.mark.parametrize("executor", EXECUTORS)
@@ -194,18 +186,19 @@ def test_an_image_turn_replays_at_the_share_of_a_text_turn(pack, monkeypatch, ex
     text_report, image_report = native_report(text), native_report(image)
     # The image request is its own geometry (one more input, the rotary
     # delta): it pays the same calls a text geometry pays, no more.
-    first = _first_round_keys(executor)
-    assert image_report["fallback"] == {"key_new": 1 + first, "recording": 1, "verifying": 1}
+    first = _first_round(executor)
+    assert image_report["fallback"] == {"key_new": 1, "recording": 1, "verifying": 1, **first}
     assert sum(image_report["fallback"].values()) == sum(text_report["fallback"].values())
-    assert image_report["native"] == image_report["calls"] - 3 - first
-    assert text_report["native"] == text_report["calls"] - 3 - first
+    assert image_report["native"] == image_report["calls"] - 3 - len(first)
+    assert text_report["native"] == text_report["calls"] - 3 - len(first)
     assert image_report["programs_refused"] == {}
-    assert image_report["keys"] == 2 * (1 + first)
-    # Warm, an image turn is native on every round, as a text turn is.
-    for _turn in range(1 + 2 * first):
-        again = generate(pack, rt, monkeypatch, ids=ids, table=table, delta=delta)
-        assert again.tokens == off_image.tokens
-    assert native_report(again)["native_share"] == 1.0
+    assert image_report["keys"] == 2 * (1 + len(first))
+    # Warm, an image turn is native on every round a text turn is.
+    again = generate(pack, rt, monkeypatch, ids=ids, table=table, delta=delta)
+    assert again.tokens == off_image.tokens
+    warm_text = generate(pack, rt, monkeypatch)
+    assert native_report(again)["fallback"] == first == native_report(warm_text)["fallback"]
+    assert native_report(again)["native"] == native_report(again)["calls"] - len(first)
     assert "vision_request_eager_verify" not in image.stats.demotions
 
 
@@ -219,7 +212,7 @@ def test_shadow_mode_checks_every_round_and_finds_nothing(pack, monkeypatch, exe
     assert shadow.tokens == off.tokens
     report = native_report(shadow)
     assert report["mode"] == "shadow" and report["native"] == 0
-    assert report["shadow_checks"] == report["calls"] - 3 - _first_round_keys(executor) >= 5
+    assert report["shadow_checks"] == report["calls"] - 3 - len(_first_round(executor)) >= 5
     assert "shadow_mismatches" not in report and report["programs_refused"] == {}
 
 
@@ -297,18 +290,20 @@ def test_two_conversations_interleaved_share_the_site(pack, monkeypatch, executo
     off_a, _ = _reference(pack, monkeypatch, tap)
     off_b, _ = _reference(pack, monkeypatch, tap, ids=other, seed=77)
     rt, site = bind_runtime(pack, monkeypatch, executor=executor)
-    first = _first_round_keys(executor)
+    first = _first_round(executor)
     results = []
-    for _turn in range(3 + first):
+    for _turn in range(3):
         results.append(generate(pack, rt, monkeypatch))
         results.append(generate(pack, rt, monkeypatch, ids=other, seed=77))
     assert all(r.tokens == off_a.tokens for r in results[0::2])
     assert all(r.tokens == off_b.tokens for r in results[1::2])
-    # Two conversations, a program for each of their geometries; after each
-    # has been checked once every round of both conversations is native.
-    assert native_report(results[-2])["native_share"] == 1.0
-    assert native_report(results[-1])["native_share"] == 1.0
-    assert site.report()["programs_live"] == 2 * (1 + first)
+    # Two conversations, two programs; after each has been checked once,
+    # every round of both conversations that a program can serve is native.
+    for result in results[-2:]:
+        report = native_report(result)
+        assert report["fallback"] == first
+        assert report["native"] == report["calls"] - len(first)
+    assert site.report()["programs_live"] == 2
     assert site.report()["programs_refused"] == {}
 
 
