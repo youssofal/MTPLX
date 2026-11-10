@@ -69,10 +69,13 @@ import numpy as np
 ENV = "MTPLX_QWEN4_HC_VERIFY_READ"
 
 #: Rows the read serves: verify windows. One row keeps its own lanes (the
-#: 8-bit v3 read, or the library's one-vector gemv), and above 8 rows is a
-#: copy-lane window no compiled body runs.
+#: 8-bit v3 read, or the library's one-vector gemv). The library serves these
+#: projections with its wide product up to 15 rows (three passes of five
+#: vectors) and with a tiled GEMM above, so 15 is where this read's parent
+#: ends: the copy lane's 9 and 13 row windows are inside (``extend``), its 17
+#: and 25 row windows keep the stock chain.
 MIN_ROWS = 2
-MAX_ROWS = 8
+MAX_ROWS = 15
 
 #: Threads per threadgroup for all three kernels (issue #400: at most 256).
 _THREADS = 256
@@ -170,6 +173,104 @@ def _gemv_template() -> tuple[Optional[str], Optional[str]]:
     wide = wide.replace("gemv_wide_do_axpby", "false")
     return "\n".join((acc, acc_complex, wide)) + "\n", None
 
+
+# Launch cut ``hc_down_split`` (class A).  In the down projection (and the
+# inject projection) a lane's sum is ``steps`` partial sums added in order, one
+# per 8 * k_lanes vector chunks of the row, and a thread computes all of them
+# (10 at Flash-Next's 10,240 inputs: 1,280 multiply-adds a thread, 10,368
+# threads a launch).  The partial sums do not depend on one another.  The split
+# form gives each output row a threadgroup of ``parts`` simdgroups: simdgroup p
+# computes its share of every lane's partial sums, with the library's own
+# statements, and stores them; after one barrier simdgroup 0 adds them in the
+# library's order (the same additions, starting from the same zero), reduces
+# the lanes and applies the gate.  The edits below are to which steps a thread
+# walks and where a partial sum goes; no arithmetic statement is rewritten.
+_SPLIT_EDITS = (
+    ("struct GemvWide {", "struct GemvWideSplit {"),
+    (
+        "uint simd_lid [[thread_index_in_simdgroup]]) {",
+        "uint simd_lid [[thread_index_in_simdgroup]],\n"
+        "      threadgroup AccT* mtplx_accs,\n"
+        "      const int mtplx_part,\n"
+        "      const int mtplx_parts) {",
+    ),
+    (
+        "for (int base = 0; base < n_main; base += k_lanes * unroll) {",
+        "const int mtplx_steps = n_main / (k_lanes * unroll);\n"
+        "      const int mtplx_first = mtplx_steps * mtplx_part / mtplx_parts;\n"
+        "      const int mtplx_last = mtplx_steps * (mtplx_part + 1) / mtplx_parts;\n"
+        "      for (int mtplx_step = mtplx_first; mtplx_step < mtplx_last; mtplx_step++) {\n"
+        "        const int base = mtplx_step * (k_lanes * unroll);",
+    ),
+    ("result[v] += acc;", "mtplx_accs[(mtplx_step * k_lanes + k_lane) * vecs_per_tg + v] = acc;"),
+    (
+        "for (int idx = n_main + k_lane; idx < n_v4; idx += k_lanes) {",
+        "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "      if (mtplx_part != 0) {\n"
+        "        return;\n"
+        "      }\n"
+        "      for (int mtplx_step = 0; mtplx_step < mtplx_steps; mtplx_step++) {\n"
+        "        MLX_MTL_PRAGMA_UNROLL\n"
+        "        for (int v = 0; v < vecs_per_tg; v++) {\n"
+        "          result[v] += mtplx_accs[(mtplx_step * k_lanes + k_lane) * vecs_per_tg + v];\n"
+        "        }\n"
+        "      }\n"
+        "      for (int idx = n_main + k_lane; idx < n_v4; idx += k_lanes) {",
+    ),
+)
+
+
+@lru_cache(maxsize=1)
+def _gemv_split_template() -> tuple[Optional[str], Optional[str]]:
+    """``(source, None)``: the library's templates plus the split form of the
+    wide product, or ``(None, reason)`` when an edit does not apply exactly once."""
+
+    source, reason = _gemv_template()
+    if source is None:
+        return None, reason
+    at = source.rindex("template <", 0, source.index("struct GemvWide {"))
+    split = source[at:]
+    for before, after in _SPLIT_EDITS:
+        if split.count(before) != 1:
+            return None, f"the installed GemvWide template has {split.count(before)} of {before!r}, not one"
+        split = split.replace(before, after)
+    return source + split + "\n", None
+
+
+# One threadgroup per output row (the down rows, then the inject rows).
+_DOWN_SPLIT_SOURCE = r"""
+    const uint part = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint out = threadgroup_position_in_grid.y;
+    const device T* no_bias = nullptr;
+    threadgroup float accs[SPLIT_ACCS];
+    if (out < (uint)LOWRANK) {
+        GemvWideSplit<T, NV, 32>::run(
+            w_down, normed, no_bias, down_raw, HCD, LOWRANK, ROWS, HCD, HCD,
+            1.0f, 0.0f, 0, 0, uint3(0, out / 4u, 0), uint3(1, DOWN_BLOCKS, 1), out % 4u, lane,
+            accs, (int)part, SPLIT_PARTS);
+        if (part == 0u && lane == 0u) {
+            for (int r = 0; r < ROWS; ++r) {
+                const T projected = down_raw[(size_t)r * LOWRANK + out];
+                const T scaled = projected / T(HC);
+                mix[(size_t)r * LOWRANK + out] = scaled * hc_sigmoid(scaled, sigmoid);
+            }
+        }
+    } else if (INJECT) {
+        const uint irow = out - (uint)LOWRANK;
+        GemvWideSplit<T, NV, 32>::run(
+            w_inject, normed, no_bias, inject_raw, HCD, HC, ROWS, HCD, HCD,
+            1.0f, 0.0f, 0, 0, uint3(0, irow / 4u, 0), uint3(1, INJECT_BLOCKS, 1), irow % 4u, lane,
+            accs, (int)part, SPLIT_PARTS);
+        if (part == 0u && lane == 0u) {
+            for (int r = 0; r < ROWS; ++r) {
+                const T logit = inject_raw[(size_t)r * HC + irow];
+                const T scaled = logit / T(HC);
+                inject[(size_t)r * HC + irow] = T(2) * hc_sigmoid(scaled, sigmoid);
+            }
+        }
+    }
+"""
 
 # Kernel 1: the pending write and the grouped RMS norm. One threadgroup per
 # (row, stream); its 256 threads play the norm's VL virtual lanes, VS virtual
@@ -395,6 +496,133 @@ def _down_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, injec
     )
 
 
+def down_split_parts(hc: int, width: int, lowrank: int, rows: int) -> int:
+    """Simdgroups per output row of the split down kernel; 0 when this call keeps the shipped one.
+
+    The split form is written for the library's layout at one pass and 32
+    lanes a row (2 to 5 rows), with no leftover chunk and at least two steps
+    to share out; the threadgroup stays under the 256-thread ceiling.
+    """
+
+    steps = (hc * width // 4) // (32 * 8)
+    if (
+        _passes(rows)[0] != 1
+        or _k_lanes(rows, lowrank) != 32
+        or (hc * width) % (4 * 32 * 8) != 0
+        or steps < 2
+    ):
+        return 0
+    return next(parts for parts in (5, 8, 7, 6, 4, 3, 2) if parts <= steps)
+
+
+@lru_cache(maxsize=None)
+def _down_split_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, inject: bool, parts: int):
+    source, reason = _gemv_split_template()
+    if source is None:
+        raise RuntimeError(reason)
+    steps = (hc * width // 4) // (32 * 8)
+    header = _header(hc, width, lowrank, eps) + _COMMON + source + (
+        f"constant constexpr int ROWS = {rows};\n"
+        f"constant constexpr int NV = {_passes(rows)[1]};\n"
+        f"constant constexpr uint DOWN_BLOCKS = {(lowrank + 3) // 4}u;\n"
+        f"constant constexpr uint INJECT_BLOCKS = {(hc + 3) // 4}u;\n"
+        f"constant constexpr bool INJECT = {'true' if inject else 'false'};\n"
+        f"constant constexpr int SPLIT_PARTS = {parts};\n"
+        f"constant constexpr int SPLIT_ACCS = {steps * 32 * _passes(rows)[1]};\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_hc_verify_down_split_h{hc}_d{width}_l{lowrank}_r{rows}_i{int(inject)}_p{parts}",
+        input_names=["normed", "w_down", "w_inject", "sigmoid"],
+        output_names=["mix", "inject", "down_raw", "inject_raw"],
+        header=header,
+        source=_DOWN_SPLIT_SOURCE,
+    )
+
+
+def down_projection(normed, w_down, w_inject, sigmoid, *, hc: int, eps: float, split: bool):
+    """Kernel 2 of the read: ``(mix, inject or None)``; ``split`` picks the split form."""
+
+    rows, hcd = int(normed.shape[0]), int(normed.shape[1])
+    width = hcd // int(hc)
+    lowrank = int(w_down.shape[0])
+    dtype = normed.dtype
+    has_inject = w_inject is not None
+    inputs = [normed, w_down, w_inject if has_inject else w_down, sigmoid]
+    shapes = [(rows, lowrank), (rows, hc), (rows, lowrank), (rows, hc)]
+    parts = down_split_parts(hc, width, lowrank, rows) if split else 0
+    if parts:
+        mix, inject_out, _down_raw, _inject_raw = _down_split_kernel(
+            hc, width, lowrank, float(eps), rows, has_inject, parts
+        )(
+            inputs=inputs,
+            template=[("T", dtype)],
+            grid=(32 * parts, lowrank + (hc if has_inject else 0), 1),
+            threadgroup=(32 * parts, 1, 1),
+            output_shapes=shapes,
+            output_dtypes=[dtype] * 4,
+        )
+    else:
+        blocks = (lowrank + 3) // 4 + ((hc + 3) // 4 if has_inject else 0)
+        mix, inject_out, _down_raw, _inject_raw = _down_kernel(hc, width, lowrank, float(eps), rows, has_inject)(
+            inputs=inputs,
+            template=[("T", dtype)],
+            grid=(_GEMV_THREADS, blocks, 1),
+            threadgroup=(_GEMV_THREADS, 1, 1),
+            output_shapes=shapes,
+            output_dtypes=[dtype] * 4,
+        )
+    return mix, (inject_out if has_inject else None)
+
+
+def _down_split_probe() -> Optional[str]:
+    """The split form against the shipped down kernel, bit for bit, on this GPU."""
+
+    from mtplx.kernels import launch_cuts
+
+    source, reason = _gemv_split_template()
+    if source is None:
+        return reason
+    for dtype in _SUPPORTED_DTYPES:
+        sigmoid = sigmoid_table(dtype)
+        # Flash-Next's stream (10 steps a lane, 5 simdgroups) and a small one (3 steps, 3 simdgroups).
+        for hc, width, lowrank in ((4, 2560, 320), (2, 1536, 64)):
+            for rows in (2, 3, 4, 5):
+                if not down_split_parts(hc, width, lowrank, rows):
+                    return f"the split form does not serve {rows} rows at {hc} x {width}"
+                keys = mx.random.split(mx.random.key(6100 + rows + hc), 3)
+                normed = (mx.random.normal((rows, hc * width), key=keys[0]) * 1.5).astype(dtype)
+                w_down = (mx.random.normal((lowrank, hc * width), key=keys[1]) * 0.05).astype(dtype)
+                w_inject = (mx.random.normal((hc, hc * width), key=keys[2]) * 0.05).astype(dtype)
+                for inject in (w_inject, None):
+                    want = down_projection(normed, w_down, inject, sigmoid, hc=hc, eps=1e-6, split=False)
+                    got = down_projection(normed, w_down, inject, sigmoid, hc=hc, eps=1e-6, split=True)
+                    pairs = [(want[0], got[0])] + ([(want[1], got[1])] if inject is not None else [])
+                    mx.eval(*[a for pair in pairs for a in pair])
+                    for a, b in pairs:
+                        if not launch_cuts.bits_equal(a, b):
+                            return f"the split down projection differs at {rows} rows, {hc} x {width}, {dtype}"
+    return None
+
+
+def _register_cuts() -> None:
+    from mtplx.kernels import launch_cuts
+
+    launch_cuts.register(
+        "hc_down_split",
+        "A",
+        "hyper-connection down projection: a lane's partial sums on separate threads, added in the same order",
+        _down_split_probe,
+    )
+    # The read at the copy lane's widths. Its proof is ``extend``'s own, per
+    # width, on the model's weights at install; this name is only the switch.
+    launch_cuts.register(
+        "hc_read_widths",
+        "A",
+        "hyper-connection verify read at the copy lane's widths of 2 to 15 rows (three launches a read instead of the stock chain)",
+        lambda: None,
+    )
+
+
 @lru_cache(maxsize=None)
 def _up_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int):
     header = _header(hc, width, lowrank, eps) + _COMMON + _gemv_source() + (
@@ -504,14 +732,13 @@ def read_rows(
         )
         written = x
 
-    blocks = (lowrank + 3) // 4 + ((hc + 3) // 4 if has_inject else 0)
-    mix, inject_out, _down_raw, _inject_raw = _down_kernel(hc, width, lowrank, float(eps), rows, has_inject)(
-        inputs=[normed, w_down, w_inject if has_inject else w_down, sigmoid],
-        template=[("T", dtype)],
-        grid=(_GEMV_THREADS, blocks, 1),
-        threadgroup=(_GEMV_THREADS, 1, 1),
-        output_shapes=[(rows, lowrank), (rows, hc), (rows, lowrank), (rows, hc)],
-        output_dtypes=[dtype, dtype, dtype, dtype],
+    from mtplx.kernels import launch_cuts
+
+    split = bool(down_split_parts(hc, width, lowrank, rows)) and launch_cuts.serves("hc_down_split")
+    if split:
+        launch_cuts.engaged("hc_down_split")
+    mix, inject_out = down_projection(
+        normed, w_down, w_inject if has_inject else None, sigmoid, hc=hc, eps=float(eps), split=split
     )
 
     mixed, _up_raw = _up_kernel(hc, width, lowrank, float(eps), rows)(
@@ -839,6 +1066,56 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
     return report
 
 
+def extend(model: Any, rows: Iterable[int]) -> dict:
+    """Prove more widths after ``install`` and add the ones that pass.
+
+    For the copy lane's windows when its compiled route is on.  Each width is
+    proved like the installed ones (the read against the compiled stock chain
+    on the model's own weights, with and without a pending write, and on the
+    final mixer).  A width that fails, or lies outside ``MIN_ROWS`` to
+    ``MAX_ROWS``, keeps the stock chain at that width; the widths already
+    installed are never touched.
+    """
+
+    asked = tuple(sorted({int(r) for r in rows}))
+    report: dict[str, Any] = {"asked": asked, "added": [], "declined": {}}
+    if not _STATE["installed"]:
+        report["declined"] = {width: "the read is not installed" for width in asked}
+        return report
+    layers = list(getattr(model, "layers", ()) or ())
+    mixer = getattr(model, "hyper_connection_mixer", None)
+    reader = layers[0].attn_hyper_connection
+    seed = 20261110
+    for width in asked:
+        if width in _STATE["rows"]:
+            continue
+        if not MIN_ROWS <= width <= MAX_ROWS:
+            report["declined"][width] = f"outside {MIN_ROWS}..{MAX_ROWS}: the library's wide product is not the parent"
+            continue
+        reason = None
+        for module, pending in ((reader, False), (reader, True), (mixer, False)):
+            _COUNTS["probe_cases"] += 1
+            seed += 1
+            try:
+                reason = _probe_case(module, width, pending, seed)
+            except Exception as exc:  # a build failure or a refused dispatch
+                reason = f"{type(exc).__name__}: {exc}"
+            if reason is not None:
+                break
+        if reason is None:
+            _STATE["rows"] = tuple(sorted((*_STATE["rows"], width)))
+            report["added"].append(width)
+        else:
+            _COUNTS["probe_failures"] += 1
+            report["declined"][width] = reason
+    print(
+        f"[mtplx] hyper-connection verify read at more widths: added {report['added']}, "
+        f"kept the stock chain for {report['declined']}; rows={_STATE['rows']}",
+        flush=True,
+    )
+    return report
+
+
 def engagement() -> dict:
     """The read's verdict and counters, for receipts."""
 
@@ -889,4 +1166,8 @@ __all__ = [
     "serves",
     "sigmoid_table",
     "switched_on",
+    "extend",
 ]
+
+
+_register_cuts()

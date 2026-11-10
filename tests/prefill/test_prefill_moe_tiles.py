@@ -376,21 +376,33 @@ def test_below_the_row_floor_and_other_shapes_decline(monkeypatch):
     assert tiles.stats()["checks"] == 0
 
 
-def test_without_tensor_units_the_shipped_path_runs(monkeypatch):
-    """The M1 to M4 rehearsal: the kernel declines, nothing is compiled or counted."""
+def test_a_process_that_only_pretends_to_have_no_tensor_units_gets_the_shipped_bits(monkeypatch):
+    """The M1 to M4 switch set inside a running process: the detector then says
+    no tensor units, but MLX read its GPU family when it started and keeps its
+    tensor-unit kernels.  The simdgroup-matrix tiles are then compared with
+    another arithmetic, so the first-use check decides: whatever comes back is
+    the shipped path's bits, or None.  (The real path, a process started with
+    the switch, is tests/prefill/test_prefill_moe_tiles_simd.py.)"""
 
+    sw = _small_switch()
+    tok, row_map, idx, _ = _routed(700, 64, 10, 256, seed=37)
+    h = msg.swiglu_rows(tok, row_map, sw.gu_weight, sw.gu_scales, sw.gu_biases, idx, group_size=32, bits=4)
+    y = msg.switch_linear(sw.down_proj, h, idx, sorted_indices=True)
+    mx.eval(h, y)
     monkeypatch.setenv(tiles.ENV_DOWN, "1")
     monkeypatch.setenv(tiles.ENV_GATE_UP, "1")
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
     monkeypatch.setenv("MLX_METAL_GPU_ARCH", "applegpu_g16s")
     assert not nax_detect.nax_available()
-    sw = _small_switch()
-    tok, row_map, idx, _ = _routed(700, 64, 10, 256, seed=37)
     with attention_phase("prefill"):
-        assert tiles.switch_gate_up(sw, tok, row_map, idx) is None
-        h = (mx.zeros((int(idx.shape[0]), 1, 128))).astype(mx.bfloat16)
-        assert tiles.switch_down(sw.down_proj, h, idx) is None
-    assert all(value == 0 for value in tiles.stats().values())
+        for _ in range(2):
+            got_h = tiles.switch_gate_up(sw, tok, row_map, idx)
+            got_y = tiles.switch_down(sw.down_proj, h, idx)
+            assert got_h is None or np.array_equal(_bits(got_h), _bits(h))
+            assert got_y is None or np.array_equal(_bits(got_y), _bits(y))
+    stats = tiles.stats()
+    assert stats["checks"] == 2 and stats["check_failures"] <= 2
+    assert stats["fallbacks"] == 2 * stats["check_failures"]
 
 
 @needs_tensor_units

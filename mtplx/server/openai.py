@@ -18019,6 +18019,70 @@ def _round_timing_series(stats: dict[str, Any]) -> list[dict[str, float]]:
     return series
 
 
+# Request totals that are phases of a decode round, in the order a round runs
+# them. Each is its own timer in the generation loop (mtplx/generation.py).
+_ROUND_PHASE_TOTALS = (
+    ("draft", "draft_time_s"),
+    ("snapshot", "snapshot_time_s"),
+    ("verify_forward", "verify_forward_time_s"),
+    ("verify_eval", "verify_eval_time_s"),
+    ("accept", "accept_time_s"),
+    ("bonus_sample", "bonus_time_s"),
+    ("commit", "commit_time_s"),
+    ("capture_commit", "capture_commit_time_s"),
+    ("rollback", "rollback_time_s"),
+    ("repair", "repair_time_s"),
+    ("history", "mtp_history_append_settle_time_s"),
+)
+
+
+def _round_phases_ms(stats: dict[str, Any], decode_elapsed_s: float) -> dict[str, Any] | None:
+    """Where a decode round's time goes: milliseconds per verify round, one row.
+
+    The request's phase totals divided by its verify rounds, so one request
+    log row answers "what does a round cost and where" without per-round
+    events. ``round`` is the decode wall per round; ``unattributed`` is what
+    no phase timer covers (the round's window reservation, host work between
+    the phases, the stream). ``bonus_sample`` is the next primary. Inside
+    ``verify_eval``: ``distributions`` (the target distributions) and
+    ``lazy_bonus_commit``. Inside ``verify_forward``, when the native
+    executor served rounds: ``native`` holds its own means over those rounds
+    (``pre``, ``inputs``, ``site``, ``engine_wall``, ``gpu``, ``encode``,
+    ``wait``, ``post``; mtplx/engine/site.py) and ``native_share`` says how
+    many of the rounds they are.
+    """
+
+    rounds = int(stats.get("verify_calls") or 0)
+    if rounds <= 0:
+        return None
+
+    def per_round(name: str) -> float:
+        return round(float(stats.get(name) or 0.0) * 1000.0 / rounds, 3)
+
+    phases: dict[str, Any] = {"rounds": rounds}
+    total = 0.0
+    for label, name in _ROUND_PHASE_TOTALS:
+        phases[label] = per_round(name)
+        total += phases[label]
+    wall = round(max(0.0, float(decode_elapsed_s)) * 1000.0 / rounds, 3)
+    phases["round"] = wall
+    phases["unattributed"] = round(wall - total, 3)
+    phases["distributions"] = per_round("verify_target_distribution_time_s")
+    phases["lazy_bonus_commit"] = per_round("lazy_bonus_commit_time_s")
+    graphbank = stats.get("graphbank")
+    verify = graphbank.get("compiled_verify") if isinstance(graphbank, dict) else None
+    native = verify.get("native_engine") if isinstance(verify, dict) else None
+    timing = native.get("timing_ms") if isinstance(native, dict) else None
+    if isinstance(timing, dict) and timing.get("samples"):
+        phases["native_share"] = round(int(timing["samples"]) / rounds, 4)
+        phases["native"] = {
+            name: value.get("mean")
+            for name, value in timing.items()
+            if isinstance(value, dict) and "mean" in value
+        }
+    return phases
+
+
 def _metrics_envelope(
     *,
     stats: dict[str, Any],
@@ -18136,6 +18200,7 @@ def _metrics_envelope(
             stats.get("verify_hidden_eval_time_s") or 0.0
         ),
         "round_timing_ms": _round_timing_series(stats),
+        "round_phases_ms": _round_phases_ms(stats, decode_elapsed_s),
         "context_copy_active": bool(stats.get("context_copy_active") or False),
         "context_copy_probes": int(stats.get("context_copy_probes") or 0),
         "context_copy_rounds": int(stats.get("context_copy_rounds") or 0),
@@ -33964,15 +34029,16 @@ class _ThinkingContentStreamSplitter:
         Every marker the reasoning channel must not split (a reasoning tag,
         a tool-call opener, a chat-template sentinel) begins with ``<``, so
         only a ``<`` in the last ``keep`` characters can be the start of one
-        that is still arriving.  With MTPLX_STREAM_REASONING_MARKER_HOLD=1
-        text before it flows at once and without one nothing is held.  Unset,
-        the tail is held unconditionally as before: 32 characters, about
-        three decode rounds before the first visible word of every reasoning
-        turn.
+        that is still arriving.  Text before it flows at once and without one
+        nothing is held.  MTPLX_STREAM_REASONING_MARKER_HOLD=0 brings back the
+        hold as it shipped until 2.12.3: the tail held unconditionally, 32
+        characters, about three decode rounds before the first visible word
+        of every reasoning turn (measured 10 Nov, Flash-Next: first text at
+        0.058 s warm against 0.182 s, the same bytes on both channels).
         """
 
         start = max(0, len(pending) - keep)
-        if os.environ.get("MTPLX_STREAM_REASONING_MARKER_HOLD", "").strip() != "1":
+        if os.environ.get("MTPLX_STREAM_REASONING_MARKER_HOLD", "").strip() == "0":
             return start
         marker_at = pending.find("<", start)
         return len(pending) if marker_at < 0 else marker_at

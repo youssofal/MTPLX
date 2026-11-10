@@ -21,6 +21,7 @@ import pytest
 
 from mtplx.kernels import (
     gdn_conv_norm,
+    hc_verify_read,
     launch_cuts,
     moe_shared,
     qsa_block_topk,
@@ -39,9 +40,32 @@ ROWS = (1, 2, 3, 4, 5, 6, 7, 8)
 WINDOW_ROWS = (9, 13, 17, 25)
 
 
+DEFAULT_SET = {
+    "gdn_qkv_view",
+    "moe_shared",
+    "qsa_epilogue",
+    "qsa_idx_f32",
+    "qsa_pooled_inplace",
+    "qsa_q_heads",
+}
+
+
+def _class_a() -> list[str]:
+    launch_cuts.load_all()
+    return sorted(name for name, (klass, _what) in launch_cuts.CUTS.items() if klass == "A")
+
+
+def _every_class_a_cut() -> str:
+    """The switch value that names every class A cut, the new ones too."""
+
+    return "a," + ",".join("+" + name for name in _class_a() if name not in launch_cuts.DEFAULT_ON)
+
+
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    monkeypatch.delenv(launch_cuts.ENV, raising=False)
+    # A cut outside the default set is served only when named, so the tests of
+    # this file name every class A cut; the tests of the switch itself unset it.
+    monkeypatch.setenv(launch_cuts.ENV, _every_class_a_cut())
     launch_cuts.reset_for_tests()
     yield
     launch_cuts.reset_for_tests()
@@ -54,20 +78,18 @@ def _bits(a, b) -> bool:
 # ------------------------------------------------------------------ the switch
 
 
-def test_switch_default_is_every_class_a_cut_and_zero_is_none(monkeypatch):
-    names = [name for name, (klass, _what) in launch_cuts.CUTS.items() if klass == "A"]
-    assert {
-        "gdn_qkv_view",
-        "qsa_epilogue",
-        "qsa_q_heads",
-        "qsa_idx_f32",
-        "moe_shared",
-        "qsa_pooled_inplace",
-        "qsa_rows_attend",
-        "qsa_block_topk",
+def test_switch_default_is_the_default_set_and_zero_is_none(monkeypatch):
+    monkeypatch.delenv(launch_cuts.ENV, raising=False)
+    names = _class_a()
+    assert DEFAULT_SET | {
+        "qsa_rows_attend", "qsa_block_topk", "hc_down_split", "topk_select", "hc_read_widths", "qsa_select_widths"
     } <= set(names)
-    for name in names:
-        assert launch_cuts.requested(name)
+    assert set(launch_cuts.DEFAULT_ON) == DEFAULT_SET
+    for value in (None, "a"):
+        if value is not None:
+            monkeypatch.setenv(launch_cuts.ENV, value)
+        for name in launch_cuts.CUTS:
+            assert launch_cuts.requested(name) is (name in DEFAULT_SET), (value, name)
     monkeypatch.setenv(launch_cuts.ENV, "0")
     for name in launch_cuts.CUTS:
         assert not launch_cuts.requested(name)
@@ -77,7 +99,34 @@ def test_switch_default_is_every_class_a_cut_and_zero_is_none(monkeypatch):
     assert not launch_cuts.requested("qsa_epilogue")
 
 
+def test_a_new_class_a_cut_is_off_until_the_switch_names_it(monkeypatch):
+    """Registering a cut never turns it on: the default set is a list in launch_cuts."""
+
+    monkeypatch.delenv(launch_cuts.ENV, raising=False)
+    launch_cuts.register("test_new_cut", "A", "registered a moment ago", lambda: None)
+    try:
+        assert not launch_cuts.requested("test_new_cut")
+        assert not launch_cuts.serves("test_new_cut")
+        assert launch_cuts.report()["test_new_cut"]["default"] is False
+        assert launch_cuts.report()["test_new_cut"]["proven"] is None
+        for value in ("a,test_new_cut", "a,+test_new_cut"):
+            monkeypatch.setenv(launch_cuts.ENV, value)
+            assert launch_cuts.requested("test_new_cut")
+            assert launch_cuts.requested("qsa_epilogue")
+        monkeypatch.setenv(launch_cuts.ENV, "a,+test_new_cut,-test_new_cut")
+        assert not launch_cuts.requested("test_new_cut")
+    finally:
+        launch_cuts.CUTS.pop("test_new_cut", None)
+    for name in ("qsa_rows_attend", "qsa_block_topk", "hc_down_split", "topk_select", "hc_read_widths", "qsa_select_widths"):
+        monkeypatch.delenv(launch_cuts.ENV, raising=False)
+        assert not launch_cuts.requested(name), name
+        assert launch_cuts.report()[name]["default"] is False
+        monkeypatch.setenv(launch_cuts.ENV, f"a,+{name}")
+        assert launch_cuts.requested(name), name
+
+
 def test_class_c_cuts_are_off_unless_named(monkeypatch):
+    monkeypatch.delenv(launch_cuts.ENV, raising=False)
     for name, (klass, _what) in launch_cuts.CUTS.items():
         if klass == "C":
             assert not launch_cuts.requested(name)
@@ -86,11 +135,12 @@ def test_class_c_cuts_are_off_unless_named(monkeypatch):
             monkeypatch.delenv(launch_cuts.ENV)
 
 
-def test_every_requested_cut_is_proven_on_this_gpu():
+def test_every_requested_cut_is_proven_on_this_gpu(monkeypatch):
+    # Every class A cut is named here: the ones outside the default set must be just as bit-identical.
     report = launch_cuts.prove_all()
-    for name, entry in report.items():
-        if entry["requested"]:
-            assert entry["proven"] is True, (name, entry["off_reason"])
+    for name in _class_a():
+        assert report[name]["requested"], name
+        assert report[name]["proven"] is True, (name, report[name]["off_reason"])
 
 
 def test_no_cut_is_served_probed_or_remembered_off_the_gpu():
@@ -117,6 +167,7 @@ def test_no_cut_is_served_probed_or_remembered_off_the_gpu():
 
 def test_a_failed_probe_leaves_the_stock_path(monkeypatch):
     launch_cuts.register("test_only_cut", "A", "never proven", lambda: "made to fail")
+    monkeypatch.setenv(launch_cuts.ENV, "a,+test_only_cut")
     try:
         assert launch_cuts.requested("test_only_cut")
         assert not launch_cuts.serves("test_only_cut")
@@ -572,6 +623,40 @@ def test_rows_attention_without_the_library_templates_keeps_the_stock_chain(monk
         qsa_rows_attend._library_templates.cache_clear()
 
 
+def _active() -> int:
+    mx.synchronize()
+    return int(mx.get_active_memory())
+
+
+@pytest.mark.parametrize("compiled", (False, True))
+def test_rows_attention_keeps_no_bank_and_no_copy_alive(compiled):
+    """Two hundred calls on one bank, then the bank is dropped: MLX's active
+    memory does not grow with the calls and falls by the bank's size.  A
+    kernel, a cache or a module that kept a bank (or a gathered copy of its
+    rows) alive after a round fails this."""
+
+    q, bank_k, bank_v, idx, ok, _probs = _rows_attention_case(capacity=32768)
+    del _probs
+    mx.eval(q, bank_k, bank_v, idx, ok)
+    run = lambda k, v: qsa_rows_attend.attention(q, k, v, idx, ok, 0.0625)  # noqa: E731
+    if compiled:
+        run = mx.compile(run)
+    out = run(bank_k, bank_v)
+    mx.eval(out)  # kernels built, graph traced
+    del out
+    before = _active()
+    for _ in range(200):
+        out = run(bank_k, bank_v)
+        mx.eval(out)
+    del out
+    after = _active()
+    banks = int(bank_k.nbytes + bank_v.nbytes)
+    assert banks == 2 * 2 * 32768 * 256 * 2
+    assert after - before < (1 << 20), (before, after)
+    del bank_k, bank_v
+    assert _active() <= after - banks + (1 << 20)
+
+
 # -------------------------------------------- block selection of a long bank
 
 
@@ -604,6 +689,188 @@ def test_block_selection_declines_what_it_was_not_written_for():
     assert not qsa_block_topk.serves(mx.zeros((4, 3 * block + 4), dtype=mx.float32), 512)
     assert not qsa_block_topk.serves(mx.zeros((4, 16 * block), dtype=mx.float32), block + 1)
     assert not qsa_block_topk.serves(mx.zeros((4, 16 * block), dtype=mx.bfloat16), 512)
+
+
+@pytest.mark.parametrize("compiled", (False, True))
+def test_block_selection_keeps_nothing_alive(compiled):
+    """The same question for the selection: its block sort and its key table
+    are per call, and nothing of a call outlives it."""
+
+    width = 64 * qsa_block_topk.BLOCK
+    scores = mx.random.normal((8, width), key=mx.random.key(62))
+    mx.eval(scores)
+    run = lambda values: qsa_block_topk.last_k(values, 512)  # noqa: E731
+    if compiled:
+        run = mx.compile(run)
+    out = run(scores)
+    mx.eval(out)
+    del out
+    before = _active()
+    for _ in range(200):
+        out = run(scores)
+        mx.eval(out)
+    del out
+    after = _active()
+    assert after - before < (1 << 20), (before, after)
+    held = int(scores.nbytes)
+    del scores
+    assert _active() <= after - held + (1 << 20)
+
+
+# ------------------------------- hyper-connection down projection, split form
+
+
+@pytest.mark.parametrize("rows", (2, 3, 4, 5))
+@pytest.mark.parametrize("dtype", (mx.bfloat16, mx.float16))
+@pytest.mark.parametrize("inject", (True, False))
+def test_split_down_projection_equals_the_shipped_one(rows, dtype, inject):
+    hc, width, lowrank = 4, 2560, 320
+    keys = mx.random.split(mx.random.key(300 + rows), 3)
+    normed = (mx.random.normal((rows, hc * width), key=keys[0]) * 2.0).astype(dtype)
+    w_down = (mx.random.normal((lowrank, hc * width), key=keys[1]) * 0.03).astype(dtype)
+    w_inject = (mx.random.normal((hc, hc * width), key=keys[2]) * 0.03).astype(dtype) if inject else None
+    sigmoid = hc_verify_read.sigmoid_table(dtype)
+    assert hc_verify_read.down_split_parts(hc, width, lowrank, rows) == 5
+    want = hc_verify_read.down_projection(normed, w_down, w_inject, sigmoid, hc=hc, eps=1e-6, split=False)
+    got = hc_verify_read.down_projection(normed, w_down, w_inject, sigmoid, hc=hc, eps=1e-6, split=True)
+    assert _bits(want[0], got[0])
+    if inject:
+        assert _bits(want[1], got[1])
+
+
+def test_split_down_projection_keeps_the_shipped_kernel_where_it_was_not_written_for():
+    assert hc_verify_read.down_split_parts(4, 2560, 320, 6) == 0  # two passes over the matrix
+    assert hc_verify_read.down_split_parts(4, 2560, 320, 8) == 0
+    assert hc_verify_read.down_split_parts(4, 100, 320, 4) == 0  # a leftover chunk
+    assert hc_verify_read.down_split_parts(2, 128, 64, 4) == 0  # one step: nothing to share out
+    source, reason = hc_verify_read._gemv_split_template()
+    assert source is not None, reason
+    assert "struct GemvWideSplit {" in source and "struct GemvWide {" in source
+
+
+def test_split_down_projection_rows_do_not_depend_on_the_other_rows():
+    hc, width, lowrank, dtype = 4, 2560, 320, mx.bfloat16
+    keys = mx.random.split(mx.random.key(911), 3)
+    normed = mx.random.normal((4, hc * width), key=keys[0]).astype(dtype)
+    w_down = (mx.random.normal((lowrank, hc * width), key=keys[1]) * 0.03).astype(dtype)
+    sigmoid = hc_verify_read.sigmoid_table(dtype)
+    whole, _ = hc_verify_read.down_projection(normed, w_down, None, sigmoid, hc=hc, eps=1e-6, split=True)
+    part, _ = hc_verify_read.down_projection(normed[:2], w_down, None, sigmoid, hc=hc, eps=1e-6, split=True)
+    mx.eval(whole, part)
+    assert _bits(mx.contiguous(whole[:2]), part)
+
+
+# ------------------------------------- the two row lanes at the copy lane's widths
+
+
+def _hc_model(seed: int = 7):
+    from types import SimpleNamespace
+
+    from mtplx.models.qwen4_exp import GatedResidual
+
+    family = SimpleNamespace(hc_count=4, hidden_size=2560, hc_lowrank=320, rms_norm_eps=1e-6)
+
+    def residual(combine: bool, key_seed: int):
+        module = GatedResidual(family, use_combine=combine)
+        hcd = family.hc_count * family.hidden_size
+        keys = mx.random.split(mx.random.key(key_seed), 4)
+        module.hc_norm.weight = (1.0 + 0.1 * mx.random.normal((hcd,), key=keys[0])).astype(mx.bfloat16)
+        module.input_mix_weight_down.weight = (
+            0.01 * mx.random.normal((family.hc_lowrank, hcd), key=keys[1])
+        ).astype(mx.bfloat16)
+        module.input_mix_weight_up.weight = (
+            0.06 * mx.random.normal((hcd, family.hc_lowrank), key=keys[2])
+        ).astype(mx.bfloat16)
+        if combine:
+            module.block_inject_weight.weight = (
+                0.01 * mx.random.normal((family.hc_count, hcd), key=keys[3])
+            ).astype(mx.bfloat16)
+        mx.eval(module.parameters())
+        return module
+
+    return SimpleNamespace(
+        layers=[SimpleNamespace(attn_hyper_connection=residual(True, seed))],
+        hyper_connection_mixer=residual(False, seed + 1),
+    )
+
+
+def test_the_hyper_connection_read_adds_the_copy_widths_its_parent_covers():
+    from mtplx.nax_detect import gpu_architecture
+
+    if not hc_verify_read.device_route(gpu_architecture())[0]:
+        pytest.skip("this GPU's route keeps the stock chain")
+    hc_verify_read.reset_for_tests()
+    try:
+        model = _hc_model()
+        assert hc_verify_read.install(model, rows=(4,))["installed"]
+        report = hc_verify_read.extend(model, (9, 13, 17, 25))
+        # The library's wide product is the parent up to 15 rows; 17 and 25 are a tiled GEMM.
+        assert report["added"] == [9, 13], report
+        assert set(report["declined"]) == {17, 25}
+        reader = model.layers[0].attn_hyper_connection
+        for rows in (4, 9, 13):
+            assert hc_verify_read.serves(reader, mx.bfloat16, rows)
+        for rows in (5, 17, 25):
+            assert not hc_verify_read.serves(reader, mx.bfloat16, rows)
+    finally:
+        hc_verify_read.reset_for_tests()
+
+
+def test_a_copy_width_that_fails_its_probe_leaves_the_installed_width_on(monkeypatch):
+    from mtplx.nax_detect import gpu_architecture
+
+    if not hc_verify_read.device_route(gpu_architecture())[0]:
+        pytest.skip("this GPU's route keeps the stock chain")
+    hc_verify_read.reset_for_tests()
+    try:
+        model = _hc_model(seed=17)
+        assert hc_verify_read.install(model, rows=(4,))["installed"]
+        monkeypatch.setattr(hc_verify_read, "_probe_case", lambda *a, **k: "made to differ")
+        report = hc_verify_read.extend(model, (9,))
+        assert report["added"] == [] and report["declined"] == {9: "made to differ"}
+        reader = model.layers[0].attn_hyper_connection
+        assert hc_verify_read.serves(reader, mx.bfloat16, 4)
+        assert not hc_verify_read.serves(reader, mx.bfloat16, 9)
+    finally:
+        hc_verify_read.reset_for_tests()
+
+
+def test_the_qsa_selection_adds_every_copy_width():
+    from types import SimpleNamespace
+
+    from mtplx.kernels import qsa_verify_select
+    from mtplx.models.qwen4_exp import QSAIndexer, TextArgs
+
+    args = TextArgs.from_dict(
+        {
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "vocab_size": 128,
+            "layer_types": ["full_attention"] * 2,
+            "rope_parameters": {"partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"},
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+        }
+    )
+    indexer = QSAIndexer(args)
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=SimpleNamespace(indexer=indexer))])
+    qsa_verify_select.reset_for_tests()
+    try:
+        assert qsa_verify_select.install(model, rows=(4,))["installed"]
+        report = qsa_verify_select.extend(model, (9, 13, 17, 25))
+        assert report["added"] == [9, 13, 17, 25], report
+        assert qsa_verify_select.engagement()["installed"]
+        for rows in (4, 9, 13, 17, 25):
+            assert qsa_verify_select.serves(indexer, rows, 2048, dense=False)
+        assert not qsa_verify_select.serves(indexer, 5, 2048, dense=False)
+    finally:
+        qsa_verify_select.reset_for_tests()
 
 
 # ------------------------------------------------------------ the M1 to M4 path

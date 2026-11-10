@@ -190,6 +190,12 @@ def generate(
         monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "1")
     if "MTPLX_NATIVE_ENGINE_QUIET_TOKENS" not in os.environ:
         monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+    # The dense bank rounded up inside its attention class is on by itself only
+    # at the Flash-Next head geometry; the tiny pack takes it by the switch, so
+    # these tests run the bank the product runs (a test that wants 2.12.3's
+    # exact bank sets 0).
+    if "MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET" not in os.environ:
+        monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "1024")
     debug_dump = os.environ.get("ENGINE_TEST_DUMP_DIR")
     if debug_dump and "MTPLX_NATIVE_ENGINE_DUMP" not in os.environ:
         # For reading a refusal after the fact: every program of the run, and

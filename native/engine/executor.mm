@@ -261,6 +261,15 @@ void Engine::count_refusal(const std::string& reason) {
 
 std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
   std::lock_guard lock(mutex_);
+  // Sealing can replace working memory, which a replay on the GPU is using.
+  if (stuck_ && !recovered()) {
+    *error = "engine_stuck";
+    return nullptr;
+  }
+  if (!flight_left_gpu(wait_floor_ns_)) {
+    *error = "engine_busy";
+    return nullptr;
+  }
   auto program = std::make_shared<Program>();
   program->engine = this;
   program->name = std::move(spec.name);
@@ -610,7 +619,8 @@ std::string Engine::can_run(
     Program& program,
     const std::vector<const mx::array*>& inputs,
     bool settle_inputs,
-    bool drain) {
+    bool drain,
+    bool holders) {
   if (inputs.size() != program.inputs.size()) {
     return "input_count";
   }
@@ -685,19 +695,10 @@ std::string Engine::can_run(
       if (members.size() != 1) {
         return "state_shared";
       }
-      if (!first.is_donatable()) {
-        if (!settle_inputs || program.settle_was_futile) {
-          return "state_shared";
-        }
-        const uint64_t waited_from = now_ns();
-        static thread_local std::vector<const mx::array*> one(1);
-        one[0] = &first;
-        settle(one, 1000);
-        settle_waits_ += 1;
-        settle_wait_ns_ += now_ns() - waited_from;
-        if (!first.is_donatable()) {
-          program.settle_was_futile = true;
-          return "state_shared";
+      if (holders) {
+        std::string shared = sole_holder(program, first, settle_inputs);
+        if (!shared.empty()) {
+          return shared;
         }
       }
     }
@@ -715,6 +716,53 @@ std::string Engine::can_run(
       if (seen[k] == seen[k - 1]) {
         return "input_alias";
       }
+    }
+  }
+  return "";
+}
+
+std::string Engine::sole_holder(Program& program, const mx::array& first, bool settle_inputs) {
+  if (first.is_donatable()) {
+    return "";
+  }
+  if (!settle_inputs || program.settle_was_futile) {
+    return "state_shared";
+  }
+  const uint64_t waited_from = now_ns();
+  static thread_local std::vector<const mx::array*> one(1);
+  one[0] = &first;
+  settle(one, 1000);
+  settle_waits_ += 1;
+  settle_wait_ns_ += now_ns() - waited_from;
+  if (!first.is_donatable()) {
+    program.settle_was_futile = true;
+    return "state_shared";
+  }
+  return "";
+}
+
+std::string Engine::settle_run(Program& program) {
+  // The second half of the legality check when the launches were encoded
+  // before MLX's queue was empty: every input complete, and every input the
+  // program writes into held by the caller alone.
+  for (const mx::array& array : held_) {
+    if (!array.is_available()) {
+      try {
+        const_cast<mx::array&>(array).wait();
+      } catch (const std::exception&) {
+        return "input_failed";
+      }
+    }
+  }
+  for (int b : program.input_buffers) {
+    if (!program.buffers[(size_t)b].clobbered) {
+      continue;
+    }
+    // held_ adds one holder of the array object, not of its data.
+    const mx::array& first = held_[(size_t)program.members[(size_t)b][0]];
+    std::string shared = sole_holder(program, first, true);
+    if (!shared.empty()) {
+      return shared;
     }
   }
   return "";
@@ -951,17 +999,15 @@ void Engine::encode_passes(
   }
 }
 
-std::string Engine::run(
+std::string Engine::bind_run(
     Program& program,
     const std::vector<const mx::array*>& inputs,
-    std::vector<mx::array>* outputs,
     const RunOptions& options) {
-  std::lock_guard lock(mutex_);
-  const uint64_t wall_start = now_ns();
-  const uint64_t cpu_start = thread_cpu_ns();
-  RunStats stats;
-  AllocScope all_allocations;
-
+  if (flight_.active) {
+    // One replay at a time: programs share the working memory.
+    count_refusal("engine_busy");
+    return "engine_busy";
+  }
   if (stuck_ && !recovered()) {
     count_refusal("engine_stuck");
     return "engine_stuck";
@@ -969,18 +1015,19 @@ std::string Engine::run(
   // MLX's queue and ours are not ordered against each other, and a buffer an
   // input views can still be written by MLX work that carries another
   // array's event.  So everything MLX has committed must have run before our
-  // launches read anything.
-  if (!options.skip_drain && !wait_for_mlx(wait_floor_ns_)) {
+  // launches read anything: before they are COMMITTED.  With encode_early
+  // they are encoded first, under whatever MLX still has on the GPU, and the
+  // drain and the sole-holder test follow (finish_early) before the commit.
+  const bool early = options.encode_early && !options.skip_drain;
+  if (!early && !options.skip_drain && !wait_for_mlx(wait_floor_ns_)) {
     count_refusal("mlx_busy");
     return "mlx_busy";
   }
-  std::string reason = can_run(program, inputs, true, !options.skip_drain);
+  std::string reason = can_run(program, inputs, true, !options.skip_drain && !early, !early);
   if (!reason.empty()) {
     count_refusal(reason);
     return reason;
   }
-  const uint64_t bound = wait_bound(program);
-  id<MTLCommandBuffer> timed_out = nil;
 
   // Hold every input for the length of the run.  This is taken after the
   // sole-holder test above, which must see only the caller's references.
@@ -988,8 +1035,6 @@ std::string Engine::run(
   for (const mx::array* array : inputs) {
     held_.push_back(*array);
   }
-
-  std::string failure;
   fresh_.clear();
   try {
     for (int b : program.input_buffers) {
@@ -1027,8 +1072,217 @@ std::string Engine::run(
       std::memcpy(program.table[(size_t)b].contents, seed.data.data(), seed.data.size());
     }
   } catch (const std::exception& error) {
-    failure = std::string("failed:prepare: ") + error.what();
+    return std::string("failed:prepare: ") + error.what();
   }
+  return "";
+}
+
+void Engine::commit_run(
+    Program& program, const RunOptions& options, Flight* flight, RunStats* stats) {
+  const size_t n_steps = program.steps.size();
+  const size_t chunk = options.split > 0 ? (size_t)options.split : n_steps;
+  const uint64_t encode_start = now_ns();
+  size_t fence_index = 0;
+  const bool hold_back = options.encode_early && !options.skip_drain;
+  flight->all = options.split > 0 || hold_back ? [NSMutableArray array] : nil;
+  flight->done = dispatch_semaphore_create(0);
+  flight->handled = std::make_shared<std::atomic<uint64_t>>(0);
+  dispatch_semaphore_t done = flight->done;
+  std::shared_ptr<std::atomic<uint64_t>> handled = flight->handled;
+  for (size_t s = 0; s < n_steps; s += chunk) {
+    const size_t end = std::min(n_steps, s + chunk);
+    id<MTLCommandBuffer> buffer = [queue_ commandBufferWithUnretainedReferences];
+    encode_passes(program, buffer, s, end, options, &fence_index, stats);
+    if (end == n_steps) {
+      [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+        handled->store(now_ns(), std::memory_order_release);
+        dispatch_semaphore_signal(done);
+      }];
+    }
+    if (!hold_back) {
+      [buffer commit];
+      if (flight->first_committed_at == 0) {
+        flight->first_committed_at = now_ns();
+      }
+    }
+    stats->command_buffers += 1;
+    [flight->all addObject:buffer];
+    if (flight->first == nil) {
+      flight->first = buffer;
+    }
+    flight->last = buffer;
+  }
+  flight->committed_at = now_ns();
+  stats->encode_ns = flight->committed_at - encode_start;
+}
+
+std::string Engine::finish_early(Program& program, Flight* flight) {
+  // The launches are encoded; nothing is on the GPU yet.
+  if (!wait_for_mlx(wait_floor_ns_)) {
+    return "mlx_busy";
+  }
+  std::string reason = settle_run(program);
+  if (!reason.empty()) {
+    return reason;
+  }
+  for (id<MTLCommandBuffer> buffer in flight->all) {
+    [buffer commit];
+    if (flight->first_committed_at == 0) {
+      flight->first_committed_at = now_ns();
+    }
+  }
+  flight->committed_at = now_ns();
+  return "";
+}
+
+std::string Engine::flight_verdict(const Flight& flight, RunStats* stats) {
+  id<MTLCommandBuffer> bad = nil;
+  if (flight.last.status != MTLCommandBufferStatusCompleted) {
+    bad = flight.last;
+  }
+  for (id<MTLCommandBuffer> buffer in flight.all) {
+    if (buffer.status != MTLCommandBufferStatusCompleted) {
+      bad = buffer;
+      break;
+    }
+  }
+  if (bad != nil) {
+    return std::string("failed:command_buffer: ") +
+        (bad.error.localizedDescription.UTF8String ?: "unknown");
+  }
+  stats->gpu_ns = (uint64_t)((flight.last.GPUEndTime - flight.first.GPUStartTime) * 1e9);
+  // The command buffer's times are seconds on the clock now_ns() reads.
+  const uint64_t gpu_start = (uint64_t)(flight.first.GPUStartTime * 1e9);
+  const uint64_t gpu_end = (uint64_t)(flight.last.GPUEndTime * 1e9);
+  const uint64_t handled = flight.handled ? flight.handled->load(std::memory_order_acquire) : 0;
+  stats->start_ns = gpu_start > flight.first_committed_at ? gpu_start - flight.first_committed_at : 0;
+  stats->notify_ns = handled > gpu_end ? handled - gpu_end : 0;
+  stats->wake_ns = flight.woke_at > handled && handled != 0 ? flight.woke_at - handled : 0;
+  return "";
+}
+
+std::string Engine::build_outputs(Program& program, std::vector<mx::array>* outputs) {
+  try {
+    const size_t base = outputs->size();
+    size_t next_fresh = 0;
+    static thread_local std::vector<int> first_on;
+    static thread_local std::vector<int> fresh_of;
+    first_on.assign(program.buffers.size(), -1);
+    fresh_of.assign(program.buffers.size(), -1);
+    for (int b : program.output_buffers) {
+      fresh_of[(size_t)b] = (int)next_fresh++;
+    }
+    for (size_t j = 0; j < program.outputs.size(); ++j) {
+      const ArraySpec& spec = program.outputs[j];
+      mx::array out(spec.shape, spec.dtype, nullptr, {});
+      const int64_t itemsize = (int64_t)out.itemsize();
+      if (spec.alias_input >= 0) {
+        const mx::array& in = held_[(size_t)spec.alias_input];
+        const int64_t relative =
+            spec.offset - program.inputs[(size_t)spec.alias_input].offset;
+        out.copy_shared_buffer(
+            in, spec.strides, unpack_flags(spec.flags), spec.data_size, relative / itemsize);
+      } else if (spec.buffer < 0) {
+        out.set_data(mx::allocator::malloc(0));
+      } else if (first_on[(size_t)spec.buffer] < 0) {
+        const int which = fresh_of[(size_t)spec.buffer];
+        out.set_data(
+            fresh_[(size_t)which],
+            spec.data_size,
+            spec.strides,
+            unpack_flags(spec.flags),
+            spec.offset,
+            mx::allocator::free);
+        fresh_[(size_t)which] = mx::allocator::Buffer{nullptr};
+        first_on[(size_t)spec.buffer] = (int)j;
+      } else {
+        const mx::array& owner = (*outputs)[base + (size_t)first_on[(size_t)spec.buffer]];
+        out.copy_shared_buffer(
+            owner,
+            spec.strides,
+            unpack_flags(spec.flags),
+            spec.data_size,
+            (spec.offset - owner.offset()) / itemsize);
+      }
+      out.set_status(mx::array::Status::available);
+      outputs->push_back(std::move(out));
+    }
+  } catch (const std::exception& error) {
+    return std::string("failed:outputs: ") + error.what();
+  }
+  return "";
+}
+
+void Engine::release_run(Program& program) {
+  // Anything allocated for an output that no array took over goes back.
+  for (auto& buffer : fresh_) {
+    if (buffer.ptr() != nullptr) {
+      mx::allocator::free(buffer);
+    }
+  }
+  fresh_.clear();
+  held_.clear();
+  for (int b : program.input_buffers) {
+    program.table[(size_t)b] = nil;
+  }
+  for (int b : program.output_buffers) {
+    program.table[(size_t)b] = nil;
+  }
+}
+
+void Engine::account_run(Program& program, const RunStats& stats, const std::string& failure) {
+  last_ = stats;
+  if (failure == "null_run") {
+    return;  // measured, nothing ran: no outputs, no totals
+  }
+  if (failure.empty()) {
+    runs_ += 1;
+    program.runs += 1;
+    if (stats.gpu_ns > 0 && (program.best_gpu_ns == 0 || stats.gpu_ns < program.best_gpu_ns)) {
+      program.best_gpu_ns = stats.gpu_ns;
+    }
+    program.settle_was_futile = false;
+    const uint64_t to_handler = stats.start_ns + stats.gpu_ns + stats.notify_ns;
+    if (to_handler > 0) {
+      program.wait_ema_ns =
+          program.wait_ema_ns == 0 ? to_handler : (program.wait_ema_ns * 7 + to_handler) / 8;
+    }
+    total_.launches += stats.launches;
+    total_.command_buffers += stats.command_buffers;
+    total_.encode_ns += stats.encode_ns;
+    total_.gpu_ns += stats.gpu_ns;
+    total_.wall_ns += stats.wall_ns;
+    total_.cpu_ns += stats.cpu_ns;
+    total_.wait_ns += stats.wait_ns;
+    total_.prepare_ns += stats.prepare_ns;
+    total_.outputs_ns += stats.outputs_ns;
+    total_.start_ns += stats.start_ns;
+    total_.notify_ns += stats.notify_ns;
+    total_.wake_ns += stats.wake_ns;
+    total_.binds += stats.binds;
+    total_.binds_skipped += stats.binds_skipped;
+  } else {
+    count_refusal("failed");
+  }
+}
+
+std::string Engine::run(
+    Program& program,
+    const std::vector<const mx::array*>& inputs,
+    std::vector<mx::array>* outputs,
+    const RunOptions& options) {
+  std::lock_guard lock(mutex_);
+  const uint64_t wall_start = now_ns();
+  const uint64_t cpu_start = thread_cpu_ns();
+  RunStats stats;
+  AllocScope all_allocations;
+
+  std::string failure = bind_run(program, inputs, options);
+  if (!failure.empty() && failure.rfind("failed:", 0) != 0) {
+    return failure;  // nothing was touched
+  }
+  const uint64_t bound = wait_bound(program);
+  id<MTLCommandBuffer> timed_out = nil;
   stats.prepare_ns = now_ns() - wall_start;
 
   if (failure.empty()) {
@@ -1078,60 +1332,31 @@ std::string Engine::run(
           }
         }
       } else if (n_steps > 0) {
-        const size_t chunk = options.split > 0 ? (size_t)options.split : n_steps;
-        const uint64_t encode_start = now_ns();
-        NSMutableArray<id<MTLCommandBuffer>>* all =
-            options.split > 0 ? [NSMutableArray array] : nil;
-        id<MTLCommandBuffer> last_buffer = nil;
-        id<MTLCommandBuffer> first_buffer = nil;
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        for (size_t s = 0; s < n_steps; s += chunk) {
-          const size_t end = std::min(n_steps, s + chunk);
-          id<MTLCommandBuffer> buffer = [queue_ commandBufferWithUnretainedReferences];
-          encode_passes(program, buffer, s, end, options, &fence_index, &stats);
-          if (end == n_steps) {
-            [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
-              dispatch_semaphore_signal(done);
-            }];
+        Flight flight;
+        commit_run(program, options, &flight, &stats);
+        if (options.encode_early && !options.skip_drain) {
+          const uint64_t drain_start = now_ns();
+          std::string declined = finish_early(program, &flight);
+          stats.prepare_ns += now_ns() - drain_start;
+          if (!declined.empty()) {
+            // Encoded and never committed: nothing was touched.
+            release_run(program);
+            count_refusal(declined);
+            return declined;
           }
-          [buffer commit];
-          stats.command_buffers += 1;
-          [all addObject:buffer];
-          if (first_buffer == nil) {
-            first_buffer = buffer;
-          }
-          last_buffer = buffer;
         }
-        const uint64_t committed_at = now_ns();
-        stats.encode_ns = committed_at - encode_start;
         // The thread sleeps here until the GPU is done: no polling.  The wait
         // is bounded: a launch that never ends must not hold the caller.
-        const bool completed =
-            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)bound)) == 0;
-        stats.wait_ns = now_ns() - committed_at;
+        const bool completed = wait_flight(flight, program, bound);
+        flight.woke_at = now_ns();
+        stats.wait_ns = flight.woke_at - flight.committed_at;
         if (!completed) {
-          timed_out = last_buffer;
+          // Nothing of this run may be read.
+          timed_out = flight.last;
           failure = "failed:timeout: no completion within " +
               std::to_string(bound / 1'000'000ull) + " ms";
-        }
-        id<MTLCommandBuffer> bad = nil;
-        if (last_buffer.status != MTLCommandBufferStatusCompleted) {
-          bad = last_buffer;
-        }
-        for (id<MTLCommandBuffer> buffer in all) {
-          if (buffer.status != MTLCommandBufferStatusCompleted) {
-            bad = buffer;
-            break;
-          }
-        }
-        if (!completed) {
-          // Reported above; nothing of this run may be read.
-        } else if (bad != nil) {
-          failure = std::string("failed:command_buffer: ") +
-              (bad.error.localizedDescription.UTF8String ?: "unknown");
         } else {
-          stats.gpu_ns =
-              (uint64_t)((last_buffer.GPUEndTime - first_buffer.GPUStartTime) * 1e9);
+          failure = flight_verdict(flight, &stats);
         }
       }
     }
@@ -1139,106 +1364,173 @@ std::string Engine::run(
 
   const uint64_t outputs_start = now_ns();
   if (failure.empty()) {
-    try {
-      const size_t base = outputs->size();
-      size_t next_fresh = 0;
-      static thread_local std::vector<int> first_on;
-      static thread_local std::vector<int> fresh_of;
-      first_on.assign(program.buffers.size(), -1);
-      fresh_of.assign(program.buffers.size(), -1);
-      for (int b : program.output_buffers) {
-        fresh_of[(size_t)b] = (int)next_fresh++;
-      }
-      for (size_t j = 0; j < program.outputs.size(); ++j) {
-        const ArraySpec& spec = program.outputs[j];
-        mx::array out(spec.shape, spec.dtype, nullptr, {});
-        const int64_t itemsize = (int64_t)out.itemsize();
-        if (spec.alias_input >= 0) {
-          const mx::array& in = held_[(size_t)spec.alias_input];
-          const int64_t relative =
-              spec.offset - program.inputs[(size_t)spec.alias_input].offset;
-          out.copy_shared_buffer(
-              in, spec.strides, unpack_flags(spec.flags), spec.data_size, relative / itemsize);
-        } else if (spec.buffer < 0) {
-          out.set_data(mx::allocator::malloc(0));
-        } else if (first_on[(size_t)spec.buffer] < 0) {
-          const int which = fresh_of[(size_t)spec.buffer];
-          out.set_data(
-              fresh_[(size_t)which],
-              spec.data_size,
-              spec.strides,
-              unpack_flags(spec.flags),
-              spec.offset,
-              mx::allocator::free);
-          fresh_[(size_t)which] = mx::allocator::Buffer{nullptr};
-          first_on[(size_t)spec.buffer] = (int)j;
-        } else {
-          const mx::array& owner = (*outputs)[base + (size_t)first_on[(size_t)spec.buffer]];
-          out.copy_shared_buffer(
-              owner,
-              spec.strides,
-              unpack_flags(spec.flags),
-              spec.data_size,
-              (spec.offset - owner.offset()) / itemsize);
-        }
-        out.set_status(mx::array::Status::available);
-        outputs->push_back(std::move(out));
-      }
-    } catch (const std::exception& error) {
-      failure = std::string("failed:outputs: ") + error.what();
-    }
+    failure = build_outputs(program, outputs);
   }
   if (timed_out != nil) {
     // The GPU may still be writing this run's buffers: nothing is freed or
     // reused until the command buffer has left it.
-    abandon(timed_out);
+    abandon(timed_out, program);
   }
-  // Anything allocated for an output that no array took over goes back.
-  for (auto& buffer : fresh_) {
-    if (buffer.ptr() != nullptr) {
-      mx::allocator::free(buffer);
-    }
-  }
-  fresh_.clear();
-  held_.clear();
-  for (int b : program.input_buffers) {
-    program.table[(size_t)b] = nil;
-  }
-  for (int b : program.output_buffers) {
-    program.table[(size_t)b] = nil;
-  }
+  release_run(program);
 
   const uint64_t end = now_ns();
   stats.outputs_ns = end - outputs_start;
   stats.wall_ns = end - wall_start;
   stats.cpu_ns = thread_cpu_ns() - cpu_start;
   stats.mallocs_total = all_allocations.stop();
-  last_ = stats;
+  account_run(program, stats, failure);
   if (failure == "null_run") {
-    return "";  // measured, nothing ran: no outputs, no totals
-  }
-  if (failure.empty()) {
-    runs_ += 1;
-    program.runs += 1;
-    if (stats.gpu_ns > 0 && (program.best_gpu_ns == 0 || stats.gpu_ns < program.best_gpu_ns)) {
-      program.best_gpu_ns = stats.gpu_ns;
-    }
-    program.settle_was_futile = false;
-    total_.launches += stats.launches;
-    total_.command_buffers += stats.command_buffers;
-    total_.encode_ns += stats.encode_ns;
-    total_.gpu_ns += stats.gpu_ns;
-    total_.wall_ns += stats.wall_ns;
-    total_.cpu_ns += stats.cpu_ns;
-    total_.wait_ns += stats.wait_ns;
-    total_.prepare_ns += stats.prepare_ns;
-    total_.outputs_ns += stats.outputs_ns;
-    total_.binds += stats.binds;
-    total_.binds_skipped += stats.binds_skipped;
-  } else {
-    count_refusal("failed");
+    return "";
   }
   return failure;
+}
+
+std::string Engine::submit(
+    std::shared_ptr<Program> program,
+    const std::vector<const mx::array*>& inputs,
+    const RunOptions& options) {
+  std::lock_guard lock(mutex_);
+  const uint64_t wall_start = now_ns();
+  const uint64_t cpu_start = thread_cpu_ns();
+  AllocScope all_allocations;
+
+  std::string failure = bind_run(*program, inputs, options);
+  if (!failure.empty()) {
+    if (failure.rfind("failed:", 0) == 0) {
+      release_run(*program);
+      count_refusal("failed");
+    }
+    return failure;
+  }
+  flight_ = Flight();
+  flight_.bound = wait_bound(*program);
+  flight_.stats.prepare_ns = now_ns() - wall_start;
+  @autoreleasepool {
+    if (!program->steps.empty()) {
+      commit_run(*program, options, &flight_, &flight_.stats);
+      if (options.encode_early && !options.skip_drain) {
+        const uint64_t drain_start = now_ns();
+        std::string declined = finish_early(*program, &flight_);
+        flight_.stats.prepare_ns += now_ns() - drain_start;
+        if (!declined.empty()) {
+          release_run(*program);
+          flight_ = Flight();
+          count_refusal(declined);
+          return declined;
+        }
+      }
+    } else {
+      flight_.committed_at = now_ns();
+    }
+  }
+  flight_.program = std::move(program);
+  flight_.active = true;
+  flight_.stats.wall_ns = now_ns() - wall_start;
+  flight_.stats.cpu_ns = thread_cpu_ns() - cpu_start;
+  flight_.stats.mallocs_total = all_allocations.stop();
+  return "";
+}
+
+std::string Engine::collect(std::vector<mx::array>* outputs, uint64_t timeout_ns) {
+  std::lock_guard lock(mutex_);
+  if (!flight_.active) {
+    return "no_flight";
+  }
+  const uint64_t wall_start = now_ns();
+  const uint64_t cpu_start = thread_cpu_ns();
+  AllocScope all_allocations;
+  const bool completed =
+      flight_.done == nil || wait_flight(flight_, *flight_.program, timeout_ns);
+  if (!completed) {
+    flight_.stats.wall_ns += now_ns() - wall_start;
+    flight_.stats.cpu_ns += thread_cpu_ns() - cpu_start;
+    flight_.stats.mallocs_total += all_allocations.stop();
+    return "pending";
+  }
+  // What the GPU took is known from the command buffers; what the caller
+  // waited is only the time it spent in here.
+  flight_.woke_at = now_ns();
+  flight_.stats.wait_ns += flight_.woke_at - wall_start;
+  Program& program = *flight_.program;
+  std::string failure = flight_.done == nil ? "" : flight_verdict(flight_, &flight_.stats);
+  const uint64_t outputs_start = now_ns();
+  if (failure.empty()) {
+    failure = build_outputs(program, outputs);
+  }
+  release_run(program);
+  const uint64_t end = now_ns();
+  flight_.stats.outputs_ns = end - outputs_start;
+  flight_.stats.wall_ns += end - wall_start;
+  flight_.stats.cpu_ns += thread_cpu_ns() - cpu_start;
+  flight_.stats.mallocs_total += all_allocations.stop();
+  const RunStats stats = flight_.stats;
+  std::shared_ptr<Program> keep = std::move(flight_.program);
+  flight_ = Flight();
+  account_run(*keep, stats, failure);
+  return failure;
+}
+
+bool Engine::wait_flight(Flight& flight, const Program& program, uint64_t timeout_ns) {
+  const uint64_t entered = now_ns();
+  if (spin_lead_ns_ > 0 && program.wait_ema_ns > spin_lead_ns_ && flight.handled) {
+    // Sleep until shortly before the replay is due...
+    const uint64_t due = flight.committed_at + program.wait_ema_ns;
+    if (due > entered + spin_lead_ns_) {
+      const uint64_t nap = std::min(timeout_ns, due - spin_lead_ns_ - entered);
+      if (dispatch_semaphore_wait(
+              flight.done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)nap)) == 0) {
+        return true;
+      }
+    }
+    // ...then watch for the completion handler's mark without sleeping, for a
+    // bounded time: a sleeping thread is woken some tens of microseconds
+    // after the handler has run, a watching one sees it at once.
+    const uint64_t give_up = std::max(now_ns(), due) + spin_lead_ns_;
+    while (now_ns() < give_up) {
+      if (flight.handled->load(std::memory_order_acquire) != 0) {
+        // The handler signals right after its mark; the signal is taken so
+        // the semaphore stays balanced.
+        while (dispatch_semaphore_wait(flight.done, DISPATCH_TIME_NOW) != 0) {
+        }
+        return true;
+      }
+#if defined(__arm64__) || defined(__aarch64__)
+      __asm__ volatile("yield");
+#endif
+    }
+  }
+  const uint64_t spent = now_ns() - entered;
+  const uint64_t left = timeout_ns > spent ? timeout_ns - spent : 0;
+  return dispatch_semaphore_wait(
+             flight.done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)left)) == 0;
+}
+
+bool Engine::flight_left_gpu(uint64_t timeout_ns) {
+  if (!flight_.active || flight_.done == nil) {
+    return true;
+  }
+  if (dispatch_semaphore_wait(
+          flight_.done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ns)) != 0) {
+    return false;
+  }
+  dispatch_semaphore_signal(flight_.done);  // still to be collected
+  return true;
+}
+
+void Engine::give_up() {
+  std::lock_guard lock(mutex_);
+  if (!flight_.active) {
+    return;
+  }
+  std::shared_ptr<Program> keep = std::move(flight_.program);
+  if (flight_.last != nil) {
+    // As a run that passed its bound: its buffers stay parked until the
+    // command buffer has left the GPU.
+    abandon(flight_.last, *keep);
+  }
+  release_run(*keep);
+  flight_ = Flight();
+  count_refusal("failed");
 }
 
 Engine::Peek Engine::peek(const Program& program, int index) const {
@@ -1269,9 +1561,10 @@ uint64_t Engine::wait_bound(const Program& program) const {
   return std::max(wait_floor_ns_, 50 * program.best_gpu_ns);
 }
 
-void Engine::abandon(id<MTLCommandBuffer> buffer) {
+void Engine::abandon(id<MTLCommandBuffer> buffer, Program& program) {
   stuck_ = true;
   stuck_buffer_ = buffer;
+  parked_programs_.push_back(program.shared_from_this());
   for (auto& array : held_) {
     parked_held_.push_back(std::move(array));
   }
@@ -1294,6 +1587,7 @@ bool Engine::recovered() {
   }
   parked_fresh_.clear();
   parked_held_.clear();
+  parked_programs_.clear();
   stuck_buffer_ = nil;
   stuck_ = false;
   return true;

@@ -118,12 +118,44 @@ def time_arms(arms: dict[str, Callable], inputs: list, *, pinned: list | None = 
             "launches": len(runs[0]),
             "us": round(statistics.median(totals) / 1e3, 1),
             "us_min": round(min(totals) / 1e3, 1),
+            # Under someone else's load the median is theirs; the lower quartile is closer to the kernel's own time.
+            "us_q1": round(sorted(totals)[len(totals) // 4] / 1e3, 1),
+            # Every repeat's total, in order: arms are interleaved, so repeat i of two arms ran side by side.
+            "samples_us": [round(total / 1e3, 1) for total in totals],
             "by_kernel": {
                 kernel: {"launches": entry["launches"], "us": round(sum(entry["ns"]) / 1e3, 1)}
                 for kernel, entry in sorted(kernels.items(), key=lambda item: -sum(item[1]["ns"]))
             },
         }
     return result
+
+
+def quiet_ratios(result: dict[str, Any], baseline: str, *, slack: float = 1.25) -> dict[str, Any]:
+    """Each arm against ``baseline`` over the repeats in which the machine was quiet.
+
+    A repeat counts as quiet when the baseline arm ran within ``slack`` of its
+    best run.  Arms are interleaved, so the other arms of that repeat ran
+    beside it.  Returns the number of quiet repeats and, per arm, the median
+    of its time in them and of its ratio to the baseline.
+    """
+
+    arms = result.get("arms", {})
+    base = arms.get(baseline, {}).get("samples_us")
+    if not base:
+        return {}
+    floor = min(base)
+    quiet = [index for index, value in enumerate(base) if value <= floor * slack]
+    out: dict[str, Any] = {"baseline": baseline, "quiet_repeats": len(quiet), "of": len(base)}
+    for name, row in arms.items():
+        samples = row.get("samples_us") or []
+        picked = [samples[index] for index in quiet if index < len(samples)]
+        if not picked:
+            continue
+        out[name] = {
+            "us": round(statistics.median(picked), 1),
+            "ratio": round(statistics.median(samples[index] / base[index] for index in quiet if index < len(samples)), 3),
+        }
+    return out
 
 
 def render(name: str, result: dict[str, Any]) -> str:
@@ -134,7 +166,10 @@ def render(name: str, result: dict[str, Any]) -> str:
         if "launches" not in row:
             lines.append(f"\n{arm}: {row['us']} us (wall, host time included)")
             continue
-        lines.append(f"\n{arm}: {row['launches']} launches, {row['us']} us (best run {row['us_min']} us)")
+        lines.append(
+            f"\n{arm}: {row['launches']} launches, {row['us']} us "
+            f"(lower quartile {row.get('us_q1', row['us'])} us, best run {row['us_min']} us)"
+        )
         for kernel, entry in row["by_kernel"].items():
             lines.append(f"  {entry['launches']:4d}  {entry['us']:9.1f} us  {kernel[:100]}")
     return "\n".join(lines)

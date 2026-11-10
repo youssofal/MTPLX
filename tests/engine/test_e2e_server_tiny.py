@@ -41,9 +41,10 @@ pytestmark = [
 ]
 
 # What a call that is not native may be counted as: the calls a new geometry
-# owes, and a request's first round when its state arrives as strided views
-# (fenced since 10 Nov: site.STRIDED_INPUTS).
-OWED = {"warming", "key_new", "recording", "verifying", "strided_inputs"}
+# owes (the MLX path alone, two recordings, the sealing, the bit check), and a
+# request's first round when its state arrives as strided views (fenced since
+# 10 Nov: site.STRIDED_INPUTS).
+OWED = {"warming", "key_new", "recording", "sealing", "verifying", "strided_inputs"}
 
 
 class _Arms:

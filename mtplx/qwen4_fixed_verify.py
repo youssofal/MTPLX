@@ -455,6 +455,35 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     runtime._mtplx_qsa_verify_select = qsa_verify_select.install(inner, rows=(4,))
 
+    # The copy lane's windows. Its compiled route (MTPLX_FIXED_M4_COPY_WINDOWS,
+    # off in 2.12.3) replays the verify step at the lane's own widths, 9 to 25
+    # rows; without these two lines every layer of such a window runs the
+    # stock chains, because the two lanes above are proved at 4 rows only.
+    # Each width is proved the same way and added only if it passes: the
+    # hyper-connection read where the library's wide product is still its
+    # parent (9 and 13 rows; 17 and 25 keep the stock chain), the selection at
+    # every width. With the route off nothing is proved and nothing changes.
+    # Each lane also needs its own name in MTPLX_QWEN4_LAUNCH_CUTS
+    # (hc_read_widths, qsa_select_widths): new, so off until named.
+    from .graphbank import fixed_m4_copy_windows_enabled
+
+    if fixed_m4_copy_windows_enabled():
+        from mtplx.kernels import launch_cuts as _launch_cuts
+
+        from .context_copy import (
+            context_copy_block_k,
+            context_copy_probation_k,
+            ladder_widths,
+        )
+
+        copy_rows = tuple(
+            sorted(ladder_widths((context_copy_block_k(), context_copy_probation_k())))
+        )
+        if _launch_cuts.serves("hc_read_widths"):
+            runtime._mtplx_hc_verify_read_copy_rows = hc_verify_read.extend(inner, copy_rows)
+        if _launch_cuts.serves("qsa_select_widths"):
+            runtime._mtplx_qsa_verify_select_copy_rows = qsa_verify_select.extend(inner, copy_rows)
+
     # The fixed bank's pooled-key row (mean, norm, rotation, select) in one
     # kernel before the stock bank write, proved against the compiled update.
     from mtplx.kernels import qsa_pooled_row

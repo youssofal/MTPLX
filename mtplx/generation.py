@@ -12783,6 +12783,10 @@ def generate_mtpk(
     ccopy_k = context_copy_block_k()
     ccopy_probation_k = min(ccopy_k, context_copy_probation_k())
     ccopy_min_ext = context_copy_min_ext()
+    _cc_gate = None  # cost gate for copy rounds (mtplx/copy_gate.py); None unless MTPLX_CONTEXT_COPY_GATE is set
+    if ccopy_active and (os.environ.get("MTPLX_CONTEXT_COPY_GATE") or ""):  # _cc_gate
+        from . import copy_gate as _cc_gate_module
+        _cc_gate = _cc_gate_module.for_request()
     ccopy_ng_min = context_copy_ng_min()
     ccopy_ng_max = context_copy_ng_max()
     # Bank-route v2: one-time (per generation) opt-in extended-window prewarm
@@ -13387,6 +13391,8 @@ def generate_mtpk(
                     }
         # ---- context-copy round: verbatim block from context, no MTP compute this cycle ----
         if ccopy_active and _ccopy_capture_lane and cycle_depth >= 1 and len(tokens) >= ccopy_suspend_until:
+            if _cc_gate is not None:
+                _cc_gate.cycle(len(tokens), verify_calls)
             _cc_hist = _JoinedTokens(prompt_ids, tokens)
             ccopy_probes += 1
             # Prompt-only contract: candidates whose continuation starts at the
@@ -13409,6 +13415,8 @@ def generate_mtpk(
                     else ccopy_probation_k
                 )
                 _cc_klen = block_for_ext(_cc_ext, _cc_k_now)
+                if _cc_gate is not None:
+                    _cc_klen = _cc_gate.plan(_cc_klen)  # _cc_gate: 0 means no copy round this cycle
                 _cc_block = [int(t) for t in prompt_ids[_cc_pos:_cc_pos + _cc_klen]]
                 _cc_block = _cc_block[: max(1, max_tokens - len(tokens))]
                 if constraint is not None:
@@ -13681,6 +13689,8 @@ def generate_mtpk(
                 ccopy_rounds += 1
                 ccopy_drafted += len(_cc_block)
                 ccopy_accepted += _cc_nacc
+                if _cc_gate is not None:
+                    _cc_gate.observe_copy(len(_cc_block), _cc_nacc)
                 if _cc_nacc:
                     ccopy_blocks_accepted += 1
                 ccopy_ema = 0.7 * ccopy_ema + 0.3 * (_cc_nacc / len(_cc_block))
@@ -13745,6 +13755,8 @@ def generate_mtpk(
             and cycle_depth >= 1
             and len(tokens) >= ccopy_suspend_until
         ):
+            if _cc_gate is not None:
+                _cc_gate.cycle(len(tokens), verify_calls)
             _cb_hist = _JoinedTokens(prompt_ids, tokens)
             ccopy_probes += 1
             _cb_pos, _cb_ext = ccopy_index.find(_cb_hist, max_pos=len(prompt_ids))
@@ -13759,6 +13771,8 @@ def generate_mtpk(
                     else ccopy_probation_k
                 )
                 _cb_klen = block_for_ext(_cb_ext, _cb_k_now)
+                if _cc_gate is not None:
+                    _cb_klen = _cc_gate.plan(_cb_klen)  # _cc_gate: 0 means no copy round this cycle
                 _cb_block = [int(t) for t in prompt_ids[_cb_pos:_cb_pos + _cb_klen]]
                 _cb_block = _cb_block[: max(1, max_tokens - len(tokens))]
                 if constraint is not None:
@@ -13971,6 +13985,8 @@ def generate_mtpk(
                 ccopy_rounds += 1
                 ccopy_drafted += len(_cb_block)
                 ccopy_accepted += _cb_nacc
+                if _cc_gate is not None:
+                    _cc_gate.observe_copy(len(_cb_block), _cb_nacc)
                 if _cb_nacc:
                     ccopy_blocks_accepted += 1
                 ccopy_ema = 0.7 * ccopy_ema + 0.3 * (_cb_nacc / len(_cb_block))
@@ -14332,15 +14348,16 @@ def generate_mtpk(
             _sc_hiddens: list[mx.array] = []
             _sc_offsets: list[int | None] = []
             _sc_cache_offsets: list[int] = []
-            # MTPLX_NATIVE_ENGINE_DRAFT_CHAIN=1 (off by default): every depth
-            # of the round as one pure function of arrays, replayed by the
-            # native executor when it is on (mtplx/engine/draft_chain.py). It
-            # leaves the head's cache exactly as the loop below leaves it, and
-            # returns None when it declines the round; the loop below then
-            # runs unchanged.
+            # MTPLX_NATIVE_ENGINE_DRAFT_CHAIN (its default is decided in
+            # mtplx/engine/draft_chain.py; "0" here skips even the question):
+            # every depth of the round as one pure function of arrays,
+            # replayed by the native executor when it is on. It leaves the
+            # head's cache exactly as the loop below leaves it, and returns
+            # None when it declines the round; the loop below then runs
+            # unchanged.
             _sc_served = None
             if (
-                os.environ.get("MTPLX_NATIVE_ENGINE_DRAFT_CHAIN", "").strip() == "1"
+                os.environ.get("MTPLX_NATIVE_ENGINE_DRAFT_CHAIN", "").strip() != "0"
                 and mtp_position_offset_for_cache(mtp_cache) is None
             ):
                 from .engine import draft_chain as _draft_chain_module
@@ -14355,6 +14372,7 @@ def generate_mtpk(
                         cycle_depth,
                         _sampled_chain_plan,
                         mtp_hidden_variant,
+                        committed=len(tokens),
                     )
             if _sc_served is not None:
                 _sc_supports = _sc_served["supports"]
@@ -14539,7 +14557,31 @@ def generate_mtpk(
             _chain_pending: list[mx.array] = []
             _chain_conf_pending: list[mx.array] = []
             _chain_offsets: list[int | None] = []
-            for _chain_depth in range(cycle_depth):
+            # MTPLX_NATIVE_ENGINE_DRAFT_CHAIN: every depth of the greedy chain
+            # as one function of arrays, as for the sampled chain above
+            # (mtplx/engine/draft_chain.py, which also decides the default).
+            # It declines with None and the loop below builds the round.
+            _chain_served = None
+            if (
+                os.environ.get("MTPLX_NATIVE_ENGINE_DRAFT_CHAIN", "").strip() != "0"
+                and mtp_position_offset_for_cache(mtp_cache) is None
+            ):
+                from .engine import draft_chain as _draft_chain_module
+
+                _chain_native = _draft_chain_module.for_runtime(rt)
+                if _chain_native is not None:
+                    _chain_served = _chain_native.run_greedy(
+                        draft_hidden, int(next_token), mtp_cache, cycle_depth,
+                        _draft_k20_prescatter_plan, _draft_conf_trace,
+                        mtp_hidden_variant, committed=len(tokens),
+                    )
+            if _chain_served is not None:
+                _chain_pending = list(_chain_served["tokens"])
+                _chain_conf_pending = list(_chain_served["confidences"])
+                _chain_offsets = [None] * cycle_depth
+                draft_hidden_for_update.extend(_chain_served["hiddens"])
+                _chain_hidden = _chain_served["hiddens"][-1]
+            for _chain_depth in range(0 if _chain_served is not None else cycle_depth):
                 _chain_offset = mtp_position_offset_for_cache(mtp_cache)
                 _chain_offsets.append(_chain_offset)
                 _chain_logits, _chain_hidden_next = rt.draft_mtp(
@@ -16363,6 +16405,17 @@ def generate_mtpk(
             if committed_from_capture:
                 capture_commit_time += elapsed_commit
                 _add_timing(event, "family_capture_commit", elapsed_commit)
+
+        if committed_from_capture and compiled_verify_bank is not None:
+            # The native executor's next verify call wants this commit
+            # evaluated before it can replay (graphbank
+            # ``dispatch_committed_state``; nothing happens unless the last
+            # verify call was native and the switch is on).
+            started_commit = time.perf_counter()
+            if compiled_verify_bank.dispatch_committed_state():
+                elapsed_commit = time.perf_counter() - started_commit
+                capture_commit_time += elapsed_commit
+                _add_timing(event, "capture_commit_dispatch", elapsed_commit)
 
         if (
             not committed_from_capture

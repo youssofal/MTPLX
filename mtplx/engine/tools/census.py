@@ -395,6 +395,10 @@ def _trace_steps(trace: Any) -> list[Any]:
 
     if trace is None:
         return []
+    exported = getattr(trace, "exported", None)
+    if callable(exported):
+        # The executor's Trace: every step is a tuple, kernel name second, its mark twelfth.
+        return [{"kernel_name": step[1], "mark": step[11]} for step in exported().get("steps", [])]
     for name in ("steps", "launches", "events"):
         steps = getattr(trace, name, None)
         if callable(steps):

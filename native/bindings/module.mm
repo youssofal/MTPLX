@@ -119,6 +119,9 @@ nb::dict stats_dict(const RunStats& stats) {
   out["wait_ns"] = stats.wait_ns;
   out["prepare_ns"] = stats.prepare_ns;
   out["outputs_ns"] = stats.outputs_ns;
+  out["start_ns"] = stats.start_ns;
+  out["notify_ns"] = stats.notify_ns;
+  out["wake_ns"] = stats.wake_ns;
   out["binds"] = stats.binds;
   out["binds_skipped"] = stats.binds_skipped;
   out["passes"] = stats.passes;
@@ -716,6 +719,78 @@ NB_MODULE(_engine, m) {
           "null_encoder"_a = false,
           "fill"_a = -1,
           "after_step"_a = nb::none())
+      .def(
+          "submit",
+          [](PyEngine& self,
+             PyProgram& program,
+             nb::list inputs,
+             int split,
+             int extra_refs,
+             int dispatch,
+             int barriers,
+             int min_run,
+             bool encode_early) {
+            // The first half of a run: returns once the launches are
+            // committed.  "" means in flight; any other answer is a reason
+            // exactly as `run` gives one.
+            nb::tuple kept = nb::tuple(inputs);
+            std::vector<const mx::array*> arrays;
+            arrays.reserve(nb::len(kept));
+            for (nb::handle item : kept) {
+              arrays.push_back(as_array(item));
+            }
+            if (arrays.size() == program.program->inputs.size() &&
+                python_holders_exceed(program, kept, 2 + extra_refs)) {
+              self.engine->count_refusal("state_shared");
+              return std::string("state_shared");
+            }
+            RunOptions options;
+            options.dispatch = dispatch;
+            options.barriers = barriers;
+            options.min_run = min_run;
+            options.split = split;
+            options.encode_early = encode_early;
+            nb::gil_scoped_release release;
+            return self.engine->submit(program.program, arrays, options);
+          },
+          "program"_a,
+          "inputs"_a,
+          "split"_a = 0,
+          "extra_refs"_a = 1,
+          "dispatch"_a = 0,
+          "barriers"_a = 0,
+          "min_run"_a = 4,
+          "encode_early"_a = false)
+      .def(
+          "collect",
+          [](PyEngine& self, uint64_t timeout_ms) {
+            // The second half: (reason, outputs).  "pending" means the GPU
+            // has not finished; nothing was touched and the call can be
+            // made again.
+            std::vector<mx::array> outputs;
+            std::string reason;
+            {
+              nb::gil_scoped_release release;
+              reason = self.engine->collect(&outputs, timeout_ms * 1'000'000ull);
+            }
+            nb::list result;
+            if (reason.empty()) {
+              for (mx::array& out : outputs) {
+                result.append(nb::cast(std::move(out)));
+              }
+            }
+            return nb::make_tuple(reason, result);
+          },
+          "timeout_ms"_a)
+      .def(
+          "set_spin_lead_us",
+          [](PyEngine& self, uint64_t us) { self.engine->set_spin_lead_us(us); },
+          "us"_a)
+      .def("give_up", [](PyEngine& self) {
+        nb::gil_scoped_release release;
+        self.engine->give_up();
+      })
+      .def("in_flight", [](PyEngine& self) { return self.engine->in_flight(); })
       .def(
           "peek",
           [](PyEngine& self, PyProgram& program, int buffer, int64_t offset, int64_t length) {

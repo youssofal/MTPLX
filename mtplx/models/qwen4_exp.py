@@ -1264,6 +1264,14 @@ class GatedResidual(nn.Module):
 
         if self._verify_rows_read_applies(hyper_input, pending):
             return self._verify_rows_read(hyper_input, pending)
+        if hyper_input.ndim == 3 and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS:
+            # Prefill chunks: the read with fewer passes over its stream when a
+            # switch is set (mtplx.kernels.prefill_hc_read; None otherwise).
+            from mtplx.kernels import prefill_hc_read
+
+            fused = prefill_hc_read.switch_read(self, hyper_input, pending)
+            if fused is not None:
+                return fused
         if pending is not None:
             hyper_input = _hyper_residual_write(hyper_input, *pending)
         if self._v3_read_applies(hyper_input):

@@ -792,6 +792,197 @@ def test_a_replay_that_does_not_finish_is_abandoned_within_its_bound():
     assert engine.counters()["refused"].get("timeout", 0) >= 1, engine.counters()["refused"]
 
 
+def _spin_program(engine, name: str):
+    """A program of one launch whose length is set by its second input."""
+
+    spin = mx.fast.metal_kernel(
+        name=name,
+        input_names=["x", "count"],
+        output_names=["y"],
+        source="""
+            uint i = thread_position_in_grid.x;
+            float acc = x[i];
+            uint n = (uint)count[0];
+            for (uint k = 0; k < n; ++k) {
+                acc = acc * 1.0000001f + 0.0000001f * float(k & 7u);
+            }
+            y[i] = acc;
+        """,
+    )
+
+    def fn(x, count):
+        (y,) = spin(inputs=[x, count], grid=(x.size, 1, 1), threadgroup=(64, 1, 1),
+                    output_shapes=[x.shape], output_dtypes=[mx.float32])
+        return [y]
+
+    def make(seed, count=64.0):
+        return [_rand(seed, (4096,)), mx.array([count], dtype=mx.float32)]
+
+    program, _trace, _ir = record(engine, fn, lambda s: make(s), name=name)
+    return program, fn, make
+
+
+def _spin_count(fn, make, seconds: float) -> float:
+    """How many iterations keep the GPU busy for about ``seconds``."""
+
+    import time
+
+    def seconds_for(iterations: float) -> float:
+        best = 1e9
+        for _ in range(2):
+            probe = fn(*make(3, iterations))
+            started = time.perf_counter()
+            mx.eval(*probe)
+            best = min(best, time.perf_counter() - started)
+        return best
+
+    count = 2.0e6
+    taken = seconds_for(count)
+    while taken < 0.1 and count < 1.0e9:
+        count *= 4
+        taken = seconds_for(count)
+    return min(4.0e9, count * (seconds / max(taken, 1e-3)))
+
+
+def test_submit_and_collect_are_a_run_in_two_halves():
+    """The caller can work between the two; the bits are the run's."""
+
+    def fn(a, b):
+        h = mx.tanh(a * b + 0.5)
+        return [h @ h.T, h.sum(axis=0)]
+
+    make = lambda s: [_rand(s, (8, 64)), _rand(s + 50, (8, 64))]
+    engine = _engine()
+    program, _trace, _ir = record(engine, fn, make, name="two_halves")
+    assert engine.collect(1) == (None, "no_flight")
+    for seed in (41, 42, 43):
+        inputs = make(seed)
+        mx.eval(*inputs)
+        expected = fn(*make(seed))
+        mx.eval(*expected)
+        assert engine.submit(program, inputs, extra_refs=0) == ""
+        assert engine.in_flight()
+        # MLX work of the caller's own while the replay is on the GPU.
+        other = mx.tanh(_rand(seed + 7, (32, 32))).sum()
+        mx.eval(other)
+        outputs, reason = engine.wait()
+        assert reason == "" and outputs is not None, reason
+        assert not engine.in_flight()
+        assert [bits(o) for o in outputs] == [bits(e) for e in expected]
+
+    # then_prepare: the callable runs while the replay is in flight.
+    seen = []
+    inputs = make(44)
+    mx.eval(*inputs)
+    expected = fn(*make(44))
+    mx.eval(*expected)
+    outputs = engine.run(program, inputs, then_prepare=lambda: seen.append(engine.in_flight()), extra_refs=0)
+    assert seen == [True], seen
+    assert [bits(o) for o in outputs] == [bits(e) for e in expected]
+
+
+def test_one_replay_is_in_flight_at_a_time():
+    engine = _engine()
+    program, fn, make = _spin_program(engine, "engine_test_spin_turn")
+    long_count = _spin_count(fn, make, 0.4)
+    inputs, other = make(5, long_count), make(6)
+    expected = fn(*make(5, long_count))
+    mx.eval(*inputs, *other, *expected)
+    assert engine.submit(program, inputs, extra_refs=0) == ""
+    outputs, reason = engine.try_run(program, other, extra_refs=0)
+    assert outputs is None and reason == "engine_busy", reason
+    assert engine.submit(program, other, extra_refs=0) == "engine_busy"
+    outputs, reason = engine.wait()
+    assert reason == "" and bits(outputs[0]) == bits(expected[0])
+    outputs, reason = engine.try_run(program, other, extra_refs=0)
+    assert reason == "" and outputs is not None, reason
+
+
+def test_a_slow_replay_is_waited_for_and_is_right():
+    """A replay far past 50 times its usual time is not a failure when the
+    caller waits in slices: it finishes late with the right bits, and the
+    engine was never stuck."""
+
+    engine = _engine()
+    program, fn, make = _spin_program(engine, "engine_test_spin_slow")
+    long_count = _spin_count(fn, make, 0.6)
+    inputs = make(5, long_count)
+    expected = fn(*make(5, long_count))
+    mx.eval(*inputs, *expected)
+    before = engine.counters()["refused"].get("timeout", 0)
+    looks = []
+    outputs, reason = engine.run_patient(
+        program, inputs, extra_refs=0, slice_ms=50, should_stop=lambda: looks.append(1) and False
+    )
+    assert reason == "" and outputs is not None, reason
+    assert len(looks) >= 2, f"the wait looked up {len(looks)} times"
+    assert bits(outputs[0]) == bits(expected[0])
+    assert not engine.stuck()
+    assert engine.counters()["refused"].get("timeout", 0) == before
+
+
+def test_a_replay_that_is_given_up_leaves_the_engine_stuck_until_the_gpu_is_done():
+    import time
+
+    engine = _engine()
+    program, fn, make = _spin_program(engine, "engine_test_spin_given_up")
+    long_count = _spin_count(fn, make, 0.8)
+    inputs, again = make(5, long_count), make(6)
+    mx.eval(*inputs, *again)
+    stop = {"now": False}
+    assert engine.submit(program, inputs, extra_refs=0) == ""
+    try:
+        stop["now"] = True
+        engine.wait(slice_ms=50, should_stop=lambda: stop["now"])
+        raise AssertionError("the wait returned")
+    except runtime.EngineError as error:
+        assert "failed:timeout" in str(error) and "stopped" in str(error), error
+    assert not engine.in_flight()
+    assert engine.stuck(), "not stuck after giving up"
+    outputs, reason = engine.try_run(program, again, extra_refs=0)
+    assert outputs is None and reason == "engine_stuck", reason
+    del again, inputs
+    deadline = time.perf_counter() + 20.0
+    while engine.stuck() and time.perf_counter() < deadline:
+        time.sleep(0.05)
+    assert not engine.stuck(), "still stuck after 20 s"
+    fresh = make(7)
+    mx.eval(*fresh)
+    expected = fn(*make(7))
+    mx.eval(*expected)
+    outputs, reason = engine.try_run(program, fresh, extra_refs=0)
+    assert reason == "" and bits(outputs[0]) == bits(expected[0])
+
+
+def test_the_lost_replay_switch_reports_a_finished_replay_as_lost():
+    """MTPLX_NATIVE_ENGINE_TEST_LOSE_REPLAY: the test aid for the path a lost
+    replay takes above the engine.  Driven here through its two fields."""
+
+    def fn(a, b):
+        return [mx.tanh(a * b + 0.5).sum(axis=0)]
+
+    make = lambda s: [_rand(s, (8, 64)), _rand(s + 50, (8, 64))]
+    engine = _engine()
+    program, _trace, _ir = record(engine, fn, make, name="lost_on_purpose")
+    inputs = make(61)
+    mx.eval(*inputs)
+    engine._lose_at, engine._finished, engine._lose_code = 1, 0, "command_buffer"
+    try:
+        engine.try_run(program, inputs, extra_refs=0)
+        raise AssertionError("the replay was not reported lost")
+    except runtime.ReplayLost as lost:
+        assert lost.code == "command_buffer", lost.code
+        assert lost.wrote_inputs is bool(program.clobbered_inputs)
+        assert isinstance(lost, runtime.EngineError)
+    finally:
+        engine._lose_at = 0
+    again = make(62)
+    expected = fn(*make(62))
+    mx.eval(*again, *expected)
+    outputs, reason = engine.run_patient(program, again, extra_refs=0)
+    assert reason == "" and bits(outputs[0]) == bits(expected[0])
+
+
 def test_a_view_input_and_its_layout_keeping_clone():
     """A program recorded on a strided view of a longer buffer serves another
     such view and a clone that keeps the layout, and declines a plain copy."""

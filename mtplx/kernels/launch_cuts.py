@@ -10,19 +10,26 @@ replays whatever the graph launches) get the same cut from the same code.
 
 Each cut has a name, an exactness class and a probe:
 
-* class ``A``: every output bit equals the graph before the cut.  On by
-  default.  Its probe runs once on this GPU, on first use, and compares bits
-  against the stock path; a difference or a build failure turns the cut off for
-  the process with one printed line, and the stock path serves.
+* class ``A``: every output bit equals the graph before the cut.  Its probe
+  runs once on this GPU, on first use, and compares bits against the stock
+  path; a difference or a build failure turns the cut off for the process with
+  one printed line, and the stock path serves.
 * class ``C``: float32 summation order or contraction may differ.  Off unless
   named in the switch.
 
+A new cut is off until it is named.  Registering a class A cut does not turn
+it on: only the names in ``DEFAULT_ON`` are on with the switch unset, and a
+name enters that set by an edit of this file, after the cut's own proofs and
+the model-graph tests are green with it named and after it has given the same
+output as the tree without it on a real pack at a fixed seed.
+
 The switch is ``MTPLX_QWEN4_LAUNCH_CUTS``, a comma list:
 
-    unset or ``a``   every class A cut (the default)
-    ``0``            none: the graph is the shipped one
-    ``name``         also that cut (how a class C cut is turned on)
-    ``-name``        without that cut
+    unset or ``a``       the default set (``DEFAULT_ON``)
+    ``0``                none: the graph is the shipped one
+    ``name``, ``+name``  that cut too (a new class A cut, or a class C cut);
+                         write ``a,+name`` to keep the default set beside it
+    ``-name``            without that cut
 
 ``report()`` is the receipt: per cut its class, whether it was asked for, the
 probe's verdict, how many times it was built into a graph and how many times
@@ -45,10 +52,25 @@ _VERDICT: dict[str, str | None] = {}  # name -> "" (passed) or the reason it is 
 _ENGAGED: dict[str, int] = {}
 _DECLINED: dict[str, dict[str, int]] = {}
 _ANNOUNCED: set[str] = set()
+#: The class A cuts that are on with the switch unset.  Every other cut is
+#: served only when the switch names it.
+DEFAULT_ON = frozenset(
+    {
+        "gdn_qkv_view",
+        "moe_shared",
+        "qsa_epilogue",
+        "qsa_idx_f32",
+        "qsa_pooled_inplace",
+        "qsa_q_heads",
+    }
+)
 
 
 def register(name: str, klass: str, what: str, probe: Callable[[], str | None]) -> None:
-    """Declare a cut.  ``probe`` returns None when the cut is proven here, or why not."""
+    """Declare a cut.  ``probe`` returns None when the cut is proven here, or why not.
+
+    Declaring a cut does not turn it on: see ``DEFAULT_ON``.
+    """
 
     if klass not in ("A", "C"):
         raise ValueError(f"launch cut {name}: class must be A or C, got {klass!r}")
@@ -64,9 +86,9 @@ def requested(name: str) -> bool:
     tokens = [token.strip() for token in raw.split(",") if token.strip()]
     if any(token in _OFF for token in tokens):
         return False
-    on = klass == "A" and ("a" in tokens or not tokens)
+    on = klass == "A" and name in DEFAULT_ON and ("a" in tokens or not tokens)
     for token in tokens:
-        if token == name:
+        if token in (name, "+" + name):
             on = True
         elif token == "-" + name:
             on = False
@@ -140,6 +162,7 @@ def report() -> dict[str, dict]:
         verdict = _VERDICT.get(name)
         out[name] = {
             "class": klass,
+            "default": klass == "A" and name in DEFAULT_ON,
             "what": what,
             "requested": requested(name),
             "proven": None if verdict is None else verdict == "",
@@ -160,6 +183,8 @@ HOMES = (
     "mtplx.kernels.qsa_pooled_row",
     "mtplx.kernels.qsa_rows_attend",
     "mtplx.kernels.qsa_block_topk",
+    "mtplx.kernels.hc_verify_read",
+    "mtplx.kernels.qsa_verify_select",
 )
 
 

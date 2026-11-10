@@ -10,7 +10,9 @@
 
 #import "engine.h"
 
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -108,6 +110,13 @@ struct RunStats {
   uint64_t wait_ns = 0;  // blocked on completion
   uint64_t prepare_ns = 0;  // drain, table, output buffers, seeds
   uint64_t outputs_ns = 0;  // building the output arrays
+  // Where the wait goes besides the GPU's own time (one command buffer, or
+  // the first and last of a split run): from the commit to the GPU starting,
+  // from the GPU ending to Metal calling the completion handler, and from
+  // the handler to this thread running again.
+  uint64_t start_ns = 0;
+  uint64_t notify_ns = 0;
+  uint64_t wake_ns = 0;
   uint64_t binds = 0;  // buffer bindings actually sent
   uint64_t binds_skipped = 0;  // bindings already in place
   uint64_t passes = 0;  // compute passes encoded
@@ -130,7 +139,7 @@ struct StepTime {
 
 class Engine;
 
-class Program {
+class Program : public std::enable_shared_from_this<Program> {
  public:
   ~Program();
 
@@ -170,6 +179,10 @@ class Program {
   uint64_t runs = 0;
   bool settle_was_futile = false;
   uint64_t best_gpu_ns = 0;  // shortest GPU time of a completed run (0: none yet)
+  // How long a replay of this program takes from its commit to Metal's
+  // completion handler, smoothed: when the calling thread stops sleeping and
+  // starts watching (Engine::set_spin_lead_us).
+  uint64_t wait_ema_ns = 0;
   Engine* engine = nullptr;
 };
 
@@ -199,6 +212,10 @@ struct RunOptions {
   bool null_encoder = false;
   bool profile = false;  // one command buffer per launch, GPU time per step
   bool skip_drain = false;  // tests only: do not wait for MLX's work first
+  // Encode the launches before waiting for MLX's own queue to empty, and
+  // commit after: the encoding then runs under whatever MLX still has on the
+  // GPU instead of after it.  The legality check is the same, in two halves.
+  bool encode_early = false;
   int split = 0;  // commit every N launches (0: one command buffer)
   // Diagnosis.  fill (0..255): working memory and fresh outputs start as this
   // byte, so bytes the program never writes are the same in two runs (or
@@ -241,7 +258,8 @@ class Engine {
       Program& program,
       const std::vector<const mx::array*>& inputs,
       bool settle = true,
-      bool drain = true);
+      bool drain = true,
+      bool holders = true);
 
   // Waits until each array's data has a single holder, at most `timeout_us`.
   static bool settle(const std::vector<const mx::array*>& arrays, uint64_t timeout_us);
@@ -254,6 +272,24 @@ class Engine {
       const std::vector<const mx::array*>& inputs,
       std::vector<mx::array>* outputs,
       const RunOptions& options);
+
+  // The same replay in two calls, so the caller can work while the GPU does.
+  // `submit` returns once the launches are committed: "" (in flight), or a
+  // reason exactly as `run` gives one.  `collect` waits at most `timeout_ns`:
+  // "" (finished, outputs appended), "pending" (not finished: nothing has
+  // been touched, call again or `give_up`), "failed:..." or "no_flight".
+  // One replay is in flight at a time; `run` and `submit` answer
+  // "engine_busy" meanwhile.  `give_up` treats the replay as one that passed
+  // its bound (the engine is stuck until the GPU has let go of it).
+  std::string submit(
+      std::shared_ptr<Program> program,
+      const std::vector<const mx::array*>& inputs,
+      const RunOptions& options);
+  std::string collect(std::vector<mx::array>* outputs, uint64_t timeout_ns);
+  void give_up();
+  bool in_flight() const {
+    return flight_.active;
+  }
 
   void synchronize();
 
@@ -287,6 +323,15 @@ class Engine {
   // buffers are still being written.
   void set_wait_floor_ms(uint64_t ms) {
     wait_floor_ns_ = ms * 1'000'000ull;
+  }
+  // 0 (the default): the calling thread sleeps until Metal's completion
+  // handler wakes it.  N > 0: it sleeps until N microseconds before the
+  // replay is due (by the program's own smoothed time) and then watches for
+  // the handler's mark without sleeping, at most N microseconds past the due
+  // time, so the wake-up of a sleeping thread is not waited for.  Costs up
+  // to about 2 N microseconds of one core per replay.
+  void set_spin_lead_us(uint64_t us) {
+    spin_lead_ns_ = us * 1'000ull;
   }
   // True while the GPU still holds an abandoned replay (asks the command
   // buffer each time, so it turns false by itself).
@@ -343,18 +388,63 @@ class Engine {
       size_t* fence_index,
       RunStats* stats);
 
+  // A replay that has been committed and not collected yet.
+  struct Flight {
+    std::shared_ptr<Program> program;
+    id<MTLCommandBuffer> first = nil;
+    id<MTLCommandBuffer> last = nil;
+    NSMutableArray<id<MTLCommandBuffer>>* all = nil;  // split runs only
+    dispatch_semaphore_t done = nil;
+    // Stamped by the completion handler (which may outlive this struct).
+    std::shared_ptr<std::atomic<uint64_t>> handled;
+    RunStats stats;
+    uint64_t first_committed_at = 0;
+    uint64_t committed_at = 0;
+    uint64_t woke_at = 0;
+    uint64_t bound = 0;
+    bool active = false;
+  };
+
+  // The parts of a run.  bind_run: the legality check and the buffer table
+  // ("" or a reason; "failed:prepare" needs release_run).  commit_run: every
+  // launch encoded and committed.  flight_verdict: "" or the command
+  // buffer's error, with the GPU time.  build_outputs, release_run,
+  // account_run: the arrays, the clean-up, the counters.
+  std::string bind_run(
+      Program& program,
+      const std::vector<const mx::array*>& inputs,
+      const RunOptions& options);
+  void commit_run(Program& program, const RunOptions& options, Flight* flight, RunStats* stats);
+  std::string flight_verdict(const Flight& flight, RunStats* stats);
+  std::string build_outputs(Program& program, std::vector<mx::array>* outputs);
+  void release_run(Program& program);
+  void account_run(Program& program, const RunStats& stats, const std::string& failure);
+  // True when the replay in flight (if any) has finished on the GPU.
+  bool flight_left_gpu(uint64_t timeout_ns);
+  // encode_early: the drain, the second half of the legality check, the commit.
+  std::string finish_early(Program& program, Flight* flight);
+  std::string settle_run(Program& program);
+  std::string sole_holder(Program& program, const mx::array& first, bool settle_inputs);
+  // Waits for a committed replay: true when it completed within `timeout_ns`.
+  bool wait_flight(Flight& flight, const Program& program, uint64_t timeout_ns);
+
   // Commits `buffer` and sleeps until it completes or `bound_ns` passes.
   bool commit_and_wait(id<MTLCommandBuffer> buffer, uint64_t bound_ns);
   uint64_t wait_bound(const Program& program) const;
-  void abandon(id<MTLCommandBuffer> buffer);
+  void abandon(id<MTLCommandBuffer> buffer, Program& program);
   bool recovered();
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
   uint64_t wait_floor_ns_ = 2'000'000'000ull;
+  uint64_t spin_lead_ns_ = 0;
+  Flight flight_;
   bool stuck_ = false;
   id<MTLCommandBuffer> stuck_buffer_ = nil;
   std::vector<mx::array> parked_held_;
+  // The abandoned replay's program: its own buffers and kernels are in use
+  // on the GPU until the command buffer has left it.
+  std::vector<std::shared_ptr<Program>> parked_programs_;
   std::vector<mx::allocator::Buffer> parked_fresh_;
   std::mutex mutex_;
   std::vector<mx::array> pins_;

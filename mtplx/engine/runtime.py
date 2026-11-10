@@ -222,8 +222,17 @@ DISPATCH = {"concurrent": 0, "serial": 1, "hybrid": 2}
 #   named       barriers that name the buffers they protect
 #   passes      no barrier calls: a new pass wherever a barrier would be needed
 BARRIERS = {"recorded": 0, "minimal": 1, "named": 2, "passes": 4}
-DEFAULT_DISPATCH = "concurrent"
-DEFAULT_BARRIERS = "recorded"
+# The defaults since 10 November 2026 08:25: hybrid passes, recomputed
+# barriers and a commit every 256 launches, measured together on the real
+# pack through the server (the lead's window `wd`, rows/wd-1110-0811: engine
+# wall 23.1 ms a verify forward against 24.2 for concurrent + recorded + one
+# command buffer, the GPU's own time equal, the same text).  They were
+# measured as a set, so they are the default as a set; each switch still
+# turns its part back: MTPLX_NATIVE_ENGINE_DISPATCH=concurrent,
+# MTPLX_NATIVE_ENGINE_BARRIERS=recorded, MTPLX_NATIVE_ENGINE_SPLIT=0.
+DEFAULT_DISPATCH = "hybrid"
+DEFAULT_BARRIERS = "minimal"
+DEFAULT_SPLIT = 256
 
 
 class RunRefused(RuntimeError):
@@ -235,7 +244,48 @@ class RunRefused(RuntimeError):
 
 
 class EngineError(RuntimeError):
-    """A replay was committed and failed on the GPU."""
+    """The engine failed in a way that is not a plain decline."""
+
+
+class ReplayLost(EngineError):
+    """A replay was committed and gave no outputs.
+
+    The arrays the program writes in place (``Program.clobbered_inputs``) are
+    of unknown content, and after a timeout they can still change until
+    ``Engine.stuck()`` is false.  Every other input is untouched.  A caller
+    that handed over live state cannot take the MLX path on it: the request
+    fails and that state is dropped.  A caller that handed over private
+    copies (a first-use check, shadow mode) loses nothing.
+
+    ``code`` is one of:
+      ``timeout``         the wait passed its bound or its hard limit, or the
+                          request was stopped while the replay was in flight
+      ``command_buffer``  Metal ended a command buffer in an error status
+      ``outputs``         the GPU finished and the output arrays could not be
+                          built
+    ``wrote_inputs`` is False for a program that writes into none of its
+    inputs: then nothing the caller holds was touched.
+    """
+
+    def __init__(self, reason: str, *, wrote_inputs: bool = True) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.code = reason.split(":", 2)[1].strip() if reason.startswith("failed:") else "unknown"
+        self.wrote_inputs = bool(wrote_inputs)
+
+
+def _failure(reason: str, program: "Program | None" = None) -> tuple[str, "ReplayLost | None"]:
+    """A native reason sorted into its class: ``(decline, None)`` when nothing
+    was written, ``("", ReplayLost)`` when the replay was committed."""
+
+    if not reason.startswith("failed:"):
+        return str(reason), None
+    if reason.startswith("failed:prepare"):
+        # The buffer table could not be made (an allocation): nothing was
+        # committed and no input was touched.
+        return "prepare_failed", None
+    wrote = True if program is None else bool(getattr(program, "clobbered_inputs", True))
+    return "", ReplayLost(reason, wrote_inputs=wrote)
 
 
 class Trace:
@@ -329,12 +379,42 @@ class Engine:
         # Inline constants are bound from one buffer written at seal.  Setting
         # this sends them as bytes on every launch instead, as MLX does.
         self.copy_inline = os.environ.get("MTPLX_NATIVE_ENGINE_COPY_INLINE", "").strip() == "1"
+        # Encode a replay's launches before MLX's own queue is empty and
+        # commit them after (the watched run only: `submit`).  Off until the
+        # lead has a row for it.
+        self.encode_early = os.environ.get("MTPLX_NATIVE_ENGINE_ENCODE_EARLY", "").strip() == "1"
+        # The wait for a replay: 0 sleeps until Metal's completion handler
+        # wakes this thread; N microseconds makes it watch for the handler
+        # from N microseconds before the replay is due (see set_spin_lead_us
+        # in the module).  Off until the lead has a row for it.
+        try:
+            self.spin_us = max(0, int(os.environ.get("MTPLX_NATIVE_ENGINE_SPIN_US", "0") or 0))
+        except ValueError:
+            self.spin_us = 0
+        if self.spin_us and hasattr(self._native, "set_spin_lead_us"):
+            self._native.set_spin_lead_us(self.spin_us)
+        # Test aid, off unless set: "N" makes the Nth replay of the process
+        # that finished be reported as lost ("N:timeout" picks the code), so
+        # the path a lost replay takes above the engine (a refused key, a
+        # failed request, a dropped session) can be driven through the
+        # product loop.  The replay itself ran and wrote its inputs.
+        self._lose_at, self._lose_code, self._finished = 0, "command_buffer", 0
+        raw_lose = os.environ.get("MTPLX_NATIVE_ENGINE_TEST_LOSE_REPLAY", "").strip()
+        if raw_lose:
+            count, _, code = raw_lose.partition(":")
+            try:
+                self._lose_at = max(0, int(count))
+            except ValueError:
+                self._lose_at = 0
+            if code in {"timeout", "command_buffer", "outputs"}:
+                self._lose_code = code
         # Streaming commit: commit every N launches while the rest is still
         # being encoded, so the GPU starts sooner (0: one command buffer).
+        raw_split = os.environ.get("MTPLX_NATIVE_ENGINE_SPLIT", "").strip()
         try:
-            self.split = max(0, int(os.environ.get("MTPLX_NATIVE_ENGINE_SPLIT", "0") or 0))
+            self.split = max(0, int(raw_split)) if raw_split else DEFAULT_SPLIT
         except ValueError:
-            self.split = 0
+            self.split = DEFAULT_SPLIT
 
     def info(self) -> dict:
         info = dict(self._native.info())
@@ -345,6 +425,8 @@ class Engine:
         info["barriers"] = self.barriers
         info["min_run"] = self.min_run
         info["split"] = self.split
+        info["spin_us"] = self.spin_us
+        info["encode_early"] = self.encode_early
         return info
 
     # ------------------------------------------------------------ recording
@@ -498,7 +580,7 @@ class Engine:
         """Replay if legal.  Returns ``(outputs, "")`` or ``(None, reason)``.
 
         A reason means nothing was touched and the caller takes the MLX path.
-        A replay that was committed and then failed raises ``EngineError``.
+        A replay that was committed and then failed raises ``ReplayLost``.
 
         ``inputs`` must be a list.  Each input the program writes into
         (``program.clobbered_inputs``) may be referenced by that list and by at
@@ -522,10 +604,21 @@ class Engine:
             self.copy_inline,
         )
         if reason:
-            if reason.startswith("failed:"):
-                raise EngineError(reason)
-            return None, str(reason)
+            decline, lost = _failure(reason, program)
+            if lost is not None:
+                raise lost
+            return None, decline
+        self._maybe_lose(program)
         return outputs, ""
+
+    def _maybe_lose(self, program: Program | None) -> None:
+        """The test switch ``MTPLX_NATIVE_ENGINE_TEST_LOSE_REPLAY`` (see __init__)."""
+
+        if not self._lose_at:
+            return
+        self._finished += 1
+        if self._finished == self._lose_at:
+            raise _failure(f"failed:{self._lose_code}: lost on purpose (test switch)", program)[1]
 
     def run(
         self,
@@ -536,13 +629,156 @@ class Engine:
         profile: bool = False,
         extra_refs: int = 1,
     ) -> list:
-        """Replay.  Blocks until the GPU is done; the interpreter lock is released."""
+        """Replay.  Blocks until the GPU is done; the interpreter lock is released.
 
-        del then_prepare  # not built yet: accepted so callers need no change later
-        outputs, reason = self.try_run(program, inputs, profile=profile, extra_refs=extra_refs)
+        ``then_prepare`` is a callable that runs on this thread while the GPU
+        works (the next round's host preparation, say): the launches are
+        committed, it is called, and then the replay is collected.  It must
+        not touch the inputs the program writes into.
+        """
+
+        if then_prepare is None or profile:
+            outputs, reason = self.try_run(program, inputs, profile=profile, extra_refs=extra_refs)
+            if outputs is None:
+                raise RunRefused(reason)
+            return outputs
+        outputs, reason = self.run_patient(
+            program, inputs, extra_refs=extra_refs, then_prepare=then_prepare
+        )
         if outputs is None:
             raise RunRefused(reason)
         return outputs
+
+    # A replay in two halves, so the caller can work while the GPU does.
+
+    def submit(self, program: Program, inputs: list, *, extra_refs: int = 1) -> str:
+        """Commit the program's launches and return.  ``""``: in flight.
+
+        Any other answer is a reason as from ``try_run``: nothing was touched
+        and the caller takes the MLX path.  While a replay is in flight the
+        inputs it writes into belong to it, and every other ``run`` or
+        ``submit`` answers ``engine_busy``.
+        """
+
+        options = [
+            program.native,
+            inputs,
+            self.split,
+            extra_refs,
+            DISPATCH[self.dispatch],
+            BARRIERS[self.barriers],
+            self.min_run,
+        ]
+        if self.encode_early:
+            # Only a module that has the option is given it (0.6.1 on).
+            options.append(True)
+        reason = self._native.submit(*options)
+        decline, lost = _failure(reason, program)
+        if lost is not None:
+            raise lost
+        if not decline:
+            self._flight_program = program
+        return decline
+
+    def collect(self, timeout_ms: int) -> tuple[list | None, str]:
+        """Wait at most ``timeout_ms`` for the replay in flight.
+
+        ``(outputs, "")`` when it has finished; ``(None, "pending")`` when it
+        has not (nothing was touched: call again, or ``give_up``);
+        ``(None, "no_flight")``.  A replay that ended in error raises
+        ``ReplayLost``.
+        """
+
+        reason, outputs = self._native.collect(max(0, int(timeout_ms)))
+        if reason == "pending":
+            return None, "pending"
+        program, self._flight_program = getattr(self, "_flight_program", None), None
+        if reason:
+            decline, lost = _failure(reason, program)
+            if lost is not None:
+                raise lost
+            return None, decline
+        self._maybe_lose(program)
+        return outputs, ""
+
+    def give_up(self) -> None:
+        """Stop waiting for the replay in flight, as if it had passed its bound.
+
+        The engine answers ``engine_stuck`` until the GPU has let go of it,
+        and the inputs it writes into stay indeterminate until then.
+        """
+
+        self._native.give_up()
+
+    def in_flight(self) -> bool:
+        return bool(self._native.in_flight())
+
+    def wait(
+        self,
+        *,
+        slice_ms: int = 250,
+        limit_ms: int | None = 30_000,
+        should_stop: Any = None,
+    ) -> tuple[list | None, str]:
+        """Collect the replay in flight, looking up every ``slice_ms``.
+
+        A replay that is slow (another process holding the GPU) is waited for:
+        it is the same work the MLX path would be waiting for.  The wait ends
+        early only when ``should_stop()`` says so (a cancelled request) or
+        ``limit_ms`` passes (None: no limit); the replay is then given up and
+        ``ReplayLost("failed:timeout: ...")`` raised, with the engine stuck
+        until the GPU has let go.
+        """
+
+        waited = 0
+        while True:
+            outputs, reason = self.collect(slice_ms)
+            if reason != "pending":
+                return outputs, reason
+            waited += slice_ms
+            stopped = bool(should_stop()) if should_stop is not None else False
+            if stopped or (limit_ms is not None and waited >= limit_ms):
+                program, self._flight_program = getattr(self, "_flight_program", None), None
+                self.give_up()
+                why = "the request was stopped" if stopped else f"no completion within {waited} ms"
+                raise _failure(f"failed:timeout: {why}", program)[1]
+
+    def run_patient(
+        self,
+        program: Program,
+        inputs: list,
+        *,
+        extra_refs: int = 1,
+        slice_ms: int = 250,
+        limit_ms: int | None = 30_000,
+        should_stop: Any = None,
+        then_prepare: Any = None,
+    ) -> tuple[list | None, str]:
+        """``try_run`` whose wait can be watched: ``(outputs, "")`` or ``(None, reason)``.
+
+        Unlike ``try_run`` it does not give a slow replay up at 50 times the
+        program's GPU time: see ``wait``.  ``then_prepare``, when given, is
+        called once the launches are committed and before the wait: host work
+        of the caller's that fits under the GPU's time.  It is not called when
+        the replay is declined (the caller then does that work its own way).
+        """
+
+        if not hasattr(self._native, "submit"):  # a module older than 0.6.0
+            outputs, reason = self.try_run(program, inputs, extra_refs=extra_refs)
+            if outputs is not None and then_prepare is not None:
+                then_prepare()
+            return outputs, reason
+        reason = self.submit(program, inputs, extra_refs=extra_refs)
+        if reason:
+            return None, reason
+        if then_prepare is None:
+            return self.wait(slice_ms=slice_ms, limit_ms=limit_ms, should_stop=should_stop)
+        try:
+            then_prepare()
+        finally:
+            # Whatever the callable did, the replay in flight is collected.
+            result = self.wait(slice_ms=slice_ms, limit_ms=limit_ms, should_stop=should_stop)
+        return result
 
     def null_run(self, program: Program, inputs: list, *, extra_refs: int = 1) -> dict:
         """Encode the program into an encoder that ignores every call.

@@ -390,10 +390,15 @@ def run_isolated(
         "--work", str(work), "--engine", engine, "--executor", executor,
         "--phase", str(phase), "--out", str(out),
     ]
-    # The scenarios' turns are short: record on a key's second call (the
-    # product waits longer), unless the caller says otherwise.
+    # The scenarios' turns are short: record on a key's second call and from
+    # an answer's first token (the product waits longer), unless the caller
+    # says otherwise. The tiny pack is not the Flash-Next head geometry, so the
+    # dense bank's bucket comes from the switch: on with the engine, and the
+    # engine-off arm is 2.12.3's exact bank.
     for key, value in {
-        "MTPLX_NATIVE_ENGINE_WARM_CALLS": "1", "MTPLX_NATIVE_ENGINE_QUIET_TOKENS": "0", **(env or {})
+        "MTPLX_NATIVE_ENGINE_WARM_CALLS": "1", "MTPLX_NATIVE_ENGINE_QUIET_TOKENS": "0",
+        "MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET": "0" if engine == "0" else "1024",
+        **(env or {}),
     }.items():
         command += ["--env", f"{key}={value}"]
     cwd = work / "cwd"

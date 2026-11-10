@@ -53,12 +53,27 @@ shipped chain, and compares every bit; a mismatch or a compile failure turns
 that instantiation off for the process, printed once and counted, and the
 shipped path serves.
 
-Where it runs: tensor-unit GPUs only (``nax_detect.nax_available()``; the M1
-to M4 rehearsal switch keeps the shipped path, which there is MLX's own
-kernel), affine weights of 4 or 8 bits in groups of 32, 64 or 128, bf16 or
-fp16 rows, K and N multiples of 64, and calls of at least
-:func:`min_rows` routed rows.  It never looks at what a row holds, so text
-rows, image rows and a short last chunk take the same path.
+Where it runs: affine weights of 4 or 8 bits in groups of 32, 64 or 128, bf16
+or fp16 rows, K and N multiples of 64, and calls of at least :func:`min_rows`
+routed rows.  It never looks at what a row holds, so text rows, image rows
+and a short last chunk take the same path.
+
+**Without tensor units (M1 to M4)** the same idea runs on MLX's simdgroup
+matrix templates (``_SIMD_SOURCE``).  There the shipped path is MLX's own
+sorted gather, which works in tiles of 16 rows by 32 columns: every 16 rows
+dequantize their expert's weight tile again, a tile that holds rows of two
+experts runs its whole K loop once for each, and the token rows are first
+copied in sorted order (210 MB at a 4,096-row chunk).  Here a tile is one
+expert's rows, 64 to 128 of them, against one dequantized 64-row weight tile,
+with 32 by 32 outputs a simdgroup (16 multiply-accumulates per operand load
+where the 16 by 16 tile has four), and the token rows are read in place
+through the row map.  The arithmetic is MLX's for that path: its block
+multiply-accumulate over 8-wide K fragments in ascending order into float32,
+one rounding at the end; for gate/up the lane that holds a gate value holds
+its up value, and the same epilogue as on tensor units applies MLX's own
+``Sigmoid`` and ``Multiply`` functors, so the full-width gate/up output
+(105 MB at a 4,096-row chunk) is never written there either.  Proven per
+process the same way.
 
 Switches (both off unless set; with both unset this module does nothing):
 
@@ -509,6 +524,279 @@ _SOURCE = r"""
 """
 
 
+# The same tiles without tensor units.  Template constants: T, GS, BITS, KD,
+# ND, OUTC, ED, MAPPED as above; RG (row groups of 32 rows a threadgroup
+# holds: its tile is 32 * RG rows), WN (simdgroups across the staged weight
+# rows: 32 * WN of them) and LT (the threads that dequantize).  A K block is
+# 32 values: every thread copies its share of the tile's token rows into
+# threadgroup memory (neighbouring values of one row, through the row map),
+# the loading threads dequantize the weight block beside it, and each
+# simdgroup multiplies its 32 rows by its 32 columns with MLX's block
+# multiply-accumulate.  PAIR (gate/up with the activation): the staged rows
+# are 16 * WN gate rows and the matching up rows; a simdgroup's column
+# fragments interleave across the staged rows, so its fragment j holds gate
+# columns and fragment j + TN / 2 the up values of the same outputs, and the
+# lane that holds a gate value holds its up value.
+_SIMD_SOURCE = r"""
+    constexpr int BN = 32 * WN;
+    constexpr int BK = 32;
+    constexpr int SM = 32;
+    constexpr int BM = SM * RG;
+    constexpr int PACK = get_pack_factor<BITS, 8>();
+    constexpr int PACK_BYTES = get_bytes_per_pack<BITS>();
+    constexpr int BK_PAD = BK + 16 / sizeof(T);
+    constexpr int ROW_BYTES = KD * PACK_BYTES / PACK;
+    constexpr int ROW_GROUPS = KD / GS;
+    constexpr int K_IT = KD / BK;
+    constexpr int THREADS = RG * WN * 32;
+    constexpr int BKB = BK * PACK_BYTES / PACK;
+    constexpr int PER = BN * BKB / LT;
+    constexpr int GB = GS * PACK_BYTES / PACK;
+    constexpr int CH0 = PER < GB ? PER : GB;
+    constexpr int CH = CH0 < BKB ? CH0 : BKB;
+    constexpr int NCH = PER / CH;
+    constexpr int CH_VALUES = CH * PACK / PACK_BYTES;
+    constexpr int XV = BM * BK / THREADS;
+
+    using mma_t = BlockMMA<T, T, SM, BN, BK, 1, WN, false, true, BK_PAD, BK_PAD>;
+
+    threadgroup T x_tile[BM * BK_PAD];
+    threadgroup T w_tile[BN * BK_PAD];
+
+    const int ct = int(threadgroup_position_in_grid.x);
+    const int tile = int(threadgroup_position_in_grid.y);
+    if (tile >= tile_start[ED]) {
+        return;
+    }
+    // The one expert whose rows this tile holds: the last expert whose first
+    // tile is at or before it.
+    int lo = 0;
+    int hi = ED - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (tile_start[mid] <= tile) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    const int expert = lo;
+    const int row0 = row_start[expert] + (tile - tile_start[expert]) * BM;
+    const int tile_rows = min(BM, row_start[expert + 1] - row0);
+
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int lane = int(thread_index_in_simdgroup);
+    const int rg = sg / WN;
+    const int cg = sg % WN;
+    const short rows = short(clamp(tile_rows - rg * SM, 0, SM));
+    const int slot = sg * 32 + lane;
+
+    // What this thread dequantizes in every K block (MLX's dequantize, one
+    // scale and bias per chunk; a chunk lies in one row and one group).
+    const bool loads = slot < LT;
+    const device uint8_t* ld_src[NCH];
+    const device T* ld_scale[NCH];
+    const device T* ld_bias[NCH];
+    int ld_value[NCH];
+    int ld_dst[NCH];
+    for (short c = 0; c < NCH; c++) {
+        const int f = (loads ? slot : 0) * PER + int(c) * CH;
+        const int r = f / BKB;
+        const int b = f % BKB;
+        size_t w_row = size_t(expert) * ND + size_t(ct) * BN + size_t(r);
+        if constexpr (PAIR) {
+            const size_t col = size_t(ct) * (BN / 2) + size_t(r % (BN / 2));
+            w_row = size_t(expert) * ND + (r >= BN / 2 ? size_t(ND / 2) : size_t(0)) + col;
+        }
+        ld_src[c] = (const device uint8_t*)w + w_row * ROW_BYTES + b;
+        ld_scale[c] = scales + w_row * ROW_GROUPS;
+        ld_bias[c] = biases + w_row * ROW_GROUPS;
+        ld_value[c] = b * PACK / PACK_BYTES;
+        ld_dst[c] = r * BK_PAD + ld_value[c];
+    }
+
+    // And the token values it stages: XV neighbouring values of one row of
+    // the tile, read where the token lives.  Rows past the tile are zero.
+    const int xr = (slot * XV) / BK;
+    const int xk = (slot * XV) % BK;
+    const bool x_live = xr < tile_rows;
+    int source = 0;
+    if (x_live) {
+        if constexpr (MAPPED) {
+            source = int(row_map[row0 + xr]);
+        } else {
+            source = row0 + xr;
+        }
+    }
+    const device T* x_src = x + size_t(source) * KD + xk;
+    threadgroup T* x_dst = x_tile + xr * BK_PAD + xk;
+
+    const ushort mma_group = ushort(cg);
+    const ushort mma_lane = ushort(lane);
+    mma_t mma_op(mma_group, mma_lane);
+
+    for (int k = 0; k < K_IT; k++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (short v = 0; v < XV; v++) {
+            x_dst[v] = x_live ? x_src[k * BK + v] : T(0);
+        }
+        if (loads) {
+            for (short c = 0; c < NCH; c++) {
+                const int group = (k * BK + ld_value[c]) / GS;
+                dequantize<T, CH_VALUES, BITS>(
+                    ld_src[c] + size_t(k) * BKB, ld_scale[c][group], ld_bias[c][group], w_tile + ld_dst[c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Ascending 8-wide K fragments into float32: the order of MLX's own
+        // products on this path.  A row group with no rows of the tile waits.
+        if (rows > 0) {
+            mma_op.mma(x_tile + rg * SM * BK_PAD, w_tile);
+        }
+    }
+
+    if (rows > 0) {
+        if constexpr (PAIR) {
+            // Each value rounded to T as the gather's own store rounds it,
+            // then silu(gate) * up with MLX's functors, a rounding after each
+            // op as the stock chain makes.
+            device T* out = y + size_t(row0 + rg * SM) * OUTC + size_t(ct) * (BN / 2);
+            constexpr short TMS = SM / 8;
+            constexpr short TNS = BN / (8 * WN);
+            for (short i = 0; i < TMS; i++) {
+                const short row = mma_op.sm + i * 8;
+                if (row >= rows) {
+                    continue;
+                }
+                for (short j = 0; j < TNS / 2; j++) {
+                    for (short e = 0; e < 2; e++) {
+                        const T gate = static_cast<T>(mma_op.Ctile.frag_at(i, j)[e]);
+                        const T up = static_cast<T>(mma_op.Ctile.frag_at(i, j + TNS / 2)[e]);
+                        const T act = Multiply()(gate, Sigmoid()(gate));
+                        out[size_t(row) * OUTC + size_t(mma_op.sn + j * 8 * WN + e)] = Multiply()(act, up);
+                    }
+                }
+            }
+        } else {
+            device T* out = y + size_t(row0 + rg * SM) * OUTC + size_t(ct) * BN;
+            if (rows == SM) {
+                mma_op.store_result(out, OUTC);
+            } else {
+                mma_op.store_result_safe(out, OUTC, short2(BN, rows));
+            }
+        }
+    }
+"""
+
+_SIMD_HEADERS = (
+    "mlx/backend/metal/kernels/steel/gemm/gemm.h",
+    "mlx/backend/metal/kernels/quantized_utils.h",
+    "mlx/backend/metal/kernels/quantized.h",
+)
+_SIMD_WN = 2
+
+
+@lru_cache(maxsize=1)
+def _simd_headers() -> str | None:
+    """The installed MLX's simdgroup-matrix product templates and quantized
+    helpers as one header string (read at first use; None when this install
+    ships no kernel headers)."""
+
+    from mtplx.kernels import moe_sorted_gather_nax as shipped
+
+    try:
+        root = shipped._include_root()
+        if root is None or any(not (root / rel).is_file() for rel in _SIMD_HEADERS):
+            return None
+        seen: set[str] = set()
+        shipped._closure(root, shipped._PREAMBLE_HEADER, seen)  # already in every custom kernel
+        out: list[str] = []
+        for rel in _SIMD_HEADERS:
+            shipped._inline(root, rel, seen, out)
+        sigmoid = shipped._functor(root, "mlx/backend/metal/kernels/unary_ops.h", "Sigmoid")
+        multiply = shipped._functor(root, "mlx/backend/metal/kernels/binary_ops.h", "Multiply")
+    except Exception:  # unreadable or unexpected headers: the stock path runs
+        return None
+    if sigmoid is None or multiply is None:
+        return None
+    return "\n".join([*out, sigmoid, multiply]) + "\nusing namespace mlx::steel;\n"
+
+
+@lru_cache(maxsize=1)
+def _simd_kernel():
+    headers = _simd_headers()
+    if headers is None:
+        return None
+    return mx.fast.metal_kernel(
+        name="mtplx_prefill_moe_tiles_simd",
+        input_names=["x", "w", "scales", "biases", "tile_start", "row_start", "row_map"],
+        output_names=["y"],
+        source=_SIMD_SOURCE,
+        header=headers,
+        ensure_row_contiguous=True,
+    )
+
+
+def _simd_row_groups(rows: int, experts: int) -> int:
+    """Row groups of 32 rows a tile holds on the simdgroup-matrix path."""
+
+    forced = _forced_plan()
+    if forced is not None:
+        return max(1, min(8, forced.rg))
+    per_expert = rows // max(1, experts)
+    if per_expert < 48:
+        return 2
+    return 3 if per_expert < 112 else 4
+
+
+def _launch_simd(
+    x, row_map, w, scales, biases, idx, *, group_size, bits, rg: int, wn: int = _SIMD_WN, paired: bool = False
+):
+    """One product on the simdgroup-matrix kernel: ``gather_qmm`` of the
+    expert-sorted rows, ``[rows, 1, N]``; ``paired``: ``w`` is a fused
+    ``[gate | up]`` weight and the result is ``silu(gate) * up``,
+    ``[rows, 1, N / 2]``.  ``wn``: simdgroups across a threadgroup's staged
+    weight rows (2 or 4: 64 or 128 of them)."""
+
+    rows = int(idx.shape[0])
+    experts = int(w.shape[0])
+    n = int(w.shape[1])
+    k = int(w.shape[2]) * 32 // int(bits)
+    bm = 32 * rg
+    if n % (32 * wn):
+        wn = _SIMD_WN
+    threads = 32 * rg * wn
+    loading = 32
+    while loading * 2 <= min(threads, 256):
+        loading *= 2
+    tile_start, row_start = _schedule(idx, experts, bm)
+    tiles = (rows + bm - 1) // bm + experts  # every expert adds at most one partial tile
+    mapped = row_map is not None
+    out_cols = n // 2 if paired else n
+    (y,) = _simd_kernel()(
+        inputs=[x.reshape(-1, k), w, scales, biases, tile_start, row_start, row_map if mapped else _no_map()],
+        template=[
+            ("T", x.dtype),
+            ("GS", int(group_size)),
+            ("BITS", int(bits)),
+            ("KD", k),
+            ("ND", n),
+            ("OUTC", out_cols),
+            ("ED", experts),
+            ("MAPPED", bool(mapped)),
+            ("PAIR", bool(paired)),
+            ("RG", int(rg)),
+            ("WN", int(wn)),
+            ("LT", loading),
+        ],
+        grid=((n // (32 * wn)) * threads, tiles, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(rows, out_cols)],
+        output_dtypes=[x.dtype],
+    )
+    return y.reshape(rows, 1, out_cols)
+
+
 @lru_cache(maxsize=1)
 def _kernel():
     from mtplx.kernels import moe_sorted_gather_nax
@@ -529,8 +817,17 @@ def _kernel():
     )
 
 
+def _path() -> str | None:
+    """Which kernel serves on this GPU: the tensor-unit one, the
+    simdgroup-matrix one, or none (MLX's kernel headers are not installed)."""
+
+    if nax_detect.nax_available():
+        return "tensor_units" if _kernel() is not None else None
+    return "simd" if _simd_kernel() is not None else None
+
+
 def _enabled_here() -> bool:
-    return nax_detect.nax_available() and _kernel() is not None
+    return _path() is not None
 
 
 def _applies(x, w, scales, biases, idx, *, group_size, bits, mode, rows_of_x) -> bool:
@@ -707,11 +1004,20 @@ def gate_up(tokens, row_map, w, scales, biases, idx, *, group_size, bits, mode="
     if not _applies(tokens, w, scales, biases, idx, group_size=group_size, bits=bits, mode=mode, rows_of_x=None):
         return None
     rows, experts = int(idx.shape[0]), int(w.shape[0])
-    tiling = plan(rows, experts, paired=True)
-    kw = dict(group_size=int(group_size), bits=int(bits), paired=True, tiling=tiling)
+    if _path() == "simd":
+        tiling = ("simd", _simd_row_groups(rows, experts))
 
-    def ours():
-        return _launch(tokens, row_map, w, scales, biases, idx, **kw)
+        def ours():
+            return _launch_simd(
+                tokens, row_map, w, scales, biases, idx,
+                group_size=int(group_size), bits=int(bits), rg=tiling[1], paired=True,
+            )
+    else:
+        tiling = plan(rows, experts, paired=True)
+        kw = dict(group_size=int(group_size), bits=int(bits), paired=True, tiling=tiling)
+
+        def ours():
+            return _launch(tokens, row_map, w, scales, biases, idx, **kw)
 
     if shipped is None:
         def shipped():
@@ -741,11 +1047,17 @@ def down(h, w, scales, biases, idx, *, group_size, bits, mode="affine", shipped=
                     rows_of_x=int(idx.shape[0]) if idx is not None else None):
         return None
     rows, experts = int(idx.shape[0]), int(w.shape[0])
-    tiling = plan(rows, experts, paired=False)
-    kw = dict(group_size=int(group_size), bits=int(bits), paired=False, tiling=tiling)
+    if _path() == "simd":
+        tiling = ("simd", _simd_row_groups(rows, experts))
 
-    def ours():
-        return _launch(h, None, w, scales, biases, idx, **kw)
+        def ours():
+            return _launch_simd(h, None, w, scales, biases, idx, group_size=int(group_size), bits=int(bits), rg=tiling[1])
+    else:
+        tiling = plan(rows, experts, paired=False)
+        kw = dict(group_size=int(group_size), bits=int(bits), paired=False, tiling=tiling)
+
+        def ours():
+            return _launch(h, None, w, scales, biases, idx, **kw)
 
     if shipped is None:
         def shipped():

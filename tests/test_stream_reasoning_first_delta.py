@@ -21,11 +21,12 @@ from mtplx.server.openai import _ThinkingContentStreamSplitter
 
 @pytest.fixture(autouse=True)
 def _marker_hold(monkeypatch):
-    monkeypatch.setenv("MTPLX_STREAM_REASONING_MARKER_HOLD", "1")
+    # The rule is the default since 10 Nov 08:22; "0" is the old hold.
+    monkeypatch.delenv("MTPLX_STREAM_REASONING_MARKER_HOLD", raising=False)
 
 
-def test_unset_the_tail_is_held_as_before(monkeypatch) -> None:
-    monkeypatch.delenv("MTPLX_STREAM_REASONING_MARKER_HOLD")
+def test_switched_off_the_tail_is_held_as_before(monkeypatch) -> None:
+    monkeypatch.setenv("MTPLX_STREAM_REASONING_MARKER_HOLD", "0")
     splitter = _ThinkingContentStreamSplitter(thinking_enabled=True)
     chunks = list(splitter.start()) + list(splitter.feed("The user wants"))
     assert "".join(t for f, t in chunks if f == "reasoning_content") == ""

@@ -22,9 +22,10 @@ This file proves the three things that rests on:
   capacities of one bucket give the same bits, on this Mac's GPU class and
   under the dispatch class of every other chip (``MLX_METAL_GPU_ARCH``), and
   the survey does tell two classes apart;
-- a forward wider than 8 rows (a context-copy block) and a single row keep
-  reading the parent's exact width, as a slice of the larger bank, with the
-  bits of a bank of exactly that width;
+- every forward but the four-row verify window (a context-copy block of 9
+  to 25 rows, a block cut short, a single row) keeps reading the parent's
+  exact width, as a slice of the larger bank, with the bits of a bank of
+  exactly that width;
 
 and, on the compiled verifier itself with the tiny pack, that the same
 sampled request at the exact and at the rounded capacity gives the same
@@ -70,9 +71,8 @@ VERIFY_WIDTHS = [1, 2, 3, 4, 5, 8]
 WIDE_WIDTHS = [9, 13, 25]  # context-copy blocks
 
 
-@pytest.fixture(autouse=True)
-def _dense_bucket(monkeypatch):
-    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "1024")
+def _rule(rows: int, quantum: int = 4) -> int:
+    return graphbank._dense_lane_rows(rows, quantum, 1024)
 
 
 # -- the rule ------------------------------------------------------------------
@@ -81,9 +81,9 @@ def _dense_bucket(monkeypatch):
 def test_the_rule_rounds_up_and_never_leaves_an_attention_class():
     previous = 0
     for rows in range(4, 70_000, 4):
-        top = graphbank._dense_lane_rows(rows, 4)
+        top = _rule(rows)
         assert rows <= top < rows + 1024 and top % 4 == 0, rows
-        assert graphbank._dense_lane_rows(top, 4) == top, rows
+        assert _rule(top) == top, rows
         assert top >= previous, rows
         previous = top
         # No "key length >= start" and no "key length > end" between the two.
@@ -95,48 +95,77 @@ def test_the_rule_rounds_up_and_never_leaves_an_attention_class():
         16028: 16380, 16384: 16384, 16388: 17408, 65000: 65532, 65536: 65536, 65540: 66560,
     }
     for rows, top in examples.items():
-        assert graphbank._dense_lane_rows(rows, 4) == top, rows
+        assert _rule(rows) == top, rows
     # Another ratio: the last rows of a class are the last multiple below its start.
-    assert graphbank._dense_lane_rows(46, 2) == 1022
-    assert graphbank._dense_lane_rows(1024, 2) == 1024
+    assert _rule(46, 2) == 1022 and _rule(1024, 2) == 1024
+    # No bucket, no rounding.
+    assert graphbank._dense_lane_rows(3028, 4, 0) == 3028
 
 
-def test_the_setting_follows_the_executor(monkeypatch):
+def test_the_setting_is_on_only_where_it_is_proven(monkeypatch):
+    from types import SimpleNamespace
+
     from mtplx.engine import runtime as engine_runtime
 
-    monkeypatch.delenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET")
+    setting = graphbank._fixed_m4_dense_bucket
+    flash, tiny = SimpleNamespace(head_dim=256), SimpleNamespace(head_dim=32)
+    monkeypatch.delenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", raising=False)
     monkeypatch.delenv("MTPLX_NATIVE_ENGINE", raising=False)
     monkeypatch.setattr(engine_runtime, "available", lambda: True)
-    assert graphbank._fixed_m4_dense_bucket() == 1024
-    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "shadow")
-    assert graphbank._fixed_m4_dense_bucket() == 1024
-    # The executor off: the bank 2.12.3 allocated.
+    if mx.default_device() == mx.gpu:
+        assert setting(flash) == 1024
+        monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "shadow")
+        assert setting(flash) == 1024
+        monkeypatch.delenv("MTPLX_NATIVE_ENGINE")
+        # The CPU serves attention another way: not there.
+        mx.set_default_device(mx.cpu)
+        try:
+            assert setting(flash) == 0
+        finally:
+            mx.set_default_device(mx.gpu)
+    # Another head geometry is unproven; a caller without one gets nothing.
+    assert setting(tiny) == 0 and setting(None) == 0 and setting() == 0
+    # The executor off: the bank 2.12.3 allocated. A Mac where the module cannot load: the same.
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
-    assert graphbank._fixed_m4_dense_bucket() == 0
-    assert graphbank.TensorOffsetQSACache._bank_capacity(
-        3025, 4, 256, rows_gather=False, bucket=8192
-    ) == 3028
-    # A Mac where the module cannot load: the same.
+    assert setting(flash) == 0
     monkeypatch.delenv("MTPLX_NATIVE_ENGINE")
     monkeypatch.setattr(engine_runtime, "available", lambda: False)
-    assert graphbank._fixed_m4_dense_bucket() == 0
-    # The switch decides either way.
+    assert setting(flash) == 0
+    # The switch decides either way, whatever the geometry (measurement, and these tests).
     for raw, rows in (("0", 0), ("2048", 2048), ("-3", 0), ("1024", 1024)):
         monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", raw)
-        assert graphbank._fixed_m4_dense_bucket() == rows, raw
-    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "junk")
-    assert graphbank._fixed_m4_dense_bucket() == 0  # falls back to the executor's state
+        assert setting(flash) == setting(tiny) == rows, raw
+
+
+def test_the_request_plan_carries_it_and_loses_it_with_the_bucket(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "1024")
+    monkeypatch.delenv("MTPLX_QSA_GATHER", raising=False)
+    args = SimpleNamespace(head_dim=256, indexer_compress_ratio=4, indexer_budget=2048)
+    runtime = SimpleNamespace(model=SimpleNamespace(args=args))
+    plan = graphbank.FixedM4CapacityPlan.for_request(None, runtime=runtime)
+    assert plan.dense_bucket == 1024 and plan.bucket == 8192 and plan.reserve_tokens == 1024
+    # What the admission bills and the prefill sizes its buffers to.
+    assert plan.rows(3000, 4, 256) == 4092
+    assert plan.rows(100, 4, 256) == 2048
+    # A bucket the memory cannot afford is removed on both lanes at once.
+    plan.bucket = 0
+    assert plan.rows(3000, 4, 256) == 4024
+    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "0")
+    assert graphbank.FixedM4CapacityPlan.for_request(None, runtime=runtime).rows(3000, 4, 256) == 4024
 
 
 def test_only_a_bank_that_may_be_bucketed_rounds_up():
     rule = graphbank.TensorOffsetQSACache._bank_capacity
     assert rule(3025, 4, 256, rows_gather=False) == 3028  # the parent's grant
-    assert rule(3025, 4, 256, rows_gather=False, bucket=0) == 3028  # admission took the bucket away
-    assert rule(3025, 4, 256, rows_gather=False, bucket=8192) == 3072
-    assert rule(4065, 4, 256, rows_gather=False, bucket=8192) == 4092
+    assert rule(3025, 4, 256, rows_gather=False, bucket=8192) == 3028  # no dense bucket
+    assert rule(3025, 4, 256, rows_gather=False, dense_bucket=1024) == 3028  # admission took the bucket away
+    assert rule(3025, 4, 256, rows_gather=False, bucket=8192, dense_bucket=1024) == 3072
+    assert rule(4065, 4, 256, rows_gather=False, bucket=8192, dense_bucket=1024) == 4092
     # The rows-gather lane keeps its own rule.
-    assert rule(20_000, 4, 256, rows_gather=True, bucket=8192) == 24_576
-    assert rule(20_000, 4, 256, rows_gather=True) == 20_224
+    assert rule(20_000, 4, 256, rows_gather=True, bucket=8192, dense_bucket=1024) == 24_576
+    assert rule(20_000, 4, 256, rows_gather=True, dense_bucket=1024) == 20_224
 
 
 # -- the bank ------------------------------------------------------------------
@@ -146,15 +175,16 @@ def test_a_dense_bank_is_built_on_its_bucket_and_keeps_the_parents_width(cpu_lay
     monkeypatch.delenv("MTPLX_QSA_GATHER", raising=False)
     Bank = graphbank.TensorOffsetQSACache
     bank = Bank.from_qsa_cache(
-        bucket_tests._prefilled_entry(cpu_layer), reserve_tokens=32, capacity_bucket=8192
+        bucket_tests._prefilled_entry(cpu_layer), reserve_tokens=32, capacity_bucket=8192,
+        dense_bucket=1024,
     )
     assert not bank.fixed_rows_gather
     assert bank.dense_capacity == 46  # 13 tokens + 32, on the ratio of 2
     assert bank.capacity == 1022 and int(bank.kv.keys.shape[2]) == 1022
     assert int(bank.raw_keys.shape[1]) == 1022 and int(bank.pooled.shape[1]) == 511
-    # A verify window reads the whole bank; a single row and a wide forward the parent's width.
-    assert [bank.attention_capacity(rows) for rows in (2, 4, 8)] == [1022] * 3
-    assert [bank.attention_capacity(rows) for rows in (1, 9, 13, 25)] == [46] * 4
+    # The four-row verify window reads the whole bank; every other forward the parent's width.
+    assert bank.attention_capacity(4) == 1022
+    assert [bank.attention_capacity(rows) for rows in (1, 2, 3, 5, 8, 9, 13, 25)] == [46] * 8
     keys, values = bank.attention_kv(bank.kv.keys, bank.kv.values, 13)
     assert int(keys.shape[2]) == int(values.shape[2]) == 46
     assert int(bank.selector_pooled(bank.pooled, 13).shape[1]) == 23
@@ -166,7 +196,9 @@ def test_a_dense_bank_is_built_on_its_bucket_and_keeps_the_parents_width(cpu_lay
     assert bank.dense_capacity == 1030 and bank.capacity == 2048
 
     # Without a bucket (a generic bank, or an admission that removed it): exact.
-    plain = Bank.from_qsa_cache(bucket_tests._prefilled_entry(cpu_layer), reserve_tokens=32)
+    plain = Bank.from_qsa_cache(
+        bucket_tests._prefilled_entry(cpu_layer), reserve_tokens=32, dense_bucket=1024
+    )
     assert plain.capacity == plain.dense_capacity == 46
     plain.ensure_capacity(100)
     plain.ensure_capacity(1030)
@@ -180,10 +212,11 @@ def test_a_dense_bank_is_built_on_its_bucket_and_keeps_the_parents_width(cpu_lay
     kept = bank.demote(keep_capacity=True)
     assert int(kept.kv.keys.shape[2]) == int(kept.raw_keys.shape[1]) == 2048
     assert Bank.adoptable_rows(kept, 2048, kv_step=256, rows_gather=False, bucket=8192) == 2048
+    again = Bank.from_qsa_cache(kept, reserve_tokens=1500, capacity_bucket=8192, dense_bucket=1024)
+    assert again.promotion == "adopted" and again.capacity == 2048 and again.dense_capacity == 1514
 
 
 def test_with_the_setting_off_the_dense_bank_is_the_parents(cpu_layer, monkeypatch):
-    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "0")
     monkeypatch.delenv("MTPLX_QSA_GATHER", raising=False)
     bank = graphbank.TensorOffsetQSACache.from_qsa_cache(
         bucket_tests._prefilled_entry(cpu_layer), reserve_tokens=32, capacity_bucket=8192
@@ -199,11 +232,11 @@ def _check(report: dict) -> None:
     told_apart = 0
     for name, groups in report["classes"].items():
         live, rows = (int(part) for part in name.split("/"))
-        if rows > graphbank._SMALL_QUERY_MAX_ROWS:
-            continue
+        if rows > 8:
+            continue  # the matrix path: only the slice comparison below applies
         where = {capacity: index for index, members in enumerate(groups) for capacity in members}
         for capacity, index in where.items():
-            top = graphbank._dense_lane_rows(capacity, 4)
+            top = _rule(capacity)
             assert top in where, (name, capacity, top)
             assert where[top] == index, (report["architecture"], name, capacity, top, groups)
         told_apart = max(told_apart, len(groups))
@@ -244,6 +277,88 @@ def test_verify_widths_keep_their_bits_inside_a_bucket_under_every_gpu_class(arc
 
 
 # -- the compiled verifier, whole ---------------------------------------------------
+
+
+def _copy_round_forward(pack, monkeypatch, width: int) -> dict:
+    """The forward a context-copy round makes, in place of a request's fourth verify round.
+
+    The primary and a block of tokens, ``width`` rows, eager, on the request's
+    bank, under the scopes ``generate_mtpk`` runs it in. The rounds before it
+    are the same in every arm, so what comes back compares this forward alone.
+    """
+
+    import contextlib
+
+    import mtplx.generation as generation
+    from mtplx.attention_context import model_forward_kind
+    from mtplx.qwen4_fixed_verify import install_qwen4_fixed_verify_route
+
+    smoke, model = pack
+    seen: dict = {"round": 0}
+    real = graphbank.CompiledVerifyBank._forward_installed_fixed_m4
+
+    class Done(Exception):
+        pass
+
+    def probe(self, input_ids, host_input_ids, completion_tokens, committed_count, cache):
+        seen["round"] += 1
+        if seen["round"] < 4:
+            return real(self, input_ids, host_input_ids, completion_tokens, committed_count, cache)
+        ids = [int(host_input_ids[0]), *[(11 * i + 5) % 128 for i in range(width - 1)]]
+        dispatch = self._fixed_m4_dispatch
+        self.reserve_fixed_m4_window(cache, committed_count=committed_count, window_tokens=width)
+        graphbank.ensure_eager_window_capacity(cache, width)
+        capture = getattr(rt.model, "verify_capture_scope", contextlib.nullcontext)
+        with generation._decode_trunk_scope(None), model_forward_kind("target_verify"), capture():
+            logits, hidden = rt.forward_ar(
+                mx.array([ids]), cache=cache, return_hidden=True,
+                hidden_variant=dispatch["hidden_variant"],
+            )
+            mx.eval(logits, hidden)
+        seen.update(
+            capacity=int(dispatch["capacity"]),
+            parent_rows=int(dispatch["dense_capacity"]),
+            logits=bucket_tests._bits(logits),
+            hidden=bucket_tests._bits(hidden),
+        )
+        raise Done()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graphbank.CompiledVerifyBank, "_forward_installed_fixed_m4", probe)
+        patch.setenv("MTPLX_COMPILED_VERIFY", "1")
+        rt = smoke._tiny_runtime(model)
+        install_qwen4_fixed_verify_route(rt)
+        with pytest.raises(Done):
+            generation.generate_mtpk(
+                rt,
+                list(bucket_tests.PROMPT),
+                max_tokens=bucket_tests.MAX_TOKENS,
+                sampler=bucket_tests.NATIVE,
+                draft_sampler=bucket_tests.NATIVE,
+                speculative_depth=3,
+                seed=bucket_tests.SEED,
+                mtp_cache_policy="persistent",
+                mtp_history_policy="committed",
+                verify_strategy="batched",
+                stop_token_ids=set(),
+            )
+    return seen
+
+
+@pytest.mark.parametrize("width", [2, 5, 8, 9, 13, 25])
+def test_a_copy_rounds_forward_keeps_its_bits_on_a_bucketed_dense_bank(pack, lane, width):
+    """A cut-short block (2 to 8 rows) and a full one (9 to 25), eager, as 2.12.3 runs them."""
+
+    import numpy as np
+
+    lane.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "0")
+    exact = _copy_round_forward(pack, lane, width)
+    lane.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "1024")
+    rounded = _copy_round_forward(pack, lane, width)
+    assert exact["capacity"] == exact["parent_rows"] == rounded["parent_rows"]
+    assert rounded["capacity"] == 1020 > exact["capacity"]
+    assert np.array_equal(rounded["logits"], exact["logits"])
+    assert np.array_equal(rounded["hidden"], exact["hidden"])
 
 
 def test_a_bucketed_dense_bank_changes_no_bit_of_a_request(pack, lane):

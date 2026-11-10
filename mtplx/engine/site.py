@@ -5,18 +5,28 @@ graph and be replayed by the native executor.
 The MLX path stays the reference and the fallback. For each geometry key the
 site walks one way:
 
-    first call          the MLX path serves; nothing is recorded (first calls
-                        compile kernels and allocate)
-    a later call        the MLX path serves and is recorded; the recording is
-                        built into a program (and dumped when a dump folder is
-                        set)
-    the call after      the program is replayed on private copies of every
-                        input it writes into, the MLX path serves and is
-                        recorded a second time, and every output of the replay
-                        is compared bit for bit with the MLX path's. The two
-                        recordings must be one program (compared when both
-                        were made at one input layout; see ``_finish``).
+    first calls         the MLX path serves; nothing is recorded (first calls
+                        compile kernels and allocate, and a geometry must show
+                        it is long-lived before anything is spent on it)
+    a later call        the MLX path serves and is recorded
+    the call after      the same, until two recordings are one program (MLX
+                        copies a state bank whole when something still holds
+                        it, so one recording can carry launches the steady
+                        path does not make; compared when both were made at
+                        one input layout, see ``_one_program``)
+    the next call       the MLX path serves; the program is sealed (its
+                        working memory and constants; dumped when a dump
+                        folder is set)
+    the next call       the program is replayed on private copies of every
+                        input it writes into, the MLX path serves, and every
+                        output of the replay is compared bit for bit with the
+                        MLX path's
     from then on        the program serves; the MLX function is not called.
+
+Each of those calls carries one cost and no more (a recording, the sealing, a
+second forward with its comparison), so no round of an answer stalls for the
+sum of them, and none of them falls inside an answer's first tokens
+(``quiet_start``).
 
 A key is the caller's geometry plus the layout of the inputs (type, shape and
 the strides that address elements): the same state arriving as a view of a
@@ -53,17 +63,16 @@ REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never 
 PROFILE_ENV = "MTPLX_NATIVE_ENGINE_PROFILE"  # "1": per-step GPU times, once per key, into the dump folder
 MIXED_ENV = "MTPLX_NATIVE_ENGINE_MIXED"  # QA: "<seed>" serves live rounds from either path at random
 PROGRAMS_ENV = "MTPLX_NATIVE_ENGINE_PROGRAMS"  # most programs a site keeps, whatever their size
-PROGRAM_BYTES_ENV = "MTPLX_NATIVE_ENGINE_PROGRAM_MB"  # working memory all of a site's programs may own, in MiB
+PROGRAM_BYTES_ENV = "MTPLX_NATIVE_ENGINE_PROGRAM_MB"  # memory all of a site's programs may own, in MiB
 QUIET_ENV = "MTPLX_NATIVE_ENGINE_QUIET_TOKENS"  # tokens of an answer before a recording or a check (tests: 0)
 DUMP_DATA_ENV = "MTPLX_NATIVE_ENGINE_DUMP_DATA"  # "1": keep constant bytes in the dumped IR
 WARM_ENV = "MTPLX_NATIVE_ENGINE_WARM_CALLS"  # measurement: calls of a key MLX serves before one is recorded
 DIAGNOSE_ENV = "MTPLX_NATIVE_ENGINE_DIAGNOSE"  # "1" with a dump folder: on a mismatch, name the launch (slow; one run)
 
 # Calls of a key the MLX path serves before one is recorded. A new geometry
-# costs about a tenth of a second on the real pack (the recorded call, the
-# program's working memory, the checked call with its second forward and the
-# comparison of two 1,200-launch recordings), and a native round saves a
-# millisecond or two. So a key is recorded only once it has shown it is
+# costs a few rounds' time on the real pack (two recorded calls, the
+# program's working memory, the checked call with its second forward), and a
+# native round saves a millisecond or two. So a key is recorded only once it has shown it is
 # long-lived: a short answer or a tool call never pays, and a turn's first
 # token is out before the first recording (measured 10 Nov, real pack,
 # recording on the second call: first delta 0.26 s later on a cold turn).
@@ -74,13 +83,21 @@ WARM_CALLS = 24
 # (64 tokens and a margin). A program that is already live serves from the
 # first round: that is what a geometry that recurs buys.
 QUIET_TOKENS = 96
-_DEFAULT_PROGRAMS = 32
-# A program owns its working memory (the temporaries of one evaluation, its
-# sealed constants and its output buffers): 130 to 200 MiB for the Flash-Next
-# verify step at any context (10 Nov recordings: outputs 120 MiB, temporaries
-# 6 MiB under 16K and 78 MiB at the 16K key). The budget is what a site may
-# add to the process for all its programs; the least recently used go first.
-_DEFAULT_PROGRAM_BYTES = 1024 << 20
+_DEFAULT_PROGRAMS = 96
+# What a program owns is small: its constants on the GPU (0.5 MB for the
+# Flash-Next verify step), the same bytes again in the recording kept beside
+# it, and the host memory of its launches (``_owned_bytes``): about 4 MB for
+# the 1,241 launches of that step. Its temporaries are not its own (the
+# executor serves every program's from one pool, as large as the largest
+# program needs: 8 to 78 MiB for that step, the executor's ``pool_bytes``),
+# and its outputs are allocated per run: they are the round's outputs, which
+# the MLX path allocates as well. The budget is what a site may add to the
+# process for all its programs; the least recently used go first.
+_DEFAULT_PROGRAM_BYTES = 256 << 20
+# Host memory of one launch: 1,750 bytes in the recording (measured 10 Nov on
+# a dumped Flash-Next verify program: 2.18 MB for 1,241 launches, without its
+# constants' bytes), and an allowance for the sealed program's own tables.
+_LAUNCH_HOST_BYTES = 2200
 _REMEMBERED_REFUSALS = 256
 _TIMING_SAMPLES = 8192  # native calls whose times are kept for the percentiles
 # One native call, start to end:
@@ -100,6 +117,8 @@ _TIMING_SAMPLES = 8192  # native calls whose times are kept for the percentiles
 _NATIVE_COLUMNS = ("engine_wall", "gpu", "encode", "wait", "pre", "inputs", "site", "post", "whole")
 _CHECK_COLUMNS = ("engine_wall", "gpu", "encode")
 _CHECK_RETRIES = 3  # checks that could not run (not this call) before a key is refused
+_FENCED_RUN = 4  # planned calls in a row at a fenced layout before the geometry is left to MLX
+_FENCED_RETRY = 64  # ... and then one call in this many is taken again
 _RECHECKS = 3  # checks repeated because one recording had more launches than the other
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -115,6 +134,7 @@ SHADOW = "shadow"
 MIXED = "mixed"
 VERIFY_MEMORY = "verify_memory"
 REQUEST_START = "request_start"  # a recording or a check put off: the request's first rounds
+SEALING = "sealing"  # the call on which a confirmed recording became a program (MLX served it)
 # A FENCE (10 Nov, 06:25), not a design: a program recorded on a call whose
 # inputs are strided views (a request's first verify round: the K and V banks
 # arrive as views of the longer buffers the prefill left) replayed wrong on
@@ -425,6 +445,19 @@ def key_digest(key: Any) -> str:
     return hashlib.blake2b(repr(key).encode("utf-8"), digest_size=6).hexdigest()
 
 
+class _Geometry:
+    """What a site knows about a caller's geometry before its inputs are
+    evaluated (``ReplaySite.plan``): how often it was called, and the keys
+    (the geometry at one input layout each) seen under it."""
+
+    __slots__ = ("calls", "entries", "fenced_run")
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.entries: dict[Any, "_Entry"] = {}
+        self.fenced_run = 0  # planned calls in a row that arrived at a fenced layout
+
+
 class _Entry:
     """What a site knows about one geometry key."""
 
@@ -436,7 +469,9 @@ class _Entry:
 
     def __init__(self, digest: str) -> None:
         self.calls = 0
-        self.state = "warming"  # warming | recorded | live | refused | record_only | fenced
+        # warming | candidate (one recording held) | confirmed (seen twice) |
+        # recorded (sealed, not yet bit-checked) | live | refused | record_only | fenced
+        self.state = "warming"
         self.program: Any = None
         self.ir: ProgramIR | None = None
         self.signature = ""
@@ -504,6 +539,7 @@ class ReplaySite:
         self._engine = engine  # None: the process engine, resolved lazily
         self._engine_error = ""
         self._entries: "OrderedDict[Any, _Entry]" = OrderedDict()
+        self._geometries: "OrderedDict[Any, _Geometry]" = OrderedDict()
         self._open: Ticket | None = None
         self._pins: list = []
         self._pin_sources: list[Callable[[], list]] = []
@@ -637,7 +673,7 @@ class ReplaySite:
             "programs_evicted": delta("programs_evicted"),
             "programs_held": sum(1 for e in self._entries.values() if e.program is not None),
             "programs_mb": round(
-                sum(e.owned_bytes for e in self._entries.values() if e.program is not None) / 2**20, 1
+                sum(e.owned_bytes for e in self._entries.values() if e.ir is not None) / 2**20, 1
             ),
             "programs_budget_mb": self._program_budget() >> 20,
             "keys": len(self._entries),
@@ -712,6 +748,77 @@ class ReplaySite:
         self._count(reason)
         return True
 
+    def plan(self, geometry: Any, *, quiet: bool = False) -> bool:
+        """Before the caller dispatches anything: does the site take this call?
+
+        A caller that pipelines (it hands its pending inputs to MLX early and
+        builds the next graph while the GPU works) must know before that
+        point whether the site will serve, record or check the call, because
+        those evaluate the inputs themselves. ``geometry`` is the caller's
+        key without the layout of the inputs, which only evaluated inputs
+        have: routes and shapes.
+
+        True: the caller makes no dispatch of its own and calls ``begin`` with
+        the same ``geometry`` and ``planned=True``. False: the call is the
+        MLX path's, untouched; it is counted here with its reason and
+        ``begin`` is not called. The site says True only for a geometry with
+        a live program (or, in shadow mode, a program to check), and for one
+        whose turn it is to be recorded, sealed or checked: past its warm
+        calls and outside an answer's first tokens (``quiet``).
+        """
+
+        if _runtime.mode() == "0":
+            return self._decline(DISABLED)
+        engine = self._resolve_engine()
+        if engine is None:
+            self._say("unavailable", f"native engine unavailable ({self._engine_error})", limit=1)
+            return self._decline(UNAVAILABLE)
+        if self._open is not None:
+            # A recorded call that never finished (the MLX path raised) must
+            # not leave the recorder running over the calls the site declines.
+            self._abandon_open(engine)
+        known = self._geometries.get(geometry)
+        if known is None:
+            first = not self._geometries
+            known = self._geometries[geometry] = _Geometry()
+            while len(self._geometries) > _REMEMBERED_REFUSALS:
+                self._geometries.popitem(last=False)
+        else:
+            first = False
+            self._geometries.move_to_end(geometry)
+        known.calls += 1
+        if any(entry.state == "evicted" for entry in known.entries.values()):
+            # An evicted program's key starts again, as a key never seen.
+            known.entries = {k: e for k, e in known.entries.items() if e.state != "evicted"}
+        # A fenced layout (a request's first round) says nothing about the
+        # layout the rounds after it arrive at.
+        steady = [entry for entry in known.entries.values() if entry.state != "fenced"]
+        if any(entry.state == "live" for entry in steady):
+            return True
+        if known.calls <= self._warm_calls():
+            return self._decline(WARMING if first or known.calls > 1 else KEY_NEW)
+        if quiet:
+            return self._decline(REQUEST_START)
+        if not steady:
+            # Nothing but fenced layouts so far. The steady one is expected on
+            # the next call; a geometry that only ever arrives fenced is left
+            # to MLX, and looked at again now and then.
+            if known.fenced_run < _FENCED_RUN or known.calls % _FENCED_RETRY == 0:
+                return True
+            return self._decline(STRIDED_INPUTS)
+        if any(entry.state in ("warming", "candidate", "confirmed", "recorded") for entry in steady):
+            return True
+        # Every steady layout this geometry has shown is closed: say why the last one is.
+        last = steady[-1]
+        if last.state == "refused":
+            return self._decline(f"refused:{last.refused}")
+        return self._decline(RECORD_ONLY)
+
+    def _decline(self, reason: str) -> bool:
+        self.counters["calls"] += 1
+        self._count(reason)
+        return False
+
     def begin(
         self,
         key: Any,
@@ -722,6 +829,8 @@ class ReplaySite:
         started: float | None = None,
         entered: float | None = None,
         quiet: bool = False,
+        planned: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> Ticket:
         """Decide which path serves this call.
 
@@ -739,7 +848,16 @@ class ReplaySite:
         program still serves it, but no recording and no check is made on it
         (they cost tens of milliseconds, and a request's first text must
         never wait for them); MLX serves and the call is counted
-        ``request_start``.
+        ``request_start``. ``planned`` says the caller asked ``plan`` with
+        this ``key`` first and was told True: the geometry's warm calls were
+        counted there, so a key first seen here is recorded at once.
+        ``should_stop`` is the request's own cancel flag, looked at while a
+        live replay is waited for.
+
+        Raises ``runtime.ReplayLost`` when a live replay was committed, writes
+        into its inputs and gave no outputs: those inputs are of unknown
+        content, so no path can serve this call and the caller's request ends
+        (see ``_begin_native``).
         """
 
         if started is None:
@@ -765,6 +883,7 @@ class ReplaySite:
             # array has its real strides only once it is evaluated.
             before_inputs = time.perf_counter()
             mx.eval(*inputs)
+            geometry = key
             key = (key, self._layout_key(engine, inputs))
             inputs_s = time.perf_counter() - before_inputs
         except Exception as exc:  # noqa: BLE001 - the MLX path raises it again, in its own words
@@ -772,6 +891,7 @@ class ReplaySite:
             self._say("input", f"inputs could not be evaluated: {exc!r}")
             return Ticket(self, None, "fallback", "input_error")
 
+        known = self._geometries.get(geometry) if planned else None
         entry = self._entries.get(key)
         if entry is None:
             first_key = not self._entries
@@ -779,19 +899,29 @@ class ReplaySite:
             self._entries[key] = entry
             self._trim_entries()
             entry.calls = 1
+            if known is not None:
+                known.entries[key] = entry
             if self._strided(engine, inputs) and not (mode == "shadow" and _env_flag(DIAGNOSE_ENV)):
                 # (A shadow run with the diagnosis on is the one place the
                 # fence is lifted: that run exists to catch this case.)
                 entry.state = "fenced"
+                if known is not None:
+                    known.fenced_run += 1
                 self._count(STRIDED_INPUTS)
                 return Ticket(self, entry, "fallback", STRIDED_INPUTS)
-            reason = WARMING if first_key else KEY_NEW
-            self._count(reason)
-            return Ticket(self, entry, "fallback", reason)
-        self._entries.move_to_end(key)
-        entry.calls += 1
+            if not planned:
+                reason = WARMING if first_key else KEY_NEW
+                self._count(reason)
+                return Ticket(self, entry, "fallback", reason)
+            # The geometry's warm calls were the plan's.
+            entry.calls = self._warm_calls() + 1
+        else:
+            self._entries.move_to_end(key)
+            entry.calls += 1
 
         state = entry.state
+        if known is not None:
+            known.fenced_run = known.fenced_run + 1 if state == "fenced" else 0
         if state == "fenced":
             self._count(STRIDED_INPUTS)
             return Ticket(self, entry, "fallback", STRIDED_INPUTS)
@@ -802,14 +932,23 @@ class ReplaySite:
         if state == "record_only":
             self._count(RECORD_ONLY)
             return Ticket(self, entry, "fallback", RECORD_ONLY)
-        if state == "warming":
-            if entry.calls <= self._warm_calls():
-                self._count(WARMING)
-                return Ticket(self, entry, "fallback", WARMING)
+        if state == "warming" and entry.calls <= self._warm_calls():
+            self._count(WARMING)
+            return Ticket(self, entry, "fallback", WARMING)
+        if state in ("warming", "candidate"):
+            # A geometry is recorded on consecutive calls until two recordings
+            # agree: MLX copies a state bank whole when something still holds
+            # it, so one recording can carry launches the steady path does
+            # not make, and only the program seen twice is the steady one.
             if quiet:
                 self._count(REQUEST_START)
                 return Ticket(self, entry, "fallback", REQUEST_START)
             return self._begin_record(engine, key, entry, inputs)
+        if state == "confirmed":
+            if quiet:
+                self._count(REQUEST_START)
+                return Ticket(self, entry, "fallback", REQUEST_START)
+            return self._seal(engine, key, entry)
         if state == "recorded":
             if quiet:
                 self._count(REQUEST_START)
@@ -828,7 +967,9 @@ class ReplaySite:
         if self._mixed_declines():
             self._count(MIXED)
             return Ticket(self, entry, "fallback", MIXED)
-        return self._begin_native(engine, entry, inputs, extra_refs, started, entered, inputs_s)
+        return self._begin_native(
+            engine, entry, inputs, extra_refs, started, entered, inputs_s, should_stop
+        )
 
     @staticmethod
     def _strided(engine: Any, inputs: list) -> bool:
@@ -920,7 +1061,7 @@ class ReplaySite:
                 from . import diagnose as _diagnose
 
                 ticket._pristine = _diagnose.Pristine(inputs)
-            replay_inputs = self._replay_inputs(entry, inputs, admit)
+            replay_inputs = self._replay_inputs(engine, entry, inputs, admit)
             if replay_inputs is None:
                 # No room for the private copies now: the MLX path serves and
                 # the check waits for a later call.
@@ -929,7 +1070,7 @@ class ReplaySite:
             if kind == "verify" and not entry.profiled and _env_flag(PROFILE_ENV):
                 # The profile run writes into the copies; the check gets fresh ones.
                 self._profile(engine, entry, replay_inputs)
-                replay_inputs = self._replay_inputs(entry, inputs, admit)
+                replay_inputs = self._replay_inputs(engine, entry, inputs, admit)
                 if replay_inputs is None:
                     self._count(VERIFY_MEMORY)
                     return Ticket(self, entry, "fallback", VERIFY_MEMORY)
@@ -951,14 +1092,6 @@ class ReplaySite:
                 return Ticket(self, entry, "fallback", refused)
             ticket._replayed = list(replayed)
             self._sample(engine, self._check_samples, "check_timed", None)
-            if kind == "verify":
-                # The second recording: the MLX path of this very call.
-                self._pin_grown(engine)
-                self._settle(engine, inputs)
-                ticket._described = engine.describe(inputs)
-                engine.record_begin(
-                    label=f"{self.name}:{entry.digest}:check", inputs=ticket._described
-                )
         except Exception as exc:
             self._refuse(entry, "check_error", repr(exc))
             refused = f"refused:{entry.refused}"
@@ -969,18 +1102,29 @@ class ReplaySite:
         return ticket
 
     def _replay_inputs(
-        self, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None
+        self, engine: Any, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None
     ) -> list | None:
-        """The call's inputs with a private copy of each one the program writes into."""
+        """The call's inputs with a private copy of each one the program writes into.
+
+        A program writes into the whole buffer its input was recorded in, not
+        only where the array is (MLX hands a freed input's buffer to later
+        launches as working memory), and the executor declines an input whose
+        buffer is shorter than the recorded one (``input_buffer_small``). So
+        the copy keeps the layout: the executor's ``clone_layout`` copies the
+        whole buffer and leaves the array the same view of it. An executor
+        without one (the tests' stand-in) gets a plain copy.
+        """
 
         if not entry.clobbered:
             return list(inputs)
         need = sum(int(inputs[index].nbytes) for index in entry.clobbered)
         if admit is not None and need and not admit(need):
             return None
+        clone = getattr(engine, "clone_layout", None)
         replay_inputs = list(inputs)
         for index in entry.clobbered:
-            replay_inputs[index] = private_copy(inputs[index])
+            source = inputs[index]
+            replay_inputs[index] = clone(source) if clone is not None else private_copy(source)
         # No other name may hold a copy: the executor writes only into arrays
         # that this list alone references.
         mx.eval(*[replay_inputs[index] for index in entry.clobbered])
@@ -988,13 +1132,36 @@ class ReplaySite:
 
     def _begin_native(
         self, engine: Any, entry: _Entry, inputs: list, extra_refs: int, started: float,
-        entered: float, inputs_s: float,
+        entered: float, inputs_s: float, should_stop: Callable[[], bool] | None = None,
     ) -> Ticket:
+        # The watched wait (agent A's executor, module 0.6.0; an older module
+        # or a stand-in runs ``try_run``): a slow replay is waited for in
+        # slices and served when it finishes late; only at the hard limit or
+        # on a stopped request is it given up.
+        run = getattr(engine, "run_patient", None)
         try:
-            outputs, illegal = engine.try_run(entry.program, inputs, extra_refs=extra_refs)
+            if run is not None:
+                outputs, illegal = run(
+                    entry.program, inputs, extra_refs=extra_refs,
+                    slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
+                )
+            else:
+                outputs, illegal = engine.try_run(entry.program, inputs, extra_refs=extra_refs)
+        except _runtime.ReplayLost as exc:
+            # Committed, no outputs. The key is refused for the life of the process.
+            self._refuse(entry, f"replay_lost_{exc.code}", repr(exc))
+            if exc.wrote_inputs:
+                # The live state is of unknown content, and after a timeout
+                # the GPU may still be writing it: the MLX path must not run
+                # on it. The request fails; its cache keeps the verifier's
+                # adapters, which the session bank does not serve again.
+                self._count("replay_lost")
+                raise
+            reason = f"refused:{entry.refused}"
+            self._count(reason)
+            return Ticket(self, entry, "fallback", reason)
         except Exception as exc:
-            # The program wrote only rows the MLX path writes again, so the
-            # MLX path can still serve this call; the key is refused for good.
+            # Nothing was committed (an argument the module would not take).
             self._refuse(entry, "run_error", repr(exc))
             reason = f"refused:{entry.refused}"
             self._count(reason)
@@ -1124,7 +1291,7 @@ class ReplaySite:
         elapsed = time.perf_counter() - ticket._started
         if ticket.kind == "record":
             self.counters["record_s"] += elapsed
-            self._adopt_recording(engine, ticket, entry, ir)
+            self._take_recording(engine, ticket, entry, ir)
             return
         self.counters["verify_s"] += elapsed
         difference = compare_outputs(ticket._replayed or [], outputs)
@@ -1138,23 +1305,6 @@ class ReplaySite:
             if difference is not None:
                 self.counters["shadow_mismatches"] += 1
                 self._note_difference(entry, difference, shadow=True)
-            return
-        verdict = self._one_program(entry, ir) if ir is not None else "same"
-        if verdict == "refused":
-            return
-        if verdict == "shorter":
-            # The first recording made launches the settled path does not
-            # make (a state bank copied whole because something still held
-            # it). It must not become the steady program: the shorter
-            # recording replaces it and is checked on the next call.
-            self.counters["programs_rerecorded"] += 1
-            self._adopt_recording(engine, ticket, entry, ir, again=True)
-            return
-        if verdict == "longer":
-            # This call's MLX path made the extra launches. The program
-            # stands, and is checked again against the next call.
-            if difference is not None:
-                self._note_difference(entry, difference, shadow=False)
             return
         if difference is not None:
             self._note_difference(entry, difference, shadow=False)
@@ -1195,9 +1345,9 @@ class ReplaySite:
                 self.counters["rechecks"] += 1
                 self._say("recheck", f"recordings of {entry.digest} differ in length "
                                      f"({was} launches, then {now}); the shorter is kept "
-                                     f"and checked again", limit=4)
+                                     f"and the next call is recorded again", limit=4)
                 return "shorter" if now < was else "longer"
-            difference = f"{was} launches against {now}, after {_RECHECKS} more checks"
+            difference = f"{was} launches against {now}, after {_RECHECKS} more recordings"
         else:
             difference = compare_structure(first, ir)
             if difference is None:
@@ -1215,39 +1365,95 @@ class ReplaySite:
         self._refuse(entry, "signature_unstable", f"second recording: {difference}")
         return "refused"
 
-    def _adopt_recording(
-        self, engine: Any, ticket: Ticket, entry: _Entry, ir: ProgramIR | None,
-        *, again: bool = False,
+    def _take_recording(
+        self, engine: Any, ticket: Ticket, entry: _Entry, ir: ProgramIR | None
     ) -> None:
+        """A recorded call ended: hold its program, or confirm the one held.
+
+        The first recording of a geometry is held unsealed (``candidate``).
+        Every later one is compared with it: the same program makes it
+        ``confirmed`` (sealed on the next call, bit-checked on the one after,
+        so no single round carries more than one of the three costs); a
+        shorter one replaces it; a longer one is this call's own extra
+        launches and changes nothing. Recordings that keep disagreeing refuse
+        the key. Dump-only (replay switched off) takes the first recording as
+        it is: the dump is what that run is for.
+        """
+
+        if entry.state == "candidate" and replay_allowed():
+            if ir is None:
+                self._refuse(entry, "build_error", "no program")
+                return
+            verdict = self._one_program(entry, ir)
+            if verdict == "same":
+                entry.state = "confirmed"
+            elif verdict == "shorter":
+                self.counters["programs_rerecorded"] += 1
+                self._hold_recording(entry, ir)
+            return
+        if not self._hold_recording(entry, ir):
+            return
+        if not replay_allowed():
+            self._seal(engine, ticket._key, entry, count=False)
+
+    def _hold_recording(self, entry: _Entry, ir: ProgramIR | None) -> bool:
         if ir is None:
             self._refuse(entry, "build_error", "no program")
-            return
+            return False
+        problems = ir.check()
+        if problems:
+            self._refuse(entry, "ir_malformed", "; ".join(problems[:3]))
+            return False
+        entry.ir = ir
+        entry.signature = ""  # hashed only when a dump asks for it (tens of ms in Python)
+        by_id = {buf.id: buf for buf in ir.buffers}
+        entry.clobbered = tuple(
+            index for index, arr in enumerate(ir.inputs)
+            if by_id[arr.buffer].clobbered
+        )
+        entry.owned_bytes = self._owned_bytes(ir)
+        entry.state = "candidate"
+        return True
+
+    @staticmethod
+    def _owned_bytes(ir: ProgramIR, program: Any = None) -> int:
+        """What one program adds to the process (see ``_DEFAULT_PROGRAM_BYTES``).
+
+        Its constants on the GPU (the sealed program's own count when it has
+        one), their bytes again in the recording, and its launches' host
+        memory. Not its temporaries (one pool for all programs) and not its
+        outputs (the round's own, allocated per run).
+        """
+
+        const = getattr(getattr(program, "native", None), "const_bytes", None)
+        if const is None:
+            const = sum(int(buf.nbytes) for buf in ir.buffers if buf.role in ("const", "seed"))
+        held = sum(len(buf.data) for buf in ir.buffers if buf.data)
+        return int(const) + held + _LAUNCH_HOST_BYTES * len(ir.steps)
+
+    def _seal(self, engine: Any, key: Any, entry: _Entry, *, count: bool = True) -> Ticket:
+        """The held recording becomes a program (working memory, constants).
+
+        Its own call, served by MLX: sealing costs about a round and a half
+        of host time on the Flash-Next step, and the bit check that follows
+        costs another replay, so they do not share a round.
+        """
+
         try:
-            problems = ir.check()
-            if problems:
-                raise _runtime.BuildRefused("ir_malformed", "; ".join(problems[:3]))
-            entry.ir = ir
-            entry.signature = ""  # hashed only when a dump asks for it (tens of ms in Python)
-            by_id = {buf.id: buf for buf in ir.buffers}
-            entry.clobbered = tuple(
-                index for index, arr in enumerate(ir.inputs)
-                if by_id[arr.buffer].clobbered
-            )
-            entry.owned_bytes = sum(
-                int(buf.nbytes) for buf in ir.buffers if buf.role in ("temp", "output", "const", "seed")
-            )
-            self._dump(entry, ticket._key)
-            entry.program = engine.seal(ir)
+            self._dump(entry, key)
+            entry.program = engine.seal(entry.ir)
         except _runtime.BuildRefused as exc:
             self._refuse(entry, exc.code, exc.detail)
-            return
         except Exception as exc:
             self._refuse(entry, "seal_error", repr(exc))
-            return
-        entry.state = "recorded"
-        if not again:
+        else:
+            entry.state = "recorded"
+            entry.owned_bytes = self._owned_bytes(entry.ir, entry.program)
             self.counters["programs_built"] += 1
-        self._evict_programs()
+            self._evict_programs()
+        if count:
+            self._count(SEALING)
+        return Ticket(self, entry, "fallback", SEALING)
 
     def _note_difference(self, entry: _Entry, difference: dict[str, Any], *, shadow: bool) -> None:
         index = int(difference.get("output", -1))
@@ -1265,6 +1471,8 @@ class ReplaySite:
         entry.refused = str(code)
         entry.detail = str(detail)[:600]
         entry.program = None
+        entry.ir = None  # (what a reader needs was dumped before the refusal)
+        entry.owned_bytes = 0
         refused = self.counters["programs_refused"]
         refused[entry.refused] = refused.get(entry.refused, 0) + 1
         if was_live:
@@ -1298,10 +1506,13 @@ class ReplaySite:
 
     def _evict_programs(self) -> None:
         """Keep the most recently used programs inside the byte budget (and
-        the count limit); an evicted key starts again. The newest stays."""
+        the count limit); an evicted key starts again. The newest stays.
+
+        A recording held but not sealed yet counts as its program does: it is
+        most of what a program owns."""
 
         limit, budget = self._program_limit(), self._program_budget()
-        holders = [key for key, e in self._entries.items() if e.program is not None]
+        holders = [key for key, e in self._entries.items() if e.ir is not None]
         owned = sum(self._entries[key].owned_bytes for key in holders)
         while len(holders) > 1 and (len(holders) > limit or owned > budget):
             key = holders.pop(0)
@@ -1309,14 +1520,20 @@ class ReplaySite:
             owned -= entry.owned_bytes
             if entry.state == "live":
                 self.counters["programs_live"] -= 1
+            if entry.program is not None:
+                self.counters["programs_evicted"] += 1
             entry.program = None
-            self.counters["programs_evicted"] += 1
+            entry.ir = None
+            entry.state = "evicted"  # (a geometry that still lists it starts again)
 
     def _trim_entries(self) -> None:
         while len(self._entries) > _REMEMBERED_REFUSALS:
             key, entry = next(iter(self._entries.items()))
             if entry.state == "live":
                 self.counters["programs_live"] -= 1
+            entry.program = None
+            entry.ir = None
+            entry.state = "evicted"
             del self._entries[key]
 
     def _mixed_declines(self) -> bool:
@@ -1465,7 +1682,7 @@ class ReplaySite:
             return
         try:
             mx.eval(*inputs)
-            replay_inputs = self._replay_inputs(entry, inputs, admit)
+            replay_inputs = self._replay_inputs(engine, entry, inputs, admit)
             if replay_inputs is None:
                 return
             self._profile(engine, entry, replay_inputs)

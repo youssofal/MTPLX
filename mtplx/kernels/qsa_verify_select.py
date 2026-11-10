@@ -46,9 +46,10 @@ import numpy as np
 
 ENV = "MTPLX_QWEN4_QSA_VERIFY_SELECT"
 
-#: Verify windows the selection serves (the fixed bank runs verify rows only).
+#: Verify windows the selection serves (the fixed bank runs verify rows only;
+#: the copy lane's compiled windows are 9 to 25 rows, added by ``extend``).
 MIN_ROWS = 1
-MAX_ROWS = 8
+MAX_ROWS = 32
 
 #: Threads per threadgroup (issue #400: at most 256).
 _THREADS = 256
@@ -651,6 +652,75 @@ def install(model: Any, *, rows: Iterable[int] = (4,)) -> dict:
     return report
 
 
+def extend(model: Any, rows: Iterable[int]) -> dict:
+    """Prove more widths after ``install`` and add the ones that pass.
+
+    For the copy lane's windows when its compiled route is on.  Each width is
+    proved like the installed ones (the whole selection against the compiled
+    stock selector, both lanes, three bank shapes).  A width that fails keeps
+    the stock selector at that width; the installed widths are never touched.
+    """
+
+    asked = tuple(sorted({int(r) for r in rows}))
+    report: dict[str, Any] = {"asked": asked, "added": [], "declined": {}}
+    if not _STATE["installed"] or _STATE["geometry"] is None:
+        report["declined"] = {width: "the selection is not installed" for width in asked}
+        return report
+    indexer = None
+    for layer in list(getattr(model, "layers", ()) or ()):
+        candidate = getattr(getattr(layer, "self_attn", None), "indexer", None)
+        if candidate is not None:
+            indexer = candidate
+            break
+    ratio, topk = _STATE["geometry"][2], _STATE["geometry"][3]
+    shapes = (
+        (max(8, topk // 2), topk // 2 * ratio - 3, False),
+        (topk + 37, (topk + 30) * ratio + 1, True),
+        (4 * topk + 64, (4 * topk + 60) * ratio - 1, False),
+    )
+    seed = 20261110
+    for width in asked:
+        if width in _STATE["rows"]:
+            continue
+        if indexer is None or not MIN_ROWS <= width <= MAX_ROWS:
+            report["declined"][width] = f"outside {MIN_ROWS}..{MAX_ROWS}"
+            continue
+        reason = None
+        # The probe's selector asks ``serves`` for this width: count it in while it is proved.
+        installed = _STATE["rows"]
+        _STATE["rows"] = tuple(sorted((*installed, width)))
+        for blocks, position, ties in shapes:
+            for rows_gather in (False, True):
+                _COUNTS["probe_cases"] += 1
+                seed += 1
+                _STATE["probing"] = True
+                try:
+                    reason = _probe_case(indexer, width, blocks, position, rows_gather, seed, ties)
+                except Exception as exc:  # a build failure or a refused dispatch
+                    reason = f"{type(exc).__name__}: {exc}"
+                finally:
+                    _STATE["probing"] = False
+                    # The probe switches the selection off and on around its two arms and
+                    # leaves it off; it was installed when this function began.
+                    _STATE["installed"] = True
+                if reason is not None:
+                    break
+            if reason is not None:
+                break
+        if reason is None:
+            report["added"].append(width)
+        else:
+            _STATE["rows"] = installed
+            _COUNTS["probe_failures"] += 1
+            report["declined"][width] = reason
+    print(
+        f"[mtplx] QSA verify selection at more widths: added {report['added']}, "
+        f"kept the stock selector for {report['declined']}; rows={_STATE['rows']}",
+        flush=True,
+    )
+    return report
+
+
 def engagement() -> dict:
     return {
         "installed": bool(_STATE["installed"]),
@@ -681,6 +751,7 @@ __all__ = [
     "ENV",
     "MAX_ROWS",
     "MIN_ROWS",
+    "extend",
     "block_scores",
     "dense_mask",
     "engagement",
@@ -693,3 +764,19 @@ __all__ = [
     "switched_on",
     "token_lists",
 ]
+
+
+def _register_cuts() -> None:
+    from mtplx.kernels import launch_cuts
+
+    # The selection at the copy lane's widths. Its proof is ``extend``'s own,
+    # per width, on the model's indexer at install; this name is only the switch.
+    launch_cuts.register(
+        "qsa_select_widths",
+        "A",
+        "QSA verify selection at the copy lane's widths (two launches around the score product and the sort instead of the stock chain)",
+        lambda: None,
+    )
+
+
+_register_cuts()
