@@ -1,0 +1,1300 @@
+"""ReplaySite: a place in the product path where a fixed-shape function of
+arrays is evaluated every round, and where that evaluation can leave MLX's
+graph and be replayed by the native executor.
+
+The MLX path stays the reference and the fallback. For each geometry key the
+site walks one way:
+
+    first call          the MLX path serves; nothing is recorded (first calls
+                        compile kernels and allocate)
+    a later call        the MLX path serves and is recorded; the recording is
+                        built into a program (and dumped when a dump folder is
+                        set)
+    the call after      the program is replayed on private copies of every
+                        input it writes into, the MLX path serves and is
+                        recorded a second time, and every output of the replay
+                        is compared bit for bit with the MLX path's. The two
+                        recordings must be one program (compared when both
+                        were made at one input layout; see ``_finish``).
+    from then on        the program serves; the MLX function is not called.
+
+A key is the caller's geometry plus the layout of the inputs (type, shape and
+the strides that address elements): the same state arriving as a view of a
+longer buffer makes MLX launch other kernels, so it is another program.
+
+Every call that does not replay is counted with a reason. A program that fails
+any check is refused for its key, with the reason, and the MLX path keeps
+serving that key.
+
+The caller keeps its own control flow. ``begin`` returns a ticket; when the
+ticket is native its ``outputs`` are the round's outputs, otherwise the caller
+runs the MLX function exactly as before and hands the lazy outputs to
+``finish`` after it has installed them (so MLX can still write its state in
+place during a recording).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import sys
+import time
+from collections import OrderedDict, deque
+from typing import Any, Callable
+
+import mlx.core as mx
+
+from . import runtime as _runtime
+from .ir import ProgramIR
+
+REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never replay
+PROFILE_ENV = "MTPLX_NATIVE_ENGINE_PROFILE"  # "1": per-step GPU times, once per key, into the dump folder
+MIXED_ENV = "MTPLX_NATIVE_ENGINE_MIXED"  # QA: "<seed>" serves live rounds from either path at random
+PROGRAMS_ENV = "MTPLX_NATIVE_ENGINE_PROGRAMS"  # programs a site keeps (each owns working memory)
+DUMP_DATA_ENV = "MTPLX_NATIVE_ENGINE_DUMP_DATA"  # "1": keep constant bytes in the dumped IR
+WARM_ENV = "MTPLX_NATIVE_ENGINE_WARM_CALLS"  # measurement: calls of a key MLX serves before one is recorded
+
+# Calls of a key the MLX path serves before one is recorded.
+WARM_CALLS = 1
+_DEFAULT_PROGRAMS = 4
+_REMEMBERED_REFUSALS = 256
+_TIMING_SAMPLES = 8192  # native calls whose times are kept for the percentiles
+_CHECK_RETRIES = 3  # checks that could not run (not this call) before a key is refused
+_RECHECKS = 3  # checks repeated because one recording had more launches than the other
+_TRUTHY = {"1", "true", "yes", "on"}
+
+# Fallback reason codes (ENGINE-CONTRACT.md section 4).
+WARMING = "warming"
+KEY_NEW = "key_new"
+RECORDING = "recording"
+VERIFYING = "verifying"
+DISABLED = "disabled"
+UNAVAILABLE = "unavailable"
+RECORD_ONLY = "record_only"
+SHADOW = "shadow"
+MIXED = "mixed"
+VERIFY_MEMORY = "verify_memory"
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _TRUTHY
+
+
+def load_early() -> None:
+    """Load the compiled module now, unless the switch is off. Never raises.
+
+    The module learns each Metal kernel's name and which arguments it writes
+    when MLX compiles the kernel; a kernel compiled before the module was
+    loaded is unknown to it and refuses every program that launches it. So
+    the model loader and the server call this before anything runs on the GPU.
+    """
+
+    try:
+        if _runtime.mode() != "0":
+            _runtime.available()
+    except Exception:  # noqa: BLE001 - loading the engine must never stop a model load
+        pass
+
+
+def replay_allowed() -> bool:
+    return os.environ.get(REPLAY_ENV, "").strip().lower() not in {"0", "off", "false", "no"}
+
+
+def _bits(array: mx.array) -> mx.array:
+    """The array's bytes as integers, so a comparison sees NaNs and signed zeros."""
+
+    dtype = array.dtype
+    if array.ndim == 0:
+        array = array.reshape(1)
+    if dtype in (mx.bfloat16, mx.float16):
+        return array.view(mx.uint16)
+    if dtype == mx.float32:
+        return array.view(mx.uint32)
+    if dtype == mx.float64:
+        return array.view(mx.uint64)
+    if dtype == mx.complex64:
+        return array.view(mx.uint32)
+    return array
+
+
+def private_copy(array: mx.array) -> mx.array:
+    """The same bytes in a buffer nothing else holds.
+
+    Through the integer view, so no float arithmetic touches a value (adding
+    zero would turn -0.0 into +0.0). The caller evaluates the result.
+    """
+
+    bits = _bits(array)
+    if bits.dtype == mx.bool_:
+        copied = mx.logical_or(bits, mx.array(False))
+    else:
+        copied = mx.bitwise_or(bits, mx.array(0, dtype=bits.dtype))
+    if copied.dtype != array.dtype:
+        copied = copied.view(array.dtype)
+    return copied.reshape(array.shape)
+
+
+def compare_outputs(candidate: list, reference: list) -> dict[str, Any] | None:
+    """None when every output is bit-identical, else the first difference."""
+
+    if len(candidate) != len(reference):
+        return {"output": -1, "why": f"count {len(candidate)} != {len(reference)}"}
+    flags = []
+    for index, (got, want) in enumerate(zip(candidate, reference)):
+        if tuple(got.shape) != tuple(want.shape) or got.dtype != want.dtype:
+            return {
+                "output": index,
+                "why": f"shape or dtype {tuple(got.shape)} {got.dtype} != "
+                f"{tuple(want.shape)} {want.dtype}",
+            }
+        flags.append(mx.all(_bits(got) == _bits(want)))
+    if not flags:
+        return None
+    verdict = mx.stack(flags)
+    mx.eval(verdict)
+    equal = verdict.tolist()
+    if all(equal):
+        return None
+    index = equal.index(False)
+    got, want = candidate[index], reference[index]
+    differing = mx.sum(_bits(got) != _bits(want))
+    detail: dict[str, Any] = {
+        "output": index,
+        "outputs_differing": int(len(equal) - sum(equal)),
+        "elements": int(got.size),
+        "why": "bits",
+    }
+    if mx.issubdtype(got.dtype, mx.floating):
+        diff = mx.max(mx.abs(got.astype(mx.float32) - want.astype(mx.float32)))
+        mx.eval(differing, diff)
+        detail["max_abs_diff"] = float(diff.item())
+    else:
+        mx.eval(differing)
+    detail["elements_differing"] = int(differing.item())
+    return detail
+
+
+def describe_differences(candidate: list, reference: list, limit: int = 64) -> list[dict[str, Any]]:
+    """Every output that differs, with where: for whoever debugs a mismatch."""
+
+    rows: list[dict[str, Any]] = []
+    for index, (got, want) in enumerate(zip(candidate, reference)):
+        if tuple(got.shape) != tuple(want.shape) or got.dtype != want.dtype:
+            rows.append({"output": index, "why": "shape or dtype",
+                         "got": [list(got.shape), str(got.dtype)], "want": [list(want.shape), str(want.dtype)]})
+            continue
+        unequal = (_bits(got) != _bits(want)).reshape(-1)
+        count = int(mx.sum(unequal).item())
+        if not count:
+            continue
+        where = mx.argmax(unequal).item()
+        last = int(unequal.size) - 1 - int(mx.argmax(unequal[::-1]).item())
+        row: dict[str, Any] = {
+            "output": index, "shape": list(got.shape), "dtype": str(got.dtype),
+            "elements": int(got.size), "elements_differing": count,
+            "first_flat_index": int(where), "last_flat_index": last,
+        }
+        if got.ndim >= 2 and got.size:
+            # Which rows of the axis before the last hold a difference.
+            per_row = mx.any((_bits(got) != _bits(want)).reshape(-1, got.shape[-1]), axis=-1)
+            rows_hit = [i for i, hit in enumerate(per_row.tolist()) if hit]
+            row["rows_differing"] = len(rows_hit)
+            row["rows_first"] = rows_hit[:16]
+        if mx.issubdtype(got.dtype, mx.floating):
+            row["max_abs_diff"] = float(mx.max(mx.abs(got.astype(mx.float32) - want.astype(mx.float32))).item())
+        rows.append(row)
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def _free_strides(ir: ProgramIR) -> set[int]:
+    """Stride values that address nothing: those of extent-1 dimensions."""
+
+    free: set[int] = set()
+    for arr in (*ir.inputs, *ir.outputs):
+        for extent, stride in zip(arr.shape, arr.strides or ()):
+            if int(extent) == 1:
+                free.add(int(stride))
+    return free
+
+
+def _layout(arr: Any) -> tuple:
+    kept = tuple(
+        int(stride) for extent, stride in zip(arr.shape, arr.strides or ()) if int(extent) > 1
+    )
+    return (arr.dtype, tuple(arr.shape), kept)
+
+
+def _input_bases(ir: ProgramIR) -> dict[int, int]:
+    bases: dict[int, int] = {}
+    for arr in ir.inputs:
+        if arr.buffer >= 0:
+            bases[arr.buffer] = min(bases.get(arr.buffer, arr.offset), arr.offset)
+    return bases
+
+
+def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
+    """None when two recordings of one geometry are the same program, else why not.
+
+    The same launches in the same order: kernel, grid, barrier, argument
+    slots, inline bytes. A buffer that a launch READS is compared by what it
+    holds, not by which buffer it is: a declared input by its index, a pinned
+    weight by its slot, a constant by its bytes, and anything the program
+    itself wrote by the launch that wrote it. MLX's allocator recycles buffers
+    inside one evaluation, so the same value can sit in working memory in one
+    recording and in a buffer that later becomes a declared output in the
+    other; that is not a difference. A buffer a launch WRITES is compared by
+    slot only, for the same reason: a fresh result can land in new memory in
+    one recording and, in the other, in the buffer of a declared input that
+    the function had finished with (MLX hands a freed buffer to the next
+    allocation of its size, and which input's buffer that is differs from
+    call to call). An update in place of a live input is still told from a
+    copy followed by a write: the copy is one more launch.
+
+    The stride of an extent-1 dimension addresses nothing, and MLX hands the
+    kernel whatever stride the array's history left there. So such strides are
+    left out of the layouts, an input's offset in its buffer is taken relative
+    to the input, and an inline 64-bit word may differ when each recording's
+    word is one of that recording's own extent-1 strides.
+    """
+
+    if len(first.steps) != len(second.steps):
+        return f"{len(first.steps)} launches against {len(second.steps)}"
+    if len(first.inputs) != len(second.inputs) or len(first.outputs) != len(second.outputs):
+        return "declared inputs or outputs differ in number"
+    for name, left, right in (("input", first.inputs, second.inputs),
+                              ("output", first.outputs, second.outputs)):
+        for index, (a, b) in enumerate(zip(left, right)):
+            if _layout(a) != _layout(b):
+                return f"{name} {index}: layout {_layout(a)} against {_layout(b)}"
+    programs = []
+    for ir in (first, second):
+        programs.append({
+            "by_id": {buf.id: buf for buf in ir.buffers},
+            "bases": _input_bases(ir),
+            "free": _free_strides(ir),
+            "writer": {},
+        })
+    one, two = programs
+
+    def held(program: dict, buffer_id: int, offset: int) -> tuple:
+        buf = program["by_id"][buffer_id]
+        relative = offset - program["bases"].get(buffer_id, 0) if buf.role == "input" else offset
+        written = program["writer"].get(buffer_id)
+        if written is not None:
+            return ("made", written, relative)
+        if buf.role == "input":
+            return ("input", buf.index, relative)
+        if buf.role == "pinned":
+            return ("pinned", buf.index, relative)
+        if buf.role in ("const", "seed"):
+            return (buf.role, hashlib.blake2b(buf.data or b"", digest_size=8).digest(), relative)
+        return ("unwritten", relative)
+
+    for position, (a, b) in enumerate(zip(first.steps, second.steps)):
+        where = f"launch {position} ({a.kernel_name})"
+        if a.kernel_name != b.kernel_name:
+            return f"launch {position}: kernel {a.kernel_name} against {b.kernel_name}"
+        if (a.dispatch != b.dispatch or a.barrier_before != b.barrier_before or a.mark != b.mark
+                or getattr(a, "tg_memory", None) != getattr(b, "tg_memory", None)):
+            return f"{where}: grid, barrier or mark differs"
+        inline_a, inline_b = sorted(a.inline), sorted(b.inline)
+        if [(i, len(d)) for i, d in inline_a] != [(i, len(d)) for i, d in inline_b]:
+            return f"{where}: inline arguments differ in slot or length"
+        for (slot, bytes_a), (_slot, bytes_b) in zip(inline_a, inline_b):
+            if bytes_a == bytes_b:
+                continue
+            if len(bytes_a) % 8:
+                return f"{where}: inline bytes of slot {slot} differ"
+            for start in range(0, len(bytes_a), 8):
+                word_a = int.from_bytes(bytes_a[start:start + 8], "little", signed=True)
+                word_b = int.from_bytes(bytes_b[start:start + 8], "little", signed=True)
+                if word_a != word_b and not (word_a in one["free"] and word_b in two["free"]):
+                    return f"{where}: inline word {start // 8} of slot {slot}: {word_a} against {word_b}"
+        bind_a, bind_b = sorted(a.bindings), sorted(b.bindings)
+        if [(i, acc) for i, _b, _o, acc in bind_a] != [(i, acc) for i, _b, _o, acc in bind_b]:
+            return f"{where}: bound slots or access differ"
+        for (slot, id_a, off_a, access), (_s, id_b, off_b, _acc) in zip(bind_a, bind_b):
+            if access != "r":
+                continue  # where a result lands is the allocator's business
+            left, right = held(one, id_a, off_a), held(two, id_b, off_b)
+            if left != right:
+                return f"{where}: slot {slot} reads {left} against {right}"
+        for program, bindings in ((one, bind_a), (two, bind_b)):
+            for _slot, buffer_id, _offset, access in bindings:
+                if access != "r":
+                    program["writer"][buffer_id] = position
+    for index, (a, b) in enumerate(zip(first.outputs, second.outputs)):
+        left, right = one["writer"].get(a.buffer), two["writer"].get(b.buffer)
+        if left != right:
+            return f"output {index}: last written by launch {left} against {right}"
+        if left is None and held(one, a.buffer, a.offset) != held(two, b.buffer, b.offset):
+            # Handed through unwritten: the same input or constant in both.
+            return f"output {index}: passes through {held(one, a.buffer, a.offset)[:2]} against {held(two, b.buffer, b.offset)[:2]}"
+    return None
+
+
+def key_digest(key: Any) -> str:
+    return hashlib.blake2b(repr(key).encode("utf-8"), digest_size=6).hexdigest()
+
+
+class _Entry:
+    """What a site knows about one geometry key."""
+
+    __slots__ = (
+        "calls", "state", "program", "ir", "signature", "refused", "detail",
+        "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
+    )
+
+    def __init__(self, digest: str) -> None:
+        self.calls = 0
+        self.state = "warming"  # warming | recorded | live | refused | record_only
+        self.program: Any = None
+        self.ir: ProgramIR | None = None
+        self.signature = ""
+        self.refused = ""
+        self.detail = ""
+        self.native_runs = 0
+        self.clobbered: tuple[int, ...] = ()
+        self.profiled = False
+        self.digest = digest
+        self.check_blocked = 0
+        self.rechecks = 0
+
+
+class Ticket:
+    """One call of a site. ``native`` says which path produced the outputs."""
+
+    __slots__ = ("site", "entry", "kind", "native", "outputs", "reason",
+                 "_replayed", "_described", "_started", "_key")
+
+    def __init__(self, site: "ReplaySite", entry: _Entry | None, kind: str, reason: str) -> None:
+        self.site = site
+        self.entry = entry
+        self.kind = kind  # native | fallback | record | verify | shadow
+        self.native = kind == "native"
+        self.outputs: list | None = None
+        self.reason = reason
+        self._replayed: list | None = None
+        self._described: list | None = None
+        self._started = 0.0
+        self._key: Any = None
+
+    def finish(self, outputs: Any) -> None:
+        """After the MLX path ran and its outputs are installed.
+
+        A no-op for a native round and for a plain fallback round. For a
+        recorded or checked round it waits for the outputs, closes the
+        recording, builds or compares, and moves the key on.
+        """
+
+        if self.kind in ("native", "fallback"):
+            return
+        self.site._finish(self, list(outputs))
+
+
+class ReplaySite:
+    """Record policy, first-use bit check, legality, fallback and counters."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        engine: Any = None,
+        output_names: Callable[[int], str] | None = None,
+        log: Callable[[str], None] | None = None,
+    ) -> None:
+        self.name = str(name)
+        self._engine = engine  # None: the process engine, resolved lazily
+        self._engine_error = ""
+        self._entries: "OrderedDict[Any, _Entry]" = OrderedDict()
+        self._open: Ticket | None = None
+        self._pins: list = []
+        self._pin_sources: list[Callable[[], list]] = []
+        self._pinned = False
+        self._output_names = output_names
+        self._log = log or (lambda line: print(line, file=sys.stderr, flush=True))
+        self._mixed_rng: random.Random | None = None
+        self._mixed_seed: str | None = None
+        self._logged: dict[str, int] = {}
+        self.counters: dict[str, Any] = {
+            "calls": 0,
+            "native": 0,
+            "fallback": {},
+            "programs_built": 0,
+            "programs_live": 0,
+            "programs_refused": {},
+            "programs_evicted": 0,
+            "shadow_checks": 0,
+            "shadow_mismatches": 0,
+            "stability_checked": 0,
+            "stability_not_comparable": 0,
+            "programs_rerecorded": 0,
+            "rechecks": 0,
+            "timed": 0,
+            "check_timed": 0,
+            "record_s": 0.0,
+            "verify_s": 0.0,
+            "native_wall_s": 0.0,
+            "launches": 0,
+            "command_buffers": 0,
+            "encode_ns": 0,
+            "gpu_ns": 0,
+            "cpu_ns": 0,
+        }
+        self.last_refusal: dict[str, Any] | None = None
+        # Per native call: (engine wall, GPU, encode, site overhead) in ns.
+        self._samples: "deque[tuple[int, int, int, int]]" = deque(maxlen=_TIMING_SAMPLES)
+        # The same for replays made beside the MLX path (first-use and shadow
+        # checks, on private copies); their site column is not meaningful.
+        self._check_samples: "deque[tuple[int, int, int, int]]" = deque(maxlen=_TIMING_SAMPLES)
+
+    # ------------------------------------------------------------ configuration
+
+    def pin(self, arrays: list) -> None:
+        """Weights and other long-lived arrays the recorded launches read."""
+
+        self._pins.extend(arrays)
+        self._pinned = False
+
+    def pin_from(self, source: Callable[[], list]) -> None:
+        """Like ``pin``, collected only when the first recording is made."""
+
+        self._pin_sources.append(source)
+        self._pinned = False
+
+    def _resolve_engine(self) -> Any:
+        if self._engine is not None:
+            return self._engine
+        if self._engine_error:
+            return None
+        if not _runtime.available():
+            self._engine_error = _runtime.unavailable() or "module_missing"
+            return None
+        try:
+            self._engine = _runtime.engine()
+        except Exception as exc:  # the module loaded but the engine cannot start
+            self._engine_error = f"engine_start_failed: {exc!r}"[:200]
+            return None
+        return self._engine
+
+    # ------------------------------------------------------------------- counts
+
+    def _count(self, reason: str) -> None:
+        fallback = self.counters["fallback"]
+        fallback[reason] = fallback.get(reason, 0) + 1
+
+    def _say(self, topic: str, line: str, limit: int = 3) -> None:
+        seen = self._logged.get(topic, 0)
+        self._logged[topic] = seen + 1
+        if seen < limit:
+            self._log(f"[mtplx-engine] {self.name}: {line}")
+
+    def snapshot(self) -> dict[str, Any]:
+        """Counters now, for a per-request difference (``report(since=...)``)."""
+
+        return json.loads(json.dumps(self.counters))
+
+    def report(self, since: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Counters for the request log and /health.
+
+        With ``since`` (a ``snapshot()`` taken at the start of a request) the
+        counts are that request's; without it they are the process totals.
+        """
+
+        now = self.counters
+        base = since or {}
+
+        def delta(name: str) -> Any:
+            value, before = now[name], base.get(name, 0)
+            if isinstance(value, dict):
+                before = before or {}
+                out = {k: v - before.get(k, 0) for k, v in value.items()}
+                return {k: v for k, v in out.items() if v}
+            return value - before
+
+        calls = delta("calls")
+        native = delta("native")
+        mode = _runtime.mode()
+        # Off never loads the compiled module, so it cannot say more.
+        off = mode == "0" and self._engine is None
+        report: dict[str, Any] = {
+            "site": self.name,
+            "mode": mode,
+            "replay": replay_allowed(),
+            "available": None if off else (self._engine is not None or _runtime.available()),
+            "calls": calls,
+            "native": native,
+            "native_share": round(native / calls, 4) if calls else None,
+            "fallback": delta("fallback"),
+            "programs_built": delta("programs_built"),
+            "programs_live": delta("programs_live"),
+            "programs_refused": delta("programs_refused"),
+            "programs_evicted": delta("programs_evicted"),
+            "programs_held": sum(1 for e in self._entries.values() if e.program is not None),
+            "keys": len(self._entries),
+        }
+        unavailable = self._engine_error or (
+            "" if self._engine is not None or off else _runtime.unavailable()
+        )
+        if unavailable:
+            report["unavailable"] = unavailable
+        for name in ("shadow_checks", "shadow_mismatches"):
+            value = delta(name)
+            if value:
+                report[name] = value
+        if native:
+            for name in ("launches", "command_buffers"):
+                report[f"{name}_per_run"] = round(delta(name) / native, 2)
+            for name in ("encode_ns", "gpu_ns", "cpu_ns"):
+                report[f"{name[:-3]}_ms_per_run"] = round(delta(name) / native / 1e6, 4)
+            report["native_wall_ms_per_run"] = round(delta("native_wall_s") / native * 1e3, 4)
+            timing = self._timing(self._samples, delta("timed"), ("engine_wall", "gpu", "encode", "site"))
+            if timing:
+                report["timing_ms"] = timing
+        timing = self._timing(self._check_samples, delta("check_timed"), ("engine_wall", "gpu", "encode"))
+        if timing:
+            report["check_timing_ms"] = timing
+        for name in ("stability_checked", "stability_not_comparable", "programs_rerecorded", "rechecks"):
+            value = delta(name)
+            if value:
+                report[name] = value
+        for name in ("record_s", "verify_s"):
+            value = delta(name)
+            if value:
+                report[name] = round(value, 6)
+        if self.last_refusal is not None:
+            report["last_refusal"] = self.last_refusal
+        return report
+
+    @staticmethod
+    def _timing(samples: Any, newest: int, columns: tuple[str, ...]) -> dict[str, Any] | None:
+        """Mean, median and 95th percentile over the newest replays, in ms.
+
+        ``engine_wall`` is the executor's own clock around one replay (encode,
+        commit, wait); ``gpu`` is the GPU's time for its command buffers;
+        ``encode`` is the host time spent writing launches; ``site`` is what
+        this class and its caller add around the executor on that call
+        (gathering the inputs, evaluating what is pending in them, the key).
+        """
+
+        count = min(int(newest), len(samples))
+        if count <= 0:
+            return None
+        rows = list(samples)[-count:]
+        out: dict[str, Any] = {"samples": count}
+        for column, name in enumerate(columns):
+            values = sorted(row[column] for row in rows)
+            out[name] = {
+                "mean": round(sum(values) / count / 1e6, 4),
+                "p50": round(values[(count - 1) // 2] / 1e6, 4),
+                "p95": round(values[min(count - 1, int(count * 0.95))] / 1e6, 4),
+            }
+        return out
+
+    # -------------------------------------------------------------------- calls
+
+    def declined(self) -> bool:
+        """True (and counted) when no call can replay: the switch is off or
+        the compiled module is not there. The caller then skips gathering the
+        inputs, so the MLX path runs with nothing added to it."""
+
+        if _runtime.mode() == "0":
+            reason = DISABLED
+        elif self._resolve_engine() is None:
+            reason = UNAVAILABLE
+            self._say("unavailable", f"native engine unavailable ({self._engine_error})", limit=1)
+        else:
+            return False
+        self.counters["calls"] += 1
+        self._count(reason)
+        return True
+
+    def begin(
+        self,
+        key: Any,
+        inputs: list,
+        *,
+        admit: Callable[[int], bool] | None = None,
+        extra_refs: int = 1,
+        started: float | None = None,
+    ) -> Ticket:
+        """Decide which path serves this call.
+
+        ``inputs`` are the call's arrays in the function's order. The site
+        keeps no reference to them: a recorded MLX evaluation must be free to
+        write its state in place. ``admit(nbytes)`` says whether the private
+        copies a check needs fit in memory now; None admits. ``extra_refs`` is
+        how many places besides ``inputs`` hold each array the program writes
+        into (the cache entry it lives in, a caller's list): the executor
+        refuses to write into an array anyone else could still be reading.
+        ``started`` is the caller's ``time.perf_counter()`` from before it
+        gathered the inputs, so the site's reported overhead includes that.
+        """
+
+        if started is None:
+            started = time.perf_counter()
+        counters = self.counters
+        counters["calls"] += 1
+        mode = _runtime.mode()
+        if mode == "0":
+            self._count(DISABLED)
+            return Ticket(self, None, "fallback", DISABLED)
+        engine = self._resolve_engine()
+        if engine is None:
+            self._count(UNAVAILABLE)
+            self._say("unavailable", f"native engine unavailable ({self._engine_error})", limit=1)
+            return Ticket(self, None, "fallback", UNAVAILABLE)
+        if self._open is not None:
+            self._abandon_open(engine)
+        try:
+            # Whatever is still pending in an input (a commit after a
+            # rejection, gathered rows) is not part of the function, and an
+            # array has its real strides only once it is evaluated.
+            mx.eval(*inputs)
+            key = (key, self._layout_key(engine, inputs))
+        except Exception as exc:  # noqa: BLE001 - the MLX path raises it again, in its own words
+            self._count("input_error")
+            self._say("input", f"inputs could not be evaluated: {exc!r}")
+            return Ticket(self, None, "fallback", "input_error")
+
+        entry = self._entries.get(key)
+        if entry is None:
+            first_key = not self._entries
+            entry = _Entry(key_digest(key))
+            self._entries[key] = entry
+            self._trim_entries()
+            entry.calls = 1
+            reason = WARMING if first_key else KEY_NEW
+            self._count(reason)
+            return Ticket(self, entry, "fallback", reason)
+        self._entries.move_to_end(key)
+        entry.calls += 1
+
+        state = entry.state
+        if state == "refused":
+            reason = f"refused:{entry.refused}"
+            self._count(reason)
+            return Ticket(self, entry, "fallback", reason)
+        if state == "record_only":
+            self._count(RECORD_ONLY)
+            return Ticket(self, entry, "fallback", RECORD_ONLY)
+        if state == "warming":
+            if entry.calls <= self._warm_calls():
+                self._count(WARMING)
+                return Ticket(self, entry, "fallback", WARMING)
+            return self._begin_record(engine, key, entry, inputs)
+        if state == "recorded":
+            if not replay_allowed():
+                # Dump-only: the program is built and written; profile it once
+                # on private copies when asked, and keep serving from MLX.
+                self._maybe_profile(engine, entry, inputs, admit)
+                entry.state = "record_only"
+                self._count(RECORD_ONLY)
+                return Ticket(self, entry, "fallback", RECORD_ONLY)
+            return self._begin_check(engine, key, entry, inputs, admit, "verify")
+        # live
+        if mode == "shadow":
+            return self._begin_check(engine, key, entry, inputs, admit, "shadow")
+        if self._mixed_declines():
+            self._count(MIXED)
+            return Ticket(self, entry, "fallback", MIXED)
+        return self._begin_native(engine, entry, inputs, extra_refs, started)
+
+    @staticmethod
+    def _layout_key(engine: Any, inputs: list) -> Any:
+        native = getattr(engine, "layout_key", None)
+        if native is not None:
+            return (len(inputs), native(inputs))
+        return tuple((tuple(a.shape), str(a.dtype)) for a in inputs)
+
+    # ---------------------------------------------------------------- recording
+
+    def _ensure_pinned(self, engine: Any) -> None:
+        if self._pinned:
+            return
+        sources, self._pin_sources = self._pin_sources, []
+        for source in sources:
+            self._pins.extend(source())
+        pending, self._pins = self._pins, []
+        if pending:
+            try:
+                engine.pin(pending)
+                pending = []
+            except ValueError:
+                # Some array has never been evaluated (a weight no forward has
+                # read yet). No recorded launch can have read it either, so it
+                # waits; it is offered again before the next recording.
+                waiting = []
+                for array in pending:
+                    try:
+                        engine.pin([array])
+                    except ValueError:
+                        waiting.append(array)
+                pending = waiting
+        self._pins = pending
+        self._pinned = not pending
+        if pending:
+            self._say("pin", f"{len(pending)} arrays not evaluated yet were not pinned", limit=1)
+
+    def _begin_record(self, engine: Any, key: Any, entry: _Entry, inputs: list) -> Ticket:
+        ticket = Ticket(self, entry, "record", RECORDING)
+        ticket._key = key
+        ticket._started = time.perf_counter()
+        try:
+            self._ensure_pinned(engine)
+            self._settle(engine, inputs)
+            ticket._described = engine.describe(inputs)
+            engine.record_begin(label=f"{self.name}:{entry.digest}", inputs=ticket._described)
+        except Exception as exc:
+            self._refuse(entry, "record_error", repr(exc))
+            reason = f"refused:{entry.refused}"
+            self._count(reason)
+            return Ticket(self, entry, "fallback", reason)
+        self._open = ticket
+        self._count(RECORDING)
+        return ticket
+
+    def _begin_check(
+        self, engine: Any, key: Any, entry: _Entry, inputs: list,
+        admit: Callable[[int], bool] | None, kind: str,
+    ) -> Ticket:
+        reason = VERIFYING if kind == "verify" else SHADOW
+        ticket = Ticket(self, entry, kind, reason)
+        ticket._key = key
+        ticket._started = time.perf_counter()
+        try:
+            replay_inputs = self._replay_inputs(entry, inputs, admit)
+            if replay_inputs is None:
+                # No room for the private copies now: the MLX path serves and
+                # the check waits for a later call.
+                self._count(VERIFY_MEMORY)
+                return Ticket(self, entry, "fallback", VERIFY_MEMORY)
+            if kind == "verify" and not entry.profiled and _env_flag(PROFILE_ENV):
+                # The profile run writes into the copies; the check gets fresh ones.
+                self._profile(engine, entry, replay_inputs)
+                replay_inputs = self._replay_inputs(entry, inputs, admit)
+                if replay_inputs is None:
+                    self._count(VERIFY_MEMORY)
+                    return Ticket(self, entry, "fallback", VERIFY_MEMORY)
+            # The private copies are held by this list alone.
+            replayed, illegal = engine.try_run(entry.program, replay_inputs, extra_refs=0)
+            del replay_inputs
+            if illegal:
+                # Nothing was touched. A reason that belongs to this call
+                # alone lets a later call try again, a few times.
+                entry.check_blocked += 1
+                if entry.check_blocked < _CHECK_RETRIES:
+                    reason = f"check_blocked:{illegal}"
+                    self._count(reason)
+                    self._say("blocked", f"check of {entry.digest} could not run: {illegal}")
+                    return Ticket(self, entry, "fallback", reason)
+                self._refuse(entry, "check_illegal", illegal)
+                refused = f"refused:{entry.refused}"
+                self._count(refused)
+                return Ticket(self, entry, "fallback", refused)
+            ticket._replayed = list(replayed)
+            self._sample(engine, self._check_samples, "check_timed", None)
+            if kind == "verify":
+                # The second recording: the MLX path of this very call.
+                self._settle(engine, inputs)
+                ticket._described = engine.describe(inputs)
+                engine.record_begin(
+                    label=f"{self.name}:{entry.digest}:check", inputs=ticket._described
+                )
+        except Exception as exc:
+            self._refuse(entry, "check_error", repr(exc))
+            refused = f"refused:{entry.refused}"
+            self._count(refused)
+            return Ticket(self, entry, "fallback", refused)
+        self._open = ticket
+        self._count(reason)
+        return ticket
+
+    def _replay_inputs(
+        self, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None
+    ) -> list | None:
+        """The call's inputs with a private copy of each one the program writes into."""
+
+        if not entry.clobbered:
+            return list(inputs)
+        need = sum(int(inputs[index].nbytes) for index in entry.clobbered)
+        if admit is not None and need and not admit(need):
+            return None
+        replay_inputs = list(inputs)
+        for index in entry.clobbered:
+            replay_inputs[index] = private_copy(inputs[index])
+        # No other name may hold a copy: the executor writes only into arrays
+        # that this list alone references.
+        mx.eval(*[replay_inputs[index] for index in entry.clobbered])
+        return replay_inputs
+
+    def _begin_native(
+        self, engine: Any, entry: _Entry, inputs: list, extra_refs: int, started: float
+    ) -> Ticket:
+        try:
+            outputs, illegal = engine.try_run(entry.program, inputs, extra_refs=extra_refs)
+        except Exception as exc:
+            # The program wrote only rows the MLX path writes again, so the
+            # MLX path can still serve this call; the key is refused for good.
+            self._refuse(entry, "run_error", repr(exc))
+            reason = f"refused:{entry.refused}"
+            self._count(reason)
+            return Ticket(self, entry, "fallback", reason)
+        if illegal:
+            # Not this call, and nothing was touched (for example the state
+            # has another holder, so MLX itself would copy instead of writing
+            # in place): MLX serves it.
+            self._count(illegal)
+            return Ticket(self, entry, "fallback", illegal)
+        ticket = Ticket(self, entry, "native", "")
+        ticket.outputs = list(outputs)
+        counters = self.counters
+        counters["native"] += 1
+        entry.native_runs += 1
+        last = self._sample(engine, self._samples, "timed", started)
+        if last:
+            for name in ("launches", "command_buffers", "encode_ns", "gpu_ns", "cpu_ns"):
+                counters[name] += int(last.get(name, 0) or 0)
+        counters["native_wall_s"] += time.perf_counter() - started
+        return ticket
+
+    def _sample(self, engine: Any, samples: Any, counter: str, started: float | None) -> dict | None:
+        """Keep the executor's times for the replay it just made."""
+
+        try:
+            last = engine.last_run()
+        except Exception:  # noqa: BLE001 - times are a report, never a reason to fail a call
+            return None
+        if not last:
+            return None
+        wall = int(last.get("wall_ns", 0) or 0)
+        around = 0 if started is None else max(0, int((time.perf_counter() - started) * 1e9) - wall)
+        samples.append((
+            wall, int(last.get("gpu_ns", 0) or 0), int(last.get("encode_ns", 0) or 0), around,
+        ))
+        self.counters[counter] += 1
+        return last
+
+    @staticmethod
+    def _settle(engine: Any, inputs: list) -> None:
+        """Wait until MLX's last command buffer has let go of the inputs.
+
+        For a moment after an evaluation returns, MLX's command buffer still
+        holds every array it produced, and MLX does not write into an array in
+        that state: a recording made then contains a copy of a state array
+        that the settled path writes in place.
+        """
+
+        settle = getattr(engine, "settle", None)
+        if settle is not None:
+            settle(inputs)
+
+    def _abandon_open(self, engine: Any) -> None:
+        """A call that never reached ``finish`` (the MLX path raised)."""
+
+        ticket, self._open = self._open, None
+        if ticket is None:
+            return
+        if ticket._described is not None:
+            try:
+                engine.record_end()
+            except Exception:
+                pass
+        if ticket.kind == "record" and ticket.entry is not None:
+            ticket.entry.state = "warming"
+
+    # ------------------------------------------------------------------ finish
+
+    def _finish(self, ticket: Ticket, outputs: list) -> None:
+        if self._open is not ticket:
+            return
+        self._open = None
+        engine = self._engine
+        entry = ticket.entry
+        assert entry is not None
+        ir: ProgramIR | None = None
+        try:
+            mx.eval(*outputs)
+            if ticket._described is not None:
+                trace = engine.record_end()
+                ir = engine.build(
+                    trace,
+                    inputs=ticket._described,
+                    outputs=outputs,
+                    name=f"{self.name}:{entry.digest}",
+                )
+        except _runtime.BuildRefused as exc:
+            self._refuse(entry, exc.code, exc.detail)
+            return
+        except Exception as exc:
+            if ticket._described is not None:
+                try:
+                    engine.record_end()
+                except Exception:
+                    pass
+            self._refuse(entry, "build_error", repr(exc))
+            return
+        elapsed = time.perf_counter() - ticket._started
+        if ticket.kind == "record":
+            self.counters["record_s"] += elapsed
+            self._adopt_recording(engine, ticket, entry, ir)
+            return
+        self.counters["verify_s"] += elapsed
+        difference = compare_outputs(ticket._replayed or [], outputs)
+        if difference is not None:
+            self._dump_mismatch(entry, ticket, ir, outputs)
+        ticket._replayed = None
+        if ticket.kind == "shadow":
+            self.counters["shadow_checks"] += 1
+            if difference is not None:
+                self.counters["shadow_mismatches"] += 1
+                self._note_difference(entry, difference, shadow=True)
+            return
+        verdict = self._one_program(entry, ir) if ir is not None else "same"
+        if verdict == "refused":
+            return
+        if verdict == "shorter":
+            # The first recording made launches the settled path does not
+            # make (a state bank copied whole because something still held
+            # it). It must not become the steady program: the shorter
+            # recording replaces it and is checked on the next call.
+            self.counters["programs_rerecorded"] += 1
+            self._adopt_recording(engine, ticket, entry, ir, again=True)
+            return
+        if verdict == "longer":
+            # This call's MLX path made the extra launches. The program
+            # stands, and is checked again against the next call.
+            if difference is not None:
+                self._note_difference(entry, difference, shadow=False)
+            return
+        if difference is not None:
+            self._note_difference(entry, difference, shadow=False)
+            return
+        entry.state = "live"
+        self.counters["programs_live"] += 1
+        self._say(
+            "live",
+            f"program {entry.digest} live: {entry.ir.launches()} launches, "
+            f"{len(entry.clobbered)} inputs written in place, bit-identical on first use",
+        )
+
+    def _one_program(self, entry: _Entry, ir: ProgramIR) -> str:
+        """The second recording against the first: "same", "shorter", "longer"
+        or "refused" (the key was refused here).
+
+        MLX writes a state bank in place only when nothing else holds it at
+        the moment the write is encoded; otherwise it copies the whole bank
+        first, one more launch. So one recording can be longer than another
+        of the same geometry. The shorter one is the steady program; the
+        check is repeated (a few times) until two recordings agree.
+
+        MLX leaves an arbitrary stride on a dimension of extent 1 and hands it
+        to some kernels inside their arguments, in a form that follows the
+        array's history (a result of the function itself, or the view a commit
+        left). Both programs are right for both layouts, but they are not the
+        same bytes. So two recordings are held to one program only when their
+        inputs were laid out the same; otherwise the bit check of this call
+        is the proof, and the call is counted as not comparable.
+        """
+
+        first = entry.ir
+        same_layout = first.input_layout() == ir.input_layout()
+        if same_layout and first.signature() == ir.signature():
+            self.counters["stability_checked"] += 1
+            return "same"
+        was, now = len(first.steps), len(ir.steps)
+        if was != now:
+            entry.rechecks += 1
+            if entry.rechecks <= _RECHECKS:
+                self.counters["rechecks"] += 1
+                self._say("recheck", f"recordings of {entry.digest} differ in length "
+                                     f"({was} launches, then {now}); the shorter is kept "
+                                     f"and checked again", limit=4)
+                return "shorter" if now < was else "longer"
+            difference = f"{was} launches against {now}, after {_RECHECKS} more checks"
+        else:
+            difference = compare_structure(first, ir)
+            if difference is None:
+                self.counters["stability_checked"] += 1
+                return "same"
+            if not same_layout:
+                self.counters["stability_not_comparable"] += 1
+                self._say("layout", f"second recording of {entry.digest} made at another "
+                                    f"input layout, not compared: {difference}", limit=2)
+                return "same"
+        # Keep the second recording beside the first for whoever reads the refusal.
+        second = self._dump_path(entry, "second.ir.json")
+        if second is not None:
+            second.write_text(ir.to_json())
+        self._refuse(entry, "signature_unstable", f"second recording: {difference}")
+        return "refused"
+
+    def _adopt_recording(
+        self, engine: Any, ticket: Ticket, entry: _Entry, ir: ProgramIR | None,
+        *, again: bool = False,
+    ) -> None:
+        if ir is None:
+            self._refuse(entry, "build_error", "no program")
+            return
+        try:
+            problems = ir.check()
+            if problems:
+                raise _runtime.BuildRefused("ir_malformed", "; ".join(problems[:3]))
+            entry.ir = ir
+            entry.signature = ir.signature()
+            by_id = {buf.id: buf for buf in ir.buffers}
+            entry.clobbered = tuple(
+                index for index, arr in enumerate(ir.inputs)
+                if by_id[arr.buffer].clobbered
+            )
+            self._dump(entry, ticket._key)
+            entry.program = engine.seal(ir)
+        except _runtime.BuildRefused as exc:
+            self._refuse(entry, exc.code, exc.detail)
+            return
+        except Exception as exc:
+            self._refuse(entry, "seal_error", repr(exc))
+            return
+        entry.state = "recorded"
+        if not again:
+            self.counters["programs_built"] += 1
+        self._evict_programs()
+
+    def _note_difference(self, entry: _Entry, difference: dict[str, Any], *, shadow: bool) -> None:
+        index = int(difference.get("output", -1))
+        name = self._output_names(index) if self._output_names and index >= 0 else f"output[{index}]"
+        detail = {**difference, "name": name, "key": entry.digest}
+        if shadow:
+            self.last_refusal = {"code": "shadow_mismatch", **detail}
+            self._say("shadow", f"SHADOW MISMATCH {json.dumps(detail)}", limit=20)
+            return
+        self._refuse(entry, "bit_mismatch", json.dumps(detail))
+
+    def _refuse(self, entry: _Entry, code: str, detail: str) -> None:
+        was_live = entry.state == "live"
+        entry.state = "refused"
+        entry.refused = str(code)
+        entry.detail = str(detail)[:600]
+        entry.program = None
+        refused = self.counters["programs_refused"]
+        refused[entry.refused] = refused.get(entry.refused, 0) + 1
+        if was_live:
+            self.counters["programs_live"] -= 1
+        self.last_refusal = {"code": entry.refused, "detail": entry.detail, "key": entry.digest}
+        self._say("refused", f"program {entry.digest} REFUSED ({entry.refused}): {entry.detail}", limit=10)
+
+    # ------------------------------------------------------------ housekeeping
+
+    @staticmethod
+    def _warm_calls() -> int:
+        raw = os.environ.get(WARM_ENV, "").strip()
+        try:
+            return max(1, int(raw)) if raw else WARM_CALLS
+        except ValueError:
+            return WARM_CALLS
+
+    def _program_limit(self) -> int:
+        raw = os.environ.get(PROGRAMS_ENV, "").strip()
+        try:
+            return max(1, int(raw)) if raw else _DEFAULT_PROGRAMS
+        except ValueError:
+            return _DEFAULT_PROGRAMS
+
+    def _evict_programs(self) -> None:
+        """Keep the most recently used programs; an evicted key starts again."""
+
+        limit = self._program_limit()
+        holders = [key for key, e in self._entries.items() if e.program is not None]
+        for key in holders[: max(0, len(holders) - limit)]:
+            entry = self._entries.pop(key)
+            if entry.state == "live":
+                self.counters["programs_live"] -= 1
+            entry.program = None
+            self.counters["programs_evicted"] += 1
+
+    def _trim_entries(self) -> None:
+        while len(self._entries) > _REMEMBERED_REFUSALS:
+            key, entry = next(iter(self._entries.items()))
+            if entry.state == "live":
+                self.counters["programs_live"] -= 1
+            del self._entries[key]
+
+    def _mixed_declines(self) -> bool:
+        seed = os.environ.get(MIXED_ENV, "").strip()
+        if not seed:
+            return False
+        if self._mixed_rng is None or seed != self._mixed_seed:
+            self._mixed_rng = random.Random(f"{self.name}:{seed}")
+            self._mixed_seed = seed
+        return self._mixed_rng.random() < 0.5
+
+    # --------------------------------------------------------- dump and profile
+
+    def _dump_path(self, entry: _Entry, suffix: str):
+        folder = _runtime.dump_dir()
+        if folder is None:
+            return None
+        folder.mkdir(parents=True, exist_ok=True)
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.name)
+        return folder / f"{safe}-{entry.digest}.{suffix}"
+
+    def _dump(self, entry: _Entry, key: Any) -> None:
+        path = self._dump_path(entry, "ir.json")
+        if path is None or entry.ir is None:
+            return
+        ir = entry.ir
+        obj = ir.to_obj()
+        if not _env_flag(DUMP_DATA_ENV):
+            # Constants can be megabytes of weights; tools need their size and
+            # identity, not their bytes.
+            for raw, buf in zip(obj["buffers"], ir.buffers):
+                if buf.data is not None and len(buf.data) > 256:
+                    raw.pop("data", None)
+                    raw["data_len"] = len(buf.data)
+                    raw["data_blake2b"] = hashlib.blake2b(buf.data, digest_size=8).hexdigest()
+        path.write_text(json.dumps(obj))
+        by_id = {buf.id: buf for buf in ir.buffers}
+        summary = {
+            "site": self.name,
+            "key": repr(key),
+            "key_digest": entry.digest,
+            "signature": entry.signature,
+            "launches": ir.launches(),
+            "kernel_counts": ir.kernel_counts(),
+            "bytes_by_role": ir.bytes_by_role(),
+            "buffers_by_role": {
+                role: sum(1 for buf in ir.buffers if buf.role == role)
+                for role in sorted({buf.role for buf in ir.buffers})
+            },
+            "inputs": len(ir.inputs),
+            "outputs": len(ir.outputs),
+            "inputs_written_in_place": [
+                {"input": index, "shape": list(arr.shape), "dtype": arr.dtype, "nbytes": arr.nbytes}
+                for index, arr in enumerate(ir.inputs) if by_id[arr.buffer].clobbered
+            ],
+            "outputs_in_input_buffers": {str(k): v for k, v in sorted(ir.output_alias.items())},
+            "marks": sorted({step.mark for step in ir.steps if step.mark}),
+            "barriers": sum(1 for step in ir.steps if step.barrier_before),
+            "recorded_at_call": entry.calls,
+        }
+        self._dump_path(entry, "summary.json").write_text(json.dumps(summary, indent=1))
+        self._say("dump", f"program {entry.digest} dumped to {path} ({ir.launches()} launches)")
+
+    def _dump_mismatch(self, entry: _Entry, ticket: Ticket, ir: ProgramIR | None, outputs: list) -> None:
+        """A replay differed from the MLX path: leave what a reader needs.
+
+        Into the dump folder (nothing without one): `<key>.mismatch.json`
+        with every differing output and where, the layout of every input at
+        the recorded call and at this call, and which inputs share a buffer;
+        and, for a first-use check, this call's own recording as
+        `<key>.second.ir.json`, to be set against the first.
+        """
+
+        path = self._dump_path(entry, "mismatch.json")
+        if path is None:
+            return
+        try:
+            def layouts(program: ProgramIR | None) -> list | None:
+                if program is None:
+                    return None
+                return [
+                    {"input": index, "buffer": arr.buffer, "offset": arr.offset, "shape": list(arr.shape),
+                     "dtype": arr.dtype, "strides": list(arr.strides), "nbytes": arr.nbytes,
+                     "data_size": arr.data_size, "flags": arr.flags}
+                    for index, arr in enumerate(program.inputs)
+                ]
+
+            def shared(program: ProgramIR | None) -> list | None:
+                if program is None:
+                    return None
+                by_buffer: dict[int, list[int]] = {}
+                for index, arr in enumerate(program.inputs):
+                    by_buffer.setdefault(arr.buffer, []).append(index)
+                return [members for members in by_buffer.values() if len(members) > 1]
+
+            report = {
+                "site": self.name,
+                "key_digest": entry.digest,
+                "kind": ticket.kind,
+                "call": entry.calls,
+                "launches_first": len(entry.ir.steps) if entry.ir is not None else None,
+                "launches_this_call": len(ir.steps) if ir is not None else None,
+                "inputs_written_by_program": list(entry.clobbered),
+                "differences": describe_differences(ticket._replayed or [], outputs),
+                "inputs_at_recording": layouts(entry.ir),
+                "inputs_at_this_call": layouts(ir),
+                "inputs_sharing_a_buffer_at_recording": shared(entry.ir),
+                "inputs_sharing_a_buffer_at_this_call": shared(ir),
+            }
+            path.write_text(json.dumps(report, indent=1, default=str))
+            if ir is not None:
+                second = self._dump_path(entry, "second.ir.json")
+                if second is not None:
+                    second.write_text(ir.to_json())
+            self._say("mismatch", f"mismatch of {entry.digest} written to {path}")
+        except Exception as exc:  # noqa: BLE001 - a report never fails a round
+            self._say("mismatch", f"mismatch report of {entry.digest} failed: {exc!r}")
+
+    def _maybe_profile(
+        self, engine: Any, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None
+    ) -> None:
+        if entry.profiled or not _env_flag(PROFILE_ENV) or _runtime.dump_dir() is None:
+            return
+        try:
+            mx.eval(*inputs)
+            replay_inputs = self._replay_inputs(entry, inputs, admit)
+            if replay_inputs is None:
+                return
+            self._profile(engine, entry, replay_inputs)
+        except Exception as exc:
+            entry.profiled = True
+            self._say("profile", f"profile of {entry.digest} failed: {exc!r}")
+
+    def _profile(self, engine: Any, entry: _Entry, replay_inputs: list) -> None:
+        """Per-step GPU time of the program, once per key, on private copies."""
+
+        if entry.profiled or not _env_flag(PROFILE_ENV):
+            return
+        entry.profiled = True
+        path = self._dump_path(entry, "profile.json")
+        if path is None:
+            return
+        try:
+            steps = engine.profile(entry.program, replay_inputs)
+        except Exception as exc:
+            self._say("profile", f"profile of {entry.digest} failed: {exc!r}")
+            return
+        by_kernel: dict[str, dict[str, float]] = {}
+        total = 0
+        for step in steps:
+            name = str(step.get("kernel_name") or step.get("kernel") or "?")
+            ns = int(step.get("gpu_ns", 0) or 0)
+            total += ns
+            slot = by_kernel.setdefault(name, {"launches": 0, "gpu_ns": 0})
+            slot["launches"] += 1
+            slot["gpu_ns"] += ns
+        ranked = dict(sorted(by_kernel.items(), key=lambda item: -item[1]["gpu_ns"]))
+        path.write_text(json.dumps({
+            "site": self.name,
+            "key_digest": entry.digest,
+            "launches": len(steps),
+            "gpu_ns": total,
+            "by_kernel": ranked,
+            "steps": steps,
+        }))
+        self._say("profile", f"profile of {entry.digest} written to {path}")
+
+
+__all__ = [
+    "ReplaySite",
+    "Ticket",
+    "compare_outputs",
+    "private_copy",
+    "replay_allowed",
+    "key_digest",
+    "compare_structure",
+]

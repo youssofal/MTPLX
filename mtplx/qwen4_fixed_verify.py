@@ -112,14 +112,26 @@ def _prepare_compiled_verify_aux(self: Any, input_ids, cache) -> mx.array:
 class _FixedM4SidecarAux:
     """Construction-bound host row gather for the physical-M4 verifier."""
 
-    __slots__ = ("_gather", "_output_dim", "_prefetch", "_prompt_tail", "_rows")
+    __slots__ = (
+        "_count_cache",
+        "_gather",
+        "_output_dim",
+        "_prefetch",
+        "_prompt_tail",
+        "_rows",
+    )
 
-    def __init__(self, *, prompt_tail, rows, gather, output_dim, prefetch=None):
+    def __init__(
+        self, *, prompt_tail, rows, gather, output_dim, prefetch=None, count_cache=None
+    ):
         self._prompt_tail = prompt_tail
         self._rows = rows
         self._gather = gather
         self._output_dim = output_dim
         self._prefetch = prefetch
+        # MTPLX_QWEN4_EXPERT_COUNT only: the request's cache, whose capture
+        # layer holds the previous round's expert ids (kernels/expert_count.py).
+        self._count_cache = count_cache
 
     def prefetch(self, host_input_prefix, completion_tokens, committed_count) -> int:
         """Warm the sidecar's hot rows for the first tokens of the next window.
@@ -149,6 +161,10 @@ class _FixedM4SidecarAux:
         completion_tokens,
         committed_count,
     ) -> mx.array:
+        if self._count_cache is not None:
+            from .kernels import expert_count
+
+            expert_count.harvest_cache(self._count_cache)
         ids_np = np.asarray((host_input_ids,), dtype=np.int64)
         previous = _fixed_m4_previous_tokens(
             self._prompt_tail,
@@ -259,12 +275,15 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         ngram_size=int(embedding.ngram_size),
         heads_per_ngram=int(embedding.heads_per_ngram),
     )
+    from .kernels import expert_count
+
     return _FixedM4SidecarAux(
         prompt_tail=prompt_tail,
         rows=rows,
         gather=sidecar.gather_np,
         output_dim=int(inner.args.ple_embed_dim),
         prefetch=getattr(sidecar, "prefetch_rows_np", None),
+        count_cache=cache if expert_count.enabled() else None,
     )
 
 
@@ -282,12 +301,20 @@ def _forward_ar_capture(
     text = _text_model(self)
     if cache is None:
         cache = text.make_cache()
-    with verify_capture_scope(), compiled_verify_ple_scope(compiled_aux):
-        logits, hidden = text(
-            input_ids,
-            cache=cache,
-            return_hidden=True,
-        )
+    from .kernels import expert_count
+
+    counting = expert_count.begin()  # None unless MTPLX_QWEN4_EXPERT_COUNT is set
+    expert_ids = None
+    try:
+        with verify_capture_scope(), compiled_verify_ple_scope(compiled_aux):
+            logits, hidden = text(
+                input_ids,
+                cache=cache,
+                return_hidden=True,
+            )
+    finally:
+        if counting is not None:
+            expert_ids = expert_count.end(counting, len(text.model.layers))
 
     captures: dict[int, dict[str, mx.array]] = {}
     for index, layer in enumerate(text.model.layers):
@@ -308,6 +335,15 @@ def _forward_ar_capture(
                 )
             layer_capture.update(zip(_PLE_ROW_NAMES, ple_rows))
         captures[index] = layer_capture
+    if expert_ids is not None:
+        # The measuring switch: the routing of every block rides out as one
+        # more capture of the layer chosen at install; an eager forward's is
+        # written here (a compiled step's is read by the host next round).
+        from .compile_state import in_compiled_step_body
+
+        captures[expert_count.capture_layer()][expert_count.CAPTURE_NAME] = expert_ids
+        if not in_compiled_step_body():
+            expert_count.harvest(expert_ids)
     if return_hidden:
         return logits, hidden, captures
     return logits, captures
@@ -356,9 +392,23 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
         if observed != (48, 36, 12, 4, 4):
             raise ValueError(f"qwen4 fixed-M4 production geometry mismatch: {observed}")
 
+    from .kernels import expert_count
+
+    count_layer = None
+    if expert_count.enabled():
+        # MTPLX_QWEN4_EXPERT_COUNT: one more capture, on the first GDN layer
+        # that carries no n-gram rows (its extra slot is otherwise unused).
+        count_layer = next(index for index in linear if index != ple[0])
+        expert_count.set_capture_layer(count_layer)
+        print(
+            f"[mtplx] expert count on: each 4-row verify forward writes a line to {expert_count.path()}",
+            flush=True,
+        )
     extra = []
     for index in linear:
         names = _GDN_ROW_NAMES + (_PLE_ROW_NAMES if index == ple[0] else ())
+        if index == count_layer:
+            names = names + (expert_count.CAPTURE_NAME,)
         extra.append((index, names))
 
     runtime.forward_ar_capture = MethodType(_forward_ar_capture, runtime)
@@ -410,6 +460,13 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     from mtplx.kernels import qsa_pooled_row
 
     runtime._mtplx_qsa_pooled_row = qsa_pooled_row.install(inner)
+
+    # Launch cuts (mtplx/kernels/launch_cuts.py): each requested cut proves
+    # itself bit for bit against the path it replaces here, so no trace runs a
+    # probe and the first round finds its kernels built.
+    from mtplx.kernels import launch_cuts
+
+    runtime._mtplx_launch_cuts = launch_cuts.prove_all()
 
     return {"installed": True, "linear_layers": len(linear), "rows": 4}
 

@@ -1183,8 +1183,15 @@ def _qwen4_wide_prefill_need(
     kv = prompt_tokens * per_token
     forward = _WIDE_PREFILL_FORWARD_BYTES_PER_ROW * rows
     keys = _qwen4_dense_attention_keys(rows, prompt_tokens)
-    dense = rows * keys * (
-        2 * geometry["heads"] + _WIDE_PREFILL_DENSE_INDEXER_BYTES_PER_ROW_KEY
+    # The score matrix is as tall as the query rows alive at once: the whole
+    # forward, or the tallest slice plus one when the dense lane runs in
+    # query-row slices (mtplx.kernels.prefill_dense_rows; the forward's own
+    # rows with that lever off).
+    from mtplx.kernels.prefill_dense_rows import billed_rows as _dense_plane_rows
+
+    dense = keys * (
+        2 * geometry["heads"] * _dense_plane_rows(rows)
+        + _WIDE_PREFILL_DENSE_INDEXER_BYTES_PER_ROW_KEY * rows
     )
     at_last_dense_forward = keys * per_token + dense + forward // 2
     at_last_forward = kv + forward

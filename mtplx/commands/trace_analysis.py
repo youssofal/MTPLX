@@ -69,11 +69,18 @@ def request_diagnostics(receipt: dict, flight: list[dict], system: list[dict] = 
                       if isinstance(bank_calls, (int, float)) and bank_calls > 0
                       and isinstance(compiled_calls, (int, float))
                       and 0 <= compiled_calls <= bank_calls else None)
+    native = bank.get("native_engine") or {}
     verifier = {"bank_calls": bank_calls, "compiled_calls": compiled_calls,
                 "compiled_share": compiled_share,
                 "admission": receipt.get("fixed_m4_admission"),
                 "capacity_transitions": bank.get("fixed_m4_capacity_transitions"),
-                "traces": bank.get("traces")}
+                "traces": bank.get("traces"),
+                # The native executor's share of this request's verify calls
+                # and every call it did not serve, by reason.
+                "native_calls": native.get("native"),
+                "native_share": native.get("native_share"),
+                "native_fallback": native.get("fallback"),
+                "native_mode": native.get("mode")}
     images = receipt.get("request_vision_images")
     warnings = []
     if images and not routes:

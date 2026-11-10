@@ -1,0 +1,185 @@
+"""Launch cuts: fewer GPU launches for the same arithmetic, one switch each.
+
+A decode round of Flash-Next is a few thousand Metal launches, and more than
+half of them are glue between kernels: copies of a slice so the next kernel can
+read it flat, a transpose materialised for one consumer, a cast, a
+concatenation.  A cut removes such launches by letting a kernel read the layout
+it is given, or by folding a small step into its neighbour.  The model graph is
+the one place a cut lives, so the MLX path and the native executor (which
+replays whatever the graph launches) get the same cut from the same code.
+
+Each cut has a name, an exactness class and a probe:
+
+* class ``A``: every output bit equals the graph before the cut.  On by
+  default.  Its probe runs once on this GPU, on first use, and compares bits
+  against the stock path; a difference or a build failure turns the cut off for
+  the process with one printed line, and the stock path serves.
+* class ``C``: float32 summation order or contraction may differ.  Off unless
+  named in the switch.
+
+The switch is ``MTPLX_QWEN4_LAUNCH_CUTS``, a comma list:
+
+    unset or ``a``   every class A cut (the default)
+    ``0``            none: the graph is the shipped one
+    ``name``         also that cut (how a class C cut is turned on)
+    ``-name``        without that cut
+
+``report()`` is the receipt: per cut its class, whether it was asked for, the
+probe's verdict, how many times it was built into a graph and how many times
+it declined, by reason.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Callable
+
+ENV = "MTPLX_QWEN4_LAUNCH_CUTS"
+
+_OFF = {"0", "off", "none", "false", "no"}
+
+# name -> (class, what it removes)
+CUTS: dict[str, tuple[str, str]] = {}
+_PROBES: dict[str, Callable[[], str | None]] = {}
+_VERDICT: dict[str, str | None] = {}  # name -> "" (passed) or the reason it is off
+_ENGAGED: dict[str, int] = {}
+_DECLINED: dict[str, dict[str, int]] = {}
+_ANNOUNCED: set[str] = set()
+
+
+def register(name: str, klass: str, what: str, probe: Callable[[], str | None]) -> None:
+    """Declare a cut.  ``probe`` returns None when the cut is proven here, or why not."""
+
+    if klass not in ("A", "C"):
+        raise ValueError(f"launch cut {name}: class must be A or C, got {klass!r}")
+    CUTS[name] = (klass, what)
+    _PROBES[name] = probe
+
+
+def requested(name: str) -> bool:
+    """What the switch says about ``name`` (read per call: tests flip it)."""
+
+    klass = CUTS.get(name, ("C", ""))[0]
+    raw = (os.environ.get(ENV) or "a").strip().lower()
+    tokens = [token.strip() for token in raw.split(",") if token.strip()]
+    if any(token in _OFF for token in tokens):
+        return False
+    on = klass == "A" and ("a" in tokens or not tokens)
+    for token in tokens:
+        if token == name:
+            on = True
+        elif token == "-" + name:
+            on = False
+    return on
+
+
+def serves(name: str) -> bool:
+    """True when ``name`` is asked for and proven on this GPU (probing once)."""
+
+    if name not in CUTS or not requested(name):
+        return False
+    if name not in _VERDICT:
+        try:
+            why = _PROBES[name]()
+        except Exception as exc:  # noqa: BLE001 - a probe that cannot run leaves the stock path serving
+            why = f"probe raised {type(exc).__name__}: {exc}"
+        _VERDICT[name] = "" if why is None else str(why)
+        _announce(name)
+    return _VERDICT[name] == ""
+
+
+def _announce(name: str) -> None:
+    if name in _ANNOUNCED:
+        return
+    _ANNOUNCED.add(name)
+    klass, what = CUTS[name]
+    why = _VERDICT.get(name)
+    if why == "":
+        print(f"[mtplx] launch cut {name} on (class {klass}): {what}", flush=True)
+    else:
+        print(f"[mtplx] launch cut {name} off, stock path serves: {why}", flush=True)
+
+
+def engaged(name: str, count: int = 1) -> None:
+    """Count a graph that was built with the cut (trace time or eager call)."""
+
+    _ENGAGED[name] = _ENGAGED.get(name, 0) + int(count)
+
+
+def declined(name: str, reason: str) -> None:
+    """Count a call the cut could have served and did not, with the reason."""
+
+    bucket = _DECLINED.setdefault(name, {})
+    bucket[reason] = bucket.get(reason, 0) + 1
+
+
+def report() -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for name, (klass, what) in sorted(CUTS.items()):
+        verdict = _VERDICT.get(name)
+        out[name] = {
+            "class": klass,
+            "what": what,
+            "requested": requested(name),
+            "proven": None if verdict is None else verdict == "",
+            "off_reason": verdict or None,
+            "engaged": _ENGAGED.get(name, 0),
+            "declined": dict(_DECLINED.get(name, {})),
+        }
+    return out
+
+
+#: Modules that register a cut when imported.
+HOMES = (
+    "mtplx.kernels.gdn_conv_norm",
+    "mtplx.kernels.qwen4_m4_rope",
+    "mtplx.kernels.qsa_epilogue",
+    "mtplx.kernels.qsa_indexer_prepare",
+    "mtplx.kernels.moe_shared",
+    "mtplx.kernels.qsa_pooled_row",
+)
+
+
+def load_all() -> None:
+    """Import every module that registers a cut."""
+
+    import importlib
+
+    for home in HOMES:
+        importlib.import_module(home)
+
+
+def prove_all() -> dict[str, dict]:
+    """Run every requested cut's probe now, and report.
+
+    Called where the model is installed, outside any trace: the first round
+    then finds each verdict made and each kernel built.  A cut first met
+    anywhere else still proves itself on first use.
+    """
+
+    load_all()
+    for name in sorted(CUTS):
+        serves(name)
+    return report()
+
+
+def reset_for_tests() -> None:
+    _VERDICT.clear()
+    _ENGAGED.clear()
+    _DECLINED.clear()
+    _ANNOUNCED.clear()
+
+
+def bits_equal(a, b) -> bool:
+    """Same shape, same dtype, same bytes."""
+
+    import mlx.core as mx
+
+    if tuple(a.shape) != tuple(b.shape) or a.dtype != b.dtype:
+        return False
+    if a.size == 0:
+        return True
+    unsigned = {1: mx.uint8, 2: mx.uint16, 4: mx.uint32, 8: mx.uint64}[a.dtype.size]
+    left = a if a.dtype == mx.bool_ else a.view(unsigned)
+    right = b if b.dtype == mx.bool_ else b.view(unsigned)
+    return bool(mx.all(left == right).item())

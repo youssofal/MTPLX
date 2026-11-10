@@ -25114,6 +25114,22 @@ class _OwnerStallProbe:
         return None
 
 
+def _native_engine_health() -> dict[str, Any]:
+    """The native executor's switch, availability and per-site totals, for /health.
+
+    Process totals since load: calls each site served natively and every call
+    it did not, by reason (mtplx/engine/site.py). Never raises and never loads
+    the compiled module when the switch is off.
+    """
+
+    try:
+        from mtplx.engine.sites_qwen4 import process_report
+
+        return process_report()
+    except Exception as exc:  # noqa: BLE001 - /health must answer
+        return {"error": repr(exc)[:200]}
+
+
 def _qwen4_install_reports(state: Any) -> dict[str, Any]:
     """Load-time install receipts of the Flash-Next lanes, for /health.
 
@@ -37096,6 +37112,7 @@ def create_app(state: ServerState) -> FastAPI:
             "tokenizer_template_hash": state.template_hash,
             "fast_path_env": state.fast_path_env_status,
             "qwen4_install_reports": _qwen4_install_reports(state),
+            "native_engine": _native_engine_health(),
             "profile_env": state.profile_env_status,
             "diagnostic_env_ablation": bool(state.args.diagnostic_env_ablation),
             "mtp_history_materialize_every": (
@@ -45299,6 +45316,10 @@ def main(argv: list[str] | None = None) -> None:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     _start_aime_parent_watchdog_from_env()
+    # Before anything compiles a Metal kernel (see mtplx.runtime.load).
+    from mtplx.engine.site import load_early as _load_native_engine_early
+
+    _load_native_engine_early()
     try:
         state = ServerState(args)
     except (A3BMTPBatchInstallError, RetrievalError) as exc:

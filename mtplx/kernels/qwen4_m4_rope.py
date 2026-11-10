@@ -438,6 +438,41 @@ def _kernel_qk(
     )
 
 
+#: Launch cut ``qsa_q_heads`` (class A): the same rotation, with the query
+#: written head-major, ``[1, heads, rows, dim]``.  Every consumer of the rotated
+#: query reads it in that layout (the model transposes it right away), and a
+#: transposed view is not contiguous: each SDPA head chunk then copies its
+#: heads before it can read them.  Written head-major, a chunk of heads is a
+#: contiguous block.  The key keeps its layout (the bank write copies it).
+_Q_DST_ROW_MAJOR = "dst = q_out + ((size_t)row * HQ + slot) * HEAD_DIM;"
+_Q_DST_HEAD_MAJOR = "dst = q_out + ((size_t)slot * ROWS + row) * HEAD_DIM;"
+_SOURCE_QK_HEADS = _SOURCE_QK.replace(_Q_DST_ROW_MAJOR, _Q_DST_HEAD_MAJOR)
+
+
+@lru_cache(maxsize=64)
+def _kernel_qk_heads(
+    rows: int,
+    heads_q: int,
+    heads_k: int,
+    head_dim: int,
+    rotary_dim: int,
+    attention_scaling: float,
+    dtype: mx.Dtype,
+):
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_qwen4_m4_rope_qk_heads_r{rows}_hq{heads_q}_hk{heads_k}_d{head_dim}_"
+            f"r{rotary_dim}_s{_float_tag(attention_scaling)}_{_dtype_tag(dtype)}"
+        ),
+        input_names=["q", "k", "inv_freq", "pos_start"],
+        output_names=["q_out", "k_out"],
+        header=_constants(heads_q, heads_k, head_dim, rotary_dim, attention_scaling)
+        + f"constant constexpr uint ROWS = {rows};\n",
+        source=_SOURCE_QK_HEADS,
+        ensure_row_contiguous=False,
+    )
+
+
 @lru_cache(maxsize=64)
 def _kernel_k(
     heads_k: int,
@@ -466,8 +501,13 @@ def rope_qk(
     *,
     pos_start,
     attention_scaling: float = 1.0,
+    head_major: bool = False,
 ):
     """Rotate ``queries`` and ``keys`` in ONE dispatch.
+
+    ``head_major`` returns the rotated query as ``[1, H, S, D]`` (the layout
+    its consumers transpose it to) instead of ``[1, S, H, D]``; the values are
+    the same.
 
     ``queries`` may be ``None`` (the ``kv_only`` append path, where the query
     half of the layer is never computed); the keys-only variant is then
@@ -494,17 +534,67 @@ def rope_qk(
         )
         _COUNTS["k_only_calls"] += 1
         return None, k_out
-    kernel = _kernel_qk(heads_q, heads_k, head_dim, rotary, scale, dtype)
+    if head_major:
+        kernel = _kernel_qk_heads(rows, heads_q, heads_k, head_dim, rotary, scale, dtype)
+        q_shape = (1, heads_q, rows, head_dim)
+    else:
+        kernel = _kernel_qk(heads_q, heads_k, head_dim, rotary, scale, dtype)
+        q_shape = tuple(queries.shape)
     q_out, k_out = kernel(
         inputs=[queries, keys, inv_freq, start],
         template=[("T", dtype)],
         grid=(rows * (heads_q + heads_k) * _SIMD, 1, 1),
         threadgroup=(_SIMD, 1, 1),
-        output_shapes=[tuple(queries.shape), tuple(keys.shape)],
+        output_shapes=[q_shape, tuple(keys.shape)],
         output_dtypes=[dtype, dtype],
     )
     _COUNTS["qk_calls"] += 1
     return q_out, k_out
+
+
+def _head_major_probe() -> Optional[str]:
+    """None when the head-major query equals the row-major one, transposed, bit for bit."""
+
+    from mtplx.kernels import launch_cuts
+
+    if _Q_DST_HEAD_MAJOR not in _SOURCE_QK_HEADS:
+        return "the rope kernel's source no longer has the store this cut rewrites"
+    heads_q, heads_k, head_dim, rotary = 24, 2, 256, 64
+    inv_freq = 1.0 / (10_000_000.0 ** (mx.arange(0, rotary, 2, dtype=mx.float32) / rotary))
+    for dtype in (mx.bfloat16, mx.float16):
+        for rows in (1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 25):
+            for start in (0, 131_071):
+                keys = mx.random.split(mx.random.key(31 * rows + start % 7), 2)
+                # The query as the model has it: the first half of each head's
+                # projection outputs after its norm, and a strided view of the
+                # same values, which the kernel must read alike.
+                wide = (mx.random.normal((1, rows, heads_q, 2 * head_dim), key=keys[0]) * 1.5).astype(dtype)
+                k = (mx.random.normal((1, rows, heads_k, head_dim), key=keys[1]) * 1.5).astype(dtype)
+                for q in (wide[..., :head_dim], mx.contiguous(wide[..., :head_dim])):
+                    position = mx.array([start], dtype=mx.int32)
+                    want_q, want_k = rope_qk(q, k, inv_freq, pos_start=position)
+                    got_q, got_k = rope_qk(q, k, inv_freq, pos_start=position, head_major=True)
+                    want_q = mx.contiguous(want_q.transpose(0, 2, 1, 3))
+                    mx.eval(want_q, want_k, got_q, got_k)
+                    if not launch_cuts.bits_equal(want_q, got_q):
+                        return f"query differs at {rows} rows, position {start}, {dtype}"
+                    if not launch_cuts.bits_equal(want_k, got_k):
+                        return f"key differs at {rows} rows, position {start}, {dtype}"
+    return None
+
+
+def _register_cuts() -> None:
+    from mtplx.kernels import launch_cuts
+
+    launch_cuts.register(
+        "qsa_q_heads",
+        "A",
+        "rotated query written head-major, so SDPA head chunks read it in place (one copy per chunk)",
+        _head_major_probe,
+    )
+
+
+_register_cuts()
 
 
 # ---------------------------------------------------------------------------

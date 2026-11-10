@@ -2775,6 +2775,10 @@ class CompiledVerifyBank:
         # Parity modes intentionally stay on the generic dispatcher because
         # they need its eager comparison paths.
         self._fixed_m4_dispatch: dict[str, Any] | None = None
+        # The native executor's verify site and this request's counter base
+        # (bound by install_fixed_m4; see _native_begin).
+        self._native_site: Any = None
+        self._native_base: dict[str, Any] | None = None
         # Generic lanes demote when dense leaves outgrow the initial grant.
         # The fixed-M4 lane instead performs explicit capacity-generation
         # transitions while keeping its installed direct route.
@@ -3036,6 +3040,15 @@ class CompiledVerifyBank:
             "rope_delta": self._rope_delta_value,
             "parity2": bool(self.parity2),
         }
+        # The native executor's site for this verify step (mtplx/engine). Its
+        # programs belong to the runtime and serve every request; this bank
+        # reports its own request's share from the snapshot. parity2 reads the
+        # pre-round leaves after the replay, so it stays on MLX alone.
+        if not self.parity2:
+            from .engine.sites_qwen4 import verify_site
+
+            self._native_site = verify_site(self.runtime)
+            self._native_base = self._native_site.snapshot()
         # Engagement receipt (counters law): the request report carries the
         # bound auxiliary route (to_dict -> compiled_verify.fixed_m4) and the
         # first installs per process announce it in the serve log, so an A/B
@@ -3456,8 +3469,16 @@ class CompiledVerifyBank:
         # Argument order is the trace's contract (``_make_verify_step``):
         # ids, the auxiliary, the rotary delta of an image request, the state.
         identity = (id(fn), tuple(getattr(input_ids, "shape", ())))
+        # The native executor decides which path serves this call. A native
+        # ticket carries the round's outputs and ``fn`` is not called; any
+        # other ticket leaves the call below exactly as it was and is told
+        # the outputs once they are installed (``native.finish``).
+        native = self._native_begin(dispatch, width, input_ids, compiled_aux, state_in)
         with compiled_dispatch(identity):
-            outputs = fn(input_ids, compiled_aux, *dispatch["rope_args"], *state_in)
+            if native is not None and native.native:
+                outputs = native.outputs
+            else:
+                outputs = fn(input_ids, compiled_aux, *dispatch["rope_args"], *state_in)
         t3 = clock()
         host_split["aux"] += t1 - t0
         host_split["input_eval"] += t2 - t1
@@ -3518,6 +3539,10 @@ class CompiledVerifyBank:
             state_in = None
             self._held_state_refs.clear()
             mx.async_eval(*outputs)
+        if native is not None:
+            # A recorded or checked round closes here, after MLX was free to
+            # write its state in place; a native or plain round does nothing.
+            native.finish(outputs)
         host_split["encode"] += clock() - t3
 
         if _FIXED_M4_DONATION_PROBE:
@@ -3531,6 +3556,40 @@ class CompiledVerifyBank:
         self.stats["compiled_calls"] += 1
         self.stats["buckets"]["0"] = self.stats["buckets"].get("0", 0) + 1
         return logits, hidden, {}
+
+    def _native_begin(self, dispatch, width: int, input_ids, compiled_aux, state_in):
+        """Ask the native executor's site which path serves this verify call.
+
+        None when no site is bound (parity2). The inputs are handed over in
+        the trace's order and the site keeps no reference to them.
+        """
+
+        site = getattr(self, "_native_site", None)
+        if site is None or site.declined():
+            return None
+        started = time.perf_counter()
+        from .attention_context import exact_verify_required
+        from .engine.sites_qwen4 import verify_key
+
+        inputs = [input_ids, compiled_aux, *dispatch["rope_args"], *state_in]
+        key = verify_key(
+            width=width,
+            hidden_variant=dispatch["hidden_variant"],
+            rows_gather=all(entry.fixed_rows_gather for entry in dispatch["qsa_entries"]),
+            exact=bool(exact_verify_required()),
+            donate=bool(dispatch["donate"]),
+            capture_backend=self.capture_backend,
+        )
+        return site.begin(
+            key,
+            inputs,
+            admit=self.capacity_plan.admit_growth if self.capacity_plan else None,
+            # Besides ``inputs``, a state leaf is held by the cache entry it
+            # lives in and by the caller's ``state_in`` list, which the caller
+            # drops before the outputs are used.
+            extra_refs=2,
+            started=started,
+        )
 
     def _probe_fixed_m4_donation(self, dispatch) -> None:
         """MTPLX_FIXED_M4_DONATION_PROBE=1: did the verify write land in place?
@@ -5109,6 +5168,11 @@ class CompiledVerifyBank:
                 "rope_delta_input": bool(dispatch["rope_args"]),
                 "rope_delta": dispatch["rope_delta"],
             }
+        native_site = getattr(self, "_native_site", None)
+        if native_site is not None:
+            # This request's share of verify calls the native executor served,
+            # and every call it did not, by reason (mtplx/engine/site.py).
+            data["native_engine"] = native_site.report(since=self._native_base)
         return data
 
     # -- dispatch preconditions ----------------------------------------------

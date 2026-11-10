@@ -156,6 +156,7 @@ def _prepare_queries_kernel(
     eps: float,
     attention_scaling: float,
     dtype: mx.Dtype,
+    float32_out: bool = False,
 ):
     half_rotary = rotary_dim // 2
     header = f"""
@@ -243,11 +244,36 @@ def _prepare_queries_kernel(
             prepared_q[out_base + dim] = normalized;
         }
     """
+    name = (
+        f"mtplx_qsa_prepare_q_h{heads}_d{head_dim}_r{rotary_dim}_"
+        f"s{_float_tag(attention_scaling)}_{_dtype_tag(dtype)}"
+    )
+    if float32_out:
+        # Launch cut ``qsa_idx_f32``: the score product reads these queries as
+        # float32, so each value is stored as the float32 of the element-type
+        # value the kernel above stores (the cast that followed it, moved into
+        # the store).  Same arithmetic, same rounding to the element type.
+        stores = (
+            (
+                "static_cast<T>(first_cosine - second_sine);",
+                "float(static_cast<T>(first_cosine - second_sine));",
+            ),
+            (
+                "static_cast<T>(second_cosine + first_sine);",
+                "float(static_cast<T>(second_cosine + first_sine));",
+            ),
+            (
+                "prepared_q[out_base + dim] = normalized;",
+                "prepared_q[out_base + dim] = float(normalized);",
+            ),
+        )
+        for before, after in stores:
+            if source.count(before) != 1:
+                raise RuntimeError("qsa prepare kernel: a store to rewrite was not found")
+            source = source.replace(before, after)
+        name += "_of32"
     return mx.fast.metal_kernel(
-        name=(
-            f"mtplx_qsa_prepare_q_h{heads}_d{head_dim}_r{rotary_dim}_"
-            f"s{_float_tag(attention_scaling)}_{_dtype_tag(dtype)}"
-        ),
+        name=name,
         input_names=["raw_q", "norm_weight", "inv_freq", "pos_start"],
         output_names=["prepared_q"],
         header=header,
@@ -264,8 +290,12 @@ def qsa_indexer_prepare_queries_metal(
     pos_start: int | mx.array,
     eps: float,
     attention_scaling: float = 1.0,
+    float32_out: bool = False,
 ) -> mx.array:
     """Fuse query RMSNorm and partial RoPE into one Metal dispatch.
+
+    ``float32_out`` returns the same values as float32 (each the float32 of
+    the element-type result), for a consumer that would cast them.
 
     ``raw_q`` and the result have shape ``[1,S,H,D]``.  ``pos_start`` may be
     a one-element int32 array so a compiled graph can replay at new absolute
@@ -294,6 +324,7 @@ def qsa_indexer_prepare_queries_metal(
         float(eps),
         rope_scale,
         raw_q.dtype,
+        bool(float32_out),
     )
     return kernel(
         inputs=[raw_q, norm_weight, inv_freq, start],
@@ -301,7 +332,7 @@ def qsa_indexer_prepare_queries_metal(
         grid=(rows * heads * _SIMD, 1, 1),
         threadgroup=(_SIMD, 1, 1),
         output_shapes=[tuple(raw_q.shape)],
-        output_dtypes=[raw_q.dtype],
+        output_dtypes=[mx.float32 if float32_out else raw_q.dtype],
     )[0]
 
 
@@ -454,3 +485,43 @@ def qsa_indexer_pool_keys_metal(
         output_shapes=[(1, blocks, head_dim)],
         output_dtypes=[raw_keys.dtype],
     )[0]
+
+
+def _float32_out_probe() -> str | None:
+    """The float32 store against the element-type store and its cast, bit for bit."""
+
+    from mtplx.kernels import launch_cuts
+
+    heads, dim = 4, 128
+    inv_freq = 1.0 / (10_000_000.0 ** (mx.arange(0, 64, 2, dtype=mx.float32) / 64))
+    for dtype in (mx.bfloat16, mx.float16):
+        weight = (1.0 + 0.1 * mx.random.normal((dim,), key=mx.random.key(3))).astype(dtype)
+        for rows in (1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 25):
+            for start in (0, 131_071):
+                keys = mx.random.split(mx.random.key(977 * rows + start % 7), 2)
+                # The queries as the model has them: the first columns of the
+                # indexer projection's rows, a strided view.
+                wide = (mx.random.normal((1, rows, heads * dim + dim), key=keys[0]) * 3.0).astype(dtype)
+                raw = wide[..., : heads * dim].reshape(1, rows, heads, dim)
+                position = mx.array([start], dtype=mx.int32)
+                common = dict(pos_start=position, eps=1e-6, attention_scaling=1.0)
+                want = qsa_indexer_prepare_queries_metal(raw, weight, inv_freq, **common).astype(mx.float32)
+                got = qsa_indexer_prepare_queries_metal(raw, weight, inv_freq, float32_out=True, **common)
+                mx.eval(want, got)
+                if not launch_cuts.bits_equal(want, got):
+                    return f"float32 queries differ at {rows} rows, position {start}, {dtype}"
+    return None
+
+
+def _register_cuts() -> None:
+    from mtplx.kernels import launch_cuts
+
+    launch_cuts.register(
+        "qsa_idx_f32",
+        "A",
+        "indexer queries stored as float32 by the preparation kernel (one cast per attention layer)",
+        _float32_out_probe,
+    )
+
+
+_register_cuts()

@@ -50,9 +50,61 @@ jobs:
           name: dist
           path: dist/*
 
+  # One platform wheel per Python version: the pure wheel plus the native
+  # executor (mtplx._engine), built against the exact MLX the package pins.
+  # pip takes it where its tags match (Apple Silicon, macOS 14 or newer, this
+  # Python); everywhere else the pure wheel installs and MTPLX runs on the MLX
+  # path.
+  build-native-wheels:
+    needs: build-artifacts
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Build environment with the pinned nanobind and the macOS 14 MLX wheel
+        run: |
+          python -m venv build-venv
+          build-venv/bin/python -m pip install -U pip wheel packaging 'cmake>=3.27' ninja
+          pins=($(build-venv/bin/python native/package.py pins))
+          build-venv/bin/python -m pip install "${pins[1]}"
+          # The module has to load on macOS 14, so it is built against the MLX
+          # wheel for macOS 14, not the one pip would pick for this runner.
+          build-venv/bin/python -m pip download --only-binary=:all: \
+            --platform macosx_14_0_arm64 --dest mlx-wheels "${pins[0]}"
+          build-venv/bin/python -m pip install --force-reinstall --no-deps mlx-wheels/*.whl
+      - name: Build the module and its wheel
+        run: |
+          # A hosted runner's GPU is virtual: the bit-for-bit self-test is
+          # required on the release Mac and reported, not required, below.
+          module="$(build-venv/bin/python native/package.py build --out "$RUNNER_TEMP/engine" --no-selftest)"
+          wheel="$(build-venv/bin/python native/package.py wheel dist/mtplx-*-py3-none-any.whl "$module" --out native-dist)"
+          build-venv/bin/python native/package.py check "$wheel"
+      - name: Install the wheel in a fresh environment and load the module
+        run: |
+          python -m venv smoke-venv
+          smoke-venv/bin/python -m pip install -U pip
+          smoke-venv/bin/python -m pip install native-dist/*.whl
+          smoke-venv/bin/python native/package.py smoke
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dist-native-${{ matrix.python-version }}
+          path: native-dist/*.whl
+
   publish-pypi:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_to_pypi }}
-    needs: build-artifacts
+    needs: [build-artifacts, build-native-wheels]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -63,7 +115,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: dist
+          pattern: dist*
+          merge-multiple: true
           path: dist
       - uses: pypa/gh-action-pypi-publish@v1.14.3
         with:

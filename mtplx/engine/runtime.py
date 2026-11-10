@@ -1,0 +1,664 @@
+"""The Python face of the native executor.
+
+One place reads the switch, one place loads the compiled module, and one
+``Engine`` exists per process.  Nothing here may break ``import mtplx``: when
+the compiled module is missing, was built for another Python or another MLX, or
+the Mac cannot run it, ``available()`` is False, ``unavailable()`` says why and
+every caller stays on the MLX path.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import sysconfig
+import threading
+from pathlib import Path
+from typing import Any
+
+from .ir import ArrayIR, BufferIR, ProgramIR, StepIR  # noqa: F401  (re-exported)
+
+SWITCH_ENV = "MTPLX_NATIVE_ENGINE"
+DUMP_ENV = "MTPLX_NATIVE_ENGINE_DUMP"
+MODULE_ENV = "MTPLX_NATIVE_ENGINE_MODULE"  # developer override: path to a built module
+
+# What this file expects from the compiled module.  A module that reports a
+# different number is refused, so a stale build can never serve.
+NATIVE_API = 1
+
+_OFF = {"0", "off", "false", "no", "none", "disable", "disabled"}
+_SHADOW = {"shadow"}
+
+
+class EngineUnavailable(RuntimeError):
+    """The native executor cannot be used in this process."""
+
+
+class BuildRefused(Exception):
+    """A recording cannot become a program.  ``code`` is a counter name."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+# ---------------------------------------------------------------- the switch
+
+
+def mode() -> str:
+    """``auto`` (on wherever the module loads), ``0`` (off) or ``shadow``."""
+
+    raw = os.environ.get(SWITCH_ENV, "").strip().lower()
+    if raw in _OFF:
+        return "0"
+    if raw in _SHADOW:
+        return "shadow"
+    return "auto"
+
+
+def enabled() -> bool:
+    """True when the switch allows the engine and the module is usable."""
+
+    return mode() != "0" and available()
+
+
+def dump_dir() -> Path | None:
+    raw = os.environ.get(DUMP_ENV, "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+# ------------------------------------------------------ loading the module
+
+_LOCK = threading.Lock()
+_NATIVE: Any = None
+_REASON: str | None = None  # None: not tried yet; "": loaded
+_ENGINE: "Engine | None" = None
+
+
+def _build_tag() -> str:
+    return sysconfig.get_config_var("SOABI") or f"cpython-{sys.version_info[0]}{sys.version_info[1]}"
+
+
+def _candidate_paths() -> list[Path]:
+    suffixes = importlib.machinery.EXTENSION_SUFFIXES
+    here = Path(__file__).resolve().parent
+    package = here.parent
+    paths: list[Path] = []
+    override = os.environ.get(MODULE_ENV, "").strip()
+    if override:
+        paths.append(Path(override).expanduser())
+    # Installed: the module ships inside the package (mtplx/_engine*.so).
+    for suffix in suffixes:
+        paths.append(package / f"_engine{suffix}")
+    # Source tree: native/build/<SOABI>/_engine*.so, one folder per Python.
+    build = package.parent / "native" / "build" / _build_tag()
+    for suffix in suffixes:
+        paths.append(build / f"_engine{suffix}")
+    return paths
+
+
+def _load() -> None:
+    global _NATIVE, _REASON
+    if _REASON is not None:
+        return
+    with _LOCK:
+        if _REASON is not None:
+            return
+        if sys.platform != "darwin":
+            _REASON = "not_macos"
+            return
+        try:
+            # libmlx must be in the process before the module binds to it.
+            importlib.import_module("mlx.core")
+        except Exception as exc:  # pragma: no cover - mlx is a hard dependency on Macs
+            _REASON = f"mlx_import_failed: {exc!r}"
+            return
+        tried: list[str] = []
+        for path in _candidate_paths():
+            if not path.is_file():
+                continue
+            try:
+                spec = importlib.util.spec_from_file_location("mtplx._engine", path)
+                if spec is None or spec.loader is None:
+                    tried.append(f"{path.name}: no loader")
+                    continue
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+            except Exception as exc:
+                tried.append(f"{path}: {exc!r}")
+                continue
+            api = getattr(module, "NATIVE_API", None)
+            if api != NATIVE_API:
+                tried.append(f"{path}: api {api!r}, need {NATIVE_API}")
+                continue
+            problem = _check_module(module)
+            if problem:
+                tried.append(f"{path}: {problem}")
+                continue
+            sys.modules["mtplx._engine"] = module
+            _NATIVE = module
+            _REASON = ""
+            return
+        _REASON = "module_missing" if not tried else "module_unusable: " + " | ".join(tried)
+
+
+def _check_module(module: Any) -> str:
+    """Everything that must hold before the module may serve; "" when it does."""
+
+    try:
+        import mlx.core as mx
+
+        built = str(getattr(module, "BUILT_AGAINST_MLX", ""))
+        if built != mx.__version__:
+            # The module reads MLX's array layout directly.
+            return f"built for mlx {built}, running mlx {mx.__version__}"
+        problem = module.self_check()
+        if problem:
+            return str(problem)
+        try:
+            module.abi_probe(mx.zeros((1,), dtype=mx.float32))
+        except TypeError:
+            return "array types are not shared with mlx.core (nanobind mismatch)"
+    except Exception as exc:
+        return f"start check raised {exc!r}"
+    return ""
+
+
+def available() -> bool:
+    """True when the compiled module is loaded and passed its own start check."""
+
+    _load()
+    return _NATIVE is not None
+
+
+def unavailable() -> str:
+    """Why the engine cannot be used, or ``""`` when it can."""
+
+    _load()
+    return _REASON or ""
+
+
+def native_module() -> Any:
+    """The compiled module ``mtplx._engine`` (raises ``EngineUnavailable``)."""
+
+    _load()
+    if _NATIVE is None:
+        raise EngineUnavailable(_REASON or "module_missing")
+    return _NATIVE
+
+
+def module_version() -> str:
+    _load()
+    return str(getattr(_NATIVE, "__version__", "")) if _NATIVE is not None else ""
+
+
+def engine() -> "Engine":
+    """The process-wide engine (raises ``EngineUnavailable``)."""
+
+    global _ENGINE
+    if _ENGINE is None:
+        native_module()
+        with _LOCK:
+            if _ENGINE is None:
+                _ENGINE = Engine(label="process")
+    return _ENGINE
+
+
+# ------------------------------------------------------------------ Engine
+
+
+# How a replay orders its launches on the GPU.
+#   concurrent  one concurrent pass with barriers: what MLX itself encodes
+#   serial      one serial pass: launches run strictly in order, no barriers
+#   hybrid      serial passes for runs of launches that each depend on the one
+#               before, concurrent passes with barriers for the rest
+DISPATCH = {"concurrent": 0, "serial": 1, "hybrid": 2}
+#   recorded    barriers where MLX placed them
+#   minimal     recomputed from what each launch reads and writes
+#   named       barriers that name the buffers they protect
+#   passes      no barrier calls: a new pass wherever a barrier would be needed
+BARRIERS = {"recorded": 0, "minimal": 1, "named": 2, "passes": 4}
+DEFAULT_DISPATCH = "concurrent"
+DEFAULT_BARRIERS = "recorded"
+
+
+class RunRefused(RuntimeError):
+    """``run`` could not replay this call.  ``reason`` is a counter name."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class EngineError(RuntimeError):
+    """A replay was committed and failed on the GPU."""
+
+
+class Trace:
+    """What MLX launched on one thread between ``record_begin`` and ``record_end``."""
+
+    def __init__(self, native: Any) -> None:
+        self.native = native
+        self._exported: dict | None = None
+
+    def exported(self) -> dict:
+        if self._exported is None:
+            self._exported = self.native.export()
+        return self._exported
+
+    @property
+    def launches(self) -> int:
+        return int(self.native.launches())
+
+    @property
+    def mlx_command_buffers(self) -> int:
+        return int(self.exported()["mlx_command_buffers"])
+
+    @property
+    def mlx_encoders(self) -> int:
+        return int(self.exported()["mlx_encoders"])
+
+    def kernel_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for step in self.exported()["steps"]:
+            counts[step[1]] = counts.get(step[1], 0) + 1
+        return dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+
+    def mark_counts(self) -> dict[str, int]:
+        """Launches per ``record_mark`` label, in the order the marks were set."""
+
+        counts: dict[str, int] = {}
+        for step in self.exported()["steps"]:
+            counts[step[11]] = counts.get(step[11], 0) + 1
+        return counts
+
+
+class Program:
+    """A sealed program: the IR it came from and its executable form."""
+
+    def __init__(self, native: Any, ir: ProgramIR) -> None:
+        self.native = native
+        self.ir = ir
+        self.name = ir.name
+        self.signature = ir.signature()
+        self.launches = len(ir.steps)
+        # Inputs the program writes into.  After a run they are consumed: the
+        # caller must drop them and use the outputs.
+        self.clobbered_inputs = sorted(
+            buf.index for buf in ir.buffers if buf.role == "input" and buf.clobbered
+        )
+        # Barrier counts under each form, and how many launches sit in runs
+        # where each depends on the one before (what a serial pass is for).
+        self.barriers = dict(getattr(native, "barriers", {}) or {})
+
+    def __repr__(self) -> str:
+        return f"<Program {self.name!r} launches={self.launches} sig={self.signature[:8]}>"
+
+
+class Engine:
+    """Records what MLX launches for one evaluation and replays it natively.
+
+    See ``outputs/metal-overnight-20261109/ENGINE-CONTRACT.md`` section 3 and
+    the ``API READY`` section of agent A's state file for the rules.
+    """
+
+    def __init__(self, *, label: str = "", validate: bool = False) -> None:
+        module = native_module()
+        self._module = module
+        self._native = module.Engine(label, validate)
+        self.label = label
+        self.validate = validate
+        self._builds_refused: dict[str, int] = {}
+        self._last_reason = ""
+        # How a replay orders its launches on the GPU, read once.  Every form
+        # computes the same bits; see DISPATCH and BARRIERS.
+        dispatch = os.environ.get("MTPLX_NATIVE_ENGINE_DISPATCH", "").strip().lower()
+        if os.environ.get("MTPLX_NATIVE_ENGINE_SERIAL", "").strip() == "1":
+            dispatch = "serial"
+        self.dispatch = dispatch if dispatch in DISPATCH else DEFAULT_DISPATCH
+        barriers = os.environ.get("MTPLX_NATIVE_ENGINE_BARRIERS", "").strip().lower()
+        self.barriers = barriers if barriers in BARRIERS else DEFAULT_BARRIERS
+        try:
+            self.min_run = max(2, int(os.environ.get("MTPLX_NATIVE_ENGINE_MIN_RUN", "4") or 4))
+        except ValueError:
+            self.min_run = 4
+        # Inline constants are bound from one buffer written at seal.  Setting
+        # this sends them as bytes on every launch instead, as MLX does.
+        self.copy_inline = os.environ.get("MTPLX_NATIVE_ENGINE_COPY_INLINE", "").strip() == "1"
+        # Streaming commit: commit every N launches while the rest is still
+        # being encoded, so the GPU starts sooner (0: one command buffer).
+        try:
+            self.split = max(0, int(os.environ.get("MTPLX_NATIVE_ENGINE_SPLIT", "0") or 0))
+        except ValueError:
+            self.split = 0
+
+    def info(self) -> dict:
+        info = dict(self._native.info())
+        info["mode"] = mode()
+        # MLX picks its kernels by this name when it is set (the M3/M4 rehearsal).
+        info["mlx_gpu_arch_override"] = os.environ.get("MLX_METAL_GPU_ARCH", "")
+        info["dispatch"] = self.dispatch
+        info["barriers"] = self.barriers
+        info["min_run"] = self.min_run
+        info["split"] = self.split
+        return info
+
+    # ------------------------------------------------------------ recording
+
+    def describe(self, arrays: list) -> list:
+        """Where each evaluated array lives, without keeping the arrays alive.
+
+        Take this before the MLX call you are about to record, for every input
+        of the call.  Holding the input arrays themselves through the recorded
+        evaluation would stop MLX writing into them in place, and the recording
+        would then contain copies the live path never makes.
+        """
+
+        from .builder import ArrayRef
+
+        keeper, rows = self._native.describe(list(arrays))
+        return [ArrayRef.from_native(row, keeper) for row in rows]
+
+    def record_begin(self, *, label: str = "", inputs: list | None = None) -> None:
+        """Start following what MLX encodes on this thread."""
+
+        del inputs  # accepted for symmetry with build(); not needed to record
+        self._native.record_begin(label)
+
+    def record_mark(self, label: str) -> None:
+        """Name everything launched from here to the next mark."""
+
+        self._native.record_mark(label)
+
+    def record_end(self) -> Trace:
+        """Stop following.  The evaluation must be complete (use ``mx.eval``)."""
+
+        return Trace(self._native.record_end())
+
+    def recording(self) -> bool:
+        return bool(self._native.recording())
+
+    def layout_key(self, arrays: list) -> int:
+        """One number for what a recording depends on in its inputs.
+
+        Type, shape and the strides that address elements (the stride of a
+        dimension of extent 1 is left out).  Two calls with the same key launch
+        the same kernels, so it belongs in a site's geometry key: a state leaf
+        that arrives as a view of a longer buffer is another geometry than the
+        same leaf arriving contiguous.  About a microsecond for 30 arrays.
+        """
+
+        return int(self._native.layout_key(arrays))
+
+    def settle(self, arrays: list, *, timeout_ms: float = 5.0) -> bool:
+        """Wait until MLX has let go of arrays it just evaluated.
+
+        For some microseconds after ``mx.eval`` returns, MLX's command buffer
+        still holds every array that evaluation produced.  MLX does not write
+        into an array in that state, so a recording started right then would
+        contain a copy the settled path never makes.  Call this on the inputs
+        before a recorded evaluation.  (``try_run`` settles by itself.)
+        """
+
+        return bool(self._native.settle(list(arrays), int(timeout_ms * 1000)))
+
+    # ------------------------------------------------------------- building
+
+    def pin(self, arrays: list) -> list[int]:
+        """Weights and other long-lived arrays: bound in place, kept alive.
+
+        Returns the positions in ``arrays`` that were skipped because the array
+        has not been evaluated yet (pin them again once it has).  Pinning an
+        array twice is harmless.
+        """
+
+        slots = self._native.pin(list(arrays))
+        return [index for index, slot in enumerate(slots) if slot == -2]
+
+    def _refs(self, arrays: list) -> list:
+        from .builder import ArrayRef
+
+        if all(isinstance(item, ArrayRef) for item in arrays):
+            return list(arrays)
+        if any(isinstance(item, ArrayRef) for item in arrays):
+            live = [item for item in arrays if not isinstance(item, ArrayRef)]
+            described = iter(self.describe(live))
+            return [item if isinstance(item, ArrayRef) else next(described) for item in arrays]
+        return self.describe(arrays)
+
+    def build(
+        self,
+        trace: Trace,
+        *,
+        inputs: list,
+        outputs: list,
+        name: str = "",
+        const_limit: int | None = None,
+    ) -> ProgramIR:
+        """Turn a recording into a program, or raise ``BuildRefused``.
+
+        ``inputs``: the ``describe()`` list taken before the recorded call (live
+        arrays are accepted when nothing is written in place).  ``outputs``: the
+        evaluated output arrays, in a fixed order.  ``const_limit``: the largest
+        undeclared, unpinned buffer the program may carry as a constant (default
+        16 MiB); set it low in a test on a small model to prove the pin list.
+        """
+
+        from . import builder
+
+        try:
+            return builder.build_ir(
+                trace.exported(),
+                read_buffer=trace.native.read_buffer,
+                pin_slot=self._native.pin_slot,
+                inputs=self._refs(inputs),
+                outputs=self._refs(outputs),
+                name=name,
+                const_limit=const_limit,
+            )
+        except builder.Refused as refused:
+            self._builds_refused[refused.code] = self._builds_refused.get(refused.code, 0) + 1
+            raise BuildRefused(refused.code, refused.detail) from None
+
+    def seal(self, ir: ProgramIR) -> Program:
+        """Validate and freeze: allocates working memory and constants."""
+
+        from . import builder
+
+        problems = ir.check()
+        if problems:
+            raise BuildRefused("malformed_program", "; ".join(problems[:4]))
+        try:
+            native = self._native.seal(builder.to_spec(ir))
+        except RuntimeError as exc:
+            code = str(exc).removeprefix("seal: ").split(":")[0].strip() or "seal_failed"
+            self._builds_refused[code] = self._builds_refused.get(code, 0) + 1
+            raise BuildRefused(code, str(exc)) from None
+        return Program(native, ir)
+
+    # -------------------------------------------------------------- running
+
+    def can_run(self, program: Program, inputs: list, *, extra_refs: int = 1) -> str:
+        """``""`` when this call can replay; otherwise the reason code."""
+
+        return str(self._native.can_run(program.native, inputs, extra_refs))
+
+    def try_run(
+        self,
+        program: Program,
+        inputs: list,
+        *,
+        profile: bool = False,
+        extra_refs: int = 1,
+    ):
+        """Replay if legal.  Returns ``(outputs, "")`` or ``(None, reason)``.
+
+        A reason means nothing was touched and the caller takes the MLX path.
+        A replay that was committed and then failed raises ``EngineError``.
+
+        ``inputs`` must be a list.  Each input the program writes into
+        (``program.clobbered_inputs``) may be referenced by that list and by at
+        most ``extra_refs`` other places (by default one: the container it
+        lives in).  Any other holder would see the array change under it, so
+        the call is refused with ``state_shared``, exactly where MLX would
+        have made a copy.  After a run those inputs are consumed.
+        """
+
+        reason, outputs = self._native.run(
+            program.native,
+            inputs,
+            False,
+            profile,
+            False,
+            self.split,
+            extra_refs,
+            DISPATCH[self.dispatch],
+            BARRIERS[self.barriers],
+            self.min_run,
+            self.copy_inline,
+        )
+        if reason:
+            if reason.startswith("failed:"):
+                raise EngineError(reason)
+            return None, str(reason)
+        return outputs, ""
+
+    def run(
+        self,
+        program: Program,
+        inputs: list,
+        *,
+        then_prepare: Any = None,
+        profile: bool = False,
+        extra_refs: int = 1,
+    ) -> list:
+        """Replay.  Blocks until the GPU is done; the interpreter lock is released."""
+
+        del then_prepare  # not built yet: accepted so callers need no change later
+        outputs, reason = self.try_run(program, inputs, profile=profile, extra_refs=extra_refs)
+        if outputs is None:
+            raise RunRefused(reason)
+        return outputs
+
+    def null_run(self, program: Program, inputs: list, *, extra_refs: int = 1) -> dict:
+        """Encode the program into an encoder that ignores every call.
+
+        Nothing reaches the GPU, the inputs are not touched and no outputs are
+        made.  Returns the run's figures: ``encode_ns`` is then the cost of this
+        engine's own loop alone, and with the allocation probe on,
+        ``mallocs_encode`` counts the allocations that loop makes (none).
+        """
+
+        reason, _outputs = self._native.run(
+            program.native,
+            inputs,
+            False,
+            False,
+            False,
+            0,
+            extra_refs,
+            DISPATCH["concurrent"],
+            BARRIERS[self.barriers],
+            self.min_run,
+            self.copy_inline,
+            True,
+        )
+        if reason:
+            raise RunRefused(str(reason))
+        return dict(self._native.last_run())
+
+    def last_run(self) -> dict:
+        return dict(self._native.last_run())
+
+    def step_run(
+        self,
+        program: Program,
+        inputs: list,
+        *,
+        after_step: Any,
+        fill: int | None = None,
+        extra_refs: int = 1,
+    ):
+        """Replay one launch per command buffer and look after each one.
+
+        ``after_step(index)`` is called when launch ``index`` has completed on
+        the GPU; inside it ``peek`` and ``peek_digest`` read any buffer of the
+        program as it is at that moment.  With ``fill`` (0 to 255) the
+        program's working memory and its fresh output buffers start as that
+        byte, so bytes the program never writes are known.  A diagnosis tool:
+        it is a real run (clobbered inputs are consumed) and it is slow.
+        Returns ``(outputs, "")`` or ``(None, reason)`` like ``try_run``.
+        """
+
+        try:
+            reason, outputs = self._native.run(
+                program.native,
+                inputs,
+                False,
+                True,
+                False,
+                0,
+                extra_refs,
+                DISPATCH["concurrent"],
+                BARRIERS["recorded"],
+                self.min_run,
+                False,
+                False,
+                -1 if fill is None else int(fill) & 0xFF,
+                after_step,
+            )
+        except TypeError as exc:
+            raise EngineError(f"the compiled module is older than 0.4.0: {exc}") from None
+        if reason:
+            if reason.startswith("failed:"):
+                raise EngineError(reason)
+            return None, str(reason)
+        return outputs, ""
+
+    def peek(self, program: Program, buffer: int, offset: int = 0, length: int = -1) -> bytes:
+        """Bytes of buffer ``buffer`` (its position in ``program.ir.buffers``)
+        from ``offset`` of the recorded buffer.  Only inside ``after_step``."""
+
+        return self._native.peek(program.native, int(buffer), int(offset), int(length))
+
+    def peek_digest(
+        self, program: Program, buffer: int, offset: int = 0, length: int = -1
+    ) -> tuple[int, int]:
+        """``(bytes read, 64-bit digest)`` of the region ``peek`` would return."""
+
+        count, digest = self._native.peek_digest(
+            program.native, int(buffer), int(offset), int(length)
+        )
+        return int(count), int(digest)
+
+    def last_profile(self) -> list[dict]:
+        """Per step of the last ``profile=True`` run: kernel name and GPU ns."""
+
+        return [
+            {"step": index, "kernel": kernel, "kernel_name": name, "gpu_ns": gpu, "wall_ns": wall}
+            for index, (kernel, name, gpu, wall) in enumerate(self._native.last_profile())
+        ]
+
+    def profile(self, program: Program, inputs: list) -> list[dict]:
+        """Run with one command buffer per launch and return the per-step times.
+
+        This is a real run: clobbered inputs are consumed and the outputs are
+        dropped.  Use ``run(..., profile=True)`` then ``last_profile()`` to keep
+        the outputs.
+        """
+
+        self.run(program, inputs, profile=True)
+        return self.last_profile()
+
+    def counters(self) -> dict:
+        counters = dict(self._native.counters())
+        counters["refused"] = dict(counters.get("refused", {}))
+        counters["builds_refused"] = dict(self._builds_refused)
+        return counters
+
+    def synchronize(self) -> None:
+        self._native.synchronize()

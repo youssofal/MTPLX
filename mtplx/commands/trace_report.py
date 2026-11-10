@@ -659,6 +659,7 @@ def _sec_inspector(joined: dict, conn: Any, ar_tok_s: float | None, system: list
         '["Images / image rows",fmt(d.images,0)+" / "+fmt(d.image_rows,0)],'
         '["Recorded verifier route",d.recorded_verify_routes.join(", ")||"Not recorded"],'
         '["Compiled bank dispatches",fmt(d.verifier.compiled_calls,0)+" / "+fmt(d.verifier.bank_calls,0)+" ("+fmt(d.verifier.compiled_share==null?null:100*d.verifier.compiled_share)+"%)"],'
+        '["Native engine verify calls",d.verifier.native_mode==null?"Not recorded":fmt(d.verifier.native_calls,0)+" ("+fmt(d.verifier.native_share==null?null:100*d.verifier.native_share)+"%), mode "+d.verifier.native_mode+(d.verifier.native_fallback&&Object.keys(d.verifier.native_fallback).length?"; not native: "+Object.entries(d.verifier.native_fallback).map(([k,v])=>k+" "+v).join(", "):"")],'
         '["Verify time per call",fmt(r.economics.verify_ms_per_round,2)+" ms"],'
         '["Delivered tokens / full round time",fmt(r.economics.tokens_per_cycle,2)+" tokens / "+fmt(r.economics.cycle_ms,2)+" ms"],'
         '["Verify / draft cost",fmt(d.cost_ms_per_token.verify,2)+" / "+fmt(d.cost_ms_per_token.draft,2)+" ms per token"],'

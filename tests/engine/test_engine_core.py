@@ -1,0 +1,683 @@
+"""The native executor on small MLX graphs: record, replay, compare bits.
+
+Every case records one evaluation, replays it on other inputs and compares
+each output bit for bit with what MLX computes for the same inputs.  No model
+is loaded.  Run with pytest, or directly (``python tests/engine/test_engine_core.py``)
+in an environment without pytest.
+"""
+
+from __future__ import annotations
+
+import gc
+import sys
+
+import mlx.core as mx
+
+from mtplx.engine import runtime
+from mtplx.engine.selftest import bits, check, record
+
+try:  # pytest is optional: the file also runs as a script
+    import pytest
+
+    pytestmark = pytest.mark.skipif(
+        not runtime.available(), reason=f"native engine unavailable: {runtime.unavailable()}"
+    )
+except ImportError:  # pragma: no cover
+    pytest = None
+
+
+def _engine():
+    return runtime.engine()
+
+
+def _rand(seed: int, shape: tuple[int, ...], dtype=None):
+    x = mx.random.normal(shape, key=mx.random.key(seed))
+    return x.astype(dtype) if dtype is not None else x
+
+
+def _assert_replays(fn, make_inputs, *, name: str, pinned=None, min_launches: int = 1):
+    engine = _engine()
+    program, trace, ir = record(engine, fn, make_inputs, name=name, pinned=pinned)
+    assert program.launches >= min_launches, (program.launches, min_launches)
+    assert program.launches == trace.launches
+    problem = check(engine, program, fn, make_inputs)
+    assert problem == "", problem
+    return program, trace, ir
+
+
+# ------------------------------------------------------------ plain graphs
+
+
+def test_elementwise_chain():
+    def fn(a, b):
+        y = a
+        for k in range(6):
+            y = mx.tanh(y * b + 0.25 * k) - mx.sigmoid(y)
+        return [y, mx.maximum(y, b), mx.exp(-mx.abs(y))]
+
+    _assert_replays(
+        fn, lambda s: [_rand(s, (4, 96)), _rand(s + 50, (4, 96))], name="elementwise", min_launches=6
+    )
+
+
+def test_half_precision_types():
+    def fn(a, b):
+        y = a.astype(mx.bfloat16) * b.astype(mx.bfloat16) + a.astype(mx.bfloat16)
+        z = y.astype(mx.float16) * 0.5
+        return [y, z, mx.rsqrt(mx.abs(z).astype(mx.float32) + 1.0)]
+
+    _assert_replays(fn, lambda s: [_rand(s, (4, 96)), _rand(s + 50, (4, 96))], name="half")
+
+
+def test_reduction_and_softmax():
+    def fn(a):
+        return [
+            a.sum(axis=-1),
+            a.max(axis=0),
+            mx.softmax(a, axis=-1),
+            mx.logsumexp(a, axis=-1),
+            mx.argmax(a, axis=-1),
+            mx.cumsum(a, axis=-1),
+        ]
+
+    _assert_replays(fn, lambda s: [_rand(s, (6, 128))], name="reduce", min_launches=5)
+
+
+def test_gather_and_take_along_axis():
+    table = _rand(11, (64, 48))
+    mx.eval(table)
+
+    def fn(index, rows):
+        picked = mx.take(table, index, axis=0)
+        along = mx.take_along_axis(rows, mx.argsort(rows, axis=-1)[:, :4], axis=-1)
+        return [picked, picked.sum(axis=0), along]
+
+    def make(seed):
+        index = mx.array([(seed * 7 + k * 3) % 64 for k in range(5)], dtype=mx.int32)
+        return [index, _rand(seed, (5, 48))]
+
+    _assert_replays(fn, make, name="gather", min_launches=3)
+
+
+def test_matmul_with_pinned_weight():
+    weight = _rand(21, (96, 96))
+    mx.eval(weight)
+
+    def fn(a, b):
+        h = a @ weight
+        return [h + b, (h * h).sum(axis=-1)]
+
+    program, _trace, ir = _assert_replays(
+        fn, lambda s: [_rand(s, (4, 96)), _rand(s + 50, (4, 96))], name="matmul", pinned=[weight]
+    )
+    assert any(buf.role == "pinned" for buf in ir.buffers), [b.role for b in ir.buffers]
+
+
+def test_quantized_matmul():
+    dense = _rand(31, (128, 256))
+    wq, scales, biases = mx.quantize(dense, group_size=64, bits=4)
+    mx.eval(wq, scales, biases)
+
+    def fn(x):
+        y = mx.quantized_matmul(x, wq, scales, biases, transpose=True, group_size=64, bits=4)
+        return [y, y.astype(mx.float32).sum(axis=-1)]
+
+    program, _trace, ir = _assert_replays(
+        fn, lambda s: [_rand(s, (4, 256), mx.bfloat16)], name="qmm", pinned=[wq, scales, biases]
+    )
+    names = " ".join(ir.kernel_counts())
+    assert "affine" in names or "qm" in names, names
+    assert sum(1 for buf in ir.buffers if buf.role == "pinned") == 3
+
+
+def test_custom_metal_kernel():
+    kernel = mx.fast.metal_kernel(
+        name="engine_test_scale_shift",
+        input_names=["x", "s"],
+        output_names=["y"],
+        source="""
+            uint i = thread_position_in_grid.x;
+            y[i] = x[i] * s[0] + T(i % 7);
+        """,
+    )
+
+    def fn(x, s):
+        (y,) = kernel(
+            inputs=[x, s],
+            template=[("T", mx.float32)],
+            grid=(x.size, 1, 1),
+            threadgroup=(64, 1, 1),
+            output_shapes=[x.shape],
+            output_dtypes=[mx.float32],
+        )
+        return [y, y * 2.0]
+
+    def make(seed):
+        return [_rand(seed, (4, 64)), mx.array([1.0 + seed, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])]
+
+    program, _trace, ir = _assert_replays(fn, make, name="custom_kernel")
+    assert any("engine_test_scale_shift" in step.kernel_name for step in ir.steps), ir.kernel_counts()
+
+
+def test_const_limit_proves_the_pin_list():
+    weight = _rand(22, (96, 96))
+    mx.eval(weight)
+
+    def fn(a):
+        return [a @ weight]
+
+    make = lambda s: [_rand(s, (4, 96))]
+    engine = _engine()
+    for seed in (1, 2):
+        mx.eval(*fn(*make(seed)))
+    inputs = make(3)
+    mx.eval(*inputs)
+    engine.settle(inputs)
+    refs = engine.describe(inputs)
+    outs = fn(*inputs)
+    del inputs
+    engine.record_begin(label="pins")
+    mx.eval(*outs)
+    trace = engine.record_end()
+    # Unpinned, the weight (36,864 bytes) would travel as a constant; with a low
+    # limit the build names it instead.
+    assert engine.build(trace, inputs=refs, outputs=outs).bytes_by_role()["const"] >= weight.nbytes
+    try:
+        engine.build(trace, inputs=refs, outputs=outs, const_limit=1024)
+    except runtime.BuildRefused as refused:
+        assert refused.code == "undeclared_external", refused.code
+        # The detail names the kernel, the argument and the Metal buffer's
+        # length (MLX rounds a buffer up, so the array in it is no larger).
+        assert "gemm" in refused.detail and "argument 1" in refused.detail, refused.detail
+        length = int(refused.detail.split("a buffer of ")[1].split(" bytes")[0])
+        assert length >= weight.nbytes, (length, weight.nbytes)
+    else:
+        raise AssertionError("an unpinned weight was accepted under a low constant limit")
+    engine.pin([weight])
+    pinned = engine.build(trace, inputs=refs, outputs=outs, const_limit=1024)
+    assert pinned.bytes_by_role()["const"] == 0
+
+
+# ------------------------------------------------ state, donation and slices
+
+
+def test_in_place_slice_update_is_donated_and_replayed():
+    def fn(state, row):
+        state[2:3, :] = row * 2.0
+        return [state, state[1:4].sum(axis=0)]
+
+    make = lambda s: [_rand(s, (8, 64)), _rand(s + 50, (1, 64))]
+    program, _trace, ir = _assert_replays(fn, make, name="slice_update")
+    # MLX wrote into the state in place, so the program consumes input 0 and
+    # output 0 is an array over the same data.
+    assert 0 in program.clobbered_inputs, program.clobbered_inputs
+    assert ir.output_alias.get(0) == 0, ir.output_alias
+
+    engine = _engine()
+    inputs = make(77)
+    mx.eval(*inputs)
+    before = engine.describe(inputs)[0].ptr
+    outputs, reason = engine.try_run(program, inputs, extra_refs=0)
+    assert reason == "", reason
+    assert engine.describe([outputs[0]])[0].ptr == before  # same Metal buffer: no copy was made
+
+
+def test_dynamic_slice_and_dynamic_slice_update():
+    def fn(bank, row, position):
+        bank = mx.slice_update(bank, row, position, axes=(0,))
+        window = mx.slice(bank, position, axes=(0,), slice_size=(2, 64))
+        return [bank, window, window.sum()]
+
+    def make(seed):
+        return [
+            _rand(seed, (16, 64)),
+            _rand(seed + 50, (1, 64)),
+            mx.array([(seed * 5) % 14], dtype=mx.int32),
+        ]
+
+    program, _trace, ir = _assert_replays(fn, make, name="dynamic_slice")
+    # The start offset is computed by a kernel, so one program serves every position.
+    assert any("compute_dynamic_offset" in step.kernel_name for step in ir.steps), ir.kernel_counts()
+    problem = check(_engine(), program, fn, make, seeds=(0, 1, 2, 3, 4, 5, 6, 13))
+    assert problem == "", problem
+
+
+def test_compiled_function_with_captured_state():
+    state = {"h": mx.zeros((4, 64)), "n": mx.array(0, dtype=mx.int32)}
+
+    def step(x):
+        state["h"] = state["h"] * 0.5 + mx.tanh(x)
+        state["n"] = state["n"] + 1
+        return (state["h"] * state["h"]).sum(axis=-1) + state["n"]
+
+    compiled = mx.compile(step, inputs=state, outputs=state)
+
+    def fn(x, h, n):
+        state["h"], state["n"] = h, n
+        y = compiled(x)
+        return [y, state["h"], state["n"]]
+
+    def make(seed):
+        return [_rand(seed, (4, 64)), _rand(seed + 50, (4, 64)), mx.array(seed, dtype=mx.int32)]
+
+    program, _trace, ir = _assert_replays(fn, make, name="compiled_state")
+    assert len(ir.outputs) == 3
+
+
+# ------------------------------------------------------------------ stability
+
+
+def test_two_recordings_one_signature():
+    weight = _rand(41, (64, 64))
+    mx.eval(weight)
+
+    def fn(a, b):
+        h = mx.tanh(a @ weight) + b
+        for _ in range(4):
+            h = mx.sigmoid(h) * b + h
+        return [h, h.sum(axis=-1)]
+
+    make = lambda s: [_rand(s, (4, 64)), _rand(s + 50, (4, 64))]
+    engine = _engine()
+    first, _t1, _ir1 = record(engine, fn, make, name="stable", pinned=[weight])
+    # Disturb MLX's allocator between the recordings: other buffers get handed out.
+    junk = [_rand(k, (3 + k, 64)) * 2.0 for k in range(12)]
+    mx.eval(*junk)
+    del junk[::2]
+    gc.collect()
+    second, _t2, _ir2 = record(engine, fn, make, name="stable", warm=False, pinned=[weight])
+    assert first.signature == second.signature
+    assert check(engine, second, fn, make) == ""
+
+
+def test_one_program_serves_both_layouts_of_an_extent_one_dimension():
+    """MLX hands some kernels the stride of an extent-1 dimension, so a plain
+    array and a view of a longer buffer record different argument bytes.  The
+    two programs are interchangeable, and `input_layout()` tells a site when
+    two recordings are not expected to hash the same."""
+
+    def fn(a):
+        return [a * 2.0, a.sum(axis=-1)]
+
+    engine = _engine()
+    parent = _rand(5, (3, 8, 32))
+    mx.eval(parent)
+    makers = {
+        "plain": lambda seed: _rand(seed, (1, 6, 32)),
+        "view": lambda seed: (parent + float(seed))[1:2, 2:8, :],
+    }
+
+    def record_on(kind):
+        inputs = [makers[kind](2)]
+        mx.eval(*inputs)
+        refs = engine.describe(inputs)
+        outs = fn(*inputs)
+        engine.record_begin(label="layout")
+        mx.eval(*outs)
+        trace = engine.record_end()
+        return engine.build(trace, inputs=refs, outputs=outs, name="layout")
+
+    mx.eval(*fn(makers["plain"](1)))
+    irs = {kind: record_on(kind) for kind in makers}
+    assert irs["plain"].input_layout() != irs["view"].input_layout()
+    assert record_on("plain").signature() == irs["plain"].signature()
+    assert record_on("view").signature() == irs["view"].signature()
+    for recorded, ir in irs.items():
+        program = engine.seal(ir)
+        for kind, maker in makers.items():
+            for seed in (7, 8):
+                reference = [maker(seed)]
+                mx.eval(*reference)
+                expected = [bits(x) for x in fn(*reference)]
+                inputs = [maker(seed)]
+                mx.eval(*inputs)
+                outputs, reason = engine.try_run(program, inputs, extra_refs=0)
+                assert reason == "", (recorded, kind, reason)
+                assert [bits(x) for x in outputs] == expected, (recorded, kind)
+
+
+def test_ir_round_trip_seals_and_replays():
+    def fn(a):
+        return [mx.tanh(a) * 3.0, a.sum(axis=0)]
+
+    make = lambda s: [_rand(s, (4, 64))]
+    engine = _engine()
+    program, _trace, ir = record(engine, fn, make, name="roundtrip")
+    from mtplx.engine.ir import ProgramIR
+
+    again = ProgramIR.from_json(ir.to_json())
+    assert again == ir and again.signature() == ir.signature()
+    resealed = engine.seal(again)
+    assert check(engine, resealed, fn, make) == ""
+
+
+def test_every_dispatch_and_barrier_form_gives_the_same_bits():
+    """Serial, hybrid and concurrent passes, with each kind of barrier."""
+
+    weights = [_rand(60 + k, (96, 96)) * 0.1 for k in range(4)]
+    mx.eval(*weights)
+
+    def fn(state, x):
+        h = x
+        for _ in range(3):
+            # four independent branches, then a join, then a dependent run
+            a = mx.tanh(h @ weights[0])
+            b = mx.sigmoid(h @ weights[1])
+            c = h @ weights[2]
+            d = h @ weights[3]
+            h = a * b + c * d
+            for _ in range(5):
+                h = h * mx.rsqrt((h * h).mean(axis=-1, keepdims=True) + 1e-3)
+        state[1:2, :] = h[0:1, :]
+        return [state, h, state.sum(axis=0)]
+
+    make = lambda s: [_rand(s, (6, 96)), _rand(s + 50, (4, 96))]
+    engine = _engine()
+    program, _trace, _ir = record(engine, fn, make, name="forms", pinned=weights)
+    census = program.barriers
+    assert census["minimal"] <= census["recorded"], census
+    assert census["launches_in_dependent_runs"] > 0, census
+    saved = (engine.dispatch, engine.barriers, engine.min_run)
+    try:
+        for dispatch in ("concurrent", "serial", "hybrid"):
+            for barriers in ("recorded", "minimal", "named", "passes"):
+                for min_run in (2, 4):
+                    engine.dispatch, engine.barriers, engine.min_run = dispatch, barriers, min_run
+                    problem = check(engine, program, fn, make, seeds=(3, 4))
+                    assert problem == "", (dispatch, barriers, min_run, problem)
+                    stats = engine.last_run()
+                    assert stats["launches"] == program.launches
+                    if dispatch == "serial":
+                        assert stats["barriers"] == 0 and stats["passes"] == 1, stats
+                    if barriers == "passes":
+                        assert stats["barriers"] == 0, stats
+                    if dispatch == "hybrid":
+                        assert stats["passes"] > 1, stats
+    finally:
+        engine.dispatch, engine.barriers, engine.min_run = saved
+
+
+def test_streaming_commit_gives_the_same_bits():
+    def fn(a, b):
+        h = a
+        for k in range(40):
+            h = mx.tanh(h * b + 0.01 * k)
+        return [h, h.sum(axis=-1)]
+
+    make = lambda s: [_rand(s, (4, 96)), _rand(s + 50, (4, 96))]
+    engine = _engine()
+    program, _trace, _ir = record(engine, fn, make, name="split")
+    saved = engine.split
+    try:
+        for split in (1, 7, 16, 1000):
+            engine.split = split
+            assert check(engine, program, fn, make, seeds=(3,)) == "", split
+            expected = -(-program.launches // split)
+            assert engine.last_run()["command_buffers"] == expected, (split, engine.last_run())
+    finally:
+        engine.split = saved
+
+
+# ------------------------------------------------------------------ refusals
+
+
+def test_undeclared_host_input_that_changes_is_caught():
+    box = {}
+
+    def fn(a):
+        return [a * box["scale"]]
+
+    def make(seed):
+        # Written by the host on every call and not declared: the recording
+        # can only see it as a constant.
+        box["scale"] = mx.array([1.0 + seed, 2.0, 3.0, 4.0] * 16)
+        return [_rand(seed, (4, 64))]
+
+    engine = _engine()
+    program, _trace, ir = record(engine, fn, make, name="hidden_input")
+    assert any(buf.role in ("const", "seed") for buf in ir.buffers)
+    # The check on another round is what refuses it: the bits differ.
+    problem = check(engine, program, fn, make)
+    assert "differs" in problem, problem
+    # And a second recording does not hash the same.
+    second, _t, _ir = record(engine, fn, make, name="hidden_input", warm=False)
+    make(4242)
+    third, _t, _ir = record(
+        engine, fn, lambda s: make(s + 17), name="hidden_input", warm=False
+    )
+    assert third.signature != second.signature or second.signature != program.signature
+
+
+def test_cpu_side_primitive_is_refused_or_caught():
+    def fn(a):
+        on_cpu = mx.add(a, 1.0, stream=mx.cpu)
+        return [on_cpu * 2.0]
+
+    make = lambda s: [_rand(s, (4, 64))]
+    engine = _engine()
+    try:
+        program, _trace, _ir = record(engine, fn, make, name="cpu_inside")
+    except runtime.BuildRefused as refused:
+        assert refused.code in {
+            "cpu_primitive",
+            "undeclared_external",
+            "output_not_computed",
+            "undeclared_state",
+        }, refused.code
+        return
+    problem = check(engine, program, fn, make)
+    assert problem != "", "a program with CPU work inside replayed as if it were whole"
+
+
+def test_shared_input_that_would_be_clobbered_is_not_replayed():
+    def fn(state, row):
+        state[2:3, :] = row * 2.0
+        return [state]
+
+    make = lambda s: [_rand(s, (8, 64)), _rand(s + 50, (1, 64))]
+    engine = _engine()
+    program, _trace, _ir = record(engine, fn, make, name="shared_state")
+    assert 0 in program.clobbered_inputs
+
+    # A second Python holder of the same array object.
+    inputs = make(5)
+    mx.eval(*inputs)
+    keep = inputs[0]
+    expected = bits(keep)
+    outputs, reason = engine.try_run(program, inputs, extra_refs=0)
+    assert outputs is None and reason == "state_shared", (outputs, reason)
+    assert bits(keep) == expected  # untouched
+    del keep
+
+    # A second MLX holder of the same data (a view).
+    inputs = make(6)
+    mx.eval(*inputs)
+    view = inputs[0][0:2]
+    mx.eval(view)
+    outputs, reason = engine.try_run(program, inputs, extra_refs=0)
+    assert outputs is None and reason == "state_shared", (outputs, reason)
+    del view
+
+    # With the holders gone the same call replays.
+    inputs = make(7)
+    mx.eval(*inputs)
+    mx.synchronize()
+    outputs, reason = engine.try_run(program, inputs, extra_refs=0)
+    assert reason == "", reason
+    assert engine.counters()["refused"].get("state_shared", 0) >= 2
+
+
+def test_wrong_shape_or_dtype_is_not_replayed():
+    def fn(a):
+        return [a * 2.0]
+
+    engine = _engine()
+    program, _trace, _ir = record(engine, fn, lambda s: [_rand(s, (4, 64))], name="shape")
+    for bad, why in (
+        ([_rand(1, (5, 64))], "input_shape"),
+        ([_rand(1, (4, 64), mx.float16)], "input_dtype"),
+        ([_rand(1, (64, 4)).T], "input_strides"),
+        ([], "input_count"),
+    ):
+        if bad:
+            mx.eval(*bad)
+        assert engine.can_run(program, bad) == why, (why, engine.can_run(program, bad))
+    lazy = [_rand(1, (4, 64)) + 1.0]
+    assert engine.can_run(program, lazy) == "input_not_evaluated"
+
+
+def test_stride_of_an_extent_one_dimension_is_ignored():
+    """The same layout reached two ways: only the unused stride differs."""
+
+    def fn(a):
+        return [a * 2.0, a.sum(axis=-1)]
+
+    engine = _engine()
+    make = lambda s: [_rand(s, (1, 6, 32))]
+    program, _trace, _ir = record(engine, fn, make, name="unit_stride")
+    # A view of a longer buffer: shape (1, 6, 32) with the leading stride of
+    # the parent (8 * 32), at a non-zero offset.
+    parent = _rand(5, (3, 8, 32))
+    mx.eval(parent)
+    view = parent[1:2, 2:8, :]
+    mx.eval(view)
+    expected = [bits(x) for x in fn(view)]
+    assert engine.can_run(program, [view], extra_refs=1) in ("", "state_shared")
+    held = engine.describe([view])[0]
+    assert held.strides[0] != 6 * 32 and held.offset != 0, (held.strides, held.offset)
+    if program.clobbered_inputs:
+        # The program writes into its input and the view shares its parent's
+        # data: correctly not replayed in place.
+        assert engine.can_run(program, [view]) == "state_shared"
+        del parent
+    outputs, reason = engine.try_run(program, [view], extra_refs=1)
+    assert reason == "", reason
+    assert [bits(x) for x in outputs] == expected
+
+
+def test_layout_key_separates_what_launches_differently():
+    engine = _engine()
+    plain = _rand(1, (1, 6, 32))
+    parent = _rand(2, (3, 8, 32))
+    wide = _rand(3, (1, 8, 64))
+    mx.eval(plain, parent, wide)
+    unit_view = parent[1:2, 2:8, :]  # only the extent-1 stride differs
+    strided = wide[:, 1:7, :32]  # a real stride differs
+    mx.eval(unit_view, strided)
+    other = _rand(9, (1, 6, 32))
+    half = plain.astype(mx.float16)
+    mx.eval(other, half)
+    key = engine.layout_key
+    assert key([plain]) == key([other])
+    assert key([plain]) == key([unit_view])
+    assert key([plain]) != key([strided])
+    assert key([plain]) != key([half])
+    assert key([plain, wide]) != key([wide, plain])
+    assert key([plain]) != key([_rand(9, (1, 6, 32)) + 1.0])  # not evaluated: no layout yet
+
+
+def test_pin_skips_and_reports_unevaluated_arrays():
+    engine = _engine()
+    ready = _rand(3, (4, 4))
+    mx.eval(ready)
+    lazy = _rand(4, (4, 4)) + 1.0
+    assert engine.pin([ready, lazy, ready]) == [1]
+    mx.eval(lazy)
+    assert engine.pin([lazy]) == []
+
+
+# ---------------------------------------------------- order between queues
+
+
+def test_drain_order_between_mlx_queue_and_ours():
+    """An input MLX is still computing must be waited for.
+
+    The input of the replay is produced by a long chain that MLX has committed
+    but not finished.  With the drain the replay reads the finished value; with
+    the drain switched off (a test-only flag) it reads the buffer too early
+    and the output is wrong.
+    """
+
+    def fn(a):
+        return [a * 2.0 + 1.0]
+
+    engine = _engine()
+    # Recorded with the input still held, so MLX does not write into it and
+    # the program only reads it.  (A program that writes into its input is
+    # protected by the sole-holder test instead: MLX's unfinished work holds
+    # the array, see the second half of this test.)
+    held = [_rand(1, (4, 64))]
+    mx.eval(*held)
+    refs = engine.describe(held)
+    lazy = fn(*held)
+    engine.record_begin(label="drain")
+    mx.eval(*lazy)
+    trace = engine.record_end()
+    program = engine.seal(engine.build(trace, inputs=refs, outputs=lazy, name="drain"))
+    assert program.clobbered_inputs == []
+    del held, lazy
+
+    big = _rand(99, (2048, 2048)) * 0.02
+    mx.eval(big)
+
+    def slow_input():
+        h = big
+        for _ in range(60):
+            h = mx.tanh(h @ big)
+        return h[:4, :64] + 0.0
+
+    # The value the chain converges to, computed the ordinary way.
+    reference = slow_input()
+    mx.eval(reference)
+    expected = bits(reference * 2.0 + 1.0)
+
+    def attempt(skip_drain: bool) -> bytes:
+        pending = slow_input()
+        mx.async_eval(pending)  # committed to MLX's queue, not finished
+        reason, outputs = engine._native.run(
+            program.native, [pending], False, False, skip_drain, 0, 1
+        )
+        assert reason == "", reason
+        got = bits(outputs[0])
+        mx.eval(pending)
+        return got
+
+    assert attempt(skip_drain=False) == expected
+    assert attempt(skip_drain=True) != expected, "the replay did not need the drain: test too weak"
+    assert attempt(skip_drain=False) == expected
+
+    # A program that writes into its input, given an input MLX is still
+    # computing: the run waits for it, then for MLX to let go of it, and
+    # replays in place.
+    writer, _trace, _ir = record(engine, fn, lambda s: [_rand(s, (4, 64))], name="drain_writer")
+    assert writer.clobbered_inputs == [0]
+    pending = [slow_input()]
+    mx.async_eval(*pending)
+    outputs, reason = engine.try_run(writer, pending, extra_refs=0)
+    assert reason == "", reason
+    assert bits(outputs[0]) == expected
+
+
+# ------------------------------------------------------------- run as script
+
+
+def _main() -> int:
+    if not runtime.available():
+        print(f"native engine unavailable: {runtime.unavailable()}")
+        return 2
+    failures = 0
+    for name, test in sorted(globals().items()):
+        if not name.startswith("test_") or not callable(test):
+            continue
+        try:
+            test()
+            print(f"PASS {name}")
+        except Exception as exc:  # noqa: BLE001 - report every failure
+            failures += 1
+            print(f"FAIL {name}: {type(exc).__name__}: {exc}")
+    print(f"{'OK' if not failures else 'FAILED'}: {failures} failures")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

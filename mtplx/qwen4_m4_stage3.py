@@ -338,6 +338,17 @@ def _m4_paired_routed_glu_residual_tail_forward(
 
     # One metadata-only view, shared by the route head and the routed GLU.
     rows = x.reshape(4, 2560)
+    if route is not None:
+        from .kernels import moe_shared
+
+        if moe_shared.serves(block):
+            # Launch cut moe_shared (class A, checked on this layer's own
+            # packs at install): the shared expert's gate+up and activation
+            # ride in the router-logits launch and its down product in the
+            # routed-down launch.  Four launches instead of the seven below.
+            return moe_shared.forward(
+                block, rows, routed_gu_activation, hyper, inject
+            )
     if route is None:
         gates = mx.softmax(block.gate(x), axis=-1, precise=True)
         expert_ids = mx.argpartition(gates, kth=-block.top_k, axis=-1)[
@@ -364,6 +375,9 @@ def _m4_paired_routed_glu_residual_tail_forward(
             block.shared_expert_gate.biases,
         )
 
+    from .kernels import expert_count
+
+    expert_count.collect(expert_ids)  # measuring switch; nothing unless it is set
     routed = block.switch_mlp
     routed_h = routed_gu_activation(
         rows,
@@ -968,6 +982,14 @@ def install_qwen4_m4_stage3(
         route_kernel_enabled=route_kernel_enabled,
         route_kernel_vec_lanes=route_kernel_vec_lanes,
     )
+    if routed_glu_enabled and routed_down_residual_tail_enabled:
+        # Launch cut moe_shared: each layer's own packs are checked bit for
+        # bit against the form just installed before that layer is bound.
+        from .kernels import moe_shared
+
+        report["moe_shared"] = moe_shared.install(
+            layers, routed_glu=routed_glu, vec_lanes=route_kernel_vec_lanes
+        )
     runtime.qwen4_m4_stage3_report = report
     return report
 

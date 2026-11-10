@@ -623,6 +623,13 @@ def load(
     never reduced.
     """
     path = Path(model_path)
+    # The native executor (mtplx/engine) learns each Metal kernel at the
+    # moment MLX compiles it, so its module has to be in the process before
+    # the first kernel of this load is built. Never raises; with
+    # MTPLX_NATIVE_ENGINE=0 nothing is loaded.
+    from .engine.site import load_early as _load_native_engine_early
+
+    _load_native_engine_early()
     # Before any model can run a forward: mlx-lm's switch layers get the
     # sorted-rows guard and, on tensor-unit GPUs, the row-map SwiGLU route
     # (mtplx.moe_sorted_gather; each a no-op where it cannot apply).

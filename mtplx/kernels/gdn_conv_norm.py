@@ -186,6 +186,100 @@ def fused_gdn_conv_norm_rows(qkv_rows, conv_state, conv_w):
     return q, kk, v, ns
 
 
+# Launch cut ``gdn_qkv_view`` (class A): the same kernel, reading its rows where
+# the fused input projection wrote them.  At more than one row the q|k|v slice
+# of that projection's output is not contiguous (its rows are 16,480 apart,
+# 10,240 wide), so ``reshape(-1)`` above copies it, one extra launch per GDN
+# layer per verify forward.  Here the rows are bound as they are and the kernel
+# steps by the row stride MLX hands it.  The arithmetic text is unchanged.
+_SRC_ROWS_VIEW = _SRC_ROWS.replace(
+    "(float)xnew[((t) - 3) * C + c]",
+    "(float)xnew[((t) - 3) * XS + c]",
+).replace(
+    "    const uint tid = thread_position_in_threadgroup.x;",
+    "    const uint XS = (uint)xnew_strides[0];        // elements between rows\n"
+    "    const uint tid = thread_position_in_threadgroup.x;",
+    1,
+)
+
+
+@lru_cache(maxsize=8)
+def _rows_view_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_gdn_conv_norm_rows_view",
+        input_names=["xnew", "state", "cw"],
+        output_names=["q_out", "k_out", "v_out", "state_out"],
+        header=_HEADER,
+        source=_SRC_ROWS_VIEW,
+        ensure_row_contiguous=False,
+    )
+
+
+def fused_gdn_conv_norm_rows_view(qkv_rows, conv_state, conv_w):
+    """``fused_gdn_conv_norm_rows`` without the flattening copy of ``qkv_rows``.
+
+    ``qkv_rows`` is ``[S, 10240]``, contiguous or a column slice of a wider
+    row-major array (any row stride).  The other two inputs are made
+    contiguous only if they are not (no launch when they are).
+    """
+    s_rows = int(qkv_rows.shape[0])
+    cw = conv_w.reshape(10240, 4)
+    k = _rows_view_kernel()
+    q, kk, v, ns = k(
+        inputs=[
+            qkv_rows,
+            mx.contiguous(conv_state.reshape(-1)),
+            mx.contiguous(cw.reshape(-1)),
+        ],
+        template=[("T", qkv_rows.dtype), ("S", s_rows)],
+        grid=(10 * 1024, 1, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(s_rows, 2048), (s_rows, 2048), (s_rows, 6144), (3, 10240)],
+        output_dtypes=[qkv_rows.dtype] * 4,
+    )
+    return q, kk, v, ns
+
+
+def _rows_view_probe():
+    """None when the view kernel equals the stock rows kernel bit for bit here."""
+
+    from mtplx.kernels import launch_cuts
+
+    if "xnew_strides[0]" not in _SRC_ROWS_VIEW or "* XS + c" not in _SRC_ROWS_VIEW:
+        return "the rows kernel's source no longer has the load this cut rewrites"
+    if not device_supports_gdn_conv_norm_rows():
+        return "the rows kernel itself is off on this GPU"
+    for dtype in (mx.bfloat16, mx.float16):
+        for rows in (2, 3, 4, 5, 6):
+            key = mx.random.key(7919 * rows + (0 if dtype == mx.bfloat16 else 1))
+            wide = (mx.random.normal((rows, 16480), key=key) * 1.7).astype(dtype)
+            state = mx.random.normal((3, 10240), key=mx.random.split(key, 2)[0]).astype(dtype)
+            cw = (mx.random.normal((10240, 4), key=mx.random.split(key, 2)[1]) * 0.5).astype(dtype)
+            sliced = wide[:, :10240]
+            stock = fused_gdn_conv_norm_rows(sliced, state, cw)
+            for name, rows_in in (("slice", sliced), ("flat", mx.contiguous(sliced))):
+                got = fused_gdn_conv_norm_rows_view(rows_in, state, cw)
+                mx.eval(*stock, *got)
+                for index, (a, b) in enumerate(zip(stock, got)):
+                    if not launch_cuts.bits_equal(a, b):
+                        return f"output {index} differs at {rows} rows, {dtype}, {name} input"
+    return None
+
+
+def _register_cuts() -> None:
+    from mtplx.kernels import launch_cuts
+
+    launch_cuts.register(
+        "gdn_qkv_view",
+        "A",
+        "GDN conv-norm reads the fused projection's rows in place (one copy per GDN layer per forward)",
+        _rows_view_probe,
+    )
+
+
+_register_cuts()
+
+
 def fused_gdn_conv_norm(qkv_row, conv_state, conv_w):
     """qkv_row [10240] (post in_proj, pre conv); conv_state [3, 10240];
     conv_w [10240, 4] (or [10240, 4, 1]). Returns (q [2048] normed+scaled,
