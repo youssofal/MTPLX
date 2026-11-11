@@ -6392,17 +6392,30 @@ class NGramEmbedding(nn.Module):
         )
 
     def first_gather_prefetch_rest(self, plan_ids, start: int, record):
-        """Page-warm the REST of the prompt's rows -- worker thread, no wait.
+        """Page-warm the REST of the prompt's rows -- worker thread.
 
         Chained off the first chunk's future rather than merely submitted
         after it, so it can never delay the take whatever the pool's worker
         count.  It is the madvise(WILLNEED)
         equivalent for a hash-scattered row set: the rows are hashed span by
-        span (bounded memory), unioned, and then either read in ascending order
+        span (bounded memory), and then either read in ascending order
         straight off the memmaps when they are already in core, or handed to
         the sidecar's own 16-thread pread pool when they are not -- the same
         pool, and the same GIL-releasing reads, that each chunk's gather would
         otherwise issue for itself one chunk at a time.
+
+        Cold rows are read in the order the prefill needs them, one span at a
+        time, each span waited for before the next is queued.  The pool is
+        first in, first out and every chunk's own gather queues its reads
+        there too: with the whole prompt's rows queued at once in file order
+        (as this did until 2026-11-11) the third chunk's gather waited behind
+        all of them, and the GPU sat idle until the last row of the prompt had
+        been read (64K cold on a 128 GB Mac whose table is 57% in core: 6.8 GB
+        read over 7.6 s, no forward started for the last 3.7 s of it; rows
+        n3p1-1111-1951).  Span by span the reads run ahead of the forwards (two
+        spans a second against a forward every 1.7 s), so a later chunk finds
+        its rows in core and never enters the pool, and one that does waits
+        behind one span at most.  The same rows are read, each once.
         """
 
         import numpy as np
@@ -6430,12 +6443,30 @@ class NGramEmbedding(nn.Module):
         if path == "vectorized":
             touched = touch_rows(maps, rows)
         elif sidecar._pool is not None:
-            sidecar._submit_warm(
-                rows,
-                counted=False,
-                only=cold_map_names(dict(zip(names, maps)), rows),
-            )
-            touched = int(rows.shape[0])
+            only = cold_map_names(dict(zip(names, maps)), rows)
+            seen = None
+            touched = 0
+            if record is not None:
+                # This now takes as long as the reads do: a status read while
+                # it runs shows the path and how far it has got.
+                record["prefetch_rest_path"] = path
+                record["prefetch_rest_rows"] = 0
+            for piece in pieces:
+                fresh = (
+                    piece
+                    if seen is None
+                    else np.setdiff1d(piece, seen, assume_unique=True)
+                )
+                if not fresh.size:
+                    continue
+                if only is None:
+                    sidecar._warm(fresh, counted=False)
+                else:
+                    sidecar._warm(fresh, counted=False, only=only)
+                touched += int(fresh.size)
+                if record is not None:
+                    record["prefetch_rest_rows"] = touched
+                seen = fresh if seen is None else np.union1d(seen, fresh)
         else:
             # Cold rows and MTPLX_NGRAM_PREFETCH=0: reading them here would be
             # serial demand faults with the GIL held, which is the generation
