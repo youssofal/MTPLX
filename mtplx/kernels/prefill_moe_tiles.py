@@ -75,7 +75,8 @@ its up value, and the same epilogue as on tensor units applies MLX's own
 (105 MB at a 4,096-row chunk) is never written there either.  Proven per
 process the same way.
 
-Switches (both off unless set; with both unset this module does nothing):
+Switches (unset: both on where the GPU has tensor units, both off on an M1 to
+M4 Mac, see ``_DEFAULT_ON``; ``0`` turns a lever off, ``1`` turns it on):
 
 ``MTPLX_QWEN4_PREFILL_MOE_DOWN_TILES=1``
     the down product on this kernel instead of MLX's sorted gather.
