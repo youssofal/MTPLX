@@ -2,11 +2,16 @@
 
 A round that rejects a draft commits its kept rows by replaying each
 recurrent layer's gated-delta update (``commit_verified_window``). With the
-executor on, those replays are a program of their own (the commit site,
-``mtplx/engine/commit_qwen4.py``). Here a tiny Flash-Next generates with the
-engine off and on, sampled at the family's native settings and greedy: the
-tokens and every round's verify logits must be the same bit for bit, the
-commit site must have gone live and served, and nothing may be refused.
+commit site asked for (``MTPLX_NATIVE_ENGINE_COMMIT=1``; it is off by default,
+see ``mtplx/engine/commit_qwen4.py``) those replays are a program of their
+own. Here a tiny Flash-Next generates with the engine off and on, sampled at
+the family's native settings and greedy: the tokens and every round's verify
+logits must be the same bit for bit, the commit site must have gone live and
+served, and nothing may be refused.
+
+The layer that carries the n-gram embedding commits its recurrent state from
+its captured rows like the others and replays only its n-gram injection; the
+last test holds that to the whole-layer replay it replaced.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from e2e_tiny import (
 from test_e2e_verify_site import _LogitTap
 
 import mtplx.graphbank as graphbank
+import mtplx.models.qwen4_exp as qwen4_exp
 from mtplx import demotions
 from mtplx.engine import commit_qwen4
 
@@ -84,8 +90,23 @@ def _fresh_site(rt) -> None:
         object.__setattr__(model, commit_qwen4._ATTRIBUTE, None)
 
 
+def _commit_layers(monkeypatch) -> list[int]:
+    """How many recurrent layers each commit of the request hands over."""
+
+    seen: list[int] = []
+    real = commit_qwen4.commit_recurrent
+
+    def spy(model, items, replay, **kwargs):
+        seen.append(len(items))
+        return real(model, items, replay, **kwargs)
+
+    monkeypatch.setattr(commit_qwen4, "commit_recurrent", spy)
+    return seen
+
+
 @pytest.mark.parametrize("sampler", [NATIVE, GREEDY], ids=["native_sampler", "greedy"])
 def test_commits_are_replayed_and_change_nothing(pack, monkeypatch, sampler):
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_COMMIT", "1")
     tap = _LogitTap(monkeypatch)
     request = dict(sampler=sampler, max_tokens=96)
 
@@ -133,11 +154,67 @@ def test_commits_are_replayed_and_change_nothing(pack, monkeypatch, sampler):
     assert not second["programs_refused"], second
 
 
+def test_the_commit_site_is_off_unless_asked_for(pack, monkeypatch):
+    """With the switch unset the model's lazy graph commits every window and
+    the site is never asked: the measured form on the real pack."""
+
+    assert not commit_qwen4.enabled()
+    tap = _LogitTap(monkeypatch)
+    request = dict(sampler=NATIVE, max_tokens=48)
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    rt_off, _site = bind_runtime(pack, monkeypatch, executor="native")
+    reference = generate(pack, rt_off, monkeypatch, **request)
+    reference_rounds = tap.take()
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE")
+
+    rt, _verify = bind_runtime(pack, monkeypatch, executor="native")
+    _fresh_site(rt)
+    commits = _commit_layers(monkeypatch)
+    result = generate(pack, rt, monkeypatch, **request)
+    assert list(result.tokens) == list(reference.tokens)
+    assert tap.take() == reference_rounds
+    assert commits, "no window was committed"
+    assert getattr(rt.model.language_model.model, commit_qwen4._ATTRIBUTE, None) is None
+    assert "native_commit" not in bank_report(result)
+
+
+@pytest.mark.parametrize("sampler", [NATIVE, GREEDY], ids=["native_sampler", "greedy"])
+def test_the_ngram_layer_commits_from_its_rows_like_the_whole_layer_replay(pack, monkeypatch, sampler):
+    """The layer with the n-gram embedding: its recurrent state from the rows
+    the verify captured and its n-gram injection replayed alone, against the
+    replay of the whole layer over the kept rows. The model's own lazy graph
+    both times (engine off), a whole request: same tokens, same verify logits
+    every round, which every state slot of that layer feeds."""
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    tap = _LogitTap(monkeypatch)
+    request = dict(sampler=sampler, max_tokens=160)
+
+    monkeypatch.setattr(qwen4_exp, "_PLE_COMMIT_FROM_ROWS", False)
+    rt_whole, _site = bind_runtime(pack, monkeypatch, executor="native")
+    whole_layers = _commit_layers(monkeypatch)
+    whole = generate(pack, rt_whole, monkeypatch, **request)
+    whole_rounds = tap.take()
+    # Two pure recurrent layers are committed from rows; the n-gram layer is not.
+    assert whole_layers and set(whole_layers) == {len(LAYERS) - 2}, set(whole_layers)
+
+    monkeypatch.setattr(qwen4_exp, "_PLE_COMMIT_FROM_ROWS", True)
+    rt_rows, _site = bind_runtime(pack, monkeypatch, executor="native")
+    rows_layers = _commit_layers(monkeypatch)
+    rows = generate(pack, rt_rows, monkeypatch, **request)
+    assert rows_layers and set(rows_layers) == {len(LAYERS) - 1}, set(rows_layers)
+    assert list(rows.tokens) == list(whole.tokens)
+    assert tap.take() == whole_rounds
+    # Windows were committed at more than one number of kept rows.
+    assert len(whole_rounds) > 8
+
+
 def test_a_layer_without_its_conv_tail_is_the_models_to_commit(pack, monkeypatch):
     """A recurrent layer whose state before the verify has no convolution
     tail yet makes the model build that one from zeros: no program has that
     shape of call, so the model commits the window and the site is not asked."""
 
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_COMMIT", "1")
     rt, _verify = bind_runtime(pack, monkeypatch, executor="native")
     _fresh_site(rt)
     model = rt.model.language_model.model

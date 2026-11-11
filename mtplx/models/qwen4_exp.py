@@ -2935,6 +2935,19 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
 # Armed around a speculative verify forward: GDN layers retain the exact
 # recurrence rows so a rejected window commits by replaying only the
 # gated-delta recurrence (see Qwen4ExpTextModel.commit_verified_window).
+#
+# The layer that carries the n-gram embedding is a GDN layer too and retains
+# the same rows. Its commit used to replay the whole layer over the kept rows
+# (the n-gram injection, the hyper-connection read, the input projection, the
+# convolution, the recurrence): about a millisecond of dependent launches on
+# Flash-Next, which the next verify call waited for (11 Nov 2026: it was what
+# that call's wait was, the 35 other layers' replays ran beside it). With this
+# on, its recurrent state is committed from its rows like every other GDN
+# layer's, and only the n-gram injection is replayed, for the two slots it
+# owns (its convolution state and the n-gram context). The same statements on
+# the same values; ``tests/engine/test_commit_site_tiny.py`` holds the two
+# forms to the same tokens and logits. False restores the whole-layer replay.
+_PLE_COMMIT_FROM_ROWS = True
 _VERIFY_CAPTURE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "qwen4_exp_verify_capture", default=False
 )
@@ -7184,7 +7197,16 @@ class Qwen4ExpTextModel(nn.Module):
                     )
                 if len(pre) < 4:
                     return self._refuse_commit(i, "ple_snapshot_short")
-                plan.append(("ple", i, cap))
+                rows = getattr(entry, "_mtplx_verify_rows", None)
+                if (
+                    _PLE_COMMIT_FROM_ROWS
+                    and rows is not None
+                    and rows[0].shape[1] == verified_tokens
+                    and pre[1] is not None
+                ):
+                    plan.append(("ple_rows", i, (cap, rows)))
+                else:
+                    plan.append(("ple", i, cap))
                 continue
             rows = getattr(entry, "_mtplx_verify_rows", None)
             if rows is None:
@@ -7239,7 +7261,11 @@ class Qwen4ExpTextModel(nn.Module):
                 new_state,
             )
 
-        gdn_plan = [(i, payload) for kind, i, payload in plan if kind == "gdn"]
+        gdn_plan = [
+            (i, payload[1] if kind == "ple_rows" else payload)
+            for kind, i, payload in plan
+            if kind in ("gdn", "ple_rows")
+        ]
         if gdn_plan:
             from ..engine.commit_qwen4 import commit_recurrent
 
@@ -7267,7 +7293,19 @@ class Qwen4ExpTextModel(nn.Module):
             if kind == "gdn":
                 continue  # committed above
             pre = snapshot_states[i]
-            if kind == "ple":
+            if kind == "ple_rows":
+                # The recurrent slots are committed above. The n-gram
+                # injection owns the others: it is replayed alone, as the
+                # layer's first statement would call it.
+                (h_in, ids), _rows = payload
+                for j in range(2, len(pre)):
+                    entry[j] = pre[j]
+                ple = layer.ple
+                kept_ids = ids[:, :keep_tokens]
+                ple.ple_embedding.stage(kept_ids, entry, ple.NGRAM_IDX)
+                ple(h_in[:, :keep_tokens], kept_ids, entry)
+                entry._mtplx_verify_ple = None
+            elif kind == "ple":
                 h_in, ids = payload
                 for j in range(len(pre)):
                     entry[j] = pre[j]

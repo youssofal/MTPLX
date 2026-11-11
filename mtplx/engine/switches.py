@@ -87,6 +87,7 @@ SWITCHES: tuple[Switch, ...] = (
     Switch("MTPLX_QWEN4_EXPERT_COUNT", "diagnostic", "off", "file that receives the routed experts of every verify forward"),
     # ---------------------------------------------------------------- lever
     Switch("MTPLX_NATIVE_ENGINE_EARLY_COMMIT", "lever", "off", "1: hand the round's commit to MLX before the next replay asks for it"),
+    Switch("MTPLX_NATIVE_ENGINE_COMMIT", "lever", "off", "1: replay the recurrent layers' commit of a rejected window on the executor"),
     Switch("MTPLX_NATIVE_ENGINE_ENCODE_EARLY", "lever", "off", "1: encode a replay before MLX's queue is empty, commit after"),
     Switch("MTPLX_NATIVE_ENGINE_SPIN_US", "lever", "0", "microseconds before a replay is due from which its wait watches instead of sleeping"),
 )
