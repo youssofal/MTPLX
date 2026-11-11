@@ -17,9 +17,18 @@ fallback: whenever the site does not serve (the switch is off, the module is
 missing, a key is warming, being recorded or refused), the model builds its
 graph exactly as before.
 
-The one layer that carries the n-gram embedding is not part of it: its replay
+The n-gram injection of the one layer that carries it is not part of it: it
 stages rows on the host inside the call, which a recording would freeze into
-the program. It stays the model's.
+the program. It stays the model's (that layer's recurrent state is committed
+here with the others).
+
+OFF unless ``MTPLX_NATIVE_ENGINE_COMMIT=1``. Measured on the real pack on 11
+November 2026 (window n3i1, 859 rounds): it replayed 567 of 633 commits, bit
+for bit, and a round got 0.3 to 0.6 ms SLOWER. A replay is waited for where
+the commit is made (0.93 ms: 0.48 on the GPU, 0.35 starting and waking, 0.10
+encoding), while MLX runs the same launches under the draft steps and the
+next verify call's own wait, where they cost that call 0.1 to 0.2 ms. It goes
+on when a row shows it flat or better; until then the lazy graph serves.
 """
 
 from __future__ import annotations
@@ -27,10 +36,19 @@ from __future__ import annotations
 import weakref
 from typing import Any, Callable
 
+import os
+
 from .site import ReplaySite, quiet_start
 
 COMMIT = "qwen4.commit"
+SWITCH_ENV = "MTPLX_NATIVE_ENGINE_COMMIT"
 _ATTRIBUTE = "_mtplx_native_commit_site"
+
+
+def enabled() -> bool:
+    """``MTPLX_NATIVE_ENGINE_COMMIT=1`` (see the module's last paragraph)."""
+
+    return os.environ.get(SWITCH_ENV, "").strip() == "1"
 
 
 def _output_name(index: int) -> str:
@@ -46,7 +64,15 @@ def commit_site(model: Any) -> ReplaySite:
 
         # The captured rows arrive as views of the buffers the verify step
         # wrote them into; the replays only read them.
-        site = ReplaySite(COMMIT, output_names=_output_name, fence_strided=False)
+        # The layers' replays do not depend on one another: the form MLX
+        # itself encodes (one concurrent pass, its barriers) lets them overlap
+        # on the GPU, where the verify step's serial passes would queue them.
+        site = ReplaySite(
+            COMMIT,
+            output_names=_output_name,
+            fence_strided=False,
+            dispatch=("concurrent", "recorded"),
+        )
         ref = weakref.ref(model)
         site.pin_from(lambda: _parameters(ref()))
         object.__setattr__(model, _ATTRIBUTE, site)
@@ -56,8 +82,11 @@ def commit_site(model: Any) -> ReplaySite:
 
 def site_of_runtime(runtime: Any) -> ReplaySite | None:
     """The commit site of a loaded runtime's text model, or None when the
-    model has no recurrent commit (another family)."""
+    site is not asked for or the model has no recurrent commit (another
+    family)."""
 
+    if not enabled():
+        return None
     model = getattr(runtime, "model", None)
     text = getattr(getattr(model, "language_model", None), "model", None)
     if text is None or not callable(getattr(text, "commit_verified_window", None)):
@@ -105,8 +134,8 @@ def commit_recurrent(
 
     ticket = None
     inputs: list = []
-    site = commit_site(model)
-    if not site.declined():
+    site = commit_site(model) if enabled() else None
+    if site is not None and not site.declined():
         for _layer, rows, pre in items:
             inputs.extend(rows)
             inputs.extend(pre[:2])

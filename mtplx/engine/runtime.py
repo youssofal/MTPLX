@@ -344,6 +344,11 @@ class Program:
         # Barrier counts under each form, and how many launches sit in runs
         # where each depends on the one before (what a serial pass is for).
         self.barriers = dict(getattr(native, "barriers", {}) or {})
+        # This program's own form of DISPATCH and BARRIERS (a site sets them
+        # for a program whose launches the executor's setting does not suit);
+        # None: the executor's.
+        self.dispatch: str | None = None
+        self.barriers_form: str | None = None
 
     def __repr__(self) -> str:
         return f"<Program {self.name!r} launches={self.launches} sig={self.signature[:8]}>"
@@ -588,6 +593,7 @@ class Engine:
         have made a copy.  After a run those inputs are consumed.
         """
 
+        dispatch, barriers = self._form(program)
         reason, outputs = self._native.run(
             program.native,
             inputs,
@@ -596,8 +602,8 @@ class Engine:
             False,
             self.split,
             extra_refs,
-            DISPATCH[self.dispatch],
-            BARRIERS[self.barriers],
+            dispatch,
+            barriers,
             self.min_run,
             self.copy_inline,
         )
@@ -608,6 +614,16 @@ class Engine:
             return None, decline
         self._maybe_lose(program)
         return outputs, ""
+
+    def _form(self, program: Program) -> tuple[int, int]:
+        """The dispatch and barrier codes a replay of ``program`` runs with."""
+
+        dispatch = getattr(program, "dispatch", None)
+        barriers = getattr(program, "barriers_form", None)
+        return (
+            DISPATCH[dispatch if dispatch in DISPATCH else self.dispatch],
+            BARRIERS[barriers if barriers in BARRIERS else self.barriers],
+        )
 
     def _maybe_lose(self, program: Program | None) -> None:
         """The test switch ``MTPLX_NATIVE_ENGINE_TEST_LOSE_REPLAY`` (see __init__)."""
@@ -658,13 +674,14 @@ class Engine:
         ``submit`` answers ``engine_busy``.
         """
 
+        dispatch, barriers = self._form(program)
         options = [
             program.native,
             inputs,
             self.split,
             extra_refs,
-            DISPATCH[self.dispatch],
-            BARRIERS[self.barriers],
+            dispatch,
+            barriers,
             self.min_run,
         ]
         if self.encode_early:
