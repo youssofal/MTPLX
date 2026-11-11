@@ -1,4 +1,4 @@
-"""MLX's command-buffer size rule: MLX's own inside prefill, lifted elsewhere.
+"""MLX's command-buffer size rule: MLX's own from a prefill block until decode begins, lifted in decode.
 
 The native module reads and sets MLX's two limits after proving where they
 live; ``mtplx/engine/buffer_limits.py`` lifts the size limit for a runtime that
@@ -30,7 +30,7 @@ def _mlx_rule_restored(monkeypatch):
     before = _limits()
     yield before
     buffer_limits.disable()
-    buffer_limits._STATE.update(reason="not_asked", prefill_depth=0)
+    buffer_limits._STATE.update(reason="not_asked", prefill_depth=0, lifted=False)
     assert _limits()[:2] == before[:2]
 
 
@@ -46,11 +46,14 @@ def test_the_place_of_the_two_limits_is_proven_and_a_write_is_what_mlx_reads(_ml
     assert _limits()[:2] == (ops, mb)
 
 
-def test_the_size_limit_is_lifted_outside_prefill_and_is_mlx_own_inside(_mlx_rule_restored):
+def test_the_size_limit_is_mlx_own_from_a_prefill_block_until_decode_begins(_mlx_rule_restored):
     ops, mb, _ = _mlx_rule_restored
     report = buffer_limits.enable("test")
     assert report["lifted_outside_prefill"] and report["mlx_mb"] == mb
-    assert _limits()[:2] == (ops, buffer_limits.LIFTED_MB)  # the count limit is never touched
+    assert _limits()[:2] == (ops, mb)  # a runtime's first work is a prefill: nothing is lifted yet
+    with attention_context.attention_phase("decode_verify"):
+        assert _limits()[:2] == (ops, buffer_limits.LIFTED_MB)  # the count limit is never touched
+    assert _limits()[:2] == (ops, buffer_limits.LIFTED_MB)  # and it stays lifted between decode blocks
     with attention_context.attention_phase("prefill"):
         assert _limits()[:2] == (ops, mb)
         with attention_context.attention_phase("prefill"):
@@ -58,23 +61,29 @@ def test_the_size_limit_is_lifted_outside_prefill_and_is_mlx_own_inside(_mlx_rul
         assert _limits()[:2] == (ops, mb)  # still inside the outer block
         with attention_context.attention_phase("decode_verify"):
             assert _limits()[:2] == (ops, mb)  # a verify inside a prefill block keeps prefill's rule
-    assert _limits()[:2] == (ops, buffer_limits.LIFTED_MB)
-    with attention_context.attention_phase("decode_verify"):
+    # The chunk a prefill block built is evaluated after the block: MLX's rule must still hold there.
+    assert _limits()[:2] == (ops, mb)
+    with attention_context.attention_phase("ar_decode"):
         assert _limits()[:2] == (ops, buffer_limits.LIFTED_MB)
     with pytest.raises(RuntimeError):
         with attention_context.attention_phase("prefill"):
-            raise RuntimeError("a prefill that fails still gives the lifted rule back")
-    assert _limits()[:2] == (ops, buffer_limits.LIFTED_MB)
+            raise RuntimeError("a prefill that fails leaves MLX's rule, and the next decode block lifts it")
+    assert _limits()[:2] == (ops, mb)
+    with attention_context.attention_phase("decode_verify"):
+        assert _limits()[:2] == (ops, buffer_limits.LIFTED_MB)
+    assert buffer_limits.report()["lifted_now"]
     buffer_limits.disable()
     assert _limits()[:2] == (ops, mb)
 
 
-def test_a_runtime_that_loads_inside_a_prefill_block_waits_for_its_end(_mlx_rule_restored):
+def test_a_runtime_that_loads_inside_a_prefill_block_keeps_mlx_rule_until_decode(_mlx_rule_restored):
     ops, mb, _ = _mlx_rule_restored
     with attention_context.attention_phase("prefill"):
         buffer_limits.enable("test")
         assert _limits()[:2] == (ops, mb)
-    assert _limits()[:2] == (ops, buffer_limits.LIFTED_MB)
+    assert _limits()[:2] == (ops, mb)
+    with attention_context.attention_phase("decode_verify"):
+        assert _limits()[:2] == (ops, buffer_limits.LIFTED_MB)
 
 
 @pytest.mark.parametrize(
@@ -105,5 +114,6 @@ def test_values_do_not_depend_on_the_rule(_mlx_rule_restored):
 
     want = step()
     buffer_limits.enable("test")
-    got = step()
+    with attention_context.attention_phase("decode_verify"):
+        got = step()
     assert mx.array_equal(want, got).item()

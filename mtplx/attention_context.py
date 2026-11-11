@@ -126,16 +126,21 @@ def exact_verify(required: bool) -> Iterator[None]:
 def attention_phase(phase: str | None) -> Iterator[None]:
     normalized = normalize_attention_phase(phase)
     token = _ATTENTION_PHASE.set(normalized)
-    # A prefill block runs under MLX's own command-buffer size rule; a runtime
-    # that lifted it for decode gets it back when the block ends
+    # A prefill block and the evaluation that follows it run under MLX's own
+    # command-buffer size rule; a runtime that lifted it for decode gets it
+    # back when the next decode block begins, not when the prefill block ends
     # (mtplx/engine/buffer_limits.py). Nothing happens unless one asked.
-    limits = _buffer_limits() if normalized == "prefill" else None
+    limits = _buffer_limits() if normalized is not None else None
+    prefill = normalized == "prefill"
     if limits is not None:
-        limits.prefill_enter()
+        if prefill:
+            limits.prefill_enter()
+        else:
+            limits.decode_enter()
     try:
         yield
     finally:
-        if limits is not None:
+        if limits is not None and prefill:
             limits.prefill_exit()
         _ATTENTION_PHASE.reset(token)
 
