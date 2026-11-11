@@ -14,13 +14,17 @@ two forms per width:
 * ``merged``: the four launches of the four-row lane, the router and shared
   rows accumulated for ``rows`` vectors instead of four (2 rows and more,
   where the library's own product is the wide one those rows repeat);
+* ``joined`` (one row, launch cut ``moe_one_row``): four launches as well, but
+  the router, shared gate, shared gate/up and shared down products are the
+  library's own one-vector templates called inside two launches of ours (the
+  library's one-vector product sums in another order than its wide one, so
+  the merged form's rows are not its rows); ``joined_front`` keeps the shared
+  down product as the library's own launch;
 * ``library``: the router, the shared gate and the shared expert stay the
   library's own products at that width (whatever kernel it picks there, so
   they are the stock values by construction), and the shipped tail, routed
-  gate and up, and routed down kernels run around them.  This is the one-row
-  form: the library's one-vector product sums in another order than its wide
-  one, and replacing one of its products with one kernel of ours is not worth
-  a launch.
+  gate and up, and routed down kernels run around them.  One row falls back
+  to this form when the joined one is switched off or does not prove itself.
 
 EXACTNESS.  Bit for bit with the stock block and its residual write at that
 width, in the context of the call (``launch_cuts.call_context``).  Two values
@@ -52,7 +56,9 @@ CUT = launch_cuts.WIDTHS_CUT
 TOP_K = 10
 HIDDEN = 2560
 INTERMEDIATE = 640
-FORMS = ("merged", "library")
+FORMS = ("merged", "joined", "joined_front", "library")
+#: The switch of the one-row joined form (class A); without it one row keeps the library form.
+JOINED_CUT = "moe_one_row"
 
 #: (rows, context) -> form, for the widths ``install`` proved.
 _SERVED: dict[tuple[int, str], str] = {}
@@ -215,6 +221,304 @@ def _tail(logits, shared_logits, rows: int):
 
 
 # ---------------------------------------------------------------------------
+# One row, the ``joined`` form: the router rows, the shared gate row, the
+# shared expert's gate and up rows and its activation in one launch.
+#
+# At one row those are five launches of the library form: three quantized
+# products that read the same input row, a fused activation, and the tail's
+# own launch after them.  A kernel of ours in place of one library product is
+# not worth a launch, but here one launch replaces five, and the products are
+# still the library's: the kernel calls the installed MLX's own one-vector
+# templates (``qmv_fast_impl`` for the router rows and the 1,280 gate and
+# up rows, ``qmv_impl`` for the single shared-gate row: the kernels MLX picks
+# for those shapes), read from its ``quantized.h`` when the kernel is built;
+# no copy lives in this tree.  A simdgroup that owns four gate rows then runs
+# the same template on the four up rows that pair with them, and its first
+# lane applies the activation from the table, as the four-row lane does.
+# ---------------------------------------------------------------------------
+
+_QMV_HEADER = "mlx/backend/metal/kernels/quantized.h"
+JOINED_THREADS = 64  # two simdgroups, the library's own layout for these products
+
+
+@lru_cache(maxsize=1)
+def _qmv_templates() -> tuple[Optional[str], Optional[str]]:
+    """``(source, None)`` with the installed library's one-vector quantized
+    product templates and their helpers, or ``(None, reason)``."""
+
+    from pathlib import Path
+
+    try:
+        root = Path(mx.__file__).resolve().parent / "include"
+        text = (root / _QMV_HEADER).read_text()
+        define = text.index("#define MLX_MTL_CONST")
+        macro = text[define : text.index("\n", define) + 1]
+        start = text.index("MLX_MTL_CONST int SIMD_SIZE")
+        stop = text.index("METAL_FUNC void qvm_impl(")
+        stop = text.rindex("template <", 0, stop)
+    except (OSError, ValueError) as exc:
+        return None, f"the installed MLX quantized header is not readable here ({type(exc).__name__}: {exc})"
+    body = macro + text[start:stop]
+    for needle in ("METAL_FUNC void qmv_fast_impl(", "METAL_FUNC void qmv_impl(", "const constant int& in_vec_size"):
+        if needle not in body:
+            return None, f"the installed quantized header has no {needle!r}"
+    if "#include" in body or "function_constant" in body or "\\" in macro:
+        return None, "the installed quantized header's product templates are not self-contained"
+    return body, None
+
+
+_JOINED_SOURCE = r"""
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint block = threadgroup_position_in_grid.y;
+    if (block < JOINED_ROUTER_BLOCKS) {
+        qmv_fast_impl<T, JOINED_GROUP, JOINED_BITS>(
+            router_weights, router_scales, router_biases, x, logits,
+            JOINED_IN, JOINED_ROUTER, uint3(0, block, 0), sg, lane);
+    } else if (block < JOINED_ROUTER_BLOCKS + JOINED_PAIR_BLOCKS) {
+        const uint pair = block - JOINED_ROUTER_BLOCKS;
+        // this simdgroup's four gate rows, then the four up rows they pair with
+        qmv_fast_impl<T, JOINED_GROUP, JOINED_BITS>(
+            gu_weights, gu_scales, gu_biases, x, gu_raw,
+            JOINED_IN, JOINED_GU, uint3(0, pair, 0), sg, lane);
+        qmv_fast_impl<T, JOINED_GROUP, JOINED_BITS>(
+            gu_weights, gu_scales, gu_biases, x, gu_raw,
+            JOINED_IN, JOINED_GU, uint3(0, JOINED_PAIR_BLOCKS + pair, 0), sg, lane);
+        if (lane == 0u) {
+            const uint first = pair * 8u + sg * 4u;
+            for (uint j = 0; j < 4u; ++j) {
+                const T gate_value = gu_raw[first + j];
+                const T up_value = gu_raw[JOINED_SI + first + j];
+                const float silu = float(silu_table[as_type<ushort>(gate_value)]);
+                shared_h[first + j] = T(silu * float(up_value));
+            }
+        }
+    } else {
+        qmv_impl<T, JOINED_GROUP, JOINED_BITS>(
+            gate_weights, gate_scales, gate_biases, x, shared_logits,
+            JOINED_IN, JOINED_ONE, uint3(0, 0, 0), sg, lane);
+    }
+"""
+
+
+@lru_cache(maxsize=None)
+def _joined_kernel(group_size: int, bits: int):
+    templates, why = _qmv_templates()
+    if templates is None:
+        raise RuntimeError(why)
+    header = templates + (
+        f"constant int JOINED_IN = {HIDDEN};\n"
+        f"constant int JOINED_ROUTER = {_route.NUM_EXPERTS};\n"
+        f"constant int JOINED_GU = {2 * INTERMEDIATE};\n"
+        f"constant int JOINED_ONE = 1;\n"
+        f"constant constexpr int JOINED_GROUP = {int(group_size)};\n"
+        f"constant constexpr int JOINED_BITS = {int(bits)};\n"
+        f"constant constexpr uint JOINED_SI = {INTERMEDIATE}u;\n"
+        f"constant constexpr uint JOINED_ROUTER_BLOCKS = {_route.NUM_EXPERTS // 8}u;\n"
+        f"constant constexpr uint JOINED_PAIR_BLOCKS = {INTERMEDIATE // 8}u;\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_moe_rows_joined_one_row_g{int(group_size)}_b{int(bits)}",
+        input_names=[
+            "x", "router_weights", "router_scales", "router_biases",
+            "gate_weights", "gate_scales", "gate_biases",
+            "gu_weights", "gu_scales", "gu_biases", "silu_table",
+        ],
+        output_names=["logits", "shared_logits", "shared_h", "gu_raw"],
+        header=header,
+        source=_JOINED_SOURCE,
+    )
+
+
+def _joined_reason(block: Any) -> Optional[str]:
+    """Why this block's packs are not the shapes the joined launch calls the library for, or None."""
+
+    shared = block.shared_expert
+    packs = (
+        (block.gate, block.gate.weight, _route.NUM_EXPERTS),
+        (block.shared_expert_gate, block.shared_expert_gate.weight, 1),
+        (shared, shared.gu_weight, 2 * INTERMEDIATE),
+    )
+    first = (int(block.gate.group_size), int(block.gate.bits))
+    for owner, weight, rows in packs:
+        if (int(owner.group_size), int(owner.bits)) != first or getattr(owner, "mode", "affine") != "affine":
+            return "the router, shared gate and shared expert packs differ in quantization"
+        if "bias" in owner or int(weight.shape[0]) != rows:
+            return "a pack has a bias or another row count"
+    if first[1] not in (4, 8) or HIDDEN % 512 != 0:
+        return "the library serves these shapes with other kernels"
+    return None
+
+
+def joined_logits(block: Any, flat: mx.array, silu: mx.array):
+    """``(logits [1, experts], shared_logits [1], shared_h [1, 640])`` of one row, one launch."""
+
+    router, gate, gu, _down_pack, _shared_down = _shared._block_packs(block)
+    blocks = _route.NUM_EXPERTS // 8 + INTERMEDIATE // 8 + 1
+    logits, shared_logits, shared_h, _gu_raw = _joined_kernel(int(block.gate.group_size), int(block.gate.bits))(
+        inputs=[flat.reshape(-1), *router, *gate, *gu, silu],
+        template=[("T", flat.dtype)],
+        grid=(JOINED_THREADS, blocks, 1),
+        threadgroup=(JOINED_THREADS, 1, 1),
+        output_shapes=[(1, _route.NUM_EXPERTS), (1,), (1, INTERMEDIATE), (2 * INTERMEDIATE,)],
+        output_dtypes=[flat.dtype] * 4,
+    )
+    return logits, shared_logits, shared_h
+
+
+# The joined form's last launch: the routed down product, the weighted sum and
+# the residual write, with the shared expert's down product beside them in the
+# threadgroup's sixth simdgroup, as the four-row lane has it.  At one row that
+# product is the library's one-vector ``qmv_impl`` (the kernel MLX picks at 640
+# inputs), called through the installed template for the four outputs this
+# threadgroup owns; its first lane then hands the four stored values to the tail.
+_ONE_ROW_SHARED_PASS = """
+    if (simd_group == SHARED_SIMDGROUP) {
+        qmv_impl<bfloat, JOINED_GROUP, JOINED_BITS>(
+            (const device uint32_t*)shared_weights, shared_scales, shared_biases, shared_h, shared_raw,
+            JOINED_DK, JOINED_DOUT, uint3(0, output_base / 8u, 0), (output_base % 8u) / 4u, lane);
+        if (lane == 0u) {
+            for (uint j = 0; j < OUTPUTS_PER_SIMD; ++j) {
+                shared_dots[j] = float(shared_raw[output_base + j]);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+
+
+@lru_cache(maxsize=None)
+def _joined_down_kernel(group_size: int, bits: int):
+    templates, why = _qmv_templates()
+    if templates is None:
+        raise RuntimeError(why)
+    edits = []
+    swapped = 0
+    for before, after in _shared._DOWN_EDITS:
+        if after is _shared._SHARED_PASS:
+            after = _ONE_ROW_SHARED_PASS
+            swapped += 1
+        edits.append((before, after))
+    if swapped != 1:
+        raise RuntimeError("the four-row routed-down edits no longer carry the shared pass this kernel replaces")
+    edits.append(("float(shared_factor[row]) * float(bfloat(shared_dots[out]))", _FACTOR_TABLE + " * float(bfloat(shared_dots[out]))"))
+    source = _down._PARALLEL_RESIDUAL_SOURCE
+    for before, after in edits:
+        if source.count(before) != 1:
+            raise RuntimeError("the routed-down source changed; an edit of the one-row form no longer applies once")
+        source = source.replace(before, after)
+    header = _down._HEADER + templates + (
+        f"constant int JOINED_DK = {INTERMEDIATE};\n"
+        f"constant int JOINED_DOUT = {HIDDEN};\n"
+        f"constant constexpr int JOINED_GROUP = {int(group_size)};\n"
+        f"constant constexpr int JOINED_BITS = {int(bits)};\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_moe_rows_routed_down_shared_one_row_g{int(group_size)}_b{int(bits)}",
+        input_names=[
+            "routed_h", "weights", "scales", "biases", "expert_ids", "route_scores",
+            "shared_h", "shared_weights", "shared_scales", "shared_biases",
+            "shared_factor", "hyper", "inject", "gate_table",
+        ],
+        output_names=["output", "shared_raw"],
+        header=header,
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def _joined_down_reason(block: Any) -> Optional[str]:
+    proj = block.shared_expert.down_proj
+    if getattr(proj, "mode", "affine") != "affine" or "bias" in proj:
+        return "the shared expert's down pack has a bias or another quantization mode"
+    if tuple(proj.weight.shape)[0] != HIDDEN or int(proj.bits) not in (4, 8):
+        return "the shared expert's down pack has another shape"
+    if INTERMEDIATE % 512 == 0:
+        return "the library serves the shared down product with its other one-vector kernel"
+    return None
+
+
+def _joined_routed_down(block: Any, inputs, shape):
+    proj = block.shared_expert.down_proj
+    output, _shared_raw = _joined_down_kernel(int(proj.group_size), int(proj.bits))(
+        inputs=inputs,
+        grid=(HIDDEN // 4 * _shared.THREADS, 1, 1),
+        threadgroup=(_shared.THREADS, 1, 1),
+        output_shapes=[(1, 4 * HIDDEN), (HIDDEN,)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16],
+    )
+    return output.reshape(*shape)
+
+
+def _library_one_row(x, router, gate, gu, *, group_size: int, bits: int):
+    """The three library products and the stock activation of one row: what the joined launch replaces."""
+
+    import mlx.nn as nn
+
+    def product(pack):
+        return mx.quantized_matmul(x, *pack, transpose=True, group_size=group_size, bits=bits)
+
+    logits = product(router)
+    shared_logits = product(gate)
+    gate_rows, up_rows = mx.split(product(gu), 2, axis=-1)
+    return logits.reshape(1, -1), shared_logits.reshape(1), (nn.silu(gate_rows) * up_rows).reshape(1, -1)
+
+
+def _joined_probe() -> Optional[str]:
+    """None when the joined launch gives the library's bits on random packs here, compiled and eager."""
+
+    _templates, why = _qmv_templates()
+    if why is not None:
+        return why
+
+    class _Pack:
+        def __init__(self, weight, scales, biases, group_size, bits):
+            self.weight, self.scales, self.biases = weight, scales, biases
+            self.gu_weight, self.gu_scales, self.gu_biases = weight, scales, biases
+            self.group_size, self.bits, self.mode = group_size, bits, "affine"
+
+        def __contains__(self, name):
+            return False
+
+    for group_size, bits in ((64, 8), (32, 4)):
+        for seed in (1, 2):
+            keys = mx.random.split(mx.random.key(9100 + seed + bits), 4)
+            packs = []
+            for key, rows in zip(keys[:3], (_route.NUM_EXPERTS, 1, 2 * INTERMEDIATE)):
+                dense = mx.random.normal((rows, HIDDEN), key=key) * 0.05
+                weight, scales, biases = mx.quantize(dense, group_size=group_size, bits=bits)
+                packs.append(_Pack(weight, scales.astype(mx.bfloat16), biases.astype(mx.bfloat16), group_size, bits))
+            x = (mx.random.normal((1, 1, HIDDEN), key=keys[3]) * (2.0 if seed == 1 else 30.0)).astype(mx.bfloat16)
+
+            class _Block:
+                gate, shared_expert_gate, shared_expert = packs
+
+                class switch_mlp:  # noqa: N801 - only its down pack's fields are read
+                    down_proj = packs[0]
+
+            _Block.shared_expert.down_proj = packs[0]
+            fields = [(pack.weight, pack.scales, pack.biases) for pack in packs]
+            for context in (launch_cuts.COMPILED, launch_cuts.EAGER_PLAIN):
+                silu, _gates = _tables(context)
+                want = _in_context(
+                    context, lambda a: _library_one_row(a, *fields, group_size=group_size, bits=bits), x
+                )
+                got = _in_context(context, lambda a: joined_logits(_Block, a.reshape(1, HIDDEN), silu), x)
+                for name, left, right in zip(("router logits", "shared gate logit", "shared activation"), want, got):
+                    if not launch_cuts.bits_equal(left, right):
+                        return f"{name} differs from the library's product ({bits}-bit, {context})"
+    return None
+
+
+launch_cuts.register(
+    JOINED_CUT,
+    "A",
+    "one-row expert block: router, shared gate, shared gate/up rows and the activation in one launch of the library's own product templates",
+    _joined_probe,
+)
+
+
+# ---------------------------------------------------------------------------
 # Tables
 # ---------------------------------------------------------------------------
 
@@ -283,6 +587,9 @@ def forward(block: Any, x: mx.array, hyper: mx.array, inject: mx.array, context:
             output_shapes=[(rows, _route.NUM_EXPERTS), (rows,), (rows, INTERMEDIATE)],
             output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16],
         )
+    elif form in ("joined", "joined_front"):
+        launch_cuts.engaged(JOINED_CUT)
+        logits, shared_logits, shared_h = joined_logits(block, flat, silu)
     else:
         logits = block.gate(x).reshape(rows, _route.NUM_EXPERTS)
         shared_logits = block.shared_expert_gate(x).reshape(rows)
@@ -294,8 +601,19 @@ def forward(block: Any, x: mx.array, hyper: mx.array, inject: mx.array, context:
     routed_h = routed_glu(flat, routed.gu_weight, routed.gu_scales, routed.gu_biases, expert_ids, silu, rows)
     if form == "merged":
         inputs = [routed_h, *down, expert_ids, route_scores, shared_h, *shared_down, shared_logits, hyper, inject, gates]
+    elif form == "joined":
+        inputs = [routed_h, *down, expert_ids, route_scores, shared_h, *shared_down, shared_logits, hyper, inject, gates]
+        return _joined_routed_down(block, inputs, hyper.shape)
     else:
-        stock_shared = block.shared_expert(x).reshape(rows, HIDDEN)
+        if form == "joined_front":
+            # The shared expert's down product stays the library's own.
+            from mtplx.models.qwen4_exp import _linear
+
+            stock_shared = _linear(
+                block.shared_expert.down_proj, shared_h.reshape(1, rows, INTERMEDIATE)
+            ).reshape(rows, HIDDEN)
+        else:
+            stock_shared = block.shared_expert(x).reshape(rows, HIDDEN)
         inputs = [routed_h, *down, expert_ids, route_scores, stock_shared, shared_logits, hyper, inject, gates]
     return _routed_down(inputs, rows, form == "merged", hyper.shape)
 
@@ -382,6 +700,14 @@ def install(layers) -> dict[str, Any]:
             for form in FORMS:
                 if form == "merged" and rows < 2:
                     continue
+                if form in ("joined", "joined_front"):
+                    if rows != 1 or not launch_cuts.serves(JOINED_CUT):
+                        continue
+                    checks = [_joined_reason] + ([_joined_down_reason] if form == "joined" else [])
+                    unfit = [why for layer in layers for check in checks if (why := check(layer.mlp))]
+                    if unfit:
+                        reasons.append(unfit[0])
+                        continue
                 why = None
                 for block in sample:
                     seed += 1
