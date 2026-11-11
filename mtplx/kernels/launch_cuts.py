@@ -61,6 +61,7 @@ DEFAULT_ON = frozenset(
         "decode_widths",
         "gdn_qkv_view",
         "gdn_rows",
+        "hc_v3_pending",
         "moe_shared",
         "qsa_epilogue",
         "qsa_idx_f32",
@@ -189,6 +190,7 @@ HOMES = (
     "mtplx.kernels.qsa_rows_attend",
     "mtplx.kernels.qsa_block_topk",
     "mtplx.kernels.hc_verify_read",
+    "mtplx.kernels.hyper_connection_v3",
     "mtplx.kernels.qsa_verify_select",
 )
 

@@ -231,6 +231,162 @@ def fused_hyper_read_v3(x_row, wn, pack):
     return mixed, inject
 
 
+# Launch cut ``hc_v3_pending`` (class A): the previous block's residual write
+# inside R1.  At one row the MLP read is three launches today: the write
+# ``hyper + block_out * inject`` (a fused multiply-add, or a multiply and an
+# add), then R1 and R2 on the written stream.  Here R1 makes the written
+# stream itself: each threadgroup writes it into a copy only that threadgroup
+# reads (a launch's threadgroups cannot wait for one another), with the
+# write's own two rounded element-type operations, and sums and projects that
+# copy with R1's unchanged statements.  Threadgroup 0's copy is the stream R2
+# and the next block read.
+_PENDING_EDITS = (
+    (
+        "    for (int i = tid; i < K; i += 1024) {\n"
+        "        const float xv = (float)x[i];\n",
+        "    device T* xw = written_all + (size_t)threadgroup_position_in_grid.x * K;\n"
+        "    for (int i = tid; i < K; i += 1024) {\n"
+        "        const T product = block_out[i % GROUP] * inject_in[i / GROUP];\n"
+        "        const T value = x[i] + product;\n"
+        "        xw[i] = value;\n"
+        "        const float xv = (float)value;\n",
+    ),
+    (
+        "    if (n >= (uint)N_TOTAL) return;\n",
+        "    threadgroup_barrier(mem_flags::mem_device);\n"
+        "    if (n >= (uint)N_TOTAL) return;\n",
+    ),
+    (
+        "const float nx = (float)x[i] * (float)wn[i] * rms[i / GROUP];",
+        "const float nx = (float)xw[i] * (float)wn[i] * rms[i / GROUP];",
+    ),
+)
+
+PENDING_CUT = "hc_v3_pending"
+_R1_GROUPS = (324 + 31) // 32
+
+
+def _pending_source() -> str:
+    source = _SRC_R1
+    for old, new in _PENDING_EDITS:
+        if source.count(old) != 1:
+            raise RuntimeError("the one-row read's first kernel no longer has a line the pending form rewrites")
+        source = source.replace(old, new)
+    return source
+
+
+@lru_cache(maxsize=1)
+def _kernel_r1_pending():
+    return mx.fast.metal_kernel(
+        name="mtplx_hyper_v3_r1_pending",
+        input_names=["x", "wn", "qw", "qs", "qb", "block_out", "inject_in"],
+        output_names=["mix_out", "inject_out", "rms_out", "written_all"],
+        header=_HEADER,
+        source=_pending_source(),
+    )
+
+
+def fused_hyper_read_v3_pending(x_row, wn, pack, block_out, inject_in):
+    """One read of ``x_row + block_out * inject_in`` (the stream as it is after the pending write).
+
+    ``x_row [10240]``, ``block_out [2560]``, ``inject_in [4]``, all in the
+    stream's element type.  Returns ``(mixed [2560], inject [4], written
+    [10240])``: two launches where the write and the read were three.
+    """
+
+    w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
+    dtype = x_row.dtype
+    mix, inject, rms, written_all = _kernel_r1_pending()(
+        inputs=[x_row, wn, w1_q, w1_s, w1_b, block_out, inject_in],
+        template=[("T", dtype)],
+        grid=(_R1_GROUPS * 1024, 1, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(320,), (4,), (4,), (_R1_GROUPS, 10240)],
+        output_dtypes=[dtype, dtype, mx.float32, dtype],
+    )
+    # Threadgroup 0's copy, as a view (an integer index would be a gather launch).
+    written = written_all[:1].reshape(10240)
+    (mixed,) = _kernel_r2()(
+        inputs=[written, wn, mix, rms, w2_q, w2_s, w2_b],
+        template=[("T", dtype)],
+        grid=(((2560 + 31) // 32) * 1024, 1, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(2560,)],
+        output_dtypes=[dtype],
+    )
+    return mixed, inject, written
+
+
+def _pending_probe():
+    """None when the pending form equals the write followed by the read, bit for bit, here."""
+
+    from mtplx.attention_context import attention_phase
+    from mtplx.kernels import launch_cuts
+    from mtplx.models.qwen4_exp import _hyper_residual_write
+
+    if not device_supports_hyper_v3():
+        return "the one-row read itself is off on this GPU"
+    for dtype in (mx.bfloat16, mx.float16):
+        for seed in (1, 2, 3):
+            keys = mx.random.split(mx.random.key(4400 + seed), 6)
+            x = (mx.random.normal((1, 1, 10240), key=keys[0]) * (3.0 if seed != 3 else 40.0)).astype(dtype)
+            block = (mx.random.normal((1, 1, 2560), key=keys[1]) * 2.0).astype(dtype)
+            gates = mx.random.uniform(0.0, 2.0, (1, 1, 4), key=keys[2]).astype(dtype)
+            wn = (1.0 + 0.2 * mx.random.normal((10240,), key=keys[3])).astype(dtype)
+            w1 = (mx.random.normal((324, 10240), key=keys[4]) * 0.05).astype(dtype)
+            w2 = (mx.random.normal((10240, 320), key=keys[5]) * 0.05).astype(dtype)
+            pack = tuple(
+                mx.contiguous(t)
+                for t in (*mx.quantize(w1, group_size=64, bits=8), *mx.quantize(w2, group_size=64, bits=8))
+            )
+            mx.eval(x, block, gates, wn, *pack)
+
+            def stock(x_in, block_in, gates_in):
+                written = _hyper_residual_write(x_in, block_in, gates_in)
+                mixed, inject = fused_hyper_read_v3(written.reshape(-1), wn, pack)
+                return mixed, inject, written.reshape(-1)
+
+            def pending(x_in, block_in, gates_in):
+                return fused_hyper_read_v3_pending(
+                    x_in.reshape(-1), wn, pack, block_in.reshape(-1), gates_in.reshape(-1)
+                )
+
+            def compiled(fn):
+                def body(*args):
+                    with launch_cuts.traced_body():
+                        return fn(*args)
+
+                return mx.compile(body)
+
+            for context in ("compiled", "eager"):
+                if context == "compiled":
+                    want = compiled(stock)(x, block, gates)
+                    got = compiled(pending)(x, block, gates)
+                else:
+                    with attention_phase("ar_decode"):
+                        want = stock(x, block, gates)
+                        got = pending(x, block, gates)
+                mx.eval(*want, *got)
+                for name, a, b in zip(("mixed", "inject", "written stream"), want, got):
+                    if not launch_cuts.bits_equal(a, b):
+                        return f"{name} differs from the write followed by the read ({dtype}, {context})"
+    return None
+
+
+def _register_cuts() -> None:
+    from mtplx.kernels import launch_cuts
+
+    launch_cuts.register(
+        PENDING_CUT,
+        "A",
+        "one-row hyper-connection read: the pending residual write inside its first kernel (one launch fewer per layer per one-row forward)",
+        _pending_probe,
+    )
+
+
+_register_cuts()
+
+
 @lru_cache(maxsize=1)
 def device_supports_hyper_v3() -> bool:
     """Device-capability probe (issue #400): on G14-family GPUs register
