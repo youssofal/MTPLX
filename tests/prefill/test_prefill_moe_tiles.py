@@ -132,11 +132,18 @@ def _launch_gate_up(tok, row_map, wq, s, b, idx, plan, group_size=32, bits=4):
     return tiles._launch(tok, row_map, wq, s, b, idx, group_size=group_size, bits=bits, paired=True, tiling=plan)
 
 
+#: What ships on with the switches unset (the fixture below empties it).
+_SHIPPED_DEFAULTS = dict(tiles._DEFAULT_ON)
+
+
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     for name in (tiles.ENV_DOWN, tiles.ENV_GATE_UP, tiles.ENV_PLAN, tiles.ENV_ROUTE_STATS):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(tiles, "_CHECKED", {})
+    # These cases drive the levers by their switches; what ships on with the
+    # switches unset has its own test.
+    monkeypatch.setattr(tiles, "_DEFAULT_ON", {"tensor_units": frozenset(), "simd": frozenset()})
     monkeypatch.setattr(tiles, "_STATS", {key: 0 for key in tiles._STATS})
     monkeypatch.setattr(nax_gather, "_CANARY", {})
 
@@ -549,3 +556,34 @@ def test_a_lever_in_the_default_set_is_on_until_its_switch_says_no(monkeypatch):
     assert not tiles.down_enabled()
     monkeypatch.setenv(tiles.ENV_GATE_UP, "1")
     assert tiles.gate_up_enabled()
+
+
+def test_what_ships_on_with_the_switches_unset(monkeypatch):
+    """On tensor units both products run on per-expert tiles with no switch
+    set, and a switch at 0 turns its product back to the shipped kernel.  On
+    an M1 to M4 Mac nothing is on yet."""
+
+    assert _SHIPPED_DEFAULTS == {
+        "tensor_units": frozenset({tiles.ENV_DOWN, tiles.ENV_GATE_UP}),
+        "simd": frozenset(),
+    }
+    monkeypatch.setattr(tiles, "_DEFAULT_ON", _SHIPPED_DEFAULTS)
+    on = nax_detect.nax_available()
+    assert tiles.down_enabled() == on and tiles.gate_up_enabled() == on
+    block = _model_block()
+    mx.random.seed(43)
+    x = (mx.random.normal((1, 700, 256)) * 0.5).astype(mx.bfloat16)
+    mx.eval(x)
+    monkeypatch.setenv(tiles.ENV_DOWN, "0")
+    monkeypatch.setenv(tiles.ENV_GATE_UP, "0")
+    with attention_phase("prefill"):
+        off = _bits(block(x))
+    assert all(value == 0 for value in tiles.stats().values())
+    monkeypatch.delenv(tiles.ENV_DOWN)
+    monkeypatch.delenv(tiles.ENV_GATE_UP)
+    with attention_phase("prefill"):
+        ours = _bits(block(x))
+    assert np.array_equal(ours, off)
+    stats = tiles.stats()
+    assert stats["fallbacks"] == 0 and stats["check_failures"] == 0
+    assert (stats["gate_up_calls"], stats["down_calls"]) == ((1, 1) if on else (0, 0))

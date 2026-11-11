@@ -55,13 +55,24 @@ def test_large_prefill_is_phase_gated_with_device_scoped_auto_default():
     assert "int(rows) >= _qsa_prefill_min_rows()" in route
     # The gate reads the EARLIEST query's history.  Since 2026-09-18 the floor
     # passes through _qsa_prefill_crossover, which may only LOWER it, and only
-    # for forwards of 2,048 rows or more (MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT).
+    # for forwards of 2,048 rows or more (MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT;
+    # the row floor has an A/B switch, off by default).
     assert "int(total_tokens) - int(rows) >= _qsa_prefill_floor(rows)" in route
+    # Since 2026-11-11 a forward of 2,048 rows or more is also past the
+    # crossover when the context it REACHES is: it can only admit.
+    assert "or _qsa_prefill_reaches_wide_crossover(rows, total_tokens)" in route
+    reaches = _source(_top_function("_qsa_prefill_reaches_wide_crossover"))
+    assert "wide >= 2049" in reaches
+    assert "int(rows) >= _QSA_PREFILL_WIDE_ROWS" in reaches
+    assert "int(total_tokens) >= wide" in reaches
     assert "_qsa_prefill_crossover(rows, _qsa_prefill_min_context())" in _source(
         _top_function("_qsa_prefill_floor")
     )
     crossover = _source(_top_function("_qsa_prefill_crossover"))
-    assert "int(rows) >= _QSA_PREFILL_WIDE_ROWS" in crossover
+    assert "int(rows) >= _qsa_prefill_lowered_min_rows()" in crossover
+    lowered = _source(_top_function("_qsa_prefill_lowered_min_rows"))
+    assert 'os.environ.get("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS")' in lowered
+    assert "else _QSA_PREFILL_WIDE_ROWS" in lowered
     assert "return min(int(general), wide)" in crossover
     assert "return int(general)" in crossover
     assert 'os.environ.get("MTPLX_QSA_PREFILL_MIN_CONTEXT") or 32768' in (

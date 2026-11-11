@@ -15,6 +15,7 @@ import json
 import pytest
 
 from mtplx import generation
+from mtplx.attention_context import attention_phase
 from mtplx.models import qwen4_exp
 from mtplx.server import openai as oa
 from tests.test_env_flag_parsing import (
@@ -211,6 +212,7 @@ def test_the_lowered_crossover_applies_to_wide_forwards_only(monkeypatch):
         "MTPLX_QSA_PREFILL_MIN_CONTEXT",
         "MTPLX_QSA_PREFILL_FLASH_MIN_CONTEXT",
         "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",
+        "MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS",
     ):
         monkeypatch.delenv(key, raising=False)
     assert qwen4_exp._qsa_prefill_crossover(4096, 32768) == 32768
@@ -219,10 +221,76 @@ def test_the_lowered_crossover_applies_to_wide_forwards_only(monkeypatch):
     assert qwen4_exp._qsa_prefill_crossover(2048, 32768) == 16384
     assert qwen4_exp._qsa_prefill_crossover(2047, 32768) == 32768
     assert qwen4_exp._qsa_prefill_crossover(64, 32768) == 32768
+    # The A/B switch (off by default) sends a warm turn's suffix there too.
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS", "64")
+    assert qwen4_exp._qsa_prefill_crossover(2047, 32768) == 16384
+    assert qwen4_exp._qsa_prefill_crossover(64, 32768) == 16384
+    assert qwen4_exp._qsa_prefill_crossover(63, 32768) == 32768
+    for junk in ("junk", "0", "-4"):
+        monkeypatch.setenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS", junk)
+        assert qwen4_exp._qsa_prefill_lowered_min_rows() == 2048
+    monkeypatch.delenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS")
     # It can only lower the crossover, never raise an operator's lower one.
     assert qwen4_exp._qsa_prefill_crossover(4096, 8192) == 8192
     monkeypatch.setenv("MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT", "0")
     assert qwen4_exp._qsa_prefill_crossover(4096, 32768) == 32768
+
+
+def test_a_wide_forward_is_past_the_crossover_when_the_context_it_reaches_is(monkeypatch):
+    for key in (
+        "MTPLX_QSA_PREFILL_MIN_CONTEXT",
+        "MTPLX_QSA_PREFILL_FLASH_MIN_CONTEXT",
+        "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",
+        "MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS",
+        "MTPLX_QSA_PREFILL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(qwen4_exp, "_qsa_prefill_enabled", lambda: True)
+    reaches = qwen4_exp._qsa_prefill_reaches_wide_crossover
+
+    def sparse(rows, total):
+        with attention_phase("prefill"):
+            return (
+                qwen4_exp._qsa_large_prefill_enabled(rows, total),
+                qwen4_exp._qsa_prefill_flash_attention_enabled(rows, total),
+            )
+
+    # Unarmed: only the history floors (32,768) admit.
+    assert not reaches(4096, 4096) and not reaches(8192, 65536)
+    assert sparse(4096, 32768) == (False, False)
+    assert sparse(4096, 36864) == (True, True)
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT", "4096")
+    # The forward that opens a prompt, at either chunk width.
+    assert sparse(4096, 4096) == (True, True)
+    assert sparse(8192, 8192) == (True, True)
+    # Later forwards, and a 2,048-row plan's second forward.
+    assert sparse(4096, 8192) == (True, True)
+    assert sparse(2048, 4096) == (True, True)
+    # A short prompt's only forward stays dense, and so does every forward
+    # under 2,048 rows short of the general floor.
+    assert sparse(3000, 3000) == (False, False)
+    assert sparse(2048, 2048) == (False, False)
+    assert sparse(2047, 20000) == (False, False)
+    assert sparse(600, 30000) == (False, False)
+    assert sparse(600, 33368) == (True, True)
+    # With the A/B switch at 64 a suffix is judged by its first row's history
+    # against the lowered crossover, down to 64 rows.
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS", "64")
+    assert sparse(2047, 20000) == (True, True)
+    assert sparse(600, 30000) == (True, True)
+    assert sparse(64, 4160) == (True, True)
+    assert sparse(600, 4695) == (False, False)
+    assert sparse(600, 4696) == (True, True)
+    assert sparse(63, 30000) == (False, False)
+    assert sparse(63, 32831) == (True, True)
+    assert sparse(3000, 3000) == (False, False)
+    monkeypatch.delenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS")
+    # The rule only admits: an operator's lower general floors still serve.
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_MIN_CONTEXT", "2049")
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_FLASH_MIN_CONTEXT", "2049")
+    assert sparse(600, 3000) == (True, True)
+    # Outside prefill nothing changes.
+    assert qwen4_exp._qsa_large_prefill_enabled(4096, 8192) is False
 
 
 def test_the_measured_128_gb_seat(monkeypatch):

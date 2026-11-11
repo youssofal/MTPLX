@@ -2235,14 +2235,16 @@ def _qsa_dense_band_sdpa_applies(q: mx.array, k: mx.array, mask) -> bool:
 def _prefill_dense_row_slices_apply(q: mx.array, k: mx.array, mask) -> bool:
     """Dense prefill attention in query-row slices (mtplx.kernels.prefill_dense_rows).
 
-    Off unless ``MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE`` names a slice height.
+    The module decides: with ``MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE`` unset the
+    slices are on where this Mac has little memory beside the model and off
+    elsewhere, a number is that slice height on any Mac and ``0`` is the
+    single call.  This guard used to return early while the switch was unset,
+    so the automatic rule never ran and the wide-chunk memory bill, which
+    follows the module, charged a slice for a plane that was whole.
     Prefill forwards only: the slices are evaluated one at a time, which a
-    compiled verify trace must never do.  The environment is read first so a
-    process that never sets it pays one lookup here.
+    compiled verify trace must never do.
     """
 
-    if not os.environ.get("MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE"):
-        return False
     if current_attention_phase() != "prefill" or in_compiled_step_body():
         return False
     from mtplx.kernels import prefill_dense_rows
@@ -2671,14 +2673,17 @@ _QSA_PREFILL_WIDE_ROWS = 2048
 
 
 def _qsa_prefill_wide_min_context() -> int:
-    """History crossover for forwards of 2,048 rows or more (0 = the general one).
+    """The lowered sparse crossover (0 = the general one).
 
     The selector's fixed cost is paid per forward, so it amortizes sooner over
     a wide forward than over a warm turn's short suffix.  Flash-Next on an M5
     Max, 2026-09-18, 4,096-row chunks: the masked dense lane runs 1,132 tok/s
     at 16K of history, 817 at 20K and 695 at 28K, while the block-sparse lane
-    holds 1,125 from 16K up.  Narrow forwards keep the 32,768 crossover their
-    own A/B chose.
+    holds 1,125 from 16K up.  It serves forwards of 2,048 rows or more
+    (``_qsa_prefill_lowered_min_rows``); narrow forwards keep the 32,768
+    crossover their own A/B chose.  A wide forward is past this crossover when
+    its history is, and also when the context it reaches is
+    (``_qsa_prefill_reaches_wide_crossover``).
     """
 
     try:
@@ -2687,11 +2692,61 @@ def _qsa_prefill_wide_min_context() -> int:
         return 0
 
 
+def _qsa_prefill_lowered_min_rows() -> int:
+    """Rows from which a prefill forward takes the lowered sparse crossover.
+
+    2,048, the wide forwards the crossover was measured for: a warm turn's
+    suffix keeps the dense lane below 32,768 tokens of context.
+
+    ``MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS`` is an A/B switch for the next step,
+    off by default: set to 64 it sends a suffix of 64 rows or more to the
+    sparse lane from the lowered crossover.  Measured on the kernels only, one
+    attention layer, dense lane (stock selection and MLX's masked attention)
+    against sparse lane (indexer kernels and the split attention kernel),
+    milliseconds, interleaved in one process on an M5 Max (receipts
+    narrow-crossover-1 and narrow-crossover-low-1 of 2026-11-11, taken while
+    another job used the GPU, so the pairs count and the absolute values do
+    not): 64 rows 1.01 against 0.78 at 4K of context, 1.36 against 0.72 at 8K,
+    1.56 against 0.58 at 16K, 2.69 against 0.71 at 32K; 1,024 rows 4.11
+    against 3.34, 7.58 against 3.79, 15.07 against 4.65, 32.78 against 5.82;
+    32 rows is a tie (0.49 against 0.46 at 4K).  What decides the default:
+    first text per warm turn of a real client session, both arms.
+    """
+
+    try:
+        raw = int(os.environ.get("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS") or 0)
+    except ValueError:
+        raw = 0
+    return raw if raw >= 2 else _QSA_PREFILL_WIDE_ROWS
+
+
 def _qsa_prefill_crossover(rows: int, general: int) -> int:
     wide = _qsa_prefill_wide_min_context()
-    if wide >= 2049 and int(rows) >= _QSA_PREFILL_WIDE_ROWS:
+    if wide >= 2049 and int(rows) >= _qsa_prefill_lowered_min_rows():
         return min(int(general), wide)
     return int(general)
+
+
+def _qsa_prefill_reaches_wide_crossover(rows: int, total_tokens: int) -> bool:
+    """A forward of 2,048 rows or more that ENDS at or past the wide crossover.
+
+    The history floors below read a forward's EARLIEST query, so that a narrow
+    restored suffix straddling a crossover does not pay the selector for rows
+    with little to skip.  A wide forward spreads the selector over all of its
+    rows, and the dense lane it would otherwise take scores every row against
+    every key: so a wide forward is past the crossover as soon as the context
+    it reaches is.  With the crossover at 4,096 that includes the forward that
+    opens a prompt (its rows under 2,052 tokens of context select every block,
+    which the selector and the sparse kernel both serve).  It can only admit a
+    forward the history floor would not, never refuse one.
+    """
+
+    wide = _qsa_prefill_wide_min_context()
+    return (
+        wide >= 2049
+        and int(rows) >= _QSA_PREFILL_WIDE_ROWS
+        and int(total_tokens) >= wide
+    )
 
 
 def _qsa_prefill_floor(rows: int) -> int:
@@ -2746,8 +2801,12 @@ def _qsa_large_prefill_enabled(rows: int, total_tokens: int) -> bool:
         # Gate on the earliest query in the chunk, not its final T.  A large
         # restored/SSD chunk may straddle the crossover; routing it by final T
         # would make its early rows pay the exact fixed-cost pathology this
-        # guard exists to avoid.
-        and int(total_tokens) - int(rows) >= _qsa_prefill_floor(rows)
+        # guard exists to avoid.  A wide forward is the exception, see the
+        # helper.
+        and (
+            int(total_tokens) - int(rows) >= _qsa_prefill_floor(rows)
+            or _qsa_prefill_reaches_wide_crossover(rows, total_tokens)
+        )
     ):
         return False
     # Capability/pipeline resolution is only useful for eligible prefill
@@ -2764,9 +2823,9 @@ def _qsa_large_prefill_enabled(rows: int, total_tokens: int) -> bool:
 def _qsa_prefill_flash_attention_enabled(rows: int, total_tokens: int) -> bool:
     """Whether compact block selections should bypass stock dense SDPA."""
 
-    return (
-        _qsa_large_prefill_enabled(rows, total_tokens)
-        and int(total_tokens) - int(rows) >= _qsa_prefill_flash_floor(rows)
+    return _qsa_large_prefill_enabled(rows, total_tokens) and (
+        int(total_tokens) - int(rows) >= _qsa_prefill_flash_floor(rows)
+        or _qsa_prefill_reaches_wide_crossover(rows, total_tokens)
     )
 
 
@@ -5639,8 +5698,9 @@ class Attention(nn.Module):
         elif _prefill_dense_row_slices_apply(q, k, mask):
             # Wide prefill below the sparse crossover, a slice of query rows
             # at a time so the score plane is one slice tall (bit-identical to
-            # the single call; mtplx.kernels.prefill_dense_rows, off unless
-            # MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE names a slice height).
+            # the single call; mtplx.kernels.prefill_dense_rows: on by itself
+            # where memory is short, MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE=0 is
+            # the single call).
             from mtplx.kernels import prefill_dense_rows
 
             parts = [
@@ -6595,17 +6655,30 @@ class NGramEmbedding(nn.Module):
         )
 
     def first_gather_prefetch_rest(self, plan_ids, start: int, record):
-        """Page-warm the REST of the prompt's rows -- worker thread, no wait.
+        """Page-warm the REST of the prompt's rows -- worker thread.
 
         Chained off the first chunk's future rather than merely submitted
         after it, so it can never delay the take whatever the pool's worker
         count.  It is the madvise(WILLNEED)
         equivalent for a hash-scattered row set: the rows are hashed span by
-        span (bounded memory), unioned, and then either read in ascending order
+        span (bounded memory), and then either read in ascending order
         straight off the memmaps when they are already in core, or handed to
         the sidecar's own 16-thread pread pool when they are not -- the same
         pool, and the same GIL-releasing reads, that each chunk's gather would
         otherwise issue for itself one chunk at a time.
+
+        Cold rows are read in the order the prefill needs them, one span at a
+        time, each span waited for before the next is queued.  The pool is
+        first in, first out and every chunk's own gather queues its reads
+        there too: with the whole prompt's rows queued at once in file order
+        (as this did until 2026-11-11) the third chunk's gather waited behind
+        all of them, and the GPU sat idle until the last row of the prompt had
+        been read (64K cold on a 128 GB Mac whose table is 57% in core: 6.8 GB
+        read over 7.6 s, no forward started for the last 3.7 s of it; rows
+        n3p1-1111-1951).  Span by span the reads run ahead of the forwards (two
+        spans a second against a forward every 1.7 s), so a later chunk finds
+        its rows in core and never enters the pool, and one that does waits
+        behind one span at most.  The same rows are read, each once.
         """
 
         import numpy as np
@@ -6633,12 +6706,30 @@ class NGramEmbedding(nn.Module):
         if path == "vectorized":
             touched = touch_rows(maps, rows)
         elif sidecar._pool is not None:
-            sidecar._submit_warm(
-                rows,
-                counted=False,
-                only=cold_map_names(dict(zip(names, maps)), rows),
-            )
-            touched = int(rows.shape[0])
+            only = cold_map_names(dict(zip(names, maps)), rows)
+            seen = None
+            touched = 0
+            if record is not None:
+                # This now takes as long as the reads do: a status read while
+                # it runs shows the path and how far it has got.
+                record["prefetch_rest_path"] = path
+                record["prefetch_rest_rows"] = 0
+            for piece in pieces:
+                fresh = (
+                    piece
+                    if seen is None
+                    else np.setdiff1d(piece, seen, assume_unique=True)
+                )
+                if not fresh.size:
+                    continue
+                if only is None:
+                    sidecar._warm(fresh, counted=False)
+                else:
+                    sidecar._warm(fresh, counted=False, only=only)
+                touched += int(fresh.size)
+                if record is not None:
+                    record["prefetch_rest_rows"] = touched
+                seen = fresh if seen is None else np.union1d(seen, fresh)
         else:
             # Cold rows and MTPLX_NGRAM_PREFETCH=0: reading them here would be
             # serial demand faults with the GIL held, which is the generation

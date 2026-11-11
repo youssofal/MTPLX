@@ -52,9 +52,13 @@ ENV = "MTPLX_GDN_WIDE_RECURRENCE"
 COLUMNS = 32
 _SIMD_WIDTH = 32
 
-#: Forwards shorter than this keep the stock kernel (decode and verify widths
-#: have their own paths).
-MIN_ROWS = 32
+#: Forwards shorter than this keep the stock kernel, bit for bit (decode and
+#: verify widths have their own paths).  128 and not less: the kernel saves
+#: 0.8 microseconds a row a layer (3.04 against 6.48 ms per 4,096 rows), which
+#: is under 4 ms for a whole forward this short, and a short prompt that keeps
+#: the stock bits gives the same text as before at a fixed seed, so a decode
+#: comparison on the same seed stays a comparison of decode.
+MIN_ROWS = 128
 
 #: First-use bounds against the stock kernel over the call's first rows,
 #: relative to the RMS of the stock result.  Measured: 2e-5 on the outputs (one

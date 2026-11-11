@@ -82,6 +82,10 @@ def _read(module, hyper, pending, phase="prefill"):
     return [_bits(part) for part in out]
 
 
+#: What ships on with the switches unset (the fixture below empties it).
+_SHIPPED_DEFAULTS = dict(hcr._DEFAULT_ON)
+
+
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     monkeypatch.delenv(hcr.ENV_MIX, raising=False)
@@ -91,6 +95,9 @@ def _fresh(monkeypatch):
     monkeypatch.delenv(hcr.ENV_ONE_PASS, raising=False)
     monkeypatch.delenv(hcr.ENV_DOWN_TN, raising=False)
     monkeypatch.setattr(hcr, "_CHECKED", {})
+    # These cases drive the levers by their switches; what ships on with the
+    # switches unset has its own test.
+    monkeypatch.setattr(hcr, "_DEFAULT_ON", {"tensor_units": frozenset(), "simd": frozenset()})
     monkeypatch.setattr(hcr, "_STATS", {key: 0 for key in hcr._STATS})
 
 
@@ -552,3 +559,31 @@ def test_a_lever_in_the_default_set_is_on_until_its_switch_says_no(monkeypatch):
     assert not hcr.write_fold_enabled()
     monkeypatch.setenv(hcr.ENV_ON_LOAD, "1")
     assert hcr.norm_on_load_enabled()
+
+
+def test_what_ships_on_with_the_switches_unset(owner, monkeypatch):
+    """On tensor units: the read with no stream-sized temporary, the fused mix
+    behind it and the folded write, each turned off by its switch at 0.  On an
+    M1 to M4 Mac: nothing yet.  The two diagnostic forms are never on unasked."""
+
+    assert _SHIPPED_DEFAULTS == {
+        "tensor_units": frozenset({hcr.ENV_ON_LOAD, hcr.ENV_MIX, hcr.ENV_WRITE}),
+        "simd": frozenset(),
+    }
+    monkeypatch.setattr(hcr, "_DEFAULT_ON", _SHIPPED_DEFAULTS)
+    on = nax_detect.nax_available()
+    assert hcr.norm_on_load_enabled() == on and hcr.mix_fused_enabled() == on and hcr.write_fold_enabled() == on
+    assert not hcr.reduce_in_product_enabled() and not hcr.one_pass_enabled()
+    hyper, pending = _case((1, 300), seed=77)
+    for name in (hcr.ENV_ON_LOAD, hcr.ENV_MIX, hcr.ENV_WRITE):
+        monkeypatch.setenv(name, "0")
+    shipped = _read(owner, hyper, pending)
+    assert all(value == 0 for value in hcr.stats().values())
+    for name in (hcr.ENV_ON_LOAD, hcr.ENV_MIX, hcr.ENV_WRITE):
+        monkeypatch.delenv(name)
+    ours = _read(owner, hyper, pending)
+    for got, want in zip(ours, shipped, strict=True):
+        assert np.array_equal(got, want)
+    stats = hcr.stats()
+    assert stats["check_failures"] == 0 and stats["fallbacks"] == 0
+    assert (stats["norm_on_load"] == 1 and stats["write_folded"] == 1) if on else stats["reads"] == 0

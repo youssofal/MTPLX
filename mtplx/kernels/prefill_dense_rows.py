@@ -103,12 +103,23 @@ def stats() -> dict[str, int]:
     return dict(_STATS)
 
 
+def ram_bytes() -> int:
+    """This Mac's RAM.  MLX reports it for the GPU device only (the CPU
+    device's report has no memory size), so on the CPU backend the system
+    answers."""
+
+    size = mx.device_info().get("memory_size")
+    if size:
+        return int(size)
+    return int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+
+
 def memory_left() -> int:
     """Bytes of this Mac's RAM beside what MLX holds now (the model and its
     caches): what the unset switch decides by.  It only falls while a prompt
     is read, so a forward is never billed for slices it then does not take."""
 
-    return int(mx.device_info()["memory_size"]) - int(mx.get_active_memory())
+    return ram_bytes() - int(mx.get_active_memory())
 
 
 def slice_rows() -> int:

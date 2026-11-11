@@ -53,6 +53,9 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(wide, "_CHECKED", {})
     monkeypatch.setattr(wide, "_LAST_CHECK", {})
     monkeypatch.setattr(wide, "_STATS", dict.fromkeys(wide._STATS, 0))
+    # The arithmetic cases below use short forwards; the shipped floor has
+    # its own test.
+    monkeypatch.setattr(wide, "MIN_ROWS", 32)
 
 
 @pytest.mark.parametrize(
@@ -202,3 +205,28 @@ def test_what_is_on_with_the_switch_unset(monkeypatch):
     assert wide.enabled()
     monkeypatch.setenv(wide.ENV, "0")
     assert not wide.enabled()
+
+
+def test_a_short_prompt_keeps_the_stock_bits(monkeypatch):
+    """Under 128 rows (a short prompt, a short warm suffix) the wrapper is
+    mlx-lm's function: the same text as before at a fixed seed, for a few
+    milliseconds the kernel would have saved."""
+
+    monkeypatch.undo()
+    monkeypatch.setenv(wide.ENV, "1")
+    monkeypatch.setattr(wide, "_CHECKED", {})
+    monkeypatch.setattr(wide, "_STATS", dict.fromkeys(wide._STATS, 0))
+    assert wide.MIN_ROWS == 128
+    for rows in (76, 127):
+        q, k, v, a, b, A_log, dt_bias, state = _case(rows)
+        with attention_phase("prefill"):
+            ours = wide.gated_delta_update(q, k, v, a, b, A_log, dt_bias, state)
+        reference = stock.gated_delta_update(q, k, v, a, b, A_log, dt_bias, state)
+        mx.eval(*ours, *reference)
+        assert np.array_equal(np.array(ours[0].view(mx.uint16)), np.array(reference[0].view(mx.uint16)))
+        assert np.array_equal(np.array(ours[1].view(mx.uint32)), np.array(reference[1].view(mx.uint32)))
+    assert wide.stats()["calls"] == 0 and wide.stats()["checks"] == 0
+    q, k, v, a, b, A_log, dt_bias, state = _case(128)
+    with attention_phase("prefill"):
+        mx.eval(*wide.gated_delta_update(q, k, v, a, b, A_log, dt_bias, state))
+    assert wide.stats()["calls"] == 1 and wide.stats()["checks"] == 1
