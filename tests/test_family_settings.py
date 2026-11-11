@@ -89,7 +89,7 @@ def test_flash_next_prefill_width_is_stamped_on_tensor_unit_gpus_only():
         assert block[key].engine_default == 0
     assert fs.family_env_stamp("qwen4_exp", capabilities=(fs.TENSOR_UNIT_GPU,)) == {
         "MTPLX_QWEN4_PREFILL_WIDE_CHUNK": "4096",
-        "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT": "16384",
+        "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT": "4096",
     }
     assert fs.family_env_stamp("qwen4_exp", capabilities=("something_else",)) == {}
     # The base chunk stays the plan every Mac runs and the refusal falls back to.
@@ -248,7 +248,7 @@ def test_server_stamps_the_prefill_width_on_a_tensor_unit_mac(monkeypatch, tmp_p
     args = _serve_args(tmp_path, FLASH_NEXT_CONFIG)
     assert openai._served_family_env_stamp(args) == {
         "MTPLX_QWEN4_PREFILL_WIDE_CHUNK": "4096",
-        "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT": "16384",
+        "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT": "4096",
     }
     # The dense 27B on the same Mac gets nothing.
     dense = tmp_path / "dense"

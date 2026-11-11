@@ -59,7 +59,7 @@ def test_prefill_width_is_stamped_on_tensor_unit_gpus(tmp_path, monkeypatch):
     monkeypatch.setattr(oa, "_qwen4_tensor_unit_gpu", lambda: True)
     overrides = oa._server_runtime_env_overrides(args, {})
     assert overrides["MTPLX_QWEN4_PREFILL_WIDE_CHUNK"] == "4096"
-    assert overrides["MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT"] == "16384"
+    assert overrides["MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT"] == "4096"
     # The general crossovers are not touched: a warm turn's short suffix
     # keeps the 32,768 its own A/B chose.
     assert "MTPLX_QSA_PREFILL_MIN_CONTEXT" not in overrides

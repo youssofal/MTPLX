@@ -1256,7 +1256,7 @@ def _server_runtime_env_overrides(
     # Flash-Next's own prefill width lives there too (2026-09-18): a
     # 4,096-row chunk granted per request by the prefill admission after its
     # reclamation (prefill_safety.settle_wide_prefill_chunk), and for forwards of 2,048
-    # rows or more the block-sparse attention lane from 16,384 tokens of
+    # rows or more the block-sparse attention lane from 4,096 tokens of
     # history. Both were measured on an M5 Max, so the block asks for tensor
     # units and an M1 to M4 keeps today's values.
     for key, value in _served_family_env_stamp(args).items():
