@@ -5899,8 +5899,19 @@ class _SidecarGather:
         miss = [int(r) for r in uniq if int(r) not in hot]
         if miss:
             miss_np = np.asarray(miss, dtype=np.int64)
-            if self._pool is not None:
-                self._warm(miss_np)
+            # Rows a prefetch already asked for are in memory or on their way.
+            # The others are asked for together now (the kernel reads them in
+            # parallel and the indexing below waits only for what is still in
+            # flight); where the maps cannot be advised the pread pool reads
+            # them first, as before.
+            pending = getattr(self, "_warm_pending", None)
+            unasked = [r for r in miss if r not in pending] if pending else miss
+            if unasked and not self._advise_rows(unasked) and self._pool is not None:
+                self._warm(
+                    miss_np
+                    if len(unasked) == len(miss)
+                    else np.asarray(unasked, dtype=np.int64)
+                )
             fetched = {
                 name: np.ascontiguousarray(self._maps[name][0][miss_np])
                 for name in names
@@ -5924,20 +5935,86 @@ class _SidecarGather:
             for j, name in enumerate(names)
         }
 
+    def _advise_plan(self):
+        """Per map: its memory map, the array's first byte inside it and the
+        row size.  ``None`` when a map is not a plain two-dimensional memory
+        map (then the pread pool reads ahead instead)."""
+        plan = getattr(self, "_advise_plan_cache", False)
+        if plan is not False:
+            return plan
+        import mmap as _mmap
+
+        import numpy as np
+
+        plan = []
+        try:
+            for mm, _tag in self._maps.values():
+                handle = getattr(mm, "_mmap", None)
+                if handle is None or not isinstance(mm, np.memmap) or mm.ndim != 2:
+                    plan = None
+                    break
+                plan.append(
+                    (
+                        handle,
+                        int(mm.offset) % _mmap.ALLOCATIONGRANULARITY,
+                        int(mm.strides[0]),
+                    )
+                )
+        except (AttributeError, TypeError, ValueError):
+            plan = None
+        self._advise_plan_cache = plan or None
+        return self._advise_plan_cache
+
+    def _advise_rows(self, rows) -> bool:
+        """Ask the kernel to read these rows' pages now, and do not wait.
+
+        ``madvise(MADV_WILLNEED)`` on each row's bytes: the kernel issues the
+        reads together and the call returns at once.  Measured on the M5 Max
+        on 11 Nov on this table (162 cold pages, the rows of one verify
+        window): 0.48 ms to ask and 0.09 ms to touch them a millisecond later,
+        against 1.4 ms through the pread pool (most of it the pool's own
+        hand-offs) and 6.1 ms faulting them one by one.  Returns False where
+        the maps cannot be advised; the caller then uses the pool.
+        """
+        plan = self._advise_plan()
+        if not plan:
+            return False
+        import mmap as _mmap
+
+        page = _mmap.PAGESIZE
+        will_need = getattr(_mmap, "MADV_WILLNEED", None)
+        if will_need is None:
+            self._advise_plan_cache = None
+            return False
+        try:
+            for handle, first, row_bytes in plan:
+                advise = handle.madvise
+                for row in rows:
+                    start = first + int(row) * row_bytes
+                    begin = start - start % page
+                    advise(will_need, begin, start + row_bytes - begin)
+        except (OSError, ValueError):
+            self._advise_plan_cache = None
+            return False
+        return True
+
     def prefetch_rows_np(self, flat) -> int:
         """Start reading rows from the SSD ahead of the gather that needs them.
 
         The decode loop calls this for the verify window tokens it already
-        knows, one more token each call.  It must not wait: the draft steps'
-        GPU work is over in well under a millisecond, so a prefetch that waited
-        for its reads was host time in every round (11 Nov: 2.1 ms of a
-        30 ms round, four calls of half a millisecond).  The rows not held
-        yet are handed to the pread pool and the call returns; the verify's
-        own gather then finds their pages in memory and fills the hot-row
-        cache in one pass.  Bytes are never produced here, so the gather's
-        result cannot differ: it reads the same maps.  Returns the rows whose
-        read was started (0 when the hot cache is off, the request is too
-        large for it, or nothing new was asked for).
+        knows, one more token each call.  It must not wait and must not hand
+        work to threads one row at a time: the draft steps' GPU work is over
+        in under a tenth of a millisecond of waiting, so everything done here
+        is host time in every round (11 Nov, real pack: 2.1 ms of a 30 ms
+        round went to four calls that each read their rows through the pread
+        pool before returning; the pool's hand-offs, not the SSD, were most of
+        it).  The rows not held and not asked for yet are advised to the
+        kernel and the call returns; the verify's own gather then finds their
+        pages in memory and fills the hot-row cache in one pass.  Bytes are
+        never produced here, so the gather's result cannot differ: it reads
+        the same maps.  Returns the rows whose read was started (0 when the
+        hot cache is off, the request is too large for it, or nothing new was
+        asked for).
         """
         import numpy as np
 
@@ -5945,27 +6022,26 @@ class _SidecarGather:
         if not self._hot_cap_rows or not 0 < flat.size <= self._HOT_PATH_MAX_ROWS:
             return 0
         hot = self._hot
-        if self._pool is None:
-            # No pread pool (MTPLX_NGRAM_PREFETCH=0): nothing can read ahead
-            # without holding the generation thread, so nothing is done.
-            return 0
         # Owner-thread state, like the cache: rows whose read was started and
         # that no gather has collected yet, so a growing window prefix is not
-        # read once per call.
+        # asked for once per call.
         pending = getattr(self, "_warm_pending", None)
         if pending is None:
             pending = self._warm_pending = set()
         fresh = [
             row
-            for row in dict.fromkeys(int(value) for value in flat)
+            for row in dict.fromkeys(flat.tolist())
             if row not in hot and row not in pending
         ]
         if not fresh:
             return 0
+        if not self._advise_rows(fresh):
+            if self._pool is None:
+                return 0  # nothing can read ahead without holding this thread
+            self._submit_warm(np.asarray(fresh, dtype=np.int64), counted=False)
         if len(pending) + len(fresh) > self._HOT_PATH_MAX_ROWS:
             pending.clear()  # rows asked for and never gathered (a cut round)
         pending.update(fresh)
-        self._submit_warm(np.asarray(fresh, dtype=np.int64), counted=False)
         self.prefetched_rows = getattr(self, "prefetched_rows", 0) + len(fresh)
         return len(fresh)
 
