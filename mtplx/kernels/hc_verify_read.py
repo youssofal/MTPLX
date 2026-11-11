@@ -74,8 +74,24 @@ ENV = "MTPLX_QWEN4_HC_VERIFY_READ"
 #: vectors) and with a tiled GEMM above, so 15 is where this read's parent
 #: ends: the copy lane's 9 and 13 row windows are inside (``extend``), its 17
 #: and 25 row windows keep the stock chain.
-MIN_ROWS = 2
+MIN_ROWS = 1
 MAX_ROWS = 15
+
+#: Where a read runs (``launch_cuts.CONTEXTS``).  The kernels are the same in
+#: all three; what differs is the inject gate's lowering: fused in a compiled
+#: step and in the eager verify forward (``_verify_inject``), the standalone
+#: sigmoid (precise ``exp``) in the eager one-row decode forward.  Each
+#: context is proved on its own and keeps its own list of widths.
+from mtplx.kernels.launch_cuts import (  # noqa: E402 - beside the constants they extend
+    COMPILED,
+    CONTEXTS,
+    EAGER_PLAIN,
+    EAGER_VERIFY,
+    call_context,
+)
+_EAGER_PHASE = {EAGER_VERIFY: "decode_verify", EAGER_PLAIN: "ar_decode"}
+#: Eager reads are served at decode widths only (prefill chunks keep their own lanes).
+EAGER_MAX_ROWS = 8
 
 #: Threads per threadgroup for all three kernels (issue #400: at most 256).
 _THREADS = 256
@@ -95,6 +111,7 @@ _STATE: dict[str, Any] = {
     "installed": False,
     "disabled_reason": None,
     "rows": (),
+    "eager_rows": {EAGER_VERIFY: (), EAGER_PLAIN: ()},
     "dtype": None,
     "geometry": None,
     "sigmoid": None,
@@ -104,8 +121,12 @@ _COUNTS: dict[str, int] = {
     "probe_cases": 0,
     "probe_failures": 0,
     "traces": 0,
+    "eager_reads": 0,
 }
 _ENGAGED_ROWS: set[int] = set()
+_ENGAGED_EAGER: set[tuple[str, int]] = set()
+#: True while a probe evaluates the stock chain: no read is served then.
+_PROBING = [False]
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +193,55 @@ def _gemv_template() -> tuple[Optional[str], Optional[str]]:
             return None, f"the installed GemvWide template has no {needle!r}"
     wide = wide.replace("gemv_wide_do_axpby", "false")
     return "\n".join((acc, acc_complex, wide)) + "\n", None
+
+
+#: At one row the library serves these projections with its one-vector gemv
+#: (``GEMVKernel``: 32 lanes a simdgroup, four columns a lane per step, a
+#: shuffle ladder, then the simdgroups of a row added in order).  The one-row
+#: kernels call that template with the lane layout the library picks
+#: (``SM = 1, SN = 32, TM = 4, TN = 4``): a long input row is shared by eight
+#: simdgroups (``BN = 8``: the down and inject projections at Flash-Next's
+#: 10,240 inputs, seen as ``gemv_..._bm1_bn8_sm1_sn32_tm4_tn4`` on a launch
+#: tape), a short one stays in one (``BN = 1``: the up projection at 320
+#: inputs, ``..._bm8_bn1_...``).  How many output rows share a threadgroup
+#: (``BM``) does not enter a row's sum.  A shape the rule below gets wrong
+#: fails its install probe and keeps the stock chain.
+_GEMV1_ARGS = "1, 32, 4, 4, false"
+
+
+def _gemv1_bn(inputs: int, outputs: int) -> int:
+    """Simdgroups that share one output row of the library's one-vector gemv."""
+
+    return 8 if int(inputs) >= 8192 and int(outputs) < 4096 else 1
+
+
+@lru_cache(maxsize=1)
+def _gemv1_template() -> tuple[Optional[str], Optional[str]]:
+    """``(source, None)`` with the installed library's ``GEMVKernel``, or ``(None, reason)``."""
+
+    from pathlib import Path
+
+    try:
+        root = Path(mx.__file__).resolve().parent / "include"
+        text = (root / _GEMV_HEADER).read_text()
+        acc = _balanced_block(text, "struct DefaultAccT {")
+        acc_complex = _balanced_block(text, "struct DefaultAccT<complex64_t> {")
+        one = _balanced_block(text, "struct GEMVKernel {")
+    except (OSError, ValueError) as exc:
+        return None, f"the installed MLX gemv header is not readable here ({type(exc).__name__}: {exc})"
+    for needle in (
+        "const int BM,",
+        "const int TN,",
+        "const bool kDoAxpby,",
+        "static METAL_FUNC void run(",
+        "const constant int& matrix_ld",
+        "threadgroup AccT* tgp_memory",
+        "uint simd_lid",
+    ):
+        if needle not in one:
+            return None, f"the installed GEMVKernel template has no {needle!r}"
+    define = "#ifndef MLX_MTL_CONST\n#define MLX_MTL_CONST static constant constexpr const\n#endif\n"
+    return define + "\n".join((acc, acc_complex, one)) + "\n", None
 
 
 # Launch cut ``hc_down_split`` (class A).  In the down projection (and the
@@ -415,6 +485,75 @@ _UP_SOURCE = r"""
 """
 
 
+# The same two kernels at one row.  The projections are the library's
+# one-vector gemv: a simdgroup owns four output rows, lane 0 stores them and
+# then applies the row's gate to what it stored.
+_DOWN1_SOURCE = r"""
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint block = threadgroup_position_in_grid.y;
+    const device T* no_bias = nullptr;
+    // The library's own threadgroup scratch: BN * (rows a threadgroup + TM).
+    threadgroup typename DefaultAccT<T>::type tgp[GEMV1_BN * (GEMV1_BM * 4 + 4)];
+    const int sg_row = (int)sg / GEMV1_BN;  // which four rows of the block
+    const bool writer = (sg % GEMV1_BN) == 0 && lane == 0;
+    if (block < DOWN_BLOCKS) {
+        GEMVKernel<T, GEMV1_BM, GEMV1_BN, GEMV1_ARGS>::run(
+            w_down, normed, no_bias, down_raw, HCD, LOWRANK, HCD, GEMV1_ONE, GEMV1_ZERO, GEMV1_STRIDE,
+            tgp, uint3(block, 0, 0), thread_position_in_threadgroup, sg, lane);
+        const int first = (int)block * (GEMV1_BM * 4) + sg_row * 4;
+        if (writer && first < LOWRANK) {
+            for (int i = 0; i < 4; ++i) {
+                const T projected = down_raw[first + i];
+                const T scaled = projected / T(HC);
+                mix[first + i] = scaled * hc_sigmoid(scaled, sigmoid);
+            }
+        }
+    } else if (INJECT) {
+        const uint iblock = block - DOWN_BLOCKS;
+        GEMVKernel<T, GEMV1_BM, GEMV1_BN, GEMV1_ARGS>::run(
+            w_inject, normed, no_bias, inject_raw, HCD, HC, HCD, GEMV1_ONE, GEMV1_ZERO, GEMV1_STRIDE,
+            tgp, uint3(iblock, 0, 0), thread_position_in_threadgroup, sg, lane);
+        const int first = (int)iblock * (GEMV1_BM * 4) + sg_row * 4;
+        if (writer && first < HC) {
+            for (int i = 0; i < 4; ++i) {
+                const T logit = inject_raw[first + i];
+                const T scaled = logit / T(HC);
+                inject[first + i] = T(2) * hc_sigmoid(scaled, sigmoid + INJECT_TABLE);
+            }
+        }
+    }
+"""
+
+# One threadgroup of one simdgroup per output column c: its hc_count up rows
+# as a matrix with row stride D * LOWRANK, four rows a step, then lane 0
+# applies the gate, the product with the normed value, the stream sum and the
+# 1 / hc scale, as kernel 3 does for each row.
+_UP1_SOURCE = r"""
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint c = threadgroup_position_in_grid.y;
+    const device T* no_bias = nullptr;
+    threadgroup typename DefaultAccT<T>::type no_tgp[1];
+    device T* raw = up_raw + (size_t)c * HC;
+    for (int b = 0; b < UP_BLOCKS; ++b) {
+        GEMVKernel<T, 1, 1, GEMV1_ARGS>::run(
+            w_up + (size_t)c * LOWRANK, mix, no_bias, raw, LOWRANK, HC, UP_LD, GEMV1_ONE, GEMV1_ZERO, GEMV1_STRIDE,
+            no_tgp, uint3(b, 0, 0), thread_position_in_threadgroup, sg, lane);
+    }
+    if (sg == 0 && lane == 0) {
+        T total = T(0);
+        for (int s = 0; s < HC; ++s) {
+            const T gate = hc_sigmoid(raw[s], sigmoid + 65536);
+            const T product = gate * normed[(size_t)s * D + c];
+            const T lane_total = product + T(0);
+            total = (s == 0) ? lane_total : T(lane_total + total);
+        }
+        mixed[c] = total * T(INV_HC);
+    }
+"""
+
+
 def _passes(rows: int) -> tuple[int, int]:
     """``(passes, vectors per pass)`` of the library's wide gemv for ``rows``."""
 
@@ -640,6 +779,102 @@ def _up_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int):
     )
 
 
+def one_row_supported(hc: int, width: int, lowrank: int) -> bool:
+    """The one-row kernels step four output rows at a time, and the up
+    projection's short input row stays in one simdgroup."""
+
+    return int(hc) % 4 == 0 and int(lowrank) % 4 == 0 and _gemv1_bn(lowrank, hc * width) == 1
+
+
+def _gemv1_layout(hc: int, width: int, lowrank: int) -> tuple[int, int]:
+    """``(BM, BN)`` of the one-row down kernel: threadgroups of at most 256 threads."""
+
+    bn = _gemv1_bn(hc * width, lowrank)
+    return (1 if bn > 1 else 2), bn
+
+
+def _gemv1_header(hc: int, width: int, lowrank: int, eps: float) -> str:
+    source, reason = _gemv1_template()
+    if source is None:
+        raise RuntimeError(reason)
+    return (
+        _header(hc, width, lowrank, eps)
+        + _COMMON
+        + source
+        + f"#define GEMV1_ARGS {_GEMV1_ARGS}\n"
+        + f"constant constexpr int GEMV1_BM = {_gemv1_layout(hc, width, lowrank)[0]};\n"
+        + f"constant constexpr int GEMV1_BN = {_gemv1_layout(hc, width, lowrank)[1]};\n"
+        + "constant constexpr float GEMV1_ONE = 1.0f;\n"
+        + "constant constexpr float GEMV1_ZERO = 0.0f;\n"
+        + "constant constexpr int GEMV1_STRIDE = 1;\n"
+    )
+
+
+@lru_cache(maxsize=None)
+def _down1_kernel(hc: int, width: int, lowrank: int, eps: float, inject: bool, plain_inject: bool):
+    per_block = _gemv1_layout(hc, width, lowrank)[0] * 4
+    header = _gemv1_header(hc, width, lowrank, eps) + (
+        f"constant constexpr uint DOWN_BLOCKS = {(lowrank + per_block - 1) // per_block}u;\n"
+        f"constant constexpr bool INJECT = {'true' if inject else 'false'};\n"
+        f"constant constexpr int INJECT_TABLE = {65536 if plain_inject else 0};\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_hc_verify_down_h{hc}_d{width}_l{lowrank}_r1_i{int(inject)}_g{int(plain_inject)}",
+        input_names=["normed", "w_down", "w_inject", "sigmoid"],
+        output_names=["mix", "inject", "down_raw", "inject_raw"],
+        header=header,
+        source=_DOWN1_SOURCE,
+    )
+
+
+@lru_cache(maxsize=None)
+def _up1_kernel(hc: int, width: int, lowrank: int, eps: float):
+    header = _gemv1_header(hc, width, lowrank, eps) + (
+        f"constant constexpr int UP_BLOCKS = {hc // 4};\n"
+        f"constant constexpr int UP_LD = {width * lowrank};\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_hc_verify_up_h{hc}_d{width}_l{lowrank}_r1",
+        input_names=["mix", "w_up", "normed", "sigmoid"],
+        output_names=["mixed", "up_raw"],
+        header=header,
+        source=_UP1_SOURCE,
+    )
+
+
+def _one_row_products(normed, w_down, w_up, w_inject, sigmoid, *, hc: int, eps: float, plain_inject: bool):
+    """Kernels 2 and 3 at one row: ``(mixed, inject or None)``."""
+
+    hcd = int(normed.shape[1])
+    width = hcd // hc
+    lowrank = int(w_down.shape[0])
+    dtype = normed.dtype
+    has_inject = w_inject is not None
+    bm, bn = _gemv1_layout(hc, width, lowrank)
+    per_block = bm * 4
+    blocks = (lowrank + per_block - 1) // per_block + ((hc + per_block - 1) // per_block if has_inject else 0)
+    threads = 32 * bm * bn
+    mix, inject_out, _down_raw, _inject_raw = _down1_kernel(
+        hc, width, lowrank, float(eps), has_inject, bool(plain_inject and has_inject)
+    )(
+        inputs=[normed, w_down, w_inject if has_inject else w_down, sigmoid],
+        template=[("T", dtype)],
+        grid=(threads, blocks, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(1, lowrank), (1, hc), (1, lowrank), (1, hc)],
+        output_dtypes=[dtype] * 4,
+    )
+    mixed, _up_raw = _up1_kernel(hc, width, lowrank, float(eps))(
+        inputs=[mix, w_up, normed, sigmoid],
+        template=[("T", dtype)],
+        grid=(32, width, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, width), (width, hc)],
+        output_dtypes=[dtype, dtype],
+    )
+    return mixed, (inject_out if has_inject else None)
+
+
 # ---------------------------------------------------------------------------
 # The read
 # ---------------------------------------------------------------------------
@@ -691,6 +926,7 @@ def read_rows(
     hc: int,
     eps: float,
     sigmoid: mx.array,
+    plain_inject: bool = False,
 ):
     """One read of ``x`` ``[rows, hc * width]`` in three dispatches.
 
@@ -699,7 +935,11 @@ def read_rows(
     is ``x + block_out * inject`` and it comes back as ``written``. Returns
     ``(mixed [rows, width], written [rows, hc * width], inject [rows, hc] or
     None)``. ``written`` is ``x`` itself when nothing was pending.
-    ``sigmoid`` is :func:`sigmoid_table` for ``x``'s dtype.
+    ``sigmoid`` is :func:`sigmoid_table` for ``x``'s dtype.  ``plain_inject``
+    reads the inject gate from the standalone half of the table (the eager
+    one-row decode forward's lowering); it is served at one row and with the
+    shipped down kernel's fused gate otherwise, so a caller passes it only for
+    a context ``serves`` proved.
     """
 
     rows, hcd = int(x.shape[0]), int(x.shape[1])
@@ -731,6 +971,15 @@ def read_rows(
             output_dtypes=[dtype],
         )
         written = x
+
+    if rows == 1:
+        mixed, inject_out = _one_row_products(
+            normed, w_down, w_up, w_inject if has_inject else None, sigmoid,
+            hc=hc, eps=float(eps), plain_inject=plain_inject,
+        )
+        return mixed, written, (inject_out if has_inject else None)
+    if plain_inject:
+        raise ValueError("the plain inject gate is a one-row lowering")
 
     from mtplx.kernels import launch_cuts
 
@@ -824,13 +1073,22 @@ def _module_dtypes_match(module: Any, dtype) -> bool:
     return all(weight.dtype == dtype for weight in weights)
 
 
-def serves(module: Any, dtype, rows: int) -> bool:
-    """True when ``install`` proved this read for ``rows`` rows of ``module``.
+def context_rows(context: Optional[str]) -> tuple[int, ...]:
+    """The widths proved for ``context``."""
 
-    Called while a compiled verify body is traced, once per read.
+    if context == COMPILED:
+        return tuple(_STATE["rows"])
+    return tuple(_STATE["eager_rows"].get(context, ()))
+
+
+def serves(module: Any, dtype, rows: int, context: str = COMPILED) -> bool:
+    """True when this read was proved for ``rows`` rows of ``module`` in ``context``.
+
+    Called while a compiled verify body is traced, once per read, and once
+    per read of an eager decode forward.
     """
 
-    if not _STATE["installed"] or rows not in _STATE["rows"]:
+    if _PROBING[0] or not _STATE["installed"] or rows not in context_rows(context):
         return False
     if dtype != _STATE["dtype"]:
         return False
@@ -848,9 +1106,23 @@ def installed_sigmoid() -> mx.array:
     return table
 
 
-def note_engaged(rows: int) -> None:
+def note_engaged(rows: int, context: str = COMPILED) -> None:
     """Counts traced reads; the first per width leaves one log line."""
 
+    from mtplx.kernels import launch_cuts
+
+    launch_cuts.note_width(rows, base=context == COMPILED and rows == 4)
+    if context != COMPILED:
+        _COUNTS["eager_reads"] += 1
+        if (context, rows) not in _ENGAGED_EAGER:
+            _ENGAGED_EAGER.add((context, rows))
+            where = "eager verify forward" if context == EAGER_VERIFY else "eager decode forward"
+            print(
+                f"[mtplx] hyper-connection verify read engaged in the {where} "
+                f"at {rows} row{'s' if rows != 1 else ''} (3 dispatches per read)",
+                flush=True,
+            )
+        return
     _COUNTS["traces"] += 1
     if rows not in _ENGAGED_ROWS:
         _ENGAGED_ROWS.add(rows)
@@ -915,8 +1187,29 @@ def _table_check(dtype) -> Optional[str]:
     return None
 
 
-def _probe_case(module: Any, rows: int, pending: bool, seed: int) -> Optional[str]:
-    """Fused read against the compiled stock chain on ``module``'s weights."""
+def _stock_read(module: Any, context: str, x, block, gates, pending: bool):
+    """The stock chain of ``context`` on these inputs (no read is served while it runs)."""
+
+    from mtplx.attention_context import attention_phase
+
+    _PROBING[0] = True
+    try:
+        if context == COMPILED:
+            if pending:
+                out = mx.compile(lambda s, b, g: module(s, pending=(b, g)))(x, block, gates)
+            else:
+                out = mx.compile(lambda s: module(s))(x)
+        else:
+            with attention_phase(_EAGER_PHASE[context]):
+                out = module(x, pending=(block, gates)) if pending else module(x)
+        mx.eval(out)
+    finally:
+        _PROBING[0] = False
+    return out
+
+
+def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str = COMPILED) -> Optional[str]:
+    """Fused read against the stock chain of ``context`` on ``module``'s weights."""
 
     hc, width, lowrank = _module_geometry(module)
     dtype = module.hc_norm.weight.dtype
@@ -932,10 +1225,7 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int) -> Optional[st
     gates = mx.random.uniform(0.0, 2.0, (1, rows, hc), key=keys[2]).astype(dtype)
     combine = "block_inject_weight" in module
 
-    if pending:
-        reference = mx.compile(lambda s, b, g: module(s, pending=(b, g)))(x, block, gates)
-    else:
-        reference = mx.compile(lambda s: module(s))(x)
+    reference = _stock_read(module, context, x, block, gates, pending)
     if not combine:
         reference = (reference, None, None)
     ref_mixed, ref_written, ref_inject = reference
@@ -951,6 +1241,7 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int) -> Optional[st
         hc=hc,
         eps=float(module.hc_norm.eps),
         sigmoid=sigmoid_table(dtype),
+        plain_inject=context == EAGER_PLAIN,
     )
     pairs = [("mixed", ref_mixed.reshape(rows, width), mixed)]
     if combine:
@@ -961,8 +1252,9 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int) -> Optional[st
     mx.eval(*checks)
     for (name, _want, _got), same in zip(pairs, checks):
         if not bool(same.item()):
+            chain = "compiled stock chain" if context == COMPILED else f"stock chain ({context})"
             return (
-                f"{name} differs from the compiled stock chain at {rows} rows "
+                f"{name} differs from the {chain} at {rows} rows "
                 f"({'with' if pending else 'without'} a pending write)"
             )
     return None
@@ -1066,51 +1358,74 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
     return report
 
 
-def extend(model: Any, rows: Iterable[int]) -> dict:
+def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
     """Prove more widths after ``install`` and add the ones that pass.
 
-    For the copy lane's windows when its compiled route is on.  Each width is
-    proved like the installed ones (the read against the compiled stock chain
-    on the model's own weights, with and without a pending write, and on the
-    final mixer).  A width that fails, or lies outside ``MIN_ROWS`` to
-    ``MAX_ROWS``, keeps the stock chain at that width; the widths already
-    installed are never touched.
+    For the copy lane's windows when its compiled route is on, and for the
+    decode widths (plain decode's one row, every draft depth) in each context
+    a read can run in (``CONTEXTS``).  Each width is proved like the installed
+    ones (the read against the stock chain of that context on the model's own
+    weights, with and without a pending write, and on the final mixer).  A
+    width that fails, or lies outside the kernels' range, keeps the stock
+    chain at that width in that context; widths already proved are never
+    touched.
     """
 
     asked = tuple(sorted({int(r) for r in rows}))
-    report: dict[str, Any] = {"asked": asked, "added": [], "declined": {}}
+    report: dict[str, Any] = {"context": context, "asked": asked, "added": [], "declined": {}}
     if not _STATE["installed"]:
         report["declined"] = {width: "the read is not installed" for width in asked}
         return report
+    if context not in CONTEXTS:
+        raise ValueError(f"unknown context {context!r}")
     layers = list(getattr(model, "layers", ()) or ())
     mixer = getattr(model, "hyper_connection_mixer", None)
     reader = layers[0].attn_hyper_connection
-    seed = 20261110
+    hc, _width, lowrank = _STATE["geometry"]
+    top = MAX_ROWS if context == COMPILED else (1 if context == EAGER_PLAIN else EAGER_MAX_ROWS)
+    seed = 20261110 + 1000 * CONTEXTS.index(context)
     for width in asked:
-        if width in _STATE["rows"]:
+        if width in context_rows(context):
             continue
-        if not MIN_ROWS <= width <= MAX_ROWS:
-            report["declined"][width] = f"outside {MIN_ROWS}..{MAX_ROWS}: the library's wide product is not the parent"
+        if not MIN_ROWS <= width <= top:
+            report["declined"][width] = (
+                f"outside {MIN_ROWS}..{top}: the library's wide product is not the parent"
+                if context == COMPILED
+                else f"outside {MIN_ROWS}..{top}"
+            )
             continue
         reason = None
-        for module, pending in ((reader, False), (reader, True), (mixer, False)):
-            _COUNTS["probe_cases"] += 1
-            seed += 1
-            try:
-                reason = _probe_case(module, width, pending, seed)
-            except Exception as exc:  # a build failure or a refused dispatch
-                reason = f"{type(exc).__name__}: {exc}"
-            if reason is not None:
-                break
+        if width == 1:
+            from mtplx.models.qwen4_exp import _fused_hc_enabled, _fused_hc_v3_enabled
+
+            if _fused_hc_enabled() or _fused_hc_v3_enabled():
+                reason = "the pack's own one-row read (MTPLX_FUSED_HC_V3 or MTPLX_FUSED_HC) serves one row"
+            elif not one_row_supported(hc, _width, lowrank):
+                reason = f"the one-row kernels do not serve hc {hc}, low rank {lowrank}"
+            else:
+                reason = _gemv1_template()[1]
         if reason is None:
-            _STATE["rows"] = tuple(sorted((*_STATE["rows"], width)))
+            for module, pending in ((reader, False), (reader, True), (mixer, False)):
+                _COUNTS["probe_cases"] += 1
+                seed += 1
+                try:
+                    reason = _probe_case(module, width, pending, seed, context)
+                except Exception as exc:  # a build failure or a refused dispatch
+                    reason = f"{type(exc).__name__}: {exc}"
+                if reason is not None:
+                    break
+        if reason is None:
+            if context == COMPILED:
+                _STATE["rows"] = tuple(sorted((*_STATE["rows"], width)))
+            else:
+                _STATE["eager_rows"][context] = tuple(sorted((*_STATE["eager_rows"][context], width)))
             report["added"].append(width)
         else:
             _COUNTS["probe_failures"] += 1
             report["declined"][width] = reason
     print(
-        f"[mtplx] hyper-connection verify read at more widths: added {report['added']}, "
-        f"kept the stock chain for {report['declined']}; rows={_STATE['rows']}",
+        f"[mtplx] hyper-connection verify read at more widths ({context}): added {report['added']}, "
+        f"kept the stock chain for {report['declined']}; rows={context_rows(context)}",
         flush=True,
     )
     return report
@@ -1123,9 +1438,11 @@ def engagement() -> dict:
         "installed": bool(_STATE["installed"]),
         "disabled_reason": _STATE["disabled_reason"],
         "rows": tuple(_STATE["rows"]),
+        "eager_rows": {name: tuple(rows) for name, rows in _STATE["eager_rows"].items()},
         "dtype": str(_STATE["dtype"]) if _STATE["dtype"] is not None else None,
         "geometry": _STATE["geometry"],
         "engaged_rows": tuple(sorted(_ENGAGED_ROWS)),
+        "engaged_eager": tuple(sorted(_ENGAGED_EAGER)),
         **dict(_COUNTS),
     }
 
@@ -1137,11 +1454,13 @@ def reset_state() -> None:
         installed=False,
         disabled_reason=None,
         rows=(),
+        eager_rows={EAGER_VERIFY: (), EAGER_PLAIN: ()},
         dtype=None,
         geometry=None,
         sigmoid=None,
     )
     _ENGAGED_ROWS.clear()
+    _ENGAGED_EAGER.clear()
 
 
 def reset_for_tests() -> None:
@@ -1151,9 +1470,15 @@ def reset_for_tests() -> None:
 
 
 __all__ = [
+    "COMPILED",
+    "CONTEXTS",
+    "EAGER_PLAIN",
+    "EAGER_VERIFY",
     "ENV",
     "MAX_ROWS",
     "MIN_ROWS",
+    "call_context",
+    "context_rows",
     "device_route",
     "engagement",
     "geometry_supported",

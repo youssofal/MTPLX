@@ -39,6 +39,8 @@ it declined, by reason.
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Callable
 
 ENV = "MTPLX_QWEN4_LAUNCH_CUTS"
@@ -56,6 +58,7 @@ _ANNOUNCED: set[str] = set()
 #: served only when the switch names it.
 DEFAULT_ON = frozenset(
     {
+        "decode_widths",
         "gdn_qkv_view",
         "moe_shared",
         "qsa_epilogue",
@@ -209,6 +212,86 @@ def prove_all() -> dict[str, dict]:
     for name in sorted(CUTS):
         serves(name)
     return report()
+
+
+#: The fused lanes of the 4-row verify forward at every other decode width:
+#: plain decode's one row and the 2 to 8 rows of the other draft depths.  The
+#: name is the switch and the counter; the proof is each lane's own, per width
+#: and per context, against the stock chain on the model's weights at install
+#: (``hc_verify_read.extend``, ``qsa_verify_select.extend``, the expert lane's
+#: install).  A width a lane cannot prove keeps the stock chain there and is
+#: counted under ``declined``.
+WIDTHS_CUT = "decode_widths"
+DECODE_WIDTHS = (1, 2, 3, 4, 5, 6, 7, 8)
+
+#: Where a decode forward runs.  A lane's kernels are the same in all three;
+#: what differs is which lowering of a sigmoid gate the stock chain takes
+#: there, so a lane proves each context on its own and keeps a list of widths
+#: for each.
+#:
+#: * ``compiled``: inside a compiled step body (the verify step at any width);
+#:   gates fuse with their neighbours (fast ``exp``).
+#: * ``eager_verify``: the eager verify forward (phase ``decode_verify``),
+#:   whose gates take the same fused expressions.
+#: * ``eager_plain``: the eager one-row decode forward (phase ``ar_decode``,
+#:   what plain decode runs), whose gates are standalone sigmoids.
+COMPILED = "compiled"
+EAGER_VERIFY = "eager_verify"
+EAGER_PLAIN = "eager_plain"
+CONTEXTS = (COMPILED, EAGER_VERIFY, EAGER_PLAIN)
+
+
+_TRACED_BODY: ContextVar[bool] = ContextVar("mtplx_launch_cuts_traced_body", default=False)
+
+
+@contextmanager
+def traced_body():
+    """Mark a function body that ``mx.compile`` is tracing.
+
+    The model's compiled decode runs (contiguous GDN layers at 1 to 4 rows)
+    are traced outside ``compiled_step_body``, but what they replay is a
+    compiled graph: gates fuse there whatever the phase was when the trace
+    was made.  Inside this scope ``call_context`` answers ``compiled``.
+    """
+
+    token = _TRACED_BODY.set(True)
+    try:
+        yield
+    finally:
+        _TRACED_BODY.reset(token)
+
+
+def call_context():
+    """Which of ``CONTEXTS`` this call is in, or None (prefill and everything else)."""
+
+    from mtplx.attention_context import current_attention_phase
+    from mtplx.compile_state import in_compiled_step_body
+
+    if in_compiled_step_body() or _TRACED_BODY.get():
+        return COMPILED
+    phase = current_attention_phase()
+    if phase == "decode_verify":
+        return EAGER_VERIFY
+    if phase == "ar_decode":
+        return EAGER_PLAIN
+    return None
+register(
+    WIDTHS_CUT,
+    "A",
+    "the verify forward's fused lanes at 1 to 8 rows (plain decode and every draft depth), not only at 4",
+    lambda: None,
+)
+
+
+def note_width(rows: int, *, base: bool = False) -> None:
+    """Count a lane serving at a decode width the four-row forward did not have.
+
+    ``base`` is True for the shipped case (four rows in a compiled step), which
+    is not this cut's.
+    """
+
+    if not base and int(rows) in DECODE_WIDTHS:
+        _ENGAGED[WIDTHS_CUT] = _ENGAGED.get(WIDTHS_CUT, 0) + 1
 
 
 def reset_for_tests() -> None:

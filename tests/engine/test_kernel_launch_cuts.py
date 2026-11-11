@@ -41,6 +41,7 @@ WINDOW_ROWS = (9, 13, 17, 25)
 
 
 DEFAULT_SET = {
+    "decode_widths",
     "gdn_qkv_view",
     "moe_shared",
     "qsa_epilogue",
@@ -898,3 +899,44 @@ def test_cuts_are_proven_on_the_gpu_path_an_m1_to_m4_takes():
     for name, entry in report.items():
         if entry["requested"] and entry["off_reason"] != "the rows kernel itself is off on this GPU":
             assert entry["proven"] is True, (name, entry["off_reason"])
+
+
+# -- decode_widths: the expert block's kernels at 1 to 8 rows ------------------
+
+
+def test_expert_block_width_kernels_are_the_shipped_sources_with_single_edits():
+    from mtplx.kernels import moe_rows, moe_shared, qwen4_m4_routed_down, qwen4_m4_routed_glu
+
+    # Every edit applies exactly once to the shipped source (an edit that stops
+    # applying raises, and the stock block serves).
+    glu = moe_rows._edited(qwen4_m4_routed_glu._SOURCE, moe_rows._GLU_EDITS, "routed gate and up")
+    assert "silu_table[as_type<ushort>(gate_value)]" in glu and "metal::exp" not in glu
+    for rows in (2, 3, 5, 6, 7, 8):
+        assert rows % moe_rows._vec_lanes(rows) == 0
+        moe_rows._logits_kernel(rows)
+    for merged in (True, False):
+        moe_rows._down_kernel(merged)
+    assert moe_shared.routed_down_shared_source().count("shared_factor[row]") == 1
+    assert qwen4_m4_routed_down._PARALLEL_RESIDUAL_SOURCE.count("shared_factor[row]") == 1
+
+
+def test_expert_block_gate_tables_are_the_stock_lowerings_at_every_input():
+    from mtplx.kernels import moe_rows
+
+    assert moe_rows._tables_check() is None
+    fused, plain = moe_rows.gate_table(True), moe_rows.gate_table(False)
+    assert fused.shape == plain.shape == (1 << 16,)
+
+
+def test_a_traced_body_is_the_compiled_context():
+    from mtplx.attention_context import attention_phase
+
+    assert launch_cuts.call_context() is None
+    with attention_phase("ar_decode"):
+        assert launch_cuts.call_context() == launch_cuts.EAGER_PLAIN
+        with launch_cuts.traced_body():
+            assert launch_cuts.call_context() == launch_cuts.COMPILED
+    with attention_phase("decode_verify"):
+        assert launch_cuts.call_context() == launch_cuts.EAGER_VERIFY
+    with attention_phase("prefill"):
+        assert launch_cuts.call_context() is None
