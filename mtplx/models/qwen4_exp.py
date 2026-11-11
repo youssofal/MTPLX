@@ -7009,6 +7009,22 @@ class DecoderLayer(nn.Module):
         hidden = _hyper_residual_write(hyper, block_out, inject)
         return hidden
 
+    def replay_state(self, hidden, *, input_ids, ssm_mask, cache) -> None:
+        """The statements of ``__call__`` that write ``cache``, and none after them.
+
+        A commit replays a recurrent layer over the rows it keeps for what
+        that leaves in the layer's cache (``commit_verified_window``). The
+        layer's output is not read there: the second hyper-connection read,
+        the expert block and the residual write were built on the host at
+        every commit and never evaluated. The cache gets the same statements
+        on the same values, so every slot holds the bits ``__call__`` leaves.
+        """
+
+        if "ple" in self:
+            hidden = hidden + self.ple(hidden, input_ids, cache)
+        mixed, _hyper, _inject = self.attn_hyper_connection(hidden)
+        self.linear_attn(mixed, ssm_mask, cache)
+
 
 class Qwen4ExpTextModel(nn.Module):
     def __init__(self, args: TextArgs):
@@ -7538,7 +7554,10 @@ class Qwen4ExpTextModel(nn.Module):
                 ple = layer.ple
                 kept_ids = ids[:, :keep_tokens]
                 ple.ple_embedding.stage(kept_ids, entry, ple.NGRAM_IDX)
-                layer(
+                # Only what the layer leaves in its cache is wanted here: the
+                # statements up to the recurrent block, the same ones on the
+                # same values (``DecoderLayer.replay_state``).
+                layer.replay_state(
                     h_in[:, :keep_tokens],
                     input_ids=kept_ids,
                     ssm_mask=None,
