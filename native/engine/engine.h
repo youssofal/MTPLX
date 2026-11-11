@@ -150,4 +150,10 @@ struct EncoderImps {
 };
 const EncoderImps& original_encoder_imps();
 
+// MLX's two command-buffer limits (operations, and 2^20 elements, a buffer) as
+// they are now; a positive set_ops or set_mb then replaces that one.  False
+// when their place in MLX's device object could not be proven (limits.mm):
+// the current values are still reported and nothing is changed.
+bool command_buffer_limits(int* ops, int* mb, int set_ops, int set_mb);
+
 }  // namespace mtplx_engine

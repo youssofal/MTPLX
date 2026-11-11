@@ -1123,6 +1123,13 @@ def load(
                 routed_glu_enabled=routed_glu_enabled,
             )
             logger.info("[qwen4-M4-stage3] %s", qwen4_m4_stage3_report)
+        # Decode steps on MLX's graph bind whole weight tensors, so MLX's
+        # command-buffer size rule closes a buffer after nearly every launch;
+        # prefill keeps the rule (mtplx/engine/buffer_limits.py).
+        from .engine import buffer_limits as _buffer_limits
+
+        runtime.qwen4_buffer_rule_report = _buffer_limits.enable("qwen4_exp")
+        logger.info("[qwen4-buffer-rule] %s", runtime.qwen4_buffer_rule_report)
     if whole_moe_plan is not None:
         if compiled_target_factory is None:
             from .a3b_whole_moe import A3BWholeMoeConfigError

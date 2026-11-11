@@ -366,6 +366,19 @@ NB_MODULE(_engine, m) {
     }
     return self_check();
   });
+  // MLX's command-buffer limits as (ops, mb, settable).  A positive argument
+  // replaces that limit when their place in MLX's device object was proven
+  // (engine/limits.mm); otherwise nothing changes and settable is False.
+  m.def(
+      "command_buffer_limits",
+      [](int ops, int mb) {
+        int now_ops = 0;
+        int now_mb = 0;
+        const bool settable = command_buffer_limits(&now_ops, &now_mb, ops, mb);
+        return nb::make_tuple(now_ops, now_mb, settable);
+      },
+      "ops"_a = 0,
+      "mb"_a = 0);
   // Fails with a TypeError when this module and mlx.core do not share types.
   m.def("abi_probe", [](const mx::array& a) { return (int64_t)a.size(); }, "a"_a);
   // Makes `target` (an existing array object) be `source`, in place.
