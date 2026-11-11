@@ -782,6 +782,15 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         fused_in = getattr(self, "in_proj_fused", None)
         if fused_in is not None:
             qkv, z, b, a = fused_in(inputs)
+            if S > 1 and getattr(self, "_mtplx_gdn_rows", None):
+                # Launch cut gdn_rows (class A, proved on this layer's own
+                # weights at install): the conv, both gates, the recurrence,
+                # the norm and the output gate of these rows in one launch.
+                from mtplx.kernels import gdn_rows_fused
+
+                served = gdn_rows_fused.forward(self, inputs, qkv, z, a, b, mask, cache)
+                if served is not None:
+                    return served
             z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
         else:
             qkv = self.in_proj_qkv(inputs)

@@ -1,0 +1,935 @@
+"""A GDN layer's verify rows between its two projections, in one launch (launch cut ``gdn_rows``, class A).
+
+At 2 to 6 rows a GDN layer runs six launches between its input projection and
+its output projection, each waiting on the one before:
+
+1. the conv, silu and q/k l2norm rows kernel (``mtplx_gdn_conv_norm_rows``);
+2. the beta sigmoid (a standalone primitive);
+3. the decay chain ``exp(-exp(A_log) * softplus(a + dt_bias))`` (a compiled
+   elementwise kernel of its own);
+4. the delta recurrence (the library's ``gated_delta_step``);
+5. the RMS norm of the recurrence's output;
+6. the sigmoid output gate (a fused elementwise kernel in a compiled step,
+   separate primitives in an eager forward).
+
+Flash-Next has 36 such layers, so a 4-row verify forward spends 216 launches
+here.  This module runs the six as one kernel: one threadgroup per value head.
+The head's 128 conv channels, its q/k head's 256 channels, its two gates, its
+128 x 128 state rows and its 128 outputs all stay inside that threadgroup, so
+no reduction ever crosses one.
+
+EXACTNESS.  Every output bit equals the six-launch chain's, because each part
+repeats its parent's arithmetic in its parent's order:
+
+* conv, silu and l2norm are the rows kernel's own statements: the same 4-tap
+  sum, the same ``simd_sum`` over the same 32 channels a simdgroup, the same
+  four partials added in order;
+* beta is not evaluated: it is read from a table of the standalone sigmoid at
+  every 16-bit input, made by the installed MLX on this GPU;
+* the decay is evaluated with the library's own ``Exp`` and ``LogAddExp``
+  operators (read from the installed MLX headers when the kernel is built; no
+  copy lives in this tree) in the order the compiled chain applies them, and
+  ``install`` compares it with the chain at all 65,536 inputs of every head of
+  every layer it binds;
+* the recurrence is the library kernel's statements with its lane layout (a
+  lane owns four consecutive key columns, a simdgroup one state row), so both
+  ``simd_sum`` calls see the values the library's see;
+* the RMS norm is MLX's single-row norm at 128 values: a lane sums four
+  consecutive squares in order, one ``simd_sum``, IEEE division by the width,
+  precise ``rsqrt``, a cast to the element type before the weight multiply;
+* the output gate is not evaluated either: ``sigmoid(float32(z))`` is read
+  from a table holding the live lowering's result at every 16-bit input (the
+  fused one in a compiled step, the standalone one in an eager forward), and
+  its product with the normed value is one float32 multiply, rounded once.
+
+Nothing here is trusted from argument alone.  The cut's probe compares the
+kernel with the chain on random rows at 2 to 6 rows in both element types;
+``install`` repeats the comparison through each GDN layer itself, with the
+layer's own weights, in each context the layer is then bound for, with the
+capture rows on.  A layer that fails keeps its six launches and is counted.
+
+Scope: the widths the rows kernel serves (2 to 6), batch 1, no mask, no
+boundary capture inside the window, inside a compiled step or the eager verify
+forward.  Text and image turns run the same GDN layers.  One row keeps the
+pack's own one-launch step; 7 rows and more keep the staged chain (their conv
+parent is another lowering).
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Any, Optional
+
+import mlx.core as mx
+
+from mtplx.kernels import launch_cuts
+from mtplx.kernels.launch_cuts import COMPILED, EAGER_VERIFY
+
+CUT = "gdn_rows"
+
+#: Rows the kernel serves: the rows kernel's own range.
+MIN_ROWS = 2
+MAX_ROWS = 6
+
+#: Contexts a layer can be bound for.  The eager one-row forward is not here:
+#: one row is not this kernel's.
+CONTEXTS = (COMPILED, EAGER_VERIFY)
+
+#: Threads per threadgroup (one threadgroup per value head), in the order they
+#: are tried: 16 simdgroups, each owning eight of the head's 128 state rows,
+#: then 8 simdgroups owning sixteen.  Every layout gives the same bits (a
+#: simdgroup always holds one state row at a time); 512 measured fastest on an
+#: M5 Max (ratio 0.57 to the six launches, 256 threads 0.91).
+THREAD_LAYOUTS = (512, 256)
+THREADS = THREAD_LAYOUTS[0]
+
+_SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
+
+_HV, _HK, _HD = 48, 16, 128
+_C, _QK = 10240, 2048
+
+_STATE: dict[str, Any] = {"installed": False, "layers": 0, "bound": 0, "contexts": (), "reasons": {}}
+#: True while a probe evaluates the six-launch chain: nothing is served then.
+_PROBING = [False]
+
+_OPS_HEADERS = {
+    "Exp": "mlx/backend/metal/kernels/unary_ops.h",
+    "LogAddExp": "mlx/backend/metal/kernels/binary_ops.h",
+}
+
+
+@lru_cache(maxsize=1)
+def _library_ops() -> tuple[Optional[str], Optional[str]]:
+    """``(source, None)`` with the installed library's real-valued ``Exp`` and
+    ``LogAddExp`` operators under this module's names, or ``(None, reason)``."""
+
+    from pathlib import Path
+
+    parts = []
+    try:
+        root = Path(mx.__file__).resolve().parent / "include"
+        for name, header in _OPS_HEADERS.items():
+            text = (root / header).read_text()
+            start = text.index(f"struct {name} {{")
+            # The real-valued operator is the struct's first member; the
+            # complex one after it needs headers a custom kernel does not have.
+            end = text.index("complex64_t operator()", start)
+            body = text[start:end].rstrip()
+            if "template <typename T>" not in body or not body.endswith("};"):
+                return None, f"the installed {name} operator is not the template this kernel calls"
+            parts.append(body.replace(f"struct {name} {{", f"struct GdnRows{name} {{", 1) + "\n};\n")
+    except (OSError, ValueError) as exc:
+        return None, f"the installed MLX operator headers are not readable here ({type(exc).__name__}: {exc})"
+    if "metal::precise::exp" not in parts[0] or "log1p(" not in parts[1]:
+        return None, "the installed Exp or LogAddExp operator is not the one this kernel was proven against"
+    return "".join(parts), None
+
+
+#: The decay of one (row, head) exactly as the compiled chain computes it:
+#: ``Exp``, ``Negative``, ``Add`` in the element type, ``LogAddExp`` with zero
+#: in the element type, a cast, ``Multiply``, ``Exp``.
+_DECAY = r"""
+template <typename T>
+inline float gdn_rows_decay(float a_log, T a, T dt_bias) {
+    const float rate = GdnRowsExp()(a_log);
+    const float negative = -rate;
+    const T shifted = a + dt_bias;
+    const T soft = GdnRowsLogAddExp()(shifted, T(0));
+    const float scaled = negative * static_cast<float>(soft);
+    return GdnRowsExp()(scaled);
+}
+"""
+
+_SOURCE = r"""
+    constexpr int C = 10240;                  // conv channels: q | k | v
+    constexpr int QK = 2048;                  // q width == k width
+    constexpr int HD = 128;                   // head width (keys and values)
+    constexpr int HV = 48;                    // value heads
+    constexpr int HV_PER_HK = 3;              // value heads per key head
+    constexpr int NSG = THREADS / 32;         // simdgroups in a threadgroup
+    constexpr float INV_SCALE = 0.08838834764831845f;   // 128^-0.5
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = tid / 32u;
+    const uint lane = tid % 32u;
+    const uint hv = threadgroup_position_in_grid.z;
+    const uint hk = hv / (uint)HV_PER_HK;
+    const bool owner = (hv % (uint)HV_PER_HK) == 0u;   // one writer per q/k channel
+    const size_t XS = (size_t)xnew_strides[0];         // elements between rows
+    const size_t ZS = (size_t)zrow_strides[0];
+    const size_t AS = (size_t)arow_strides[0];
+    const size_t BS = (size_t)brow_strides[0];
+
+    threadgroup float qn[S * HD];
+    threadgroup float kn[S * HD];
+    threadgroup float vn[S * HD];
+    threadgroup float outv[S * HD];
+    threadgroup float part[S * 8];
+    threadgroup float decay[S];
+    threadgroup float beta[S];
+
+    // stream(t): t < 3 is conv state row t, else this forward's row t - 3
+    #define GDN_STREAM(t, g) ((t) < 3 ? (float)state[(t) * C + (g)] : (float)xnew[(size_t)((t) - 3) * XS + (g)])
+
+    // ---- conv + silu over this head's q, k and v channels, every row ----
+    float own[S];
+    for (int s = 0; s < S; ++s) {
+        own[s] = 0.0f;
+    }
+    for (uint i = tid; i < 3u * (uint)HD; i += (uint)THREADS) {
+        uint g;
+        if (i < (uint)HD) {
+            g = hk * (uint)HD + i;
+        } else if (i < 2u * (uint)HD) {
+            g = (uint)QK + hk * (uint)HD + (i - (uint)HD);
+        } else {
+            g = 2u * (uint)QK + hv * (uint)HD + (i - 2u * (uint)HD);
+        }
+        const float w0 = (float)cw[g * 4 + 0];
+        const float w1 = (float)cw[g * 4 + 1];
+        const float w2 = (float)cw[g * 4 + 2];
+        const float w3 = (float)cw[g * 4 + 3];
+        for (int s = 0; s < S; ++s) {
+            const float acc = w0 * GDN_STREAM(s, g) + w1 * GDN_STREAM(s + 1, g)
+                            + w2 * GDN_STREAM(s + 2, g) + w3 * GDN_STREAM(s + 3, g);
+            const float sv = acc / (1.0f + metal::exp(-acc));
+            if (i >= 2u * (uint)HD) {
+                vn[s * HD + (i - 2u * (uint)HD)] = (float)(T)sv;
+                v_out[(size_t)s * (C - 2 * QK) + (g - 2u * (uint)QK)] = (T)sv;
+            } else {
+                own[s] = sv;
+            }
+        }
+        if (i >= 2u * (uint)HD || owner) {
+            state_out[0 * C + g] = (T)GDN_STREAM(S + 0, g);
+            state_out[1 * C + g] = (T)GDN_STREAM(S + 1, g);
+            state_out[2 * C + g] = (T)GDN_STREAM(S + 2, g);
+        }
+    }
+    #undef GDN_STREAM
+    // q/k: simdgroups 0..3 hold the q head, 4..7 the k head, 32 channels each
+    for (int s = 0; s < S; ++s) {
+        const float p = simd_sum(own[s] * own[s]);
+        if (lane == 0u && sg < 8u) {
+            part[s * 8 + sg] = p;
+        }
+    }
+    // the two gates of each row, one thread a row
+    if (tid < (uint)S) {
+        const T a = arow[(size_t)tid * AS + hv];
+        const T b = brow[(size_t)tid * BS + hv];
+        decay[tid] = gdn_rows_decay(A_log[hv], a, dt_bias[hv]);
+        beta[tid] = (float)beta_table[as_type<ushort>(b)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ---- per-head l2norm of q and k ----
+    if (tid < 2u * (uint)HD) {
+        const uint h0 = (sg / 4u) * 4u;
+        for (int s = 0; s < S; ++s) {
+            const float ssum = part[s * 8 + h0] + part[s * 8 + h0 + 1]
+                             + part[s * 8 + h0 + 2] + part[s * 8 + h0 + 3];
+            const float inv = metal::rsqrt(ssum + 1e-6f);
+            const float normed = own[s] * inv;
+            if (tid < (uint)HD) {
+                const T value = (T)(normed * INV_SCALE);
+                qn[s * HD + tid] = (float)value;
+                if (owner) {
+                    q_out[(size_t)s * QK + hk * (uint)HD + tid] = value;
+                }
+            } else {
+                const T value = (T)normed;
+                kn[s * HD + (tid - (uint)HD)] = (float)value;
+                if (owner) {
+                    k_out[(size_t)s * QK + hk * (uint)HD + (tid - (uint)HD)] = value;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ---- delta recurrence: a simdgroup owns state rows sg, sg + NSG, ...;
+    //      a lane owns four consecutive key columns of each ----
+    float kr[S][4];
+    float qr[S][4];
+    for (int t = 0; t < S; ++t) {
+        for (int i = 0; i < 4; ++i) {
+            kr[t][i] = kn[t * HD + 4 * (int)lane + i];
+            qr[t][i] = qn[t * HD + 4 * (int)lane + i];
+        }
+    }
+    for (uint dv = sg; dv < (uint)HD; dv += (uint)NSG) {
+        const size_t srow = ((size_t)hv * HD + dv) * HD + 4u * lane;
+        float st[4];
+        for (int i = 0; i < 4; ++i) {
+            st[i] = static_cast<float>(dstate[srow + i]);
+        }
+        for (int t = 0; t < S; ++t) {
+            const float g_t = decay[t];
+            float kv_mem = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                st[i] = st[i] * g_t;
+                kv_mem += st[i] * kr[t][i];
+            }
+            kv_mem = simd_sum(kv_mem);
+
+            const float delta = (vn[t * HD + dv] - kv_mem) * beta[t];
+
+            float out = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                st[i] = st[i] + kr[t][i] * delta;
+                out += st[i] * qr[t][i];
+            }
+            out = simd_sum(out);
+            if (lane == 0u) {
+                outv[t * HD + dv] = (float)static_cast<T>(out);
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            dstate_out[srow + i] = static_cast<StT>(st[i]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ---- RMS norm of each row's 128 outputs and the sigmoid output gate:
+    //      simdgroup s owns row s ----
+    if (sg < (uint)S) {
+        T values[4];
+        float total = 0.0f;
+        for (uint i = 0; i < 4u; ++i) {
+            const T value = (T)outv[sg * (uint)HD + 4u * lane + i];
+            values[i] = value;
+            const float f = float(value);
+            total += f * f;
+        }
+        const float sum = simd_sum(total);
+        const float inv = metal::precise::rsqrt(
+            metal::precise::divide(sum, float(HD)) + NORM_EPS);
+        for (uint i = 0; i < 4u; ++i) {
+            const uint e = 4u * lane + i;
+            const T unit = static_cast<T>(float(values[i]) * inv);
+            const T normed = norm_w[e] * unit;
+            const T z = zrow[(size_t)sg * ZS + hv * (uint)HD + e];
+            const float gate = gate_table[as_type<ushort>(z)];
+            y[(size_t)sg * (HV * HD) + hv * (uint)HD + e] = (T)(gate * float(normed));
+        }
+    }
+"""
+
+# The decay alone, for the check at every input: one thread per (input, head).
+_DECAY_SOURCE = r"""
+    const uint index = thread_position_in_grid.x;
+    const uint head = thread_position_in_grid.y;
+    out[(size_t)index * HEADS + head] = gdn_rows_decay(A_log[head], values[index], dt_bias[head]);
+"""
+
+
+def _eps_literal(eps: float) -> str:
+    from mtplx.kernels.hc_verify_read import _eps_literal as literal
+
+    return literal(eps)
+
+
+@lru_cache(maxsize=None)
+def _kernel(eps: float, threads: int):
+    ops, why = _library_ops()
+    if ops is None:
+        raise RuntimeError(why)
+    header = (
+        ops
+        + _DECAY
+        + f"constant constexpr float NORM_EPS = {_eps_literal(eps)};\n"
+        + f"constant constexpr int THREADS = {int(threads)};\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_gdn_rows_fused_t{int(threads)}",
+        input_names=[
+            "xnew",
+            "zrow",
+            "arow",
+            "brow",
+            "state",
+            "cw",
+            "A_log",
+            "dt_bias",
+            "dstate",
+            "norm_w",
+            "beta_table",
+            "gate_table",
+        ],
+        output_names=["y", "state_out", "dstate_out", "q_out", "k_out", "v_out"],
+        header=header,
+        source=_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=1)
+def _decay_kernel():
+    ops, why = _library_ops()
+    if ops is None:
+        raise RuntimeError(why)
+    return mx.fast.metal_kernel(
+        name="mtplx_gdn_rows_decay",
+        input_names=["A_log", "values", "dt_bias"],
+        output_names=["out"],
+        header=ops + _DECAY,
+        source=_DECAY_SOURCE,
+    )
+
+
+@lru_cache(maxsize=1)
+def serving_threads() -> int:
+    """The first layout of ``THREAD_LAYOUTS`` this GPU dispatches (0 when none does)."""
+
+    dtype = mx.bfloat16
+    for threads in THREAD_LAYOUTS:
+        try:
+            outs = rows_step(
+                mx.zeros((MIN_ROWS, _C), dtype=dtype),
+                mx.zeros((MIN_ROWS, _HV * _HD), dtype=dtype),
+                mx.zeros((MIN_ROWS, _HV), dtype=dtype),
+                mx.zeros((MIN_ROWS, _HV), dtype=dtype),
+                mx.zeros((3, _C), dtype=dtype),
+                mx.zeros((_C, 4), dtype=dtype),
+                mx.zeros((_HV,), dtype=mx.float32),
+                mx.zeros((_HV,), dtype=dtype),
+                mx.zeros((_HV, _HD, _HD), dtype=mx.float32),
+                mx.ones((_HD,), dtype=dtype),
+                eps=1e-6,
+                context=EAGER_VERIFY,
+                threads=threads,
+            )
+            mx.eval(*outs)
+            return threads
+        except Exception:  # noqa: BLE001 - a GPU that refuses this threadgroup tries the next layout
+            continue
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Tables
+# ---------------------------------------------------------------------------
+
+
+def _all_inputs(dtype) -> mx.array:
+    return mx.view(mx.arange(1 << 16, dtype=mx.uint32).astype(mx.uint16), dtype)
+
+
+def _gate_times(gate: mx.array, value: mx.array) -> mx.array:
+    # The output gate's float32 half: SigmoidRMSNormGated before its last cast.
+    return mx.sigmoid(gate.astype(mx.float32)) * value.astype(mx.float32)
+
+
+@lru_cache(maxsize=4)
+def beta_table(dtype) -> mx.array:
+    """The standalone sigmoid at every 16-bit input of ``dtype`` (what beta takes)."""
+
+    table = mx.sigmoid(_all_inputs(dtype))
+    mx.eval(table)
+    return table
+
+
+@lru_cache(maxsize=8)
+def gate_table(dtype, context: str) -> mx.array:
+    """``sigmoid(float32(z))`` at every 16-bit ``z``, as ``context`` lowers it.
+
+    In a compiled step the gate fuses with its casts and its product (the
+    table is made by ``mx.compile`` itself, the product by one being exact);
+    an eager forward runs the standalone float32 sigmoid.  Built outside any
+    trace.
+    """
+
+    values = _all_inputs(dtype)
+    if context == COMPILED:
+        table = mx.compile(_gate_times)(values, mx.ones((1 << 16,), dtype=dtype))
+    else:
+        table = mx.sigmoid(values.astype(mx.float32))
+    mx.eval(table)
+    return table
+
+
+# ---------------------------------------------------------------------------
+# The launch
+# ---------------------------------------------------------------------------
+
+
+def rows_step(
+    qkv_rows: mx.array,
+    z_rows: mx.array,
+    a_rows: mx.array,
+    b_rows: mx.array,
+    conv_state: mx.array,
+    conv_w: mx.array,
+    A_log: mx.array,
+    dt_bias: mx.array,
+    delta_state: mx.array,
+    norm_w: mx.array,
+    *,
+    eps: float,
+    context: str,
+    threads: Optional[int] = None,
+):
+    """One launch for ``S`` rows of a GDN layer.
+
+    ``qkv_rows [S, 10240]``, ``z_rows [S, 6144]``, ``a_rows`` and ``b_rows
+    [S, 48]`` as the input projection wrote them (contiguous, or column slices
+    of one wider array: any row stride); ``conv_state [3, 10240]``; ``conv_w
+    [10240, 4]``; ``delta_state [48, 128, 128]`` float32.  Returns ``(y [S,
+    6144], conv state [3, 10240], delta state [48, 128, 128], q [S, 2048], k
+    [S, 2048], v [S, 6144])``.
+    """
+
+    rows = int(qkv_rows.shape[0])
+    dtype = qkv_rows.dtype
+    if threads is None:
+        threads = serving_threads()
+    kernel = _kernel(float(eps), int(threads))
+    return kernel(
+        inputs=[
+            qkv_rows,
+            z_rows,
+            a_rows,
+            b_rows,
+            mx.contiguous(conv_state.reshape(-1)),
+            mx.contiguous(conv_w.reshape(-1)),
+            A_log,
+            dt_bias,
+            mx.contiguous(delta_state.reshape(-1)),
+            norm_w,
+            beta_table(dtype),
+            gate_table(dtype, context),
+        ],
+        template=[("T", dtype), ("StT", delta_state.dtype), ("S", rows)],
+        grid=(int(threads), 1, _HV),
+        threadgroup=(int(threads), 1, 1),
+        output_shapes=[(rows, _HV * _HD), (3, _C), (_HV, _HD, _HD), (rows, _QK), (rows, _QK), (rows, _HV * _HD)],
+        output_dtypes=[dtype, dtype, delta_state.dtype, dtype, dtype, dtype],
+    )
+
+
+def stock_rows(qkv_rows, z_rows, a_rows, b_rows, conv_state, conv_w, A_log, dt_bias, delta_state, norm, *, in_place=True):
+    """The six-launch chain on the same inputs: the calls the layer makes, in its order."""
+
+    from mlx_lm.models.gated_delta import gated_delta_update
+
+    from mtplx.kernels import gdn_conv_norm
+
+    rows = int(qkv_rows.shape[0])
+    q, k, v, new_conv = gdn_conv_norm.fused_gdn_conv_norm_rows(
+        qkv_rows, conv_state.reshape(3, _C), conv_w, in_place=in_place
+    )
+    out, state = gated_delta_update(
+        q.reshape(1, rows, _HK, _HD),
+        k.reshape(1, rows, _HK, _HD),
+        v.reshape(1, rows, _HV, _HD),
+        a_rows.reshape(1, rows, _HV),
+        b_rows.reshape(1, rows, _HV),
+        A_log,
+        dt_bias,
+        delta_state.reshape(1, _HV, _HD, _HD),
+        None,
+        use_kernel=True,
+    )
+    y = norm(out, z_rows.reshape(1, rows, _HV, _HD))
+    return y.reshape(rows, _HV * _HD), new_conv, state.reshape(_HV, _HD, _HD), q, k, v
+
+
+# ---------------------------------------------------------------------------
+# Proofs
+# ---------------------------------------------------------------------------
+
+
+def decay_check(A_log: mx.array, dt_bias: mx.array) -> Optional[str]:
+    """The kernel's decay against the compiled chain at every 16-bit input of every head."""
+
+    from mlx_lm.models.gated_delta import compute_g
+
+    dtype = dt_bias.dtype
+    heads = int(A_log.shape[0])
+    values = _all_inputs(dtype)
+    got = _decay_kernel()(
+        inputs=[A_log, values, dt_bias],
+        template=[("T", dtype), ("HEADS", heads)],
+        grid=(1 << 16, heads, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1 << 16, heads)],
+        output_dtypes=[mx.float32],
+    )[0]
+    want = compute_g(A_log, mx.broadcast_to(values[:, None], (1 << 16, heads)), dt_bias)
+    finite = mx.abs(values.astype(mx.float32)) < float("inf")
+    same = mx.logical_or(mx.logical_not(finite)[:, None], mx.view(want, mx.uint32) == mx.view(got, mx.uint32))
+    if not bool(mx.all(same).item()):
+        return "the decay differs from the compiled chain at some input"
+    return None
+
+
+def _sweep(count: int, dtype, start: int) -> mx.array:
+    """``count`` element-type values walking every finite 16-bit pattern from ``start``."""
+
+    # 40503 is odd: 65,536 consecutive positions visit every pattern once.
+    bits = ((mx.arange(count, dtype=mx.uint32) + int(start) % (1 << 16)) * 40503) % (1 << 16)
+    values = mx.view(bits.astype(mx.uint16), dtype)
+    finite = mx.abs(values.astype(mx.float32)) < float("inf")
+    return mx.where(finite, values, mx.zeros_like(values))
+
+
+def _beta_edges(dtype) -> mx.array:
+    """Inputs at which the fused and the standalone sigmoid differ (beta must take the standalone one)."""
+
+    from mtplx.kernels.hc_verify_read import sigmoid_table
+
+    table = sigmoid_table(dtype)
+    differs = mx.view(table[: 1 << 16], mx.uint16) != mx.view(table[1 << 16 :], mx.uint16)
+    index = [i for i, flag in enumerate(differs.tolist()) if flag][:32]
+    if not index:
+        return mx.zeros((0,), dtype=dtype)
+    return mx.view(mx.array(index, dtype=mx.uint32).astype(mx.uint16), dtype)
+
+
+def _in_context(context: str, fn, *args):
+    """``fn(*args)`` evaluated the way ``context`` lowers it."""
+
+    from mtplx.attention_context import attention_phase
+
+    if context == COMPILED:
+
+        def body(*inner):
+            with launch_cuts.traced_body():
+                return fn(*inner)
+
+        out = mx.compile(body)(*args)
+    else:
+        with attention_phase("decode_verify"):
+            out = fn(*args)
+    mx.eval(out)
+    return out
+
+
+def _random_case(rows: int, dtype, seed: int, sweep_at: int):
+    """Rows as the fused input projection writes them (one wide array, sliced) and a live state."""
+
+    keys = mx.random.split(mx.random.key(seed), 8)
+    wide = (mx.random.normal((rows, 16480), key=keys[0]) * 1.7).astype(dtype)
+    z = _sweep(rows * _HV * _HD, dtype, sweep_at).reshape(rows, _HV * _HD)
+    b = (mx.random.normal((rows * _HV,), key=keys[1]) * 3.0).astype(dtype)
+    edges = _beta_edges(dtype)
+    if int(edges.size):
+        b = mx.concatenate([edges, b])[: rows * _HV]
+    a = (mx.random.normal((rows, _HV), key=keys[2]) * 2.0).astype(dtype)
+    wide = mx.concatenate([wide[:, :_C], z, b.reshape(rows, _HV), a], axis=1)
+    conv_state = mx.random.normal((3, _C), key=keys[3]).astype(dtype)
+    conv_w = (mx.random.normal((_C, 4), key=keys[4]) * 0.5).astype(dtype)
+    A_log = mx.random.normal((_HV,), key=keys[5]).astype(mx.float32)
+    dt_bias = mx.random.normal((_HV,), key=keys[6]).astype(dtype)
+    delta = mx.random.normal((_HV, _HD, _HD), key=keys[7]) * 0.3
+    mx.eval(wide, conv_state, conv_w, A_log, dt_bias, delta)
+    return wide, conv_state, conv_w, A_log, dt_bias, delta
+
+
+def _split(wide: mx.array):
+    """``(qkv, z, a, b)`` column slices of a fused projection's rows (laid out qkv | z | b | a)."""
+
+    z_end = _C + _HV * _HD
+    return wide[:, :_C], wide[:, _C:z_end], wide[:, z_end + _HV :], wide[:, z_end : z_end + _HV]
+
+
+def _build_tables(dtype) -> None:
+    """Make every table of ``dtype`` now, outside any trace."""
+
+    beta_table(dtype)
+    for context in CONTEXTS:
+        gate_table(dtype, context)
+
+
+_NAMES = ("output", "conv state", "delta state", "q rows", "k rows", "v rows")
+
+
+def _first_difference(want, got) -> Optional[str]:
+    for name, left, right in zip(_NAMES, want, got):
+        if not launch_cuts.bits_equal(left.reshape(right.shape), right):
+            return name
+    return None
+
+
+def _probe() -> Optional[str]:
+    """None when the kernel equals the six-launch chain bit for bit here, in both contexts."""
+
+    from mtplx.kernels import gdn_conv_norm
+    from mtplx.models.qwen4_exp import SigmoidRMSNormGated
+
+    _ops, why = _library_ops()
+    if why is not None:
+        return why
+    if not gdn_conv_norm.device_supports_gdn_conv_norm_rows():
+        return "the rows kernel this cut folds is off on this GPU"
+    for dtype in _SUPPORTED_DTYPES:
+        _build_tables(dtype)
+    if not serving_threads():
+        return "this GPU dispatches none of the kernel's threadgroup layouts"
+    for dtype in _SUPPORTED_DTYPES:
+        norm = SigmoidRMSNormGated(_HD)
+        norm.weight = (1.0 + 0.2 * mx.random.normal((_HD,), key=mx.random.key(11))).astype(dtype)
+        sweep_at = 0
+        for context in CONTEXTS:
+            for rows in range(MIN_ROWS, MAX_ROWS + 1):
+                wide, conv_state, conv_w, A_log, dt_bias, delta = _random_case(
+                    rows, dtype, 7919 * rows + (0 if dtype == mx.bfloat16 else 1), sweep_at
+                )
+                sweep_at += rows * _HV * _HD
+                if rows == MIN_ROWS and context == COMPILED:
+                    why = decay_check(A_log, dt_bias)
+                    if why is not None:
+                        return f"{why} ({dtype})"
+                # The rows are sliced inside the function, as the layer slices
+                # its projection: the kernel reads column slices in place.
+                def chain(wide_in, conv_in, delta_in):
+                    return stock_rows(*_split(wide_in), conv_in, conv_w, A_log, dt_bias, delta_in, norm)
+
+                def fused(wide_in, conv_in, delta_in):
+                    return rows_step(
+                        *_split(wide_in), conv_in, conv_w, A_log, dt_bias, delta_in, norm.weight,
+                        eps=float(norm.eps), context=context,
+                    )
+
+                _PROBING[0] = True
+                try:
+                    want = _in_context(context, chain, wide, conv_state, delta)
+                finally:
+                    _PROBING[0] = False
+                got = _in_context(context, fused, wide, conv_state, delta)
+                which = _first_difference(want, got)
+                if which is not None:
+                    return f"{which} differs from the six-launch chain at {rows} rows, {dtype}, {context}"
+    return None
+
+
+launch_cuts.register(
+    CUT,
+    "A",
+    "a GDN layer's verify rows between its projections in one launch (five fewer per GDN layer per forward)",
+    _probe,
+)
+
+
+# ---------------------------------------------------------------------------
+# The layer
+# ---------------------------------------------------------------------------
+
+
+class _Cache:
+    """The two states a GDN layer keeps, for a probe."""
+
+    lengths = None
+
+    def __init__(self, conv, delta):
+        self._slots = [conv, delta]
+
+    def __getitem__(self, index):
+        return self._slots[index]
+
+    def __setitem__(self, index, value):
+        self._slots[index] = value
+
+    def advance(self, rows):
+        return None
+
+
+def _static_reason(module: Any) -> Optional[str]:
+    """Why this layer's shapes or element types are not the kernel's, or None."""
+
+    from mtplx.models.qwen4_exp import SigmoidRMSNormGated
+
+    if getattr(module, "in_proj_fused", None) is None:
+        return "the layer has no fused input projection"
+    if not isinstance(module.norm, SigmoidRMSNormGated):
+        return "the layer's norm is not the sigmoid-gated RMS norm"
+    if (module.num_v_heads, module.num_k_heads, module.head_v_dim, module.head_k_dim) != (_HV, _HK, _HD, _HD):
+        return "the layer's head geometry is not 48 x 128 values on 16 x 128 keys"
+    if module.conv_dim != _C or module.key_dim != _QK or module.conv_kernel_size != 4:
+        return "the layer's conv geometry is not 10,240 channels with 4 taps"
+    if getattr(module.conv1d, "bias", None) is not None:
+        return "the layer's conv has a bias"
+    dtype = module.conv1d.weight.dtype
+    if dtype not in _SUPPORTED_DTYPES:
+        return f"element type {dtype} is not served"
+    if module.A_log.dtype != mx.float32 or module.dt_bias.dtype != dtype or module.norm.weight.dtype != dtype:
+        return "the layer's gate or norm parameters are not in the proven element types"
+    if tuple(module.A_log.shape) != (_HV,) or tuple(module.dt_bias.shape) != (_HV,):
+        return "the layer's gate parameters are not one per value head"
+    return None
+
+
+def _layer_case(module: Any, rows: int, context: str, seed: int) -> Optional[str]:
+    """The layer itself with the cut against the layer without it, capture rows on."""
+
+    from mtplx.models.qwen4_exp import verify_capture_scope
+
+    dtype = module.conv1d.weight.dtype
+    keys = mx.random.split(mx.random.key(seed), 3)
+    x = (mx.random.normal((1, rows, int(module.hidden_size)), key=keys[0]) * 0.5).astype(dtype)
+    conv = mx.random.normal((1, 3, _C), key=keys[1]).astype(dtype)
+    delta = mx.random.normal((1, _HV, _HD, _HD), key=keys[2]) * 0.3
+    mx.eval(x, conv, delta)
+
+    def run(x_in, conv_in, delta_in):
+        cache = _Cache(conv_in, delta_in)
+        with verify_capture_scope():
+            out = module(x_in, cache=cache)
+        _qkv, q, k, v, _a, _b = cache._mtplx_verify_rows
+        return out, cache[0], cache[1], q, k, v
+
+    _PROBING[0] = True
+    try:
+        want = _in_context(context, run, x, conv, delta)
+    finally:
+        _PROBING[0] = False
+    before = launch_cuts.report()[CUT]["engaged"]
+    got = _in_context(context, run, x, conv, delta)
+    if launch_cuts.report()[CUT]["engaged"] == before:
+        return "the layer did not take the fused launch"
+    which = _first_difference(want, got)
+    if which is not None:
+        return f"{which} differs from the layer's six-launch chain at {rows} rows ({context})"
+    return None
+
+
+def _gdn_modules(model: Any) -> list[Any]:
+    from mtplx.models.qwen4_exp import GatedDeltaNet
+
+    return [module for _name, module in model.named_modules() if isinstance(module, GatedDeltaNet)]
+
+
+def install(model: Any) -> dict:
+    """Bind every GDN layer whose own weights give the chain's bits, context by context."""
+
+    report: dict[str, Any] = {"installed": False, "layers": 0, "bound": 0, "contexts": (), "reasons": {}}
+    _STATE.update(report)
+    if not launch_cuts.serves(CUT):
+        return report
+    reasons: dict[str, int] = {}
+    modules = _gdn_modules(model)
+    bound = 0
+    contexts: set[str] = set()
+    for index, module in enumerate(modules):
+        module._mtplx_gdn_rows = None
+        why = _static_reason(module)
+        if why is None:
+            _build_tables(module.conv1d.weight.dtype)
+            why = decay_check(module.A_log, module.dt_bias)
+        served = []
+        if why is None:
+            for context in CONTEXTS:
+                module._mtplx_gdn_rows = frozenset({context})
+                try:
+                    failed = _layer_case(module, 4, context, 6151 + 31 * index)
+                except Exception as exc:  # noqa: BLE001 - a layer that cannot be proven keeps its chain
+                    failed = f"probe raised {type(exc).__name__}: {exc}"
+                if failed is None:
+                    served.append(context)
+                else:
+                    reasons[failed] = reasons.get(failed, 0) + 1
+        else:
+            reasons[why] = reasons.get(why, 0) + 1
+        module._mtplx_gdn_rows = frozenset(served) if served else None
+        if served:
+            bound += 1
+            contexts.update(served)
+    report.update(
+        installed=bound > 0,
+        layers=len(modules),
+        bound=bound,
+        contexts=tuple(sorted(contexts)),
+        reasons=reasons,
+    )
+    _STATE.update(report)
+    for why, count in reasons.items():
+        launch_cuts.declined(CUT, f"install: {why}")
+        print(f"[mtplx] launch cut {CUT}: {count} GDN layer(s) keep six launches: {why}", flush=True)
+    if bound:
+        print(
+            f"[mtplx] launch cut {CUT}: {bound} of {len(modules)} GDN layers bound "
+            f"({', '.join(sorted(contexts))}), rows {MIN_ROWS} to {MAX_ROWS}",
+            flush=True,
+        )
+    return report
+
+
+def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.array, b: mx.array, mask, cache):
+    """The layer's output through the one launch, or None when the chain must serve.
+
+    Called by ``GatedDeltaNet.__call__`` right after its input projection, for
+    a layer ``install`` bound.  Leaves the cache exactly as the chain does.
+    """
+
+    bound = getattr(module, "_mtplx_gdn_rows", None)
+    if not bound or _PROBING[0]:
+        return None
+    B, S, _ = inputs.shape
+    if S < MIN_ROWS or S > MAX_ROWS:
+        return None
+    context = launch_cuts.call_context()
+    if context not in bound:
+        return None
+    if not launch_cuts.serves(CUT):
+        return None
+    if not module._fused_conv_norm_rows_applies(B, S, mask, cache):
+        launch_cuts.declined(CUT, "the rows kernel does not serve this call")
+        return None
+    from mtplx.models import qwen4_exp as family
+
+    if family._boundary_capture_offsets(S, B, cache, mask):
+        launch_cuts.declined(CUT, "a boundary capture inside the window")
+        return None
+    dtype = module.conv1d.weight.dtype
+    if any(t.dtype != dtype for t in (qkv, z, a, b)):
+        launch_cuts.declined(CUT, "rows in another element type")
+        return None
+    delta = cache[1]
+    if delta is None:
+        delta = mx.zeros((B, _HV, _HD, _HD), dtype=mx.float32)
+    elif delta.dtype != mx.float32:
+        launch_cuts.declined(CUT, "the delta state is not float32")
+        return None
+    conv_state = cache[0]
+    if conv_state is None:
+        conv_state = mx.zeros((B, 3, _C), dtype=dtype)
+
+    y, new_conv, new_delta, q, k, v = rows_step(
+        qkv.squeeze(0),
+        z.squeeze(0),
+        a.squeeze(0),
+        b.squeeze(0),
+        conv_state,
+        module.conv1d.weight,
+        module.A_log,
+        module.dt_bias,
+        delta,
+        module.norm.weight,
+        eps=float(module.norm.eps),
+        context=context,
+    )
+    launch_cuts.engaged(CUT)
+    cache[0] = new_conv.reshape(B, 3, _C)
+    if family._VERIFY_CAPTURE.get():
+        cache._mtplx_verify_rows = (
+            qkv,
+            q.reshape(B, S, _HK, _HD),
+            k.reshape(B, S, _HK, _HD),
+            v.reshape(B, S, _HV, _HD),
+            a,
+            b,
+        )
+    cache[1] = new_delta.reshape(B, _HV, _HD, _HD)
+    cache.advance(S)
+    return family._linear(module.out_proj, y.reshape(B, S, -1))
+
+
+def engagement() -> dict:
+    return dict(_STATE)
+
+
+def reset_for_tests() -> None:
+    _STATE.update(installed=False, layers=0, bound=0, contexts=(), reasons={})
+    beta_table.cache_clear()
+    gate_table.cache_clear()
