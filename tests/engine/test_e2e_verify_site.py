@@ -253,7 +253,11 @@ def test_a_short_answer_never_pays_and_then_rides_a_long_ones_program(pack, monk
     assert report["programs_built"] == 1 and report["programs_refused"] == {}
     assert report["fallback"]["request_start"] >= 8 and report["native"] >= 5
     assert set(report["fallback"]) == {"request_start", "recording", "sealing", "verifying"}
-    assert report["fallback"]["recording"] == 2
+    # Two recordings make a program. When the first carries a launch the
+    # second does not (seen on the real pack: 1,182 launches, then 1,181), the
+    # site keeps the shorter and records once more, and counts that.
+    rechecks = report.get("rechecks", 0)
+    assert rechecks <= 1 and report["fallback"]["recording"] == 2 + rechecks
 
     # The bucket's program is live now: a short answer is native from its first round.
     again = generate(pack, rt, monkeypatch)
