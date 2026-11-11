@@ -627,19 +627,28 @@ def test_drain_order_between_mlx_queue_and_ours():
     big = _rand(99, (2048, 2048)) * 0.02
     mx.eval(big)
 
-    def slow_input():
-        h = big
+    def slow_input(scale: float):
+        # A chain of its own for every attempt. MLX hands a new array a buffer
+        # an earlier one gave back, with that array's values still in it: with
+        # one chain for all attempts, a read made too early found the last
+        # attempt's finished values, the right ones, whenever this test was
+        # the first of its process to use a buffer of that size.
+        base = big * scale
+        h = base
         for _ in range(60):
-            h = mx.tanh(h @ big)
+            h = mx.tanh(h @ base)
         return h[:4, :64] + 0.0
 
-    # The value the chain converges to, computed the ordinary way.
-    reference = slow_input()
-    mx.eval(reference)
-    expected = bits(reference * 2.0 + 1.0)
+    # The values the chains converge to, computed the ordinary way, and kept
+    # to the end so that no later array is handed one of their buffers.
+    scales = (1.0, 1.03, 1.06, 1.09)
+    references = {scale: slow_input(scale) for scale in scales}
+    mx.eval(*references.values())
+    expected = {scale: bits(reference * 2.0 + 1.0) for scale, reference in references.items()}
+    assert len(set(expected.values())) == len(scales)
 
-    def attempt(skip_drain: bool) -> bytes:
-        pending = slow_input()
+    def attempt(scale: float, skip_drain: bool) -> bytes:
+        pending = slow_input(scale)
         mx.async_eval(pending)  # committed to MLX's queue, not finished
         reason, outputs = engine._native.run(
             program.native, [pending], False, False, skip_drain, 0, 1
@@ -649,20 +658,23 @@ def test_drain_order_between_mlx_queue_and_ours():
         mx.eval(pending)
         return got
 
-    assert attempt(skip_drain=False) == expected
-    assert attempt(skip_drain=True) != expected, "the replay did not need the drain: test too weak"
-    assert attempt(skip_drain=False) == expected
+    assert attempt(1.0, skip_drain=False) == expected[1.0]
+    assert attempt(1.03, skip_drain=True) != expected[1.03], (
+        "the replay did not need the drain: test too weak"
+    )
+    assert attempt(1.06, skip_drain=False) == expected[1.06]
 
     # A program that writes into its input, given an input MLX is still
     # computing: the run waits for it, then for MLX to let go of it, and
     # replays in place.
     writer, _trace, _ir = record(engine, fn, lambda s: [_rand(s, (4, 64))], name="drain_writer")
     assert writer.clobbered_inputs == [0]
-    pending = [slow_input()]
+    pending = [slow_input(1.09)]
     mx.async_eval(*pending)
     outputs, reason = engine.try_run(writer, pending, extra_refs=0)
     assert reason == "", reason
-    assert bits(outputs[0]) == expected
+    assert bits(outputs[0]) == expected[1.09]
+    del references
 
 
 def test_signature_does_not_depend_on_which_buffer_becomes_an_output():
