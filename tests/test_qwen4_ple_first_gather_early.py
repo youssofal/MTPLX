@@ -187,6 +187,52 @@ def test_touch_rows_is_a_no_op_on_an_empty_set(tmp_path):
         os.close(fd)
 
 
+def _expected_runs(memmap, rows):
+    stride = int(memmap.strides[0])
+    base = int(memmap.ctypes.data)
+    pages = set()
+    for row in rows:
+        first = base + int(row) * stride
+        pages.update(range(first // row_gather.PAGE_SIZE, (first + stride - 1) // row_gather.PAGE_SIZE + 1))
+    ordered = sorted(pages)
+    return 1 + sum(1 for a, b in zip(ordered, ordered[1:]) if b - a > 1)
+
+
+def test_advise_rows_asks_for_each_run_of_pages_once(tmp_path):
+    maps, _meta, fds = _build_table(tmp_path)
+    rows = np.random.default_rng(5).integers(0, _TABLE_ROWS, size=300, dtype=np.int64)
+    asked = row_gather.advise_rows(list(maps.values()), rows)
+    assert asked == sum(_expected_runs(m, np.unique(rows)) for m in maps.values())
+    # Every row of a map is one run of pages; an empty set asks for nothing.
+    everything = np.arange(_TABLE_ROWS, dtype=np.int64)
+    assert row_gather.advise_rows([maps["weight"]], everything) == 1
+    assert row_gather.advise_rows(list(maps.values()), np.array([], dtype=np.int64)) == 0
+    # Asking changes no byte and leaves the rows readable as before.
+    path, fraction = row_gather.warm_decision(list(maps.values()), np.unique(rows))
+    assert (path, fraction) == ("vectorized", pytest.approx(1.0))
+    for fd in fds.values():
+        os.close(fd)
+
+
+def test_advise_rows_says_so_when_it_cannot_ask(tmp_path, monkeypatch):
+    maps, _meta, fds = _build_table(tmp_path)
+    rows = np.arange(0, 64, dtype=np.int64)
+    # Not a plain two-dimensional mapping.
+    assert row_gather.advise_rows([np.zeros(8, dtype=np.uint8)], rows) is None
+    assert row_gather.advise_rows([object()], rows) is None
+    # The kernel refuses.
+    libc = row_gather._Libc.get()
+    assert libc is not None
+    monkeypatch.setattr(libc.lib, "madvise", lambda *args: -1)
+    assert row_gather.advise_rows(list(maps.values()), rows) is None
+    monkeypatch.undo()
+    # No libc at all.
+    monkeypatch.setattr(row_gather._Libc, "get", classmethod(lambda cls: None))
+    assert row_gather.advise_rows(list(maps.values()), rows) is None
+    for fd in fds.values():
+        os.close(fd)
+
+
 # --------------------------------------------------------------------------
 # (a) the head start: adoption, and the single-chunk lane
 # --------------------------------------------------------------------------
