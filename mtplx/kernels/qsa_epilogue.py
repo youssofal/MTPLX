@@ -132,11 +132,14 @@ def gate_table(dtype) -> mx.array:
     return table
 
 
-def gated_output(chunks: Sequence[mx.array], gate: mx.array) -> mx.array:
+def gated_output(chunks: Sequence[mx.array], gate: mx.array, table: Optional[mx.array] = None) -> mx.array:
     """``[1, rows, heads * dim]``: the chunks in head order, gated.
 
     ``chunks[i]`` is ``[1, heads_i, rows, dim]`` (an SDPA output); ``gate`` is
-    ``[1, rows, heads, dim]``, contiguous or a strided view.
+    ``[1, rows, heads, dim]``, contiguous or a strided view.  ``table`` is the
+    sigmoid the stock chain of this call evaluates, at every 16-bit input: the
+    verify lowering's when not given, ``plain_table`` for a call outside a
+    verify forward.
     """
 
     rows, heads, dim = int(gate.shape[1]), int(gate.shape[2]), int(gate.shape[3])
@@ -145,7 +148,7 @@ def gated_output(chunks: Sequence[mx.array], gate: mx.array) -> mx.array:
     kernel = _kernel(plan, rows, heads, dim, dtype)
     total = rows * heads * dim
     (out,) = kernel(
-        inputs=[gate, gate_table(dtype), *[mx.contiguous(chunk) for chunk in chunks]],
+        inputs=[gate, gate_table(dtype) if table is None else table, *[mx.contiguous(chunk) for chunk in chunks]],
         template=[("T", dtype)],
         grid=(total, 1, 1),
         threadgroup=(min(_THREADS, total), 1, 1),
@@ -249,4 +252,102 @@ launch_cuts.register(
     "A",
     "attention output: chunk concatenation, transpose, gate reshape and gate multiply in one launch",
     _probe,
+)
+
+
+# ---------------------------------------------------------------------------
+# One row outside a verify forward (launch cut ``qsa_epilogue_row``, class A)
+# ---------------------------------------------------------------------------
+#
+# A one-row attention call that is not part of a verify forward (a draft step,
+# the eager one-row decode forward) runs the same chain eagerly: the gate's
+# reshape (a copy: the gate is a strided half of the projection's rows), the
+# output's transpose and reshape (a copy), the standalone sigmoid and the
+# multiply.  Four launches, in every draft step.  The kernel above does it in
+# one when it reads the standalone sigmoid from a table of its own: the eager
+# chain rounds the sigmoid to the element type and then the product once,
+# which is what the kernel does with any table.
+
+ROW_CUT = "qsa_epilogue_row"
+
+
+@lru_cache(maxsize=4)
+def plain_table(dtype) -> mx.array:
+    """The standalone sigmoid at every 16-bit input: ``attention_gate``'s
+    lowering outside a verify forward, evaluated eagerly.  Made outside any
+    trace (the probe makes it where the model is installed)."""
+
+    values = mx.view(mx.arange(1 << 16, dtype=mx.uint32).astype(mx.uint16), dtype)
+    table = mx.sigmoid(values)
+    mx.eval(table)
+    return table
+
+
+def stock_chain_plain(chunks: Sequence[mx.array], gate: mx.array) -> mx.array:
+    """The eager chain outside a verify forward, spelled as the model spells it."""
+
+    from mtplx.attention_context import attention_phase
+    from mtplx.attention_math import attention_gate
+
+    out = mx.concatenate(list(chunks), axis=1) if len(chunks) > 1 else chunks[0]
+    rows = int(gate.shape[1])
+    out = out.transpose(0, 2, 1, 3).reshape(1, rows, -1)
+    with attention_phase("unknown"):
+        return attention_gate(out, gate.reshape(1, rows, -1))
+
+
+def serves_row(chunks: Sequence[mx.array], gate: mx.array) -> Optional[str]:
+    """None when a one-row call outside a verify forward can take the cut."""
+
+    why = serves(chunks, gate)
+    if why is None and int(gate.shape[1]) != 1:
+        return "rows"
+    return why
+
+
+@lru_cache(maxsize=64)
+def _row_probe() -> Optional[str]:
+    """The plain table at every input, then the kernel against the eager chain at one row."""
+
+    heads, dim = 24, 256
+    for dtype in _SUPPORTED:
+        n = 1 << 16
+        values = mx.view(mx.arange(n, dtype=mx.uint32).astype(mx.uint16), dtype)
+        table = plain_table(dtype)
+        # The eager product with a second operand that is not one: it must
+        # round the way the kernel's single rounding does.
+        other = mx.view(((mx.arange(n, dtype=mx.uint32) * 40503) % n).astype(mx.uint16), dtype)
+        want = other * mx.sigmoid(values)
+        got = (other.astype(mx.float32) * table.astype(mx.float32)).astype(dtype)
+        finite = mx.logical_and(
+            mx.abs(values.astype(mx.float32)) < float("inf"),
+            mx.abs(other.astype(mx.float32)) < float("inf"),
+        )
+        nan = mx.logical_or(mx.isnan(values.astype(mx.float32)), mx.isnan(other.astype(mx.float32)))
+        same = mx.view(want, mx.uint16) == mx.view(got, mx.uint16)
+        ok = mx.all(mx.logical_or(mx.logical_or(mx.logical_not(finite), nan), same))
+        mx.eval(ok)
+        if not bool(ok.item()):
+            return f"the eager gate no longer matches its table ({dtype})"
+        for case, (out_scale, gate_scale) in enumerate(((2.0, 4.0), (0.01, 0.5), (60.0, 12.0))):
+            keys = mx.random.split(mx.random.key(4409 + case), 2)
+            chunks = [(mx.random.normal((1, heads, 1, dim), key=keys[0]) * out_scale).astype(dtype)]
+            wide = (mx.random.normal((1, 1, heads, 2 * dim), key=keys[1]) * gate_scale).astype(dtype)
+            gate = wide[..., dim:]
+            why = serves_row(chunks, gate)
+            if why is not None:
+                return f"one row is not served: {why}"
+            want = stock_chain_plain(chunks, gate)
+            got = gated_output(chunks, gate, table)
+            mx.eval(want, got)
+            if not launch_cuts.bits_equal(want, got):
+                return f"output differs from the eager chain at one row, {dtype}"
+    return None
+
+
+launch_cuts.register(
+    ROW_CUT,
+    "A",
+    "attention output at one row outside a verify forward: transpose, gate reshape, sigmoid and multiply in one launch (four eager launches, every draft step)",
+    _row_probe,
 )
