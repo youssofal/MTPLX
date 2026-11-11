@@ -105,11 +105,52 @@ def retire_fixed_m4_copy_windows(reason: str) -> None:
         pass
 
 
+# Process-wide state of the verify rounds of two and three rows on the same
+# lane (a round whose draft chain stopped early, or a draft depth below 3): the
+# widths whose program traced cleanly in this process and, after a trace
+# failure, the one-line reason those rounds run the eager forward for the rest
+# of the process. The four-row lane is not touched by it.
+_FIXED_M4_NARROW: dict[str, Any] = {"proven": set(), "retired": None}
+_FIXED_M4_NARROW_WIDTHS = (2, 3)
+# A width's first rounds of a request stay eager: a program is traced for a
+# width the request keeps coming back to, never for the one short round that
+# ends an answer at its token limit.
+_FIXED_M4_NARROW_EAGER_ROUNDS = 2
+
+
+def fixed_m4_narrow_retired_reason() -> str | None:
+    """Why two- and three-row verify rounds are retired for this process, or None."""
+
+    return _FIXED_M4_NARROW["retired"]
+
+
+def retire_fixed_m4_narrow(reason: str) -> None:
+    """Retire them for the process: one printed line, one ledger entry."""
+
+    first = _FIXED_M4_NARROW["retired"] is None
+    text = " ".join(str(reason).split())[:400]
+    if first:
+        _FIXED_M4_NARROW["retired"] = text
+    _note_demotion("fixed_m4_narrow_retired", _FIXED_M4_NARROW["retired"])
+    if not first:
+        return
+    try:
+        print(
+            "[mtplx] Flash-Next compiled verify rounds of two and three rows could "
+            f"not be traced on this GPU ({text}). Those rounds run the eager "
+            "forward for the rest of this process; output is unchanged.",
+            flush=True,
+        )
+    except Exception:
+        pass
+
+
 # Demotion ledger reasons for the per-round sites: constants, so the verify
 # path formats nothing (mtplx/demotions.py cost contract).
 _FIXED_M4_OTHER_WIDTH_REASON = (
-    "verify width other than 4 has no compiled route: an adaptive stop, the "
-    "last round before max_tokens, or a draft depth of 4 or 5"
+    "this verify width ran the eager forward: one row or five and more have no "
+    "compiled route, and a width of two or three is compiled from its third "
+    "round of a request"
 )
 _FIXED_M4_RETIRED_ROUND_REASON = (
     "the compiled verifier was retired for this process after a dispatch "
@@ -2219,9 +2260,9 @@ _DENSE_CLASS_UP_TO = (1024, 8192, 32768, 65536)
 
 
 def _early_commit_enabled() -> bool:
-    """``MTPLX_NATIVE_ENGINE_EARLY_COMMIT=1`` (see ``dispatch_committed_state``)."""
+    """On unless ``MTPLX_NATIVE_ENGINE_EARLY_COMMIT=0`` (see ``dispatch_committed_state``)."""
 
-    return os.environ.get("MTPLX_NATIVE_ENGINE_EARLY_COMMIT", "").strip() == "1"
+    return os.environ.get("MTPLX_NATIVE_ENGINE_EARLY_COMMIT", "").strip() != "0"
 
 
 def _fixed_m4_dense_bucket(args: Any = None) -> int:
@@ -2925,6 +2966,16 @@ class CompiledVerifyBank:
         # (bound by install_fixed_m4; see _native_begin).
         self._native_site: Any = None
         self._native_base: dict[str, Any] | None = None
+        # The site of the recurrent layers' commit (mtplx/engine/commit_qwen4)
+        # and this request's counter base, for the request's report.
+        self._commit_site: Any = None
+        self._commit_base: dict[str, Any] | None = None
+        # The last four-row step's own support read: (its logits, the read's
+        # arrays, the plan it was made under), or None.
+        self._step_read: tuple | None = None
+        # Verify rounds of two and three rows this request has asked for, by
+        # width (``replay_fixed_m4_narrow``).
+        self._narrow_seen: dict[int, int] = {}
         # Whether the native executor served this bank's last verify call
         # (``dispatch_committed_state``).
         self._native_last = False
@@ -3025,21 +3076,29 @@ class CompiledVerifyBank:
         stamp_rope_delta(cache, self._rope_delta)
 
     def _verify_key(
-        self, length: int, hidden_variant: str | None, bucket: int
-    ) -> tuple[int, str, int, int]:
+        self,
+        length: int,
+        hidden_variant: str | None,
+        bucket: int,
+        read_plan: tuple | None = None,
+    ) -> tuple:
         """Per-bank key of one compiled verify step.
 
-        The last element says whether the step takes the rotary delta as an
+        The fourth element says whether the step takes the rotary delta as an
         input. A text request and an image request never share a trace: the
-        text trace has no such input and stays the graph it always was.
+        text trace has no such input and stays the graph it always was. A
+        step that reads the support of its own logits
+        (``fast_sampling.step_read_plan``) carries that plan as a fifth; a
+        step that makes no read keeps the key it always had.
         """
 
-        return (
+        key = (
             int(length),
             str(hidden_variant or ""),
             int(bucket),
             int(self._rope_delta is not None),
         )
+        return key if read_plan is None else (*key, read_plan)
 
     def _rope_args(self) -> tuple[mx.array, ...]:
         """The delta as a positional graph input, or nothing for text."""
@@ -3053,6 +3112,7 @@ class CompiledVerifyBank:
         prompt_ids,
         hidden_variant: str | None,
         rope_delta: mx.array | int | None = None,
+        read_sampler: Any = None,
     ) -> None:
         """Install the exact Qwen4 physical-M4 replay once after prefill.
 
@@ -3060,6 +3120,12 @@ class CompiledVerifyBank:
         rotates at ``offset + rope_delta`` and the replayed graph takes the
         delta as an input. None is a text request and installs the text
         trace.
+
+        ``read_sampler`` is the request's target sampler when its rounds read
+        the support of all their verify rows right after the forward (the
+        batched read): the four-row step then makes that read itself and
+        returns it with its other outputs (``step_read_distributions``).
+        None installs the step without it.
         """
 
         if not self.strict_no_fallback:
@@ -3102,7 +3168,14 @@ class CompiledVerifyBank:
         if self.capacity_plan is not None:
             self.capacity_plan.bucket = self.fixed_m4_capacity_bucket
         route_key = int(all(entry.fixed_rows_gather for entry in qsa_entries))
-        key = self._verify_key(4, hidden_variant, route_key)
+        # parity2 compares the step's leaves one for one with the eager
+        # verifier's: it keeps the step it always had.
+        read_plan = None
+        if read_sampler is not None and not self.parity2:
+            from .fast_sampling import step_read_plan
+
+            read_plan = step_read_plan(read_sampler)
+        key = self._verify_key(4, hidden_variant, route_key, read_plan)
         fn = self._verify_program(key, 4, hidden_variant)
         pending_route_thresholds = tuple(
             entry.rows_gather_min_context
@@ -3174,6 +3247,7 @@ class CompiledVerifyBank:
             ),
             "capacity_limit": capacity_limit,
             "hidden_variant": hidden_variant,
+            "read_plan": read_plan,
             "qsa_entries": qsa_entries,
             "route_transition_at": (
                 min(pending_route_thresholds)
@@ -3204,6 +3278,11 @@ class CompiledVerifyBank:
 
             self._native_site = verify_site(self.runtime)
             self._native_base = self._native_site.snapshot()
+            from .engine.commit_qwen4 import site_of_runtime
+
+            self._commit_site = site_of_runtime(self.runtime)
+            if self._commit_site is not None:
+                self._commit_base = self._commit_site.snapshot()
         # Engagement receipt (counters law): the request report carries the
         # bound auxiliary route (to_dict -> compiled_verify.fixed_m4) and the
         # first installs per process announce it in the serve log, so an A/B
@@ -3501,7 +3580,9 @@ class CompiledVerifyBank:
         self._shadow_signature = None
         self._ensure_shadow(cache)
         route_key = int(all(entry.fixed_rows_gather for entry in qsa_entries))
-        key = self._verify_key(4, dispatch["hidden_variant"], route_key)
+        key = self._verify_key(
+            4, dispatch["hidden_variant"], route_key, dispatch.get("read_plan")
+        )
         dispatch["fn"] = self._verify_program(key, 4, dispatch["hidden_variant"])
         dispatch["host"] = self._program_hosts.get(key)
         dispatch["capacity"] = min(entry.capacity for entry in qsa_entries)
@@ -3539,7 +3620,14 @@ class CompiledVerifyBank:
         if width == 4:
             return dispatch["fn"], dispatch["host"]
         route_key = int(all(entry.fixed_rows_gather for entry in dispatch["qsa_entries"]))
-        key = self._verify_key(width, dispatch["hidden_variant"], route_key)
+        # A verify round of fewer rows reads its own support as the four-row
+        # step does; a copy window (wider) has no read to make.
+        key = self._verify_key(
+            width,
+            dispatch["hidden_variant"],
+            route_key,
+            dispatch.get("read_plan") if width < 4 else None,
+        )
         fn = self._verify_program(key, width, dispatch["hidden_variant"])
         return fn, self._program_hosts.get(key)
 
@@ -3598,7 +3686,7 @@ class CompiledVerifyBank:
         # fixed_m4_host_s (copy windows: fixed_m4_copy_window_host_s) so a
         # slow round can be read, not guessed.
         host_split = self.stats.setdefault(
-            "fixed_m4_host_s" if width == 4 else "fixed_m4_copy_window_host_s",
+            "fixed_m4_host_s" if width <= 4 else "fixed_m4_copy_window_host_s",
             {"aux": 0.0, "input_eval": 0.0, "replay": 0.0, "encode": 0.0},
         )
         clock = time.perf_counter
@@ -3664,9 +3752,18 @@ class CompiledVerifyBank:
         host_split["replay"] += t3 - t2
 
         capture_end = 2 + dispatch["capture_leaves"]
+        state_end = capture_end + sum(n for _kind, _entry, n in dispatch["state_plan"])
         logits, hidden = outputs[:2]
         captures_flat = outputs[2:capture_end]
-        state_out = outputs[capture_end:]
+        state_out = outputs[capture_end:state_end]
+        # What the step read of its own logits (a verify round's step
+        # installed with a read plan; nothing otherwise): kept for the round's
+        # read, which asks with these very logits (``step_read_distributions``).
+        self._step_read = (
+            (logits, tuple(outputs[state_end:]), dispatch.get("read_plan"))
+            if len(outputs) > state_end and width <= 4
+            else None
+        )
 
         if dispatch.get("parity2"):
             # The real entries still hold the pre-round leaves here: parity2
@@ -3755,8 +3852,18 @@ class CompiledVerifyBank:
         changes (class A by construction), and by the next verify call the
         evaluation has let go of every array, so the bank writes stay in
         place. Only after a native call; every other round keeps the shipped
-        sequence. ``MTPLX_NATIVE_ENGINE_EARLY_COMMIT=1`` turns it on (off
-        until it is measured on the real pack).
+        sequence.
+
+        On by default since the real-pack row of 11 November 2026 (window
+        n3f6-1111-2134 against n3f1-1111-2110, the same tree and seed): the
+        same text, 783 of 859 rounds native with the same reasons, no key
+        refused, the verify call's wait for its inputs 1.09 to 0.23 ms a
+        round, the round 29.35 to 29.01 ms, 81.18 to 82.14 tok/s. The
+        hand-over itself costs 0.43 ms a round where the commit is made
+        (MLX encoding the commit's launches, which the verify call's wait
+        used to contain), so the round gains the wait and not the encode.
+        ``MTPLX_NATIVE_ENGINE_EARLY_COMMIT=0`` restores the evaluation at the
+        next verify call.
         """
 
         if not self._native_last or not _early_commit_enabled():
@@ -3778,6 +3885,23 @@ class CompiledVerifyBank:
         mx.async_eval(*pending)
         self.stats["native_early_commits"] = int(self.stats.get("native_early_commits", 0)) + 1
         return True
+
+    def step_read_distributions(self, logits, sampler, rows: int):
+        """The batched support read of ``logits[:, :rows]`` from what the
+        verify step read itself, or None when the round has to read it the
+        usual way (the step made no read, these are not its logits, the
+        sampler is another, a row the selected read gives back).
+
+        ``logits`` must be the very array the last verify call returned: a
+        masked or penalised copy is other logits and gets None.
+        """
+
+        held = self._step_read
+        if held is None or held[0] is not logits or held[2] is None:
+            return None
+        from .fast_sampling import batched_distributions_from_step_read
+
+        return batched_distributions_from_step_read(held[1], held[2], logits, sampler, rows)
 
     def _native_geometry(self, dispatch, width: int, committed_count: int):
         """This verify call's geometry for the native executor's site, and
@@ -3801,7 +3925,14 @@ class CompiledVerifyBank:
             donate=bool(dispatch["donate"]),
             capture_backend=self.capture_backend,
         )
-        geometry = (key, int(dispatch["capacity"]), len(dispatch["rope_args"]))
+        geometry = (
+            key,
+            int(dispatch["capacity"]),
+            len(dispatch["rope_args"]),
+            # A verify round's own support read is more launches and more
+            # outputs: another program.
+            dispatch.get("read_plan") if width <= 4 else None,
+        )
         # The start of an answer: its first text is not out yet, and a short
         # answer must never pay for a recording.
         return geometry, quiet_start(committed_count)
@@ -3974,6 +4105,134 @@ class CompiledVerifyBank:
             cache,
             hidden_variant=hidden_variant,
         )
+
+    # -- verify rounds of two and three rows on the installed bank ---------------
+    #
+    # A round verifies the primary and the drafts it kept: four rows at draft
+    # depth 3. A round that kept fewer (a depth chosen for the round, a draft
+    # chain stopped early, a draft depth of 1 or 2) verifies two or three rows,
+    # and the four-row replay was this lane's only compiled verify forward: such
+    # a round built the eager graph of the whole model, off the native executor.
+    # Here the same verify step replays at the round's width, with the same
+    # inputs, captures, in-place state and support read, on the compiled MLX
+    # path and (keyed by width) on the native executor. One row keeps the
+    # eager forward: it takes the plain-decode routes, not a verify window's.
+
+    def fixed_m4_narrow_refusal(self, width: int) -> str | None:
+        """Why a verify round of ``width`` rows would run eager now, or None."""
+
+        dispatch = self._fixed_m4_dispatch
+        if dispatch is None:
+            return "not_installed"
+        if int(width) not in _FIXED_M4_NARROW_WIDTHS:
+            return "width_has_no_program"
+        if _FIXED_M4_LANE["retired"] is not None:
+            return "lane_retired"
+        if _FIXED_M4_NARROW["retired"] is not None:
+            return "narrow_rounds_retired"
+        from .models.qwen4_exp import verify_route_max_rows
+
+        if int(width) > verify_route_max_rows():
+            return "width_past_verify_routes"
+        return None
+
+    def replay_fixed_m4_narrow(
+        self,
+        input_ids,
+        *,
+        host_input_ids,
+        completion_tokens,
+        committed_count: int,
+        cache,
+        hidden_variant: str | None = None,
+    ):
+        """Replay a verify round of two or three rows: ``(logits, hidden)``, or None.
+
+        None means the caller runs its eager forward over an untouched cache;
+        the reason is counted in ``fixed_m4_narrow["eager"]``. Otherwise the
+        round ran like a four-row round: the captures the family commit reads
+        are on the cache entries and the state was written in place.
+
+        A width's first rounds of a request stay eager
+        (``_FIXED_M4_NARROW_EAGER_ROUNDS``), so the one short round that ends
+        an answer at its token limit never pays for a trace.
+        """
+
+        width = _decode_length(input_ids)
+        receipt = self.stats.setdefault(
+            "fixed_m4_narrow", {"compiled": {}, "traces": {}, "eager": {}}
+        )
+        refusal = self.fixed_m4_narrow_refusal(width)
+        if refusal is None:
+            seen = self._narrow_seen.get(width, 0) + 1
+            self._narrow_seen[width] = seen
+            if seen <= _FIXED_M4_NARROW_EAGER_ROUNDS:
+                refusal = "width_new_to_request"
+        traces_before = int(self.stats.get("traces", 0))
+        result = None
+        if refusal is None and not _FIXED_M4_LANE["proven"]:
+            # No four-row round has run in this process (a draft depth below
+            # 3): this round is the lane's first dispatch, under its guard.
+            self.stats["calls"] += 1
+            result = self._prove_fixed_m4_dispatch(
+                input_ids,
+                host_input_ids,
+                completion_tokens,
+                committed_count,
+                cache,
+                hidden_variant=hidden_variant,
+            )
+            if _FIXED_M4_LANE["proven"]:
+                _FIXED_M4_NARROW["proven"].add(width)
+            else:
+                # The guard retired the lane and ran this round eager itself.
+                receipt["eager"]["lane_retired"] = receipt["eager"].get("lane_retired", 0) + 1
+                return result[0], result[1]
+        elif refusal is None and width not in _FIXED_M4_NARROW["proven"]:
+            refusal = self._prove_fixed_m4_narrow(
+                input_ids, host_input_ids, completion_tokens, committed_count, cache
+            )
+        if refusal is not None:
+            receipt["eager"][refusal] = receipt["eager"].get(refusal, 0) + 1
+            return None
+        if result is None:
+            self.stats["calls"] += 1
+            result = self._forward_installed_fixed_m4(
+                input_ids, host_input_ids, completion_tokens, committed_count, cache
+            )
+        key = str(width)
+        receipt["compiled"][key] = receipt["compiled"].get(key, 0) + 1
+        traced = int(self.stats.get("traces", 0)) - traces_before
+        if traced:
+            receipt["traces"][key] = receipt["traces"].get(key, 0) + traced
+        return result[0], result[1]
+
+    def _prove_fixed_m4_narrow(
+        self, input_ids, host_input_ids, completion_tokens, committed_count, cache
+    ) -> str | None:
+        """First round of a width in this process: trace it, or retire the widths.
+
+        The same guard as a copy window's (``_prove_fixed_m4_copy_window``):
+        the width's program is traced alone, nothing evaluated and nothing
+        rebound, and the replay that follows donates as every round does. A
+        trace that raises retires two- and three-row rounds for the process,
+        with one printed line and a ledger entry, and this round runs the
+        eager forward on the state it found. Every kernel of the step already
+        runs at this width in that eager forward, so a failure after the
+        trace is the failure a proven four-row round would raise.
+        """
+
+        width = _decode_length(input_ids)
+        self.reserve_fixed_m4_window(cache, committed_count=committed_count)
+        try:
+            self._trace_fixed_m4_copy_window(
+                input_ids, host_input_ids, completion_tokens, committed_count
+            )
+        except Exception as exc:  # noqa: BLE001 - retired, printed and counted; the round runs eager
+            retire_fixed_m4_narrow(f"{type(exc).__name__}: {exc}")
+            return "narrow_rounds_retired"
+        _FIXED_M4_NARROW["proven"].add(width)
+        return None
 
     # -- copy windows on the installed bank (MTPLX_FIXED_M4_COPY_WINDOWS=1) -----
     #
@@ -5371,7 +5630,11 @@ class CompiledVerifyBank:
         data["compiled_keys"] = [
             f"m{length}:{variant or 'default'}:b{bucket}"
             + (":rope_delta" if rope_delta_input else "")
-            for length, variant, bucket, rope_delta_input in sorted(self._compiled)
+            # (A step that reads its own support: k, temperature, top-p on.)
+            + (":read" + "/".join(str(part) for part in read[0]) if read else "")
+            for length, variant, bucket, rope_delta_input, *read in sorted(
+                self._compiled, key=repr
+            )
         ]
         # The generic lane's own receipt: an image request replays the trace
         # that takes the rotary delta as an input; a text request the text
@@ -5391,6 +5654,14 @@ class CompiledVerifyBank:
             data["fixed_m4_copy_windows"] = {
                 **{key: dict(value) for key, value in copy_windows.items()},
                 "retired": _FIXED_M4_COPY_WINDOWS["retired"],
+            }
+        narrow = self.stats.get("fixed_m4_narrow")
+        if isinstance(narrow, dict):
+            # Verify rounds of two and three rows: replays and traces by
+            # width, and the ones that ran eager, by why.
+            data["fixed_m4_narrow"] = {
+                **{key: dict(value) for key, value in narrow.items()},
+                "retired": _FIXED_M4_NARROW["retired"],
             }
         dispatch = self._fixed_m4_dispatch
         if dispatch is not None:
@@ -5429,6 +5700,10 @@ class CompiledVerifyBank:
             # This request's share of verify calls the native executor served,
             # and every call it did not, by reason (mtplx/engine/site.py).
             data["native_engine"] = native_site.report(since=self._native_base)
+        commit_site = getattr(self, "_commit_site", None)
+        if commit_site is not None:
+            # The same for the commits of this request's rejected windows.
+            data["native_commit"] = commit_site.report(since=self._commit_base)
         return data
 
     # -- dispatch preconditions ----------------------------------------------
@@ -5769,10 +6044,14 @@ class CompiledVerifyBank:
         """
 
         rope_delta_input = bool(key[3])
+        read_plan = key[4] if len(key) > 4 else None
         if not _env_enabled("MTPLX_COMPILED_VERIFY_SHARED_TRACES", default=True):
             return mx.compile(
                 self._make_verify_step(
-                    length, hidden_variant, rope_delta_input=rope_delta_input
+                    length,
+                    hidden_variant,
+                    rope_delta_input=rope_delta_input,
+                    read_plan=read_plan,
                 )
             )
         spec_sig = tuple(self._spec or [])
@@ -5799,6 +6078,9 @@ class CompiledVerifyBank:
             # anything, so every image request of the process shares one
             # trace whatever its delta, and text requests keep theirs.
             rope_delta_input,
+            # The support read a step makes itself bakes the sampler's k and
+            # temperature into the graph.
+            read_plan,
         )
         entry = _SHARED_VERIFY_STEPS.get(global_key)
         if entry is not None:
@@ -5824,6 +6106,7 @@ class CompiledVerifyBank:
                 hidden_variant,
                 trace_host=host,
                 rope_delta_input=rope_delta_input,
+                read_plan=read_plan,
             )
         )
         def release_program(reference, *, key=global_key):
@@ -5845,6 +6128,7 @@ class CompiledVerifyBank:
         hidden_variant: str | None,
         trace_host: dict[str, Any] | None = None,
         rope_delta_input: bool = False,
+        read_plan: tuple | None = None,
     ):
         """The pure verify step: ``(input_ids, [aux], [rope_delta], *state)``.
 
@@ -5852,6 +6136,11 @@ class CompiledVerifyBank:
         graph input, after the auxiliary and before the state leaves. It must
         be an input: a delta closed over as a Python value would be folded
         into the trace and replayed, stale, for the next image request.
+
+        ``read_plan`` makes the step read the support of its own logits
+        (``fast_sampling.step_read``: the selected read's device statements)
+        and return it after the state leaves, so a sampled round needs no
+        second trip to the GPU for it.
         """
 
         spec = list(self._spec or [])
@@ -5948,7 +6237,12 @@ class CompiledVerifyBank:
                     state_out.extend(entry.cache[slot] for slot in range(_n))
                 else:
                     state_out.extend(entry.cache[slot] for slot in range(_n))
-            return (logits, hidden, *captures_flat, *state_out)
+            read_out: tuple = ()
+            if read_plan is not None:
+                from .fast_sampling import step_read
+
+                read_out = step_read(logits, read_plan)
+            return (logits, hidden, *captures_flat, *state_out, *read_out)
 
         return verify_step
 

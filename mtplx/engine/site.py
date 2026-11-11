@@ -534,8 +534,21 @@ class ReplaySite:
         engine: Any = None,
         output_names: Callable[[int], str] | None = None,
         log: Callable[[str], None] | None = None,
+        fence_strided: bool = True,
+        dispatch: tuple[str, str] | None = None,
     ) -> None:
         self.name = str(name)
+        # How this site's programs order their launches on the GPU, as
+        # (dispatch, barriers) of ``runtime.DISPATCH`` and ``runtime.BARRIERS``;
+        # None is the executor's own setting. Every form computes the same bits.
+        self._dispatch = dispatch
+        # The fence of STRIDED_INPUTS. A site whose function only reads its
+        # inputs turns it off: what went wrong behind that fence was a write
+        # past the end of an input's buffer (the executor now refuses or
+        # repairs that itself, ``input_buffer_small``), and a program that
+        # writes into no input cannot do it. Such a site refuses a recording
+        # that does write into one (``writes_strided_input``).
+        self._fence_strided = bool(fence_strided)
         self._engine = engine  # None: the process engine, resolved lazily
         self._engine_error = ""
         self._entries: "OrderedDict[Any, _Entry]" = OrderedDict()
@@ -574,6 +587,11 @@ class ReplaySite:
             "encode_ns": 0,
             "gpu_ns": 0,
             "cpu_ns": 0,
+            # Native rounds on which a state leaf arrived in a buffer shorter
+            # than the recorded one and the executor moved it into a longer
+            # one first (a copy of a few kilobytes; the round stays native).
+            "inputs_grown": 0,
+            "inputs_grown_bytes": 0,
         }
         self.last_refusal: dict[str, Any] | None = None
         # Per native call, in ns: see _NATIVE_COLUMNS.
@@ -683,7 +701,7 @@ class ReplaySite:
         )
         if unavailable:
             report["unavailable"] = unavailable
-        for name in ("shadow_checks", "shadow_mismatches"):
+        for name in ("shadow_checks", "shadow_mismatches", "inputs_grown", "inputs_grown_bytes"):
             value = delta(name)
             if value:
                 report[name] = value
@@ -901,7 +919,11 @@ class ReplaySite:
             entry.calls = 1
             if known is not None:
                 known.entries[key] = entry
-            if self._strided(engine, inputs) and not (mode == "shadow" and _env_flag(DIAGNOSE_ENV)):
+            if (
+                self._fence_strided
+                and self._strided(engine, inputs)
+                and not (mode == "shadow" and _env_flag(DIAGNOSE_ENV))
+            ):
                 # (A shadow run with the diagnosis on is the one place the
                 # fence is lifted: that run exists to catch this case.)
                 entry.state = "fenced"
@@ -1108,11 +1130,13 @@ class ReplaySite:
 
         A program writes into the whole buffer its input was recorded in, not
         only where the array is (MLX hands a freed input's buffer to later
-        launches as working memory), and the executor declines an input whose
-        buffer is shorter than the recorded one (``input_buffer_small``). So
-        the copy keeps the layout: the executor's ``clone_layout`` copies the
-        whole buffer and leaves the array the same view of it. An executor
-        without one (the tests' stand-in) gets a plain copy.
+        launches as working memory), so the executor never writes an input
+        whose buffer is shorter than the recorded one: it moves the array
+        into a longer buffer first, or declines a large one
+        (``input_buffer_small``). So the copy keeps the layout: the
+        executor's ``clone_layout`` copies the whole buffer and leaves the
+        array the same view of it. An executor without one (the tests'
+        stand-in) gets a plain copy.
         """
 
         if not entry.clobbered:
@@ -1185,6 +1209,8 @@ class ReplaySite:
         if last:
             for name in ("launches", "command_buffers", "encode_ns", "gpu_ns", "cpu_ns"):
                 counters[name] += int(last.get(name, 0) or 0)
+            counters["inputs_grown"] += int(last.get("grown", 0) or 0)
+            counters["inputs_grown_bytes"] += int(last.get("grown_bytes", 0) or 0)
             wall = int(last.get("wall_ns", 0) or 0)
             gpu = int(last.get("gpu_ns", 0) or 0)
             encode = int(last.get("encode_ns", 0) or 0)
@@ -1411,6 +1437,13 @@ class ReplaySite:
             index for index, arr in enumerate(ir.inputs)
             if by_id[arr.buffer].clobbered
         )
+        if not self._fence_strided and any(
+            not int(ir.inputs[index].flags) & 2 for index in entry.clobbered
+        ):
+            # (See ``fence_strided``: this site reads strided inputs, and a
+            # program that writes into one is the case the fence exists for.)
+            self._refuse(entry, "writes_strided_input", f"inputs {list(entry.clobbered)[:8]}")
+            return False
         entry.owned_bytes = self._owned_bytes(ir)
         entry.state = "candidate"
         return True
@@ -1442,6 +1475,8 @@ class ReplaySite:
         try:
             self._dump(entry, key)
             entry.program = engine.seal(entry.ir)
+            if self._dispatch is not None:
+                entry.program.dispatch, entry.program.barriers_form = self._dispatch
         except _runtime.BuildRefused as exc:
             self._refuse(entry, exc.code, exc.detail)
         except Exception as exc:

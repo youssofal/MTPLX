@@ -81,7 +81,8 @@ nanobind_add_module(
   ${CMAKE_CURRENT_LIST_DIR}/bindings/module.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/kernels.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/recorder.mm
-  ${CMAKE_CURRENT_LIST_DIR}/engine/executor.mm)
+  ${CMAKE_CURRENT_LIST_DIR}/engine/executor.mm
+  ${CMAKE_CURRENT_LIST_DIR}/engine/limits.mm)
 
 target_compile_options(_engine PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_compile_definitions(

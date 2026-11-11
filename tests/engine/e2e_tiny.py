@@ -50,8 +50,13 @@ def smoke_module():
     return module
 
 
-def build_pack():
-    """(smoke module, model, image rows the tower would emit, restore callable)."""
+def build_pack(layer_types: list[str] | None = None):
+    """(smoke module, model, image rows the tower would emit, restore callable).
+
+    ``layer_types`` replaces the fixture's two layers (one recurrent layer,
+    which carries the n-gram embedding, and one attention layer): a test of
+    the recurrent layers' commit needs recurrent layers without it.
+    """
 
     import mlx_lm.models.cache as cache_module
 
@@ -79,6 +84,10 @@ def build_pack():
             "rope_type": "default",
         },
     )
+    if layer_types is not None:
+        args = dataclasses.replace(
+            args, layer_types=list(layer_types), num_hidden_layers=len(layer_types)
+        )
     model = Model(ModelArgs(model_type="qwen4_exp", text_config=dataclasses.asdict(args)))
     model.language_model.mtp = Qwen4ExpMTP(model.language_model.args)
     model.update(

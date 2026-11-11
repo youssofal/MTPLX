@@ -406,6 +406,30 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
     return nullptr;
   }
 
+  // The length of each fresh output buffer.  A state leaf the program
+  // rewrites into a fresh buffer every run comes back as an input the next
+  // run, and that input's buffer must be as long as it was in the recording
+  // (the program uses all of it: can_run).  MLX's allocator hands out what
+  // its cache holds, so a recorded output buffer is often shorter than the
+  // recorded buffer of the input it feeds; allocated at its own recorded
+  // length, the leaf would arrive too short every second run.
+  program->fresh_bytes.reserve(program->output_buffers.size());
+  for (int b : program->output_buffers) {
+    uint64_t bytes = program->buffers[(size_t)b].nbytes;
+    for (const ArraySpec& out : program->outputs) {
+      if (out.buffer != b || out.alias_input >= 0) {
+        continue;
+      }
+      for (int member : program->clobbered_inputs) {
+        const ArraySpec& in = program->inputs[(size_t)member];
+        if (in.dtype.val() == out.dtype.val() && in.shape == out.shape) {
+          bytes = std::max(bytes, program->buffers[(size_t)in.buffer].nbytes);
+        }
+      }
+    }
+    program->fresh_bytes.push_back(bytes);
+  }
+
   // Flatten the steps.
   // Equal inline bytes are stored once and share an id.
   std::map<std::string, std::pair<uint32_t, uint32_t>> interned;
@@ -620,7 +644,8 @@ std::string Engine::can_run(
     const std::vector<const mx::array*>& inputs,
     bool settle_inputs,
     bool drain,
-    bool holders) {
+    bool holders,
+    std::vector<int>* grow) {
   if (inputs.size() != program.inputs.size()) {
     return "input_count";
   }
@@ -687,7 +712,19 @@ std::string Engine::can_run(
       const int64_t recorded = (int64_t)program.buffers[(size_t)b].nbytes;
       const int64_t length = (int64_t)metal_buffer(first.buffer()).length;
       if (shift < 0 || recorded + shift > length) {
-        return "input_buffer_small";
+        // A buffer of the recorded length can be made for it: the run copies
+        // the array there and writes into the copy, which nobody else holds
+        // (so neither test below applies to it).  A state leaf lands in a
+        // shorter buffer whenever MLX's path wrote it last (the allocator
+        // hands that path whatever fits), and a round is not given back to
+        // MLX for the price of copying a few kilobytes.
+        const int64_t pad = shift < 0 ? -shift : 0;
+        const int64_t need = std::max(recorded + (shift > 0 ? shift : 0), pad + length);
+        if (grow == nullptr || members.size() != 1 || (uint64_t)need > kGrowLimit) {
+          return "input_buffer_small";
+        }
+        grow->push_back(b);
+        continue;
       }
       // That is also only safe when the caller's array is the last holder of
       // its data: the same test MLX applies before it reuses an input's
@@ -1023,10 +1060,19 @@ std::string Engine::bind_run(
     count_refusal("mlx_busy");
     return "mlx_busy";
   }
-  std::string reason = can_run(program, inputs, true, !options.skip_drain && !early, !early);
+  grow_.clear();
+  grown_now_ = 0;
+  grown_now_bytes_ = 0;
+  std::string reason =
+      can_run(program, inputs, true, !options.skip_drain && !early, !early, &grow_);
   if (!reason.empty()) {
     count_refusal(reason);
     return reason;
+  }
+  if (!grow_.empty() && early && !wait_for_mlx(wait_floor_ns_)) {
+    // The copy below reads the input's bytes: MLX must have written them.
+    count_refusal("mlx_busy");
+    return "mlx_busy";
   }
 
   // Hold every input for the length of the run.  This is taken after the
@@ -1037,14 +1083,34 @@ std::string Engine::bind_run(
   }
   fresh_.clear();
   try {
+    for (int b : grow_) {
+      // The input arrived in a buffer shorter than the recorded one: this run
+      // works on a copy in a buffer of the recorded length.  The caller's
+      // array is not written; the outputs that live in this input's buffer
+      // live in the copy.
+      const size_t member = (size_t)program.members[(size_t)b][0];
+      const mx::array& source = held_[member];
+      if (!source.is_available()) {
+        const_cast<mx::array&>(source).wait();
+      }
+      const int64_t shift = source.offset() - program.inputs[member].offset;
+      const uint64_t pad = shift < 0 ? (uint64_t)(-shift) : 0;
+      const uint64_t need = program.buffers[(size_t)b].nbytes + (shift > 0 ? (uint64_t)shift : 0);
+      grown_now_bytes_ += metal_buffer(source.buffer()).length;
+      held_[member] = copy_layout(source, need, pad);
+      grown_now_ += 1;
+    }
+    grown_inputs_ += grown_now_;
+    grown_bytes_ += grown_now_bytes_;
     for (int b : program.input_buffers) {
       const int member = program.members[(size_t)b][0];
       const mx::array& array = held_[(size_t)member];
       program.table[(size_t)b] = metal_buffer(array.buffer());
       program.delta[(size_t)b] = array.offset() - program.inputs[(size_t)member].offset;
     }
-    for (int b : program.output_buffers) {
-      mx::allocator::Buffer made = mx::allocator::malloc(program.buffers[(size_t)b].nbytes);
+    for (size_t k = 0; k < program.output_buffers.size(); ++k) {
+      const int b = program.output_buffers[k];
+      mx::allocator::Buffer made = mx::allocator::malloc(program.fresh_bytes[k]);
       fresh_.push_back(made);
       program.table[(size_t)b] = metal_buffer(made);
     }
@@ -1261,6 +1327,8 @@ void Engine::account_run(Program& program, const RunStats& stats, const std::str
     total_.wake_ns += stats.wake_ns;
     total_.binds += stats.binds;
     total_.binds_skipped += stats.binds_skipped;
+    total_.grown += stats.grown;
+    total_.grown_bytes += stats.grown_bytes;
   } else {
     count_refusal("failed");
   }
@@ -1284,6 +1352,8 @@ std::string Engine::run(
   const uint64_t bound = wait_bound(program);
   id<MTLCommandBuffer> timed_out = nil;
   stats.prepare_ns = now_ns() - wall_start;
+  stats.grown = grown_now_;
+  stats.grown_bytes = grown_now_bytes_;
 
   if (failure.empty()) {
     @autoreleasepool {
@@ -1405,6 +1475,8 @@ std::string Engine::submit(
   flight_ = Flight();
   flight_.bound = wait_bound(*program);
   flight_.stats.prepare_ns = now_ns() - wall_start;
+  flight_.stats.grown = grown_now_;
+  flight_.stats.grown_bytes = grown_now_bytes_;
   @autoreleasepool {
     if (!program->steps.empty()) {
       commit_run(*program, options, &flight_, &flight_.stats);
@@ -1598,19 +1670,28 @@ bool Engine::stuck() {
   return stuck_ && !recovered();
 }
 
-mx::array Engine::clone_layout(const mx::array& source) {
+mx::array Engine::clone_layout(const mx::array& source, uint64_t min_length, uint64_t pad) {
   wait_for_mlx(wait_floor_ns_);
   if (!source.is_available()) {
     const_cast<mx::array&>(source).wait();
   }
+  return copy_layout(source, min_length, pad);
+}
+
+mx::array Engine::copy_layout(const mx::array& source, uint64_t min_length, uint64_t pad) {
+  // The caller has made sure nothing is still writing the source.
   id<MTLBuffer> from = metal_buffer(source.buffer());
   const size_t length = (size_t)from.length;
-  mx::allocator::Buffer made = mx::allocator::malloc(length);
-  std::memcpy(metal_buffer(made).contents, from.contents, length);
+  mx::allocator::Buffer made =
+      mx::allocator::malloc(std::max<size_t>((size_t)min_length, (size_t)pad + length));
+  if (made.ptr() == nullptr) {
+    throw std::runtime_error("allocation_failed");
+  }
+  std::memcpy((uint8_t*)metal_buffer(made).contents + pad, from.contents, length);
   mx::array out(source.shape(), source.dtype(), nullptr, {});
   out.set_data(
-      made, source.data_size(), source.strides(), source.flags(), source.offset(),
-      mx::allocator::free);
+      made, source.data_size(), source.strides(), source.flags(),
+      source.offset() + (int64_t)pad, mx::allocator::free);
   out.set_status(mx::array::Status::available);
   return out;
 }

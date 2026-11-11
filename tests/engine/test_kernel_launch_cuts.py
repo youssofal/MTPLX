@@ -42,12 +42,16 @@ WINDOW_ROWS = (9, 13, 17, 25)
 
 DEFAULT_SET = {
     "decode_widths",
+    "gdn_commit",
     "gdn_qkv_view",
     "gdn_rows",
+    "hc_mixer_row",
     "hc_v3_pending",
+    "moe_draft_row",
     "moe_one_row",
     "moe_shared",
     "qsa_epilogue",
+    "qsa_epilogue_row",
     "qsa_idx_f32",
     "qsa_pooled_inplace",
     "qsa_q_heads",

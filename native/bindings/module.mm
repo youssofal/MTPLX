@@ -126,6 +126,8 @@ nb::dict stats_dict(const RunStats& stats) {
   out["binds_skipped"] = stats.binds_skipped;
   out["passes"] = stats.passes;
   out["barriers"] = stats.barriers;
+  out["grown"] = stats.grown;
+  out["grown_bytes"] = stats.grown_bytes;
   out["mallocs_encode"] = stats.mallocs_encode;
   out["mallocs_total"] = stats.mallocs_total;
   return out;
@@ -364,6 +366,19 @@ NB_MODULE(_engine, m) {
     }
     return self_check();
   });
+  // MLX's command-buffer limits as (ops, mb, settable).  A positive argument
+  // replaces that limit when their place in MLX's device object was proven
+  // (engine/limits.mm); otherwise nothing changes and settable is False.
+  m.def(
+      "command_buffer_limits",
+      [](int ops, int mb) {
+        int now_ops = 0;
+        int now_mb = 0;
+        const bool settable = command_buffer_limits(&now_ops, &now_mb, ops, mb);
+        return nb::make_tuple(now_ops, now_mb, settable);
+      },
+      "ops"_a = 0,
+      "mb"_a = 0);
   // Fails with a TypeError when this module and mlx.core do not share types.
   m.def("abi_probe", [](const mx::array& a) { return (int64_t)a.size(); }, "a"_a);
   // Makes `target` (an existing array object) be `source`, in place.
@@ -534,10 +549,12 @@ NB_MODULE(_engine, m) {
           "label"_a = "")
       .def(
           "clone_layout",
-          [](PyEngine& self, nb::handle array) {
-            return nb::cast(self.engine->clone_layout(*as_array(array)));
+          [](PyEngine& self, nb::handle array, uint64_t min_length, uint64_t pad) {
+            return nb::cast(self.engine->clone_layout(*as_array(array), min_length, pad));
           },
-          "array"_a)
+          "array"_a,
+          "min_length"_a = 0,
+          "pad"_a = 0)
       .def(
           "set_wait_floor_ms",
           [](PyEngine& self, uint64_t ms) { self.engine->set_wait_floor_ms(ms); },
@@ -624,8 +641,11 @@ NB_MODULE(_engine, m) {
                 python_holders_exceed(program, kept, 2 + extra_refs)) {
               return std::string("state_shared");
             }
+            // As a run would answer: an input in a buffer shorter than the
+            // recorded one is copied into a longer one by the run itself.
+            std::vector<int> grow;
             nb::gil_scoped_release release;
-            return self.engine->can_run(*program.program, arrays);
+            return self.engine->can_run(*program.program, arrays, true, true, true, &grow);
           },
           "program"_a,
           "inputs"_a,

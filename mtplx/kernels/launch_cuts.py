@@ -59,12 +59,16 @@ _ANNOUNCED: set[str] = set()
 DEFAULT_ON = frozenset(
     {
         "decode_widths",
+        "gdn_commit",
         "gdn_qkv_view",
         "gdn_rows",
+        "hc_mixer_row",
         "hc_v3_pending",
+        "moe_draft_row",
         "moe_one_row",
         "moe_shared",
         "qsa_epilogue",
+        "qsa_epilogue_row",
         "qsa_idx_f32",
         "qsa_pooled_inplace",
         "qsa_q_heads",
@@ -183,6 +187,7 @@ def report() -> dict[str, dict]:
 HOMES = (
     "mtplx.kernels.gdn_conv_norm",
     "mtplx.kernels.gdn_rows_fused",
+    "mtplx.kernels.gdn_commit",
     "mtplx.kernels.qwen4_m4_rope",
     "mtplx.kernels.qsa_epilogue",
     "mtplx.kernels.qsa_indexer_prepare",

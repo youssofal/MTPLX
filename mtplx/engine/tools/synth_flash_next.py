@@ -409,6 +409,10 @@ def attach_synthetic_mtp(model, *, seed: int = 11) -> bool:
         if key not in weights and key.rsplit(".", 1)[0] + ".scales" not in weights:
             weights[key] = value.astype(mx.bfloat16) if mx.issubdtype(value.dtype, mx.floating) else value
 
+    # As attach_mtp does: the expert block's gate and up as one pack each.
+    from mtplx.models.qwen4_exp import _fuse_mtp_gate_up
+
+    _fuse_mtp_gate_up(mtp, weights)
     nn.quantize(mtp, group_size=64, bits=8, class_predicate=lambda path, _module: rules.get(path, False))
     mtp.load_weights(list(weights.items()), strict=True)
     mtp.eval()

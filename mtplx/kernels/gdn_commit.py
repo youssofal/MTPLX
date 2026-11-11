@@ -1,0 +1,449 @@
+"""A GDN layer's commit after a verify round, in one launch (launch cut ``gdn_commit``, class A).
+
+A verify round that does not accept every draft commits the rows it keeps:
+each pure-GDN layer goes back to its state from before the round and replays
+the recurrence over the kept rows (``Qwen4ExpTextModel.commit_verified_window``).
+The stock replay is six launches a layer, each waiting on the one before:
+three copies (the kept slices of the captured key and value rows, the new
+conv window), the beta sigmoid, the decay chain and the library's delta
+recurrence, which also computes an output row nobody reads.  Flash-Next has
+35 such layers, so three rounds of four pay about 210 launches between the
+verify forward and the next one, on the host's clock: the next verify waits
+for them.
+
+This module replays a layer in one kernel, one threadgroup per value head:
+the gates of the kept rows, the recurrence over them from the old state, and
+the conv window that follows the last kept row.
+
+EXACTNESS.  Every bit of the two states equals the stock replay's:
+
+* the conv window is the last three rows of the old window followed by the
+  kept input rows: values are moved, never computed;
+* beta is read from the table of the standalone sigmoid at every 16-bit
+  input, and the decay is evaluated with the library's own operators in the
+  compiled chain's order: both are ``gdn_rows_fused``'s, proven there against
+  the stock chain, the decay at all 65,536 inputs of every head of every
+  layer it binds;
+* the recurrence is the library kernel's statements with its lane layout (a
+  lane owns four consecutive key columns, a simdgroup one state row), from
+  the same captured rows the stock replay reads.  A state row after ``n``
+  kept rows does not depend on anything a later row would add, and the
+  output row the library also computes is not part of any state.
+
+Nothing here is trusted from argument alone.  ``install`` compares the
+kernel with the stock replay for every layer it binds, with the layer's own
+gate parameters and element types, at 1, 2 and 3 kept rows (every commit of
+the default four-row window); a wider window's count of kept rows is
+compared on random rows the first time it is asked for.  A layer or a count
+that differs keeps the six launches and is counted.
+
+Scope: batch 1, a float32 delta state, 1 to ``MAX_KEEP`` kept rows (the
+four-row window of default decode and the copy lane's windows of up to 25
+rows).  Text and image turns commit the same layers.  The layer that carries the n-gram rows
+keeps its own replay (a whole layer forward).
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Any, Optional
+
+import mlx.core as mx
+
+from mtplx.kernels import gdn_rows_fused as _rows
+from mtplx.kernels import launch_cuts
+
+CUT = "gdn_commit"
+
+#: Kept rows the kernel replays: every window the product verifies (the copy
+#: lane's widest is 25 rows) less the row a commit drops at least.
+MAX_KEEP = 24
+
+_HV, _HK, _HD = _rows._HV, _rows._HK, _rows._HD
+_C, _QK = _rows._C, _rows._QK
+_ATTR = "_mtplx_gdn_commit"
+
+_STATE: dict[str, Any] = {"installed": False, "layers": 0, "bound": 0, "reasons": {}}
+
+_SOURCE = r"""
+    constexpr int C = 10240;                  // conv channels: q | k | v
+    constexpr int QK = 2048;                  // q width == k width
+    constexpr int HD = 128;                   // head width (keys and values)
+    constexpr int HV_PER_HK = 3;              // value heads per key head
+    constexpr int NSG = THREADS / 32;         // simdgroups in a threadgroup
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = tid / 32u;
+    const uint lane = tid % 32u;
+    const uint hv = threadgroup_position_in_grid.z;
+    const uint hk = hv / (uint)HV_PER_HK;
+    const bool owner = (hv % (uint)HV_PER_HK) == 0u;   // one writer per q/k channel
+    const size_t XS = (size_t)xnew_strides[0];         // elements between rows
+    const size_t KS = (size_t)krow_strides[0];
+    const size_t VS = (size_t)vrow_strides[0];
+    const size_t AS = (size_t)arow_strides[0];
+    const size_t BS = (size_t)brow_strides[0];
+
+    threadgroup float decay[KEEP];
+    threadgroup float beta[KEEP];
+
+    // ---- the conv window after the kept rows: stream(t) is window row t
+    //      for t < 3, else kept row t - 3 ----
+    #define GDN_STREAM(t, g) ((t) < 3 ? state[(t) * C + (g)] : xnew[(size_t)((t) - 3) * XS + (g)])
+    for (uint i = tid; i < 3u * (uint)HD; i += (uint)THREADS) {
+        uint g;
+        if (i < (uint)HD) {
+            g = hk * (uint)HD + i;
+        } else if (i < 2u * (uint)HD) {
+            g = (uint)QK + hk * (uint)HD + (i - (uint)HD);
+        } else {
+            g = 2u * (uint)QK + hv * (uint)HD + (i - 2u * (uint)HD);
+        }
+        if (i >= 2u * (uint)HD || owner) {
+            state_out[0 * C + g] = GDN_STREAM(KEEP + 0, g);
+            state_out[1 * C + g] = GDN_STREAM(KEEP + 1, g);
+            state_out[2 * C + g] = GDN_STREAM(KEEP + 2, g);
+        }
+    }
+    #undef GDN_STREAM
+    // the two gates of each kept row, one thread a row
+    if (tid < (uint)KEEP) {
+        const T a = arow[(size_t)tid * AS + hv];
+        const T b = brow[(size_t)tid * BS + hv];
+        decay[tid] = gdn_rows_decay(static_cast<float>(A_log[hv]), a, dt_bias[hv]);
+        beta[tid] = (float)beta_table[as_type<ushort>(b)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ---- delta recurrence over the kept rows: a simdgroup owns state rows
+    //      sg, sg + NSG, ...; a lane owns four consecutive key columns ----
+    float kr[KEEP][4];
+    for (int t = 0; t < KEEP; ++t) {
+        for (int i = 0; i < 4; ++i) {
+            kr[t][i] = (float)krow[(size_t)t * KS + hk * (uint)HD + 4u * lane + (uint)i];
+        }
+    }
+    for (uint dv = sg; dv < (uint)HD; dv += (uint)NSG) {
+        const size_t srow = ((size_t)hv * HD + dv) * HD + 4u * lane;
+        float st[4];
+        for (int i = 0; i < 4; ++i) {
+            st[i] = static_cast<float>(dstate[srow + i]);
+        }
+        for (int t = 0; t < KEEP; ++t) {
+            const float g_t = decay[t];
+            float kv_mem = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                st[i] = st[i] * g_t;
+                kv_mem += st[i] * kr[t][i];
+            }
+            kv_mem = simd_sum(kv_mem);
+
+            const float delta = ((float)vrow[(size_t)t * VS + hv * (uint)HD + dv] - kv_mem) * beta[t];
+
+            for (int i = 0; i < 4; ++i) {
+                st[i] = st[i] + kr[t][i] * delta;
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            dstate_out[srow + i] = static_cast<StT>(st[i]);
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=None)
+def _kernel(threads: int):
+    ops, why = _rows._library_ops()
+    if ops is None:
+        raise RuntimeError(why)
+    return mx.fast.metal_kernel(
+        name=f"mtplx_gdn_commit_t{int(threads)}",
+        input_names=["xnew", "krow", "vrow", "arow", "brow", "state", "A_log", "dt_bias", "dstate", "beta_table"],
+        output_names=["state_out", "dstate_out"],
+        header=ops + _rows._DECAY + f"constant constexpr int THREADS = {int(threads)};\n",
+        source=_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+def replay_step(
+    qkv_rows: mx.array,
+    k_rows: mx.array,
+    v_rows: mx.array,
+    a_rows: mx.array,
+    b_rows: mx.array,
+    conv_state: mx.array,
+    A_log: mx.array,
+    dt_bias: mx.array,
+    delta_state: mx.array,
+    keep: int,
+    *,
+    threads: Optional[int] = None,
+):
+    """``(conv window [3, 10240], delta state [48, 128, 128])`` after ``keep`` rows, one launch.
+
+    ``qkv_rows [S, 10240]``, ``k_rows [S, 2048]``, ``v_rows [S, 6144]``,
+    ``a_rows`` and ``b_rows [S, 48]`` as a verify forward captured them (any
+    row stride); ``conv_state [3, 10240]`` and ``delta_state [48, 128, 128]``
+    from before that forward.  Rows past ``keep`` are not read.
+    """
+
+    dtype = qkv_rows.dtype
+    if threads is None:
+        threads = _rows.serving_threads()
+    return _kernel(int(threads))(
+        inputs=[
+            qkv_rows,
+            k_rows,
+            v_rows,
+            a_rows,
+            b_rows,
+            mx.contiguous(conv_state.reshape(-1)),
+            A_log,
+            dt_bias,
+            mx.contiguous(delta_state.reshape(-1)),
+            _rows.beta_table(dtype),
+        ],
+        template=[("T", dtype), ("StT", delta_state.dtype), ("KEEP", int(keep))],
+        grid=(int(threads), 1, _HV),
+        threadgroup=(int(threads), 1, 1),
+        output_shapes=[(3, _C), (_HV, _HD, _HD)],
+        output_dtypes=[dtype, delta_state.dtype],
+    )
+
+
+def stock_replay(qkv, q, k, v, a, b, conv_pre, A_log, dt_bias, delta_pre, keep: int):
+    """The stock replay's statements (``commit_verified_window``) on captured rows ``[1, S, ...]``."""
+
+    from mlx_lm.models.gated_delta import gated_delta_update
+
+    _, new_state = gated_delta_update(
+        q[:, :keep], k[:, :keep], v[:, :keep], a[:, :keep], b[:, :keep],
+        A_log, dt_bias, delta_pre, None, use_kernel=True,
+    )
+    conv_input = mx.concatenate([conv_pre, qkv[:, :keep]], axis=1)
+    return mx.contiguous(conv_input[:, -3:, :]), new_state
+
+
+# ---------------------------------------------------------------------------
+# Proofs
+# ---------------------------------------------------------------------------
+
+
+def _captured_case(rows: int, dtype, seed: int, a_log_dtype):
+    """Captured rows of a verify forward as the layer keeps them, and the states from before it."""
+
+    keys = mx.random.split(mx.random.key(seed), 9)
+    # qkv, a and b are column slices of the fused projection's rows.
+    wide = (mx.random.normal((1, rows, 16480), key=keys[0]) * 1.7).astype(dtype)
+    z_end = _C + _HV * _HD
+    qkv = wide[:, :, :_C]
+    b = wide[:, :, z_end : z_end + _HV]
+    a = wide[:, :, z_end + _HV :]
+    q = (mx.random.normal((1, rows, _HK, _HD), key=keys[1]) * 0.1).astype(dtype)
+    k = (mx.random.normal((1, rows, _HK, _HD), key=keys[2]) * 0.1).astype(dtype)
+    v = mx.random.normal((1, rows, _HV, _HD), key=keys[3]).astype(dtype)
+    conv_pre = mx.random.normal((1, 3, _C), key=keys[4]).astype(dtype)
+    delta_pre = mx.random.normal((1, _HV, _HD, _HD), key=keys[5]) * 0.3
+    A_log = mx.random.normal((_HV,), key=keys[6]).astype(a_log_dtype)
+    dt_bias = mx.random.normal((_HV,), key=keys[7]).astype(dtype)
+    mx.eval(wide, q, k, v, conv_pre, delta_pre, A_log, dt_bias)
+    return qkv, q, k, v, a, b, conv_pre, delta_pre, A_log, dt_bias
+
+
+def check_case(qkv, q, k, v, a, b, conv_pre, delta_pre, A_log, dt_bias, keep: int, *, threads=None) -> Optional[str]:
+    """The one launch against the stock replay on these captured rows; None when every bit is equal."""
+
+    rows = int(qkv.shape[1])
+    want_conv, want_state = stock_replay(qkv, q, k, v, a, b, conv_pre, A_log, dt_bias, delta_pre, keep)
+    got_conv, got_state = replay_step(
+        qkv.squeeze(0), k.reshape(rows, _QK), v.reshape(rows, _HV * _HD), a.squeeze(0), b.squeeze(0),
+        conv_pre, A_log, dt_bias, delta_pre, keep, threads=threads,
+    )
+    mx.eval(want_conv, want_state, got_conv, got_state)
+    if not launch_cuts.bits_equal(want_conv.reshape(3, _C), got_conv):
+        return "the conv window differs from the stock replay"
+    if not launch_cuts.bits_equal(want_state.reshape(_HV, _HD, _HD), got_state):
+        return "the delta state differs from the stock replay"
+    return None
+
+
+#: (element type, A_log type, kept rows) -> "" when that kernel gave the stock replay's bits here, else why not.
+_VERDICTS: dict[tuple, str] = {}
+
+#: Kept rows of the default window (four rows): proven for every bound layer at install.
+DEFAULT_KEEPS = (1, 2, 3)
+
+
+def _keep_reason(dtype, a_log_dtype, keep: int) -> Optional[str]:
+    """Why ``keep`` kept rows are not served for these element types (checked once, on random rows), or None."""
+
+    key = (str(dtype), str(a_log_dtype), int(keep))
+    verdict = _VERDICTS.get(key)
+    if verdict is None:
+        try:
+            case = _captured_case(int(keep) + 1, dtype, 5300 + 7 * int(keep), a_log_dtype)
+            why = check_case(*case, int(keep))
+        except Exception as exc:  # noqa: BLE001 - a kernel that cannot be built or checked is not served
+            why = f"probe raised {type(exc).__name__}: {exc}"
+        verdict = _VERDICTS[key] = "" if why is None else str(why)
+        if verdict:
+            print(f"[mtplx] launch cut {CUT}: {keep} kept rows keep the six-launch commit: {verdict}", flush=True)
+    return verdict or None
+
+
+def _probe() -> Optional[str]:
+    """None when the kernel builds here and equals the stock replay bit for bit on a first case.
+
+    The proof of what a model then serves is per layer and per count of kept
+    rows: ``install`` runs every bound layer's own gate parameters through
+    1 to 3 kept rows, and a wider window's count is checked on its first use.
+    """
+
+    _ops, why = _rows._library_ops()
+    if why is not None:
+        return why
+    if not _rows.serving_threads():
+        return "this GPU dispatches none of the kernel's threadgroup layouts"
+    return _keep_reason(mx.bfloat16, mx.float32, 2)
+
+
+launch_cuts.register(
+    CUT,
+    "A",
+    "a GDN layer's commit after a verify round in one launch (five fewer per GDN layer per committed round)",
+    _probe,
+)
+
+
+# ---------------------------------------------------------------------------
+# The layer
+# ---------------------------------------------------------------------------
+
+
+def _static_reason(module: Any) -> Optional[str]:
+    """Why this layer's shapes or element types are not the kernel's, or None."""
+
+    if (module.num_v_heads, module.num_k_heads, module.head_v_dim, module.head_k_dim) != (_HV, _HK, _HD, _HD):
+        return "the layer's head geometry is not 48 x 128 values on 16 x 128 keys"
+    if module.conv_dim != _C or module.key_dim != _QK or module.conv_kernel_size != 4:
+        return "the layer's conv geometry is not 10,240 channels with 4 taps"
+    dtype = module.conv1d.weight.dtype
+    if dtype not in _rows._SUPPORTED_DTYPES:
+        return f"element type {dtype} is not served"
+    if module.A_log.dtype not in (mx.float32, dtype) or module.dt_bias.dtype != dtype:
+        return "the layer's gate parameters are not in the proven element types"
+    if tuple(module.A_log.shape) != (_HV,) or tuple(module.dt_bias.shape) != (_HV,):
+        return "the layer's gate parameters are not one per value head"
+    return None
+
+
+def install(model: Any) -> dict:
+    """Bind every GDN layer whose own gate parameters give the stock replay's bits.  Model build, no trace."""
+
+    report: dict[str, Any] = {"installed": False, "layers": 0, "bound": 0, "reasons": {}}
+    _STATE.update(report)
+    modules = _rows._gdn_modules(model)
+    for module in modules:
+        setattr(module, _ATTR, None)
+    if not launch_cuts.serves(CUT):
+        return report
+    reasons: dict[str, int] = {}
+    bound = 0
+    for index, module in enumerate(modules):
+        why = _static_reason(module)
+        if why is None:
+            dtype = module.conv1d.weight.dtype
+            _rows.beta_table(dtype)
+            try:
+                if not getattr(module, "_mtplx_gdn_rows", None):
+                    # A layer the rows cut bound has had this check already.
+                    why = _rows.decay_check(module.A_log, module.dt_bias)
+                if why is None:
+                    case = list(_captured_case(4, dtype, 9100 + 17 * index, module.A_log.dtype))
+                    case[8], case[9] = module.A_log, module.dt_bias
+                    for keep in DEFAULT_KEEPS:
+                        why = check_case(*case, keep)
+                        if why is not None:
+                            why = f"{why} keeping {keep} of 4 rows"
+                            break
+            except Exception as exc:  # noqa: BLE001 - a layer that cannot be proven keeps its replay
+                why = f"probe raised {type(exc).__name__}: {exc}"
+        if why is None:
+            setattr(module, _ATTR, True)
+            bound += 1
+        else:
+            reasons[why] = reasons.get(why, 0) + 1
+    report.update(installed=bound > 0, layers=len(modules), bound=bound, reasons=reasons)
+    _STATE.update(report)
+    for why, count in reasons.items():
+        launch_cuts.declined(CUT, f"install: {why}")
+        print(f"[mtplx] launch cut {CUT}: {count} GDN layer(s) keep the six-launch commit: {why}", flush=True)
+    if bound:
+        print(f"[mtplx] launch cut {CUT}: {bound} of {len(modules)} GDN layers bound, 1 to {MAX_KEEP} kept rows", flush=True)
+    return report
+
+
+def replay(module: Any, qkv, k, v, a, b, conv_pre, delta_pre, keep: int):
+    """``(conv window [B, 3, C], delta state [B, 48, 128, 128])`` after ``keep`` rows, or None when the stock replay must serve.
+
+    Called by ``commit_verified_window`` for a layer ``install`` bound, with
+    the rows its verify forward captured (``[1, S, ...]``) and the states from
+    before that forward.  Lazy, like the replay it stands in for.
+    """
+
+    if not getattr(module, _ATTR, None):
+        return None
+    if not launch_cuts.serves(CUT):
+        return None
+    keep = int(keep)
+    if keep < 1 or keep > MAX_KEEP:
+        launch_cuts.declined(CUT, "more kept rows than the kernel replays")
+        return None
+    dtype = module.conv1d.weight.dtype
+    rows = int(qkv.shape[1])
+    if int(qkv.shape[0]) != 1 or keep > rows:
+        launch_cuts.declined(CUT, "not one sequence")
+        return None
+    if any(t.dtype != dtype for t in (qkv, k, v, a, b, conv_pre)):
+        launch_cuts.declined(CUT, "rows in another element type")
+        return None
+    if delta_pre.dtype != mx.float32 or tuple(delta_pre.shape) != (1, _HV, _HD, _HD):
+        launch_cuts.declined(CUT, "the delta state is not one float32 state")
+        return None
+    if tuple(conv_pre.shape) != (1, 3, _C) or int(qkv.shape[2]) != _C:
+        launch_cuts.declined(CUT, "the conv window is not three rows of 10,240 channels")
+        return None
+    if int(k.size) != rows * _QK or int(v.size) != rows * _HV * _HD or tuple(a.shape) != (1, rows, _HV) or tuple(b.shape) != (1, rows, _HV):
+        launch_cuts.declined(CUT, "captured rows of another shape")
+        return None
+    if keep not in DEFAULT_KEEPS and _keep_reason(dtype, module.A_log.dtype, keep) is not None:
+        # A wider window's count of kept rows, checked on its first use.
+        launch_cuts.declined(CUT, f"{keep} kept rows did not prove themselves")
+        return None
+    new_conv, new_state = replay_step(
+        qkv.squeeze(0),
+        k.reshape(rows, _QK),
+        v.reshape(rows, _HV * _HD),
+        a.squeeze(0),
+        b.squeeze(0),
+        conv_pre,
+        module.A_log,
+        module.dt_bias,
+        delta_pre,
+        keep,
+    )
+    launch_cuts.engaged(CUT)
+    return new_conv.reshape(1, 3, _C), new_state.reshape(1, _HV, _HD, _HD)
+
+
+def engagement() -> dict:
+    return dict(_STATE)
+
+
+def reset_for_tests() -> None:
+    _STATE.update(installed=False, layers=0, bound=0, reasons={})
+    _VERDICTS.clear()
+
+
+__all__ = ["CUT", "MAX_KEEP", "check_case", "engagement", "install", "replay", "replay_step", "reset_for_tests", "stock_replay"]

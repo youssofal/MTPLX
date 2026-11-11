@@ -213,12 +213,19 @@ def test_in_place_slice_update_is_donated_and_replayed():
     assert 0 in program.clobbered_inputs, program.clobbered_inputs
     assert ir.output_alias.get(0) == 0, ir.output_alias
 
+    # Handed its state in a buffer as long as the recorded one (the allocator
+    # decides how much room a buffer has; a shorter one is copied first, see
+    # test_a_state_leaf_that_arrives_in_a_shorter_buffer_is_served), the run
+    # writes in place.
     engine = _engine()
+    recorded = next(buf for buf in ir.buffers if buf.role == "input" and buf.index == 0).nbytes
     inputs = make(77)
     mx.eval(*inputs)
+    inputs[0] = engine.clone_layout(inputs[0], min_length=recorded)
     before = engine.describe(inputs)[0].ptr
     outputs, reason = engine.try_run(program, inputs, extra_refs=0)
     assert reason == "", reason
+    assert engine.last_run()["grown"] == 0, engine.last_run()
     assert engine.describe([outputs[0]])[0].ptr == before  # same Metal buffer: no copy was made
 
 
@@ -1099,16 +1106,173 @@ def test_an_input_buffer_used_as_working_memory_must_be_as_long_as_recorded():
     del inputs
     assert reason == "", reason
 
-    # A plain copy of the 4 rows sits in a buffer of its own size: declined.
+    # A plain copy of the 4 rows sits in a buffer of its own size.  The
+    # program never writes that buffer: the run moves the array into a buffer
+    # of the recorded length and works there.  Same bits, the caller's array
+    # untouched, and the state output lives in the longer buffer.
+    expected = fn(*make(33))
+    mx.eval(*expected)
     inputs = make(33)
     plain = inputs[0] + 0.0
     mx.eval(plain, inputs[1])
     small = [plain, inputs[1]]
-    del inputs, plain
+    del inputs
+    before = bits(plain)
     described = engine.describe(small)
-    if described[0].buffer_length < written.nbytes:
-        outputs, reason = engine.try_run(program, small, extra_refs=0)
-        assert outputs is None and reason == "input_buffer_small", reason
+    assert described[0].buffer_length < written.nbytes, described[0].buffer_length
+    grown_before = engine.counters()["grown"]
+    outputs, reason = engine.try_run(program, small, extra_refs=1)
+    assert reason == "", reason
+    assert [bits(x) for x in outputs] == [bits(x) for x in expected]
+    assert engine.last_run()["grown"] == 1, engine.last_run()
+    assert engine.counters()["grown"] == grown_before + 1
+    assert bits(plain) == before, "the run wrote into the caller's short array"
+    assert engine.describe([outputs[0]])[0].buffer_length >= written.nbytes
+    del small, plain, outputs
+
+
+def _state_leaf_rewritten_fresh(shape=(36, 64)):
+    """A state leaf the program rewrites into a fresh buffer every run, while
+    its input buffer serves as working memory: what a verify step does with
+    some of its recurrent leaves.  (36, 64) floats are 9,216 bytes: less than
+    a page, so the allocator does not round the size.)"""
+
+    def fn(state, row):
+        doubled = state * 2.0  # written into the state's own buffer
+        return [mx.concatenate([doubled[:, 1:], row], axis=1), doubled.sum(axis=0)]
+
+    return shape, fn
+
+
+def test_an_input_too_short_and_too_large_to_copy_is_declined():
+    """The copy into a buffer of the recorded length has a size limit (8 MiB):
+    past it the run is declined as before, and nothing is touched."""
+
+    shape, fn = _state_leaf_rewritten_fresh((1536, 1536))  # 9 MiB
+    nbytes = shape[0] * shape[1] * 4
+    engine = _engine()
+
+    def spared(seed):
+        plain = _rand(seed, shape)
+        mx.eval(plain)
+        return engine.clone_layout(plain, min_length=nbytes + 8192)
+
+    make = lambda s: [spared(s), _rand(s + 50, (shape[0], 1))]
+    program, _trace, ir = record(engine, fn, make, name="leaf_far_too_short")
+    written = next(buf for buf in ir.buffers if buf.role == "input" and buf.index == 0)
+    assert written.clobbered and written.nbytes >= nbytes + 8192, (written.clobbered, written.nbytes)
+
+    mx.clear_cache()
+    short = _rand(41, shape) + 0.0
+    row = _rand(91, (shape[0], 1))
+    mx.eval(short, row)
+    assert engine.describe([short])[0].buffer_length < written.nbytes
+    before = bits(short)
+    small = [short, row]
+    grown_before = engine.counters()["grown"]
+    outputs, reason = engine.try_run(program, small, extra_refs=1)
+    assert outputs is None and reason == "input_buffer_small", reason
+    assert engine.counters()["grown"] == grown_before
+    assert bits(short) == before
+    del small, short
+    mx.clear_cache()
+
+
+def test_a_state_leaf_rewritten_into_a_fresh_buffer_is_served_every_round():
+    """Recorded with its state in a buffer that has room to spare (MLX's
+    allocator hands out what its cache holds), a program must keep serving
+    when its own output comes back as that input: the fresh output buffer is
+    as long as the recorded input buffer.  Allocated at the output's own
+    recorded length, every second round was declined (input_buffer_small)."""
+
+    shape, fn = _state_leaf_rewritten_fresh()
+    nbytes = shape[0] * shape[1] * 4
+    spare = nbytes + 3072
+    engine = _engine()
+
+    def state(seed):
+        plain = _rand(seed, shape)
+        mx.eval(plain)
+        return engine.clone_layout(plain, min_length=spare)
+
+    make = lambda s: [state(s), _rand(s + 50, (shape[0], 1))]
+    mx.clear_cache()
+    program, _trace, ir = record(engine, fn, make, name="leaf_fresh")
+    assert program.clobbered_inputs == [0], program.clobbered_inputs
+    assert 0 not in ir.output_alias, ir.output_alias
+    recorded_in = next(buf for buf in ir.buffers if buf.role == "input" and buf.index == 0).nbytes
+    recorded_out = ir.buffers[ir.outputs[0].buffer].nbytes
+    assert recorded_in >= spare, recorded_in
+    # The case the test is about: the allocator gave the output less room.
+    assert recorded_out < recorded_in, (recorded_out, recorded_in)
+
+    reference = state(60)
+    live = [state(60)]
+    grown_before = engine.counters()["grown"]
+    for round_index in range(8):
+        row = _rand(200 + round_index, (shape[0], 1))
+        mx.eval(row)
+        expected = fn(reference, row)
+        del reference
+        mx.eval(*expected)
+        inputs = [live.pop(), row]
+        outputs, reason = engine.try_run(program, inputs, extra_refs=0)
+        del inputs
+        assert reason == "", f"round {round_index}: {reason}"
+        assert [bits(x) for x in outputs] == [bits(x) for x in expected], round_index
+        length = engine.describe([outputs[0]])[0].buffer_length
+        assert length >= recorded_in, (round_index, length, recorded_in)
+        reference = expected[0]
+        live.append(outputs[0])
+        del outputs, expected
+    # Served as it came every round: no copy was needed.
+    assert engine.counters()["grown"] == grown_before
+
+
+def test_a_state_leaf_that_arrives_in_a_shorter_buffer_is_served():
+    """The same program handed its state in a buffer of the array's own size
+    (what MLX's path leaves after it served a round): the run copies the leaf
+    into a buffer of the recorded length and serves, and the round after
+    needs no copy."""
+
+    shape, fn = _state_leaf_rewritten_fresh()
+    nbytes = shape[0] * shape[1] * 4
+    spare = nbytes + 3072
+    engine = _engine()
+
+    def spared(seed):
+        plain = _rand(seed, shape)
+        mx.eval(plain)
+        return engine.clone_layout(plain, min_length=spare)
+
+    make = lambda s: [spared(s), _rand(s + 50, (shape[0], 1))]
+    program, _trace, ir = record(engine, fn, make, name="leaf_short")
+    recorded_in = next(buf for buf in ir.buffers if buf.role == "input" and buf.index == 0).nbytes
+
+    mx.clear_cache()
+    short = _rand(70, shape) + 0.0
+    mx.eval(short)
+    assert engine.describe([short])[0].buffer_length < recorded_in
+    reference = _rand(70, shape) + 0.0
+    live = [short]
+    del short
+    grown_before = engine.counters()["grown"]
+    for round_index in range(4):
+        row = _rand(300 + round_index, (shape[0], 1))
+        mx.eval(row)
+        expected = fn(reference, row)
+        del reference
+        mx.eval(*expected)
+        inputs = [live.pop(), row]
+        outputs, reason = engine.try_run(program, inputs, extra_refs=0)
+        del inputs
+        assert reason == "", f"round {round_index}: {reason}"
+        assert [bits(x) for x in outputs] == [bits(x) for x in expected], round_index
+        assert engine.last_run()["grown"] == (1 if round_index == 0 else 0), round_index
+        reference = expected[0]
+        live.append(outputs[0])
+        del outputs, expected
+    assert engine.counters()["grown"] == grown_before + 1
 
 
 # ------------------------------------------------------------- run as script

@@ -124,11 +124,38 @@ def exact_verify(required: bool) -> Iterator[None]:
 
 @contextmanager
 def attention_phase(phase: str | None) -> Iterator[None]:
-    token = _ATTENTION_PHASE.set(normalize_attention_phase(phase))
+    normalized = normalize_attention_phase(phase)
+    token = _ATTENTION_PHASE.set(normalized)
+    # A prefill block and the evaluation that follows it run under MLX's own
+    # command-buffer size rule; a runtime that lifted it for decode gets it
+    # back when the next decode block begins, not when the prefill block ends
+    # (mtplx/engine/buffer_limits.py). Nothing happens unless one asked.
+    limits = _buffer_limits() if normalized is not None else None
+    prefill = normalized == "prefill"
+    if limits is not None:
+        if prefill:
+            limits.prefill_enter()
+        else:
+            limits.decode_enter()
     try:
         yield
     finally:
+        if limits is not None and prefill:
+            limits.prefill_exit()
         _ATTENTION_PHASE.reset(token)
+
+
+_BUFFER_LIMITS: list = []
+
+
+def _buffer_limits():
+    if not _BUFFER_LIMITS:
+        try:
+            from .engine import buffer_limits
+        except Exception:  # noqa: BLE001 - the phase must be set either way
+            buffer_limits = None
+        _BUFFER_LIMITS.append(buffer_limits)
+    return _BUFFER_LIMITS[0]
 
 
 @contextmanager

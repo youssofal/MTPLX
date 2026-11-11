@@ -83,6 +83,7 @@ from .fast_sampling import (
     batched_sparse_distributions_from_mlx_logits,
     sample_token_ids_from_mlx_logits,
     selected_read_report,
+    step_read_report,
     sparse_distribution_from_mlx_logits,
     sparse_distribution_from_mlx_logits_relaxed_ties,
     sparse_distribution_rows_from_mlx_logits,
@@ -474,16 +475,9 @@ def _qwen4_fixed_m4_compiled_verify_requested(
             receipt["reason"] = "dispatch_retired"
         _note_demotion("fixed_m4_lane_skipped", _FIXED_M4_RETIRED_SKIP_REASON)
         return False
-    if int(speculative_depth) < 3:
-        # This bank has only a four-row compiled forward. D1/D2 otherwise
-        # pay the O(context) copy and memory twice, then run eager anyway.
-        if receipt is not None:
-            receipt["reason"] = "depth_below_compiled_window"
-        _note_demotion(
-            "fixed_m4_lane_skipped",
-            "draft depth below 3: only verify width 4 has a compiled route",
-        )
-        return False
+    # A draft depth of 1 or 2 is admitted like depth 3: its verify rounds of
+    # two and three rows replay the lane's step at their width
+    # (graphbank ``replay_fixed_m4_narrow``).
     fits = _qwen4_fixed_m4_lane_fits(
         rt, prompt_tokens=int(prompt_tokens), session_bank=session_bank,
         prompt_ids=prompt_ids, receipt=receipt,
@@ -7486,16 +7480,48 @@ def _batched_distributions_from_mlx_logits(
     return batched_sparse_distributions_from_mlx_logits(logits, config)
 
 
+def _batched_target_distributions(
+    bank: Any,
+    verify_logits: mx.array,
+    accept_logits: mx.array,
+    target_logits: mx.array,
+    rows: int,
+    config: SamplerConfig,
+) -> BatchedSparseDistributions | None:
+    """The batched support read of a round's verify rows.
+
+    When the verify step read the support of its own logits and the round
+    samples from those very logits (no grammar mask, no penalty overlay made
+    another array of them), that read is the answer and nothing more is asked
+    of the GPU. Otherwise, and whenever that read gives a row back, the usual
+    read of ``target_logits``.
+    """
+
+    if bank is not None and accept_logits is verify_logits:
+        read = getattr(bank, "step_read_distributions", None)
+        batch = read(verify_logits, config, rows) if read is not None else None
+        if batch is not None:
+            return batch
+    return _batched_distributions_from_mlx_logits(target_logits, config)
+
+
 def _round_reads_totals() -> dict[str, Any]:
     """Process totals of the reads a round makes after its verify forward and
     in its draft steps, by the path that served them."""
 
     selected = selected_read_report()
+    in_step = step_read_report()
     drafts = _qwen4_sampled_chain.launch_report()
     return {
         # Accept reads (and sampled plain-decode reads) by the selection
         # kernels, and those given back to the full sort, by reason.
-        "target_reads_by_selection": selected["served"],
+        "target_reads_by_selection": selected["served"] + in_step["served"],
+        # Of those, the reads the verify step made itself (no second trip to
+        # the GPU), the rounds it gave back to the usual read, and why it is
+        # off if it is.
+        "target_reads_in_verify_step": in_step["served"],
+        "verify_step_reads_given_back": in_step["declined"],
+        "verify_step_read_off_reason": in_step["off_reason"],
         "target_reads_sorted": selected["declined"],
         "selection_off_reason": selected["off_reason"],
         "draft_reads_by_selection": drafts["supports_by_selection"],
@@ -11577,6 +11603,17 @@ def generate_mtpk(
                 # An image request: every QSA bank rotates at offset + delta
                 # and the replayed trace takes the delta as an input.
                 rope_delta=fixed_m4_rope_delta,
+                # A request whose rounds read the support of all their verify
+                # rows after the forward (the batched read, on the model's
+                # raw logits): the step makes that read itself.
+                read_sampler=(
+                    sampler
+                    if sampler.temperature > 0
+                    and constraint is None
+                    and _batch_target_arrays_enabled()
+                    and not _lazy_target_distributions_enabled()
+                    else None
+                ),
             )
     a3b_target_prefix_route = None
     a3b_rebase_state = None  # stashed post-primary state for a deferred correction
@@ -15291,21 +15328,44 @@ def generate_mtpk(
                     compiled_verify_bank.last_dispatch_route("compiled_bank_m4")
                 )
             elif compiled_verify_bank is not None:
-                # Replace only the target forward. target_prefix keeps its
-                # authoritative snapshot/trim, pre-sampling, and correction
-                # forward; captures here must not change its commit semantics.
-                verify_logits, verify_hidden, _compiled_captures = (
-                    compiled_verify_bank.forward_ar_capture(
+                # A round of the fixed-M4 lane that verifies two or three rows
+                # (its drafts stopped early, or the draft depth is below 3)
+                # replays the lane's step at its width; None when the bank
+                # keeps that round on its eager forward, with the reason
+                # counted (``fixed_m4_narrow``).
+                _narrow_round = (
+                    compiled_verify_bank.replay_fixed_m4_narrow(
                         verify_input_array,
-                        cache=cache,
-                        return_hidden=True,
-                        hidden_variant=base_hidden_variant,
+                        host_input_ids=verify_input,
+                        completion_tokens=tokens,
                         committed_count=len(tokens) - 1,
+                        cache=cache,
+                        hidden_variant=base_hidden_variant,
                     )
+                    if qwen4_fixed_m4_compiled_verify and 1 < verified_token_count < 4
+                    else None
                 )
-                event["verify_route"] = (
-                    compiled_verify_bank.last_dispatch_route("compiled_bank_tp")
-                )
+                if _narrow_round is not None:
+                    verify_logits, verify_hidden = _narrow_round
+                    event["verify_route"] = (
+                        compiled_verify_bank.last_dispatch_route("compiled_bank_m4")
+                    )
+                else:
+                    # Replace only the target forward. target_prefix keeps its
+                    # authoritative snapshot/trim, pre-sampling, and correction
+                    # forward; captures here must not change its commit semantics.
+                    verify_logits, verify_hidden, _compiled_captures = (
+                        compiled_verify_bank.forward_ar_capture(
+                            verify_input_array,
+                            cache=cache,
+                            return_hidden=True,
+                            hidden_variant=base_hidden_variant,
+                            committed_count=len(tokens) - 1,
+                        )
+                    )
+                    event["verify_route"] = (
+                        compiled_verify_bank.last_dispatch_route("compiled_bank_tp")
+                    )
             elif graphbank is not None:
                 event["verify_route"] = "graphbank_plain"
                 verify_logits, verify_hidden = graphbank.forward_ar(
@@ -15442,8 +15502,12 @@ def generate_mtpk(
             target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
             started_distribution = time.perf_counter()
             if _batch_target_arrays_enabled():
-                target_distribution_batch = _batched_distributions_from_mlx_logits(
+                target_distribution_batch = _batched_target_distributions(
+                    compiled_verify_bank,
+                    verify_logits,
+                    accept_logits,
                     target_distribution_logits,
+                    target_distribution_rows,
                     sampler,
                 )
             else:
@@ -15543,8 +15607,12 @@ def generate_mtpk(
             )
             target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
             if _batch_target_arrays_enabled():
-                target_distribution_batch = _batched_distributions_from_mlx_logits(
+                target_distribution_batch = _batched_target_distributions(
+                    compiled_verify_bank,
+                    verify_logits,
+                    accept_logits,
                     target_distribution_logits,
+                    target_distribution_rows,
                     sampler,
                 )
             elif _batch_target_distributions_enabled():
@@ -16400,6 +16468,7 @@ def generate_mtpk(
                 before_verify.states,
                 keep_tokens=committed_prefix_len,
                 verified_tokens=verified_token_count,
+                committed_tokens=len(tokens),
             )
             elapsed_commit = time.perf_counter() - started_commit
             if committed_from_capture:

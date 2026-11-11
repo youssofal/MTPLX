@@ -1326,6 +1326,12 @@ class GatedResidual(nn.Module):
         context = self._verify_rows_read_context(hyper_input, pending)
         if context is not None:
             return self._verify_rows_read(hyper_input, pending, context)
+        if pending is None and "block_inject_weight" not in self:
+            # A mixer at one row (launch cut hc_mixer_row): three launches
+            # where it was bound on its own weights, None everywhere else.
+            mixed = hc_verify_read.mixer_row(self, hyper_input)
+            if mixed is not None:
+                return mixed
         if hyper_input.ndim == 3 and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS:
             # Prefill chunks: the read with fewer passes over its stream when a
             # switch is set (mtplx.kernels.prefill_hc_read; None otherwise).
@@ -2398,6 +2404,24 @@ def _attention_epilogue_takes_parts(gate_heads: mx.array) -> bool:
     return launch_cuts.serves(qsa_epilogue.CUT)
 
 
+def _attention_epilogue_row_applies(gate_heads: mx.array) -> bool:
+    """True for an eager call outside a verify forward where launch cut
+    ``qsa_epilogue_row`` is on: there the gate is the standalone sigmoid and a
+    separate multiply (``attention_gate``), which the cut's table holds.  A
+    compiled body fuses the two another way and keeps the stock chain."""
+
+    if gate_heads.dtype != mx.bfloat16 and gate_heads.dtype != mx.float16:
+        return False
+    if current_attention_phase() not in ("unknown", "ar_decode"):
+        return False
+    from mtplx.compile_state import compile_trace_active
+    from mtplx.kernels import launch_cuts, qsa_epilogue
+
+    if compile_trace_active() or launch_cuts.call_context() == launch_cuts.COMPILED:
+        return False
+    return launch_cuts.serves(qsa_epilogue.ROW_CUT)
+
+
 def _attention_epilogue(
     parts: list, gate_heads: mx.array, gate: mx.array, B: int, S: int
 ) -> mx.array:
@@ -2419,6 +2443,19 @@ def _attention_epilogue(
             launch_cuts.engaged(qsa_epilogue.CUT)
             return qsa_epilogue.gated_output(parts, gate_heads)
         launch_cuts.declined(qsa_epilogue.CUT, why)
+    elif S == 1 and B == 1 and _attention_epilogue_row_applies(gate_heads):
+        # One row outside a verify forward (a draft step, the eager one-row
+        # decode forward): launch cut qsa_epilogue_row, the same kernel with
+        # the standalone sigmoid's table.
+        from mtplx.kernels import launch_cuts, qsa_epilogue
+
+        why = qsa_epilogue.serves_row(parts, gate_heads)
+        if why is None:
+            launch_cuts.engaged(qsa_epilogue.ROW_CUT)
+            return qsa_epilogue.gated_output(
+                parts, gate_heads, qsa_epilogue.plain_table(gate_heads.dtype)
+            )
+        launch_cuts.declined(qsa_epilogue.ROW_CUT, why)
     out = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
     out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
     return attention_gate(out, gate)
@@ -2991,9 +3028,104 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
     return out
 
 
+def _fuse_mtp_gate_up(mtp, out: dict) -> int:
+    """The draft head's expert block with gate and up as one pack each, as the trunk's blocks have them.
+
+    ``out`` is the head's weight dict before it is loaded (``attach_mtp``:
+    keys without the ``mtp.`` prefix, arrays still lazy), ``mtp`` the module
+    they will be loaded into.  Same swap as ``_fuse_gate_up_sanitize`` and
+    under the same switch: the routed and the shared expert modules of the
+    head's one layer become the fused variants with placeholder parameters,
+    the dict gets the lazily concatenated packs under the fused names, and
+    the per-projection keys go.  A row of a concatenated pack is the row it
+    was, so every product keeps its bits; what the fused layout buys is the
+    one-row expert lane (``kernels/moe_rows.install_draft_layer``), which a
+    draft step then takes in 4 launches instead of 26.  It is part of launch
+    cut ``moe_draft_row``: with the cut switched off the head is loaded as it
+    always was.  Returns the number of modules fused (0: the head keeps the
+    split layout and the stock chain).
+    """
+
+    if not _fused_gate_up_enabled():
+        return 0
+    from mtplx.kernels import launch_cuts, moe_rows
+
+    if not launch_cuts.requested(moe_rows.DRAFT_CUT):
+        # The cut's rollback is the whole parent path: split packs, the
+        # original modules, the stock chain.
+        return 0
+    fused = 0
+    for index, layer in enumerate(getattr(mtp, "layers", ())):
+        block = getattr(layer, "mlp", None)
+        if block is None:
+            continue
+        for sub, cat_axis in (("switch_mlp", 1), ("shared_expert", 0)):
+            base = f"layers.{index}.mlp.{sub}"
+            gw = out.get(f"{base}.gate_proj.weight")
+            uw = out.get(f"{base}.up_proj.weight")
+            gs = out.get(f"{base}.gate_proj.scales")
+            us = out.get(f"{base}.up_proj.scales")
+            gb = out.get(f"{base}.gate_proj.biases")
+            ub = out.get(f"{base}.up_proj.biases")
+            if gw is None or uw is None or gs is None or us is None or gb is None or ub is None:
+                continue  # unquantized or non-affine packs: the stock chain
+            if gw.dtype != mx.uint32 or tuple(gw.shape) != tuple(uw.shape) or tuple(gs.shape) != tuple(us.shape):
+                continue
+            k_in = 2560  # gate/up input dim = hidden for both blocks
+            group_size = k_in // gs.shape[-1]
+            bits = (gw.shape[-1] * 32) // k_in
+            mod = getattr(block, sub)
+            cls = _FusedGateUpSwitchGLU if sub == "switch_mlp" else _FusedGateUpMLP
+            gu_w = mx.concatenate([gw, uw], axis=cat_axis)
+            gu_s = mx.concatenate([gs, us], axis=cat_axis)
+            gu_b = mx.concatenate([gb, ub], axis=cat_axis)
+            setattr(
+                block,
+                sub,
+                cls(
+                    mod.down_proj,
+                    mx.zeros(gu_w.shape, dtype=gu_w.dtype),
+                    mx.zeros(gu_s.shape, dtype=gu_s.dtype),
+                    mx.zeros(gu_b.shape, dtype=gu_b.dtype),
+                    group_size,
+                    bits,
+                    "affine",
+                ),
+            )
+            out[f"{base}.gu_weight"] = gu_w
+            out[f"{base}.gu_scales"] = gu_s
+            out[f"{base}.gu_biases"] = gu_b
+            for proj in ("gate_proj", "up_proj"):
+                for part in ("weight", "scales", "biases"):
+                    out.pop(f"{base}.{proj}.{part}", None)
+            fused += 1
+    if fused:
+        print(f"[qwen4_exp] draft head: fused gate+up in {fused} modules", flush=True)
+    return fused
+
+
 # Armed around a speculative verify forward: GDN layers retain the exact
 # recurrence rows so a rejected window commits by replaying only the
 # gated-delta recurrence (see Qwen4ExpTextModel.commit_verified_window).
+#
+# The layer that carries the n-gram embedding is a GDN layer too and retains
+# the same rows. Its commit replays the whole layer over the kept rows (the
+# n-gram injection, the hyper-connection read, the input projection, the
+# convolution, the recurrence). The other form, True here: its recurrent state
+# is committed from its rows like every other GDN layer's and only the n-gram
+# injection is replayed, for the two slots it owns (its convolution state and
+# the n-gram context). The same statements on the same values;
+# ``tests/engine/test_commit_site_tiny.py`` holds the two forms to the same
+# tokens and logits.
+#
+# OFF. Measured on the real pack on 11 November 2026 (window n3i2, 926 rounds
+# cold and 915 warm): the next verify call's wait for its inputs stayed at
+# 1.0 ms a round (1.0 to 1.2 before), so that wait is the evaluation of the
+# commit itself and not this layer's replay, and the form bought nothing. It
+# is also only tested on the lane that keeps the n-gram history on the device;
+# the product keeps it on the host. It goes on when a row shows a gain and a
+# test holds it on the product's lane.
+_PLE_COMMIT_FROM_ROWS = False
 _VERIFY_CAPTURE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "qwen4_exp_verify_capture", default=False
 )
@@ -6040,14 +6172,28 @@ class _SidecarGather:
         miss = [int(r) for r in uniq if int(r) not in hot]
         if miss:
             miss_np = np.asarray(miss, dtype=np.int64)
-            if self._pool is not None:
-                self._warm(miss_np)
+            # Rows a prefetch already asked for are in memory or on their way.
+            # The others are asked for together now (the kernel reads them in
+            # parallel and the indexing below waits only for what is still in
+            # flight); where the maps cannot be advised the pread pool reads
+            # them first, as before.
+            pending = getattr(self, "_warm_pending", None)
+            unasked = [r for r in miss if r not in pending] if pending else miss
+            if unasked and not self._advise_rows(unasked) and self._pool is not None:
+                self._warm(
+                    miss_np
+                    if len(unasked) == len(miss)
+                    else np.asarray(unasked, dtype=np.int64)
+                )
             fetched = {
                 name: np.ascontiguousarray(self._maps[name][0][miss_np])
                 for name in names
             }
             for i, r in enumerate(miss):
                 hot[r] = tuple(fetched[name][i] for name in names)
+            pending = getattr(self, "_warm_pending", None)
+            if pending:
+                pending.difference_update(miss)
         self.hot_hits += len(uniq) - len(miss)
         self.hot_misses += len(miss)
         rows = []
@@ -6062,35 +6208,123 @@ class _SidecarGather:
             for j, name in enumerate(names)
         }
 
-    def prefetch_rows_np(self, flat) -> int:
-        """Pull rows into the hot-row cache ahead of the gather that needs them.
+    def _advise_plan(self):
+        """Per map: its memory map, the array's first byte inside it and the
+        row size.  ``None`` when a map is not a plain two-dimensional memory
+        map (then the pread pool reads ahead instead)."""
+        plan = getattr(self, "_advise_plan_cache", False)
+        if plan is not False:
+            return plan
+        import mmap as _mmap
 
-        Owner-thread only, like every other touch of the cache.  The decode
-        loop calls this while the GPU is busy with the draft steps, for the
-        verify window tokens it already knows; the verify's own gather then
-        finds the rows hot.  Bytes are never produced here, so the gather's
-        result cannot differ: it reads the same cache entries or, on a miss,
-        the same maps.  Returns the rows that had to be read (0 when the hot
-        cache is off or the request is too large for it).
+        import numpy as np
+
+        plan = []
+        try:
+            for mm, _tag in self._maps.values():
+                handle = getattr(mm, "_mmap", None)
+                # Only a map that is the mapping itself: a view of one (the
+                # interleaved row file's fields) starts elsewhere inside it.
+                if (
+                    handle is None
+                    or not isinstance(mm, np.memmap)
+                    or mm.ndim != 2
+                    or mm.base is not handle
+                    or not mm.flags.c_contiguous
+                ):
+                    plan = None
+                    break
+                plan.append(
+                    (
+                        handle,
+                        int(mm.offset) % _mmap.ALLOCATIONGRANULARITY,
+                        int(mm.strides[0]),
+                    )
+                )
+        except (AttributeError, TypeError, ValueError):
+            plan = None
+        self._advise_plan_cache = plan or None
+        return self._advise_plan_cache
+
+    def _advise_rows(self, rows) -> bool:
+        """Ask the kernel to read these rows' pages now, and do not wait.
+
+        ``madvise(MADV_WILLNEED)`` on each row's bytes: the kernel issues the
+        reads together and the call returns at once.  Measured on the M5 Max
+        on 11 Nov on this table (162 cold pages, the rows of one verify
+        window): 0.48 ms to ask and 0.09 ms to touch them a millisecond later,
+        against 1.4 ms through the pread pool (most of it the pool's own
+        hand-offs) and 6.1 ms faulting them one by one.  Returns False where
+        the maps cannot be advised; the caller then uses the pool.
+        """
+        plan = self._advise_plan()
+        if not plan:
+            return False
+        import mmap as _mmap
+
+        page = _mmap.PAGESIZE
+        will_need = getattr(_mmap, "MADV_WILLNEED", None)
+        if will_need is None:
+            self._advise_plan_cache = None
+            return False
+        try:
+            for handle, first, row_bytes in plan:
+                advise = handle.madvise
+                for row in rows:
+                    start = first + int(row) * row_bytes
+                    begin = start - start % page
+                    advise(will_need, begin, start + row_bytes - begin)
+        except (OSError, ValueError):
+            self._advise_plan_cache = None
+            return False
+        return True
+
+    def prefetch_rows_np(self, flat) -> int:
+        """Start reading rows from the SSD ahead of the gather that needs them.
+
+        The decode loop calls this for the verify window tokens it already
+        knows, one more token each call.  It must not wait and must not hand
+        work to threads one row at a time: the draft steps' GPU work is over
+        in under a tenth of a millisecond of waiting, so everything done here
+        is host time in every round (11 Nov, real pack: 2.1 ms of a 30 ms
+        round went to four calls that each read their rows through the pread
+        pool before returning; the pool's hand-offs, not the SSD, were most of
+        it).  The rows not held and not asked for yet are advised to the
+        kernel and the call returns; the verify's own gather then finds their
+        pages in memory and fills the hot-row cache in one pass.  Bytes are
+        never produced here, so the gather's result cannot differ: it reads
+        the same maps.  Returns the rows whose read was started (0 when the
+        hot cache is off, the request is too large for it, or nothing new was
+        asked for).
         """
         import numpy as np
 
         flat = np.asarray(flat, dtype=np.int64).reshape(-1)
         if not self._hot_cap_rows or not 0 < flat.size <= self._HOT_PATH_MAX_ROWS:
             return 0
-        misses_before = self.hot_misses
-        hits_before = self.hot_hits
-        # The same map tuple `gather_np` asks for: a cached row is a tuple in
-        # that order, so the two callers must never disagree about it.
-        names = ("weight",) if self.bits == 0 else ("weight", "scales", "biases")
-        self._rows_matrices(flat, names)
-        fetched = self.hot_misses - misses_before
-        # The verify's gather is the receipt reader; keep its hit/miss ledger
-        # a statement about gathers, and count prefetch work on its own.
-        self.hot_misses = misses_before
-        self.hot_hits = hits_before
-        self.prefetched_rows = getattr(self, "prefetched_rows", 0) + fetched
-        return fetched
+        hot = self._hot
+        # Owner-thread state, like the cache: rows whose read was started and
+        # that no gather has collected yet, so a growing window prefix is not
+        # asked for once per call.
+        pending = getattr(self, "_warm_pending", None)
+        if pending is None:
+            pending = self._warm_pending = set()
+        fresh = [
+            row
+            for row in dict.fromkeys(flat.tolist())
+            if row not in hot and row not in pending
+        ]
+        if not fresh:
+            return 0
+        if not self._advise_rows(fresh):
+            if self._pool is None:
+                return 0  # nothing can read ahead without holding this thread
+            self._submit_warm(np.asarray(fresh, dtype=np.int64), counted=False)
+        if len(pending) + len(fresh) > self._HOT_PATH_MAX_ROWS:
+            pending.clear()  # rows asked for and never gathered (a cut round)
+        pending.update(fresh)
+        self.prefetched_rows = getattr(self, "prefetched_rows", 0) + len(fresh)
+        return len(fresh)
 
     def gather_raw_np(self, flat) -> tuple[mx.array, mx.array, mx.array]:
         """Gather the exact packed q4 row payload without dequantizing it."""
@@ -7166,6 +7400,7 @@ class Qwen4ExpTextModel(nn.Module):
         *,
         keep_tokens: int,
         verified_tokens: int,
+        committed_tokens: int | None = None,
     ) -> bool:
         """Repair-free commit of a speculative verify window.
 
@@ -7173,12 +7408,21 @@ class Qwen4ExpTextModel(nn.Module):
         pure-GDN layer replays ONLY its gated-delta recurrence over the kept
         rows from the pre-verify snapshot state; the single PLE-carrying
         layer replays its full (cheap, <=window-rows) layer forward from its
-        snapshot slots. Everything is lazy — no eval here; the next round's
-        eval pulls the replay. Validates every entry before mutating any so
+        snapshot slots. Validates every entry before mutating any so
         a refusal leaves the cache intact for the rollback+re-forward
         fallback. Returns True when the commit landed.
+
+        The pure-GDN replays go through the native executor's commit site
+        (``mtplx/engine/commit_qwen4.py``): once their program is live they
+        are computed here, in one command buffer, and nothing of them is left
+        for the next round to evaluate. Until then, and wherever the executor
+        does not serve, they are the lazy graph they always were; the PLE
+        layer's replay always is. ``committed_tokens`` is the length of the
+        answer so far, for that site's quiet start.
         """
         from mlx_lm.models.gated_delta import gated_delta_update
+
+        from mtplx.kernels import gdn_commit
 
         _expert_count_harvest(cache)
         keep_tokens = int(keep_tokens)
@@ -7224,7 +7468,16 @@ class Qwen4ExpTextModel(nn.Module):
                     )
                 if len(pre) < 4:
                     return self._refuse_commit(i, "ple_snapshot_short")
-                plan.append(("ple", i, cap))
+                rows = getattr(entry, "_mtplx_verify_rows", None)
+                if (
+                    _PLE_COMMIT_FROM_ROWS
+                    and rows is not None
+                    and rows[0].shape[1] == verified_tokens
+                    and pre[1] is not None
+                ):
+                    plan.append(("ple_rows", i, (cap, rows)))
+                else:
+                    plan.append(("ple", i, cap))
                 continue
             rows = getattr(entry, "_mtplx_verify_rows", None)
             if rows is None:
@@ -7237,6 +7490,70 @@ class Qwen4ExpTextModel(nn.Module):
                 return self._refuse_commit(i, "gdn_snapshot_short")
             plan.append(("gdn", i, rows))
 
+        def replay_gdn(layer, rows, pre):
+            """One pure-GDN layer's (conv tail, state) after the kept rows."""
+
+            qkv, q, k, v, a, b = rows
+            gdn = layer.linear_attn
+            conv_pre = pre[0]
+            if conv_pre is None:
+                conv_pre = mx.zeros(
+                    (qkv.shape[0], gdn.conv_kernel_size - 1, qkv.shape[2]),
+                    dtype=qkv.dtype,
+                )
+            # Launch cut gdn_commit (class A, proven per layer at install):
+            # the kept rows' gates, the recurrence and the conv window in one
+            # launch instead of the six below. The native commit records and
+            # replays whichever of the two forms this layer runs.
+            replayed = (
+                None
+                if gdn.training
+                else gdn_commit.replay(
+                    gdn, qkv, k, v, a, b, conv_pre, pre[1], keep_tokens
+                )
+            )
+            if replayed is not None:
+                return replayed
+            _, new_state = gated_delta_update(
+                q[:, :keep_tokens],
+                k[:, :keep_tokens],
+                v[:, :keep_tokens],
+                a[:, :keep_tokens],
+                b[:, :keep_tokens],
+                gdn.A_log,
+                gdn.dt_bias,
+                pre[1],
+                None,
+                use_kernel=not gdn.training,
+            )
+            conv_input = mx.concatenate([conv_pre, qkv[:, :keep_tokens]], axis=1)
+            return (
+                mx.contiguous(conv_input[:, -(gdn.conv_kernel_size - 1) :, :]),
+                new_state,
+            )
+
+        gdn_plan = [
+            (i, payload[1] if kind == "ple_rows" else payload)
+            for kind, i, payload in plan
+            if kind in ("gdn", "ple_rows")
+        ]
+        if gdn_plan:
+            from ..engine.commit_qwen4 import commit_recurrent
+
+            replayed = commit_recurrent(
+                self,
+                [(self.layers[i], payload, snapshot_states[i]) for i, payload in gdn_plan],
+                replay_gdn,
+                keep_tokens=keep_tokens,
+                verified_tokens=verified_tokens,
+                committed_tokens=committed_tokens,
+            )
+            for (i, _payload), (conv_tail, new_state) in zip(gdn_plan, replayed):
+                entry = cache[i]
+                entry[0] = conv_tail
+                entry[1] = new_state
+                entry._mtplx_verify_rows = None
+
         for kind, i, payload in plan:
             entry = cache[i]
             layer = self.layers[i]
@@ -7244,37 +7561,22 @@ class Qwen4ExpTextModel(nn.Module):
                 if trim_n:
                     entry.trim(trim_n)
                 continue
-            pre = snapshot_states[i]
             if kind == "gdn":
-                qkv, q, k, v, a, b = payload
-                gdn = layer.linear_attn
-                conv_pre = pre[0]
-                if conv_pre is None:
-                    conv_pre = mx.zeros(
-                        (qkv.shape[0], gdn.conv_kernel_size - 1, qkv.shape[2]),
-                        dtype=qkv.dtype,
-                    )
-                _, new_state = gated_delta_update(
-                    q[:, :keep_tokens],
-                    k[:, :keep_tokens],
-                    v[:, :keep_tokens],
-                    a[:, :keep_tokens],
-                    b[:, :keep_tokens],
-                    gdn.A_log,
-                    gdn.dt_bias,
-                    pre[1],
-                    None,
-                    use_kernel=not gdn.training,
-                )
-                conv_input = mx.concatenate(
-                    [conv_pre, qkv[:, :keep_tokens]], axis=1
-                )
-                entry[0] = mx.contiguous(
-                    conv_input[:, -(gdn.conv_kernel_size - 1) :, :]
-                )
-                entry[1] = new_state
-                entry._mtplx_verify_rows = None
-            else:  # ple
+                continue  # committed above
+            pre = snapshot_states[i]
+            if kind == "ple_rows":
+                # The recurrent slots are committed above. The n-gram
+                # injection owns the others: it is replayed alone, as the
+                # layer's first statement would call it.
+                (h_in, ids), _rows = payload
+                for j in range(2, len(pre)):
+                    entry[j] = pre[j]
+                ple = layer.ple
+                kept_ids = ids[:, :keep_tokens]
+                ple.ple_embedding.stage(kept_ids, entry, ple.NGRAM_IDX)
+                ple(h_in[:, :keep_tokens], kept_ids, entry)
+                entry._mtplx_verify_ple = None
+            elif kind == "ple":
                 h_in, ids = payload
                 for j in range(len(pre)):
                     entry[j] = pre[j]
@@ -7621,6 +7923,10 @@ class Model(nn.Module):
                     stripped[n].dtype
                 )
 
+        # The expert block's gate and up as one pack each, like the trunk's
+        # (lazy concatenation: the split packs never come off the file).
+        _fuse_mtp_gate_up(mtp, stripped)
+
         from mlx.utils import tree_flatten as _tf
 
         module_in = {}
@@ -7704,13 +8010,20 @@ class Model(nn.Module):
         self.language_model.model.clear_verify_capture(cache)
 
     def commit_verified_window(
-        self, cache, snapshot_states, *, keep_tokens: int, verified_tokens: int
+        self,
+        cache,
+        snapshot_states,
+        *,
+        keep_tokens: int,
+        verified_tokens: int,
+        committed_tokens: int | None = None,
     ) -> bool:
         return self.language_model.model.commit_verified_window(
             cache,
             snapshot_states,
             keep_tokens=keep_tokens,
             verified_tokens=verified_tokens,
+            committed_tokens=committed_tokens,
         )
 
     # -- weight plumbing ---------------------------------------------------

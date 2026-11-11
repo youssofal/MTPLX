@@ -33,7 +33,11 @@ def _flash_next_rt(limit_bytes: int = 0):
     )
 
 
-def test_depth_below_the_compiled_window_is_counted():
+def test_a_draft_depth_below_three_is_admitted_and_records_nothing(monkeypatch):
+    """Depths 1 and 2 verify two and three rows, which the lane replays at
+    their width: no request is turned away for its depth."""
+
+    monkeypatch.setattr(generation, "_qwen4_fixed_m4_lane_fits", lambda *a, **k: True)
     receipt: dict = {}
     admitted = generation._qwen4_fixed_m4_compiled_verify_requested(
         _flash_next_rt(),
@@ -45,11 +49,9 @@ def test_depth_below_the_compiled_window_is_counted():
         speculative_depth=2,
         receipt=receipt,
     )
-    assert admitted is False
-    assert receipt["reason"] == "depth_below_compiled_window"
-    snap = demotions.snapshot()
-    assert snap["counts"]["fixed_m4_lane_skipped"] == 1
-    assert "depth below 3" in snap["reasons"]["fixed_m4_lane_skipped"]
+    assert admitted is True
+    assert receipt["reason"] == "admitted"
+    assert demotions.snapshot()["total"] == 0
 
 
 def test_a_family_without_the_lane_records_nothing():

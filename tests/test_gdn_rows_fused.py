@@ -36,9 +36,11 @@ def _norm(dtype) -> SigmoidRMSNormGated:
     return norm
 
 
-def _both(rows, dtype, context, seed, *, threads=None):
+def _both(rows, dtype, context, seed, *, threads=None, a_log_in_element_type=False):
     rows_fused._build_tables(dtype)
-    wide, conv_state, conv_w, A_log, dt_bias, delta = rows_fused._random_case(rows, dtype, seed, seed * 977)
+    wide, conv_state, conv_w, A_log, dt_bias, delta = rows_fused._random_case(
+        rows, dtype, seed, seed * 977, dtype if a_log_in_element_type else mx.float32
+    )
     norm = _norm(dtype)
 
     def chain(wide_in, conv_in, delta_in):
@@ -67,15 +69,25 @@ def test_one_launch_equals_the_six_launch_chain(rows, dtype, context):
     assert rows_fused._first_difference(want, got) is None
 
 
+@pytest.mark.parametrize("context", [COMPILED, EAGER_VERIFY])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("rows", ROWS)
+def test_one_launch_equals_the_chain_with_a_log_in_the_element_type(rows, dtype, context):
+    # The Flash-Next packs store A_log in bfloat16; the chain widens it to float32 first.
+    want, got = _both(rows, dtype, context, 300 + rows, a_log_in_element_type=True)
+    assert rows_fused._first_difference(want, got) is None
+
+
 @pytest.mark.parametrize("threads", [256, 512, 1024])
 def test_every_thread_layout_gives_the_same_bits(threads):
     want, got = _both(4, mx.bfloat16, COMPILED, 31, threads=threads)
     assert rows_fused._first_difference(want, got) is None
 
 
+@pytest.mark.parametrize("a_log_in_element_type", [False, True])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_decay_equals_the_compiled_chain_at_every_input(dtype):
-    A_log = (mx.random.normal((48,), key=mx.random.key(5)) * 2.0).astype(mx.float32)
+def test_decay_equals_the_compiled_chain_at_every_input(dtype, a_log_in_element_type):
+    A_log = (mx.random.normal((48,), key=mx.random.key(5)) * 2.0).astype(dtype if a_log_in_element_type else mx.float32)
     dt_bias = (mx.random.normal((48,), key=mx.random.key(6)) * 2.0).astype(dtype)
     assert rows_fused.decay_check(A_log, dt_bias) is None
 
@@ -137,8 +149,11 @@ class _Cache:
         return None
 
 
-def _layer(dtype=mx.bfloat16):
-    """A GDN layer of the family geometry with a fused input projection, as a pack has."""
+def _layer(dtype=mx.bfloat16, a_log_dtype=mx.float32):
+    """A GDN layer of the family geometry with a fused input projection, as a pack has.
+
+    ``a_log_dtype``: float32 (the small test model) or the element type (the Flash-Next packs).
+    """
 
     from mlx.utils import tree_map
 
@@ -152,7 +167,7 @@ def _layer(dtype=mx.bfloat16):
     layer.dt_bias = mx.random.normal(layer.dt_bias.shape)
     layer.norm.weight = 1.0 + 0.2 * mx.random.normal(layer.norm.weight.shape)
     layer.update(tree_map(lambda p: p.astype(dtype), layer.parameters()))
-    layer.A_log = layer.A_log.astype(mx.float32)
+    layer.A_log = layer.A_log.astype(a_log_dtype)
     weight = mx.concatenate(
         [getattr(layer, name).weight for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")], axis=0
     ).astype(mx.float32)
@@ -213,6 +228,53 @@ def test_a_layer_takes_the_launch_only_after_install_binds_it(monkeypatch):
     assert launch_cuts.report()[rows_fused.CUT]["engaged"] == before + 1
     for left, right in zip(unbound, off):
         assert launch_cuts.bits_equal(left, right)
+
+
+def test_a_layer_with_a_log_in_the_element_type_is_bound(monkeypatch):
+    """The Flash-Next packs store ``A_log`` in bfloat16: all 36 of their GDN layers kept six launches until this was served."""
+
+    monkeypatch.setenv("MTPLX_FUSED_CONVNORM_VERIFY", "1")
+    layer = _layer(a_log_dtype=mx.bfloat16)
+    assert layer.A_log.dtype == mx.bfloat16
+    x = (mx.random.normal((1, 4, 2560), key=mx.random.key(2)) * 0.5).astype(mx.bfloat16)
+
+    def run():
+        cache = _Cache()
+        out = layer(x, cache=cache)
+        mx.eval(out, cache[0], cache[1])
+        return out, cache[0], cache[1]
+
+    from mtplx.attention_context import attention_phase
+
+    with attention_phase("decode_verify"):
+        unbound = run()
+
+    class _Model:
+        def named_modules(self):
+            return [("layer", layer)]
+
+    report = rows_fused.install(_Model())
+    assert report["bound"] == 1, report
+    assert set(report["contexts"]) == {COMPILED, EAGER_VERIFY}
+    before = launch_cuts.report()[rows_fused.CUT]["engaged"]
+    with attention_phase("decode_verify"):
+        bound = run()
+    assert launch_cuts.report()[rows_fused.CUT]["engaged"] == before + 1
+    for left, right in zip(unbound, bound):
+        assert launch_cuts.bits_equal(left, right)
+
+
+def test_a_layer_with_a_log_in_another_type_is_not_bound(monkeypatch):
+    monkeypatch.setenv("MTPLX_FUSED_CONVNORM_VERIFY", "1")
+    layer = _layer(a_log_dtype=mx.float16)  # neither float32 nor the layer's bfloat16
+
+    class _Model:
+        def named_modules(self):
+            return [("layer", layer)]
+
+    report = rows_fused.install(_Model())
+    assert report["bound"] == 0
+    assert "the layer's gate or norm parameters are not in the proven element types" in report["reasons"]
 
 
 def test_a_layer_of_another_geometry_is_not_bound(monkeypatch):
