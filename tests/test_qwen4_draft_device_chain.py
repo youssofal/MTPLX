@@ -301,3 +301,76 @@ def test_an_unconfirmed_prediction_finishes_serially_with_the_same_tokens(monkey
         for event in (on.stats.events or [])
         for draft in event.get("drafts", [])
     )
+
+
+# ------------------------------------------------- fewer launches per draft step
+
+
+def _bits(array) -> bytes:
+    return np.asarray(array).tobytes()
+
+
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_draft_support_by_selection_is_the_sorted_support(monkeypatch, temperature):
+    """The k best of the compact row by the selection kernels: the sorted
+    statements' three arrays, bit for bit, in the same order."""
+
+    from mtplx import fast_sampling
+    from mtplx.kernels import launch_cuts
+
+    if not launch_cuts.on_gpu():
+        pytest.skip("the selection kernels are Metal kernels")
+    plan = _plan(rows=65_536, top_k=20, temperature=temperature)
+    rng = np.random.default_rng(3)
+    declined = dict(fast_sampling.selected_read_report()["declined"])
+    for case in range(4):
+        values = rng.normal(0, 3.0, size=(1, 1, 65_536)).astype(np.float32)
+        if case == 3:
+            values = np.round(values * 2.0) / 2.0  # many exact ties, some at the cut
+        row = mx.array(values).astype(mx.bfloat16)
+        monkeypatch.delenv("MTPLX_QWEN4_LAUNCH_CUTS", raising=False)
+        got = chain.device_support(plan, row)
+        monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "a,-topk_select")
+        want = chain.device_support(plan, row)
+        mx.eval(*got, *want)
+        for name, a, b in zip(("rows", "values", "probabilities"), got, want):
+            assert a.dtype == b.dtype and a.shape == b.shape, name
+            assert _bits(a) == _bits(b), f"{name} differ in case {case}"
+    report = fast_sampling.selected_read_report()
+    assert report["off_reason"] is None
+    assert report["declined"] == declined  # every row was served by the selection
+
+
+def test_the_one_launch_pick_predicts_what_the_statements_predict(monkeypatch):
+    """One kernel instead of the sorts and scans: the same prediction away
+    from a cdf edge, for candidates in any order, with ties, with and without
+    a nucleus; and the launch-cut switch gives the statements back."""
+
+    for top_p in (0.95, 1.0, 0.5):
+        plan = _plan(top_p=top_p)
+        rng = np.random.default_rng(int(top_p * 100))
+        for trial in range(200):
+            local = rng.choice(VOCAB, size=TOP_K, replace=False).astype(np.uint32)
+            vals = rng.normal(0, 2.5, size=TOP_K).astype(np.float32)
+            if trial % 5 == 0:
+                vals[2:5] = vals[2]
+            probs = np.exp(vals - np.logaddexp.reduce(vals.astype(np.float64)) - 0.2).astype(np.float32)
+            uniform = float(rng.random())
+            dist = chain.host_distribution(plan, local, vals, probs)
+            host = chain.host_pick(dist, uniform)
+            args = (mx.array(local), mx.array(vals), mx.array(probs), mx.array(uniform, dtype=mx.float32))
+            monkeypatch.delenv("MTPLX_QWEN4_LAUNCH_CUTS", raising=False)
+            before = chain._PICK["served"]
+            kernel = int(chain.device_predict(plan, *args).item())
+            assert chain._PICK["served"] == before + 1, chain._PICK["verdict"]
+            monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "a,-draft_pick")
+            statements = int(chain.device_predict(plan, *args).item())
+            assert chain._PICK["served"] == before + 1
+            cdf = np.cumsum(dist.probs)
+            cdf /= cdf[-1]
+            if np.min(np.abs(cdf - uniform)) >= 1e-5:
+                assert kernel == host, (top_p, trial)
+                if trial % 5:
+                    # (The statements order equal values by position, which is
+                    # the row order only for candidates handed over sorted.)
+                    assert statements == host, (top_p, trial)

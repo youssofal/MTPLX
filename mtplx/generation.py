@@ -81,6 +81,7 @@ from .fast_sampling import (
     apply_penalties_mlx,
     batched_sparse_distributions_from_mlx_logits,
     sample_token_ids_from_mlx_logits,
+    selected_read_report,
     sparse_distribution_from_mlx_logits,
     sparse_distribution_from_mlx_logits_relaxed_ties,
     sparse_distribution_rows_from_mlx_logits,
@@ -7484,6 +7485,42 @@ def _batched_distributions_from_mlx_logits(
     return batched_sparse_distributions_from_mlx_logits(logits, config)
 
 
+def _round_reads_totals() -> dict[str, Any]:
+    """Process totals of the reads a round makes after its verify forward and
+    in its draft steps, by the path that served them."""
+
+    selected = selected_read_report()
+    drafts = _qwen4_sampled_chain.launch_report()
+    return {
+        # Accept reads (and sampled plain-decode reads) by the selection
+        # kernels, and those given back to the full sort, by reason.
+        "target_reads_by_selection": selected["served"],
+        "target_reads_sorted": selected["declined"],
+        "selection_off_reason": selected["off_reason"],
+        "draft_reads_by_selection": drafts["supports_by_selection"],
+        "draft_picks_in_one_launch": drafts["picks_in_one_launch"],
+        "draft_pick_off_reason": drafts["pick_off_reason"],
+    }
+
+
+def _round_reads_since(before: dict[str, Any]) -> dict[str, Any]:
+    now = _round_reads_totals()
+    report: dict[str, Any] = {}
+    for name, value in now.items():
+        if isinstance(value, int):
+            report[name] = value - int(before.get(name) or 0)
+        elif isinstance(value, dict):
+            earlier = before.get(name) or {}
+            report[name] = {
+                reason: count - int(earlier.get(reason, 0))
+                for reason, count in value.items()
+                if count - int(earlier.get(reason, 0))
+            }
+        else:
+            report[name] = value
+    return report
+
+
 def _point_mass_block_accept(
     block_logits: mx.array,
     block: Sequence[int],
@@ -12990,6 +13027,7 @@ def generate_mtpk(
     _sampled_chain_status = "off"
     _sampled_chain_rounds = 0
     _sampled_chain_cuts = 0
+    _round_reads_before = _round_reads_totals()
     if _qwen4_sampled_chain.is_enabled():
         _sampled_chain_blockers = [
             _sc_name
@@ -16719,6 +16757,9 @@ def generate_mtpk(
             keep_capacity=one_copy_runtime(rt),
         )
         compiled_verify_report["demote_time_s"] = time.perf_counter() - demote_started
+        # What this request's accept reads and draft reads launched (exact on
+        # the serial scheduler; the totals are the process's).
+        compiled_verify_report["round_reads"] = _round_reads_since(_round_reads_before)
         if _env_truthy("MTPLX_COMPILED_VERIFY_STATS"):
             try:
                 print(
