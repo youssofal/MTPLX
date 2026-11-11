@@ -531,3 +531,21 @@ def test_the_diagnostic_writes_one_line_per_prefill_call_and_stops(monkeypatch, 
     assert [line["call"] for line in lines] == [1, 2]
     assert lines[0]["tokens"] == 700 and lines[0]["routed_rows"] == 7000
     assert len(lines[0]["counts"]) == 64 and sum(lines[0]["counts"]) == 7000
+
+
+def test_a_lever_in_the_default_set_is_on_until_its_switch_says_no(monkeypatch):
+    """How a measured lever ships: named in the set of its kernel path, on with
+    the switch unset, off with the switch at 0; the other path's set does not
+    turn it on."""
+
+    path = "tensor_units" if nax_detect.nax_available() else "simd"
+    other = "simd" if path == "tensor_units" else "tensor_units"
+    monkeypatch.delenv(tiles.ENV_DOWN, raising=False)
+    monkeypatch.delenv(tiles.ENV_GATE_UP, raising=False)
+    assert not tiles.down_enabled() and not tiles.gate_up_enabled()
+    monkeypatch.setattr(tiles, "_DEFAULT_ON", {path: frozenset({tiles.ENV_DOWN}), other: frozenset({tiles.ENV_GATE_UP})})
+    assert tiles.down_enabled() and not tiles.gate_up_enabled()
+    monkeypatch.setenv(tiles.ENV_DOWN, "0")
+    assert not tiles.down_enabled()
+    monkeypatch.setenv(tiles.ENV_GATE_UP, "1")
+    assert tiles.gate_up_enabled()
