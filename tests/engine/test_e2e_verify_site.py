@@ -175,16 +175,17 @@ def test_engine_on_gives_the_tokens_and_logits_of_engine_off(
 def test_a_commit_handed_to_mlx_early_changes_no_token_and_no_logit(
     pack, monkeypatch, executor, sampler
 ):
-    """MTPLX_NATIVE_ENGINE_EARLY_COMMIT=1: after a native round the commit is
-    evaluated when it is made, not at the next verify call. Same graph, so the
-    same tokens and the same logits and hidden rows in every round; and the
-    rounds MLX serves (the geometry's first calls) keep the shipped sequence."""
+    """After a native round the commit is evaluated when it is made, not at
+    the next verify call (the default; MTPLX_NATIVE_ENGINE_EARLY_COMMIT=0
+    restores the wait). Same graph, so the same tokens and the same logits
+    and hidden rows in every round; and the rounds MLX serves (the geometry's
+    first calls) keep the shipped sequence."""
 
     monkeypatch.setenv("MTPLX_FAMILY_CAPTURE_COMMIT", "1")  # the product profile's commit
     tap = _LogitTap(monkeypatch)
     off, off_rounds = _reference(pack, monkeypatch, tap, sampler=sampler, max_tokens=96)
     rt, _site = bind_runtime(pack, monkeypatch, executor=executor)
-    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_EARLY_COMMIT", "1")
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_EARLY_COMMIT", raising=False)
     on = generate(pack, rt, monkeypatch, sampler=sampler, max_tokens=96)
     assert on.tokens == off.tokens
     assert tap.take() == off_rounds
@@ -199,8 +200,8 @@ def test_a_commit_handed_to_mlx_early_changes_no_token_and_no_logit(
     again = generate(pack, rt, monkeypatch, sampler=sampler, max_tokens=96)
     assert again.tokens == off.tokens and tap.take() == off_rounds
     assert native_report(again)["fallback"] == {}
-    # Unset, nothing is handed over.
-    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_EARLY_COMMIT")
+    # Switched off, nothing is handed over.
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_EARLY_COMMIT", "0")
     plain = generate(pack, rt, monkeypatch, sampler=sampler, max_tokens=96)
     assert plain.tokens == off.tokens and "native_early_commits" not in bank_report(plain)
 
