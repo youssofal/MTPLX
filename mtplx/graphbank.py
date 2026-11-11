@@ -2263,9 +2263,9 @@ _DENSE_CLASS_UP_TO = (1024, 8192, 32768, 65536)
 
 
 def _early_commit_enabled() -> bool:
-    """``MTPLX_NATIVE_ENGINE_EARLY_COMMIT=1`` (see ``dispatch_committed_state``)."""
+    """On unless ``MTPLX_NATIVE_ENGINE_EARLY_COMMIT=0`` (see ``dispatch_committed_state``)."""
 
-    return os.environ.get("MTPLX_NATIVE_ENGINE_EARLY_COMMIT", "").strip() == "1"
+    return os.environ.get("MTPLX_NATIVE_ENGINE_EARLY_COMMIT", "").strip() != "0"
 
 
 def _fixed_m4_dense_bucket(args: Any = None) -> int:
@@ -3855,8 +3855,18 @@ class CompiledVerifyBank:
         changes (class A by construction), and by the next verify call the
         evaluation has let go of every array, so the bank writes stay in
         place. Only after a native call; every other round keeps the shipped
-        sequence. ``MTPLX_NATIVE_ENGINE_EARLY_COMMIT=1`` turns it on (off
-        until it is measured on the real pack).
+        sequence.
+
+        On by default since the real-pack row of 11 November 2026 (window
+        n3f6-1111-2134 against n3f1-1111-2110, the same tree and seed): the
+        same text, 783 of 859 rounds native with the same reasons, no key
+        refused, the verify call's wait for its inputs 1.09 to 0.23 ms a
+        round, the round 29.35 to 29.01 ms, 81.18 to 82.14 tok/s. The
+        hand-over itself costs 0.43 ms a round where the commit is made
+        (MLX encoding the commit's launches, which the verify call's wait
+        used to contain), so the round gains the wait and not the encode.
+        ``MTPLX_NATIVE_ENGINE_EARLY_COMMIT=0`` restores the evaluation at the
+        next verify call.
         """
 
         if not self._native_last or not _early_commit_enabled():
