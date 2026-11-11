@@ -191,11 +191,11 @@ def test_recordings_that_never_agree_in_length_refuse_the_program():
     engine = FakeEngine(_fn)
     engine.unstable_signature = True  # every recording is one launch longer
     driver = _Driver(_site(engine))
-    for step in range(9):
+    for step in range(14):
         driver.call("k", _inputs(step))
-    assert driver.kinds == ["fallback"] + ["record"] * 5 + ["fallback"] * 3
+    assert driver.kinds == ["fallback"] + ["record"] * 10 + ["fallback"] * 3
     report = driver.site.report()
-    assert report["programs_refused"] == {"signature_unstable": 1} and report["rechecks"] == 3
+    assert report["programs_refused"] == {"signature_unstable": 1} and report["rechecks"] == 8
     assert report["native"] == 0 and engine.runs == 0  # nothing was ever sealed or replayed
     # The refusal names the kernels that make the difference, so the server
     # log alone says whether it was a bank copy or something else.
@@ -1066,3 +1066,20 @@ def test_unset_struct_padding_is_not_a_difference_between_recordings():
         with_argument(base, "some_other_kernel", fields + bytes(4)),
     ) is not None
     assert inline_data(name, fields) == fields
+
+
+def test_a_steady_program_seen_again_after_several_longer_recordings_is_sealed():
+    """The shape of the real-pack refusal of 11 November: the first recording
+    was the steady program and the next three carried bank copies. The fourth
+    agreeing recording seals it."""
+
+    engine = FakeEngine(_fn)
+    engine.launches_by_build = [3, 5, 5, 4, 3]
+    driver = _Driver(_site(engine))
+    for step in range(9):
+        driver.call("k", _inputs(step))
+    assert driver.kinds == ["fallback"] + ["record"] * 5 + ["fallback", "verify", "native"]
+    report = driver.site.report()
+    assert report["rechecks"] == 3 and report["programs_refused"] == {}
+    assert report["programs_live"] == 1
+    assert len(driver.site._entries[next(iter(driver.site._entries))].ir.steps) == 3

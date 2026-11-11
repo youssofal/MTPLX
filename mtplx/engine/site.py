@@ -119,7 +119,13 @@ _CHECK_COLUMNS = ("engine_wall", "gpu", "encode")
 _CHECK_RETRIES = 3  # checks that could not run (not this call) before a key is refused
 _FENCED_RUN = 4  # planned calls in a row at a fenced layout before the geometry is left to MLX
 _FENCED_RETRY = 64  # ... and then one call in this many is taken again
-_RECHECKS = 3  # checks repeated because one recording had more launches than the other
+# Checks repeated because one recording had more launches than the other. A
+# refusal is for the life of the process and sends every round of the key to
+# MLX, so the budget is patient: on the real pack a key whose steady program
+# was its first recording met three longer ones in a row (bank copies come and
+# go with what still holds a bank) and was refused at three. A recording costs
+# one round on the MLX path.
+_RECHECKS = 8
 _TRUTHY = {"1", "true", "yes", "on"}
 
 # Fallback reason codes (ENGINE-CONTRACT.md section 4).
