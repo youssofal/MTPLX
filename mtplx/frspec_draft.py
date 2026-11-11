@@ -78,7 +78,7 @@ def _full_vocab_head(head: Any, ids: Any, vocab_rows: int) -> Any:
                 # built and dropped rather than executed.  Keyed by the
                 # returned array's identity so a consumer can prove the row
                 # belongs to THIS call.
-                object.__setattr__(self, "_prescatter_last", (dense, subset))
+                object.__setattr__(self, "_prescatter_last", (dense, subset, x))
             return dense
 
         def arm_prescatter_capture(self, enabled: bool) -> None:
@@ -100,6 +100,17 @@ def _full_vocab_head(head: Any, ids: Any, vocab_rows: int) -> Any:
                 return None
             object.__setattr__(self, "_prescatter_last", None)
             return stashed[1]
+
+        def take_prescatter_input(self, dense: Any) -> Any:
+            """Consume the stash for ``dense`` and return the head's input for
+            that step (a reader that scores its own rows, ``draft_shortlist``);
+            None on a miss. The compact row then stays an unbuilt graph."""
+
+            stashed = self._prescatter_last
+            if stashed is None or stashed[0] is not dense:
+                return None
+            object.__setattr__(self, "_prescatter_last", None)
+            return stashed[2]
 
     return _FullVocabDraftHead()
 

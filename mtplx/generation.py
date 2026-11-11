@@ -69,6 +69,7 @@ from .qwen4_draft_k20_prescatter import (
     read_draft as _qwen4_draft_k20_prescatter_read,
     release_draft_route as _qwen4_draft_k20_prescatter_release,
 )
+from . import draft_shortlist as _draft_shortlist
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
 from .qwen4_block_verify import (
     build_verifier as _qwen4_build_block_verifier,
@@ -13078,6 +13079,10 @@ def generate_mtpk(
             _sampled_chain_status = (
                 "installed" if _sampled_chain_plan is not None else f"declined:{_sc_reason}"
             )
+    # MTPLX_DRAFT_SHORTLIST (class B, off by default): the chain's draft steps
+    # propose from the request's shortlist of the vocabulary once it holds
+    # enough ids (mtplx/draft_shortlist.py). None unless the switch is set.
+    _draft_shortlist_state = _draft_shortlist.open_for(rt, _sampled_chain_plan, prompt_ids)
     while len(tokens) < max_tokens:
         if first_round_snapshot is None and step >= 1:
             # Top of iteration 2: the cumulative timers now hold exactly
@@ -14371,6 +14376,13 @@ def generate_mtpk(
             and mtp_cache is not None
         ):
             _sc_started = time.perf_counter()
+            # The head this round's draft steps read: the request's shortlist
+            # when it is on and large enough, else the plan's own.
+            _sc_plan = (
+                _sampled_chain_plan
+                if _draft_shortlist_state is None
+                else _draft_shortlist_state.plan(tokens)
+            )
             _sc_pipeline = _qwen4_sampled_chain.pipeline_enabled()
             # Only the fixed-M4 replay opens with a host row gather to warm.
             _sc_prefetch = (
@@ -14400,10 +14412,10 @@ def generate_mtpk(
                     position_offset=_sc_offset,
                 )
                 _sc_support = _qwen4_sampled_chain.device_support(
-                    _sampled_chain_plan, _sc_logits
+                    _sc_plan, _sc_logits
                 )
                 _sc_token = _qwen4_sampled_chain.device_predict(
-                    _sampled_chain_plan,
+                    _sc_plan,
                     *_sc_support,
                     mx.array(_sc_uniforms[_sc_depth], dtype=mx.float32),
                 )
@@ -14440,7 +14452,7 @@ def generate_mtpk(
                     _eval(*_sc_supports[_sc_depth], _sc_predicted[_sc_depth])
                 _sc_local, _sc_vals, _sc_probs = _sc_supports[_sc_depth]
                 _sc_q = _qwen4_sampled_chain.host_distribution(
-                    _sampled_chain_plan,
+                    _sc_plan,
                     np.asarray(_sc_local),
                     np.asarray(_sc_vals),
                     np.asarray(_sc_probs),
@@ -14512,7 +14524,7 @@ def generate_mtpk(
                         position_offset=_sc_offset,
                     )
                     _sc_host_token, _sc_q = _qwen4_sampled_chain.serial_read(
-                        _sampled_chain_plan, _sc_logits, _sc_uniforms[_sc_depth]
+                        _sc_plan, _sc_logits, _sc_uniforms[_sc_depth]
                     )
                     if _sc_q is None:
                         raise non_finite_logits_error(
@@ -15903,6 +15915,13 @@ def generate_mtpk(
         )
         accept_time += elapsed_accept
         _add_timing(event, "accept", elapsed_accept)
+        if _draft_shortlist_state is not None:
+            # The ids the verify step just ranked join the shortlist for the
+            # rounds after this one; the round is counted under the head that
+            # drafted it.
+            if target_distribution_batch is not None:
+                _draft_shortlist_state.note_targets(target_distribution_batch.token_ids)
+            _draft_shortlist_state.note_round(len(draft_tokens), accepted_count)
         if lazy_target_distribution_rows:
             event["target_distribution_materialized"] = {
                 "mode": "lazy_accept_path",
@@ -16760,6 +16779,8 @@ def generate_mtpk(
         # What this request's accept reads and draft reads launched (exact on
         # the serial scheduler; the totals are the process's).
         compiled_verify_report["round_reads"] = _round_reads_since(_round_reads_before)
+        if _draft_shortlist_state is not None:
+            compiled_verify_report["draft_shortlist"] = _draft_shortlist_state.report()
         if _env_truthy("MTPLX_COMPILED_VERIFY_STATS"):
             try:
                 print(
