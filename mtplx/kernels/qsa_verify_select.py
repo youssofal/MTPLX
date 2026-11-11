@@ -410,6 +410,9 @@ def note_engaged(rows: int, lane: str) -> None:
 
     if _STATE["probing"]:
         return
+    from mtplx.kernels import launch_cuts
+
+    launch_cuts.note_width(rows, base=int(rows) == 4)
     _COUNTS["traces"] += 1
     key = (int(rows), lane)
     if key not in _ENGAGED:

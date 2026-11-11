@@ -317,6 +317,88 @@ def test_a_width_the_probe_did_not_prove_keeps_the_stock_chain():
     assert hc_verify_read.engagement()["traces"] == 0
 
 
+# -- every decode width, in every context a decode forward runs in ------------
+
+_DECODE_CASES = [
+    (context, rows)
+    for context in hc_verify_read.CONTEXTS
+    for rows in range(1, 9)
+    if not (context == hc_verify_read.EAGER_PLAIN and rows != 1)
+]
+
+
+@needs_the_read
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("context,rows", _DECODE_CASES)
+def test_every_decode_width_matches_the_stock_chain_of_its_context(context, rows, dtype):
+    for combine, pending, seed in ((True, False, 3), (True, True, 4), (False, False, 5)):
+        module = _residual(dtype=dtype, combine=combine, seed=seed)
+        x, block, gates = _stream(FAMILY, rows, dtype=dtype, seed=seed + rows)
+        want = hc_verify_read._stock_read(module, context, x, block, gates, pending)
+        if not combine:
+            want = (want, None, None)
+        got = hc_verify_read.read_rows(
+            x.reshape(rows, -1),
+            module.hc_norm.weight,
+            module.input_mix_weight_down.weight,
+            module.input_mix_weight_up.weight,
+            module.block_inject_weight.weight if combine else None,
+            block.reshape(rows, -1) if pending else None,
+            gates.reshape(rows, -1) if pending else None,
+            hc=module.hc_count,
+            eps=module.hc_norm.eps,
+            sigmoid=hc_verify_read.sigmoid_table(dtype),
+            plain_inject=context == hc_verify_read.EAGER_PLAIN,
+        )
+        for want_part, got_part in zip(want, got):
+            if want_part is None or (got_part is x.reshape(rows, -1)):
+                continue
+            mx.eval(want_part, got_part)
+            np.testing.assert_array_equal(_bits(got_part), _bits(want_part.reshape(got_part.shape)))
+
+
+@needs_the_read
+def test_plain_decode_takes_the_read_only_where_it_was_proved():
+    from mtplx.attention_context import attention_phase
+
+    model, report = _installed_model()
+    assert report["installed"], report
+    reader = model.layers[0].attn_hyper_connection
+    x, block, gates = _stream(FAMILY, 1, seed=21)
+    with attention_phase("ar_decode"):
+        mx.eval(reader(x, pending=(block, gates)))
+    assert hc_verify_read.engagement()["eager_reads"] == 0  # one row was not proved yet
+
+    added = hc_verify_read.extend(model, (1,), hc_verify_read.EAGER_PLAIN)
+    assert added["added"] == [1], added
+    with attention_phase("ar_decode"):
+        got = reader(x, pending=(block, gates))
+        mx.eval(got)
+    assert hc_verify_read.engagement()["eager_reads"] == 1
+    want = hc_verify_read._stock_read(reader, hc_verify_read.EAGER_PLAIN, x, block, gates, True)
+    for want_part, got_part in zip(want, got):
+        np.testing.assert_array_equal(_bits(got_part), _bits(want_part))
+    # Prefill and the verify forward are other contexts: not proved, not served.
+    for phase in ("prefill", "decode_verify", "unknown"):
+        with attention_phase(phase):
+            mx.eval(reader(x, pending=(block, gates)))
+    assert hc_verify_read.engagement()["eager_reads"] == 1
+
+
+@needs_the_read
+def test_an_operators_one_row_lane_keeps_its_eager_calls(monkeypatch):
+    from mtplx.attention_context import attention_phase
+
+    model, _report = _installed_model()
+    hc_verify_read.extend(model, (1,), hc_verify_read.EAGER_PLAIN)
+    monkeypatch.setenv("MTPLX_FUSED_HC", "1")
+    reader = model.layers[0].attn_hyper_connection
+    x, _block, _gates = _stream(FAMILY, 1, seed=22)
+    with attention_phase("ar_decode"):
+        mx.eval(reader(x))
+    assert hc_verify_read.engagement()["eager_reads"] == 0
+
+
 def test_a_pending_write_on_the_stock_path_is_written_before_the_read():
     # The hand-over must not change the stock path: reading with a pending
     # write equals writing first and then reading.

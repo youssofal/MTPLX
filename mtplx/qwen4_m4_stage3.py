@@ -515,6 +515,38 @@ class _M4RoutedDownResidualTailDecoderLayer(DecoderLayer):
         )
 
 
+def _rows_layer_forward(
+    layer: DecoderLayer,
+    hidden: mx.array,
+    *,
+    input_ids: mx.array,
+    ssm_mask: mx.array,
+    cache: Any,
+    context: str,
+    form: str,
+) -> mx.array:
+    """The layer at a decode width other than four (launch cut decode_widths):
+    the stock layer with its expert block and residual write in the fused
+    launches ``mtplx.kernels.moe_rows`` proved for this width and context."""
+
+    from .kernels import moe_rows
+
+    if "ple" in layer:
+        hidden = hidden + layer.ple(hidden, input_ids, cache)
+
+    mixed, hyper, inject = layer.attn_hyper_connection(hidden)
+    if layer.is_linear:
+        block_out = layer.linear_attn(mixed, ssm_mask, cache)
+    else:
+        block_out = layer.self_attn(mixed, cache)
+    mixed, hyper, inject = layer.mlp_hyper_connection(
+        hyper, pending=(block_out, inject)
+    )
+    rows = int(mixed.size // mixed.shape[-1])
+    moe_rows.note_engaged(rows, context, form)
+    return moe_rows.forward(layer.mlp, mixed, hyper, inject, context, form)
+
+
 class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
     def __call__(self, hidden, *, input_ids, ssm_mask, cache):
         rows = int(hidden.size // hidden.shape[-1])
@@ -526,6 +558,20 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
                 ssm_mask=ssm_mask,
                 cache=cache,
             )
+        if rows <= 8 and hidden.dtype == mx.bfloat16:
+            from .kernels import moe_rows
+
+            served = moe_rows.form_for(self, rows)
+            if served is not None:
+                return _rows_layer_forward(
+                    self,
+                    hidden,
+                    input_ids=input_ids,
+                    ssm_mask=ssm_mask,
+                    cache=cache,
+                    context=served[0],
+                    form=served[1],
+                )
         return super().__call__(
             hidden,
             input_ids=input_ids,
@@ -990,6 +1036,11 @@ def install_qwen4_m4_stage3(
         report["moe_shared"] = moe_shared.install(
             layers, routed_glu=routed_glu, vec_lanes=route_kernel_vec_lanes
         )
+        # Launch cut decode_widths: the same expert lane at 1 to 8 rows, each
+        # width proved against the stock block in each context it serves.
+        from .kernels import moe_rows
+
+        report["moe_rows"] = moe_rows.install(layers)
     runtime.qwen4_m4_stage3_report = report
     return report
 

@@ -455,6 +455,32 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     runtime._mtplx_qsa_verify_select = qsa_verify_select.install(inner, rows=(4,))
 
+    # Every other decode width (launch cut decode_widths, class A): plain
+    # decode's one row and the 2 to 8 rows of the other draft depths run the
+    # same two lanes.  Each width is proved like the four-row one and added
+    # only if it passes; the read is also proved against the eager verify
+    # forward and the eager one-row decode forward, which is what plain decode
+    # runs.  A width that fails keeps the stock chain and is counted.
+    from mtplx.kernels import launch_cuts as _widths
+
+    if _widths.serves(_widths.WIDTHS_CUT):
+        reports = {
+            "hc_read": [
+                hc_verify_read.extend(
+                    inner,
+                    (1,) if context == hc_verify_read.EAGER_PLAIN else _widths.DECODE_WIDTHS,
+                    context,
+                )
+                for context in hc_verify_read.CONTEXTS
+            ],
+            "qsa_select": [qsa_verify_select.extend(inner, _widths.DECODE_WIDTHS)],
+        }
+        for lane, lane_reports in reports.items():
+            for report in lane_reports:
+                for width, why in report["declined"].items():
+                    _widths.declined(_widths.WIDTHS_CUT, f"{lane} {report.get('context', 'compiled')} {width} rows: {why}")
+        runtime._mtplx_decode_widths = reports
+
     # The copy lane's windows. Its compiled route (MTPLX_FIXED_M4_COPY_WINDOWS,
     # off in 2.12.3) replays the verify step at the lane's own widths, 9 to 25
     # rows; without these two lines every layer of such a window runs the

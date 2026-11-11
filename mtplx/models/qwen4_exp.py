@@ -66,6 +66,7 @@ from mtplx import moe_sorted_gather, nax_detect
 from mtplx.attention_context import current_attention_phase
 from mtplx.compile_state import in_compiled_step_body
 from mtplx.kernels import hc_verify_read
+from mtplx.kernels.launch_cuts import traced_body as _launch_cuts_traced_body
 from mtplx.attention_math import attention_gate
 from mtplx.float32_operand import float32_operand
 from mtplx.runtime_options import qwen4_opdiet_enabled, qwen4_verify_glue_enabled
@@ -1194,18 +1195,30 @@ class GatedResidual(nn.Module):
             self._v3_pack = prepare_v3_pack(self)
         return True
 
-    def _verify_rows_read_applies(self, hyper_input: mx.array, pending=None) -> bool:
+    def _verify_rows_read_context(self, hyper_input: mx.array, pending=None):
         # The verify-width read (mtplx.kernels.hc_verify_read) reproduces the
-        # compiled stock chain bit for bit, so it engages only inside a
-        # compiled step body (whose fused lowering that is), at the widths
-        # its install probe proved on this GPU.
-        if not in_compiled_step_body():
-            return False
+        # stock chain bit for bit in the contexts its probes proved on this
+        # GPU, each at its own widths: a compiled step body (the fused
+        # lowering), the eager verify forward, and the eager one-row decode
+        # forward (whose inject gate is the standalone sigmoid).  Returns the
+        # context that serves this call, or None.
+        context = hc_verify_read.call_context()
+        if context is None:
+            return None
         rows = 1
         for s in hyper_input.shape[:-1]:
             rows *= s
         if not hc_verify_read.MIN_ROWS <= rows <= hc_verify_read.MAX_ROWS:
-            return False
+            return None
+        if rows == 1 and (_fused_hc_enabled() or _fused_hc_v3_enabled()):
+            # The pack's own one-row read keeps one row: it is what ships there.
+            return None
+        if context != hc_verify_read.COMPILED and _fused_hc_enabled():
+            # An operator's eager read (1 to 8 rows) keeps its eager calls.
+            return None
+        return context if self._verify_rows_read_applies(hyper_input, pending, context, rows) else None
+
+    def _verify_rows_read_applies(self, hyper_input: mx.array, pending, context: str, rows: int) -> bool:
         if pending is not None:
             # The kernels write the stream in its own dtype. A block output
             # or inject of another dtype promotes the stock write (a float32
@@ -1218,9 +1231,9 @@ class GatedResidual(nn.Module):
                 return False
             if tuple(inject.shape) != lead + (self.hc_count,):
                 return False
-        return hc_verify_read.serves(self, hyper_input.dtype, rows)
+        return hc_verify_read.serves(self, hyper_input.dtype, rows, context)
 
-    def _verify_rows_read(self, hyper_input: mx.array, pending):
+    def _verify_rows_read(self, hyper_input: mx.array, pending, context: str = hc_verify_read.COMPILED):
         lead = hyper_input.shape[:-1]
         rows = 1
         for s in lead:
@@ -1241,8 +1254,9 @@ class GatedResidual(nn.Module):
             hc=self.hc_count,
             eps=self.hc_norm.eps,
             sigmoid=hc_verify_read.installed_sigmoid(),
+            plain_inject=context == hc_verify_read.EAGER_PLAIN,
         )
-        hc_verify_read.note_engaged(rows)
+        hc_verify_read.note_engaged(rows, context)
         mixed = mixed.reshape(*lead, self.hidden_size)
         if not combine:
             return mixed
@@ -1262,8 +1276,9 @@ class GatedResidual(nn.Module):
         comes back as the second output is the written one.
         """
 
-        if self._verify_rows_read_applies(hyper_input, pending):
-            return self._verify_rows_read(hyper_input, pending)
+        context = self._verify_rows_read_context(hyper_input, pending)
+        if context is not None:
+            return self._verify_rows_read(hyper_input, pending, context)
         if hyper_input.ndim == 3 and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS:
             # Prefill chunks: the read with fewer passes over its stream when a
             # switch is set (mtplx.kernels.prefill_hc_read; None otherwise).
@@ -6808,7 +6823,10 @@ class Qwen4ExpTextModel(nn.Module):
                 c = ArraysCache(size=2)
                 c[0], c[1] = flat[k], flat[k + 1]
                 k += 2
-                h = layer(h, input_ids=None, ssm_mask=None, cache=c)
+                # A traced body: the decode-width lanes read the compiled
+                # lowering's tables here (mtplx.kernels.launch_cuts).
+                with _launch_cuts_traced_body():
+                    h = layer(h, input_ids=None, ssm_mask=None, cache=c)
                 out_states.extend((c[0], c[1]))
                 if capture:
                     # __call__ ran under the capture scope during THIS trace,
