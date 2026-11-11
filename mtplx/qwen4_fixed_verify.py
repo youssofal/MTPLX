@@ -529,6 +529,12 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     runtime._mtplx_gdn_rows = gdn_rows_fused.install(inner)
 
+    # Launch cut gdn_commit: the same layers' commit after a round that keeps
+    # some rows, bound per layer on its own gate parameters.
+    from mtplx.kernels import gdn_commit
+
+    runtime._mtplx_gdn_commit = gdn_commit.install(inner)
+
     return {"installed": True, "linear_layers": len(linear), "rows": 4}
 
 

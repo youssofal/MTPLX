@@ -7138,6 +7138,8 @@ class Qwen4ExpTextModel(nn.Module):
         """
         from mlx_lm.models.gated_delta import gated_delta_update
 
+        from mtplx.kernels import gdn_commit
+
         _expert_count_harvest(cache)
         keep_tokens = int(keep_tokens)
         verified_tokens = int(verified_tokens)
@@ -7206,6 +7208,19 @@ class Qwen4ExpTextModel(nn.Module):
                     (qkv.shape[0], gdn.conv_kernel_size - 1, qkv.shape[2]),
                     dtype=qkv.dtype,
                 )
+            # Launch cut gdn_commit (class A, proven per layer at install):
+            # the kept rows' gates, the recurrence and the conv window in one
+            # launch instead of the six below. The native commit records and
+            # replays whichever of the two forms this layer runs.
+            replayed = (
+                None
+                if gdn.training
+                else gdn_commit.replay(
+                    gdn, qkv, k, v, a, b, conv_pre, pre[1], keep_tokens
+                )
+            )
+            if replayed is not None:
+                return replayed
             _, new_state = gated_delta_update(
                 q[:, :keep_tokens],
                 k[:, :keep_tokens],
