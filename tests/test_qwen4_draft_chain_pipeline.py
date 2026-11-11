@@ -53,7 +53,7 @@ def sidecar(tmp_path):
         sc.close()
 
 
-def test_a_prefetched_gather_returns_the_same_bytes_and_reads_nothing(sidecar, tmp_path):
+def test_a_prefetched_gather_returns_the_same_bytes_and_prefetch_never_waits(sidecar, tmp_path):
     rng = np.random.default_rng(7)
     flat = rng.integers(0, 50_000, size=64, dtype=np.int64)
     cold = HotSidecar(tmp_path / "cold") if (tmp_path / "cold").mkdir() is None else None
@@ -62,17 +62,43 @@ def test_a_prefetched_gather_returns_the_same_bytes_and_reads_nothing(sidecar, t
     finally:
         cold.close()
 
+    # A prefetch starts the reads on the pool and returns: it fills no cache
+    # entry and waits for nothing (the draft loop calls it on the generation
+    # thread while the round is running).
+    submitted = []
+    real_submit = sidecar._submit_warm
+
+    def spy(rows, **kwargs):
+        futures = real_submit(rows, **kwargs)
+        submitted.append((np.asarray(rows).copy(), futures))
+        return futures
+
+    sidecar._submit_warm = spy
     fetched = sidecar.prefetch_rows_np(flat[:16])
     assert fetched == len(np.unique(flat[:16]))
     fetched += sidecar.prefetch_rows_np(flat[:32])
     fetched += sidecar.prefetch_rows_np(flat)
     assert fetched == len(np.unique(flat))
+    # A growing prefix reads each row once, not once per call.
+    assert sorted(int(r) for rows, _ in submitted for r in rows) == sorted(set(int(r) for r in flat))
+    assert sidecar.prefetch_rows_np(flat) == 0
     # The ledger stays a statement about gathers, not about prefetches.
     assert (sidecar.hot_hits, sidecar.hot_misses) == (0, 0)
+    assert not sidecar._hot
     assert sidecar.prefetched_rows == fetched
+    for _rows, futures in submitted:
+        for future in futures:
+            future.result()
 
     got = sidecar._rows_matrices(flat, NAMES)
-    assert sidecar.hot_misses == 0 and sidecar.hot_hits == len(np.unique(flat))
+    # The gather collects the rows itself (their pages are in memory by now)
+    # and nothing stays marked as in flight.
+    assert sidecar.hot_misses == len(np.unique(flat)) and sidecar.hot_hits == 0
+    assert not sidecar._warm_pending
+    again = sidecar._rows_matrices(flat, NAMES)
+    assert sidecar.hot_hits == len(np.unique(flat))
+    for name in NAMES:
+        assert np.array_equal(again[name], want[name])
     for name in NAMES:
         assert got[name].dtype == want[name].dtype
         assert np.array_equal(got[name], want[name])
