@@ -33,10 +33,13 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from e2e_tiny import (
+    GREEDY,
+    NATIVE,
     bank_report,
     bind_runtime,
     build_pack,
     generate,
+    image_prompt,
     install_sampled_chain,
     native_report,
     real_engine_available,
@@ -139,18 +142,36 @@ class _RoundTap:
         return rounds
 
 
-def _serve(packs, table: str, monkeypatch, *, engine: bool = True, **request):
-    """A runtime on ``table``'s pack with the sampled chain, and one request."""
+def _image_turn() -> dict:
+    ids, table, delta = image_prompt()
+    return dict(ids=ids, table=table, delta=delta)
+
+
+# A text turn and a turn with an image in its prompt (the vision rows spliced
+# in, M-RoPE positions): both take every path below.
+TURNS = {"text": dict, "image": _image_turn}
+
+
+def _serve(packs, ngram: str, monkeypatch, *, engine: bool = True, **request):
+    """A runtime on the pack with that n-gram table, with the sampled chain,
+    and one request.
+
+    A sampled request drafts through the chain; a greedy one is the chain's
+    to decline, as in the product, and drafts through the serial reader.
+    """
 
     if not engine:
         monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
-    rt, _site = bind_runtime(packs[table], monkeypatch, executor="native" if engine else "stand_in")
+    rt, _site = bind_runtime(packs[ngram], monkeypatch, executor="native" if engine else "stand_in")
     install_sampled_chain(rt, monkeypatch)
-    result = generate(packs[table], rt, monkeypatch, **request)
+    result = generate(packs[ngram], rt, monkeypatch, **request)
     if not engine:
         monkeypatch.delenv("MTPLX_NATIVE_ENGINE")
-    assert result.stats.sampled_draft_chain_status == "installed"
-    assert result.stats.sampled_draft_chain_rounds > 0
+    status = result.stats.sampled_draft_chain_status
+    if request.get("sampler", NATIVE) is GREEDY:
+        assert status.startswith("declined:greedy"), status
+    else:
+        assert status == "installed" and result.stats.sampled_draft_chain_rounds > 0, status
     return rt, result
 
 
@@ -186,11 +207,13 @@ def test_the_table_read_on_the_host_is_the_products_lane_and_its_rows_reach_the_
     assert list(zero.tokens) != list(device.tokens)
 
 
+@pytest.mark.parametrize("sampler", [NATIVE, GREEDY], ids=["native_sampler", "greedy"])
+@pytest.mark.parametrize("turn", sorted(TURNS))
 def test_engine_on_gives_the_tokens_and_logits_of_engine_off_in_the_products_shape(
-    packs, monkeypatch
+    packs, monkeypatch, turn, sampler
 ):
     tap = _RoundTap(monkeypatch)
-    request = dict(max_tokens=96)
+    request = dict(max_tokens=96, sampler=sampler, **TURNS[turn]())
     _rt, off = _serve(packs, "host", monkeypatch, engine=False, **request)
     off_rounds = tap.take()
     assert native_report(off)["native"] == 0
@@ -216,8 +239,9 @@ def test_engine_on_gives_the_tokens_and_logits_of_engine_off_in_the_products_sha
     assert set(later["fallback"]) <= {"request_start"}, later
 
 
+@pytest.mark.parametrize("turn", sorted(TURNS))
 def test_a_rounds_own_draft_depth_on_the_products_lane_is_served_and_changes_nothing(
-    packs, monkeypatch
+    packs, monkeypatch, turn
 ):
     """The depth gate, as an arm on the real pack runs it: the sampled chain
     stops some rounds at two drafts, those rounds verify three rows on the
@@ -225,7 +249,7 @@ def test_a_rounds_own_draft_depth_on_the_products_lane_is_served_and_changes_not
     Against the same request with the engine off and the three-row rounds on
     the eager window: same tokens, same logits every round."""
 
-    request = dict(max_tokens=160)
+    request = dict(max_tokens=160, **TURNS[turn]())
     # A threshold that stops about half the rounds: the middle of what the
     # first draft's distribution looks like on this pack.
     monkeypatch.setenv("MTPLX_QWEN4_DRAFT_DEPTH_GATE", "observe")
@@ -271,3 +295,33 @@ def test_a_rounds_own_draft_depth_on_the_products_lane_is_served_and_changes_not
     later = native_report(again)
     assert not later["programs_refused"], later
     assert set(later["fallback"]) <= {"request_start"}, later
+
+
+@pytest.mark.parametrize("depth", [2, 1])
+def test_a_draft_depth_below_three_with_the_chain_runs_the_lanes_narrower_step(
+    packs, monkeypatch, depth
+):
+    """A draft depth of 2 or 1 with the sampled chain: every round verifies
+    three or two rows, on the lane's step at that width, natively. Against the
+    engine off and those rounds on the eager window: same tokens, same logits
+    every round."""
+
+    request = dict(max_tokens=128, speculative_depth=depth)
+    tap = _RoundTap(monkeypatch)
+    monkeypatch.setitem(graphbank._FIXED_M4_NARROW, "retired", "the test's reference")
+    _rt, reference = _serve(packs, "host", monkeypatch, engine=False, **request)
+    reference_rounds = tap.take()
+    assert not _narrow(reference)["compiled"]
+    monkeypatch.setitem(graphbank._FIXED_M4_NARROW, "retired", None)
+    demotions.reset()
+
+    _rt, result = _serve(packs, "host", monkeypatch, **request)
+    assert list(result.tokens) == list(reference.tokens) and len(result.tokens) == 128
+    assert tap.take() == reference_rounds and len(reference_rounds) > 16
+    width = str(depth + 1)
+    narrow = _narrow(result)
+    assert narrow["compiled"].get(width, 0) > 16, narrow
+    assert set(narrow["eager"]) <= {"width_new_to_request"}, narrow
+    assert narrow["retired"] is None, narrow
+    engine = native_report(result)
+    assert engine["native"] > 0 and not engine["programs_refused"], engine
