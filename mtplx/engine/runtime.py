@@ -853,12 +853,16 @@ class Engine:
             return None, str(reason)
         return outputs, ""
 
-    def clone_layout(self, array: Any) -> Any:
+    def clone_layout(self, array: Any, *, min_length: int = 0) -> Any:
         """The same bytes, shape, strides and offset in a buffer of its own:
         the whole parent buffer is copied, so a view stays the same view.
-        For diagnosis (a private copy that the executor accepts where it
-        accepted the original)."""
+        For a first-use check and for diagnosis (a private copy that the
+        executor accepts where it accepted the original). ``min_length``
+        asks for a buffer at least that many bytes long (tests: an array in
+        a buffer with room to spare, as MLX's allocator often leaves one)."""
 
+        if min_length:
+            return self._native.clone_layout(array, int(min_length))
         return self._native.clone_layout(array)
 
     def set_wait_floor_ms(self, ms: int) -> None:

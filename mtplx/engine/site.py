@@ -574,6 +574,11 @@ class ReplaySite:
             "encode_ns": 0,
             "gpu_ns": 0,
             "cpu_ns": 0,
+            # Native rounds on which a state leaf arrived in a buffer shorter
+            # than the recorded one and the executor moved it into a longer
+            # one first (a copy of a few kilobytes; the round stays native).
+            "inputs_grown": 0,
+            "inputs_grown_bytes": 0,
         }
         self.last_refusal: dict[str, Any] | None = None
         # Per native call, in ns: see _NATIVE_COLUMNS.
@@ -683,7 +688,7 @@ class ReplaySite:
         )
         if unavailable:
             report["unavailable"] = unavailable
-        for name in ("shadow_checks", "shadow_mismatches"):
+        for name in ("shadow_checks", "shadow_mismatches", "inputs_grown", "inputs_grown_bytes"):
             value = delta(name)
             if value:
                 report[name] = value
@@ -1108,11 +1113,13 @@ class ReplaySite:
 
         A program writes into the whole buffer its input was recorded in, not
         only where the array is (MLX hands a freed input's buffer to later
-        launches as working memory), and the executor declines an input whose
-        buffer is shorter than the recorded one (``input_buffer_small``). So
-        the copy keeps the layout: the executor's ``clone_layout`` copies the
-        whole buffer and leaves the array the same view of it. An executor
-        without one (the tests' stand-in) gets a plain copy.
+        launches as working memory), so the executor never writes an input
+        whose buffer is shorter than the recorded one: it moves the array
+        into a longer buffer first, or declines a large one
+        (``input_buffer_small``). So the copy keeps the layout: the
+        executor's ``clone_layout`` copies the whole buffer and leaves the
+        array the same view of it. An executor without one (the tests'
+        stand-in) gets a plain copy.
         """
 
         if not entry.clobbered:
@@ -1185,6 +1192,8 @@ class ReplaySite:
         if last:
             for name in ("launches", "command_buffers", "encode_ns", "gpu_ns", "cpu_ns"):
                 counters[name] += int(last.get(name, 0) or 0)
+            counters["inputs_grown"] += int(last.get("grown", 0) or 0)
+            counters["inputs_grown_bytes"] += int(last.get("grown_bytes", 0) or 0)
             wall = int(last.get("wall_ns", 0) or 0)
             gpu = int(last.get("gpu_ns", 0) or 0)
             encode = int(last.get("encode_ns", 0) or 0)

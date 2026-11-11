@@ -126,6 +126,8 @@ nb::dict stats_dict(const RunStats& stats) {
   out["binds_skipped"] = stats.binds_skipped;
   out["passes"] = stats.passes;
   out["barriers"] = stats.barriers;
+  out["grown"] = stats.grown;
+  out["grown_bytes"] = stats.grown_bytes;
   out["mallocs_encode"] = stats.mallocs_encode;
   out["mallocs_total"] = stats.mallocs_total;
   return out;
@@ -534,10 +536,12 @@ NB_MODULE(_engine, m) {
           "label"_a = "")
       .def(
           "clone_layout",
-          [](PyEngine& self, nb::handle array) {
-            return nb::cast(self.engine->clone_layout(*as_array(array)));
+          [](PyEngine& self, nb::handle array, uint64_t min_length, uint64_t pad) {
+            return nb::cast(self.engine->clone_layout(*as_array(array), min_length, pad));
           },
-          "array"_a)
+          "array"_a,
+          "min_length"_a = 0,
+          "pad"_a = 0)
       .def(
           "set_wait_floor_ms",
           [](PyEngine& self, uint64_t ms) { self.engine->set_wait_floor_ms(ms); },
@@ -624,8 +628,11 @@ NB_MODULE(_engine, m) {
                 python_holders_exceed(program, kept, 2 + extra_refs)) {
               return std::string("state_shared");
             }
+            // As a run would answer: an input in a buffer shorter than the
+            // recorded one is copied into a longer one by the run itself.
+            std::vector<int> grow;
             nb::gil_scoped_release release;
-            return self.engine->can_run(*program.program, arrays);
+            return self.engine->can_run(*program.program, arrays, true, true, true, &grow);
           },
           "program"_a,
           "inputs"_a,

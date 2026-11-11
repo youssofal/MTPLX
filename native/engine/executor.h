@@ -121,6 +121,11 @@ struct RunStats {
   uint64_t binds_skipped = 0;  // bindings already in place
   uint64_t passes = 0;  // compute passes encoded
   uint64_t barriers = 0;  // barriers encoded
+  // Inputs the program writes into that arrived in a buffer shorter than the
+  // recorded one and were moved into one of the recorded length for this run
+  // (see Engine::can_run), and the bytes copied for it.
+  uint64_t grown = 0;
+  uint64_t grown_bytes = 0;
   // With the allocation probe on (tests): heap allocations made by the calling
   // thread while encoding our launches, and in the whole call.
   uint64_t mallocs_encode = 0;
@@ -167,6 +172,12 @@ class Program : public std::enable_shared_from_this<Program> {
   std::vector<int> input_buffers;
   std::vector<int> output_buffers;
   std::vector<int> clobbered_inputs;  // inputs the program writes into
+  // Per output buffer (same order as output_buffers): the length a fresh one
+  // is allocated at.  At least the recorded length, and at least the recorded
+  // length of every buffer the program writes into whose input has the shape
+  // and type of an output held here: a state leaf the program rewrites into a
+  // fresh buffer every run comes back as that input on the next run.
+  std::vector<uint64_t> fresh_bytes;
   std::vector<uint32_t> barrier_buffers;  // buffers named by per-buffer barriers
   uint32_t barriers_recorded = 0;
   uint32_t barriers_min = 0;
@@ -254,12 +265,19 @@ class Engine {
   // Order between MLX's queue and ours is settled here too: with `drain`, an
   // input MLX is still computing is waited for before anything else is asked
   // of it.
+  //
+  // An input the program writes into must sit in a buffer at least as long as
+  // the recorded one (the program uses all of it).  With `grow`, a shorter
+  // one is not a refusal: its buffer index is appended and the run copies the
+  // array into a buffer of the recorded length first (bind_run), up to
+  // kGrowLimit bytes.  Without, the answer is "input_buffer_small".
   std::string can_run(
       Program& program,
       const std::vector<const mx::array*>& inputs,
       bool settle = true,
       bool drain = true,
-      bool holders = true);
+      bool holders = true,
+      std::vector<int>* grow = nullptr);
 
   // Waits until each array's data has a single holder, at most `timeout_us`.
   static bool settle(const std::vector<const mx::array*>& arrays, uint64_t timeout_us);
@@ -313,8 +331,19 @@ class Engine {
   Peek peek(const Program& program, int index) const;
 
   // The same bytes, shape, strides and offset in a buffer of its own: the
-  // whole parent buffer is copied, so a view stays the same view.  Diagnosis.
-  mx::array clone_layout(const mx::array& source);
+  // whole parent buffer is copied, so a view stays the same view.  The new
+  // buffer is at least `min_length` bytes long, and the copy starts `pad`
+  // bytes into it (the array's offset grows by as much).
+  mx::array clone_layout(const mx::array& source, uint64_t min_length = 0, uint64_t pad = 0);
+
+  // The largest buffer a run copies to give a short input the recorded length.
+  static constexpr uint64_t kGrowLimit = 8ull << 20;
+  uint64_t grown_inputs() const {
+    return grown_inputs_;
+  }
+  uint64_t grown_bytes() const {
+    return grown_bytes_;
+  }
 
   // No wait of the engine is unbounded.  A replay that has not completed
   // after max(floor, 50 x the program's best GPU time) is abandoned: the run
@@ -425,6 +454,8 @@ class Engine {
   std::string finish_early(Program& program, Flight* flight);
   std::string settle_run(Program& program);
   std::string sole_holder(Program& program, const mx::array& first, bool settle_inputs);
+  // clone_layout without the waits (the caller has drained MLX).
+  static mx::array copy_layout(const mx::array& source, uint64_t min_length, uint64_t pad);
   // Waits for a committed replay: true when it completed within `timeout_ns`.
   bool wait_flight(Flight& flight, const Program& program, uint64_t timeout_ns);
 
@@ -461,6 +492,11 @@ class Engine {
   uint64_t runs_ = 0;
   uint64_t settle_waits_ = 0;
   uint64_t settle_wait_ns_ = 0;
+  uint64_t grown_inputs_ = 0;
+  uint64_t grown_bytes_ = 0;
+  std::vector<int> grow_;  // input buffers of the run being bound that get a longer copy
+  uint64_t grown_now_ = 0;  // ... and how many and how many bytes that was
+  uint64_t grown_now_bytes_ = 0;
   std::unordered_map<std::string, uint64_t> refusals_;
 };
 
