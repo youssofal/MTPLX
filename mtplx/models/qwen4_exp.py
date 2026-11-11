@@ -5950,7 +5950,15 @@ class _SidecarGather:
         try:
             for mm, _tag in self._maps.values():
                 handle = getattr(mm, "_mmap", None)
-                if handle is None or not isinstance(mm, np.memmap) or mm.ndim != 2:
+                # Only a map that is the mapping itself: a view of one (the
+                # interleaved row file's fields) starts elsewhere inside it.
+                if (
+                    handle is None
+                    or not isinstance(mm, np.memmap)
+                    or mm.ndim != 2
+                    or mm.base is not handle
+                    or not mm.flags.c_contiguous
+                ):
                     plan = None
                     break
                 plan.append(
