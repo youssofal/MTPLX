@@ -310,6 +310,40 @@ def _bits(array) -> bytes:
     return np.asarray(array).tobytes()
 
 
+def test_a_read_made_while_arrays_are_on_the_cpu_does_not_switch_the_selection_off(monkeypatch):
+    """Some callers set the default device to the CPU for a while and put it
+    back. A support read made then is the sorted read's, counted, and nothing
+    is remembered: the next read on the GPU proves the kernels and is served.
+    (Remembered, it made the selection's tests depend on which test ran
+    before them in the same process.)"""
+
+    from mtplx import fast_sampling
+    from mtplx.kernels import launch_cuts
+
+    if not mx.metal.is_available():
+        pytest.skip("the selection kernels are Metal kernels")
+    monkeypatch.setitem(fast_sampling._SELECTED, "verdict", None)
+    monkeypatch.setitem(fast_sampling._SELECTED, "declined", {})
+    previous = mx.default_device()
+    values = np.random.default_rng(1).normal(0, 3.0, size=(1, 65_536)).astype(np.float32)
+    row = mx.array(values).astype(mx.bfloat16)
+    mx.eval(row)
+    mx.set_default_device(mx.cpu)
+    try:
+        assert not launch_cuts.on_gpu()
+        assert fast_sampling.selected_top_k(row, 20, 1.0) is None
+        assert fast_sampling._SELECTED["verdict"] is None
+        assert fast_sampling.selected_read_report()["declined"] == {"arrays are not made on the GPU": 1}
+        assert fast_sampling.prove_selected_read()["off_reason"] is None
+    finally:
+        mx.set_default_device(previous)
+    if not launch_cuts.on_gpu():
+        pytest.skip("this process makes its arrays on the CPU")
+    assert fast_sampling.prove_selected_read()["off_reason"] is None
+    assert fast_sampling._SELECTED["verdict"] == ""
+    assert fast_sampling.selected_top_k(row, 20, 1.0) is not None
+
+
 @pytest.mark.parametrize("temperature", [1.0, 0.7])
 def test_draft_support_by_selection_is_the_sorted_support(monkeypatch, temperature):
     """The k best of the compact row by the selection kernels: the sorted

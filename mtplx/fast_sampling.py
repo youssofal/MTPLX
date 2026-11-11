@@ -658,7 +658,16 @@ def _selected_read_proven() -> bool:
         try:
             from .kernels import launch_cuts, topk_select
 
-            why = topk_select._probe() if launch_cuts.on_gpu() else "arrays are not made on the GPU"
+            if not launch_cuts.on_gpu():
+                # Arrays are made on the CPU just now (a caller's choice of
+                # default device, which it puts back): the sorted read serves
+                # this call and nothing is remembered. The verdict is made on
+                # the first read that finds arrays on the GPU. (Remembering
+                # "not on the GPU" switched the read off for the rest of a
+                # process that only passed through the CPU once.)
+                _selected_decline("arrays are not made on the GPU")
+                return False
+            why = topk_select._probe()
         except Exception as exc:  # noqa: BLE001 - a probe that cannot run leaves the reference read serving
             why = f"probe raised {type(exc).__name__}: {exc}"
         verdict = _SELECTED["verdict"] = "" if why is None else str(why)
