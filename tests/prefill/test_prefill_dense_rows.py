@@ -104,6 +104,23 @@ def test_memory_left_is_ram_beside_what_mlx_holds():
     assert 0 < left <= int(mx.device_info()["memory_size"])
 
 
+def test_the_ram_is_read_on_the_cpu_backend_too():
+    """MLX's CPU device report has no memory size (the tiny model's tests run
+    there): the system gives the same figure, so the unset switch never fails
+    a forward for want of a key."""
+
+    on_gpu = pdr.ram_bytes()
+    previous = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        assert "memory_size" not in mx.device_info()
+        assert pdr.ram_bytes() == on_gpu
+        assert pdr.memory_left() <= on_gpu
+        assert pdr.slice_rows() in (0, pdr.AUTO_SLICE_ROWS)
+    finally:
+        mx.set_default_device(previous)
+
+
 @pytest.mark.parametrize("raw", ["0", "63", "-5", "many"])
 def test_an_unusable_height_is_off(monkeypatch, raw):
     monkeypatch.setattr(pdr, "memory_left", lambda: 0)

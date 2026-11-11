@@ -2229,14 +2229,16 @@ def _qsa_dense_band_sdpa_applies(q: mx.array, k: mx.array, mask) -> bool:
 def _prefill_dense_row_slices_apply(q: mx.array, k: mx.array, mask) -> bool:
     """Dense prefill attention in query-row slices (mtplx.kernels.prefill_dense_rows).
 
-    Off unless ``MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE`` names a slice height.
+    The module decides: with ``MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE`` unset the
+    slices are on where this Mac has little memory beside the model and off
+    elsewhere, a number is that slice height on any Mac and ``0`` is the
+    single call.  This guard used to return early while the switch was unset,
+    so the automatic rule never ran and the wide-chunk memory bill, which
+    follows the module, charged a slice for a plane that was whole.
     Prefill forwards only: the slices are evaluated one at a time, which a
-    compiled verify trace must never do.  The environment is read first so a
-    process that never sets it pays one lookup here.
+    compiled verify trace must never do.
     """
 
-    if not os.environ.get("MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE"):
-        return False
     if current_attention_phase() != "prefill" or in_compiled_step_body():
         return False
     from mtplx.kernels import prefill_dense_rows
@@ -5535,8 +5537,9 @@ class Attention(nn.Module):
         elif _prefill_dense_row_slices_apply(q, k, mask):
             # Wide prefill below the sparse crossover, a slice of query rows
             # at a time so the score plane is one slice tall (bit-identical to
-            # the single call; mtplx.kernels.prefill_dense_rows, off unless
-            # MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE names a slice height).
+            # the single call; mtplx.kernels.prefill_dense_rows: on by itself
+            # where memory is short, MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE=0 is
+            # the single call).
             from mtplx.kernels import prefill_dense_rows
 
             parts = [

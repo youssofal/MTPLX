@@ -83,5 +83,37 @@ def test_only_prefill_forwards_are_offered(tiny, monkeypatch):
     with attention_phase("prefill"):
         assert qwen4_exp._prefill_dense_row_slices_apply(q, k, mask)
         assert not qwen4_exp._prefill_dense_row_slices_apply(q, k, None)
+        # Unset, the Mac's memory decides (the fixture pins "plenty").
         monkeypatch.delenv(ENV)
         assert not qwen4_exp._prefill_dense_row_slices_apply(q, k, mask)
+        monkeypatch.setattr(pdr, "memory_left", lambda: pdr.AUTO_MEMORY_LEFT_BYTES - 1)
+        monkeypatch.setattr(pdr, "AUTO_SLICE_ROWS", 64)
+        assert qwen4_exp._prefill_dense_row_slices_apply(q, k, mask)
+        monkeypatch.setenv(ENV, "0")
+        assert not qwen4_exp._prefill_dense_row_slices_apply(q, k, mask)
+    monkeypatch.delenv(ENV)
+    assert not qwen4_exp._prefill_dense_row_slices_apply(q, k, mask)  # no phase
+
+
+def test_with_the_switch_unset_a_mac_short_of_memory_takes_the_slices(tiny, monkeypatch):
+    """The automatic rule through the model's own prefill loop: nothing set,
+    little memory beside the model, and every wide forward's attention layers
+    run sliced with not one bit moved.  (Until 2026-11-11 the model's guard
+    returned before asking the module, so this rule never ran.)"""
+
+    prompt = _prompt(521)
+    plain_rt, plain_cache, plain_logits, plain_hidden = _run(tiny, prompt, monkeypatch)
+    assert pdr.stats() == {"calls": 0, "slices": 0}
+
+    monkeypatch.setattr(pdr, "memory_left", lambda: pdr.AUTO_MEMORY_LEFT_BYTES - 1)
+    monkeypatch.setattr(pdr, "AUTO_SLICE_ROWS", 64)
+    monkeypatch.setenv(ENV_MIN, "0")
+    rt, cache, logits, hidden = _run(tiny, prompt, monkeypatch)
+
+    wide = [rows for rows in rt.forwards if rows >= 2 * 64]
+    attention_layers = sum(1 for layer in tiny.model.layers if not layer.is_linear)
+    assert wide and attention_layers
+    assert pdr.stats()["calls"] == len(wide) * attention_layers
+    assert np.array_equal(np.array(plain_logits), np.array(logits))
+    assert np.array_equal(np.array(plain_hidden), np.array(hidden))
+    _assert_same_leaves(_cache_leaves(plain_cache), _cache_leaves(cache))
