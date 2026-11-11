@@ -775,7 +775,10 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
     ) -> mx.array:
-        from mlx_lm.models.gated_delta import gated_delta_update
+        # mlx-lm's recurrence, served at prefill width by the 32-column
+        # kernel where it applies (mtplx.kernels.gdn_recurrence_wide, class C
+        # against the stock kernel: float32 sums in another order).
+        from mtplx.kernels.gdn_recurrence_wide import gated_delta_update
 
         B, S, _ = inputs.shape
 
