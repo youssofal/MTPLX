@@ -64,7 +64,7 @@ NO device work happens at import.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -115,6 +115,10 @@ class SampledChainPlan:
     top_k: int
     temperature: float
     top_p: float
+    # Row order is id order (the ranked table ``claim`` binds). A table kept
+    # in another order (``draft_shortlist``) says so and the prediction orders
+    # by the ids themselves.
+    ascending: bool = True
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -207,11 +211,21 @@ def device_support(plan: SampledChainPlan, draft_logits: Any) -> tuple[Any, Any,
 
     import mlx.core as mx
 
+    from .fast_sampling import selected_top_k
+
     row = _compact_row(plan, draft_logits)
-    scaled = row.astype(mx.float32) * (1.0 / float(plan.temperature))
     k = int(plan.top_k)
-    cand_local = mx.argpartition(-scaled, kth=k - 1, axis=-1)[:k]
-    cand_vals = mx.take(scaled, cand_local)
+    # The k best by selection: the arrays the sort returns, in its order,
+    # without sorting the row (``kernels/topk_select``, class A, checked
+    # against the statements below on its first row here).
+    picked = selected_top_k(row, k, plan.temperature)
+    if picked is not None:
+        scaled, cand_local, cand_vals = (leaf.reshape(-1) for leaf in picked)
+        _PICK["supports"] += 1
+    else:
+        scaled = row.astype(mx.float32) * (1.0 / float(plan.temperature))
+        cand_local = mx.argpartition(-scaled, kth=k - 1, axis=-1)[:k]
+        cand_vals = mx.take(scaled, cand_local)
     log_total = mx.logsumexp(scaled, axis=-1, keepdims=True)
     cand_probs = mx.exp(cand_vals - log_total)
     return cand_local, cand_vals, cand_probs
@@ -233,6 +247,9 @@ def device_predict(
     import mlx.core as mx
 
     k = int(plan.top_k)
+    picked = _pick_in_one_launch(plan, cand_local, cand_vals, cand_probs, uniform)
+    if picked is not None:
+        return picked
     order = mx.argsort(-cand_vals)
     probs_sorted = mx.take(cand_probs, order)
     local_sorted = mx.take(cand_local, order)
@@ -241,13 +258,210 @@ def device_predict(
         probs_sorted = mx.where(
             cumulative_before < float(plan.top_p), probs_sorted, 0.0
         )
-    by_id = mx.argsort(local_sorted)
+    by_id = mx.argsort(
+        local_sorted if plan.ascending else mx.take(plan.ids_mx, local_sorted)
+    )
     local_by_id = mx.take(local_sorted, by_id)
     probs_by_id = mx.take(probs_sorted, by_id)
     cdf = mx.cumsum(probs_by_id)
     cdf = cdf / cdf[-1]
     pick = mx.minimum(mx.sum(cdf <= uniform), k - 1)
     return mx.take(plan.ids_mx, mx.take(local_by_id, pick))
+
+
+# The prediction in one launch.
+#
+# ``device_predict`` above is about twenty-five launches on twenty numbers (two
+# sorts, gathers, two scans). The kernel below is the same rule in one thread:
+# rank the candidates by value descending and token id ascending (the host's
+# order), keep each while the mass before it is below top-p, lay the kept mass
+# out by token id and let the uniform pick.
+# It is a prediction like the statements it stands in for: the host's float64
+# pick stays the authority and a disagreement cuts the chain, so no token can
+# change. It serves after agreeing with the host's pick on a table of cases on
+# this GPU; otherwise the statements serve.
+
+_PICK_SOURCE = """
+    // Ranks are a permutation for finite values and distinct ids; the
+    // arrays start defined so that anything else still reads in bounds.
+    uint ident[TOP];
+    uint by_value[TOP];
+    float mass[TOP];
+    uint place[TOP];
+    for (uint i = 0; i < TOP; ++i) {
+        ident[i] = (uint)ids[(uint)cand_local[i]];
+        by_value[i] = i;
+        mass[i] = 0.0f;
+        place[i] = ident[i];
+    }
+    for (uint i = 0; i < TOP; ++i) {
+        const float value = cand_vals[i];
+        uint rank = 0;
+        for (uint j = 0; j < TOP; ++j) {
+            const float other = cand_vals[j];
+            rank += (other > value || (other == value && ident[j] < ident[i])) ? 1u : 0u;
+        }
+        by_value[min(rank, TOP - 1u)] = i;
+    }
+    float kept[TOP];
+    float before = 0.0f;
+    const float cut = top_p[0];
+    for (uint r = 0; r < TOP; ++r) {
+        const uint i = by_value[r];
+        const float p = cand_probs[i];
+        kept[i] = before < cut ? p : 0.0f;
+        before += p;
+    }
+    float total = 0.0f;
+    for (uint i = 0; i < TOP; ++i) {
+        uint rank = 0;
+        for (uint j = 0; j < TOP; ++j) {
+            rank += ident[j] < ident[i] ? 1u : 0u;
+        }
+        rank = min(rank, TOP - 1u);
+        place[rank] = ident[i];
+        mass[rank] = kept[i];
+        total += kept[i];
+    }
+    const float u = uniform[0];
+    float running = 0.0f;
+    uint pick = 0;
+    for (uint i = 0; i < TOP; ++i) {
+        running += mass[i];
+        if (running / total <= u) {
+            pick = i + 1;
+        }
+    }
+    pick = min(pick, TOP - 1u);
+    token[0] = (int)place[pick];
+"""
+
+_PICK: dict[str, Any] = {"kernels": {}, "verdict": {}, "served": 0, "supports": 0}
+
+
+def launch_report() -> dict[str, Any]:
+    """Process totals: draft reads whose support came from the selection
+    kernels, predictions made in one launch, and why the one-launch pick is
+    off where its probe failed."""
+
+    failed = sorted({why for why in _PICK["verdict"].values() if why})
+    return {
+        "supports_by_selection": int(_PICK["supports"]),
+        "picks_in_one_launch": int(_PICK["served"]),
+        "pick_off_reason": "; ".join(failed) or None,
+    }
+
+
+# The launch-cut switch turns it off like any cut ("0", or "a,-draft_pick").
+_PICK_OFF_TOKENS = frozenset({"0", "off", "none", "false", "no", "-draft_pick"})
+
+
+def _pick_kernel(k: int):
+    import mlx.core as mx
+
+    kernel = _PICK["kernels"].get(k)
+    if kernel is None:
+        kernel = _PICK["kernels"][k] = mx.fast.metal_kernel(
+            name=f"mtplx_draft_pick_k{k}",
+            input_names=["cand_local", "cand_vals", "cand_probs", "ids", "uniform", "top_p"],
+            output_names=["token"],
+            header=f"constant constexpr uint TOP = {k}u;\n",
+            source=_PICK_SOURCE,
+        )
+    return kernel
+
+
+def _pick_launch(
+    plan: SampledChainPlan, cand_local: Any, cand_vals: Any, cand_probs: Any, uniform: Any
+) -> Any:
+    import mlx.core as mx
+
+    nucleus = float(plan.top_p) if 0.0 < float(plan.top_p) < 1.0 else 2.0
+    (token,) = _pick_kernel(int(plan.top_k))(
+        inputs=[
+            cand_local,
+            cand_vals,
+            cand_probs,
+            plan.ids_mx,
+            mx.array(uniform, dtype=mx.float32).reshape(1),
+            mx.array([nucleus], dtype=mx.float32),
+        ],
+        grid=(1, 1, 1),
+        threadgroup=(1, 1, 1),
+        output_shapes=[(1,)],
+        output_dtypes=[mx.int32],
+    )
+    return token
+
+
+def _pick_probe(plan: SampledChainPlan) -> str | None:
+    """The kernel against the host's pick on seeded candidate sets; None when they agree.
+
+    The cases use a table of their own, in no particular id order, so the
+    verdict is about the kernel and this GPU, not about the plan's table.
+    """
+
+    import mlx.core as mx
+
+    k = int(plan.top_k)
+    rng = np.random.default_rng(20261111)
+    table = rng.permutation(4 * max(64, 4 * k))[: max(64, 4 * k)].astype(np.int64)
+    plan = replace(
+        plan,
+        ids_np=table,
+        ids_mx=mx.array(table).astype(plan.ids_mx.dtype),
+        rows=int(table.shape[0]),
+        ascending=False,
+    )
+    for case in range(48):
+        local = rng.choice(plan.rows, size=k, replace=False)
+        vals = rng.normal(0.0, 2.5, size=k).astype(np.float32)
+        if case % 4 == 0:
+            vals[1:4] = vals[1]  # equal values: the lower row comes first
+        probs = np.exp(vals.astype(np.float64) - np.logaddexp.reduce(vals.astype(np.float64)) - 0.01)
+        probs = probs.astype(np.float32)
+        distribution = host_distribution(plan, local, vals, probs)
+        if distribution is None:
+            return "no distribution for a probe case"
+        # A uniform in the middle of a token's interval: no rounding edge in play.
+        edges = np.concatenate(([0.0], np.cumsum(distribution.probs) / np.sum(distribution.probs)))
+        slot = int(rng.integers(0, len(edges) - 1))
+        uniform = float((edges[slot] + edges[slot + 1]) / 2.0)
+        want = host_pick(distribution, uniform)
+        got = _pick_launch(
+            plan,
+            mx.array(local.astype(np.uint32)),
+            mx.array(vals),
+            mx.array(probs),
+            mx.array(uniform, dtype=mx.float32),
+        )
+        if int(got.item()) != int(want):
+            return f"case {case}: kernel picked {int(got.item())}, the host {int(want)}"
+    return None
+
+
+def _pick_in_one_launch(
+    plan: SampledChainPlan, cand_local: Any, cand_vals: Any, cand_probs: Any, uniform: Any
+) -> Any:
+    """The predicted token by the kernel, or None when the statements serve."""
+
+    raw = os.environ.get("MTPLX_QWEN4_LAUNCH_CUTS")
+    if raw and any(token.strip().lower() in _PICK_OFF_TOKENS for token in raw.split(",")):
+        return None
+    key = (int(plan.top_k), str(plan.ids_mx.dtype), float(plan.top_p))
+    verdict = _PICK["verdict"].get(key)
+    if verdict is None:
+        try:
+            why = _pick_probe(plan)
+        except Exception as exc:  # noqa: BLE001 - a probe that cannot run leaves the statements serving
+            why = f"probe raised {type(exc).__name__}: {exc}"
+        verdict = _PICK["verdict"][key] = "" if why is None else str(why)
+        if verdict:
+            print(f"[mtplx] one-launch draft pick off, the statements serve: {verdict}", flush=True)
+    if verdict:
+        return None
+    _PICK["served"] += 1
+    return _pick_launch(plan, cand_local, cand_vals, cand_probs, uniform)
 
 
 def host_distribution(
