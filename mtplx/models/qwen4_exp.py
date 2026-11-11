@@ -5907,6 +5907,9 @@ class _SidecarGather:
             }
             for i, r in enumerate(miss):
                 hot[r] = tuple(fetched[name][i] for name in names)
+            pending = getattr(self, "_warm_pending", None)
+            if pending:
+                pending.difference_update(miss)
         self.hot_hits += len(uniq) - len(miss)
         self.hot_misses += len(miss)
         rows = []
@@ -5922,34 +5925,49 @@ class _SidecarGather:
         }
 
     def prefetch_rows_np(self, flat) -> int:
-        """Pull rows into the hot-row cache ahead of the gather that needs them.
+        """Start reading rows from the SSD ahead of the gather that needs them.
 
-        Owner-thread only, like every other touch of the cache.  The decode
-        loop calls this while the GPU is busy with the draft steps, for the
-        verify window tokens it already knows; the verify's own gather then
-        finds the rows hot.  Bytes are never produced here, so the gather's
-        result cannot differ: it reads the same cache entries or, on a miss,
-        the same maps.  Returns the rows that had to be read (0 when the hot
-        cache is off or the request is too large for it).
+        The decode loop calls this for the verify window tokens it already
+        knows, one more token each call.  It must not wait: the draft steps'
+        GPU work is over in well under a millisecond, so a prefetch that waited
+        for its reads was host time in every round (11 Nov: 2.1 ms of a
+        30 ms round, four calls of half a millisecond).  The rows not held
+        yet are handed to the pread pool and the call returns; the verify's
+        own gather then finds their pages in memory and fills the hot-row
+        cache in one pass.  Bytes are never produced here, so the gather's
+        result cannot differ: it reads the same maps.  Returns the rows whose
+        read was started (0 when the hot cache is off, the request is too
+        large for it, or nothing new was asked for).
         """
         import numpy as np
 
         flat = np.asarray(flat, dtype=np.int64).reshape(-1)
         if not self._hot_cap_rows or not 0 < flat.size <= self._HOT_PATH_MAX_ROWS:
             return 0
-        misses_before = self.hot_misses
-        hits_before = self.hot_hits
-        # The same map tuple `gather_np` asks for: a cached row is a tuple in
-        # that order, so the two callers must never disagree about it.
-        names = ("weight",) if self.bits == 0 else ("weight", "scales", "biases")
-        self._rows_matrices(flat, names)
-        fetched = self.hot_misses - misses_before
-        # The verify's gather is the receipt reader; keep its hit/miss ledger
-        # a statement about gathers, and count prefetch work on its own.
-        self.hot_misses = misses_before
-        self.hot_hits = hits_before
-        self.prefetched_rows = getattr(self, "prefetched_rows", 0) + fetched
-        return fetched
+        hot = self._hot
+        if self._pool is None:
+            # No pread pool (MTPLX_NGRAM_PREFETCH=0): nothing can read ahead
+            # without holding the generation thread, so nothing is done.
+            return 0
+        # Owner-thread state, like the cache: rows whose read was started and
+        # that no gather has collected yet, so a growing window prefix is not
+        # read once per call.
+        pending = getattr(self, "_warm_pending", None)
+        if pending is None:
+            pending = self._warm_pending = set()
+        fresh = [
+            row
+            for row in dict.fromkeys(int(value) for value in flat)
+            if row not in hot and row not in pending
+        ]
+        if not fresh:
+            return 0
+        if len(pending) + len(fresh) > self._HOT_PATH_MAX_ROWS:
+            pending.clear()  # rows asked for and never gathered (a cut round)
+        pending.update(fresh)
+        self._submit_warm(np.asarray(fresh, dtype=np.int64), counted=False)
+        self.prefetched_rows = getattr(self, "prefetched_rows", 0) + len(fresh)
+        return len(fresh)
 
     def gather_raw_np(self, flat) -> tuple[mx.array, mx.array, mx.array]:
         """Gather the exact packed q4 row payload without dequantizing it."""
