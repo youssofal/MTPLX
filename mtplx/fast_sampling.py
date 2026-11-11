@@ -778,6 +778,174 @@ def _selected_serial_support_arrays(
     return token_rows, prob_rows, vocab_size
 
 
+# ---------------------------------------------------------------------------
+# The selected read made by the verify step itself (class A)
+# ---------------------------------------------------------------------------
+#
+# A sampled round reads the support of its verify rows right after the verify
+# forward: a second trip to the GPU for a handful of launches, most of whose
+# time is the trip (0.5 to 0.7 ms a round on Flash-Next on an M5 Max, 11 Nov
+# 2026). The device half of the selected read above is a pure function of the
+# logits and three numbers of the sampler (k, the temperature, whether top-p
+# is on), so the verify step can make it itself: ``step_read`` are the same
+# statements, built into the step's graph after its logits, and the step
+# returns their results beside its other outputs. The compiled MLX step and
+# the native executor's program (which replays whatever the step launches)
+# then hand the round its support with the forward, and the host half
+# (``batched_distributions_from_step_read``) is the selected read's own.
+#
+# Proven like the selected read: the first read of each geometry is compared
+# with the read made the usual way on the same logits (token ids and
+# probabilities bit for bit); a difference turns it off for the process, is
+# counted, and that round and every later one read the usual way. Rows the
+# selected read gives back to the sorted read (non-finite values, a tie at
+# the cut-off) are given back here too. ``MTPLX_QWEN4_LAUNCH_CUTS`` with
+# ``-verify_read`` (or anything that turns the selected read off) turns it
+# off.
+
+_STEP_READ_OFF_TOKENS = _SELECTED_OFF_TOKENS | {"-verify_read"}
+_STEP_READ: dict[str, Any] = {"verdict": None, "checked": set(), "served": 0, "declined": {}}
+
+
+def step_read_report() -> dict[str, Any]:
+    """Process totals of the read made inside the verify step."""
+
+    return {
+        "served": int(_STEP_READ["served"]),
+        "declined": dict(_STEP_READ["declined"]),
+        "off_reason": _STEP_READ["verdict"] or None,
+    }
+
+
+def _step_read_decline(reason: str) -> None:
+    bucket = _STEP_READ["declined"]
+    bucket[reason] = bucket.get(reason, 0) + 1
+    return None
+
+
+def step_read_plan(config: SamplerConfig | None) -> tuple[int, float, bool] | None:
+    """What a verify step needs to make this sampler's read itself:
+    ``(k, temperature, top-p on)``. None when the round reads the usual way
+    (greedy, no top-k, more candidates than the selection kernels return, the
+    selected read off or unproven on this GPU, this read switched off)."""
+
+    if config is None or config.temperature <= 0 or config.top_k <= 0:
+        return None
+    if _STEP_READ["verdict"] or _SELECTED["verdict"]:
+        return None
+    raw = os.environ.get("MTPLX_QWEN4_LAUNCH_CUTS")
+    if raw and any(token.strip().lower() in _STEP_READ_OFF_TOKENS for token in raw.split(",")):
+        return None
+    from .kernels import topk_select
+
+    k = int(config.top_k)
+    if not 1 <= k <= topk_select.MAX_K or not _selected_read_proven():
+        return None
+    return (k, float(config.temperature), 0.0 < float(config.top_p) < 1.0)
+
+
+def step_read(logits: mx.array, plan: tuple[int, float, bool]) -> tuple[mx.array, ...]:
+    """The device half of the selected read of ``logits`` ([..., vocab]), lazy:
+    ``(top_idx, top_vals, [top_probs], reach)``, the statements of
+    ``_selected_serial_support_arrays``. Empty when the selection kernels do
+    not take these logits (their type, a vocabulary too small)."""
+
+    k, temperature, top_p_active = plan
+    vocab_size = int(logits.shape[-1])
+    if min(max(4 * k, k), vocab_size) <= k:
+        return ()
+    from .kernels import topk_select
+
+    if topk_select.serves(logits, k) is not None:
+        return ()
+    scaled, top_idx, top_vals = topk_select.top_k(logits, int(k), float(temperature))
+    # How many values of the row reach its k-th: the reference's tie proof.
+    reach = mx.sum(scaled >= top_vals[:, k - 1 : k], axis=-1)
+    if top_p_active:
+        log_total = mx.logsumexp(scaled, axis=-1, keepdims=True)
+        return (top_idx, top_vals, mx.exp(top_vals - log_total), reach)
+    return (top_idx, top_vals, reach)
+
+
+def batched_distributions_from_step_read(
+    arrays: tuple[mx.array, ...],
+    plan: tuple[int, float, bool],
+    logits: mx.array,
+    config: SamplerConfig,
+    rows: int,
+) -> BatchedSparseDistributions | None:
+    """``batched_sparse_distributions_from_mlx_logits(logits[:, :rows], config)``
+    from what the verify step's own read returned for ``logits``.
+
+    None when the usual read has to serve this round: the plan is not this
+    sampler's, the arrays are not a read of these rows, a row is one the
+    selected read gives back, or this read is off.
+    """
+
+    if _STEP_READ["verdict"] or step_read_plan(config) != tuple(plan):
+        return None
+    k, _temperature, top_p_active = plan
+    if len(arrays) != (4 if top_p_active else 3):
+        return None
+    vocab_size = int(logits.shape[-1])
+    total_rows = int(logits.size) // vocab_size
+    rows = int(rows)
+    if not 0 < rows <= total_rows or int(arrays[0].shape[0]) != total_rows:
+        return None
+    m = min(max(4 * k, k), vocab_size)
+    top_idx, top_vals = arrays[0], arrays[1]
+    reach = arrays[-1]
+    prob_rows = (
+        np.asarray(arrays[2], dtype=np.float64)[:rows] if top_p_active else None
+    )
+    value_rows = np.asarray(top_vals, dtype=np.float32)[:rows]
+    if not np.isfinite(value_rows).all() or (
+        prob_rows is not None and not np.isfinite(prob_rows).all()
+    ):
+        return _step_read_decline("non_finite")
+    if (np.asarray(reach)[:rows] >= m).any():
+        return _step_read_decline("cutoff_ties")
+    candidates = _SerialCandidates(
+        scaled=None,  # (read only for a tie at the cut-off, given back above)
+        ids=np.asarray(top_idx, dtype=np.int64)[:rows],
+        vals=value_rows,
+        probs=prob_rows,
+        vocab_size=vocab_size,
+        k=k,
+        m=k,
+    )
+    token_rows, prob_rows = _serial_support_from_candidates(candidates, config)
+    geometry = (vocab_size, k, rows, total_rows, str(logits.dtype), top_p_active)
+    if geometry not in _STEP_READ["checked"]:
+        # First read of a geometry: the same rows read the usual way (a
+        # check, so it is not counted as a read served).
+        usual = logits.reshape(total_rows, vocab_size)[:rows]
+        served_before = _SELECTED["served"]
+        want_tokens, want_probs, _ = _device_serial_support_arrays(usual, config)
+        _SELECTED["served"] = served_before
+        if not (
+            np.array_equal(want_tokens, token_rows)
+            and want_probs.tobytes() == prob_rows.tobytes()
+        ):
+            _STEP_READ["verdict"] = f"first read of {geometry} differed from the usual read"
+            print(
+                "[mtplx] verify-step support read off, the usual read serves: "
+                + _STEP_READ["verdict"],
+                flush=True,
+            )
+            _step_read_decline("first_use_differed")
+            return None
+        _STEP_READ["checked"].add(geometry)
+    try:
+        batch = BatchedSparseDistributions._from_execution_arrays(
+            token_rows, prob_rows, vocab_size=vocab_size
+        )
+    except FloatingPointError:
+        return _step_read_decline("floating_point")
+    _STEP_READ["served"] += 1
+    return batch
+
+
 def _device_serial_support_arrays_relaxed_ties(
     logits: mx.array,
     config: SamplerConfig,

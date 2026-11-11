@@ -83,6 +83,7 @@ from .fast_sampling import (
     batched_sparse_distributions_from_mlx_logits,
     sample_token_ids_from_mlx_logits,
     selected_read_report,
+    step_read_report,
     sparse_distribution_from_mlx_logits,
     sparse_distribution_from_mlx_logits_relaxed_ties,
     sparse_distribution_rows_from_mlx_logits,
@@ -7486,16 +7487,48 @@ def _batched_distributions_from_mlx_logits(
     return batched_sparse_distributions_from_mlx_logits(logits, config)
 
 
+def _batched_target_distributions(
+    bank: Any,
+    verify_logits: mx.array,
+    accept_logits: mx.array,
+    target_logits: mx.array,
+    rows: int,
+    config: SamplerConfig,
+) -> BatchedSparseDistributions | None:
+    """The batched support read of a round's verify rows.
+
+    When the verify step read the support of its own logits and the round
+    samples from those very logits (no grammar mask, no penalty overlay made
+    another array of them), that read is the answer and nothing more is asked
+    of the GPU. Otherwise, and whenever that read gives a row back, the usual
+    read of ``target_logits``.
+    """
+
+    if bank is not None and accept_logits is verify_logits:
+        read = getattr(bank, "step_read_distributions", None)
+        batch = read(verify_logits, config, rows) if read is not None else None
+        if batch is not None:
+            return batch
+    return _batched_distributions_from_mlx_logits(target_logits, config)
+
+
 def _round_reads_totals() -> dict[str, Any]:
     """Process totals of the reads a round makes after its verify forward and
     in its draft steps, by the path that served them."""
 
     selected = selected_read_report()
+    in_step = step_read_report()
     drafts = _qwen4_sampled_chain.launch_report()
     return {
         # Accept reads (and sampled plain-decode reads) by the selection
         # kernels, and those given back to the full sort, by reason.
-        "target_reads_by_selection": selected["served"],
+        "target_reads_by_selection": selected["served"] + in_step["served"],
+        # Of those, the reads the verify step made itself (no second trip to
+        # the GPU), the rounds it gave back to the usual read, and why it is
+        # off if it is.
+        "target_reads_in_verify_step": in_step["served"],
+        "verify_step_reads_given_back": in_step["declined"],
+        "verify_step_read_off_reason": in_step["off_reason"],
         "target_reads_sorted": selected["declined"],
         "selection_off_reason": selected["off_reason"],
         "draft_reads_by_selection": drafts["supports_by_selection"],
@@ -11577,6 +11610,17 @@ def generate_mtpk(
                 # An image request: every QSA bank rotates at offset + delta
                 # and the replayed trace takes the delta as an input.
                 rope_delta=fixed_m4_rope_delta,
+                # A request whose rounds read the support of all their verify
+                # rows after the forward (the batched read, on the model's
+                # raw logits): the step makes that read itself.
+                read_sampler=(
+                    sampler
+                    if sampler.temperature > 0
+                    and constraint is None
+                    and _batch_target_arrays_enabled()
+                    and not _lazy_target_distributions_enabled()
+                    else None
+                ),
             )
     a3b_target_prefix_route = None
     a3b_rebase_state = None  # stashed post-primary state for a deferred correction
@@ -15442,8 +15486,12 @@ def generate_mtpk(
             target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
             started_distribution = time.perf_counter()
             if _batch_target_arrays_enabled():
-                target_distribution_batch = _batched_distributions_from_mlx_logits(
+                target_distribution_batch = _batched_target_distributions(
+                    compiled_verify_bank,
+                    verify_logits,
+                    accept_logits,
                     target_distribution_logits,
+                    target_distribution_rows,
                     sampler,
                 )
             else:
@@ -15543,8 +15591,12 @@ def generate_mtpk(
             )
             target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
             if _batch_target_arrays_enabled():
-                target_distribution_batch = _batched_distributions_from_mlx_logits(
+                target_distribution_batch = _batched_target_distributions(
+                    compiled_verify_bank,
+                    verify_logits,
+                    accept_logits,
                     target_distribution_logits,
+                    target_distribution_rows,
                     sampler,
                 )
             elif _batch_target_distributions_enabled():
