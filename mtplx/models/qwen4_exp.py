@@ -1326,6 +1326,12 @@ class GatedResidual(nn.Module):
         context = self._verify_rows_read_context(hyper_input, pending)
         if context is not None:
             return self._verify_rows_read(hyper_input, pending, context)
+        if pending is None and "block_inject_weight" not in self:
+            # A mixer at one row (launch cut hc_mixer_row): three launches
+            # where it was bound on its own weights, None everywhere else.
+            mixed = hc_verify_read.mixer_row(self, hyper_input)
+            if mixed is not None:
+                return mixed
         if hyper_input.ndim == 3 and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS:
             # Prefill chunks: the read with fewer passes over its stream when a
             # switch is set (mtplx.kernels.prefill_hc_read; None otherwise).
@@ -2930,6 +2936,74 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
     if fused:
         print(f"[qwen4_exp] sanitize fused gate+up: {fused} modules", flush=True)
     return out
+
+
+def _fuse_mtp_gate_up(mtp, out: dict) -> int:
+    """The draft head's expert block with gate and up as one pack each, as the trunk's blocks have them.
+
+    ``out`` is the head's weight dict before it is loaded (``attach_mtp``:
+    keys without the ``mtp.`` prefix, arrays still lazy), ``mtp`` the module
+    they will be loaded into.  Same swap as ``_fuse_gate_up_sanitize`` and
+    under the same switch: the routed and the shared expert modules of the
+    head's one layer become the fused variants with placeholder parameters,
+    the dict gets the lazily concatenated packs under the fused names, and
+    the per-projection keys go.  A row of a concatenated pack is the row it
+    was, so every product keeps its bits; what the fused layout buys is the
+    one-row expert lane (``kernels/moe_rows.install_draft_layer``), which a
+    draft step then takes in 4 launches instead of 26.  Returns the number of
+    modules fused (0: the head keeps the split layout and the stock chain).
+    """
+
+    if not _fused_gate_up_enabled():
+        return 0
+    fused = 0
+    for index, layer in enumerate(getattr(mtp, "layers", ())):
+        block = getattr(layer, "mlp", None)
+        if block is None:
+            continue
+        for sub, cat_axis in (("switch_mlp", 1), ("shared_expert", 0)):
+            base = f"layers.{index}.mlp.{sub}"
+            gw = out.get(f"{base}.gate_proj.weight")
+            uw = out.get(f"{base}.up_proj.weight")
+            gs = out.get(f"{base}.gate_proj.scales")
+            us = out.get(f"{base}.up_proj.scales")
+            gb = out.get(f"{base}.gate_proj.biases")
+            ub = out.get(f"{base}.up_proj.biases")
+            if gw is None or uw is None or gs is None or us is None or gb is None or ub is None:
+                continue  # unquantized or non-affine packs: the stock chain
+            if gw.dtype != mx.uint32 or tuple(gw.shape) != tuple(uw.shape) or tuple(gs.shape) != tuple(us.shape):
+                continue
+            k_in = 2560  # gate/up input dim = hidden for both blocks
+            group_size = k_in // gs.shape[-1]
+            bits = (gw.shape[-1] * 32) // k_in
+            mod = getattr(block, sub)
+            cls = _FusedGateUpSwitchGLU if sub == "switch_mlp" else _FusedGateUpMLP
+            gu_w = mx.concatenate([gw, uw], axis=cat_axis)
+            gu_s = mx.concatenate([gs, us], axis=cat_axis)
+            gu_b = mx.concatenate([gb, ub], axis=cat_axis)
+            setattr(
+                block,
+                sub,
+                cls(
+                    mod.down_proj,
+                    mx.zeros(gu_w.shape, dtype=gu_w.dtype),
+                    mx.zeros(gu_s.shape, dtype=gu_s.dtype),
+                    mx.zeros(gu_b.shape, dtype=gu_b.dtype),
+                    group_size,
+                    bits,
+                    "affine",
+                ),
+            )
+            out[f"{base}.gu_weight"] = gu_w
+            out[f"{base}.gu_scales"] = gu_s
+            out[f"{base}.gu_biases"] = gu_b
+            for proj in ("gate_proj", "up_proj"):
+                for part in ("weight", "scales", "biases"):
+                    out.pop(f"{base}.{proj}.{part}", None)
+            fused += 1
+    if fused:
+        print(f"[qwen4_exp] draft head: fused gate+up in {fused} modules", flush=True)
+    return fused
 
 
 # Armed around a speculative verify forward: GDN layers retain the exact
@@ -7659,6 +7733,10 @@ class Model(nn.Module):
                 stripped[n] = (stripped[n].astype(mx.float32) + 1.0).astype(
                     stripped[n].dtype
                 )
+
+        # The expert block's gate and up as one pack each, like the trunk's
+        # (lazy concatenation: the split packs never come off the file).
+        _fuse_mtp_gate_up(mtp, stripped)
 
         from mlx.utils import tree_flatten as _tf
 

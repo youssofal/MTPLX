@@ -760,6 +760,12 @@ def _register_cuts() -> None:
         "hyper-connection verify read at the copy lane's widths of 2 to 15 rows (three launches a read instead of the stock chain)",
         lambda: None,
     )
+    launch_cuts.register(
+        MIXER_CUT,
+        "A",
+        "stream mixer at one row in three launches instead of ten (the draft head's in every draft step, the trunk's in a one-row forward)",
+        _mixer_probe,
+    )
 
 
 @lru_cache(maxsize=None)
@@ -1431,6 +1437,206 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
     return report
 
 
+# ---------------------------------------------------------------------------
+# The mixers at one row (launch cut ``hc_mixer_row``, class A)
+# ---------------------------------------------------------------------------
+#
+# A mixer is the read without the inject projection: the trunk's last module
+# and the draft head's.  The pack's own one-row read serves the layers' reads
+# (they carry the inject rows), not the mixers, so at one row a mixer ran the
+# stock chain: ten launches.  The draft head's runs in every draft step, three
+# times a round, eagerly, where each launch costs host time; the trunk's runs
+# once in a one-row decode forward.  The three kernels above serve a mixer at
+# one row.
+#
+# A mixer's stock chain has no inject gate, so it lowers one way whatever the
+# phase: the silu is the fused kernel (``nn.silu`` is a compiled function) and
+# the mix gate the standalone sigmoid, eagerly and under ``mx.compile``.  It
+# is proved both ways all the same, on each mixer's own weights, before that
+# mixer is bound; one that differs either way keeps the stock chain.
+
+MIXER_CUT = "hc_mixer_row"
+MIXER_ATTR = "_mtplx_hc_mixer_row"
+_MIXER_SCALES = (0.05, 3.0, 40.0)
+_MIXER_OPERATOR_READ = "MTPLX_FUSED_HC is set: the operator's own read serves the mixers"
+_MIXERS: dict[str, Any] = {"bound": (), "declined": {}, "engaged": 0}
+
+
+def _mixer_stock(module: Any, x: mx.array, compiled: bool) -> mx.array:
+    """The mixer's stock chain on ``x`` (no read is served while it runs)."""
+
+    from mtplx.attention_context import attention_phase
+
+    _PROBING[0] = True
+    try:
+        if compiled:
+            out = mx.compile(lambda s: module(s))(x)
+        else:
+            with attention_phase("unknown"):  # the phase a draft step runs in
+                out = module(x)
+        mx.eval(out)
+    finally:
+        _PROBING[0] = False
+    return out
+
+
+def _mixer_read(module: Any, x: mx.array, sigmoid: mx.array) -> mx.array:
+    hcd = int(x.shape[-1])
+    mixed, _written, _inject = read_rows(
+        x.reshape(1, hcd),
+        module.hc_norm.weight,
+        module.input_mix_weight_down.weight,
+        module.input_mix_weight_up.weight,
+        None,
+        None,
+        None,
+        hc=int(module.hc_count),
+        eps=float(module.hc_norm.eps),
+        sigmoid=sigmoid,
+    )
+    return mixed.reshape(*x.shape[:-1], hcd // int(module.hc_count))
+
+
+def _mixer_contract(module: Any) -> Optional[str]:
+    """None when ``module`` is a mixer the one-row kernels were written for."""
+
+    if "block_inject_weight" in module:
+        return "a read with inject rows is not a mixer"
+    geometry = _module_geometry(module)
+    if geometry is None:
+        return "quantized, biased or replaced projections"
+    if not geometry_supported(*geometry) or not one_row_supported(*geometry):
+        return f"geometry {geometry} outside the one-row kernels' contract"
+    dtype = module.hc_norm.weight.dtype
+    if dtype not in _SUPPORTED_DTYPES:
+        return f"{dtype} weights (the kernels serve bfloat16 and float16)"
+    if not _module_dtypes_match(module, dtype):
+        return "mixed-dtype weights"
+    return _gemv1_template()[1]
+
+
+def _mixer_case(module: Any, seed: int, scale: float) -> Optional[str]:
+    """The one-row read against the mixer's stock chain, eager and compiled, on its own weights."""
+
+    hc, width, _lowrank = _module_geometry(module)
+    dtype = module.hc_norm.weight.dtype
+    x = (mx.random.normal((1, 1, hc, width - 8), key=mx.random.key(seed)) * scale).astype(dtype)
+    # Eight -0 columns a stream, as in ``_probe_case``: the mean of -0 products is +0.
+    x = mx.concatenate([mx.zeros((1, 1, hc, 8), dtype=dtype) * -1.0, x], axis=-1).reshape(1, 1, hc * width)
+    got = _mixer_read(module, x, sigmoid_table(dtype))
+    mx.eval(got)
+    for compiled in (False, True):
+        want = _mixer_stock(module, x, compiled)
+        same = tuple(want.shape) == tuple(got.shape) and want.dtype == got.dtype
+        if not same or not bool(mx.array_equal(_bits(want), _bits(got)).item()):
+            return f"the mixed stream differs from the {'compiled' if compiled else 'eager'} stock chain at one row"
+    return None
+
+
+def _mixer_probe() -> Optional[str]:
+    """The one-row read against a mixer of Flash-Next's shape with random weights, on this GPU."""
+
+    from mtplx.models.qwen4_exp import GatedResidual, TextArgs, _fused_hc_enabled
+    from mtplx.nax_detect import gpu_architecture
+
+    if _fused_hc_enabled():
+        return _MIXER_OPERATOR_READ
+    ok, why = device_route(gpu_architecture())
+    if not ok:
+        return why
+    _source, why = _gemv1_template()
+    if why is not None:
+        return why
+
+    for index, dtype in enumerate(_SUPPORTED_DTYPES):
+        why = _table_check(dtype)
+        if why is not None:
+            return why
+        mx.random.seed(7100 + index)
+        module = GatedResidual(TextArgs(), use_combine=False)
+        module.hc_norm.weight = 1.0 + 0.1 * mx.random.normal(module.hc_norm.weight.shape)
+        module.set_dtype(dtype)
+        mx.eval(module.parameters())
+        why = _mixer_contract(module)
+        for case, scale in enumerate(_MIXER_SCALES):
+            why = why or _mixer_case(module, 7200 + 10 * index + case, scale)
+        if why is not None:
+            return f"{why} ({dtype})"
+    return None
+
+
+def install_mixers(mixers: dict[str, Any]) -> dict:
+    """Bind each mixer whose own weights give its stock chain's bits through the one-row read.
+
+    ``mixers`` maps a name for the log (``trunk``, ``draft head``) to the
+    module, or to None when the model has none.  Model build, outside any
+    trace.  A mixer that is not bound keeps the stock chain, with the reason
+    printed and counted.
+    """
+
+    from mtplx.kernels import launch_cuts
+    from mtplx.models.qwen4_exp import _fused_hc_enabled
+
+    report: dict[str, Any] = {"cut": MIXER_CUT, "bound": [], "declined": {}}
+    for label, module in mixers.items():
+        if module is None:
+            continue
+        object.__setattr__(module, MIXER_ATTR, None)
+        if _fused_hc_enabled():
+            why: Optional[str] = _MIXER_OPERATOR_READ
+        elif not launch_cuts.serves(MIXER_CUT):
+            why = "switch off or probe failed"
+        else:
+            try:
+                why = _mixer_contract(module)
+                for case, scale in enumerate(_MIXER_SCALES):
+                    why = why or _mixer_case(module, 7300 + case, scale)
+            except Exception as exc:  # noqa: BLE001 - a build failure or a refused dispatch keeps the stock chain
+                why = f"{type(exc).__name__}: {exc}"
+        if why is None:
+            # The table is made here, outside any trace, and travels with the module.
+            object.__setattr__(module, MIXER_ATTR, sigmoid_table(module.hc_norm.weight.dtype))
+            report["bound"].append(label)
+        else:
+            report["declined"][label] = why
+            if launch_cuts.requested(MIXER_CUT):
+                launch_cuts.declined(MIXER_CUT, f"install, {label}: {why}")
+    _MIXERS.update(bound=tuple(report["bound"]), declined=dict(report["declined"]), engaged=0)
+    if report["bound"] or (report["declined"] and launch_cuts.requested(MIXER_CUT)):
+        print(
+            f"[mtplx] launch cut {MIXER_CUT}: bound at one row (three launches): {report['bound']}; "
+            f"kept the stock chain for {report['declined']}",
+            flush=True,
+        )
+    return report
+
+
+def mixer_row(module: Any, hyper_input: mx.array) -> Optional[mx.array]:
+    """A bound mixer's read at one row, or None (every other call: the stock chain)."""
+
+    table = module.__dict__.get(MIXER_ATTR)
+    if table is None or _PROBING[0]:
+        return None
+    if hyper_input.size != hyper_input.shape[-1]:
+        return None  # other widths have their own lanes
+    from mtplx.kernels import launch_cuts
+
+    if not launch_cuts.requested(MIXER_CUT):
+        return None
+    if hyper_input.dtype != table.dtype:
+        launch_cuts.declined(MIXER_CUT, "a stream of another element type")
+        return None
+    _MIXERS["engaged"] += 1
+    launch_cuts.engaged(MIXER_CUT)
+    if _MIXERS["engaged"] == 1:
+        print("[mtplx] stream mixer engaged at one row (three launches)", flush=True)
+    return _mixer_read(module, hyper_input, table)
+
+
+def mixer_engagement() -> dict:
+    return {"bound": tuple(_MIXERS["bound"]), "declined": dict(_MIXERS["declined"]), "engaged": int(_MIXERS["engaged"])}
+
+
 def engagement() -> dict:
     """The read's verdict and counters, for receipts."""
 
@@ -1477,13 +1683,18 @@ __all__ = [
     "ENV",
     "MAX_ROWS",
     "MIN_ROWS",
+    "MIXER_ATTR",
+    "MIXER_CUT",
     "call_context",
     "context_rows",
     "device_route",
     "engagement",
     "geometry_supported",
     "install",
+    "install_mixers",
     "installed_sigmoid",
+    "mixer_engagement",
+    "mixer_row",
     "note_engaged",
     "read_rows",
     "reset_for_tests",
