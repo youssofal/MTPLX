@@ -9,9 +9,10 @@ the family's native settings and greedy: the tokens and every round's verify
 logits must be the same bit for bit, the commit site must have gone live and
 served, and nothing may be refused.
 
-The layer that carries the n-gram embedding commits its recurrent state from
-its captured rows like the others and replays only its n-gram injection; the
-last test holds that to the whole-layer replay it replaced.
+The layer that carries the n-gram embedding has a second commit form (its
+recurrent state from its captured rows like the others, only its n-gram
+injection replayed; off, see ``qwen4_exp._PLE_COMMIT_FROM_ROWS``); a test
+holds that form to the whole-layer replay.
 """
 
 from __future__ import annotations

@@ -3011,17 +3011,23 @@ def _fuse_mtp_gate_up(mtp, out: dict) -> int:
 # gated-delta recurrence (see Qwen4ExpTextModel.commit_verified_window).
 #
 # The layer that carries the n-gram embedding is a GDN layer too and retains
-# the same rows. Its commit used to replay the whole layer over the kept rows
-# (the n-gram injection, the hyper-connection read, the input projection, the
-# convolution, the recurrence): about a millisecond of dependent launches on
-# Flash-Next, which the next verify call waited for (11 Nov 2026: it was what
-# that call's wait was, the 35 other layers' replays ran beside it). With this
-# on, its recurrent state is committed from its rows like every other GDN
-# layer's, and only the n-gram injection is replayed, for the two slots it
-# owns (its convolution state and the n-gram context). The same statements on
-# the same values; ``tests/engine/test_commit_site_tiny.py`` holds the two
-# forms to the same tokens and logits. False restores the whole-layer replay.
-_PLE_COMMIT_FROM_ROWS = True
+# the same rows. Its commit replays the whole layer over the kept rows (the
+# n-gram injection, the hyper-connection read, the input projection, the
+# convolution, the recurrence). The other form, True here: its recurrent state
+# is committed from its rows like every other GDN layer's and only the n-gram
+# injection is replayed, for the two slots it owns (its convolution state and
+# the n-gram context). The same statements on the same values;
+# ``tests/engine/test_commit_site_tiny.py`` holds the two forms to the same
+# tokens and logits.
+#
+# OFF. Measured on the real pack on 11 November 2026 (window n3i2, 926 rounds
+# cold and 915 warm): the next verify call's wait for its inputs stayed at
+# 1.0 ms a round (1.0 to 1.2 before), so that wait is the evaluation of the
+# commit itself and not this layer's replay, and the form bought nothing. It
+# is also only tested on the lane that keeps the n-gram history on the device;
+# the product keeps it on the host. It goes on when a row shows a gain and a
+# test holds it on the product's lane.
+_PLE_COMMIT_FROM_ROWS = False
 _VERIFY_CAPTURE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "qwen4_exp_verify_capture", default=False
 )
