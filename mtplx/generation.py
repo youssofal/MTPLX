@@ -16400,6 +16400,7 @@ def generate_mtpk(
                 before_verify.states,
                 keep_tokens=committed_prefix_len,
                 verified_tokens=verified_token_count,
+                committed_tokens=len(tokens),
             )
             elapsed_commit = time.perf_counter() - started_commit
             if committed_from_capture:

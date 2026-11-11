@@ -534,8 +534,16 @@ class ReplaySite:
         engine: Any = None,
         output_names: Callable[[int], str] | None = None,
         log: Callable[[str], None] | None = None,
+        fence_strided: bool = True,
     ) -> None:
         self.name = str(name)
+        # The fence of STRIDED_INPUTS. A site whose function only reads its
+        # inputs turns it off: what went wrong behind that fence was a write
+        # past the end of an input's buffer (the executor now refuses or
+        # repairs that itself, ``input_buffer_small``), and a program that
+        # writes into no input cannot do it. Such a site refuses a recording
+        # that does write into one (``writes_strided_input``).
+        self._fence_strided = bool(fence_strided)
         self._engine = engine  # None: the process engine, resolved lazily
         self._engine_error = ""
         self._entries: "OrderedDict[Any, _Entry]" = OrderedDict()
@@ -906,7 +914,11 @@ class ReplaySite:
             entry.calls = 1
             if known is not None:
                 known.entries[key] = entry
-            if self._strided(engine, inputs) and not (mode == "shadow" and _env_flag(DIAGNOSE_ENV)):
+            if (
+                self._fence_strided
+                and self._strided(engine, inputs)
+                and not (mode == "shadow" and _env_flag(DIAGNOSE_ENV))
+            ):
                 # (A shadow run with the diagnosis on is the one place the
                 # fence is lifted: that run exists to catch this case.)
                 entry.state = "fenced"
@@ -1420,6 +1432,13 @@ class ReplaySite:
             index for index, arr in enumerate(ir.inputs)
             if by_id[arr.buffer].clobbered
         )
+        if not self._fence_strided and any(
+            not int(ir.inputs[index].flags) & 2 for index in entry.clobbered
+        ):
+            # (See ``fence_strided``: this site reads strided inputs, and a
+            # program that writes into one is the case the fence exists for.)
+            self._refuse(entry, "writes_strided_input", f"inputs {list(entry.clobbered)[:8]}")
+            return False
         entry.owned_bytes = self._owned_bytes(ir)
         entry.state = "candidate"
         return True

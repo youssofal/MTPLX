@@ -6963,6 +6963,7 @@ class Qwen4ExpTextModel(nn.Module):
         *,
         keep_tokens: int,
         verified_tokens: int,
+        committed_tokens: int | None = None,
     ) -> bool:
         """Repair-free commit of a speculative verify window.
 
@@ -6970,10 +6971,17 @@ class Qwen4ExpTextModel(nn.Module):
         pure-GDN layer replays ONLY its gated-delta recurrence over the kept
         rows from the pre-verify snapshot state; the single PLE-carrying
         layer replays its full (cheap, <=window-rows) layer forward from its
-        snapshot slots. Everything is lazy — no eval here; the next round's
-        eval pulls the replay. Validates every entry before mutating any so
+        snapshot slots. Validates every entry before mutating any so
         a refusal leaves the cache intact for the rollback+re-forward
         fallback. Returns True when the commit landed.
+
+        The pure-GDN replays go through the native executor's commit site
+        (``mtplx/engine/commit_qwen4.py``): once their program is live they
+        are computed here, in one command buffer, and nothing of them is left
+        for the next round to evaluate. Until then, and wherever the executor
+        does not serve, they are the lazy graph they always were; the PLE
+        layer's replay always is. ``committed_tokens`` is the length of the
+        answer so far, for that site's quiet start.
         """
         from mlx_lm.models.gated_delta import gated_delta_update
 
@@ -7034,6 +7042,53 @@ class Qwen4ExpTextModel(nn.Module):
                 return self._refuse_commit(i, "gdn_snapshot_short")
             plan.append(("gdn", i, rows))
 
+        def replay_gdn(layer, rows, pre):
+            """One pure-GDN layer's (conv tail, state) after the kept rows."""
+
+            qkv, q, k, v, a, b = rows
+            gdn = layer.linear_attn
+            conv_pre = pre[0]
+            if conv_pre is None:
+                conv_pre = mx.zeros(
+                    (qkv.shape[0], gdn.conv_kernel_size - 1, qkv.shape[2]),
+                    dtype=qkv.dtype,
+                )
+            _, new_state = gated_delta_update(
+                q[:, :keep_tokens],
+                k[:, :keep_tokens],
+                v[:, :keep_tokens],
+                a[:, :keep_tokens],
+                b[:, :keep_tokens],
+                gdn.A_log,
+                gdn.dt_bias,
+                pre[1],
+                None,
+                use_kernel=not gdn.training,
+            )
+            conv_input = mx.concatenate([conv_pre, qkv[:, :keep_tokens]], axis=1)
+            return (
+                mx.contiguous(conv_input[:, -(gdn.conv_kernel_size - 1) :, :]),
+                new_state,
+            )
+
+        gdn_plan = [(i, payload) for kind, i, payload in plan if kind == "gdn"]
+        if gdn_plan:
+            from ..engine.commit_qwen4 import commit_recurrent
+
+            replayed = commit_recurrent(
+                self,
+                [(self.layers[i], payload, snapshot_states[i]) for i, payload in gdn_plan],
+                replay_gdn,
+                keep_tokens=keep_tokens,
+                verified_tokens=verified_tokens,
+                committed_tokens=committed_tokens,
+            )
+            for (i, _payload), (conv_tail, new_state) in zip(gdn_plan, replayed):
+                entry = cache[i]
+                entry[0] = conv_tail
+                entry[1] = new_state
+                entry._mtplx_verify_rows = None
+
         for kind, i, payload in plan:
             entry = cache[i]
             layer = self.layers[i]
@@ -7041,37 +7096,10 @@ class Qwen4ExpTextModel(nn.Module):
                 if trim_n:
                     entry.trim(trim_n)
                 continue
-            pre = snapshot_states[i]
             if kind == "gdn":
-                qkv, q, k, v, a, b = payload
-                gdn = layer.linear_attn
-                conv_pre = pre[0]
-                if conv_pre is None:
-                    conv_pre = mx.zeros(
-                        (qkv.shape[0], gdn.conv_kernel_size - 1, qkv.shape[2]),
-                        dtype=qkv.dtype,
-                    )
-                _, new_state = gated_delta_update(
-                    q[:, :keep_tokens],
-                    k[:, :keep_tokens],
-                    v[:, :keep_tokens],
-                    a[:, :keep_tokens],
-                    b[:, :keep_tokens],
-                    gdn.A_log,
-                    gdn.dt_bias,
-                    pre[1],
-                    None,
-                    use_kernel=not gdn.training,
-                )
-                conv_input = mx.concatenate(
-                    [conv_pre, qkv[:, :keep_tokens]], axis=1
-                )
-                entry[0] = mx.contiguous(
-                    conv_input[:, -(gdn.conv_kernel_size - 1) :, :]
-                )
-                entry[1] = new_state
-                entry._mtplx_verify_rows = None
-            else:  # ple
+                continue  # committed above
+            pre = snapshot_states[i]
+            if kind == "ple":
                 h_in, ids = payload
                 for j in range(len(pre)):
                     entry[j] = pre[j]
@@ -7501,13 +7529,20 @@ class Model(nn.Module):
         self.language_model.model.clear_verify_capture(cache)
 
     def commit_verified_window(
-        self, cache, snapshot_states, *, keep_tokens: int, verified_tokens: int
+        self,
+        cache,
+        snapshot_states,
+        *,
+        keep_tokens: int,
+        verified_tokens: int,
+        committed_tokens: int | None = None,
     ) -> bool:
         return self.language_model.model.commit_verified_window(
             cache,
             snapshot_states,
             keep_tokens=keep_tokens,
             verified_tokens=verified_tokens,
+            committed_tokens=committed_tokens,
         )
 
     # -- weight plumbing ---------------------------------------------------

@@ -2925,6 +2925,10 @@ class CompiledVerifyBank:
         # (bound by install_fixed_m4; see _native_begin).
         self._native_site: Any = None
         self._native_base: dict[str, Any] | None = None
+        # The site of the recurrent layers' commit (mtplx/engine/commit_qwen4)
+        # and this request's counter base, for the request's report.
+        self._commit_site: Any = None
+        self._commit_base: dict[str, Any] | None = None
         # Whether the native executor served this bank's last verify call
         # (``dispatch_committed_state``).
         self._native_last = False
@@ -3204,6 +3208,11 @@ class CompiledVerifyBank:
 
             self._native_site = verify_site(self.runtime)
             self._native_base = self._native_site.snapshot()
+            from .engine.commit_qwen4 import site_of_runtime
+
+            self._commit_site = site_of_runtime(self.runtime)
+            if self._commit_site is not None:
+                self._commit_base = self._commit_site.snapshot()
         # Engagement receipt (counters law): the request report carries the
         # bound auxiliary route (to_dict -> compiled_verify.fixed_m4) and the
         # first installs per process announce it in the serve log, so an A/B
@@ -5429,6 +5438,10 @@ class CompiledVerifyBank:
             # This request's share of verify calls the native executor served,
             # and every call it did not, by reason (mtplx/engine/site.py).
             data["native_engine"] = native_site.report(since=self._native_base)
+        commit_site = getattr(self, "_commit_site", None)
+        if commit_site is not None:
+            # The same for the commits of this request's rejected windows.
+            data["native_commit"] = commit_site.report(since=self._commit_base)
         return data
 
     # -- dispatch preconditions ----------------------------------------------
