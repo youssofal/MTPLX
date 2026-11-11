@@ -212,6 +212,7 @@ def test_the_lowered_crossover_applies_to_wide_forwards_only(monkeypatch):
         "MTPLX_QSA_PREFILL_MIN_CONTEXT",
         "MTPLX_QSA_PREFILL_FLASH_MIN_CONTEXT",
         "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",
+        "MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS",
     ):
         monkeypatch.delenv(key, raising=False)
     assert qwen4_exp._qsa_prefill_crossover(4096, 32768) == 32768
@@ -220,6 +221,15 @@ def test_the_lowered_crossover_applies_to_wide_forwards_only(monkeypatch):
     assert qwen4_exp._qsa_prefill_crossover(2048, 32768) == 16384
     assert qwen4_exp._qsa_prefill_crossover(2047, 32768) == 32768
     assert qwen4_exp._qsa_prefill_crossover(64, 32768) == 32768
+    # The A/B switch (off by default) sends a warm turn's suffix there too.
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS", "64")
+    assert qwen4_exp._qsa_prefill_crossover(2047, 32768) == 16384
+    assert qwen4_exp._qsa_prefill_crossover(64, 32768) == 16384
+    assert qwen4_exp._qsa_prefill_crossover(63, 32768) == 32768
+    for junk in ("junk", "0", "-4"):
+        monkeypatch.setenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS", junk)
+        assert qwen4_exp._qsa_prefill_lowered_min_rows() == 2048
+    monkeypatch.delenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS")
     # It can only lower the crossover, never raise an operator's lower one.
     assert qwen4_exp._qsa_prefill_crossover(4096, 8192) == 8192
     monkeypatch.setenv("MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT", "0")
@@ -231,6 +241,7 @@ def test_a_wide_forward_is_past_the_crossover_when_the_context_it_reaches_is(mon
         "MTPLX_QSA_PREFILL_MIN_CONTEXT",
         "MTPLX_QSA_PREFILL_FLASH_MIN_CONTEXT",
         "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",
+        "MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS",
         "MTPLX_QSA_PREFILL",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -262,6 +273,18 @@ def test_a_wide_forward_is_past_the_crossover_when_the_context_it_reaches_is(mon
     assert sparse(2047, 20000) == (False, False)
     assert sparse(600, 30000) == (False, False)
     assert sparse(600, 33368) == (True, True)
+    # With the A/B switch at 64 a suffix is judged by its first row's history
+    # against the lowered crossover, down to 64 rows.
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS", "64")
+    assert sparse(2047, 20000) == (True, True)
+    assert sparse(600, 30000) == (True, True)
+    assert sparse(64, 4160) == (True, True)
+    assert sparse(600, 4695) == (False, False)
+    assert sparse(600, 4696) == (True, True)
+    assert sparse(63, 30000) == (False, False)
+    assert sparse(63, 32831) == (True, True)
+    assert sparse(3000, 3000) == (False, False)
+    monkeypatch.delenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS")
     # The rule only admits: an operator's lower general floors still serve.
     monkeypatch.setenv("MTPLX_QSA_PREFILL_MIN_CONTEXT", "2049")
     monkeypatch.setenv("MTPLX_QSA_PREFILL_FLASH_MIN_CONTEXT", "2049")

@@ -2636,15 +2636,16 @@ _QSA_PREFILL_WIDE_ROWS = 2048
 
 
 def _qsa_prefill_wide_min_context() -> int:
-    """Sparse crossover for forwards of 2,048 rows or more (0 = the general one).
+    """The lowered sparse crossover (0 = the general one).
 
     The selector's fixed cost is paid per forward, so it amortizes sooner over
     a wide forward than over a warm turn's short suffix.  Flash-Next on an M5
     Max, 2026-09-18, 4,096-row chunks: the masked dense lane runs 1,132 tok/s
     at 16K of history, 817 at 20K and 695 at 28K, while the block-sparse lane
-    holds 1,125 from 16K up.  Narrow forwards keep the 32,768 crossover their
-    own A/B chose.  A wide forward is past this crossover when its history is,
-    and also when the context it reaches is
+    holds 1,125 from 16K up.  It serves forwards of 2,048 rows or more
+    (``_qsa_prefill_lowered_min_rows``); narrow forwards keep the 32,768
+    crossover their own A/B chose.  A wide forward is past this crossover when
+    its history is, and also when the context it reaches is
     (``_qsa_prefill_reaches_wide_crossover``).
     """
 
@@ -2654,9 +2655,37 @@ def _qsa_prefill_wide_min_context() -> int:
         return 0
 
 
+def _qsa_prefill_lowered_min_rows() -> int:
+    """Rows from which a prefill forward takes the lowered sparse crossover.
+
+    2,048, the wide forwards the crossover was measured for: a warm turn's
+    suffix keeps the dense lane below 32,768 tokens of context.
+
+    ``MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS`` is an A/B switch for the next step,
+    off by default: set to 64 it sends a suffix of 64 rows or more to the
+    sparse lane from the lowered crossover.  Measured on the kernels only, one
+    attention layer, dense lane (stock selection and MLX's masked attention)
+    against sparse lane (indexer kernels and the split attention kernel),
+    milliseconds, interleaved in one process on an M5 Max (receipts
+    narrow-crossover-1 and narrow-crossover-low-1 of 2026-11-11, taken while
+    another job used the GPU, so the pairs count and the absolute values do
+    not): 64 rows 1.01 against 0.78 at 4K of context, 1.36 against 0.72 at 8K,
+    1.56 against 0.58 at 16K, 2.69 against 0.71 at 32K; 1,024 rows 4.11
+    against 3.34, 7.58 against 3.79, 15.07 against 4.65, 32.78 against 5.82;
+    32 rows is a tie (0.49 against 0.46 at 4K).  What decides the default:
+    first text per warm turn of a real client session, both arms.
+    """
+
+    try:
+        raw = int(os.environ.get("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS") or 0)
+    except ValueError:
+        raw = 0
+    return raw if raw >= 2 else _QSA_PREFILL_WIDE_ROWS
+
+
 def _qsa_prefill_crossover(rows: int, general: int) -> int:
     wide = _qsa_prefill_wide_min_context()
-    if wide >= 2049 and int(rows) >= _QSA_PREFILL_WIDE_ROWS:
+    if wide >= 2049 and int(rows) >= _qsa_prefill_lowered_min_rows():
         return min(int(general), wide)
     return int(general)
 
