@@ -215,6 +215,32 @@ def test_a_trace_that_raises_retires_the_narrow_rounds_and_the_request_goes_on(p
     assert graphbank.fixed_m4_lane_retired_reason() is None
 
 
+@pytest.mark.parametrize("depth", [2, 1])
+def test_the_rollback_switch_keeps_those_rounds_on_the_eager_window(pack, monkeypatch, depth):
+    """``MTPLX_QWEN4_FIXED_M4_NARROW=0``: no narrow program is traced or
+    replayed, every such round is counted, and the answer is the one the
+    narrower steps give, round for round."""
+
+    tap = RoundTap(monkeypatch)
+    request = dict(sampler=NATIVE, max_tokens=96, speculative_depth=depth)
+    rt, _site = bind_runtime(pack, monkeypatch, executor="native" if real_engine_available() else "stand_in")
+    on = generate(pack, rt, monkeypatch, **request)
+    on_rounds = tap.take()
+    assert _narrow(on)["compiled"].get(str(depth + 1), 0) > 8
+
+    assert graphbank.fixed_m4_narrow_enabled()
+    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_NARROW", "0")
+    assert not graphbank.fixed_m4_narrow_enabled()
+    rt, _site = bind_runtime(pack, monkeypatch, executor="native" if real_engine_available() else "stand_in")
+    off = generate(pack, rt, monkeypatch, **request)
+    assert list(off.tokens) == list(on.tokens)
+    assert tap.take() == on_rounds
+    narrow = _narrow(off)
+    assert not narrow["compiled"] and not narrow["traces"], narrow
+    assert set(narrow["eager"]) == {"switched_off"} and narrow["eager"]["switched_off"] > 8, narrow
+    assert narrow["retired"] is None and not demotions.counts().get("fixed_m4_narrow_retired")
+
+
 def test_one_short_last_round_never_pays_for_a_trace(pack, monkeypatch):
     """Draft depth 3 and a token limit that leaves one short round at the end:
     it runs the eager short window, counted, and no narrow program is traced."""

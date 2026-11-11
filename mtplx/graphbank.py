@@ -121,6 +121,20 @@ _FIXED_M4_NARROW_WIDTHS = (2, 3)
 _FIXED_M4_NARROW_EAGER_ROUNDS = 2
 
 
+_FIXED_M4_NARROW_ENV = "MTPLX_QWEN4_FIXED_M4_NARROW"
+
+
+def fixed_m4_narrow_enabled() -> bool:
+    """Two- and three-row verify rounds replay the lane's step (default on).
+
+    ``MTPLX_QWEN4_FIXED_M4_NARROW=0`` is the rollback: those rounds run the
+    eager short window they ran before, counted as ``switched_off``. Same
+    tokens either way; the switch isolates a fault or measures the step.
+    """
+
+    return os.environ.get(_FIXED_M4_NARROW_ENV, "").strip().lower() not in {"0", "false", "no", "off"}
+
+
 def fixed_m4_narrow_retired_reason() -> str | None:
     """Why two- and three-row verify rounds are retired for this process, or None."""
 
@@ -4129,6 +4143,8 @@ class CompiledVerifyBank:
             return "not_installed"
         if int(width) not in _FIXED_M4_NARROW_WIDTHS:
             return "width_has_no_program"
+        if not fixed_m4_narrow_enabled():
+            return "switched_off"
         if _FIXED_M4_LANE["retired"] is not None:
             return "lane_retired"
         if _FIXED_M4_NARROW["retired"] is not None:
