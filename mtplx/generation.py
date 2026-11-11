@@ -3833,6 +3833,9 @@ class GenerationStats:
     sampled_draft_chain_rounds: int = 0
     sampled_draft_chain_cuts: int = 0
     sampled_draft_chain_status: str = "off"
+    # MTPLX_QWEN4_DRAFT_DEPTH_GATE (off by default): the threshold, the rounds
+    # it stopped early and its table by the first draft's own probability.
+    sampled_draft_chain_gate: dict[str, object] = field(default_factory=dict)
     # Grammar-constrained decoding (response_format). constraint_completed is
     # None when no constraint was active, False when generation ended before
     # the grammar reached a complete document (truncation is never passed off
@@ -13065,6 +13068,8 @@ def generate_mtpk(
     _sampled_chain_status = "off"
     _sampled_chain_rounds = 0
     _sampled_chain_cuts = 0
+    _sampled_chain_gate = None
+    _sampled_chain_gate_table = None
     _round_reads_before = _round_reads_totals()
     if _qwen4_sampled_chain.is_enabled():
         _sampled_chain_blockers = [
@@ -13116,6 +13121,12 @@ def generate_mtpk(
             _sampled_chain_status = (
                 "installed" if _sampled_chain_plan is not None else f"declined:{_sc_reason}"
             )
+            if _sampled_chain_plan is not None:
+                _sampled_chain_gate = _qwen4_sampled_chain.depth_gate()
+                if _sampled_chain_gate is not None:
+                    _sampled_chain_gate_table = _qwen4_sampled_chain.DepthGateTable(
+                        _sampled_chain_gate, speculative_depth
+                    )
     # MTPLX_DRAFT_SHORTLIST (class B, off by default): the chain's draft steps
     # propose from the request's shortlist of the vocabulary once it holds
     # enough ids (mtplx/draft_shortlist.py). None unless the switch is set.
@@ -14435,55 +14446,74 @@ def generate_mtpk(
             _sc_hiddens: list[mx.array] = []
             _sc_offsets: list[int | None] = []
             _sc_cache_offsets: list[int] = []
-            for _sc_depth in range(cycle_depth):
-                _sc_cache_offsets.append(_mtp_cache_offset(mtp_cache))
-                _sc_offset = mtp_position_offset_for_cache(mtp_cache)
-                _sc_offsets.append(_sc_offset)
-                _sc_logits, _sc_hidden_next = rt.draft_mtp(
-                    _sc_hidden,
-                    _sc_tok,
-                    mtp_cache=mtp_cache,
-                    return_hidden=True,
-                    mtp_hidden_variant=mtp_hidden_variant,
-                    mtp_depth=_sc_depth + 1,
-                    position_offset=_sc_offset,
-                )
-                _sc_support = _qwen4_sampled_chain.device_support(
-                    _sc_plan, _sc_logits
-                )
-                _sc_token = _qwen4_sampled_chain.device_predict(
-                    _sc_plan,
-                    *_sc_support,
-                    mx.array(_sc_uniforms[_sc_depth], dtype=mx.float32),
-                )
-                _sc_supports.append(_sc_support)
-                _sc_predicted.append(_sc_token)
-                _sc_tok = _sc_token.reshape(1, 1).astype(mx.int32)
-                _sc_hidden = _sc_hidden_next[:, -1:, :]
-                _sc_hiddens.append(_sc_hidden)
-                if _sc_pipeline:
-                    # Hand this depth to the GPU now; the next depth is built
-                    # while it runs.
-                    mx.async_eval(*_sc_support, _sc_token, _sc_hidden)
+            # The round's own choice of depth (MTPLX_QWEN4_DRAFT_DEPTH_GATE, off by
+            # default; qwen4_draft_device_chain.depth_gate): the pipelined chain
+            # issues two drafts, and each later one once the draft two before it
+            # is read and the drafts read so far are likely enough. Without a
+            # threshold every draft is issued before the first is read, as before.
+            _sc_issue_to = (
+                cycle_depth
+                if _sampled_chain_gate is None or not _sc_pipeline
+                else min(cycle_depth, 2)
+            )
+            _sc_issued = 0
+            _sc_confidence = 1.0
+            _sc_first_own = None
+            _sc_gate_open = _sc_issue_to < cycle_depth
             _sc_window = [int(next_token)]
-            if _sc_pipeline:
-                # The verify window opens with the primary, known already:
-                # warm its n-gram rows under the GPU's draft steps.
-                if _sc_prefetch is not None:
-                    _sc_prefetch(
-                        _sc_window,
-                        completion_tokens=tokens,
-                        committed_count=len(tokens) - 1,
-                    )
-            else:
-                _eval(
-                    *[_sc_array for _sc_s in _sc_supports for _sc_array in _sc_s],
-                    *_sc_predicted,
-                    _sc_hidden,
-                )
             _sc_source = int(next_token)
             _sc_cut = False
-            for _sc_depth in range(cycle_depth):
+            _sc_depth = 0
+            while True:
+                while _sc_issued < _sc_issue_to:
+                    _sc_cache_offsets.append(_mtp_cache_offset(mtp_cache))
+                    _sc_offset = mtp_position_offset_for_cache(mtp_cache)
+                    _sc_offsets.append(_sc_offset)
+                    _sc_logits, _sc_hidden_next = rt.draft_mtp(
+                        _sc_hidden,
+                        _sc_tok,
+                        mtp_cache=mtp_cache,
+                        return_hidden=True,
+                        mtp_hidden_variant=mtp_hidden_variant,
+                        mtp_depth=_sc_issued + 1,
+                        position_offset=_sc_offset,
+                    )
+                    _sc_support = _qwen4_sampled_chain.device_support(
+                        _sc_plan, _sc_logits
+                    )
+                    _sc_token = _qwen4_sampled_chain.device_predict(
+                        _sc_plan,
+                        *_sc_support,
+                        mx.array(_sc_uniforms[_sc_issued], dtype=mx.float32),
+                    )
+                    _sc_supports.append(_sc_support)
+                    _sc_predicted.append(_sc_token)
+                    _sc_tok = _sc_token.reshape(1, 1).astype(mx.int32)
+                    _sc_hidden = _sc_hidden_next[:, -1:, :]
+                    _sc_hiddens.append(_sc_hidden)
+                    if _sc_pipeline:
+                        # Hand this depth to the GPU now; the next depth is built
+                        # while it runs.
+                        mx.async_eval(*_sc_support, _sc_token, _sc_hidden)
+                    _sc_issued += 1
+                if _sc_depth == 0:
+                    if _sc_pipeline:
+                        # The verify window opens with the primary, known already:
+                        # warm its n-gram rows under the GPU's draft steps.
+                        if _sc_prefetch is not None:
+                            _sc_prefetch(
+                                _sc_window,
+                                completion_tokens=tokens,
+                                committed_count=len(tokens) - 1,
+                            )
+                    else:
+                        _eval(
+                            *[_sc_array for _sc_s in _sc_supports for _sc_array in _sc_s],
+                            *_sc_predicted,
+                            _sc_hidden,
+                        )
+                if _sc_depth >= _sc_issued:
+                    break
                 if _sc_pipeline:
                     # Wait for this depth only; later depths keep running.
                     _eval(*_sc_supports[_sc_depth], _sc_predicted[_sc_depth])
@@ -14503,6 +14533,11 @@ def generate_mtpk(
                 _sc_host_token = _qwen4_sampled_chain.host_pick(
                     _sc_q, _sc_uniforms[_sc_depth]
                 )
+                if _sampled_chain_gate is not None:
+                    _sc_own = _qwen4_sampled_chain.own_probability(_sc_q, _sc_host_token)
+                    _sc_confidence *= _sc_own
+                    if _sc_depth == 0:
+                        _sc_first_own = _sc_own
                 draft_tokens.append(_sc_host_token)
                 draft_probs.append(_sc_q)
                 draft_hidden_for_update.append(_sc_hiddens[_sc_depth])
@@ -14522,6 +14557,8 @@ def generate_mtpk(
                 }
                 if _sc_offsets[_sc_depth] is not None:
                     _sc_event["position_offset"] = int(_sc_offsets[_sc_depth])
+                if _sampled_chain_gate is not None:
+                    _sc_event["own_probability"] = _sc_own
                 event["drafts"].append(_sc_event)
                 draft_hidden = _sc_hiddens[_sc_depth]
                 next_token = _sc_host_token
@@ -14537,18 +14574,35 @@ def generate_mtpk(
                 if _sc_host_token != int(_sc_predicted[_sc_depth].item()):
                     # Every later forward consumed the device's token, not
                     # this one: drop their MTP-cache rows and finish serially.
-                    if _sc_depth + 1 < cycle_depth:
+                    if _sc_depth + 1 < _sc_issued:
                         _rollback_mtp_cache(
                             mtp_cache, _sc_cache_offsets[_sc_depth + 1]
                         )
                     _sc_cut = True
                     break
+                _sc_depth += 1
+                if _sc_gate_open and _sc_issue_to == _sc_depth + 1:
+                    # One draft is running ahead of the one just read: issue the
+                    # next while it runs, or stop the round's chain here.
+                    if _sc_confidence >= _sampled_chain_gate:
+                        _sc_issue_to += 1
+                        _sc_gate_open = _sc_issue_to < cycle_depth
+                    else:
+                        _sc_gate_open = False
             if _sc_pipeline and not _sc_cut:
                 _eval(_sc_hidden)
             if _sc_cut:
                 _sampled_chain_cuts += 1
                 event["sampled_chain_cut_depth"] = _sampled_chain_next_depth + 1
-                while _sampled_chain_next_depth < cycle_depth:
+                while _sc_gate_open:
+                    # The serial tail has no draft running ahead: the gate's
+                    # remaining choices are made here, on the drafts read.
+                    if _sc_confidence >= _sampled_chain_gate:
+                        _sc_issue_to += 1
+                        _sc_gate_open = _sc_issue_to < cycle_depth
+                    else:
+                        _sc_gate_open = False
+                while _sampled_chain_next_depth < _sc_issue_to:
                     _sc_depth = _sampled_chain_next_depth
                     _sc_offset = mtp_position_offset_for_cache(mtp_cache)
                     _sc_logits, _sc_hidden_next = rt.draft_mtp(
@@ -14596,6 +14650,14 @@ def generate_mtpk(
             if event["drafts"]:
                 event["drafts"][-1]["timing_s"]["draft"] = _sc_elapsed
             _sampled_chain_rounds += 1
+            if _sampled_chain_gate_table is not None and _sc_first_own is not None:
+                _sampled_chain_gate_table.note_round(
+                    _sc_first_own, len(draft_tokens), _sc_issue_to < cycle_depth
+                )
+            if _sc_issue_to < cycle_depth:
+                # The gate stopped the chain: the round's depth is what it issued.
+                event["gated_stop_depth"] = _sc_issue_to
+                cycle_depth = _sc_issue_to
             _greedy_chain_used = _sampled_chain_next_depth >= cycle_depth
         if (
             _greedy_chain_eligible
@@ -16005,6 +16067,8 @@ def generate_mtpk(
             )
 
         event["accepted_depths"] = accepted_count
+        if _sampled_chain_gate_table is not None:
+            _sampled_chain_gate_table.note_accepted(accepted_count)
         if _forkev is not None:
             # Fork-EV shadow round observation (see mtplx/forkev_telemetry.py
             # for the full accounting contract). Runs once per verify round
@@ -17125,6 +17189,11 @@ def generate_mtpk(
         sampled_draft_chain_rounds=_sampled_chain_rounds,
         sampled_draft_chain_cuts=_sampled_chain_cuts,
         sampled_draft_chain_status=_sampled_chain_status,
+        sampled_draft_chain_gate=(
+            _sampled_chain_gate_table.to_dict()
+            if _sampled_chain_gate_table is not None
+            else {}
+        ),
         graphbank={
             **(graphbank.to_dict() if graphbank is not None else {}),
             **(
