@@ -4878,6 +4878,13 @@ class QSAIndexer(nn.Module):
                 score_workspace_bytes=_qsa_prefill_score_workspace_bytes(),
             )
             _qsa_prefill_count("metal_selector")
+            if os.environ.get("MTPLX_QWEN4_PREFILL_ATTENTION_DUMP"):
+                # Diagnostic only (mtplx.kernels.qsa_prefill_dump).
+                from mtplx.kernels import qsa_prefill_dump
+
+                qsa_prefill_dump.note_indexer(
+                    q, pooled[:, :nb_total], pos_start=pos_start, total_tokens=T
+                )
             return ("flash_prefill", block_ids, block_valid)
 
         # The original custom selector scores a row serially inside one
@@ -5415,6 +5422,21 @@ class Attention(nn.Module):
                     )
                     if grouped is not None:
                         return grouped
+                if os.environ.get("MTPLX_QWEN4_PREFILL_ATTENTION_DUMP"):
+                    # Diagnostic only: write this call's inputs for an offline
+                    # comparison of the lanes (mtplx.kernels.qsa_prefill_dump).
+                    from mtplx.kernels import qsa_prefill_dump
+
+                    qsa_prefill_dump.write(
+                        q,
+                        cache.kv.keys,
+                        cache.kv.values,
+                        block_ids,
+                        block_valid,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        scale=self.scale,
+                    )
                 return qsa_prefill_flash(
                     q,
                     cache.kv.keys,
