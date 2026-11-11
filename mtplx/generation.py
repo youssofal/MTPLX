@@ -14348,40 +14348,7 @@ def generate_mtpk(
             _sc_hiddens: list[mx.array] = []
             _sc_offsets: list[int | None] = []
             _sc_cache_offsets: list[int] = []
-            # MTPLX_NATIVE_ENGINE_DRAFT_CHAIN (its default is decided in
-            # mtplx/engine/draft_chain.py; "0" here skips even the question):
-            # every depth of the round as one pure function of arrays,
-            # replayed by the native executor when it is on. It leaves the
-            # head's cache exactly as the loop below leaves it, and returns
-            # None when it declines the round; the loop below then runs
-            # unchanged.
-            _sc_served = None
-            if (
-                os.environ.get("MTPLX_NATIVE_ENGINE_DRAFT_CHAIN", "").strip() != "0"
-                and mtp_position_offset_for_cache(mtp_cache) is None
-            ):
-                from .engine import draft_chain as _draft_chain_module
-
-                _sc_native = _draft_chain_module.for_runtime(rt)
-                if _sc_native is not None:
-                    _sc_served = _sc_native.run(
-                        draft_hidden,
-                        int(next_token),
-                        _sc_uniforms,
-                        mtp_cache,
-                        cycle_depth,
-                        _sampled_chain_plan,
-                        mtp_hidden_variant,
-                        committed=len(tokens),
-                    )
-            if _sc_served is not None:
-                _sc_supports = _sc_served["supports"]
-                _sc_predicted = _sc_served["predicted"]
-                _sc_hiddens = _sc_served["hiddens"]
-                _sc_offsets = [None] * cycle_depth
-                _sc_cache_offsets = _sc_served["cache_offsets"]
-                _sc_hidden = _sc_hiddens[-1]
-            for _sc_depth in range(0 if _sc_served is not None else cycle_depth):
+            for _sc_depth in range(cycle_depth):
                 _sc_cache_offsets.append(_mtp_cache_offset(mtp_cache))
                 _sc_offset = mtp_position_offset_for_cache(mtp_cache)
                 _sc_offsets.append(_sc_offset)
@@ -14557,31 +14524,7 @@ def generate_mtpk(
             _chain_pending: list[mx.array] = []
             _chain_conf_pending: list[mx.array] = []
             _chain_offsets: list[int | None] = []
-            # MTPLX_NATIVE_ENGINE_DRAFT_CHAIN: every depth of the greedy chain
-            # as one function of arrays, as for the sampled chain above
-            # (mtplx/engine/draft_chain.py, which also decides the default).
-            # It declines with None and the loop below builds the round.
-            _chain_served = None
-            if (
-                os.environ.get("MTPLX_NATIVE_ENGINE_DRAFT_CHAIN", "").strip() != "0"
-                and mtp_position_offset_for_cache(mtp_cache) is None
-            ):
-                from .engine import draft_chain as _draft_chain_module
-
-                _chain_native = _draft_chain_module.for_runtime(rt)
-                if _chain_native is not None:
-                    _chain_served = _chain_native.run_greedy(
-                        draft_hidden, int(next_token), mtp_cache, cycle_depth,
-                        _draft_k20_prescatter_plan, _draft_conf_trace,
-                        mtp_hidden_variant, committed=len(tokens),
-                    )
-            if _chain_served is not None:
-                _chain_pending = list(_chain_served["tokens"])
-                _chain_conf_pending = list(_chain_served["confidences"])
-                _chain_offsets = [None] * cycle_depth
-                draft_hidden_for_update.extend(_chain_served["hiddens"])
-                _chain_hidden = _chain_served["hiddens"][-1]
-            for _chain_depth in range(0 if _chain_served is not None else cycle_depth):
+            for _chain_depth in range(cycle_depth):
                 _chain_offset = mtp_position_offset_for_cache(mtp_cache)
                 _chain_offsets.append(_chain_offset)
                 _chain_logits, _chain_hidden_next = rt.draft_mtp(
