@@ -150,6 +150,20 @@ def test_a_draft_step_has_the_same_bits_with_joined_packs(sidecar, monkeypatch, 
     assert launch_cuts.bits_equal(want, got)
 
 
+def test_the_cuts_rollback_loads_the_head_as_it_always_was(sidecar, monkeypatch):
+    monkeypatch.setenv(launch_cuts.ENV, f"a,-{moe_rows.DRAFT_CUT}")
+    launch_cuts.reset_for_tests()
+    rolled_back = _attach(sidecar, monkeypatch, joined=True)  # the join switch alone is not enough
+    monkeypatch.delenv(launch_cuts.ENV)
+    launch_cuts.reset_for_tests()
+    split = _attach(sidecar, monkeypatch, joined=False)
+    assert type(rolled_back.layers[0].mlp.switch_mlp) is type(split.layers[0].mlp.switch_mlp)
+    assert type(rolled_back.layers[0].mlp.shared_expert) is type(split.layers[0].mlp.shared_expert)
+    left, right = dict(tree_flatten(rolled_back.parameters())), dict(tree_flatten(split.parameters()))
+    assert set(left) == set(right)
+    assert all(mx.array_equal(left[key], right[key]).item() for key in left)
+
+
 def test_without_the_join_switch_the_head_keeps_its_split_packs(monkeypatch):
     monkeypatch.setenv("MTPLX_FUSED_GATE_UP", "0")
     block = SimpleNamespace(switch_mlp=object(), shared_expert=object())

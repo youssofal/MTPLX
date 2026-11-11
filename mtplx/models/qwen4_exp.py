@@ -2981,11 +2981,19 @@ def _fuse_mtp_gate_up(mtp, out: dict) -> int:
     the per-projection keys go.  A row of a concatenated pack is the row it
     was, so every product keeps its bits; what the fused layout buys is the
     one-row expert lane (``kernels/moe_rows.install_draft_layer``), which a
-    draft step then takes in 4 launches instead of 26.  Returns the number of
-    modules fused (0: the head keeps the split layout and the stock chain).
+    draft step then takes in 4 launches instead of 26.  It is part of launch
+    cut ``moe_draft_row``: with the cut switched off the head is loaded as it
+    always was.  Returns the number of modules fused (0: the head keeps the
+    split layout and the stock chain).
     """
 
     if not _fused_gate_up_enabled():
+        return 0
+    from mtplx.kernels import launch_cuts, moe_rows
+
+    if not launch_cuts.requested(moe_rows.DRAFT_CUT):
+        # The cut's rollback is the whole parent path: split packs, the
+        # original modules, the stock chain.
         return 0
     fused = 0
     for index, layer in enumerate(getattr(mtp, "layers", ())):
