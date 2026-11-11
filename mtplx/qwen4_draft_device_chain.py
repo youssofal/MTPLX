@@ -104,8 +104,8 @@ def pipeline_enabled(env: Any | None = None) -> bool:
 
 
 _DEPTH_GATE_ENV_VAR = "MTPLX_QWEN4_DRAFT_DEPTH_GATE"
-# The first draft's own probability, by band: what a row of the gate's table
-# is keyed by (``DepthGateTable``).
+# The largest probability of the first draft's distribution, by band: what a
+# row of the gate's table is keyed by (``DepthGateTable``).
 _DEPTH_GATE_BANDS = (0.25, 0.5, 0.75, 0.9, 0.97)
 
 
@@ -117,17 +117,22 @@ def depth_gate(env: Any | None = None) -> float | None:
     the 2026-11-11 Flash-Next rows): most rounds pay a draft step and a verify
     row for a token they do not get. With a threshold the pipelined chain
     hands the GPU its first two drafts as before and every later draft only
-    while the drafts it has read so far are likely enough: draft ``k + 2`` is
-    issued when the product of the own probabilities of drafts ``1..k`` (each
-    drafted token's probability under the distribution it was drawn from) is
-    at least the threshold. The host reads draft ``k`` while the GPU runs
-    draft ``k + 1``, so the choice costs no wait. A round that stops early
-    verifies fewer rows (``graphbank.replay_fixed_m4_narrow``).
+    while the draft head has been sure enough so far: draft ``k + 2`` is
+    issued when the product of the largest probabilities of the distributions
+    of drafts ``1..k`` is at least the threshold. The host reads draft ``k``
+    while the GPU runs draft ``k + 1``, so the choice costs no wait. A round
+    that stops early verifies fewer rows (``graphbank.replay_fixed_m4_narrow``).
 
-    Exact in distribution, not per seed (class B). A round's choice to
-    attempt position ``j`` reads only drafts before ``j``, never draft ``j``
-    itself, so given what was committed before it every position is still
-    produced by the unchanged accept test of a draft from its own
+    On the real pack's trace of 11 November (859 rounds) all three drafts
+    were accepted in 0.37 of the rounds whose first distribution was a point
+    (0.97 and up) and in 0.18 to 0.22 of the others, against a break-even of
+    0.31 for the third draft's step and row: the threshold that pays is 0.99.
+
+    Exact in distribution, not per seed (class B). The choice reads the shape
+    of distributions, never a sampled token's own probability, and the choice
+    to attempt position ``j`` reads only what was known before draft ``j``'s
+    token was drawn. So given what was committed before it every position is
+    still produced by the unchanged accept test of a draft from its own
     distribution, or by a sample of the target row. (Dropping a draft because
     of ITS OWN probability would not be: the drafts that stay are then no
     longer draws from the distribution the accept test divides by.) The
@@ -152,19 +157,18 @@ def depth_gate(env: Any | None = None) -> float | None:
     return value if 0.0 < value <= 1.0 else None
 
 
-def own_probability(distribution: SparseDistribution, token: int) -> float:
-    """The probability ``distribution`` gave the token that was drawn from it."""
+def top_probability(distribution: SparseDistribution) -> float:
+    """The largest probability of ``distribution``: how sure the draft head
+    was, whatever token is then drawn from it."""
 
-    hits = np.nonzero(distribution.token_ids == int(token))[0]
-    if hits.size == 0:
-        return 0.0
-    return float(distribution.probs[int(hits[0])]) / float(np.sum(distribution.probs))
+    return float(np.max(distribution.probs)) / float(np.sum(distribution.probs))
 
 
 class DepthGateTable:
-    """What the gate saw in a request: rounds by the band of their first
-    draft's own probability, the drafts each band issued and how many of its
-    rounds had at least one, two, three drafts accepted. With ``observe``
+    """What the gate saw in a request: rounds by the band of the largest
+    probability of their first draft's distribution, the drafts each band
+    issued and how many of its rounds had at least one, two, three drafts
+    accepted. With ``observe``
     every round issues its full depth, and the table says what a threshold
     would have kept and lost."""
 
@@ -183,9 +187,9 @@ class DepthGateTable:
                 return f"<{edge}"
         return f">={_DEPTH_GATE_BANDS[-1]}"
 
-    def note_round(self, first_own_probability: float, issued: int, stopped: bool) -> None:
+    def note_round(self, first_top_probability: float, issued: int, stopped: bool) -> None:
         band = self.bands.setdefault(
-            self._label(float(first_own_probability)),
+            self._label(float(first_top_probability)),
             {"rounds": 0, "issued": 0, "accepted_at_least": [0] * self.depth},
         )
         band["rounds"] += 1
@@ -208,7 +212,7 @@ class DepthGateTable:
             "threshold": self.threshold,
             "rounds": self.rounds,
             "stopped_early": self.stopped,
-            "by_first_draft_probability": {
+            "by_first_distribution_top_probability": {
                 label: {**band, "accepted_at_least": list(band["accepted_at_least"])}
                 for label, band in sorted(self.bands.items())
             },

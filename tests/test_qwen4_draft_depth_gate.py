@@ -37,16 +37,16 @@ def _attempted(path, Q, threshold: float, depth: int, rule: str) -> int:
     if rule == "gate":
         # The loop's rule (generation.py, the sampled chain): two drafts are
         # issued; after draft k is read (0-based), with exactly one draft
-        # running ahead of it, the next is issued when the product of the own
-        # probabilities read so far is at least the threshold. A gate that
-        # closed stays closed.
+        # running ahead of it, the next is issued when the product of the
+        # largest probabilities of the distributions read so far is at least
+        # the threshold. A gate that closed stays closed.
         issue_to = min(depth, 2)
         gate_open = issue_to < depth
         confidence = 1.0
         for k in range(depth):
             if k >= issue_to:
                 break
-            confidence *= float(Q[k][path[:k]][path[k]])
+            confidence *= float(np.max(Q[k][path[:k]]))
             if gate_open and issue_to == k + 2:
                 if confidence >= threshold:
                     issue_to += 1
@@ -100,25 +100,43 @@ def _emitted_joint(P, Q, vocab: int, depth: int, threshold: float, rule: str) ->
     return J
 
 
+def _split_threshold(Q, vocab: int, depth: int) -> float:
+    """A threshold at which the gate issues its last draft on some paths of
+    these tables and not on others (depth 4 and up), or on none (depth 3,
+    where the choice reads the first distribution alone)."""
+
+    first = float(np.max(Q[0][()]))
+    if depth < 4:
+        return min(1.0, first * 1.0001)
+    seconds = sorted(float(np.max(Q[1][(token,)])) for token in range(vocab))
+    return first * 0.5 * (seconds[vocab // 2 - 1] + seconds[vocab // 2])
+
+
 @pytest.mark.parametrize("depth", [2, 3, 4])
 @pytest.mark.parametrize("mode", ["dense", "correlated", "sharpdraft", "independent"])
-@pytest.mark.parametrize("threshold", [0.0, 0.2, 0.5, 0.8, 1.0])
+@pytest.mark.parametrize("threshold", ["never_stops", "always_stops", "splits", 0.5, 0.8])
 def test_the_gate_emits_the_target_joint_law(depth, mode, threshold):
     rng = np.random.default_rng(1000 * depth + len(mode))
     vocab = 4 if depth == 4 else 5
-    stopped = 0
+    paths = list(itertools.product(range(vocab), repeat=depth))
     for _trial in range(3):
         P, Q = _tables(rng, vocab, depth, mode)
+        tau = {"never_stops": 0.0, "always_stops": 1.0, "splits": _split_threshold(Q, vocab, depth)}.get(
+            threshold, threshold
+        )
         target = _target_joint(P, vocab, depth)
-        emitted = _emitted_joint(P, Q, vocab, depth, threshold, "gate")
+        emitted = _emitted_joint(P, Q, vocab, depth, tau, "gate")
         assert abs(emitted.sum() - 1.0) < 1e-12
         assert _tv(emitted, target) < 1e-12
-        stopped += sum(
-            _attempted(path, Q, threshold, depth, "gate") < depth
-            for path in itertools.product(range(vocab), repeat=depth)
-        )
-    if depth > 2 and 0.0 < threshold:
-        assert stopped > 0, "no path was stopped: the case proves nothing about the gate"
+        stopped = sum(_attempted(path, Q, tau, depth, "gate") < depth for path in paths)
+        if threshold == "never_stops" or depth == 2:
+            assert stopped == 0
+        elif threshold == "splits" and depth >= 4:
+            # Some first tokens lead to a sure second distribution and some do
+            # not: the case that would show a choice that leaked a draft's own token.
+            assert 0 < stopped < len(paths), (stopped, len(paths))
+        elif threshold == "splits":
+            assert stopped == len(paths)
 
 
 def test_dropping_a_draft_for_its_own_probability_is_not_exact():
@@ -156,11 +174,10 @@ def test_the_gate_is_off_unless_given_a_threshold():
     assert chain.depth_gate({name: " 1 "}) == 1.0
 
 
-def test_own_probability_is_the_drawn_tokens_share_of_the_row():
-    row = SparseDistribution(np.array([7, 3, 9]), np.array([0.5, 0.3, 0.1]), 16)
-    assert chain.own_probability(row, 7) == pytest.approx(0.5 / 0.9)
-    assert chain.own_probability(row, 9) == pytest.approx(0.1 / 0.9)
-    assert chain.own_probability(row, 4) == 0.0
+def test_top_probability_is_the_rows_largest_share():
+    row = SparseDistribution(np.array([7, 3, 9]), np.array([0.3, 0.5, 0.1]), 16)
+    assert chain.top_probability(row) == pytest.approx(0.5 / 0.9)
+    assert chain.top_probability(SparseDistribution(np.array([4]), np.array([0.2]), 16)) == 1.0
 
 
 # ------------------------------------------------------------- the wiring
@@ -190,7 +207,7 @@ def test_observe_issues_every_draft_and_changes_no_token(monkeypatch, seed):
     table = observed.stats.sampled_draft_chain_gate
     assert table["threshold"] == 0.0 and table["stopped_early"] == 0
     assert table["rounds"] == observed.stats.sampled_draft_chain_rounds > 0
-    bands = table["by_first_draft_probability"].values()
+    bands = table["by_first_distribution_top_probability"].values()
     assert sum(band["rounds"] for band in bands) == table["rounds"]
     assert sum(band["issued"] for band in bands) == sum(observed.stats.drafted_by_depth)
     # Rounds with at least k drafts accepted, summed over the bands, are the
@@ -201,7 +218,7 @@ def test_observe_issues_every_draft_and_changes_no_token(monkeypatch, seed):
 
 @pytest.mark.parametrize("seed", [0, 1, 2, 3])
 @pytest.mark.parametrize("threshold", [0.3, 0.6])
-def test_a_threshold_issues_the_third_draft_only_after_a_likely_first(monkeypatch, seed, threshold):
+def test_a_threshold_issues_the_third_draft_only_after_a_sure_first(monkeypatch, seed, threshold):
     _install(monkeypatch)
     monkeypatch.setenv("MTPLX_QWEN4_DRAFT_DEPTH_GATE", str(threshold))
     out = _generate(seed, max_tokens=96)
@@ -213,7 +230,7 @@ def test_a_threshold_issues_the_third_draft_only_after_a_likely_first(monkeypatc
     # rounds can have fewer tokens left than three drafts.)
     for event in rounds[:-2]:
         drafts = event["drafts"]
-        first = drafts[0]["own_probability"]
+        first = drafts[0]["top_probability"]
         assert 0.0 < first <= 1.0
         if first >= threshold:
             assert len(drafts) == 3 and event["gated_stop_depth"] is None
@@ -258,6 +275,6 @@ def test_a_cut_chain_still_honours_the_gate(monkeypatch):
     out = _generate(1, max_tokens=64)
     assert out.stats.sampled_draft_chain_cuts > 0
     for event in _chain_rounds(out)[:-2]:
-        first = event["drafts"][0]["own_probability"]
+        first = event["drafts"][0]["top_probability"]
         assert len(event["drafts"]) == (3 if first >= 0.5 else 2)
     assert len(out.tokens) == 64

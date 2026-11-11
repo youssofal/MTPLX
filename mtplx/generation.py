@@ -3834,7 +3834,8 @@ class GenerationStats:
     sampled_draft_chain_cuts: int = 0
     sampled_draft_chain_status: str = "off"
     # MTPLX_QWEN4_DRAFT_DEPTH_GATE (off by default): the threshold, the rounds
-    # it stopped early and its table by the first draft's own probability.
+    # it stopped early and its table by how sure the first draft's
+    # distribution was.
     sampled_draft_chain_gate: dict[str, object] = field(default_factory=dict)
     # Grammar-constrained decoding (response_format). constraint_completed is
     # None when no constraint was active, False when generation ended before
@@ -14449,7 +14450,7 @@ def generate_mtpk(
             # The round's own choice of depth (MTPLX_QWEN4_DRAFT_DEPTH_GATE, off by
             # default; qwen4_draft_device_chain.depth_gate): the pipelined chain
             # issues two drafts, and each later one once the draft two before it
-            # is read and the drafts read so far are likely enough. Without a
+            # is read and the draft head has been sure enough so far. Without a
             # threshold every draft is issued before the first is read, as before.
             _sc_issue_to = (
                 cycle_depth
@@ -14458,7 +14459,7 @@ def generate_mtpk(
             )
             _sc_issued = 0
             _sc_confidence = 1.0
-            _sc_first_own = None
+            _sc_first_top = None
             _sc_gate_open = _sc_issue_to < cycle_depth
             _sc_window = [int(next_token)]
             _sc_source = int(next_token)
@@ -14534,10 +14535,12 @@ def generate_mtpk(
                     _sc_q, _sc_uniforms[_sc_depth]
                 )
                 if _sampled_chain_gate is not None:
-                    _sc_own = _qwen4_sampled_chain.own_probability(_sc_q, _sc_host_token)
-                    _sc_confidence *= _sc_own
+                    # The distribution's shape, never the drawn token's own
+                    # probability (see depth_gate on why that matters).
+                    _sc_top = _qwen4_sampled_chain.top_probability(_sc_q)
+                    _sc_confidence *= _sc_top
                     if _sc_depth == 0:
-                        _sc_first_own = _sc_own
+                        _sc_first_top = _sc_top
                 draft_tokens.append(_sc_host_token)
                 draft_probs.append(_sc_q)
                 draft_hidden_for_update.append(_sc_hiddens[_sc_depth])
@@ -14558,7 +14561,7 @@ def generate_mtpk(
                 if _sc_offsets[_sc_depth] is not None:
                     _sc_event["position_offset"] = int(_sc_offsets[_sc_depth])
                 if _sampled_chain_gate is not None:
-                    _sc_event["own_probability"] = _sc_own
+                    _sc_event["top_probability"] = _sc_top
                 event["drafts"].append(_sc_event)
                 draft_hidden = _sc_hiddens[_sc_depth]
                 next_token = _sc_host_token
@@ -14650,9 +14653,9 @@ def generate_mtpk(
             if event["drafts"]:
                 event["drafts"][-1]["timing_s"]["draft"] = _sc_elapsed
             _sampled_chain_rounds += 1
-            if _sampled_chain_gate_table is not None and _sc_first_own is not None:
+            if _sampled_chain_gate_table is not None and _sc_first_top is not None:
                 _sampled_chain_gate_table.note_round(
-                    _sc_first_own, len(draft_tokens), _sc_issue_to < cycle_depth
+                    _sc_first_top, len(draft_tokens), _sc_issue_to < cycle_depth
                 )
             if _sc_issue_to < cycle_depth:
                 # The gate stopped the chain: the round's depth is what it issued.
