@@ -12,6 +12,7 @@ from typing import Any
 
 from . import runtime as _runtime
 from .site import ReplaySite, replay_allowed
+from .switches import set_now
 
 VERIFY = "qwen4.verify"
 
@@ -108,6 +109,9 @@ def process_report() -> dict[str, Any]:
     report: dict[str, Any] = {
         "mode": _runtime.mode(),
         "replay": replay_allowed(),
+        # Nothing has to be set for the engine to serve; whatever is set
+        # (a rollback, a diagnostic, an unmeasured lever) is said here.
+        "switches_set": set_now(),
         "sites": {site.name: site.report() for site in list(_SITES)},
     }
     if _runtime.mode() == "0":

@@ -18083,6 +18083,91 @@ def _round_phases_ms(stats: dict[str, Any], decode_elapsed_s: float) -> dict[str
     return phases
 
 
+def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
+    """Which path served each verify round of a request, with the reasons.
+
+    One object in the request log row: ``rounds`` (every verify round),
+    ``native`` (replayed by the native executor) and ``mlx`` (served by the
+    MLX path), and under ``mlx_reasons`` why, by count:
+
+    * the site's own reasons for a call it was offered (mtplx/engine/site.py):
+      ``unavailable`` (no usable compiled module), ``disabled`` (the switch),
+      ``warming``, ``key_new``, ``request_start``, ``recording``, ``sealing``,
+      ``verifying`` (what a new geometry owes once), a refused program, ...;
+    * ``copy_round``: a context-copy block round that ran the eager forward;
+    * the compiled lane's reasons for a round it ran eager
+      (``fixed_m4_short_window``, ``fixed_m4_dispatch_retired``, its
+      ``fallback_reasons``);
+    * ``no_compiled_lane``: the request had no compiled verify lane at all;
+    * ``not_offered``: a round on the compiled lane that never reached the
+      site (the first dispatch of a process, which proves the lane).
+
+    ``engine`` is ``on``, ``off`` or ``unavailable: <why>``. Nothing here is
+    an error: every round has a path and the answer is the same on both.
+    """
+
+    rounds = int(stats.get("verify_calls") or 0)
+    if rounds <= 0:
+        return None
+    graphbank = stats.get("graphbank")
+    bank = graphbank.get("compiled_verify") if isinstance(graphbank, dict) else None
+    bank = bank if isinstance(bank, dict) else {}
+    site = bank.get("native_engine")
+    site = site if isinstance(site, dict) else {}
+    native = int(site.get("native") or 0)
+    reasons: dict[str, int] = {}
+
+    def add(reason: Any, count: Any) -> None:
+        count = int(count or 0)
+        if count > 0:
+            reasons[str(reason)] = reasons.get(str(reason), 0) + count
+
+    for reason, count in (site.get("fallback") or {}).items():
+        add(reason, count)
+    windows = bank.get("fixed_m4_copy_windows")
+    compiled_windows = (
+        sum(int(v or 0) for v in (windows.get("compiled") or {}).values())
+        if isinstance(windows, dict)
+        else 0
+    )
+    add("copy_round", int(stats.get("context_copy_rounds") or 0) - compiled_windows)
+    for reason, count in (bank.get("uncompiled_rounds") or {}).items():
+        add(reason, count)
+    for reason, count in (bank.get("fallback_reasons") or {}).items():
+        add(reason, count)
+    left = rounds - native - sum(reasons.values())
+    if left > 0:
+        add("not_offered" if bank else "no_compiled_lane", left)
+    if site:
+        if site.get("mode") == "0":
+            engine = "off"
+        elif site.get("unavailable"):
+            engine = f"unavailable: {site['unavailable']}"
+        else:
+            engine = "on"
+    else:
+        # No site on this request (no compiled lane, or a parity run): the
+        # process-wide answer, which never loads the module by itself.
+        try:
+            from mtplx.engine import runtime as _engine_runtime
+
+            if _engine_runtime.mode() == "0":
+                engine = "off"
+            else:
+                why = _engine_runtime.unavailable()
+                engine = f"unavailable: {why}" if why else "on"
+        except Exception as exc:  # noqa: BLE001 - the log row must be written
+            engine = f"unknown: {exc!r}"[:120]
+    return {
+        "rounds": rounds,
+        "native": native,
+        "mlx": rounds - native,
+        "native_share": round(native / rounds, 4),
+        "engine": engine,
+        "mlx_reasons": dict(sorted(reasons.items())),
+    }
+
+
 def _metrics_envelope(
     *,
     stats: dict[str, Any],
@@ -18201,6 +18286,7 @@ def _metrics_envelope(
         ),
         "round_timing_ms": _round_timing_series(stats),
         "round_phases_ms": _round_phases_ms(stats, decode_elapsed_s),
+        "native_rounds": _native_rounds(stats),
         "context_copy_active": bool(stats.get("context_copy_active") or False),
         "context_copy_probes": int(stats.get("context_copy_probes") or 0),
         "context_copy_rounds": int(stats.get("context_copy_rounds") or 0),

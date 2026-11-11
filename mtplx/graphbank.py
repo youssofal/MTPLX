@@ -2961,6 +2961,12 @@ class CompiledVerifyBank:
             "extended_calls": 0,
             "fallback_calls": 0,
             "fallback_reasons": {},
+            # Calls on an installed fixed-M4 bank that ran the eager forward,
+            # by why (a window of another width, a caller without the host
+            # inputs, the lane retired): with ``fallback_reasons`` and the
+            # native executor's own counts, every verify round of a request
+            # has a path and a reason in the request log.
+            "uncompiled_rounds": {},
             "buckets": {},
             "promoted": 0,
             "demotions": 0,
@@ -4234,6 +4240,10 @@ class CompiledVerifyBank:
         _FIXED_M4_LANE["proven"] = True
         return result
 
+    def _count_uncompiled(self, reason: str) -> None:
+        rounds = self.stats.setdefault("uncompiled_rounds", {})
+        rounds[reason] = rounds.get(reason, 0) + 1
+
     def _fixed_m4_retired_forward(
         self,
         input_ids,
@@ -4253,6 +4263,7 @@ class CompiledVerifyBank:
         self.last_fallback_reason = "fixed_m4_dispatch_retired"
         self.last_fallback_transition = False
         self.stats["fallback_calls"] = int(self.stats.get("fallback_calls", 0)) + 1
+        self._count_uncompiled("fixed_m4_dispatch_retired")
         _note_demotion("fixed_m4_uncompiled_round", _FIXED_M4_RETIRED_ROUND_REASON)
         return self._runtime_forward(
             input_ids,
@@ -4678,6 +4689,7 @@ class CompiledVerifyBank:
                 self.last_dispatch_kind = "eager"
                 self.last_fallback_reason = "fixed_m4_host_inputs_missing"
                 self.last_fallback_transition = False
+                self._count_uncompiled("fixed_m4_host_inputs_missing")
                 _note_demotion("fixed_m4_uncompiled_round", _FIXED_M4_NO_HOST_INPUTS_REASON)
             else:
                 # Shorter adaptive windows take the normal family capture
@@ -4686,6 +4698,7 @@ class CompiledVerifyBank:
                 self.last_dispatch_kind = "eager"
                 self.last_fallback_reason = "fixed_m4_short_window"
                 self.last_fallback_transition = False
+                self._count_uncompiled("fixed_m4_short_window")
                 _note_demotion("fixed_m4_uncompiled_round", _FIXED_M4_OTHER_WIDTH_REASON)
             # Either way the forward runs eager ON the promoted bank, where an
             # image request rotates at the bank's own origin. parity2 checks
@@ -5335,6 +5348,7 @@ class CompiledVerifyBank:
     def to_dict(self) -> dict[str, Any]:
         data = dict(self.stats)
         data["fallback_reasons"] = dict(self.stats["fallback_reasons"])
+        data["uncompiled_rounds"] = dict(self.stats.get("uncompiled_rounds") or {})
         data["buckets"] = dict(self.stats["buckets"])
         first_divergence = self.stats.get("parity2_first_divergence")
         data["parity2_first_divergence"] = (

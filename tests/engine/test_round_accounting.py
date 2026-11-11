@@ -1,0 +1,172 @@
+"""Every verify round of a request has a path and a reason in the request log.
+
+``native_rounds`` is the object the server writes into each request log row
+(``mtplx.server.openai._native_rounds``): how many rounds the native executor
+replayed, how many the MLX path served, and why, by count. Here it is read
+off whole requests through the generation loop on the tiny Flash-Next: a text
+turn and an image turn, sampled at the model's own sampler and greedy, with
+the engine on, switched off, and with no usable compiled module (a pure
+wheel, or a module that failed its start check). The answer is the same in
+every arm; only the accounting differs.
+
+The same file runs under the M1 to M4 rehearsal switch in the release gate
+(``tests/engine`` is part of that subset), and the tool-call turn and the
+turn restored from the SSD session cache are read from real request log rows
+in ``test_e2e_server_tiny.py``.
+"""
+
+from __future__ import annotations
+
+import os
+
+import mlx.core as mx
+import pytest
+from e2e_tiny import (
+    GREEDY,
+    NATIVE,
+    bind_runtime,
+    build_pack,
+    generate,
+    image_prompt,
+    real_engine_available,
+)
+
+from mtplx import demotions, graphbank
+from mtplx.engine import runtime as engine_runtime
+from mtplx.server.openai import _native_rounds
+
+pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
+
+EXECUTORS = [
+    "stand_in",
+    pytest.param(
+        "native",
+        marks=pytest.mark.skipif(not real_engine_available(), reason="no compiled module here"),
+    ),
+]
+# What the site may count for a round MLX served while the engine is on: the
+# calls a new geometry owes once, and nothing else.
+OWED = {"warming", "key_new", "recording", "sealing", "verifying", "strided_inputs", "request_start"}
+# Rounds the compiled lane itself runs eager, with their reason.
+LANE = {"fixed_m4_short_window", "not_offered"}
+
+
+@pytest.fixture(scope="module")
+def pack():
+    built = build_pack()
+    yield built
+    built[-1]()
+
+
+@pytest.fixture(autouse=True)
+def _lane(monkeypatch):
+    for name in tuple(os.environ):
+        if name.startswith(("MTPLX_QWEN4_", "MTPLX_NATIVE_ENGINE")) or name in {
+            "MTPLX_COMPILED_VERIFY",
+            "MTPLX_STATE_REBASE_EVERY",
+            "MTPLX_FAMILY_CAPTURE_COMMIT",
+            "MTPLX_COMPILED_VERIFY_GROWTH_RESERVE",
+        }:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
+    demotions.reset()
+    yield
+    demotions.reset()
+
+
+def _rounds(result) -> dict:
+    report = _native_rounds(result.stats.to_dict())
+    assert report is not None
+    # The whole point: nothing is left without a path, and the parts add up.
+    assert report["rounds"] == result.stats.verify_calls > 0
+    assert report["native"] + report["mlx"] == report["rounds"]
+    assert sum(report["mlx_reasons"].values()) == report["mlx"]
+    assert report["native_share"] == round(report["native"] / report["rounds"], 4)
+    return report
+
+
+def _reference(pack, monkeypatch, **request):
+    """The same request with the engine off: 2.12.3's path."""
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "0")  # 2.12.3's exact bank
+    rt, _site = bind_runtime(pack, monkeypatch, executor="stand_in")
+    result = generate(pack, rt, monkeypatch, **request)
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE")
+    monkeypatch.delenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET")
+    return result
+
+
+@pytest.mark.parametrize("executor", EXECUTORS)
+@pytest.mark.parametrize("sampler", [NATIVE, GREEDY], ids=["native_sampler", "greedy"])
+@pytest.mark.parametrize("turn", ["text", "image"])
+def test_a_turn_counts_its_native_rounds_and_names_the_rest(pack, monkeypatch, executor, sampler, turn):
+    request: dict = {"sampler": sampler}
+    if turn == "image":
+        ids, table, delta = image_prompt(18)
+        request.update(ids=ids, table=table, delta=delta)
+    off = _reference(pack, monkeypatch, **request)
+    off_rounds = _rounds(off)
+    assert off_rounds["engine"] == "off" and off_rounds["native"] == 0
+    assert set(off_rounds["mlx_reasons"]) <= {"disabled"} | LANE
+    assert off_rounds["mlx_reasons"]["disabled"] >= off_rounds["rounds"] - 2
+
+    rt, _site = bind_runtime(pack, monkeypatch, executor=executor)
+    cold = generate(pack, rt, monkeypatch, **request)
+    assert cold.tokens == off.tokens
+    cold_rounds = _rounds(cold)
+    assert cold_rounds["engine"] == "on"
+    assert cold_rounds["rounds"] == off_rounds["rounds"]
+    assert set(cold_rounds["mlx_reasons"]) <= OWED | LANE
+    assert cold_rounds["native"] > 0
+
+    # The second turn of the same geometry: native on every round the lane
+    # compiles, and the request log says so.
+    warm = generate(pack, rt, monkeypatch, **request)
+    assert warm.tokens == off.tokens
+    warm_rounds = _rounds(warm)
+    assert set(warm_rounds["mlx_reasons"]) <= LANE | {"strided_inputs"}
+    assert warm_rounds["native"] >= warm_rounds["rounds"] - 2
+    assert warm_rounds["native_share"] > cold_rounds["native_share"]
+
+
+@pytest.mark.parametrize(
+    "why",
+    ["module_missing", "module_unusable: _engine.so: start check: kernel table differs"],
+    ids=["pure_wheel", "start_check_failed"],
+)
+@pytest.mark.parametrize("sampler", [NATIVE, GREEDY], ids=["native_sampler", "greedy"])
+def test_with_no_usable_module_the_stock_path_serves_and_the_row_says_why(pack, monkeypatch, why, sampler):
+    off = _reference(pack, monkeypatch, sampler=sampler)
+
+    monkeypatch.setattr(engine_runtime, "available", lambda: False)
+    monkeypatch.setattr(engine_runtime, "unavailable", lambda: why)
+    from mtplx.engine import sites_qwen4
+    from mtplx.qwen4_fixed_verify import install_qwen4_fixed_verify_route
+
+    smoke, model, _rows, _restore = pack
+    rt = smoke._tiny_runtime(model)
+    install_qwen4_fixed_verify_route(rt)
+    lines: list[str] = []
+    site = sites_qwen4.verify_site(rt)
+    site._log = lines.append
+
+    result = generate(pack, rt, monkeypatch, sampler=sampler)
+    # Never an error, and the same answer.
+    assert result.tokens == off.tokens
+    rounds = _rounds(result)
+    assert rounds["native"] == 0 and rounds["engine"] == f"unavailable: {why}"
+    assert set(rounds["mlx_reasons"]) <= {"unavailable"} | LANE
+    assert rounds["mlx_reasons"]["unavailable"] >= rounds["rounds"] - 2
+    # Said once in the server log, and in /health for as long as it lasts.
+    assert sum("native engine unavailable" in line for line in lines) == 1
+    health = sites_qwen4.process_report()
+    assert health["available"] is False and health["unavailable"] == why
+
+
+def test_a_request_with_no_compiled_lane_is_counted_too():
+    rounds = _native_rounds({"verify_calls": 12, "context_copy_rounds": 2, "graphbank": {}})
+    assert rounds["rounds"] == 12 and rounds["native"] == 0 and rounds["mlx"] == 12
+    assert rounds["mlx_reasons"] == {"copy_round": 2, "no_compiled_lane": 10}
+    assert _native_rounds({"verify_calls": 0}) is None
