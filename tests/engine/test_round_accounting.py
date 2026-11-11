@@ -137,7 +137,7 @@ def test_a_turn_counts_its_native_rounds_and_names_the_rest(pack, monkeypatch, e
     ids=["pure_wheel", "start_check_failed"],
 )
 @pytest.mark.parametrize("sampler", [NATIVE, GREEDY], ids=["native_sampler", "greedy"])
-def test_without_a_usable_module_mlx_serves_and_the_row_says_why(pack, monkeypatch, why, sampler):
+def test_with_no_usable_module_the_stock_path_serves_and_the_row_says_why(pack, monkeypatch, why, sampler):
     off = _reference(pack, monkeypatch, sampler=sampler)
 
     monkeypatch.setattr(engine_runtime, "available", lambda: False)
