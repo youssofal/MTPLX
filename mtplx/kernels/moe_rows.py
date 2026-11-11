@@ -658,6 +658,7 @@ def reset_state() -> None:
     _SERVED.clear()
     _ENGAGED.clear()
     _REPORT.clear()
+    _DRAFT.update(bound=False, reason="not installed", engaged=0)
 
 
 def install(layers) -> dict[str, Any]:
@@ -734,6 +735,140 @@ def install(layers) -> dict[str, Any]:
     return report
 
 
+# ---------------------------------------------------------------------------
+# The draft head's layer (launch cut ``moe_draft_row``, class A).
+#
+# A draft step runs the head's one decoder layer at one row, three times a
+# round, eagerly on MLX's path, where every launch costs host time.  Its
+# expert block was the stock chain: 26 launches.  With the head's gate and up
+# packs fused at load (``qwen4_exp._fuse_mtp_gate_up``) the block is the
+# trunk's block, and the one-row joined form serves it in 4.
+#
+# A draft forward runs outside the decode phases (phase ``unknown``), where
+# the stock block lowers its gates as the eager one-row decode forward does
+# (``attention_math.attention_gate``: only ``decode_verify`` fuses), so the
+# form is the ``eager_plain`` one.  It is proven here on the head's own packs
+# in that phase, bit for bit, before the layer is bound; the proposal law
+# would hold either way (speculative acceptance is exact for any proposal).
+# ---------------------------------------------------------------------------
+
+DRAFT_CUT = "moe_draft_row"
+_DRAFT_ATTR = "_mtplx_moe_draft_row"
+_DRAFT: dict[str, Any] = {"bound": False, "reason": "not installed", "engaged": 0}
+
+
+def _draft_probe() -> Optional[str]:
+    """None when the one-row joined form is this GPU's (its own cut proved it against the library)."""
+
+    if not launch_cuts.serves(JOINED_CUT):
+        return "the one-row joined form is off or unproven here"
+    return None
+
+
+launch_cuts.register(
+    DRAFT_CUT,
+    "A",
+    "the draft head's expert block at one row in the joined form (22 launches fewer per draft step)",
+    _draft_probe,
+)
+
+
+def _draft_case(block: Any, seed: int) -> Optional[str]:
+    """The joined form against the stock block on its own packs, in the phase a draft step runs in."""
+
+    from mtplx.attention_context import attention_phase
+
+    keys = mx.random.split(mx.random.key(seed), 3)
+    x = (mx.random.normal((1, 1, HIDDEN), key=keys[0]) * 2.0).astype(mx.bfloat16)
+    hyper = mx.random.normal((1, 1, 4 * HIDDEN), key=keys[1]).astype(mx.bfloat16)
+    inject = mx.random.normal((1, 1, 4), key=keys[2]).astype(mx.bfloat16)
+    with attention_phase("unknown"):
+        want = _stock(block, x, hyper, inject)
+        got = forward(block, x, hyper, inject, launch_cuts.EAGER_PLAIN, "joined")
+        mx.eval(want, got)
+    if not launch_cuts.bits_equal(want, got):
+        return "the block's output differs from the stock block (joined form, draft phase)"
+    return None
+
+
+def install_draft_layer(layer: Any) -> dict[str, Any]:
+    """Bind the draft head's layer to the one-row joined form when its own packs prove it.
+
+    Called after ``install`` (the tables and the joined form are proven on
+    the trunk first).  Model build, no trace.
+    """
+
+    report: dict[str, Any] = {"cut": DRAFT_CUT, "bound": False, "reason": None}
+    _DRAFT.update(bound=False, reason=None, engaged=0)
+    if layer is not None:
+        setattr(layer, _DRAFT_ATTR, None)
+    why: Optional[str] = None
+    if layer is None:
+        why = "no draft head layer"
+    elif not launch_cuts.serves(DRAFT_CUT):
+        why = "switch off or probe failed"
+    elif _SERVED.get((1, launch_cuts.EAGER_PLAIN)) != "joined":
+        why = "the trunk's one-row joined form is not served here"
+    else:
+        block = getattr(layer, "mlp", None)
+        try:
+            from mtplx.qwen4_m4_stage3 import _validate_block_contract
+
+            _validate_block_contract(block, index=0)
+            why = _shared._contract(block) or _joined_reason(block) or _joined_down_reason(block)
+            if why is None:
+                for seed in (8901, 8902, 8903):
+                    why = _draft_case(block, seed)
+                    if why is not None:
+                        break
+        except Exception as exc:  # noqa: BLE001 - a block that cannot be proven keeps the stock chain
+            why = f"{type(exc).__name__}: {exc}"
+    if why is None:
+        setattr(layer, _DRAFT_ATTR, "joined")
+        report["bound"] = True
+        _DRAFT.update(bound=True, reason=None)
+        print("[mtplx] draft head expert block bound at one row (joined form, 4 launches)", flush=True)
+    else:
+        report["reason"] = why
+        _DRAFT.update(bound=False, reason=why)
+        if layer is not None and launch_cuts.requested(DRAFT_CUT):
+            launch_cuts.declined(DRAFT_CUT, f"install: {why}")
+            print(f"[mtplx] launch cut {DRAFT_CUT}: the draft head keeps the stock expert block: {why}", flush=True)
+    return report
+
+
+def draft_form(layer: Any, rows: int, dtype) -> Optional[str]:
+    """``"joined"`` when this call of the draft head's layer takes the one-row lane, else None."""
+
+    if rows != 1 or getattr(layer, _DRAFT_ATTR, None) is None:
+        return None
+    if dtype != mx.bfloat16 or not launch_cuts.requested(DRAFT_CUT):
+        return None
+    from mtplx.attention_context import current_attention_phase
+    from mtplx.compile_state import in_compiled_step_body
+
+    if in_compiled_step_body() or current_attention_phase() != "unknown":
+        # Another lowering of the gates, or a prefill tail: the stock chain.
+        launch_cuts.declined(DRAFT_CUT, "a draft layer call outside the draft phase")
+        return None
+    from mtplx.models.qwen4_exp import _fused_moe_decode_enabled, _fused_moe_verify_enabled
+
+    if _fused_moe_decode_enabled() or _fused_moe_verify_enabled():
+        return None  # an operator's own expert lane keeps its calls
+    return "joined"
+
+
+def note_draft_engaged() -> None:
+    _DRAFT["engaged"] += 1
+    launch_cuts.engaged(DRAFT_CUT)
+    if _DRAFT["engaged"] == 1:
+        print("[mtplx] draft head expert block engaged at one row (joined form)", flush=True)
+
+
+def draft_engagement() -> dict[str, Any]:
+    return dict(_DRAFT)
+
+
 def form_for(layer: Any, rows: int) -> Optional[tuple[str, str]]:
     """``(context, form)`` when this layer's expert block is served at ``rows`` here."""
 
@@ -771,4 +906,17 @@ def engagement() -> dict[str, Any]:
     }
 
 
-__all__ = ["CUT", "engagement", "form_for", "forward", "install", "note_engaged", "reset_state"]
+__all__ = [
+    "CUT",
+    "DRAFT_CUT",
+    "draft_engagement",
+    "draft_form",
+    "engagement",
+    "form_for",
+    "forward",
+    "install",
+    "install_draft_layer",
+    "note_draft_engaged",
+    "note_engaged",
+    "reset_state",
+]

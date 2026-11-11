@@ -46,6 +46,7 @@ DEFAULT_SET = {
     "gdn_qkv_view",
     "gdn_rows",
     "hc_v3_pending",
+    "moe_draft_row",
     "moe_one_row",
     "moe_shared",
     "qsa_epilogue",
