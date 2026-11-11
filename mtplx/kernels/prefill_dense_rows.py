@@ -32,20 +32,26 @@ The slices therefore engage only where one implementation serves every row
 count: on the GPU for head dim 256 on an MLX before 0.32.3, and on the CPU
 backend (which has one).  Everywhere else the single call runs.
 
-Off by default.  ``MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE`` is the slice height
-in query rows (for example 1024); unset or 0 keeps the single call.  It
-engages only for a boolean ``[1, 1, rows, keys]`` mask, at least two slices of
-rows (a short last slice is merged into the one before it), and a plane of at
-least ``MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE_MIN_MB`` (default 256): small
-forwards keep the single call, and the caller offers it prefill forwards only.
-``tests/prefill/test_prefill_dense_rows.py`` pins the bits against the single
-call at the real geometry and the memory it saves.
+On by itself where memory is short.  With ``MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE``
+unset the slices are 1,024 rows tall on a Mac with under 64 GiB of RAM beside
+what MLX already holds (the loaded model), and off on a Mac with more: the
+slices cost 3 to 4% of the dense band's time (each is a wait inside the layer
+loop) and give back 4.4 GB of peak at 16K keys, which a 96 or 128 GB Mac with
+this model needs and a 192 GB one does not.  The switch set to a number is
+that slice height on any Mac; set to ``0`` it keeps the single call (the A/B
+arm).  The slices engage only for a boolean ``[1, 1, rows, keys]`` mask, at
+least two slices of rows (a short last slice is merged into the one before
+it), and a plane of at least ``MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE_MIN_MB``
+(default 256): small forwards keep the single call, and the caller offers it
+prefill forwards only.  ``tests/prefill/test_prefill_dense_rows.py`` pins the
+bits against the single call at the real geometry and the memory it saves.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import sys
 from typing import Callable
 
 import mlx.core as mx
@@ -59,7 +65,13 @@ MIN_SLICE_ROWS = 64
 #: kernel on tensor-unit GPUs (no score plane, and a row-count threshold).
 _FUSED_MASKED_256_RELEASE = (0, 32, 3)
 
+#: The slice height taken when the switch is unset and memory is short, and
+#: what "short" means: bytes of RAM left beside what MLX holds.
+AUTO_SLICE_ROWS = 1024
+AUTO_MEMORY_LEFT_BYTES = 64 << 30
+
 _STATS: dict[str, int] = {"calls": 0, "slices": 0}
+_ANNOUNCED: list[bool] = []
 
 
 def mlx_before_fused_masked_256(version: str | None = None) -> bool:
@@ -91,12 +103,22 @@ def stats() -> dict[str, int]:
     return dict(_STATS)
 
 
+def memory_left() -> int:
+    """Bytes of this Mac's RAM beside what MLX holds now (the model and its
+    caches): what the unset switch decides by.  It only falls while a prompt
+    is read, so a forward is never billed for slices it then does not take."""
+
+    return int(mx.device_info()["memory_size"]) - int(mx.get_active_memory())
+
+
 def slice_rows() -> int:
-    """The configured slice height in query rows; 0 means the lever is off."""
+    """The slice height in query rows; 0 means the single call.  Unset: 1,024
+    where memory is short, 0 elsewhere.  A number is that height on any Mac;
+    0, or anything that is not a usable height, is off."""
 
     raw = (os.environ.get(_ENV) or "").strip()
     if not raw:
-        return 0
+        return AUTO_SLICE_ROWS if memory_left() < AUTO_MEMORY_LEFT_BYTES else 0
     try:
         rows = int(raw)
     except ValueError:
@@ -188,6 +210,10 @@ def sdpa(
 
     height = slice_rows()
     rows = int(q.shape[2])
+    if height <= 0:
+        # Unset, the answer follows the memory MLX holds, which moves while a
+        # forward runs: a call admitted a moment ago may find the slices off.
+        return inner(q, k, v, scale=scale, mask=mask)
     outs: list[mx.array] = []
     for start, stop in slice_bounds(rows, height):
         out = inner(q[:, :, start:stop], k, v, scale=scale, mask=mask[:, :, start:stop])
@@ -195,4 +221,12 @@ def sdpa(
         outs.append(out)
     _STATS["calls"] += 1
     _STATS["slices"] += len(outs)
+    if not _ANNOUNCED:
+        _ANNOUNCED.append(True)
+        why = "its switch" if (os.environ.get(_ENV) or "").strip() else "memory left beside the model"
+        print(
+            f"[prefill-dense-rows] on: dense prefill attention runs in {height}-row slices ({why})",
+            file=sys.stderr,
+            flush=True,
+        )
     return mx.concatenate(outs, axis=2)

@@ -75,16 +75,38 @@ def sliced(monkeypatch):
     return arm
 
 
-def test_off_by_default(monkeypatch):
+def test_unset_it_is_off_on_a_mac_with_memory_to_spare(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setattr(pdr, "memory_left", lambda: pdr.AUTO_MEMORY_LEFT_BYTES)
     q, k, v, mask = _case(128, 512, seed=1, hq=4)
     assert pdr.slice_rows() == 0
     assert not pdr.applies(q, k, mask)
     assert pdr.billed_rows(4096) == 4096
 
 
-@pytest.mark.parametrize("raw", ["", "0", "63", "-5", "many"])
-def test_a_missing_or_unusable_height_is_off(monkeypatch, raw):
+def test_unset_it_is_on_where_memory_is_short_and_zero_turns_it_off(monkeypatch):
+    """A 128 GB Mac holding this model has about 47 GiB beside it: the slices
+    are on and the bill charges two of them.  The switch at 0 is the A/B arm."""
+
+    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setattr(pdr, "memory_left", lambda: pdr.AUTO_MEMORY_LEFT_BYTES - 1)
+    assert pdr.slice_rows() == pdr.AUTO_SLICE_ROWS == 1024
+    assert pdr.billed_rows(4096) == 2048
+    monkeypatch.setenv(ENV, "0")
+    assert pdr.slice_rows() == 0
+    assert pdr.billed_rows(4096) == 4096
+    monkeypatch.setenv(ENV, "2048")
+    assert pdr.slice_rows() == 2048
+
+
+def test_memory_left_is_ram_beside_what_mlx_holds():
+    left = pdr.memory_left()
+    assert 0 < left <= int(mx.device_info()["memory_size"])
+
+
+@pytest.mark.parametrize("raw", ["0", "63", "-5", "many"])
+def test_an_unusable_height_is_off(monkeypatch, raw):
+    monkeypatch.setattr(pdr, "memory_left", lambda: 0)
     monkeypatch.setenv(ENV, raw)
     assert pdr.slice_rows() == 0
     assert pdr.billed_rows(4096) == 4096
@@ -249,7 +271,7 @@ def test_the_memory_bill_charges_two_slices(monkeypatch, sliced):
 
     monkeypatch.delenv("MTPLX_QWEN4_PREFILL_WIDE_BILL", raising=False)
     monkeypatch.setattr(generation, "_qwen4_dense_attention_keys", lambda rows, prompt: 16384)
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setenv(ENV, "0")
     whole = generation._qwen4_wide_prefill_need(
         _Runtime(), rows=4096, prompt_tokens=16385, per_token=24576
     )
@@ -265,3 +287,15 @@ def test_the_memory_bill_charges_two_slices(monkeypatch, sliced):
     assert cut["dense_attention_bytes"] == 16384 * (2 * 24 * 2048 + 7 * 4096)
     assert whole["dense_attention_bytes"] - cut["dense_attention_bytes"] == 2 * 24 * 2048 * 16384
     assert cut["need_bytes"] < whole["need_bytes"]
+
+
+def test_a_call_that_finds_the_slices_off_runs_the_single_call(monkeypatch):
+    """Unset, the height follows the memory MLX holds, which moves during a
+    forward: between the caller's check and the call it can become 0."""
+
+    monkeypatch.setenv(ENV, "0")
+    monkeypatch.setattr(pdr, "_STATS", {"calls": 0, "slices": 0})
+    q, k, v, mask = _case(256, 512, seed=7, hq=4)
+    got = _bits(pdr.sdpa(q, k, v, scale=SCALE, mask=mask, inner=_stock))
+    assert np.array_equal(got, _bits(_stock(q, k, v, scale=SCALE, mask=mask)))
+    assert pdr.stats() == {"calls": 0, "slices": 0}

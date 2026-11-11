@@ -536,3 +536,19 @@ def test_the_wider_simdgroup_shape_keeps_the_bits(owner, monkeypatch, arm, lead)
         assert np.array_equal(ours, theirs)
     stats = hcr.stats()
     assert stats["check_failures"] == 0 and stats["fallbacks"] == 0 and stats[_lean(arm)] == 2
+
+
+def test_a_lever_in_the_default_set_is_on_until_its_switch_says_no(monkeypatch):
+    """How a measured lever ships: named in the set of its kernel path, on with
+    the switch unset, off with the switch at 0; the other path's set does not
+    turn it on."""
+
+    path = "tensor_units" if nax_detect.nax_available() else "simd"
+    other = "simd" if path == "tensor_units" else "tensor_units"
+    assert not hcr.write_fold_enabled() and not hcr.norm_on_load_enabled()
+    monkeypatch.setattr(hcr, "_DEFAULT_ON", {path: frozenset({hcr.ENV_WRITE}), other: frozenset({hcr.ENV_ON_LOAD})})
+    assert hcr.write_fold_enabled() and not hcr.norm_on_load_enabled() and not hcr.mix_fused_enabled()
+    monkeypatch.setenv(hcr.ENV_WRITE, "0")
+    assert not hcr.write_fold_enabled()
+    monkeypatch.setenv(hcr.ENV_ON_LOAD, "1")
+    assert hcr.norm_on_load_enabled()

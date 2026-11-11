@@ -175,8 +175,21 @@ def stats() -> dict[str, int]:
     return dict(_STATS)
 
 
+#: Levers that are on when their switch is unset, per kernel path.  Empty until
+#: the lead has measured a lever on the real pack.  A switch set to 0 always
+#: turns its lever off, a switch set to 1 always turns it on.  The two paths
+#: have their own sets: a lever proven on tensor units is not thereby proven
+#: on an M1 to M4 Mac.
+_DEFAULT_ON: dict[str, frozenset[str]] = {"tensor_units": frozenset(), "simd": frozenset()}
+
+
 def _truthy(name: str) -> bool:
-    return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+    raw = (os.environ.get(name) or "").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw or not (_DEFAULT_ON["tensor_units"] or _DEFAULT_ON["simd"]):
+        return False
+    return name in _DEFAULT_ON["tensor_units" if nax_detect.nax_available() else "simd"]
 
 
 def down_enabled() -> bool:
