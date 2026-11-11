@@ -45,6 +45,7 @@ DEFAULT_SET = {
     "gdn_commit",
     "gdn_qkv_view",
     "gdn_rows",
+    "hc_mixer_row",
     "hc_v3_pending",
     "moe_draft_row",
     "moe_one_row",

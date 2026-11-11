@@ -1323,6 +1323,12 @@ class GatedResidual(nn.Module):
         context = self._verify_rows_read_context(hyper_input, pending)
         if context is not None:
             return self._verify_rows_read(hyper_input, pending, context)
+        if pending is None and "block_inject_weight" not in self:
+            # A mixer at one row (launch cut hc_mixer_row): three launches
+            # where it was bound on its own weights, None everywhere else.
+            mixed = hc_verify_read.mixer_row(self, hyper_input)
+            if mixed is not None:
+                return mixed
         if hyper_input.ndim == 3 and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS:
             # Prefill chunks: the read with fewer passes over its stream when a
             # switch is set (mtplx.kernels.prefill_hc_read; None otherwise).

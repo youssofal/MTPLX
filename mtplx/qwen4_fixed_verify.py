@@ -523,6 +523,16 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     runtime._mtplx_launch_cuts = launch_cuts.prove_all()
 
+    # Launch cut hc_mixer_row: the trunk's mixer and the draft head's at one
+    # row, each bound only after its own weights give the stock chain's bits.
+    head = getattr(_text_model(runtime), "mtp", None)
+    runtime._mtplx_hc_mixer_row = hc_verify_read.install_mixers(
+        {
+            "trunk": getattr(inner, "hyper_connection_mixer", None),
+            "draft head": getattr(head, "hyper_connection_mixer", None),
+        }
+    )
+
     # Launch cut gdn_rows: each GDN layer is bound only after its own weights
     # give the six-launch chain's bits through the one launch.
     from mtplx.kernels import gdn_rows_fused
