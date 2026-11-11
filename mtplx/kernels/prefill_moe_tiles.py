@@ -175,12 +175,18 @@ def stats() -> dict[str, int]:
     return dict(_STATS)
 
 
-#: Levers that are on when their switch is unset, per kernel path.  Empty until
-#: the lead has measured a lever on the real pack.  A switch set to 0 always
-#: turns its lever off, a switch set to 1 always turns it on.  The two paths
-#: have their own sets: a lever proven on tensor units is not thereby proven
-#: on an M1 to M4 Mac.
-_DEFAULT_ON: dict[str, frozenset[str]] = {"tensor_units": frozenset(), "simd": frozenset()}
+#: Levers that are on when their switch is unset, per kernel path.  A switch
+#: set to 0 always turns its lever off (the A/B arm), a switch set to 1 always
+#: turns it on.  The two paths have their own sets: a lever proven on tensor
+#: units is not thereby proven on an M1 to M4 Mac.  On tensor units both
+#: products run on per-expert tiles.  The M1 to M4 set is empty until the tiles
+#: have been through a real-pack boot under the rehearsal switch.
+_DEFAULT_ON: dict[str, frozenset[str]] = {
+    "tensor_units": frozenset(
+        {"MTPLX_QWEN4_PREFILL_MOE_DOWN_TILES", "MTPLX_QWEN4_PREFILL_MOE_GATEUP_TILES"}
+    ),
+    "simd": frozenset(),
+}
 
 
 def _truthy(name: str) -> bool:

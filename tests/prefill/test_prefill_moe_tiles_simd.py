@@ -44,6 +44,9 @@ def _fresh(monkeypatch):
     for name in (tiles.ENV_DOWN, tiles.ENV_GATE_UP, tiles.ENV_PLAN):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(tiles, "_CHECKED", {})
+    # These cases drive the levers by their switches; what ships on with the
+    # switches unset has its own test.
+    monkeypatch.setattr(tiles, "_DEFAULT_ON", {"tensor_units": frozenset(), "simd": frozenset()})
     monkeypatch.setattr(tiles, "_STATS", {key: 0 for key in tiles._STATS})
 
 
