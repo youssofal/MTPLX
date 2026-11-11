@@ -2402,6 +2402,24 @@ def _attention_epilogue_takes_parts(gate_heads: mx.array) -> bool:
     return launch_cuts.serves(qsa_epilogue.CUT)
 
 
+def _attention_epilogue_row_applies(gate_heads: mx.array) -> bool:
+    """True for an eager call outside a verify forward where launch cut
+    ``qsa_epilogue_row`` is on: there the gate is the standalone sigmoid and a
+    separate multiply (``attention_gate``), which the cut's table holds.  A
+    compiled body fuses the two another way and keeps the stock chain."""
+
+    if gate_heads.dtype != mx.bfloat16 and gate_heads.dtype != mx.float16:
+        return False
+    if current_attention_phase() not in ("unknown", "ar_decode"):
+        return False
+    from mtplx.compile_state import compile_trace_active
+    from mtplx.kernels import launch_cuts, qsa_epilogue
+
+    if compile_trace_active() or launch_cuts.call_context() == launch_cuts.COMPILED:
+        return False
+    return launch_cuts.serves(qsa_epilogue.ROW_CUT)
+
+
 def _attention_epilogue(
     parts: list, gate_heads: mx.array, gate: mx.array, B: int, S: int
 ) -> mx.array:
@@ -2423,6 +2441,19 @@ def _attention_epilogue(
             launch_cuts.engaged(qsa_epilogue.CUT)
             return qsa_epilogue.gated_output(parts, gate_heads)
         launch_cuts.declined(qsa_epilogue.CUT, why)
+    elif S == 1 and B == 1 and _attention_epilogue_row_applies(gate_heads):
+        # One row outside a verify forward (a draft step, the eager one-row
+        # decode forward): launch cut qsa_epilogue_row, the same kernel with
+        # the standalone sigmoid's table.
+        from mtplx.kernels import launch_cuts, qsa_epilogue
+
+        why = qsa_epilogue.serves_row(parts, gate_heads)
+        if why is None:
+            launch_cuts.engaged(qsa_epilogue.ROW_CUT)
+            return qsa_epilogue.gated_output(
+                parts, gate_heads, qsa_epilogue.plain_table(gate_heads.dtype)
+            )
+        launch_cuts.declined(qsa_epilogue.ROW_CUT, why)
     out = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
     out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
     return attention_gate(out, gate)
@@ -2950,11 +2981,19 @@ def _fuse_mtp_gate_up(mtp, out: dict) -> int:
     the per-projection keys go.  A row of a concatenated pack is the row it
     was, so every product keeps its bits; what the fused layout buys is the
     one-row expert lane (``kernels/moe_rows.install_draft_layer``), which a
-    draft step then takes in 4 launches instead of 26.  Returns the number of
-    modules fused (0: the head keeps the split layout and the stock chain).
+    draft step then takes in 4 launches instead of 26.  It is part of launch
+    cut ``moe_draft_row``: with the cut switched off the head is loaded as it
+    always was.  Returns the number of modules fused (0: the head keeps the
+    split layout and the stock chain).
     """
 
     if not _fused_gate_up_enabled():
+        return 0
+    from mtplx.kernels import launch_cuts, moe_rows
+
+    if not launch_cuts.requested(moe_rows.DRAFT_CUT):
+        # The cut's rollback is the whole parent path: split packs, the
+        # original modules, the stock chain.
         return 0
     fused = 0
     for index, layer in enumerate(getattr(mtp, "layers", ())):

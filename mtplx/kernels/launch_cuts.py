@@ -68,6 +68,7 @@ DEFAULT_ON = frozenset(
         "moe_one_row",
         "moe_shared",
         "qsa_epilogue",
+        "qsa_epilogue_row",
         "qsa_idx_f32",
         "qsa_pooled_inplace",
         "qsa_q_heads",
