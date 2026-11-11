@@ -2244,6 +2244,57 @@ def _prefill_dense_row_slices_apply(q: mx.array, k: mx.array, mask) -> bool:
     return prefill_dense_rows.applies(q, k, mask)
 
 
+_PREFILL_DENSE_F32_SLICE_ROWS = 512
+
+
+def _prefill_dense_float32_applies(q: mx.array, mask) -> bool:
+    """``MTPLX_QWEN4_PREFILL_DENSE_F32=1``: a measuring instrument.
+
+    The dense prefill lane computes its scores and probabilities in the cache
+    dtype (bf16: 8 bits of mantissa on every score).  With this switch a dense
+    prefill forward computes them in float32 instead, 512 query rows at a
+    time, and rounds only the result.  A run with the sparse lanes held off
+    (``MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT=0`` and a prompt under the general
+    crossover) is then the exactness yardstick for both lanes: the logits
+    either lane should be compared WITH, where comparing the lanes with each
+    other only says that one of them moved.  Slow and memory-hungry by
+    design; nothing reads it unless the switch is set.
+    """
+
+    if not os.environ.get("MTPLX_QWEN4_PREFILL_DENSE_F32"):
+        return False
+    if current_attention_phase() != "prefill" or in_compiled_step_body():
+        return False
+    return (
+        mask is not None
+        and q.ndim == 4
+        and int(q.shape[2]) >= 32
+        and q.dtype in (mx.bfloat16, mx.float16)
+    )
+
+
+def _prefill_dense_float32(q, k, v, *, scale, mask):
+    """Dense masked attention with float32 arithmetic, in the input dtype."""
+
+    keys = k.astype(mx.float32)
+    values = v.astype(mx.float32)
+    rows = int(q.shape[2])
+    pieces = []
+    for start in range(0, rows, _PREFILL_DENSE_F32_SLICE_ROWS):
+        stop = min(rows, start + _PREFILL_DENSE_F32_SLICE_ROWS)
+        piece = mx.fast.scaled_dot_product_attention(
+            q[:, :, start:stop].astype(mx.float32),
+            keys,
+            values,
+            scale=scale,
+            mask=mask[..., start:stop, :],
+        ).astype(q.dtype)
+        # One slice's score plane alive at a time.
+        mx.eval(piece)
+        pieces.append(piece)
+    return pieces[0] if len(pieces) == 1 else mx.concatenate(pieces, axis=2)
+
+
 def _prefill_dense_slice(q, k, v, *, scale, mask):
     """One slice of a row-sliced dense prefill attention: the call the dense
     site makes for an unsliced forward, on that slice's rows."""
@@ -5448,7 +5499,12 @@ class Attention(nn.Module):
         else:
             mask = None
 
-        if _prefill_dense_row_slices_apply(q, k, mask):
+        if _prefill_dense_float32_applies(q, mask):
+            # Diagnostic only, never a product setting: the dense lane with
+            # float32 scores and probabilities, the yardstick both prefill
+            # lanes are measured against (MTPLX_QWEN4_PREFILL_DENSE_F32).
+            parts = [_prefill_dense_float32(q, k, v, scale=self.scale, mask=mask)]
+        elif _prefill_dense_row_slices_apply(q, k, mask):
             # Wide prefill below the sparse crossover, a slice of query rows
             # at a time so the score plane is one slice tall (bit-identical to
             # the single call; mtplx.kernels.prefill_dense_rows, off unless
