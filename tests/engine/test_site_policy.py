@@ -197,6 +197,35 @@ def test_recordings_that_never_agree_in_length_refuse_the_program():
     report = driver.site.report()
     assert report["programs_refused"] == {"signature_unstable": 1} and report["rechecks"] == 3
     assert report["native"] == 0 and engine.runs == 0  # nothing was ever sealed or replayed
+    # The refusal names the kernels that make the difference, so the server
+    # log alone says whether it was a bank copy or something else.
+    detail = driver.site.last_refusal["detail"]
+    assert "launches against" in detail and "fake_kernel_" in detail and "more" in detail
+
+
+def test_the_launch_difference_names_what_the_longer_recording_adds():
+    from mtplx.engine.site import launch_difference
+
+    engine = FakeEngine(_fn)
+    engine.launches_by_build = [4, 7, 4]
+    recordings = []
+    real_build = engine.build
+
+    def build(*args, **kwargs):
+        ir = real_build(*args, **kwargs)
+        recordings.append(ir)
+        return ir
+
+    engine.build = build
+    driver = _Driver(_site(engine))
+    for step in range(5):
+        driver.call("k", _inputs(step))
+    short, long, again = recordings[:3]
+    # Four launches alternate two kernels; seven add two of one and one of the other.
+    assert launch_difference(short, long) == "fake_kernel_0 2 more, fake_kernel_1 1 more"
+    assert launch_difference(long, short) == "fake_kernel_0 2 fewer, fake_kernel_1 1 fewer"
+    assert launch_difference(short, again) == ""
+    assert launch_difference(short, long, limit=1) == "fake_kernel_0 2 more, and 1 other kernels"
 
 
 def test_a_refused_build_is_counted_under_its_code():
@@ -988,3 +1017,52 @@ def test_a_geometry_that_only_ever_arrives_fenced_is_left_to_the_callers_sequenc
 
 def test_site_module_exports():
     assert site_module.WARM_CALLS >= 1
+
+
+def test_unset_struct_padding_is_not_a_difference_between_recordings():
+    """MLX sends its matrix-product kernels a 72-byte struct with 68 bytes of
+    fields and leaves the last four as the stack had them. Two recordings of
+    one program that differ only there are the same program, in the
+    comparison and in the hash; a difference in a field still is one."""
+
+    import dataclasses
+
+    from mtplx.engine.ir import inline_data
+    from mtplx.engine.site import compare_structure
+
+    engine = FakeEngine(_fn)
+    recordings = []
+    real_build = engine.build
+
+    def build(*args, **kwargs):
+        ir = real_build(*args, **kwargs)
+        recordings.append(ir)
+        return ir
+
+    engine.build = build
+    driver = _Driver(_site(engine))
+    for step in range(3):
+        driver.call("k", _inputs(step))
+    base = recordings[0]
+
+    def with_argument(ir, name, data):
+        steps = [dataclasses.replace(ir.steps[0], kernel_name=name, inline=[(4, data)]), *ir.steps[1:]]
+        return dataclasses.replace(ir, steps=steps)
+
+    fields = bytes(range(1, 69))
+    name = "steel_gemm_fused_nax_nn_float32_float32_bm64_bn128_bk256"
+    one = with_argument(base, name, fields + b"\x7b\x00\x00\x00")
+    two = with_argument(base, name, fields + b"\x00\x00\x00\x00")
+    assert compare_structure(one, two) is None
+    assert one.signature() == two.signature()
+    assert inline_data(name, fields + b"\x7b\x00\x00\x00") == fields + bytes(4)
+    # A field: still a difference.
+    other = with_argument(base, name, bytes([9]) + fields[1:] + bytes(4))
+    assert compare_structure(one, other) is not None
+    assert one.signature() != other.signature()
+    # Another kernel's 72 bytes, or this kernel with another length, are read whole.
+    assert compare_structure(
+        with_argument(base, "some_other_kernel", fields + b"\x7b\x00\x00\x00"),
+        with_argument(base, "some_other_kernel", fields + bytes(4)),
+    ) is not None
+    assert inline_data(name, fields) == fields

@@ -57,7 +57,7 @@ from typing import Any, Callable
 import mlx.core as mx
 
 from . import runtime as _runtime
-from .ir import ProgramIR
+from .ir import ProgramIR, inline_data
 
 REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never replay
 PROFILE_ENV = "MTPLX_NATIVE_ENGINE_PROFILE"  # "1": per-step GPU times, once per key, into the dump folder
@@ -315,6 +315,27 @@ def _input_bases(ir: ProgramIR) -> dict[int, int]:
     return bases
 
 
+def launch_difference(first: ProgramIR, second: ProgramIR, limit: int = 4) -> str:
+    """Which kernels two recordings of one geometry launch a different number
+    of times, for whoever reads a recheck or a refusal: ``"copy_x 24 more"``.
+
+    Named for the second recording against the first. Empty when the two
+    launch every kernel equally often (they then differ in order or operands,
+    which ``compare_structure`` says).
+    """
+
+    was, now = first.kernel_counts(), second.kernel_counts()
+    parts = []
+    for name in sorted(set(was) | set(now), key=lambda n: (-abs(now.get(n, 0) - was.get(n, 0)), n)):
+        delta = now.get(name, 0) - was.get(name, 0)
+        if delta:
+            parts.append(f"{name} {abs(delta)} {'more' if delta > 0 else 'fewer'}")
+    shown = parts[: max(1, int(limit))]
+    if len(parts) > len(shown):
+        shown.append(f"and {len(parts) - len(shown)} other kernels")
+    return ", ".join(shown)
+
+
 def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
     """None when two recordings of one geometry are the same program, else why not.
 
@@ -409,6 +430,9 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
         if [(i, len(d)) for i, d in inline_a] != [(i, len(d)) for i, d in inline_b]:
             return f"{where}: inline arguments differ in slot or length"
         for (slot, bytes_a), (_slot, bytes_b) in zip(inline_a, inline_b):
+            # (Struct padding MLX leaves unset is not part of the program.)
+            bytes_a = inline_data(a.kernel_name, bytes_a)
+            bytes_b = inline_data(b.kernel_name, bytes_b)
             if bytes_a == bytes_b:
                 continue
             if len(bytes_a) % 8:
@@ -1367,13 +1391,18 @@ class ReplaySite:
         was, now = len(first.steps), len(ir.steps)
         if was != now:
             entry.rechecks += 1
+            # Which kernels make the difference: a whole-bank copy reads as
+            # one copy kernel per bank, anything else is another question.
+            extra = launch_difference(first, ir)
             if entry.rechecks <= _RECHECKS:
                 self.counters["rechecks"] += 1
                 self._say("recheck", f"recordings of {entry.digest} differ in length "
-                                     f"({was} launches, then {now}); the shorter is kept "
-                                     f"and the next call is recorded again", limit=4)
+                                     f"({was} launches, then {now}: {extra}); the shorter "
+                                     f"is kept and the next call is recorded again", limit=4)
                 return "shorter" if now < was else "longer"
-            difference = f"{was} launches against {now}, after {_RECHECKS} more recordings"
+            difference = (
+                f"{was} launches against {now}, after {_RECHECKS} more recordings ({extra})"
+            )
         else:
             difference = compare_structure(first, ir)
             if difference is None:
@@ -1384,10 +1413,12 @@ class ReplaySite:
                 self._say("layout", f"second recording of {entry.digest} made at another "
                                     f"input layout, not compared: {difference}", limit=2)
                 return "same"
-        # Keep the second recording beside the first for whoever reads the refusal.
+        # Keep both recordings for whoever reads the refusal (the first was
+        # never sealed, so nothing else has written it).
         second = self._dump_path(entry, "second.ir.json")
         if second is not None:
             second.write_text(ir.to_json())
+            self._dump_path(entry, "first.ir.json").write_text(first.to_json())
         self._refuse(entry, "signature_unstable", f"second recording: {difference}")
         return "refused"
 
