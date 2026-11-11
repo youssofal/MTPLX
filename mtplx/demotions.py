@@ -42,6 +42,11 @@ KINDS: dict[str, str] = {
         "on this GPU, so Flash-Next sparse prefill chunks run the earlier "
         "kernel (about half the attention speed) for the life of the process."
     ),
+    "gdn_wide_recurrence_check_failed": (
+        "The faster GDN prefill recurrence kernel failed its first-use check on "
+        "this GPU, so prefill runs the stock recurrence (about twice the time "
+        "of that step) for the life of the process."
+    ),
     "qwen4_wide_prefill_chunk_refused": (
         "A Flash-Next prompt prefilled in 2,048-row chunks because the wider "
         "chunk did not fit under the memory line for that request."
