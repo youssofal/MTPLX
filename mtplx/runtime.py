@@ -933,6 +933,11 @@ def load(
         from .kernel_selfcheck import maybe_run_model_selfcheck
 
         selfcheck_report = maybe_run_model_selfcheck(model)
+        # The sampler's top-k read by selection proves its kernels here, once
+        # a process, so no request's first sampled read carries the probe.
+        from .fast_sampling import prove_selected_read
+
+        prove_selected_read()
         if whole_moe_plan is not None and router_plan is None:
             from .a3b_whole_moe import A3BWholeMoeConfigError
 

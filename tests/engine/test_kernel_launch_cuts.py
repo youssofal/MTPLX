@@ -103,6 +103,28 @@ def test_switch_default_is_the_default_set_and_zero_is_none(monkeypatch):
     assert not launch_cuts.requested("qsa_epilogue")
 
 
+def test_every_module_that_registers_a_cut_is_a_home():
+    """``load_all`` finds every cut by itself, on either GPU path.
+
+    A cut whose module was imported only by the model code of one GPU path was
+    in the default set and missing from the registry (and from ``report``) on
+    the other path, and here only when an earlier test had imported it.
+    """
+
+    import pathlib
+
+    kernels = pathlib.Path(launch_cuts.__file__).parent
+    registering = {
+        f"mtplx.kernels.{source.stem}"
+        for source in kernels.glob("*.py")
+        if source.stem != "launch_cuts" and "launch_cuts.register(" in source.read_text()
+    }
+    assert registering == set(launch_cuts.HOMES)
+    assert len(launch_cuts.HOMES) == len(set(launch_cuts.HOMES))
+    launch_cuts.load_all()
+    assert set(launch_cuts.DEFAULT_ON) <= set(launch_cuts.CUTS)
+
+
 def test_a_new_class_a_cut_is_off_until_the_switch_names_it(monkeypatch):
     """Registering a cut never turns it on: the default set is a list in launch_cuts."""
 

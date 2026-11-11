@@ -141,6 +141,45 @@ def test_a_first_read_that_differs_turns_it_off_and_serves_the_sorted_read(monke
     assert fast_sampling.selected_read_report()["served"] == 0
 
 
+def test_the_first_read_of_a_geometry_is_one_device_read(monkeypatch):
+    """The first-read comparison is made inside the read: once the kernels are
+    proven (at install), no read costs the host a second trip to the device."""
+
+    assert fast_sampling.prove_selected_read()["off_reason"] is None
+    logits = _logits(3, 5_000, mx.float32, 21)
+    mx.eval(logits)
+    want = fast_sampling._sorted_serial_support_arrays(logits, NATIVE)
+
+    reads = {"n": 0}
+    real_eval = mx.eval
+
+    def counting_eval(*args, **kwargs):
+        reads["n"] += 1
+        return real_eval(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "eval", counting_eval)
+        first = fast_sampling._device_serial_support_arrays(logits, NATIVE)
+        first_reads = reads["n"]
+        second = fast_sampling._device_serial_support_arrays(logits, NATIVE)
+    assert (first_reads, reads["n"]) == (1, 2)
+    _same(first, want)
+    _same(second, want)
+    report = fast_sampling.selected_read_report()
+    assert report["served"] == 2 and report["declined"] == {}
+
+
+@pytest.mark.parametrize("switch", ["0", "a,-topk_select"])
+def test_install_proves_the_kernels_unless_the_switch_is_off(monkeypatch, switch):
+    assert fast_sampling._SELECTED["verdict"] is None
+    monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", switch)
+    fast_sampling.prove_selected_read()
+    assert fast_sampling._SELECTED["verdict"] is None  # off: nothing is probed
+    monkeypatch.delenv("MTPLX_QWEN4_LAUNCH_CUTS")
+    assert fast_sampling.prove_selected_read()["off_reason"] is None
+    assert fast_sampling._SELECTED["verdict"] == ""  # proven before any read
+
+
 def test_more_candidates_than_the_kernels_rank_go_to_the_sorted_read():
     wide = SamplerConfig(temperature=1.0, top_p=0.95, top_k=64)
     logits = _logits(2, 5_000, mx.float32, 8)
