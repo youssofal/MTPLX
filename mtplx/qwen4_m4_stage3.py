@@ -547,6 +547,51 @@ def _rows_layer_forward(
     return moe_rows.forward(layer.mlp, mixed, hyper, inject, context, form)
 
 
+class _DraftRowDecoderLayer(DecoderLayer):
+    """The draft head's layer: at one row in a draft step its expert block and
+    residual write are the joined form's four launches (launch cut
+    ``moe_draft_row``, bound by ``moe_rows.install_draft_layer``); every other
+    call is the stock layer."""
+
+    def __call__(self, hidden, *, input_ids, ssm_mask, cache):
+        from .kernels import launch_cuts, moe_rows
+
+        rows = int(hidden.size // hidden.shape[-1])
+        form = moe_rows.draft_form(self, rows, hidden.dtype)
+        if form is not None and not self.is_linear and "ple" not in self:
+            moe_rows.note_draft_engaged()
+            mixed, hyper, inject = self.attn_hyper_connection(hidden)
+            block_out = self.self_attn(mixed, cache)
+            mixed, hyper, inject = self.mlp_hyper_connection(
+                hyper, pending=(block_out, inject)
+            )
+            return moe_rows.forward(
+                self.mlp, mixed, hyper, inject, launch_cuts.EAGER_PLAIN, form
+            )
+        return super().__call__(
+            hidden,
+            input_ids=input_ids,
+            ssm_mask=ssm_mask,
+            cache=cache,
+        )
+
+
+def install_draft_row_layer(text: Any) -> dict[str, Any]:
+    """Bind the draft head's layer to the one-row expert lane, when the head is there and proves it."""
+
+    from .kernels import moe_rows
+
+    mtp = getattr(text, "mtp", None)
+    layers = getattr(mtp, "layers", None) if mtp is not None else None
+    layer = layers[0] if layers else None
+    if layer is not None and type(layer) not in (DecoderLayer, _DraftRowDecoderLayer):
+        layer = None
+    report = moe_rows.install_draft_layer(layer)
+    if layer is not None:
+        layer.__class__ = _DraftRowDecoderLayer if report["bound"] else DecoderLayer
+    return report
+
+
 class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
     def __call__(self, hidden, *, input_ids, ssm_mask, cache):
         rows = int(hidden.size // hidden.shape[-1])
@@ -1041,6 +1086,8 @@ def install_qwen4_m4_stage3(
         from .kernels import moe_rows
 
         report["moe_rows"] = moe_rows.install(layers)
+        # Launch cut moe_draft_row: the draft head's own layer at one row.
+        report["moe_draft_row"] = install_draft_row_layer(text)
     runtime.qwen4_m4_stage3_report = report
     return report
 

@@ -42,6 +42,10 @@ SWITCHES: tuple[Switch, ...] = (
         "shadow: MLX serves and every round is also replayed and compared",
     ),
     Switch(
+        "MTPLX_DECODE_BUFFER_RULE", "rollback", "MLX's command-buffer size rule inside prefill only",
+        "mlx: MLX's own size rule everywhere, as before (mtplx/engine/buffer_limits.py)",
+    ),
+    Switch(
         "MTPLX_NATIVE_ENGINE_REPLAY", "rollback", "replays",
         "0: record, build and dump programs but never replay one",
     ),
