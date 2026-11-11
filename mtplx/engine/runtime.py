@@ -367,8 +367,6 @@ class Engine:
         # How a replay orders its launches on the GPU, read once.  Every form
         # computes the same bits; see DISPATCH and BARRIERS.
         dispatch = os.environ.get("MTPLX_NATIVE_ENGINE_DISPATCH", "").strip().lower()
-        if os.environ.get("MTPLX_NATIVE_ENGINE_SERIAL", "").strip() == "1":
-            dispatch = "serial"
         self.dispatch = dispatch if dispatch in DISPATCH else DEFAULT_DISPATCH
         barriers = os.environ.get("MTPLX_NATIVE_ENGINE_BARRIERS", "").strip().lower()
         self.barriers = barriers if barriers in BARRIERS else DEFAULT_BARRIERS
