@@ -30,7 +30,9 @@ repeats its parent's arithmetic in its parent's order:
   operators (read from the installed MLX headers when the kernel is built; no
   copy lives in this tree) in the order the compiled chain applies them, and
   ``install`` compares it with the chain at all 65,536 inputs of every head of
-  every layer it binds;
+  every layer it binds; ``A_log`` is read in float32 or in the layer's
+  element type (the Flash-Next packs store it in bfloat16) and widened to
+  float32 first, as the chain widens it;
 * the recurrence is the library kernel's statements with its lane layout (a
   lane owns four consecutive key columns, a simdgroup one state row), so both
   ``simd_sum`` calls see the values the library's see;
@@ -127,7 +129,11 @@ def _library_ops() -> tuple[Optional[str], Optional[str]]:
 
 #: The decay of one (row, head) exactly as the compiled chain computes it:
 #: ``Exp``, ``Negative``, ``Add`` in the element type, ``LogAddExp`` with zero
-#: in the element type, a cast, ``Multiply``, ``Exp``.
+#: in the element type, a cast, ``Multiply``, ``Exp``.  ``a_log`` arrives as
+#: float32: the chain widens ``A_log`` first (``A_log.astype(float32)``), and
+#: the kernels widen the stored value the same way, whether a pack keeps
+#: ``A_log`` in float32 or in its element type (the Flash-Next packs store it
+#: in bfloat16).
 _DECAY = r"""
 template <typename T>
 inline float gdn_rows_decay(float a_log, T a, T dt_bias) {
@@ -218,7 +224,7 @@ _SOURCE = r"""
     if (tid < (uint)S) {
         const T a = arow[(size_t)tid * AS + hv];
         const T b = brow[(size_t)tid * BS + hv];
-        decay[tid] = gdn_rows_decay(A_log[hv], a, dt_bias[hv]);
+        decay[tid] = gdn_rows_decay(static_cast<float>(A_log[hv]), a, dt_bias[hv]);
         beta[tid] = (float)beta_table[as_type<ushort>(b)];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -320,7 +326,7 @@ _SOURCE = r"""
 _DECAY_SOURCE = r"""
     const uint index = thread_position_in_grid.x;
     const uint head = thread_position_in_grid.y;
-    out[(size_t)index * HEADS + head] = gdn_rows_decay(A_log[head], values[index], dt_bias[head]);
+    out[(size_t)index * HEADS + head] = gdn_rows_decay(static_cast<float>(A_log[head]), values[index], dt_bias[head]);
 """
 
 
@@ -606,8 +612,11 @@ def _in_context(context: str, fn, *args):
     return out
 
 
-def _random_case(rows: int, dtype, seed: int, sweep_at: int):
-    """Rows as the fused input projection writes them (one wide array, sliced) and a live state."""
+def _random_case(rows: int, dtype, seed: int, sweep_at: int, a_log_dtype=mx.float32):
+    """Rows as the fused input projection writes them (one wide array, sliced) and a live state.
+
+    ``a_log_dtype``: float32, or the element type (how the Flash-Next packs store ``A_log``).
+    """
 
     keys = mx.random.split(mx.random.key(seed), 8)
     wide = (mx.random.normal((rows, 16480), key=keys[0]) * 1.7).astype(dtype)
@@ -620,7 +629,7 @@ def _random_case(rows: int, dtype, seed: int, sweep_at: int):
     wide = mx.concatenate([wide[:, :_C], z, b.reshape(rows, _HV), a], axis=1)
     conv_state = mx.random.normal((3, _C), key=keys[3]).astype(dtype)
     conv_w = (mx.random.normal((_C, 4), key=keys[4]) * 0.5).astype(dtype)
-    A_log = mx.random.normal((_HV,), key=keys[5]).astype(mx.float32)
+    A_log = mx.random.normal((_HV,), key=keys[5]).astype(a_log_dtype)
     dt_bias = mx.random.normal((_HV,), key=keys[6]).astype(dtype)
     delta = mx.random.normal((_HV, _HD, _HD), key=keys[7]) * 0.3
     mx.eval(wide, conv_state, conv_w, A_log, dt_bias, delta)
@@ -673,14 +682,17 @@ def _probe() -> Optional[str]:
         sweep_at = 0
         for context in CONTEXTS:
             for rows in range(MIN_ROWS, MAX_ROWS + 1):
+                # ``A_log`` in float32 at the even widths and in the element
+                # type at the odd ones: both ways a pack stores it.
+                a_log_dtype = mx.float32 if rows % 2 == 0 else dtype
                 wide, conv_state, conv_w, A_log, dt_bias, delta = _random_case(
-                    rows, dtype, 7919 * rows + (0 if dtype == mx.bfloat16 else 1), sweep_at
+                    rows, dtype, 7919 * rows + (0 if dtype == mx.bfloat16 else 1), sweep_at, a_log_dtype
                 )
                 sweep_at += rows * _HV * _HD
-                if rows == MIN_ROWS and context == COMPILED:
+                if rows <= MIN_ROWS + 1 and context == COMPILED:
                     why = decay_check(A_log, dt_bias)
                     if why is not None:
-                        return f"{why} ({dtype})"
+                        return f"{why} ({dtype}, A_log in {a_log_dtype})"
                 # The rows are sliced inside the function, as the layer slices
                 # its projection: the kernel reads column slices in place.
                 def chain(wide_in, conv_in, delta_in):
@@ -753,7 +765,7 @@ def _static_reason(module: Any) -> Optional[str]:
     dtype = module.conv1d.weight.dtype
     if dtype not in _SUPPORTED_DTYPES:
         return f"element type {dtype} is not served"
-    if module.A_log.dtype != mx.float32 or module.dt_bias.dtype != dtype or module.norm.weight.dtype != dtype:
+    if module.A_log.dtype not in (mx.float32, dtype) or module.dt_bias.dtype != dtype or module.norm.weight.dtype != dtype:
         return "the layer's gate or norm parameters are not in the proven element types"
     if tuple(module.A_log.shape) != (_HV,) or tuple(module.dt_bias.shape) != (_HV,):
         return "the layer's gate parameters are not one per value head"
