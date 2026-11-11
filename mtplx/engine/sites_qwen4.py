@@ -10,6 +10,7 @@ from __future__ import annotations
 import weakref
 from typing import Any
 
+from . import buffer_limits as _buffer_limits
 from . import runtime as _runtime
 from .site import ReplaySite, replay_allowed
 from .switches import set_now
@@ -113,6 +114,7 @@ def process_report() -> dict[str, Any]:
         # (a rollback, a diagnostic, an unmeasured lever) is said here.
         "switches_set": set_now(),
         "sites": {site.name: site.report() for site in list(_SITES)},
+        "buffer_rule": _buffer_limits.report(),
     }
     if _runtime.mode() == "0":
         # Off never loads the compiled module.
