@@ -16,6 +16,7 @@ exercises the whole site policy inside the real generation loop.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.utils
+import numpy as np
 
 import mtplx.generation as generation
 import mtplx.graphbank as graphbank
@@ -228,8 +230,6 @@ def install_sampled_chain(rt, monkeypatch, sampler: SamplerConfig = NATIVE):
     vocabulary. The relaxed-tie reader is the family's draft reader.
     """
 
-    import numpy as np
-
     from mtplx import qwen4_draft_device_chain as chain
 
     vocab = int(rt.model.language_model.args.vocab_size)
@@ -327,6 +327,47 @@ def generate(
         kwargs["token_callback"] = token_callback
     kwargs.update(extra)
     return generation.generate_mtpk(rt, list(ids if ids is not None else TEXT_IDS), **kwargs)
+
+
+class RoundTap:
+    """A hash of the verify logits and hidden of every round, in order,
+    whichever of the lane's entries served it: the four-row step, the step at
+    two or three rows, or the eager window."""
+
+    ENTRIES = ("forward_fixed_m4", "replay_fixed_m4_narrow", "forward_ar_capture")
+
+    def __init__(self, monkeypatch):
+        self.rounds: list[str] = []
+        self._inside = 0
+        for name in self.ENTRIES:
+            monkeypatch.setattr(graphbank.CompiledVerifyBank, name, self._tapped(name))
+
+    def _tapped(self, name: str):
+        real = getattr(graphbank.CompiledVerifyBank, name)
+        tap = self
+
+        def tapped(bank, *args, **kwargs):
+            tap._inside += 1
+            try:
+                out = real(bank, *args, **kwargs)
+            finally:
+                tap._inside -= 1
+            # (An entry that hands the round to another returns None, or is
+            # the outer of two calls: the round is hashed once.)
+            if out is not None and tap._inside == 0:
+                arrays = [leaf for leaf in out[:2] if isinstance(leaf, mx.array)]
+                mx.eval(*arrays)
+                digest = hashlib.blake2b(digest_size=12)
+                for array in arrays:
+                    digest.update(np.asarray(array.astype(mx.float32)).tobytes())
+                tap.rounds.append(digest.hexdigest())
+            return out
+
+        return tapped
+
+    def take(self) -> list[str]:
+        rounds, self.rounds = self.rounds, []
+        return rounds
 
 
 def bank_report(result) -> dict:

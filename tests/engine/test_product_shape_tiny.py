@@ -25,16 +25,15 @@ this pack.)
 
 from __future__ import annotations
 
-import hashlib
 import os
 import statistics
 
 import mlx.core as mx
-import numpy as np
 import pytest
 from e2e_tiny import (
     GREEDY,
     NATIVE,
+    RoundTap,
     bank_report,
     bind_runtime,
     build_pack,
@@ -101,47 +100,6 @@ def _lane(monkeypatch):
     demotions.reset()
 
 
-class _RoundTap:
-    """A hash of the verify logits and hidden of every round, in order,
-    whichever of the lane's entries served it: the four-row step, the step at
-    two or three rows, or the eager window."""
-
-    ENTRIES = ("forward_fixed_m4", "replay_fixed_m4_narrow", "forward_ar_capture")
-
-    def __init__(self, monkeypatch):
-        self.rounds: list[str] = []
-        self._inside = 0
-        for name in self.ENTRIES:
-            monkeypatch.setattr(graphbank.CompiledVerifyBank, name, self._tapped(name))
-
-    def _tapped(self, name: str):
-        real = getattr(graphbank.CompiledVerifyBank, name)
-        tap = self
-
-        def tapped(bank, *args, **kwargs):
-            tap._inside += 1
-            try:
-                out = real(bank, *args, **kwargs)
-            finally:
-                tap._inside -= 1
-            # (An entry that hands the round to another returns None, or is
-            # the outer of two calls: the round is hashed once.)
-            if out is not None and tap._inside == 0:
-                arrays = [leaf for leaf in out[:2] if isinstance(leaf, mx.array)]
-                mx.eval(*arrays)
-                digest = hashlib.blake2b(digest_size=12)
-                for array in arrays:
-                    digest.update(np.asarray(array.astype(mx.float32)).tobytes())
-                tap.rounds.append(digest.hexdigest())
-            return out
-
-        return tapped
-
-    def take(self) -> list[str]:
-        rounds, self.rounds = self.rounds, []
-        return rounds
-
-
 def _image_turn() -> dict:
     ids, table, delta = image_prompt()
     return dict(ids=ids, table=table, delta=delta)
@@ -191,7 +149,7 @@ def test_the_table_read_on_the_host_is_the_products_lane_and_its_rows_reach_the_
     answer, bit for bit. And a table of zeros gives another answer, so a round
     that read the wrong rows would show."""
 
-    tap = _RoundTap(monkeypatch)
+    tap = RoundTap(monkeypatch)
     request = dict(max_tokens=96)
     _rt, device = _serve(packs, "device", monkeypatch, engine=False, **request)
     device_rounds = tap.take()
@@ -212,7 +170,7 @@ def test_the_table_read_on_the_host_is_the_products_lane_and_its_rows_reach_the_
 def test_engine_on_gives_the_tokens_and_logits_of_engine_off_in_the_products_shape(
     packs, monkeypatch, turn, sampler
 ):
-    tap = _RoundTap(monkeypatch)
+    tap = RoundTap(monkeypatch)
     request = dict(max_tokens=96, sampler=sampler, **TURNS[turn]())
     _rt, off = _serve(packs, "host", monkeypatch, engine=False, **request)
     off_rounds = tap.take()
@@ -266,7 +224,7 @@ def test_a_rounds_own_draft_depth_on_the_products_lane_is_served_and_changes_not
     monkeypatch.setitem(graphbank._FIXED_M4_NARROW, "recurring", set())
     demotions.reset()
 
-    tap = _RoundTap(monkeypatch)
+    tap = RoundTap(monkeypatch)
     monkeypatch.setitem(graphbank._FIXED_M4_NARROW, "retired", "the test's reference")
     _rt, reference = _serve(packs, "host", monkeypatch, engine=False, **request)
     reference_rounds = tap.take()
@@ -307,7 +265,7 @@ def test_a_draft_depth_below_three_with_the_chain_runs_the_lanes_narrower_step(
     every round."""
 
     request = dict(max_tokens=128, speculative_depth=depth)
-    tap = _RoundTap(monkeypatch)
+    tap = RoundTap(monkeypatch)
     monkeypatch.setitem(graphbank._FIXED_M4_NARROW, "retired", "the test's reference")
     _rt, reference = _serve(packs, "host", monkeypatch, engine=False, **request)
     reference_rounds = tap.take()

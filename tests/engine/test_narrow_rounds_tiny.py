@@ -20,6 +20,7 @@ import pytest
 from e2e_tiny import (
     GREEDY,
     NATIVE,
+    RoundTap,
     bank_report,
     bind_runtime,
     build_pack,
@@ -27,7 +28,6 @@ from e2e_tiny import (
     native_report,
     real_engine_available,
 )
-from test_e2e_verify_site import _LogitTap
 
 import mtplx.graphbank as graphbank
 from mtplx import demotions, fast_sampling
@@ -129,7 +129,7 @@ REQUESTS = {
 @pytest.mark.parametrize("sampler", [NATIVE, GREEDY], ids=["native_sampler", "greedy"])
 @pytest.mark.parametrize("shape", sorted(REQUESTS))
 def test_narrow_rounds_are_served_and_change_nothing(pack, monkeypatch, shape, sampler, executor):
-    tap = _LogitTap(monkeypatch)
+    tap = RoundTap(monkeypatch)
     base = dict(sampler=sampler, max_tokens=160)
     reference, reference_rounds = _eager_reference(
         pack, monkeypatch, tap, **base, **REQUESTS[shape]()
@@ -190,7 +190,7 @@ def test_a_trace_that_raises_retires_the_narrow_rounds_and_the_request_goes_on(p
     """A width whose program cannot be traced: one line, one ledger entry, the
     round and every later narrow round on the eager forward, same output."""
 
-    tap = _LogitTap(monkeypatch)
+    tap = RoundTap(monkeypatch)
     request = dict(sampler=NATIVE, max_tokens=96, speculative_depth=3)
     reference, reference_rounds = _eager_reference(
         pack, monkeypatch, tap, **request, adaptive_policy=_Cycle()
