@@ -126,6 +126,13 @@ _FENCED_RETRY = 64  # ... and then one call in this many is taken again
 # go with what still holds a bank) and was refused at three. A recording costs
 # one round on the MLX path.
 _RECHECKS = 8
+# When that budget is spent without the shorter program being seen again, the
+# key rests: MLX serves its next ``_REST_CALLS`` calls unrecorded, then the
+# budget starts over, ``_RESTS`` times before the key is refused. Whatever
+# held a bank through eight rounds in a row is usually gone a few dozen
+# rounds later, and a refusal costs every later round of the key.
+_REST_CALLS = 64
+_RESTS = 3
 _TRUTHY = {"1", "true", "yes", "on"}
 
 # Fallback reason codes (ENGINE-CONTRACT.md section 4).
@@ -141,6 +148,7 @@ MIXED = "mixed"
 VERIFY_MEMORY = "verify_memory"
 REQUEST_START = "request_start"  # a recording or a check put off: the request's first rounds
 SEALING = "sealing"  # the call on which a confirmed recording became a program (MLX served it)
+RESTING = "resting"  # between two rounds of recordings that differed in length (see _REST_CALLS)
 # A FENCE (10 Nov, 06:25), not a design: a program recorded on a call whose
 # inputs are strided views (a request's first verify round: the K and V banks
 # arrive as views of the longer buffers the prefill left) replayed wrong on
@@ -494,7 +502,7 @@ class _Entry:
     __slots__ = (
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
-        "owned_bytes",
+        "owned_bytes", "rests", "rest_until",
     )
 
     def __init__(self, digest: str) -> None:
@@ -514,6 +522,8 @@ class _Entry:
         self.check_blocked = 0
         self.rechecks = 0
         self.owned_bytes = 0
+        self.rests = 0  # times the recheck budget was spent and started over
+        self.rest_until = 0  # the call count at which the key is recorded again
 
 
 class Ticket:
@@ -607,6 +617,7 @@ class ReplaySite:
             "stability_not_comparable": 0,
             "programs_rerecorded": 0,
             "rechecks": 0,
+            "rests": 0,
             "timed": 0,
             "check_timed": 0,
             "record_s": 0.0,
@@ -747,7 +758,7 @@ class ReplaySite:
         timing = self._timing(self._check_samples, delta("check_timed"), _CHECK_COLUMNS)
         if timing:
             report["check_timing_ms"] = timing
-        for name in ("stability_checked", "stability_not_comparable", "programs_rerecorded", "rechecks"):
+        for name in ("stability_checked", "stability_not_comparable", "programs_rerecorded", "rechecks", "rests"):
             value = delta(name)
             if value:
                 report[name] = value
@@ -995,6 +1006,9 @@ class ReplaySite:
             if quiet:
                 self._count(REQUEST_START)
                 return Ticket(self, entry, "fallback", REQUEST_START)
+            if entry.calls <= entry.rest_until:
+                self._count(RESTING)
+                return Ticket(self, entry, "fallback", RESTING)
             return self._begin_record(engine, key, entry, inputs)
         if state == "confirmed":
             if quiet:
@@ -1406,8 +1420,19 @@ class ReplaySite:
                                      f"({was} launches, then {now}: {extra}); the shorter "
                                      f"is kept and the next call is recorded again", limit=4)
                 return "shorter" if now < was else "longer"
+            if entry.rests < _RESTS:
+                entry.rests += 1
+                entry.rechecks = 0
+                entry.rest_until = entry.calls + _REST_CALLS
+                self.counters["rests"] += 1
+                self._say("rest", f"recordings of {entry.digest} still differ in length after "
+                                  f"{_RECHECKS} more ({was} launches, then {now}: {extra}); MLX "
+                                  f"serves its next {_REST_CALLS} calls, then it is recorded again",
+                          limit=4)
+                return "shorter" if now < was else "longer"
             difference = (
-                f"{was} launches against {now}, after {_RECHECKS} more recordings ({extra})"
+                f"{was} launches against {now}, after {_RECHECKS} more recordings "
+                f"{_RESTS + 1} times over ({extra})"
             )
         else:
             difference = compare_structure(first, ir)

@@ -191,11 +191,20 @@ def test_recordings_that_never_agree_in_length_refuse_the_program():
     engine = FakeEngine(_fn)
     engine.unstable_signature = True  # every recording is one launch longer
     driver = _Driver(_site(engine))
-    for step in range(14):
+    # Nine recordings that never agree, a rest of 64 calls, and again, three
+    # rests in all; the fourth spent budget refuses the key.
+    for step in range(1 + 10 + 3 * (64 + 9) + 3):
         driver.call("k", _inputs(step))
-    assert driver.kinds == ["fallback"] + ["record"] * 10 + ["fallback"] * 3
+    round_of_recordings = ["record"] * 9
+    assert driver.kinds == (
+        ["fallback"] + ["record"] * 10
+        + (["fallback"] * 64 + round_of_recordings) * 3
+        + ["fallback"] * 3
+    )
     report = driver.site.report()
-    assert report["programs_refused"] == {"signature_unstable": 1} and report["rechecks"] == 8
+    assert report["programs_refused"] == {"signature_unstable": 1}
+    assert report["rechecks"] == 32 and report["rests"] == 3
+    assert report["fallback"]["resting"] == 3 * 64
     assert report["native"] == 0 and engine.runs == 0  # nothing was ever sealed or replayed
     # The refusal names the kernels that make the difference, so the server
     # log alone says whether it was a bank copy or something else.
@@ -1083,3 +1092,22 @@ def test_a_steady_program_seen_again_after_several_longer_recordings_is_sealed()
     assert report["rechecks"] == 3 and report["programs_refused"] == {}
     assert report["programs_live"] == 1
     assert len(driver.site._entries[next(iter(driver.site._entries))].ir.steps) == 3
+
+
+def test_a_key_that_spent_its_rechecks_rests_and_is_sealed_when_the_steady_program_returns():
+    """Eight longer recordings in a row put the key to rest, not to death:
+    MLX serves 64 calls unrecorded, the next recording is the steady program
+    again, and the key goes live."""
+
+    engine = FakeEngine(_fn)
+    engine.launches_by_build = [3] + [5] * 9 + [3]
+    driver = _Driver(_site(engine))
+    for step in range(1 + 10 + 64 + 4):
+        driver.call("k", _inputs(step))
+    assert driver.kinds == (
+        ["fallback"] + ["record"] * 10 + ["fallback"] * 64 + ["record", "fallback", "verify", "native"]
+    )
+    report = driver.site.report()
+    assert report["rests"] == 1 and report["rechecks"] == 8
+    assert report["programs_refused"] == {} and report["programs_live"] == 1
+    assert report["fallback"]["resting"] == 64
