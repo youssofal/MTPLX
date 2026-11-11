@@ -2634,14 +2634,16 @@ _QSA_PREFILL_WIDE_ROWS = 2048
 
 
 def _qsa_prefill_wide_min_context() -> int:
-    """History crossover for forwards of 2,048 rows or more (0 = the general one).
+    """Sparse crossover for forwards of 2,048 rows or more (0 = the general one).
 
     The selector's fixed cost is paid per forward, so it amortizes sooner over
     a wide forward than over a warm turn's short suffix.  Flash-Next on an M5
     Max, 2026-09-18, 4,096-row chunks: the masked dense lane runs 1,132 tok/s
     at 16K of history, 817 at 20K and 695 at 28K, while the block-sparse lane
     holds 1,125 from 16K up.  Narrow forwards keep the 32,768 crossover their
-    own A/B chose.
+    own A/B chose.  A wide forward is past this crossover when its history is,
+    and also when the context it reaches is
+    (``_qsa_prefill_reaches_wide_crossover``).
     """
 
     try:
@@ -2655,6 +2657,28 @@ def _qsa_prefill_crossover(rows: int, general: int) -> int:
     if wide >= 2049 and int(rows) >= _QSA_PREFILL_WIDE_ROWS:
         return min(int(general), wide)
     return int(general)
+
+
+def _qsa_prefill_reaches_wide_crossover(rows: int, total_tokens: int) -> bool:
+    """A forward of 2,048 rows or more that ENDS at or past the wide crossover.
+
+    The history floors below read a forward's EARLIEST query, so that a narrow
+    restored suffix straddling a crossover does not pay the selector for rows
+    with little to skip.  A wide forward spreads the selector over all of its
+    rows, and the dense lane it would otherwise take scores every row against
+    every key: so a wide forward is past the crossover as soon as the context
+    it reaches is.  With the crossover at 4,096 that includes the forward that
+    opens a prompt (its rows under 2,052 tokens of context select every block,
+    which the selector and the sparse kernel both serve).  It can only admit a
+    forward the history floor would not, never refuse one.
+    """
+
+    wide = _qsa_prefill_wide_min_context()
+    return (
+        wide >= 2049
+        and int(rows) >= _QSA_PREFILL_WIDE_ROWS
+        and int(total_tokens) >= wide
+    )
 
 
 def _qsa_prefill_floor(rows: int) -> int:
@@ -2709,8 +2733,12 @@ def _qsa_large_prefill_enabled(rows: int, total_tokens: int) -> bool:
         # Gate on the earliest query in the chunk, not its final T.  A large
         # restored/SSD chunk may straddle the crossover; routing it by final T
         # would make its early rows pay the exact fixed-cost pathology this
-        # guard exists to avoid.
-        and int(total_tokens) - int(rows) >= _qsa_prefill_floor(rows)
+        # guard exists to avoid.  A wide forward is the exception, see the
+        # helper.
+        and (
+            int(total_tokens) - int(rows) >= _qsa_prefill_floor(rows)
+            or _qsa_prefill_reaches_wide_crossover(rows, total_tokens)
+        )
     ):
         return False
     # Capability/pipeline resolution is only useful for eligible prefill
@@ -2727,9 +2755,9 @@ def _qsa_large_prefill_enabled(rows: int, total_tokens: int) -> bool:
 def _qsa_prefill_flash_attention_enabled(rows: int, total_tokens: int) -> bool:
     """Whether compact block selections should bypass stock dense SDPA."""
 
-    return (
-        _qsa_large_prefill_enabled(rows, total_tokens)
-        and int(total_tokens) - int(rows) >= _qsa_prefill_flash_floor(rows)
+    return _qsa_large_prefill_enabled(rows, total_tokens) and (
+        int(total_tokens) - int(rows) >= _qsa_prefill_flash_floor(rows)
+        or _qsa_prefill_reaches_wide_crossover(rows, total_tokens)
     )
 
 

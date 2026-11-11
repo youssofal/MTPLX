@@ -57,6 +57,13 @@ def test_large_prefill_is_phase_gated_with_device_scoped_auto_default():
     # passes through _qsa_prefill_crossover, which may only LOWER it, and only
     # for forwards of 2,048 rows or more (MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT).
     assert "int(total_tokens) - int(rows) >= _qsa_prefill_floor(rows)" in route
+    # Since 2026-11-11 a forward of 2,048 rows or more is also past the
+    # crossover when the context it REACHES is: it can only admit.
+    assert "or _qsa_prefill_reaches_wide_crossover(rows, total_tokens)" in route
+    reaches = _source(_top_function("_qsa_prefill_reaches_wide_crossover"))
+    assert "wide >= 2049" in reaches
+    assert "int(rows) >= _QSA_PREFILL_WIDE_ROWS" in reaches
+    assert "int(total_tokens) >= wide" in reaches
     assert "_qsa_prefill_crossover(rows, _qsa_prefill_min_context())" in _source(
         _top_function("_qsa_prefill_floor")
     )
