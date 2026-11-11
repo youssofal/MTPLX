@@ -170,3 +170,27 @@ def test_a_request_with_no_compiled_lane_is_counted_too():
     assert rounds["rounds"] == 12 and rounds["native"] == 0 and rounds["mlx"] == 12
     assert rounds["mlx_reasons"] == {"copy_round": 2, "no_compiled_lane": 10}
     assert _native_rounds({"verify_calls": 0}) is None
+
+
+def test_a_round_given_back_under_load_is_not_a_difference_these_tests_see():
+    """The executor gives a round back when a state bank is still held at the
+    moment it looks (MLX's completed-buffer handler, late on a busy machine).
+    The end-to-end tests compare a request's counts exactly, so their report
+    counts such a round as the native round it would have been on a quiet
+    machine, keeps the count, and fails when there are more than a few."""
+
+    from types import SimpleNamespace
+
+    import e2e_tiny
+
+    def result(fallback: dict, native: int, calls: int):
+        site = {"fallback": fallback, "native": native, "calls": calls}
+        return SimpleNamespace(stats=SimpleNamespace(graphbank={"compiled_verify": {"native_engine": site}}))
+
+    quiet = e2e_tiny.native_report(result({"warming": 1}, 9, 10))
+    loaded = e2e_tiny.native_report(result({"warming": 1, "state_shared": 1}, 8, 10))
+    assert "given_back_under_load" not in quiet
+    assert loaded.pop("given_back_under_load") == 1
+    assert loaded == quiet
+    with pytest.raises(AssertionError, match="held state bank"):
+        e2e_tiny.native_report(result({"state_shared": e2e_tiny.LOAD_ROUNDS_ALLOWED + 1}, 6, 10))
