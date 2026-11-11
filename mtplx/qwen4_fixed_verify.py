@@ -523,6 +523,12 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     runtime._mtplx_launch_cuts = launch_cuts.prove_all()
 
+    # Launch cut gdn_rows: each GDN layer is bound only after its own weights
+    # give the six-launch chain's bits through the one launch.
+    from mtplx.kernels import gdn_rows_fused
+
+    runtime._mtplx_gdn_rows = gdn_rows_fused.install(inner)
+
     return {"installed": True, "linear_layers": len(linear), "rows": 4}
 
 

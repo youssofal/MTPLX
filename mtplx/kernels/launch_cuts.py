@@ -60,6 +60,9 @@ DEFAULT_ON = frozenset(
     {
         "decode_widths",
         "gdn_qkv_view",
+        "gdn_rows",
+        "hc_v3_pending",
+        "moe_one_row",
         "moe_shared",
         "qsa_epilogue",
         "qsa_idx_f32",
@@ -179,6 +182,7 @@ def report() -> dict[str, dict]:
 #: Modules that register a cut when imported.
 HOMES = (
     "mtplx.kernels.gdn_conv_norm",
+    "mtplx.kernels.gdn_rows_fused",
     "mtplx.kernels.qwen4_m4_rope",
     "mtplx.kernels.qsa_epilogue",
     "mtplx.kernels.qsa_indexer_prepare",
@@ -187,6 +191,7 @@ HOMES = (
     "mtplx.kernels.qsa_rows_attend",
     "mtplx.kernels.qsa_block_topk",
     "mtplx.kernels.hc_verify_read",
+    "mtplx.kernels.hyper_connection_v3",
     "mtplx.kernels.qsa_verify_select",
 )
 

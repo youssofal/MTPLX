@@ -782,6 +782,15 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         fused_in = getattr(self, "in_proj_fused", None)
         if fused_in is not None:
             qkv, z, b, a = fused_in(inputs)
+            if S > 1 and getattr(self, "_mtplx_gdn_rows", None):
+                # Launch cut gdn_rows (class A, proved on this layer's own
+                # weights at install): the conv, both gates, the recurrence,
+                # the norm and the output gate of these rows in one launch.
+                from mtplx.kernels import gdn_rows_fused
+
+                served = gdn_rows_fused.forward(self, inputs, qkv, z, a, b, mask, cache)
+                if served is not None:
+                    return served
             z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
         else:
             qkv = self.in_proj_qkv(inputs)
@@ -1195,6 +1204,41 @@ class GatedResidual(nn.Module):
             self._v3_pack = prepare_v3_pack(self)
         return True
 
+    def _v3_pending_read(self, hyper_input: mx.array, pending):
+        """The one-row read with the pending write inside it (launch cut
+        hc_v3_pending, class A), or None when the write runs first."""
+
+        from mtplx.kernels import hyper_connection_v3 as v3
+        from mtplx.kernels import launch_cuts
+
+        block_out, inject = pending
+        dtype = hyper_input.dtype
+        if hyper_input.size != self.hc_count * self.hidden_size or not _fused_hc_v3_enabled():
+            return None
+        if not launch_cuts.requested(v3.PENDING_CUT):
+            return None
+        if block_out.dtype != dtype or inject.dtype != dtype or self.hc_norm.weight.dtype != dtype:
+            # A block output of another element type promotes the stock write.
+            return None
+        if block_out.size != self.hidden_size or inject.size != self.hc_count:
+            return None
+        if not self._v3_read_applies(hyper_input) or not launch_cuts.serves(v3.PENDING_CUT):
+            return None
+        mixed, inject_out, written = v3.fused_hyper_read_v3_pending(
+            hyper_input.reshape(-1),
+            self.hc_norm.weight,
+            self._v3_pack,
+            block_out.reshape(-1),
+            inject.reshape(-1),
+        )
+        launch_cuts.engaged(v3.PENDING_CUT)
+        lead = hyper_input.shape[:-1]
+        return (
+            mixed.reshape(*lead, self.hidden_size),
+            written.reshape(hyper_input.shape),
+            inject_out.reshape(*lead, self.hc_count),
+        )
+
     def _verify_rows_read_context(self, hyper_input: mx.array, pending=None):
         # The verify-width read (mtplx.kernels.hc_verify_read) reproduces the
         # stock chain bit for bit in the contexts its probes proved on this
@@ -1288,6 +1332,9 @@ class GatedResidual(nn.Module):
             if fused is not None:
                 return fused
         if pending is not None:
+            served = self._v3_pending_read(hyper_input, pending)
+            if served is not None:
+                return served
             hyper_input = _hyper_residual_write(hyper_input, *pending)
         if self._v3_read_applies(hyper_input):
             from mtplx.kernels.hyper_connection_v3 import fused_hyper_read_v3
