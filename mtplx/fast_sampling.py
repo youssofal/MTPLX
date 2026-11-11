@@ -408,6 +408,8 @@ class _SerialCandidates(NamedTuple):
 def _device_serial_candidates(
     rows: mx.array,
     config: SamplerConfig,
+    *,
+    alongside: tuple[mx.array, ...] = (),
 ) -> _SerialCandidates:
     """Device half of ``_device_serial_support_arrays``: one read.
 
@@ -415,6 +417,8 @@ def _device_serial_candidates(
     the gathers are element-wise, ``argpartition`` sorts each row on its
     own, and ``logsumexp`` over the last axis reduces each row in its own
     threadgroup with a kernel chosen by the row length alone.
+
+    ``alongside`` are arrays of the caller's to evaluate in the same read.
     """
 
     vocab_size = int(rows.shape[-1])
@@ -436,10 +440,10 @@ def _device_serial_candidates(
     if 0.0 < float(config.top_p) < 1.0:
         log_total = mx.logsumexp(scaled, axis=-1, keepdims=True)
         cand_probs = mx.exp(cand_vals - log_total)
-        mx.eval(cand_idx, cand_vals, cand_probs)
+        mx.eval(cand_idx, cand_vals, cand_probs, *alongside)
         cand_prob_rows = np.asarray(cand_probs, dtype=np.float64)
     else:
-        mx.eval(cand_idx, cand_vals)
+        mx.eval(cand_idx, cand_vals, *alongside)
         cand_prob_rows = None
     return _SerialCandidates(
         scaled=scaled,
@@ -594,9 +598,13 @@ def _sorted_serial_support_arrays(
 # host half is the reference's own function.
 #
 # On by default. It is proven on this GPU before it serves (the kernel's own
-# probe, once a process) and its first read of each geometry is compared with
-# the reference read of the same logits; a difference turns it off for the
-# process and is counted. The launch-cut switch turns it off like any cut
+# probe, once a process: where the model is installed, ``prove_selected_read``,
+# or on the first read of a process that installed none) and its first read of
+# each geometry is compared with the reference read of the same logits; a
+# difference turns it off for the process and is counted. That comparison is
+# made inside the read: the reference's candidates are evaluated by the same
+# ``mx.eval``, so no read, the first of a geometry included, costs the host a
+# second trip to the device. The launch-cut switch turns it off like any cut
 # (``MTPLX_QWEN4_LAUNCH_CUTS=0`` or ``a,-topk_select``).
 
 _SELECTED_CUT = "topk_select"
@@ -619,6 +627,29 @@ def _selected_decline(reason: str) -> None:
     bucket = _SELECTED["declined"]
     bucket[reason] = bucket.get(reason, 0) + 1
     return None
+
+
+def _selected_switched_off() -> bool:
+    raw = os.environ.get("MTPLX_QWEN4_LAUNCH_CUTS")
+    return bool(raw) and any(
+        token.strip().lower() in _SELECTED_OFF_TOKENS for token in raw.split(",")
+    )
+
+
+def prove_selected_read() -> dict[str, Any]:
+    """Run the selection kernels' probe now, and report.
+
+    Called where a model is installed, so the first sampled read of the
+    process finds the verdict made and the kernels built. A read that arrives
+    with nothing installed still proves them on first use. Nothing is probed
+    or remembered while arrays are not made on the GPU.
+    """
+
+    from .kernels import launch_cuts
+
+    if not _selected_switched_off() and launch_cuts.on_gpu():
+        _selected_read_proven()
+    return selected_read_report()
 
 
 def _selected_read_proven() -> bool:
@@ -652,10 +683,7 @@ def selected_top_k(
     final arrays with its own reference passes ``check=False``.
     """
 
-    raw = os.environ.get("MTPLX_QWEN4_LAUNCH_CUTS")
-    if raw and any(token.strip().lower() in _SELECTED_OFF_TOKENS for token in raw.split(",")):
-        return None
-    if _SELECTED["verdict"]:
+    if _selected_switched_off() or _SELECTED["verdict"]:
         return None
     from .kernels import topk_select
 
@@ -705,11 +733,21 @@ def _selected_serial_support_arrays(
     if top_p_active:
         log_total = mx.logsumexp(scaled, axis=-1, keepdims=True)
         top_probs = mx.exp(top_vals - log_total)
-        mx.eval(top_idx, top_vals, top_probs, reach)
-        prob_rows = np.asarray(top_probs, dtype=np.float64)
+        wanted = (top_idx, top_vals, top_probs, reach)
     else:
-        mx.eval(top_idx, top_vals, reach)
-        prob_rows = None
+        top_probs = None
+        wanted = (top_idx, top_vals, reach)
+    geometry = (vocab_size, k, int(logits.size) // vocab_size, str(logits.dtype), top_p_active)
+    reference = None
+    if geometry in _SELECTED["checked"]:
+        mx.eval(*wanted)
+    else:
+        # First read of a geometry: the reference's candidates come back in
+        # this same device read, so the proof costs no read of its own.
+        reference = _device_serial_candidates(
+            logits.reshape(-1, vocab_size).astype(mx.float32), config, alongside=wanted
+        )
+    prob_rows = None if top_probs is None else np.asarray(top_probs, dtype=np.float64)
     value_rows = np.asarray(top_vals, dtype=np.float32)
     if not np.isfinite(value_rows).all() or (
         prob_rows is not None and not np.isfinite(prob_rows).all()
@@ -727,9 +765,8 @@ def _selected_serial_support_arrays(
         m=k,
     )
     token_rows, prob_rows = _serial_support_from_candidates(candidates, config)
-    geometry = (vocab_size, k, int(token_rows.shape[0]), str(logits.dtype), top_p_active)
-    if geometry not in _SELECTED["checked"]:
-        want_tokens, want_probs, _ = _sorted_serial_support_arrays(logits, config)
+    if reference is not None:
+        want_tokens, want_probs = _serial_support_from_candidates(reference, config)
         if not (
             np.array_equal(want_tokens, token_rows)
             and want_probs.tobytes() == prob_rows.tobytes()
