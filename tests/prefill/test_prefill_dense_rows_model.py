@@ -33,6 +33,9 @@ ENV_MIN = "MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE_MIN_MB"
 def _counters(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
     monkeypatch.delenv(ENV_MIN, raising=False)
+    # Unset means "by this Mac's memory": pin the answer to off, so the
+    # unsliced runs below are unsliced on a small Mac too.
+    monkeypatch.setattr(pdr, "memory_left", lambda: pdr.AUTO_MEMORY_LEFT_BYTES)
     monkeypatch.setattr(pdr, "_STATS", {"calls": 0, "slices": 0})
 
 
