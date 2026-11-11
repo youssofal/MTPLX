@@ -187,12 +187,14 @@ HOMES = (
     "mtplx.kernels.qsa_epilogue",
     "mtplx.kernels.qsa_indexer_prepare",
     "mtplx.kernels.moe_shared",
+    "mtplx.kernels.moe_rows",
     "mtplx.kernels.qsa_pooled_row",
     "mtplx.kernels.qsa_rows_attend",
     "mtplx.kernels.qsa_block_topk",
     "mtplx.kernels.hc_verify_read",
     "mtplx.kernels.hyper_connection_v3",
     "mtplx.kernels.qsa_verify_select",
+    "mtplx.kernels.topk_select",
 )
 
 
