@@ -4863,11 +4863,11 @@ class QSAIndexer(nn.Module):
         pooled_backing = cache.pooled
         large_prefill = not decode and _qsa_large_prefill_enabled(S, T)
         if large_prefill and self._prefill_selector_supported(q, pooled):
-            from mtplx.kernels.qsa_indexer_prefill import (
-                qsa_indexer_prefill_blocks_metal,
-            )
+            # The selector behind its first-use proof (the simd selector
+            # against the network one, once per process).
+            from mtplx.kernels import qsa_indexer_prefill_proof
 
-            block_ids, block_valid, _ = qsa_indexer_prefill_blocks_metal(
+            block_ids, block_valid, _ = qsa_indexer_prefill_proof.blocks_metal(
                 q,
                 pooled,
                 pos_start=pos_start,
