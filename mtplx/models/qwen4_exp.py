@@ -775,7 +775,10 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
     ) -> mx.array:
-        from mlx_lm.models.gated_delta import gated_delta_update
+        # mlx-lm's recurrence, served at prefill width by the 32-column
+        # kernel where it applies (mtplx.kernels.gdn_recurrence_wide, class C
+        # against the stock kernel: float32 sums in another order).
+        from mtplx.kernels.gdn_recurrence_wide import gated_delta_update
 
         B, S, _ = inputs.shape
 
@@ -2239,6 +2242,57 @@ def _prefill_dense_row_slices_apply(q: mx.array, k: mx.array, mask) -> bool:
     from mtplx.kernels import prefill_dense_rows
 
     return prefill_dense_rows.applies(q, k, mask)
+
+
+_PREFILL_DENSE_F32_SLICE_ROWS = 512
+
+
+def _prefill_dense_float32_applies(q: mx.array, mask) -> bool:
+    """``MTPLX_QWEN4_PREFILL_DENSE_F32=1``: a measuring instrument.
+
+    The dense prefill lane computes its scores and probabilities in the cache
+    dtype (bf16: 8 bits of mantissa on every score).  With this switch a dense
+    prefill forward computes them in float32 instead, 512 query rows at a
+    time, and rounds only the result.  A run with the sparse lanes held off
+    (``MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT=0`` and a prompt under the general
+    crossover) is then the exactness yardstick for both lanes: the logits
+    either lane should be compared WITH, where comparing the lanes with each
+    other only says that one of them moved.  Slow and memory-hungry by
+    design; nothing reads it unless the switch is set.
+    """
+
+    if not os.environ.get("MTPLX_QWEN4_PREFILL_DENSE_F32"):
+        return False
+    if current_attention_phase() != "prefill" or in_compiled_step_body():
+        return False
+    return (
+        mask is not None
+        and q.ndim == 4
+        and int(q.shape[2]) >= 32
+        and q.dtype in (mx.bfloat16, mx.float16)
+    )
+
+
+def _prefill_dense_float32(q, k, v, *, scale, mask):
+    """Dense masked attention with float32 arithmetic, in the input dtype."""
+
+    keys = k.astype(mx.float32)
+    values = v.astype(mx.float32)
+    rows = int(q.shape[2])
+    pieces = []
+    for start in range(0, rows, _PREFILL_DENSE_F32_SLICE_ROWS):
+        stop = min(rows, start + _PREFILL_DENSE_F32_SLICE_ROWS)
+        piece = mx.fast.scaled_dot_product_attention(
+            q[:, :, start:stop].astype(mx.float32),
+            keys,
+            values,
+            scale=scale,
+            mask=mask[..., start:stop, :],
+        ).astype(q.dtype)
+        # One slice's score plane alive at a time.
+        mx.eval(piece)
+        pieces.append(piece)
+    return pieces[0] if len(pieces) == 1 else mx.concatenate(pieces, axis=2)
 
 
 def _prefill_dense_slice(q, k, v, *, scale, mask):
@@ -5445,7 +5499,12 @@ class Attention(nn.Module):
         else:
             mask = None
 
-        if _prefill_dense_row_slices_apply(q, k, mask):
+        if _prefill_dense_float32_applies(q, mask):
+            # Diagnostic only, never a product setting: the dense lane with
+            # float32 scores and probabilities, the yardstick both prefill
+            # lanes are measured against (MTPLX_QWEN4_PREFILL_DENSE_F32).
+            parts = [_prefill_dense_float32(q, k, v, scale=self.scale, mask=mask)]
+        elif _prefill_dense_row_slices_apply(q, k, mask):
             # Wide prefill below the sparse crossover, a slice of query rows
             # at a time so the score plane is one slice tall (bit-identical to
             # the single call; mtplx.kernels.prefill_dense_rows, off unless
@@ -5899,14 +5958,28 @@ class _SidecarGather:
         miss = [int(r) for r in uniq if int(r) not in hot]
         if miss:
             miss_np = np.asarray(miss, dtype=np.int64)
-            if self._pool is not None:
-                self._warm(miss_np)
+            # Rows a prefetch already asked for are in memory or on their way.
+            # The others are asked for together now (the kernel reads them in
+            # parallel and the indexing below waits only for what is still in
+            # flight); where the maps cannot be advised the pread pool reads
+            # them first, as before.
+            pending = getattr(self, "_warm_pending", None)
+            unasked = [r for r in miss if r not in pending] if pending else miss
+            if unasked and not self._advise_rows(unasked) and self._pool is not None:
+                self._warm(
+                    miss_np
+                    if len(unasked) == len(miss)
+                    else np.asarray(unasked, dtype=np.int64)
+                )
             fetched = {
                 name: np.ascontiguousarray(self._maps[name][0][miss_np])
                 for name in names
             }
             for i, r in enumerate(miss):
                 hot[r] = tuple(fetched[name][i] for name in names)
+            pending = getattr(self, "_warm_pending", None)
+            if pending:
+                pending.difference_update(miss)
         self.hot_hits += len(uniq) - len(miss)
         self.hot_misses += len(miss)
         rows = []
@@ -5921,35 +5994,115 @@ class _SidecarGather:
             for j, name in enumerate(names)
         }
 
-    def prefetch_rows_np(self, flat) -> int:
-        """Pull rows into the hot-row cache ahead of the gather that needs them.
+    def _advise_plan(self):
+        """Per map: its memory map, the array's first byte inside it and the
+        row size.  ``None`` when a map is not a plain two-dimensional memory
+        map (then the pread pool reads ahead instead)."""
+        plan = getattr(self, "_advise_plan_cache", False)
+        if plan is not False:
+            return plan
+        import mmap as _mmap
 
-        Owner-thread only, like every other touch of the cache.  The decode
-        loop calls this while the GPU is busy with the draft steps, for the
-        verify window tokens it already knows; the verify's own gather then
-        finds the rows hot.  Bytes are never produced here, so the gather's
-        result cannot differ: it reads the same cache entries or, on a miss,
-        the same maps.  Returns the rows that had to be read (0 when the hot
-        cache is off or the request is too large for it).
+        import numpy as np
+
+        plan = []
+        try:
+            for mm, _tag in self._maps.values():
+                handle = getattr(mm, "_mmap", None)
+                if handle is None or not isinstance(mm, np.memmap) or mm.ndim != 2:
+                    plan = None
+                    break
+                plan.append(
+                    (
+                        handle,
+                        int(mm.offset) % _mmap.ALLOCATIONGRANULARITY,
+                        int(mm.strides[0]),
+                    )
+                )
+        except (AttributeError, TypeError, ValueError):
+            plan = None
+        self._advise_plan_cache = plan or None
+        return self._advise_plan_cache
+
+    def _advise_rows(self, rows) -> bool:
+        """Ask the kernel to read these rows' pages now, and do not wait.
+
+        ``madvise(MADV_WILLNEED)`` on each row's bytes: the kernel issues the
+        reads together and the call returns at once.  Measured on the M5 Max
+        on 11 Nov on this table (162 cold pages, the rows of one verify
+        window): 0.48 ms to ask and 0.09 ms to touch them a millisecond later,
+        against 1.4 ms through the pread pool (most of it the pool's own
+        hand-offs) and 6.1 ms faulting them one by one.  Returns False where
+        the maps cannot be advised; the caller then uses the pool.
+        """
+        plan = self._advise_plan()
+        if not plan:
+            return False
+        import mmap as _mmap
+
+        page = _mmap.PAGESIZE
+        will_need = getattr(_mmap, "MADV_WILLNEED", None)
+        if will_need is None:
+            self._advise_plan_cache = None
+            return False
+        try:
+            for handle, first, row_bytes in plan:
+                advise = handle.madvise
+                for row in rows:
+                    start = first + int(row) * row_bytes
+                    begin = start - start % page
+                    advise(will_need, begin, start + row_bytes - begin)
+        except (OSError, ValueError):
+            self._advise_plan_cache = None
+            return False
+        return True
+
+    def prefetch_rows_np(self, flat) -> int:
+        """Start reading rows from the SSD ahead of the gather that needs them.
+
+        The decode loop calls this for the verify window tokens it already
+        knows, one more token each call.  It must not wait and must not hand
+        work to threads one row at a time: the draft steps' GPU work is over
+        in under a tenth of a millisecond of waiting, so everything done here
+        is host time in every round (11 Nov, real pack: 2.1 ms of a 30 ms
+        round went to four calls that each read their rows through the pread
+        pool before returning; the pool's hand-offs, not the SSD, were most of
+        it).  The rows not held and not asked for yet are advised to the
+        kernel and the call returns; the verify's own gather then finds their
+        pages in memory and fills the hot-row cache in one pass.  Bytes are
+        never produced here, so the gather's result cannot differ: it reads
+        the same maps.  Returns the rows whose read was started (0 when the
+        hot cache is off, the request is too large for it, or nothing new was
+        asked for).
         """
         import numpy as np
 
         flat = np.asarray(flat, dtype=np.int64).reshape(-1)
         if not self._hot_cap_rows or not 0 < flat.size <= self._HOT_PATH_MAX_ROWS:
             return 0
-        misses_before = self.hot_misses
-        hits_before = self.hot_hits
-        # The same map tuple `gather_np` asks for: a cached row is a tuple in
-        # that order, so the two callers must never disagree about it.
-        names = ("weight",) if self.bits == 0 else ("weight", "scales", "biases")
-        self._rows_matrices(flat, names)
-        fetched = self.hot_misses - misses_before
-        # The verify's gather is the receipt reader; keep its hit/miss ledger
-        # a statement about gathers, and count prefetch work on its own.
-        self.hot_misses = misses_before
-        self.hot_hits = hits_before
-        self.prefetched_rows = getattr(self, "prefetched_rows", 0) + fetched
-        return fetched
+        hot = self._hot
+        # Owner-thread state, like the cache: rows whose read was started and
+        # that no gather has collected yet, so a growing window prefix is not
+        # asked for once per call.
+        pending = getattr(self, "_warm_pending", None)
+        if pending is None:
+            pending = self._warm_pending = set()
+        fresh = [
+            row
+            for row in dict.fromkeys(flat.tolist())
+            if row not in hot and row not in pending
+        ]
+        if not fresh:
+            return 0
+        if not self._advise_rows(fresh):
+            if self._pool is None:
+                return 0  # nothing can read ahead without holding this thread
+            self._submit_warm(np.asarray(fresh, dtype=np.int64), counted=False)
+        if len(pending) + len(fresh) > self._HOT_PATH_MAX_ROWS:
+            pending.clear()  # rows asked for and never gathered (a cut round)
+        pending.update(fresh)
+        self.prefetched_rows = getattr(self, "prefetched_rows", 0) + len(fresh)
+        return len(fresh)
 
     def gather_raw_np(self, flat) -> tuple[mx.array, mx.array, mx.array]:
         """Gather the exact packed q4 row payload without dequantizing it."""
@@ -6985,6 +7138,8 @@ class Qwen4ExpTextModel(nn.Module):
         """
         from mlx_lm.models.gated_delta import gated_delta_update
 
+        from mtplx.kernels import gdn_commit
+
         _expert_count_harvest(cache)
         keep_tokens = int(keep_tokens)
         verified_tokens = int(verified_tokens)
@@ -7053,6 +7208,19 @@ class Qwen4ExpTextModel(nn.Module):
                     (qkv.shape[0], gdn.conv_kernel_size - 1, qkv.shape[2]),
                     dtype=qkv.dtype,
                 )
+            # Launch cut gdn_commit (class A, proven per layer at install):
+            # the kept rows' gates, the recurrence and the conv window in one
+            # launch instead of the six below. The native commit records and
+            # replays whichever of the two forms this layer runs.
+            replayed = (
+                None
+                if gdn.training
+                else gdn_commit.replay(
+                    gdn, qkv, k, v, a, b, conv_pre, pre[1], keep_tokens
+                )
+            )
+            if replayed is not None:
+                return replayed
             _, new_state = gated_delta_update(
                 q[:, :keep_tokens],
                 k[:, :keep_tokens],

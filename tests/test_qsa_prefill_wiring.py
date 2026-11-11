@@ -197,3 +197,41 @@ def test_all_prefill_knobs_are_registered_for_validated_operator_overrides():
         "MTPLX_QSA_PREFILL_COMPILE_ROWS",
     ):
         assert f'"{key}"' in profiles
+
+
+def test_the_float32_dense_yardstick_is_a_switch_nobody_reads_unset(monkeypatch):
+    """MTPLX_QWEN4_PREFILL_DENSE_F32: a measuring instrument for the exactness
+    gate (dense prefill attention with float32 scores), off unless set."""
+
+    import mlx.core as mx
+    import numpy as np
+
+    from mtplx.attention_context import attention_phase
+    from mtplx.models import qwen4_exp
+
+    mx.random.seed(5)
+    rows, total = 40, 600
+    q = (mx.random.normal((1, 4, rows, 16)) * 3.0).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, total, 16)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, total, 16)).astype(mx.bfloat16)
+    mask = (mx.arange(total)[None, :] <= (total - rows + mx.arange(rows))[:, None])[None, None]
+    monkeypatch.delenv("MTPLX_QWEN4_PREFILL_DENSE_F32", raising=False)
+    with attention_phase("prefill"):
+        assert not qwen4_exp._prefill_dense_float32_applies(q, mask)
+        monkeypatch.setenv("MTPLX_QWEN4_PREFILL_DENSE_F32", "1")
+        assert qwen4_exp._prefill_dense_float32_applies(q, mask)
+        assert not qwen4_exp._prefill_dense_float32_applies(q, None)
+        assert not qwen4_exp._prefill_dense_float32_applies(q[:, :, :8], mask[..., :8, :])
+    assert not qwen4_exp._prefill_dense_float32_applies(q, mask)  # not a prefill forward
+    monkeypatch.setattr(qwen4_exp, "_PREFILL_DENSE_F32_SLICE_ROWS", 16)
+    got = qwen4_exp._prefill_dense_float32(q, k, v, scale=0.25, mask=mask)
+    assert got.dtype == mx.bfloat16 and tuple(got.shape) == (1, 4, rows, 16)
+    qn, kn, vn = (np.array(a[0].astype(mx.float32), dtype=np.float64) for a in (q, k, v))
+    mn = np.array(mask[0, 0])
+    worst = 0.0
+    for head in range(4):
+        scores = np.where(mn, (qn[head] @ kn[head // 2].T) * 0.25, -np.inf)
+        p = np.exp(scores - scores.max(-1, keepdims=True))
+        ref = (p / p.sum(-1, keepdims=True)) @ vn[head // 2]
+        worst = max(worst, float(np.abs(np.array(got[0, head].astype(mx.float32)) - ref).max()))
+    assert worst <= 2e-2  # bf16 rounding of the result only

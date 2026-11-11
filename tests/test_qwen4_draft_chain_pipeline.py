@@ -42,6 +42,8 @@ class HotSidecar(FakeSidecar):
     _warm = _bind_method("_SidecarGather", "_warm")
     _submit_warm = _bind_method("_SidecarGather", "_submit_warm")
     prefetch_rows_np = _bind_method("_SidecarGather", "prefetch_rows_np")
+    _advise_plan = _bind_method("_SidecarGather", "_advise_plan")
+    _advise_rows = _bind_method("_SidecarGather", "_advise_rows")
 
 
 @pytest.fixture
@@ -53,7 +55,7 @@ def sidecar(tmp_path):
         sc.close()
 
 
-def test_a_prefetched_gather_returns_the_same_bytes_and_reads_nothing(sidecar, tmp_path):
+def test_a_prefetched_gather_returns_the_same_bytes_and_prefetch_never_waits(sidecar, tmp_path):
     rng = np.random.default_rng(7)
     flat = rng.integers(0, 50_000, size=64, dtype=np.int64)
     cold = HotSidecar(tmp_path / "cold") if (tmp_path / "cold").mkdir() is None else None
@@ -62,19 +64,99 @@ def test_a_prefetched_gather_returns_the_same_bytes_and_reads_nothing(sidecar, t
     finally:
         cold.close()
 
+    # A prefetch asks the kernel for the rows and returns: it fills no cache
+    # entry, hands nothing to the pread pool and waits for nothing (the draft
+    # loop calls it on the generation thread while the round is running).
+    advised = []
+    real_advise = sidecar._advise_rows
+
+    def spy(rows):
+        advised.extend(int(r) for r in rows)
+        return real_advise(rows)
+
+    sidecar._advise_rows = spy
+    sidecar._submit_warm = lambda *a, **k: pytest.fail("the pread pool was used")
+    sidecar._warm = lambda *a, **k: pytest.fail("the gather waited on the pread pool")
     fetched = sidecar.prefetch_rows_np(flat[:16])
     assert fetched == len(np.unique(flat[:16]))
     fetched += sidecar.prefetch_rows_np(flat[:32])
     fetched += sidecar.prefetch_rows_np(flat)
     assert fetched == len(np.unique(flat))
+    # A growing prefix asks for each row once, not once per call.
+    assert sorted(advised) == sorted(set(int(r) for r in flat))
+    assert sidecar.prefetch_rows_np(flat) == 0
     # The ledger stays a statement about gathers, not about prefetches.
     assert (sidecar.hot_hits, sidecar.hot_misses) == (0, 0)
+    assert not sidecar._hot
     assert sidecar.prefetched_rows == fetched
 
     got = sidecar._rows_matrices(flat, NAMES)
-    assert sidecar.hot_misses == 0 and sidecar.hot_hits == len(np.unique(flat))
+    # The gather collects the rows itself, asks for none of them again, and
+    # nothing stays marked as in flight.
+    assert sorted(advised) == sorted(set(int(r) for r in flat))
+    assert sidecar.hot_misses == len(np.unique(flat)) and sidecar.hot_hits == 0
+    assert not sidecar._warm_pending
+    again = sidecar._rows_matrices(flat, NAMES)
+    assert sidecar.hot_hits == len(np.unique(flat))
     for name in NAMES:
         assert got[name].dtype == want[name].dtype
+        assert np.array_equal(got[name], want[name])
+        assert np.array_equal(again[name], want[name])
+
+
+def test_a_gather_nobody_prefetched_asks_for_its_rows_together(sidecar, tmp_path):
+    rng = np.random.default_rng(11)
+    flat = rng.integers(0, 50_000, size=48, dtype=np.int64)
+    (tmp_path / "cold").mkdir()
+    cold = HotSidecar(tmp_path / "cold")
+    try:
+        want = cold._rows_matrices(flat, NAMES)
+    finally:
+        cold.close()
+    advised = []
+    real_advise = sidecar._advise_rows
+
+    def spy(rows):
+        advised.extend(int(r) for r in rows)
+        return real_advise(rows)
+
+    sidecar._advise_rows = spy
+    sidecar._warm = lambda *a, **k: pytest.fail("the gather waited on the pread pool")
+    got = sidecar._rows_matrices(flat, NAMES)
+    assert sorted(advised) == sorted(set(int(r) for r in flat))
+    for name in NAMES:
+        assert np.array_equal(got[name], want[name])
+
+
+def test_where_the_maps_cannot_be_advised_the_pread_pool_reads_ahead(sidecar, tmp_path):
+    rng = np.random.default_rng(13)
+    flat = rng.integers(0, 50_000, size=32, dtype=np.int64)
+    (tmp_path / "cold").mkdir()
+    cold = HotSidecar(tmp_path / "cold")
+    try:
+        want = cold._rows_matrices(flat, NAMES)
+    finally:
+        cold.close()
+    sidecar._advise_plan_cache = None  # what a map that is not a plain memory map leaves
+    submitted = []
+    real_submit = sidecar._submit_warm
+
+    def spy(rows, **kwargs):
+        futures = real_submit(rows, **kwargs)
+        submitted.append((np.asarray(rows).copy(), futures))
+        return futures
+
+    sidecar._submit_warm = spy
+    assert sidecar.prefetch_rows_np(flat[:16]) == len(np.unique(flat[:16]))
+    assert sidecar.prefetch_rows_np(flat) == len(np.unique(flat)) - len(np.unique(flat[:16]))
+    assert sorted(int(r) for rows, _ in submitted for r in rows) == sorted(set(int(r) for r in flat))
+    assert not sidecar._hot
+    for _rows, futures in submitted:
+        for future in futures:
+            future.result()
+    got = sidecar._rows_matrices(flat, NAMES)
+    assert not sidecar._warm_pending
+    for name in NAMES:
         assert np.array_equal(got[name], want[name])
 
 
