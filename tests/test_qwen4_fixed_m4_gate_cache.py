@@ -67,20 +67,31 @@ def test_nothing_cached_means_no_second_read(monkeypatch) -> None:
     assert "released" not in announced[0]
 
 
-def test_shallow_depth_does_not_promote_or_evict(monkeypatch):
-    def unexpected(*args, **kwargs):
-        raise AssertionError("a depth with no compiled forward must not enter memory admission")
+def test_shallow_depth_enters_memory_admission_like_depth_three(monkeypatch):
+    """Draft depths 1 and 2 have a compiled forward now (their two- and
+    three-row verify rounds replay the lane's step), so they are admitted by
+    the same memory gate as depth 3."""
 
-    monkeypatch.setattr(gen, "_qwen4_fixed_m4_lane_fits", unexpected)
-    for depth in (1, 2):
+    asked = []
+
+    def fits(*args, **kwargs):
+        asked.append(kwargs.get("prompt_tokens"))
+        return True
+
+    monkeypatch.setattr(gen, "_qwen4_fixed_m4_lane_fits", fits)
+    monkeypatch.setattr(
+        gen.FixedM4CapacityPlan, "for_request", classmethod(lambda cls, *a, **k: None)
+    )
+    for depth in (1, 2, 3):
         receipt = {}
-        assert not gen._qwen4_fixed_m4_compiled_verify_requested(
+        assert gen._qwen4_fixed_m4_compiled_verify_requested(
             SimpleNamespace(qwen4_fixed_m4_compiled_verify=True),
             verify_strategy="batched", compiled_mode="on", max_tokens=10000,
             cached_tokens=0, prompt_tokens=128000, speculative_depth=depth,
             receipt=receipt,
         )
-        assert receipt["reason"] == "depth_below_compiled_window"
+        assert receipt["reason"] == "admitted" and receipt["requested_depth"] == depth
+    assert asked == [128000, 128000, 128000]
 
 
 def test_idle_bank_yields_but_logical_eviction_is_not_proof_of_freed_memory(monkeypatch):

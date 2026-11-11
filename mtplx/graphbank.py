@@ -105,11 +105,52 @@ def retire_fixed_m4_copy_windows(reason: str) -> None:
         pass
 
 
+# Process-wide state of the verify rounds of two and three rows on the same
+# lane (a round whose draft chain stopped early, or a draft depth below 3): the
+# widths whose program traced cleanly in this process and, after a trace
+# failure, the one-line reason those rounds run the eager forward for the rest
+# of the process. The four-row lane is not touched by it.
+_FIXED_M4_NARROW: dict[str, Any] = {"proven": set(), "retired": None}
+_FIXED_M4_NARROW_WIDTHS = (2, 3)
+# A width's first rounds of a request stay eager: a program is traced for a
+# width the request keeps coming back to, never for the one short round that
+# ends an answer at its token limit.
+_FIXED_M4_NARROW_EAGER_ROUNDS = 2
+
+
+def fixed_m4_narrow_retired_reason() -> str | None:
+    """Why two- and three-row verify rounds are retired for this process, or None."""
+
+    return _FIXED_M4_NARROW["retired"]
+
+
+def retire_fixed_m4_narrow(reason: str) -> None:
+    """Retire them for the process: one printed line, one ledger entry."""
+
+    first = _FIXED_M4_NARROW["retired"] is None
+    text = " ".join(str(reason).split())[:400]
+    if first:
+        _FIXED_M4_NARROW["retired"] = text
+    _note_demotion("fixed_m4_narrow_retired", _FIXED_M4_NARROW["retired"])
+    if not first:
+        return
+    try:
+        print(
+            "[mtplx] Flash-Next compiled verify rounds of two and three rows could "
+            f"not be traced on this GPU ({text}). Those rounds run the eager "
+            "forward for the rest of this process; output is unchanged.",
+            flush=True,
+        )
+    except Exception:
+        pass
+
+
 # Demotion ledger reasons for the per-round sites: constants, so the verify
 # path formats nothing (mtplx/demotions.py cost contract).
 _FIXED_M4_OTHER_WIDTH_REASON = (
-    "verify width other than 4 has no compiled route: an adaptive stop, the "
-    "last round before max_tokens, or a draft depth of 4 or 5"
+    "this verify width ran the eager forward: one row or five and more have no "
+    "compiled route, and a width of two or three is compiled from its third "
+    "round of a request"
 )
 _FIXED_M4_RETIRED_ROUND_REASON = (
     "the compiled verifier was retired for this process after a dispatch "
@@ -2932,6 +2973,9 @@ class CompiledVerifyBank:
         # The last four-row step's own support read: (its logits, the read's
         # arrays, the plan it was made under), or None.
         self._step_read: tuple | None = None
+        # Verify rounds of two and three rows this request has asked for, by
+        # width (``replay_fixed_m4_narrow``).
+        self._narrow_seen: dict[int, int] = {}
         # Whether the native executor served this bank's last verify call
         # (``dispatch_committed_state``).
         self._native_last = False
@@ -3576,7 +3620,14 @@ class CompiledVerifyBank:
         if width == 4:
             return dispatch["fn"], dispatch["host"]
         route_key = int(all(entry.fixed_rows_gather for entry in dispatch["qsa_entries"]))
-        key = self._verify_key(width, dispatch["hidden_variant"], route_key)
+        # A verify round of fewer rows reads its own support as the four-row
+        # step does; a copy window (wider) has no read to make.
+        key = self._verify_key(
+            width,
+            dispatch["hidden_variant"],
+            route_key,
+            dispatch.get("read_plan") if width < 4 else None,
+        )
         fn = self._verify_program(key, width, dispatch["hidden_variant"])
         return fn, self._program_hosts.get(key)
 
@@ -3635,7 +3686,7 @@ class CompiledVerifyBank:
         # fixed_m4_host_s (copy windows: fixed_m4_copy_window_host_s) so a
         # slow round can be read, not guessed.
         host_split = self.stats.setdefault(
-            "fixed_m4_host_s" if width == 4 else "fixed_m4_copy_window_host_s",
+            "fixed_m4_host_s" if width <= 4 else "fixed_m4_copy_window_host_s",
             {"aux": 0.0, "input_eval": 0.0, "replay": 0.0, "encode": 0.0},
         )
         clock = time.perf_counter
@@ -3705,12 +3756,12 @@ class CompiledVerifyBank:
         logits, hidden = outputs[:2]
         captures_flat = outputs[2:capture_end]
         state_out = outputs[capture_end:state_end]
-        # What the step read of its own logits (a four-row step installed
-        # with a read plan; nothing otherwise): kept for the round's read,
-        # which asks with these very logits (``step_read_distributions``).
+        # What the step read of its own logits (a verify round's step
+        # installed with a read plan; nothing otherwise): kept for the round's
+        # read, which asks with these very logits (``step_read_distributions``).
         self._step_read = (
             (logits, tuple(outputs[state_end:]), dispatch.get("read_plan"))
-            if len(outputs) > state_end and width == 4
+            if len(outputs) > state_end and width <= 4
             else None
         )
 
@@ -3868,9 +3919,9 @@ class CompiledVerifyBank:
             key,
             int(dispatch["capacity"]),
             len(dispatch["rope_args"]),
-            # The four-row step's own support read is more launches and more
+            # A verify round's own support read is more launches and more
             # outputs: another program.
-            dispatch.get("read_plan") if width == 4 else None,
+            dispatch.get("read_plan") if width <= 4 else None,
         )
         # The start of an answer: its first text is not out yet, and a short
         # answer must never pay for a recording.
@@ -4044,6 +4095,134 @@ class CompiledVerifyBank:
             cache,
             hidden_variant=hidden_variant,
         )
+
+    # -- verify rounds of two and three rows on the installed bank ---------------
+    #
+    # A round verifies the primary and the drafts it kept: four rows at draft
+    # depth 3. A round that kept fewer (a depth chosen for the round, a draft
+    # chain stopped early, a draft depth of 1 or 2) verifies two or three rows,
+    # and the four-row replay was this lane's only compiled verify forward: such
+    # a round built the eager graph of the whole model, off the native executor.
+    # Here the same verify step replays at the round's width, with the same
+    # inputs, captures, in-place state and support read, on the compiled MLX
+    # path and (keyed by width) on the native executor. One row keeps the
+    # eager forward: it takes the plain-decode routes, not a verify window's.
+
+    def fixed_m4_narrow_refusal(self, width: int) -> str | None:
+        """Why a verify round of ``width`` rows would run eager now, or None."""
+
+        dispatch = self._fixed_m4_dispatch
+        if dispatch is None:
+            return "not_installed"
+        if int(width) not in _FIXED_M4_NARROW_WIDTHS:
+            return "width_has_no_program"
+        if _FIXED_M4_LANE["retired"] is not None:
+            return "lane_retired"
+        if _FIXED_M4_NARROW["retired"] is not None:
+            return "narrow_rounds_retired"
+        from .models.qwen4_exp import verify_route_max_rows
+
+        if int(width) > verify_route_max_rows():
+            return "width_past_verify_routes"
+        return None
+
+    def replay_fixed_m4_narrow(
+        self,
+        input_ids,
+        *,
+        host_input_ids,
+        completion_tokens,
+        committed_count: int,
+        cache,
+        hidden_variant: str | None = None,
+    ):
+        """Replay a verify round of two or three rows: ``(logits, hidden)``, or None.
+
+        None means the caller runs its eager forward over an untouched cache;
+        the reason is counted in ``fixed_m4_narrow["eager"]``. Otherwise the
+        round ran like a four-row round: the captures the family commit reads
+        are on the cache entries and the state was written in place.
+
+        A width's first rounds of a request stay eager
+        (``_FIXED_M4_NARROW_EAGER_ROUNDS``), so the one short round that ends
+        an answer at its token limit never pays for a trace.
+        """
+
+        width = _decode_length(input_ids)
+        receipt = self.stats.setdefault(
+            "fixed_m4_narrow", {"compiled": {}, "traces": {}, "eager": {}}
+        )
+        refusal = self.fixed_m4_narrow_refusal(width)
+        if refusal is None:
+            seen = self._narrow_seen.get(width, 0) + 1
+            self._narrow_seen[width] = seen
+            if seen <= _FIXED_M4_NARROW_EAGER_ROUNDS:
+                refusal = "width_new_to_request"
+        traces_before = int(self.stats.get("traces", 0))
+        result = None
+        if refusal is None and not _FIXED_M4_LANE["proven"]:
+            # No four-row round has run in this process (a draft depth below
+            # 3): this round is the lane's first dispatch, under its guard.
+            self.stats["calls"] += 1
+            result = self._prove_fixed_m4_dispatch(
+                input_ids,
+                host_input_ids,
+                completion_tokens,
+                committed_count,
+                cache,
+                hidden_variant=hidden_variant,
+            )
+            if _FIXED_M4_LANE["proven"]:
+                _FIXED_M4_NARROW["proven"].add(width)
+            else:
+                # The guard retired the lane and ran this round eager itself.
+                receipt["eager"]["lane_retired"] = receipt["eager"].get("lane_retired", 0) + 1
+                return result[0], result[1]
+        elif refusal is None and width not in _FIXED_M4_NARROW["proven"]:
+            refusal = self._prove_fixed_m4_narrow(
+                input_ids, host_input_ids, completion_tokens, committed_count, cache
+            )
+        if refusal is not None:
+            receipt["eager"][refusal] = receipt["eager"].get(refusal, 0) + 1
+            return None
+        if result is None:
+            self.stats["calls"] += 1
+            result = self._forward_installed_fixed_m4(
+                input_ids, host_input_ids, completion_tokens, committed_count, cache
+            )
+        key = str(width)
+        receipt["compiled"][key] = receipt["compiled"].get(key, 0) + 1
+        traced = int(self.stats.get("traces", 0)) - traces_before
+        if traced:
+            receipt["traces"][key] = receipt["traces"].get(key, 0) + traced
+        return result[0], result[1]
+
+    def _prove_fixed_m4_narrow(
+        self, input_ids, host_input_ids, completion_tokens, committed_count, cache
+    ) -> str | None:
+        """First round of a width in this process: trace it, or retire the widths.
+
+        The same guard as a copy window's (``_prove_fixed_m4_copy_window``):
+        the width's program is traced alone, nothing evaluated and nothing
+        rebound, and the replay that follows donates as every round does. A
+        trace that raises retires two- and three-row rounds for the process,
+        with one printed line and a ledger entry, and this round runs the
+        eager forward on the state it found. Every kernel of the step already
+        runs at this width in that eager forward, so a failure after the
+        trace is the failure a proven four-row round would raise.
+        """
+
+        width = _decode_length(input_ids)
+        self.reserve_fixed_m4_window(cache, committed_count=committed_count)
+        try:
+            self._trace_fixed_m4_copy_window(
+                input_ids, host_input_ids, completion_tokens, committed_count
+            )
+        except Exception as exc:  # noqa: BLE001 - retired, printed and counted; the round runs eager
+            retire_fixed_m4_narrow(f"{type(exc).__name__}: {exc}")
+            return "narrow_rounds_retired"
+        _FIXED_M4_NARROW["proven"].add(width)
+        return None
 
     # -- copy windows on the installed bank (MTPLX_FIXED_M4_COPY_WINDOWS=1) -----
     #
@@ -5465,6 +5644,14 @@ class CompiledVerifyBank:
             data["fixed_m4_copy_windows"] = {
                 **{key: dict(value) for key, value in copy_windows.items()},
                 "retired": _FIXED_M4_COPY_WINDOWS["retired"],
+            }
+        narrow = self.stats.get("fixed_m4_narrow")
+        if isinstance(narrow, dict):
+            # Verify rounds of two and three rows: replays and traces by
+            # width, and the ones that ran eager, by why.
+            data["fixed_m4_narrow"] = {
+                **{key: dict(value) for key, value in narrow.items()},
+                "retired": _FIXED_M4_NARROW["retired"],
             }
         dispatch = self._fixed_m4_dispatch
         if dispatch is not None:

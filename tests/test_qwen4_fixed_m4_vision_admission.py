@@ -110,9 +110,15 @@ def test_a_text_request_takes_the_text_trace_and_says_so():
     assert demotions.snapshot()["total"] == 0
 
 
-def test_an_image_request_is_admitted_with_its_delta():
+@pytest.mark.parametrize("depth", [3, 2, 1])
+def test_an_image_request_is_admitted_with_its_delta(depth):
+    """At every draft depth: depths 1 and 2 verify two and three rows, which
+    the lane replays at their width."""
+
     ids = _prompt(64, image_end=40)
-    admitted, rope_delta, receipt = _admit(_rt(), ids, _splice(ids, delta=-990))
+    admitted, rope_delta, receipt = _admit(
+        _rt(), ids, _splice(ids, delta=-990), speculative_depth=depth
+    )
     assert admitted is True and rope_delta == -990
     assert receipt["positions"] == "vision_delta"
     assert receipt["rope_delta"] == -990
@@ -289,7 +295,6 @@ def test_a_family_without_the_lane_records_nothing():
         ({"compiled_mode": "off"}, "compiled_verify_off"),
         ({"max_tokens": 0}, "no_decode_budget"),
         ({"compiled_mode": "parity"}, "compiled_verify_parity_mode"),
-        ({"speculative_depth": 2}, "depth_below_compiled_window"),
     ],
 )
 def test_the_record_is_filled_on_every_path(overrides, reason):

@@ -52,12 +52,18 @@ KINDS: dict[str, str] = {
         "chunk did not fit under the memory line for that request."
     ),
     "fixed_m4_lane_skipped": (
-        "A Flash-Next request ran without the compiled verifier (memory gate, "
-        "operator ceiling, or a draft depth below 3)."
+        "A Flash-Next request ran without the compiled verifier (memory gate "
+        "or operator ceiling)."
     ),
     "fixed_m4_uncompiled_round": (
-        "A Flash-Next verify round ran eager because its width has no compiled "
-        "route (only verify width 4, draft depth 3, is compiled)."
+        "A Flash-Next verify round ran eager because of its width (one row and "
+        "five or more have no compiled route; two and three rows are compiled "
+        "from a width's third round of a request)."
+    ),
+    "fixed_m4_narrow_retired": (
+        "Flash-Next compiled verify rounds of two and three rows could not be "
+        "traced on this GPU and were retired to the eager forward for the life "
+        "of the process."
     ),
     "fixed_m4_dispatch_retired": (
         "The Flash-Next compiled verifier failed to dispatch on this GPU and "
