@@ -321,6 +321,27 @@ def test_a_first_turn_asked_again_after_a_restart_restores_as_before(tmp_path):
     assert stats.get("prefix_restores_at_exact_point", 0) == 0
 
 
+def test_an_image_between_the_edge_and_the_match_keeps_the_edge(tmp_path):
+    """An image conversation on SSD (keyed ids): when the stretch between the
+    block edge and the exact match holds image rows, a checkpoint there may
+    sit inside the image, where a restore is cut back to the image's start
+    and this row holds no state. The block edge restores as it always did."""
+
+    from mtplx.vision.splice import _BANK_KEY_FLAG
+
+    text = [10 + (7 * i) % 100 for i in range(8200)]
+    image = [_BANK_KEY_FLAG | (0xABC00 + i) for i in range(100)]
+    stored = text + image + [10 + (3 * i) % 100 for i in range(200)]
+    query = stored[:8350] + [7, 7, 7] + [11] * 60
+    hit, stats = _ssd_lookup(
+        tmp_path, stored, (4096, 8192, 8250, len(stored) - 64), query
+    )
+    assert hit is not None and hit.restore_kind == "block_prefix"
+    assert hit.matched_tokens == 8192
+    assert hit.record.cache_snapshot_prefix_len == 8192
+    assert stats.get("prefix_restores_at_exact_point", 0) == 0
+
+
 def test_the_switch_turns_the_exact_point_off_too(tmp_path, monkeypatch):
     """MTPLX_SYSTEM_PROMPT_CHECKPOINT=0 is the whole rollback: the SSD lane
     restores at the block edge even where a newer checkpoint lies above it."""
