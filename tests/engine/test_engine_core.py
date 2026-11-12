@@ -1287,6 +1287,156 @@ def test_a_state_leaf_that_arrives_in_a_shorter_buffer_is_served():
     assert engine.counters()["grown"] == grown_before + 1
 
 
+def test_a_large_leaf_written_in_place_is_served_from_a_buffer_without_slack_once_relaxed():
+    """A state bank larger than the copy limit, written in place (a verify
+    step's new rows), recorded in a buffer with room to spare (MLX's
+    allocator hands out what its cache holds): handed the same bank in a
+    buffer of its own size (a restore, or MLX's path after a round it
+    served), the run is declined, input_buffer_small, and no copy can
+    repair it. A run on a marked copy that leaves the room past the array
+    untouched relaxes the program: the same bank in its own size is then
+    served, bit for bit with MLX, and the run writes in place.
+
+    (16 KiB of room: MLX writes an array in place only when its buffer is at
+    most 16 KiB longer than the array, so that is the room a bank it writes
+    in place can have.)
+
+    The night-4 real-pack rows: 98 of 154 rounds of a cold 130K prompt and 80
+    of 81 of its follow-up turn left the engine this way (banks of 128 MiB)."""
+
+    rows, width = 4608, 1024  # 9 MiB of float16: past the 8 MiB copy limit
+    engine = _engine()
+
+    def fn(state, row, at):
+        state = mx.slice_update(state, row, at, axes=(0,))
+        return [state, state.sum(axis=0)]
+
+    def spared(seed):
+        plain = _rand(seed, (rows, width), mx.float16)
+        mx.eval(plain)
+        return engine.clone_layout(plain, min_length=plain.nbytes + 16384)
+
+    def make(seed):
+        return [spared(seed), _rand(seed + 50, (2, width), mx.float16), mx.array(17 + seed % 5)]
+
+    program, _trace, ir = record(engine, fn, make, name="large_leaf_in_place")
+    assert program.clobbered_inputs == [0], program.clobbered_inputs
+    assert ir.output_alias.get(0) == 0, ir.output_alias
+    written = next(buf for buf in ir.buffers if buf.role == "input" and buf.index == 0)
+    nbytes = rows * width * 2
+    assert written.nbytes >= nbytes + 16384, written.nbytes
+
+    def exact(seed):
+        mx.clear_cache()  # a fresh allocation: exactly the array's own pages
+        leaf = _rand(seed, (rows, width), mx.float16) + 0
+        mx.eval(leaf)
+        assert engine.describe([leaf])[0].buffer_length < written.nbytes
+        return leaf
+
+    def expected_for(seed):
+        reference = [exact(seed), _rand(seed + 50, (2, width), mx.float16), mx.array(17 + seed % 5)]
+        mx.eval(*reference)
+        out = fn(*reference)
+        del reference
+        mx.eval(*out)
+        return [bits(x) for x in out]
+
+    # Before: a bank in its own size is declined, and nothing is touched.
+    leaf = exact(61)
+    before = bits(leaf)
+    inputs = [leaf, _rand(111, (2, width), mx.float16), mx.array(18)]
+    mx.eval(*inputs)
+    outputs, reason = engine.try_run(program, inputs, extra_refs=1)
+    assert outputs is None and reason == "input_buffer_small", reason
+    assert "input 0" in engine.last_short_detail(), engine.last_short_detail()
+    assert bits(leaf) == before
+    del inputs, leaf
+
+    # One run on a copy with room to spare, its room marked: untouched.
+    probe = make(62)
+    mx.eval(*probe)
+    # (For a moment after an evaluation MLX's command buffer still holds what
+    # it touched; a tail is marked only on data nobody else holds.)
+    engine.settle(probe)
+    marked = engine.mark_tail(probe[0], seed=1234)
+    assert marked >= 16384, marked
+    outputs, reason = engine.try_run(program, probe, extra_refs=0)
+    assert reason == "", reason
+    assert engine.tail_intact(probe[0], 1234, marked)
+    del outputs, probe
+    assert engine.relax_input(program, 0)
+    position = ir.buffers.index(written)
+    assert program.native.required[position] == nbytes, program.native.required[position]
+
+    # After: served from its own size, in place, the same bits as MLX.
+    for seed in (63, 64):
+        expected = expected_for(seed)
+        leaf = exact(seed)
+        address = engine.describe([leaf])[0].ptr
+        inputs = [leaf, _rand(seed + 50, (2, width), mx.float16), mx.array(17 + seed % 5)]
+        mx.eval(*inputs)
+        del leaf
+        grown_before = engine.counters()["grown"]
+        outputs, reason = engine.try_run(program, inputs, extra_refs=0)
+        del inputs
+        assert reason == "", reason
+        assert [bits(x) for x in outputs] == expected
+        assert engine.counters()["grown"] == grown_before  # no copy
+        assert engine.describe([outputs[0]])[0].ptr == address  # written in place
+        del outputs
+    mx.clear_cache()
+
+
+def test_a_run_that_writes_past_its_array_is_not_relaxed():
+    """A program that uses an input's whole buffer as working memory writes
+    the room past the array: its mark is gone, and the program keeps the
+    recorded length."""
+
+    def fn(state, row):
+        doubled = state * 2.0  # MLX writes this into the state's own buffer
+        return [mx.concatenate([doubled[:, 1:], row], axis=1), doubled.sum(axis=0)]
+
+    shape = (36, 64)
+    engine = _engine()
+
+    def spared(seed):
+        plain = _rand(seed, shape)
+        mx.eval(plain)
+        return engine.clone_layout(plain, min_length=plain.nbytes + 3072)
+
+    make = lambda s: [spared(s), _rand(s + 50, (shape[0], 1))]
+    program, _trace, ir = record(engine, fn, make, name="tail_written")
+    assert program.clobbered_inputs == [0], program.clobbered_inputs
+    probe = make(71)
+    mx.eval(*probe)
+    engine.settle(probe)
+    marked = engine.mark_tail(probe[0], seed=99)
+    assert marked > 0
+    outputs, reason = engine.try_run(program, probe, extra_refs=0)
+    assert reason == "", reason
+    intact = engine.tail_intact(probe[0], 99, marked)
+    del outputs, probe
+    written = next(buf for buf in ir.buffers if buf.role == "input" and buf.index == 0)
+    if intact:
+        # This MLX wrote the working copy within the array: relaxing is right.
+        assert engine.relax_input(program, 0)
+    else:
+        assert program.native.required[ir.buffers.index(written)] == written.nbytes
+
+
+def test_a_tail_shared_with_another_array_is_never_marked():
+    """The room past a view is its parent's data: never written."""
+
+    engine = _engine()
+    parent = _rand(5, (64, 64))
+    mx.eval(parent)
+    view = parent[:4, :]
+    mx.eval(view)
+    before = bits(parent)
+    assert engine.mark_tail(view, seed=7) == 0
+    assert bits(parent) == before
+
+
 # ------------------------------------------------------------- run as script
 
 
