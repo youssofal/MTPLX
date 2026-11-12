@@ -1747,20 +1747,32 @@ class SessionBank:
             )
         )
         entry_nbytes = int(nbytes_override if nbytes_override is not None else computed_nbytes)
+        # The budget an entry must fit to stay in RAM: its session's cap, and
+        # never more than the whole bank's. An explicit
+        # MTPLX_SESSION_BANK_MAX_BYTES below the per-session cap (2 GiB
+        # against the 8 GiB RAM-tier default in #690) left the bank the
+        # tighter one, and an entry over it was stored whole, its SSD write
+        # queued, and evicted at once by _evict_if_needed: the conversation's
+        # next turn re-read everything (67 to 106 s on an M1 Max). Such an
+        # entry sheds boundary records to fit the bank whatever
+        # MTPLX_SESSION_BANK_SHED_BOUNDARIES says (whole, it cannot stay);
+        # otherwise that gate decides, as before.
+        shed_budget = min(int(self.per_session_max_bytes), int(self.max_bytes))
+        bank_is_tighter = int(self.max_bytes) < int(self.per_session_max_bytes)
         if (
-            self.shed_gdn_boundaries_to_fit
+            (self.shed_gdn_boundaries_to_fit or bank_is_tighter)
             and nbytes_override is None
             and normalized_boundaries
-            and entry_nbytes > self.per_session_max_bytes
+            and entry_nbytes > shed_budget
         ):
             kept, shed_nbytes, shed = self._shed_boundaries_to_fit(
-                normalized_boundaries, entry_nbytes
+                normalized_boundaries, entry_nbytes, budget=shed_budget
             )
             # Only apply a shed that actually rescues the entry. When the BASE
             # snapshot alone is over budget, dropping records changes nothing
             # about the outcome, so leave the entry exactly as it was and let
-            # the unchanged refusal below report the real size.
-            if shed and shed_nbytes <= self.per_session_max_bytes:
+            # the unchanged checks below handle it.
+            if shed and shed_nbytes <= shed_budget:
                 normalized_boundaries, entry_nbytes = kept, shed_nbytes
                 self.boundary_shed_puts += 1
                 self.boundary_shed_records += shed
@@ -1771,7 +1783,7 @@ class SessionBank:
                         "prefix_len": len(tokens),
                         "token_hash": token_prefix_hash(tokens),
                         "nbytes": int(entry_nbytes),
-                        "budget": int(self.per_session_max_bytes),
+                        "budget": int(shed_budget),
                         "boundaries_shed": int(shed),
                         "boundaries_kept": len(normalized_boundaries),
                     }
@@ -4008,8 +4020,10 @@ class SessionBank:
         self,
         boundaries: list[tuple[int, CacheSnapshot, Any]],
         entry_nbytes: int,
+        budget: int | None = None,
     ) -> tuple[list[tuple[int, CacheSnapshot, Any]], int, int]:
-        """Drop boundary records until the entry fits its per-session budget.
+        """Drop boundary records until the entry fits ``budget`` (by default
+        its per-session budget).
 
         Returns ``(kept, nbytes, shed_count)``. ``kept`` keeps the input's
         ascending-position ordering, so callers see the same shape they passed.
@@ -4030,7 +4044,7 @@ class SessionBank:
         exceeds the budget is still refused by the caller, unchanged.
         """
 
-        budget = int(self.per_session_max_bytes)
+        budget = int(self.per_session_max_bytes if budget is None else budget)
         sizes = [
             _snapshot_nbytes(record[1]) + _tree_nbytes(record[2])
             for record in boundaries
