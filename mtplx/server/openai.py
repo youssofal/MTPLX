@@ -1464,6 +1464,30 @@ def _served_module_quantization(
     return bits, group_size, str(entry.get("mode") or "affine")
 
 
+def _quantization_text(layout: tuple[int, int, str] | None) -> str:
+    if layout is None:
+        return "unquantized"
+    bits, group_size, mode = layout
+    return f"Q{bits}/g{group_size}" + ("" if mode == "affine" else f" {mode}")
+
+
+def _frspec_head_decline(args: argparse.Namespace) -> str:
+    """Why the FR-Spec draft head cannot be built from this pack's head; "" when it can."""
+    from mtplx.frspec_draft import NATIVE_HEAD_LAYOUTS, native_head_layout_supported
+
+    config = _served_model_config(args)
+    if config is None:
+        return "the pack's config.json is not readable"
+    text = config.get("text_config")
+    if isinstance(text, Mapping) and text.get("tie_word_embeddings"):
+        return "the pack ties its head to the embedding"
+    layout = _served_module_quantization(config, "language_model.lm_head")
+    if layout is not None and native_head_layout_supported(*layout):
+        return ""
+    served = ", ".join(sorted(_quantization_text(item) for item in NATIVE_HEAD_LAYOUTS))
+    return f"lm_head is {_quantization_text(layout)}; the pruned head is built from {served} heads"
+
+
 def _served_model_lm_head_serves_frspec(args: argparse.Namespace) -> bool:
     """FR-Spec pack predicate.
 
@@ -1474,16 +1498,7 @@ def _served_model_lm_head_serves_frspec(args: argparse.Namespace) -> bool:
     those heads. Catalog receipt 2026-09-02: Optimized-Speed ships lm_head
     Q8/g64, Bare-Speed ships Q4/g64; both are in the set.
     """
-    from mtplx.frspec_draft import native_head_layout_supported
-
-    config = _served_model_config(args)
-    if config is None:
-        return False
-    text = config.get("text_config")
-    if isinstance(text, Mapping) and text.get("tie_word_embeddings"):
-        return False
-    layout = _served_module_quantization(config, "language_model.lm_head")
-    return layout is not None and native_head_layout_supported(*layout)
+    return not _frspec_head_decline(args)
 
 
 def _qwen4_stage3_module_contract(routed_group: int, shared_bits: int) -> tuple:
@@ -1509,8 +1524,15 @@ def _qwen4_stage3_module_contract(routed_group: int, shared_bits: int) -> tuple:
 _QWEN4_STAGE3_MODULE_CONTRACT = _qwen4_stage3_module_contract(32, 8)
 
 
-def _served_model_pack_is_stage3_geometry(args: argparse.Namespace) -> bool:
-    """Stage-3 pack predicate over config.json's per-module quantization.
+_QWEN4_STAGE3_SERVES = (
+    "the expert lane serves routed experts at Q4/g32 or Q4/g64 with the router "
+    "at Q8/g64 and the shared expert and its gate at Q8/g64 or Q4/g64, one "
+    "packing in every layer"
+)
+
+
+def _qwen4_stage3_decline(args: argparse.Namespace) -> str:
+    """Why the stage-3 expert lane cannot serve this pack; "" when it can.
 
     Every MoE layer must carry one packing the expert lane serves: Optimized
     Speed's (routed Q4/g32, shared Q8/g64) or Bare Speed's (routed Q4/g64,
@@ -1520,31 +1542,81 @@ def _served_model_pack_is_stage3_geometry(args: argparse.Namespace) -> bool:
 
     config = _served_model_config(args)
     if config is None:
-        return False
+        return "the pack's config.json is not readable"
     text = config.get("text_config")
     layers = text.get("num_hidden_layers") if isinstance(text, Mapping) else None
     if not isinstance(layers, int) or layers <= 0:
-        return False
+        return "the pack's config.json gives no layer count"
     routed = _served_module_quantization(
         config, "language_model.model.layers.0.mlp.switch_mlp.gate_proj"
     )
     shared = _served_module_quantization(
         config, "language_model.model.layers.0.mlp.shared_expert.gate_proj"
     )
-    if routed is None or shared is None:
-        return False
-    packing = ExpertPacking(int(routed[1]), int(shared[0]))
-    if not supported(packing):
-        return False
-    contract = _qwen4_stage3_module_contract(packing.routed_group, packing.shared_bits)
-    return all(
-        _served_module_quantization(
-            config, f"language_model.model.layers.{index}.{module}"
+    if routed is None or shared is None or not supported(
+        ExpertPacking(int(routed[1]), int(shared[0]))
+    ):
+        return (
+            f"layer 0 has routed experts at {_quantization_text(routed)} and the "
+            f"shared expert at {_quantization_text(shared)}; {_QWEN4_STAGE3_SERVES}"
         )
-        == expected
-        for index in range(layers)
-        for module, expected in contract
-    )
+    contract = _qwen4_stage3_module_contract(int(routed[1]), int(shared[0]))
+    for index in range(layers):
+        for module, expected in contract:
+            layout = _served_module_quantization(
+                config, f"language_model.model.layers.{index}.{module}"
+            )
+            if layout != expected:
+                return (
+                    f"layer {index} {module} is {_quantization_text(layout)}, "
+                    f"not {_quantization_text(expected)}; {_QWEN4_STAGE3_SERVES}"
+                )
+    return ""
+
+
+def _served_model_pack_is_stage3_geometry(args: argparse.Namespace) -> bool:
+    """Stage-3 pack predicate over config.json's per-module quantization."""
+    return not _qwen4_stage3_decline(args)
+
+
+def _qwen4_pack_lane_notes(
+    args: argparse.Namespace, overrides: Mapping[str, str]
+) -> list[str]:
+    """Startup lines naming a Flash-Next lane this pack does not get, and why.
+
+    The expert lane (stage 3 and the launch cuts built on it) and the FR-Spec
+    draft head (with the sampled draft chain and the K20 pre-scatter) are
+    stamped per pack from config.json; a pack outside their contracts boots
+    without them, and before these lines the log said nothing (the launch cuts
+    still announced themselves on). Nothing is printed for a lane the operator
+    set, for a pack that gets both, or outside the fixed-M4 Flash-Next lane.
+    """
+    if not _served_model_type_is_qwen4_exp(args) or not _served_model_is_qwen4_fixed_m4(args):
+        return []
+    notes = []
+    if (
+        os.environ.get("MTPLX_QWEN4_M4_STAGE3") is None
+        and "MTPLX_QWEN4_M4_STAGE3" not in overrides
+        and _qwen4_port_opt_in(overrides, "MTPLX_FUSED_GATE_UP")
+    ):
+        reason = _qwen4_stage3_decline(args)
+        if reason:
+            notes.append(
+                "[mtplx] expert lane off for this pack (stage 3, and the launch cuts "
+                f"moe_shared, moe_one_row, moe_draft_row and the wider rows with it): {reason}"
+            )
+    if (
+        bool(getattr(args, "load_mtp", True))
+        and os.environ.get("MTPLX_FRSPEC_DRAFT") is None
+        and "MTPLX_FRSPEC_DRAFT" not in overrides
+    ):
+        reason = _frspec_head_decline(args)
+        if reason:
+            notes.append(
+                "[mtplx] FR-Spec draft head off for this pack (every draft step reads "
+                f"the whole head; the sampled draft chain and the K20 pre-scatter are off with it): {reason}"
+            )
+    return notes
 
 
 def _assert_fast_path_env() -> dict[str, dict[str, Any]]:
@@ -3560,6 +3632,8 @@ class ServerState:
                 args,
                 self.model_runtime_env_overrides,
             )
+            for note in _qwen4_pack_lane_notes(args, runtime_env_overrides):
+                _startup_line(note)
             clear_cache_every = getattr(args, "clear_cache_every", None)
             if clear_cache_every is not None:
                 if clear_cache_every < 0:
