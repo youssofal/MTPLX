@@ -12959,7 +12959,7 @@ def test_chat_stream_hermes_suppresses_tool_call_preamble(monkeypatch, with_visi
             image_pad_token_id=999999, image_digests=[123], pad_counts=[1], total_rows=1,
         )
         monkeypatch.setattr(openai, "_vision_extract_and_flatten", lambda messages: (messages, [object()]))
-        monkeypatch.setattr(openai, "_materialize_vision_splice", lambda state, images, ids: (ids + [999999], splice))
+        monkeypatch.setattr(openai, "_materialize_vision_splice", lambda state, images, ids, **_kwargs: (ids + [999999], splice))
     commits = []
     def capture_final(*_args, **kwargs):
         commits.append(kwargs)
