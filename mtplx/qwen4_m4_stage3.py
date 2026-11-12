@@ -15,6 +15,7 @@ from .kernels.qwen4_m4_routed_down import (
 )
 from .kernels.qwen4_m4_routed_glu import bind as bind_routed_glu
 from .kernels import qwen4_m4_route as _route_kernel
+from .kernels import expert_packing as _packing
 from .models.qwen4_exp import (
     DecoderLayer,
     SparseMoeBlock,
@@ -653,72 +654,45 @@ def _fused_gu_contract(owner: Any) -> tuple[Any, ...]:
     )
 
 
-_ROUTER_CONTRACT = (
-    8,
-    64,
-    "affine",
-    mx.uint32,
-    mx.bfloat16,
-    mx.bfloat16,
-    (512, 640),
-    (512, 40),
-    (512, 40),
-)
-_SHARED_GATE_CONTRACT = (
-    8,
-    64,
-    "affine",
-    mx.uint32,
-    mx.bfloat16,
-    mx.bfloat16,
-    (1, 640),
-    (1, 40),
-    (1, 40),
-)
-_ROUTED_GU_CONTRACT = (
-    4,
-    32,
-    "affine",
-    mx.uint32,
-    mx.bfloat16,
-    mx.bfloat16,
-    (512, 1280, 320),
-    (512, 1280, 80),
-    (512, 1280, 80),
-)
-_SHARED_GU_CONTRACT = (
-    8,
-    64,
-    "affine",
-    mx.uint32,
-    mx.bfloat16,
-    mx.bfloat16,
-    (1280, 640),
-    (1280, 40),
-    (1280, 40),
-)
-_ROUTED_DOWN_CONTRACT = (
-    4,
-    32,
-    "affine",
-    mx.uint32,
-    mx.bfloat16,
-    mx.bfloat16,
-    (512, 2560, 80),
-    (512, 2560, 20),
-    (512, 2560, 20),
-)
-_SHARED_DOWN_CONTRACT = (
-    8,
-    64,
-    "affine",
-    mx.uint32,
-    mx.bfloat16,
-    mx.bfloat16,
-    (2560, 160),
-    (2560, 10),
-    (2560, 10),
-)
+def _contract(bits: int, group_size: int, weight_shape, groups_shape) -> tuple[Any, ...]:
+    return (
+        int(bits),
+        int(group_size),
+        "affine",
+        mx.uint32,
+        mx.bfloat16,
+        mx.bfloat16,
+        tuple(weight_shape),
+        tuple(groups_shape),
+        tuple(groups_shape),
+    )
+
+
+def _contracts(packing: _packing.ExpertPacking) -> dict[str, tuple[Any, ...]]:
+    """Every pack's contract for a block of this packing (``mtplx.kernels.expert_packing``).
+
+    Optimized Speed's are the shipped constants below, field for field.
+    """
+
+    rg, sb = int(packing.routed_group), int(packing.shared_bits)
+    sg = _packing.SHARED_GROUP
+    return {
+        "router": _contract(8, 64, (512, 2560 * 8 // 32), (512, 2560 // 64)),
+        "shared gate": _contract(sb, sg, (1, 2560 * sb // 32), (1, 2560 // sg)),
+        "routed fused GU": _contract(4, rg, (512, 1280, 2560 * 4 // 32), (512, 1280, 2560 // rg)),
+        "shared fused GU": _contract(sb, sg, (1280, 2560 * sb // 32), (1280, 2560 // sg)),
+        "routed down": _contract(4, rg, (512, 2560, 640 * 4 // 32), (512, 2560, 640 // rg)),
+        "shared down": _contract(sb, sg, (2560, 640 * sb // 32), (2560, 640 // sg)),
+    }
+
+
+_OPTIMIZED_SPEED_CONTRACTS = _contracts(_packing.OPTIMIZED_SPEED)
+_ROUTER_CONTRACT = _OPTIMIZED_SPEED_CONTRACTS["router"]
+_SHARED_GATE_CONTRACT = _OPTIMIZED_SPEED_CONTRACTS["shared gate"]
+_ROUTED_GU_CONTRACT = _OPTIMIZED_SPEED_CONTRACTS["routed fused GU"]
+_SHARED_GU_CONTRACT = _OPTIMIZED_SPEED_CONTRACTS["shared fused GU"]
+_ROUTED_DOWN_CONTRACT = _OPTIMIZED_SPEED_CONTRACTS["routed down"]
+_SHARED_DOWN_CONTRACT = _OPTIMIZED_SPEED_CONTRACTS["shared down"]
 
 
 def _validate_layer_owner(layer: Any, *, index: int) -> None:
@@ -726,7 +700,9 @@ def _validate_layer_owner(layer: Any, *, index: int) -> None:
         raise ValueError(f"qwen4 M4 stage3 layer {index} has wrong decoder owner")
 
 
-def _validate_block_contract(block: Any, *, index: int) -> None:
+def _validate_block_contract(block: Any, *, index: int) -> _packing.ExpertPacking:
+    """Raise unless every pack of ``block`` is one the expert lane serves; return its packing."""
+
     label = f"qwen4 M4 stage3 layer {index}"
     if type(block) is not SparseMoeBlock:
         raise ValueError(f"{label} has wrong MoE owner")
@@ -742,18 +718,24 @@ def _validate_block_contract(block: Any, *, index: int) -> None:
         raise ValueError(f"{label} lacks exact routed fused GU owner")
     if type(block.shared_expert) is not _FusedGateUpMLP:
         raise ValueError(f"{label} lacks exact shared fused GU owner")
-    if _projection_contract(block.gate) != _ROUTER_CONTRACT:
+    try:
+        packing = _packing.of_block(block)
+    except ValueError as exc:
+        raise ValueError(f"{label} routed fused GU mismatch: {exc}") from exc
+    contracts = _contracts(packing)
+    if _projection_contract(block.gate) != contracts["router"]:
         raise ValueError(f"{label} router mismatch")
-    if _projection_contract(block.shared_expert_gate) != _SHARED_GATE_CONTRACT:
+    if _projection_contract(block.shared_expert_gate) != contracts["shared gate"]:
         raise ValueError(f"{label} shared gate mismatch")
-    if _fused_gu_contract(block.switch_mlp) != _ROUTED_GU_CONTRACT:
+    if _fused_gu_contract(block.switch_mlp) != contracts["routed fused GU"]:
         raise ValueError(f"{label} routed fused GU mismatch")
-    if _fused_gu_contract(block.shared_expert) != _SHARED_GU_CONTRACT:
+    if _fused_gu_contract(block.shared_expert) != contracts["shared fused GU"]:
         raise ValueError(f"{label} shared fused GU mismatch")
-    if _projection_contract(block.switch_mlp.down_proj) != _ROUTED_DOWN_CONTRACT:
+    if _projection_contract(block.switch_mlp.down_proj) != contracts["routed down"]:
         raise ValueError(f"{label} routed down mismatch")
-    if _projection_contract(block.shared_expert.down_proj) != _SHARED_DOWN_CONTRACT:
+    if _projection_contract(block.shared_expert.down_proj) != contracts["shared down"]:
         raise ValueError(f"{label} shared down mismatch")
+    return packing
 
 
 def _validate_input_contract(layer: Any, *, index: int) -> None:
@@ -795,8 +777,8 @@ def bind_qwen4_m4_residual_tail(layer: Any, *, index: int):
 
     _validate_input_contract(layer, index=index)
     _validate_residual_tail_contract(layer, index=index)
-    _validate_block_contract(layer.mlp, index=index)
-    return bind_residual_tail()
+    packing = _validate_block_contract(layer.mlp, index=index)
+    return bind_residual_tail(packing.routed_group)
 
 
 def _build_install_plans(
@@ -807,16 +789,30 @@ def _build_install_plans(
     routed_down_residual_tail_enabled: bool,
 ):
     plans = []
+    packings = set()
     for index, layer in enumerate(layers):
         block = layer.mlp
         if routed_down_residual_tail_enabled:
             _validate_layer_owner(layer, index=index)
         _validate_input_contract(layer, index=index)
-        _validate_block_contract(block, index=index)
+        packings.add(_validate_block_contract(block, index=index))
         if routed_down_residual_tail_enabled:
             _validate_residual_tail_contract(layer, index=index)
         plans.append((layer, block, stage3, routed_down_reduce))
+    if len(packings) > 1:
+        # One set of kernels serves the model; a pack that mixes packings
+        # across layers is not one the lane was written for.
+        raise ValueError(f"qwen4 M4 stage3 layers carry more than one packing: {sorted(packings)}")
     return tuple(plans)
+
+
+def model_packing(layers) -> _packing.ExpertPacking:
+    """The one packing every layer's expert block carries (validated)."""
+
+    packings = {_validate_block_contract(layer.mlp, index=index) for index, layer in enumerate(layers)}
+    if len(packings) != 1:
+        raise ValueError(f"qwen4 M4 stage3 layers carry more than one packing: {sorted(packings)}")
+    return packings.pop()
 
 
 def _installation_report(
@@ -828,16 +824,18 @@ def _installation_report(
     routed_glu_enabled: bool = False,
     route_kernel_enabled: bool = False,
     route_kernel_vec_lanes: int | None = None,
+    packing: _packing.ExpertPacking = _packing.OPTIMIZED_SPEED,
 ) -> dict[str, Any]:
+    routed = f"q4g{int(packing.routed_group)}"
     return {
         "installed": True,
         "layers": layer_count,
         "rows": 4,
         "max_abs_diff": max_delta,
         "boundary": (
-            "paired_routed_q4g32_glu_reduce_shared_add_mlp_residual"
+            f"paired_routed_{routed}_glu_reduce_shared_add_mlp_residual"
             if routed_glu_enabled
-            else "routed_q4g32_reduce_shared_add_mlp_residual"
+            else f"routed_{routed}_reduce_shared_add_mlp_residual"
             if routed_down_residual_tail_enabled
             else "stock_qmm_combine_tail"
         ),
@@ -846,8 +844,9 @@ def _installation_report(
             if routed_down_residual_tail_enabled
             else "stock_sparse_moe_block"
         ),
-        "routed": "stock_q4/g32",
-        "shared": "stock_q8/g64",
+        "routed": f"stock_q4/g{int(packing.routed_group)}",
+        "shared": f"stock_q{int(packing.shared_bits)}/g{_packing.SHARED_GROUP}",
+        "packing": {"routed_group": int(packing.routed_group), "shared_bits": int(packing.shared_bits)},
         "routed_down_reduce": routed_down_reduce_enabled,
         "routed_down_residual_tail": routed_down_residual_tail_enabled,
         "paired_routed_glu": routed_glu_enabled,
@@ -942,6 +941,7 @@ def install_qwen4_m4_stage3(
         routed_down_reduce=None,
         routed_down_residual_tail_enabled=routed_down_residual_tail_enabled,
     )
+    packing = model_packing(layers)
     if route_kernel_enabled:
         # Construction-bound: every pack the two kernels hardcode is checked
         # before anything is bound, with the offending field named. Runs after
@@ -950,15 +950,17 @@ def install_qwen4_m4_stage3(
             _route_kernel.check_contract(block, index=index)
     stage3 = bind()
     routed_down_reduce = (
-        bind_residual_tail()
+        bind_residual_tail(packing.routed_group)
         if routed_down_residual_tail_enabled
-        else bind_routed_down_reduce()
+        else bind_routed_down_reduce(packing.routed_group)
         if routed_down_reduce_enabled
         else None
     )
-    routed_glu = bind_routed_glu() if routed_glu_enabled else None
+    routed_glu = bind_routed_glu(packing.routed_group) if routed_glu_enabled else None
     route = (
-        _route_kernel.bind(vec_lanes=route_kernel_vec_lanes)
+        _route_kernel.bind(
+            vec_lanes=route_kernel_vec_lanes, shared_gate_bits=packing.shared_bits
+        )
         if route_kernel_enabled
         else None
     )
@@ -1072,6 +1074,7 @@ def install_qwen4_m4_stage3(
         routed_glu_enabled=routed_glu_enabled,
         route_kernel_enabled=route_kernel_enabled,
         route_kernel_vec_lanes=route_kernel_vec_lanes,
+        packing=packing,
     )
     if routed_glu_enabled and routed_down_residual_tail_enabled:
         # Launch cut moe_shared: each layer's own packs are checked bit for

@@ -34,6 +34,8 @@
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "%.2f× от базовой";
 "%@  ·  Step %lld of %lld" = "%@  ·  Шаг %lld из %lld";
+"%@ (%@ counted)" = "%@ (учтено %@)";
+"%@ (%@ of limit)" = "%@ (%@ от лимита)";
 "%@ (%@)" = "%@ (%@)";
 "%@ / call" = "%@ / вызов";
 "%@ active tools" = "Активных инструментов: %@";
@@ -52,8 +54,11 @@
 "%@ new" = "новых: %@";
 "%@ next-read hints" = "подсказок к следующему чтению: %@";
 "%@ of %@" = "%@ из %@";
+"%@ of limit" = "%@ от лимита";
+"%@ of the %@ limit" = "%@ из лимита %@";
 "%@ output tok" = "%@ tok ответа";
 "%@ prompt tok" = "%@ tok промпта";
+"%@ room" = "свободно %@";
 "%@ runtime needs a manual update: %@" = "Среда выполнения %@ требует ручного обновления: %@";
 "%@ saved" = "Сохранено: %@";
 "%@ timed out after %llds and was terminated" = "%@ превысил время ожидания %lld с и был завершён";
@@ -178,6 +183,7 @@
 "AIME 2026" = "AIME 2026";
 "ALL" = "ВСЕ";
 "All" = "Все";
+"All settings…" = "Все настройки…";
 "ALL-TIME MAX %@ TPS" = "МАКСИМУМ ЗА ВСЁ ВРЕМЯ: %@ TPS";
 "Allocation policy" = "Политика выделения памяти";
 "Allow swap" = "Разрешить подкачку";
@@ -254,6 +260,7 @@
 "baseline — no MTP predictions" = "базовый — без предсказаний MTP";
 "Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "Объединять шаги проверки MTP между запросами. Выкл. — одиночный MTP (точность сохраняется), вкл. — экспериментальное когортное батчирование.";
 "Batch step size" = "Размер шага батча";
+"Batching" = "Пакетная обработка";
 "Be the first — head to Create and build one." = "Станьте первым — перейдите в «Создать» и соберите модель.";
 "BEFORE" = "ДО";
 "BEFORE · tok/s" = "ДО · tok/s";
@@ -334,6 +341,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "Выбрано для %@ с %.0f ГБ объединённой памяти.";
 "Chosen for Apple Silicon and MTPLX speed." = "Выбрано ради Apple Silicon и скорости MTPLX.";
 "Chosen for this Mac with %.0f GB unified memory." = "Выбрано для этого Mac с %.0f ГБ объединённой памяти.";
+"Clear" = "Очистить";
 "Clear All" = "Очистить всё";
 "Clear all cache entries?" = "Очистить все записи кэша?";
 "Clear all SessionBank entries?" = "Очистить все записи SessionBank?";
@@ -347,6 +355,7 @@
 "CLI latest" = "Последняя версия CLI";
 "CLI path" = "Путь к CLI";
 "CLI version" = "Версия CLI";
+"Clients" = "Клиенты";
 "Close" = "Закрыть";
 "Close (Esc). The run keeps going — press Cmd+B to bring it back." = "Закрыть (Esc). Прогон продолжится — нажмите Cmd+B, чтобы вернуть его.";
 "Close Benchmark" = "Закрыть бенчмарк";
@@ -356,6 +365,7 @@
 "CODE" = "КОД";
 "Collapse %@" = "Свернуть %@";
 "Command" = "Команда";
+"compacted" = "сжато";
 "Completed requests will appear here as the daemon serves traffic." = "Завершённые запросы будут появляться здесь по мере обслуживания трафика демоном.";
 "Compress for size" = "Сжать ради размера";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
@@ -368,6 +378,7 @@
 "Connecting to live stats…" = "Подключение к живой статистике…";
 "Connecting…" = "Подключение…";
 "CONNECTION" = "ПОДКЛЮЧЕНИЕ";
+"Connection" = "Подключение";
 "Connection dropped mid-reply. Try again." = "Соединение оборвалось посреди ответа. Попробуйте ещё раз.";
 "Context" = "Контекст";
 "context cap" = "лимит контекста";
@@ -438,6 +449,7 @@
 "Decode" = "Декодирование";
 "decode %@" = "декодирование %@";
 "Decode batch max" = "Макс. батч декодирования";
+"decode healthy" = "декодирование в норме";
 "DECODE TPS · LAST 5 MIN" = "TPS ДЕКОДИРОВАНИЯ · ПОСЛЕДНИЕ 5 МИН";
 "DeepSeek" = "DeepSeek";
 "DeepSeek MTP" = "DeepSeek MTP";
@@ -494,6 +506,7 @@
 "Downloaded" = "Скачано";
 "Downloading" = "Загрузка";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "Модель скачивается и преобразуется для работы на вашем Mac. Можно отменить в любой момент — прогресс сохраняется.";
+"Downloads" = "Загрузки";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "Загрузки идут через зеркало вместо huggingface.co. Ваш токен HF никогда не отправляется на зеркало.";
 "Draft control is not available for this model." = "Управление черновиком недоступно для этой модели.";
 "Drop this session's cached prefix" = "Сбросить кэшированный префикс этой сессии";
@@ -509,6 +522,7 @@
 "Elapsed %@, %lld of %lld resolved, %@ %@" = "Прошло %@, решено %lld из %lld, %@ %@";
 "Embedding and reranking served by this daemon." = "Эмбеддинги и реранжирование, которые обслуживает этот демон.";
 "Embedding models" = "Модели эмбеддингов";
+"Empty serves the largest window this Mac fits." = "Пусто — самое большое окно, которое помещается на этом Mac.";
 "Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "Пустое поле означает собственный план движка, примерно три четверти памяти этого Mac. Увеличьте значение, чтобы обслуживать более длинные контексты на Mac с запасом.";
 "Enable thermal polling" = "Включить опрос температуры";
 "Enable thermal polling in Settings to verify fan ramp before benchmarking. Headline numbers without verified fans are diagnostic-only." = "Включите опрос температуры в «Настройках», чтобы проверять разгон вентиляторов перед бенчмарком. Без проверенных вентиляторов итоговые цифры носят лишь диагностический характер.";
@@ -516,6 +530,10 @@
 "Endpoint" = "Эндпоинт";
 "Endpoint name" = "Имя эндпоинта";
 "ENDPOINTS" = "ЭНДПОИНТЫ";
+"Engine" = "Движок";
+"Engine and app logs for this session." = "Журналы движка и приложения за этот сеанс.";
+"engine fallback" = "откат движка";
+"Engine memory limit" = "Лимит памяти движка";
 "Engine plan: %@ usable of %@ memory, context window %lld tokens." = "План движка: %@ доступно из %@ памяти, окно контекста %lld токенов.";
 "Engine plan: %@ usable of %@ memory." = "План движка: %@ доступно из %@ памяти.";
 "Engine Sessions" = "Сессии движка";
@@ -542,6 +560,7 @@
 "Failed: %@" = "Ошибка: %@";
 "FAN" = "ВЕНТИЛЯТОР";
 "Fan %lld" = "Вентилятор %lld";
+"Fan behavior while MTPLX generates." = "Работа вентиляторов во время генерации MTPLX.";
 "Fan control" = "Управление вентиляторами";
 "Fan control ready" = "Управление вентиляторами готово";
 "Fan control unavailable — tuning will use safe defaults." = "Управление вентиляторами недоступно — автонастройка использует безопасные значения по умолчанию.";
@@ -577,6 +596,7 @@
 "Flash-Next keeps KV on 12 of 48 layers (~24 KB/token), and its QSA attention has no validated quantized-cache lane yet." = "Flash-Next хранит KV на 12 из 48 слоёв (~24 КБ/токен), а у его внимания QSA пока нет проверенного режима квантованного кэша.";
 "Flat 4-bit quantization. Quickest Flash-Next speeds for chat and coding." = "Равномерное 4-битное квантование. Максимальная скорость Flash-Next для чата и кода.";
 "Folder" = "Папка";
+"Folders" = "Папки";
 "For accurate benchmarks, your fans need to be at max. Thermal throttling makes numbers meaningless." = "Для точных бенчмарков вентиляторы должны работать на максимуме. Тепловой троттлинг обесценивает результаты.";
 "Forge" = "Forge";
 "Forge backend not available" = "Бэкенд Forge недоступен";
@@ -614,6 +634,7 @@
 "Gemma" = "Gemma";
 "Gemma assistant MTP" = "Ассистент Gemma MTP";
 "Gemma sampler defaults" = "Параметры сэмплера Gemma по умолчанию";
+"General" = "Основные";
 "Generating" = "Генерация";
 "Generation" = "Генерация";
 "generation %@" = "генерация %@";
@@ -625,11 +646,13 @@
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "Ядра GPU";
 "Group size" = "Размер группы";
+"Guard trimming cache" = "Защита урезает кэш";
 "Handle multiple at once" = "Обработка нескольких одновременно";
 "Hardware" = "Оборудование";
 "Hardware fit" = "Совместимость оборудования";
 "Headroom" = "Запас памяти";
 "Heads up" = "Внимание";
+"healthy" = "в норме";
 "Hermes" = "Hermes";
 "Hermes Agent" = "Агент Hermes";
 "Hermes chats in a Terminal window. This panel shows its tools, messaging, and status." = "Hermes общается в окне Terminal. На этой панели показаны его инструменты, сообщения и статус.";
@@ -683,8 +706,12 @@
 "Homebrew was not found, so MTPLX could not install its command-line runtime automatically. Install Homebrew from brew.sh, then press Retry." = "Homebrew не найден, поэтому MTPLX не смог установить среду выполнения командной строки автоматически. Установите Homebrew с brew.sh, затем нажмите «Повторить».";
 "Homebrew was not found, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrew не найден, поэтому теперь ваш терминал использует CLI приложения (%@, было %@). Откройте новый терминал.";
 "Host / Port" = "Хост / Порт";
+"Host memory" = "Память хоста";
+"Host memory outside MLX" = "Память хоста вне MLX";
 "How long the scheduler waits for peers before firing." = "Сколько времени планировщик ожидает пиров перед запуском.";
+"How MTPLX looks and starts." = "Как выглядит и запускается MTPLX.";
 "How much of this Mac the engine may plan with. Restart required." = "Какую часть этого Mac движок может закладывать в план. Требуется перезапуск.";
+"How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Как Pi, Hermes, OpenCode и другие приложения подключаются к MTPLX.";
 "HTTP %@: %@" = "HTTP %@: %@";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "Эндпоинт Hugging Face для загрузки моделей. Ваш токен HF никогда не отправляется на зеркало.";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Источник Hugging Face. Forge преобразует модель в MLX и упакует сайдкар MTP.";
@@ -712,10 +739,13 @@
 "Installing MTPLX runtime" = "Установка среды выполнения MTPLX";
 "Insufficient disk — needs ~%.0f GB free" = "Недостаточно места на диске — требуется ~%.0f ГБ свободного места";
 "Insufficient memory — needs ~%.0f GB safely" = "Недостаточно памяти — для безопасной работы требуется ~%.0f ГБ";
+"Interface" = "Интерфейс";
 "Interrupted reply" = "Прерванный ответ";
 "Keep BF16" = "Оставить BF16";
 "Keeps %@ and closes this prompt." = "Сохраняет %@ и закрывает это окно.";
 "Keeps one tiny RAM entry and disables block-prefix restore." = "Сохраняет одну небольшую запись в RAM и отключает восстановление префиксов блоков.";
+"Kept for macOS and other apps" = "Оставлено для macOS и других приложений";
+"KV cache" = "KV-кэш";
 "KV QUANTIZATION" = "КВАНТОВАНИЕ KV";
 "KV quantization" = "Квантование KV";
 "KV Quantization" = "Квантование KV";
@@ -734,6 +764,7 @@
 "lease %@" = "аренда %@";
 "License" = "Лицензия";
 "lifetime %@ tok" = "за всё время %@ tok";
+"Limits" = "Ограничения";
 "Live" = "В реальном времени";
 "live" = "в реальном времени";
 "Live frontier" = "Активная граница";
@@ -758,7 +789,10 @@
 "Lock" = "Блокировка";
 "Locked" = "Заблокировано";
 "LOGS" = "ЖУРНАЛ";
+"Logs" = "Журналы";
 "Long agent tasks" = "Длительные задачи агентов";
+"long turn healthy" = "длинный ход в норме";
+"long turn slow" = "длинный ход медленный";
 "Mac model" = "Модель Mac";
 "Manual runtime update required" = "Требуется ручное обновление среды выполнения";
 "Mapping weights and building the draft head. Large Step loads can take a minute or two cold." = "Отображение весов и построение черновой головы. Холодная загрузка больших моделей Step может занять минуту или две.";
@@ -776,6 +810,7 @@
 "Memory" = "Память";
 "Memory Cache (RAM)" = "Кэш памяти (RAM)";
 "Memory Detail" = "Подробности о памяти";
+"Memory guard reading" = "Показание защиты памяти";
 "Memory limit" = "Лимит памяти";
 "Memory pressure — engine shedding caches" = "Нагрузка на память — движок сбрасывает кэши";
 "Memory running high" = "Память на исходе";
@@ -813,6 +848,7 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "Глубина MTP";
 "MTP did not accelerate this model." = "MTP не ускорил эту модель.";
+"MTP drafts several tokens per step. Baseline decodes one token at a time." = "MTP предлагает несколько токенов за шаг. Базовый режим декодирует по одному токену.";
 "MTP HEADS" = "ГОЛОВЫ MTP";
 "MTP heads detected. Ready to download." = "Обнаружены головы MTP. Готово к загрузке.";
 "MTP off" = "MTP выкл.";
@@ -871,6 +907,9 @@
 "My Models" = "Мои модели";
 "N-gram table (streamed from SSD)" = "Таблица N-грамм (потоковое чтение с SSD)";
 "Name" = "Имя";
+"native %@ of %@ rounds" = "нативно %@ из %@ раундов";
+"native engine %@" = "нативный движок: %@";
+"native engine off" = "нативный движок выключен";
 "Native MTP sampler" = "Встроенный сэмплер MTP";
 "native MTP · Apple Silicon" = "встроенный MTP · Apple Silicon";
 "Need a token? Get one at huggingface.co/settings/tokens (with write access)." = "Нужен токен? Получите его на huggingface.co/settings/tokens (с правами на запись).";
@@ -916,7 +955,9 @@
 "No request completed yet." = "Ни один запрос ещё не завершён.";
 "No saved agents" = "Нет сохранённых агентов";
 "No search provider could be reached (%@)." = "Ни один поисковый сервис недоступен (%@).";
+"No settings match “%@”." = "Нет настроек, подходящих под «%@».";
 "No speed data yet." = "Данных о скорости пока нет.";
+"no speed sample" = "нет замера скорости";
 "No tool data yet." = "Данных об инструментах пока нет.";
 "No transcript data yet." = "Данных о стенограмме пока нет.";
 "No verified models right now" = "Сейчас нет проверенных моделей";
@@ -937,6 +978,7 @@
 "Number of warm prefixes allowed to stay in RAM." = "Число горячих префиксов, которым разрешено оставаться в RAM.";
 "of %@" = "из %@";
 "Off" = "Выкл.";
+"Off is the speed path. q8 saves memory when the selected model supports it; q4 is experimental." = "Выкл. — самый быстрый вариант. q8 экономит память, если выбранная модель его поддерживает; q4 — экспериментальный.";
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Официальный спаренный бандл MTPLX (целевая + черновая). Установите его вместо повторной сборки.";
 "Offline" = "Не в сети";
 "On" = "Вкл.";
@@ -945,6 +987,7 @@
 "Open %@ on huggingface.co" = "Открыть %@ на huggingface.co";
 "Open a new Terminal" = "Открыть новый терминал";
 "Open Benchmark" = "Открыть бенчмарк";
+"Open Cooling settings" = "Открыть настройки охлаждения";
 "Open Dashboard" = "Открыть панель управления";
 "Open diagnostics for the latest unfinished build" = "Открыть диагностику для последней незавершённой сборки";
 "Open diagnostics for this partial build" = "Открыть диагностику для этой частичной сборки";
@@ -972,6 +1015,7 @@
 "Other" = "Другое";
 "Otherwise you start MTPLX from the toolbar manually." = "В противном случае вы запускаете MTPLX вручную из панели инструментов.";
 "out" = "выход";
+"over by %@" = "превышение на %@";
 "Override" = "Переопределить";
 "p%lld %lld%%" = "p%lld %lld%%";
 "Pack sidecar" = "Упаковать сайдкар";
@@ -988,6 +1032,7 @@
 "Paste any org/repo. Added models stay in this list." = "Вставьте любой org/repo. Добавленные модели останутся в этом списке.";
 "Paste the original repo it was made from instead and Forge can convert it." = "Вставьте вместо этого исходный репозиторий, из которого она создана, и Forge сможет преобразовать её.";
 "Pasted image" = "Вставленное изображение";
+"Path or Hugging Face id of the model MTPLX serves. The model menu in the top bar sets it for you." = "Путь или идентификатор Hugging Face модели, которую обслуживает MTPLX. Меню моделей на верхней панели задаёт его за вас.";
 "Pause" = "Приостановить";
 "Pause failed: %@" = "Не удалось приостановить: %@";
 "Paused" = "Приостановлено";
@@ -1058,6 +1103,7 @@
 "PROBLEM" = "ЗАДАЧА";
 "Problem %lld" = "Задача %lld";
 "Problem %lld of %lld" = "Задача %lld из %lld";
+"Process footprint (macOS)" = "Объём процесса (macOS)";
 "Processing…" = "Обработка…";
 "Profile" = "Профиль";
 "Profiles" = "Профили";
@@ -1074,6 +1120,8 @@
 "Quantization" = "Квантование";
 "Querying DuckDuckGo + Brave…" = "Запрос к DuckDuckGo + Brave…";
 "Quick Check" = "Быстрая проверка";
+"Quick settings" = "Быстрые настройки";
+"Quick settings · Performance mode on" = "Быстрые настройки · Режим высокой производительности включён";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "Максимальная скорость в коротких диалогах. Более низкое качество и меньшая скорость на длинных задачах с кодом.";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "Максимальная скорость в коротких диалогах. Более низкое качество и меньшая скорость на длинных задачах с кодом. Сборка FP16 для Mac с M1 и M2.";
 "Quit MTPLX" = "Завершить MTPLX";
@@ -1086,6 +1134,7 @@
 "Qwen native MTP" = "Встроенный MTP Qwen";
 "RAMPING FANS" = "РАЗГОН ВЕНТИЛЯТОРОВ";
 "range %lld–%lld" = "диапазон %lld–%lld";
+"Rarely needed. Change these with care." = "Нужны редко. Меняйте осторожно.";
 "rate %@" = "частота %@";
 "Re-publish" = "Опубликовать повторно";
 "Read" = "Чтение";
@@ -1196,6 +1245,7 @@
 "Revert" = "Вернуть";
 "Review the build" = "Проверьте сборку";
 "Review your model" = "Проверьте вашу модель";
+"Room" = "Свободно";
 "rpm" = "об/мин";
 "Run %@. Score %lld of %lld. Accuracy %@." = "Прогон %@. Баллов: %lld из %lld. Точность: %@.";
 "Run a Forge build under the Create tab and your models will land here for re-verification, publishing, and inspection." = "Запустите сборку Forge на вкладке «Создать», и ваши модели появятся здесь для повторной проверки, публикации и проверки.";
@@ -1234,6 +1284,7 @@
 "saved %@" = "сохранено %@";
 "Saved as %@" = "Сохранено как %@";
 "Saved on your Mac" = "Сохранено на вашем Mac";
+"Saved prompts, so the next turn starts without reading everything again." = "Сохранённые промпты: следующий ход начинается без повторного чтения всего.";
 "Saved to %@" = "Сохранено в %@";
 "Saved to %@." = "Сохранено в %@.";
 "SCORE" = "БАЛЛЫ";
@@ -1243,6 +1294,7 @@
 "Search failed: %@" = "Ошибка поиска: %@";
 "Search languages" = "Поиск языков";
 "Search models, creators…" = "Поиск моделей, создателей…";
+"Search settings" = "Поиск в настройках";
 "Searching" = "Поиск";
 "Searching the web" = "Поиск в интернете";
 "Searching: %@" = "Поиск: %@";
@@ -1254,7 +1306,9 @@
 "server cap" = "лимит сервера";
 "server cap %@" = "лимит сервера %@";
 "Serves /v1/rerank. Listing the same reference here and above loads one copy of the weights for both roles." = "Обслуживает /v1/rerank. Указание одной и той же ссылки здесь и выше загружает одну копию весов для обеих ролей.";
+"Serves on every interface (LAN). An API key is required." = "Работает на всех интерфейсах (LAN). Требуется ключ API.";
 "service definition stale" = "определение службы устарело";
+"Serving" = "Запуск модели";
 "Session" = "Сессия";
 "session %@" = "сессия %@";
 "Session cache (RAM)" = "Кэш сессии (RAM)";
@@ -1267,6 +1321,7 @@
 "Settings file" = "Файл настроек";
 "SETTINGS POLICY" = "ПОЛИТИКА НАСТРОЕК";
 "Settings · Performance mode on" = "Настройки · Режим высокой производительности включён";
+"Settings…" = "Настройки…";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "Поделитесь вашей сборкой со всем миром. Ваш токен остаётся в связке ключей macOS Keychain — и никогда на диске.";
 "Shorter prompts aren't worth the write churn." = "Более короткие промпты не стоят износа при записи.";
 "Show" = "Показать";
@@ -1292,6 +1347,7 @@
 "Skipping…" = "Пропуск…";
 "Skips reasoning. Fastest replies, weaker on hard prompts." = "Пропускает рассуждения. Самые быстрые ответы, слабее на сложных промптах.";
 "Slack configured." = "Slack настроен.";
+"slow" = "медленно";
 "Smaller 4-bit model. A little faster for short chats." = "Меньшая 4-битная модель. Немного быстрее для коротких диалогов.";
 "Smart" = "Умный";
 "Smart boosts fans only during generation; Max stays available for sustained benchmark runs." = "«Умный» разгоняет вентиляторы только во время генерации; «Максимум» остаётся доступным для длительных прогонов бенчмарка.";
@@ -1342,6 +1398,7 @@
 "Starting — click to cancel" = "Запуск — нажмите, чтобы отменить";
 "Starting — tap to stop" = "Запуск — нажмите, чтобы остановить";
 "STARTING…" = "ЗАПУСК…";
+"Startup" = "Запуск";
 "Startup failed" = "Сбой запуска";
 "startup failed" = "сбой запуска";
 "STATE" = "СОСТОЯНИЕ";
@@ -1467,6 +1524,7 @@
 "Tuning failed." = "Сбой автонастройки.";
 "Tuning for your Mac" = "Автонастройка под ваш Mac";
 "Turbo" = "Турбо";
+"Turn it on in Settings → Cooling to see live fan speeds." = "Включите этот параметр в «Настройки → Охлаждение», чтобы видеть текущую скорость вентиляторов.";
 "Turn it on in Settings → Thermal to see live fan speeds." = "Включите этот параметр в «Настройки → Температура», чтобы видеть текущую скорость вентиляторов.";
 "Turn on Thermal Polling above to confirm fan state." = "Включите опрос температуры выше, чтобы подтвердить состояние вентиляторов.";
 "Turn on Thermal Polling in Settings to confirm. Performance Lock also calms the UI so it doesn't compete with the model." = "Включите опрос температуры в «Настройках» для подтверждения. Режим производительности также успокаивает интерфейс, чтобы он не конкурировал с моделью.";
@@ -1519,10 +1577,12 @@
 "VERIFY WATERFALL" = "ВОДОПАД ПРОВЕРКИ";
 "Verifying model files" = "Проверка файлов модели";
 "Version" = "Версия";
+"Version, build and licenses." = "Версия, сборка и лицензии.";
 "View" = "Просмотр";
 "View on HF" = "Посмотреть на HF";
 "Wait for startup or shutdown to finish." = "Дождитесь завершения запуска или выключения.";
 "Wait for the current model download or update to finish." = "Дождитесь завершения текущей загрузки или обновления модели.";
+"waiting" = "ожидание";
 "Waiting for fan data…" = "Ожидание данных вентиляторов…";
 "WAITING FOR MODEL" = "ОЖИДАНИЕ МОДЕЛИ";
 "Waiting for problem…" = "Ожидание задачи…";
@@ -1534,16 +1594,22 @@
 "Warming model..." = "Прогрев модели...";
 "Warming up %@" = "Прогрев %@";
 "Warning" = "Предупреждение";
+"watch" = "под наблюдением";
 "Watch your Mac solve all 30 AIME 2026 problems live — reasoning, decode speed, and a per-question score grid as it goes." = "Смотрите в реальном времени, как ваш Mac решает все 30 задач AIME 2026: рассуждения, скорость декодирования и таблица баллов по каждому вопросу.";
 "Web" = "Веб";
 "Web search" = "Поиск в интернете";
 "Web search is on for this conversation" = "Поиск в интернете включён для этого диалога";
 "Web UI" = "Веб-интерфейс";
 "Welcome to MTPLX" = "Добро пожаловать в MTPLX";
+"What MTPLX holds, against the limit its memory guard works to." = "Сколько занимает MTPLX относительно лимита, по которому работает защита памяти.";
 "What the engine is actually holding vs your Mac's total." = "Сколько памяти реально занято движком по сравнению с общим объёмом памяти вашего Mac.";
 "WhatsApp enabled." = "WhatsApp включён.";
+"When set, clients must send this key." = "Если задан, клиенты должны отправлять этот ключ.";
 "Where" = "Где";
+"Where clients reach MTPLX on this Mac." = "Адрес, по которому клиенты подключаются к MTPLX на этом Mac.";
 "Where the last agent turn spent time." = "На что было потрачено время на последнем шаге агента.";
+"Where these settings are saved." = "Где сохраняются эти настройки.";
+"Which model MTPLX serves, where models are kept, and how it generates." = "Какую модель обслуживает MTPLX, где хранятся модели и как идёт генерация.";
 "Why the last agent turn was fast or slow." = "Почему последний шаг агента был быстрым или медленным.";
 "Will run, but memory will be tight on long chats." = "Будет работать, но памяти может не хватать при длинных диалогах.";
 "Window" = "Окно";
