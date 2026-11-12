@@ -1040,6 +1040,10 @@ public struct MemSnapshot: Codable, Equatable, Sendable {
     public var modelWeightsBytes: Int?
     public var sessionBankBytes: Int?
     public var generationWorkingBytes: Int?
+    /// What macOS counts for the daemon process (the counter jetsam reads),
+    /// and the part of it MLX's own account (active + pool) does not explain.
+    public var physFootprintBytes: Int?
+    public var hostOverhangBytes: Int?
     public var error: String?
 
     enum CodingKeys: String, CodingKey {
@@ -1050,6 +1054,8 @@ public struct MemSnapshot: Codable, Equatable, Sendable {
         case modelWeightsBytes = "model_weights_bytes"
         case sessionBankBytes = "session_bank_bytes"
         case generationWorkingBytes = "generation_working_bytes"
+        case physFootprintBytes = "phys_footprint_bytes"
+        case hostOverhangBytes = "host_overhang_bytes"
         case error
     }
 }
@@ -1210,10 +1216,23 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     /// Live tab's heat notice reads it).
     public var thermalPressure: ThermalPressureHealth?
     public var vision: VisionCapability?
+    /// The Metal memory limit the engine configured: the line its memory
+    /// guard measures against (`/health` `metal_memory_caps`).
+    public var metalMemoryCaps: MetalMemoryCaps?
 
     public struct VisionCapability: Codable, Equatable, Sendable {
         public var enabled: Bool
         public var formats: [String]?
+    }
+
+    public struct MetalMemoryCaps: Codable, Equatable, Sendable {
+        public var applied: Bool?
+        public var memoryLimitBytes: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case applied
+            case memoryLimitBytes = "memory_limit_bytes"
+        }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1245,6 +1264,7 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case thermal
         case thermalPressure = "thermal_pressure"
         case vision
+        case metalMemoryCaps = "metal_memory_caps"
     }
 }
 

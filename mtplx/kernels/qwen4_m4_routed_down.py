@@ -1,4 +1,13 @@
-"""Exact fixed-M4 q4 routed-down reduction for Qwen4 Flash-Next."""
+"""Exact fixed-M4 q4 routed-down reduction for Qwen4 Flash-Next.
+
+The dot products transcribe MLX 0.32.2's affine q4 ``gather_qmv`` (640 inputs
+is not a whole number of 512-value blocks, so the library takes the guarded
+mat-vec with its remainder pass) at the routed experts' group size: 32
+(Optimized Speed) or 64 (Bare Speed).  ``qmv_impl`` takes the group size only
+in where a lane reads its scale and how far the scale pointer steps per block,
+so every 64 kernel is the 32 one with that header constant changed; the 32
+sources are the shipped ones, byte for byte.
+"""
 
 from __future__ import annotations
 
@@ -13,11 +22,13 @@ K = 640
 HIDDEN = 2560
 THREADS = 64
 OUTPUTS_PER_THREADGROUP = 8
+#: Group sizes of the routed experts' 4-bit down packs these kernels are written for.
+GROUP_SIZES = (32, 64)
 
-_ROUTED_KERNEL: Any | None = None
+_ROUTED_KERNELS: dict[int, Any] = {}
 _TAIL_KERNEL: Any | None = None
 _RESIDUAL_TAIL_KERNEL: Any | None = None
-_PARALLEL_RESIDUAL_KERNEL: Any | None = None
+_PARALLEL_RESIDUAL_KERNELS: dict[int, Any] = {}
 
 
 _HEADER = f"""
@@ -377,10 +388,29 @@ _PARALLEL_RESIDUAL_SOURCE = """
 """
 
 
-def parallel_residual_source() -> str:
+_GROUP_LINE = "    constant constexpr uint GROUP_SIZE = 32;\n"
+
+
+def header(group_size: int = 32) -> str:
+    """The kernels' header at the routed packs' group size (32 is the shipped text)."""
+
+    if int(group_size) not in GROUP_SIZES:
+        raise ValueError(f"routed down kernel: group size {group_size} is not one of {GROUP_SIZES}")
+    if _HEADER.count(_GROUP_LINE) != 1:
+        raise RuntimeError("routed down kernel: the header's group-size line changed")
+    return _HEADER.replace(_GROUP_LINE, f"    constant constexpr uint GROUP_SIZE = {int(group_size)};\n")
+
+
+def kernel_name(base: str, group_size: int = 32) -> str:
+    """``base`` for the shipped group-32 kernel, ``base_g64`` for the other."""
+
+    return base if int(group_size) == 32 else f"{base}_g{int(group_size)}"
+
+
+def parallel_residual_source(group_size: int = 32) -> str:
     """The one-dispatch routed reduction plus residual tail."""
 
-    return _HEADER + _PARALLEL_RESIDUAL_SOURCE
+    return header(group_size) + _PARALLEL_RESIDUAL_SOURCE
 
 
 def parallel_launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
@@ -392,10 +422,10 @@ def parallel_launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, in
     )
 
 
-def source() -> str:
+def source(group_size: int = 32) -> str:
     """Return the exact fixed-shape q4 QMV plus routed-reduction source."""
 
-    return _HEADER + _ROUTED_SOURCE
+    return header(group_size) + _ROUTED_SOURCE
 
 
 def tail_source() -> str:
@@ -417,13 +447,11 @@ def launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     )
 
 
-def bind() -> Callable[..., mx.array]:
-    """Bind the routed-only reduction and separate shared-add tail."""
-
-    global _ROUTED_KERNEL, _TAIL_KERNEL
-    if _ROUTED_KERNEL is None:
-        _ROUTED_KERNEL = mx.fast.metal_kernel(
-            name="mtplx_qwen4_m4_routed_down_reduce",
+def _routed_kernel(group_size: int):
+    group_size = int(group_size)
+    if group_size not in _ROUTED_KERNELS:
+        _ROUTED_KERNELS[group_size] = mx.fast.metal_kernel(
+            name=kernel_name("mtplx_qwen4_m4_routed_down_reduce", group_size),
             input_names=[
                 "routed_h",
                 "weights",
@@ -433,10 +461,18 @@ def bind() -> Callable[..., mx.array]:
                 "route_scores",
             ],
             output_names=["routed_down"],
-            header=_HEADER,
+            header=header(group_size),
             source=_ROUTED_SOURCE,
             ensure_row_contiguous=True,
         )
+    return _ROUTED_KERNELS[group_size]
+
+
+def bind(group_size: int = 32) -> Callable[..., mx.array]:
+    """Bind the routed-only reduction and separate shared-add tail."""
+
+    global _TAIL_KERNEL
+    routed_kernel = _routed_kernel(group_size)
     if _TAIL_KERNEL is None:
         _TAIL_KERNEL = mx.fast.metal_kernel(
             name="mtplx_qwen4_m4_routed_shared_tail",
@@ -449,7 +485,6 @@ def bind() -> Callable[..., mx.array]:
             source=_TAIL_SOURCE,
             ensure_row_contiguous=True,
         )
-    routed_kernel = _ROUTED_KERNEL
     tail_kernel = _TAIL_KERNEL
     grid, threadgroup = launch_geometry()
 
@@ -489,7 +524,7 @@ def bind() -> Callable[..., mx.array]:
     return routed_down_reduce
 
 
-def bind_residual_tail() -> Callable[..., mx.array]:
+def bind_residual_tail(group_size: int = 32) -> Callable[..., mx.array]:
     """Bind the routed reduction and the combined shared and residual tail.
 
     One dispatch (_PARALLEL_RESIDUAL_SOURCE): the two-kernel spelling below it
@@ -497,10 +532,10 @@ def bind_residual_tail() -> Callable[..., mx.array]:
     slot passes per simdgroup.
     """
 
-    global _PARALLEL_RESIDUAL_KERNEL
-    if _PARALLEL_RESIDUAL_KERNEL is None:
-        _PARALLEL_RESIDUAL_KERNEL = mx.fast.metal_kernel(
-            name="mtplx_qwen4_m4_routed_down_parallel_residual_tail",
+    group_size = int(group_size)
+    if group_size not in _PARALLEL_RESIDUAL_KERNELS:
+        _PARALLEL_RESIDUAL_KERNELS[group_size] = mx.fast.metal_kernel(
+            name=kernel_name("mtplx_qwen4_m4_routed_down_parallel_residual_tail", group_size),
             input_names=[
                 "routed_h",
                 "weights",
@@ -514,11 +549,11 @@ def bind_residual_tail() -> Callable[..., mx.array]:
                 "inject",
             ],
             output_names=["output"],
-            header=_HEADER,
+            header=header(group_size),
             source=_PARALLEL_RESIDUAL_SOURCE,
             ensure_row_contiguous=True,
         )
-    kernel = _PARALLEL_RESIDUAL_KERNEL
+    kernel = _PARALLEL_RESIDUAL_KERNELS[group_size]
     grid, threadgroup = parallel_launch_geometry()
 
     def routed_down_residual_tail(
@@ -556,26 +591,11 @@ def bind_residual_tail() -> Callable[..., mx.array]:
     return routed_down_residual_tail
 
 
-def bind_residual_tail_two_dispatch() -> Callable[..., mx.array]:
+def bind_residual_tail_two_dispatch(group_size: int = 32) -> Callable[..., mx.array]:
     """The two-dispatch spelling of ``bind_residual_tail`` (its parent)."""
 
-    global _ROUTED_KERNEL, _RESIDUAL_TAIL_KERNEL
-    if _ROUTED_KERNEL is None:
-        _ROUTED_KERNEL = mx.fast.metal_kernel(
-            name="mtplx_qwen4_m4_routed_down_reduce",
-            input_names=[
-                "routed_h",
-                "weights",
-                "scales",
-                "biases",
-                "expert_ids",
-                "route_scores",
-            ],
-            output_names=["routed_down"],
-            header=_HEADER,
-            source=_ROUTED_SOURCE,
-            ensure_row_contiguous=True,
-        )
+    global _RESIDUAL_TAIL_KERNEL
+    routed_kernel = _routed_kernel(group_size)
     if _RESIDUAL_TAIL_KERNEL is None:
         _RESIDUAL_TAIL_KERNEL = mx.fast.metal_kernel(
             name="mtplx_qwen4_m4_routed_shared_residual_tail",
@@ -590,7 +610,6 @@ def bind_residual_tail_two_dispatch() -> Callable[..., mx.array]:
             source=_RESIDUAL_TAIL_SOURCE,
             ensure_row_contiguous=True,
         )
-    routed_kernel = _ROUTED_KERNEL
     residual_tail_kernel = _RESIDUAL_TAIL_KERNEL
     grid, threadgroup = launch_geometry()
 
@@ -633,9 +652,12 @@ def bind_residual_tail_two_dispatch() -> Callable[..., mx.array]:
 
 
 __all__ = [
+    "GROUP_SIZES",
     "bind",
     "bind_residual_tail",
     "bind_residual_tail_two_dispatch",
+    "header",
+    "kernel_name",
     "launch_geometry",
     "parallel_launch_geometry",
     "parallel_residual_source",

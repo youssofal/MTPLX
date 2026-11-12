@@ -27,6 +27,12 @@ private final class AppTerminationCoordinator {
 }
 
 private final class MTPLXApplicationDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // One window, no document tabs: without this macOS adds Show Tab
+        // Bar and Show All Tabs to the View and Window menus.
+        NSWindow.allowsAutomaticWindowTabbing = false
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let coordinator = AppTerminationCoordinator.shared
         guard !coordinator.isCleaningUp else {
@@ -326,6 +332,16 @@ struct MTPLXApp: App {
                 CheckForUpdatesCommand(updater: appUpdater, languageStore: languageStore)
             }
 
+            // Where every Mac app keeps it: MTPLX has no Settings scene, so
+            // the standard item opens the Settings page in the window.
+            CommandGroup(replacing: .appSettings) {
+                Button(tr("Settings…")) {
+                    if router.benchmarkOverlayPresented { router.closeBenchmark() }
+                    router.openSettings()
+                }
+                .keyboardShortcut(",", modifiers: [.command])
+            }
+
             CommandGroup(after: .appInfo) {
                 Divider()
 
@@ -362,7 +378,9 @@ struct MTPLXApp: App {
                 .keyboardShortcut("l", modifiers: [.command, .option])
             }
 
-            CommandMenu(tr("View")) {
+            // Into the system View menu (beside Enter Full Screen), not a
+            // second menu of the same name.
+            CommandGroup(before: .toolbar) {
                 ForEach(Array(AppTab.allCases.enumerated()), id: \.element.id) { index, tab in
                     Button(tab.title) {
                         router.select(tab)

@@ -134,6 +134,19 @@ _RECHECKS = 8
 # rounds later, and a refusal costs every later round of the key.
 _REST_CALLS = 64
 _RESTS = 3
+# Warm calls of a geometry whose family already served a live program in this
+# process (``plan``'s ``family``: the same step at another bank capacity). The
+# warm calls are there to see a key live long before it is recorded; a family
+# that has been live has shown that, and its next geometry is a capacity the
+# session grew into and stays in for thousands of tokens. In the founder's Pi
+# session of 12 November the bank crossed a capacity edge (every 8,192 rows
+# past 16K) a dozen times between 57K and 164K, and each crossing cost every
+# verify width its 24 warm calls again: 823 of his 49,853 rounds ran on MLX as
+# warm calls. A copy window meets a bucket's edge with 80 to 380 copy rounds per
+# bucket spread over four widths, so its warm calls would be a large part of
+# them. The one call left is the one that grew the bank.
+_FAMILY_WARM_CALLS = 1
+_REMEMBERED_FAMILIES = 64
 _TRUTHY = {"1", "true", "yes", "on"}
 
 # Fallback reason codes (ENGINE-CONTRACT.md section 4).
@@ -659,6 +672,10 @@ class ReplaySite:
         self._engine_error = ""
         self._entries: "OrderedDict[Any, _Entry]" = OrderedDict()
         self._geometries: "OrderedDict[Any, _Geometry]" = OrderedDict()
+        # Families (``plan``'s ``family``) one of whose geometries has served a
+        # live program in this process: a new geometry of one of them has
+        # already shown that it is long-lived (see ``_FAMILY_WARM_CALLS``).
+        self._live_families: "OrderedDict[Any, None]" = OrderedDict()
         self._open: Ticket | None = None
         self._pins: list = []
         self._pin_sources: list[Callable[[], list]] = []
@@ -707,6 +724,9 @@ class ReplaySite:
             "checks_in_place": 0,
         }
         self.last_refusal: dict[str, Any] | None = None
+        # Why the last ``plan`` that declined did (for a caller that counts
+        # the call under its own reason).
+        self.last_decline = ""
         # Per native call, in ns: see _NATIVE_COLUMNS.
         self._samples: "deque[tuple]" = deque(maxlen=_TIMING_SAMPLES)
         # Replays made beside the MLX path (first-use and shadow checks, on
@@ -880,7 +900,9 @@ class ReplaySite:
         self._count(reason)
         return True
 
-    def plan(self, geometry: Any, *, quiet: bool = False) -> bool:
+    def plan(
+        self, geometry: Any, *, quiet: bool = False, count_decline: bool = True, family: Any = None
+    ) -> bool:
         """Before the caller dispatches anything: does the site take this call?
 
         A caller that pipelines (it hands its pending inputs to MLX early and
@@ -897,14 +919,31 @@ class ReplaySite:
         a live program (or, in shadow mode, a program to check), and for one
         whose turn it is to be recorded, sealed or checked: past its warm
         calls and outside an answer's first tokens (``quiet``).
+
+        ``count_decline=False`` is for a caller that serves a declined call
+        by a path of its own and counts it under its own reason (a copy
+        window runs its eager forward, cheaper than the compiled MLX path, and
+        is counted as a copy round): the call still counts toward the
+        geometry's warm calls, but no fallback reason and no call is counted
+        here for a decline.
+
+        ``family`` is the caller's name for the geometries that are one step
+        at different bank capacities (None: no family). Once one of them has
+        served a live program, a new one waits ``_FAMILY_WARM_CALLS`` calls
+        instead of the warm calls; the rest of its life (an answer's first
+        tokens, two recordings, the seal, the first-use bit check) is the same.
         """
 
+        def decline(reason: str) -> bool:
+            self.last_decline = reason
+            return self._decline(reason) if count_decline else False
+
         if _runtime.mode() == "0":
-            return self._decline(DISABLED)
+            return decline(DISABLED)
         engine = self._resolve_engine()
         if engine is None:
             self._say("unavailable", f"native engine unavailable ({self._engine_error})", limit=1)
-            return self._decline(UNAVAILABLE)
+            return decline(UNAVAILABLE)
         if self._open is not None:
             # A recorded call that never finished (the MLX path raised) must
             # not leave the recorder running over the calls the site declines.
@@ -926,25 +965,33 @@ class ReplaySite:
         # layout the rounds after it arrive at.
         steady = [entry for entry in known.entries.values() if entry.state != "fenced"]
         if any(entry.state == "live" for entry in steady):
+            if family is not None:
+                self._live_families[family] = None
+                self._live_families.move_to_end(family)
+                while len(self._live_families) > _REMEMBERED_FAMILIES:
+                    self._live_families.popitem(last=False)
             return True
-        if known.calls <= self._warm_calls():
-            return self._decline(WARMING if first or known.calls > 1 else KEY_NEW)
+        warm = self._warm_calls()
+        if family is not None and family in self._live_families:
+            warm = min(warm, _FAMILY_WARM_CALLS)
+        if known.calls <= warm:
+            return decline(WARMING if first or known.calls > 1 else KEY_NEW)
         if quiet:
-            return self._decline(REQUEST_START)
+            return decline(REQUEST_START)
         if not steady:
             # Nothing but fenced layouts so far. The steady one is expected on
             # the next call; a geometry that only ever arrives fenced is left
             # to MLX, and looked at again now and then.
             if known.fenced_run < _FENCED_RUN or known.calls % _FENCED_RETRY == 0:
                 return True
-            return self._decline(STRIDED_INPUTS)
+            return decline(STRIDED_INPUTS)
         if any(entry.state in ("warming", "candidate", "confirmed", "recorded") for entry in steady):
             return True
         # Every steady layout this geometry has shown is closed: say why the last one is.
         last = steady[-1]
         if last.state == "refused":
-            return self._decline(f"refused:{last.refused}")
-        return self._decline(RECORD_ONLY)
+            return decline(f"refused:{last.refused}")
+        return decline(RECORD_ONLY)
 
     def _decline(self, reason: str) -> bool:
         self.counters["calls"] += 1

@@ -207,7 +207,7 @@ def test_residual_tail_construction_admission_rejects_wrong_hyper_contract(
     layer = _valid_layer()
     mutate(layer)
     monkeypatch.setattr(stage3_module, "_validate_block_contract", lambda *_a, **_k: None)
-    monkeypatch.setattr(stage3_module, "bind_residual_tail", lambda: object())
+    monkeypatch.setattr(stage3_module, "bind_residual_tail", lambda *_a: object())
 
     with pytest.raises(ValueError, match=match):
         stage3_module.bind_qwen4_m4_residual_tail(layer, index=7)
@@ -218,18 +218,25 @@ def test_residual_tail_construction_admission_returns_prebound_callable(
 ) -> None:
     from mtplx import qwen4_m4_stage3 as stage3_module
 
+    from mtplx.kernels import expert_packing
+
     layer = _valid_layer()
     candidate = object()
     seen = []
+    bound = []
     monkeypatch.setattr(
         stage3_module,
         "_validate_block_contract",
-        lambda block, *, index: seen.append((block, index)),
+        lambda block, *, index: seen.append((block, index)) or expert_packing.BARE_SPEED,
     )
-    monkeypatch.setattr(stage3_module, "bind_residual_tail", lambda: candidate)
+    monkeypatch.setattr(
+        stage3_module, "bind_residual_tail", lambda group: bound.append(group) or candidate
+    )
 
     assert stage3_module.bind_qwen4_m4_residual_tail(layer, index=7) is candidate
     assert seen == [(layer.mlp, 7)]
+    # The tail is bound for the block's own routed group size.
+    assert bound == [64]
 
 
 def test_routed_residual_tail_source_preserves_every_bf16_boundary() -> None:
@@ -310,7 +317,7 @@ def test_the_two_dispatch_parent_keeps_its_two_dispatches(monkeypatch) -> None:
 
         return run
 
-    monkeypatch.setattr(kernel_module, "_ROUTED_KERNEL", None)
+    monkeypatch.setattr(kernel_module, "_ROUTED_KERNELS", {})
     monkeypatch.setattr(kernel_module, "_RESIDUAL_TAIL_KERNEL", None, raising=False)
     monkeypatch.setattr(kernel_module.mx.fast, "metal_kernel", fake_metal_kernel)
     combined = kernel_module.bind_residual_tail_two_dispatch()
@@ -371,7 +378,7 @@ def test_routed_residual_binding_is_one_dispatch(monkeypatch) -> None:
 
         return run
 
-    monkeypatch.setattr(kernel_module, "_PARALLEL_RESIDUAL_KERNEL", None)
+    monkeypatch.setattr(kernel_module, "_PARALLEL_RESIDUAL_KERNELS", {})
     monkeypatch.setattr(kernel_module.mx.fast, "metal_kernel", fake_metal_kernel)
     combined = kernel_module.bind_residual_tail()
     routed_inputs = tuple(object() for _ in range(6))

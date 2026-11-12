@@ -82,6 +82,7 @@ from mtplx.a3b_mtp_batch import (
 from mtplx.adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from mtplx.attention_context import attention_phase
 from mtplx.cache_state import snapshot_cache
+from mtplx.token_ids import as_token_tuple
 from mtplx.one_copy import (
     anchor_nbytes as one_copy_anchor_nbytes,
     one_copy_runtime,
@@ -119,6 +120,7 @@ from mtplx.chat_encode_cache import (
     ChatSegmentEncodeMemo,
 )
 from mtplx.chat_encoding import encode_chat_messages, is_gemma4_tokenizer
+from mtplx.token_prefix import common_prefix_len
 from mtplx.server.stream_recovery import (
     _ATTEMPT_PROMPT_IDS_KEY,
     _metric_for_request,
@@ -322,7 +324,7 @@ try:
         system_prompt_hash,
     )
     from mtplx.runtime import load
-    from mtplx.session_bank import CacheMissReason, common_prefix_len
+    from mtplx.session_bank import CacheMissReason
     from mtplx.cache_state import restore_cache, snapshot_cache
 
     _RUNTIME_IMPORT_ERROR: Exception | None = None
@@ -344,7 +346,6 @@ except Exception as exc:
     _default_stop_tokens = _missing_runtime
     _sample_from_logits = _missing_runtime
     _strip_terminal_stop = _missing_runtime
-    common_prefix_len = _missing_runtime
     restore_cache = _missing_runtime
     snapshot_cache = _missing_runtime
     load = _missing_runtime
@@ -1063,8 +1064,8 @@ def _server_runtime_env_overrides(
             # below, and a pack contract value is carried unchanged. The
             # two gates that are consumed at model LOAD and refuse a
             # mismatched pack loudly (the stage-3 combine tail pins every
-            # MoE layer's group sizes, FR-Spec prunes the native Q8/g64
-            # lm_head) are pack-checked from config.json here, so a catalog
+            # MoE layer's group sizes, FR-Spec prunes the native lm_head of a
+            # supported layout) are pack-checked from config.json here, so a
             # pack outside their contract boots on the rest of the lane
             # instead of dying at load.
             lane_defaults = [
@@ -1163,7 +1164,7 @@ def _server_runtime_env_overrides(
             # rows-gather engage floor and under MTPLX_QSA_GATHER=0.
             if os.environ.get("MTPLX_QSA_GATHER_MAX_ROWS") is None:
                 overrides.setdefault("MTPLX_QSA_GATHER_MAX_ROWS", "32")
-            if mtp_head_loads and _served_model_lm_head_is_q8_g64(args):
+            if mtp_head_loads and _served_model_lm_head_serves_frspec(args):
                 if os.environ.get("MTPLX_FRSPEC_DRAFT") is None:
                     overrides.setdefault("MTPLX_FRSPEC_DRAFT", "1")
                 if (
@@ -1464,60 +1465,159 @@ def _served_module_quantization(
     return bits, group_size, str(entry.get("mode") or "affine")
 
 
-def _served_model_lm_head_is_q8_g64(args: argparse.Namespace) -> bool:
-    """FR-Spec pack predicate.
+def _quantization_text(layout: tuple[int, int, str] | None) -> str:
+    if layout is None:
+        return "unquantized"
+    bits, group_size, mode = layout
+    return f"Q{bits}/g{group_size}" + ("" if mode == "affine" else f" {mode}")
 
-    The builtin ranked table prunes the native Q8/g64 affine lm_head
-    (frspec_draft.install_frspec_draft_head) and any other head layout
-    fails the model LOAD (draft_lm_head raises), so the default only stamps
-    the lever on packs carrying that head. Catalog receipt 2026-09-02:
-    Optimized-Speed ships lm_head Q8/g64, Bare-Speed ships Q4/g64.
-    """
+
+def _frspec_head_decline(args: argparse.Namespace) -> str:
+    """Why the FR-Spec draft head cannot be built from this pack's head; "" when it can."""
+    from mtplx.frspec_draft import NATIVE_HEAD_LAYOUTS, native_head_layout_supported
+
     config = _served_model_config(args)
     if config is None:
-        return False
+        return "the pack's config.json is not readable"
     text = config.get("text_config")
     if isinstance(text, Mapping) and text.get("tie_word_embeddings"):
-        return False
-    return _served_module_quantization(config, "language_model.lm_head") == (
-        8,
-        64,
-        "affine",
+        return "the pack ties its head to the embedding"
+    layout = _served_module_quantization(config, "language_model.lm_head")
+    if layout is not None and native_head_layout_supported(*layout):
+        return ""
+    served = ", ".join(sorted(_quantization_text(item) for item in NATIVE_HEAD_LAYOUTS))
+    return f"lm_head is {_quantization_text(layout)}; the pruned head is built from {served} heads"
+
+
+def _served_model_lm_head_serves_frspec(args: argparse.Namespace) -> bool:
+    """FR-Spec pack predicate.
+
+    The builtin ranked table prunes the native lm_head
+    (frspec_draft.install_frspec_draft_head), and a head layout outside
+    ``frspec_draft.NATIVE_HEAD_LAYOUTS`` fails the model LOAD (draft_lm_head
+    raises), so the default stamps the lever only on packs carrying one of
+    those heads. Catalog receipt 2026-09-02: Optimized-Speed ships lm_head
+    Q8/g64, Bare-Speed ships Q4/g64; both are in the set.
+    """
+    return not _frspec_head_decline(args)
+
+
+def _qwen4_stage3_module_contract(routed_group: int, shared_bits: int) -> tuple:
+    """Per-module quantization the M=4 stage-3 expert lane pins for every MoE
+    layer of one packing (mtplx.kernels.expert_packing: router Q8/g64, shared
+    expert and its gate Q{shared_bits}/g64, routed experts Q4/g{routed_group});
+    the installer raises on any other geometry at model load."""
+    shared = (int(shared_bits), 64, "affine")
+    routed = (4, int(routed_group), "affine")
+    return (
+        ("mlp.gate", (8, 64, "affine")),
+        ("mlp.shared_expert_gate", shared),
+        ("mlp.shared_expert.gate_proj", shared),
+        ("mlp.shared_expert.up_proj", shared),
+        ("mlp.shared_expert.down_proj", shared),
+        ("mlp.switch_mlp.gate_proj", routed),
+        ("mlp.switch_mlp.up_proj", routed),
+        ("mlp.switch_mlp.down_proj", routed),
     )
 
 
-# Per-module quantization the M=4 stage-3 combine tail pins for every MoE
-# layer (qwen4_m4_stage3 contracts: router and shared expert Q8/g64, routed
-# experts Q4/g32); the installer raises on any other geometry at model load.
-_QWEN4_STAGE3_MODULE_CONTRACT = (
-    ("mlp.gate", (8, 64, "affine")),
-    ("mlp.shared_expert_gate", (8, 64, "affine")),
-    ("mlp.shared_expert.gate_proj", (8, 64, "affine")),
-    ("mlp.shared_expert.up_proj", (8, 64, "affine")),
-    ("mlp.shared_expert.down_proj", (8, 64, "affine")),
-    ("mlp.switch_mlp.gate_proj", (4, 32, "affine")),
-    ("mlp.switch_mlp.up_proj", (4, 32, "affine")),
-    ("mlp.switch_mlp.down_proj", (4, 32, "affine")),
+# Optimized Speed's contract (router and shared expert Q8/g64, routed Q4/g32).
+_QWEN4_STAGE3_MODULE_CONTRACT = _qwen4_stage3_module_contract(32, 8)
+
+
+_QWEN4_STAGE3_SERVES = (
+    "the expert lane serves routed experts at Q4/g32 or Q4/g64 with the router "
+    "at Q8/g64 and the shared expert and its gate at Q8/g64 or Q4/g64, one "
+    "packing in every layer"
 )
+
+
+def _qwen4_stage3_decline(args: argparse.Namespace) -> str:
+    """Why the stage-3 expert lane cannot serve this pack; "" when it can.
+
+    Every MoE layer must carry one packing the expert lane serves: Optimized
+    Speed's (routed Q4/g32, shared Q8/g64) or Bare Speed's (routed Q4/g64,
+    shared Q4/g64), the same in every layer.
+    """
+    from mtplx.kernels.expert_packing import ExpertPacking, supported
+
+    config = _served_model_config(args)
+    if config is None:
+        return "the pack's config.json is not readable"
+    text = config.get("text_config")
+    layers = text.get("num_hidden_layers") if isinstance(text, Mapping) else None
+    if not isinstance(layers, int) or layers <= 0:
+        return "the pack's config.json gives no layer count"
+    routed = _served_module_quantization(
+        config, "language_model.model.layers.0.mlp.switch_mlp.gate_proj"
+    )
+    shared = _served_module_quantization(
+        config, "language_model.model.layers.0.mlp.shared_expert.gate_proj"
+    )
+    if routed is None or shared is None or not supported(
+        ExpertPacking(int(routed[1]), int(shared[0]))
+    ):
+        return (
+            f"layer 0 has routed experts at {_quantization_text(routed)} and the "
+            f"shared expert at {_quantization_text(shared)}; {_QWEN4_STAGE3_SERVES}"
+        )
+    contract = _qwen4_stage3_module_contract(int(routed[1]), int(shared[0]))
+    for index in range(layers):
+        for module, expected in contract:
+            layout = _served_module_quantization(
+                config, f"language_model.model.layers.{index}.{module}"
+            )
+            if layout != expected:
+                return (
+                    f"layer {index} {module} is {_quantization_text(layout)}, "
+                    f"not {_quantization_text(expected)}; {_QWEN4_STAGE3_SERVES}"
+                )
+    return ""
 
 
 def _served_model_pack_is_stage3_geometry(args: argparse.Namespace) -> bool:
     """Stage-3 pack predicate over config.json's per-module quantization."""
-    config = _served_model_config(args)
-    if config is None:
-        return False
-    text = config.get("text_config")
-    layers = text.get("num_hidden_layers") if isinstance(text, Mapping) else None
-    if not isinstance(layers, int) or layers <= 0:
-        return False
-    return all(
-        _served_module_quantization(
-            config, f"language_model.model.layers.{index}.{module}"
-        )
-        == expected
-        for index in range(layers)
-        for module, expected in _QWEN4_STAGE3_MODULE_CONTRACT
-    )
+    return not _qwen4_stage3_decline(args)
+
+
+def _qwen4_pack_lane_notes(
+    args: argparse.Namespace, overrides: Mapping[str, str]
+) -> list[str]:
+    """Startup lines naming a Flash-Next lane this pack does not get, and why.
+
+    The expert lane (stage 3 and the launch cuts built on it) and the FR-Spec
+    draft head (with the sampled draft chain and the K20 pre-scatter) are
+    stamped per pack from config.json; a pack outside their contracts boots
+    without them, and before these lines the log said nothing (the launch cuts
+    still announced themselves on). Nothing is printed for a lane the operator
+    set, for a pack that gets both, or outside the fixed-M4 Flash-Next lane.
+    """
+    if not _served_model_type_is_qwen4_exp(args) or not _served_model_is_qwen4_fixed_m4(args):
+        return []
+    notes = []
+    if (
+        os.environ.get("MTPLX_QWEN4_M4_STAGE3") is None
+        and "MTPLX_QWEN4_M4_STAGE3" not in overrides
+        and _qwen4_port_opt_in(overrides, "MTPLX_FUSED_GATE_UP")
+    ):
+        reason = _qwen4_stage3_decline(args)
+        if reason:
+            notes.append(
+                "[mtplx] expert lane off for this pack (stage 3, and the launch cuts "
+                f"moe_shared, moe_one_row, moe_draft_row and the wider rows with it): {reason}"
+            )
+    if (
+        bool(getattr(args, "load_mtp", True))
+        and os.environ.get("MTPLX_FRSPEC_DRAFT") is None
+        and "MTPLX_FRSPEC_DRAFT" not in overrides
+    ):
+        reason = _frspec_head_decline(args)
+        if reason:
+            notes.append(
+                "[mtplx] FR-Spec draft head off for this pack (every draft step reads "
+                f"the whole head; the sampled draft chain and the K20 pre-scatter are off with it): {reason}"
+            )
+    return notes
 
 
 def _assert_fast_path_env() -> dict[str, dict[str, Any]]:
@@ -3533,6 +3633,8 @@ class ServerState:
                 args,
                 self.model_runtime_env_overrides,
             )
+            for note in _qwen4_pack_lane_notes(args, runtime_env_overrides):
+                _startup_line(note)
             clear_cache_every = getattr(args, "clear_cache_every", None)
             if clear_cache_every is not None:
                 if clear_cache_every < 0:
@@ -6090,7 +6192,7 @@ def _vision_gate_canonicalization(
     receipt["canonicalized"] = served is not None
     served_keyed = canonicalized[1] if served is not None else raw_keyed
     receipt["session_committed_tokens"] = len(committed)
-    receipt["committed_prefix_tokens"] = int(_common_prefix_len(served_keyed, committed))
+    receipt["committed_prefix_tokens"] = int(common_prefix_len(served_keyed, committed))
     if not committed and receipt.get("refused") is None:
         receipt["refused"] = "no_committed_stream"
     return served
@@ -14515,14 +14617,6 @@ def _committed_reasoning_canonicalization_enabled() -> bool:
     return str(raw).strip().lower() not in {"off", "0", "false", "no"}
 
 
-def _common_prefix_len(a: Sequence[int], b: Sequence[int]) -> int:
-    n = min(len(a), len(b))
-    for i in range(n):
-        if a[i] != b[i]:
-            return i
-    return n
-
-
 _COMMITTED_SPLICE_WINDOW = 8
 _COMMITTED_SPLICE_MAX_SPANS = 256
 
@@ -14581,7 +14675,7 @@ def _splice_committed_token_ids(
     receipt: dict[str, Any] = {"spans": 0, "tokens_in": 0, "tokens_out": 0}
     if not prompt or not stream:
         return prompt, receipt
-    common = _common_prefix_len(prompt, stream)
+    common = common_prefix_len(prompt, stream)
     if common >= len(prompt) or common >= len(stream):
         return prompt, receipt
 
@@ -14662,7 +14756,7 @@ def _splice_committed_token_ids(
     receipt["spans"] = spans
     if spans:
         receipt["first_divergence"] = int(common)
-        receipt["cp_after"] = int(_common_prefix_len(out, stream))
+        receipt["cp_after"] = int(common_prefix_len(out, stream))
     return out, receipt
 
 
@@ -15139,7 +15233,7 @@ def _maybe_canonicalize_committed_reasoning(
     if compare_ids is None:
         _declined("image_keying_failed", session_id=session_id)
         return None
-    cp_raw = _common_prefix_len(compare_ids, committed)
+    cp_raw = common_prefix_len(compare_ids, committed)
     if cp_raw >= min(len(committed), len(compare_ids)):
         # already extends (or is contained in) the committed stream: the
         # healthy no-op, silent by contract (byte-identical resend test)
@@ -15238,7 +15332,7 @@ def _maybe_canonicalize_committed_reasoning(
             _record(template_observability)
             _record(request_observability)
             return spliced
-    cp_canon = _common_prefix_len(canon_ids, committed)
+    cp_canon = common_prefix_len(canon_ids, committed)
     outcome["cp_canon"] = int(cp_canon)
     if cp_canon <= cp_raw:
         # A tie here is not yet "the canonical encode is no better". When the
@@ -23459,7 +23553,7 @@ def _run_prefill_admission(
     prompt_tokens = len(prompt_ids)
     if prompt_tokens <= 0:
         return None
-    probe_ids = list(prompt_ids)
+    probe_ids = as_token_tuple(prompt_ids)
     if vision_splice is not None:
         # Admission must ask the same content-keyed question as restore.
         # Raw image pads only match the text before the first image; that
@@ -23471,7 +23565,7 @@ def _run_prefill_admission(
         if keyed_ids is None:
             session_bank = None
         else:
-            probe_ids = list(keyed_ids)
+            probe_ids = as_token_tuple(keyed_ids)
     caps = getattr(state, "metal_memory_caps", None)
     limit = 0
     if isinstance(caps, dict):
@@ -25517,18 +25611,25 @@ def _session_keep_live_refs_for_request(
     if _anonymous_coding_agent_tool_request(tool_names):
         return True
     if one_copy and session_id:
-        # A one-copy runtime keeps the conversation in buffers sized to the
-        # conversation, so its live cache IS the snapshot a copying store
-        # would take: a lease holds no byte the snapshot would not, and the
-        # follow-up adopts it instead of copying it back. The snapshot cost
-        # a client that names no session a second copy of its state at every
-        # follow-up (4.24 GB restored by copy at 131K tokens, window n4a1),
-        # and above the per-session budget nothing at all: the answer's state
-        # was dropped and the whole 194K conversation re-read in the
-        # background for 136 s, after which the follow-up was refused for
-        # memory (window n4a2, 12 Nov). The prompt of the same request was
-        # already banked as a lease (prompt_lease_fields); the answer now is
-        # too. Leases count against the bank's byte budget like snapshots.
+        # The reason below is a paged cache's: its live containers reserve
+        # the request's capacity. A one-copy runtime sizes the conversation's
+        # buffers to the conversation plus the answer's first reserve (at
+        # most 1,024 rows, whatever max_tokens says), rounded to the bank's
+        # capacity class (graphbank.FixedM4CapacityPlan), so a lease pins
+        # that and never max_tokens, and the bank counts it at its buffers'
+        # real size (held_nbytes). That is up to a quarter more than a
+        # compact snapshot holds at rest (tiny pack, 40 one-off prompts at
+        # max_tokens 65,536: tests/engine/test_sessionless_lease_tiny.py),
+        # where the snapshot cost a client that names no session a second
+        # copy of its state at every answer and follow-up (4.24 GB restored
+        # by copy at 131K tokens, window n4a1), and above the per-session
+        # budget nothing at all: the answer's state was dropped and the
+        # whole 194K conversation re-read in the background for 136 s, after
+        # which the follow-up was refused for memory (window n4a2, 12 Nov).
+        # The follow-up that resolves to this session adopts the lease;
+        # another session sharing the prefix is served a copy
+        # (session_bank._lease_owned_by). The prompt of the same request was
+        # already banked as a lease (prompt_lease_fields).
         return True
     # Anonymous auto sessions are useful as cloneable prefix snapshots, but
     # retaining their live paged-KV containers preserves the full request

@@ -147,6 +147,7 @@ from .sampling import (
     sample_from_distribution,
 )
 from .session_bank import _boundary_true_restore_enabled
+from .token_ids import as_token_tuple
 from .runtime_options import (
     block_prefix_restore_enabled,
     env_bool,
@@ -1331,10 +1332,11 @@ _FIXED_M4_RETIRED_SKIP_REASON = (
     "process and was retired; see the fixed_m4_dispatch_retired reason"
 )
 _COPY_ROUND_EAGER_REASON = (
-    "copy-block rounds on the batched lane run the eager forward unless "
-    "MTPLX_FIXED_M4_COPY_WINDOWS=1 compiles them (full-length blocks on a "
-    "bucketed rows-gather fixed-M4 bank; the request log's "
-    "compiled_verify.fixed_m4_copy_windows says why a round ran eager)"
+    "copy-block rounds on the batched lane run the eager forward until the "
+    "native executor has the window's program (full-length blocks on a "
+    "bucketed rows-gather fixed-M4 bank, past the window's warm calls; the "
+    "request log's compiled_verify.fixed_m4_copy_windows says why a round "
+    "ran eager; MTPLX_FIXED_M4_COPY_WINDOWS=0 keeps every block eager)"
 )
 
 
@@ -5170,7 +5172,7 @@ def _restore_near_prefix_prompt_state(
     # prefill too.
     pending = list(
         candidates(
-            match_ids if image_keyed else prompt_ids,
+            match_ids if image_keyed else as_token_tuple(prompt_ids),
             max_token_gap=max_gap,
             min_matched_tokens=min_match,
             **_candidates_kwargs,
@@ -5510,7 +5512,7 @@ def _restore_near_prefix_prompt_state(
                     logits=logits[:, -1, :],
                     hidden=hidden[:, -1:, :] if hidden is not None else None,
                     committed_mtp_cache=mtp_history_cache,
-                    token_prefix=tuple(int(token) for token in prompt_ids),
+                    token_prefix=as_token_tuple(prompt_ids),
                     prompt_eval_time_s=repair_time + repage_time,
                     cache_restore_time_s=total_cache_restore_time_s,
                     mtp_history_policy=mtp_history_policy,
@@ -5594,7 +5596,7 @@ def _restore_near_prefix_prompt_state(
                 logits=suffix_logits,
                 hidden=suffix_hidden,
                 committed_mtp_cache=mtp_history_cache,
-                token_prefix=tuple(int(token) for token in prompt_ids),
+                token_prefix=as_token_tuple(prompt_ids),
                 prompt_eval_time_s=repair_time + suffix_time + mtp_history_time,
                 prompt_mtp_history_time_s=mtp_history_time,
                 cache_restore_time_s=total_cache_restore_time_s,
@@ -6643,6 +6645,9 @@ def restore_or_prefill_prompt_state(
     base_hidden_variant = _resolve_runtime_base_hidden_variant(rt, base_hidden_variant)
     mtp_hidden_variant = _resolve_runtime_mtp_hidden_variant(rt, mtp_hidden_variant)
     mtp_position_mode = _resolve_runtime_mtp_position_mode(rt)
+    # Normalized once: the bank's per-entry compares are shared across its
+    # lookups when they are handed the same tuple object.
+    prompt_tuple = as_token_tuple(prompt_ids)
     os.environ["MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS"] = str(len(prompt_ids))
     mtp_history_policy = _resolve_mtp_history_policy(
         mtp_history_policy,
@@ -6895,7 +6900,9 @@ def restore_or_prefill_prompt_state(
         )
         # The bank only ever sees the content-keyed view of a vision prompt;
         # for text prompts the two views are the same list.
-        bank_match_ids = bank_key_ids if bank_key_ids is not None else prompt_ids
+        bank_match_ids = (
+            as_token_tuple(bank_key_ids) if bank_key_ids is not None else prompt_tuple
+        )
         exact_prefix_len = 0
         try:
             longest_prefix = getattr(session_bank, "longest_prefix", None)
@@ -6980,7 +6987,7 @@ def restore_or_prefill_prompt_state(
             tried_larger_near_prefix = True
             near_prompt_state = _restore_near_prefix_prompt_state(
                 rt,
-                prompt_ids,
+                prompt_tuple,
                 base_hidden_variant=base_hidden_variant,
                 mtp_hidden_variant=mtp_hidden_variant,
                 mtp_history_policy=mtp_history_policy,
@@ -7106,7 +7113,7 @@ def restore_or_prefill_prompt_state(
                     logits=restored.logits,
                     hidden=restored.hidden,
                     committed_mtp_cache=restored.mtp_history_cache,
-                    token_prefix=tuple(int(token) for token in prompt_ids),
+                    token_prefix=prompt_tuple,
                     prompt_eval_time_s=repage_time,
                     cache_restore_time_s=restore_elapsed_s,
                     mtp_history_policy=mtp_history_policy,
@@ -7203,7 +7210,7 @@ def restore_or_prefill_prompt_state(
                 logits=suffix_logits,
                 hidden=suffix_hidden,
                 committed_mtp_cache=restored.mtp_history_cache,
-                token_prefix=tuple(int(token) for token in prompt_ids),
+                token_prefix=prompt_tuple,
                 prompt_eval_time_s=suffix_time + mtp_history_time,
                 prompt_mtp_history_time_s=mtp_history_time,
                 cache_restore_time_s=restore_elapsed_s,
@@ -7399,7 +7406,7 @@ def restore_or_prefill_prompt_state(
         logits=logits,
         hidden=hidden,
         committed_mtp_cache=mtp_history_cache,
-        token_prefix=tuple(int(token) for token in prompt_ids),
+        token_prefix=prompt_tuple,
         prompt_eval_time_s=prompt_eval_time,
         prompt_mtp_history_time_s=prompt_history_time,
         mtp_history_policy=mtp_history_policy,
@@ -13026,9 +13033,11 @@ def generate_mtpk(
         and callable(getattr(rt.model, "commit_verified_window", None))
         and callable(getattr(rt.model, "verify_capture_scope", None))
     )
-    # Compiled copy windows (MTPLX_FIXED_M4_COPY_WINDOWS=1, opt-in): the batched
-    # lane's full-length copy widths, replayed on the installed fixed-M4 bank
-    # instead of the eager forward (graphbank.replay_fixed_m4_copy_window).
+    # Copy windows on the fixed-M4 lane (on; MTPLX_FIXED_M4_COPY_WINDOWS=0 is
+    # the rollback): the batched lane's full-length copy widths, replayed on
+    # the installed fixed-M4 bank by the native executor once it has the
+    # window's program, the eager forward until then
+    # (graphbank.replay_fixed_m4_copy_window).
     # A partial accept must commit through the family capture-commit, which
     # reads the captures the replay installs. Empty otherwise, and then every
     # copy round runs the eager forward exactly as before.

@@ -34,6 +34,8 @@
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "基线的 %.2f 倍";
 "%@  ·  Step %lld of %lld" = "%@  ·  第 %lld 步，共 %lld 步";
+"%@ (%@ counted)" = "%1$@（计入 %2$@）";
+"%@ (%@ of limit)" = "%1$@（上限的 %2$@）";
 "%@ (%@)" = "%@ (%@)";
 "%@ / call" = "%@ / 次调用";
 "%@ active tools" = "%@ 个活跃工具";
@@ -52,8 +54,11 @@
 "%@ new" = "新增 %@";
 "%@ next-read hints" = "%@ 条下次读取提示";
 "%@ of %@" = "%@ / %@";
+"%@ of limit" = "上限的 %@";
+"%@ of the %@ limit" = "%2$@ 上限中的 %1$@";
 "%@ output tok" = "%@ 输出 tok";
 "%@ prompt tok" = "%@ 提示 tok";
+"%@ room" = "剩余 %@";
 "%@ runtime needs a manual update: %@" = "%@ 运行时需要手动更新：%@";
 "%@ saved" = "已保存 %@";
 "%@ timed out after %llds and was terminated" = "%@ 在 %lld 秒后超时并已被终止";
@@ -178,6 +183,7 @@
 "AIME 2026" = "AIME 2026";
 "ALL" = "全部";
 "All" = "全部";
+"All settings…" = "所有设置…";
 "ALL-TIME MAX %@ TPS" = "历史最高 %@ TPS";
 "Allocation policy" = "分配策略";
 "Allow swap" = "允许使用交换空间";
@@ -254,6 +260,7 @@
 "baseline — no MTP predictions" = "基线 — 无 MTP 预测";
 "Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "跨请求批处理 MTP 验证步骤。关闭 = 单独 MTP（保持精确性），开启 = 实验性分组批处理。";
 "Batch step size" = "批处理步长";
+"Batching" = "批处理";
 "Be the first — head to Create and build one." = "成为第一个：前往“创建”构建一个。";
 "BEFORE" = "之前";
 "BEFORE · tok/s" = "之前 · tok/s";
@@ -335,6 +342,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "已为配备 %2$.0f GB 统一内存的 %1$@ 选用。";
 "Chosen for Apple Silicon and MTPLX speed." = "专为 Apple Silicon 和 MTPLX 速度选用。";
 "Chosen for this Mac with %.0f GB unified memory." = "已为配备 %.0f GB 统一内存的这台 Mac 选用。";
+"Clear" = "清除";
 "Clear All" = "全部清除";
 "Clear all cache entries?" = "清除所有缓存条目？";
 "Clear all SessionBank entries?" = "清除所有 SessionBank 条目？";
@@ -348,6 +356,7 @@
 "CLI latest" = "最新 CLI";
 "CLI path" = "CLI 路径";
 "CLI version" = "CLI 版本";
+"Clients" = "客户端";
 "Close" = "关闭";
 "Close (Esc). The run keeps going — press Cmd+B to bring it back." = "关闭 (Esc)。运行仍在继续 — 按 Cmd+B 可重新打开。";
 "Close Benchmark" = "关闭基准测试";
@@ -357,6 +366,7 @@
 "CODE" = "代码";
 "Collapse %@" = "收起 %@";
 "Command" = "命令";
+"compacted" = "已压缩";
 "Completed requests will appear here as the daemon serves traffic." = "守护进程处理请求时，已完成的请求将显示在此处。";
 "Compress for size" = "压缩以减小体积";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
@@ -369,6 +379,7 @@
 "Connecting to live stats…" = "正在连接实时统计…";
 "Connecting…" = "正在连接…";
 "CONNECTION" = "连接";
+"Connection" = "连接";
 "Connection dropped mid-reply. Try again." = "回复过程中连接中断。请重试。";
 "Context" = "上下文";
 "context cap" = "上下文上限";
@@ -381,7 +392,7 @@
 "Convert to MLX" = "转换为 MLX";
 "Converted, not accelerated" = "已转换，未加速";
 "Converting to MLX" = "正在转换为 MLX";
-"Cooling" = "正在降温";
+"Cooling" = "冷却";
 "Copied" = "已复制";
 "copy" = "复制";
 "Copy" = "复制";
@@ -440,6 +451,7 @@
 "Decode" = "解码";
 "decode %@" = "解码 %@";
 "Decode batch max" = "最大解码批次";
+"decode healthy" = "解码正常";
 "DECODE TPS · LAST 5 MIN" = "解码 TPS · 最近 5 分钟";
 "DeepSeek" = "DeepSeek";
 "DeepSeek MTP" = "DeepSeek MTP";
@@ -496,6 +508,7 @@
 "Downloaded" = "已下载";
 "Downloading" = "正在下载";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "正在下载模型并进行转换以在你的 Mac 上运行。你可以随时取消 — 进度会被保存。";
+"Downloads" = "下载";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "下载使用镜像站而非 huggingface.co。你的 HF 令牌绝不会发送至镜像站。";
 "Draft control is not available for this model." = "草稿控制不适用于该模型。";
 "Drop this session's cached prefix" = "舍弃此会话已缓存的前缀";
@@ -511,6 +524,7 @@
 "Elapsed %@, %lld of %lld resolved, %@ %@" = "已用时间 %@，已解决 %lld / %lld，%@ %@";
 "Embedding and reranking served by this daemon." = "由此守护进程提供嵌入和重排服务。";
 "Embedding models" = "嵌入模型";
+"Empty serves the largest window this Mac fits." = "留空则使用此 Mac 能容纳的最大窗口。";
 "Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "留空表示使用引擎自己的规划，约为这台 Mac 内存的四分之三。内存有余量时可调高，以服务更长的上下文。";
 "Enable thermal polling" = "启用散热状态轮询";
 "Enable thermal polling in Settings to verify fan ramp before benchmarking. Headline numbers without verified fans are diagnostic-only." = "在“设置”中启用散热状态轮询，以便在基准测试前验证风扇升速。未验证风扇状态时的主要指标仅供诊断参考。";
@@ -518,6 +532,10 @@
 "Endpoint" = "端点";
 "Endpoint name" = "端点名称";
 "ENDPOINTS" = "端点";
+"Engine" = "引擎";
+"Engine and app logs for this session." = "本次会话的引擎和应用日志。";
+"engine fallback" = "引擎回退";
+"Engine memory limit" = "引擎内存上限";
 "Engine plan: %@ usable of %@ memory, context window %lld tokens." = "引擎规划：%2$@ 内存中可用 %1$@，上下文窗口为 %3$lld 个词元。";
 "Engine plan: %@ usable of %@ memory." = "引擎规划：%2$@ 内存中可用 %1$@。";
 "Engine Sessions" = "引擎会话";
@@ -544,6 +562,7 @@
 "Failed: %@" = "失败：%@";
 "FAN" = "风扇";
 "Fan %lld" = "风扇 %lld";
+"Fan behavior while MTPLX generates." = "MTPLX 生成时的风扇行为。";
 "Fan control" = "风扇控制";
 "Fan control ready" = "风扇控制就绪";
 "Fan control unavailable — tuning will use safe defaults." = "风扇控制不可用 — 调优将使用安全默认值。";
@@ -579,6 +598,7 @@
 "Flash-Next keeps KV on 12 of 48 layers (~24 KB/token), and its QSA attention has no validated quantized-cache lane yet." = "Flash-Next 在 48 层中的 12 层上保留 KV（约 24 KB/token），且其 QSA 注意力尚无经过验证的量化缓存通道。";
 "Flat 4-bit quantization. Quickest Flash-Next speeds for chat and coding." = "统一 4 位量化。Flash-Next 聊天和编程速度最快。";
 "Folder" = "文件夹";
+"Folders" = "文件夹";
 "For accurate benchmarks, your fans need to be at max. Thermal throttling makes numbers meaningless." = "为获得准确的基准测试结果，风扇需要处于最大转速。热降频会导致测试数据失去意义。";
 "Forge" = "Forge";
 "Forge backend not available" = "Forge 后端不可用";
@@ -614,6 +634,7 @@
 "Gemma" = "Gemma";
 "Gemma assistant MTP" = "Gemma 助手 MTP";
 "Gemma sampler defaults" = "Gemma 采样器默认设置";
+"General" = "通用";
 "Generating" = "正在生成";
 "Generation" = "生成";
 "generation %@" = "生成 %@";
@@ -625,11 +646,13 @@
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "GPU 核心";
 "Group size" = "分组大小";
+"Guard trimming cache" = "保护机制正在裁剪缓存";
 "Handle multiple at once" = "同时处理多个";
 "Hardware" = "硬件";
 "Hardware fit" = "硬件适配度";
 "Headroom" = "余量";
 "Heads up" = "请注意";
+"healthy" = "正常";
 "Hermes" = "Hermes";
 "Hermes Agent" = "Hermes 智能体";
 "Hermes chats in a Terminal window. This panel shows its tools, messaging, and status." = "Hermes 在 Terminal 窗口中聊天。此面板显示其工具、消息传递和状态。";
@@ -683,8 +706,12 @@
 "Homebrew was not found, so MTPLX could not install its command-line runtime automatically. Install Homebrew from brew.sh, then press Retry." = "未找到 Homebrew，因此 MTPLX 无法自动安装其命令行运行时。请从 brew.sh 安装 Homebrew，然后按“重试”。";
 "Homebrew was not found, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "未找到 Homebrew，因此你的终端现在使用应用的 CLI（%@，原为 %@）。请打开新终端。";
 "Host / Port" = "主机 / 端口";
+"Host memory" = "主机内存";
+"Host memory outside MLX" = "MLX 之外的主机内存";
 "How long the scheduler waits for peers before firing." = "调度器在开始执行前等待其他可批处理请求的时长。";
+"How MTPLX looks and starts." = "MTPLX 的外观与启动方式。";
 "How much of this Mac the engine may plan with. Restart required." = "引擎可将这台 Mac 的多少内存纳入资源规划。需要重启。";
+"How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi、Hermes、OpenCode 等应用如何连接 MTPLX。";
 "HTTP %@: %@" = "HTTP %@：%@";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "用于模型下载的 Hugging Face 端点。你的 HF 令牌绝不会发送至镜像站。";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Hugging Face 源。Forge 将转换为 MLX 并打包 MTP 边车文件。";
@@ -712,10 +739,13 @@
 "Installing MTPLX runtime" = "正在安装 MTPLX 运行时";
 "Insufficient disk — needs ~%.0f GB free" = "磁盘空间不足 — 需要约 %.0f GB 可用空间";
 "Insufficient memory — needs ~%.0f GB safely" = "内存不足 — 安全运行需要约 %.0f GB";
+"Interface" = "界面";
 "Interrupted reply" = "已中断的回复";
 "Keep BF16" = "保留 BF16";
 "Keeps %@ and closes this prompt." = "保留 %@ 并关闭此提示。";
 "Keeps one tiny RAM entry and disables block-prefix restore." = "保留一个微小的内存条目并禁用块前缀恢复。";
+"Kept for macOS and other apps" = "留给 macOS 和其他应用";
+"KV cache" = "KV 缓存";
 "KV QUANTIZATION" = "KV 量化";
 "KV quantization" = "KV 量化";
 "KV Quantization" = "KV 量化";
@@ -734,6 +764,7 @@
 "lease %@" = "租约 %@";
 "License" = "许可证";
 "lifetime %@ tok" = "生命周期内 %@ tok";
+"Limits" = "限制";
 "Live" = "实时";
 "live" = "实时";
 "Live frontier" = "实时缓存前沿";
@@ -758,7 +789,10 @@
 "Lock" = "锁定";
 "Locked" = "已锁定";
 "LOGS" = "日志";
+"Logs" = "日志";
 "Long agent tasks" = "长时间智能体任务";
+"long turn healthy" = "长轮次正常";
+"long turn slow" = "长轮次缓慢";
 "Mac model" = "Mac 机型";
 "Manual runtime update required" = "需要手动更新运行时";
 "Mapping weights and building the draft head. Large Step loads can take a minute or two cold." = "正在映射权重并构建草稿头。大型 Step 模型冷启动加载可能需要一到两分钟。";
@@ -776,6 +810,7 @@
 "Memory" = "内存";
 "Memory Cache (RAM)" = "内存缓存 (RAM)";
 "Memory Detail" = "内存详情";
+"Memory guard reading" = "内存保护读数";
 "Memory limit" = "内存上限";
 "Memory pressure — engine shedding caches" = "内存压力 — 引擎正在释放缓存";
 "Memory running high" = "内存占用过高";
@@ -813,6 +848,7 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "MTP 深度";
 "MTP did not accelerate this model." = "MTP 未能加速此模型。";
+"MTP drafts several tokens per step. Baseline decodes one token at a time." = "MTP 每一步起草多个 token。基线模式一次解码一个 token。";
 "MTP HEADS" = "MTP 头";
 "MTP heads detected. Ready to download." = "检测到 MTP 头。准备下载。";
 "MTP off" = "关闭 MTP";
@@ -871,6 +907,9 @@
 "My Models" = "我的模型";
 "N-gram table (streamed from SSD)" = "N-gram 表（从 SSD 流式传输）";
 "Name" = "名称";
+"native %@ of %@ rounds" = "%2$@ 轮中 %1$@ 轮为原生";
+"native engine %@" = "原生引擎：%@";
+"native engine off" = "原生引擎已关闭";
 "Native MTP sampler" = "原生 MTP 采样器";
 "native MTP · Apple Silicon" = "原生 MTP · Apple Silicon";
 "Need a token? Get one at huggingface.co/settings/tokens (with write access)." = "需要令牌？前往 huggingface.co/settings/tokens 获取（需具有写入权限）。";
@@ -916,7 +955,9 @@
 "No request completed yet." = "尚无已完成的请求。";
 "No saved agents" = "无已保存的智能体";
 "No search provider could be reached (%@)." = "无法连接到任何搜索服务（%@）。";
+"No settings match “%@”." = "没有与“%@”匹配的设置。";
 "No speed data yet." = "尚无速度数据。";
+"no speed sample" = "无速度样本";
 "No tool data yet." = "尚无工具数据。";
 "No transcript data yet." = "尚无对话记录数据。";
 "No verified models right now" = "目前没有经过验证的模型";
@@ -937,6 +978,7 @@
 "Number of warm prefixes allowed to stay in RAM." = "允许保留在内存中的热前缀数量。";
 "of %@" = "/ %@";
 "Off" = "关闭";
+"Off is the speed path. q8 saves memory when the selected model supports it; q4 is experimental." = "关闭是最快的路径。所选模型支持时，q8 可节省内存；q4 仍属实验性质。";
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "官方 MTPLX 配对包（目标 + 草稿）。请安装它而非重新构建。";
 "Offline" = "离线";
 "On" = "开启";
@@ -945,6 +987,7 @@
 "Open %@ on huggingface.co" = "在 huggingface.co 上打开 %@";
 "Open a new Terminal" = "打开新 Terminal";
 "Open Benchmark" = "打开基准测试";
+"Open Cooling settings" = "打开冷却设置";
 "Open Dashboard" = "打开仪表盘";
 "Open diagnostics for the latest unfinished build" = "打开最新未完成构建的诊断信息";
 "Open diagnostics for this partial build" = "打开此未完成构建的诊断信息";
@@ -972,6 +1015,7 @@
 "Other" = "其他";
 "Otherwise you start MTPLX from the toolbar manually." = "否则需要从工具栏手动启动 MTPLX。";
 "out" = "输出";
+"over by %@" = "超出 %@";
 "Override" = "覆盖";
 "p%lld %lld%%" = "p%lld %lld%%";
 "Pack sidecar" = "打包边车";
@@ -988,6 +1032,7 @@
 "Paste any org/repo. Added models stay in this list." = "粘贴任何 org/repo。添加的模型将保留在此列表中。";
 "Paste the original repo it was made from instead and Forge can convert it." = "请改为粘贴其来源的原始仓库，Forge 可以对其进行转换。";
 "Pasted image" = "粘贴的图片";
+"Path or Hugging Face id of the model MTPLX serves. The model menu in the top bar sets it for you." = "MTPLX 所服务模型的路径或 Hugging Face ID。顶部栏的模型菜单会替你设置。";
 "Pause" = "暂停";
 "Pause failed: %@" = "暂停失败：%@";
 "Paused" = "已暂停";
@@ -1058,6 +1103,7 @@
 "PROBLEM" = "问题";
 "Problem %lld" = "问题 %lld";
 "Problem %lld of %lld" = "问题 %lld / %lld";
+"Process footprint (macOS)" = "进程占用（macOS）";
 "Processing…" = "正在处理…";
 "Profile" = "配置文件";
 "Profiles" = "配置文件";
@@ -1074,6 +1120,8 @@
 "Quantization" = "量化";
 "Querying DuckDuckGo + Brave…" = "正在查询 DuckDuckGo + Brave…";
 "Quick Check" = "快速检查";
+"Quick settings" = "快速设置";
+"Quick settings · Performance mode on" = "快速设置 · 性能模式已开启";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "最快的突发聊天速度。质量较低，且在长代码任务中较慢。";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "最快的突发聊天速度。质量较低，且在长代码任务中较慢。适用于 M1 和 M2 Mac 的 FP16 构建。";
 "Quit MTPLX" = "退出 MTPLX";
@@ -1086,6 +1134,7 @@
 "Qwen native MTP" = "Qwen 原生 MTP";
 "RAMPING FANS" = "正在提升风扇转速";
 "range %lld–%lld" = "范围 %lld–%lld";
+"Rarely needed. Change these with care." = "很少需要。请谨慎修改。";
 "rate %@" = "速率 %@";
 "Re-publish" = "重新发布";
 "Read" = "已读取";
@@ -1196,6 +1245,7 @@
 "Revert" = "还原";
 "Review the build" = "审核构建";
 "Review your model" = "检查你的模型";
+"Room" = "剩余";
 "rpm" = "转/分";
 "Run %@. Score %lld of %lld. Accuracy %@." = "运行 %@。得分 %lld / %lld。准确率 %@。";
 "Run a Forge build under the Create tab and your models will land here for re-verification, publishing, and inspection." = "在“创建”标签页下运行 Forge 构建，你的模型将显示在此处以供重新验证、发布和检查。";
@@ -1234,6 +1284,7 @@
 "saved %@" = "已保存 %@";
 "Saved as %@" = "已保存为 %@";
 "Saved on your Mac" = "已保存在你的 Mac 上";
+"Saved prompts, so the next turn starts without reading everything again." = "已保存的提示，让下一轮无需重新读取全部内容即可开始。";
 "Saved to %@" = "已保存至 %@";
 "Saved to %@." = "已保存至 %@。";
 "SCORE" = "得分";
@@ -1243,6 +1294,7 @@
 "Search failed: %@" = "搜索失败：%@";
 "Search languages" = "搜索语言";
 "Search models, creators…" = "搜索模型、创作者…";
+"Search settings" = "搜索设置";
 "Searching" = "正在搜索";
 "Searching the web" = "正在搜索网页";
 "Searching: %@" = "正在搜索：%@";
@@ -1254,7 +1306,9 @@
 "server cap" = "服务器上限";
 "server cap %@" = "服务器上限 %@";
 "Serves /v1/rerank. Listing the same reference here and above loads one copy of the weights for both roles." = "提供 /v1/rerank 服务。在此处和上方列出相同的引用将仅加载一份权重副本供两种角色使用。";
+"Serves on every interface (LAN). An API key is required." = "在所有网络接口（局域网）上提供服务。需要 API 密钥。";
 "service definition stale" = "服务定义已过期";
+"Serving" = "模型运行";
 "Session" = "会话";
 "session %@" = "会话 %@";
 "Session cache (RAM)" = "会话缓存 (RAM)";
@@ -1267,6 +1321,7 @@
 "Settings file" = "设置文件";
 "SETTINGS POLICY" = "设置策略";
 "Settings · Performance mode on" = "设置 · 性能模式已开启";
+"Settings…" = "设置…";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "与全世界分享你的构建。你的令牌保存在 macOS 钥匙串中 — 绝不会写入磁盘。";
 "Shorter prompts aren't worth the write churn." = "较短的提示词不值得产生额外的写盘开销。";
 "Show" = "显示";
@@ -1292,6 +1347,7 @@
 "Skipping…" = "正在跳过…";
 "Skips reasoning. Fastest replies, weaker on hard prompts." = "跳过推理。回复最快，但在高难度提示上表现较弱。";
 "Slack configured." = "Slack 已配置。";
+"slow" = "缓慢";
 "Smaller 4-bit model. A little faster for short chats." = "较小的 4 位模型。在简短聊天中稍快。";
 "Smart" = "智能";
 "Smart boosts fans only during generation; Max stays available for sustained benchmark runs." = "“智能”仅在生成期间提升风扇转速；“最大”仍可用于持续的基准测试运行。";
@@ -1342,6 +1398,7 @@
 "Starting — click to cancel" = "正在启动 — 点按以取消";
 "Starting — tap to stop" = "正在启动 — 点按以停止";
 "STARTING…" = "正在启动…";
+"Startup" = "启动";
 "Startup failed" = "启动失败";
 "startup failed" = "启动失败";
 "STATE" = "状态";
@@ -1467,6 +1524,7 @@
 "Tuning failed." = "调优失败。";
 "Tuning for your Mac" = "正在针对你的 Mac 进行调优";
 "Turbo" = "Turbo";
+"Turn it on in Settings → Cooling to see live fan speeds." = "在“设置”→“冷却”中开启以查看实时风扇转速。";
 "Turn it on in Settings → Thermal to see live fan speeds." = "在“设置”→“散热”中开启以查看实时风扇转速。";
 "Turn on Thermal Polling above to confirm fan state." = "在上方开启“散热状态轮询”以确认风扇状态。";
 "Turn on Thermal Polling in Settings to confirm. Performance Lock also calms the UI so it doesn't compete with the model." = "在“设置”中开启“散热状态轮询”以进行确认。“性能锁定”也会减少界面活动，避免与模型争用资源。";
@@ -1519,10 +1577,12 @@
 "VERIFY WATERFALL" = "验证瀑布图";
 "Verifying model files" = "正在验证模型文件";
 "Version" = "版本";
+"Version, build and licenses." = "版本、构建号和许可证。";
 "View" = "查看";
 "View on HF" = "在 HF 上查看";
 "Wait for startup or shutdown to finish." = "等待启动或关闭完成。";
 "Wait for the current model download or update to finish." = "请等待当前的模型下载或更新完成。";
+"waiting" = "等待中";
 "Waiting for fan data…" = "正在等待风扇数据…";
 "WAITING FOR MODEL" = "正在等待模型";
 "Waiting for problem…" = "正在等待题目…";
@@ -1534,16 +1594,22 @@
 "Warming model..." = "正在预热模型...";
 "Warming up %@" = "正在预热 %@";
 "Warning" = "警告";
+"watch" = "留意";
 "Watch your Mac solve all 30 AIME 2026 problems live — reasoning, decode speed, and a per-question score grid as it goes." = "实时观看你的 Mac 求解全部 30 道 AIME 2026 题目 — 推理过程、解码速度以及实时的逐题计分网格。";
 "Web" = "网页";
 "Web search" = "网页搜索";
 "Web search is on for this conversation" = "已为此对话开启网页搜索";
 "Web UI" = "Web UI";
 "Welcome to MTPLX" = "欢迎使用 MTPLX";
+"What MTPLX holds, against the limit its memory guard works to." = "MTPLX 占用的内存，与内存保护机制所依据的上限对比。";
 "What the engine is actually holding vs your Mac's total." = "引擎实际持有的内存与你的 Mac 总内存的对比。";
 "WhatsApp enabled." = "WhatsApp 已启用。";
+"When set, clients must send this key." = "设置后，客户端必须发送此密钥。";
 "Where" = "位置";
+"Where clients reach MTPLX on this Mac." = "客户端在此 Mac 上连接 MTPLX 的地址。";
 "Where the last agent turn spent time." = "上一个智能体轮次的时间花费在何处。";
+"Where these settings are saved." = "这些设置的保存位置。";
+"Which model MTPLX serves, where models are kept, and how it generates." = "MTPLX 服务哪个模型、模型存放在哪里，以及如何生成。";
 "Why the last agent turn was fast or slow." = "上一个智能体轮次速度快慢的原因。";
 "Will run, but memory will be tight on long chats." = "可以运行，但在长对话中内存可能会吃紧。";
 "Window" = "窗口";

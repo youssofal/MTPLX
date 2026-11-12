@@ -29,7 +29,7 @@ In code::
 Command line::
 
     python -m mtplx.engine.tools.census dump DIR [--out FILE.md]
-    python -m mtplx.engine.tools.census synth [--rows 4] [--rounds 6] [--out FILE.md]
+    python -m mtplx.engine.tools.census synth [--rounds 6] [--recipe bare-speed] [--out FILE.md]
 
 A launch count is never a speed claim.
 """
@@ -567,7 +567,7 @@ def _cmd_synth(args: argparse.Namespace) -> int:
 
     result, report = synth.census_round(
         rounds=args.rounds, backend=args.backend, layers=args.layers, vocab=args.vocab,
-        prompt_tokens=args.prompt_tokens, seed=args.seed,
+        prompt_tokens=args.prompt_tokens, seed=args.seed, recipe=args.recipe,
     )
     result.notes = report + result.notes
     text = render(result, title="Launch census, synthetic Flash-Next at the real geometry")
@@ -594,6 +594,8 @@ def main(argv: list[str] | None = None) -> int:
     synth.add_argument("--prompt-tokens", type=int, default=48)
     synth.add_argument("--seed", type=int, default=7)
     synth.add_argument("--backend", choices=("auto", "engine", "dtrace"), default="auto")
+    synth.add_argument("--recipe", choices=("optimized-speed", "bare-speed"), default="optimized-speed",
+                       help="whose packing the synthetic model carries")
     synth.add_argument("--out")
     synth.set_defaults(fn=_cmd_synth)
     args = parser.parse_args(argv)
