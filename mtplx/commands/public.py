@@ -15910,6 +15910,8 @@ def _connect_codex_desktop(
         app=app,
     )
     payload["opened"] = bool(result.get("ok"))
+    payload["pid"] = result.get("pid")
+    payload["closed_previous"] = result.get("closed_previous") or []
     if not result.get("ok"):
         payload["error"] = result.get("error")
     if getattr(args, "json", False):
@@ -15918,6 +15920,9 @@ def _connect_codex_desktop(
         print(f"Opened the Codex desktop app as MTPLX's own instance ({app['version']}).")
         print(f"  model {model_id} at {server_url}/v1")
         print(f"  its folders: {payload['codex_home']} and {payload['user_data']}")
+        if payload["closed_previous"]:
+            print("  The copy MTPLX had open was closed first, so this one uses these settings.")
+        print("  It is a separate copy with its own history; quit it like any app.")
         print("  Your own Codex app, ~/.codex and its history are not touched.")
     else:
         print(f"mtplx connect codex --desktop: {result.get('error')}", file=sys.stderr)
