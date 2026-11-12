@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -173,7 +174,7 @@ class Session:
             time.sleep(0.05)
         return {}
 
-    def chat(self, name: str, messages: list, *, session: str, **body) -> dict:
+    def chat(self, name: str, messages: list, *, session: str, _keep: bool = True, **body) -> dict:
         payload = {"model": self.model, "messages": messages, "seed": 20261110, **body}
         response = self.client.post(
             "/v1/chat/completions", json=payload, headers={"x-mtplx-session-id": session}
@@ -224,8 +225,34 @@ class Session:
             },
             "log_row_found": bool(row),
         }
-        self.records.append(record)
+        if _keep:
+            self.records.append(record)
         return record
+
+    def together(self, specs: list[tuple]) -> list[dict]:
+        """Send every request at once, one client thread each (a barrier lines them up); the records are kept in
+        the order given, whichever answer ends first."""
+
+        barrier = threading.Barrier(len(specs))
+        out: list = [None] * len(specs)
+        errors: list = []
+
+        def go(index: int, name: str, messages: list, session: str, body: dict) -> None:
+            barrier.wait()
+            try:
+                out[index] = self.chat(name, messages, session=session, _keep=False, **body)
+            except BaseException as exc:  # noqa: BLE001 - re-raised on the calling thread
+                errors.append(exc)
+
+        threads = [threading.Thread(target=go, args=(i, *spec), daemon=True) for i, spec in enumerate(specs)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=300)
+        if errors:
+            raise errors[0]
+        self.records.extend(out)
+        return out
 
 
 def scenarios(session: Session, phase: int) -> None:
@@ -281,6 +308,18 @@ def scenarios(session: Session, phase: int) -> None:
         rb = session.chat(f"interleaved_b_{turn + 1}", b, session="conv-b", max_tokens=120)
         a += [assistant(ra), {"role": "user", "content": f"A follow-up {turn + 1}."}]
         b += [assistant(rb), {"role": "user", "content": f"B follow-up {turn + 1}."}]
+
+    # Two conversations taking turns at the same moment, as two agents on one server do: both first turns are
+    # sent together, then both second turns together. Whichever waits for the other must restore its own
+    # conversation from the bank when its turn comes (each is long enough for the block-prefix cache).
+    ta = [{"role": "user", "content": "Turns, session A. " + FILLER}]
+    tb = [{"role": "user", "content": "Turns, session B, another conversation. " + FILLER}]
+    rta, rtb = session.together([("turns_a_1", ta, "turns-a", {"max_tokens": 64}),
+                                 ("turns_b_1", tb, "turns-b", {"max_tokens": 64})])
+    ta += [assistant(rta), {"role": "user", "content": "A, next turn."}]
+    tb += [assistant(rtb), {"role": "user", "content": "B, next turn."}]
+    session.together([("turns_a_2", ta, "turns-a", {"max_tokens": 64}),
+                      ("turns_b_2", tb, "turns-b", {"max_tokens": 64})])
 
     # The first turn of the SSD conversation (phase 2 restores it from disk).
     ssd = [{"role": "user", "content": "SSD conversation. " + FILLER}]

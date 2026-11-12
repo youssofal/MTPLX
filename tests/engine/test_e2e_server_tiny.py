@@ -163,6 +163,21 @@ def test_a_turn_restored_from_the_ssd_tier_by_a_new_process(arms, executor):
     assert on["ssd_turn_2"]["native_engine"]["programs_refused"] == {}
 
 
+def test_two_sessions_taking_turns_at_once_each_restore_their_own_conversation(arms):
+    """Two conversations send their turns at the same moment: on the serial lane one waits for the other's answer,
+    and when its turn comes it restores its own conversation from the bank, never cold and never as a background
+    request (the next turn of each restores at least the 512-token block prefix of its own first message)."""
+
+    for result in (arms.get("0"), arms.get("auto", "stand_in")):
+        records = _by_name(result)
+        for second in ("turns_a_2", "turns_b_2"):
+            same = records[second]["same"]
+            assert same["cached_tokens"] >= 512, (second, same["cached_tokens"], same["session_restore_mode"],
+                                                  same["cache_miss_reason"])
+            assert same["session_restore_mode"] not in ("cold", "background_bypass"), (
+                second, same["session_restore_mode"])
+
+
 def test_the_tool_turns_carry_their_tools(arms):
     on = _by_name(arms.get("auto", "stand_in"))
     assert on["tool_request"]["same"]["request_tool_count"] == 1
