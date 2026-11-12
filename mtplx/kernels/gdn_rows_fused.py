@@ -165,6 +165,8 @@ _SOURCE = r"""
     const size_t ZS = (size_t)zrow_strides[0];
     const size_t AS = (size_t)arow_strides[0];
     const size_t BS = (size_t)brow_strides[0];
+    const size_t SS = (size_t)state_strides[0];        // the flat states' steps: 1 for every
+    const size_t DS = (size_t)dstate_strides[0];       // state a layer writes (see rows_step)
 
     threadgroup float qn[S * HD];
     threadgroup float kn[S * HD];
@@ -175,7 +177,7 @@ _SOURCE = r"""
     threadgroup float beta[S];
 
     // stream(t): t < 3 is conv state row t, else this forward's row t - 3
-    #define GDN_STREAM(t, g) ((t) < 3 ? (float)state[(t) * C + (g)] : (float)xnew[(size_t)((t) - 3) * XS + (g)])
+    #define GDN_STREAM(t, g) ((t) < 3 ? (float)state[(size_t)((t) * C + (g)) * SS] : (float)xnew[(size_t)((t) - 3) * XS + (g)])
 
     // ---- conv + silu over this head's q, k and v channels, every row ----
     float own[S];
@@ -267,8 +269,9 @@ _SOURCE = r"""
     for (uint dv = sg; dv < (uint)HD; dv += (uint)NSG) {
         const size_t srow = ((size_t)hv * HD + dv) * HD + 4u * lane;
         float st[4];
+        const auto drow = dstate + srow * DS;          // this lane's four columns, DS apart
         for (int i = 0; i < 4; ++i) {
-            st[i] = static_cast<float>(dstate[srow + i]);
+            st[i] = static_cast<float>(drow[(size_t)i * DS]);
         }
         for (int t = 0; t < S; ++t) {
             const float g_t = decay[t];
@@ -491,17 +494,28 @@ def rows_step(
     if threads is None:
         threads = serving_threads()
     kernel = _kernel(float(eps), int(threads))
+    # The two states go in as their flat reshape, read at the step MLX hands
+    # the kernel: a reshape that cannot view a state flat copies it, and any
+    # other layout (a slice of a larger buffer, a strided or broadcast view)
+    # is read where it lies. Never through ``mx.contiguous``: on top of that
+    # it copies a contiguous state whose buffer is more than 16 KB larger than
+    # the state, which happens to a 61,440-byte conv state whenever MLX's
+    # buffer cache hands it a recycled 81,920-byte buffer. Which layers that
+    # hit changed from round to round, so two recordings of the same verify
+    # step differed by those copies (1,032 against 1,038 to 1,043 launches at
+    # a 131K bank, 12 Nov 2026) and the native engine refused the step for
+    # 64-call stretches. Same values read, same bits.
     return kernel(
         inputs=[
             qkv_rows,
             z_rows,
             a_rows,
             b_rows,
-            mx.contiguous(conv_state.reshape(-1)),
+            conv_state.reshape(-1),
             mx.contiguous(conv_w.reshape(-1)),
             A_log,
             dt_bias,
-            mx.contiguous(delta_state.reshape(-1)),
+            delta_state.reshape(-1),
             norm_w,
             beta_table(dtype),
             gate_table(dtype, context),
