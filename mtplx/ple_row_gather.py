@@ -82,6 +82,7 @@ __all__ = [
     "resident_fraction",
     "touch_rows",
     "warm_decision",
+    "advise_rows",
 ]
 
 ENV_FLAG = "MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY"
@@ -137,6 +138,8 @@ class _Libc:
             ctypes.c_size_t,
             ctypes.c_char_p,
         ]
+        lib.madvise.restype = ctypes.c_int
+        lib.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
         self.lib = lib
 
     @classmethod
@@ -287,6 +290,67 @@ def touch_rows(memmaps, rows, *, block: int = 1 << 18) -> int:
             # value.
             int(np.asarray(memmap[chunk]).view(np.uint8).sum(dtype=np.int64))
     return int(ordered.size)
+
+
+#: ``madvise`` advice: the pages will be needed soon (the same value on macOS
+#: and Linux).
+MADV_WILLNEED = 3
+
+
+def advise_rows(memmaps, rows):
+    """Ask the kernel to read ``rows`` of every map now, and do not wait.
+
+    ``madvise(MADV_WILLNEED)`` over each run of pages the rows touch: the
+    kernel issues the reads itself and the call returns at once.  No thread
+    reads a row and no core spins on a ``pread`` loop, which is what the
+    16-thread pool costs for the same pages (a 64K cold prompt on a table 57%
+    in core: P-cores at 100% and 35 to 42 W of CPU for 7.6 s, while the GPU
+    needs the same heat budget for the forward).  Rows are deduplicated by
+    page and neighbouring pages are asked for as one run.
+
+    Returns the number of runs asked for, or ``None`` where the maps cannot be
+    advised (no libc, a map that is not a plain two-dimensional mapping, a
+    refused call): the caller then reads the rows through the pread pool, as
+    before.  Nothing is produced here, so no gathered byte can differ.
+    """
+
+    import numpy as np
+
+    libc = _Libc.get()
+    if libc is None:
+        return None
+    ordered = np.unique(np.asarray(rows, dtype=np.int64).reshape(-1))
+    if ordered.size == 0:
+        return 0
+    asked = 0
+    try:
+        for memmap in memmaps:
+            if getattr(memmap, "ndim", 0) != 2 or not memmap.flags.c_contiguous:
+                return None
+            stride = int(memmap.strides[0])
+            first_byte = int(memmap.ctypes.data) + ordered * stride
+            pages = np.unique(
+                np.concatenate(
+                    (first_byte // PAGE_SIZE, (first_byte + (stride - 1)) // PAGE_SIZE)
+                )
+            )
+            cut = np.flatnonzero(np.diff(pages) > 1) + 1
+            starts = pages[np.concatenate(([0], cut))].tolist()
+            ends = pages[np.concatenate((cut - 1, [pages.size - 1]))].tolist()
+            for start, end in zip(starts, ends):
+                if (
+                    libc.lib.madvise(
+                        ctypes.c_void_p(start * PAGE_SIZE),
+                        (end - start + 1) * PAGE_SIZE,
+                        MADV_WILLNEED,
+                    )
+                    != 0
+                ):
+                    return None
+                asked += 1
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+    return asked
 
 
 # ---------------------------------------------------------------------------
