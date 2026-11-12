@@ -53,8 +53,9 @@ COPY_BYTES = 1_801_652_368  # its lease's held bytes in n4d1's eviction log
 
 
 def _scratch(state, *, rows, prompt_tokens, geometry):
-    # n4d1's itemized bill: 2 GiB at 2,048 rows, 3 GiB at 4,096.
-    return (3 if rows > 2048 else 2) * GIB, "qsa_itemized"
+    # n4d1's itemized bill: 2 GiB at 2,048 rows and 3 GiB at 4,096, half a
+    # GiB per 1,024 rows over a fixed GiB (so 2.5 GiB at 3,072).
+    return GIB + int(rows) * (GIB // 2) // 1024, "qsa_itemized"
 
 
 def _mac():
@@ -87,7 +88,7 @@ def _state(manager):
     return state
 
 
-def _growth_by_width(monkeypatch) -> dict[int, int]:
+def _growth_by_width(monkeypatch, rungs=(4096,)) -> dict[int, int]:
     """The bill at each width for this prompt, asked of an engine with no room."""
 
     manager = _manager(_Tier())
@@ -100,18 +101,24 @@ def _growth_by_width(monkeypatch) -> dict[int, int]:
         session_id="anon-probe",
         commit_prompt_prefix=True,
         max_new_tokens=512,
-        wide_prefill_rungs=[4096],
+        wide_prefill_rungs=list(rungs),
     )
     return {int(width): int(bytes_) for width, bytes_ in receipt["growth_by_chunk"].items()}
 
 
 def _admit(
-    monkeypatch, *, published=True, over=224_000_000, pending_postcommit=False, idle_bytes=COPY_BYTES
+    monkeypatch,
+    *,
+    published=True,
+    over=224_000_000,
+    pending_postcommit=False,
+    idle_bytes=COPY_BYTES,
+    rungs=(4096,),
 ):
     monkeypatch.setenv("MTPLX_SUSTAINED_DENSE_DECODE_MAX_CONTEXT", "262144")
     monkeypatch.setattr(srv, "_admission_scratch_bytes", _scratch)
     monkeypatch.setattr(sm, "_reader", _mac)
-    growth = _growth_by_width(monkeypatch)
+    growth = _growth_by_width(monkeypatch, rungs)
     # The wide chunk is ``over`` past the line; the narrow one fits.
     assert growth[4096] - growth[2048] > over
     tier = _Tier()
@@ -149,7 +156,7 @@ def _admit(
             commit_prompt_prefix=True,
             max_new_tokens=512,
             pricing=pricing,
-            wide_prefill_rungs=[4096],
+            wide_prefill_rungs=list(rungs),
         )
     finally:
         session.end_generation()
@@ -209,4 +216,18 @@ def test_a_conversation_larger_than_the_prompts_state_stays(monkeypatch):
     assert receipt["growth"]["live_prefill_bytes"] < 5_000_000_000
     assert receipt["reclamation_steps"] == ["narrower_prefill_chunk"]
     assert receipt["prefill_chunk_tokens"] == 2048
+    assert entry.token_ids in manager.bank._entries
+
+
+def test_with_a_3072_row_rung_the_disk_copies_still_go_first(monkeypatch):
+    # PREFILL's ladder (4,096, 3,072, 2,048): with the lease on SSD the wide
+    # chunk runs; with it not on disk, the next rung down rather than 2,048.
+    receipt, pricing, manager, entry = _admit(monkeypatch, published=True, rungs=(4096, 3072))
+    assert receipt["reclamation_steps"] == ["idle_sessions_to_ssd"]
+    assert receipt["prefill_chunk_tokens"] == 4096
+    assert entry.token_ids not in manager.bank._entries
+    receipt, pricing, manager, entry = _admit(monkeypatch, published=False, rungs=(4096, 3072))
+    assert receipt["reclamation_steps"] == ["narrower_prefill_chunk"]
+    assert receipt["prefill_chunk_tokens"] == 3072
+    assert pricing["growth"]["prefill_chunk_tokens"] == 3072
     assert entry.token_ids in manager.bank._entries
