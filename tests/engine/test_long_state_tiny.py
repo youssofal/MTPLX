@@ -82,7 +82,7 @@ class _Conversation:
         self.cache["bank"] = exact
         assert self.bank_room() == 0, self.bank_room()
 
-    def round(self, n: int, *, admit=None) -> None:
+    def round(self, n: int, *, admit=None, windows=None, declared_offset: int = 0) -> None:
         rows = _rows(n)
         at = mx.array(self.offset, dtype=mx.int32)
         mx.eval(rows, at)
@@ -90,7 +90,12 @@ class _Conversation:
         mx.eval(*expected)
         self.reference = expected[0]
         inputs = [self.cache["bank"], rows, at]
-        ticket = self.site.begin("bank", inputs, admit=admit, extra_refs=1)
+        if declared_offset:
+            # A window named wrong: the offset input of the declaration says
+            # rows other than the ones the call writes.
+            inputs.append(mx.array(self.offset + declared_offset, dtype=mx.int32))
+            mx.eval(inputs[-1])
+        ticket = self.site.begin("bank", inputs, admit=admit, extra_refs=1, windows=windows)
         del inputs
         if ticket.native:
             outputs = ticket.outputs
@@ -147,3 +152,72 @@ def test_without_the_room_check_a_restored_bank_leaves_the_engine(monkeypatch):
         talk.round(n)
     assert site.counters["native"] == native_before
     assert _fallbacks(site).get("input_buffer_small") == 6, _fallbacks(site)
+
+
+# The bank is written at rows [at, at + STEP) of axis 0, ``at`` being input 2.
+WINDOWS = [(0, 0, 2, STEP)]
+
+
+def _no_room_for_a_bank(need: int) -> bool:
+    """The memory line at long context: a copy of a bank never fits."""
+
+    return need < (1 << 20)
+
+
+def test_at_long_context_the_first_use_check_needs_no_copy_of_the_state():
+    """The founder's session above about 115K tokens: the check's private copy
+    of the banks never fit, so every new program stayed off the engine
+    (verify_memory). Checked on the banks themselves, the program goes live
+    and every round after gives MLX's bits."""
+
+    engine = runtime.engine()
+    site = ReplaySite("long.check.in_place", engine=engine, log=lambda line: None)
+    talk = _Conversation(site, engine, room=0)
+    peaks = []
+    for n in range(10):
+        mx.reset_peak_memory()
+        active = mx.get_active_memory()
+        talk.round(n, admit=_no_room_for_a_bank, windows=WINDOWS)
+        peaks.append(mx.get_peak_memory() - active)
+    assert site.counters["programs_live"] == 1, site.counters
+    assert site.counters["checks_in_place"] == 1, site.counters
+    assert "verify_memory" not in _fallbacks(site), _fallbacks(site)
+    assert site.counters["native"] >= 5, site.counters
+    # The checked round held nothing near a second bank.
+    checked = talk.kinds.index("verify")
+    assert peaks[checked] < BANK_BYTES, (peaks[checked], BANK_BYTES)
+
+
+def test_without_windows_the_check_waits_for_memory_that_never_comes():
+    """The same conversation without the declaration: what the engine did
+    before (the check declined on every call)."""
+
+    engine = runtime.engine()
+    site = ReplaySite("long.check.copy", engine=engine, log=lambda line: None)
+    talk = _Conversation(site, engine, room=0)
+    for n in range(10):
+        talk.round(n, admit=_no_room_for_a_bank)
+    assert site.counters["programs_live"] == 0, site.counters
+    assert site.counters["native"] == 0
+    assert _fallbacks(site).get("verify_memory", 0) >= 5, _fallbacks(site)
+
+
+def test_a_replay_that_writes_outside_its_named_rows_ends_the_request():
+    """A check run on the live banks cannot restore what a wrong replay wrote:
+    a write outside the named rows refuses the key and ends the request, as a
+    replay lost on the GPU does (the session's state is dropped upstream)."""
+
+    engine = runtime.engine()
+    site = ReplaySite("long.check.outside", engine=engine, log=lambda line: None)
+    talk = _Conversation(site, engine, room=0)
+    wrong = [(0, 0, 3, STEP)]  # rows named by input 3, which says other rows
+    lost = None
+    for n in range(10):
+        try:
+            talk.round(n, admit=_no_room_for_a_bank, windows=wrong, declared_offset=64)
+        except runtime.ReplayLost as exc:
+            lost = exc
+            break
+    assert lost is not None and "outside" in str(lost), lost
+    assert site.counters["programs_refused"].get("wrote_outside_window") == 1, site.counters
+    assert site.counters["native"] == 0
