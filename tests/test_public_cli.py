@@ -6404,7 +6404,8 @@ def test_integrate_openwebui_json(capsys):
     assert "--no-stats-footer" in payload["server_command"]
 
 
-def test_integrate_claude_code_json_uses_anthropic_root_and_auth_token(capsys):
+def test_integrate_claude_code_json_uses_anthropic_root_and_auth_token(capsys, monkeypatch):
+    monkeypatch.delenv("MTPLX_API_KEY", raising=False)
     code = main(["integrate", "claude-code", "--port", "18012", "--json"])
 
     payload = json.loads(capsys.readouterr().out)
@@ -6413,8 +6414,11 @@ def test_integrate_claude_code_json_uses_anthropic_root_and_auth_token(capsys):
     assert payload["integration"] == "claude-code"
     assert payload["base_url"] == "http://127.0.0.1:18012"
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18012"
-    assert env["ANTHROPIC_AUTH_TOKEN"] == "$MTPLX_API_KEY"
-    assert env["ANTHROPIC_API_KEY"] == ""
+    # Never empty: with only a base URL, Claude Code keeps the claude.ai login
+    # and sends it to this server. Unset MTPLX_API_KEY means the local key.
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "mtplx-local"
+    assert "ANTHROPIC_API_KEY" not in env
+    assert "ANTHROPIC_API_KEY" in payload["unset_environment"]
     assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == payload["model_id"]
     assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == payload["model_id"]
     assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == payload["model_id"]

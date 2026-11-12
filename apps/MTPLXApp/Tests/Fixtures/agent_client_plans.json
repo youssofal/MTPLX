@@ -1,0 +1,246 @@
+{
+ "generated_by": "scripts/write_agent_client_plans.py",
+ "local_api_key": "mtplx-local",
+ "rows": [
+  {
+   "inputs": {
+    "api_key": null,
+    "base_url": "http://127.0.0.1:8000",
+    "client": "claude-code",
+    "context_window": 262144,
+    "model_id": "mtplx-qwen38-flash-next-optimized-speed"
+   },
+   "plan": {
+    "argv": [
+     "claude",
+     "--settings",
+     "<settings>"
+    ],
+    "client": "claude-code",
+    "env": {
+     "ANTHROPIC_AUTH_TOKEN": "mtplx-local",
+     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8000",
+     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "mtplx-qwen38-flash-next-optimized-speed",
+     "ANTHROPIC_DEFAULT_OPUS_MODEL": "mtplx-qwen38-flash-next-optimized-speed",
+     "ANTHROPIC_DEFAULT_SONNET_MODEL": "mtplx-qwen38-flash-next-optimized-speed",
+     "ANTHROPIC_MODEL": "mtplx-qwen38-flash-next-optimized-speed",
+     "API_TIMEOUT_MS": "3000000",
+     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+     "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "262144",
+     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "65536",
+     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen38-flash-next-optimized-speed"
+    },
+    "files": {
+     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"mtplx-local\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8000\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"262144\",\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"65536\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\"\n  }\n}\n"
+    },
+    "unset_env": [
+     "ANTHROPIC_API_KEY",
+     "CLAUDE_CODE_OAUTH_TOKEN",
+     "CLAUDE_CODE_USE_BEDROCK",
+     "CLAUDE_CODE_USE_VERTEX",
+     "CLAUDE_CODE_USE_FOUNDRY",
+     "CLAUDE_CODE_USE_ANTHROPIC_AWS"
+    ]
+   }
+  },
+  {
+   "inputs": {
+    "api_key": null,
+    "base_url": "http://127.0.0.1:8000",
+    "client": "codex",
+    "context_window": 262144,
+    "model_id": "mtplx-qwen38-flash-next-optimized-speed"
+   },
+   "plan": {
+    "argv": [
+     "codex",
+     "-c",
+     "model_provider=\"mtplx\"",
+     "-c",
+     "model_providers.mtplx.name=\"MTPLX\"",
+     "-c",
+     "model_providers.mtplx.base_url=\"http://127.0.0.1:8000/v1\"",
+     "-c",
+     "model_providers.mtplx.wire_api=\"responses\"",
+     "-c",
+     "model_providers.mtplx.env_key=\"MTPLX_API_KEY\"",
+     "-c",
+     "model_providers.mtplx.requires_openai_auth=false",
+     "-c",
+     "model_providers.mtplx.http_headers={ \"x-mtplx-client\" = \"codex\" }",
+     "-c",
+     "web_search=\"disabled\"",
+     "-c",
+     "model_context_window=262144",
+     "-m",
+     "mtplx-qwen38-flash-next-optimized-speed"
+    ],
+    "client": "codex",
+    "env": {
+     "MTPLX_API_KEY": "mtplx-local"
+    },
+    "files": {},
+    "unset_env": []
+   }
+  },
+  {
+   "inputs": {
+    "api_key": "sk-local-test",
+    "base_url": "http://127.0.0.1:8123",
+    "client": "claude-code",
+    "context_window": 65536,
+    "model_id": "mtplx-qwen38-27b-optimized-speed"
+   },
+   "plan": {
+    "argv": [
+     "claude",
+     "--settings",
+     "<settings>"
+    ],
+    "client": "claude-code",
+    "env": {
+     "ANTHROPIC_AUTH_TOKEN": "sk-local-test",
+     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8123",
+     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "mtplx-qwen38-27b-optimized-speed",
+     "ANTHROPIC_DEFAULT_OPUS_MODEL": "mtplx-qwen38-27b-optimized-speed",
+     "ANTHROPIC_DEFAULT_SONNET_MODEL": "mtplx-qwen38-27b-optimized-speed",
+     "ANTHROPIC_MODEL": "mtplx-qwen38-27b-optimized-speed",
+     "API_TIMEOUT_MS": "3000000",
+     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+     "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "65536",
+     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000",
+     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen38-27b-optimized-speed"
+    },
+    "files": {
+     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"sk-local-test\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8123\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"65536\",\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"32000\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen38-27b-optimized-speed\"\n  }\n}\n"
+    },
+    "unset_env": [
+     "ANTHROPIC_API_KEY",
+     "CLAUDE_CODE_OAUTH_TOKEN",
+     "CLAUDE_CODE_USE_BEDROCK",
+     "CLAUDE_CODE_USE_VERTEX",
+     "CLAUDE_CODE_USE_FOUNDRY",
+     "CLAUDE_CODE_USE_ANTHROPIC_AWS"
+    ]
+   }
+  },
+  {
+   "inputs": {
+    "api_key": "sk-local-test",
+    "base_url": "http://127.0.0.1:8123",
+    "client": "codex",
+    "context_window": 65536,
+    "model_id": "mtplx-qwen38-27b-optimized-speed"
+   },
+   "plan": {
+    "argv": [
+     "codex",
+     "-c",
+     "model_provider=\"mtplx\"",
+     "-c",
+     "model_providers.mtplx.name=\"MTPLX\"",
+     "-c",
+     "model_providers.mtplx.base_url=\"http://127.0.0.1:8123/v1\"",
+     "-c",
+     "model_providers.mtplx.wire_api=\"responses\"",
+     "-c",
+     "model_providers.mtplx.env_key=\"MTPLX_API_KEY\"",
+     "-c",
+     "model_providers.mtplx.requires_openai_auth=false",
+     "-c",
+     "model_providers.mtplx.http_headers={ \"x-mtplx-client\" = \"codex\" }",
+     "-c",
+     "web_search=\"disabled\"",
+     "-c",
+     "model_context_window=65536",
+     "-m",
+     "mtplx-qwen38-27b-optimized-speed"
+    ],
+    "client": "codex",
+    "env": {
+     "MTPLX_API_KEY": "sk-local-test"
+    },
+    "files": {},
+    "unset_env": []
+   }
+  },
+  {
+   "inputs": {
+    "api_key": null,
+    "base_url": "http://127.0.0.1:8000",
+    "client": "claude-code",
+    "context_window": null,
+    "model_id": "mtplx-qwen35-4b-speed"
+   },
+   "plan": {
+    "argv": [
+     "claude",
+     "--settings",
+     "<settings>"
+    ],
+    "client": "claude-code",
+    "env": {
+     "ANTHROPIC_AUTH_TOKEN": "mtplx-local",
+     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8000",
+     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "mtplx-qwen35-4b-speed",
+     "ANTHROPIC_DEFAULT_OPUS_MODEL": "mtplx-qwen35-4b-speed",
+     "ANTHROPIC_DEFAULT_SONNET_MODEL": "mtplx-qwen35-4b-speed",
+     "ANTHROPIC_MODEL": "mtplx-qwen35-4b-speed",
+     "API_TIMEOUT_MS": "3000000",
+     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen35-4b-speed"
+    },
+    "files": {
+     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"mtplx-local\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8000\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen35-4b-speed\"\n  }\n}\n"
+    },
+    "unset_env": [
+     "ANTHROPIC_API_KEY",
+     "CLAUDE_CODE_OAUTH_TOKEN",
+     "CLAUDE_CODE_USE_BEDROCK",
+     "CLAUDE_CODE_USE_VERTEX",
+     "CLAUDE_CODE_USE_FOUNDRY",
+     "CLAUDE_CODE_USE_ANTHROPIC_AWS"
+    ]
+   }
+  },
+  {
+   "inputs": {
+    "api_key": null,
+    "base_url": "http://127.0.0.1:8000",
+    "client": "codex",
+    "context_window": null,
+    "model_id": "mtplx-qwen35-4b-speed"
+   },
+   "plan": {
+    "argv": [
+     "codex",
+     "-c",
+     "model_provider=\"mtplx\"",
+     "-c",
+     "model_providers.mtplx.name=\"MTPLX\"",
+     "-c",
+     "model_providers.mtplx.base_url=\"http://127.0.0.1:8000/v1\"",
+     "-c",
+     "model_providers.mtplx.wire_api=\"responses\"",
+     "-c",
+     "model_providers.mtplx.env_key=\"MTPLX_API_KEY\"",
+     "-c",
+     "model_providers.mtplx.requires_openai_auth=false",
+     "-c",
+     "model_providers.mtplx.http_headers={ \"x-mtplx-client\" = \"codex\" }",
+     "-c",
+     "web_search=\"disabled\"",
+     "-m",
+     "mtplx-qwen35-4b-speed"
+    ],
+    "client": "codex",
+    "env": {
+     "MTPLX_API_KEY": "mtplx-local"
+    },
+    "files": {},
+    "unset_env": []
+   }
+  }
+ ],
+ "version": 1
+}

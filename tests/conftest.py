@@ -122,6 +122,9 @@ def _hermetic_mtplx_state(monkeypatch, tmp_path_factory):
     # same treatment: ~/.pi/agent is never written by the suite. So do the
     # OpenCode Desktop stores the OpenCode writer and launcher edit on macOS.
     monkeypatch.setenv("MTPLX_PI_MODELS_JSON", str(isolated / "pi" / "models.json"))
+    # Claude Code's MTPLX settings file and the Terminal scripts that open
+    # Claude Code and Codex: never ~/.mtplx/clients or ~/.mtplx/handoffs.
+    monkeypatch.setenv("MTPLX_AGENT_CLIENTS_DIR", str(isolated / "agent-clients"))
     monkeypatch.setenv(
         "MTPLX_OPENCODE_DESKTOP_SETTINGS_STORE", str(isolated / "opencode-desktop.dat")
     )

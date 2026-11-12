@@ -1,0 +1,225 @@
+"""Claude Code and Codex on the local server: one launch plan, no user config edited."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import stat
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from mtplx import agent_clients as ac
+from mtplx import launch_lane as ll
+from mtplx.cli import main
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "apps" / "MTPLXApp" / "Tests" / "Fixtures" / "agent_client_plans.json"
+BASE = "http://127.0.0.1:8000"
+MODEL = "mtplx-qwen38-flash-next-optimized-speed"
+
+
+def _plan(client, **overrides):
+    kwargs = {"base_url": BASE, "model_id": MODEL, "context_window": 262144, "api_key": None}
+    kwargs.update(overrides)
+    return ac.build_plan(client, **kwargs)
+
+
+# --- Claude Code ------------------------------------------------------------
+
+
+def test_claude_code_always_carries_a_gateway_credential():
+    # A base URL with no credential keeps the claude.ai login active, and
+    # Claude Code would send that login to the local server.
+    plan = _plan("claude-code")
+    assert plan["env"]["ANTHROPIC_AUTH_TOKEN"] == ac.LOCAL_API_KEY
+    assert _plan("claude-code", api_key="sk-x")["env"]["ANTHROPIC_AUTH_TOKEN"] == "sk-x"
+    for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
+                 "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
+        assert name in plan["unset_env"]
+
+
+def test_claude_code_routes_every_model_alias_to_the_served_model():
+    env = _plan("claude-code")["env"]
+    assert env["ANTHROPIC_BASE_URL"] == BASE  # Anthropic root, no /v1
+    for key in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "CLAUDE_CODE_SUBAGENT_MODEL"):
+        assert env[key] == MODEL
+
+
+def test_claude_code_learns_the_served_window_and_a_proportional_answer_budget():
+    env = _plan("claude-code", context_window=262144)["env"]
+    assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "262144"
+    assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "65536"
+    assert ac.claude_code_output_tokens(65536) == 32000  # never below its own default
+    assert ac.claude_code_output_tokens(2_000_000) == 128000  # its documented cap
+    unknown = _plan("claude-code", context_window=None)["env"]
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in unknown
+    assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS" not in unknown
+
+
+def test_claude_code_settings_file_is_mtplx_owned_and_carries_the_same_env():
+    plan = _plan("claude-code")
+    (path, text), = plan["files"].items()
+    assert plan["argv"] == ["claude", "--settings", path]
+    assert Path(path) == ac.clients_dir() / "claude-code" / "settings.json"
+    assert json.loads(text) == {"env": plan["env"]}
+    # Never the user's own Claude Code files.
+    assert ".claude" not in Path(path).parts
+
+
+def test_plan_files_are_written_owner_only(tmp_path):
+    plan = _plan("claude-code", api_key="sk-secret", settings_path=str(tmp_path / "s.json"))
+    (written,) = ac.write_plan_files(plan)
+    mode = stat.S_IMODE(os.stat(written).st_mode)
+    assert mode == 0o600
+    assert json.loads(Path(written).read_text())["env"]["ANTHROPIC_AUTH_TOKEN"] == "sk-secret"
+
+
+def test_credentials_never_ride_on_argv():
+    for client in ac.AGENT_CLIENTS:
+        plan = _plan(client, api_key="sk-secret")
+        assert not any("sk-secret" in str(arg) for arg in plan["argv"])
+        assert "sk-secret" not in ac.display_command(plan)
+
+
+# --- Codex -------------------------------------------------------------------
+
+
+def test_codex_gets_the_provider_from_command_line_overrides_only():
+    plan = _plan("codex")
+    assert plan["files"] == {}  # ~/.codex/config.toml is never touched
+    assert plan["env"] == {ac.CODEX_API_KEY_ENV: ac.LOCAL_API_KEY}
+    argv = plan["argv"]
+    assert argv[0] == "codex" and argv[-2:] == ["-m", MODEL]
+    overrides = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
+    parsed: dict = {}
+    for override in overrides:
+        # Codex parses each value as TOML; so must every one we emit.
+        parsed = _merge(parsed, tomllib.loads(override))
+    assert parsed["model_provider"] == "mtplx"
+    provider = parsed["model_providers"]["mtplx"]
+    assert provider["base_url"] == BASE + "/v1"
+    assert provider["wire_api"] == "responses"
+    assert provider["env_key"] == ac.CODEX_API_KEY_ENV
+    assert provider["requires_openai_auth"] is False
+    assert provider["http_headers"] == {"x-mtplx-client": "codex"}
+    # A hosted web_search tool is refused by a local server (400 on every turn).
+    assert parsed["web_search"] == "disabled"
+    assert parsed["model_context_window"] == 262144
+    assert "model_context_window=" not in " ".join(_plan("codex", context_window=None)["argv"])
+
+
+def _merge(left: dict, right: dict) -> dict:
+    out = dict(left)
+    for key, value in right.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+# --- Terminal script ----------------------------------------------------------
+
+
+def test_terminal_script_sets_env_runs_the_users_copy_and_explains_a_missing_client(tmp_path):
+    plan = _plan("claude-code", settings_path=str(tmp_path / "s.json"))
+    script = ac.terminal_script(plan, workspace="/tmp/work dir", executable="/opt/x/claude")
+    assert script.startswith("#!/bin/zsh\ncd '/tmp/work dir' || exit 1\n")
+    assert "unset ANTHROPIC_API_KEY" in script
+    assert f"export ANTHROPIC_MODEL={MODEL}" in script
+    assert 'command -v claude' in script and "/opt/x/claude" in script
+    assert "exit 127" in script and "code.claude.com" in script
+    assert script.rstrip().endswith(f"--settings {tmp_path / 's.json'}")
+
+
+def test_open_in_terminal_writes_into_mtplx_owned_folders_only(tmp_path, monkeypatch):
+    calls = []
+
+    class Done:
+        returncode = 0
+        stderr = ""
+
+    monkeypatch.setattr(ac.sys, "platform", "darwin")
+    monkeypatch.setattr(ac.subprocess, "run", lambda argv, **kw: calls.append(argv) or Done())
+    result = ac.open_in_terminal(_plan("claude-code"), workspace=str(tmp_path))
+    assert result["ok"]
+    assert calls == [["/usr/bin/open", "-a", "Terminal", result["script"]]]
+    script = Path(result["script"])
+    assert script.parent == ac.handoff_dir()
+    assert stat.S_IMODE(script.stat().st_mode) == 0o700
+    assert (ac.clients_dir() / "claude-code" / "settings.json").is_file()
+
+
+# --- Lane --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("client", ac.AGENT_CLIENTS)
+def test_agent_clients_take_the_serial_coding_agent_lane(client):
+    lane = ll.comparable_lane(
+        ll.resolve_launch_lane(client=client, family="qwen4_exp", memory_bytes=128 * ll.GIB)
+    )
+    assert lane["scheduler_mode"] == "serial" and lane["batching_preset"] == "latency"
+    assert lane["ssd_session_cache"] == "on"
+    assert lane["max_active_requests"] is None
+    assert lane["temperature"] is None  # the family owns its sampler
+    assert lane["env"] == ll.agent_env_block("opencode", 128 * ll.GIB)
+
+
+def test_start_dry_run_reports_the_plan_and_lane(monkeypatch, capsys, tmp_path):
+    from mtplx.commands import public
+
+    monkeypatch.setattr(
+        public, "_detect_total_ram_bytes_for_opencode_defaults", lambda: 128 * ll.GIB
+    )
+    for client in ac.AGENT_CLIENTS:
+        code = main(["start", client, "--dry-run", "--json", "--model", "models/example", "--yes"])
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 0
+        assert payload["target"] == client
+        agent = payload["agent_client"]
+        assert agent["edits_user_config"] is False
+        assert agent["plan"]["client"] == client
+        assert "--ssd-session-cache on" in agent["server_command"]
+        assert "--scheduler-mode serial" in agent["server_command"]
+        assert payload["next"] == f"mtplx start {client}"
+
+
+def test_start_accepts_the_short_claude_alias(capsys):
+    code = main(["start", "claude", "--dry-run", "--json", "--model", "models/example", "--yes"])
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["target"] == "claude-code"
+
+
+def test_connect_writes_only_mtplx_files_and_masks_keys(monkeypatch, capsys):
+    monkeypatch.setenv("MTPLX_API_KEY", "sk-from-env")
+    code = main(["connect", "claude-code", "--port", "18012", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["environment"]["ANTHROPIC_AUTH_TOKEN"] == "<api key>"
+    assert "sk-from-env" not in payload["shell"]
+    (written,) = payload["files_written"]
+    assert Path(written).is_relative_to(ac.clients_dir())
+    assert json.loads(Path(written).read_text())["env"]["ANTHROPIC_AUTH_TOKEN"] == "sk-from-env"
+    code = main(["connect", "codex", "--port", "18012", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0 and payload["files_written"] == []
+    assert payload["environment"]["MTPLX_API_KEY"] == "<api key>"
+
+
+# --- The fixture the Swift twin reads ------------------------------------------
+
+
+def test_the_swift_fixture_is_current():
+    spec = importlib.util.spec_from_file_location(
+        "write_agent_client_plans", ROOT / "scripts" / "write_agent_client_plans.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert FIXTURE.read_text(encoding="utf-8") == module.render(), (
+        "stale fixture: run `python scripts/write_agent_client_plans.py`"
+    )

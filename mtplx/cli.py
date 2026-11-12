@@ -82,14 +82,14 @@ NATIVE_MTP_60_MODEL = DEFAULT_MODEL_ID
 PUBLIC_COMMANDS = (
     (
         "start",
-        "Interactive setup → chat (model · mode · web/CLI/Pi/OpenCode/Swival/Hermes/Dashboard)",
+        "Interactive setup → chat (model · mode · web/CLI/Pi/OpenCode/Hermes/Claude Code/Codex/Swival/Dashboard)",
     ),
     ("tune", "Find the fastest AR/MTP draft depth for this Mac (AR, D1-D8)"),
     ("help", "Detailed help; `help commands` / `help flags` / `help <name>`"),
     ("setup", "Prepare config and the model cache"),
     ("quickstart", "Run the local OpenAI/Anthropic server"),
     ("serve", "Start the local server with an explicit model and mode"),
-    ("connect", "Copy settings for Open WebUI, Claude Code, OpenCode, or Swival"),
+    ("connect", "Copy settings for Open WebUI, Claude Code, Codex, OpenCode, or Swival"),
     ("ask", "Ask the verified local model once"),
     ("run", "Run one verified completion from an argument, a flag, or a pipe"),
     ("chat", "Run one native-MTP chat generation as a smoke check"),
@@ -241,6 +241,8 @@ def _format_public_help() -> str:
   mtplx start opencode --port 18083    Configure OpenCode Desktop for MTPLX-owned generation
   mtplx start swival --port 18084      Print Swival generic-provider command
   mtplx start hermes --port 18085      Launch Hermes Agent against MTPLX
+  mtplx start claude-code              Serve MTPLX and open Claude Code in Terminal
+  mtplx start codex                    Serve MTPLX and open Codex in Terminal
   mtplx quickstart --port 8000         API server only, no chat
 
   {footer}
@@ -282,6 +284,7 @@ def _format_start_help() -> str:
 
 Interactive end-to-end setup. On first run MTPLX walks you through three
 quick choices: model, runtime mode, and where to chat (browser, terminal, Pi, OpenCode, Swival, or Hermes).
+Claude Code and Codex are one command away: `mtplx start claude-code`, `mtplx start codex`.
 On later runs it offers "same as last time?" so the chat is one keypress away.
 
 What gets asked:
@@ -296,6 +299,8 @@ Power-user shortcuts (any of these skip the onboarding wizard):
   mtplx start opencode --port 18083   Configure OpenCode Desktop for MTPLX-owned generation
   mtplx start swival --port 18084     Serve MTPLX and print the Swival command
   mtplx start hermes --port 18085     Serve MTPLX and open Hermes Agent in Terminal
+  mtplx start claude-code             Serve MTPLX and open Claude Code in Terminal on it
+  mtplx start codex                   Serve MTPLX and open Codex in Terminal on it
   mtplx start --max                   Sustained Max: long-context mode with ThermalForge fan boost
   mtplx start --profile performance-cold --max
                                       Burst: old max-fan lane, max 8K context
@@ -334,6 +339,8 @@ Aliases:
   `opencode`, `oc`      -> OpenCode Desktop coding-agent connection
   `swival`, `sv`        -> Swival generic-provider connection
   `hermes`              -> Hermes Agent with terminal/file/web/browser/messaging tools
+  `claude-code`, `claude` -> Claude Code on the local server (your own setup is not edited)
+  `codex`               -> Codex CLI on the local server (your own setup is not edited)
   `dashboard`, `live`   -> live engine dashboard
   (hyphenated forms like `open-webui`, `open-code`, `hermes-agent` also work)
 """
@@ -1315,6 +1322,11 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                     "purpose": "Use MTPLX through the Anthropic-compatible Claude Code path.",
                 },
                 {
+                    "name": "codex",
+                    "command": "mtplx connect codex",
+                    "purpose": "Use MTPLX in the Codex CLI through its Responses API provider.",
+                },
+                {
                     "name": "opencode",
                     "command": "mtplx connect opencode",
                     "purpose": "Use MTPLX in OpenCode with MTPLX-owned reasoning and sampler policy.",
@@ -1335,6 +1347,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             print("2. Pick a client:")
             print("   mtplx connect openwebui")
             print("   mtplx connect claude-code")
+            print("   mtplx connect codex")
             print("   mtplx connect opencode")
             print("   mtplx connect swival")
         return 0
@@ -2258,9 +2271,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     start_flow_p = sub.add_parser(
         "start",
-        help="Interactive setup → chat (model · mode · web/CLI/Pi/OpenCode/Swival/Hermes/Dashboard)",
-        usage="mtplx start [cli|web|pi|opencode|swival|hermes|dashboard] [--fresh] [--max] [--profile NAME] [--model PATH_OR_REPO] [--prompt TEXT]",
-        description="Walk through model / mode / surface in three quick steps, then chat. Returning users get a 'same as last time?' prompt. Use --fresh to redo the onboarding, or pass any of --model / --profile / --max / cli|web|pi|opencode|swival|hermes|dashboard to skip it entirely.",
+        help="Interactive setup → chat (model · mode · web/CLI/Pi/OpenCode/Hermes/Claude Code/Codex/Swival/Dashboard)",
+        usage="mtplx start [cli|web|pi|opencode|hermes|claude-code|codex|swival|dashboard] [--fresh] [--max] [--profile NAME] [--model PATH_OR_REPO] [--prompt TEXT]",
+        description="Walk through model / mode / surface in three quick steps, then chat. Returning users get a 'same as last time?' prompt. Use --fresh to redo the onboarding, or pass any of --model / --profile / --max / cli|web|pi|opencode|hermes|claude-code|codex|swival|dashboard to skip it entirely.",
     )
     start_flow_p.add_argument(
         "target",
@@ -2280,12 +2293,15 @@ def build_parser() -> argparse.ArgumentParser:
             "sv",
             "hermes",
             "hermes-agent",
+            "claude-code",
+            "claude",
+            "codex",
             "dashboard",
             "live-dashboard",
             "live",
         ],
         default=None,
-        help="Web chat, terminal chat, Pi, OpenCode Desktop, Swival, Hermes Agent, or the live MTPLX Dashboard. Without this argument, MTPLX runs an interactive onboarding (or the 'same as last time?' prompt) on first run.",
+        help="Web chat, terminal chat, Pi, OpenCode Desktop, Swival, Hermes Agent, Claude Code, Codex, or the live MTPLX Dashboard. Without this argument, MTPLX runs an interactive onboarding (or the 'same as last time?' prompt) on first run.",
     )
     start_flow_p.add_argument(
         "--fresh",
@@ -2841,12 +2857,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     connect_p = sub.add_parser(
         "connect",
-        help="Show client setup for Open WebUI, Claude Code, OpenCode, or Swival",
+        help="Show client setup for Open WebUI, Claude Code, Codex, OpenCode, or Swival",
     )
     connect_p.add_argument(
         "integration",
         nargs="?",
-        choices=["openwebui", "claude-code", "opencode", "swival"],
+        choices=["openwebui", "claude-code", "codex", "opencode", "swival"],
     )
     connect_p.add_argument("--host", default="127.0.0.1")
     connect_p.add_argument("--port", type=int, default=8000)
@@ -4616,7 +4632,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     integrate_p = sub.add_parser("integrate", help="Print client integration settings")
     integrate_sub = integrate_p.add_subparsers(dest="integration", required=True)
-    for integration_name in ("openwebui", "claude-code", "opencode", "swival"):
+    for integration_name in ("openwebui", "claude-code", "codex", "opencode", "swival"):
         integration_p = integrate_sub.add_parser(integration_name)
         integration_p.add_argument("--host", default="127.0.0.1")
         integration_p.add_argument("--port", type=int, default=8000)
