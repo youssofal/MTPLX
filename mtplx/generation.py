@@ -2720,12 +2720,27 @@ def _session_restore_cache_factory(rt: MTPLXRuntime) -> Callable[[], Any] | None
 
 
 def _session_live_frontier_reference_restore_enabled() -> bool:
-    name = "MTPLX_SESSION_LIVE_FRONTIER_REFERENCE_RESTORE"
-    if name not in os.environ:
-        name = "MTPLX_OPENCODE_TOOL_HISTORY_LIVE_FRONTIER"
-    if name not in os.environ:
-        return False
-    return _env_truthy(name)
+    """Whether an exact restore under a prefill cache layout takes the lease.
+
+    On by default, for every client: a follow-up that extends its
+    conversation's banked state takes that state's live cache in place, as
+    the near-prefix lane does, instead of a copy of the whole conversation
+    in the prefill layout (4.24 GB at 131K on Flash-Next) beside the lease
+    it was copied from. The admission already prices an owned lease as
+    free, so a copy here was memory nothing accounted for. Clone stays the
+    fallback (no live cache, another session's lease) and what an explicit
+    clone request gets. Until 12 November only the coding-agent launch
+    lane set this; bare ``mtplx serve`` copied. Either variable set to 0
+    restores the copy.
+    """
+
+    for name in (
+        "MTPLX_SESSION_LIVE_FRONTIER_REFERENCE_RESTORE",
+        "MTPLX_OPENCODE_TOOL_HISTORY_LIVE_FRONTIER",
+    ):
+        if name in os.environ:
+            return _env_truthy(name)
+    return True
 
 
 def _eval_cache_roots(cache: Any) -> None:

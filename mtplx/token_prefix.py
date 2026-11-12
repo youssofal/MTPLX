@@ -32,3 +32,22 @@ def common_prefix_len(left: Sequence[int], right: Sequence[int]) -> int:
             if left[index] != right[index]:
                 return index
     return limit
+
+
+def common_run_len(
+    left: Sequence[int], left_start: int, right: Sequence[int], right_start: int
+) -> int:
+    """Number of equal tokens ``left`` and ``right`` hold from those offsets
+    on: ``common_prefix_len(left[left_start:], right[right_start:])`` without
+    copying either remainder."""
+    limit = max(0, min(len(left) - left_start, len(right) - right_start))
+    for offset in range(0, limit, _PREFIX_COMPARE_CHUNK):
+        stop = min(offset + _PREFIX_COMPARE_CHUNK, limit)
+        if tuple(left[left_start + offset : left_start + stop]) == tuple(
+            right[right_start + offset : right_start + stop]
+        ):
+            continue
+        for index in range(offset, stop):
+            if left[left_start + index] != right[right_start + index]:
+                return index
+    return limit

@@ -6061,7 +6061,7 @@ def _image_prompt_view(splice: Any) -> Callable[[Sequence[int]], list[int] | Non
     def keyed(text_ids: Sequence[int]) -> list[int] | None:
         try:
             expanded = _expand_image_pads(
-                [int(token) for token in text_ids],
+                list(map(int, text_ids)),
                 image_pad_id=pad_id,
                 pad_counts=pad_counts,
             )
@@ -6113,7 +6113,7 @@ def _session_frontier_ids(token_ids: Sequence[int], splice: Any) -> list[int] | 
     session switch is off.
     """
 
-    ids = [int(token) for token in token_ids]
+    ids = list(map(int, token_ids))
     if splice is None:
         return ids
     if not _vision_session_frontier_enabled():
@@ -6160,9 +6160,9 @@ def _vision_canonicalization_refusal(
             break
         shared += 1
     limit = raw_runs[shared][0] if shared < len(raw_runs) else len(raw_keyed)
-    tail = [int(token) for token in raw_keyed[limit:]]
+    tail = list(map(int, raw_keyed[limit:]))
     head_len = len(canonical_keyed) - len(tail)
-    if head_len < 0 or [int(t) for t in canonical_keyed[head_len:]] != tail:
+    if head_len < 0 or list(map(int, canonical_keyed[head_len:])) != tail:
         return "canonicalization_crossed_an_image_not_in_the_session"
     head = canonical_keyed[:head_len]
     if [tuple(head[start:end]) for start, end in image_key_runs(head)] != [
@@ -6216,7 +6216,7 @@ def _vision_gate_canonicalization(
             served_splice = _vision_splice_for_ids(state, splice, served_ids)
             # The ids the model reads, keyed with their own positions, must be
             # exactly the view the repair was judged in.
-            if vision_bank_key_ids(served_ids, served_splice) != [int(t) for t in keyed]:
+            if vision_bank_key_ids(served_ids, served_splice) != list(map(int, keyed)):
                 refusal = "image_positions_changed"
             else:
                 served = (messages, served_ids, served_splice)
@@ -14710,10 +14710,11 @@ def _splice_committed_token_ids(
     never matched. Returns the ids and a receipt.
     """
 
+    from mtplx.token_prefix import common_run_len
     from mtplx.vision.splice import is_image_key
 
-    prompt = [int(token) for token in prompt_ids]
-    stream = [int(token) for token in committed]
+    prompt = list(map(int, prompt_ids))
+    stream = list(map(int, committed))
     receipt: dict[str, Any] = {"spans": 0, "tokens_in": 0, "tokens_out": 0}
     if not prompt or not stream:
         return prompt, receipt
@@ -14740,9 +14741,13 @@ def _splice_committed_token_ids(
     spans = 0
     while p < len(prompt) and c < len(stream):
         if prompt[p] == stream[c]:
-            out.append(prompt[p])
-            p += 1
-            c += 1
+            # The whole equal run at once (C-speed slices): a token at a time
+            # this walk cost 10 ms on a 150K-token prompt, and a request runs
+            # it more than once.
+            run = common_run_len(prompt, p, stream, c)
+            out += prompt[p : p + run]
+            p += run
+            c += run
             continue
         if spans >= max_spans:
             break
@@ -28155,6 +28160,11 @@ def _store_retokenized_history_snapshot(
     return outcome
 
 
+# A caller that does not say which vision splice its prompt was served with
+# (None for a text prompt) keeps the prediction-only contract below.
+_PROMPT_SPLICE_UNKNOWN: Any = object()
+
+
 def _history_ids_for_postcommit(
     state: ServerState,
     *,
@@ -28414,6 +28424,7 @@ def _generation_final_postcommit_compatibility(
     strip_tool_call_preamble_text: bool = False,
     session: Any | None = None,
     timing: dict[str, Any] | None = None,
+    prompt_vision_splice: Any = _PROMPT_SPLICE_UNKNOWN,
 ) -> dict[str, Any]:
     # Tool-call turns are no longer refused a priori (the retired
     # "tool_call_history_rewrite" gate): the byte-compare below is the real
@@ -28462,6 +28473,14 @@ def _generation_final_postcommit_compatibility(
     final_token_ids = [int(token) for token in prompt_ids] + final_generated_tokens
     if not final_token_ids:
         return {"safe": False, "mode": "unsafe", "reason": "empty_generation_boundary"}
+    unguessed = _live_state_without_guess(
+        state,
+        prompt_ids=prompt_ids,
+        written=final_generated_tokens,
+        prompt_vision_splice=prompt_vision_splice,
+    )
+    if unguessed is not None:
+        return unguessed
     history_started = time.perf_counter()
     history_ids, history_vision_splice = _history_ids_for_postcommit(
         state,
@@ -28789,10 +28808,6 @@ def _generation_final_prompt_boundaries(
     return [record for record in records if 0 < int(record[0]) <= shared]
 
 
-# A caller that does not say which vision splice its prompt was served with
-# (None for a text prompt) keeps the prediction-only contract below.
-_PROMPT_SPLICE_UNKNOWN: Any = object()
-
 # The server's guess of how the client will render the turn it just answered
 # disagreed with what the model wrote. Not in this set: the two reshapes the
 # server applies itself (reasoning stripped or scoped out of the next prompt),
@@ -28881,6 +28896,53 @@ def _live_state_over_prediction(
     }
 
 
+def _live_state_without_guess(
+    state: Any,
+    *,
+    prompt_ids: Sequence[int],
+    written: Sequence[int],
+    prompt_vision_splice: Any,
+) -> dict[str, Any] | None:
+    """Bank a one-copy runtime's answer as written, without first guessing
+    how the client will send it back.
+
+    Every stored commit of a turn is banked under the prompt (keyed for its
+    images) plus the tokens the model wrote, whatever the guess said: an
+    exact or prefix guess stores exactly those ids, and since 12 Nov a wrong
+    guess keeps them too (``_live_state_over_prediction``). The guess was
+    then only deciding a label, at the price of re-rendering, re-encoding and
+    re-decoding the whole conversation at the end of every answer: 0.12 to
+    0.29 s of the response tail at 101K to 157K tokens in the founder's Pi
+    session (flight recorder of 12 Nov, ``compat_s``), which the next agent
+    request waits for or runs beside. The next request still decides by its
+    real prompt. The guess still runs where the server reshapes the next
+    prompt itself (reasoning stripped or scoped out of history: a mismatch
+    there is expected and refused), and on copying runtimes, which this
+    change leaves as they were.
+    """
+
+    if prompt_vision_splice is _PROMPT_SPLICE_UNKNOWN:
+        return None
+    if not _keep_live_state_over_prediction_enabled():
+        return None
+    if not one_copy_runtime(getattr(state, "runtime", None)):
+        return None
+    if getattr(getattr(state, "args", None), "strip_assistant_reasoning_history", False):
+        return None
+    if _reasoning_history_scoped_active(state):
+        return None
+    frontier = _session_frontier_ids(prompt_ids, prompt_vision_splice)
+    if frontier is None or len(frontier) != len(prompt_ids):
+        return None
+    return {
+        "safe": True,
+        "mode": "generation_final_live",
+        "reason": "live_state_without_guess",
+        "token_ids": frontier + [int(token) for token in written],
+        "history_suffix_tokens": 0,
+    }
+
+
 def _store_generation_final_history_snapshot(
     state: ServerState,
     *,
@@ -28932,6 +28994,7 @@ def _store_generation_final_history_snapshot(
         strip_tool_call_preamble_text=strip_tool_call_preamble_text,
         session=session,
         timing=timing,
+        prompt_vision_splice=prompt_vision_splice,
     )
     _record_phase(timing, "compat_s", started)
     final_state = generated.get("_final_state")
@@ -39315,7 +39378,7 @@ def create_app(state: ServerState) -> FastAPI:
                 raw_keyed = prompt_view(prompt_ids) if prompt_view is not None else None
                 if raw_keyed is None or unkeyed_ids(
                     raw_keyed, int(vision_splice.image_pad_token_id)
-                ) != [int(token) for token in raw_expanded_ids]:
+                ) != list(map(int, raw_expanded_ids)):
                     prompt_view = None
             _canonicalized = None
             if vision_session_restore is None or prompt_view is not None:
@@ -39995,6 +40058,7 @@ def create_app(state: ServerState) -> FastAPI:
                 tool_prompt_mode=postcommit_tool_prompt_mode,
                 strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                 session=session,
+                prompt_vision_splice=vision_splice,
             )
             final_state = generated.get("_final_state")
             if final_state is not None and _generation_final_prompt_boundary_available(

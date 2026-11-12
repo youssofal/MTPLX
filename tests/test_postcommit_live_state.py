@@ -304,3 +304,117 @@ def test_a_refusal_for_size_never_rereads_the_same_size():
         )
         is None
     )
+
+
+# -- the end of a turn on a one-copy runtime needs no guess -------------------
+
+
+def _one_copy_state(*, strip=False):
+    return SimpleNamespace(
+        runtime=SimpleNamespace(qwen4_fixed_m4_compiled_verify=True),
+        args=SimpleNamespace(strip_assistant_reasoning_history=strip),
+    )
+
+
+def _compatibility(state, monkeypatch, *, guessed=None, **kwargs):
+    """The real check, with the guess replaced by ``guessed`` (or a failure
+    when the guess must not run at all)."""
+
+    def guess(*_a, **_k):
+        if guessed is None:
+            raise AssertionError("the end of the turn re-rendered the conversation")
+        return list(guessed), None
+
+    monkeypatch.setattr(openai, "_history_ids_for_postcommit", guess)
+    return openai._generation_final_postcommit_compatibility(
+        state,
+        prompt_ids=list(PROMPT),
+        generated=_generated(),
+        messages=[],
+        assistant_content="answer",
+        thinking_enabled=True,
+        **kwargs,
+    )
+
+
+def test_a_one_copy_turn_is_banked_as_written_without_guessing(monkeypatch):
+    monkeypatch.setattr(openai, "_reasoning_history_scoped_active", lambda _s: False)
+    out = _compatibility(_one_copy_state(), monkeypatch, prompt_vision_splice=None)
+    assert out == {
+        "safe": True,
+        "mode": "generation_final_live",
+        "reason": "live_state_without_guess",
+        "token_ids": PROMPT + WRITTEN,
+        "history_suffix_tokens": 0,
+    }
+
+
+def test_an_image_turn_is_banked_in_its_keyed_view_without_guessing(monkeypatch):
+    monkeypatch.setattr(openai, "_reasoning_history_scoped_active", lambda _s: False)
+    monkeypatch.setattr(
+        openai, "_session_frontier_ids", lambda ids, splice: [900 + int(t) for t in ids]
+    )
+    out = _compatibility(_one_copy_state(), monkeypatch, prompt_vision_splice=object())
+    assert out["token_ids"] == [911, 912, 913, 914] + WRITTEN
+
+
+@pytest.mark.parametrize("case", ["copying_runtime", "stripped", "scoped", "unknown_splice",
+                                  "switch_off", "unkeyable_image"])
+def test_the_guess_still_runs_where_it_decides_something(monkeypatch, case):
+    state = _one_copy_state(strip=case == "stripped")
+    if case == "copying_runtime":
+        state.runtime = SimpleNamespace(qwen4_fixed_m4_compiled_verify=False)
+    monkeypatch.setattr(openai, "_reasoning_history_scoped_active", lambda _s: case == "scoped")
+    if case == "switch_off":
+        monkeypatch.setenv("MTPLX_POSTCOMMIT_KEEP_LIVE_STATE", "0")
+    splice = None
+    if case == "unkeyable_image":
+        splice = object()
+        monkeypatch.setattr(openai, "_session_frontier_ids", lambda ids, s: None)
+    kwargs = {} if case == "unknown_splice" else {"prompt_vision_splice": splice}
+    out = _compatibility(state, monkeypatch, guessed=PROMPT + WRITTEN, **kwargs)
+    # The guess ran and matched: the old exact outcome.
+    assert out["mode"] == "generation_final_exact" and out["reason"] == "token_identical"
+
+
+def test_refusals_about_the_engine_state_come_before_any_shortcut(monkeypatch):
+    monkeypatch.setattr(openai, "_reasoning_history_scoped_active", lambda _s: False)
+    state = _one_copy_state()
+    monkeypatch.setattr(openai, "_history_ids_for_postcommit", lambda *_a, **_k: ([], None))
+    unsafe = openai._generation_final_postcommit_compatibility(
+        state, prompt_ids=list(PROMPT), generated=_generated(safe=False), messages=[],
+        assistant_content="answer", thinking_enabled=True, prompt_vision_splice=None,
+    )
+    assert unsafe["reason"] == "generation_final_state_unsafe"
+    generated = _generated()
+    generated["_final_state"] = _final_state([21, 22, 99])
+    mismatch = openai._generation_final_postcommit_compatibility(
+        state, prompt_ids=list(PROMPT), generated=generated, messages=[],
+        assistant_content="answer", thinking_enabled=True, prompt_vision_splice=None,
+    )
+    assert mismatch["reason"] == "generated_token_mismatch"
+
+
+def test_the_streamed_commit_passes_its_splice_to_the_check(monkeypatch):
+    seen = {}
+
+    def check(*_a, **kwargs):
+        seen.update(kwargs)
+        return {"safe": True, "mode": "generation_final_live", "reason": "live_state_without_guess",
+                "token_ids": PROMPT + WRITTEN, "history_suffix_tokens": 0}
+
+    bank = _Bank()
+    state, _flight = _state(bank)
+    monkeypatch.setattr(openai, "_flight", lambda s: s.flight)
+    monkeypatch.setattr(
+        openai, "_generation_final_bank_metadata", lambda *_a, **_k: {"hidden_variant": "post_norm"}
+    )
+    monkeypatch.setattr(openai, "_generation_final_postcommit_compatibility", check)
+    splice = object()
+    outcome = openai._store_generation_final_history_snapshot(
+        state, session_id="s1", prompt_ids=list(PROMPT), generated=_generated(), messages=[],
+        assistant_content="answer", thinking_enabled=True, policy_fingerprint="p",
+        prompt_vision_splice=splice,
+    )
+    assert seen["prompt_vision_splice"] is splice
+    assert outcome["stored"] is True and outcome["reason"] == "live_state_without_guess"
