@@ -4032,7 +4032,34 @@ class CompiledVerifyBank:
             entered=entered,
             quiet=quiet,
             planned=True,
+            windows=self._native_windows(dispatch, _decode_length(input_ids)),
         )
+
+    @staticmethod
+    def _native_windows(dispatch, width: int) -> list[tuple[int, int, int, int]]:
+        """The banks a verify call writes only its own rows of, for the native
+        site's first-use check (``ReplaySite.begin``, ``windows``).
+
+        Each attention layer's keys, values and raw index keys: the step
+        writes the call's ``width`` rows at the layer's offset (its third
+        key/value leaf, a scalar) and reads them after. They are 24 KiB of
+        the 28 KiB a token of context costs, so the check runs on them where
+        they are instead of copying them; the pooled keys (a whole bank can
+        be rewritten, 64 bytes a token) and the recurrent state are copied.
+        """
+
+        windows: list[tuple[int, int, int, int]] = []
+        base = 2 + len(dispatch["rope_args"])
+        for kind, _entry, n_leaves in dispatch["state_plan"]:
+            if kind == VERIFY_SPEC_KIND_QSA and n_leaves == 5:
+                offset = base + 2
+                windows.extend((
+                    (base, 2, offset, int(width)),  # keys [1, heads, capacity, dim]
+                    (base + 1, 2, offset, int(width)),  # values
+                    (base + 3, 1, offset, int(width)),  # raw index keys [1, capacity, dim]
+                ))
+            base += int(n_leaves)
+        return windows
 
     def _probe_fixed_m4_donation(self, dispatch) -> None:
         """MTPLX_FIXED_M4_DONATION_PROBE=1: did the verify write land in place?
