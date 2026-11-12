@@ -19545,7 +19545,42 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         "profile_env_overridden": profile_env_overridden,
         "nax": nax,
         "demotions": demotions,
+        "prefill_lanes": _health_prefill_lanes_payload(),
     }
+
+
+def _health_prefill_lanes_payload() -> dict[str, Any]:
+    """The positive receipts of the per-process proven prefill lanes: whether
+    each proved itself on this GPU (True, False, or None before its first
+    eligible call) and, for the block selectors, how many calls it served,
+    checked and handed back. A demotion says when a lane failed; this says it
+    ran (BARE's note of 2026-11-12: "kept-keys selector on" alone could not
+    be told from "on and never called"). Every read is defensive."""
+
+    lanes: dict[str, Any] = {}
+    try:
+        from mtplx.kernels import qsa_indexer_prefill as _selectors
+
+        lanes["simd_selector"] = {
+            "proven": _selectors.simd_topk_proven(),
+            **_selectors.simd_topk_stats(),
+        }
+        lanes["kept_selector"] = {
+            "proven": _selectors.kept_topk_proven(),
+            **_selectors.kept_topk_stats(),
+        }
+    except Exception:
+        pass
+    try:
+        from mtplx.vision import qwen3_vl_tower as _tower
+
+        lanes["vision_attention_own_width"] = {
+            "proven": _tower._NATIVE_SDPA_STATE.get("passed"),
+            "mode": _tower._sdpa_heads_mode(),
+        }
+    except Exception:
+        pass
+    return lanes
 
 
 def _server_fan_mode(state: Any) -> str:
