@@ -39579,6 +39579,10 @@ def create_app(state: ServerState) -> FastAPI:
                     detail="image content requires MTP generation mode",
                 )
         template_observability: dict[str, Any] = {}
+        # What this request's images cost, kept apart until the images are
+        # settled below: serving a repaired encode replaces
+        # template_observability's contents with a copy taken earlier.
+        vision_cost: dict[str, Any] = {}
         prompt_ids = _encode_messages(
             state.runtime.tokenizer,
             messages_for_generation,
@@ -39739,7 +39743,7 @@ def create_app(state: ServerState) -> FastAPI:
                 try:
                     raw_expanded_ids, vision_splice = (
                         await _materialize_vision_splice_observed(
-                            state, vision_images, prompt_ids, template_observability
+                            state, vision_images, prompt_ids, vision_cost
                         )
                     )
                 except ValueError as vision_error:
@@ -39810,11 +39814,12 @@ def create_app(state: ServerState) -> FastAPI:
             # to_thread pattern the non-stream generation path uses).
             try:
                 prompt_ids, vision_splice = await _materialize_vision_splice_observed(
-                    state, vision_images, prompt_ids, template_observability
+                    state, vision_images, prompt_ids, vision_cost
                 )
             except ValueError as vision_error:
                 raise HTTPException(status_code=400, detail=str(vision_error))
         if vision_images:
+            template_observability.update(vision_cost)
             # Alias-boundary receipt for QA gates: positions before the first
             # image pad carry no pixel influence (causal attention), so this
             # is the exact bar a restore must stay under for a different
