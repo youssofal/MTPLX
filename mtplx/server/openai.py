@@ -23610,7 +23610,11 @@ def _prefill_admission_shed(
     order, measuring again after each step:
 
       0. a narrower prefill chunk, when the request's wide one is what
-         crosses the line;
+         crosses the line; before it, what costs nothing now: the
+         allocator pool when the Mac's line needs its pages, then the RAM
+         copies of what the SSD cache already holds (this conversation's
+         entries the prompt does not restore from, then idle conversations
+         held whole on disk, ``release_idle_sessions(durable_only=True)``);
       1. the allocator pool;
       2. this request's banked copy of its prompt, when that copy is what
          crosses the line (the generation-final commit still banks the
@@ -24241,17 +24245,83 @@ def _run_prefill_admission(
                 pass
             now = measure()
             chosen = widest_fit(now, models)
+    idle_moved: dict[str, Any] | None = None
+    idle_moved_error: BaseException | None = None
+    sessions_manager = getattr(state, "sessions", None)
+    release_on_ssd = getattr(sessions_manager, "release_idle_sessions", None)
+    if (
+        chosen is not _ADMISSION_NO_FIT
+        and chosen != widths[0]
+        and callable(release_on_ssd)
+        and shed_deficit(now, models[widths[0]]) > 0
+    ):
+        # Then idle conversations the SSD cache holds whole: their RAM copies
+        # go before the request gives up its chunk width, and one that comes
+        # back is read from disk (about a second for a couple of GB). A
+        # narrower chunk is a certain cost to this prompt: window n4d1
+        # (2026-11-12, 128 GB, Flash-Next) read a cold 130,047-token prompt at
+        # 2,048 rows for 224 MB, 1,808 against 2,028 tok/s and 8 to 10 s more
+        # first text, beside a six-turn session's 1.80 GB lease that had been
+        # on SSD for 40 s; the pressure trim after the prompt evicted that
+        # lease anyway. A conversation with anything not on disk yet, or a
+        # postcommit still pending, keeps its RAM state, and the narrower
+        # chunk serves as before.
+        keep_ids = set(_in_flight_session_ids(state))
+        if session_id:
+            keep_ids.add(str(session_id))
+        try:
+            idle_moved = release_on_ssd(
+                shed_deficit(now, models[widths[0]]),
+                keep_session_ids=keep_ids,
+                protect_tokens=probe_ids,
+                restore_identity=identity,
+                reason="prefill_admission_idle_on_ssd",
+                durable_only=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Reported with the reclamation steps (and the guard's health),
+            # never dropped; the narrower chunk still serves.
+            idle_moved_error = exc
+            partial = getattr(exc, "receipt", None)
+            idle_moved = dict(partial) if isinstance(partial, dict) else {}
+            idle_moved["error"] = repr(exc)
+        # Until this step runs cleanly again, /health says it failed.
+        _note_guard_health(
+            state, where="prefill_admission_idle_on_ssd", error=idle_moved_error
+        )
+        if int((idle_moved or {}).get("entries") or 0) > 0:
+            try:
+                import mlx.core as _mx
+
+                _mx.clear_cache()
+            except Exception:
+                pass
+            now = measure()
+            # What the restore reads may have been another conversation's.
+            restore = plan_restore()
+            reused_tokens = restore["reused_tokens"]
+            reused_mode = restore["reused_mode"]
+            copies = restore["copies"]
+            miss_tokens = max(0, prompt_tokens - reused_tokens)
+            models = price()
+            chosen = widest_fit(now, models)
+        elif idle_moved_error is None:
+            idle_moved = None
     if chosen is not _ADMISSION_NO_FIT and chosen == widths[0]:
         settle(models[chosen])
-        if early_pool_clear is not None or own_moved is not None:
+        if early_pool_clear is not None or own_moved is not None or idle_moved is not None:
             steps0 = ["allocator_pool"] if early_pool_clear is not None else []
             if own_moved is not None:
                 steps0.append("own_session_to_ssd")
+            if idle_moved is not None:
+                steps0.append("idle_sessions_to_ssd")
             return {
                 "action": (
                     "prefill_admission_pool_clear"
                     if early_pool_clear is not None
                     else "prefill_admission_own_session_to_ssd"
+                    if own_moved is not None
+                    else "prefill_admission_idle_on_ssd"
                 ),
                 "prompt_tokens": int(prompt_tokens),
                 "prefill_chunk_requested": widths[0],
@@ -24261,6 +24331,11 @@ def _run_prefill_admission(
                 **(
                     {"own_session_moved_to_ssd": own_moved}
                     if own_moved is not None
+                    else {}
+                ),
+                **(
+                    {"idle_sessions_moved_to_ssd": idle_moved}
+                    if idle_moved is not None
                     else {}
                 ),
             }
@@ -24304,11 +24379,16 @@ def _run_prefill_admission(
     if own_moved is not None:
         steps.append("own_session_to_ssd")
         receipt["own_session_moved_to_ssd"] = own_moved
+    if idle_moved is not None:
+        steps.append("idle_sessions_to_ssd")
+        receipt["idle_sessions_moved_to_ssd"] = idle_moved
     # A reclamation step that raises is recorded in the receipt and must not
     # cost the request, but it must not pass silently either: the guard's
     # health reports it (_note_guard_health) until a later admission gets
     # through reclamation cleanly.
     step_errors: list[BaseException] = []
+    if idle_moved_error is not None:
+        step_errors.append(idle_moved_error)
     # The session's entry that holds the most of this prompt beyond what the
     # restore reuses (same_conversation_entries: in RAM or held by a queued
     # SSD write, sharing at least half of itself with the prompt). It is the
