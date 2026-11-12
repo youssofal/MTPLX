@@ -12081,8 +12081,19 @@ def generate_mtpk(
     # allocation made MLX give them back; a 512-token answer never reaches
     # the cadence's first clear at 1,024 tokens. With the long-context
     # cadence armed, the first round after a long prefill clears them.
-    if clear_cache_every > 0 and int(getattr(prompt_state, "suffix_tokens", 0) or 0) >= max(
-        1, _env_int("MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD", 16384)
+    # A long conversation restored from SSD leaves them too, behind a short
+    # suffix: the decode's read buffers and each layer's buffers from before
+    # it grew. In window n4k1 (12 Nov, the built candidate, the Pi turn after
+    # a cancelled one) a 118,096-token restore left 6.25 to 6.73 GB in MLX's
+    # cache for the answer's first 1,041 tokens against 88.38 GB of live
+    # arrays, until the cadence's first clear.
+    clear_after_tokens = max(1, _env_int("MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD", 16384))
+    if clear_cache_every > 0 and (
+        int(getattr(prompt_state, "suffix_tokens", 0) or 0) >= clear_after_tokens
+        or (
+            bool(getattr(prompt_state, "ssd_cache_hit", False))
+            and int(getattr(prompt_state, "ssd_cached_tokens", 0) or 0) >= clear_after_tokens
+        )
     ):
         clear_cache_tokens_since = clear_cache_every
     trunk_cache_materialize_every = max(
