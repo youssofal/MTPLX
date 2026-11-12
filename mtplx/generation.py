@@ -3856,6 +3856,9 @@ class GenerationStats:
     context_copy_suspended: bool = False
     context_copy_backoff_tokens: int = 0
     context_copy_disabled_reason: str | None = None
+    # Prompt positions this turn's copy index took from the previous turn's
+    # (0: built over the whole prompt: a first turn, another conversation).
+    context_copy_index_reused_tokens: int = 0
     # MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN: rounds drafted with one eval, rounds whose
     # device prediction the host did not confirm (finished serially), and why
     # the lane stood aside when it did ("installed" when it ran).
@@ -13082,6 +13085,7 @@ def generate_mtpk(
     # trigger; see the block-round dispatch site.
     _cc_bank_prewarmed = False
     ccopy_index_prompt: tuple = ()
+    _ccopy_index_reused = 0
     if ccopy_active:
         # Prompt-lookup semantics: the index covers the PROMPT only. Matches into
         # the model's own generated text (self-repetition) tend to have weak
@@ -17436,6 +17440,7 @@ def generate_mtpk(
         context_copy_suspended=len(tokens) < ccopy_suspend_until,
         context_copy_backoff_tokens=ccopy_backoff if ccopy_index is not None else 0,
         context_copy_disabled_reason=ccopy_disabled_reason,
+        context_copy_index_reused_tokens=int(_ccopy_index_reused),
         sampled_draft_chain_rounds=_sampled_chain_rounds,
         sampled_draft_chain_cuts=_sampled_chain_cuts,
         sampled_draft_chain_status=_sampled_chain_status,

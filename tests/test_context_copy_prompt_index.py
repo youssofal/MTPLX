@@ -131,3 +131,29 @@ def test_the_fuzzy_re_anchor_option_always_builds_anew(monkeypatch):
     assert context_copy._PROMPT_INDEXES == []
     _index2, _prompt2, reused = take_prompt_ngram_index(turn1 + [4], NG_MIN, NG_MAX)
     assert reused == 0
+
+
+def test_a_generation_reuses_the_previous_turn_and_writes_the_same_tokens(monkeypatch):
+    """Through generate_mtpk: the second turn takes the first turn's index (the
+    stats say how many positions), and its tokens equal a run that built anew."""
+
+    from test_context_copy_stats import _clean_env, _mtpk, _ScriptedModel
+
+    _clean_env(monkeypatch)
+
+    def model():
+        return _ScriptedModel(8, lambda t: t + 1)
+
+    turn1 = [0, 1, 2, 3, 4, 5, 6, 7, 0]
+    first = _mtpk(model(), turn1, max_tokens=40)
+    assert first.stats.context_copy_active is True
+    assert first.stats.context_copy_index_reused_tokens == 0
+    turn2 = turn1 + [int(t) for t in first.tokens] + [3, 4]
+    reused = _mtpk(model(), turn2, max_tokens=60)
+    assert reused.stats.context_copy_index_reused_tokens == len(turn1)
+    context_copy._PROMPT_INDEXES.clear()
+    fresh = _mtpk(model(), turn2, max_tokens=60)
+    assert fresh.stats.context_copy_index_reused_tokens == 0
+    assert list(reused.tokens) == list(fresh.tokens)
+    assert reused.stats.context_copy_rounds == fresh.stats.context_copy_rounds
+    assert reused.stats.context_copy_accepted_tokens == fresh.stats.context_copy_accepted_tokens
