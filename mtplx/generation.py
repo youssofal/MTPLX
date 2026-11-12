@@ -11917,6 +11917,17 @@ def generate_mtpk(
     clear_cache_observed_tokens = 0
     clear_cache_events = 0
     clear_cache_time_s = 0.0
+    # A long prefill leaves its freed buffers in MLX's cache, in sizes the
+    # answer never asks for again. On a cold 130,047-token prompt (window
+    # n4a4, 12 Nov) the process held 97.7 GB for the first 120 tokens of the
+    # answer against 92.1 GB of live arrays (MLX's own peak), until an
+    # allocation made MLX give them back; a 512-token answer never reaches
+    # the cadence's first clear at 1,024 tokens. With the long-context
+    # cadence armed, the first round after a long prefill clears them.
+    if clear_cache_every > 0 and int(getattr(prompt_state, "suffix_tokens", 0) or 0) >= max(
+        1, _env_int("MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD", 16384)
+    ):
+        clear_cache_tokens_since = clear_cache_every
     trunk_cache_materialize_every = max(
         0,
         int(os.environ.get("MTPLX_TRUNK_CACHE_MATERIALIZE_EVERY") or 0),
