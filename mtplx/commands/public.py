@@ -14609,6 +14609,63 @@ _QUICKSTART_SPAWNING_TARGETS = frozenset(
     {"openwebui", "pi", "opencode", "swival", "hermes", "dashboard"}
 )
 
+# Targets that hand a client to a server. OpenCode, Swival and Hermes listen
+# on their own ports (18083-18085) and the rest on 8000, while the app's
+# daemon sits on 8000 or the port it persisted, so `mtplx start opencode`
+# beside the running app loaded a second copy of the model.
+_CLIENT_SERVER_TARGETS = frozenset(
+    {"pi", "opencode", "swival", "hermes", "openwebui", "claude-code", "codex"}
+)
+
+
+def _quickstart_use_running_server(
+    args: Any,
+    *,
+    target: str,
+    cli_flags: set[str],
+) -> None:
+    """Never load a second copy: hand the client to the MTPLX server running.
+
+    With no ``--port``, a healthy MTPLX server on any of the usual ports
+    (the app's persisted one, 8000, 18083-18085) becomes the target's port,
+    so the "MTPLX is already running" path in ``cmd_serve_public`` sets the
+    client up against it, as terminal chat does. A different model named
+    with ``--model`` is the user's call and still starts its own server.
+    """
+
+    if target not in _CLIENT_SERVER_TARGETS or "port" in cli_flags:
+        return
+    host = str(getattr(args, "host", "127.0.0.1"))
+    own_port = int(getattr(args, "port", 8000))
+    try:
+        from mtplx.daemon_client import (
+            attach_probe_enabled,
+            default_probe_ports,
+            probe_running_daemons,
+        )
+
+        if not attach_probe_enabled():
+            return
+        ports = (own_port, *(port for port in default_probe_ports() if port != own_port))
+        daemons = probe_running_daemons(host=host, ports=ports)
+    except Exception:
+        return
+    if not daemons or daemons[0].port == own_port:
+        return
+    daemon = daemons[0]
+    if bool(getattr(args, "_model_explicit", False)) and not _daemon_runs_model(
+        daemon, str(getattr(args, "model", "") or "")
+    ):
+        return
+    _quickstart_line(
+        f"MTPLX is already running on port {daemon.port} (model: {daemon.model}, "
+        f"started by {daemon.owner_label})."
+    )
+    _quickstart_line(
+        f"Using it instead of loading a second copy of the model on port {own_port}."
+    )
+    args.port = daemon.port
+
 
 def _quickstart_autoselect_busy_port(
     args: Any,
@@ -15394,6 +15451,7 @@ def cmd_quickstart_public(args: Any) -> int:
     if target in AGENT_CLIENT_TARGETS:
         _apply_client_lane_table(args, AGENT_CLIENT_LANE_DEFAULTS[target])
     if not getattr(args, "dry_run", False):
+        _quickstart_use_running_server(args, target=target, cli_flags=cli_flags)
         _quickstart_autoselect_busy_port(args, target=target, cli_flags=cli_flags)
     depth_error = _validate_public_depth(args, printer=_quickstart_line)
     if depth_error is not None:
