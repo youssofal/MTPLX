@@ -471,40 +471,68 @@ def test_flash_next_speed_lane_is_default_on_and_pack_gated(
     assert overrides["MTPLX_NGRAM_PREWARM"] == "auto"
     assert normalize_runtime_env_overrides(overrides) == overrides
 
-    # Bare-Speed shape (lm_head Q4/g64 over a flat Q4/g64 MoE): the two
-    # load-time gates that would refuse the pack stay off, the rest stays on.
+    # Bare-Speed shape (lm_head Q4/g64 over a flat Q4/g64 MoE with its 8-bit
+    # router): the same lane as Optimized Speed, key for key. The FR-Spec
+    # head is built from its 4-bit head, and the expert lane's kernels are
+    # built for its packing (mtplx.kernels.expert_packing).
+    optimized_overrides = overrides
     bare = _flash_next_fixed_m4_config()
     bare["quantization"] = _flash_next_quantization(lm_head_bits=4, stage3=False)
     write(bare)
     overrides = _server_runtime_env_overrides(args, {})
-    assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
-    assert overrides["MTPLX_QSA_M4_FUSED_KV_GATHER"] == "1"
+    assert overrides == optimized_overrides
+    for key in (
+        "MTPLX_QWEN4_FIXED_M4_VERIFY",
+        "MTPLX_QSA_M4_FUSED_KV_GATHER",
+        "MTPLX_FRSPEC_DRAFT",
+        "MTPLX_QWEN4_DRAFT_K20_PRESCATTER",
+        "MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN",
+        "MTPLX_QWEN4_M4_STAGE3",
+        "MTPLX_QWEN4_M4_ROUTED_DOWN_REDUCE",
+        "MTPLX_QWEN4_M4_ROUTED_DOWN_RESIDUAL_TAIL",
+        "MTPLX_QWEN4_M4_ROUTED_GLU",
+        "MTPLX_QWEN4_ROUTE_KERNEL",
+        "MTPLX_QWEN4_VERIFY_GLUE",
+    ):
+        assert overrides.get(key) == "1", key
+    # A layer whose packs mix the two packings is neither.
+    mixed = _flash_next_fixed_m4_config()
+    mixed["quantization"] = _flash_next_quantization(lm_head_bits=4, stage3=False)
+    mixed["quantization"]["language_model.model.layers.7.mlp.switch_mlp.down_proj"] = {
+        "bits": 4, "group_size": 32, "mode": "affine",
+    }
+    write(mixed)
+    overrides = _server_runtime_env_overrides(args, {})
     assert "MTPLX_QWEN4_M4_STAGE3" not in overrides
-    assert "MTPLX_FRSPEC_DRAFT" not in overrides
-    assert "MTPLX_FRSPEC_VOCAB" not in overrides
-    # No stage 3: none of its children; no FR-Spec head: no pre-scatter read.
-    # The glue rides the fixed-M4 verifier, which this shape still runs.
     for key in (
         "MTPLX_QWEN4_M4_ROUTED_DOWN_REDUCE",
         "MTPLX_QWEN4_M4_ROUTED_DOWN_RESIDUAL_TAIL",
         "MTPLX_QWEN4_M4_ROUTED_GLU",
         "MTPLX_QWEN4_ROUTE_KERNEL",
-        "MTPLX_QWEN4_DRAFT_K20_PRESCATTER",
     ):
         assert key not in overrides, key
     assert overrides["MTPLX_QWEN4_VERIFY_GLUE"] == "1"
+    # A head layout the pruned head was not tested on keeps the full head.
+    other_head = _flash_next_fixed_m4_config()
+    other_head["quantization"] = _flash_next_quantization(lm_head_bits=4, stage3=False)
+    other_head["quantization"]["language_model.lm_head"] = {"bits": 6, "group_size": 64, "mode": "affine"}
+    write(other_head)
+    overrides = _server_runtime_env_overrides(args, {})
+    assert "MTPLX_FRSPEC_DRAFT" not in overrides
+    assert "MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN" not in overrides
     # The exact block-verify lane is opt-in (2026-09-16 A/B: 3.5% fewer
     # accepted draft tokens per round than the standard verify on a long
     # xhigh reasoning turn); never stamped, honoured when exported.
     assert "MTPLX_QWEN4_BLOCK_VERIFY" not in overrides
     # A pack with no per-module entries resolves every module to the
-    # pack-wide values, which can never satisfy the stage-3 contract.
+    # pack-wide values, which can never satisfy the stage-3 contract (its
+    # router would be 4-bit); its Q4/g64 head still carries FR-Spec.
     flat = _flash_next_fixed_m4_config()
     flat["quantization"] = {"bits": 4, "group_size": 64, "mode": "affine"}
     write(flat)
     overrides = _server_runtime_env_overrides(args, {})
     assert "MTPLX_QWEN4_M4_STAGE3" not in overrides
-    assert "MTPLX_FRSPEC_DRAFT" not in overrides
+    assert overrides["MTPLX_FRSPEC_DRAFT"] == "1"
     write(optimized)
 
     # An explicit =0 export wins for every lane key and drops its companions.
@@ -638,6 +666,70 @@ def test_flash_next_speed_lane_is_default_on_and_pack_gated(
     overrides = _server_runtime_env_overrides(args, {})
     for key in _FLASH_NEXT_LANE_KEYS:
         assert key not in overrides, key
+
+
+def test_a_flash_next_pack_outside_a_lane_contract_says_so_at_startup(
+    tmp_path, monkeypatch
+) -> None:
+    """A pack the expert lane or the FR-Spec head cannot serve boots without
+    them; the startup log names the lane and the module that keeps it off
+    (before, the launch cuts announced themselves on and nothing said they
+    never bound). Both shipped speed packs get both lanes and no line."""
+
+    from mtplx.server.openai import _qwen4_pack_lane_notes, _server_runtime_env_overrides
+
+    for key in (*_FLASH_NEXT_LANE_KEYS, "MTPLX_QSA_GATHER", "MTPLX_FUSED_GATE_UP"):
+        monkeypatch.delenv(key, raising=False)
+    model = tmp_path / "flash-next"
+    model.mkdir()
+    args = argparse.Namespace(
+        model=str(model), verify_strategy="batched", generation_mode="mtp", scheduler_mode="serial",
+    )
+
+    def notes(quantization: dict) -> list[str]:
+        config = _flash_next_fixed_m4_config()
+        config["quantization"] = quantization
+        (model / "config.json").write_text(json.dumps(config))
+        return _qwen4_pack_lane_notes(args, _server_runtime_env_overrides(args, {}))
+
+    assert notes(_flash_next_quantization(lm_head_bits=8, stage3=True)) == []
+    assert notes(_flash_next_quantization(lm_head_bits=4, stage3=False)) == []
+
+    # Optimized Quality's recipe: the body at Q8/g64, routed experts included.
+    quality = _flash_next_quantization(lm_head_bits=8, stage3=True)
+    for index in range(48):
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            quality[f"language_model.model.layers.{index}.mlp.switch_mlp.{name}"] = {
+                "bits": 8, "group_size": 64, "mode": "affine",
+            }
+    (line,) = notes(quality)
+    assert line.startswith("[mtplx] expert lane off for this pack")
+    assert "layer 0 mlp.switch_mlp.gate_proj is Q8/g64, not Q4/g64" in line
+
+    # One mixed layer is named by its index and module.
+    mixed = _flash_next_quantization(lm_head_bits=4, stage3=False)
+    mixed["language_model.model.layers.7.mlp.switch_mlp.down_proj"] = {
+        "bits": 4, "group_size": 32, "mode": "affine",
+    }
+    (line,) = notes(mixed)
+    assert "layer 7 mlp.switch_mlp.down_proj is Q4/g32, not Q4/g64" in line
+
+    # A head the pruned head is not built from.
+    head = _flash_next_quantization(lm_head_bits=4, stage3=False)
+    head["language_model.lm_head"] = {"bits": 6, "group_size": 64, "mode": "affine"}
+    (line,) = notes(head)
+    assert line.startswith("[mtplx] FR-Spec draft head off for this pack")
+    assert "lm_head is Q6/g64; the pruned head is built from Q4/g64, Q8/g64 heads" in line
+
+    # The operator's choice is not a decline, and neither is a pack without the MTP head.
+    monkeypatch.setenv("MTPLX_QWEN4_M4_STAGE3", "0")
+    monkeypatch.setenv("MTPLX_FRSPEC_DRAFT", "0")
+    assert notes(quality) == []
+    assert notes(head) == []
+    monkeypatch.delenv("MTPLX_QWEN4_M4_STAGE3")
+    monkeypatch.delenv("MTPLX_FRSPEC_DRAFT")
+    args.load_mtp = False
+    assert notes(head) == []
 
 
 # ---------------------------------------------------------------------------

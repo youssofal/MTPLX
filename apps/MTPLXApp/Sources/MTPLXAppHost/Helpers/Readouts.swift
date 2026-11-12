@@ -1,0 +1,179 @@
+import Foundation
+import MTPLXAppCore
+
+// MARK: - Readouts the dashboards share
+//
+// Three numbers the dashboards showed misled the founder on 12 November
+// (outputs/metal-overnight-20261109/n4/SCREENSHOTS.md): a prefill "rate" of
+// 153 tok/s for a cached turn that read 19 new tokens, 33.8% memory headroom
+// while the memory guard was trimming, and "long turn healthy" on a turn the
+// native engine did not serve. Each is decided here once, so the Live tab,
+// Activity and System cannot disagree about it.
+
+// MARK: Prefill rate
+
+extension MetricsLatest {
+    /// New prompt tokens from which a turn's prefill rate is a rate. A
+    /// forward pass costs about as much for 19 tokens as for a few hundred,
+    /// so below this the figure is one pass's fixed cost divided by a small
+    /// count. At 2,048 that fixed cost is under a tenth of the read on the
+    /// fastest Mac and smaller on every slower one.
+    static let readablePrefillTokens = 2_048
+
+    /// This turn's prefill rate when it read enough new tokens for the rate
+    /// to mean something; nil for cached and short turns.
+    var readablePrefillTokS: Double? {
+        guard let new = newPrefillTokens, new >= Self.readablePrefillTokens,
+              let rate = prefillTokS, rate.isFinite, rate > 0
+        else { return nil }
+        return rate
+    }
+}
+
+/// Prefill speed over recent turns that read a real amount of new tokens:
+/// all their new tokens over all the time spent reading them, so each turn
+/// weighs what it cost. Cached and short turns are left out, not averaged in.
+struct PrefillSpeedSummary: Equatable {
+    var averageTokS: Double
+    var peakTokS: Double
+    var turns: Int
+
+    init?(recent: [MetricsLatest]) {
+        var tokens = 0.0
+        var seconds = 0.0
+        var peak = 0.0
+        var turns = 0
+        for row in recent {
+            guard let rate = row.readablePrefillTokS,
+                  let new = row.newPrefillTokens
+            else { continue }
+            tokens += Double(new)
+            seconds += Double(new) / rate
+            peak = max(peak, rate)
+            turns += 1
+        }
+        guard turns > 0, seconds > 0 else { return nil }
+        averageTokS = tokens / seconds
+        peakTokS = peak
+        self.turns = turns
+    }
+}
+
+// MARK: Native engine coverage
+
+/// Which path served a request's verify rounds: the request log's
+/// `native_rounds` (rounds, native, mlx, engine, mlx_reasons). Absent from
+/// daemons without the native engine.
+struct NativeRoundsReading: Equatable {
+    struct Reason: Equatable {
+        var name: String
+        var rounds: Int
+    }
+
+    var rounds: Int
+    var native: Int
+    var mlx: Int
+    /// "on", "off" or "unavailable: <why>".
+    var engine: String
+    /// Why rounds ran on the MLX path, most rounds first.
+    var reasons: [Reason]
+
+    var nativeShare: Double { rounds > 0 ? Double(native) / Double(rounds) : 0 }
+    var engineOn: Bool { engine == "on" }
+
+    /// Rounds a turn needs before its share says something: the first rounds
+    /// of every request run on MLX while the engine records.
+    static let minimumRounds = 20
+
+    /// The engine was on, the turn was long enough, and most of its rounds
+    /// still ran the slower MLX path: a fallback the user should see.
+    var fellBack: Bool {
+        engineOn && rounds >= Self.minimumRounds && nativeShare < 0.5
+    }
+
+    init?(_ value: JSONValue?) {
+        guard let object = value?.objectValue,
+              let rounds = object["rounds"]?.doubleValue.map({ Int($0) }),
+              rounds > 0
+        else { return nil }
+        self.rounds = rounds
+        native = object["native"]?.doubleValue.map { Int($0) } ?? 0
+        mlx = object["mlx"]?.doubleValue.map { Int($0) } ?? max(0, rounds - native)
+        engine = object["engine"]?.stringValue ?? "on"
+        reasons = (object["mlx_reasons"]?.objectValue ?? [:])
+            .compactMap { name, count in
+                guard let rounds = count.doubleValue.map({ Int($0) }), rounds > 0 else { return nil }
+                return Reason(name: name, rounds: rounds)
+            }
+            .sorted { $0.rounds != $1.rounds ? $0.rounds > $1.rounds : $0.name < $1.name }
+    }
+}
+
+extension MetricsLatest {
+    var nativeRounds: NativeRoundsReading? { NativeRoundsReading(values["native_rounds"]) }
+}
+
+// MARK: Engine memory
+
+/// Memory as the memory guard sees it: the engine's line (MLX's account
+/// plus the host memory it charges past the seat's allowance) against the
+/// Metal memory limit the engine plans within. The guard trims the warm
+/// cache and sheds work on this line, so this is what "headroom" means for
+/// MTPLX. The Mac's whole RAM is the wrong denominator: on 12 November the
+/// app showed a third of the Mac free while the guard was trimming.
+struct EngineMemoryReading: Equatable {
+    /// The Metal memory limit: the line the guard compares with.
+    var limitBytes: Int
+    /// MLX's own account: active memory plus the reusable buffer pool.
+    var mlxBytes: Int
+    /// The guard's last reading (`allocator_fraction` × limit), when the
+    /// daemon reported one.
+    var guardBytes: Int?
+
+    /// What counts against the limit now: the guard's reading, or MLX's own
+    /// account when that is higher (memory grew since the guard's tick) or
+    /// the guard has not read yet.
+    var usedBytes: Int { max(guardBytes ?? 0, mlxBytes) }
+    var fraction: Double { Double(usedBytes) / Double(limitBytes) }
+    /// Under the limit (positive) or over it (negative).
+    var roomBytes: Int { limitBytes - usedBytes }
+    /// Process memory outside MLX's account that the guard counts.
+    var chargedOutsideMLXBytes: Int { max(0, usedBytes - mlxBytes) }
+
+    init?(mem: MemSnapshot?, allocatorFraction: Double?, limitBytes: Int?) {
+        guard let mem, mem.ok,
+              let limitBytes, limitBytes > 0
+        else { return nil }
+        let mlx = max(0, mem.activeMemoryBytes ?? 0) + max(0, mem.cacheMemoryBytes ?? 0)
+        guard mlx > 0 else { return nil }
+        self.limitBytes = limitBytes
+        mlxBytes = mlx
+        if let allocatorFraction, allocatorFraction.isFinite, allocatorFraction > 0 {
+            guardBytes = Int((allocatorFraction * Double(limitBytes)).rounded())
+        } else {
+            guardBytes = nil
+        }
+    }
+
+    init(limitBytes: Int, mlxBytes: Int, guardBytes: Int?) {
+        self.limitBytes = limitBytes
+        self.mlxBytes = mlxBytes
+        self.guardBytes = guardBytes
+    }
+}
+
+extension MTPLXBackendStore {
+    /// The Metal limit the engine configured, else the plan's usable bytes
+    /// (the server plans with that same limit).
+    var engineMemoryLimitBytes: Int? {
+        health?.metalMemoryCaps?.memoryLimitBytes ?? memoryPlan?.usableBytes
+    }
+
+    var engineMemoryReading: EngineMemoryReading? {
+        EngineMemoryReading(
+            mem: mem,
+            allocatorFraction: snapshot?.allocatorFraction,
+            limitBytes: engineMemoryLimitBytes
+        )
+    }
+}
