@@ -32,7 +32,12 @@ from .cache_state import (
     snapshot_cache_lazy_hybrid,
 )
 from .cache_bank.codec import ColdEncodeInterrupted
-from .checkpoint_anchors import AnchorPlan, default_tail_backoff, retain_checkpoints
+from .checkpoint_anchors import (
+    AnchorPlan,
+    default_tail_backoff,
+    retain_checkpoints,
+    system_segment_end,
+)
 from .runtime import MTPLXRuntime
 from .token_ids import TokenTuple, as_token_tuple
 from .runtime_options import block_prefix_restore_enabled
@@ -1542,14 +1547,16 @@ class SessionBank:
         if normalized_boundaries:
             # Every stored set keeps its anchors within the checkpoint budget,
             # whatever produced it (a prefill, an inheriting commit, a set
-            # read back from disk, the batched lane's plain list). A set
-            # already within it is kept whole.
+            # read back from disk, the batched lane's plain list), and the
+            # one at the end of the system prompt, where a new session of the
+            # same client resumes. A set already within it is kept whole.
             normalized_boundaries = retain_checkpoints(
                 normalized_boundaries,
                 AnchorPlan(
                     budget_bytes=self.checkpoint_budget_bytes,
                     prompt_end=len(tokens) - 1,
                     tail_backoff=default_tail_backoff(),
+                    system_end=system_segment_end(tokens),
                 ),
             )
         def live_ref_entry(reason: str, nbytes: int) -> SessionBankEntry | None:
@@ -4846,13 +4853,15 @@ class SessionBank:
         reason: str = "idle_session_release",
         protect_keys: Any = (),
         durable_only: bool = False,
+        max_session_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Release whole sessions' RAM state until ``target_bytes`` is freed.
 
         ``durable_only`` stops before the first session that has anything
         not published to the cold tier: only conversations a restore can
         read back from disk leave RAM, nothing is dropped (the admission's
-        step before it narrows a prefill chunk).
+        step before it narrows a prefill chunk). ``max_session_bytes`` skips
+        a session that holds more than that in RAM.
 
         The last reclamation step before the server refuses a prompt that
         does not fit. A chosen session gives up every RAM entry it owns
@@ -4960,6 +4969,10 @@ class SessionBank:
             ]
             held_by_queue = list(queued.get(group, ()))
             if not members and not held_by_queue:
+                continue
+            if max_session_bytes is not None and sum(
+                int(entry.held_nbytes) for entry in members
+            ) > int(max_session_bytes):
                 continue
             session_id = (members or held_by_queue)[0].session_id
             releaser = None

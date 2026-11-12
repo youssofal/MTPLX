@@ -91,7 +91,8 @@ def _reference(tier, tokens, *, floor):
         if near:
             ranked.append(((matched, matched, len(prefix)), row["entry_id"], matched, "near_prefix"))
         elif block:
-            ranked.append(((safe, matched, len(prefix)), row["entry_id"], safe, "block_prefix"))
+            # The block edge decides eligibility; the offer is token-exact.
+            ranked.append(((matched, matched, len(prefix)), row["entry_id"], matched, "block_prefix"))
     if not ranked:
         return None, "ssd_prefix_miss"
     ranked.sort(key=lambda item: item[0], reverse=True)

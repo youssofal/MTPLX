@@ -40,6 +40,7 @@ from .checkpoint_anchors import (
     checkpoint_coverage,
     default_tail_backoff,
     retain_checkpoints,
+    system_segment_end,
 )
 from .demotions import mark as _demotion_mark, note as _note_demotion, since as _demotions_since
 from .deepseek_v4_adaptive_width import (
@@ -1856,9 +1857,18 @@ def _predicted_first_prefill_span(
         # Boundaries recorded inside the forwards: the loop runs the plain
         # grid whatever the tail looks like.
         return plain[0]
-    cold_edges: tuple[int, ...] = ()
-    if stable_prefix_len is not None and 0 < int(stable_prefix_len) < body_len:
-        cold_edges = (int(stable_prefix_len),)
+    # The same edges the cold prefill will cut: the stable prompt-prefix
+    # edge and the end of the prompt's system segment.
+    shared = _system_prompt_end(rt, prompt_ids) if rt is not None else None
+    cold_edges: tuple[int, ...] = tuple(
+        sorted(
+            {
+                int(edge)
+                for edge in (stable_prefix_len, shared)
+                if edge is not None and 0 < int(edge) < body_len
+            }
+        )
+    )
     grid = _prefill_spans_with_tail_grid(
         body_len,
         tail_interval=_gdn_boundary_tail_interval(),
@@ -4702,16 +4712,16 @@ def _prefill_restored_prompt_suffix(
     # the fused single-forward cannot capture interior boundaries, so it
     # defers to the chunked path in that case (same tokens, one extra
     # launch; no re-evaluation).
-    _stable_edge_rel: int | None = None
-    if (
-        stable_prefix_len is not None
-        and gdn_boundary_sink is not None
-        and _sink_cuts_forwards(gdn_boundary_sink)
-        and 0 < int(stable_prefix_len) - int(cached_tokens) < max(0, len(suffix) - 1)
-    ):
-        _stable_edge_rel = int(stable_prefix_len) - int(cached_tokens)
+    # The same holds for the end of the system prompt when this prefill
+    # resumed below it (another session's state).
+    _suffix_edges = _mandatory_prefill_edges(
+        stable_prefix_len,
+        gdn_boundary_sink,
+        cached_tokens=int(cached_tokens),
+        length=max(0, len(suffix) - 1),
+    )
     fused_max = _small_suffix_fused_max()
-    if 0 < len(suffix) <= fused_max and _stable_edge_rel is None:
+    if 0 < len(suffix) <= fused_max and not _suffix_edges:
         fused_array = mx.array([suffix])
         fused_embeddings = _suffix_chunk_embeddings(fused_array)
         started = time.perf_counter()
@@ -4806,9 +4816,7 @@ def _prefill_restored_prompt_suffix(
             capture_boundaries=shape_boundaries,
             inforward=_inforward_hooks is not None,
             tail_interval=_gdn_boundary_tail_interval(),
-            mandatory_edges=(
-                (_stable_edge_rel,) if _stable_edge_rel is not None else ()
-            ),
+            mandatory_edges=_suffix_edges,
         )
     # PLE n-gram prefill lookahead (MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD, off by
     # default), wired to the warm loop exactly as to the cold one: chunk k+1's
@@ -5580,6 +5588,7 @@ def _restore_near_prefix_prompt_state(
                     restore_point=restore_point,
                     stable_prefix_len=stable_prefix_len,
                     image_spans=checkpoint_image_spans,
+                    system_end=_system_prompt_end(rt, prompt_ids),
                 )
                 if _gdn_boundary_capture_enabled()
                 else None
@@ -5731,6 +5740,80 @@ def _retain_boundary_sink(sink: list) -> None:
     )
 
 
+_NO_MARKERS_YET = object()
+
+
+def _chatml_system_markers(rt: Any) -> tuple[int, tuple[int, ...]] | None:
+    """``(<|im_start|> id, ids of "system")`` for this runtime's tokenizer,
+    read once and kept on the runtime; None when it has no ChatML markers
+    (Gemma, a test double): the capability is absent, nothing failed."""
+
+    markers = getattr(rt, "_mtplx_chatml_system_markers", _NO_MARKERS_YET)
+    if markers is not _NO_MARKERS_YET:
+        return markers
+    markers = None
+    tokenizer = getattr(rt, "tokenizer", None)
+    try:
+        start = tokenizer.convert_tokens_to_ids("<|im_start|>")
+        system = tuple(tokenizer.encode("system", add_special_tokens=False))
+        if (
+            isinstance(start, int)
+            and start >= 0
+            and system
+            and tokenizer.convert_ids_to_tokens(start) == "<|im_start|>"
+        ):
+            markers = (int(start), system)
+    except (AttributeError, TypeError, KeyError, ValueError):
+        markers = None
+    try:
+        setattr(rt, "_mtplx_chatml_system_markers", markers)
+    except AttributeError:
+        pass
+    return markers
+
+
+def _system_prompt_end(rt: Any, prompt_ids: Sequence[int]) -> int | None:
+    """``system_segment_end`` of a prompt that opens with a ChatML system
+    turn (its role read with this runtime's tokenizer): where its prefill
+    records the checkpoint a new session of the same client, a subagent or
+    a compacted conversation resumes from. None for any other prompt."""
+
+    markers = _chatml_system_markers(rt)
+    if markers is None or len(prompt_ids) < 2:
+        return None
+    start, system = markers
+    if int(prompt_ids[0]) != start or tuple(
+        int(token) for token in prompt_ids[1 : 1 + len(system)]
+    ) != system:
+        return None
+    return system_segment_end(prompt_ids)
+
+
+def _mandatory_prefill_edges(
+    stable_prefix_len: int | None,
+    sink: Any,
+    *,
+    cached_tokens: int = 0,
+    length: int,
+) -> tuple[int, ...]:
+    """The chunk edges a prefill of ``length`` tokens after ``cached_tokens``
+    must cut (or record in-forward), relative to its start: the stable
+    prompt-prefix edge and the end of the system prompt, each only when it
+    falls strictly inside the prefill and the sink shapes its forwards."""
+
+    if sink is None or not _sink_cuts_forwards(sink):
+        return ()
+    edges: set[int] = set()
+    system_end = getattr(getattr(sink, "plan", None), "system_end", None)
+    for edge in (stable_prefix_len, system_end):
+        if edge is None:
+            continue
+        relative = int(edge) - int(cached_tokens)
+        if 0 < relative < int(length):
+            edges.add(relative)
+    return tuple(sorted(edges))
+
+
 def _checkpoint_sink(
     records: Any,
     *,
@@ -5741,11 +5824,12 @@ def _checkpoint_sink(
     ceiling: int | None = None,
     image_spans: Sequence[tuple[int, int]] = (),
     cuts_forwards: bool = True,
+    system_end: int | None = None,
 ) -> CheckpointSink:
     """The checkpoint list one prefill fills, with everything its retention
     needs known up front: the prompt end, the restore point, the stable edge,
-    the ceiling, an image prompt's image spans and the session bank's byte
-    budget."""
+    the end of the system prompt (``_system_prompt_end``), the ceiling, an
+    image prompt's image spans and the session bank's byte budget."""
 
     sink = CheckpointSink(
         records or (),
@@ -5761,6 +5845,7 @@ def _checkpoint_sink(
             image_spans=tuple(
                 (int(start), int(end)) for start, end in (image_spans or ())
             ),
+            system_end=None if system_end is None else int(system_end),
         ),
         cuts_forwards=cuts_forwards,
     )
@@ -6232,15 +6317,19 @@ def _inherited_gdn_boundaries(
     fully cold with `no_snapshot_coverage`).
 
     The inherited set keeps its anchors under ``budget_bytes`` (the session
-    bank's checkpoint budget; None keeps the default count). The restore
-    point is the only anchor it protects (the prefill that follows protects
-    its own prompt end): it sits at the previous prompt's end, where a later
-    turn may diverge again, and the grid covers everything before it. A set
+    bank's checkpoint budget; None keeps the default count). It protects the
+    restore point (the prefill that follows protects its own prompt end): it
+    sits at the previous prompt's end, where a later turn may diverge again,
+    and the grid covers everything before it; and the end of the system
+    prompt, read from the entry's tokens, where a new session resumes. A set
     already within the budget is kept whole. Re-thinning here was the second
     site that hollowed out mid-prefix coverage on clone/lease chains.
     """
     records = list(getattr(entry, "gdn_boundaries", None) or [])
     kept = [record for record in records if int(record[0]) <= int(restore_point)]
+    if not kept:
+        return []
+    token_ids = getattr(entry, "token_ids", None)
     return retain_checkpoints(
         kept,
         AnchorPlan(
@@ -6248,6 +6337,7 @@ def _inherited_gdn_boundaries(
             prompt_end=int(restore_point),
             tail_backoff=0,
             restore_point=int(restore_point),
+            system_end=system_segment_end(token_ids) if token_ids else None,
         ),
     )
 
@@ -7208,6 +7298,7 @@ def restore_or_prefill_prompt_state(
                         stable_prefix_len=stable_prefix_len,
                         image_spans=checkpoint_image_spans,
                         cuts_forwards=vision_splice is None,
+                        system_end=_system_prompt_end(rt, prompt_ids),
                     )
                     if keep_checkpoints
                     else None
@@ -7327,6 +7418,7 @@ def restore_or_prefill_prompt_state(
             stable_prefix_len=stable_prefix_len,
             image_spans=checkpoint_image_spans,
             cuts_forwards=vision_splice is None,
+            system_end=_system_prompt_end(rt, prompt_ids),
         )
         if keep_checkpoints
         else None
@@ -8571,13 +8663,13 @@ def _prefill(
     if len(prompt_ids) > 1:
         body = prompt_ids[:-1]
         body_array = mx.array([body])
-        _cold_edges: tuple[int, ...] = ()
-        if (
-            stable_prefix_len is not None
-            and shape_boundaries
-            and 0 < int(stable_prefix_len) < len(body)
-        ):
-            _cold_edges = (int(stable_prefix_len),)
+        _cold_edges: tuple[int, ...] = (
+            _mandatory_prefill_edges(
+                stable_prefix_len, gdn_boundary_sink, length=len(body)
+            )
+            if shape_boundaries
+            else ()
+        )
         _inforward_hooks = (
             _resolve_inforward_boundary_hooks(rt, vision_splice=vision_splice)
             if shape_boundaries
@@ -8720,13 +8812,11 @@ def _prefill_committed_mtp_history_streaming(
             pad_prefix_counts.append(
                 pad_prefix_counts[-1] + (1 if token == pad_id else 0)
             )
-    _cold_edges: tuple[int, ...] = ()
-    if (
-        stable_prefix_len is not None
-        and shape_boundaries
-        and 0 < int(stable_prefix_len) < len(body)
-    ):
-        _cold_edges = (int(stable_prefix_len),)
+    _cold_edges: tuple[int, ...] = (
+        _mandatory_prefill_edges(stable_prefix_len, gdn_boundary_sink, length=len(body))
+        if shape_boundaries
+        else ()
+    )
     _inforward_hooks = (
         _resolve_inforward_boundary_hooks(rt, vision_splice=vision_splice)
         if shape_boundaries
