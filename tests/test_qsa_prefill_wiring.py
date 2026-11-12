@@ -143,7 +143,8 @@ def test_indexer_routes_large_prefill_to_compact_blocks_in_both_paths():
     assert 'return "prefill_blocks"' in mode
     assert 'if mode == "prefill_blocks"' in compiled
     assert '("flash_prefill", block_ids, block_valid)' in compiled
-    assert "qsa_indexer_prefill_blocks_metal(" in rows
+    # The Metal block selector, behind the simd selector's first-use proof.
+    assert "qsa_indexer_prefill_proof.blocks_metal(" in rows
     assert 'return ("flash_prefill", block_ids, block_valid)' in rows
 
     # The scalar row selector must never become the accidental large-S route.

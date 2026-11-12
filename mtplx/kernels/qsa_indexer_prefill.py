@@ -20,7 +20,12 @@ This module follows vLLM's prefill split instead:
 
 There is deliberately no fallback for the exact selector itself.  Only the
 score producer has a static production specialization plus the eager-equivalent
-MLX fallback.  The Python chunk loop is shape-static and is suitable for
+MLX fallback.  The simd selector that serves ``blocks`` mode on tensor-unit
+GPUs is a second exact selector: the model's first eager call of a process
+proves it equal to the general one on its own scores
+(``mtplx.kernels.qsa_indexer_prefill_proof``; nothing in this module
+evaluates), and the general one serves if it is not (``simd_topk_stats``,
+demotion ``qsa_prefill_simd_selector_check_failed``).  The Python chunk loop is shape-static and is suitable for
 enclosure by the existing ``mx.compile`` graph bank.
 """
 
@@ -28,6 +33,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from functools import lru_cache
 from typing import Literal
 
@@ -942,14 +948,23 @@ inline uint qsa_prefill_radix_bits(uint pass) {{
 
 
 _SIMD_TOPK_LANES = 32
+#: Once at most this many keys of a row share the threshold's resolved bits the
+#: simd selector finds the K-th largest among them directly (one read of the
+#: row to gather them) instead of reading the row once more per digit that is
+#: left.  One candidate a lane.
+_SIMD_TOPK_CANDIDATES = 32
 #: Pooled blocks (context / ratio) up to which the simd selector serves
-#: ``blocks`` mode. Its cost is ten reads of the score row, so it grows with
-#: the row: on an M5 Max (kernel alone, 2,048 rows, 2026-09-18) 0.40
-#: microseconds per row against 2.43 at 4,608 blocks, 1.68 against 2.76 at
-#: 16,384, and 3.51 against 3.05 at 32,768. The network selector reads the row
-#: four times behind a fixed 2.3 microseconds of barriers, so it keeps the
-#: long rows.
-_SIMD_TOPK_MAX_BLOCKS = 24_576
+#: ``blocks`` mode. On ordinary score rows its cost is six reads of the row
+#: (four digit reads, the gather, the output), so it grows with the row; the
+#: network selector reads the row four times behind a fixed cost of barriers,
+#: so it keeps the longest rows. On an M5 Max (kernel alone, 2,048 rows of the
+#: scorer's shape, microseconds a row, 2026-11-11): 0.27 against 2.66 at 4,096
+#: blocks, 1.11 against 2.66 at 16,384, 2.33 against 2.89 at 32,768, 2.61
+#: against 3.00 at 36,864, 2.85 against 3.05 at 40,960 and 3.22 against 3.11
+#: at 45,056. A row of heavily tied scores resolves all eight digits (nine
+#: reads) and is level with the network selector at this limit (3.74 against
+#: 3.60), behind it above.
+_SIMD_TOPK_MAX_BLOCKS = 36_864
 _TOPK_KERNEL_VARIANTS = ("auto", "network", "simd")
 
 _SIMD_TOPK_SOURCE = r"""
@@ -971,14 +986,25 @@ _SIMD_TOPK_SOURCE = r"""
         const uint seg_start = metal::min(lane * seg_len, valid_count);
         const uint seg_end = metal::min(seg_start + seg_len, valid_count);
 
+        // The keys that still share the threshold's resolved bits, once at
+        // most CANDIDATES of the row do.
+        threadgroup uint candidates[CANDIDATES];
+
         uint threshold = 0u;
         uint first_winning_tie = 0u;
         uint ties_before = 0u;
         uint slot = seg_start;
         const bool selective = k_eff > 0u && k_eff < valid_count;
+        // Of this lane's keys: how many are above the threshold's resolved
+        // bits, and how many share them.  Once all 32 bits are resolved these
+        // are the lane's keys greater than, and equal to, the K-th largest.
+        uint local_greater = 0u;
+        uint local_ties = 0u;
+        uint rank = 0u;               // rank 0 = the largest key that shares
+        uint resolved = 0u;           // high bits fixed so far
+        uint shared = 0u;             // keys of the whole row that share them
         if (selective) {
-            uint rank = k_eff - 1u;       // rank 0 = the largest key
-            uint resolved = 0u;           // high bits fixed so far
+            rank = k_eff - 1u;
             for (uint pass = 0u; pass < DIGIT_PASSES; ++pass) {
                 const uint bits_left = 32u - resolved;
                 const uint bits = metal::min(DIGIT_BITS, bits_left);
@@ -1010,6 +1036,7 @@ _SIMD_TOPK_SOURCE = r"""
                         if (!found) {
                             if (rank < count) {
                                 chosen = uint(v) * 4u + uint(e);
+                                shared = count;
                                 found = true;
                             } else {
                                 rank -= count;
@@ -1017,20 +1044,76 @@ _SIMD_TOPK_SOURCE = r"""
                         }
                     }
                 }
+                uint above = 0u;
+                uint same = 0u;
+                for (uint v = 0u; v < DIGIT_VECS; ++v) {
+                    for (uint e = 0u; e < 4u; ++e) {
+                        const uint digit = v * 4u + e;
+                        above += digit > chosen ? counts[v][e] : 0u;
+                        same = digit == chosen ? counts[v][e] : same;
+                    }
+                }
+                local_greater += above;
+                local_ties = same;
                 threshold |= chosen << shift;
                 resolved += bits;
+                if (shared <= CANDIDATES) {
+                    break;
+                }
             }
-            // threshold is the K-th largest 32-bit key; rank is its position
-            // among the elements that tie with it (0 = the largest block id).
-            uint local_greater = 0u;
-            uint local_ties = 0u;
+        }
+        // Few enough keys share the resolved bits: gather them, and find the
+        // K-th largest among them instead of reading the row once per digit
+        // that is left.  The lanes hand their keys over in threadgroup
+        // memory; `shared` is the same in every lane, so they all take this
+        // path together.
+        const bool gather = selective && resolved < 32u;
+        uint gather_base = 0u;
+        if (gather) {
+            gather_base = simd_prefix_exclusive_sum(local_ties);
+            const uint bits_left = 32u - resolved;
+            uint held = 0u;
             for (uint block = seg_start; block < seg_end; ++block) {
                 const float adjusted =
                     scores[score_base + block] - float(block) * 1.0e-12f;
                 const uint key = qsa_float_order_key(adjusted);
-                local_greater += key > threshold ? 1u : 0u;
-                local_ties += key == threshold ? 1u : 0u;
+                // The lanes' counts add up to `shared`, so the bound on the
+                // slot never bites; it keeps a write inside the array.
+                if ((key >> bits_left) == (threshold >> bits_left)
+                    && gather_base + held < CANDIDATES) {
+                    candidates[gather_base + held] = key;
+                    held += 1u;
+                }
             }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (gather) {
+            // The K-th largest key is the candidate that exactly `rank` of
+            // the candidates exceed, equal keys counted with it.
+            const uint mine = lane < shared ? candidates[lane] : 0u;
+            uint above = 0u;
+            uint same = 0u;
+            for (uint other = 0u; other < shared; ++other) {
+                const uint key = candidates[other];
+                above += key > mine ? 1u : 0u;
+                same += key == mine ? 1u : 0u;
+            }
+            const bool kth = lane < shared && above <= rank && rank < above + same;
+            threshold = simd_or(kth ? mine : 0u);
+            uint mine_greater = 0u;
+            uint mine_ties = 0u;
+            for (uint index = 0u; index < local_ties; ++index) {
+                const uint key = candidates[gather_base + index];
+                mine_greater += key > threshold ? 1u : 0u;
+                mine_ties += key == threshold ? 1u : 0u;
+            }
+            local_greater += mine_greater;
+            local_ties = mine_ties;
+        }
+        if (selective) {
+            // threshold is the K-th largest 32-bit key.  Ties at it are
+            // broken by block id (the larger id ranks higher): the winners
+            // among them are the LAST `need` in ascending block order.
             const uint greater = simd_sum(local_greater);
             const uint ties = simd_sum(local_ties);
             const uint need = k_eff - greater;
@@ -1076,22 +1159,28 @@ def _prefill_topk_variant() -> str:
     return raw if raw in _TOPK_KERNEL_VARIANTS else "auto"
 
 
-def _simd_topk_applies(mode: QSAPrefillMode, blocks: int) -> bool:
+def _simd_topk_applies(
+    mode: QSAPrefillMode, blocks: int, kernel: str | None = None
+) -> bool:
     """Whether the simd selector serves this call.
 
     ``blocks`` mode only (the other two outputs keep the network selector:
     ``row_tokens`` is ordered by score, and the dense mask is off the fast
     lane). Tensor-unit GPUs only: that is the one GPU class the 32-lane
     simdgroup layout was run on, and the same gate the flash consumer these
-    selections feed already needs.
+    selections feed already needs. Not after a failed first-use proof, unless
+    the call or the switch names the simd selector outright. ``kernel`` names a
+    selector for this one call (the proof runs both).
     """
 
-    variant = _prefill_topk_variant()
+    variant = kernel if kernel in _TOPK_KERNEL_VARIANTS else _prefill_topk_variant()
     if mode != "blocks" or variant == "network":
         return False
     if not qsa_indexer_select_nax_available():
         return False
-    return variant == "simd" or int(blocks) <= _SIMD_TOPK_MAX_BLOCKS
+    if variant == "simd":
+        return True
+    return _SIMD_TOPK_STATE["passed"] is not False and int(blocks) <= _SIMD_TOPK_MAX_BLOCKS
 
 
 @lru_cache(maxsize=128)
@@ -1101,13 +1190,23 @@ def _prefill_topk_simd_kernel(topk: int, ratio: int, static_blocks: int = 0):
     The network selector gives a row 512 threads that share one histogram
     through atomics, wait on a threadgroup barrier after every step, and then
     order the winners with a 45-stage bitonic network (90 more barriers). Here
-    a row is one simdgroup and the lanes talk through simd reductions only: no
-    threadgroup memory, no barrier, no atomic.
+    a row is one simdgroup and the lanes talk through simd reductions: no
+    atomic, and one barrier in all (the hand-over below).
 
     * Every lane owns one contiguous 1/32 of the row.
-    * The K-th largest 32-bit score key is resolved four bits a scan: sixteen
-      register counters per lane (one-hot vector adds, no data-dependent
-      index), one ``simd_sum`` per uint4 of counters, eight scans.
+    * The K-th largest 32-bit score key is resolved four bits a read of the
+      row: sixteen register counters per lane (one-hot vector adds, no
+      data-dependent index), one ``simd_sum`` per uint4 of counters. From the
+      same counters each lane keeps how many of its keys are above the
+      resolved bits and how many share them.
+    * As soon as at most 32 keys of the row share the resolved bits (after
+      four reads on ordinary score rows: sixteen bits), the digits that are
+      left are not read off the row. One read gathers those keys into a
+      32-entry threadgroup array (each lane's offset is the prefix sum of its
+      count), one barrier, and every lane ranks one candidate against the
+      others: the K-th largest key is the candidate that ``rank`` of them
+      exceed. A row whose keys tie heavily never gets down to 32 and resolves
+      all eight digits, as before.
     * Ties at that key are broken by block id exactly as the composite key
       does (the larger id ranks higher): the winners among the ties are the
       LAST ``need`` of them in ascending block order.
@@ -1117,8 +1216,8 @@ def _prefill_topk_simd_kernel(topk: int, ratio: int, static_blocks: int = 0):
 
     Same adjusted score, same order key, same winners, same slots: every
     output element equals the network selector's (normal, ReLU, heavy-tie,
-    constant and inf / -inf / -0.0 score planes; rows that see fewer than K
-    blocks; 2,049 to 131,072 tokens).
+    constant and inf / -inf / -0.0 score planes; ties among the gathered
+    candidates; rows that see fewer than K blocks; 2,049 to 160,000 tokens).
     """
 
     header = (
@@ -1131,6 +1230,7 @@ constant constexpr uint LANES = {_SIMD_TOPK_LANES};
 constant constexpr uint DIGIT_BITS = 4;
 constant constexpr uint DIGIT_PASSES = 8;
 constant constexpr uint DIGIT_VECS = 4;
+constant constexpr uint CANDIDATES = {_SIMD_TOPK_CANDIDATES};
 """
     )
     return mx.fast.metal_kernel(
@@ -1149,6 +1249,52 @@ constant constexpr uint DIGIT_VECS = 4;
     )
 
 
+#: The simd selector's first-use proof (mtplx.kernels.qsa_indexer_prefill_proof
+#: runs it; nothing in this module evaluates): None until an eager call has
+#: compared it with the network selector, then True or False for the process.
+_SIMD_TOPK_STATE: dict[str, bool | None] = {"passed": None}
+_SIMD_TOPK_STATS = {
+    "simd_calls": 0,
+    "simd_checks": 0,
+    "simd_check_failures": 0,
+    "simd_fallbacks": 0,
+    "simd_unchecked_calls": 0,
+}
+
+
+def simd_topk_proven() -> bool | None:
+    return _SIMD_TOPK_STATE["passed"]
+
+
+def simd_topk_stats() -> dict:
+    """Calls the simd selector served, its first-use proofs, and the calls the
+    network selector served in its place: after a failed proof
+    (``simd_fallbacks``) or from inside a compiled trace before any proof
+    (``simd_unchecked_calls``)."""
+
+    return dict(_SIMD_TOPK_STATS)
+
+
+def note_simd_topk_proof(passed: bool, detail: str) -> None:
+    """Record the outcome of the first-use proof; a failure switches the simd
+    selector off for the process, printed once and counted as a demotion."""
+
+    _SIMD_TOPK_STATE["passed"] = bool(passed)
+    _SIMD_TOPK_STATS["simd_checks"] += 1
+    if passed:
+        print(f"[qsa-prefill-topk] simd selector on: {detail}", file=sys.stderr, flush=True)
+        return
+    _SIMD_TOPK_STATS["simd_check_failures"] += 1
+    print(
+        f"[qsa-prefill-topk] simd selector off: {detail}; the network selector serves",
+        file=sys.stderr,
+        flush=True,
+    )
+    from mtplx import demotions
+
+    demotions.note("qsa_prefill_simd_selector_check_failed", detail)
+
+
 def qsa_indexer_prefill_topk_metal(
     scores: mx.array,
     *,
@@ -1159,6 +1305,7 @@ def qsa_indexer_prefill_topk_metal(
     logical_blocks: int | mx.array | None = None,
     output_total_tokens: int | None = None,
     mode: QSAPrefillMode = "blocks",
+    topk_kernel: str | None = None,
 ):
     """Select exact QSA blocks from an unmasked float32 prefill score plane."""
 
@@ -1209,7 +1356,8 @@ def qsa_indexer_prefill_topk_metal(
         "logical_blocks",
     )
     static_blocks = blocks if _topk_static_blocks() else 0
-    if _simd_topk_applies(mode, blocks):
+    if _simd_topk_applies(mode, blocks, topk_kernel):
+        _SIMD_TOPK_STATS["simd_calls"] += 1
         return tuple(
             _prefill_topk_simd_kernel(topk, ratio, static_blocks)(
                 inputs=[scores, pos_scalar, total_scalar, logical_scalar],
@@ -1219,6 +1367,8 @@ def qsa_indexer_prefill_topk_metal(
                 output_dtypes=output_dtypes,
             )
         )
+    if mode == "blocks" and topk_kernel is None and _SIMD_TOPK_STATE["passed"] is False:
+        _SIMD_TOPK_STATS["simd_fallbacks"] += 1
     kernel = _prefill_topk_kernel(
         mode,
         topk,
@@ -1249,6 +1399,7 @@ def qsa_indexer_prefill_metal(
     output_total_tokens: int | None = None,
     mode: QSAPrefillMode = "blocks",
     score_workspace_bytes: int = DEFAULT_PREFILL_SCORE_WORKSPACE_BYTES,
+    topk_kernel: str | None = None,
 ):
     """Run the producer-selected two-stage backend for a large ``S > 1`` prefill."""
 
@@ -1305,6 +1456,7 @@ def qsa_indexer_prefill_metal(
                 compress_ratio=compress_ratio,
                 output_total_tokens=output_total_tokens,
                 mode=mode,
+                topk_kernel=topk_kernel,
             )
         )
 

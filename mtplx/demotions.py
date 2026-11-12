@@ -42,6 +42,12 @@ KINDS: dict[str, str] = {
         "on this GPU, so Flash-Next sparse prefill chunks run the earlier "
         "kernel (about half the attention speed) for the life of the process."
     ),
+    "qsa_prefill_simd_selector_check_failed": (
+        "The faster block selector of Flash-Next sparse prefill failed its "
+        "first-use check on this GPU, so the general selector serves (about ten "
+        "times the time of that step at 16K tokens of context, twice at 64K) "
+        "for the life of the process."
+    ),
     "gdn_wide_recurrence_check_failed": (
         "The faster GDN prefill recurrence kernel failed its first-use check on "
         "this GPU, so prefill runs the stock recurrence (about twice the time "
