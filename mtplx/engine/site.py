@@ -664,6 +664,9 @@ class ReplaySite:
             "inputs_grown_bytes": 0,
         }
         self.last_refusal: dict[str, Any] | None = None
+        # Why the last ``plan`` that declined did (for a caller that counts
+        # the call under its own reason).
+        self.last_decline = ""
         # Per native call, in ns: see _NATIVE_COLUMNS.
         self._samples: "deque[tuple]" = deque(maxlen=_TIMING_SAMPLES)
         # Replays made beside the MLX path (first-use and shadow checks, on
@@ -836,7 +839,7 @@ class ReplaySite:
         self._count(reason)
         return True
 
-    def plan(self, geometry: Any, *, quiet: bool = False) -> bool:
+    def plan(self, geometry: Any, *, quiet: bool = False, count_decline: bool = True) -> bool:
         """Before the caller dispatches anything: does the site take this call?
 
         A caller that pipelines (it hands its pending inputs to MLX early and
@@ -853,14 +856,25 @@ class ReplaySite:
         a live program (or, in shadow mode, a program to check), and for one
         whose turn it is to be recorded, sealed or checked: past its warm
         calls and outside an answer's first tokens (``quiet``).
+
+        ``count_decline=False`` is for a caller that serves a declined call
+        by a path of its own and counts it under its own reason (a copy
+        window runs its eager forward, cheaper than the compiled MLX path, and
+        is counted as a copy round): the call still counts toward the
+        geometry's warm calls, but no fallback reason and no call is counted
+        here for a decline.
         """
 
+        def decline(reason: str) -> bool:
+            self.last_decline = reason
+            return self._decline(reason) if count_decline else False
+
         if _runtime.mode() == "0":
-            return self._decline(DISABLED)
+            return decline(DISABLED)
         engine = self._resolve_engine()
         if engine is None:
             self._say("unavailable", f"native engine unavailable ({self._engine_error})", limit=1)
-            return self._decline(UNAVAILABLE)
+            return decline(UNAVAILABLE)
         if self._open is not None:
             # A recorded call that never finished (the MLX path raised) must
             # not leave the recorder running over the calls the site declines.
@@ -884,23 +898,23 @@ class ReplaySite:
         if any(entry.state == "live" for entry in steady):
             return True
         if known.calls <= self._warm_calls():
-            return self._decline(WARMING if first or known.calls > 1 else KEY_NEW)
+            return decline(WARMING if first or known.calls > 1 else KEY_NEW)
         if quiet:
-            return self._decline(REQUEST_START)
+            return decline(REQUEST_START)
         if not steady:
             # Nothing but fenced layouts so far. The steady one is expected on
             # the next call; a geometry that only ever arrives fenced is left
             # to MLX, and looked at again now and then.
             if known.fenced_run < _FENCED_RUN or known.calls % _FENCED_RETRY == 0:
                 return True
-            return self._decline(STRIDED_INPUTS)
+            return decline(STRIDED_INPUTS)
         if any(entry.state in ("warming", "candidate", "confirmed", "recorded") for entry in steady):
             return True
         # Every steady layout this geometry has shown is closed: say why the last one is.
         last = steady[-1]
         if last.state == "refused":
-            return self._decline(f"refused:{last.refused}")
-        return self._decline(RECORD_ONLY)
+            return decline(f"refused:{last.refused}")
+        return decline(RECORD_ONLY)
 
     def _decline(self, reason: str) -> bool:
         self.counters["calls"] += 1

@@ -300,10 +300,10 @@ def _copy_round_forward(pack, monkeypatch, width: int) -> dict:
     class Done(Exception):
         pass
 
-    def probe(self, input_ids, host_input_ids, completion_tokens, committed_count, cache):
+    def probe(self, input_ids, host_input_ids, completion_tokens, committed_count, cache, **kwargs):
         seen["round"] += 1
         if seen["round"] < 4:
-            return real(self, input_ids, host_input_ids, completion_tokens, committed_count, cache)
+            return real(self, input_ids, host_input_ids, completion_tokens, committed_count, cache, **kwargs)
         ids = [int(host_input_ids[0]), *[(11 * i + 5) % 128 for i in range(width - 1)]]
         dispatch = self._fixed_m4_dispatch
         self.reserve_fixed_m4_window(cache, committed_count=committed_count, window_tokens=width)
