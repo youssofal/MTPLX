@@ -1279,6 +1279,43 @@ class TestPerChunkSupplyCheck:
         assert guard() is False
         assert guard.trajectory()["request_grew_max"]["grew_bytes"] == 0
 
+    def test_taking_the_conversations_lease_is_not_growth(self, monkeypatch):
+        # Window n4l2 (2026-11-12), Bare Speed follow-up at 247,590 tokens:
+        # the lease held 8.41 GB of live cache in the bank's account, the
+        # restore took it, MLX's active memory went from 83.71 to 83.82 GB,
+        # and the receipt read 8.52 GB of growth against a 1.30 GB price.
+        lease, before, after, priced = (
+            8_413_941_968, 83_712_516_774, 83_822_682_792, 1_304_672_384,
+        )
+        guard, box = self._priced_guard(monkeypatch, priced=priced, active=before, bank=lease)
+        guard.state.sessions.bank.lease_nbytes = lease
+        assert guard() is False
+        box["active"] = after
+        guard.state.sessions.bank.total_nbytes = 0
+        guard.state.sessions.bank.lease_nbytes = 0
+        guard.note_prefill_progress({"phase": "completed", "tokens_total": 247_590})
+        assert guard() is False
+        trajectory = guard.trajectory()
+        assert trajectory["request_grew_max"]["grew_bytes"] == after - before
+        assert trajectory["grew_past_price"] is None
+        assert guard.events == []
+
+    def test_a_copy_beside_a_lease_the_bank_keeps_is_growth(self, monkeypatch):
+        # n4l1's shape with the bank's entry read as the lease it was: the
+        # restore copied it and the bank kept it, so the copy is the growth.
+        guard, box = self._priced_guard(
+            monkeypatch, priced=self._LEASE_PRICE, active=self._BEFORE
+        )
+        guard.state.sessions.bank.lease_nbytes = self._BANK
+        assert guard() is False
+        box["active"] = self._AT_ABORT
+        guard.note_prefill_progress({"phase": "completed", "tokens_total": 194_089})
+        assert guard() is True
+        assert guard.tripped["request_grew_bytes"] == self._AT_ABORT - self._BEFORE
+        assert guard.trajectory()["grew_past_price"]["over_bytes"] == (
+            self._AT_ABORT - self._BEFORE - self._LEASE_PRICE
+        )
+
 
 def test_a_refusal_queued_for_the_stream_holds_no_prefill_frames():
     """The 507 raised while handling the prefill's abort chains that abort,
