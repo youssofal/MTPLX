@@ -500,6 +500,7 @@
 "Downloaded" = "다운로드됨";
 "Downloading" = "다운로드 중";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "모델을 다운로드하고 Mac에서 실행할 수 있도록 변환하는 중입니다. 언제든지 취소할 수 있으며 진행 상황은 저장됩니다.";
+"Downloads" = "다운로드";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "다운로드 시 huggingface.co 대신 미러 사이트를 사용합니다. HF 토큰은 미러로 전송되지 않습니다.";
 "Draft control is not available for this model." = "이 모델에서는 드래프트 제어를 사용할 수 없습니다.";
 "Drop this session's cached prefix" = "이 세션의 캐시된 접두사 버리기";
@@ -932,7 +933,9 @@
 "no work yet" = "아직 작업 없음";
 "Non-localhost host: an API key is required." = "로컬호스트가 아닌 호스트: API 키가 필요합니다.";
 "none loaded" = "로드된 항목 없음";
+"Not a folder" = "폴더가 아님";
 "not a readable image" = "읽을 수 있는 이미지가 아닙니다";
+"Not connected" = "연결되지 않음";
 "not loaded — loads on first request" = "로드되지 않음 — 첫 요청 시 로드됨";
 "Not running." = "실행 중이 아닙니다.";
 "Not solved yet" = "아직 해결되지 않음";
@@ -984,6 +987,7 @@
 "Pack sidecar" = "사이드카 패키징";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "속도 예측 헤드를 패키징하는 중입니다. 다음 단계에서 실제 속도를 측정합니다.";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "토큰별 스케일이 적용된 4비트 니블로 KV를 압축합니다. 실측되기 전까지는 실험 기능으로 유지하십시오.";
+"Packs: %lld" = "팩: %lld";
 "Paged-attention KV cache precision. Restart required." = "Paged-attention KV 캐시 정밀도입니다. 재시작이 필요합니다.";
 "parser off" = "파서 꺼짐";
 "Paste a complete MTPLX model directory on this Mac." = "이 Mac에 있는 완전한 MTPLX 모델 디렉터리를 붙여넣으십시오.";
@@ -1032,6 +1036,7 @@
 "Plan" = "계획";
 "Plays a soft chime when your Mac hits a new top speed." = "Mac이 새로운 최고 속도를 기록할 때 부드러운 차임벨을 울립니다.";
 "PLEASE WAIT…" = "잠시 기다려 주십시오…";
+"Plug the drive back in and its packs show again." = "드라이브를 다시 연결하면 팩이 다시 표시됩니다.";
 "Policy" = "정책";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Poolside 코딩 모델, 혼합 정밀도 4비트. AR 전용 (아직 MTP 헤드 없음).";
 "Port" = "포트";
@@ -1275,12 +1280,14 @@
 "SETTINGS POLICY" = "설정 정책";
 "Settings · Performance mode on" = "설정 · 성능 모드 켜짐";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "빌드를 전 세계와 공유하세요. 토큰은 디스크가 아닌 macOS Keychain에 안전하게 보관됩니다.";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "mtplx folders 명령과 공유됩니다. 아무것도 복사하거나 이동하지 않습니다.";
 "Shorter prompts aren't worth the write churn." = "더 짧은 프롬프트는 쓰기 부하를 감수할 가치가 없습니다.";
 "Show" = "보기";
 "Show %@" = "%@ 보기";
 "Show %lld sources" = "소스 %lld개 보기";
 "Show all %lld sources" = "%lld개 소스 모두 보기";
 "Show full reply" = "전체 응답 보기";
+"Show in Finder" = "Finder에서 보기";
 "Show less" = "간략히 보기";
 "Show more" = "더 보기";
 "Show older messages" = "이전 메시지 보기";
@@ -1513,6 +1520,7 @@
 "Use Claude Code in the terminal, powered by MTPLX." = "MTPLX 기반의 Claude Code를 터미널에서 사용하세요.";
 "Use Codex, powered by MTPLX." = "MTPLX 기반의 Codex를 사용하세요.";
 "Use Folder" = "폴더 사용";
+"Use for Downloads" = "다운로드에 사용";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX 기반의 Hermes Desktop을 사용하세요 — 터미널, 파일, 웹, 브라우저 및 메시징 도구 제공.";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX 기반의 OpenCode Desktop을 사용하세요.";
 "Use Pi in the terminal." = "터미널에서 Pi를 사용하세요.";

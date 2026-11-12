@@ -500,6 +500,7 @@
 "Downloaded" = "تم التنزيل";
 "Downloading" = "جارٍ التنزيل";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "جارٍ تنزيل النموذج وتحويله للتشغيل على جهاز الـ Mac الخاص بك. يمكنك الإلغاء في أي وقت — تقدمك محفوظ.";
+"Downloads" = "التنزيلات";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "تستخدم التنزيلات الخادم المتطابق بدلاً من huggingface.co. لا يتم إرسال رمز HF الخاص بك إلى خادم متطابق أبداً.";
 "Draft control is not available for this model." = "التحكم في المسودة غير متاح لهذا النموذج.";
 "Drop this session's cached prefix" = "إسقاط البادئة المخزنة مؤقتاً لهذه الجلسة";
@@ -932,7 +933,9 @@
 "no work yet" = "لا يوجد عمل بعد";
 "Non-localhost host: an API key is required." = "مضيف غير localhost: مطلوب مفتاح API.";
 "none loaded" = "لم يتم تحميل أي منها";
+"Not a folder" = "ليس مجلدًا";
 "not a readable image" = "ليست صورة قابلة للقراءة";
+"Not connected" = "غير متصل";
 "not loaded — loads on first request" = "غير محمل — يتم التحميل عند أول طلب";
 "Not running." = "لا يعمل.";
 "Not solved yet" = "لم تُحل بعد";
@@ -984,6 +987,7 @@
 "Pack sidecar" = "حزم الملحق الجانبي";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "جارٍ حزم رأس التنبؤ بالسرعة. سنقيس السرعة الحقيقية بعد ذلك.";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "يحزم KV في وحدات 4 بت مع مقاييس لكل رمز؛ احتفظ به كتجربة حتى يتم قياسه.";
+"Packs: %lld" = "الحزم: %lld";
 "Paged-attention KV cache precision. Restart required." = "دقة التخزين المؤقت لـ KV مع Paged-attention. يلزم إعادة التشغيل.";
 "parser off" = "إيقاف المحلل";
 "Paste a complete MTPLX model directory on this Mac." = "الصق مجلد نموذج MTPLX كاملاً على هذا الـ Mac.";
@@ -1032,6 +1036,7 @@
 "Plan" = "خطة";
 "Plays a soft chime when your Mac hits a new top speed." = "يصدر رنيناً هادئاً عندما يسجل جهاز الـ Mac الخاص بك سرعة قصوى جديدة.";
 "PLEASE WAIT…" = "يرجى الانتظار…";
+"Plug the drive back in and its packs show again." = "أعد توصيل محرك الأقراص وستظهر حزمه مرة أخرى.";
 "Policy" = "السياسة";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "نموذج البرمجة Poolside، دقة مختلطة 4 بت. انحدار ذاتي فقط (بدون رأس MTP حتى الآن).";
 "Port" = "المنفذ";
@@ -1275,12 +1280,14 @@
 "SETTINGS POLICY" = "سياسة الإعدادات";
 "Settings · Performance mode on" = "الإعدادات · وضع الأداء مفعّل";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "شارك بناءك مع العالم. يبقى رمز وصولك في Keychain لنظام macOS — لا يوضع على القرص أبداً.";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "مشتركة مع الأمر mtplx folders. لا يتم نسخ أي شيء أو نقله.";
 "Shorter prompts aren't worth the write churn." = "المطالبات الأقصر لا تستحق عبء الكتابة.";
 "Show" = "إظهار";
 "Show %@" = "إظهار %@";
 "Show %lld sources" = "إظهار %lld مصادر";
 "Show all %lld sources" = "إظهار كل المصادر الـ %lld";
 "Show full reply" = "إظهار الرد بالكامل";
+"Show in Finder" = "إظهار في Finder";
 "Show less" = "إظهار أقل";
 "Show more" = "إظهار المزيد";
 "Show older messages" = "إظهار الرسائل الأقدم";
@@ -1513,6 +1520,7 @@
 "Use Claude Code in the terminal, powered by MTPLX." = "استخدم Claude Code في Terminal، المدعوم بواسطة MTPLX.";
 "Use Codex, powered by MTPLX." = "استخدم Codex، المدعوم بواسطة MTPLX.";
 "Use Folder" = "استخدام المجلد";
+"Use for Downloads" = "استخدامه للتنزيلات";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "استخدم Hermes Desktop، المدعوم بواسطة MTPLX — أدوات Terminal والملفات والويب والمتصفح والمراسلة.";
 "Use OpenCode Desktop, powered by MTPLX." = "استخدم OpenCode Desktop، المدعوم بواسطة MTPLX.";
 "Use Pi in the terminal." = "استخدم Pi في Terminal.";

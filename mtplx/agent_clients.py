@@ -44,6 +44,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from mtplx import toml_lines
+
 AGENT_CLIENTS: tuple[str, ...] = ("claude-code", "codex")
 LOCAL_API_KEY = "mtplx-local"
 
@@ -408,88 +410,6 @@ def codex_desktop_user_data() -> Path:
     return clients_dir() / "codex-desktop" / "user-data"
 
 
-def _toml_value_open_depth(text: str, depth: int, quote: str | None) -> tuple[int, str | None]:
-    """Bracket depth after ``text``, outside strings and comments.
-
-    ``quote`` is the open multi-line string delimiter carried from the line
-    before (``\"\"\"`` or ``'''``), or None.
-    """
-
-    i = 0
-    while i < len(text):
-        if quote is not None:
-            end = text.find(quote, i)
-            if end < 0:
-                return depth, quote
-            i = end + len(quote)
-            quote = None
-            continue
-        ch = text[i]
-        if text.startswith('"""', i) or text.startswith("'''", i):
-            quote = text[i : i + 3]
-            i += 3
-            continue
-        if ch == '"':
-            i += 1
-            while i < len(text) and text[i] != '"':
-                i += 2 if text[i] == "\\" else 1
-            i += 1
-            continue
-        if ch == "'":
-            end = text.find("'", i + 1)
-            i = len(text) if end < 0 else end + 1
-            continue
-        if ch == "#":
-            break
-        if ch in "[{":
-            depth += 1
-        elif ch in "]}":
-            depth -= 1
-        i += 1
-    return depth, quote
-
-
-def _codex_config_statements(text: str) -> list[tuple[str | None, str | None, list[str]]]:
-    """Split a config.toml into statements: (table, key, lines).
-
-    A statement is a table header (key None), a key/value that may span lines
-    (a multi-line array, inline table or string), or a comment/blank line
-    (table and key as found, key None). ``table`` is the table the statement
-    belongs to ("" for the top level).
-    """
-
-    statements: list[tuple[str | None, str | None, list[str]]] = []
-    lines = text.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    table = ""
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        stripped = line.strip()
-        if stripped.startswith("["):
-            header = stripped.split("#", 1)[0].strip()
-            header = header[2:-2] if header.startswith("[[") else header[1:-1]
-            table = header.strip()
-            statements.append((table, None, [line]))
-            i += 1
-            continue
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            statements.append((table, None, [line]))
-            i += 1
-            continue
-        key = stripped.split("=", 1)[0].strip().strip('"').strip("'")
-        block = [line]
-        depth, quote = _toml_value_open_depth(stripped.split("=", 1)[1], 0, None)
-        while (depth > 0 or quote is not None) and i + 1 < len(lines):
-            i += 1
-            block.append(lines[i])
-            depth, quote = _toml_value_open_depth(lines[i], depth, quote)
-        statements.append((table, key, block))
-        i += 1
-    return statements
-
-
 def _is_owned_table(table: str | None) -> bool:
     return table == CODEX_DESKTOP_PROVIDER_TABLE or str(table or "").startswith(
         CODEX_DESKTOP_PROVIDER_TABLE + "."
@@ -533,7 +453,7 @@ def codex_desktop_config_text(
 
     top: list[str] = []
     tables: list[str] = []
-    for table, key, block in _codex_config_statements(existing or ""):
+    for table, key, block in toml_lines.statements(existing or ""):
         if table == "":
             if key in CODEX_DESKTOP_OWNED_KEYS or block == [CODEX_DESKTOP_CONFIG_HEADER]:
                 continue

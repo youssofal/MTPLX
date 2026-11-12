@@ -500,6 +500,7 @@
 "Downloaded" = "İndirildi";
 "Downloading" = "İndiriliyor";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "Model indiriliyor ve Mac'inizde çalışacak biçime dönüştürülüyor. İstediğiniz zaman iptal edebilirsiniz, ilerlemeniz kaydedilir.";
+"Downloads" = "İndirmeler";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "İndirmeler huggingface.co yerine yansıyı kullanır. HF token'ınız hiçbir zaman bir yansıya gönderilmez.";
 "Draft control is not available for this model." = "Bu model için taslak denetimi kullanılamıyor.";
 "Drop this session's cached prefix" = "Bu oturumun önbellekteki önekini at";
@@ -932,7 +933,9 @@
 "no work yet" = "henüz iş yok";
 "Non-localhost host: an API key is required." = "localhost dışı sunucu: API anahtarı gerekir.";
 "none loaded" = "hiçbiri yüklü değil";
+"Not a folder" = "Klasör değil";
 "not a readable image" = "okunabilir bir görsel değil";
+"Not connected" = "Bağlı değil";
 "not loaded — loads on first request" = "yüklü değil, ilk istekte yüklenir";
 "Not running." = "Çalışmıyor.";
 "Not solved yet" = "Henüz çözülmedi";
@@ -984,6 +987,7 @@
 "Pack sidecar" = "Yan dosyayı paketle";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "Hız tahmini başlığı paketleniyor. Sırada gerçek hız kazancını ölçeceğiz.";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "KV'yi token başına ölçeklerle 4 bitlik parçalara paketler; ölçülene kadar deneysel bırakın.";
+"Packs: %lld" = "Paketler: %lld";
 "Paged-attention KV cache precision. Restart required." = "Sayfalı dikkat KV önbelleği hassasiyeti. Yeniden başlatma gerekir.";
 "parser off" = "ayrıştırıcı kapalı";
 "Paste a complete MTPLX model directory on this Mac." = "Bu Mac'teki eksiksiz bir MTPLX model dizinini yapıştırın.";
@@ -1032,6 +1036,7 @@
 "Plan" = "Plan";
 "Plays a soft chime when your Mac hits a new top speed." = "Mac'iniz yeni bir en yüksek hıza ulaştığında hafif bir ses çalar.";
 "PLEASE WAIT…" = "LÜTFEN BEKLEYİN…";
+"Plug the drive back in and its packs show again." = "Sürücüyü yeniden takın, paketleri yeniden görünür.";
 "Policy" = "Politika";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Poolside kodlama modeli, karma hassasiyetli 4 bit. Yalnızca AR (henüz MTP başlığı yok).";
 "Port" = "Bağlantı noktası";
@@ -1275,12 +1280,14 @@
 "SETTINGS POLICY" = "AYARLAR POLİTİKASI";
 "Settings · Performance mode on" = "Ayarlar · Performans modu açık";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "Derlemenizi dünyayla paylaşın. Token'ınız macOS Anahtar Zinciri'nde kalır, hiçbir zaman diske yazılmaz.";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "mtplx folders komutuyla paylaşılır. Hiçbir şey kopyalanmaz veya taşınmaz.";
 "Shorter prompts aren't worth the write churn." = "Daha kısa istemler, yazma yükünü hak etmiyor.";
 "Show" = "Göster";
 "Show %@" = "%@ göster";
 "Show %lld sources" = "%lld kaynağı göster";
 "Show all %lld sources" = "%lld kaynağın tümünü göster";
 "Show full reply" = "Yanıtın tamamını göster";
+"Show in Finder" = "Finder'da göster";
 "Show less" = "Daha az göster";
 "Show more" = "Daha fazla göster";
 "Show older messages" = "Eski mesajları göster";
@@ -1513,6 +1520,7 @@
 "Use Claude Code in the terminal, powered by MTPLX." = "MTPLX destekli Claude Code'u terminalde kullanın.";
 "Use Codex, powered by MTPLX." = "MTPLX destekli Codex'i kullanın.";
 "Use Folder" = "Klasörü kullan";
+"Use for Downloads" = "İndirmeler için kullan";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX destekli Hermes Desktop'ı kullanın: terminal, dosya, web, tarayıcı ve mesajlaşma araçları.";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX destekli OpenCode Desktop'ı kullanın.";
 "Use Pi in the terminal." = "Pi'yi terminalde kullanın.";

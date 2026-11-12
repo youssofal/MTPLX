@@ -500,6 +500,7 @@
 "Downloaded" = "Downloaded";
 "Downloading" = "Downloading";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved.";
+"Downloads" = "Downloads";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror.";
 "Draft control is not available for this model." = "Draft control is not available for this model.";
 "Drop this session's cached prefix" = "Drop this session's cached prefix";
@@ -932,7 +933,9 @@
 "no work yet" = "no work yet";
 "Non-localhost host: an API key is required." = "Non-localhost host: an API key is required.";
 "none loaded" = "none loaded";
+"Not a folder" = "Not a folder";
 "not a readable image" = "not a readable image";
+"Not connected" = "Not connected";
 "not loaded — loads on first request" = "not loaded — loads on first request";
 "Not running." = "Not running.";
 "Not solved yet" = "Not solved yet";
@@ -984,6 +987,7 @@
 "Pack sidecar" = "Pack sidecar";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "Packing the speed-prediction head. We'll measure the real speed up next.";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured.";
+"Packs: %lld" = "Packs: %lld";
 "Paged-attention KV cache precision. Restart required." = "Paged-attention KV cache precision. Restart required.";
 "parser off" = "parser off";
 "Paste a complete MTPLX model directory on this Mac." = "Paste a complete MTPLX model directory on this Mac.";
@@ -1032,6 +1036,7 @@
 "Plan" = "Plan";
 "Plays a soft chime when your Mac hits a new top speed." = "Plays a soft chime when your Mac hits a new top speed.";
 "PLEASE WAIT…" = "PLEASE WAIT…";
+"Plug the drive back in and its packs show again." = "Plug the drive back in and its packs show again.";
 "Policy" = "Policy";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet).";
 "Port" = "Port";
@@ -1275,12 +1280,14 @@
 "SETTINGS POLICY" = "SETTINGS POLICY";
 "Settings · Performance mode on" = "Settings · Performance mode on";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "Share your build with the world. Your token stays in the macOS Keychain — never on disk.";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "Shared with the mtplx folders command. Nothing is copied or moved.";
 "Shorter prompts aren't worth the write churn." = "Shorter prompts aren't worth the write churn.";
 "Show" = "Show";
 "Show %@" = "Show %@";
 "Show %lld sources" = "Show %lld sources";
 "Show all %lld sources" = "Show all %lld sources";
 "Show full reply" = "Show full reply";
+"Show in Finder" = "Show in Finder";
 "Show less" = "Show less";
 "Show more" = "Show more";
 "Show older messages" = "Show older messages";
@@ -1513,6 +1520,7 @@
 "Use Claude Code in the terminal, powered by MTPLX." = "Use Claude Code in the terminal, powered by MTPLX.";
 "Use Codex, powered by MTPLX." = "Use Codex, powered by MTPLX.";
 "Use Folder" = "Use Folder";
+"Use for Downloads" = "Use for Downloads";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools.";
 "Use OpenCode Desktop, powered by MTPLX." = "Use OpenCode Desktop, powered by MTPLX.";
 "Use Pi in the terminal." = "Use Pi in the terminal.";

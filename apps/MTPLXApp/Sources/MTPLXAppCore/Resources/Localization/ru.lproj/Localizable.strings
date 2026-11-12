@@ -498,6 +498,7 @@
 "Downloaded" = "Скачано";
 "Downloading" = "Загрузка";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "Модель скачивается и преобразуется для работы на вашем Mac. Можно отменить в любой момент — прогресс сохраняется.";
+"Downloads" = "Загрузки";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "Загрузки идут через зеркало вместо huggingface.co. Ваш токен HF никогда не отправляется на зеркало.";
 "Draft control is not available for this model." = "Управление черновиком недоступно для этой модели.";
 "Drop this session's cached prefix" = "Сбросить кэшированный префикс этой сессии";
@@ -932,7 +933,9 @@
 "no work yet" = "пока нет работы";
 "Non-localhost host: an API key is required." = "Хост не localhost: требуется ключ API.";
 "none loaded" = "ничего не загружено";
+"Not a folder" = "Не папка";
 "not a readable image" = "изображение не читается";
+"Not connected" = "Не подключено";
 "not loaded — loads on first request" = "не загружено — загружается при первом запросе";
 "Not running." = "Не запущено.";
 "Not solved yet" = "Ещё не решено";
@@ -984,6 +987,7 @@
 "Pack sidecar" = "Упаковать сайдкар";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "Упаковка головы предсказания скорости. Далее мы измерим реальную скорость.";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "Упаковывает KV в 4-битные нибблы со шкалами для каждого токена; оставьте как эксперимент до измерений.";
+"Packs: %lld" = "Пакеты: %lld";
 "Paged-attention KV cache precision. Restart required." = "Точность кэша KV пейджингового внимания. Требуется перезапуск.";
 "parser off" = "парсер выкл.";
 "Paste a complete MTPLX model directory on this Mac." = "Вставьте полный путь к каталогу модели MTPLX на этом Mac.";
@@ -1032,6 +1036,7 @@
 "Plan" = "План";
 "Plays a soft chime when your Mac hits a new top speed." = "Воспроизводит мягкий звуковой сигнал при достижении нового рекорда скорости вашим Mac.";
 "PLEASE WAIT…" = "ПОЖАЛУЙСТА, ПОДОЖДИТЕ…";
+"Plug the drive back in and its packs show again." = "Подключите диск снова, и его пакеты снова появятся.";
 "Policy" = "Политика";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Модель для кода Poolside, смешанная 4-битная точность. Только AR (пока без головы MTP).";
 "Port" = "Порт";
@@ -1275,12 +1280,14 @@
 "SETTINGS POLICY" = "ПОЛИТИКА НАСТРОЕК";
 "Settings · Performance mode on" = "Настройки · Режим высокой производительности включён";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "Поделитесь вашей сборкой со всем миром. Ваш токен остаётся в связке ключей macOS Keychain — и никогда на диске.";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "Общие с командой mtplx folders. Ничего не копируется и не перемещается.";
 "Shorter prompts aren't worth the write churn." = "Более короткие промпты не стоят износа при записи.";
 "Show" = "Показать";
 "Show %@" = "Показать %@";
 "Show %lld sources" = "Показать источники: %lld";
 "Show all %lld sources" = "Показать все источники (%lld)";
 "Show full reply" = "Показать полный ответ";
+"Show in Finder" = "Показать в Finder";
 "Show less" = "Показать меньше";
 "Show more" = "Показать больше";
 "Show older messages" = "Показать более старые сообщения";
@@ -1513,6 +1520,7 @@
 "Use Claude Code in the terminal, powered by MTPLX." = "Используйте Claude Code в терминале на базе MTPLX.";
 "Use Codex, powered by MTPLX." = "Используйте Codex на базе MTPLX.";
 "Use Folder" = "Использовать папку";
+"Use for Downloads" = "Использовать для загрузок";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Используйте Hermes Desktop на базе MTPLX — инструменты для терминала, файлов, веба, браузера и сообщений.";
 "Use OpenCode Desktop, powered by MTPLX." = "Используйте OpenCode Desktop на базе MTPLX.";
 "Use Pi in the terminal." = "Используйте Pi в терминале.";

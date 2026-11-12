@@ -500,6 +500,7 @@
 "Downloaded" = "Téléchargé";
 "Downloading" = "Téléchargement en cours";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "Téléchargement du modèle et conversion pour l'exécuter sur votre Mac. Vous pouvez annuler à tout moment — votre progression est enregistrée.";
+"Downloads" = "Téléchargements";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "Les téléchargements utilisent le miroir au lieu de huggingface.co. Votre jeton HF n'est jamais envoyé à un miroir.";
 "Draft control is not available for this model." = "Le contrôle de l'ébauche n'est pas disponible pour ce modèle.";
 "Drop this session's cached prefix" = "Abandonner le préfixe en cache de cette session";
@@ -932,7 +933,9 @@
 "no work yet" = "aucun travail pour l'instant";
 "Non-localhost host: an API key is required." = "Hôte autre que localhost : une clé d'API est requise.";
 "none loaded" = "aucun chargé";
+"Not a folder" = "Pas un dossier";
 "not a readable image" = "image illisible";
+"Not connected" = "Non connecté";
 "not loaded — loads on first request" = "non chargé — se charge à la première requête";
 "Not running." = "Non démarré.";
 "Not solved yet" = "Pas encore résolu";
@@ -984,6 +987,7 @@
 "Pack sidecar" = "Empaqueter le conteneur annexe";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "Empaquetage de la tête de prédiction de vitesse. Nous mesurerons ensuite la vitesse réelle.";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "Empaquette KV dans des demi-octets 4-bit avec échelles par token ; à conserver comme expérience jusqu'à mesure.";
+"Packs: %lld" = "Paquets : %lld";
 "Paged-attention KV cache precision. Restart required." = "Précision du cache KV en attention paginée. Redémarrage requis.";
 "parser off" = "analyseur désactivé";
 "Paste a complete MTPLX model directory on this Mac." = "Collez un répertoire complet de modèle MTPLX sur ce Mac.";
@@ -1032,6 +1036,7 @@
 "Plan" = "Plan";
 "Plays a soft chime when your Mac hits a new top speed." = "Émet un son discret lorsque votre Mac atteint un nouveau record de vitesse.";
 "PLEASE WAIT…" = "VEUILLEZ PATIENTER…";
+"Plug the drive back in and its packs show again." = "Rebranchez le disque et ses paquets réapparaîtront.";
 "Policy" = "Stratégie";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Modèle de code Poolside, précision mixte 4-bit. AR uniquement (pas encore de tête MTP).";
 "Port" = "Port";
@@ -1275,12 +1280,14 @@
 "SETTINGS POLICY" = "STRATÉGIE DES RÉGLAGES";
 "Settings · Performance mode on" = "Réglages · Mode performances activé";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "Partagez votre construction avec le monde. Votre jeton reste dans le trousseau d'accès macOS — jamais sur le disque.";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "Partagé avec la commande mtplx folders. Rien n'est copié ni déplacé.";
 "Shorter prompts aren't worth the write churn." = "Les invites plus courtes ne justifient pas l'usure d'écriture.";
 "Show" = "Afficher";
 "Show %@" = "Afficher %@";
 "Show %lld sources" = "Afficher %lld sources";
 "Show all %lld sources" = "Afficher les %lld sources";
 "Show full reply" = "Afficher toute la réponse";
+"Show in Finder" = "Afficher dans le Finder";
 "Show less" = "Afficher moins";
 "Show more" = "Afficher plus";
 "Show older messages" = "Afficher les messages plus anciens";
@@ -1513,6 +1520,7 @@
 "Use Claude Code in the terminal, powered by MTPLX." = "Utilisez Claude Code dans le terminal, propulsé par MTPLX.";
 "Use Codex, powered by MTPLX." = "Utilisez Codex, propulsé par MTPLX.";
 "Use Folder" = "Utiliser le dossier";
+"Use for Downloads" = "Utiliser pour les téléchargements";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Utilisez Hermes Desktop, propulsé par MTPLX — outils de terminal, de fichiers, Web, de navigateur et de messagerie.";
 "Use OpenCode Desktop, powered by MTPLX." = "Utilisez OpenCode Desktop, propulsé par MTPLX.";
 "Use Pi in the terminal." = "Utilisez Pi dans le terminal.";

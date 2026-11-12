@@ -500,6 +500,7 @@
 "Downloaded" = "डाउनलोड हो गया";
 "Downloading" = "डाउनलोड हो रहा है";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "मॉडल डाउनलोड किया जा रहा है और आपके Mac पर चलाने के लिए कन्वर्ट किया जा रहा है। आप किसी भी समय रद्द कर सकते हैं — आपकी प्रगति सहेजी गई है।";
+"Downloads" = "डाउनलोड";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "डाउनलोड huggingface.co के बजाय मिरर का उपयोग करते हैं। आपका HF टोकन कभी मिरर पर नहीं भेजा जाता है।";
 "Draft control is not available for this model." = "इस मॉडल के लिए ड्राफ़्ट नियंत्रण उपलब्ध नहीं है।";
 "Drop this session's cached prefix" = "इस सत्र के कैश किए गए प्रीफ़िक्स को हटाएं";
@@ -932,7 +933,9 @@
 "no work yet" = "अभी तक कोई कार्य नहीं";
 "Non-localhost host: an API key is required." = "गैर-लोकलहोस्ट होस्ट: एक API कुंजी आवश्यक है।";
 "none loaded" = "कोई लोड नहीं हुआ";
+"Not a folder" = "फ़ोल्डर नहीं है";
 "not a readable image" = "पढ़ने योग्य छवि नहीं है";
+"Not connected" = "कनेक्ट नहीं है";
 "not loaded — loads on first request" = "लोड नहीं हुआ — पहले अनुरोध पर लोड होता है";
 "Not running." = "चल नहीं रहा है।";
 "Not solved yet" = "अभी तक हल नहीं हुआ";
@@ -984,6 +987,7 @@
 "Pack sidecar" = "साइडकार पैक करें";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "गति-अनुमान हेड पैक किया जा रहा है। आगे हम वास्तविक गति को मापेंगे।";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "KV को प्रति-टोकन स्केल के साथ 4-बिट निबल्स में पैक करता है; मापे जाने तक इसे एक प्रयोग के रूप में रखें।";
+"Packs: %lld" = "पैक: %lld";
 "Paged-attention KV cache precision. Restart required." = "पेज्ड-अटेंशन KV कैश परिशुद्धता। पुनरारंभ आवश्यक है।";
 "parser off" = "पार्सर बंद";
 "Paste a complete MTPLX model directory on this Mac." = "इस Mac पर एक पूर्ण MTPLX मॉडल निर्देशिका पेस्ट करें।";
@@ -1032,6 +1036,7 @@
 "Plan" = "योजना";
 "Plays a soft chime when your Mac hits a new top speed." = "जब आपका Mac नई शीर्ष गति प्राप्त करता है तो एक हल्की घंटी बजाता है।";
 "PLEASE WAIT…" = "कृपया प्रतीक्षा करें…";
+"Plug the drive back in and its packs show again." = "ड्राइव फिर से लगाएँ और उसके पैक फिर से दिखेंगे।";
 "Policy" = "नीति";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Poolside कोडिंग मॉडल, मिक्स्ड-सटीकता 4-बिट। केवल AR (अभी तक कोई MTP हेड नहीं)।";
 "Port" = "पोर्ट";
@@ -1275,12 +1280,14 @@
 "SETTINGS POLICY" = "सेटिंग्स नीति";
 "Settings · Performance mode on" = "सेटिंग्स · परफ़ॉर्मेंस मोड चालू";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "अपने बिल्ड को दुनिया के साथ साझा करें। आपका टोकन macOS Keychain में रहता है — कभी डिस्क पर नहीं।";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "mtplx folders कमांड के साथ साझा। कुछ भी कॉपी या स्थानांतरित नहीं किया जाता।";
 "Shorter prompts aren't worth the write churn." = "छोटे प्रॉम्प्ट लिखने के झंझट के लायक नहीं हैं।";
 "Show" = "दिखाएं";
 "Show %@" = "%@ दिखाएं";
 "Show %lld sources" = "%lld स्रोत दिखाएं";
 "Show all %lld sources" = "सभी %lld स्रोत दिखाएं";
 "Show full reply" = "पूरा उत्तर दिखाएं";
+"Show in Finder" = "Finder में दिखाएँ";
 "Show less" = "कम दिखाएं";
 "Show more" = "अधिक दिखाएं";
 "Show older messages" = "पुराने संदेश दिखाएं";
@@ -1513,6 +1520,7 @@
 "Use Claude Code in the terminal, powered by MTPLX." = "MTPLX द्वारा संचालित Claude Code का टर्मिनल में उपयोग करें।";
 "Use Codex, powered by MTPLX." = "MTPLX द्वारा संचालित Codex का उपयोग करें।";
 "Use Folder" = "फ़ोल्डर उपयोग करें";
+"Use for Downloads" = "डाउनलोड के लिए उपयोग करें";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX द्वारा संचालित Hermes Desktop का उपयोग करें — टर्मिनल, फ़ाइल, वेब, ब्राउज़र और मैसेजिंग टूल।";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX द्वारा संचालित OpenCode Desktop का उपयोग करें।";
 "Use Pi in the terminal." = "टर्मिनल में Pi का उपयोग करें।";

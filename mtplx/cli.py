@@ -102,6 +102,7 @@ PUBLIC_COMMANDS = (
     ("forge", "Forge, verify, brand, discover, and publish MTP models"),
     ("hardware", "Inspect Apple Silicon / MLX acceleration eligibility"),
     ("models", "List models in the local MTPLX cache"),
+    ("folders", "Model folders: add an external drive, choose where downloads go"),
 )
 
 ADVANCED_COMMANDS = {
@@ -1019,6 +1020,12 @@ def cmd_list_public(args: argparse.Namespace) -> int:
 
 def cmd_remove_public(args: argparse.Namespace) -> int:
     from .commands.public import cmd_remove_public as handler
+
+    return handler(args)
+
+
+def cmd_folders_public(args: argparse.Namespace) -> int:
+    from .commands.public import cmd_folders_public as handler
 
     return handler(args)
 
@@ -3528,6 +3535,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit newline-delimited JSON progress events",
     )
     pull_p.set_defaults(func=cmd_pull_public)
+
+    folders_p = sub.add_parser(
+        "folders",
+        help="Model folders shared with the app: list, add, remove, choose the download folder",
+        description=(
+            "Model folders, shared with the MTPLX app (model_dir and model_dirs in "
+            "~/.mtplx/config.toml). A folder on a drive that is not plugged in stays "
+            "listed as not connected. Nothing is copied, moved or deleted."
+        ),
+    )
+    folders_p.add_argument(
+        "folders_action",
+        nargs="?",
+        default="list",
+        choices=["list", "add", "remove", "downloads"],
+        help="list (default), add PATH..., remove PATH, downloads PATH",
+    )
+    folders_p.add_argument("paths", nargs="*", metavar="PATH")
+    folders_p.add_argument("--config", help="Config file (default ~/.mtplx/config.toml)")
+    folders_p.add_argument("--json", action="store_true")
+    folders_p.set_defaults(func=cmd_folders_public)
 
     list_p = sub.add_parser("list", help="List locally cached MTPLX models")
     list_p.add_argument("--cache-dir")

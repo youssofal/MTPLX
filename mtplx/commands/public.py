@@ -6346,9 +6346,15 @@ def cmd_list_public(args: Any) -> int:
             search_dirs=getattr(args, "model_search_dirs", None),
         )
     ]
+    from mtplx.model_folders import folders_report
+
+    folders = folders_report(args.cache_dir, search_dirs=getattr(args, "model_search_dirs", None))
     payload = {
         "cache_dir": str(roots[0]),
         "model_roots": [str(root) for root in roots],
+        # Every folder, connected or not: a drive that is unplugged is listed
+        # as not connected instead of its packs silently disappearing.
+        "model_folders": folders,
         "models": models,
     }
     if getattr(args, "json", False):
@@ -6356,6 +6362,9 @@ def cmd_list_public(args: Any) -> int:
     else:
         print("MTPLX models")
         print(f"cache: {payload['cache_dir']}")
+        for row in folders:
+            if not row.get("available"):
+                print(_folder_line(row).strip())
         if not models:
             print("no cached models")
         for row in models:
@@ -6365,6 +6374,77 @@ def cmd_list_public(args: Any) -> int:
                 f"contract={str(bool(row.get('has_runtime_contract'))).lower()}"
             )
             print(f"  {row.get('path')}")
+    return 0
+
+
+_FOLDER_REASON_TEXT = {
+    "not_connected": "not connected",
+    "missing": "missing",
+    "not_a_folder": "not a folder",
+}
+
+
+def _folder_line(row: dict[str, Any]) -> str:
+    from mtplx.ui import pretty_path
+
+    role = "downloads" if row.get("role") == "downloads" else "search   "
+    if row.get("available"):
+        packs = int(row.get("packs") or 0)
+        state = f"{packs} pack{'s' if packs != 1 else ''}"
+    else:
+        state = _FOLDER_REASON_TEXT.get(str(row.get("reason")), str(row.get("reason")))
+        if row.get("reason") == "not_connected":
+            state += "; its packs show again when the drive is plugged in"
+    return f"  {role}  {pretty_path(str(row.get('path')))}  ({state})"
+
+
+def cmd_folders_public(args: Any) -> int:
+    """``mtplx folders``: the model folders the app and the CLI share."""
+
+    from mtplx import model_folders
+
+    action = getattr(args, "folders_action", "list") or "list"
+    paths = list(getattr(args, "paths", None) or [])
+    config_path = getattr(args, "config", None)
+    try:
+        if action == "add":
+            if not paths:
+                raise ValueError("mtplx folders add needs at least one folder")
+            change: dict[str, Any] = model_folders.add_folders(paths, config_path=config_path)
+        elif action == "remove":
+            if len(paths) != 1:
+                raise ValueError("mtplx folders remove takes one folder")
+            change = model_folders.remove_folder(paths[0], config_path=config_path)
+        elif action == "downloads":
+            if len(paths) != 1:
+                raise ValueError("mtplx folders downloads takes one folder")
+            change = model_folders.set_download_folder(paths[0], config_path=config_path)
+        else:
+            if paths:
+                raise ValueError("mtplx folders lists the folders; use add, remove or downloads")
+            change = model_folders.configured_folders(config_path)
+    except (OSError, ValueError) as exc:
+        if getattr(args, "json", False):
+            _print({"error": str(exc), "action": action})
+        else:
+            print(f"mtplx folders: {exc}", file=sys.stderr)
+        return 1
+    rows = model_folders.folders_report(
+        change.get("model_dir"), search_dirs=change.get("model_dirs")
+    )
+    payload = {"action": action, **change, "folders": rows}
+    if getattr(args, "json", False):
+        _print(payload)
+        return 0
+    if action == "add":
+        print(f"Added {len(change.get('added') or [])} folder(s).")
+    elif action == "remove":
+        print(f"Stopped searching {change.get('removed')}. Its files are untouched.")
+    elif action == "downloads":
+        print("Downloads and Forge builds go to the first folder from now on; nothing was moved.")
+    print(f"MTPLX model folders (shared with the app: {change.get('config_path')})")
+    for row in rows:
+        print(_folder_line(row))
     return 0
 
 

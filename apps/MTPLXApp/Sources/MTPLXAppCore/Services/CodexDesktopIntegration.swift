@@ -85,112 +85,6 @@ public enum CodexDesktopIntegration {
 
     // MARK: - The instance's config.toml (mirrors codex_desktop_config_text)
 
-    /// Bracket depth after `text`, outside strings and comments; `quote` is a
-    /// multi-line string delimiter carried over from the line before.
-    static func valueDepth(_ text: String, depth start: Int, quote open: String?) -> (Int, String?) {
-        let chars = Array(text.unicodeScalars)
-        var depth = start
-        var quote = open
-        var i = 0
-        func startsWith(_ token: String, at index: Int) -> Bool {
-            let pattern = Array(token.unicodeScalars)
-            guard index + pattern.count <= chars.count else { return false }
-            return Array(chars[index..<(index + pattern.count)]) == pattern
-        }
-        while i < chars.count {
-            if let open = quote {
-                var found: Int?
-                var j = i
-                while j < chars.count {
-                    if startsWith(open, at: j) { found = j; break }
-                    j += 1
-                }
-                guard let end = found else { return (depth, quote) }
-                i = end + open.unicodeScalars.count
-                quote = nil
-                continue
-            }
-            let ch = chars[i]
-            if startsWith("\"\"\"", at: i) || startsWith("'''", at: i) {
-                quote = String(String.UnicodeScalarView(chars[i..<(i + 3)]))
-                i += 3
-                continue
-            }
-            if ch == "\"" {
-                i += 1
-                while i < chars.count, chars[i] != "\"" {
-                    i += chars[i] == "\\" ? 2 : 1
-                }
-                i += 1
-                continue
-            }
-            if ch == "'" {
-                var j = i + 1
-                while j < chars.count, chars[j] != "'" { j += 1 }
-                i = j < chars.count ? j + 1 : chars.count
-                continue
-            }
-            if ch == "#" { break }
-            if ch == "[" || ch == "{" { depth += 1 }
-            if ch == "]" || ch == "}" { depth -= 1 }
-            i += 1
-        }
-        return (depth, quote)
-    }
-
-    struct Statement: Equatable {
-        let table: String
-        let key: String?
-        let lines: [String]
-    }
-
-    private static func pyStrip(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    static func statements(_ text: String) -> [Statement] {
-        var lines = text.components(separatedBy: "\n")
-        if lines.last == "" { lines.removeLast() }
-        var result: [Statement] = []
-        var table = ""
-        var i = 0
-        while i < lines.count {
-            let line = lines[i]
-            let stripped = pyStrip(line)
-            if stripped.hasPrefix("[") {
-                var header = pyStrip(String(stripped.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""))
-                if header.hasPrefix("[[") {
-                    header = String(header.dropFirst(2).dropLast(2))
-                } else {
-                    header = String(header.dropFirst().dropLast())
-                }
-                table = pyStrip(header)
-                result.append(Statement(table: table, key: nil, lines: [line]))
-                i += 1
-                continue
-            }
-            if stripped.isEmpty || stripped.hasPrefix("#") || !stripped.contains("=") {
-                result.append(Statement(table: table, key: nil, lines: [line]))
-                i += 1
-                continue
-            }
-            let halves = stripped.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            let key = pyStrip(String(halves[0]))
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-                .trimmingCharacters(in: CharacterSet(charactersIn: "'"))
-            var block = [line]
-            var (depth, quote) = valueDepth(String(halves[1]), depth: 0, quote: nil)
-            while depth > 0 || quote != nil, i + 1 < lines.count {
-                i += 1
-                block.append(lines[i])
-                (depth, quote) = valueDepth(lines[i], depth: depth, quote: quote)
-            }
-            result.append(Statement(table: table, key: key, lines: block))
-            i += 1
-        }
-        return result
-    }
-
     static func isOwnedTable(_ table: String) -> Bool {
         table == providerTable || table.hasPrefix(providerTable + ".")
     }
@@ -224,7 +118,7 @@ public enum CodexDesktopIntegration {
         }
         var top: [String] = []
         var tables: [String] = []
-        for statement in statements(existing ?? "") {
+        for statement in TOMLLines.statements(existing ?? "") {
             if statement.table.isEmpty {
                 if let key = statement.key, ownedKeys.contains(key) { continue }
                 if statement.lines == [configHeader] { continue }
@@ -233,9 +127,9 @@ public enum CodexDesktopIntegration {
                 tables.append(contentsOf: statement.lines)
             }
         }
-        while let first = top.first, pyStrip(first).isEmpty { top.removeFirst() }
-        while let last = top.last, pyStrip(last).isEmpty { top.removeLast() }
-        while let last = tables.last, pyStrip(last).isEmpty { tables.removeLast() }
+        while let first = top.first, TOMLLines.pyStrip(first).isEmpty { top.removeFirst() }
+        while let last = top.last, TOMLLines.pyStrip(last).isEmpty { top.removeLast() }
+        while let last = tables.last, TOMLLines.pyStrip(last).isEmpty { tables.removeLast() }
         var out = [configHeader] + owned + top + [""]
         if !tables.isEmpty { out += tables + [""] }
         out += provider

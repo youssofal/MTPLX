@@ -500,6 +500,7 @@
 "Downloaded" = "ダウンロード済み";
 "Downloading" = "ダウンロード中";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "モデルをダウンロードし、Macで実行できるように変換しています。いつでもキャンセルできます。進行状況は保存されます。";
+"Downloads" = "ダウンロード";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "ダウンロードにはhuggingface.coの代わりにミラーを使用します。HFトークンがミラーに送信されることはありません。";
 "Draft control is not available for this model." = "このモデルではドラフト制御を使用できません。";
 "Drop this session's cached prefix" = "このセッションのキャッシュ済みプレフィックスを破棄";
@@ -932,7 +933,9 @@
 "no work yet" = "作業はまだありません";
 "Non-localhost host: an API key is required." = "localhost以外のホスト: APIキーが必要です。";
 "none loaded" = "読み込みなし";
+"Not a folder" = "フォルダではありません";
 "not a readable image" = "読み取り可能な画像ではありません";
+"Not connected" = "未接続";
 "not loaded — loads on first request" = "未読み込み — 最初のリクエスト時に読み込まれます";
 "Not running." = "実行されていません。";
 "Not solved yet" = "未解決";
@@ -984,6 +987,7 @@
 "Pack sidecar" = "サイドカーをパック";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "速度予測ヘッドをパックしています。次に実際の速度を測定します。";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "KVをトークンごとのスケールを持つ4ビットニブルにパックします。測定されるまでは実験的機能として保持してください。";
+"Packs: %lld" = "パック: %lld";
 "Paged-attention KV cache precision. Restart required." = "Paged-attention KVキャッシュの精度。再起動が必要です。";
 "parser off" = "パーサーオフ";
 "Paste a complete MTPLX model directory on this Mac." = "このMac上の完全なMTPLXモデルディレクトリを貼り付けてください。";
@@ -1032,6 +1036,7 @@
 "Plan" = "プラン";
 "Plays a soft chime when your Mac hits a new top speed." = "お使いのMacが最高速度を更新したときにチャイム音を鳴らします。";
 "PLEASE WAIT…" = "お待ちください…";
+"Plug the drive back in and its packs show again." = "ドライブを再接続すると、そのパックが再び表示されます。";
 "Policy" = "ポリシー";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Poolsideコーディングモデル、混合精度4ビット。ARのみ（MTPヘッドはまだありません）。";
 "Port" = "ポート";
@@ -1275,12 +1280,14 @@
 "SETTINGS POLICY" = "設定ポリシー";
 "Settings · Performance mode on" = "設定 · パフォーマンスモードオン";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "ビルドを世界中に共有しましょう。トークンはmacOSのKeychainに保存され、ディスクに保存されることはありません。";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "mtplx folders コマンドと共有されます。何もコピーや移動はされません。";
 "Shorter prompts aren't worth the write churn." = "短いプロンプトは書き込み負荷に見合いません。";
 "Show" = "表示";
 "Show %@" = "%@を表示";
 "Show %lld sources" = "%lld件のソースを表示";
 "Show all %lld sources" = "全%lld件のソースを表示";
 "Show full reply" = "返答全体を表示";
+"Show in Finder" = "Finderに表示";
 "Show less" = "折りたたむ";
 "Show more" = "もっと見る";
 "Show older messages" = "過去のメッセージを表示";
@@ -1513,6 +1520,7 @@
 "Use Claude Code in the terminal, powered by MTPLX." = "MTPLX搭載のClaude Codeをターミナルで使用。";
 "Use Codex, powered by MTPLX." = "MTPLX搭載のCodexを使用。";
 "Use Folder" = "フォルダを使用";
+"Use for Downloads" = "ダウンロード先にする";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX搭載のHermes Desktopを使用 — ターミナル、ファイル、Web、ブラウザ、メッセージングツール。";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX搭載のOpenCode Desktopを使用。";
 "Use Pi in the terminal." = "ターミナルでPiを使用。";

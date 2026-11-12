@@ -500,6 +500,7 @@
 "Downloaded" = "Diunduh";
 "Downloading" = "Mengunduh";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "Mengunduh model dan mengonversinya agar dapat berjalan di Mac Anda. Anda dapat membatalkannya kapan saja — kemajuan Anda disimpan.";
+"Downloads" = "Unduhan";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "Unduhan menggunakan mirror dan bukan huggingface.co. Token HF Anda tidak pernah dikirim ke mirror.";
 "Draft control is not available for this model." = "Kontrol draf tidak tersedia untuk model ini.";
 "Drop this session's cached prefix" = "Buang prefiks yang di-cache sesi ini";
@@ -932,7 +933,9 @@
 "no work yet" = "belum ada pekerjaan";
 "Non-localhost host: an API key is required." = "Host non-localhost: kunci API diperlukan.";
 "none loaded" = "tidak ada yang dimuat";
+"Not a folder" = "Bukan folder";
 "not a readable image" = "bukan gambar yang dapat dibaca";
+"Not connected" = "Tidak terhubung";
 "not loaded — loads on first request" = "tidak dimuat — dimuat pada permintaan pertama";
 "Not running." = "Tidak berjalan.";
 "Not solved yet" = "Belum terselesaikan";
@@ -984,6 +987,7 @@
 "Pack sidecar" = "Kemas sidecar";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "Mengemas head prediksi kecepatan. Kami akan mengukur kecepatan sebenarnya berikutnya.";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "Mengemas KV ke nibble 4-bit dengan skala per-token; pertahankan sebagai eksperimen hingga diukur.";
+"Packs: %lld" = "Paket: %lld";
 "Paged-attention KV cache precision. Restart required." = "Presisi cache KV paged-attention. Perlu mulai ulang.";
 "parser off" = "parser nonaktif";
 "Paste a complete MTPLX model directory on this Mac." = "Tempel direktori model MTPLX lengkap di Mac ini.";
@@ -1032,6 +1036,7 @@
 "Plan" = "Rencana";
 "Plays a soft chime when your Mac hits a new top speed." = "Memainkan denting lembut saat Mac Anda mencapai kecepatan tertinggi baru.";
 "PLEASE WAIT…" = "HARAP TUNGGU…";
+"Plug the drive back in and its packs show again." = "Colokkan kembali drive-nya dan paketnya akan muncul lagi.";
 "Policy" = "Kebijakan";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Model coding Poolside, mixed-precision 4-bit. Hanya AR (belum ada head MTP).";
 "Port" = "Port";
@@ -1275,12 +1280,14 @@
 "SETTINGS POLICY" = "KEBIJAKAN PENGATURAN";
 "Settings · Performance mode on" = "Pengaturan · Mode performa aktif";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "Bagikan build Anda ke seluruh dunia. Token Anda tetap tersimpan di Keychain macOS — tidak pernah di disk.";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "Dibagikan dengan perintah mtplx folders. Tidak ada yang disalin atau dipindahkan.";
 "Shorter prompts aren't worth the write churn." = "Prompt yang lebih pendek tidak sebanding dengan aktivitas penulisan.";
 "Show" = "Tampilkan";
 "Show %@" = "Tampilkan %@";
 "Show %lld sources" = "Tampilkan %lld sumber";
 "Show all %lld sources" = "Tampilkan semua %lld sumber";
 "Show full reply" = "Tampilkan balasan lengkap";
+"Show in Finder" = "Tampilkan di Finder";
 "Show less" = "Tampilkan lebih sedikit";
 "Show more" = "Tampilkan lebih banyak";
 "Show older messages" = "Tampilkan pesan lebih lama";
@@ -1513,6 +1520,7 @@
 "Use Claude Code in the terminal, powered by MTPLX." = "Gunakan Claude Code di terminal, didukung oleh MTPLX.";
 "Use Codex, powered by MTPLX." = "Gunakan Codex, didukung oleh MTPLX.";
 "Use Folder" = "Gunakan Folder";
+"Use for Downloads" = "Gunakan untuk unduhan";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Gunakan Hermes Desktop, didukung oleh MTPLX — alat terminal, file, web, browser, dan perpesanan.";
 "Use OpenCode Desktop, powered by MTPLX." = "Gunakan OpenCode Desktop, didukung oleh MTPLX.";
 "Use Pi in the terminal." = "Gunakan Pi di terminal.";

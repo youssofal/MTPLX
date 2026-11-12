@@ -500,6 +500,7 @@
 "Downloaded" = "Geladen";
 "Downloading" = "Wird geladen";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "Das Modell wird heruntergeladen und für deinen Mac konvertiert. Du kannst jederzeit abbrechen — dein Fortschritt wird gesichert.";
+"Downloads" = "Downloads";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "Downloads nutzen den Mirror statt huggingface.co. Dein HF-Token wird nie an einen Mirror gesendet.";
 "Draft control is not available for this model." = "Die Entwurfssteuerung ist für dieses Modell nicht verfügbar.";
 "Drop this session's cached prefix" = "Präfix dieser Sitzung aus dem Cache verwerfen";
@@ -932,7 +933,9 @@
 "no work yet" = "noch keine Arbeit";
 "Non-localhost host: an API key is required." = "Nicht-Localhost-Host: Ein API-Schlüssel ist erforderlich.";
 "none loaded" = "keine geladen";
+"Not a folder" = "Kein Ordner";
 "not a readable image" = "kein lesbares Bild";
+"Not connected" = "Nicht verbunden";
 "not loaded — loads on first request" = "nicht geladen — lädt bei erster Anfrage";
 "Not running." = "Läuft nicht.";
 "Not solved yet" = "Noch nicht gelöst";
@@ -984,6 +987,7 @@
 "Pack sidecar" = "Sidecar packen";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "Geschwindigkeitsvorhersage-Head wird gepackt. Als Nächstes messen wir die tatsächliche Geschwindigkeit.";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "Packt KV in 4-Bit-Nibbles mit Skalierungen pro Token; bis zur Messung experimentell beibehalten.";
+"Packs: %lld" = "Pakete: %lld";
 "Paged-attention KV cache precision. Restart required." = "Präzision des Paged-Attention-KV-Cache. Neustart erforderlich.";
 "parser off" = "Parser aus";
 "Paste a complete MTPLX model directory on this Mac." = "Füge ein vollständiges MTPLX-Modellverzeichnis auf diesem Mac ein.";
@@ -1032,6 +1036,7 @@
 "Plan" = "Plan";
 "Plays a soft chime when your Mac hits a new top speed." = "Spielt einen dezenten Ton ab, wenn dein Mac eine neue Höchstgeschwindigkeit erreicht.";
 "PLEASE WAIT…" = "BITTE WARTEN …";
+"Plug the drive back in and its packs show again." = "Schließe das Laufwerk wieder an, dann erscheinen seine Pakete wieder.";
 "Policy" = "Richtlinie";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Poolside-Coding-Modell, Mixed-Precision 4-Bit. Nur AR (noch kein MTP-Head).";
 "Port" = "Port";
@@ -1275,12 +1280,14 @@
 "SETTINGS POLICY" = "RICHTLINIE FÜR EINSTELLUNGEN";
 "Settings · Performance mode on" = "Einstellungen · Leistungsmodus an";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "Teile deinen Build mit der Welt. Dein Token bleibt im macOS-Keychain — niemals auf der Festplatte.";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "Gemeinsam mit dem Befehl mtplx folders. Nichts wird kopiert oder verschoben.";
 "Shorter prompts aren't worth the write churn." = "Kürzere Prompts rechtfertigen den Schreibaufwand nicht.";
 "Show" = "Einblenden";
 "Show %@" = "%@ einblenden";
 "Show %lld sources" = "%lld Quellen anzeigen";
 "Show all %lld sources" = "Alle %lld Quellen anzeigen";
 "Show full reply" = "Vollständige Antwort anzeigen";
+"Show in Finder" = "Im Finder zeigen";
 "Show less" = "Weniger anzeigen";
 "Show more" = "Mehr anzeigen";
 "Show older messages" = "Ältere Nachrichten anzeigen";
@@ -1513,6 +1520,7 @@
 "Use Claude Code in the terminal, powered by MTPLX." = "Verwende Claude Code im Terminal, powered by MTPLX.";
 "Use Codex, powered by MTPLX." = "Verwende Codex, powered by MTPLX.";
 "Use Folder" = "Ordner verwenden";
+"Use for Downloads" = "Für Downloads verwenden";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Verwende Hermes Desktop, powered by MTPLX — Terminal-, Datei-, Web-, Browser- und Messaging-Tools.";
 "Use OpenCode Desktop, powered by MTPLX." = "Verwende OpenCode Desktop, powered by MTPLX.";
 "Use Pi in the terminal." = "Verwende Pi im Terminal.";
