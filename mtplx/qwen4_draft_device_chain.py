@@ -103,6 +103,63 @@ def pipeline_enabled(env: Any | None = None) -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+#: The size of the draft head's cache past which a depth's writes wait for the
+#: depth before it (``writes_wait``).
+#:
+#: A draft step writes one row into each buffer of the draft head's cache: the
+#: attention keys and values, the indexer's raw keys, and every fourth row the
+#: pooled blocks. MLX writes a slice update in place only when nothing else
+#: holds the buffer, and a command buffer that has not finished holds every
+#: buffer it reads. The pipelined chain hands depth d + 1 to the GPU while
+#: depth d's attention still runs, so each write of depths 2 and 3 copied its
+#: whole buffer: the keys and values are 268 MB at a 128K bank and 537 MB at
+#: 256K. On the M5 Max, three draft steps of the head's attention at 131K rows
+#: took 4.5 ms pipelined and 2.8 ms with each depth handed over after the one
+#: before it finished; the key buffer moved in every pipelined round and in
+#: none of the others (12 Nov 2026, outputs/metal-overnight-20261109/agents/
+#: n4-decode/probes/draft_attn_round.py). At 4K rows waiting was 0.2 ms a round
+#: slower (the copies are small and the overlap is what counts), at 32K rows
+#: 0.2 ms faster. The buckets are powers of two, so this size makes the wait
+#: start at the 64K-row bucket, where the copies cost a millisecond a round or
+#: more on any Mac, and leaves the shorter ones as they were.
+INPLACE_WAIT_BYTES = 128 << 20
+
+#: Rollback: ``MTPLX_QWEN4_DRAFT_INPLACE_WAIT=0`` pipelines every depth again.
+_INPLACE_WAIT_ENV_VAR = "MTPLX_QWEN4_DRAFT_INPLACE_WAIT"
+
+_WAITS = {"depths": 0}
+
+
+def _cache_bytes(layer: Any) -> int:
+    kv = getattr(layer, "kv", layer)
+    total = 0
+    for owner, names in ((kv, ("keys", "values")), (layer, ("raw_keys", "pooled", "pooled_f32_t"))):
+        for name in names:
+            total += int(getattr(getattr(owner, name, None), "nbytes", 0) or 0)
+    return total
+
+
+def writes_wait(mtp_cache: Any, env: Any | None = None) -> bool:
+    """True when the chain hands a depth to the GPU only after the depth
+    before it finished, so the depth's cache writes land in place.
+
+    The depth is still built while the last one runs; only its encoding
+    waits. The arrays and their order are unchanged, so tokens, proposals and
+    the generator stream are the same either way (class A).
+    """
+
+    if not mtp_cache:
+        return False
+    source = os.environ if env is None else env
+    if str(source.get(_INPLACE_WAIT_ENV_VAR, "")).strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    return sum(_cache_bytes(layer) for layer in mtp_cache) >= INPLACE_WAIT_BYTES
+
+
+def note_wait() -> None:
+    _WAITS["depths"] += 1
+
+
 _DEPTH_GATE_ENV_VAR = "MTPLX_QWEN4_DRAFT_DEPTH_GATE"
 # The largest probability of the first draft's distribution, by band: what a
 # row of the gate's table is keyed by (``DepthGateTable``).
@@ -465,6 +522,7 @@ def launch_report() -> dict[str, Any]:
         "supports_by_selection": int(_PICK["supports"]),
         "picks_in_one_launch": int(_PICK["served"]),
         "pick_off_reason": "; ".join(failed) or None,
+        "depths_waited_for_in_place_writes": int(_WAITS["depths"]),
     }
 
 
