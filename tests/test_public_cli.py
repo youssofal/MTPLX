@@ -880,11 +880,29 @@ def _one_shot_args(**overrides):
     return SimpleNamespace(**args)
 
 
+def _import_one_shot_lazy_modules() -> None:
+    """Import, for real, the modules the one-shot path imports lazily.
+
+    The one-shot tests replace mtplx.runtime, mtplx.sampling or
+    mtplx.generation in sys.modules so no model loads. A module that the
+    one-shot path imports for the first time while such a stub is installed
+    binds the stub and the import fails: since #463 the path resolves the
+    serve runtime contract (mtplx.server.openai, which imports
+    mtplx.session_bank and so mtplx.runtime.MTPLXRuntime), and the profile
+    refresh imports mtplx.qwen4_block_verify (mtplx.sampling's
+    SparseDistribution). Run alone, this file failed fifteen of these tests;
+    after any file that had imported the server they passed.
+    """
+    import mtplx.qwen4_block_verify  # noqa: F401
+    import mtplx.server.openai  # noqa: F401
+
+
 def _stub_one_shot_generation(monkeypatch) -> dict[str, object]:
     """Stub everything past the prompt so no model loads and no tokens generate.
 
     Returns a dict capturing what actually reached the generation entry.
     """
+    _import_one_shot_lazy_modules()
     # The one-shot path applies a profile, which writes MTPLX_* keys into the
     # process env for the rest of the CLI lifetime. Without this copy they leak
     # into every later in-process test.
@@ -2132,6 +2150,7 @@ def test_terminal_quickstart_max_uses_verified_max_session(monkeypatch):
             self.thermal["restore"] = {"ok": True}
             return {"ok": True}
 
+    _import_one_shot_lazy_modules()
     fake_runtime = ModuleType("mtplx.runtime")
     fake_runtime.load = lambda *a, **kw: SimpleNamespace(tokenizer=object())
     fake_draft = ModuleType("mtplx.draft_lm_head")
@@ -2217,6 +2236,7 @@ def test_depth_sweep_native60_keeps_model_runtime_env_overrides(monkeypatch):
 
 
 def test_one_shot_max_uses_verified_max_session(monkeypatch):
+    _import_one_shot_lazy_modules()
     calls: list[str] = []
     monkeypatch.setattr(os, "environ", dict(os.environ))
 
@@ -2312,6 +2332,7 @@ def test_laguna_one_shot_uses_target_generation_defaults(monkeypatch, command):
     monkeypatch.setattr(os, "environ", os.environ.copy())
     observed: dict[str, object] = {}
 
+    _import_one_shot_lazy_modules()
     fake_runtime = ModuleType("mtplx.runtime")
 
     def fake_load(*_args, **kwargs):
