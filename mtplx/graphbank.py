@@ -146,6 +146,19 @@ _FIXED_M4_NARROW_EAGER_ROUNDS = 2
 _FIXED_M4_NARROW_ENV = "MTPLX_QWEN4_FIXED_M4_NARROW"
 
 
+def reset_fixed_m4_process_state() -> None:
+    """Forget what this process learned about the fixed-M4 lane: whether it
+    is proven or retired, which copy and narrow widths traced, which narrow
+    widths a request came back to. What a fresh process starts from. For the
+    test harness (tests/conftest.py): a test that proves, retires or makes a
+    width recurring must not hand that to the next test of the worker. The
+    dictionaries are emptied in place, so every reference to them stays the
+    one the lane reads."""
+
+    _FIXED_M4_LANE.update(proven=False, retired=None)
+    _FIXED_M4_COPY_WINDOWS.update(proven=set(), retired=None)
+    _FIXED_M4_NARROW.update(proven=set(), retired=None, recurring=set())
+
 
 def fixed_m4_narrow_enabled() -> bool:
     """Two- and three-row verify rounds replay the lane's step (default on).
