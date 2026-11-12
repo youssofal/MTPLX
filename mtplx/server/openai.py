@@ -82,6 +82,7 @@ from mtplx.a3b_mtp_batch import (
 from mtplx.adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from mtplx.attention_context import attention_phase
 from mtplx.cache_state import snapshot_cache
+from mtplx.token_ids import as_token_tuple
 from mtplx.one_copy import (
     anchor_nbytes as one_copy_anchor_nbytes,
     one_copy_runtime,
@@ -119,6 +120,7 @@ from mtplx.chat_encode_cache import (
     ChatSegmentEncodeMemo,
 )
 from mtplx.chat_encoding import encode_chat_messages, is_gemma4_tokenizer
+from mtplx.token_prefix import common_prefix_len
 from mtplx.server.stream_recovery import (
     _ATTEMPT_PROMPT_IDS_KEY,
     _metric_for_request,
@@ -322,7 +324,7 @@ try:
         system_prompt_hash,
     )
     from mtplx.runtime import load
-    from mtplx.session_bank import CacheMissReason, common_prefix_len
+    from mtplx.session_bank import CacheMissReason
     from mtplx.cache_state import restore_cache, snapshot_cache
 
     _RUNTIME_IMPORT_ERROR: Exception | None = None
@@ -344,7 +346,6 @@ except Exception as exc:
     _default_stop_tokens = _missing_runtime
     _sample_from_logits = _missing_runtime
     _strip_terminal_stop = _missing_runtime
-    common_prefix_len = _missing_runtime
     restore_cache = _missing_runtime
     snapshot_cache = _missing_runtime
     load = _missing_runtime
@@ -6191,7 +6192,7 @@ def _vision_gate_canonicalization(
     receipt["canonicalized"] = served is not None
     served_keyed = canonicalized[1] if served is not None else raw_keyed
     receipt["session_committed_tokens"] = len(committed)
-    receipt["committed_prefix_tokens"] = int(_common_prefix_len(served_keyed, committed))
+    receipt["committed_prefix_tokens"] = int(common_prefix_len(served_keyed, committed))
     if not committed and receipt.get("refused") is None:
         receipt["refused"] = "no_committed_stream"
     return served
@@ -14616,14 +14617,6 @@ def _committed_reasoning_canonicalization_enabled() -> bool:
     return str(raw).strip().lower() not in {"off", "0", "false", "no"}
 
 
-def _common_prefix_len(a: Sequence[int], b: Sequence[int]) -> int:
-    n = min(len(a), len(b))
-    for i in range(n):
-        if a[i] != b[i]:
-            return i
-    return n
-
-
 _COMMITTED_SPLICE_WINDOW = 8
 _COMMITTED_SPLICE_MAX_SPANS = 256
 
@@ -14682,7 +14675,7 @@ def _splice_committed_token_ids(
     receipt: dict[str, Any] = {"spans": 0, "tokens_in": 0, "tokens_out": 0}
     if not prompt or not stream:
         return prompt, receipt
-    common = _common_prefix_len(prompt, stream)
+    common = common_prefix_len(prompt, stream)
     if common >= len(prompt) or common >= len(stream):
         return prompt, receipt
 
@@ -14763,7 +14756,7 @@ def _splice_committed_token_ids(
     receipt["spans"] = spans
     if spans:
         receipt["first_divergence"] = int(common)
-        receipt["cp_after"] = int(_common_prefix_len(out, stream))
+        receipt["cp_after"] = int(common_prefix_len(out, stream))
     return out, receipt
 
 
@@ -15240,7 +15233,7 @@ def _maybe_canonicalize_committed_reasoning(
     if compare_ids is None:
         _declined("image_keying_failed", session_id=session_id)
         return None
-    cp_raw = _common_prefix_len(compare_ids, committed)
+    cp_raw = common_prefix_len(compare_ids, committed)
     if cp_raw >= min(len(committed), len(compare_ids)):
         # already extends (or is contained in) the committed stream: the
         # healthy no-op, silent by contract (byte-identical resend test)
@@ -15339,7 +15332,7 @@ def _maybe_canonicalize_committed_reasoning(
             _record(template_observability)
             _record(request_observability)
             return spliced
-    cp_canon = _common_prefix_len(canon_ids, committed)
+    cp_canon = common_prefix_len(canon_ids, committed)
     outcome["cp_canon"] = int(cp_canon)
     if cp_canon <= cp_raw:
         # A tie here is not yet "the canonical encode is no better". When the
@@ -23560,7 +23553,7 @@ def _run_prefill_admission(
     prompt_tokens = len(prompt_ids)
     if prompt_tokens <= 0:
         return None
-    probe_ids = list(prompt_ids)
+    probe_ids = as_token_tuple(prompt_ids)
     if vision_splice is not None:
         # Admission must ask the same content-keyed question as restore.
         # Raw image pads only match the text before the first image; that
@@ -23572,7 +23565,7 @@ def _run_prefill_admission(
         if keyed_ids is None:
             session_bank = None
         else:
-            probe_ids = list(keyed_ids)
+            probe_ids = as_token_tuple(keyed_ids)
     caps = getattr(state, "metal_memory_caps", None)
     limit = 0
     if isinstance(caps, dict):
@@ -25618,18 +25611,25 @@ def _session_keep_live_refs_for_request(
     if _anonymous_coding_agent_tool_request(tool_names):
         return True
     if one_copy and session_id:
-        # A one-copy runtime keeps the conversation in buffers sized to the
-        # conversation, so its live cache IS the snapshot a copying store
-        # would take: a lease holds no byte the snapshot would not, and the
-        # follow-up adopts it instead of copying it back. The snapshot cost
-        # a client that names no session a second copy of its state at every
-        # follow-up (4.24 GB restored by copy at 131K tokens, window n4a1),
-        # and above the per-session budget nothing at all: the answer's state
-        # was dropped and the whole 194K conversation re-read in the
-        # background for 136 s, after which the follow-up was refused for
-        # memory (window n4a2, 12 Nov). The prompt of the same request was
-        # already banked as a lease (prompt_lease_fields); the answer now is
-        # too. Leases count against the bank's byte budget like snapshots.
+        # The reason below is a paged cache's: its live containers reserve
+        # the request's capacity. A one-copy runtime sizes the conversation's
+        # buffers to the conversation plus the answer's first reserve (at
+        # most 1,024 rows, whatever max_tokens says), rounded to the bank's
+        # capacity class (graphbank.FixedM4CapacityPlan), so a lease pins
+        # that and never max_tokens, and the bank counts it at its buffers'
+        # real size (held_nbytes). That is up to a quarter more than a
+        # compact snapshot holds at rest (tiny pack, 40 one-off prompts at
+        # max_tokens 65,536: tests/engine/test_sessionless_lease_tiny.py),
+        # where the snapshot cost a client that names no session a second
+        # copy of its state at every answer and follow-up (4.24 GB restored
+        # by copy at 131K tokens, window n4a1), and above the per-session
+        # budget nothing at all: the answer's state was dropped and the
+        # whole 194K conversation re-read in the background for 136 s, after
+        # which the follow-up was refused for memory (window n4a2, 12 Nov).
+        # The follow-up that resolves to this session adopts the lease;
+        # another session sharing the prefix is served a copy
+        # (session_bank._lease_owned_by). The prompt of the same request was
+        # already banked as a lease (prompt_lease_fields).
         return True
     # Anonymous auto sessions are useful as cloneable prefix snapshots, but
     # retaining their live paged-KV containers preserves the full request

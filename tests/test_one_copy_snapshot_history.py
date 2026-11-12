@@ -83,8 +83,11 @@ def test_a_lease_put_still_holds_the_history_by_reference(monkeypatch):
 def test_the_final_commit_of_a_snapshot_only_turn_banks_a_resumable_entry(monkeypatch):
     """The server's generation-final put on a one-copy runtime, keep_live_ref off.
 
-    OpenCode tool turns (``opencode_snapshot_only``) and anonymous sessions
-    without tools take this path; it is the exact pairing #591 traced.
+    OpenCode tool turns (``opencode_snapshot_only``) take this path; it is the
+    exact pairing #591 traced. Anonymous sessions took it too until 12 Nov;
+    on a one-copy runtime they now keep a lease
+    (server._session_keep_live_refs_for_request), pinned by
+    test_an_anonymous_session_resumes_from_its_answer_lease_like_the_copying_store.
     """
 
     monkeypatch.delenv("MTPLX_ONE_COPY", raising=False)
@@ -110,9 +113,11 @@ def test_the_final_commit_of_a_snapshot_only_turn_banks_a_resumable_entry(monkey
     assert restored is not None and restored.mtp_history_cache is not None
 
 
-def _snapshot_only_turns(pack, monkeypatch, *, one_copy: bool):
+def _snapshot_only_turns(pack, monkeypatch, *, one_copy: bool, keep_live_ref: bool = False):
     """Two agent turns on the tiny fixed-M4 lane, banked the way the server
-    banks a turn that keeps no live reference (keep_live_ref off)."""
+    banks a turn that keeps no live reference (keep_live_ref off), or, with
+    ``keep_live_ref``, the way it banks an anonymous session's turn on a
+    one-copy runtime since 12 Nov (a lease)."""
 
     smoke, model = pack
     monkeypatch.setenv("MTPLX_ONE_COPY", "1" if one_copy else "0")
@@ -148,8 +153,9 @@ def _snapshot_only_turns(pack, monkeypatch, *, one_copy: bool):
         metadata["hidden_variant"] = hidden_variant
         entry = bank.put(
             runtime=rt, token_ids=tokens, cache=final.final_trunk_cache,
-            logits=final.final_logits, hidden=final.final_hidden, keep_live_ref=False,
-            session_id="anon-t", snapshot_epoch=len(tokens), **metadata,
+            logits=final.final_logits, hidden=final.final_hidden,
+            keep_live_ref=keep_live_ref, session_id="anon-t", snapshot_epoch=len(tokens),
+            **metadata,
         )
         assert entry is not None
         results.append((list(result.tokens), entry, result))
@@ -168,6 +174,24 @@ def test_a_snapshot_only_session_resumes_its_turn_and_matches_the_copying_store(
     assert two[1][2].stats.cached_tokens == len(two[0][1].token_ids)
     # Resuming from the entry's own copy of the history decodes exactly the
     # tokens the copying store decodes.
+    assert [tokens for tokens, _e, _r in one] == [tokens for tokens, _e, _r in two]
+
+
+def test_an_anonymous_session_resumes_from_its_answer_lease_like_the_copying_store(pack, lane):
+    """#591's failure on the lease path: the anonymous session's answer is a
+    lease that holds its draft history by reference, and the next turn must
+    resume from it in place, as warm as the snapshot path and decoding the
+    same tokens as the copying store."""
+
+    one = _snapshot_only_turns(pack, lane, one_copy=True, keep_live_ref=True)
+    two = _snapshot_only_turns(pack, lane, one_copy=False)
+    first_entry, second = one[0][1], one[1][2]
+    # A lease, holding its history by reference (taken in place by the next
+    # turn, which is why the entry's references are gone by now): no copy.
+    assert first_entry.live_ref_only and first_entry.mtp_history_snapshot is None
+    assert second.stats.graphbank["compiled_verify"]["fixed_m4"]["installed"]
+    assert second.stats.cached_tokens == len(first_entry.token_ids)
+    assert "reference_lease" in str(second.stats.session_restore_mode)
     assert [tokens for tokens, _e, _r in one] == [tokens for tokens, _e, _r in two]
 
 
