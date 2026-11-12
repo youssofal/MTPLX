@@ -26,7 +26,9 @@ struct InferenceParamsButton: View {
                 .foregroundStyle(Brand.typeHi)
         }
         .buttonStyle(PremiumPuckStyle())
-        .help(performanceLock ? tr("Settings · Performance mode on") : tr("Settings"))
-        .accessibilityLabel(tr("Settings"))
+        // "Quick settings": the gear beside it opens Settings, and two
+        // controls with one name sent people to the wrong one.
+        .help(performanceLock ? tr("Quick settings · Performance mode on") : tr("Quick settings"))
+        .accessibilityLabel(tr("Quick settings"))
     }
 }

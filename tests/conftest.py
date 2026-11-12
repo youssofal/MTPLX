@@ -83,6 +83,58 @@ def pytest_report_header(config):
 
 
 @pytest.fixture(autouse=True)
+def _process_state_does_not_outlive_its_test():
+    """Every test starts from the process state a fresh worker gives it.
+
+    Three kinds of state outlived the test that changed them, so a later test
+    in the same worker ran another lane than the one it names (the tier-1
+    gate of 12 Nov 2026, ``-n 8 --dist loadfile``: four failures, each passing
+    alone, a different set from run to run):
+
+    * the environment, where code under test writes ``os.environ`` itself
+      (the CLI and the server apply a model family's runtime environment);
+    * the hot-path flags read once from it: ``refresh_env_flags`` re-reads
+      them on purpose when that environment is applied, so a test that did
+      it under a patched environment left the frozen copies armed after the
+      patch was undone (the verify glue stayed armed for every later test,
+      ``VerifyGlueContractError`` in tests that never install it);
+    * the fixed-M4 lane's process-wide verdicts: proven, retired, and the
+      narrow widths a request came back to (a later test then traced a
+      two-row step from its first round and counted one trace too many).
+
+    Declared before ``_hermetic_mtplx_state``, so it is set up before
+    ``monkeypatch`` and torn down after it: by then the test's patches are
+    undone and what is put back here is what the test found.
+
+    MLX's global random generator is the one piece of state a fresh worker
+    does not fix: MLX seeds it from the clock at import, and 131 test files
+    reseed it. A test that builds a random model without a seed of its own
+    got other weights from run to run and from order to order
+    (``test_deepseek_v4_moe_tail``'s K3 repair test fails for 4 of 40 seeds,
+    the gate of 12 Nov on 739d2371 drew one of them). Every test starts from
+    seed 0 instead; a test that seeds for itself is unchanged.
+    """
+
+    saved = dict(os.environ)
+    mlx_core = sys.modules.get("mlx.core")
+    if mlx_core is not None:
+        mlx_core.random.seed(0)
+    yield
+    if os.environ != saved:
+        for name in [name for name in os.environ if name not in saved]:
+            del os.environ[name]
+        for name, value in saved.items():
+            if os.environ.get(name) != value:
+                os.environ[name] = value
+    runtime_options = sys.modules.get("mtplx.runtime_options")
+    if runtime_options is not None:
+        runtime_options.refresh_env_flags()
+    graphbank = sys.modules.get("mtplx.graphbank")
+    if graphbank is not None:
+        graphbank.reset_fixed_m4_process_state()
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_mtplx_state(monkeypatch, tmp_path_factory):
     isolated = tmp_path_factory.mktemp("hermetic-mtplx")
     monkeypatch.setenv("MTPLX_START_ATTACH_PROBE", "off")

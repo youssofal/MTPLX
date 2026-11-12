@@ -38,6 +38,22 @@ _BUILTIN_VOCABS = {
     / "qwen38_code_ranked_64k.npy",
 }
 
+#: ``(bits, group_size, mode)`` of the native heads the pruned proposal head is
+#: built from: Optimized Speed's 8-bit head and Bare Speed's 4-bit one.  The
+#: row gather and the product below are the same MLX operations at either
+#: width; this is the set the lane is tested on, and the server stamps the
+#: lane only for a pack whose ``config.json`` names one of them.
+NATIVE_HEAD_LAYOUTS = frozenset({(8, 64, "affine"), (4, 64, "affine")})
+
+
+def native_head_layout_supported(bits: Any, group_size: Any, mode: Any) -> bool:
+    """Whether a native head of this layout can carry the pruned proposal head."""
+
+    try:
+        return (int(bits), int(group_size), str(mode)) in NATIVE_HEAD_LAYOUTS
+    except (TypeError, ValueError):
+        return False
+
 
 def _full_vocab_head(head: Any, ids: Any, vocab_rows: int) -> Any:
     """Return the pruned head with a full-vocabulary output domain."""
@@ -195,8 +211,8 @@ def install_frspec_draft_head(text: Any) -> dict[str, Any]:
     bits = int(head.bits)
     group_size = int(head.group_size)
     mode = str(head.mode)
-    if source == "native_mtp_head" and (
-        bits != 8 or group_size != 64 or mode != "affine"
+    if source == "native_mtp_head" and not native_head_layout_supported(
+        bits, group_size, mode
     ):
         return {
             "installed": False,

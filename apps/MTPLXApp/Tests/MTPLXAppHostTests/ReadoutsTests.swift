@@ -1,0 +1,138 @@
+import XCTest
+
+@testable import MTPLXAppCore
+@testable import MTPLXAppHost
+
+/// The three readouts that misled on 12 November, pinned on the numbers
+/// from that session's request log and snapshot.
+final class ReadoutsTests: XCTestCase {
+    private func row(_ values: [String: JSONValue]) -> MetricsLatest {
+        MetricsLatest(values: values)
+    }
+
+    private func prefillRow(new: Int, rate: Double, cached: Int = 0) -> MetricsLatest {
+        row([
+            "new_prefill_tokens": .number(Double(new)),
+            "prefill_tok_s": .number(rate),
+            "cached_tokens": .number(Double(cached)),
+        ])
+    }
+
+    // MARK: Prefill
+
+    func testACachedTurnThatReadNineteenTokensHasNoPrefillRate() {
+        // The founder's last Pi turn: 19 new tokens, 155,893 cached, "153 tok/s".
+        let cached = prefillRow(new: 19, rate: 153, cached: 155_893)
+        XCTAssertNil(cached.readablePrefillTokS)
+        let long = prefillRow(new: 4_096, rate: 2_500)
+        XCTAssertEqual(long.readablePrefillTokS, 2_500)
+        XCTAssertNil(prefillRow(new: 2_047, rate: 1_800).readablePrefillTokS)
+        XCTAssertEqual(prefillRow(new: 2_048, rate: 1_800).readablePrefillTokS, 1_800)
+    }
+
+    func testAveragePrefillCountsOnlyTurnsThatReadARealAmount() throws {
+        let rows = [
+            prefillRow(new: 19, rate: 153, cached: 155_893),
+            prefillRow(new: 4_096, rate: 2_500),
+            prefillRow(new: 8_192, rate: 2_400),
+            prefillRow(new: 600, rate: 900, cached: 120_000),
+        ]
+        let summary = try XCTUnwrap(PrefillSpeedSummary(recent: rows))
+        XCTAssertEqual(summary.turns, 2)
+        XCTAssertEqual(summary.peakTokS, 2_500)
+        // All new tokens over all reading time: weighted by what each cost.
+        let expected = (4_096.0 + 8_192.0) / (4_096.0 / 2_500 + 8_192.0 / 2_400)
+        XCTAssertEqual(summary.averageTokS, expected, accuracy: 0.001)
+        XCTAssertGreaterThan(summary.averageTokS, 2_400)
+    }
+
+    func testNoAverageWhenEveryTurnWasCachedOrShort() {
+        XCTAssertNil(PrefillSpeedSummary(recent: [
+            prefillRow(new: 19, rate: 153, cached: 155_893),
+            prefillRow(new: 512, rate: 700),
+        ]))
+        XCTAssertNil(PrefillSpeedSummary(recent: []))
+    }
+
+    // MARK: Native engine coverage
+
+    private func nativeRounds(
+        rounds: Int, native: Int, engine: String = "on",
+        reasons: [String: Int] = [:]
+    ) -> MetricsLatest {
+        row(["native_rounds": .object([
+            "rounds": .number(Double(rounds)),
+            "native": .number(Double(native)),
+            "mlx": .number(Double(rounds - native)),
+            "native_share": .number(rounds > 0 ? Double(native) / Double(rounds) : 0),
+            "engine": .string(engine),
+            "mlx_reasons": .object(reasons.mapValues { .number(Double($0)) }),
+        ])])
+    }
+
+    func testATurnTheEngineDidNotServeIsAFallback() throws {
+        // The request-log row of 01:59:30: 0 of 234 rounds native.
+        let reading = try XCTUnwrap(nativeRounds(
+            rounds: 234, native: 0,
+            reasons: ["copy_round": 2, "request_start": 38, "verify_memory": 194]
+        ).nativeRounds)
+        XCTAssertTrue(reading.fellBack)
+        XCTAssertEqual(reading.reasons.map(\.name), ["verify_memory", "request_start", "copy_round"])
+        XCTAssertEqual(reading.reasons.first?.rounds, 194)
+    }
+
+    func testOnlyALongTurnWithTheEngineOnCanFallBack() throws {
+        // A short turn's first rounds always run on MLX while the engine records.
+        XCTAssertFalse(try XCTUnwrap(nativeRounds(rounds: 12, native: 0).nativeRounds).fellBack)
+        // The engine switched off is a setting, not a fallback.
+        XCTAssertFalse(try XCTUnwrap(nativeRounds(rounds: 234, native: 0, engine: "off").nativeRounds).fellBack)
+        // Mostly native is healthy.
+        XCTAssertFalse(try XCTUnwrap(nativeRounds(rounds: 234, native: 200).nativeRounds).fellBack)
+        // Daemons without the native engine send nothing.
+        XCTAssertNil(row([:]).nativeRounds)
+    }
+
+    // MARK: Engine memory
+
+    private func mem(active: Int, cache: Int) throws -> MemSnapshot {
+        let json = """
+        {"ok": true, "active_memory_bytes": \(active), "cache_memory_bytes": \(cache),
+         "phys_footprint_bytes": 107374182400, "host_overhang_bytes": 16384}
+        """
+        return try JSONDecoder().decode(MemSnapshot.self, from: Data(json.utf8))
+    }
+
+    func testMemoryReadsAgainstTheGuardLimitNotTheMacsRAM() throws {
+        // System tab at 01:59: MLX active 84.72 GB, pool 16 KB, limit
+        // 96.64 GB, while the guard was trimming. 128 GB of RAM showed 33.8%
+        // headroom; against the limit the guard's line was over it.
+        let limit = 96_636_764_160
+        let snapshot = try mem(active: 84_720_000_000, cache: 16_384)
+        XCTAssertEqual(snapshot.physFootprintBytes, 107_374_182_400)
+        let reading = try XCTUnwrap(EngineMemoryReading(
+            mem: snapshot,
+            allocatorFraction: 1.034,
+            limitBytes: limit
+        ))
+        XCTAssertEqual(reading.usedBytes, Int((1.034 * Double(limit)).rounded()))
+        XCTAssertLessThan(reading.roomBytes, 0, "over the limit, not 43 GB free")
+        XCTAssertGreaterThan(reading.fraction, 1.0)
+        XCTAssertEqual(reading.chargedOutsideMLXBytes, reading.usedBytes - reading.mlxBytes)
+    }
+
+    func testWithoutAGuardReadingMLXsOwnAccountCounts() throws {
+        let snapshot = try mem(active: 40_000_000_000, cache: 2_000_000_000)
+        let reading = try XCTUnwrap(EngineMemoryReading(
+            mem: snapshot, allocatorFraction: 0, limitBytes: 96_636_764_160
+        ))
+        XCTAssertNil(reading.guardBytes)
+        XCTAssertEqual(reading.usedBytes, 42_000_000_000)
+        XCTAssertEqual(reading.chargedOutsideMLXBytes, 0)
+        // A guard tick older than the last growth never reads below MLX's account.
+        let stale = try XCTUnwrap(EngineMemoryReading(
+            mem: snapshot, allocatorFraction: 0.30, limitBytes: 96_636_764_160
+        ))
+        XCTAssertEqual(stale.usedBytes, 42_000_000_000)
+        XCTAssertNil(EngineMemoryReading(mem: snapshot, allocatorFraction: 0.5, limitBytes: nil))
+    }
+}
