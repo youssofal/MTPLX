@@ -6448,6 +6448,98 @@ def cmd_folders_public(args: Any) -> int:
     return 0
 
 
+def cmd_clients_public(args: Any) -> int:
+    """``mtplx clients``: the client copies MTPLX keeps beside the user's own
+    apps (the Codex app's MTPLX copy), their size, and removing one."""
+
+    import shutil
+
+    from mtplx import agent_clients
+    from mtplx.ui import pretty_path
+
+    action = getattr(args, "clients_action", "list") or "list"
+    name = getattr(args, "name", None)
+    rows = agent_clients.client_copies()
+    as_json = bool(getattr(args, "json", False))
+
+    def fail(message: str) -> int:
+        if as_json:
+            _print({"action": action, "error": message, "clients": rows})
+        else:
+            print(f"mtplx clients: {message}", file=sys.stderr)
+        return 1
+
+    if action == "list":
+        if name:
+            return fail("mtplx clients lists the copies; use `mtplx clients remove NAME`")
+        if as_json:
+            _print({"action": "list", "clients": rows})
+            return 0
+        print("Client copies MTPLX keeps (your own apps are never changed):")
+        for row in rows:
+            if row["exists"]:
+                state = _format_bytes(row["bytes"])
+                if row["running_pids"]:
+                    state += ", open now (pid " + ", ".join(map(str, row["running_pids"])) + ")"
+            else:
+                state = "not created yet (made the first time it opens)"
+            print(f"  {row['name']}  {pretty_path(row['path'])}  ({state})")
+            print(f"    {row['description']}")
+            if row["exists"]:
+                print(f"    remove: mtplx clients remove {row['name']}")
+        return 0
+
+    row = next((item for item in rows if item["name"] == name), None)
+    if row is None:
+        return fail(
+            f"no client copy named {name!r}; one of: "
+            + ", ".join(item["name"] for item in rows)
+        )
+    if not row["exists"]:
+        return fail(f"{row['name']} has no folder to remove ({pretty_path(row['path'])})")
+    if row["running_pids"]:
+        return fail(
+            f"{row['name']} is open (pid {', '.join(map(str, row['running_pids']))}); "
+            "quit it, or stop the MTPLX server that opened it, then remove it"
+        )
+    # The folder must be MTPLX's own, directly under its clients folder.
+    target = Path(row["path"])
+    if target.is_symlink() or target.resolve().parent != agent_clients.clients_dir().resolve():
+        return fail(f"refusing to remove {target}: not a folder MTPLX made")
+    if not getattr(args, "yes", False):
+        if not sys.stdin.isatty():
+            return fail("removing deletes that copy's history; re-run with --yes to confirm")
+        answer = input(
+            f"Delete {pretty_path(str(target))} ({_format_bytes(row['bytes'])}), "
+            "including that copy's history? [y/N] "
+        )
+        if answer.strip().lower() not in {"y", "yes"}:
+            print("Nothing removed.")
+            return 1
+    try:
+        # The app unpacks some plugin folders read-only; make each folder
+        # writable (never following a link out of the copy) so it can go.
+        import stat
+
+        for root, dirs, _files in os.walk(target, followlinks=False):
+            for child in dirs:
+                path = os.path.join(root, child)
+                if not os.path.islink(path):
+                    os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) | stat.S_IRWXU)
+        shutil.rmtree(target)
+    except OSError as exc:
+        return fail(f"could not remove {target}: {exc}")
+    payload = {"action": "remove", "name": row["name"], "path": str(target), "bytes": row["bytes"]}
+    if as_json:
+        _print(payload)
+    else:
+        print(
+            f"Removed {pretty_path(str(target))} ({_format_bytes(row['bytes'])}). "
+            "It is made again the next time it opens."
+        )
+    return 0
+
+
 def cmd_remove_public(args: Any) -> int:
     from mtplx.hf_loader import (
         directory_size_bytes,
@@ -10377,6 +10469,8 @@ def cmd_serve_public(args: Any) -> int:
         agent_workspace = str(getattr(args, "agent_client_workspace", "") or "").strip()
         if agent_workspace:
             cmd.extend(["--agent-client-workspace", agent_workspace])
+        if bool(getattr(args, "agent_client_cli", False)):
+            cmd.append("--agent-client-cli")
     if bool(getattr(args, "stock_ar", False)):
         cmd.append("--stock-ar")
     elif getattr(args, "load_mtp", True) is False:
@@ -11512,6 +11606,7 @@ def _quickstart_choose_model(
     download = bool(getattr(args, "download", False))
     if (
         target == "openwebui"
+        or getattr(args, "_running_server_model", False)
         or getattr(args, "yes", False)
         or getattr(args, "prompt", None)
         or getattr(args, "dry_run", False)
@@ -11541,6 +11636,20 @@ def _quickstart_choose_model(
     return model, download
 
 
+def _unplugged_model_folders(
+    cache_dir: str | None, search_dirs: Iterable[str | Path] | None
+) -> list[str]:
+    """Model folders that live on a drive that is not plugged in."""
+
+    from mtplx.model_folders import folders_report
+
+    return [
+        str(row.get("path"))
+        for row in folders_report(cache_dir, search_dirs=search_dirs)
+        if row.get("reason") == "not_connected"
+    ]
+
+
 def _quickstart_resolve_model(
     model: str,
     *,
@@ -11567,7 +11676,6 @@ def _quickstart_resolve_model(
             "download_ref": None,
             "error": resolve_error,
         }
-
     download_ref = _quickstart_download_ref(model)
     try:
         inspection = inspect_model(download_ref).to_dict()
@@ -14225,9 +14333,30 @@ def _quickstart_agent_client_payload(
         api_key=getattr(args, "api_key", None),
     )
     executable = agent_clients.resolve_executable(client)
+    desktop_app = _agent_client_desktop_app_for_start(args, client)
+    desktop = None
+    if desktop_app is not None:
+        desktop_plan = agent_clients.build_codex_desktop_plan(
+            app_path=desktop_app["path"],
+            base_url=server_url,
+            model_id=model_id,
+            context_window=window,
+            api_key=getattr(args, "api_key", None),
+        )
+        desktop = {
+            "app": desktop_app,
+            "argv": desktop_plan["argv"],
+            "files": sorted(desktop_plan["files"]),
+            "folder": str(agent_clients.codex_desktop_root()),
+            "separate_history": True,
+        }
     return {
         "integration": client,
         "display_name": agent_clients.DISPLAY_NAMES[client],
+        # What opens: the Codex app as MTPLX's own copy, or the client's
+        # terminal program (the app's Start menu makes the same choice).
+        "surface": "desktop" if desktop is not None else "terminal",
+        "desktop": desktop,
         "server_url": server_url,
         "model_id": model_id,
         "context_window": window,
@@ -14260,11 +14389,25 @@ def _quickstart_agent_client_payload(
     }
 
 
+def _agent_client_desktop_app_for_start(args: Any, client: str) -> dict[str, Any] | None:
+    """``mtplx start codex`` opens the Codex app as MTPLX's own copy when a
+    supported one is installed; ``--cli`` (and Claude Code) get Terminal."""
+
+    if client != "codex" or bool(getattr(args, "agent_client_cli", False)):
+        return None
+    from mtplx import agent_clients
+
+    app = agent_clients.find_codex_desktop_app()
+    return app if app and app.get("supported") else None
+
+
 def _quickstart_require_agent_cli(args: Any, client: str) -> bool:
     """True when the client is installed; otherwise say how to get it, load nothing."""
 
     from mtplx import agent_clients
 
+    if _agent_client_desktop_app_for_start(args, client) is not None:
+        return True
     if agent_clients.resolve_executable(client):
         return True
     name = agent_clients.DISPLAY_NAMES[client]
@@ -14281,14 +14424,25 @@ def _quickstart_run_agent_client(
 ) -> int:
     model_id = _quickstart_served_model_id(args, runtime_model)
     payload = _quickstart_agent_client_payload(args, client=client, inspection=inspection)
-    _quickstart_line(
-        f"[3/4] {payload['display_name']} opens in Terminal once the model is ready, "
-        f"talking to {payload['server_url']} as {model_id}."
-    )
-    _quickstart_line(
-        "      Your own Claude Code and Codex settings are not edited; only that "
-        "session uses MTPLX."
-    )
+    if payload["surface"] == "desktop":
+        _quickstart_line(
+            "[3/4] Codex opens as MTPLX's own copy of the Codex app once the model "
+            f"is ready, talking to {payload['server_url']} as {model_id}."
+        )
+        _quickstart_line(
+            "      It is a separate copy with its own history (a second Codex icon in "
+            "the Dock); your own Codex app and ~/.codex are not touched. It closes "
+            "when this server stops. `--cli` opens the Codex CLI in Terminal instead."
+        )
+    else:
+        _quickstart_line(
+            f"[3/4] {payload['display_name']} opens in Terminal once the model is ready, "
+            f"talking to {payload['server_url']} as {model_id}."
+        )
+        _quickstart_line(
+            "      Your own Claude Code and Codex settings are not edited; only that "
+            "session uses MTPLX."
+        )
     serve_args = SimpleNamespace(
         model=runtime_model,
         cache_dir=getattr(args, "cache_dir", None),
@@ -14324,6 +14478,7 @@ def _quickstart_run_agent_client(
         quickstart_hermes=False,
         quickstart_agent_client=client,
         agent_client_workspace=payload["workspace"],
+        agent_client_cli=bool(getattr(args, "agent_client_cli", False)),
         open_browser=False,
         open_dashboard=bool(getattr(args, "open_dashboard", False)),
         enable_thermal_poll=bool(getattr(args, "enable_thermal_poll", False)),
@@ -14358,6 +14513,24 @@ def _open_agent_client_on_running_server(
     name = agent_clients.DISPLAY_NAMES[client]
     _print_serve_start_line("MTPLX is already running.")
     _print_serve_start_line(f"{name} model: {model_id}")
+    desktop_app = _agent_client_desktop_app_for_start(args, client)
+    if desktop_app is not None:
+        opened = agent_clients.open_codex_desktop(
+            base_url=base,
+            model_id=model_id,
+            context_window=window,
+            api_key=api_key,
+            app=desktop_app,
+        )
+        if opened.get("ok"):
+            _print_serve_start_line(
+                "Opened Codex as MTPLX's own copy of the Codex app "
+                f"({agent_clients.codex_desktop_root()}); quit it when you are done."
+            )
+            return
+        _print_serve_start_line(
+            f"Could not open the Codex app: {opened.get('error')}; opening the Codex CLI."
+        )
     result = agent_clients.open_in_terminal(plan, workspace=workspace)
     if result.get("ok"):
         _print_serve_start_line(f"Opening {name} in Terminal...")
@@ -14436,6 +14609,72 @@ def _quickstart_run_dashboard(
 _QUICKSTART_SPAWNING_TARGETS = frozenset(
     {"openwebui", "pi", "opencode", "swival", "hermes", "dashboard"}
 )
+
+# Targets that hand a client to a server. OpenCode, Swival and Hermes listen
+# on their own ports (18083-18085) and the rest on 8000, while the app's
+# daemon sits on 8000 or the port it persisted, so `mtplx start opencode`
+# beside the running app loaded a second copy of the model.
+_CLIENT_SERVER_TARGETS = frozenset(
+    {"pi", "opencode", "swival", "hermes", "openwebui", "claude-code", "codex"}
+)
+
+
+def _quickstart_use_running_server(
+    args: Any,
+    *,
+    target: str,
+    cli_flags: set[str],
+) -> None:
+    """Never load a second copy: hand the client to the MTPLX server running.
+
+    With no ``--port``, a healthy MTPLX server on any of the usual ports
+    (the app's persisted one, 8000, 18083-18085) becomes the target's port,
+    so the "MTPLX is already running" path in ``cmd_serve_public`` sets the
+    client up against it, as terminal chat does. A different model named
+    with ``--model`` is the user's call and still starts its own server.
+    Without ``--model``, the model checked is the one that server runs, so
+    the user is neither asked to pick a model nor offered a download of this
+    Mac's default that would not be used.
+    """
+
+    if target not in _CLIENT_SERVER_TARGETS or "port" in cli_flags:
+        return
+    host = str(getattr(args, "host", "127.0.0.1"))
+    own_port = int(getattr(args, "port", 8000))
+    try:
+        from mtplx.daemon_client import (
+            attach_probe_enabled,
+            default_probe_ports,
+            probe_running_daemons,
+        )
+
+        if not attach_probe_enabled():
+            return
+        ports = (own_port, *(port for port in default_probe_ports() if port != own_port))
+        daemons = probe_running_daemons(host=host, ports=ports)
+    except Exception:
+        return
+    if not daemons:
+        return
+    daemon = daemons[0]
+    explicit = bool(getattr(args, "_model_explicit", False))
+    if daemon.port != own_port:
+        if explicit and not _daemon_runs_model(daemon, str(getattr(args, "model", "") or "")):
+            return
+        _quickstart_line(
+            f"MTPLX is already running on port {daemon.port} (model: {daemon.model}, "
+            f"started by {daemon.owner_label})."
+        )
+        _quickstart_line(
+            f"Using it instead of loading a second copy of the model on port {own_port}."
+        )
+        args.port = daemon.port
+    model_path = str(daemon.model_path or "")
+    if not explicit and model_path and Path(model_path).is_dir():
+        args.model = model_path
+        args._model_explicit = True
+        args._cli_flags = set(getattr(args, "_cli_flags", set()) or set()) | {"model"}
+        args._running_server_model = True
 
 
 def _quickstart_autoselect_busy_port(
@@ -15181,7 +15420,8 @@ def cmd_quickstart_public(args: Any) -> int:
     if raw_target is None:
         raw_target = "cli" if has_prompt else "web"
     raw_target = str(raw_target).lower()
-    if raw_target in {"open-webui", "openwebui", "web"}:
+    if raw_target in {"open-webui", "openwebui", "web", "webui"}:
+        # "webui" is the app's name for this target ("Web UI").
         target = "openwebui"
     elif raw_target in {"cli", "terminal"}:
         target = "terminal"
@@ -15221,6 +15461,7 @@ def cmd_quickstart_public(args: Any) -> int:
     if target in AGENT_CLIENT_TARGETS:
         _apply_client_lane_table(args, AGENT_CLIENT_LANE_DEFAULTS[target])
     if not getattr(args, "dry_run", False):
+        _quickstart_use_running_server(args, target=target, cli_flags=cli_flags)
         _quickstart_autoselect_busy_port(args, target=target, cli_flags=cli_flags)
     depth_error = _validate_public_depth(args, printer=_quickstart_line)
     if depth_error is not None:
@@ -15366,6 +15607,11 @@ def cmd_quickstart_public(args: Any) -> int:
                 _quickstart_line(
                     f"then: write Hermes profile -> start local server -> run {hermes['launch_command']}"
                 )
+            elif target in AGENT_CLIENT_TARGETS and agent_client["surface"] == "desktop":
+                _quickstart_line(
+                    "then: start local server -> open the Codex app as MTPLX's own copy "
+                    f"({agent_client['desktop']['folder']}); `--cli` for the Codex CLI"
+                )
             elif target in AGENT_CLIENT_TARGETS:
                 _quickstart_line(
                     "then: start local server -> open "
@@ -15392,12 +15638,35 @@ def cmd_quickstart_public(args: Any) -> int:
         )
     _quickstart_line(f"[1/4] Checking model: {model}")
     try:
+        # A pack the user keeps on a drive that is unplugged is not missing:
+        # an automatic pull would put a second copy on this Mac (#573's
+        # shape). Only an explicit --download, or a yes to the question
+        # below, downloads while a model folder is not connected.
+        unplugged = (
+            _unplugged_model_folders(cache_dir, _model_search_kwargs(args).get("search_dirs"))
+            if download and "download" not in (getattr(args, "_cli_flags", None) or set())
+            else []
+        )
         runtime_model, resolution = _quickstart_resolve_model(
             model,
             cache_dir=cache_dir,
             **_model_search_kwargs(args),
-            download=download,
+            download=download and not unplugged,
         )
+        if runtime_model is None and unplugged:
+            resolution = {
+                **resolution,
+                "error": {
+                    "error": "a model folder is on a drive that is not connected",
+                    "model": model,
+                    "not_connected": unplugged,
+                    "detail": (
+                        f"not connected: {', '.join(unplugged)}. Plug the drive in and "
+                        "run the command again; if the model is not on it, add "
+                        f"--download to put a copy in {cache_dir or 'the download folder'}."
+                    ),
+                },
+            }
     except KeyboardInterrupt:
         _quickstart_line("download cancelled")
         return 130
@@ -15437,6 +15706,11 @@ def cmd_quickstart_public(args: Any) -> int:
             except ValueError:
                 download_model = _select_default_model_or_exit().hf_model
                 label = "verified default"
+            for folder in _unplugged_model_folders(cache_dir, _model_search_kwargs(args).get("search_dirs")):
+                _quickstart_line(
+                    f"note: {folder} is on a drive that is not connected; if the model "
+                    "is there, plug the drive in instead of downloading a second copy."
+                )
             answer = (
                 input(
                     f"Model is missing. Download the {label} ({download_model}) now? [Y/n] "
@@ -15746,6 +16020,8 @@ def _connect_codex_desktop(
         app=app,
     )
     payload["opened"] = bool(result.get("ok"))
+    payload["pid"] = result.get("pid")
+    payload["closed_previous"] = result.get("closed_previous") or []
     if not result.get("ok"):
         payload["error"] = result.get("error")
     if getattr(args, "json", False):
@@ -15754,6 +16030,9 @@ def _connect_codex_desktop(
         print(f"Opened the Codex desktop app as MTPLX's own instance ({app['version']}).")
         print(f"  model {model_id} at {server_url}/v1")
         print(f"  its folders: {payload['codex_home']} and {payload['user_data']}")
+        if payload["closed_previous"]:
+            print("  The copy MTPLX had open was closed first, so this one uses these settings.")
+        print("  It is a separate copy with its own history; quit it like any app.")
         print("  Your own Codex app, ~/.codex and its history are not touched.")
     else:
         print(f"mtplx connect codex --desktop: {result.get('error')}", file=sys.stderr)

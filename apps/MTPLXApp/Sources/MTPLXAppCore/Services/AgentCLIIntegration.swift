@@ -78,6 +78,8 @@ public struct AgentCLILaunchResult: Equatable, Sendable {
     public let command: String
     public let detail: String
     public let terminalHandoffLease: MTPLXTerminalHandoffLease?
+    /// The Codex app copy MTPLX opened, when Codex opened as the desktop app.
+    public var codexDesktopInstance: CodexDesktopInstance? = nil
 }
 
 public struct AgentCLIIntegration: Sendable {

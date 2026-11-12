@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ a échoué avec le code de sortie %@ : %@";
 "%@ handoff from MTPLX." = "%@ relais depuis MTPLX.";
 "%@ hit" = "%@ succès";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ se trouve sur le disque %@, qui n'est pas connecté. Branchez-le et relancez, ou choisissez un autre modèle.";
 "%@ is ready" = "%@ est prêt";
 "%@ is ready." = "%@ est prêt.";
 "%@ model ready from this folder." = "Modèle %@ prêt depuis ce dossier.";
@@ -1003,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Paquet de paire MTPLX officiel (cible + ébauche). Installez-le au lieu de le reconstruire.";
 "Offline" = "Hors ligne";
 "On" = "Activé";
+"On the drive %@, which is not connected. Plug it in to use this model." = "Sur le disque %@, qui n'est pas connecté. Branchez-le pour utiliser ce modèle.";
 "On-device" = "Sur l’appareil";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "Un par ligne — un identifiant Hugging Face ou un chemin local, facultativement REF=identifiant-servi. Sert /v1/embeddings.";
 "Open %@ on huggingface.co" = "Ouvrir %@ sur huggingface.co";
@@ -1030,6 +1032,7 @@
 "opened Hermes Desktop pinned to profile %@%@" = "Hermes Desktop ouvert et associé au profil %@%@";
 "opened Hermes in Terminal" = "Hermes ouvert dans Terminal";
 "opened Pi in Terminal" = "Pi ouvert dans Terminal";
+"Opens a separate copy of the Codex app with its own history, powered by MTPLX." = "Ouvre une copie distincte de l'app Codex, avec son propre historique, propulsée par MTPLX.";
 "Optimizing setup for your hardware." = "Optimisation de la configuration pour votre matériel.";
 "optional" = "facultatif";
 "Optional mirror, e.g. https://hf-mirror.com" = "Miroir facultatif, ex. https://hf-mirror.com";
@@ -1591,7 +1594,7 @@
 "Use a different model from Hugging Face" = "Utiliser un autre modèle de Hugging Face";
 "Use a local model folder" = "Utiliser un dossier de modèle local";
 "Use Claude Code in the terminal, powered by MTPLX." = "Utilisez Claude Code dans le terminal, propulsé par MTPLX.";
-"Use Codex, powered by MTPLX." = "Utilisez Codex, propulsé par MTPLX.";
+"Use Codex in the terminal, powered by MTPLX." = "Utilisez Codex dans le terminal, propulsé par MTPLX.";
 "Use Folder" = "Utiliser le dossier";
 "Use for Downloads" = "Utiliser pour les téléchargements";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Utilisez Hermes Desktop, propulsé par MTPLX — outils de terminal, de fichiers, Web, de navigateur et de messagerie.";

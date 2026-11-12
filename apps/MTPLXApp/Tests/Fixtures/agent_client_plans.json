@@ -28,7 +28,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-flash-next-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 262144\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-flash-next-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 262144\nmodel_reasoning_effort = \"medium\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
     },
     "folders": [
      "<home>",
@@ -61,7 +61,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-27b-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 65536\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8123/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\nexperimental_bearer_token = \"sk-local-test\"\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-27b-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 65536\nmodel_reasoning_effort = \"medium\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8123/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\nexperimental_bearer_token = \"sk-local-test\"\n"
     },
     "folders": [
      "<home>",
@@ -94,7 +94,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen35-4b-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen35-4b-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_reasoning_effort = \"medium\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
     },
     "folders": [
      "<home>",
@@ -127,7 +127,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-flash-next-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 262144\nnotify = [\"/x/SkyComputerUseClient\", \"turn-ended\"]\n\n[plugins.\"browser@openai-bundled\"]\nenabled = true\n\n[mcp_servers.node_repl]\nargs = []\ncommand = \"/Applications/ChatGPT.app/node_repl\"\n\n[mcp_servers.node_repl.env]\nCODEX_HOME = \"/x/home\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-flash-next-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 262144\nmodel_reasoning_effort = \"medium\"\nnotify = [\"/x/SkyComputerUseClient\", \"turn-ended\"]\n\n[plugins.\"browser@openai-bundled\"]\nenabled = true\n\n[mcp_servers.node_repl]\nargs = []\ncommand = \"/Applications/ChatGPT.app/node_repl\"\n\n[mcp_servers.node_repl.env]\nCODEX_HOME = \"/x/home\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
     },
     "folders": [
      "<home>",
@@ -160,7 +160,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-27b-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 65536\nnotify = [\"/x/SkyComputerUseClient\", \"turn-ended\"]\n\n[plugins.\"browser@openai-bundled\"]\nenabled = true\n\n[mcp_servers.node_repl]\nargs = []\ncommand = \"/Applications/ChatGPT.app/node_repl\"\n\n[mcp_servers.node_repl.env]\nCODEX_HOME = \"/x/home\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8123/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\nexperimental_bearer_token = \"sk-local-test\"\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-27b-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 65536\nmodel_reasoning_effort = \"medium\"\nnotify = [\"/x/SkyComputerUseClient\", \"turn-ended\"]\n\n[plugins.\"browser@openai-bundled\"]\nenabled = true\n\n[mcp_servers.node_repl]\nargs = []\ncommand = \"/Applications/ChatGPT.app/node_repl\"\n\n[mcp_servers.node_repl.env]\nCODEX_HOME = \"/x/home\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8123/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\nexperimental_bearer_token = \"sk-local-test\"\n"
     },
     "folders": [
      "<home>",
@@ -193,7 +193,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen35-4b-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nnotify = [\"/x/SkyComputerUseClient\", \"turn-ended\"]\n\n[plugins.\"browser@openai-bundled\"]\nenabled = true\n\n[mcp_servers.node_repl]\nargs = []\ncommand = \"/Applications/ChatGPT.app/node_repl\"\n\n[mcp_servers.node_repl.env]\nCODEX_HOME = \"/x/home\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen35-4b-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_reasoning_effort = \"medium\"\nnotify = [\"/x/SkyComputerUseClient\", \"turn-ended\"]\n\n[plugins.\"browser@openai-bundled\"]\nenabled = true\n\n[mcp_servers.node_repl]\nargs = []\ncommand = \"/Applications/ChatGPT.app/node_repl\"\n\n[mcp_servers.node_repl.env]\nCODEX_HOME = \"/x/home\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
     },
     "folders": [
      "<home>",
@@ -325,7 +325,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-flash-next-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 262144\napproval_policy = \"never\"\nnotify = [\n  \"a[1]\",\n  [\"nested\", \"]\"],\n  \"\"\"x\n[not.a.table]\n\"\"\"\n]\n\n[tui]\nnotifications = true\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-flash-next-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 262144\nmodel_reasoning_effort = \"medium\"\napproval_policy = \"never\"\nnotify = [\n  \"a[1]\",\n  [\"nested\", \"]\"],\n  \"\"\"x\n[not.a.table]\n\"\"\"\n]\n\n[tui]\nnotifications = true\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
     },
     "folders": [
      "<home>",
@@ -358,7 +358,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-27b-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 65536\napproval_policy = \"never\"\nnotify = [\n  \"a[1]\",\n  [\"nested\", \"]\"],\n  \"\"\"x\n[not.a.table]\n\"\"\"\n]\n\n[tui]\nnotifications = true\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8123/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\nexperimental_bearer_token = \"sk-local-test\"\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-27b-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 65536\nmodel_reasoning_effort = \"medium\"\napproval_policy = \"never\"\nnotify = [\n  \"a[1]\",\n  [\"nested\", \"]\"],\n  \"\"\"x\n[not.a.table]\n\"\"\"\n]\n\n[tui]\nnotifications = true\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8123/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\nexperimental_bearer_token = \"sk-local-test\"\n"
     },
     "folders": [
      "<home>",
@@ -391,7 +391,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen35-4b-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\napproval_policy = \"never\"\nnotify = [\n  \"a[1]\",\n  [\"nested\", \"]\"],\n  \"\"\"x\n[not.a.table]\n\"\"\"\n]\n\n[tui]\nnotifications = true\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen35-4b-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_reasoning_effort = \"medium\"\napproval_policy = \"never\"\nnotify = [\n  \"a[1]\",\n  [\"nested\", \"]\"],\n  \"\"\"x\n[not.a.table]\n\"\"\"\n]\n\n[tui]\nnotifications = true\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
     },
     "folders": [
      "<home>",
@@ -424,7 +424,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-flash-next-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 262144\n\n[history]\npersistence = \"none\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-flash-next-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 262144\nmodel_reasoning_effort = \"medium\"\n\n[history]\npersistence = \"none\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
     },
     "folders": [
      "<home>",
@@ -457,7 +457,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-27b-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 65536\n\n[history]\npersistence = \"none\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8123/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\nexperimental_bearer_token = \"sk-local-test\"\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen38-27b-optimized-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_context_window = 65536\nmodel_reasoning_effort = \"medium\"\n\n[history]\npersistence = \"none\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8123/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\nexperimental_bearer_token = \"sk-local-test\"\n"
     },
     "folders": [
      "<home>",
@@ -490,7 +490,7 @@
     "client": "codex",
     "env": {},
     "files": {
-     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen35-4b-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\n\n[history]\npersistence = \"none\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
+     "<home>/config.toml": "# MTPLX sets model, model_provider, web_search, model_context_window and [model_providers.mtplx] on each launch; everything else here is kept.\nmodel = \"mtplx-qwen35-4b-speed\"\nmodel_provider = \"mtplx\"\nweb_search = \"disabled\"\nmodel_reasoning_effort = \"medium\"\n\n[history]\npersistence = \"none\"\n\n[model_providers.mtplx]\nname = \"MTPLX\"\nbase_url = \"http://127.0.0.1:8000/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nhttp_headers = { \"x-mtplx-client\" = \"codex\" }\n"
     },
     "folders": [
      "<home>",

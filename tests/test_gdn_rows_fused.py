@@ -133,6 +133,72 @@ def test_rows_do_not_depend_on_later_rows():
         assert launch_cuts.bits_equal(four[index][:2], two[index])
 
 
+def state_layouts(conv_state, delta):
+    """The same two states in the layouts a live cache can hand the kernels, by name.
+
+    ``tight``: buffers of their own size.  ``slack``: the front of buffers
+    larger than they are, as MLX's buffer cache hands a state a recycled
+    buffer (20 KB more for a 16-bit conv state: ``mx.contiguous`` copied that
+    one, round to round differently, and the native engine's recordings of a
+    verify step disagreed).  ``offset``: the back of larger buffers.
+    ``stepped``: every other element of a buffer twice their size (MLX keeps
+    the flat reshape a view with a step of two).
+    """
+
+    def slack(x):
+        return mx.concatenate([x, x[:1]], axis=0)[: x.shape[0]]
+
+    def offset(x):
+        return mx.concatenate([x[:1], x], axis=0)[1:]
+
+    def stepped(x):
+        return mx.stack([x, -x], axis=-1)[..., 0]
+
+    layouts = {"tight": (conv_state, delta)}
+    for name, make in (("slack", slack), ("offset", offset), ("stepped", stepped)):
+        layouts[name] = (make(conv_state), make(delta))
+    mx.eval(*[array for pair in layouts.values() for array in pair])
+    return layouts
+
+
+def _rows_step_on(wide, conv_w, A_log, dt_bias, norm, conv_in, delta_in):
+    return rows_fused.rows_step(
+        *rows_fused._split(wide), conv_in, conv_w, A_log, dt_bias, delta_in, norm.weight,
+        eps=float(norm.eps), context=EAGER_VERIFY,
+    )
+
+
+@pytest.mark.parametrize("layout", ["slack", "offset", "stepped"])
+def test_states_in_any_layout_give_the_same_bits(layout):
+    dtype = mx.bfloat16
+    rows_fused._build_tables(dtype)
+    wide, conv_state, conv_w, A_log, dt_bias, delta = rows_fused._random_case(4, dtype, 91, 0)
+    norm = _norm(dtype)
+    layouts = state_layouts(conv_state, delta)
+    want = _rows_step_on(wide, conv_w, A_log, dt_bias, norm, *layouts["tight"])
+    got = _rows_step_on(wide, conv_w, A_log, dt_bias, norm, *layouts[layout])
+    mx.eval(*want, *got)
+    assert rows_fused._first_difference(want, got) is None
+
+
+def test_a_broadcast_state_is_read_as_its_value():
+    dtype = mx.bfloat16
+    rows_fused._build_tables(dtype)
+    wide, _conv, conv_w, A_log, dt_bias, _delta = rows_fused._random_case(4, dtype, 92, 0)
+    norm = _norm(dtype)
+    conv_shape, delta_shape = (3, rows_fused._C), (rows_fused._HV, rows_fused._HD, rows_fused._HD)
+    want = _rows_step_on(
+        wide, conv_w, A_log, dt_bias, norm, mx.full(conv_shape, 0.375, dtype=dtype), mx.full(delta_shape, 0.125)
+    )
+    got = _rows_step_on(
+        wide, conv_w, A_log, dt_bias, norm,
+        mx.broadcast_to(mx.array(0.375, dtype=dtype), conv_shape),
+        mx.broadcast_to(mx.array(0.125), delta_shape),
+    )
+    mx.eval(*want, *got)
+    assert rows_fused._first_difference(want, got) is None
+
+
 class _Cache:
     lengths = None
 
