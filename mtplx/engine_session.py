@@ -2701,13 +2701,15 @@ class EngineSessionManager:
         restore_identity: dict[str, Any] | None = None,
         reason: str = "idle_session_release",
         durable_only: bool = False,
+        max_session_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Give back the memory of conversations that are not generating.
 
         ``durable_only``: only conversations the cold tier holds whole leave
         RAM (``SessionBank.release_sessions``), and a conversation whose
         postcommit is still pending is skipped, not aborted: the state it is
-        about to bank is on no disk.
+        about to bank is on no disk. ``max_session_bytes`` skips a
+        conversation holding more than that in RAM.
 
         The bank holds the arrays (snapshots, live caches, leases); this
         manager knows which sessions are generating. A coding agent's
@@ -2765,6 +2767,7 @@ class EngineSessionManager:
                 hold_session=hold,
                 reason=reason,
                 durable_only=durable_only,
+                max_session_bytes=max_session_bytes,
             )
         except QueuedPersistenceCancelError as exc:
             # The release happened; a queued job it could not cancel still

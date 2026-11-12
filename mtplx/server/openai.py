@@ -24294,15 +24294,20 @@ def _run_prefill_admission(
     ):
         # Then idle conversations the SSD cache holds whole: their RAM copies
         # go before the request gives up its chunk width, and one that comes
-        # back is read from disk (about a second for a couple of GB). A
-        # narrower chunk is a certain cost to this prompt: window n4d1
+        # back is read from disk. A narrower chunk is a certain cost to this
+        # prompt: window n4d1
         # (2026-11-12, 128 GB, Flash-Next) read a cold 130,047-token prompt at
         # 2,048 rows for 224 MB, 1,808 against 2,028 tok/s and 8 to 10 s more
         # first text, beside a six-turn session's 1.80 GB lease that had been
         # on SSD for 40 s; the pressure trim after the prompt evicted that
         # lease anyway. A conversation with anything not on disk yet, or a
         # postcommit still pending, keeps its RAM state, and the narrower
-        # chunk serves as before.
+        # chunk serves as before. So does one larger than the state this
+        # prompt brings in: the wide chunk saves time in proportion to the
+        # prompt, a conversation's restore from SSD costs time in proportion
+        # to its size (seconds for a long one, a fraction of a second from
+        # RAM), and a subagent's medium prompt must not send its parent's
+        # long conversation to disk for a second or two of prefill.
         keep_ids = set(_in_flight_session_ids(state))
         if session_id:
             keep_ids.add(str(session_id))
@@ -24314,6 +24319,7 @@ def _run_prefill_admission(
                 restore_identity=identity,
                 reason="prefill_admission_idle_on_ssd",
                 durable_only=True,
+                max_session_bytes=int(models[widths[0]].get("live_prefill_bytes") or 0),
             )
         except Exception as exc:  # noqa: BLE001
             # Reported with the reclamation steps (and the guard's health),
