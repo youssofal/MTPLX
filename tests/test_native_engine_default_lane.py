@@ -110,12 +110,13 @@ def test_with_nothing_set_the_proven_set_is_what_runs(unset):
     ) == ("hybrid", "minimal", 256)
     launch_cuts.load_all()
     assert {name for name in launch_cuts.CUTS if launch_cuts.requested(name)} == {
-        "decode_widths", "gdn_commit", "gdn_qkv_view", "gdn_rows", "hc_mixer_row", "hc_v3_pending",
-        "moe_draft_row", "moe_one_row", "moe_shared", "qsa_epilogue", "qsa_epilogue_row", "qsa_idx_f32",
-        "qsa_pooled_inplace", "qsa_q_heads",
+        "decode_widths", "gdn_commit", "gdn_qkv_view", "gdn_rows", "hc_down_split", "hc_mixer_row",
+        "hc_read_widths", "hc_v3_pending", "moe_draft_row", "moe_one_row", "moe_shared", "qsa_block_topk",
+        "qsa_epilogue", "qsa_epilogue_row", "qsa_idx_f32", "qsa_pooled_inplace", "qsa_q_heads",
+        "qsa_rows_attend", "qsa_select_widths",
     }
     # The cuts outside the default set have no real-pack row yet: named only.
-    for name in ("qsa_rows_attend", "qsa_block_topk", "hc_down_split"):
+    for name in ("topk_select", "qsa_draft_rows"):
         assert name in launch_cuts.CUTS and not launch_cuts.requested(name)
 
     from mtplx.server.openai import _ThinkingContentStreamSplitter as Splitter
