@@ -176,7 +176,6 @@
 "Activity" = "Activity";
 "Add a model" = "Add a model";
 "Add a model from Hugging Face" = "Add a model from Hugging Face";
-"Admission window" = "Admission window";
 "Advanced" = "Advanced";
 "Agent" = "Agent";
 "Agent Handoff" = "Agent Handoff";
@@ -264,7 +263,6 @@
 "Baseline is fastest on this Mac." = "Baseline is fastest on this Mac.";
 "Baseline or no speculative verify calls." = "Baseline or no speculative verify calls.";
 "baseline — no MTP predictions" = "baseline — no MTP predictions";
-"Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching.";
 "Batch step size" = "Batch step size";
 "Batching" = "Batching";
 "Be the first — head to Create and build one." = "Be the first — head to Create and build one.";
@@ -381,7 +379,6 @@
 "Compress for size" = "Compress for size";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline.";
-"Concurrency cap" = "Concurrency cap";
 "config.json is unavailable (HTTP %@)." = "config.json is unavailable (HTTP %@).";
 "config.json was malformed." = "config.json was malformed.";
 "Connect Cursor, Cline, or any compatible app." = "Connect Cursor, Cline, or any compatible app.";
@@ -460,7 +457,6 @@
 "DECODE" = "DECODE";
 "Decode" = "Decode";
 "decode %@" = "decode %@";
-"Decode batch max" = "Decode batch max";
 "decode healthy" = "decode healthy";
 "DECODE TPS · LAST 5 MIN" = "DECODE TPS · LAST 5 MIN";
 "DeepSeek" = "DeepSeek";
@@ -562,7 +558,6 @@
 "Expand %@" = "Expand %@";
 "EXPECTED" = "EXPECTED";
 "expected %lld" = "expected %lld";
-"Experimental MTP cohorts" = "Experimental MTP cohorts";
 "External Client" = "External Client";
 "External terminal client launched by MTPLX." = "External terminal client launched by MTPLX.";
 "Extract MTP weights" = "Extract MTP weights";
@@ -718,7 +713,6 @@
 "Host / Port" = "Host / Port";
 "Host memory" = "Host memory";
 "Host memory outside MLX" = "Host memory outside MLX";
-"How long the scheduler waits for peers before firing." = "How long the scheduler waits for peers before firing.";
 "How MTPLX looks and starts." = "How MTPLX looks and starts.";
 "How much of this Mac the engine may plan with. Restart required." = "How much of this Mac the engine may plan with. Restart required.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "How Pi, Hermes, OpenCode and other apps reach MTPLX.";
@@ -814,7 +808,6 @@
 "max %@" = "max %@";
 "Max entries" = "Max entries";
 "Max for %@: %@." = "Max for %@: %@.";
-"Max parallel completions in flight." = "Max parallel completions in flight.";
 "Max size" = "Max size";
 "Maximum quality. Moderate speeds." = "Maximum quality. Moderate speeds.";
 "Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap.";
@@ -1226,7 +1219,6 @@
 "request uncapped" = "request uncapped";
 "request —" = "request —";
 "Requests" = "Requests";
-"Requests in a single decode step." = "Requests in a single decode step.";
 "Required to verify fan ramp before benchmarks." = "Required to verify fan ramp before benchmarks.";
 "Reranker models" = "Reranker models";
 "Rerun" = "Rerun";
@@ -1394,7 +1386,6 @@
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully.";
 "Spawning the hidden mtplx serve process." = "Spawning the hidden mtplx serve process.";
 "Speed" = "Speed";
-"Speed and batching. Needs a restart to apply." = "Speed and batching. Needs a restart to apply.";
 "Speed Truth" = "Speed Truth";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "SSD restore %@";
@@ -1783,3 +1774,23 @@
 "Free disk space is %@. The SSD cache needs room for two copies of your largest conversation (%@) while it saves a new one, so it may skip saving new progress. Copies it already saved are kept." = "Free disk space is %@. The SSD cache needs room for two copies of your largest conversation (%@) while it saves a new one, so it may skip saving new progress. Copies it already saved are kept.";
 "Free disk space is low. The SSD cache may skip saving new progress. Copies it already saved are kept." = "Free disk space is low. The SSD cache may skip saving new progress. Copies it already saved are kept.";
 "macOS is slowing the GPU because the Mac is hot. Speed returns as it cools." = "macOS is slowing the GPU because the Mac is hot. Speed returns as it cools.";
+"Port %@ already serves this model from an MTPLX server started outside the app, so the app shows that server instead of loading the model a second time. Stop disconnects the app and leaves that server running." = "Port %@ already serves this model from an MTPLX server started outside the app, so the app shows that server instead of loading the model a second time. Stop disconnects the app and leaves that server running.";
+"The MTPLX server on port %@ keeps running: it was started outside the app, so Stop only disconnected the app. To stop it, press Ctrl-C in its terminal or run `mtplx stop --port %@`." = "The MTPLX server on port %@ keeps running: it was started outside the app, so Stop only disconnected the app. To stop it, press Ctrl-C in its terminal or run `mtplx stop --port %@`.";
+"The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself.";
+"Using the MTPLX server already running" = "Using the MTPLX server already running";
+"MTPLX is still running" = "MTPLX is still running";
+"thought for %@, %@ tokens" = "thought for %@, %@ tokens";
+"thought for %@" = "thought for %@";
+"first answer at %@" = "first answer at %@";
+"%@ s" = "%@ s";
+"Thinking" = "Thinking";
+"How MTPLX handles several requests at once. Changes apply after a restart." = "How MTPLX handles several requests at once. Changes apply after a restart.";
+"Requests at once" = "Requests at once";
+"Answers per step" = "Answers per step";
+"Wait to group requests" = "Wait to group requests";
+"Faster parallel requests (experimental)" = "Faster parallel requests (experimental)";
+"A switch for a feature still in testing. In this version it changes nothing on any model; leave it off." = "A switch for a feature still in testing. In this version it changes nothing on any model; leave it off.";
+"All of MTPLX's settings: model, performance, memory, cache, clients, cooling." = "All of MTPLX's settings: model, performance, memory, cache, clients, cooling.";
+"How many requests run together; the rest wait their turn. Used when MTPLX runs requests side by side: the modes “Handle multiple at once” and “Long agent tasks”, and Auto for a custom client. Flash-Next answers one request at a time whatever this says." = "How many requests run together; the rest wait their turn. Used when MTPLX runs requests side by side: the modes “Handle multiple at once” and “Long agent tasks”, and Auto for a custom client. Flash-Next answers one request at a time whatever this says.";
+"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next." = "How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next.";
+"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next." = "How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next.";

@@ -478,8 +478,14 @@ struct SettingsGearButton: View {
                 }
         }
         .buttonStyle(PremiumPuckStyle())
-        .help(tr("Settings") + " (⌘,)")
+        // Says what opens, like the Model controls puck beside it: the two
+        // glyphs alone both read as "settings".
+        .help(
+            tr("Settings") + " (⌘,)"
+                + "\n" + tr("All of MTPLX's settings: model, performance, memory, cache, clients, cooling.")
+        )
         .accessibilityLabel(tr("Settings"))
+        .accessibilityHint(tr("All of MTPLX's settings: model, performance, memory, cache, clients, cooling."))
         .accessibilityAddTraits(showing ? .isSelected : [])
     }
 }

@@ -323,6 +323,21 @@ struct ActivityTab: View {
     }
 
     private func recentRow(_ metric: MetricsLatest) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            recentFigures(metric)
+            // How long the turn thought before it answered, under its
+            // figures: nothing for a turn that did not think.
+            if let thinking = TurnThinking(metric) {
+                Label(thinking.summary, systemImage: "brain.head.profile")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func recentFigures(_ metric: MetricsLatest) -> some View {
         HStack {
             Text(metric.sessionId.map { String($0.prefix(12)) } ?? "—")
                 .font(.system(.caption, design: .monospaced))
@@ -350,7 +365,6 @@ struct ActivityTab: View {
                 .foregroundStyle(cacheVerdictTint(metric.requestCacheVerdict))
                 .frame(width: 60, alignment: .trailing)
         }
-        .padding(.vertical, 4)
     }
 
     /// A turn's prefill rate only when it read 2K+ new tokens; "cached" for a
@@ -380,6 +394,14 @@ struct ActivityTab: View {
                     systemImage: "speedometer",
                     tint: speedVerdict(latest).tint
                 )
+                if let thinking = latest.flatMap(TurnThinking.init) {
+                    truthRow(
+                        tr("Thinking"),
+                        thinking.summary,
+                        systemImage: "brain.head.profile",
+                        tint: Brand.accentChrome
+                    )
+                }
                 truthRow(
                     tr("Agent lane"),
                     agentLaneText(latest),

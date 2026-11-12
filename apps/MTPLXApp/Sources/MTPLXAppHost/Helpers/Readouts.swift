@@ -177,3 +177,53 @@ extension MTPLXBackendStore {
         )
     }
 }
+
+// MARK: Thinking before the answer
+
+/// How long a streamed turn thought before it answered, from its request
+/// record: the answer to "why did this turn take so long" when the cache hit
+/// and the model was reasoning (at xhigh in a long Pi session the first
+/// answer text comes 5 to 35 s after the first token). Nil for a turn that
+/// did not think and for records from an engine that does not report it.
+struct TurnThinking: Equatable {
+    /// First token to the last reasoning delta: how long the model reasoned.
+    /// The prompt read before the first token is the TTFT column's, so a
+    /// cold 100K prefill is not counted as thinking.
+    var seconds: Double
+    /// Reasoning tokens the stream counted, when reported.
+    var tokens: Int?
+    /// Request arrival to the first answer text or tool call; nil when the
+    /// turn sent none.
+    var firstAnswerSeconds: Double?
+
+    init?(_ row: MetricsLatest) {
+        guard let reasoningEnd = row.reasoningS, reasoningEnd.isFinite, reasoningEnd >= 0 else { return nil }
+        if let tokens = row.reasoningTokens, tokens <= 0 { return nil }
+        let firstToken = row.ttftS.flatMap { $0.isFinite && $0 >= 0 && $0 <= reasoningEnd ? $0 : nil } ?? 0
+        seconds = reasoningEnd - firstToken
+        tokens = row.reasoningTokens
+        firstAnswerSeconds = row.firstVisibleS.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+    }
+
+    /// "thought for 34 s, 1,850 tokens · first answer at 35 s"
+    var summary: String {
+        var text = tokens.map {
+            tr("thought for %@, %@ tokens", Self.seconds(seconds), Format.integer($0))
+        } ?? tr("thought for %@", Self.seconds(seconds))
+        if let first = firstAnswerSeconds {
+            text += " · " + tr("first answer at %@", Self.seconds(first))
+        }
+        return text
+    }
+
+    /// Tenths below 10 s, whole seconds to a minute, then minutes.
+    static func seconds(_ value: Double) -> String {
+        if value < 10 {
+            return tr("%@ s", value.formatted(.number.precision(.fractionLength(1))))
+        }
+        if value < 60 {
+            return tr("%@ s", value.formatted(.number.precision(.fractionLength(0))))
+        }
+        return Format.duration(value)
+    }
+}
