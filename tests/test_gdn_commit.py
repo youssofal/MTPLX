@@ -10,7 +10,7 @@ from mtplx.attention_context import attention_phase
 from mtplx.kernels import gdn_commit, gdn_rows_fused, launch_cuts
 from mtplx.models.qwen4_exp import verify_capture_scope
 
-from tests.test_gdn_rows_fused import _Cache, _layer
+from tests.test_gdn_rows_fused import _Cache, _layer, state_layouts
 
 
 @pytest.fixture(autouse=True)
@@ -61,6 +61,26 @@ def test_rows_past_the_kept_ones_are_not_read():
     four = run(qkv, k, v, a, b)
     two = run(qkv[:, :2], k[:, :2], v[:, :2], a[:, :2], b[:, :2])
     for left, right in zip(four, two):
+        assert launch_cuts.bits_equal(left, right)
+
+
+def _replay_on(case, conv_in, delta_in, keep=2):
+    qkv, _q, k, v, a, b, _conv, _delta, A_log, dt_bias = case
+    return gdn_commit.replay_step(
+        qkv.squeeze(0), k.reshape(-1, 2048), v.reshape(-1, 6144), a.squeeze(0), b.squeeze(0),
+        conv_in, A_log, dt_bias, delta_in, keep,
+    )
+
+
+@pytest.mark.parametrize("layout", ["slack", "offset", "stepped"])
+def test_states_in_any_layout_give_the_same_bits(layout):
+    gdn_rows_fused.beta_table(mx.bfloat16)
+    case = gdn_commit._captured_case(4, mx.bfloat16, 71, mx.bfloat16)
+    layouts = state_layouts(case[6], case[7])
+    want = _replay_on(case, *layouts["tight"])
+    got = _replay_on(case, *layouts[layout])
+    mx.eval(*want, *got)
+    for left, right in zip(want, got):
         assert launch_cuts.bits_equal(left, right)
 
 

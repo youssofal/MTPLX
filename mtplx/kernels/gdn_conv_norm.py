@@ -203,13 +203,18 @@ def _flattened_gdn_conv_norm_rows(qkv_rows, conv_state, conv_w):
 # of that projection's output is not contiguous (its rows are 16,480 apart,
 # 10,240 wide), so ``reshape(-1)`` above copies it, one extra launch per GDN
 # layer per verify forward.  Here the rows are bound as they are and the kernel
-# steps by the row stride MLX hands it.  The arithmetic text is unchanged.
+# steps by the row stride MLX hands it; the conv state likewise, at its flat
+# step (1 for every state a layer writes).  The arithmetic text is unchanged.
 _SRC_ROWS_VIEW = _SRC_ROWS.replace(
     "(float)xnew[((t) - 3) * C + c]",
     "(float)xnew[((t) - 3) * XS + c]",
 ).replace(
+    "(float)state[(t) * C + c]",
+    "(float)state[((t) * C + c) * SS]",
+).replace(
     "    const uint tid = thread_position_in_threadgroup.x;",
     "    const uint XS = (uint)xnew_strides[0];        // elements between rows\n"
+    "    const uint SS = (uint)state_strides[0];       // the flat conv state's step\n"
     "    const uint tid = thread_position_in_threadgroup.x;",
     1,
 )
@@ -231,8 +236,11 @@ def fused_gdn_conv_norm_rows_view(qkv_rows, conv_state, conv_w):
     """``fused_gdn_conv_norm_rows`` without the flattening copy of ``qkv_rows``.
 
     ``qkv_rows`` is ``[S, 10240]``, contiguous or a column slice of a wider
-    row-major array (any row stride).  The other two inputs are made
-    contiguous only if they are not (no launch when they are).
+    row-major array (any row stride).  The conv state is read at the step of
+    its flat reshape, never through ``mx.contiguous``, which also copies a
+    state whose recycled buffer is 16 KB larger than the state (round to round
+    differently: see ``gdn_rows_fused.rows_step``).  The weights are made
+    contiguous if they are not.
     """
     s_rows = int(qkv_rows.shape[0])
     cw = conv_w.reshape(10240, 4)
@@ -240,7 +248,7 @@ def fused_gdn_conv_norm_rows_view(qkv_rows, conv_state, conv_w):
     q, kk, v, ns = k(
         inputs=[
             qkv_rows,
-            mx.contiguous(conv_state.reshape(-1)),
+            conv_state.reshape(-1),
             mx.contiguous(cw.reshape(-1)),
         ],
         template=[("T", qkv_rows.dtype), ("S", s_rows)],
@@ -257,8 +265,8 @@ def _rows_view_probe():
 
     from mtplx.kernels import launch_cuts
 
-    if "xnew_strides[0]" not in _SRC_ROWS_VIEW or "* XS + c" not in _SRC_ROWS_VIEW:
-        return "the rows kernel's source no longer has the load this cut rewrites"
+    if "xnew_strides[0]" not in _SRC_ROWS_VIEW or "* XS + c" not in _SRC_ROWS_VIEW or "* SS]" not in _SRC_ROWS_VIEW:
+        return "the rows kernel's source no longer has the loads this cut rewrites"
     if not device_supports_gdn_conv_norm_rows():
         return "the rows kernel itself is off on this GPU"
     for dtype in (mx.bfloat16, mx.float16):

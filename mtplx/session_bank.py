@@ -4852,8 +4852,14 @@ class SessionBank:
         hold_session: Callable[[str], Callable[[], None] | None] | None = None,
         reason: str = "idle_session_release",
         protect_keys: Any = (),
+        durable_only: bool = False,
     ) -> dict[str, Any]:
         """Release whole sessions' RAM state until ``target_bytes`` is freed.
+
+        ``durable_only`` stops before the first session that has anything
+        not published to the cold tier: only conversations a restore can
+        read back from disk leave RAM, nothing is dropped (the admission's
+        step before it narrows a prefill chunk).
 
         The last reclamation step before the server refuses a prompt that
         does not fit. A chosen session gives up every RAM entry it owns
@@ -4948,6 +4954,10 @@ class SessionBank:
         released_groups: dict[str, list[SessionBankEntry]] = {}
         for group in sorted(groups, key=order_key):
             if target is not None and released_bytes >= target:
+                break
+            if durable_only and order_key(group)[0]:
+                # Sorted with the wholly published sessions first: the rest
+                # would lose state no disk holds.
                 break
             members = [
                 entry
