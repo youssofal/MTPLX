@@ -15680,6 +15680,71 @@ def _connect_codex_desktop(
     return 0 if result.get("ok") else 1
 
 
+def _connect_claude_desktop(args: Any, *, server_url: str) -> int:
+    """``mtplx connect claude-code --desktop``: experimental, not live-tested.
+
+    Writes only MTPLX-owned files (~/.mtplx/clients/claude-desktop) and opens
+    a separate Claude instance on them; the user's Claude app, its data folder
+    and ~/.claude are never read or written.
+    """
+
+    from mtplx import agent_clients
+
+    app = agent_clients.find_claude_desktop_app()
+    payload: dict[str, Any] = {
+        "integration": "claude-code",
+        "surface": "desktop",
+        "experimental": True,
+        "verified": False,
+        "base_url": server_url,
+        "app": app,
+        "edits_user_config": False,
+    }
+    if not app:
+        payload["error"] = "the Claude desktop app is not installed"
+        if getattr(args, "json", False):
+            _print(payload)
+        else:
+            print(f"mtplx connect claude-code --desktop: {payload['error']}", file=sys.stderr)
+        return 1
+    plan = agent_clients.build_claude_desktop_plan(
+        app_path=app["path"],
+        base_url=server_url,
+        api_key=os.environ.get(args.api_key_env) or None,
+    )
+    for folder in plan["folders"]:
+        Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload["files_written"] = agent_clients.write_plan_files(plan)
+    payload["command"] = plan["argv"]
+    if sys.platform != "darwin":
+        payload["error"] = "the Claude desktop app needs macOS"
+        if getattr(args, "json", False):
+            _print(payload)
+        else:
+            print(payload["error"], file=sys.stderr)
+        return 1
+    try:
+        completed = subprocess.run(
+            plan["argv"], capture_output=True, text=True, timeout=30, check=False
+        )
+        payload["opened"] = completed.returncode == 0
+        if completed.returncode != 0:
+            payload["error"] = (completed.stderr or "").strip() or f"open exited {completed.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        payload["opened"] = False
+        payload["error"] = str(exc)
+    if getattr(args, "json", False):
+        _print(payload)
+    elif payload.get("opened"):
+        print("Opened a separate Claude window on MTPLX (experimental, not yet verified).")
+        print(f"  gateway {server_url}; model listed as {agent_clients.CLAUDE_DESKTOP_MODEL_ALIAS} (served by MTPLX)")
+        print("  If it shows the claude.ai sign-in instead, quit that window: your own")
+        print("  Claude app, its data and ~/.claude were not touched.")
+    else:
+        print(f"mtplx connect claude-code --desktop: {payload.get('error')}", file=sys.stderr)
+    return 0 if payload.get("opened") else 1
+
+
 def cmd_integrate_public(args: Any) -> int:
     action = args.integration
     server_url = f"http://{args.host}:{args.port}"
@@ -15752,6 +15817,8 @@ def cmd_integrate_public(args: Any) -> int:
                 context_window=context_window,
                 live=live,
             )
+        if action == "claude-code" and getattr(args, "desktop", False):
+            return _connect_claude_desktop(args, server_url=server_url)
         # The credential is the server's key from the named variable, else
         # MTPLX's local placeholder: Claude Code must always carry a gateway
         # credential or it sends the user's claude.ai login to this server.

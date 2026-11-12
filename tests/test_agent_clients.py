@@ -325,6 +325,47 @@ def test_connect_codex_desktop_says_what_is_missing(monkeypatch, capsys):
     assert "not installed" in payload["error"] and payload["edits_user_config"] is False
 
 
+# --- Claude desktop app: experimental, not live-tested ---------------------------
+
+
+def test_claude_desktop_plan_writes_only_mtplx_owned_files(tmp_path):
+    plan = ac.build_claude_desktop_plan(
+        app_path="/Applications/Claude.app", base_url=BASE + "/", api_key="sk-secret"
+    )
+    assert plan["verified"] is False and plan["surface"] == "desktop"
+    data = ac.claude_desktop_user_data()
+    assert plan["argv"] == [
+        "/usr/bin/open", "-n", "/Applications/Claude.app", "--args", f"--user-data-dir={data}",
+    ]
+    assert not any("sk-secret" in arg for arg in plan["argv"])
+    library = Path(str(data) + "-3p") / "configLibrary"
+    meta = json.loads(plan["files"][str(library / "_meta.json")])
+    entry = json.loads(plan["files"][str(library / f"{meta['appliedId']}.json")])
+    assert entry == {
+        "deploymentMode": "3p",
+        "inferenceProvider": "gateway",
+        "inferenceGatewayBaseUrl": BASE,
+        "inferenceGatewayApiKey": "sk-secret",
+        "inferenceModels": [{"name": ac.CLAUDE_DESKTOP_MODEL_ALIAS}],
+    }
+    for path in [*plan["files"], *plan["folders"]]:
+        assert Path(path).is_relative_to(ac.clients_dir())
+        assert ".claude" not in Path(path).parts and "Claude" not in Path(path).parts
+    open_server = ac.build_claude_desktop_plan(
+        app_path="/Applications/Claude.app", base_url=BASE, api_key=None
+    )
+    entry = json.loads(open_server["files"][str(library / f"{ac.CLAUDE_DESKTOP_CONFIG_ID}.json")])
+    assert entry["inferenceGatewayApiKey"] == ac.LOCAL_API_KEY
+
+
+def test_connect_claude_desktop_needs_the_app_and_is_labelled_experimental(monkeypatch, capsys):
+    monkeypatch.setattr(ac, "find_claude_desktop_app", lambda: None)
+    code = main(["connect", "claude-code", "--desktop", "--port", "18012", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1 and payload["experimental"] is True and payload["verified"] is False
+    assert "not installed" in payload["error"]
+
+
 # --- The fixture the Swift twin reads ------------------------------------------
 
 

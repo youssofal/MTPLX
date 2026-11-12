@@ -2898,7 +2898,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "codex: open the Codex desktop app as MTPLX's own instance "
-            "(its own folders under ~/.mtplx/clients; ~/.codex is not touched)"
+            "(its own folders under ~/.mtplx/clients; ~/.codex is not touched). "
+            "claude-code: experimental, not yet verified: a separate Claude "
+            "desktop window on MTPLX (your Claude app and ~/.claude are not touched)"
         ),
     )
     connect_p.add_argument("--json", action="store_true")

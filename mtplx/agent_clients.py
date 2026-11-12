@@ -651,6 +651,85 @@ def open_codex_desktop(
     return {"ok": True, "plan": plan, "app": app}
 
 
+# Claude desktop app: an isolated instance (EXPERIMENTAL, NOT LIVE-TESTED) -------
+#
+# Read from the app bundle (Claude 5.1231.2), never run tonight: signed builds
+# ignore CLAUDE_USER_DATA_DIR, but the app checks for Chromium's
+# --user-data-dir switch, and in third-party mode it reads a gateway from a
+# local "config library" under <userData>-3p/configLibrary (_meta.json names
+# the applied entry, <uuid>.json holds flat keys such as inferenceProvider,
+# inferenceGatewayBaseUrl, inferenceGatewayApiKey, inferenceModels and
+# deploymentMode). So `open -n` with an MTPLX-owned --user-data-dir and an
+# MTPLX-owned config library should give a separate Claude window on MTPLX
+# beside the user's own. Two limits are already known: the app keeps only
+# Anthropic model ids in inferenceModels, so MTPLX's model is listed under an
+# Anthropic name (MTPLX answers any chat model id with the served model), and
+# whether a signed build honours --user-data-dir needs the founder's click.
+
+CLAUDE_DESKTOP_BUNDLE_ID = "com.anthropic.claudefordesktop"
+CLAUDE_DESKTOP_MODEL_ALIAS = "claude-sonnet-4-5"
+# MTPLX's one entry in its own config library.
+CLAUDE_DESKTOP_CONFIG_ID = "6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10"
+
+
+def claude_desktop_user_data() -> Path:
+    return clients_dir() / "claude-desktop" / "user-data"
+
+
+def find_claude_desktop_app(search_dirs: tuple[Path, ...] | None = None) -> dict[str, Any] | None:
+    import plistlib
+
+    for root in search_dirs or (Path("/Applications"), Path.home() / "Applications"):
+        bundle = Path(root) / "Claude.app"
+        try:
+            with (bundle / "Contents" / "Info.plist").open("rb") as handle:
+                info = plistlib.load(handle)
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            continue
+        if info.get("CFBundleIdentifier") == CLAUDE_DESKTOP_BUNDLE_ID:
+            return {"path": str(bundle), "version": str(info.get("CFBundleShortVersionString") or "")}
+    return None
+
+
+def build_claude_desktop_plan(
+    *,
+    app_path: str,
+    base_url: str,
+    api_key: str | None,
+    user_data: str | Path | None = None,
+) -> dict[str, Any]:
+    """Claude desktop on MTPLX in its own instance. Not live-tested."""
+
+    data_dir = str(user_data or claude_desktop_user_data())
+    library = Path(data_dir + "-3p") / "configLibrary"
+    entry = {
+        "deploymentMode": "3p",
+        "inferenceProvider": "gateway",
+        "inferenceGatewayBaseUrl": base_url.rstrip("/"),
+        "inferenceGatewayApiKey": api_key or LOCAL_API_KEY,
+        "inferenceModels": [{"name": CLAUDE_DESKTOP_MODEL_ALIAS}],
+    }
+    return {
+        "client": "claude-code",
+        "surface": "desktop",
+        "verified": False,
+        "argv": ["/usr/bin/open", "-n", app_path, "--args", f"--user-data-dir={data_dir}"],
+        "env": {},
+        "unset_env": [],
+        "files": {
+            str(library / "_meta.json"): json.dumps(
+                {"appliedId": CLAUDE_DESKTOP_CONFIG_ID}, indent=2, sort_keys=True
+            )
+            + "\n",
+            str(library / f"{CLAUDE_DESKTOP_CONFIG_ID}.json"): json.dumps(
+                entry, indent=2, sort_keys=True
+            )
+            + "\n",
+        },
+        "folders": [data_dir, data_dir + "-3p"],
+    }
+
+
 # The fixture the app's Swift twin is compared against ------------------------
 
 FIXTURE_CASES: tuple[dict[str, Any], ...] = (
