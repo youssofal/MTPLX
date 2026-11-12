@@ -17195,11 +17195,22 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
     except Exception:
         pass
     path = _request_log_path(state)
+    # A chat stream still sending writes its row itself (_StreamRows).
+    held, superseded = _STREAM_ROWS.hold(safe, path)
+    if superseded is not None:
+        _append_request_log_line(*superseded)
+    if not held:
+        _append_request_log_line(safe, path)
+
+
+def _append_request_log_line(record: dict[str, Any], path: str | None) -> None:
+    """One durable request-log line (best-effort, like every telemetry write)."""
+
     if not path:
         return
     try:
         line = json.dumps(
-            {"logged_at_s": time.time(), **_redact_request_log_record(safe)},
+            {"logged_at_s": time.time(), **_redact_request_log_record(record)},
             ensure_ascii=False,
             default=str,
         )
@@ -29311,14 +29322,28 @@ def _stream_terminal_frame_before_commit_enabled() -> bool:
     return str(raw).strip().lower() not in {"0", "false", "off", "no"}
 
 
-# The delta keys a client counts as its first token (the chat stream writes
-# each delta as json.dumps of a one-key dict after this prefix).
-_SSE_VISIBLE_DELTA_PREFIXES = (
-    '"delta": {"content": "',
-    '"delta": {"reasoning_content": "',
-    '"delta": {"reasoning": "',
-    '"delta": {"tool_calls": [',
+# The delta keys a client counts as its first token, and what its reader
+# sees of each (the chat stream writes each delta as json.dumps of a one-key
+# dict after this prefix).
+_SSE_DELTA_CHANNELS = (
+    ('"delta": {"content": "', "answer"),
+    ('"delta": {"reasoning_content": "', "reasoning"),
+    ('"delta": {"reasoning": "', "reasoning"),
+    ('"delta": {"tool_calls": [', "tool_call"),
 )
+
+
+def _sse_delta_channel(chunk: str) -> str | None:
+    """``"answer"``, ``"reasoning"`` or ``"tool_call"`` for an SSE chunk that
+    carries a non-empty delta of that kind; None for the role chunk, a
+    progress or heartbeat chunk and the terminal frame."""
+
+    for prefix, channel in _SSE_DELTA_CHANNELS:
+        at = chunk.find(prefix)
+        if at >= 0:
+            empty = chunk[at + len(prefix) : at + len(prefix) + 1] in {'"', "]"}
+            return None if empty else channel
+    return None
 
 
 def _sse_chunk_carries_visible_delta(chunk: str) -> bool:
@@ -29326,11 +29351,109 @@ def _sse_chunk_carries_visible_delta(chunk: str) -> bool:
     tool-call delta (not the role chunk, a progress or heartbeat chunk, or
     the terminal frame)."""
 
-    for prefix in _SSE_VISIBLE_DELTA_PREFIXES:
-        at = chunk.find(prefix)
-        if at >= 0:
-            return chunk[at + len(prefix) : at + len(prefix) + 1] not in {'"', "]"}
-    return False
+    return _sse_delta_channel(chunk) is not None
+
+
+class _StreamVisibility:
+    """When a chat stream's reader saw the model think and answer.
+
+    Fed every chunk the stream sends. ``reasoning_s``: from the request's
+    arrival to its last reasoning delta; ``first_visible_s``: to its first
+    answer text or tool call, the end of the wait a user watches the model
+    think through (12 Nov: Pi at xhigh had its first token at a median 0.74 s
+    and its first answer or tool call at a median 5.5 s, 34.6 s at 88K; the
+    request log said only the first). None when the stream sent none.
+    """
+
+    __slots__ = ("origin_s", "last_reasoning_s", "first_visible_s")
+
+    def __init__(self, origin_s: float) -> None:
+        self.origin_s = float(origin_s)
+        self.last_reasoning_s: float | None = None
+        self.first_visible_s: float | None = None
+
+    def saw(self, channel: str | None, sent_s: float) -> None:
+        if channel == "reasoning":
+            self.last_reasoning_s = sent_s
+        elif channel is not None and self.first_visible_s is None:
+            self.first_visible_s = sent_s
+
+    def fields(self, reasoning_tokens: Any) -> dict[str, Any]:
+        def since_arrival(sent_s: float | None) -> float | None:
+            return None if sent_s is None else round(max(0.0, sent_s - self.origin_s), 4)
+
+        return {
+            "reasoning_tokens": (
+                int(reasoning_tokens) if isinstance(reasoning_tokens, int) else None
+            ),
+            "reasoning_s": since_arrival(self.last_reasoning_s),
+            "first_visible_s": since_arrival(self.first_visible_s),
+        }
+
+
+class _StreamRows:
+    """Request-log rows of chat streams that are still sending.
+
+    The generation records a stream's row when the engine's last token is
+    out, before the stream has sent its last deltas: a tool call held until
+    its markup is whole goes out after that, and the stream counts the
+    reasoning tokens then. A registered stream's row is held instead of
+    written until the stream releases it with what it saw, just before its
+    terminal frame (so a client that reads the log after ``[DONE]`` finds
+    the row) or on any other exit. Still one row per attempt; the RAM ring
+    holds the same dict, so the app's record gets the fields too.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rows: dict[str, tuple[dict[str, Any], str | None] | None] = {}
+
+    def open(self, request_id: str) -> None:
+        with self._lock:
+            self._rows[str(request_id)] = None
+
+    def hold(
+        self, row: dict[str, Any], path: str | None
+    ) -> tuple[bool, tuple[dict[str, Any], str | None] | None]:
+        """``(held, superseded)``: whether ``row`` waits for its stream, and
+        an earlier attempt's held row for the caller to write now."""
+
+        request_id = row.get("request_id")
+        if request_id is None:
+            return False, None
+        with self._lock:
+            key = str(request_id)
+            if key not in self._rows:
+                return False, None
+            superseded = self._rows[key]
+            self._rows[key] = (row, path)
+        return True, superseded
+
+    def release(self, request_id: str) -> tuple[dict[str, Any], str | None] | None:
+        with self._lock:
+            return self._rows.pop(str(request_id), None)
+
+
+_STREAM_ROWS = _StreamRows()
+
+
+def _release_stream_row(
+    state: "ServerState", request_id: str, fields: dict[str, Any]
+) -> None:
+    """Write a chat stream's held row with the stream's own fields. A row
+    written already (the generation ended after the stream did) or not yet
+    recorded gets them in the RAM ring only."""
+
+    held = _STREAM_ROWS.release(request_id)
+    fields = _json_safe(fields)
+    if held is None:
+        row = _metric_for_request(state, request_id)
+        if row is not None:
+            row.update(fields)
+        return
+    row, path = held
+    row.update(fields)
+    _append_request_log_line(row, path)
 
 
 def _session_named_by_client(session_source: str | None) -> bool:
@@ -40437,6 +40560,16 @@ def create_app(state: ServerState) -> FastAPI:
                 stream_started_s = time.perf_counter()
                 last_sse_sent_s = stream_started_s
                 first_delta_marked = False
+                # When this stream's reader saw the model think and answer;
+                # its request-log row carries them (_StreamRows).
+                visibility_origin_s = request_observability.get(
+                    "request_received_monotonic_s"
+                )
+                visibility = _StreamVisibility(
+                    visibility_origin_s
+                    if isinstance(visibility_origin_s, (int, float))
+                    else stream_started_s
+                )
                 last_token_s: float | None = None
                 # Enqueue stamp of the token item currently being drained
                 # (generation-thread perf_counter). The census subtracts it
@@ -40449,9 +40582,10 @@ def create_app(state: ServerState) -> FastAPI:
                 def mark_sse_sent(chunk: str) -> str:
                     nonlocal last_sse_sent_s, first_delta_marked
                     last_sse_sent_s = time.perf_counter()
-                    if not first_delta_marked and _sse_chunk_carries_visible_delta(
-                        chunk
-                    ):
+                    channel = _sse_delta_channel(chunk)
+                    if channel is not None:
+                        visibility.saw(channel, last_sse_sent_s)
+                    if not first_delta_marked and channel is not None:
                         # The client's TTFT ends at its first non-empty
                         # content, reasoning or tool-call delta, whichever
                         # path writes it (a tool call held until its markup
@@ -41742,6 +41876,9 @@ def create_app(state: ServerState) -> FastAPI:
                         if not generation_future.done():
                             generation_future.set_result(None)
 
+                # The worker's row waits for this stream (released in the
+                # drain's finally, before the terminal frame).
+                _STREAM_ROWS.open(response_id)
                 Thread(
                     target=run_worker_thread,
                     name=f"mtplx-stream-worker-{response_id[-8:]}",
@@ -42295,10 +42432,16 @@ def create_app(state: ServerState) -> FastAPI:
                 stream_cancelled_by_client = False
                 cancelled_metric_recorded = False
                 stream_error_item: BaseException | None = None
-                for field, text in splitter.start():
-                    if text:
-                        for chunk in stream_content_delta_chunks(field, text):
-                            yield mark_sse_sent(chunk)
+                try:
+                    for field, text in splitter.start():
+                        if text:
+                            for chunk in stream_content_delta_chunks(field, text):
+                                yield mark_sse_sent(chunk)
+                except BaseException:
+                    # Gone before the drain, whose finally would have
+                    # released the row: release it here.
+                    _release_stream_row(state, response_id, visibility.fields(None))
+                    raise
 
                 try:
                     while True:
@@ -43573,6 +43716,17 @@ def create_app(state: ServerState) -> FastAPI:
                     state.dashboard.in_flight.deregister(response_id)
                     _flight(state).sweep(response_id)
                     state.dashboard.progress_events.forget(response_id)
+                    # Every delta but the terminal frame is out: the row
+                    # gets when the reader saw the model think and answer.
+                    _release_stream_row(
+                        state,
+                        response_id,
+                        visibility.fields(
+                            (generated.get("stats") or {}).get("reasoning_tokens")
+                            if generated is not None
+                            else None
+                        ),
+                    )
 
                 if generated is None:
                     yield mark_sse_sent(
