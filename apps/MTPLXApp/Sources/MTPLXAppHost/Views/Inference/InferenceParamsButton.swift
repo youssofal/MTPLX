@@ -26,9 +26,14 @@ struct InferenceParamsButton: View {
                 .foregroundStyle(Brand.typeHi)
         }
         .buttonStyle(PremiumPuckStyle())
-        // "Quick settings": the gear beside it opens Settings, and two
-        // controls with one name sent people to the wrong one.
-        .help(performanceLock ? tr("Quick settings · Performance mode on") : tr("Quick settings"))
-        .accessibilityLabel(tr("Quick settings"))
+        // Named for what it holds: the gear beside it opens Settings,
+        // and two controls both called "Settings" sent people to the
+        // wrong one.
+        .help(
+            (performanceLock ? tr("Model controls · Performance mode on") : tr("Model controls"))
+                + "\n" + tr("Sampling, reasoning, speed and context for the loaded model.")
+        )
+        .accessibilityLabel(tr("Model controls"))
+        .accessibilityHint(tr("Sampling, reasoning, speed and context for the loaded model."))
     }
 }

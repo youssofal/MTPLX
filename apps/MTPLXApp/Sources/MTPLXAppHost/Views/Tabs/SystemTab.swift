@@ -49,7 +49,10 @@ struct SystemTab: View {
 
         Card(tr("Hardware")) {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 24) {
+                // Top-aligned so every tile's label sits on one line; the
+                // chip tile's extra caption used to push its label above
+                // the others.
+                HStack(alignment: .top, spacing: 24) {
                     hardwareTiles(
                         chip: chip,
                         model: model,
@@ -151,48 +154,26 @@ struct SystemTab: View {
                 let used = active + cache
                 let headroom = max(0, Double(total) - used)
                 let hasAttribution = weights > 0
-                VStack(alignment: .leading, spacing: 14) {
-                    if hasAttribution {
-                        StackedBar(
-                            segments: [
-                                StackedBarSegment(label: tr("Model"), value: min(weights, active), tint: Brand.accent),
-                                StackedBarSegment(label: tr("Sessions"), value: bank, tint: Brand.coolChrome),
-                                StackedBarSegment(label: tr("Working"), value: working, tint: Brand.warning.opacity(0.75)),
-                                StackedBarSegment(label: tr("Reusable"), value: cache, tint: Brand.textHighlight.opacity(0.5)),
-                                StackedBarSegment(label: tr("Headroom"), value: headroom, tint: Brand.textHighlight.opacity(0.35)),
-                            ],
-                            total: Double(total),
-                            height: 22
-                        )
-                        HStack(spacing: 14) {
-                            memoryTag(color: Brand.accent, label: tr("Model"), value: Format.gigabytes(Int(min(weights, active))))
-                            memoryTag(color: Brand.coolChrome, label: tr("Sessions"), value: Format.gigabytes(Int(bank)))
-                            memoryTag(color: Brand.warning.opacity(0.75), label: tr("Working"), value: Format.gigabytes(Int(working)))
-                            memoryTag(color: Brand.textHighlight.opacity(0.6), label: tr("Reusable"), value: Format.gigabytes(Int(cache)))
-                            if peak > 0 {
-                                memoryTag(color: Brand.danger, label: tr("Peak"), value: Format.gigabytes(Int(peak)))
-                            }
-                        }
-                    } else {
-                        StackedBar(
-                            segments: [
-                                StackedBarSegment(label: tr("Active"), value: active, tint: Brand.accent),
-                                StackedBarSegment(label: tr("Cache"), value: cache, tint: Brand.coolChrome),
-                                StackedBarSegment(label: tr("Headroom"), value: headroom, tint: Brand.textHighlight.opacity(0.35)),
-                            ],
-                            total: Double(total),
-                            height: 22
-                        )
-                        HStack(spacing: 18) {
-                            memoryTag(color: Brand.accent, label: tr("Active"), value: Format.gigabytes(Int(active)))
-                            memoryTag(color: Brand.coolChrome, label: tr("Cache"), value: Format.gigabytes(Int(cache)))
-                            memoryTag(color: Brand.textHighlight.opacity(0.7), label: tr("Headroom"), value: Format.gigabytes(Int(headroom)))
-                            if peak > 0 {
-                                memoryTag(color: Brand.warning, label: tr("Peak"), value: Format.gigabytes(Int(peak)))
-                            }
-                        }
-                    }
-                }
+                // One legend: each part with its size (the bar shows the
+                // share); it used to repeat every part twice, once as a
+                // percent and once in GB.
+                StackedBar(
+                    segments: (hasAttribution
+                        ? [
+                            memorySegment(tr("Model"), min(weights, active), Brand.accent),
+                            memorySegment(tr("Sessions"), bank, Brand.coolChrome),
+                            memorySegment(tr("Working"), working, Brand.warning.opacity(0.75)),
+                            memorySegment(tr("Reusable"), cache, Brand.textHighlight.opacity(0.5)),
+                        ]
+                        : [
+                            memorySegment(tr("Active"), active, Brand.accent),
+                            memorySegment(tr("Cache"), cache, Brand.coolChrome),
+                        ])
+                        + [memorySegment(tr("Headroom"), headroom, Brand.textHighlight.opacity(0.35))],
+                    total: Double(total),
+                    height: 22,
+                    legendExtras: peakLegend(peak)
+                )
             } else if let mem, !mem.ok {
                 Text(mem.error ?? tr("Memory snapshot unavailable."))
                     .font(.callout)
@@ -231,16 +212,16 @@ struct SystemTab: View {
             : (level >= 2 ? Brand.warning : Brand.success)
         let segments: [StackedBarSegment] = (hasAttribution
             ? [
-                StackedBarSegment(label: tr("Model"), value: weights, tint: Brand.accent),
-                StackedBarSegment(label: tr("Sessions"), value: bank, tint: Brand.coolChrome),
-                StackedBarSegment(label: tr("Working"), value: working, tint: Brand.warning.opacity(0.75)),
+                memorySegment(tr("Model"), weights, Brand.accent),
+                memorySegment(tr("Sessions"), bank, Brand.coolChrome),
+                memorySegment(tr("Working"), working, Brand.warning.opacity(0.75)),
             ]
-            : [StackedBarSegment(label: tr("Active"), value: active, tint: Brand.accent)])
-            + [StackedBarSegment(label: tr("Reusable"), value: pool, tint: Brand.textHighlight.opacity(0.5))]
+            : [memorySegment(tr("Active"), active, Brand.accent)])
+            + [memorySegment(tr("Reusable"), pool, Brand.textHighlight.opacity(0.5))]
             + (showsOutside
-                ? [StackedBarSegment(label: tr("Host memory"), value: outside, tint: Brand.danger.opacity(0.6))]
+                ? [memorySegment(tr("Host memory"), outside, Brand.danger.opacity(0.6))]
                 : [])
-            + [StackedBarSegment(label: tr("Room"), value: room, tint: Brand.textHighlight.opacity(0.35))]
+            + [memorySegment(tr("Room"), room, Brand.textHighlight.opacity(0.35))]
 
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -274,40 +255,26 @@ struct SystemTab: View {
             StackedBar(
                 segments: segments,
                 total: Double(max(engine.limitBytes, engine.usedBytes)),
-                height: 22
+                height: 22,
+                legendExtras: peakLegend(Double(mem.peakMemoryBytes ?? 0))
             )
-            HStack(spacing: 14) {
-                if hasAttribution {
-                    memoryTag(color: Brand.accent, label: tr("Model"), value: Format.gigabytes(Int(weights)))
-                    memoryTag(color: Brand.coolChrome, label: tr("Sessions"), value: Format.gigabytes(Int(bank)))
-                    memoryTag(color: Brand.warning.opacity(0.75), label: tr("Working"), value: Format.gigabytes(Int(working)))
-                } else {
-                    memoryTag(color: Brand.accent, label: tr("Active"), value: Format.gigabytes(Int(active)))
-                }
-                memoryTag(color: Brand.textHighlight.opacity(0.6), label: tr("Reusable"), value: Format.gigabytes(Int(pool)))
-                if showsOutside {
-                    memoryTag(color: Brand.danger.opacity(0.7), label: tr("Host memory"), value: Format.gigabytes(Int(outside)))
-                }
-                if let peak = mem.peakMemoryBytes, peak > 0 {
-                    memoryTag(color: Brand.danger, label: tr("Peak"), value: Format.gigabytes(peak))
-                }
-            }
         }
     }
 
-    private func memoryTag(color: Color, label: String, value: String) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(color)
-                .frame(width: 8, height: 8)
-            Text(label)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(Brand.textHighlight.opacity(0.7))
-            Text(value)
-                .font(.system(.caption, design: .rounded).weight(.semibold))
-                .monospacedDigit()
-                .foregroundStyle(Brand.accent)
-        }
+    /// A bar part labelled with its size in GB (binary, as macOS labels memory).
+    private func memorySegment(_ label: String, _ bytes: Double, _ tint: Color) -> StackedBarSegment {
+        StackedBarSegment(label: label, value: bytes, tint: tint, valueLabel: Format.gigabytes(Int(bytes)))
+    }
+
+    /// The process's peak, named in the legend without a share of the bar.
+    private func peakLegend(_ peakBytes: Double) -> [StackedBarSegment] {
+        guard peakBytes > 0 else { return [] }
+        return [StackedBarSegment(
+            label: tr("Peak"),
+            value: 0,
+            tint: Brand.danger,
+            valueLabel: Format.gigabytes(Int(peakBytes))
+        )]
     }
 
     @ViewBuilder

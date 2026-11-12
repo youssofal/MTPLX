@@ -8,7 +8,7 @@ import MTPLXAppCore
 //
 //   [ WordmarkView(20) ]  [ ● Running ]  [ model name ]
 //                                                       Spacer
-//   [ Refresh ]  [ Settings ]  [ Quick settings ]  [ LaunchButton ]
+//   [ Refresh ]  [ Settings ]  [ Model controls ]  [ LaunchButton ]
 //
 // The previous design had two competing status badges (a "RUNNING"
 // text pill and a separate green "live" dot). The pulse + label are
