@@ -21,9 +21,11 @@ This module follows vLLM's prefill split instead:
 There is deliberately no fallback for the exact selector itself.  Only the
 score producer has a static production specialization plus the eager-equivalent
 MLX fallback; that specialization has two kernels with the same bits, and the
-one that reads each query row once for several key tiles serves once the
-process has proven it equal to the other (``mtplx.kernels.qsa_prefill_probe``,
-``score_reuse_stats``, demotion ``qsa_prefill_score_reuse_check_failed``).  The simd selector that serves ``blocks`` mode on tensor-unit
+one that reads each query row once for several key tiles serves, when asked
+for (``MTPLX_QSA_PREFILL_SCORE_KERNEL=reuse``, until a real-pack window has
+timed it), once the process has proven it equal to the other
+(``mtplx.kernels.qsa_prefill_probe``, ``score_reuse_stats``, demotion
+``qsa_prefill_score_reuse_check_failed``).  The simd selector that serves ``blocks`` mode on tensor-unit
 GPUs is a second exact selector: the model's first eager call of a process
 proves it equal to the general one on its own scores
 (``mtplx.kernels.qsa_indexer_prefill_proof``; nothing in this module
@@ -536,8 +538,10 @@ def qsa_indexer_prefill_scores_mpp(
 # not depend on the fragment row it sits in), the same ReLU and the same
 # h0, h1, h2, h3 sum: the same bits as the tile kernel (class A).  That is
 # proven once per process before it serves (``mtplx.kernels.qsa_prefill_probe``;
-# nothing in this module evaluates); until then, after a failed proof, or with
-# ``MTPLX_QSA_PREFILL_SCORE_KERNEL=tile``, the tile kernel serves.
+# nothing in this module evaluates); until then, after a failed proof, or without
+# ``MTPLX_QSA_PREFILL_SCORE_KERNEL=reuse``, the tile kernel serves.  Opt-in until
+# a real-pack window has timed it at the production score chunks (lead, 12 Nov
+# 2026: nothing unmeasured on the real pack goes on by default).
 _SCORE_REUSE_SIMDGROUPS = 8
 _SCORE_REUSE_KEY_TILES = 16
 _SCORE_REUSE_QUERIES_PER_SIMDGROUP = 16
@@ -764,9 +768,10 @@ _SCORE_REUSE_STATS = {
 
 
 def score_reuse_requested() -> bool:
-    """False only with ``MTPLX_QSA_PREFILL_SCORE_KERNEL=tile`` (the rollback)."""
+    """True only with ``MTPLX_QSA_PREFILL_SCORE_KERNEL=reuse``: unset or ``tile``
+    keeps the tile kernel and skips the proof."""
 
-    return (os.environ.get(_SCORE_KERNEL_ENV) or "").strip().lower() != "tile"
+    return (os.environ.get(_SCORE_KERNEL_ENV) or "").strip().lower() == "reuse"
 
 
 def score_reuse_proven() -> bool | None:

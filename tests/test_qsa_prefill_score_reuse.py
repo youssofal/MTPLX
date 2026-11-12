@@ -7,9 +7,10 @@ staged key tile; the tile kernel reads them for every 32-key tile.  Same MMA
 operands per score in the same order, so every float32 score must be equal,
 at every shape, edge tiles included.  The
 first-use proof (``mtplx.kernels.qsa_prefill_probe``) decides per process, a
-failed proof keeps the tile kernel and is counted, and
-``MTPLX_QSA_PREFILL_SCORE_KERNEL=tile`` rolls it back.  Synthetic inputs, no
-model; the numeric half needs the tensor-unit route.
+failed proof keeps the tile kernel and is counted.  It is asked for with
+``MTPLX_QSA_PREFILL_SCORE_KERNEL=reuse`` until a real-pack window has timed it;
+unset or ``tile``, the tile kernel serves and nothing is proven.  Synthetic
+inputs, no model; the numeric half needs the tensor-unit route.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ needs_tensor_units = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _fresh_proof_state(monkeypatch):
-    monkeypatch.delenv(backend._SCORE_KERNEL_ENV, raising=False)
+    monkeypatch.setenv(backend._SCORE_KERNEL_ENV, "reuse")
     monkeypatch.setitem(backend._SCORE_REUSE_STATE, "passed", None)
     for key in list(backend._SCORE_REUSE_STATS):
         monkeypatch.setitem(backend._SCORE_REUSE_STATS, key, 0)
@@ -130,12 +131,30 @@ def test_a_dispatch_failure_is_a_failed_proof(monkeypatch):
     assert demotions.counts()["qsa_prefill_score_reuse_check_failed"] == 1
 
 
-def test_the_rollback_keeps_the_tile_kernel_and_skips_the_proof(monkeypatch):
-    monkeypatch.setenv(backend._SCORE_KERNEL_ENV, "tile")
+@pytest.mark.parametrize("value", [None, "", "tile", "TILE", "1", "on"])
+def test_unless_asked_for_the_tile_kernel_serves_and_nothing_is_proven(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv(backend._SCORE_KERNEL_ENV, raising=False)
+    else:
+        monkeypatch.setenv(backend._SCORE_KERNEL_ENV, value)
     assert backend.score_reuse_requested() is False
     assert qsa_prefill_probe.qsa_prefill_score_reuse_proof() is False
     assert backend.score_reuse_proven() is None
     assert backend._SCORE_REUSE_STATS["reuse_checks"] == 0
+    seen = []
+    monkeypatch.setattr(backend, "qsa_indexer_prefill_scores_mpp", lambda q, p: seen.append("tile") or "tile")
+    monkeypatch.setattr(backend, "qsa_indexer_prefill_scores_mpp_reuse", lambda q, p, **kw: seen.append("reuse"))
+    backend._SCORE_REUSE_STATE["passed"] = True  # even a proven kernel waits to be asked for
+    assert backend._mpp_scores(None, None) == "tile"
+    assert seen == ["tile"]
+    assert backend._SCORE_REUSE_STATS["reuse_calls"] == 0
+    assert backend._SCORE_REUSE_STATS["reuse_unchecked_calls"] == 0
+
+
+@pytest.mark.parametrize("value", ["reuse", " Reuse "])
+def test_asked_for_it_is_requested(monkeypatch, value):
+    monkeypatch.setenv(backend._SCORE_KERNEL_ENV, value)
+    assert backend.score_reuse_requested() is True
 
 
 def test_before_any_proof_the_tile_kernel_serves_and_is_counted(monkeypatch):
