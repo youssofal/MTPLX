@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ failed with exit code %@: %@";
 "%@ handoff from MTPLX." = "%@ handoff from MTPLX.";
 "%@ hit" = "%@ hit";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model.";
 "%@ is ready" = "%@ is ready";
 "%@ is ready." = "%@ is ready.";
 "%@ model ready from this folder." = "%@ model ready from this folder.";

@@ -784,6 +784,13 @@ public final class MTPLXBackendStore: ObservableObject {
             return
         }
         guard shouldRestart else { return }
+        if let message = modelDriveNotConnectedMessage(for: next) {
+            // The running daemon keeps the previous model; nothing is
+            // downloaded again onto this Mac.
+            configurationChangeFailure = message
+            await supervisor.logs.append("restart skipped: \(message)", stream: .system)
+            return
+        }
         if promptForModelDownloadIfNeeded(
             configuration: next,
             target: target,
@@ -1180,6 +1187,12 @@ public final class MTPLXBackendStore: ObservableObject {
             next.lastLaunchTarget = target.rawValue
             configuration = next
             try? persistConfiguration(next)
+        }
+        if let message = modelDriveNotConnectedMessage(for: configuration) {
+            daemonState = .degraded(message)
+            startupPhase = .failed(message)
+            await supervisor.logs.append("launch blocked: \(message)", stream: .system)
+            return
         }
         if promptForModelDownloadIfNeeded(
             configuration: configuration,
@@ -3801,6 +3814,29 @@ public final class MTPLXBackendStore: ObservableObject {
 
     public func refreshLogs() async {
         logs = await supervisor.logs.snapshot()
+    }
+
+    /// The selected pack lives on a drive that is not plugged in. It is not
+    /// missing: never offer to download it again onto this Mac (the #573
+    /// shape, a picked folder swapped for a download); say which drive to
+    /// plug in. Nil for a repo id, an available path or a plain missing one.
+    func modelDriveNotConnectedMessage(for configuration: MTPLXAppConfiguration) -> String? {
+        let selected = NSString(string: configuration.model).expandingTildeInPath
+        guard selected.hasPrefix("/"),
+              case .notConnected(let volume) = SharedModelFolders.availability(of: selected)
+        else { return nil }
+        let folder = (selected as NSString).lastPathComponent
+        let name = MTPLXModelOption.pickerCatalog(
+            customModels: configuration.customModels,
+            currentModel: configuration.model,
+            modelLibrary: configuration.modelLibrary
+        ).first(where: { $0.matches(configuration.model) })?.displayName
+            ?? folder.replacingOccurrences(of: "--", with: "/")
+        return tr(
+            "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model.",
+            name,
+            (volume as NSString).lastPathComponent
+        )
     }
 
     private func promptForModelDownloadIfNeeded(

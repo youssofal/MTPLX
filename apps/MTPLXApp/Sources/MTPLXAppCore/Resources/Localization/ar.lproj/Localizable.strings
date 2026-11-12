@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ فشل برمز الخروج %@: %@";
 "%@ handoff from MTPLX." = "%@ تسليم من MTPLX.";
 "%@ hit" = "%@ إصابة";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ موجود على محرك الأقراص %@، وهو غير متصل. وصّله وابدأ من جديد، أو اختر نموذجًا آخر.";
 "%@ is ready" = "%@ جاهز";
 "%@ is ready." = "%@ جاهز.";
 "%@ model ready from this folder." = "%@: النموذج جاهز من هذا المجلد.";

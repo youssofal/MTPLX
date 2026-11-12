@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ завершился с кодом ошибки %@: %@";
 "%@ handoff from MTPLX." = "Передача в %@ из MTPLX.";
 "%@ hit" = "попадания: %@";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ находится на диске %@, который не подключён. Подключите его и запустите снова или выберите другую модель.";
 "%@ is ready" = "Модель %@ готова";
 "%@ is ready." = "Модель %@ готова.";
 "%@ model ready from this folder." = "Модель %@ из этой папки готова.";

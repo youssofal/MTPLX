@@ -12,6 +12,7 @@ import os
 import tomllib
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -162,3 +163,80 @@ def test_the_swift_toml_fixture_is_current():
     )
     for case in json.loads(module.render())["cases"]:
         tomllib.loads(case["output"])  # every case the app is held to is valid TOML
+
+
+def _complete_pack(root, repo_id):
+    pack = root / repo_id.replace("/", "--")
+    pack.mkdir(parents=True)
+    (pack / "config.json").write_text("{}\n", encoding="utf-8")
+    (pack / "model.safetensors").write_bytes(b"weights")
+    return pack
+
+
+def test_a_pack_in_a_shared_folder_is_used_not_downloaded_again(tmp_path, monkeypatch):
+    """#573 through the shared setting: `mtplx folders add` names the folder,
+    and `mtplx start` (the "same configuration" path auto-pulls a repo id)
+    resolves the pack there instead of downloading a second copy."""
+
+    from mtplx.commands import public
+    from mtplx.config import apply_user_config
+
+    config = tmp_path / "config.toml"
+    monkeypatch.setenv("MTPLX_CONFIG", str(config))
+    ssd = tmp_path / "ssd"
+    # A complete pack under its repo folder name (a non-MTPLX repo id keeps the
+    # fixture to config.json plus weights).
+    pack = _complete_pack(ssd, "someone/example-pack")
+    assert main(["folders", "add", str(ssd), "--config", str(config)]) == 0
+    # What `mtplx start` gets from the shared file, as every command does.
+    args = SimpleNamespace(command="start", cache_dir=None, model_search_dirs=None, _cli_flags=set())
+    apply_user_config(args, config_path=config)
+    assert args.model_search_dirs == [str(ssd)]
+    pulled = []
+    monkeypatch.setattr("mtplx.hf_loader.pull_model", lambda *a, **k: pulled.append(a))
+    runtime, resolution = public._quickstart_resolve_model(
+        "someone/example-pack",
+        cache_dir=str(tmp_path / "downloads"),
+        **public._model_search_kwargs(args),
+        download=True,
+    )
+    assert runtime == str(pack.resolve()) and resolution["downloaded"] is False
+    assert pulled == []
+
+
+def test_an_unplugged_drive_stops_an_automatic_download(tmp_path, monkeypatch, capsys):
+    """`mtplx start` pulling a model it was told to use earlier (the "same
+    configuration" path) while a model folder's drive is unplugged: it says
+    so and downloads nothing. Only --download (or a yes to the question)
+    fetches a second copy."""
+
+    from mtplx.commands import public
+
+    config = tmp_path / "config.toml"
+    monkeypatch.setenv("MTPLX_CONFIG", str(config))
+    unplugged = f"/Volumes/mtplx-test-unplugged-{uuid.uuid4().hex}/models"
+    config.write_text(f"model_dirs = [{json.dumps(unplugged)}]\n", encoding="utf-8")
+    calls = []
+
+    def fake_resolve(model, *, cache_dir, search_dirs=None, download):
+        calls.append({"download": download, "search_dirs": list(search_dirs or [])})
+        return None, {"model": model, "runtime_model": None, "downloaded": False,
+                      "error": {"error": "model is not available locally", "model": model}}
+
+    monkeypatch.setattr(public, "_quickstart_resolve_model", fake_resolve)
+    # The wizard's auto-pull policy: a repo id picked earlier downloads
+    # without --download.
+    monkeypatch.setattr(
+        public, "_quickstart_choose_model",
+        lambda args, target="terminal": ("someone/example-pack", True),
+    )
+    code = main(["start", "cli", "--model", "someone/example-pack", "--yes", "--prompt", "hi"])
+    out = capsys.readouterr()
+    assert code == 1
+    assert calls and calls[0]["download"] is False, "no automatic pull while the drive is unplugged"
+    assert calls[0]["search_dirs"] == [unplugged]
+    assert "not connected" in (out.out + out.err) and unplugged in (out.out + out.err)
+    # An explicit --download still downloads.
+    calls.clear()
+    main(["start", "cli", "--model", "someone/example-pack", "--yes", "--prompt", "hi", "--download"])
+    assert calls and calls[0]["download"] is True

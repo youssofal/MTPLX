@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ başarısız oldu, çıkış kodu %@: %@";
 "%@ handoff from MTPLX." = "MTPLX'ten %@ devri.";
 "%@ hit" = "%@ isabet";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@, bağlı olmayan %@ sürücüsünde. Sürücüyü takıp yeniden başlatın veya başka bir model seçin.";
 "%@ is ready" = "%@ hazır";
 "%@ is ready." = "%@ hazır.";
 "%@ model ready from this folder." = "%@ modeli bu klasörden hazır.";

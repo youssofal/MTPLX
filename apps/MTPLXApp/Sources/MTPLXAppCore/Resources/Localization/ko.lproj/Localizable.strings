@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@이(가) 종료 코드 %@(으)로 실패했습니다: %@";
 "%@ handoff from MTPLX." = "MTPLX에서 %@(으)로 핸드오프되었습니다.";
 "%@ hit" = "%@ 적중";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@은(는) 연결되지 않은 드라이브 %@에 있습니다. 드라이브를 연결하고 다시 시작하거나 다른 모델을 선택하세요.";
 "%@ is ready" = "%@ 준비 완료";
 "%@ is ready." = "%@ 준비 완료되었습니다.";
 "%@ model ready from this folder." = "이 폴더에서 %@ 모델이 준비되었습니다.";

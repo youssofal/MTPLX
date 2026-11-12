@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ gagal dengan kode keluar %@: %@";
 "%@ handoff from MTPLX." = "Serah terima %@ dari MTPLX.";
 "%@ hit" = "%@ hit";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ ada di drive %@, yang tidak terhubung. Colokkan lalu mulai lagi, atau pilih model lain.";
 "%@ is ready" = "%@ siap";
 "%@ is ready." = "%@ siap.";
 "%@ model ready from this folder." = "Model %@ siap dari folder ini.";

@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ 失败，退出码 %@：%@";
 "%@ handoff from MTPLX." = "来自 MTPLX 的 %@ 交接。";
 "%@ hit" = "%@ 命中";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ 位于未连接的驱动器 %@ 上。请连接后重新启动，或选择其他模型。";
 "%@ is ready" = "%@ 已就绪";
 "%@ is ready." = "%@ 已就绪。";
 "%@ model ready from this folder." = "此文件夹中的 %@ 模型已就绪。";

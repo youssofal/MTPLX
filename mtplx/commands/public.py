@@ -11635,6 +11635,20 @@ def _quickstart_choose_model(
     return model, download
 
 
+def _unplugged_model_folders(
+    cache_dir: str | None, search_dirs: Iterable[str | Path] | None
+) -> list[str]:
+    """Model folders that live on a drive that is not plugged in."""
+
+    from mtplx.model_folders import folders_report
+
+    return [
+        str(row.get("path"))
+        for row in folders_report(cache_dir, search_dirs=search_dirs)
+        if row.get("reason") == "not_connected"
+    ]
+
+
 def _quickstart_resolve_model(
     model: str,
     *,
@@ -11661,7 +11675,6 @@ def _quickstart_resolve_model(
             "download_ref": None,
             "error": resolve_error,
         }
-
     download_ref = _quickstart_download_ref(model)
     try:
         inspection = inspect_model(download_ref).to_dict()
@@ -15556,12 +15569,35 @@ def cmd_quickstart_public(args: Any) -> int:
         )
     _quickstart_line(f"[1/4] Checking model: {model}")
     try:
+        # A pack the user keeps on a drive that is unplugged is not missing:
+        # an automatic pull would put a second copy on this Mac (#573's
+        # shape). Only an explicit --download, or a yes to the question
+        # below, downloads while a model folder is not connected.
+        unplugged = (
+            _unplugged_model_folders(cache_dir, _model_search_kwargs(args).get("search_dirs"))
+            if download and "download" not in (getattr(args, "_cli_flags", None) or set())
+            else []
+        )
         runtime_model, resolution = _quickstart_resolve_model(
             model,
             cache_dir=cache_dir,
             **_model_search_kwargs(args),
-            download=download,
+            download=download and not unplugged,
         )
+        if runtime_model is None and unplugged:
+            resolution = {
+                **resolution,
+                "error": {
+                    "error": "a model folder is on a drive that is not connected",
+                    "model": model,
+                    "not_connected": unplugged,
+                    "detail": (
+                        f"not connected: {', '.join(unplugged)}. Plug the drive in and "
+                        "run the command again; if the model is not on it, add "
+                        f"--download to put a copy in {cache_dir or 'the download folder'}."
+                    ),
+                },
+            }
     except KeyboardInterrupt:
         _quickstart_line("download cancelled")
         return 130
@@ -15601,6 +15637,11 @@ def cmd_quickstart_public(args: Any) -> int:
             except ValueError:
                 download_model = _select_default_model_or_exit().hf_model
                 label = "verified default"
+            for folder in _unplugged_model_folders(cache_dir, _model_search_kwargs(args).get("search_dirs")):
+                _quickstart_line(
+                    f"note: {folder} is on a drive that is not connected; if the model "
+                    "is there, plug the drive in instead of downloading a second copy."
+                )
             answer = (
                 input(
                     f"Model is missing. Download the {label} ({download_model}) now? [Y/n] "

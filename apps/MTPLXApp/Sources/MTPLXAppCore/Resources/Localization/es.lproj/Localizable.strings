@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ falló con el código de salida %@: %@";
 "%@ handoff from MTPLX." = "Traspaso a %@ desde MTPLX.";
 "%@ hit" = "%@ acierto";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ está en la unidad %@, que no está conectada. Conéctala y vuelve a iniciar, o elige otro modelo.";
 "%@ is ready" = "%@ está listo";
 "%@ is ready." = "%@ está listo.";
 "%@ model ready from this folder." = "Modelo %@ listo desde esta carpeta.";
