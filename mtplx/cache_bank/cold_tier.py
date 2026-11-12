@@ -1286,6 +1286,8 @@ class SessionBankColdTier:
                 min_prefix_len=floor,
             )
 
+            from mtplx.vision.splice import is_image_key
+
             def rank_row(
                 row: sqlite3.Row,
             ) -> (
@@ -1329,8 +1331,18 @@ class SessionBankColdTier:
                     # a hybrid restore resumes AT its checkpoint, and a
                     # checkpoint at the prompt's last token (an identical
                     # first turn's prompt-end anchor) leaves no token to read.
+                    # Nor past an image row: a checkpoint inside an image
+                    # would be cut back to the image's start, where this row
+                    # holds no state (the edge's restore stands instead).
                     exact = min(int(matched), len(tokens) - 1)
-                    if exact > candidate_matched and system_prompt_checkpoint_enabled():
+                    if (
+                        exact > candidate_matched
+                        and system_prompt_checkpoint_enabled()
+                        and not any(
+                            is_image_key(token)
+                            for token in tokens[candidate_matched:exact]
+                        )
+                    ):
                         exact_point = exact
                 else:
                     return None
