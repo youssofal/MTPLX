@@ -19,7 +19,8 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
     case hermes      // Hermes Agent launched in Terminal against MTPLX
     case claudeCode  // Claude Code CLI in Terminal; MTPLX-owned --settings
                      // file and per-launch env, the user's setup untouched
-    case codex       // Codex CLI in Terminal; provider from -c overrides
+    case codex       // Codex app as MTPLX's own instance when installed,
+                     // else the Codex CLI in Terminal (-c overrides)
     case benchmark   // AIME 2026 native benchmark overlay. The overlay
                      // starts a benchmark-tuned daemon if none is
                      // reachable, then runs against that daemon.
@@ -57,7 +58,9 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
         case .claudeCode:
             return tr("Use Claude Code in the terminal, powered by MTPLX.")
         case .codex:
-            return tr("Use Codex in the terminal, powered by MTPLX.")
+            // The Codex app as MTPLX's own instance when installed, else the
+            // Codex CLI in Terminal (CodexDesktopIntegration).
+            return tr("Use Codex, powered by MTPLX.")
         case .benchmark:
             return tr("Run AIME 2026.")
         case .other:

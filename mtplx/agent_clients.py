@@ -332,6 +332,325 @@ def open_in_terminal(
     return {"ok": True, "script": str(script), "executable": executable}
 
 
+# Codex desktop app: an isolated MTPLX instance ---------------------------------
+#
+# The Codex desktop app (bundle com.openai.codex, shipped as ChatGPT.app) has
+# its own isolated-launch path: started with `open -n` and the environment
+# variables CODEX_HOME and CODEX_ELECTRON_USER_DATA_PATH plus a matching
+# --user-data-dir, it runs as a separate instance on those folders, beside the
+# user's own instance, and leaves ~/.codex and its normal data folder alone.
+# MTPLX owns both folders (~/.mtplx/clients/codex-desktop/). Proven on
+# 26.1106.51428 on 12 Nov 2026 (receipts/codex-desktop-isolation-0553): both
+# folders honoured, two instances side by side, no sign-in screen with the
+# mtplx provider, the user's folders unchanged. An older build may not know
+# the user-data variable, so it gets the Codex CLI in Terminal instead.
+
+CODEX_DESKTOP_BUNDLE_ID = "com.openai.codex"
+CODEX_DESKTOP_MIN_VERSION: tuple[int, ...] = (26, 1106)
+CODEX_DESKTOP_APP_NAMES: tuple[str, ...] = ("ChatGPT.app", "Codex.app")
+# Top-level keys and the provider table MTPLX writes; everything else in the
+# instance's config.toml (the app adds plugins, MCP servers and a notify hook
+# at start, the user may add more) is kept as it is.
+CODEX_DESKTOP_OWNED_KEYS: tuple[str, ...] = (
+    "model",
+    "model_provider",
+    "web_search",
+    "model_context_window",
+)
+CODEX_DESKTOP_PROVIDER_TABLE = f"model_providers.{CODEX_PROVIDER_ID}"
+CODEX_DESKTOP_CONFIG_HEADER = (
+    "# MTPLX sets model, model_provider, web_search, model_context_window and "
+    "[model_providers.mtplx] on each launch; everything else here is kept."
+)
+
+
+def _version_tuple(text: str | None) -> tuple[int, ...]:
+    parts: list[int] = []
+    for piece in str(text or "").split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+def find_codex_desktop_app(search_dirs: tuple[Path, ...] | None = None) -> dict[str, Any] | None:
+    """The installed Codex desktop app: its path, version and whether MTPLX can
+    open it as an isolated instance (``supported``)."""
+
+    import plistlib
+
+    roots = search_dirs or (Path("/Applications"), Path.home() / "Applications")
+    for root in roots:
+        for name in CODEX_DESKTOP_APP_NAMES:
+            bundle = Path(root) / name
+            try:
+                with (bundle / "Contents" / "Info.plist").open("rb") as handle:
+                    info = plistlib.load(handle)
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                continue
+            if info.get("CFBundleIdentifier") != CODEX_DESKTOP_BUNDLE_ID:
+                continue
+            version = str(info.get("CFBundleShortVersionString") or "")
+            return {
+                "path": str(bundle),
+                "version": version,
+                "supported": _version_tuple(version) >= CODEX_DESKTOP_MIN_VERSION,
+            }
+    return None
+
+
+def codex_desktop_home() -> Path:
+    return clients_dir() / "codex-desktop" / "home"
+
+
+def codex_desktop_user_data() -> Path:
+    return clients_dir() / "codex-desktop" / "user-data"
+
+
+def _toml_value_open_depth(text: str, depth: int, quote: str | None) -> tuple[int, str | None]:
+    """Bracket depth after ``text``, outside strings and comments.
+
+    ``quote`` is the open multi-line string delimiter carried from the line
+    before (``\"\"\"`` or ``'''``), or None.
+    """
+
+    i = 0
+    while i < len(text):
+        if quote is not None:
+            end = text.find(quote, i)
+            if end < 0:
+                return depth, quote
+            i = end + len(quote)
+            quote = None
+            continue
+        ch = text[i]
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            quote = text[i : i + 3]
+            i += 3
+            continue
+        if ch == '"':
+            i += 1
+            while i < len(text) and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "'":
+            end = text.find("'", i + 1)
+            i = len(text) if end < 0 else end + 1
+            continue
+        if ch == "#":
+            break
+        if ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+        i += 1
+    return depth, quote
+
+
+def _codex_config_statements(text: str) -> list[tuple[str | None, str | None, list[str]]]:
+    """Split a config.toml into statements: (table, key, lines).
+
+    A statement is a table header (key None), a key/value that may span lines
+    (a multi-line array, inline table or string), or a comment/blank line
+    (table and key as found, key None). ``table`` is the table the statement
+    belongs to ("" for the top level).
+    """
+
+    statements: list[tuple[str | None, str | None, list[str]]] = []
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    table = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith("["):
+            header = stripped.split("#", 1)[0].strip()
+            header = header[2:-2] if header.startswith("[[") else header[1:-1]
+            table = header.strip()
+            statements.append((table, None, [line]))
+            i += 1
+            continue
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            statements.append((table, None, [line]))
+            i += 1
+            continue
+        key = stripped.split("=", 1)[0].strip().strip('"').strip("'")
+        block = [line]
+        depth, quote = _toml_value_open_depth(stripped.split("=", 1)[1], 0, None)
+        while (depth > 0 or quote is not None) and i + 1 < len(lines):
+            i += 1
+            block.append(lines[i])
+            depth, quote = _toml_value_open_depth(lines[i], depth, quote)
+        statements.append((table, key, block))
+        i += 1
+    return statements
+
+
+def _is_owned_table(table: str | None) -> bool:
+    return table == CODEX_DESKTOP_PROVIDER_TABLE or str(table or "").startswith(
+        CODEX_DESKTOP_PROVIDER_TABLE + "."
+    )
+
+
+def codex_desktop_config_text(
+    existing: str | None,
+    *,
+    base_url: str,
+    model_id: str,
+    context_window: int | None,
+    api_key: str | None,
+) -> str:
+    """The instance's config.toml with MTPLX's keys set and the rest kept.
+
+    MTPLX's top-level keys go first, then every other top-level line as found,
+    then every other table as found, then ``[model_providers.mtplx]``. An
+    open localhost server needs no credential; a server with a key gets it as
+    the provider's bearer token inside this 0600 file, never on a command
+    line.
+    """
+
+    owned = [
+        f"model = {json.dumps(model_id)}",
+        f'model_provider = "{CODEX_PROVIDER_ID}"',
+        f'web_search = "{CODEX_WEB_SEARCH}"',
+    ]
+    if context_window and int(context_window) > 0:
+        owned.append(f"model_context_window = {int(context_window)}")
+    provider = [
+        f"[{CODEX_DESKTOP_PROVIDER_TABLE}]",
+        'name = "MTPLX"',
+        f"base_url = {json.dumps(base_url.rstrip('/') + '/v1')}",
+        'wire_api = "responses"',
+        "requires_openai_auth = false",
+        'http_headers = { "x-mtplx-client" = "codex" }',
+    ]
+    if api_key:
+        provider.append(f"experimental_bearer_token = {json.dumps(api_key)}")
+
+    top: list[str] = []
+    tables: list[str] = []
+    for table, key, block in _codex_config_statements(existing or ""):
+        if table == "":
+            if key in CODEX_DESKTOP_OWNED_KEYS or block == [CODEX_DESKTOP_CONFIG_HEADER]:
+                continue
+            top.extend(block)
+        elif not _is_owned_table(table):
+            tables.extend(block)
+    while top and not top[0].strip():
+        top.pop(0)
+    while top and not top[-1].strip():
+        top.pop()
+    while tables and not tables[-1].strip():
+        tables.pop()
+    out = [CODEX_DESKTOP_CONFIG_HEADER, *owned, *top, ""]
+    if tables:
+        out += tables + [""]
+    out += provider
+    return "\n".join(out) + "\n"
+
+
+def build_codex_desktop_plan(
+    *,
+    app_path: str,
+    base_url: str,
+    model_id: str,
+    context_window: int | None = None,
+    api_key: str | None = None,
+    existing_config: str | None = None,
+    home: str | Path | None = None,
+    user_data: str | Path | None = None,
+) -> dict[str, Any]:
+    """The isolated-instance launch: one ``open -n`` and one config file."""
+
+    home_dir = str(home or codex_desktop_home())
+    data_dir = str(user_data or codex_desktop_user_data())
+    config_path = str(Path(home_dir) / "config.toml")
+    return {
+        "client": "codex",
+        "surface": "desktop",
+        "argv": [
+            "/usr/bin/open",
+            "-n",
+            "--env",
+            f"CODEX_HOME={home_dir}",
+            "--env",
+            f"CODEX_ELECTRON_USER_DATA_PATH={data_dir}",
+            app_path,
+            "--args",
+            f"--user-data-dir={data_dir}",
+        ],
+        "env": {},
+        "unset_env": [],
+        "files": {
+            config_path: codex_desktop_config_text(
+                existing_config,
+                base_url=base_url,
+                model_id=model_id,
+                context_window=context_window,
+                api_key=api_key,
+            )
+        },
+        "folders": [home_dir, data_dir],
+    }
+
+
+def open_codex_desktop(
+    *,
+    base_url: str,
+    model_id: str,
+    context_window: int | None,
+    api_key: str | None,
+    app: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Open the Codex desktop app as MTPLX's own instance. Never ~/.codex."""
+
+    if sys.platform != "darwin":
+        return {"ok": False, "error": "the Codex desktop app needs macOS"}
+    app = app or find_codex_desktop_app()
+    if not app or not app.get("supported"):
+        return {"ok": False, "error": "no supported Codex desktop app", "app": app}
+    config_path = codex_desktop_home() / "config.toml"
+    try:
+        existing = config_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        existing = None
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"ok": False, "error": f"could not read {config_path}: {exc}"}
+    plan = build_codex_desktop_plan(
+        app_path=app["path"],
+        base_url=base_url,
+        model_id=model_id,
+        context_window=context_window,
+        api_key=api_key,
+        existing_config=existing,
+    )
+    for folder in plan["folders"]:
+        Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+    if existing is not None:
+        backup = config_path.with_name("config.toml.mtplx-previous")
+        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(existing)
+    write_plan_files(plan)
+    try:
+        completed = subprocess.run(
+            plan["argv"], capture_output=True, text=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc), "plan": plan}
+    if completed.returncode != 0:
+        return {
+            "ok": False,
+            "error": (completed.stderr or "").strip() or f"open exited {completed.returncode}",
+            "plan": plan,
+        }
+    return {"ok": True, "plan": plan, "app": app}
+
+
 # The fixture the app's Swift twin is compared against ------------------------
 
 FIXTURE_CASES: tuple[dict[str, Any], ...] = (
@@ -342,15 +661,55 @@ FIXTURE_CASES: tuple[dict[str, Any], ...] = (
 FIXTURE_SETTINGS_PATH = "<settings>"
 
 
+# Configs the Codex desktop merge must handle: none yet, the file the app
+# wrote on its first start in the 12 Nov test (provider block kept, plugins
+# and an MCP server added), a user's own provider and settings, multi-line
+# values with brackets and quotes, and an old provider written as subtables.
+FIXTURE_CODEX_DESKTOP_CONFIGS: tuple[str | None, ...] = (
+    None,
+    'model = "mtplx-mock-model"\nmodel_provider = "mtplx"\nweb_search = "disabled"\n'
+    "model_context_window = 65536\n\n"
+    'notify = ["/x/SkyComputerUseClient", "turn-ended"]\n\n'
+    '[model_providers.mtplx]\nname = "MTPLX"\nbase_url = "http://127.0.0.1:51738/v1"\n'
+    'wire_api = "responses"\nenv_key = "MTPLX_API_KEY"\nrequires_openai_auth = false\n'
+    'http_headers = { "x-mtplx-client" = "codex" }\n\n'
+    '[plugins."browser@openai-bundled"]\nenabled = true\n\n'
+    '[mcp_servers.node_repl]\nargs = []\ncommand = "/Applications/ChatGPT.app/node_repl"\n\n'
+    '[mcp_servers.node_repl.env]\nCODEX_HOME = "/x/home"\n',
+    '# my settings\nmodel_reasoning_effort = "high"\nmodel = "gpt-old"\n\n'
+    '[model_providers.other]\nname = "Other"\nbase_url = "https://example.invalid/v1"\n',
+    'approval_policy = "never"\nnotify = [\n  "a[1]",\n  ["nested", "]"],\n  """x\n[not.a.table]\n"""\n]\n'
+    '[tui]\nnotifications = true\n',
+    'model_provider = "mtplx"\n[model_providers.mtplx]\nname = "Old"\n\n'
+    '[model_providers.mtplx.http_headers]\nX-Old = "1"\n\n[history]\npersistence = "none"\n',
+)
+
+
 def app_parity_fixture() -> dict[str, Any]:
     rows = []
     for case in FIXTURE_CASES:
         for client in AGENT_CLIENTS:
             plan = build_plan(client, settings_path=FIXTURE_SETTINGS_PATH, **case)
             rows.append({"inputs": {"client": client, **case}, "plan": plan})
+    desktop_rows = []
+    for existing in FIXTURE_CODEX_DESKTOP_CONFIGS:
+        for case in FIXTURE_CASES:
+            plan = build_codex_desktop_plan(
+                app_path="/Applications/ChatGPT.app",
+                existing_config=existing,
+                home="<home>",
+                user_data="<user-data>",
+                **case,
+            )
+            desktop_rows.append(
+                {"inputs": {**case, "existing_config": existing}, "plan": plan}
+            )
     return {
-        "version": 1,
+        "version": 2,
         "generated_by": "scripts/write_agent_client_plans.py",
         "local_api_key": LOCAL_API_KEY,
+        "codex_desktop_bundle_id": CODEX_DESKTOP_BUNDLE_ID,
+        "codex_desktop_min_version": list(CODEX_DESKTOP_MIN_VERSION),
         "rows": rows,
+        "codex_desktop_rows": desktop_rows,
     }

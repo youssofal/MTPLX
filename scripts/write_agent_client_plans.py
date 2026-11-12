@@ -2,9 +2,10 @@
 """Write the Claude Code and Codex launch plans the app's Swift test reads.
 
 The plans come from mtplx/agent_clients.py, which `mtplx start
-claude-code|codex` and `mtplx connect` use. The Swift test
-AgentClientPlanParityTests builds the app's plan for the same inputs and
-compares. tests/test_agent_clients.py fails when this file is stale, so after
+claude-code|codex` and `mtplx connect` use: the Terminal plans for both
+clients and the Codex desktop app's isolated-instance plan, config merge
+included. The Swift test AgentCLIIntegrationTests builds the app's plan for
+the same inputs and compares. tests/test_agent_clients.py fails when this file is stale, so after
 changing the plan run:
 
     python scripts/write_agent_client_plans.py

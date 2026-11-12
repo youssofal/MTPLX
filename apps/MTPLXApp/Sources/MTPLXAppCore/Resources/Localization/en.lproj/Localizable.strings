@@ -358,6 +358,7 @@
 "Close chat (Esc)" = "Close chat (Esc)";
 "CODE" = "CODE";
 "Codex" = "Codex";
+"Codex opened in Terminal" = "Codex opened in Terminal";
 "Collapse %@" = "Collapse %@";
 "Command" = "Command";
 "Completed requests will appear here as the daemon serves traffic." = "Completed requests will appear here as the daemon serves traffic.";
@@ -832,6 +833,7 @@
 "mtplx command ready." = "mtplx command ready.";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX.";
 "MTPLX could not open Terminal for %@: %@" = "MTPLX could not open Terminal for %@: %@";
+"MTPLX could not open the Codex app: %@" = "MTPLX could not open the Codex app: %@";
 "MTPLX couldn't start: %@" = "MTPLX couldn't start: %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts.";
 "MTPLX degraded" = "MTPLX degraded";
@@ -1497,6 +1499,7 @@
 "Update failed" = "Update failed";
 "Update MTPLX to use Discover." = "Update MTPLX to use Discover.";
 "Update Runtime" = "Update Runtime";
+"Update the Codex app to %@ or later to use it with MTPLX." = "Update the Codex app to %@ or later to use it with MTPLX.";
 "Updated the mtplx command to %@ (was %@). Open a new terminal to use it." = "Updated the mtplx command to %@ (was %@). Open a new terminal to use it.";
 "UPDATES" = "UPDATES";
 "Updating your Homebrew CLI (%@ → %@)" = "Updating your Homebrew CLI (%@ → %@)";
@@ -1508,7 +1511,7 @@
 "Use a different model from Hugging Face" = "Use a different model from Hugging Face";
 "Use a local model folder" = "Use a local model folder";
 "Use Claude Code in the terminal, powered by MTPLX." = "Use Claude Code in the terminal, powered by MTPLX.";
-"Use Codex in the terminal, powered by MTPLX." = "Use Codex in the terminal, powered by MTPLX.";
+"Use Codex, powered by MTPLX." = "Use Codex, powered by MTPLX.";
 "Use Folder" = "Use Folder";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools.";
 "Use OpenCode Desktop, powered by MTPLX." = "Use OpenCode Desktop, powered by MTPLX.";

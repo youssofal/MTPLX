@@ -15619,6 +15619,67 @@ def cmd_metrics_public(args: Any) -> int:
     return 0 if row.get("ok") else 1
 
 
+def _connect_codex_desktop(
+    args: Any,
+    *,
+    server_url: str,
+    model_id: str,
+    context_window: int | None,
+    live: dict[str, Any],
+) -> int:
+    """``mtplx connect codex --desktop``: the Codex desktop app, MTPLX's instance."""
+
+    from mtplx import agent_clients
+
+    app = agent_clients.find_codex_desktop_app()
+    payload: dict[str, Any] = {
+        "integration": "codex",
+        "surface": "desktop",
+        "base_url": server_url,
+        "model_id": model_id,
+        "context_window": context_window,
+        "live_server": live or None,
+        "app": app,
+        "codex_home": str(agent_clients.codex_desktop_home()),
+        "user_data": str(agent_clients.codex_desktop_user_data()),
+        "edits_user_config": False,
+    }
+    if not app or not app.get("supported"):
+        minimum = ".".join(str(part) for part in agent_clients.CODEX_DESKTOP_MIN_VERSION)
+        payload["error"] = (
+            f"the Codex desktop app {app['version']} is older than {minimum}, which "
+            "MTPLX can open as its own instance; update it, or use `mtplx connect codex`"
+            if app
+            else "the Codex desktop app is not installed; `mtplx connect codex` "
+            "prints the Codex CLI setup"
+        )
+        if getattr(args, "json", False):
+            _print(payload)
+        else:
+            print(f"mtplx connect codex --desktop: {payload['error']}", file=sys.stderr)
+        return 1
+    result = agent_clients.open_codex_desktop(
+        base_url=server_url,
+        model_id=model_id,
+        context_window=context_window,
+        api_key=os.environ.get(args.api_key_env) or None,
+        app=app,
+    )
+    payload["opened"] = bool(result.get("ok"))
+    if not result.get("ok"):
+        payload["error"] = result.get("error")
+    if getattr(args, "json", False):
+        _print(payload)
+    elif result.get("ok"):
+        print(f"Opened the Codex desktop app as MTPLX's own instance ({app['version']}).")
+        print(f"  model {model_id} at {server_url}/v1")
+        print(f"  its folders: {payload['codex_home']} and {payload['user_data']}")
+        print("  Your own Codex app, ~/.codex and its history are not touched.")
+    else:
+        print(f"mtplx connect codex --desktop: {result.get('error')}", file=sys.stderr)
+    return 0 if result.get("ok") else 1
+
+
 def cmd_integrate_public(args: Any) -> int:
     action = args.integration
     server_url = f"http://{args.host}:{args.port}"
@@ -15683,6 +15744,14 @@ def cmd_integrate_public(args: Any) -> int:
             if "context-window" in cli_flags
             else live.get("context_window")
         )
+        if action == "codex" and getattr(args, "desktop", False):
+            return _connect_codex_desktop(
+                args,
+                server_url=server_url,
+                model_id=model_id,
+                context_window=context_window,
+                live=live,
+            )
         # The credential is the server's key from the named variable, else
         # MTPLX's local placeholder: Claude Code must always carry a gateway
         # credential or it sends the user's claude.ai login to this server.

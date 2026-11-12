@@ -358,6 +358,7 @@
 "Close chat (Esc)" = "チャットを閉じる（Esc）";
 "CODE" = "コード";
 "Codex" = "Codex";
+"Codex opened in Terminal" = "Codexをターミナルで開きました";
 "Collapse %@" = "%@を折りたたむ";
 "Command" = "コマンド";
 "Completed requests will appear here as the daemon serves traffic." = "デーモンがトラフィックを処理すると、完了したリクエストがここに表示されます。";
@@ -832,6 +833,7 @@
 "mtplx command ready." = "mtplxコマンドの準備ができました。";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "MTPLXコマンドラインランタイムが見つかりませんでした。Homebrewでインストールしてください: %@。その後MTPLXを再起動してください。";
 "MTPLX could not open Terminal for %@: %@" = "MTPLXは%@のためにターミナルを開けませんでした: %@";
+"MTPLX could not open the Codex app: %@" = "MTPLXはCodexアプリを開けませんでした: %@";
 "MTPLX couldn't start: %@" = "MTPLXを開始できませんでした: %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLXが繰り返しクラッシュしました。自動復旧は%lld回の試行後に停止しました。";
 "MTPLX degraded" = "MTPLX機能低下";
@@ -1497,6 +1499,7 @@
 "Update failed" = "アップデートに失敗しました";
 "Update MTPLX to use Discover." = "Discoverを使用するにはMTPLXをアップデートしてください。";
 "Update Runtime" = "ランタイムをアップデート";
+"Update the Codex app to %@ or later to use it with MTPLX." = "MTPLXで使うには、Codexアプリを%@以降に更新してください。";
 "Updated the mtplx command to %@ (was %@). Open a new terminal to use it." = "mtplxコマンドを%@に更新しました（旧: %@）。使用するには新しいターミナルを開いてください。";
 "UPDATES" = "アップデート";
 "Updating your Homebrew CLI (%@ → %@)" = "Homebrew CLIをアップデート中（%@ → %@）";
@@ -1508,7 +1511,7 @@
 "Use a different model from Hugging Face" = "Hugging Faceから別のモデルを使用";
 "Use a local model folder" = "ローカルモデルフォルダを使用";
 "Use Claude Code in the terminal, powered by MTPLX." = "MTPLX搭載のClaude Codeをターミナルで使用。";
-"Use Codex in the terminal, powered by MTPLX." = "MTPLX搭載のCodexをターミナルで使用。";
+"Use Codex, powered by MTPLX." = "MTPLX搭載のCodexを使用。";
 "Use Folder" = "フォルダを使用";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX搭載のHermes Desktopを使用 — ターミナル、ファイル、Web、ブラウザ、メッセージングツール。";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX搭載のOpenCode Desktopを使用。";

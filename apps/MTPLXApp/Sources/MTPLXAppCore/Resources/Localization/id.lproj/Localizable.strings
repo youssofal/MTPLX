@@ -358,6 +358,7 @@
 "Close chat (Esc)" = "Tutup obrolan (Esc)";
 "CODE" = "KODE";
 "Codex" = "Codex";
+"Codex opened in Terminal" = "Codex dibuka di Terminal";
 "Collapse %@" = "Ciutkan %@";
 "Command" = "Perintah";
 "Completed requests will appear here as the daemon serves traffic." = "Permintaan yang selesai akan muncul di sini saat daemon melayani lalu lintas.";
@@ -832,6 +833,7 @@
 "mtplx command ready." = "Perintah mtplx siap.";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "Runtime baris perintah MTPLX tidak ditemukan. Pasang dengan Homebrew: %@. Lalu luncurkan ulang MTPLX.";
 "MTPLX could not open Terminal for %@: %@" = "MTPLX tidak dapat membuka Terminal untuk %@: %@";
+"MTPLX could not open the Codex app: %@" = "MTPLX tidak dapat membuka aplikasi Codex: %@";
 "MTPLX couldn't start: %@" = "MTPLX tidak dapat dimulai: %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX mengalami crash berulang kali; pemulihan otomatis berhenti setelah %lld percobaan.";
 "MTPLX degraded" = "MTPLX terdegradasi";
@@ -1497,6 +1499,7 @@
 "Update failed" = "Pembaruan gagal";
 "Update MTPLX to use Discover." = "Perbarui MTPLX untuk menggunakan Discover.";
 "Update Runtime" = "Perbarui Runtime";
+"Update the Codex app to %@ or later to use it with MTPLX." = "Perbarui aplikasi Codex ke %@ atau yang lebih baru untuk menggunakannya dengan MTPLX.";
 "Updated the mtplx command to %@ (was %@). Open a new terminal to use it." = "Memperbarui perintah mtplx ke %@ (sebelumnya %@). Buka terminal baru untuk menggunakannya.";
 "UPDATES" = "PEMBARUAN";
 "Updating your Homebrew CLI (%@ → %@)" = "Memperbarui CLI Homebrew Anda (%@ → %@)";
@@ -1508,7 +1511,7 @@
 "Use a different model from Hugging Face" = "Gunakan model berbeda dari Hugging Face";
 "Use a local model folder" = "Gunakan folder model lokal";
 "Use Claude Code in the terminal, powered by MTPLX." = "Gunakan Claude Code di terminal, didukung oleh MTPLX.";
-"Use Codex in the terminal, powered by MTPLX." = "Gunakan Codex di terminal, didukung oleh MTPLX.";
+"Use Codex, powered by MTPLX." = "Gunakan Codex, didukung oleh MTPLX.";
 "Use Folder" = "Gunakan Folder";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Gunakan Hermes Desktop, didukung oleh MTPLX — alat terminal, file, web, browser, dan perpesanan.";
 "Use OpenCode Desktop, powered by MTPLX." = "Gunakan OpenCode Desktop, didukung oleh MTPLX.";

@@ -47,13 +47,46 @@ final class AgentCLIIntegrationTests: XCTestCase {
             let plan: Plan
         }
 
+        struct DesktopInputs: Decodable {
+            let baseURL: String
+            let modelID: String
+            let contextWindow: Int?
+            let apiKey: String?
+            let existingConfig: String?
+
+            enum CodingKeys: String, CodingKey {
+                case baseURL = "base_url"
+                case modelID = "model_id"
+                case contextWindow = "context_window"
+                case apiKey = "api_key"
+                case existingConfig = "existing_config"
+            }
+        }
+
+        struct DesktopPlan: Decodable {
+            let argv: [String]
+            let files: [String: String]
+            let folders: [String]
+        }
+
+        struct DesktopRow: Decodable {
+            let inputs: DesktopInputs
+            let plan: DesktopPlan
+        }
+
         let version: Int
         let localAPIKey: String
+        let codexDesktopBundleID: String
+        let codexDesktopMinVersion: [Int]
         let rows: [Row]
+        let codexDesktopRows: [DesktopRow]
 
         enum CodingKeys: String, CodingKey {
             case version, rows
             case localAPIKey = "local_api_key"
+            case codexDesktopBundleID = "codex_desktop_bundle_id"
+            case codexDesktopMinVersion = "codex_desktop_min_version"
+            case codexDesktopRows = "codex_desktop_rows"
         }
     }
 
@@ -65,9 +98,96 @@ final class AgentCLIIntegrationTests: XCTestCase {
         return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
     }
 
+    /// The Codex desktop instance: the same `open -n` line and the same
+    /// merged config.toml bytes as `mtplx connect codex --desktop`, for the
+    /// file the app wrote in the 12 Nov test, a user's own settings, tricky
+    /// multi-line values and an old provider written as subtables.
+    func testCodexDesktopPlanMatchesTheCLIByteForByte() throws {
+        let fixture = try loadFixture()
+        XCTAssertEqual(fixture.codexDesktopBundleID, CodexDesktopIntegration.bundleIdentifier)
+        XCTAssertEqual(fixture.codexDesktopMinVersion, CodexDesktopIntegration.minimumVersion)
+        XCTAssertGreaterThanOrEqual(fixture.codexDesktopRows.count, 15)
+        for (index, row) in fixture.codexDesktopRows.enumerated() {
+            let plan = CodexDesktopIntegration.plan(
+                appPath: "/Applications/ChatGPT.app",
+                baseURL: row.inputs.baseURL,
+                modelID: row.inputs.modelID,
+                contextWindow: row.inputs.contextWindow,
+                apiKey: row.inputs.apiKey,
+                existingConfig: row.inputs.existingConfig,
+                home: "<home>",
+                userData: "<user-data>"
+            )
+            XCTAssertEqual(plan.argv, row.plan.argv, "row \(index)")
+            XCTAssertEqual(plan.folders, row.plan.folders, "row \(index)")
+            XCTAssertEqual(plan.files, row.plan.files, "config bytes for row \(index)")
+            // A second launch on the file the first one wrote changes nothing.
+            let written = try XCTUnwrap(plan.files["<home>/config.toml"])
+            XCTAssertEqual(
+                CodexDesktopIntegration.configText(
+                    existing: written,
+                    baseURL: row.inputs.baseURL,
+                    modelID: row.inputs.modelID,
+                    contextWindow: row.inputs.contextWindow,
+                    apiKey: row.inputs.apiKey
+                ),
+                written,
+                "row \(index) is not stable across launches"
+            )
+            if let key = row.inputs.apiKey {
+                XCTAssertFalse(plan.argv.contains { $0.contains(key) }, "row \(index): key on argv")
+            }
+        }
+    }
+
+    func testCodexDesktopIsFoundByBundleIDAndFencedToTheProvenVersion() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-codex-app-\(UUID().uuidString.lowercased())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        func fakeApp(_ folder: String, _ name: String, _ bundleID: String, _ version: String) throws -> URL {
+            let directory = root.appendingPathComponent(folder, isDirectory: true)
+            let contents = directory.appendingPathComponent("\(name)/Contents", isDirectory: true)
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(
+                fromPropertyList: ["CFBundleIdentifier": bundleID, "CFBundleShortVersionString": version],
+                format: .xml,
+                options: 0
+            )
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+            return directory
+        }
+        let chat = try fakeApp("a", "ChatGPT.app", "com.openai.chat", "1.0")
+        XCTAssertNil(CodexDesktopIntegration.findApp(searchDirectories: [chat]))
+        let proven = try fakeApp("b", "Codex.app", CodexDesktopIntegration.bundleIdentifier, "26.1106.51428")
+        XCTAssertEqual(
+            CodexDesktopIntegration.findApp(searchDirectories: [chat, proven]),
+            CodexDesktopApp(
+                path: proven.appendingPathComponent("Codex.app").path,
+                version: "26.1106.51428",
+                supported: true
+            )
+        )
+        let old = try fakeApp("c", "ChatGPT.app", CodexDesktopIntegration.bundleIdentifier, "26.1005.1")
+        XCTAssertEqual(CodexDesktopIntegration.findApp(searchDirectories: [old])?.supported, false)
+        XCTAssertTrue(CodexDesktopIntegration.isAtLeast([26, 1106, 51428], [26, 1106]))
+        XCTAssertTrue(CodexDesktopIntegration.isAtLeast([27], [26, 1106]))
+        XCTAssertFalse(CodexDesktopIntegration.isAtLeast([26], [26, 1106]))
+        XCTAssertFalse(CodexDesktopIntegration.isAtLeast([], [26, 1106]))
+    }
+
+    func testCodexDesktopFoldersAreMTPLXsOwnNeverTheUsersCodexHome() {
+        let integration = AgentCLIIntegration(
+            clientsDirectory: URL(fileURLWithPath: "/Users/someone/.mtplx/clients"),
+            handoffDirectory: URL(fileURLWithPath: "/Users/someone/.mtplx/handoffs")
+        )
+        XCTAssertEqual(integration.codexDesktopHome.path, "/Users/someone/.mtplx/clients/codex-desktop/home")
+        XCTAssertEqual(integration.codexDesktopUserData.path, "/Users/someone/.mtplx/clients/codex-desktop/user-data")
+        XCTAssertFalse(integration.codexDesktopHome.pathComponents.contains(".codex"))
+    }
+
     func testPlansMatchTheCLIPlanByteForByte() throws {
         let fixture = try loadFixture()
-        XCTAssertEqual(fixture.version, 1)
+        XCTAssertEqual(fixture.version, 2)
         XCTAssertEqual(fixture.localAPIKey, AgentCLIIntegration.localAPIKey)
         XCTAssertEqual(
             Set(fixture.rows.map(\.inputs.client)),

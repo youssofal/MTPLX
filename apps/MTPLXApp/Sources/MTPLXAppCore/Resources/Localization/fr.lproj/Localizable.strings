@@ -358,6 +358,7 @@
 "Close chat (Esc)" = "Fermer la discussion (Échap)";
 "CODE" = "CODE";
 "Codex" = "Codex";
+"Codex opened in Terminal" = "Codex ouvert dans Terminal";
 "Collapse %@" = "Réduire %@";
 "Command" = "Commande";
 "Completed requests will appear here as the daemon serves traffic." = "Les requêtes terminées apparaîtront ici à mesure que le démon traite le trafic.";
@@ -832,6 +833,7 @@
 "mtplx command ready." = "Commande mtplx prête.";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "Le runtime en ligne de commande MTPLX est introuvable. Installez-le avec Homebrew : %@. Puis relancez MTPLX.";
 "MTPLX could not open Terminal for %@: %@" = "MTPLX n'a pas pu ouvrir Terminal pour %@ : %@";
+"MTPLX could not open the Codex app: %@" = "MTPLX n'a pas pu ouvrir l'app Codex : %@";
 "MTPLX couldn't start: %@" = "Impossible de démarrer MTPLX : %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX a planté à plusieurs reprises ; la récupération automatique s'est arrêtée après %lld tentatives.";
 "MTPLX degraded" = "MTPLX dégradé";
@@ -1497,6 +1499,7 @@
 "Update failed" = "Échec de la mise à jour";
 "Update MTPLX to use Discover." = "Mettez à jour MTPLX pour utiliser Découvrir.";
 "Update Runtime" = "Mettre à jour le runtime";
+"Update the Codex app to %@ or later to use it with MTPLX." = "Mettez à jour l'app Codex vers %@ ou ultérieur pour l'utiliser avec MTPLX.";
 "Updated the mtplx command to %@ (was %@). Open a new terminal to use it." = "Commande mtplx mise à jour vers %@ (auparavant %@). Ouvrez un nouveau terminal pour l'utiliser.";
 "UPDATES" = "MISES À JOUR";
 "Updating your Homebrew CLI (%@ → %@)" = "Mise à jour de votre CLI Homebrew (%@ → %@)";
@@ -1508,7 +1511,7 @@
 "Use a different model from Hugging Face" = "Utiliser un autre modèle de Hugging Face";
 "Use a local model folder" = "Utiliser un dossier de modèle local";
 "Use Claude Code in the terminal, powered by MTPLX." = "Utilisez Claude Code dans le terminal, propulsé par MTPLX.";
-"Use Codex in the terminal, powered by MTPLX." = "Utilisez Codex dans le terminal, propulsé par MTPLX.";
+"Use Codex, powered by MTPLX." = "Utilisez Codex, propulsé par MTPLX.";
 "Use Folder" = "Utiliser le dossier";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Utilisez Hermes Desktop, propulsé par MTPLX — outils de terminal, de fichiers, Web, de navigateur et de messagerie.";
 "Use OpenCode Desktop, powered by MTPLX." = "Utilisez OpenCode Desktop, propulsé par MTPLX.";

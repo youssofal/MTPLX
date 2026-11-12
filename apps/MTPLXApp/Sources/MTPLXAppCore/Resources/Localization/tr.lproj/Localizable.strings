@@ -358,6 +358,7 @@
 "Close chat (Esc)" = "Sohbeti kapat (Esc)";
 "CODE" = "KOD";
 "Codex" = "Codex";
+"Codex opened in Terminal" = "Codex Terminal'de açıldı";
 "Collapse %@" = "%@ bölümünü daralt";
 "Command" = "Komut";
 "Completed requests will appear here as the daemon serves traffic." = "Arka plan servisi trafiği karşıladıkça tamamlanan istekler burada görünür.";
@@ -832,6 +833,7 @@
 "mtplx command ready." = "mtplx komutu hazır.";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "MTPLX komut satırı çalışma ortamı bulunamadı. Homebrew ile kurun: %@. Sonra MTPLX'i yeniden başlatın.";
 "MTPLX could not open Terminal for %@: %@" = "MTPLX, %@ için Terminal'i açamadı: %@";
+"MTPLX could not open the Codex app: %@" = "MTPLX, Codex uygulamasını açamadı: %@";
 "MTPLX couldn't start: %@" = "MTPLX başlatılamadı: %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX art arda çöktü; otomatik kurtarma %lld denemeden sonra durdu.";
 "MTPLX degraded" = "MTPLX düşük performansta";
@@ -1497,6 +1499,7 @@
 "Update failed" = "Güncelleme başarısız";
 "Update MTPLX to use Discover." = "Keşfet bölümünü kullanmak için MTPLX'i güncelleyin.";
 "Update Runtime" = "Çalışma Ortamını Güncelle";
+"Update the Codex app to %@ or later to use it with MTPLX." = "MTPLX ile kullanmak için Codex uygulamasını %@ veya sonrasına güncelleyin.";
 "Updated the mtplx command to %@ (was %@). Open a new terminal to use it." = "mtplx komutu %@ sürümüne güncellendi (önceki %@). Kullanmak için yeni bir terminal açın.";
 "UPDATES" = "GÜNCELLEMELER";
 "Updating your Homebrew CLI (%@ → %@)" = "Homebrew CLI'niz güncelleniyor (%@ → %@)";
@@ -1508,7 +1511,7 @@
 "Use a different model from Hugging Face" = "Hugging Face'ten farklı bir model kullan";
 "Use a local model folder" = "Yerel bir model klasörü kullan";
 "Use Claude Code in the terminal, powered by MTPLX." = "MTPLX destekli Claude Code'u terminalde kullanın.";
-"Use Codex in the terminal, powered by MTPLX." = "MTPLX destekli Codex'i terminalde kullanın.";
+"Use Codex, powered by MTPLX." = "MTPLX destekli Codex'i kullanın.";
 "Use Folder" = "Klasörü kullan";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX destekli Hermes Desktop'ı kullanın: terminal, dosya, web, tarayıcı ve mesajlaşma araçları.";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX destekli OpenCode Desktop'ı kullanın.";

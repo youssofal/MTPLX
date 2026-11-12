@@ -1327,6 +1327,11 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                     "purpose": "Use MTPLX in the Codex CLI through its Responses API provider.",
                 },
                 {
+                    "name": "codex-desktop",
+                    "command": "mtplx connect codex --desktop",
+                    "purpose": "Open the Codex desktop app as MTPLX's own instance; your Codex app and ~/.codex stay as they are.",
+                },
+                {
                     "name": "opencode",
                     "command": "mtplx connect opencode",
                     "purpose": "Use MTPLX in OpenCode with MTPLX-owned reasoning and sampler policy.",
@@ -1348,6 +1353,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             print("   mtplx connect openwebui")
             print("   mtplx connect claude-code")
             print("   mtplx connect codex")
+            print("   mtplx connect codex --desktop")
             print("   mtplx connect opencode")
             print("   mtplx connect swival")
         return 0
@@ -2887,6 +2893,14 @@ def build_parser() -> argparse.ArgumentParser:
     connect_p.add_argument("--smoke", action="store_true")
     connect_p.add_argument("--timeout", type=float, default=5.0)
     connect_p.add_argument("--context-window", type=int, default=262144)
+    connect_p.add_argument(
+        "--desktop",
+        action="store_true",
+        help=(
+            "codex: open the Codex desktop app as MTPLX's own instance "
+            "(its own folders under ~/.mtplx/clients; ~/.codex is not touched)"
+        ),
+    )
     connect_p.add_argument("--json", action="store_true")
     connect_p.set_defaults(func=_cmd_connect)
 

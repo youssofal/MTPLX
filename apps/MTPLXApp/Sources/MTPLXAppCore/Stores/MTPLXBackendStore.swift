@@ -4924,6 +4924,44 @@ public final class MTPLXBackendStore: ObservableObject {
         guard isCurrent() else { return false }
         await beforeClientHandoffLaunch(client.target)
         guard isCurrent() else { return false }
+        // Codex: the desktop app as MTPLX's own instance when a proven build
+        // is installed; the Codex CLI in Terminal otherwise or if it fails.
+        var terminalNotice: ClientHandoffNotice?
+        if client == .codex, let app = CodexDesktopIntegration.findApp() {
+            if app.supported {
+                let desktop = await agentCLIIntegration.launchCodexDesktop(
+                    app: app,
+                    configuration: configuration,
+                    baseURL: baseURL,
+                    apiKey: activeAPIKey,
+                    servedWindow: health?.executionWindow
+                )
+                await supervisor.logs.append(
+                    "Codex desktop handoff \(desktop.action.rawValue): \(desktop.detail); command: \(desktop.command)",
+                    stream: .system
+                )
+                guard isCurrent() else { return false }
+                if desktop.action == .launched {
+                    return true
+                }
+                terminalNotice = ClientHandoffNotice(
+                    target: .codex,
+                    status: tr("Codex opened in Terminal"),
+                    detail: tr("MTPLX could not open the Codex app: %@", desktop.detail),
+                    isWarning: true
+                )
+            } else {
+                terminalNotice = ClientHandoffNotice(
+                    target: .codex,
+                    status: tr("Codex opened in Terminal"),
+                    detail: tr(
+                        "Update the Codex app to %@ or later to use it with MTPLX.",
+                        CodexDesktopIntegration.minimumVersion.map(String.init).joined(separator: ".")
+                    ),
+                    isWarning: false
+                )
+            }
+        }
         let launch = await agentCLIIntegration.launchInTerminal(
             client: client,
             configuration: configuration,
@@ -4939,7 +4977,7 @@ public final class MTPLXBackendStore: ObservableObject {
         if let lease = launch.terminalHandoffLease {
             recordLaunchedAgentCLITerminalHandoffLease(lease, client: client)
         }
-        if let notice = ClientHandoffNotice.agentCLI(result: launch) {
+        if let notice = ClientHandoffNotice.agentCLI(result: launch) ?? terminalNotice {
             clientHandoffNotice = notice
             activeClientHandoffID = handoffID
         }

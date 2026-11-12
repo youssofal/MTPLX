@@ -211,6 +211,120 @@ def test_connect_writes_only_mtplx_files_and_masks_keys(monkeypatch, capsys):
     assert payload["environment"]["MTPLX_API_KEY"] == "<api key>"
 
 
+# --- Codex desktop app: MTPLX's own instance -------------------------------------
+
+
+def _without_owned(data: dict) -> dict:
+    data = dict(data)
+    for key in ac.CODEX_DESKTOP_OWNED_KEYS:
+        data.pop(key, None)
+    providers = dict(data.get("model_providers", {}))
+    providers.pop("mtplx", None)
+    if providers:
+        data["model_providers"] = providers
+    else:
+        data.pop("model_providers", None)
+    return data
+
+
+@pytest.mark.parametrize("existing", ac.FIXTURE_CODEX_DESKTOP_CONFIGS)
+def test_codex_desktop_config_sets_mtplx_and_keeps_every_other_setting(existing):
+    text = ac.codex_desktop_config_text(
+        existing, base_url=BASE, model_id=MODEL, context_window=65536, api_key=None
+    )
+    parsed = tomllib.loads(text)
+    assert parsed["model"] == MODEL and parsed["model_provider"] == "mtplx"
+    assert parsed["web_search"] == "disabled" and parsed["model_context_window"] == 65536
+    provider = parsed["model_providers"]["mtplx"]
+    assert provider["base_url"] == BASE + "/v1" and provider["wire_api"] == "responses"
+    assert provider["requires_openai_auth"] is False
+    assert "experimental_bearer_token" not in provider and "env_key" not in provider
+    # The app's plugins and MCP servers, the user's own provider and settings:
+    # every value outside MTPLX's keys survives, and a second launch is a no-op.
+    assert _without_owned(parsed) == _without_owned(tomllib.loads(existing or ""))
+    assert ac.codex_desktop_config_text(
+        text, base_url=BASE, model_id=MODEL, context_window=65536, api_key=None
+    ) == text
+
+
+def test_codex_desktop_key_lives_in_the_owner_only_file_never_on_argv():
+    plan = ac.build_codex_desktop_plan(
+        app_path="/Applications/ChatGPT.app", base_url=BASE, model_id=MODEL,
+        api_key="sk-secret",
+    )
+    assert not any("sk-secret" in arg for arg in plan["argv"])
+    (path, text), = plan["files"].items()
+    assert tomllib.loads(text)["model_providers"]["mtplx"]["experimental_bearer_token"] == "sk-secret"
+    assert Path(path) == ac.codex_desktop_home() / "config.toml"
+    assert plan["argv"][:2] == ["/usr/bin/open", "-n"]
+    assert f"CODEX_HOME={ac.codex_desktop_home()}" in plan["argv"]
+    assert f"CODEX_ELECTRON_USER_DATA_PATH={ac.codex_desktop_user_data()}" in plan["argv"]
+    assert plan["argv"][-1] == f"--user-data-dir={ac.codex_desktop_user_data()}"
+    for folder in plan["folders"]:
+        assert Path(folder).is_relative_to(ac.clients_dir())
+        assert ".codex" not in Path(folder).parts
+
+
+def _fake_app(root: Path, name: str, bundle_id: str, version: str) -> None:
+    import plistlib
+
+    contents = root / name / "Contents"
+    contents.mkdir(parents=True)
+    with (contents / "Info.plist").open("wb") as handle:
+        plistlib.dump(
+            {"CFBundleIdentifier": bundle_id, "CFBundleShortVersionString": version}, handle
+        )
+
+
+def test_codex_desktop_app_is_found_by_bundle_id_and_fenced_to_the_proven_version(tmp_path):
+    _fake_app(tmp_path, "ChatGPT.app", "com.openai.chat", "1.0")
+    assert ac.find_codex_desktop_app((tmp_path,)) is None
+    other = tmp_path / "b"
+    _fake_app(other, "Codex.app", ac.CODEX_DESKTOP_BUNDLE_ID, "26.1106.51428")
+    found = ac.find_codex_desktop_app((tmp_path, other))
+    assert found == {"path": str(other / "Codex.app"), "version": "26.1106.51428", "supported": True}
+    old = tmp_path / "c"
+    _fake_app(old, "ChatGPT.app", ac.CODEX_DESKTOP_BUNDLE_ID, "26.1005.1")
+    assert ac.find_codex_desktop_app((old,))["supported"] is False
+
+
+def test_open_codex_desktop_keeps_the_previous_config_and_writes_owner_only(monkeypatch):
+    calls = []
+
+    class Done:
+        returncode = 0
+        stderr = ""
+
+    monkeypatch.setattr(ac.sys, "platform", "darwin")
+    monkeypatch.setattr(ac.subprocess, "run", lambda argv, **kw: calls.append(argv) or Done())
+    home = ac.codex_desktop_home()
+    home.mkdir(parents=True)
+    previous = '[mcp_servers.mine]\ncommand = "x"\n'
+    (home / "config.toml").write_text(previous, encoding="utf-8")
+    app = {"path": "/Applications/ChatGPT.app", "version": "26.1106.51428", "supported": True}
+    result = ac.open_codex_desktop(
+        base_url=BASE, model_id=MODEL, context_window=None, api_key=None, app=app
+    )
+    assert result["ok"] and calls == [result["plan"]["argv"]]
+    assert (home / "config.toml.mtplx-previous").read_text(encoding="utf-8") == previous
+    written = home / "config.toml"
+    assert stat.S_IMODE(written.stat().st_mode) == 0o600
+    assert tomllib.loads(written.read_text(encoding="utf-8"))["mcp_servers"]["mine"]["command"] == "x"
+    unsupported = ac.open_codex_desktop(
+        base_url=BASE, model_id=MODEL, context_window=None, api_key=None,
+        app={**app, "supported": False},
+    )
+    assert not unsupported["ok"] and len(calls) == 1
+
+
+def test_connect_codex_desktop_says_what_is_missing(monkeypatch, capsys):
+    monkeypatch.setattr(ac, "find_codex_desktop_app", lambda: None)
+    code = main(["connect", "codex", "--desktop", "--port", "18012", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1 and payload["surface"] == "desktop"
+    assert "not installed" in payload["error"] and payload["edits_user_config"] is False
+
+
 # --- The fixture the Swift twin reads ------------------------------------------
 
 
