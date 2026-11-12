@@ -45,6 +45,7 @@ from functools import lru_cache
 __all__ = [
     "ENV_FLAG",
     "MADVISE_ENV",
+    "PREFILL_WARM_ENV",
     "PREWARM_AT_LOAD_ENV",
     "PREWARM_ENV",
     "PREWARM_CHUNK_BYTES",
@@ -57,6 +58,7 @@ __all__ = [
     "last_prewarm",
     "madvise_choice",
     "mode_text",
+    "prefill_warm_choice",
     "apply_prewarm_choice",
     "cold_map_names",
     "prewarm_at_load_enabled",
@@ -358,6 +360,35 @@ def advise_rows(memmaps, rows):
 # ---------------------------------------------------------------------------
 
 MADVISE_ENV = "MTPLX_QWEN4_NGRAM_MADVISE"
+
+#: How the prefill lookahead worker brings in the cold rows of the chunks
+#: after the first.  ``advise`` (the default) asks the kernel for their pages
+#: (``advise_rows``) and gathers at once: the gather waits only for pages still
+#: on their way, on the worker thread, with the GIL released.  ``pool`` reads
+#: every row first on the sidecar's sixteen pread threads, as before
+#: 2026-11-12: one Python loop and one syscall per row per map, which on a cold
+#: 131K prompt kept the server at 21 to 62 s of CPU and 8 to 22 million
+#: syscalls (outputs/metal-overnight-20261109/n4/PREFILL-ENERGY.md).  The first
+#: chunk keeps the pool either way: it runs at request arrival, ahead of every
+#: forward, where the pool's faster read is the time to first token.
+PREFILL_WARM_ENV = "MTPLX_NGRAM_PREFILL_WARM"
+_PREFILL_WARM_CHOICES = ("advise", "pool")
+
+
+def prefill_warm_choice() -> str:
+    """``advise`` or ``pool`` (:data:`PREFILL_WARM_ENV`); read once, when the
+    sidecar is built, so a bad value stops the load instead of a request."""
+
+    raw = (os.environ.get(PREFILL_WARM_ENV) or "").strip().lower()
+    if not raw:
+        return "advise"
+    if raw not in _PREFILL_WARM_CHOICES:
+        raise ValueError(
+            f"{PREFILL_WARM_ENV} must be one of {list(_PREFILL_WARM_CHOICES)}, "
+            f"got {raw!r}"
+        )
+    return raw
+
 
 #: The official knob.  The n-gram pre-read is not an experiment any more: it
 #: is on by default and it is what `mtplx serve --ngram-prewarm /
