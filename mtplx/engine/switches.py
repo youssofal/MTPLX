@@ -76,6 +76,11 @@ SWITCHES: tuple[Switch, ...] = (
         "rows a verify bank under 16,384 tokens rounds up to inside its attention class; 0: exact",
     ),
     Switch(
+        "MTPLX_QWEN4_FIXED_M4_NARROW", "rollback",
+        "a verify round of two or three rows replays the lane's step at its width, from the width's third round",
+        "0: those rounds run the eager short window, as in 2.12.3 (same tokens)",
+    ),
+    Switch(
         "MTPLX_STREAM_REASONING_MARKER_HOLD", "rollback", "reasoning text flows unless a marker may be arriving",
         "0: hold the last 32 characters of reasoning text unconditionally, as until 2.12.3",
     ),
