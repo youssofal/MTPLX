@@ -589,20 +589,22 @@ def _think_tokens(row: dict) -> Any:
     return client if client is not None else row.get("reasoning_tokens")
 
 
-def _thinking_before_answer_s(row: dict) -> float | None:
-    """How long the reader watched the model think before its first answer
-    text or tool call: from the first token to the first visible delta."""
+def _thinking_s(row: dict) -> float | None:
+    """Thinking before the answer: from the request's arrival to its last
+    reasoning delta (0 for a turn that streamed none); None for a row from a
+    server that did not record it."""
 
-    first, ttft = row.get("first_visible_s"), row.get("ttft_s")
-    if first is None or ttft is None:
-        return None
-    return max(0.0, float(first) - float(ttft))
+    if row.get("reasoning_s") is not None:
+        return float(row["reasoning_s"])
+    if row.get("reasoning_tokens") is not None or row.get("first_visible_s") is not None:
+        return 0.0
+    return None
 
 
 def _thinking_summary(rows: list[dict]) -> dict | None:
     """Thinking before the answer over a session's streamed turns."""
 
-    waits = sorted(w for w in map(_thinking_before_answer_s, rows) if w is not None)
+    waits = sorted(w for w in map(_thinking_s, rows) if w is not None)
     if not waits:
         return None
     return {
