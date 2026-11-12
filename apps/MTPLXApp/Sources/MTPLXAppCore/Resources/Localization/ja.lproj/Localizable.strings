@@ -1783,3 +1783,8 @@
 "Free disk space is %@. The SSD cache needs room for two copies of your largest conversation (%@) while it saves a new one, so it may skip saving new progress. Copies it already saved are kept." = "ディスクの空き容量は%@です。SSDキャッシュは新しいコピーを保存する間、最大の会話（%@）のコピー2つ分の容量を必要とするため、新しい進行状況の保存をスキップする場合があります。保存済みのコピーは保持されます。";
 "Free disk space is low. The SSD cache may skip saving new progress. Copies it already saved are kept." = "ディスクの空き容量が少なくなっています。SSDキャッシュは新しい進行状況の保存をスキップする場合があります。保存済みのコピーは保持されます。";
 "macOS is slowing the GPU because the Mac is hot. Speed returns as it cools." = "Mac が高温のため、macOS が GPU の速度を下げています。冷えると速度は戻ります。";
+"Port %@ already serves this model from an MTPLX server started outside the app, so the app shows that server instead of loading the model a second time. Stop disconnects the app and leaves that server running." = "ポート%@では、アプリ外で起動されたMTPLXサーバーがすでにこのモデルを提供しています。そのためアプリはモデルを2回目に読み込まず、そのサーバーを表示します。「停止」はアプリの接続を切るだけで、そのサーバーは動き続けます。";
+"The MTPLX server on port %@ keeps running: it was started outside the app, so Stop only disconnected the app. To stop it, press Ctrl-C in its terminal or run `mtplx stop --port %@`." = "ポート%1$@のMTPLXサーバーは動き続けています。アプリ外で起動されたため、「停止」はアプリの接続を切っただけです。停止するには、そのターミナルでCtrl-Cを押すか、`mtplx stop --port %2$@`を実行してください。";
+"The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "ポート%@のMTPLXサーバーはアプリ外で起動されたため、この変更でアプリが再起動することはできません。変更は保存され、次にアプリが自分でMTPLXを起動したときに適用されます。";
+"Using the MTPLX server already running" = "すでに動いているMTPLXサーバーを使用中";
+"MTPLX is still running" = "MTPLXはまだ動いています";

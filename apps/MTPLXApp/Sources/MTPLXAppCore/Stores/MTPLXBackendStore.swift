@@ -306,6 +306,25 @@ public final class MTPLXBackendStore: ObservableObject {
     /// writes the configured port back unless the user changed the port on
     /// purpose (see `persistConfiguration`).
     private var activePortFallback: (configured: Int, fallback: Int)?
+    /// The MTPLX server the next launch attaches to instead of loading the
+    /// model a second time (found by the port preflight, used once).
+    private var pendingAttach: (port: Int, health: HealthPayload)?
+    /// The engine the app shows is an MTPLX server it did not start: one that
+    /// already served this model when Start was pressed (`mtplx serve` in a
+    /// terminal, a server another copy of the app runs). The app never stops
+    /// or restarts it, never pushes launch settings into it and never drives
+    /// or restores its fans. Cleared when the app launches a daemon of its
+    /// own or Stop lets go of it.
+    @Published public private(set) var attachedToOutsideServer = false
+    /// Live-tab note about that server: that the app uses it instead of
+    /// loading the model again, and after Stop, that it keeps running.
+    @Published public private(set) var outsideServerNotice: String?
+    /// Where an MTPLX server on this Mac usually listens besides the
+    /// configured port: `mtplx serve`'s default and the ports `mtplx start`
+    /// gives its clients; the CLI probes the same set before it loads a model.
+    nonisolated static let runningServerProbePorts = [8000, 18083, 18084, 18085]
+    /// Test seam: the ports probed besides the configured one.
+    var runningServerProbePortsOverride: [Int]?
     /// One-line, dismissable banner shown when `settings.json` could not be
     /// read at launch and was set aside (see `loadPersistedSettings`).
     @Published public private(set) var settingsRecoveryNotice: SettingsRecoveryNotice?
@@ -784,6 +803,21 @@ public final class MTPLXBackendStore: ObservableObject {
             return
         }
         guard shouldRestart else { return }
+        if attachedToOutsideServer {
+            // The engine the app shows was started outside it: restarting
+            // would stop a server that is not the app's and load the model
+            // beside it. The change is saved for the app's own next start.
+            let message = tr(
+                "The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself.",
+                String(next.port)
+            )
+            configurationChangeFailure = message
+            await supervisor.logs.append(
+                "restart skipped: the server on port \(next.port) was started outside this app; the change is saved for the app's own next start",
+                stream: .system
+            )
+            return
+        }
         if let message = modelDriveNotConnectedMessage(for: next) {
             // The running daemon keeps the previous model; nothing is
             // downloaded again onto this Mac.
@@ -1089,6 +1123,7 @@ public final class MTPLXBackendStore: ObservableObject {
     /// End a start that a Stop overtook before it launched anything. The
     /// Stop owns the engine state; undo only what the start itself changed.
     private func abandonStoppedStart(during step: String) async {
+        pendingAttach = nil
         if let fallback = activePortFallback {
             // The fallback port belonged to the launch that is not happening.
             var next = configuration
@@ -1141,6 +1176,7 @@ public final class MTPLXBackendStore: ObservableObject {
         }
         clientHandoffNotice = nil
         portFallbackNotice = nil
+        outsideServerNotice = nil
         if let fallback = activePortFallback {
             // Issue #503: a fallback lives for one launch. The user pressed
             // Play again, so the configured port gets another try (the
@@ -1221,6 +1257,8 @@ public final class MTPLXBackendStore: ObservableObject {
         let launchID = UUID().uuidString
         var supersededPresentation: (DaemonState, DaemonStartupPhase)?
         var supersededLaunchID: String?
+        var attaching = false
+        var attachedBefore = false
         do {
             supervisor.setAutomaticRestartEnabled(configuration.automaticDaemonRestart)
             lastDaemonTarget = target
@@ -1289,27 +1327,55 @@ public final class MTPLXBackendStore: ObservableObject {
             daemonState = .starting
             startupPhase = .launching
             activeLaunchID = launchID
-            let startupHealth = try await supervisor.start(
-                command: command,
-                healthBaseURL: configuredBaseURL,
-                apiKey: configuration.apiKey,
-                probeHealth: true,
-                timeoutSeconds: daemonStartupTimeoutSeconds,
-                expectedLaunchID: launchID,
-                requireActualFanRamp: requiresStartupFanRamp(configuration),
-                adoptExistingAppOwnedDaemon: true,
-                onPhase: { phase in
-                    Task { @MainActor [weak self] in
-                        self?.startupPhase = phase
-                    }
+            let startupHealth: HealthPayload?
+            if let attach = pendingAttach, attach.port == configuration.port {
+                // The model is already served on this Mac: show that server
+                // and set the clients up against it. Never load a second copy;
+                // if it cannot be held, say who holds the model and stop here.
+                pendingAttach = nil
+                attaching = true
+                // From here the fans and settings are its owner's: whatever
+                // ends this attempt, the app restores no fans it never set.
+                attachedBefore = attachedToOutsideServer
+                attachedToOutsideServer = true
+                guard let attached = try await supervisor.attachRunningServer(
+                    healthBaseURL: configuredBaseURL,
+                    apiKey: configuration.apiKey
+                ) else {
+                    throw DaemonSupervisorError.portOccupied(pid: attach.health.startup?.pid, launchID: nil)
                 }
-            )
-            if let startupHealth {
-                health = startupHealth
-                currentFanMode = verifiedFanMode(from: startupHealth)
-                    ?? MTPLXFanMode.normalized(configuration.fanMode).rawValue
-                fanRestoreRequiredOnStop = fanRestoreRequiredOnStop
-                    || modeRequiresFanRestore(currentFanMode)
+                outsideServerNotice = tr(
+                    "Port %@ already serves this model from an MTPLX server started outside the app, so the app shows that server instead of loading the model a second time. Stop disconnects the app and leaves that server running.",
+                    String(configuration.port)
+                )
+                startupHealth = attached
+                health = attached
+                currentFanMode = verifiedFanMode(from: attached)
+            } else {
+                pendingAttach = nil
+                attachedToOutsideServer = false
+                startupHealth = try await supervisor.start(
+                    command: command,
+                    healthBaseURL: configuredBaseURL,
+                    apiKey: configuration.apiKey,
+                    probeHealth: true,
+                    timeoutSeconds: daemonStartupTimeoutSeconds,
+                    expectedLaunchID: launchID,
+                    requireActualFanRamp: requiresStartupFanRamp(configuration),
+                    adoptExistingAppOwnedDaemon: true,
+                    onPhase: { phase in
+                        Task { @MainActor [weak self] in
+                            self?.startupPhase = phase
+                        }
+                    }
+                )
+                if let startupHealth {
+                    health = startupHealth
+                    currentFanMode = verifiedFanMode(from: startupHealth)
+                        ?? MTPLXFanMode.normalized(configuration.fanMode).rawValue
+                    fanRestoreRequiredOnStop = fanRestoreRequiredOnStop
+                        || modeRequiresFanRestore(currentFanMode)
+                }
             }
             let lifecycleEpoch = supervisor.supervisionSnapshot().lifecycleEpoch
             await finishReadyDaemon(
@@ -1323,6 +1389,9 @@ public final class MTPLXBackendStore: ObservableObject {
                 activeLaunchID = nil
             }
         } catch {
+            if attaching, case DaemonSupervisorError.alreadyRunning = error {
+                attachedToOutsideServer = attachedBefore
+            }
             if case DaemonSupervisorError.alreadyRunning = error {
                 // The supervisor was claimed between this request's check
                 // and its launch (#528). The daemon that holds it is not
@@ -1341,6 +1410,37 @@ public final class MTPLXBackendStore: ObservableObject {
                     startupPhase = previousPhase
                 }
                 await reconcileHeldDaemon()
+                return
+            }
+            if attaching {
+                // Nothing was launched: no port to remediate, no fans this
+                // app set, no late daemon to wait for. The server that holds
+                // the model stays as it is; the plain message says where.
+                // The attempt's own end (a stopped snapshot) is this
+                // request's to report, so the passive cleanup stands down.
+                lastTerminalCleanupLifecycleEpoch = max(
+                    lastTerminalCleanupLifecycleEpoch,
+                    supervisor.supervisionSnapshot().lifecycleEpoch
+                )
+                attachedToOutsideServer = false
+                outsideServerNotice = nil
+                let failureDescription = Self.humanizedStartFailure(error, port: configuration.port)
+                if activeLaunchID == launchID {
+                    activeLaunchID = nil
+                }
+                if cancelledLaunchIDs.remove(launchID) != nil {
+                    daemonState = .stopped
+                    startupPhase = .idle
+                    connectionState = .idle
+                } else {
+                    daemonState = .degraded(failureDescription)
+                    startupPhase = .failed(failureDescription)
+                    await supervisor.logs.append(
+                        "attach refused: \(failureDescription) No model was loaded.",
+                        stream: .system
+                    )
+                }
+                await refreshLogs()
                 return
             }
             if !attemptedPortRemediation,
@@ -1433,6 +1533,7 @@ public final class MTPLXBackendStore: ObservableObject {
         launchID: String,
         isCurrent: () -> Bool = { true }
     ) async {
+        pendingAttach = nil
         // Issue #409: a foreign-looking occupant is re-probed over the
         // settle window before the port is moved — a draining MTPLX
         // daemon (stop/start, or the predecessor of an in-app update)
@@ -1442,6 +1543,35 @@ public final class MTPLXBackendStore: ObservableObject {
             apiKey: configuration.apiKey,
             settleTimeoutSeconds: portSettleTimeoutSeconds
         )
+        guard isCurrent() else { return }
+        // Never load a second copy of a model an MTPLX server on this Mac
+        // already serves (two Flash-Next loads do not fit in 128 GB): attach
+        // to that server instead. The app's own daemon is adopted as always.
+        if case .mtplxServer(let existing) = occupant, target != .benchmark {
+            if let probeCommand = try? commandBuilder.buildServeCommand(
+                configuration: configuration,
+                target: target,
+                launchID: launchID
+            ), supervisor.canAdoptExisting(
+                existing,
+                for: probeCommand,
+                requireActualFanRamp: requiresStartupFanRamp(configuration)
+            ) {
+                return
+            }
+            if existing.startup?.launchId?.isEmpty != false,
+               Self.servesSameModel(existing, expectedModelPath: configuration.model) {
+                await prepareAttach(port: configuration.port, health: existing)
+                return
+            }
+        }
+        // Before this start loads the model anywhere, look on the other
+        // ports an MTPLX server usually listens on.
+        if let server = await runningServerServingThisModel(otherThan: configuration.port, target: target) {
+            guard isCurrent() else { return }
+            await prepareAttach(port: server.port, health: server.health)
+            return
+        }
         guard isCurrent() else { return }
         let occupantDescription: String
         switch occupant {
@@ -1543,6 +1673,65 @@ public final class MTPLXBackendStore: ObservableObject {
             occupant,
             String(freePort)
         )
+    }
+
+    /// The next launch attaches to the MTPLX server on `port` instead of
+    /// loading the model. The port is this launch's only, as a fallback port
+    /// is: settings keep the configured one, tried again at the next start.
+    private func prepareAttach(port: Int, health: HealthPayload) async {
+        pendingAttach = (port, health)
+        if port != configuration.port {
+            let configured = configuration.port
+            var next = configuration
+            next.port = port
+            configuration = next
+            activePortFallback = (
+                configured: activePortFallback?.configured ?? configured,
+                fallback: port
+            )
+        }
+        await supervisor.logs.append(
+            "port preflight: the MTPLX server on port \(port) (pid \(health.startup?.pid.map(String.init) ?? "unknown"), "
+                + "launch \(health.startup?.launchId ?? "none")) already serves \(health.modelPath); "
+                + "attaching to it instead of loading a second copy",
+            stream: .system
+        )
+    }
+
+    /// An MTPLX server on one of the usual MTPLX ports other than
+    /// `configuredPort` that already serves the model this start would load:
+    /// `mtplx serve`'s default and the ports `mtplx start` gives its clients,
+    /// the set the CLI probes before it loads a model. The benchmark never
+    /// attaches: it runs only on the app's own daemon (#528).
+    private func runningServerServingThisModel(
+        otherThan configuredPort: Int,
+        target: LaunchTarget?
+    ) async -> (port: Int, health: HealthPayload)? {
+        guard target != .benchmark else { return nil }
+        for port in runningServerProbePortsOverride ?? Self.runningServerProbePorts
+        where port != configuredPort {
+            guard case .mtplxServer(let health) = await PortPreflight.classify(
+                baseURL: MTPLXServerURLs.baseURL(bindHost: "127.0.0.1", port: port),
+                apiKey: configuration.apiKey,
+                timeoutSeconds: 1
+            ), Self.servesSameModel(health, expectedModelPath: configuration.model)
+            else { continue }
+            return (port, health)
+        }
+        return nil
+    }
+
+    /// Whether `health` serves the model folder `expectedModelPath` names,
+    /// however either path is spelled (a `~`, a symlinked folder).
+    nonisolated static func servesSameModel(_ health: HealthPayload, expectedModelPath: String) -> Bool {
+        guard health.ok, !health.modelPath.isEmpty, !expectedModelPath.isEmpty else { return false }
+        func normalized(_ path: String) -> String {
+            URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+                .path
+        }
+        return normalized(health.modelPath) == normalized(expectedModelPath)
     }
 
     /// Every settings write goes through here so a port fallback never
@@ -1833,6 +2022,7 @@ public final class MTPLXBackendStore: ObservableObject {
         }
         let shouldWarnIfFanRestoreFails = shouldRestoreFanModeOnStop()
         let startupPID = heldDaemonStartupPID()
+        let attachedPort = attachedToOutsideServer ? configuration.port : nil
         portLoss = nil
         let piHandoffsToStop = Array(launchedPiHandoffLeases.values)
         let hermesHandoffsToStop = Array(launchedHermesHandoffLeases.values)
@@ -1917,6 +2107,16 @@ public final class MTPLXBackendStore: ObservableObject {
             connectionState = .idle
             if !fanRestoreSucceeded, shouldWarnIfFanRestoreFails {
                 currentFanMode = nil
+            }
+            if let attachedPort {
+                // The supervisor let go of a server this app did not start;
+                // it keeps serving. Say so where the user just pressed Stop.
+                attachedToOutsideServer = false
+                outsideServerNotice = tr(
+                    "The MTPLX server on port %@ keeps running: it was started outside the app, so Stop only disconnected the app. To stop it, press Ctrl-C in its terminal or run `mtplx stop --port %@`.",
+                    String(attachedPort),
+                    String(attachedPort)
+                )
             }
             await refreshLogs()
         }
@@ -3784,6 +3984,7 @@ public final class MTPLXBackendStore: ObservableObject {
     /// the background.
     private func reapDaemon(reason: String) {
         let startupPID = heldDaemonStartupPID()
+        let wasAttached = attachedToOutsideServer
         // The reap stops the supervisor like Stop does; a start request
         // after it must launch rather than join a start the reap ended.
         stopGeneration &+= 1
@@ -3808,6 +4009,11 @@ public final class MTPLXBackendStore: ObservableObject {
             )
             let additionalPIDs = startupPID.map { [$0] } ?? []
             await supervisor.stop(graceSeconds: 1.0, additionalProcessIDs: additionalPIDs)
+            if wasAttached {
+                // The server the app showed is gone; nothing is attached.
+                attachedToOutsideServer = false
+                outsideServerNotice = nil
+            }
             await refreshLogs()
         }
     }
@@ -4367,6 +4573,8 @@ public final class MTPLXBackendStore: ObservableObject {
     /// happened in that case, and a terminal callback must not create a new
     /// hardware side effect just because the app exited.
     private func shouldRestoreFansAfterTerminalExit() -> Bool {
+        // A server started outside the app keeps the fans its owner set.
+        if attachedToOutsideServer { return false }
         if fanRestoreRequiredOnStop || modeRequiresFanRestore(currentFanMode) {
             return true
         }
@@ -4388,6 +4596,10 @@ public final class MTPLXBackendStore: ObservableObject {
         isCurrent: (() -> Bool)? = nil
     ) async -> Bool {
         guard isCurrent?() ?? true else { return false }
+        if attachedToOutsideServer {
+            // Its fans belong to whoever started it; the app set nothing.
+            return true
+        }
         let restored = await localFanRestorer()
         // The physical restore may have completed while a newer daemon was
         // starting. Do not let this terminal lifecycle change its fan state,
@@ -4725,19 +4937,24 @@ public final class MTPLXBackendStore: ObservableObject {
             launchID: nil,
             recoveryGeneration: recoveryGeneration
         ) else { return false }
-        do {
-            try await flushFreshLaunchLiveOnlySettingsIfNeeded(isCurrent: {
-                self.daemonSessionIsCurrent(
-                    lifecycleEpoch: lifecycleEpoch,
-                    launchID: nil,
-                    recoveryGeneration: recoveryGeneration
+        // A server the app attached to keeps the settings and fans whoever
+        // started it gave it: the app pushes no launch settings into it and
+        // checks no fan pin it never set.
+        if !attachedToOutsideServer {
+            do {
+                try await flushFreshLaunchLiveOnlySettingsIfNeeded(isCurrent: {
+                    self.daemonSessionIsCurrent(
+                        lifecycleEpoch: lifecycleEpoch,
+                        launchID: nil,
+                        recoveryGeneration: recoveryGeneration
+                    )
+                })
+            } catch {
+                await supervisor.logs.append(
+                    "post-start settings sync failed: \(String(describing: error))",
+                    stream: .system
                 )
-            })
-        } catch {
-            await supervisor.logs.append(
-                "post-start settings sync failed: \(String(describing: error))",
-                stream: .system
-            )
+            }
         }
         guard daemonSessionIsCurrent(
             lifecycleEpoch: lifecycleEpoch,
@@ -4748,28 +4965,32 @@ public final class MTPLXBackendStore: ObservableObject {
             lifecycleEpoch: lifecycleEpoch,
             recoveryGeneration: recoveryGeneration
         ) else { return false }
-        do {
-            try await verifyPinnedFansAfterStartup(
-                configuration: configuration,
-                isCurrent: {
-                    self.daemonSessionIsCurrent(
-                        lifecycleEpoch: lifecycleEpoch,
-                        launchID: nil,
-                        recoveryGeneration: recoveryGeneration
-                    )
-                }
-            )
-        } catch {
-            guard daemonSessionIsCurrent(
-                lifecycleEpoch: lifecycleEpoch,
-                launchID: nil,
-                recoveryGeneration: recoveryGeneration
-            ) else { return false }
+        if attachedToOutsideServer {
             startupPhase = .ready
-            await supervisor.logs.append(
-                "post-start fan verification failed: \(String(describing: error))",
-                stream: .system
-            )
+        } else {
+            do {
+                try await verifyPinnedFansAfterStartup(
+                    configuration: configuration,
+                    isCurrent: {
+                        self.daemonSessionIsCurrent(
+                            lifecycleEpoch: lifecycleEpoch,
+                            launchID: nil,
+                            recoveryGeneration: recoveryGeneration
+                        )
+                    }
+                )
+            } catch {
+                guard daemonSessionIsCurrent(
+                    lifecycleEpoch: lifecycleEpoch,
+                    launchID: nil,
+                    recoveryGeneration: recoveryGeneration
+                ) else { return false }
+                startupPhase = .ready
+                await supervisor.logs.append(
+                    "post-start fan verification failed: \(String(describing: error))",
+                    stream: .system
+                )
+            }
         }
         return daemonSessionIsCurrent(
             lifecycleEpoch: lifecycleEpoch,

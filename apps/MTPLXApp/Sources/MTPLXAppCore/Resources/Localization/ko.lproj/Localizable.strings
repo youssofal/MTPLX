@@ -1783,3 +1783,8 @@
 "Free disk space is %@. The SSD cache needs room for two copies of your largest conversation (%@) while it saves a new one, so it may skip saving new progress. Copies it already saved are kept." = "디스크 여유 공간이 %@입니다. SSD 캐시는 새 사본을 저장하는 동안 가장 큰 대화(%@)의 사본 두 개를 둘 공간이 필요하므로 새 진행 상황 저장을 건너뛸 수 있습니다. 이미 저장된 사본은 유지됩니다.";
 "Free disk space is low. The SSD cache may skip saving new progress. Copies it already saved are kept." = "디스크 여유 공간이 부족합니다. SSD 캐시가 새 진행 상황 저장을 건너뛸 수 있습니다. 이미 저장된 사본은 유지됩니다.";
 "macOS is slowing the GPU because the Mac is hot. Speed returns as it cools." = "Mac이 뜨거워 macOS가 GPU 속도를 낮추고 있습니다. 식으면 속도가 돌아옵니다.";
+"Port %@ already serves this model from an MTPLX server started outside the app, so the app shows that server instead of loading the model a second time. Stop disconnects the app and leaves that server running." = "포트 %@에서 앱 외부에서 시작된 MTPLX 서버가 이미 이 모델을 제공하고 있으므로, 앱은 모델을 두 번째로 불러오는 대신 그 서버를 표시합니다. 중지는 앱의 연결만 끊으며 그 서버는 계속 실행됩니다.";
+"The MTPLX server on port %@ keeps running: it was started outside the app, so Stop only disconnected the app. To stop it, press Ctrl-C in its terminal or run `mtplx stop --port %@`." = "포트 %1$@의 MTPLX 서버는 계속 실행됩니다. 앱 외부에서 시작되었으므로 중지는 앱의 연결만 끊었습니다. 서버를 중지하려면 해당 터미널에서 Ctrl-C를 누르거나 `mtplx stop --port %2$@`를 실행하십시오.";
+"The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "포트 %@의 MTPLX 서버는 앱 외부에서 시작되었으므로 앱이 이 변경으로 서버를 다시 시작할 수 없습니다. 변경 사항은 저장되었으며 다음에 앱이 직접 MTPLX를 시작할 때 적용됩니다.";
+"Using the MTPLX server already running" = "이미 실행 중인 MTPLX 서버 사용 중";
+"MTPLX is still running" = "MTPLX가 아직 실행 중입니다";

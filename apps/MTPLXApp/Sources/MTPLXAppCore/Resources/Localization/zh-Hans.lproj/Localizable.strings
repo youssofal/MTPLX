@@ -1783,3 +1783,8 @@
 "Free disk space is %@. The SSD cache needs room for two copies of your largest conversation (%@) while it saves a new one, so it may skip saving new progress. Copies it already saved are kept." = "可用磁盘空间为 %@。SSD 缓存在保存新副本时需要容纳您最大对话（%@）的两份副本，因此可能会跳过保存新进度。已保存的副本会保留。";
 "Free disk space is low. The SSD cache may skip saving new progress. Copies it already saved are kept." = "可用磁盘空间不足。SSD 缓存可能会跳过保存新进度。已保存的副本会保留。";
 "macOS is slowing the GPU because the Mac is hot. Speed returns as it cools." = "Mac 温度过高，macOS 正在降低 GPU 速度。冷却后速度会恢复。";
+"Port %@ already serves this model from an MTPLX server started outside the app, so the app shows that server instead of loading the model a second time. Stop disconnects the app and leaves that server running." = "端口 %@ 上由应用外部启动的 MTPLX 服务器已在提供此模型，因此应用显示该服务器，而不是再加载一次模型。“停止”只会断开应用，该服务器会继续运行。";
+"The MTPLX server on port %@ keeps running: it was started outside the app, so Stop only disconnected the app. To stop it, press Ctrl-C in its terminal or run `mtplx stop --port %@`." = "端口 %1$@ 上的 MTPLX 服务器仍在运行：它是在应用外部启动的，因此“停止”只断开了应用。要停止它，请在其终端中按 Ctrl-C 或运行 `mtplx stop --port %2$@`。";
+"The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "端口 %@ 上的 MTPLX 服务器是在应用外部启动的，因此应用无法用此更改重启它。更改已保存，将在应用下次自行启动 MTPLX 时生效。";
+"Using the MTPLX server already running" = "正在使用已在运行的 MTPLX 服务器";
+"MTPLX is still running" = "MTPLX 仍在运行";
