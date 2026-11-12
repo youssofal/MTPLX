@@ -1331,10 +1331,11 @@ _FIXED_M4_RETIRED_SKIP_REASON = (
     "process and was retired; see the fixed_m4_dispatch_retired reason"
 )
 _COPY_ROUND_EAGER_REASON = (
-    "copy-block rounds on the batched lane run the eager forward unless "
-    "MTPLX_FIXED_M4_COPY_WINDOWS=1 compiles them (full-length blocks on a "
-    "bucketed rows-gather fixed-M4 bank; the request log's "
-    "compiled_verify.fixed_m4_copy_windows says why a round ran eager)"
+    "copy-block rounds on the batched lane run the eager forward until the "
+    "native executor has the window's program (full-length blocks on a "
+    "bucketed rows-gather fixed-M4 bank, past the window's warm calls; the "
+    "request log's compiled_verify.fixed_m4_copy_windows says why a round "
+    "ran eager; MTPLX_FIXED_M4_COPY_WINDOWS=0 keeps every block eager)"
 )
 
 
@@ -13028,9 +13029,11 @@ def generate_mtpk(
         and callable(getattr(rt.model, "commit_verified_window", None))
         and callable(getattr(rt.model, "verify_capture_scope", None))
     )
-    # Compiled copy windows (MTPLX_FIXED_M4_COPY_WINDOWS=1, opt-in): the batched
-    # lane's full-length copy widths, replayed on the installed fixed-M4 bank
-    # instead of the eager forward (graphbank.replay_fixed_m4_copy_window).
+    # Copy windows on the fixed-M4 lane (on; MTPLX_FIXED_M4_COPY_WINDOWS=0 is
+    # the rollback): the batched lane's full-length copy widths, replayed on
+    # the installed fixed-M4 bank by the native executor once it has the
+    # window's program, the eager forward until then
+    # (graphbank.replay_fixed_m4_copy_window).
     # A partial accept must commit through the family capture-commit, which
     # reads the captures the replay installs. Empty otherwise, and then every
     # copy round runs the eager forward exactly as before.

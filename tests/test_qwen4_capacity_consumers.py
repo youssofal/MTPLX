@@ -349,9 +349,9 @@ def _grant_boundary_session(pack, patch, bucket, *, final_keep=4, deny_growth=Fa
 
         patch.setattr(graphbank.CompiledVerifyBank, "install_fixed_m4", install_with_no_growth)
 
-    def verify(self, input_ids, host_input_ids, completion_tokens, committed_count, cache):
+    def verify(self, input_ids, host_input_ids, completion_tokens, committed_count, cache, **kwargs):
         result = real_verify(self, input_ids, host_input_ids, completion_tokens,
-                             committed_count, cache)
+                             committed_count, cache, **kwargs)
         qsa = next(e for e in cache if isinstance(e, graphbank.TensorOffsetQSACache))
         windows.append((qsa.size(), qsa.dense_capacity, qsa.capacity))
         return result

@@ -134,6 +134,19 @@ _RECHECKS = 8
 # rounds later, and a refusal costs every later round of the key.
 _REST_CALLS = 64
 _RESTS = 3
+# Warm calls of a geometry whose family already served a live program in this
+# process (``plan``'s ``family``: the same step at another bank capacity). The
+# warm calls are there to see a key live long before it is recorded; a family
+# that has been live has shown that, and its next geometry is a capacity the
+# session grew into and stays in for thousands of tokens. In the founder's Pi
+# session of 12 November the bank crossed a capacity edge (every 8,192 rows
+# past 16K) a dozen times between 57K and 164K, and each crossing cost every
+# verify width its 24 warm calls again: 823 of his 49,853 rounds ran on MLX as
+# warm calls. A copy window meets a bucket's edge with 80 to 380 copy rounds per
+# bucket spread over four widths, so its warm calls would be a large part of
+# them. The one call left is the one that grew the bank.
+_FAMILY_WARM_CALLS = 1
+_REMEMBERED_FAMILIES = 64
 _TRUTHY = {"1", "true", "yes", "on"}
 
 # Fallback reason codes (ENGINE-CONTRACT.md section 4).
@@ -555,12 +568,48 @@ class _Entry:
         self.rest_until = 0  # the call count at which the key is recorded again
 
 
+# An output over a bank checked in place that is not the bank itself (a view
+# of the round's rows, say) is copied whole after the replay, up to this size.
+_IN_PLACE_SMALL_ALIAS = 16 << 20
+
+
+class _Bank:
+    """One state bank of an in-place check (``ReplaySite._begin_check``)."""
+
+    __slots__ = ("index", "output", "small", "chunks", "before", "native_window", "small_copies")
+
+    def __init__(self, index: int, output: int, small: list[int], chunks: list[int]) -> None:
+        self.index = index  # the input
+        self.output = output  # the output that is the bank after the round
+        self.small = small  # other outputs over the bank, copied whole
+        self.chunks = chunks  # the 32 KiB chunks holding the round's rows
+        self.before: Any = None  # digests before the replay
+        self.native_window: Any = None  # the replay's chunks, copied
+        self.small_copies: dict[int, Any] = {}
+
+
+class _InPlace:
+    __slots__ = ("banks",)
+
+    def __init__(self) -> None:
+        self.banks: dict[int, _Bank] = {}
+
+
+def _changed_chunks(before: mx.array, after: mx.array, window: list[int]) -> list[int]:
+    """Chunks whose digest differs, outside ``window``."""
+
+    differs = mx.any(before != after, axis=1)
+    mx.eval(differs)
+    skip = set(window)
+    return [index for index, flag in enumerate(differs.tolist()) if flag and index not in skip]
+
+
 class Ticket:
     """One call of a site. ``native`` says which path produced the outputs."""
 
     __slots__ = ("site", "entry", "kind", "native", "outputs", "reason",
                  "_replayed", "_described", "_started", "_key", "_sample", "_returned",
-                 "_pristine")
+                 "_pristine", "_in_place")
 
     def __init__(self, site: "ReplaySite", entry: _Entry | None, kind: str, reason: str) -> None:
         self.site = site
@@ -576,6 +625,7 @@ class Ticket:
         self._sample: tuple | None = None
         self._returned = 0.0
         self._pristine: Any = None  # the call's inputs as they arrived (diagnosis runs only)
+        self._in_place: "_InPlace | None" = None  # a check run on the live banks (see _begin_check)
 
     def finish(self, outputs: Any) -> None:
         """After the outputs are installed (and, on the MLX path, handed to MLX).
@@ -622,6 +672,10 @@ class ReplaySite:
         self._engine_error = ""
         self._entries: "OrderedDict[Any, _Entry]" = OrderedDict()
         self._geometries: "OrderedDict[Any, _Geometry]" = OrderedDict()
+        # Families (``plan``'s ``family``) one of whose geometries has served a
+        # live program in this process: a new geometry of one of them has
+        # already shown that it is long-lived (see ``_FAMILY_WARM_CALLS``).
+        self._live_families: "OrderedDict[Any, None]" = OrderedDict()
         self._open: Ticket | None = None
         self._pins: list = []
         self._pin_sources: list[Callable[[], list]] = []
@@ -666,8 +720,13 @@ class ReplaySite:
             # room past alone (``_relax_tails``): later calls may hand them in
             # a buffer of their own size.
             "inputs_relaxed": 0,
+            # First-use checks run on the live state banks (``_begin_check``).
+            "checks_in_place": 0,
         }
         self.last_refusal: dict[str, Any] | None = None
+        # Why the last ``plan`` that declined did (for a caller that counts
+        # the call under its own reason).
+        self.last_decline = ""
         # Per native call, in ns: see _NATIVE_COLUMNS.
         self._samples: "deque[tuple]" = deque(maxlen=_TIMING_SAMPLES)
         # Replays made beside the MLX path (first-use and shadow checks, on
@@ -776,7 +835,7 @@ class ReplaySite:
         if unavailable:
             report["unavailable"] = unavailable
         for name in ("shadow_checks", "shadow_mismatches", "inputs_grown", "inputs_grown_bytes",
-                     "inputs_relaxed"):
+                     "inputs_relaxed", "checks_in_place"):
             value = delta(name)
             if value:
                 report[name] = value
@@ -841,7 +900,9 @@ class ReplaySite:
         self._count(reason)
         return True
 
-    def plan(self, geometry: Any, *, quiet: bool = False) -> bool:
+    def plan(
+        self, geometry: Any, *, quiet: bool = False, count_decline: bool = True, family: Any = None
+    ) -> bool:
         """Before the caller dispatches anything: does the site take this call?
 
         A caller that pipelines (it hands its pending inputs to MLX early and
@@ -858,14 +919,31 @@ class ReplaySite:
         a live program (or, in shadow mode, a program to check), and for one
         whose turn it is to be recorded, sealed or checked: past its warm
         calls and outside an answer's first tokens (``quiet``).
+
+        ``count_decline=False`` is for a caller that serves a declined call
+        by a path of its own and counts it under its own reason (a copy
+        window runs its eager forward, cheaper than the compiled MLX path, and
+        is counted as a copy round): the call still counts toward the
+        geometry's warm calls, but no fallback reason and no call is counted
+        here for a decline.
+
+        ``family`` is the caller's name for the geometries that are one step
+        at different bank capacities (None: no family). Once one of them has
+        served a live program, a new one waits ``_FAMILY_WARM_CALLS`` calls
+        instead of the warm calls; the rest of its life (an answer's first
+        tokens, two recordings, the seal, the first-use bit check) is the same.
         """
 
+        def decline(reason: str) -> bool:
+            self.last_decline = reason
+            return self._decline(reason) if count_decline else False
+
         if _runtime.mode() == "0":
-            return self._decline(DISABLED)
+            return decline(DISABLED)
         engine = self._resolve_engine()
         if engine is None:
             self._say("unavailable", f"native engine unavailable ({self._engine_error})", limit=1)
-            return self._decline(UNAVAILABLE)
+            return decline(UNAVAILABLE)
         if self._open is not None:
             # A recorded call that never finished (the MLX path raised) must
             # not leave the recorder running over the calls the site declines.
@@ -887,25 +965,33 @@ class ReplaySite:
         # layout the rounds after it arrive at.
         steady = [entry for entry in known.entries.values() if entry.state != "fenced"]
         if any(entry.state == "live" for entry in steady):
+            if family is not None:
+                self._live_families[family] = None
+                self._live_families.move_to_end(family)
+                while len(self._live_families) > _REMEMBERED_FAMILIES:
+                    self._live_families.popitem(last=False)
             return True
-        if known.calls <= self._warm_calls():
-            return self._decline(WARMING if first or known.calls > 1 else KEY_NEW)
+        warm = self._warm_calls()
+        if family is not None and family in self._live_families:
+            warm = min(warm, _FAMILY_WARM_CALLS)
+        if known.calls <= warm:
+            return decline(WARMING if first or known.calls > 1 else KEY_NEW)
         if quiet:
-            return self._decline(REQUEST_START)
+            return decline(REQUEST_START)
         if not steady:
             # Nothing but fenced layouts so far. The steady one is expected on
             # the next call; a geometry that only ever arrives fenced is left
             # to MLX, and looked at again now and then.
             if known.fenced_run < _FENCED_RUN or known.calls % _FENCED_RETRY == 0:
                 return True
-            return self._decline(STRIDED_INPUTS)
+            return decline(STRIDED_INPUTS)
         if any(entry.state in ("warming", "candidate", "confirmed", "recorded") for entry in steady):
             return True
         # Every steady layout this geometry has shown is closed: say why the last one is.
         last = steady[-1]
         if last.state == "refused":
-            return self._decline(f"refused:{last.refused}")
-        return self._decline(RECORD_ONLY)
+            return decline(f"refused:{last.refused}")
+        return decline(RECORD_ONLY)
 
     def _decline(self, reason: str) -> bool:
         self.counters["calls"] += 1
@@ -924,6 +1010,7 @@ class ReplaySite:
         quiet: bool = False,
         planned: bool = False,
         should_stop: Callable[[], bool] | None = None,
+        windows: list[tuple[int, int, int, int]] | None = None,
     ) -> Ticket:
         """Decide which path serves this call.
 
@@ -945,7 +1032,13 @@ class ReplaySite:
         this ``key`` first and was told True: the geometry's warm calls were
         counted there, so a key first seen here is recorded at once.
         ``should_stop`` is the request's own cancel flag, looked at while a
-        live replay is waited for.
+        live replay is waited for. ``windows`` names the state banks the call
+        writes only a few rows of, as ``(input, axis, offset input, rows)``:
+        input ``input`` is written at rows ``[o, o + rows)`` of ``axis``,
+        where ``o`` is the value of the scalar input ``offset input``, and
+        read only after those rows are written. The first-use check runs the
+        program on those banks themselves instead of copies of them (its
+        memory then does not grow with the context; see ``_begin_check``).
 
         Raises ``runtime.ReplayLost`` when a live replay was committed, writes
         into its inputs and gave no outputs: those inputs are of unknown
@@ -1060,7 +1153,9 @@ class ReplaySite:
                 entry.state = "record_only"
                 self._count(RECORD_ONLY)
                 return Ticket(self, entry, "fallback", RECORD_ONLY)
-            return self._begin_check(engine, key, entry, inputs, admit, "verify")
+            return self._begin_check(
+                engine, key, entry, inputs, admit, "verify", windows=windows, extra_refs=extra_refs
+            )
         # live
         if mode == "shadow":
             return self._begin_check(engine, key, entry, inputs, admit, "shadow")
@@ -1149,11 +1244,38 @@ class ReplaySite:
     def _begin_check(
         self, engine: Any, key: Any, entry: _Entry, inputs: list,
         admit: Callable[[int], bool] | None, kind: str,
+        *, windows: list[tuple[int, int, int, int]] | None = None, extra_refs: int = 1,
     ) -> Ticket:
+        """The first-use check: the program replays beside the MLX path, whose
+        outputs it must give bit for bit (``_finish`` compares).
+
+        The program writes into some of its inputs, and the MLX path must see
+        them as they were. Small ones get a private copy each. The state banks
+        a caller names in ``windows`` (keys, values and raw index keys of every
+        attention layer: 24 KiB of the 28 KiB a token of context costs) are
+        not copied: a copy is the size of the conversation (6.3 GB at 262K
+        tokens) and does not fit beside it at long context, which kept every
+        new program of the founder's 156K session off the engine
+        (``verify_memory``, 4,264 rounds). The replay runs on the banks
+        themselves. Each round writes its own rows of a bank before it reads
+        them, so the MLX path that follows computes the same result from the
+        bank as the replay left it; what must be shown is that the replay
+        wrote nothing else, and that its rows are MLX's. So every bank is
+        digested before and after the replay (``digest``: 64 bits per 32 KiB,
+        read on the GPU), the chunks holding the round's rows are kept, and
+        after the MLX path those chunks are compared byte for byte and the
+        rest of the bank by digest. A replay that changed a bank outside its
+        rows has written state nobody can restore: the request ends, as for a
+        replay lost on the GPU (``runtime.ReplayLost``), and the key is
+        refused. The check's memory is the small copies and a few chunks, at
+        any context.
+        """
+
         reason = VERIFYING if kind == "verify" else SHADOW
         ticket = Ticket(self, entry, kind, reason)
         ticket._key = key
         ticket._started = time.perf_counter()
+        in_place: _InPlace | None = None
         try:
             if _env_flag(DIAGNOSE_ENV) and _runtime.dump_dir() is not None:
                 # Agent A's diagnosis: every input copied before anything runs
@@ -1161,13 +1283,19 @@ class ReplaySite:
                 from . import diagnose as _diagnose
 
                 ticket._pristine = _diagnose.Pristine(inputs)
-            replay_inputs = self._replay_inputs(engine, entry, inputs, admit)
+            in_place = (
+                self._in_place_plan(engine, entry, inputs, windows)
+                if kind == "verify" and ticket._pristine is None
+                else None
+            )
+            kept = tuple(in_place.banks) if in_place is not None else ()
+            replay_inputs = self._replay_inputs(engine, entry, inputs, admit, keep=kept)
             if replay_inputs is None:
                 # No room for the private copies now: the MLX path serves and
                 # the check waits for a later call.
                 self._count(VERIFY_MEMORY)
                 return Ticket(self, entry, "fallback", VERIFY_MEMORY)
-            if kind == "verify" and not entry.profiled and _env_flag(PROFILE_ENV):
+            if kind == "verify" and not entry.profiled and _env_flag(PROFILE_ENV) and not kept:
                 # The profile run writes into the copies; the check gets fresh ones.
                 self._profile(engine, entry, replay_inputs)
                 replay_inputs = self._replay_inputs(engine, entry, inputs, admit)
@@ -1178,12 +1306,17 @@ class ReplaySite:
             # the program leaves it alone decides how long a buffer later
             # calls must hand that input in (``_relax_tails``).
             marks = self._mark_tails(engine, entry, replay_inputs)
-            # The private copies are held by this list alone.
-            replayed, illegal = engine.try_run(entry.program, replay_inputs, extra_refs=0)
+            if in_place is not None:
+                self._in_place_before(engine, in_place, replay_inputs)
+            # The private copies are held by this list alone; a bank checked
+            # in place is held as the live path holds it, and by this list.
+            replayed, illegal = engine.try_run(
+                entry.program, replay_inputs, extra_refs=(extra_refs + 1) if kept else 0
+            )
             if not illegal:
                 self._relax_tails(engine, entry, replay_inputs, marks)
-            del replay_inputs
             if illegal:
+                del replay_inputs
                 # Nothing was touched. A reason that belongs to this call
                 # alone lets a later call try again, a few times.
                 entry.check_blocked += 1
@@ -1196,19 +1329,149 @@ class ReplaySite:
                 refused = f"refused:{entry.refused}"
                 self._count(refused)
                 return Ticket(self, entry, "fallback", refused)
-            ticket._replayed = list(replayed)
+            replayed = list(replayed)
+            if in_place is not None:
+                outside = self._in_place_after(engine, entry, in_place, replay_inputs, replayed)
+                if outside:
+                    del replay_inputs, replayed
+                    self._refuse(entry, "wrote_outside_window", outside)
+                    self._count("check_wrote_outside_window")
+                    raise _runtime.ReplayLost(
+                        f"failed:check_wrote_outside_window: {outside}", wrote_inputs=True
+                    )
+                ticket._in_place = in_place
+            del replay_inputs
+            ticket._replayed = replayed
             self._sample(engine, self._check_samples, "check_timed", None)
+        except _runtime.ReplayLost as exc:
+            if in_place is None:
+                # A check on private copies lost nothing the caller holds.
+                self._refuse(entry, "check_error", repr(exc))
+                refused = f"refused:{entry.refused}"
+                self._count(refused)
+                return Ticket(self, entry, "fallback", refused)
+            # On the live banks: their content is not known any more.
+            if entry.state != "refused":
+                self._refuse(entry, f"replay_lost_{exc.code}", repr(exc))
+            raise
         except Exception as exc:
             self._refuse(entry, "check_error", repr(exc))
             refused = f"refused:{entry.refused}"
             self._count(refused)
             return Ticket(self, entry, "fallback", refused)
+        if in_place is not None:
+            self.counters["checks_in_place"] += 1
         self._open = ticket
         self._count(reason)
         return ticket
 
+    def _in_place_plan(
+        self, engine: Any, entry: _Entry, inputs: list,
+        windows: list[tuple[int, int, int, int]] | None,
+    ) -> "_InPlace | None":
+        """Which written banks of this call the check runs on in place, and the
+        chunks that hold the rows the round writes. None: every written input
+        is copied, as before (no windows, an executor without digests, or no
+        bank fit for it)."""
+
+        if not windows or entry.ir is None or not hasattr(engine, "describe"):
+            return None
+        if getattr(engine, "mark_tail", None) is None:
+            return None  # the stand-in executor of the policy tests
+        from . import digest as _digest
+
+        ir = entry.ir
+        members: dict[int, int] = {}
+        for arr in ir.inputs:
+            members[arr.buffer] = members.get(arr.buffer, 0) + 1
+        aliased: dict[int, list[int]] = {}
+        for out, source in ir.output_alias.items():
+            aliased.setdefault(int(source), []).append(int(out))
+        clobbered = set(entry.clobbered)
+        plan = _InPlace()
+        for index, axis, start_index, rows in windows:
+            index, start_index = int(index), int(start_index)
+            if index not in clobbered or not 0 <= start_index < len(inputs):
+                continue
+            spec = ir.inputs[index]
+            array = inputs[index]
+            if members.get(spec.buffer, 0) != 1 or not int(spec.flags) & 2:
+                continue
+            if not _digest.supported(array):
+                continue
+            leaf, small = None, []
+            usable = True
+            for out in aliased.get(index, ()):
+                arr = ir.outputs[out]
+                if (tuple(arr.shape), arr.dtype, int(arr.offset), tuple(arr.strides)) == (
+                    tuple(spec.shape), spec.dtype, int(spec.offset), tuple(spec.strides)
+                ) and leaf is None:
+                    leaf = out
+                elif int(arr.nbytes) <= _IN_PLACE_SMALL_ALIAS:
+                    small.append(out)
+                else:
+                    usable = False
+            if not usable or leaf is None:
+                continue
+            start = int(inputs[start_index].item())
+            chunks = _digest.window_chunks(
+                tuple(array.shape), int(array.dtype.size), int(axis), start, int(rows)
+            )
+            if not chunks:
+                continue
+            plan.banks[index] = _Bank(index, leaf, small, chunks)
+        return plan if plan.banks else None
+
+    def _in_place_before(self, engine: Any, plan: "_InPlace", replay_inputs: list) -> None:
+        from . import digest as _digest
+
+        banks = [replay_inputs[index] for index in plan.banks]
+        digests = [_digest.digest(bank) for bank in banks]
+        mx.eval(*digests)
+        for bank, value in zip(plan.banks.values(), digests):
+            bank.before = value
+        del digests
+        # The digest's command buffer holds the banks for a moment: the
+        # replay writes only into data nobody else holds.
+        self._settle(engine, banks)
+
+    def _in_place_after(
+        self, engine: Any, entry: _Entry, plan: "_InPlace", replay_inputs: list, replayed: list
+    ) -> str:
+        """After the replay on the live banks: keep what the comparison needs,
+        drop the replay's arrays over the banks (MLX must be free to write
+        them in place next), and say where the replay wrote outside its rows
+        ("" when nowhere)."""
+
+        from . import digest as _digest
+
+        after, windows, smalls = [], [], []
+        for bank in plan.banks.values():
+            live = replay_inputs[bank.index]
+            after.append(_digest.digest(live))
+            windows.append(_digest.chunk_copy(live, bank.chunks))
+            for out in bank.small:
+                smalls.append((bank, out, private_copy(replayed[out])))
+        mx.eval(*after, *windows, *[copy for _bank, _out, copy in smalls])
+        outside = ""
+        for bank, now, rows in zip(plan.banks.values(), after, windows):
+            bank.native_window = rows
+            changed = _changed_chunks(bank.before, now, bank.chunks)
+            if changed and not outside:
+                outside = f"input {bank.index}: chunks {changed[:4]} outside rows {bank.chunks[:4]}"
+        for bank, out, copy in smalls:
+            bank.small_copies[out] = copy
+        for bank in plan.banks.values():
+            replayed[bank.output] = None
+            for out in bank.small:
+                replayed[out] = None
+        del after, windows, smalls
+        self._settle(engine, [replay_inputs[index] for index in plan.banks])
+        return outside
+
     def _replay_inputs(
-        self, engine: Any, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None
+        self, engine: Any, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None,
+        *, keep: tuple[int, ...] = (),
     ) -> list | None:
         """The call's inputs with a private copy of each one the program writes into.
 
@@ -1225,13 +1488,14 @@ class ReplaySite:
 
         if not entry.clobbered:
             return list(inputs)
-        need = sum(int(inputs[index].nbytes) for index in entry.clobbered)
+        copied = [index for index in entry.clobbered if index not in keep]
+        need = sum(int(inputs[index].nbytes) for index in copied)
         if admit is not None and need and not admit(need):
             return None
         clone = getattr(engine, "clone_layout", None)
         recorded = self._recorded_lengths(entry)
         replay_inputs = list(inputs)
-        for index in entry.clobbered:
+        for index in copied:
             source = inputs[index]
             if clone is None:
                 replay_inputs[index] = private_copy(source)
@@ -1247,7 +1511,8 @@ class ReplaySite:
                 replay_inputs[index] = clone(source)
         # No other name may hold a copy: the executor writes only into arrays
         # that this list alone references.
-        mx.eval(*[replay_inputs[index] for index in entry.clobbered])
+        if copied:
+            mx.eval(*[replay_inputs[index] for index in copied])
         return replay_inputs
 
     @staticmethod
@@ -1503,12 +1768,16 @@ class ReplaySite:
             self._take_recording(engine, ticket, entry, ir)
             return
         self.counters["verify_s"] += elapsed
-        difference = compare_outputs(ticket._replayed or [], outputs)
+        if ticket._in_place is not None:
+            difference = self._compare_in_place(ticket, list(outputs))
+        else:
+            difference = compare_outputs(ticket._replayed or [], outputs)
         if difference is not None:
             self._dump_mismatch(entry, ticket, ir, outputs)
             self._diagnose(engine, entry, ticket, ir, outputs)
         ticket._replayed = None
         ticket._pristine = None
+        ticket._in_place = None
         if ticket.kind == "shadow":
             self.counters["shadow_checks"] += 1
             if difference is not None:
@@ -1525,6 +1794,68 @@ class ReplaySite:
             f"program {entry.digest} live: {entry.ir.launches()} launches, "
             f"{len(entry.clobbered)} inputs written in place, bit-identical on first use",
         )
+
+    def _compare_in_place(self, ticket: Ticket, outputs: list) -> dict[str, Any] | None:
+        """``compare_outputs`` for a check run on the live banks: every output
+        the replay made in its own memory bit for bit; each bank by the chunks
+        holding the round's rows (byte for byte) and by digest everywhere
+        else; the small outputs over a bank against their copies."""
+
+        from . import digest as _digest
+
+        plan = ticket._in_place
+        assert plan is not None
+        replayed = list(ticket._replayed or [])
+        candidate, reference = [], []
+        covered: set[int] = set()
+        for bank in plan.banks.values():
+            covered.add(bank.output)
+            for out in bank.small:
+                covered.add(out)
+                replayed[out] = bank.small_copies.get(out)
+        for index, (got, want) in enumerate(zip(replayed, outputs)):
+            if index in covered and all(index != bank.output for bank in plan.banks.values()):
+                candidate.append(got)
+                reference.append(want)
+            elif index in covered:
+                # Placeholders that agree, so the output numbers stay the call's own.
+                candidate.append(mx.array(0, dtype=mx.uint8))
+                reference.append(mx.array(0, dtype=mx.uint8))
+            else:
+                candidate.append(got)
+                reference.append(want)
+        if len(replayed) != len(outputs):
+            return {"output": -1, "why": f"count {len(replayed)} != {len(outputs)}"}
+        difference = compare_outputs(candidate, reference)
+        if difference is not None:
+            return difference
+        engine = self._engine
+        for bank in plan.banks.values():
+            mlx_bank = outputs[bank.output]
+            # The chunks are of a bank laid out row by row, as the replay's was.
+            flags = int(engine.describe([mlx_bank])[0].flags) if engine is not None else 0
+            if not _digest.supported(mlx_bank) or not flags & 2:
+                return {"output": bank.output, "why": "bank layout", "flags": flags}
+            after = _digest.digest(mlx_bank)
+            rows = _digest.chunk_copy(mlx_bank, bank.chunks)
+            mx.eval(after, rows)
+            if not bool(mx.array_equal(rows, bank.native_window).item()):
+                differing = mx.sum(rows != bank.native_window)
+                mx.eval(differing)
+                return {
+                    "output": bank.output,
+                    "why": "bits in the round's rows",
+                    "elements": int(rows.size),
+                    "elements_differing": int(differing.item()),
+                }
+            changed = _changed_chunks(bank.before, after, bank.chunks)
+            if changed:
+                # MLX wrote this bank outside the rows the caller named: the
+                # call writes more than its windows say, and nothing proves
+                # the replay wrote the same (its own writes were inside them).
+                return {"output": bank.output, "why": "MLX wrote outside the named rows",
+                        "chunks": changed[:8]}
+        return None
 
     def _one_program(self, entry: _Entry, ir: ProgramIR) -> str:
         """The second recording against the first: "same", "shorter", "longer"
@@ -1649,7 +1980,8 @@ class ReplaySite:
         by_id = {buf.id: buf for buf in ir.buffers}
         entry.clobbered = tuple(
             index for index, arr in enumerate(ir.inputs)
-            if by_id[arr.buffer].clobbered
+            # (-1: an input no launch binds, never written)
+            if arr.buffer in by_id and by_id[arr.buffer].clobbered
         )
         if not self._fence_strided and any(
             not int(ir.inputs[index].flags) & 2 for index in entry.clobbered

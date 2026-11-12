@@ -17,13 +17,28 @@ mergers for this family and returns an empty deepstack list.
 from __future__ import annotations
 
 import json
+import os
+import sys
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
 
+# The head widths a tower pads its heads to for MLX's fused attention.
 _FUSED_SDPA_DIMS = (64, 80, 128)
+# Head widths the pinned MLX (0.32.2) serves as they are: the 72-wide heads
+# of every Qwen 3.5 to 3.8 tower (1,152 wide, 16 heads) run its 72-wide
+# kernel instead of the 80-wide one on heads padded with zeros. Same tiles,
+# eight columns fewer: the eight zero columns only ever add exact zeros, so
+# the two outputs are the same bits, and the 72-wide call skips the three pad
+# copies and a ninth of the work (a 1500x1420 screenshot, 8,272 patches, M5
+# Max: 22.95 against 25.90 ms an attention call, 1.165 against 1.350 s the
+# tower, receipts vision-tower-2). Proven per process on the first call;
+# ``MTPLX_VISION_SDPA_HEADS=pad`` restores the padded call.
+_NATIVE_SDPA_DIMS = (72,)
+_NATIVE_SDPA_STATE: dict = {"passed": None, "detail": ""}
+_SDPA_HEADS_ENV = "MTPLX_VISION_SDPA_HEADS"
 
 # Vision tower weights ship under one of two checkpoint prefixes. mlx-vlm's
 # qwen3_5/qwen3_6 layout uses ``vision_tower.*``; HF's
@@ -116,15 +131,85 @@ class Qwen3VLVisionConfig:
         return cls(**{k: v for k, v in params.items() if k in known})
 
 
-def _fused_sdpa(q: mx.array, k: mx.array, v: mx.array, scale: float) -> mx.array:
-    # MLX's fused SDPA kernel only supports certain head dims; pad up to the
-    # nearest supported size (72 -> 80 for this family) and slice back.
+def _sdpa_heads_mode() -> str:
+    """``auto`` (default): heads MLX serves as they are run as they are once
+    proven; ``pad``: always pad (the call before 2026-11-12); a width (``96``,
+    ``128``): pad to it, for measuring another kernel."""
+
+    raw = (os.environ.get(_SDPA_HEADS_ENV) or "auto").strip().lower()
+    if raw in ("auto", "pad") or raw.isdigit():
+        return raw
+    return "auto"
+
+
+def _padded_sdpa(
+    q: mx.array, k: mx.array, v: mx.array, scale: float, target: int | None = None
+) -> mx.array:
+    # Pad the heads with zeros up to a width MLX's fused attention serves and
+    # slice the output back.
     d = q.shape[-1]
-    target = next((t for t in _FUSED_SDPA_DIMS if d <= t), d)
+    if target is None:
+        target = next((t for t in _FUSED_SDPA_DIMS if d <= t), d)
     if target != d:
         pad = [(0, 0)] * (q.ndim - 1) + [(0, target - d)]
         q, k, v = mx.pad(q, pad), mx.pad(k, pad), mx.pad(v, pad)
     return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)[..., :d]
+
+
+def _note_native_sdpa(passed: bool, detail: str) -> None:
+    _NATIVE_SDPA_STATE["passed"] = bool(passed)
+    _NATIVE_SDPA_STATE["detail"] = str(detail)
+    state = "on" if passed else "off"
+    print(f"[vision] attention at the heads' own width {state}: {detail}", file=sys.stderr, flush=True)
+    if not passed:
+        from mtplx.demotions import note
+
+        note("vision_attention_native_check_failed", detail)
+
+
+def _fused_sdpa(q: mx.array, k: mx.array, v: mx.array, scale: float) -> mx.array:
+    d = int(q.shape[-1])
+    mode = _sdpa_heads_mode()
+    if mode.isdigit() and int(mode) > d:
+        return _padded_sdpa(q, k, v, scale, target=int(mode))
+    if mode != "auto" or d not in _NATIVE_SDPA_DIMS or _NATIVE_SDPA_STATE["passed"] is False:
+        return _padded_sdpa(q, k, v, scale)
+    if _NATIVE_SDPA_STATE["passed"] is None and not _prove_native_sdpa(q, scale):
+        return _padded_sdpa(q, k, v, scale)
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
+
+
+_PROOF_ROWS = 256
+
+
+def _prove_native_sdpa(q: mx.array, scale: float) -> bool:
+    """First call of the process: heads of this call's width and dtype through
+    both kernels, compared element for element. The proof's rows are few on
+    purpose: an MLX whose fused attention did not serve this width would run
+    the unfused attention, whose score matrix is rows squared per head."""
+
+    d = int(q.shape[-1])
+    heads = int(q.shape[1]) if q.ndim == 4 else 1
+    try:
+        key = mx.random.key(20261112)
+        kq, kk, kv = mx.random.split(key, 3)
+        shape = (1, heads, _PROOF_ROWS, d)
+        pq, pk, pv = (mx.random.normal(shape, key=s).astype(q.dtype) for s in (kq, kk, kv))
+        native = mx.fast.scaled_dot_product_attention(pq, pk, pv, scale=scale)
+        padded = _padded_sdpa(pq, pk, pv, scale)
+        same = mx.array_equal(native, padded)
+        mx.eval(native, padded, same)
+        equal = bool(same.item())
+    except Exception as exc:  # a dispatch or compile failure on this GPU
+        _note_native_sdpa(False, f"{type(exc).__name__}: {exc}")
+        return False
+    if not equal:
+        _note_native_sdpa(False, f"the {d}-wide kernel does not equal the padded call")
+        return False
+    _note_native_sdpa(
+        True, f"equals the padded call bit for bit ({heads} heads of {d}, {_PROOF_ROWS} rows)"
+    )
+    return True
 
 
 def _rotate_half(x: mx.array) -> mx.array:

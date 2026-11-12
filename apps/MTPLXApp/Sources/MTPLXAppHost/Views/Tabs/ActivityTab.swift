@@ -325,7 +325,7 @@ struct ActivityTab: View {
                 .font(.system(.caption, design: .rounded))
                 .monospacedDigit()
                 .frame(width: 80, alignment: .trailing)
-            Text(Format.tps(metric.prefillTokS))
+            Text(prefillCell(metric))
                 .font(.system(.caption, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -345,6 +345,14 @@ struct ActivityTab: View {
             Spacer()
         }
         .padding(.vertical, 4)
+    }
+
+    /// A turn's prefill rate only when it read 2K+ new tokens; "cached" for a
+    /// cached turn that read less (its "rate" is one pass's fixed cost).
+    private func prefillCell(_ metric: MetricsLatest) -> String {
+        if let rate = metric.readablePrefillTokS { return Format.tps(rate) }
+        if let cached = metric.cachedTokens, cached > 0 { return tr("cached") }
+        return "—"
     }
 
     @ViewBuilder
@@ -372,6 +380,14 @@ struct ActivityTab: View {
                     systemImage: "point.3.connected.trianglepath.dotted",
                     tint: agentLaneTint(latest)
                 )
+                if let native = latest?.nativeRounds {
+                    truthRow(
+                        tr("Engine"),
+                        nativeEngineText(native),
+                        systemImage: "cpu",
+                        tint: nativeEngineTint(native)
+                    )
+                }
                 truthRow(
                     tr("Decode"),
                     decodeSpeedText(latest),
@@ -477,7 +493,7 @@ struct ActivityTab: View {
         if let ttft = latest.ttftS {
             parts.append(tr("TTFT %@", Format.duration(ttft)))
         }
-        if let prefill = latest.prefillTokS {
+        if let prefill = latest.readablePrefillTokS {
             parts.append(tr("%@ tok/s", Format.tps(prefill)))
         }
         if let cached = latest.cachedTokens, cached > 0 {
@@ -528,7 +544,7 @@ struct ActivityTab: View {
             }
         }
         if latest.transcriptCanonicalized == true {
-            parts.append("compacted")
+            parts.append(tr("compacted"))
         }
         if let activeRead = latest.transcriptCompactedActiveReadChars,
            activeRead > 0 {
@@ -539,30 +555,64 @@ struct ActivityTab: View {
 
     private func speedVerdict(_ latest: MetricsLatest?) -> (label: String, symbol: String, tint: Color, emphasized: Bool) {
         guard let latest else {
-            return ("waiting", "clock", .secondary, false)
+            return (tr("waiting"), "clock", .secondary, false)
+        }
+        // A turn the native engine was on for but did not serve is slower
+        // than it should be whatever its rate: never "healthy" (a 34 tok/s
+        // turn at 156K with 0 of 234 rounds native read "long turn healthy").
+        if let native = latest.nativeRounds, native.fellBack {
+            return (tr("engine fallback"), "exclamationmark.triangle.fill", Brand.warning, true)
         }
         let userRate = latest.decodeTokS ?? latest.requestTokS
         let displayRate = latest.decodeTokS ?? latest.displayDecodeTokS
         let prompt = latest.promptTokens ?? 0
         if let userRate {
             if prompt >= 10_000 && userRate >= 25 {
-                return ("long turn healthy", "checkmark.seal.fill", Brand.success, false)
+                return (tr("long turn healthy"), "checkmark.seal.fill", Brand.success, false)
             }
             if prompt >= 10_000 && userRate < 20 {
-                return ("long turn sludge", "exclamationmark.triangle.fill", Brand.warning, true)
+                return (tr("long turn slow"), "exclamationmark.triangle.fill", Brand.warning, true)
             }
             if userRate >= 30 {
-                return ("healthy", "checkmark.seal.fill", Brand.success, false)
+                return (tr("healthy"), "checkmark.seal.fill", Brand.success, false)
             }
             if let displayRate, displayRate >= 30, userRate >= 25 {
-                return ("decode healthy", "checkmark.seal.fill", Brand.success, false)
+                return (tr("decode healthy"), "checkmark.seal.fill", Brand.success, false)
             }
             if userRate < 15 {
-                return ("slow", "exclamationmark.triangle.fill", Brand.warning, true)
+                return (tr("slow"), "exclamationmark.triangle.fill", Brand.warning, true)
             }
-            return ("watch", "gauge.medium", Brand.warning, false)
+            return (tr("watch"), "gauge.medium", Brand.warning, false)
         }
-        return ("no speed sample", "clock", .secondary, false)
+        return (tr("no speed sample"), "clock", .secondary, false)
+    }
+
+    /// Which path served the turn's verify rounds, and why the rest ran on
+    /// MLX: "native 0 of 234 rounds · MLX: verify_memory 194, request_start
+    /// 38". The reasons are the engine's own codes, as the request log has
+    /// them.
+    private func nativeEngineText(_ native: NativeRoundsReading) -> String {
+        guard native.engineOn else {
+            return native.engine == "off"
+                ? tr("native engine off")
+                : tr("native engine %@", native.engine)
+        }
+        var text = tr(
+            "native %@ of %@ rounds",
+            Format.integer(native.native),
+            Format.integer(native.rounds)
+        )
+        let reasons = native.reasons.prefix(3).map { "\($0.name) \(Format.integer($0.rounds))" }
+        if !reasons.isEmpty {
+            text += " · MLX: " + reasons.joined(separator: ", ")
+        }
+        return text
+    }
+
+    private func nativeEngineTint(_ native: NativeRoundsReading) -> Color {
+        guard native.engineOn else { return .secondary }
+        if native.fellBack { return Brand.warning }
+        return native.nativeShare >= 0.5 ? Brand.success : Brand.accentChrome
     }
 
     private func agentLaneTint(_ latest: MetricsLatest?) -> Color {

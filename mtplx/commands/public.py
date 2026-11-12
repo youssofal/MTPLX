@@ -180,8 +180,12 @@ QUICKSTART_TARGETS = {
     "opencode",
     "swival",
     "hermes",
+    "claude-code",
+    "codex",
     "dashboard",
 }
+# Start targets that open a terminal coding agent from mtplx.agent_clients.
+AGENT_CLIENT_TARGETS = ("claude-code", "codex")
 HERMES_PROFILE_NAME = "mtplx"
 HERMES_LOCAL_API_KEY = "mtplx-local"
 HERMES_CODING_TOOLSETS = ("terminal", "file", "web", "browser", "messaging")
@@ -288,6 +292,9 @@ from mtplx.launch_lane import cli_start_defaults as _cli_start_defaults
 OPENCODE_FAIR_BATCHING_DEFAULTS: dict[str, Any] = _cli_start_defaults("opencode")
 HERMES_LATENCY_DEFAULTS: dict[str, Any] = _cli_start_defaults("hermes")
 PI_LANE_DEFAULTS: dict[str, Any] = _cli_start_defaults("pi")
+AGENT_CLIENT_LANE_DEFAULTS: dict[str, dict[str, Any]] = {
+    client: _cli_start_defaults(client) for client in ("claude-code", "codex")
+}
 _OPENCODE_HIGH_MEMORY_THRESHOLD_BYTES = 96 * 1024**3
 _OPENCODE_HIGH_MEMORY_MAX_BYTES = "24G"
 _OPENCODE_HIGH_MEMORY_PER_SESSION_BYTES = "16G"
@@ -6339,9 +6346,15 @@ def cmd_list_public(args: Any) -> int:
             search_dirs=getattr(args, "model_search_dirs", None),
         )
     ]
+    from mtplx.model_folders import folders_report
+
+    folders = folders_report(args.cache_dir, search_dirs=getattr(args, "model_search_dirs", None))
     payload = {
         "cache_dir": str(roots[0]),
         "model_roots": [str(root) for root in roots],
+        # Every folder, connected or not: a drive that is unplugged is listed
+        # as not connected instead of its packs silently disappearing.
+        "model_folders": folders,
         "models": models,
     }
     if getattr(args, "json", False):
@@ -6349,6 +6362,9 @@ def cmd_list_public(args: Any) -> int:
     else:
         print("MTPLX models")
         print(f"cache: {payload['cache_dir']}")
+        for row in folders:
+            if not row.get("available"):
+                print(_folder_line(row).strip())
         if not models:
             print("no cached models")
         for row in models:
@@ -6358,6 +6374,77 @@ def cmd_list_public(args: Any) -> int:
                 f"contract={str(bool(row.get('has_runtime_contract'))).lower()}"
             )
             print(f"  {row.get('path')}")
+    return 0
+
+
+_FOLDER_REASON_TEXT = {
+    "not_connected": "not connected",
+    "missing": "missing",
+    "not_a_folder": "not a folder",
+}
+
+
+def _folder_line(row: dict[str, Any]) -> str:
+    from mtplx.ui import pretty_path
+
+    role = "downloads" if row.get("role") == "downloads" else "search   "
+    if row.get("available"):
+        packs = int(row.get("packs") or 0)
+        state = f"{packs} pack{'s' if packs != 1 else ''}"
+    else:
+        state = _FOLDER_REASON_TEXT.get(str(row.get("reason")), str(row.get("reason")))
+        if row.get("reason") == "not_connected":
+            state += "; its packs show again when the drive is plugged in"
+    return f"  {role}  {pretty_path(str(row.get('path')))}  ({state})"
+
+
+def cmd_folders_public(args: Any) -> int:
+    """``mtplx folders``: the model folders the app and the CLI share."""
+
+    from mtplx import model_folders
+
+    action = getattr(args, "folders_action", "list") or "list"
+    paths = list(getattr(args, "paths", None) or [])
+    config_path = getattr(args, "config", None)
+    try:
+        if action == "add":
+            if not paths:
+                raise ValueError("mtplx folders add needs at least one folder")
+            change: dict[str, Any] = model_folders.add_folders(paths, config_path=config_path)
+        elif action == "remove":
+            if len(paths) != 1:
+                raise ValueError("mtplx folders remove takes one folder")
+            change = model_folders.remove_folder(paths[0], config_path=config_path)
+        elif action == "downloads":
+            if len(paths) != 1:
+                raise ValueError("mtplx folders downloads takes one folder")
+            change = model_folders.set_download_folder(paths[0], config_path=config_path)
+        else:
+            if paths:
+                raise ValueError("mtplx folders lists the folders; use add, remove or downloads")
+            change = model_folders.configured_folders(config_path)
+    except (OSError, ValueError) as exc:
+        if getattr(args, "json", False):
+            _print({"error": str(exc), "action": action})
+        else:
+            print(f"mtplx folders: {exc}", file=sys.stderr)
+        return 1
+    rows = model_folders.folders_report(
+        change.get("model_dir"), search_dirs=change.get("model_dirs")
+    )
+    payload = {"action": action, **change, "folders": rows}
+    if getattr(args, "json", False):
+        _print(payload)
+        return 0
+    if action == "add":
+        print(f"Added {len(change.get('added') or [])} folder(s).")
+    elif action == "remove":
+        print(f"Stopped searching {change.get('removed')}. Its files are untouched.")
+    elif action == "downloads":
+        print("Downloads and Forge builds go to the first folder from now on; nothing was moved.")
+    print(f"MTPLX model folders (shared with the app: {change.get('config_path')})")
+    for row in rows:
+        print(_folder_line(row))
     return 0
 
 
@@ -9833,6 +9920,21 @@ def cmd_serve_public(args: Any) -> int:
                     "Use the existing server, or stop that terminal with Ctrl-C to restart."
                 )
                 return 0
+        agent_client = str(getattr(args, "quickstart_agent_client", "") or "").strip()
+        if agent_client:
+            base = _server_url(
+                str(getattr(args, "host", "127.0.0.1")),
+                int(getattr(args, "port", 8000)),
+            )
+            health = _http_json(base + "/health", timeout=1.5, api_key=api_key)
+            if health.get("ok"):
+                _open_agent_client_on_running_server(
+                    args, health, client=agent_client, api_key=api_key
+                )
+                _print_serve_start_line(
+                    "Use the existing server, or stop that terminal with Ctrl-C to restart."
+                )
+                return 0
         if bool(getattr(args, "quickstart_hermes", False)):
             base = _server_url(
                 str(getattr(args, "host", "127.0.0.1")),
@@ -10269,6 +10371,12 @@ def cmd_serve_public(args: Any) -> int:
         ).strip()
         if hermes_launch_command:
             cmd.extend(["--hermes-launch-command", hermes_launch_command])
+    agent_client = str(getattr(args, "quickstart_agent_client", "") or "").strip()
+    if agent_client:
+        cmd.extend(["--launch-agent-client", agent_client, "--server-console"])
+        agent_workspace = str(getattr(args, "agent_client_workspace", "") or "").strip()
+        if agent_workspace:
+            cmd.extend(["--agent-client-workspace", agent_workspace])
     if bool(getattr(args, "stock_ar", False)):
         cmd.append("--stock-ar")
     elif getattr(args, "load_mtp", True) is False:
@@ -10328,6 +10436,8 @@ def cmd_serve_public(args: Any) -> int:
         _apply_opencode_memory_env_defaults(child_env_base)
     if bool(getattr(args, "quickstart_hermes", False)):
         _apply_hermes_memory_env_defaults(child_env_base)
+    if agent_client:
+        _apply_agent_client_memory_env_defaults(child_env_base, agent_client)
     if fan_mode in {FAN_MODE_MAX, FAN_MODE_SMART}:
         child_env_base["MTPLX_FAN_MODE"] = fan_mode
     if fan_mode == FAN_MODE_MAX:
@@ -14075,6 +14185,187 @@ def _quickstart_run_hermes(
     return cmd_serve_public(_with_server_policy_args(serve_args, args))
 
 
+def _apply_agent_client_memory_env_defaults(env: dict[str, str], client: str) -> None:
+    """Claude Code and Codex get the shared coding-agent block, as the app gives them."""
+
+    from mtplx.launch_lane import agent_env_block
+
+    for key, value in agent_env_block(
+        client, _detect_total_ram_bytes_for_opencode_defaults()
+    ).items():
+        env.setdefault(key, value)
+
+
+def _quickstart_agent_client_payload(
+    args: Any,
+    *,
+    client: str,
+    inspection: dict[str, Any] | None = None,
+    context_window: int | None = None,
+) -> dict[str, Any]:
+    """What ``mtplx start claude-code|codex`` opens, built by mtplx.agent_clients.
+
+    The window here is the pack's (or ``--context-window``); the server
+    replaces it with the window it actually serves right before the client
+    opens, as the app does.
+    """
+
+    from mtplx import agent_clients
+
+    host = str(getattr(args, "host", "127.0.0.1"))
+    port = int(getattr(args, "port", 8000))
+    server_url = f"http://{_connect_host_for_bind(host)}:{port}"
+    model_id = _public_model_id_for_args(args, str(getattr(args, "model", "")))
+    window = context_window or _inspection_context_window(inspection, args=args)
+    plan = agent_clients.build_plan(
+        client,
+        base_url=server_url,
+        model_id=model_id,
+        context_window=window,
+        api_key=getattr(args, "api_key", None),
+    )
+    executable = agent_clients.resolve_executable(client)
+    return {
+        "integration": client,
+        "display_name": agent_clients.DISPLAY_NAMES[client],
+        "server_url": server_url,
+        "model_id": model_id,
+        "context_window": window,
+        "workspace": os.getcwd(),
+        "detected": {"installed": executable is not None, "path": executable},
+        "install_hint": agent_clients.INSTALL_HINTS[client],
+        "plan": {
+            **plan,
+            "files": sorted(plan["files"]),
+            "env": {
+                key: ("<api key>" if key in {"ANTHROPIC_AUTH_TOKEN", "MTPLX_API_KEY"}
+                      and value != agent_clients.LOCAL_API_KEY else value)
+                for key, value in plan["env"].items()
+            },
+        },
+        "display_command": agent_clients.display_command(plan),
+        "edits_user_config": False,
+        # The lane the server gets, in the flags it is started with: the same
+        # resolver (mtplx/launch_lane.py) the app's Start menu is tested on.
+        "server_command": (
+            f"mtplx start {client} --host {host} --port {port} "
+            f"--model {shlex.quote(str(getattr(args, 'model', DEFAULT_RUNTIME_MODEL_DIR)))} "
+            f"--profile {_resolved_default_profile_name(args)} "
+            f"{_fan_mode_command_suffix(args)}"
+            f"{'--no-mtp ' if _generation_mode_from_args(args) == GENERATION_MODE_AR else ''}"
+            f"--scheduler-mode {str(getattr(args, 'scheduler_mode', 'serial'))} "
+            f"--batching-preset {str(getattr(args, 'batching_preset', 'latency'))} "
+            f"{_batching_command_suffix(args)}"
+        ).strip(),
+    }
+
+
+def _quickstart_require_agent_cli(args: Any, client: str) -> bool:
+    """True when the client is installed; otherwise say how to get it, load nothing."""
+
+    from mtplx import agent_clients
+
+    if agent_clients.resolve_executable(client):
+        return True
+    name = agent_clients.DISPLAY_NAMES[client]
+    _quickstart_line()
+    _quickstart_line(f"[2/3] {name} is not installed")
+    _quickstart_line("      MTPLX has not loaded the model yet.")
+    _quickstart_line(f"      {agent_clients.INSTALL_HINTS[client]}")
+    _quickstart_line(f"      Then re-run: {_start_invocation(args, ' ' + client)}")
+    return False
+
+
+def _quickstart_run_agent_client(
+    args: Any, *, client: str, runtime_model: str, inspection: dict[str, Any]
+) -> int:
+    model_id = _quickstart_served_model_id(args, runtime_model)
+    payload = _quickstart_agent_client_payload(args, client=client, inspection=inspection)
+    _quickstart_line(
+        f"[3/4] {payload['display_name']} opens in Terminal once the model is ready, "
+        f"talking to {payload['server_url']} as {model_id}."
+    )
+    _quickstart_line(
+        "      Your own Claude Code and Codex settings are not edited; only that "
+        "session uses MTPLX."
+    )
+    serve_args = SimpleNamespace(
+        model=runtime_model,
+        cache_dir=getattr(args, "cache_dir", None),
+        profile=getattr(args, "profile", None) or DEFAULT_PROFILE_NAME,
+        model_id=model_id,
+        unsafe_force_unverified=bool(getattr(args, "unsafe_force_unverified", False)),
+        yes=True,
+        host=str(getattr(args, "host", "127.0.0.1")),
+        port=int(getattr(args, "port", 8000)),
+        api_key=getattr(args, "api_key", None),
+        depth=int(getattr(args, "depth", 3)),
+        no_mtp=bool(getattr(args, "no_mtp", False)),
+        rate_limit=int(getattr(args, "rate_limit", 0)),
+        stream_interval=int(getattr(args, "stream_interval", 1)),
+        warmup_tokens=int(getattr(args, "warmup_tokens", 16)),
+        max_response_tokens=getattr(args, "max_response_tokens", None),
+        temperature=float(getattr(args, "temperature", 0.6)),
+        top_p=float(getattr(args, "top_p", 0.95)),
+        top_k=int(getattr(args, "top_k", 20)),
+        draft_temperature=getattr(args, "draft_temperature", None),
+        draft_top_p=getattr(args, "draft_top_p", None),
+        draft_top_k=getattr(args, "draft_top_k", None),
+        reasoning=getattr(args, "reasoning", None),
+        preserve_thinking=_preserve_thinking_policy(args),
+        reasoning_parser=getattr(args, "reasoning_parser", "qwen3"),
+        reasoning_effort=getattr(args, "reasoning_effort", None),
+        stats_footer=False,
+        strict_warmup=bool(getattr(args, "strict_warmup", False)),
+        quickstart_openwebui=False,
+        quickstart_pi=False,
+        quickstart_opencode=False,
+        quickstart_swival=False,
+        quickstart_hermes=False,
+        quickstart_agent_client=client,
+        agent_client_workspace=payload["workspace"],
+        open_browser=False,
+        open_dashboard=bool(getattr(args, "open_dashboard", False)),
+        enable_thermal_poll=bool(getattr(args, "enable_thermal_poll", False)),
+        fan_mode=getattr(args, "fan_mode", "default"),
+        max=bool(getattr(args, "max", False)),
+        max_idle_min=int(getattr(args, "max_idle_min", 15)),
+    )
+    return cmd_serve_public(_with_server_policy_args(serve_args, args))
+
+
+def _open_agent_client_on_running_server(
+    args: Any, health: dict[str, Any], *, client: str, api_key: str | None
+) -> None:
+    """``mtplx start claude-code|codex`` when MTPLX already answers on the port."""
+
+    from mtplx import agent_clients
+
+    base = _server_url(
+        str(getattr(args, "host", "127.0.0.1")), int(getattr(args, "port", 8000))
+    )
+    model_id = str(
+        health.get("model") or getattr(args, "model_id", None) or DEFAULT_PUBLIC_MODEL_ID
+    ).split("/", 1)[-1]
+    served = health.get("execution_window")
+    window = (
+        int(served.get("tokens") or 0) if isinstance(served, dict) else 0
+    ) or None
+    plan = agent_clients.build_plan(
+        client, base_url=base, model_id=model_id, context_window=window, api_key=api_key
+    )
+    workspace = str(getattr(args, "agent_client_workspace", "") or os.getcwd())
+    name = agent_clients.DISPLAY_NAMES[client]
+    _print_serve_start_line("MTPLX is already running.")
+    _print_serve_start_line(f"{name} model: {model_id}")
+    result = agent_clients.open_in_terminal(plan, workspace=workspace)
+    if result.get("ok"):
+        _print_serve_start_line(f"Opening {name} in Terminal...")
+    else:
+        _print_serve_start_line(f"Could not open {name} automatically: {result.get('error')}")
+        _print_serve_start_line(f"Run it yourself: {agent_clients.display_command(plan)}")
+
+
 def _quickstart_print_dashboard_handoff(args: Any, *, runtime_model: str) -> None:
     from mtplx.ui import pretty_path
 
@@ -14902,6 +15193,10 @@ def cmd_quickstart_public(args: Any) -> int:
         target = "swival"
     elif raw_target in {"hermes", "hermes-agent"}:
         target = "hermes"
+    elif raw_target in {"claude-code", "claude", "claudecode"}:
+        target = "claude-code"
+    elif raw_target in {"codex", "codex-cli"}:
+        target = "codex"
     elif raw_target in {"dashboard", "live-dashboard", "live"}:
         target = "dashboard"
     else:
@@ -14923,6 +15218,8 @@ def cmd_quickstart_public(args: Any) -> int:
         _apply_hermes_latency_defaults(args)
     if target == "pi":
         _apply_pi_lane_defaults(args)
+    if target in AGENT_CLIENT_TARGETS:
+        _apply_client_lane_table(args, AGENT_CLIENT_LANE_DEFAULTS[target])
     if not getattr(args, "dry_run", False):
         _quickstart_autoselect_busy_port(args, target=target, cli_flags=cli_flags)
     depth_error = _validate_public_depth(args, printer=_quickstart_line)
@@ -14968,6 +15265,13 @@ def cmd_quickstart_public(args: Any) -> int:
             if target == "hermes"
             else None
         )
+        agent_client = (
+            _quickstart_agent_client_payload(
+                args, client=target, inspection=dry_run_inspection
+            )
+            if target in AGENT_CLIENT_TARGETS
+            else None
+        )
         payload = {
             "action": _start_command_name(args),
             "target": target,
@@ -14988,6 +15292,7 @@ def cmd_quickstart_public(args: Any) -> int:
             "opencode": opencode,
             "swival": swival,
             "hermes": hermes,
+            "agent_client": agent_client,
             # The dashboard target *always* opens the dashboard (that's what
             # it's for). Otherwise honor the explicit user/wizard choice,
             # but only for server-spawning targets — terminal/CLI has no
@@ -14996,7 +15301,8 @@ def cmd_quickstart_public(args: Any) -> int:
                 True
                 if target == "dashboard"
                 else bool(getattr(args, "open_dashboard", False))
-                and target in {"openwebui", "pi", "opencode", "swival", "hermes"}
+                and target
+                in {"openwebui", "pi", "opencode", "swival", "hermes", *AGENT_CLIENT_TARGETS}
             ),
             "enable_thermal_poll": bool(getattr(args, "enable_thermal_poll", False)),
             "stats_visible": bool(getattr(args, "show_stats", True)),
@@ -15011,6 +15317,8 @@ def cmd_quickstart_public(args: Any) -> int:
                 if target == "pi"
                 else _start_invocation(args, " hermes")
                 if target == "hermes"
+                else _start_invocation(args, f" {target}")
+                if target in AGENT_CLIENT_TARGETS
                 else _start_invocation(args, " cli")
             ),
         }
@@ -15058,6 +15366,12 @@ def cmd_quickstart_public(args: Any) -> int:
                 _quickstart_line(
                     f"then: write Hermes profile -> start local server -> run {hermes['launch_command']}"
                 )
+            elif target in AGENT_CLIENT_TARGETS:
+                _quickstart_line(
+                    "then: start local server -> open "
+                    f"{agent_client['display_name']} in Terminal: "
+                    f"{agent_client['display_command']}"
+                )
             else:
                 _quickstart_line(
                     "then: load once -> chat in this terminal -> stream output -> show speed stats"
@@ -15065,6 +15379,8 @@ def cmd_quickstart_public(args: Any) -> int:
         return 0
 
     if target == "pi" and not _quickstart_require_pi_cli(args):
+        return 2
+    if target in AGENT_CLIENT_TARGETS and not _quickstart_require_agent_cli(args, target):
         return 2
 
     _quickstart_line(f"MTPLX {_start_command_name(args)}")
@@ -15228,6 +15544,11 @@ def cmd_quickstart_public(args: Any) -> int:
                 return _quickstart_run_hermes(
                     args, runtime_model=runtime_model, inspection=inspection
                 )
+            if target in AGENT_CLIENT_TARGETS:
+                args.model = runtime_model
+                return _quickstart_run_agent_client(
+                    args, client=target, runtime_model=runtime_model, inspection=inspection
+                )
             if target == "dashboard":
                 args.model = runtime_model
                 return _quickstart_run_dashboard(
@@ -15309,6 +15630,11 @@ def cmd_quickstart_public(args: Any) -> int:
         return _quickstart_run_hermes(
             args, runtime_model=runtime_model, inspection=inspection
         )
+    if target in AGENT_CLIENT_TARGETS:
+        args.model = runtime_model
+        return _quickstart_run_agent_client(
+            args, client=target, runtime_model=runtime_model, inspection=inspection
+        )
     if target == "dashboard":
         args.model = runtime_model
         return _quickstart_run_dashboard(
@@ -15373,6 +15699,132 @@ def cmd_metrics_public(args: Any) -> int:
     return 0 if row.get("ok") else 1
 
 
+def _connect_codex_desktop(
+    args: Any,
+    *,
+    server_url: str,
+    model_id: str,
+    context_window: int | None,
+    live: dict[str, Any],
+) -> int:
+    """``mtplx connect codex --desktop``: the Codex desktop app, MTPLX's instance."""
+
+    from mtplx import agent_clients
+
+    app = agent_clients.find_codex_desktop_app()
+    payload: dict[str, Any] = {
+        "integration": "codex",
+        "surface": "desktop",
+        "base_url": server_url,
+        "model_id": model_id,
+        "context_window": context_window,
+        "live_server": live or None,
+        "app": app,
+        "codex_home": str(agent_clients.codex_desktop_home()),
+        "user_data": str(agent_clients.codex_desktop_user_data()),
+        "edits_user_config": False,
+    }
+    if not app or not app.get("supported"):
+        minimum = ".".join(str(part) for part in agent_clients.CODEX_DESKTOP_MIN_VERSION)
+        payload["error"] = (
+            f"the Codex desktop app {app['version']} is older than {minimum}, which "
+            "MTPLX can open as its own instance; update it, or use `mtplx connect codex`"
+            if app
+            else "the Codex desktop app is not installed; `mtplx connect codex` "
+            "prints the Codex CLI setup"
+        )
+        if getattr(args, "json", False):
+            _print(payload)
+        else:
+            print(f"mtplx connect codex --desktop: {payload['error']}", file=sys.stderr)
+        return 1
+    result = agent_clients.open_codex_desktop(
+        base_url=server_url,
+        model_id=model_id,
+        context_window=context_window,
+        api_key=os.environ.get(args.api_key_env) or None,
+        app=app,
+    )
+    payload["opened"] = bool(result.get("ok"))
+    if not result.get("ok"):
+        payload["error"] = result.get("error")
+    if getattr(args, "json", False):
+        _print(payload)
+    elif result.get("ok"):
+        print(f"Opened the Codex desktop app as MTPLX's own instance ({app['version']}).")
+        print(f"  model {model_id} at {server_url}/v1")
+        print(f"  its folders: {payload['codex_home']} and {payload['user_data']}")
+        print("  Your own Codex app, ~/.codex and its history are not touched.")
+    else:
+        print(f"mtplx connect codex --desktop: {result.get('error')}", file=sys.stderr)
+    return 0 if result.get("ok") else 1
+
+
+def _connect_claude_desktop(args: Any, *, server_url: str) -> int:
+    """``mtplx connect claude-code --desktop``: experimental, not live-tested.
+
+    Writes only MTPLX-owned files (~/.mtplx/clients/claude-desktop) and opens
+    a separate Claude instance on them; the user's Claude app, its data folder
+    and ~/.claude are never read or written.
+    """
+
+    from mtplx import agent_clients
+
+    app = agent_clients.find_claude_desktop_app()
+    payload: dict[str, Any] = {
+        "integration": "claude-code",
+        "surface": "desktop",
+        "experimental": True,
+        "verified": False,
+        "base_url": server_url,
+        "app": app,
+        "edits_user_config": False,
+    }
+    if not app:
+        payload["error"] = "the Claude desktop app is not installed"
+        if getattr(args, "json", False):
+            _print(payload)
+        else:
+            print(f"mtplx connect claude-code --desktop: {payload['error']}", file=sys.stderr)
+        return 1
+    plan = agent_clients.build_claude_desktop_plan(
+        app_path=app["path"],
+        base_url=server_url,
+        api_key=os.environ.get(args.api_key_env) or None,
+    )
+    for folder in plan["folders"]:
+        Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload["files_written"] = agent_clients.write_plan_files(plan)
+    payload["command"] = plan["argv"]
+    if sys.platform != "darwin":
+        payload["error"] = "the Claude desktop app needs macOS"
+        if getattr(args, "json", False):
+            _print(payload)
+        else:
+            print(payload["error"], file=sys.stderr)
+        return 1
+    try:
+        completed = subprocess.run(
+            plan["argv"], capture_output=True, text=True, timeout=30, check=False
+        )
+        payload["opened"] = completed.returncode == 0
+        if completed.returncode != 0:
+            payload["error"] = (completed.stderr or "").strip() or f"open exited {completed.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        payload["opened"] = False
+        payload["error"] = str(exc)
+    if getattr(args, "json", False):
+        _print(payload)
+    elif payload.get("opened"):
+        print("Opened a separate Claude window on MTPLX (experimental, not yet verified).")
+        print(f"  gateway {server_url}; model listed as {agent_clients.CLAUDE_DESKTOP_MODEL_ALIAS} (served by MTPLX)")
+        print("  If it shows the claude.ai sign-in instead, quit that window: your own")
+        print("  Claude app, its data and ~/.claude were not touched.")
+    else:
+        print(f"mtplx connect claude-code --desktop: {payload.get('error')}", file=sys.stderr)
+    return 0 if payload.get("opened") else 1
+
+
 def cmd_integrate_public(args: Any) -> int:
     action = args.integration
     server_url = f"http://{args.host}:{args.port}"
@@ -15419,32 +15871,95 @@ def cmd_integrate_public(args: Any) -> int:
                 "Keep --no-stats-footer enabled for UI clients.",
             ],
         }
-    elif action == "claude-code":
+    elif action in {"claude-code", "codex"}:
+        from mtplx import agent_clients
+
+        # The daemon on this port names the model and the window it serves;
+        # a typed --model-id or --context-window wins, and with no daemon the
+        # window stays unset rather than a guess (a 262,144 claim on a Mac that
+        # serves 65,536 would make the client overflow it).
+        cli_flags = getattr(args, "_cli_flags", set()) or set()
+        live = _live_server_capabilities(
+            str(args.host), int(args.port), api_key=os.environ.get(args.api_key_env)
+        )
+        if live.get("model_id") and "model-id" not in cli_flags:
+            model_id = str(live["model_id"])
+        context_window = (
+            int(args.context_window)
+            if "context-window" in cli_flags
+            else live.get("context_window")
+        )
+        if action == "codex" and getattr(args, "desktop", False):
+            return _connect_codex_desktop(
+                args,
+                server_url=server_url,
+                model_id=model_id,
+                context_window=context_window,
+                live=live,
+            )
+        if action == "claude-code" and getattr(args, "desktop", False):
+            return _connect_claude_desktop(args, server_url=server_url)
+        # The credential is the server's key from the named variable, else
+        # MTPLX's local placeholder: Claude Code must always carry a gateway
+        # credential or it sends the user's claude.ai login to this server.
+        plan = agent_clients.build_plan(
+            action,
+            base_url=server_url,
+            model_id=model_id,
+            context_window=context_window,
+            api_key=os.environ.get(args.api_key_env) or None,
+        )
+        # Claude Code reads its MTPLX settings from a file MTPLX owns
+        # (~/.mtplx/clients/claude-code/settings.json, 0600), never from the
+        # user's own settings; Codex needs no file.
+        written = agent_clients.write_plan_files(plan)
+        masked_env = {
+            key: (
+                "<api key>"
+                if key in {"ANTHROPIC_AUTH_TOKEN", agent_clients.CODEX_API_KEY_ENV}
+                and value != agent_clients.LOCAL_API_KEY
+                else value
+            )
+            for key, value in plan["env"].items()
+        }
         payload = {
-            "integration": "claude-code",
+            "integration": action,
             "base_url": server_url,
+            "api_base_url": api_base_url,
             "model_id": model_id,
-            "environment": {
-                "ANTHROPIC_BASE_URL": server_url,
-                "ANTHROPIC_AUTH_TOKEN": f"${args.api_key_env}",
-                "ANTHROPIC_API_KEY": "",
-                "ANTHROPIC_MODEL": model_id,
-                "ANTHROPIC_DEFAULT_OPUS_MODEL": model_id,
-                "ANTHROPIC_DEFAULT_SONNET_MODEL": model_id,
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL": model_id,
-                "CLAUDE_CODE_SUBAGENT_MODEL": model_id,
-                "API_TIMEOUT_MS": "3000000",
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-            },
+            "context_window": context_window,
+            "live_server": live or None,
+            "environment": masked_env,
+            "unset_environment": list(plan["unset_env"]),
+            "command": plan["argv"],
+            "files_written": written,
+            "shell": agent_clients.display_command(plan),
+            "edits_user_config": False,
             "server_command": (
-                f"mtplx quickstart --profile {_resolved_default_profile_name(args)} --host {args.host} --port {args.port} "
-                "--no-stats-footer"
+                f"mtplx start {action} --host {args.host} --port {args.port}"
             ),
-            "smoke": {
+            "notes": [
+                "Nothing in your own Claude Code or Codex configuration is edited; "
+                "only the session started with these settings talks to MTPLX.",
+                "mtplx start "
+                + action
+                + " starts the server and opens this client in Terminal for you.",
+            ],
+        }
+        if action == "claude-code":
+            payload["smoke"] = {
                 "root_probe": f"curl {server_url}/",
                 "messages": f"curl {server_url}/v1/messages",
-            },
-        }
+            }
+            payload["notes"].append(
+                "--settings points at MTPLX's own file, so a gateway set in "
+                "~/.claude/settings.json cannot take this session elsewhere."
+            )
+        else:
+            payload["notes"].append(
+                "web_search is off for this session: the local server cannot run "
+                "Codex's hosted search tool."
+            )
     elif action == "opencode":
         from mtplx.opencode import (
             OPENCODE_DEFAULT_CONTEXT_WINDOW,
@@ -15613,10 +16128,14 @@ def cmd_integrate_public(args: Any) -> int:
             print("Swival:")
             print(f"  {payload.get('launch_command')}")
         else:
-            env = payload.get("environment") or {}
-            print("Claude Code environment:")
-            for key, value in env.items():
-                print(f"  {key}={value}")
+            name = "Claude Code" if action == "claude-code" else "Codex"
+            window = payload.get("context_window")
+            print(f"window: {window:,} tokens" if window else "window: start the server first to read it")
+            print(f"{name} (your own {name} settings are not edited):")
+            print(f"  {payload['shell']}")
+            for path in payload.get("files_written") or ():
+                print(f"  MTPLX settings for this session: {path}")
+            print(f"  Or let MTPLX open it for you: {payload['server_command']}")
         smoke = payload.get("smoke_result")
         if isinstance(smoke, dict):
             health = (

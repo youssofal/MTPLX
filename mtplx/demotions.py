@@ -83,8 +83,9 @@ KINDS: dict[str, str] = {
     ),
     "copy_round_eager": (
         "A copy-block round ran on the eager forward (the Flash-Next batched "
-        "lane compiles copy blocks only with MTPLX_FIXED_M4_COPY_WINDOWS=1, "
-        "and then only full-length blocks on a bucketed rows-gather bank)."
+        "lane replays a copy block natively only once the executor has its "
+        "program: a full-length block on a bucketed rows-gather bank, past the "
+        "window's warm calls; MTPLX_FIXED_M4_COPY_WINDOWS=0 keeps every block eager)."
     ),
     "fixed_m4_copy_windows_retired": (
         "Flash-Next compiled copy windows failed to dispatch on this GPU and "
@@ -135,6 +136,12 @@ KINDS: dict[str, str] = {
         "An image request's draft head kept sequential positions (its history "
         "cache is windowed, reset or on an explicit position mode); only the "
         "draft acceptance rate is affected, the verifier stays exact."
+    ),
+    "vision_attention_native_check_failed": (
+        "The image model's attention at its heads' own width (72) failed its "
+        "first-use check on this GPU, so it runs on heads padded to 80 (about "
+        "an eighth more time in that step, three more copies) for the life of "
+        "the process."
     ),
     "vision_mrope_tensor_offset_call": (
         "An attention route reached a tensor-offset cache that owns no rotary "
