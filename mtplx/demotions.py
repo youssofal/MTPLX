@@ -143,6 +143,11 @@ KINDS: dict[str, str] = {
         "an eighth more time in that step, three more copies) for the life of "
         "the process."
     ),
+    "vision_rotary_check_failed": (
+        "The image model's rotary embedding in one kernel failed its first-use "
+        "check on this GPU, so it runs as MLX's separate kernels (about ten a "
+        "layer and two copies) for the life of the process."
+    ),
     "vision_mrope_tensor_offset_call": (
         "An attention route reached a tensor-offset cache that owns no rotary "
         "origin during an image request and kept the stock positions (a "

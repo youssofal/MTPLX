@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@이(가) 종료 코드 %@(으)로 실패했습니다: %@";
 "%@ handoff from MTPLX." = "MTPLX에서 %@(으)로 핸드오프되었습니다.";
 "%@ hit" = "%@ 적중";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@은(는) 연결되지 않은 드라이브 %@에 있습니다. 드라이브를 연결하고 다시 시작하거나 다른 모델을 선택하세요.";
 "%@ is ready" = "%@ 준비 완료";
 "%@ is ready." = "%@ 준비 완료되었습니다.";
 "%@ model ready from this folder." = "이 폴더에서 %@ 모델이 준비되었습니다.";
@@ -1003,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "공식 MTPLX 페어 번들(타깃 + 드래프트)입니다. 다시 빌드하는 대신 설치하십시오.";
 "Offline" = "오프라인";
 "On" = "켜짐";
+"On the drive %@, which is not connected. Plug it in to use this model." = "연결되지 않은 드라이브 %@에 있습니다. 이 모델을 사용하려면 연결하세요.";
 "On-device" = "온디바이스";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "한 줄에 하나씩 — Hugging Face ID 또는 로컬 경로(선택 사항으로 REF=served-id). /v1/embeddings를 제공합니다.";
 "Open %@ on huggingface.co" = "huggingface.co에서 %@ 열기";
@@ -1030,6 +1032,7 @@
 "opened Hermes Desktop pinned to profile %@%@" = "%@%@ 프로필에 고정된 Hermes Desktop을 열었습니다";
 "opened Hermes in Terminal" = "Terminal에서 Hermes를 열었습니다";
 "opened Pi in Terminal" = "Terminal에서 Pi를 열었습니다";
+"Opens a separate copy of the Codex app with its own history, powered by MTPLX." = "자체 기록이 있는 별도의 Codex 앱 사본을 엽니다. MTPLX 기반.";
 "Optimizing setup for your hardware." = "사용자의 하드웨어에 맞게 설정을 최적화하는 중입니다.";
 "optional" = "선택 사항";
 "Optional mirror, e.g. https://hf-mirror.com" = "선택적 미러 사이트(예: https://hf-mirror.com)";
@@ -1591,7 +1594,7 @@
 "Use a different model from Hugging Face" = "Hugging Face에서 다른 모델 사용";
 "Use a local model folder" = "로컬 모델 폴더 사용";
 "Use Claude Code in the terminal, powered by MTPLX." = "MTPLX 기반의 Claude Code를 터미널에서 사용하세요.";
-"Use Codex, powered by MTPLX." = "MTPLX 기반의 Codex를 사용하세요.";
+"Use Codex in the terminal, powered by MTPLX." = "MTPLX 기반의 Codex를 터미널에서 사용하세요.";
 "Use Folder" = "폴더 사용";
 "Use for Downloads" = "다운로드에 사용";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX 기반의 Hermes Desktop을 사용하세요 — 터미널, 파일, 웹, 브라우저 및 메시징 도구 제공.";

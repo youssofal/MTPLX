@@ -7678,6 +7678,10 @@ def _round_reads_totals() -> dict[str, Any]:
         "draft_reads_by_selection": drafts["supports_by_selection"],
         "draft_picks_in_one_launch": drafts["picks_in_one_launch"],
         "draft_pick_off_reason": drafts["pick_off_reason"],
+        # Draft depths handed to the GPU after the depth before them finished,
+        # so their writes into the draft head's cache landed in place
+        # (qwen4_draft_device_chain.writes_wait).
+        "draft_depths_waited_for_in_place_writes": drafts["depths_waited_for_in_place_writes"],
     }
 
 
@@ -14591,6 +14595,12 @@ def generate_mtpk(
                 else _draft_shortlist_state.plan(tokens)
             )
             _sc_pipeline = _qwen4_sampled_chain.pipeline_enabled()
+            # A long context's draft-head cache: a depth goes to the GPU after the
+            # one before it finished, so its writes land in place instead of
+            # copying the whole cache (qwen4_draft_device_chain.writes_wait).
+            _sc_wait_in_place = _sc_pipeline and _qwen4_sampled_chain.writes_wait(
+                mtp_cache
+            )
             # Only the fixed-M4 replay opens with a host row gather to warm.
             _sc_prefetch = (
                 getattr(compiled_verify_bank, "prefetch_fixed_m4_aux", None)
@@ -14651,6 +14661,16 @@ def generate_mtpk(
                     _sc_hidden = _sc_hidden_next[:, -1:, :]
                     _sc_hiddens.append(_sc_hidden)
                     if _sc_pipeline:
+                        if _sc_wait_in_place and _sc_issued > 0:
+                            # Built while the depth before it ran; handed over once
+                            # that one finished, so nothing still running holds the
+                            # buffers this depth writes.
+                            _eval(
+                                *_sc_supports[_sc_issued - 1],
+                                _sc_predicted[_sc_issued - 1],
+                                _sc_hiddens[_sc_issued - 1],
+                            )
+                            _qwen4_sampled_chain.note_wait()
                         # Hand this depth to the GPU now; the next depth is built
                         # while it runs.
                         mx.async_eval(*_sc_support, _sc_token, _sc_hidden)
@@ -14834,6 +14854,12 @@ def generate_mtpk(
             _chain_pending: list[mx.array] = []
             _chain_conf_pending: list[mx.array] = []
             _chain_offsets: list[int | None] = []
+            # A long context's draft-head cache: each depth goes to the GPU on its
+            # own, after the one before it finished, so its writes land in place
+            # instead of copying the whole cache (qwen4_draft_device_chain.
+            # writes_wait). Same arrays; otherwise one evaluation, as before.
+            _chain_wait_in_place = _qwen4_sampled_chain.writes_wait(mtp_cache)
+            _chain_prev: tuple[mx.array, ...] = ()
             for _chain_depth in range(cycle_depth):
                 _chain_offset = mtp_position_offset_for_cache(mtp_cache)
                 _chain_offsets.append(_chain_offset)
@@ -14881,6 +14907,12 @@ def generate_mtpk(
                 _chain_tok = _chain_arg.reshape(1, 1).astype(mx.int32)
                 _chain_hidden = _chain_hidden_next[:, -1:, :]
                 draft_hidden_for_update.append(_chain_hidden)
+                if _chain_wait_in_place:
+                    if _chain_prev:
+                        _eval(*_chain_prev)
+                        _qwen4_sampled_chain.note_wait()
+                    _chain_prev = (_chain_arg, _chain_hidden)
+                    mx.async_eval(*_chain_prev)
             _eval(*_chain_pending, *_chain_conf_pending, _chain_hidden)
             _chain_tokens = [int(a.item()) for a in _chain_pending]
             _chain_confs = [float(c.item()) for c in _chain_conf_pending]
