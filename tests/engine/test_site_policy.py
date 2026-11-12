@@ -191,12 +191,50 @@ def test_recordings_that_never_agree_in_length_refuse_the_program():
     engine = FakeEngine(_fn)
     engine.unstable_signature = True  # every recording is one launch longer
     driver = _Driver(_site(engine))
-    for step in range(9):
+    # Nine recordings that never agree, a rest of 64 calls, and again, three
+    # rests in all; the fourth spent budget refuses the key.
+    for step in range(1 + 10 + 3 * (64 + 9) + 3):
         driver.call("k", _inputs(step))
-    assert driver.kinds == ["fallback"] + ["record"] * 5 + ["fallback"] * 3
+    round_of_recordings = ["record"] * 9
+    assert driver.kinds == (
+        ["fallback"] + ["record"] * 10
+        + (["fallback"] * 64 + round_of_recordings) * 3
+        + ["fallback"] * 3
+    )
     report = driver.site.report()
-    assert report["programs_refused"] == {"signature_unstable": 1} and report["rechecks"] == 3
+    assert report["programs_refused"] == {"signature_unstable": 1}
+    assert report["rechecks"] == 32 and report["rests"] == 3
+    assert report["fallback"]["resting"] == 3 * 64
     assert report["native"] == 0 and engine.runs == 0  # nothing was ever sealed or replayed
+    # The refusal names the kernels that make the difference, so the server
+    # log alone says whether it was a bank copy or something else.
+    detail = driver.site.last_refusal["detail"]
+    assert "launches against" in detail and "fake_kernel_" in detail and "more" in detail
+
+
+def test_the_launch_difference_names_what_the_longer_recording_adds():
+    from mtplx.engine.site import launch_difference
+
+    engine = FakeEngine(_fn)
+    engine.launches_by_build = [4, 7, 4]
+    recordings = []
+    real_build = engine.build
+
+    def build(*args, **kwargs):
+        ir = real_build(*args, **kwargs)
+        recordings.append(ir)
+        return ir
+
+    engine.build = build
+    driver = _Driver(_site(engine))
+    for step in range(5):
+        driver.call("k", _inputs(step))
+    short, long, again = recordings[:3]
+    # Four launches alternate two kernels; seven add two of one and one of the other.
+    assert launch_difference(short, long) == "fake_kernel_0 2 more, fake_kernel_1 1 more"
+    assert launch_difference(long, short) == "fake_kernel_0 2 fewer, fake_kernel_1 1 fewer"
+    assert launch_difference(short, again) == ""
+    assert launch_difference(short, long, limit=1) == "fake_kernel_0 2 more, and 1 other kernels"
 
 
 def test_a_refused_build_is_counted_under_its_code():
@@ -988,3 +1026,88 @@ def test_a_geometry_that_only_ever_arrives_fenced_is_left_to_the_callers_sequenc
 
 def test_site_module_exports():
     assert site_module.WARM_CALLS >= 1
+
+
+def test_unset_struct_padding_is_not_a_difference_between_recordings():
+    """MLX sends its matrix-product kernels a 72-byte struct with 68 bytes of
+    fields and leaves the last four as the stack had them. Two recordings of
+    one program that differ only there are the same program, in the
+    comparison and in the hash; a difference in a field still is one."""
+
+    import dataclasses
+
+    from mtplx.engine.ir import inline_data
+    from mtplx.engine.site import compare_structure
+
+    engine = FakeEngine(_fn)
+    recordings = []
+    real_build = engine.build
+
+    def build(*args, **kwargs):
+        ir = real_build(*args, **kwargs)
+        recordings.append(ir)
+        return ir
+
+    engine.build = build
+    driver = _Driver(_site(engine))
+    for step in range(3):
+        driver.call("k", _inputs(step))
+    base = recordings[0]
+
+    def with_argument(ir, name, data):
+        steps = [dataclasses.replace(ir.steps[0], kernel_name=name, inline=[(4, data)]), *ir.steps[1:]]
+        return dataclasses.replace(ir, steps=steps)
+
+    fields = bytes(range(1, 69))
+    name = "steel_gemm_fused_nax_nn_float32_float32_bm64_bn128_bk256"
+    one = with_argument(base, name, fields + b"\x7b\x00\x00\x00")
+    two = with_argument(base, name, fields + b"\x00\x00\x00\x00")
+    assert compare_structure(one, two) is None
+    assert one.signature() == two.signature()
+    assert inline_data(name, fields + b"\x7b\x00\x00\x00") == fields + bytes(4)
+    # A field: still a difference.
+    other = with_argument(base, name, bytes([9]) + fields[1:] + bytes(4))
+    assert compare_structure(one, other) is not None
+    assert one.signature() != other.signature()
+    # Another kernel's 72 bytes, or this kernel with another length, are read whole.
+    assert compare_structure(
+        with_argument(base, "some_other_kernel", fields + b"\x7b\x00\x00\x00"),
+        with_argument(base, "some_other_kernel", fields + bytes(4)),
+    ) is not None
+    assert inline_data(name, fields) == fields
+
+
+def test_a_steady_program_seen_again_after_several_longer_recordings_is_sealed():
+    """The shape of the real-pack refusal of 11 November: the first recording
+    was the steady program and the next three carried bank copies. The fourth
+    agreeing recording seals it."""
+
+    engine = FakeEngine(_fn)
+    engine.launches_by_build = [3, 5, 5, 4, 3]
+    driver = _Driver(_site(engine))
+    for step in range(9):
+        driver.call("k", _inputs(step))
+    assert driver.kinds == ["fallback"] + ["record"] * 5 + ["fallback", "verify", "native"]
+    report = driver.site.report()
+    assert report["rechecks"] == 3 and report["programs_refused"] == {}
+    assert report["programs_live"] == 1
+    assert len(driver.site._entries[next(iter(driver.site._entries))].ir.steps) == 3
+
+
+def test_a_key_that_spent_its_rechecks_rests_and_is_sealed_when_the_steady_program_returns():
+    """Eight longer recordings in a row put the key to rest, not to death:
+    MLX serves 64 calls unrecorded, the next recording is the steady program
+    again, and the key goes live."""
+
+    engine = FakeEngine(_fn)
+    engine.launches_by_build = [3] + [5] * 9 + [3]
+    driver = _Driver(_site(engine))
+    for step in range(1 + 10 + 64 + 4):
+        driver.call("k", _inputs(step))
+    assert driver.kinds == (
+        ["fallback"] + ["record"] * 10 + ["fallback"] * 64 + ["record", "fallback", "verify", "native"]
+    )
+    report = driver.site.report()
+    assert report["rests"] == 1 and report["rechecks"] == 8
+    assert report["programs_refused"] == {} and report["programs_live"] == 1
+    assert report["fallback"]["resting"] == 64

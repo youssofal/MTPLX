@@ -111,6 +111,26 @@ class BufferIR:
         )
 
 
+# Bytes of an inline argument that are padding of the C struct MLX sends, not
+# data. MLX fills the struct's fields and leaves the padding as the stack had
+# it, so two recordings of one program can differ there by whatever ran before
+# each. A comparison or a hash of recordings must not read those bytes (the
+# kernel never does). One entry per struct, checked against the pinned MLX's
+# header: (kernel name prefix, bytes of the argument, first padding byte, end).
+#   mlx/backend/metal/kernels/steel/gemm/params.h, GEMMParams: eight ints,
+#   three 64-bit strides and three ints are 68 bytes in a 72-byte struct.
+_INLINE_PADDING = (("steel_gemm_fused", 72, 68, 72),)
+
+
+def inline_data(kernel_name: str, data: bytes) -> bytes:
+    """``data`` as a comparison or a hash should see it: known padding zeroed."""
+
+    for prefix, length, start, stop in _INLINE_PADDING:
+        if len(data) == length and kernel_name.startswith(prefix):
+            return data[:start] + bytes(stop - start) + data[stop:]
+    return data
+
+
 @dataclass
 class StepIR:
     kernel: int  # handle in the engine's kernel table (valid in this process)
@@ -277,7 +297,7 @@ class ProgramIR:
             feed("step", step.kernel_name, int(step.barrier_before), step.mark)
             feed(step.dispatch[0], *step.dispatch[1], *step.dispatch[2])
             for index, data in sorted(step.inline):
-                feed("inline", index, data)
+                feed("inline", index, inline_data(step.kernel_name, data))
             for index, length in sorted(step.tg_memory):
                 feed("tg", index, length)
             ordered = sorted(step.bindings)

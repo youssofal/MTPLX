@@ -3118,13 +3118,21 @@ def _fuse_mtp_gate_up(mtp, out: dict) -> int:
 # ``tests/engine/test_commit_site_tiny.py`` holds the two forms to the same
 # tokens and logits.
 #
-# OFF. Measured on the real pack on 11 November 2026 (window n3i2, 926 rounds
-# cold and 915 warm): the next verify call's wait for its inputs stayed at
-# 1.0 ms a round (1.0 to 1.2 before), so that wait is the evaluation of the
-# commit itself and not this layer's replay, and the form bought nothing. It
-# is also only tested on the lane that keeps the n-gram history on the device;
-# the product keeps it on the host. It goes on when a row shows a gain and a
-# test holds it on the product's lane.
+# OFF, and not exact on the real pack. Measured there on 11 November 2026:
+# with it on the answer at seed 17 parted from the baseline's at about token
+# 40 (windows n3i2 and n3i3, text hash 7c7ad8dd against d0c6c4aa), and with it
+# off the baseline's text came back (window n3l4). The cause is not found.
+# The tiny pack holds the two forms to the same tokens and logits, and still
+# does in the product's shape (a table with values read on the host, the
+# sampled draft chain, this capture-commit: the pack of
+# tests/engine/test_product_shape_tiny.py, 137 rounds on 11 November), so
+# where the n-gram history is kept is not the cause. What the real pack runs
+# and no tiny pack can: the kernels bound to the production head geometry,
+# among them the fused row kernels of the verify forward that capture these
+# rows and the one-launch commit kernel, and a 4-bit table dequantized after
+# the gather. It also bought nothing: the next verify call's wait for its
+# inputs stayed at 1.0 ms a round. It stays off until the difference is
+# reproduced and found.
 _PLE_COMMIT_FROM_ROWS = False
 _VERIFY_CAPTURE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "qwen4_exp_verify_capture", default=False

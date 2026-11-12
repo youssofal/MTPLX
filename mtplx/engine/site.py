@@ -57,7 +57,7 @@ from typing import Any, Callable
 import mlx.core as mx
 
 from . import runtime as _runtime
-from .ir import ProgramIR
+from .ir import ProgramIR, inline_data
 
 REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never replay
 PROFILE_ENV = "MTPLX_NATIVE_ENGINE_PROFILE"  # "1": per-step GPU times, once per key, into the dump folder
@@ -119,7 +119,20 @@ _CHECK_COLUMNS = ("engine_wall", "gpu", "encode")
 _CHECK_RETRIES = 3  # checks that could not run (not this call) before a key is refused
 _FENCED_RUN = 4  # planned calls in a row at a fenced layout before the geometry is left to MLX
 _FENCED_RETRY = 64  # ... and then one call in this many is taken again
-_RECHECKS = 3  # checks repeated because one recording had more launches than the other
+# Checks repeated because one recording had more launches than the other. A
+# refusal is for the life of the process and sends every round of the key to
+# MLX, so the budget is patient: on the real pack a key whose steady program
+# was its first recording met three longer ones in a row (bank copies come and
+# go with what still holds a bank) and was refused at three. A recording costs
+# one round on the MLX path.
+_RECHECKS = 8
+# When that budget is spent without the shorter program being seen again, the
+# key rests: MLX serves its next ``_REST_CALLS`` calls unrecorded, then the
+# budget starts over, ``_RESTS`` times before the key is refused. Whatever
+# held a bank through eight rounds in a row is usually gone a few dozen
+# rounds later, and a refusal costs every later round of the key.
+_REST_CALLS = 64
+_RESTS = 3
 _TRUTHY = {"1", "true", "yes", "on"}
 
 # Fallback reason codes (ENGINE-CONTRACT.md section 4).
@@ -135,6 +148,7 @@ MIXED = "mixed"
 VERIFY_MEMORY = "verify_memory"
 REQUEST_START = "request_start"  # a recording or a check put off: the request's first rounds
 SEALING = "sealing"  # the call on which a confirmed recording became a program (MLX served it)
+RESTING = "resting"  # between two rounds of recordings that differed in length (see _REST_CALLS)
 # A FENCE (10 Nov, 06:25), not a design: a program recorded on a call whose
 # inputs are strided views (a request's first verify round: the K and V banks
 # arrive as views of the longer buffers the prefill left) replayed wrong on
@@ -315,6 +329,27 @@ def _input_bases(ir: ProgramIR) -> dict[int, int]:
     return bases
 
 
+def launch_difference(first: ProgramIR, second: ProgramIR, limit: int = 4) -> str:
+    """Which kernels two recordings of one geometry launch a different number
+    of times, for whoever reads a recheck or a refusal: ``"copy_x 24 more"``.
+
+    Named for the second recording against the first. Empty when the two
+    launch every kernel equally often (they then differ in order or operands,
+    which ``compare_structure`` says).
+    """
+
+    was, now = first.kernel_counts(), second.kernel_counts()
+    parts = []
+    for name in sorted(set(was) | set(now), key=lambda n: (-abs(now.get(n, 0) - was.get(n, 0)), n)):
+        delta = now.get(name, 0) - was.get(name, 0)
+        if delta:
+            parts.append(f"{name} {abs(delta)} {'more' if delta > 0 else 'fewer'}")
+    shown = parts[: max(1, int(limit))]
+    if len(parts) > len(shown):
+        shown.append(f"and {len(parts) - len(shown)} other kernels")
+    return ", ".join(shown)
+
+
 def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
     """None when two recordings of one geometry are the same program, else why not.
 
@@ -409,6 +444,9 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
         if [(i, len(d)) for i, d in inline_a] != [(i, len(d)) for i, d in inline_b]:
             return f"{where}: inline arguments differ in slot or length"
         for (slot, bytes_a), (_slot, bytes_b) in zip(inline_a, inline_b):
+            # (Struct padding MLX leaves unset is not part of the program.)
+            bytes_a = inline_data(a.kernel_name, bytes_a)
+            bytes_b = inline_data(b.kernel_name, bytes_b)
             if bytes_a == bytes_b:
                 continue
             if len(bytes_a) % 8:
@@ -464,7 +502,7 @@ class _Entry:
     __slots__ = (
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
-        "owned_bytes",
+        "owned_bytes", "rests", "rest_until",
     )
 
     def __init__(self, digest: str) -> None:
@@ -484,6 +522,8 @@ class _Entry:
         self.check_blocked = 0
         self.rechecks = 0
         self.owned_bytes = 0
+        self.rests = 0  # times the recheck budget was spent and started over
+        self.rest_until = 0  # the call count at which the key is recorded again
 
 
 class Ticket:
@@ -577,6 +617,7 @@ class ReplaySite:
             "stability_not_comparable": 0,
             "programs_rerecorded": 0,
             "rechecks": 0,
+            "rests": 0,
             "timed": 0,
             "check_timed": 0,
             "record_s": 0.0,
@@ -717,7 +758,7 @@ class ReplaySite:
         timing = self._timing(self._check_samples, delta("check_timed"), _CHECK_COLUMNS)
         if timing:
             report["check_timing_ms"] = timing
-        for name in ("stability_checked", "stability_not_comparable", "programs_rerecorded", "rechecks"):
+        for name in ("stability_checked", "stability_not_comparable", "programs_rerecorded", "rechecks", "rests"):
             value = delta(name)
             if value:
                 report[name] = value
@@ -965,6 +1006,9 @@ class ReplaySite:
             if quiet:
                 self._count(REQUEST_START)
                 return Ticket(self, entry, "fallback", REQUEST_START)
+            if entry.calls <= entry.rest_until:
+                self._count(RESTING)
+                return Ticket(self, entry, "fallback", RESTING)
             return self._begin_record(engine, key, entry, inputs)
         if state == "confirmed":
             if quiet:
@@ -1367,13 +1411,29 @@ class ReplaySite:
         was, now = len(first.steps), len(ir.steps)
         if was != now:
             entry.rechecks += 1
+            # Which kernels make the difference: a whole-bank copy reads as
+            # one copy kernel per bank, anything else is another question.
+            extra = launch_difference(first, ir)
             if entry.rechecks <= _RECHECKS:
                 self.counters["rechecks"] += 1
                 self._say("recheck", f"recordings of {entry.digest} differ in length "
-                                     f"({was} launches, then {now}); the shorter is kept "
-                                     f"and the next call is recorded again", limit=4)
+                                     f"({was} launches, then {now}: {extra}); the shorter "
+                                     f"is kept and the next call is recorded again", limit=4)
                 return "shorter" if now < was else "longer"
-            difference = f"{was} launches against {now}, after {_RECHECKS} more recordings"
+            if entry.rests < _RESTS:
+                entry.rests += 1
+                entry.rechecks = 0
+                entry.rest_until = entry.calls + _REST_CALLS
+                self.counters["rests"] += 1
+                self._say("rest", f"recordings of {entry.digest} still differ in length after "
+                                  f"{_RECHECKS} more ({was} launches, then {now}: {extra}); MLX "
+                                  f"serves its next {_REST_CALLS} calls, then it is recorded again",
+                          limit=4)
+                return "shorter" if now < was else "longer"
+            difference = (
+                f"{was} launches against {now}, after {_RECHECKS} more recordings "
+                f"{_RESTS + 1} times over ({extra})"
+            )
         else:
             difference = compare_structure(first, ir)
             if difference is None:
@@ -1384,10 +1444,12 @@ class ReplaySite:
                 self._say("layout", f"second recording of {entry.digest} made at another "
                                     f"input layout, not compared: {difference}", limit=2)
                 return "same"
-        # Keep the second recording beside the first for whoever reads the refusal.
+        # Keep both recordings for whoever reads the refusal (the first was
+        # never sealed, so nothing else has written it).
         second = self._dump_path(entry, "second.ir.json")
         if second is not None:
             second.write_text(ir.to_json())
+            self._dump_path(entry, "first.ir.json").write_text(first.to_json())
         self._refuse(entry, "signature_unstable", f"second recording: {difference}")
         return "refused"
 
