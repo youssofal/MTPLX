@@ -985,6 +985,15 @@ def test_the_lost_replay_switch_reports_a_finished_replay_as_lost():
     program, _trace, _ir = record(engine, fn, make, name="lost_on_purpose")
     inputs = make(61)
     mx.eval(*inputs)
+    # This program writes into its first input, so a replay needs the caller
+    # to be that input's only holder. MLX lets go of an array it has just
+    # evaluated when Metal runs the command buffer's completion handler, some
+    # tens of microseconds after mx.eval returns, and the executor waits at
+    # most 1 ms for that; on a loaded Mac the handler can be later and the
+    # replay is declined as state_shared (12 Nov, the gate under three suites
+    # and a build). So both replays here start after a synchronize, as the
+    # one that must replay in test_shared_input_that_would_be_clobbered_is_not_replayed does.
+    mx.synchronize()
     engine._lose_at, engine._finished, engine._lose_code = 1, 0, "command_buffer"
     try:
         engine.try_run(program, inputs, extra_refs=0)
@@ -998,6 +1007,7 @@ def test_the_lost_replay_switch_reports_a_finished_replay_as_lost():
     again = make(62)
     expected = fn(*make(62))
     mx.eval(*again, *expected)
+    mx.synchronize()
     outputs, reason = engine.run_patient(program, again, extra_refs=0)
     assert reason == "" and bits(outputs[0]) == bits(expected[0])
 
