@@ -362,6 +362,12 @@ CODEX_DESKTOP_OWNED_KEYS: tuple[str, ...] = (
     "model_context_window",
 )
 CODEX_DESKTOP_PROVIDER_TABLE = f"model_providers.{CODEX_PROVIDER_ID}"
+# The Codex app's composer starts a custom model at "Light" (low effort).
+# MTPLX's coding-agent lanes default to medium (Flash-Next 2026-08-28 A/B:
+# the same correct multifile answer in 44 s at medium against 150 s at
+# xhigh), so a new copy starts there; once the line exists it is the user's
+# and is never rewritten.
+CODEX_DESKTOP_DEFAULT_EFFORT = "medium"
 CODEX_DESKTOP_CONFIG_HEADER = (
     "# MTPLX sets model, model_provider, web_search, model_context_window and "
     "[model_providers.mtplx] on each launch; everything else here is kept."
@@ -463,13 +469,17 @@ def codex_desktop_config_text(
 
     top: list[str] = []
     tables: list[str] = []
+    has_effort = False
     for table, key, block in toml_lines.statements(existing or ""):
         if table == "":
             if key in CODEX_DESKTOP_OWNED_KEYS or block == [CODEX_DESKTOP_CONFIG_HEADER]:
                 continue
+            has_effort = has_effort or key == "model_reasoning_effort"
             top.extend(block)
         elif not _is_owned_table(table):
             tables.extend(block)
+    if not has_effort:
+        owned.append(f'model_reasoning_effort = "{CODEX_DESKTOP_DEFAULT_EFFORT}"')
     while top and not top[0].strip():
         top.pop(0)
     while top and not top[-1].strip():

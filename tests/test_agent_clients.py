@@ -240,9 +240,17 @@ def test_codex_desktop_config_sets_mtplx_and_keeps_every_other_setting(existing)
     assert provider["base_url"] == BASE + "/v1" and provider["wire_api"] == "responses"
     assert provider["requires_openai_auth"] is False
     assert "experimental_bearer_token" not in provider and "env_key" not in provider
+    # A new copy starts at MTPLX's coding effort; a line the user (or the
+    # app) already wrote is theirs and is kept.
+    before = tomllib.loads(existing or "")
+    assert parsed["model_reasoning_effort"] == before.get(
+        "model_reasoning_effort", ac.CODEX_DESKTOP_DEFAULT_EFFORT
+    )
+    parsed.pop("model_reasoning_effort")
+    before.pop("model_reasoning_effort", None)
     # The app's plugins and MCP servers, the user's own provider and settings:
     # every value outside MTPLX's keys survives, and a second launch is a no-op.
-    assert _without_owned(parsed) == _without_owned(tomllib.loads(existing or ""))
+    assert _without_owned(parsed) == _without_owned(before)
     assert ac.codex_desktop_config_text(
         text, base_url=BASE, model_id=MODEL, context_window=65536, api_key=None
     ) == text

@@ -67,6 +67,9 @@ public enum CodexDesktopIntegration {
     static let appNames = ["ChatGPT.app", "Codex.app"]
     static let ownedKeys: Set<String> = ["model", "model_provider", "web_search", "model_context_window"]
     static let providerTable = "model_providers.\(AgentCLIIntegration.codexProviderID)"
+    /// A new copy's composer effort (the app starts a custom model at low);
+    /// MTPLX's measured coding-agent default. The user's own line wins.
+    static let defaultEffort = "medium"
     static let configHeader =
         "# MTPLX sets model, model_provider, web_search, model_context_window and "
         + "[model_providers.mtplx] on each launch; everything else here is kept."
@@ -241,14 +244,19 @@ public enum CodexDesktopIntegration {
         }
         var top: [String] = []
         var tables: [String] = []
+        var hasEffort = false
         for statement in TOMLLines.statements(existing ?? "") {
             if statement.table.isEmpty {
                 if let key = statement.key, ownedKeys.contains(key) { continue }
                 if statement.lines == [configHeader] { continue }
+                hasEffort = hasEffort || statement.key == "model_reasoning_effort"
                 top.append(contentsOf: statement.lines)
             } else if !isOwnedTable(statement.table) {
                 tables.append(contentsOf: statement.lines)
             }
+        }
+        if !hasEffort {
+            owned.append("model_reasoning_effort = \"\(defaultEffort)\"")
         }
         while let first = top.first, TOMLLines.pyStrip(first).isEmpty { top.removeFirst() }
         while let last = top.last, TOMLLines.pyStrip(last).isEmpty { top.removeLast() }
