@@ -78,7 +78,7 @@ def qsa_prefill_score_reuse_proof() -> bool:
         return bool(proven)
     simdgroups = backend._SCORE_REUSE_SIMDGROUPS
     key_tiles = backend._SCORE_REUSE_KEY_TILES
-    rows = 2 * 4 * simdgroups + 5
+    rows = 2 * backend._SCORE_REUSE_QUERIES_PER_SIMDGROUP * simdgroups + 5
     blocks = 2 * 32 * key_tiles + 17
     try:
         q_key, pooled_key = mx.random.split(mx.random.key(_REUSE_PROOF_KEY))

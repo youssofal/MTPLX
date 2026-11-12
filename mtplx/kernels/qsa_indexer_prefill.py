@@ -523,19 +523,24 @@ def qsa_indexer_prefill_scores_mpp(
 # The tile kernel above gives every threadgroup 16 query rows by 32 blocks and
 # loads its 16 query rows (16 KiB) for each of them: at 131K of context one
 # 1,024-row score chunk launches 65,536 threadgroups and reads 1 GiB of query
-# rows to write 128 MiB of scores.  Here each simdgroup reads its 4 queries x
-# 4 heads x 128 dims once into registers (the same 64 values a lane loads into
-# its left fragment over the 8 K steps) and reuses them over
-# ``_SCORE_REUSE_KEY_TILES`` key tiles, and ``_SCORE_REUSE_SIMDGROUPS``
-# simdgroups share each staged 32-key tile; threadgroup memory still holds only
-# that tile (8 KiB).  Every score is the same eight 16x32x16 MMA steps on the
-# same operands in the same order, the same ReLU and the same h0, h1, h2, h3
-# sum: the same bits as the tile kernel (class A).  That is proven once per
-# process before it serves (``mtplx.kernels.qsa_prefill_probe``; nothing in
-# this module evaluates); until then, after a failed proof, or with
+# rows, plus 512 MiB of pooled keys, to write 128 MiB of scores.  Here a
+# fragment's 16 rows are 16 queries of one head (the tile kernel's are 4 heads
+# x 4 queries) and the 4 heads run one after another into the same accumulator
+# slot, so a simdgroup covers 16 queries and every lane stores its own scores.
+# Each lane keeps its share of its 16 queries x 4 heads x 128 dims in registers
+# for ``_SCORE_REUSE_KEY_TILES`` key tiles, and ``_SCORE_REUSE_SIMDGROUPS``
+# simdgroups share each staged 32-key tile (8 KiB of threadgroup memory, as
+# before): at that 1,024-row chunk, 512 threadgroups read 64 MiB of query rows
+# and 64 MiB of keys.  Every score is the same eight 16x32x16 MMA steps on the
+# same operands in the same order (the tensor unit's sum for an element does
+# not depend on the fragment row it sits in), the same ReLU and the same
+# h0, h1, h2, h3 sum: the same bits as the tile kernel (class A).  That is
+# proven once per process before it serves (``mtplx.kernels.qsa_prefill_probe``;
+# nothing in this module evaluates); until then, after a failed proof, or with
 # ``MTPLX_QSA_PREFILL_SCORE_KERNEL=tile``, the tile kernel serves.
 _SCORE_REUSE_SIMDGROUPS = 8
-_SCORE_REUSE_KEY_TILES = 8
+_SCORE_REUSE_KEY_TILES = 16
+_SCORE_REUSE_QUERIES_PER_SIMDGROUP = 16
 _SCORE_KERNEL_ENV = "MTPLX_QSA_PREFILL_SCORE_KERNEL"
 
 _MPP_SCORE_REUSE_SOURCE = r"""
@@ -552,8 +557,8 @@ _MPP_SCORE_REUSE_SOURCE = r"""
     const uint query_tile = tile / key_groups;
     const uint key_group = tile - query_tile * key_groups;
     const uint query0 =
-        query_tile * (QSA_REUSE_SIMDGROUPS * QSA_SCORE_QUERIES_PER_SIMDGROUP) +
-        simdgroup * QSA_SCORE_QUERIES_PER_SIMDGROUP;
+        query_tile * (QSA_REUSE_SIMDGROUPS * QSA_REUSE_QUERIES) +
+        simdgroup * QSA_REUSE_QUERIES;
 
     threadgroup InT pooled_tile[QSA_SCORE_KEY_TILE * QSA_SCORE_HEAD_DIM];
 
@@ -577,33 +582,31 @@ _MPP_SCORE_REUSE_SOURCE = r"""
     constexpr uint THREADS = QSA_REUSE_SIMDGROUPS * 32u;
     const short2 coordinate = qsa_score_nax_coord(lane);
 
-    // This lane's share of the simdgroup's head-major [h0:q0..q3, h1:q0..q3,
-    // ...] x 128 left operand, read once: exactly what the tile kernel loads
-    // into its left fragment at each of the 8 K steps.
-    InT q_regs[QSA_SCORE_K_FRAGMENTS][2 * ELEMENT_COLUMNS];
-    for (uint k_frag = 0u; k_frag < QSA_SCORE_K_FRAGMENTS; ++k_frag) {
-        for (short row_part = 0; row_part < 2; ++row_part) {
-            const uint matrix_row =
-                uint(coordinate.y + row_part * ELEMENT_ROW_JUMP);
-            const uint head = matrix_row / QSA_SCORE_QUERIES_PER_SIMDGROUP;
-            const uint query_local =
-                matrix_row - head * QSA_SCORE_QUERIES_PER_SIMDGROUP;
-            const uint query = query0 + query_local;
-            vec<InT, 4> values = vec<InT, 4>(InT(0));
-            if (query < rows) {
-                const int64_t source =
-                    int64_t(query) * q_strides[1] +
-                    int64_t(head) * q_strides[2] +
-                    int64_t(k_frag * 16u + uint(coordinate.x)) *
-                        q_strides[3];
-                for (uint elem = 0u; elem < 4u; ++elem) {
-                    values[elem] = q[
-                        source + int64_t(elem) * q_strides[3]];
+    // This lane's share of the simdgroup's 16 queries for each head and K
+    // step, read once: the values the tile kernel loads for the same
+    // (query, head, dims) into its left fragment.
+    InT q_regs[QSA_SCORE_HEADS][QSA_SCORE_K_FRAGMENTS][2 * ELEMENT_COLUMNS];
+    for (uint head = 0u; head < QSA_SCORE_HEADS; ++head) {
+        for (uint k_frag = 0u; k_frag < QSA_SCORE_K_FRAGMENTS; ++k_frag) {
+            for (short row_part = 0; row_part < 2; ++row_part) {
+                const uint query = query0 +
+                    uint(coordinate.y + row_part * ELEMENT_ROW_JUMP);
+                vec<InT, 4> values = vec<InT, 4>(InT(0));
+                if (query < rows) {
+                    const int64_t source =
+                        int64_t(query) * q_strides[1] +
+                        int64_t(head) * q_strides[2] +
+                        int64_t(k_frag * 16u + uint(coordinate.x)) *
+                            q_strides[3];
+                    for (uint elem = 0u; elem < 4u; ++elem) {
+                        values[elem] = q[
+                            source + int64_t(elem) * q_strides[3]];
+                    }
                 }
-            }
-            for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                q_regs[k_frag][row_part * ELEMENT_COLUMNS + elem] =
-                    values[elem];
+                for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
+                    q_regs[head][k_frag][row_part * ELEMENT_COLUMNS + elem] =
+                        values[elem];
+                }
             }
         }
     }
@@ -640,62 +643,57 @@ _MPP_SCORE_REUSE_SOURCE = r"""
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (short item = 0; item < 2 * ELEMENTS_PER_FRAGMENT; ++item) {
-            accumulator[item] = 0.0f;
-        }
-        for (uint k_frag = 0u;
-             k_frag < QSA_SCORE_K_FRAGMENTS;
-             ++k_frag) {
-            for (short item = 0; item < 2 * ELEMENT_COLUMNS; ++item) {
-                left[item] = q_regs[k_frag][item];
+        // ReLU of each head's product, added h0, h1, h2, h3 in that order:
+        // the tile kernel's epilogue sum, element for element.
+        float head_sum[2 * ELEMENTS_PER_FRAGMENT];
+        for (uint head = 0u; head < QSA_SCORE_HEADS; ++head) {
+            for (short item = 0; item < 2 * ELEMENTS_PER_FRAGMENT; ++item) {
+                accumulator[item] = 0.0f;
             }
-            for (short key_half = 0; key_half < 2; ++key_half) {
-                for (short row_part = 0; row_part < 2; ++row_part) {
-                    const uint key_local = uint(
-                        key_half * 16 + coordinate.y +
-                        row_part * ELEMENT_ROW_JUMP);
-                    const uint source =
-                        key_local * QSA_SCORE_HEAD_DIM +
-                        k_frag * 16u + uint(coordinate.x);
-                    const threadgroup vec<InT, 4>* source4 =
-                        reinterpret_cast<const threadgroup vec<InT, 4>*>(
-                            pooled_tile + source);
-                    const vec<InT, 4> values = source4[0];
-                    for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                        right[
-                            key_half * ELEMENTS_PER_FRAGMENT +
-                            row_part * ELEMENT_COLUMNS + elem] = values[elem];
+            for (uint k_frag = 0u;
+                 k_frag < QSA_SCORE_K_FRAGMENTS;
+                 ++k_frag) {
+                for (short item = 0; item < 2 * ELEMENT_COLUMNS; ++item) {
+                    left[item] = q_regs[head][k_frag][item];
+                }
+                for (short key_half = 0; key_half < 2; ++key_half) {
+                    for (short row_part = 0; row_part < 2; ++row_part) {
+                        const uint key_local = uint(
+                            key_half * 16 + coordinate.y +
+                            row_part * ELEMENT_ROW_JUMP);
+                        const uint source =
+                            key_local * QSA_SCORE_HEAD_DIM +
+                            k_frag * 16u + uint(coordinate.x);
+                        const threadgroup vec<InT, 4>* source4 =
+                            reinterpret_cast<const threadgroup vec<InT, 4>*>(
+                                pooled_tile + source);
+                        const vec<InT, 4> values = source4[0];
+                        for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
+                            right[
+                                key_half * ELEMENTS_PER_FRAGMENT +
+                                row_part * ELEMENT_COLUMNS + elem] = values[elem];
+                        }
                     }
                 }
+                matmul.run(left, right, accumulator);
             }
-            matmul.run(left, right, accumulator);
+            for (short item = 0; item < 2 * ELEMENTS_PER_FRAGMENT; ++item) {
+                const float relu = metal::max(accumulator[item], 0.0f);
+                head_sum[item] = head == 0u ? relu : head_sum[item] + relu;
+            }
         }
-
-        // The tile kernel's epilogue: ReLU, then the h0,h1,h2,h3-ordered
-        // float32 sum across the lane^16 pair.
         for (short key_half = 0; key_half < 2; ++key_half) {
-            for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                const float head0_or_1 = metal::max(
-                    accumulator[key_half * ELEMENTS_PER_FRAGMENT + elem], 0.0f);
-                const float head2_or_3 = metal::max(
-                    accumulator[
-                        key_half * ELEMENTS_PER_FRAGMENT +
-                        ELEMENT_COLUMNS + elem],
-                    0.0f);
-                const float paired_head1_or_0 =
-                    simd_shuffle_xor(head0_or_1, ushort(16));
-                const float paired_head3_or_2 =
-                    simd_shuffle_xor(head2_or_3, ushort(16));
-                if ((lane & 16u) == 0u) {
-                    const uint query = query0 + uint(coordinate.y);
+            for (short row_part = 0; row_part < 2; ++row_part) {
+                const uint query = query0 +
+                    uint(coordinate.y + row_part * ELEMENT_ROW_JUMP);
+                for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
                     const uint block =
                         block0 + uint(key_half * 16 + coordinate.x + elem);
                     if (query < rows && block < blocks) {
-                        const float head_sum =
-                            ((head0_or_1 + paired_head1_or_0) + head2_or_3) +
-                            paired_head3_or_2;
-                        scores[size_t(query) * blocks + block] =
-                            head_sum / QSA_SCORE_SQRT_HEAD_DIM;
+                        scores[size_t(query) * blocks + block] = head_sum[
+                            key_half * ELEMENTS_PER_FRAGMENT +
+                            row_part * ELEMENT_COLUMNS + elem] /
+                            QSA_SCORE_SQRT_HEAD_DIM;
                     }
                 }
             }
@@ -707,13 +705,14 @@ _MPP_SCORE_REUSE_SOURCE = r"""
 @lru_cache(maxsize=4)
 def _prefill_mpp_score_reuse_kernel(simdgroups: int, key_tiles: int):
     return mx.fast.metal_kernel(
-        name=f"mtplx_qsa_prefill_mpp_scores_reuse_h4d128_s{simdgroups}k{key_tiles}",
+        name=f"mtplx_qsa_prefill_mpp_scores_q16_h4d128_s{simdgroups}k{key_tiles}",
         input_names=["q", "pooled"],
         output_names=["scores"],
         header=(
             _MPP_SCORE_HEADER
             + f"constant constexpr uint QSA_REUSE_SIMDGROUPS = {int(simdgroups)};\n"
             + f"constant constexpr uint QSA_REUSE_KEY_TILES = {int(key_tiles)};\n"
+            + f"constant constexpr uint QSA_REUSE_QUERIES = {_SCORE_REUSE_QUERIES_PER_SIMDGROUP};\n"
         ),
         source=_MPP_SCORE_REUSE_SOURCE,
         ensure_row_contiguous=False,
@@ -735,7 +734,7 @@ def qsa_indexer_prefill_scores_mpp_reuse(
     kernel = _prefill_mpp_score_reuse_kernel(int(simdgroups), int(key_tiles))
     rows = int(q_chunk.shape[1])
     blocks = int(pooled.shape[1])
-    query_rows_per_group = 4 * int(simdgroups)
+    query_rows_per_group = _SCORE_REUSE_QUERIES_PER_SIMDGROUP * int(simdgroups)
     query_tiles = (rows + query_rows_per_group - 1) // query_rows_per_group
     key_groups = ((blocks + 31) // 32 + int(key_tiles) - 1) // int(key_tiles)
     threads = 32 * int(simdgroups)

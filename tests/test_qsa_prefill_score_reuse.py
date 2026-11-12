@@ -1,9 +1,11 @@
 """The block indexer's reuse score kernel equals the tile kernel bit for bit.
 
-The reuse kernel reads each query row once for several key tiles (registers,
-4 or 8 simdgroups sharing a staged key tile); the tile kernel reads them for
-every 32-key tile.  Same MMA steps on the same operands in the same order, so
-every float32 score must be equal, at every shape, edge tiles included.  The
+The reuse kernel puts 16 queries of one head in a fragment (the tile kernel:
+4 heads x 4 queries), runs the heads in turn and keeps each lane's query
+values in registers for several key tiles, with 4 or 8 simdgroups sharing a
+staged key tile; the tile kernel reads them for every 32-key tile.  Same MMA
+operands per score in the same order, so every float32 score must be equal,
+at every shape, edge tiles included.  The
 first-use proof (``mtplx.kernels.qsa_prefill_probe``) decides per process, a
 failed proof keeps the tile kernel and is counted, and
 ``MTPLX_QSA_PREFILL_SCORE_KERNEL=tile`` rolls it back.  Synthetic inputs, no
@@ -53,10 +55,10 @@ def _equal(a: mx.array, b: mx.array) -> bool:
 
 
 @needs_tensor_units
-@pytest.mark.parametrize("simdgroups,key_tiles", [(4, 1), (4, 4), (4, 16), (8, 2), (8, 8), (8, 16)])
+@pytest.mark.parametrize("simdgroups,key_tiles", [(4, 1), (4, 8), (4, 32), (8, 2), (8, 16), (8, 32)])
 @pytest.mark.parametrize(
     "rows,blocks",
-    [(1, 1), (3, 31), (16, 32), (17, 33), (37, 1000), (64, 4096), (130, 2047), (300, 5001)],
+    [(1, 1), (3, 31), (16, 32), (17, 33), (37, 1000), (64, 4096), (130, 2047), (300, 5001), (544, 1100)],
 )
 def test_reuse_scores_equal_the_tile_kernel(simdgroups, key_tiles, rows, blocks):
     q, pooled = _inputs(rows, blocks, seed=rows * 7919 + blocks)
