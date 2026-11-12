@@ -5918,7 +5918,7 @@ def _image_prompt_view(splice: Any) -> Callable[[Sequence[int]], list[int] | Non
     def keyed(text_ids: Sequence[int]) -> list[int] | None:
         try:
             expanded = _expand_image_pads(
-                [int(token) for token in text_ids],
+                list(map(int, text_ids)),
                 image_pad_id=pad_id,
                 pad_counts=pad_counts,
             )
@@ -5970,7 +5970,7 @@ def _session_frontier_ids(token_ids: Sequence[int], splice: Any) -> list[int] | 
     session switch is off.
     """
 
-    ids = [int(token) for token in token_ids]
+    ids = list(map(int, token_ids))
     if splice is None:
         return ids
     if not _vision_session_frontier_enabled():
@@ -6017,9 +6017,9 @@ def _vision_canonicalization_refusal(
             break
         shared += 1
     limit = raw_runs[shared][0] if shared < len(raw_runs) else len(raw_keyed)
-    tail = [int(token) for token in raw_keyed[limit:]]
+    tail = list(map(int, raw_keyed[limit:]))
     head_len = len(canonical_keyed) - len(tail)
-    if head_len < 0 or [int(t) for t in canonical_keyed[head_len:]] != tail:
+    if head_len < 0 or list(map(int, canonical_keyed[head_len:])) != tail:
         return "canonicalization_crossed_an_image_not_in_the_session"
     head = canonical_keyed[:head_len]
     if [tuple(head[start:end]) for start, end in image_key_runs(head)] != [
@@ -6073,7 +6073,7 @@ def _vision_gate_canonicalization(
             served_splice = _vision_splice_for_ids(state, splice, served_ids)
             # The ids the model reads, keyed with their own positions, must be
             # exactly the view the repair was judged in.
-            if vision_bank_key_ids(served_ids, served_splice) != [int(t) for t in keyed]:
+            if vision_bank_key_ids(served_ids, served_splice) != list(map(int, keyed)):
                 refusal = "image_positions_changed"
             else:
                 served = (messages, served_ids, served_splice)
@@ -39092,7 +39092,7 @@ def create_app(state: ServerState) -> FastAPI:
                 raw_keyed = prompt_view(prompt_ids) if prompt_view is not None else None
                 if raw_keyed is None or unkeyed_ids(
                     raw_keyed, int(vision_splice.image_pad_token_id)
-                ) != [int(token) for token in raw_expanded_ids]:
+                ) != list(map(int, raw_expanded_ids)):
                     prompt_view = None
             _canonicalized = None
             if vision_session_restore is None or prompt_view is not None:
