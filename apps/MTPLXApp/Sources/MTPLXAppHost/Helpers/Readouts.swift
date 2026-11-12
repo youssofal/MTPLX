@@ -186,7 +186,9 @@ extension MTPLXBackendStore {
 /// answer text comes 5 to 35 s after the first token). Nil for a turn that
 /// did not think and for records from an engine that does not report it.
 struct TurnThinking: Equatable {
-    /// Request arrival to the last reasoning delta.
+    /// First token to the last reasoning delta: how long the model reasoned.
+    /// The prompt read before the first token is the TTFT column's, so a
+    /// cold 100K prefill is not counted as thinking.
     var seconds: Double
     /// Reasoning tokens the stream counted, when reported.
     var tokens: Int?
@@ -195,9 +197,10 @@ struct TurnThinking: Equatable {
     var firstAnswerSeconds: Double?
 
     init?(_ row: MetricsLatest) {
-        guard let seconds = row.reasoningS, seconds.isFinite, seconds >= 0 else { return nil }
+        guard let reasoningEnd = row.reasoningS, reasoningEnd.isFinite, reasoningEnd >= 0 else { return nil }
         if let tokens = row.reasoningTokens, tokens <= 0 { return nil }
-        self.seconds = seconds
+        let firstToken = row.ttftS.flatMap { $0.isFinite && $0 >= 0 && $0 <= reasoningEnd ? $0 : nil } ?? 0
+        seconds = reasoningEnd - firstToken
         tokens = row.reasoningTokens
         firstAnswerSeconds = row.firstVisibleS.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
     }

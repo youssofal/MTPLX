@@ -174,6 +174,15 @@ final class ReadoutsTests: XCTestCase {
         XCTAssertEqual(long.summary, "thought for \(Format.duration(125)), \(Format.integer(9000)) tokens")
     }
 
+    /// A cold prompt read before the first token is TTFT, not thinking.
+    func testThinkingStartsAtTheFirstTokenNotAtArrival() throws {
+        L10n.activate(.english)
+        var values = thinkingRow(tokens: 1850, seconds: 95.0, firstAnswer: 95.1).values
+        values["ttft_s"] = .number(60.0)
+        let thinking = try XCTUnwrap(TurnThinking(row(values)))
+        XCTAssertEqual(thinking.summary, "thought for 35 s, \(Format.integer(1850)) tokens · first answer at \(Format.duration(95.1))")
+    }
+
     func testAThinkingTurnWithoutATokenCountStillSaysHowLong() throws {
         L10n.activate(.english)
         let thinking = try XCTUnwrap(TurnThinking(thinkingRow(tokens: nil, seconds: 12.4, firstAnswer: 12.9)))

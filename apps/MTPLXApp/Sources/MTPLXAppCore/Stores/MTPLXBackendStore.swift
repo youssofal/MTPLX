@@ -1348,6 +1348,9 @@ public final class MTPLXBackendStore: ObservableObject {
                     "Port %@ already serves this model from an MTPLX server started outside the app, so the app shows that server instead of loading the model a second time. Stop disconnects the app and leaves that server running.",
                     String(configuration.port)
                 )
+                // Its scheduler is whatever its owner started it with; the
+                // flags this start would have used say nothing about it.
+                lastLaunchScheduling = nil
                 startupHealth = attached
                 health = attached
                 currentFanMode = verifiedFanMode(from: attached)
@@ -1544,39 +1547,12 @@ public final class MTPLXBackendStore: ObservableObject {
             settleTimeoutSeconds: portSettleTimeoutSeconds
         )
         guard isCurrent() else { return }
-        // Never load a second copy of a model an MTPLX server on this Mac
-        // already serves (two Flash-Next loads do not fit in 128 GB): attach
-        // to that server instead. The app's own daemon is adopted as always.
-        if case .mtplxServer(let existing) = occupant, target != .benchmark {
-            if let probeCommand = try? commandBuilder.buildServeCommand(
-                configuration: configuration,
-                target: target,
-                launchID: launchID
-            ), supervisor.canAdoptExisting(
-                existing,
-                for: probeCommand,
-                requireActualFanRamp: requiresStartupFanRamp(configuration)
-            ) {
-                return
-            }
-            if existing.startup?.launchId?.isEmpty != false,
-               Self.servesSameModel(existing, expectedModelPath: configuration.model) {
-                await prepareAttach(port: configuration.port, health: existing)
-                return
-            }
-        }
-        // Before this start loads the model anywhere, look on the other
-        // ports an MTPLX server usually listens on.
-        if let server = await runningServerServingThisModel(otherThan: configuration.port, target: target) {
-            guard isCurrent() else { return }
-            await prepareAttach(port: server.port, health: server.health)
-            return
-        }
-        guard isCurrent() else { return }
-        let occupantDescription: String
+        // Who keeps the configured port from this launch; nil once it can
+        // use it.
+        let occupantDescription: String?
         switch occupant {
         case .free:
-            return
+            occupantDescription = nil
         case .mtplxServer(let existing):
             let probeCommand = try? commandBuilder.buildServeCommand(
                 configuration: configuration,
@@ -1599,9 +1575,17 @@ public final class MTPLXBackendStore: ObservableObject {
                 )
                 guard isCurrent() else { return }
                 await supervisor.terminateExternalDaemon(rootPID: pid_t(stalePID))
+                occupantDescription = nil
+            } else if target != .benchmark,
+                      Self.servesSameModel(existing, expectedModelPath: configuration.model) {
+                // Never load a second copy of a model an MTPLX server on
+                // this Mac already serves (two Flash-Next loads do not fit
+                // in 128 GB): attach to that server instead.
+                await prepareAttach(port: configuration.port, health: existing)
                 return
+            } else {
+                occupantDescription = tr("an MTPLX server started outside the app")
             }
-            occupantDescription = tr("an MTPLX server started outside the app")
         case .unauthorized:
             occupantDescription = tr("a server requiring a different API key")
         case .foreign:
@@ -1615,6 +1599,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 PortPreflight.appOwnedListener(port: port)
             }.value
             guard isCurrent() else { return }
+            var stillHeld = true
             if let wedged {
                 await supervisor.logs.append(
                     "port preflight: \(port) held by a wedged app-owned daemon "
@@ -1628,16 +1613,25 @@ public final class MTPLXBackendStore: ObservableObject {
                     bindHost: configuration.host,
                     timeoutSeconds: 5
                 ) {
-                    return
+                    stillHeld = false
+                } else {
+                    await supervisor.logs.append(
+                        "port preflight: \(port) still held after reaping pid \(wedged.pid)",
+                        stream: .system
+                    )
                 }
-                await supervisor.logs.append(
-                    "port preflight: \(port) still held after reaping pid \(wedged.pid)",
-                    stream: .system
-                )
             }
-            occupantDescription = tr("another app")
+            occupantDescription = stillHeld ? tr("another app") : nil
         }
         guard isCurrent() else { return }
+        // Before this start loads the model anywhere, look on the other
+        // ports an MTPLX server usually listens on.
+        if let server = await runningServerServingThisModel(otherThan: configuration.port, target: target) {
+            guard isCurrent() else { return }
+            await prepareAttach(port: server.port, health: server.health)
+            return
+        }
+        guard isCurrent(), let occupantDescription else { return }
         let occupiedPort = configuration.port
         guard
             let freePort = PortPreflight.nextFreePort(

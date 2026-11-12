@@ -966,6 +966,7 @@ final class DaemonReconnectTests: XCTestCase {
         XCTAssertNil(store.portFallbackNotice, "the port did not move")
         let notice = try XCTUnwrap(store.outsideServerNotice)
         XCTAssertTrue(notice.contains("already serves this model"), notice)
+        XCTAssertNil(store.lastLaunchScheduling, "Settings must not claim the scheduler of a server the app did not start")
         try await pollUntil("live stats open") { store.connectionState == .open }
         XCTAssertEqual(badge(store).label, "Running")
         let modesAfterStart = await fans.modes
@@ -1021,6 +1022,39 @@ final class DaemonReconnectTests: XCTestCase {
 
         await store.stopDaemon()
         XCTAssertTrue(terminalServer.isRunning)
+    }
+
+    /// The app's own daemon from an earlier session holds the configured
+    /// port with another model, and a terminal server already serves this
+    /// model on another usual port: the stale daemon is replaced as before,
+    /// and Play attaches to the terminal server instead of loading the model
+    /// (it used to attach and leave the stale daemon running unseen).
+    @MainActor
+    func testPlayReplacesAStaleOwnDaemonAndAttachesWhereTheModelIsServed() async throws {
+        let daemon = try ReconnectFakeDaemon.make()
+        let other = try ReconnectFakeDaemon.make()
+        let stale = try daemon.launchOutsideTheApp(
+            launchID: "prior-session-\(UUID().uuidString)",
+            model: daemon.root.appendingPathComponent("another-model", isDirectory: true)
+        )
+        addTeardownBlock { if stale.isRunning { stale.terminate() } }
+        _ = try await daemon.waitUntilHealthy()
+        let terminalServer = try other.launchOutsideTheApp(launchID: nil, model: daemon.modelDirectory)
+        addTeardownBlock { if terminalServer.isRunning { terminalServer.terminate() } }
+        let terminalHealth = try await other.waitUntilHealthy()
+        let store = daemon.makeStore(configuration: daemon.configuration(fanMode: .default), fans: FanCallRecorder())
+        store.runningServerProbePortsOverride = [other.port]
+        addTeardownBlock { @MainActor in await store.stopDaemon() }
+
+        await store.startDaemon()
+
+        XCTAssertEqual(store.daemonState, .running)
+        XCTAssertTrue(store.attachedToOutsideServer)
+        XCTAssertEqual(store.baseURL.port, other.port)
+        XCTAssertEqual(store.health?.startup?.pid, terminalHealth.startup?.pid)
+        try await pollUntil("the stale daemon is gone") { !stale.isRunning }
+        XCTAssertEqual(daemon.spawns().count, 1, "only the stale daemon ever ran on the configured port")
+        XCTAssertEqual(other.spawns().count, 1, "nothing was loaded beside the terminal server")
     }
 
     /// The server that serves the model cannot be held (it stopped answering

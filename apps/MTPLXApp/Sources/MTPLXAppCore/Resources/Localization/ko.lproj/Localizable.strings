@@ -1786,11 +1786,11 @@
 "Thinking" = "생각";
 "How MTPLX handles several requests at once. Changes apply after a restart." = "MTPLX가 여러 요청을 동시에 처리하는 방식입니다. 변경 사항은 다시 시작한 후 적용됩니다.";
 "Requests at once" = "동시 요청 수";
-"How many requests run together; the rest wait their turn. Used only by the modes “Handle multiple at once” and “Long agent tasks”. Flash-Next answers one request at a time whatever this says." = "함께 실행되는 요청 수입니다. 나머지는 차례를 기다립니다. ‘동시에 여러 개 처리’와 ‘긴 에이전트 작업’ 모드에서만 사용됩니다. Flash-Next는 이 값과 관계없이 요청에 하나씩 답합니다.";
 "Answers per step" = "단계당 응답 수";
-"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same two modes; not used by Flash-Next." = "여러 요청이 함께 실행될 때 각 GPU 단계를 공유하는 응답 수입니다. 많을수록 전체적으로 더 많은 클라이언트를 처리하지만 각각은 조금 느려집니다. 같은 두 모드에서만 사용되며 Flash-Next는 사용하지 않습니다.";
 "Wait to group requests" = "요청을 묶기 위한 대기 시간";
-"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same two modes; not used by Flash-Next." = "새 요청이 다른 요청과 함께 시작하려고 기다리는 시간입니다. 0이면 바로 시작하며, 기다린 시간만큼 그 요청의 첫 토큰이 늦어집니다. 같은 두 모드에서만 사용되며 Flash-Next는 사용하지 않습니다.";
 "Faster parallel requests (experimental)" = "더 빠른 병렬 요청(실험적)";
 "A switch for a feature still in testing. In this version it changes nothing on any model; leave it off." = "아직 테스트 중인 기능을 위한 스위치입니다. 이 버전에서는 어떤 모델에서도 아무것도 바꾸지 않으니 꺼 두십시오.";
 "All of MTPLX's settings: model, performance, memory, cache, clients, cooling." = "MTPLX의 모든 설정: 모델, 성능, 메모리, 캐시, 클라이언트, 냉각.";
+"How many requests run together; the rest wait their turn. Used when MTPLX runs requests side by side: the modes “Handle multiple at once” and “Long agent tasks”, and Auto for a custom client. Flash-Next answers one request at a time whatever this says." = "함께 실행되는 요청 수입니다. 나머지는 차례를 기다립니다. MTPLX가 요청을 나란히 처리할 때 사용됩니다: ‘동시에 여러 개 처리’와 ‘긴 에이전트 작업’ 모드, 그리고 사용자 지정 클라이언트의 자동 모드. Flash-Next는 이 값과 관계없이 요청에 하나씩 답합니다.";
+"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next." = "여러 요청이 함께 실행될 때 각 GPU 단계를 공유하는 응답 수입니다. 많을수록 전체적으로 더 많은 클라이언트를 처리하지만 각각은 조금 느려집니다. 위와 같은 모드에서만 사용되며 Flash-Next는 사용하지 않습니다.";
+"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next." = "새 요청이 다른 요청과 함께 시작하려고 기다리는 시간입니다. 0이면 바로 시작하며, 기다린 시간만큼 그 요청의 첫 토큰이 늦어집니다. 위와 같은 모드에서만 사용되며 Flash-Next는 사용하지 않습니다.";
