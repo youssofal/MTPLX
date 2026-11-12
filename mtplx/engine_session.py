@@ -1131,6 +1131,12 @@ class EngineSession:
         with self._postcommit_lock:
             return self._pending_postcommit is not None
 
+    def pending_postcommit_token_count(self) -> int:
+        """Token count of the in-flight postcommit, 0 when none or unknown."""
+        with self._postcommit_lock:
+            record = self._pending_postcommit
+            return 0 if record is None else int(record.token_count or 0)
+
     def pending_postcommit_admin(self) -> dict[str, Any] | None:
         with self._postcommit_lock:
             record = self._pending_postcommit
@@ -2203,6 +2209,17 @@ class EngineSessionManager:
                         - int(matched),
                     }
                 )
+                # best_prefix_len is the last *finished* commit; under a fast
+                # agent chain the postcommit stays pending turn after turn and
+                # that length freezes while restores are served from the newer
+                # pending snapshot. Report the pending job's own size and the
+                # lag so the frozen value reads as commit lag, not a stale bank.
+                pending_tokens = pending.pending_postcommit_token_count()
+                if pending_tokens:
+                    diagnostic["pending_postcommit_tokens"] = int(pending_tokens)
+                    diagnostic["committed_lag_tokens"] = max(
+                        0, int(pending_tokens) - len(pending.committed_token_ids)
+                    )
                 record(diagnostic)
                 return pending.session_id, "pending_postcommit_near_prefix"
             best, matched = self.best_common_prefix_session(prompt_ids)
@@ -2662,13 +2679,15 @@ class EngineSessionManager:
         restore_identity: dict[str, Any] | None = None,
         reason: str = "idle_session_release",
         durable_only: bool = False,
+        max_session_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Give back the memory of conversations that are not generating.
 
         ``durable_only``: only conversations the cold tier holds whole leave
         RAM (``SessionBank.release_sessions``), and a conversation whose
         postcommit is still pending is skipped, not aborted: the state it is
-        about to bank is on no disk.
+        about to bank is on no disk. ``max_session_bytes`` skips a
+        conversation holding more than that in RAM.
 
         The bank holds the arrays (snapshots, live caches, leases); this
         manager knows which sessions are generating. A coding agent's
@@ -2726,6 +2745,7 @@ class EngineSessionManager:
                 hold_session=hold,
                 reason=reason,
                 durable_only=durable_only,
+                max_session_bytes=max_session_bytes,
             )
         except QueuedPersistenceCancelError as exc:
             # The release happened; a queued job it could not cancel still
