@@ -6384,6 +6384,32 @@ def _vision_rows_for_image(
     return rows, pad_count, grid
 
 
+async def _materialize_vision_splice_observed(
+    state: Any,
+    images: list[bytes],
+    prompt_ids: list[int],
+    observability: dict[str, Any],
+) -> tuple[list[int], Any]:
+    """``_materialize_vision_splice`` off the event loop (#487), with what this
+    request's images cost in its row: ``vision_cache_hits`` (images whose
+    embedding was cached: a screenshot already seen), ``vision_tower_misses``
+    and ``vision_tower_s`` (images the image model ran on, and its time), and
+    ``vision_materialize_s`` (all of it, wall time). An image already seen
+    should cost a hit and no tower time; the row now says whether it did."""
+
+    timing: dict[str, Any] = {}
+    started = time.perf_counter()
+    try:
+        return await asyncio.to_thread(
+            _materialize_vision_splice, state, images, prompt_ids, timing=timing
+        )
+    finally:
+        observability["vision_materialize_s"] = round(time.perf_counter() - started, 4)
+        observability["vision_cache_hits"] = int(timing.get("vision_cache_hits", 0))
+        observability["vision_tower_misses"] = int(timing.get("vision_tower_misses", 0))
+        observability["vision_tower_s"] = round(float(timing.get("vision_tower_s", 0.0)), 4)
+
+
 def _materialize_vision_splice(
     state: Any,
     images: list[bytes],
@@ -39765,6 +39791,10 @@ def create_app(state: ServerState) -> FastAPI:
                     detail="image content requires MTP generation mode",
                 )
         template_observability: dict[str, Any] = {}
+        # What this request's images cost, kept apart until the images are
+        # settled below: serving a repaired encode replaces
+        # template_observability's contents with a copy taken earlier.
+        vision_cost: dict[str, Any] = {}
         prompt_ids = _encode_messages(
             state.runtime.tokenizer,
             messages_for_generation,
@@ -39923,8 +39953,10 @@ def create_app(state: ServerState) -> FastAPI:
                 # and position scheme. The same work, earlier, and off the
                 # event loop as below (#487).
                 try:
-                    raw_expanded_ids, vision_splice = await asyncio.to_thread(
-                        _materialize_vision_splice, state, vision_images, prompt_ids
+                    raw_expanded_ids, vision_splice = (
+                        await _materialize_vision_splice_observed(
+                            state, vision_images, prompt_ids, vision_cost
+                        )
                     )
                 except ValueError as vision_error:
                     raise HTTPException(status_code=400, detail=str(vision_error))
@@ -39993,12 +40025,13 @@ def create_app(state: ServerState) -> FastAPI:
             # as before; only the thread doing the work changes (the same
             # to_thread pattern the non-stream generation path uses).
             try:
-                prompt_ids, vision_splice = await asyncio.to_thread(
-                    _materialize_vision_splice, state, vision_images, prompt_ids
+                prompt_ids, vision_splice = await _materialize_vision_splice_observed(
+                    state, vision_images, prompt_ids, vision_cost
                 )
             except ValueError as vision_error:
                 raise HTTPException(status_code=400, detail=str(vision_error))
         if vision_images:
+            template_observability.update(vision_cost)
             # Alias-boundary receipt for QA gates: positions before the first
             # image pad carry no pixel influence (causal attention), so this
             # is the exact bar a restore must stay under for a different
@@ -40006,10 +40039,11 @@ def create_app(state: ServerState) -> FastAPI:
             # span bookkeeping — a gate comparing restores against this value
             # must not be self-certified by the code path it is auditing.
             _pad_id = int(vision_splice.image_pad_token_id)
-            _first_pad = next(
-                (pos for pos, tok in enumerate(prompt_ids) if tok == _pad_id),
-                None,
-            )
+            try:
+                # A C-level scan (the generator walked 84K ids in his session).
+                _first_pad = prompt_ids.index(_pad_id)
+            except ValueError:
+                _first_pad = None
             if _first_pad is not None:
                 template_observability["first_image_pad_position"] = int(_first_pad)
             # The encoder counted the stable prefix (the tokens before a
