@@ -103,6 +103,7 @@ PUBLIC_COMMANDS = (
     ("hardware", "Inspect Apple Silicon / MLX acceleration eligibility"),
     ("models", "List models in the local MTPLX cache"),
     ("folders", "Model folders: add an external drive, choose where downloads go"),
+    ("clients", "Client copies MTPLX keeps (the Codex app copy): where, how big, remove"),
 )
 
 ADVANCED_COMMANDS = {
@@ -334,7 +335,7 @@ Inside terminal chat:
   /exit            Quit
 
 Aliases:
-  `web` and `openwebui` -> browser chat (same as default)
+  `web`, `webui` and `openwebui` -> browser chat (same as default)
   `terminal`            -> terminal chat (same as `cli`)
   `pi`                  -> Pi coding-agent connection
   `opencode`, `oc`      -> OpenCode Desktop coding-agent connection
@@ -1026,6 +1027,12 @@ def cmd_remove_public(args: argparse.Namespace) -> int:
 
 def cmd_folders_public(args: argparse.Namespace) -> int:
     from .commands.public import cmd_folders_public as handler
+
+    return handler(args)
+
+
+def cmd_clients_public(args: argparse.Namespace) -> int:
+    from .commands.public import cmd_clients_public as handler
 
     return handler(args)
 
@@ -2293,6 +2300,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         choices=[
             "web",
+            "webui",
             "openwebui",
             "open-webui",
             "cli",
@@ -2320,6 +2328,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--fresh",
         action="store_true",
         help="Skip the 'same as last time?' prompt and walk through the full onboarding again",
+    )
+    start_flow_p.add_argument(
+        "--cli",
+        dest="agent_client_cli",
+        action="store_true",
+        help=(
+            "Codex: open the Codex CLI in Terminal. By default `mtplx start codex` "
+            "opens the Codex app as MTPLX's own copy when it is installed."
+        ),
     )
     start_flow_p.add_argument(
         "--model", help="Verified model path or Hugging Face repo id"
@@ -3556,6 +3573,29 @@ def build_parser() -> argparse.ArgumentParser:
     folders_p.add_argument("--config", help="Config file (default ~/.mtplx/config.toml)")
     folders_p.add_argument("--json", action="store_true")
     folders_p.set_defaults(func=cmd_folders_public)
+
+    clients_p = sub.add_parser(
+        "clients",
+        help="Client copies MTPLX keeps beside your own apps: where, how big, remove",
+        description=(
+            "Client copies MTPLX keeps beside your own apps. `mtplx start codex` and "
+            "the app's Start menu open the Codex app as MTPLX's own copy, with its "
+            "own history and settings (about 1 GB once it has started). `remove` "
+            "deletes that copy's folder and its history; your own Codex app and "
+            "~/.codex are never touched."
+        ),
+    )
+    clients_p.add_argument(
+        "clients_action",
+        nargs="?",
+        default="list",
+        choices=["list", "remove"],
+        help="list (default), remove NAME",
+    )
+    clients_p.add_argument("name", nargs="?", metavar="NAME", help="codex-desktop or claude-desktop")
+    clients_p.add_argument("--yes", action="store_true", help="Skip the delete confirmation prompt")
+    clients_p.add_argument("--json", action="store_true")
+    clients_p.set_defaults(func=cmd_clients_public)
 
     list_p = sub.add_parser("list", help="List locally cached MTPLX models")
     list_p.add_argument("--cache-dir")

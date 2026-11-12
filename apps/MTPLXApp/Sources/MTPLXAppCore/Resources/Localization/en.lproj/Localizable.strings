@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ failed with exit code %@: %@";
 "%@ handoff from MTPLX." = "%@ handoff from MTPLX.";
 "%@ hit" = "%@ hit";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model.";
 "%@ is ready" = "%@ is ready";
 "%@ is ready." = "%@ is ready.";
 "%@ model ready from this folder." = "%@ model ready from this folder.";
@@ -1003,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding.";
 "Offline" = "Offline";
 "On" = "On";
+"On the drive %@, which is not connected. Plug it in to use this model." = "On the drive %@, which is not connected. Plug it in to use this model.";
 "On-device" = "On-device";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings.";
 "Open %@ on huggingface.co" = "Open %@ on huggingface.co";
@@ -1030,6 +1032,7 @@
 "opened Hermes Desktop pinned to profile %@%@" = "opened Hermes Desktop pinned to profile %@%@";
 "opened Hermes in Terminal" = "opened Hermes in Terminal";
 "opened Pi in Terminal" = "opened Pi in Terminal";
+"Opens a separate copy of the Codex app with its own history, powered by MTPLX." = "Opens a separate copy of the Codex app with its own history, powered by MTPLX.";
 "Optimizing setup for your hardware." = "Optimizing setup for your hardware.";
 "optional" = "optional";
 "Optional mirror, e.g. https://hf-mirror.com" = "Optional mirror, e.g. https://hf-mirror.com";
@@ -1591,7 +1594,7 @@
 "Use a different model from Hugging Face" = "Use a different model from Hugging Face";
 "Use a local model folder" = "Use a local model folder";
 "Use Claude Code in the terminal, powered by MTPLX." = "Use Claude Code in the terminal, powered by MTPLX.";
-"Use Codex, powered by MTPLX." = "Use Codex, powered by MTPLX.";
+"Use Codex in the terminal, powered by MTPLX." = "Use Codex in the terminal, powered by MTPLX.";
 "Use Folder" = "Use Folder";
 "Use for Downloads" = "Use for Downloads";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools.";

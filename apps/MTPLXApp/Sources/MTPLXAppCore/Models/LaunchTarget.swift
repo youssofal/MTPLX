@@ -59,8 +59,11 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
             return tr("Use Claude Code in the terminal, powered by MTPLX.")
         case .codex:
             // The Codex app as MTPLX's own instance when installed, else the
-            // Codex CLI in Terminal (CodexDesktopIntegration).
-            return tr("Use Codex, powered by MTPLX.")
+            // Codex CLI in Terminal (CodexDesktopIntegration). The copy is a
+            // second app in the Dock with its own history: say so up front.
+            return CodexDesktopIntegration.findApp()?.supported == true
+                ? tr("Opens a separate copy of the Codex app with its own history, powered by MTPLX.")
+                : tr("Use Codex in the terminal, powered by MTPLX.")
         case .benchmark:
             return tr("Run AIME 2026.")
         case .other:
