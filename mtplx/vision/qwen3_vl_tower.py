@@ -20,6 +20,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass, field, fields
+from functools import lru_cache
 from pathlib import Path
 
 import mlx.core as mx
@@ -236,6 +237,130 @@ def _apply_rotary_pos_emb_vision(tensor: mx.array, freqs: mx.array) -> mx.array:
     return output.astype(orig_dtype)
 
 
+def _rotary_qkv_ops(packed: mx.array, freqs: mx.array, heads: int):
+    """q, k, v in SDPA's layout from the packed qkv projection, by MLX ops:
+    split, rotary embedding on q and k (float32 products and sum, then the
+    input dtype), and the head transpose."""
+
+    n = packed.shape[0]
+    qkv = packed.reshape(n, 3, heads, -1).transpose(1, 0, 2, 3)
+    q, k, v = mx.split(qkv, 3)
+    q = _apply_rotary_pos_emb_vision(mx.expand_dims(q, 0), freqs)[0]
+    k = _apply_rotary_pos_emb_vision(mx.expand_dims(k, 0), freqs)[0]
+    return q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3)
+
+
+# The same in one kernel: each output element of q, k and v read once from the
+# packed rows and written in SDPA's (1, heads, rows, width) layout. The two
+# float32 products are rounded apart and then summed, as MLX's separate
+# kernels do (no fused multiply-add), so q and k are the same bits. About ten
+# kernels and two transposed copies per layer become one (a 1500x1420
+# screenshot: 27 layers, 8,272 rows). Proven per process on the first call;
+# ``MTPLX_VISION_FUSED_ROTARY=0`` restores the ops.
+_ROTARY_SOURCE = """
+    #pragma clang fp contract(off)
+    uint e = thread_position_in_grid.x;
+    uint which = thread_position_in_grid.y;
+    uint n = packed_shape[0];
+    if (e >= H * n * D) return;
+    uint j = e % D;
+    uint t = (e / D) % n;
+    uint h = e / (D * n);
+    uint base = t * (3 * H * D) + which * (H * D) + h * D;
+    if (which == 2) { v_out[e] = packed[base + j]; return; }
+    uint jj = j < HALF ? j : j - HALF;
+    float c = cosv[t * HALF + jj];
+    float s = sinv[t * HALF + jj];
+    float x = float(packed[base + j]);
+    float r = j < HALF ? -float(packed[base + j + HALF]) : float(packed[base + j - HALF]);
+    float a = x * c;
+    float b = r * s;
+    float o = a + b;
+    if (which == 0) { q_out[e] = static_cast<T>(o); } else { k_out[e] = static_cast<T>(o); }
+"""
+_ROTARY_STATE: dict = {"passed": None, "detail": ""}
+_ROTARY_ENV = "MTPLX_VISION_FUSED_ROTARY"
+
+
+@lru_cache(maxsize=16)
+def _rotary_kernel(heads: int, width: int):
+    return mx.fast.metal_kernel(
+        name=f"mtplx_vision_rotary_qkv_h{heads}_d{width}",
+        input_names=["packed", "cosv", "sinv"],
+        output_names=["q_out", "k_out", "v_out"],
+        header=(
+            f"constant constexpr uint H = {heads};\n"
+            f"constant constexpr uint D = {width};\n"
+            f"constant constexpr uint HALF = {width // 2};\n"
+        ),
+        source=_ROTARY_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def _rotary_kernel_call(packed: mx.array, freqs: mx.array, heads: int):
+    n = int(packed.shape[0])
+    width = int(packed.shape[1]) // (3 * heads)
+    outs = _rotary_kernel(heads, width)(
+        inputs=[packed, mx.cos(freqs), mx.sin(freqs)],
+        template=[("T", packed.dtype)],
+        grid=(heads * n * width, 3, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, heads, n, width)] * 3,
+        output_dtypes=[packed.dtype] * 3,
+    )
+    return outs[0], outs[1], outs[2]
+
+
+def _note_rotary(passed: bool, detail: str) -> None:
+    _ROTARY_STATE["passed"] = bool(passed)
+    _ROTARY_STATE["detail"] = str(detail)
+    state = "on" if passed else "off"
+    print(f"[vision] rotary embedding in one kernel {state}: {detail}", file=sys.stderr, flush=True)
+    if not passed:
+        from mtplx.demotions import note
+
+        note("vision_rotary_check_failed", detail)
+
+
+def _rotary_qkv(packed: mx.array, freqs: mx.array, heads: int):
+    """q, k, v from the one kernel, or None for the ops (switched off, a shape
+    or dtype it does not take, or a failed proof)."""
+
+    if (os.environ.get(_ROTARY_ENV) or "1").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    if _ROTARY_STATE["passed"] is False:
+        return None
+    if packed.ndim != 2 or packed.dtype not in (mx.bfloat16, mx.float16):
+        return None
+    width = int(packed.shape[1]) // (3 * heads)
+    if width * 3 * heads != int(packed.shape[1]) or width % 2 or freqs.shape != (packed.shape[0], width // 2):
+        return None
+    if freqs.dtype != mx.float32:
+        return None
+    try:
+        fused = _rotary_kernel_call(packed, freqs, heads)
+    except Exception as exc:  # a compile or dispatch failure on this GPU
+        _note_rotary(False, f"{type(exc).__name__}: {exc}")
+        return None
+    if _ROTARY_STATE["passed"] is None:
+        # First call of the process: the caller's own rows through both, every
+        # element of q, k and v compared.
+        try:
+            ops = _rotary_qkv_ops(packed, freqs, heads)
+            same = mx.all(mx.stack([mx.array_equal(a, b) for a, b in zip(fused, ops)]))
+            mx.eval(*fused, *ops, same)
+            equal = bool(same.item())
+        except Exception as exc:
+            _note_rotary(False, f"{type(exc).__name__}: {exc}")
+            return None
+        if not equal:
+            _note_rotary(False, "its first call does not equal the ops")
+            return ops
+        _note_rotary(True, f"first call equals the ops bit for bit ({int(packed.shape[0])} rows)")
+    return fused
+
+
 def _conv_weight_in_mlx_layout(arr: mx.array) -> bool:
     # MLX Conv3d layout is (out, kD, kH, kW, in); PyTorch checkpoints store
     # (out, in, kD, kH, kW) and need a transpose.
@@ -331,17 +456,12 @@ class Attention(nn.Module):
         self, x: mx.array, split_indices: list[int], rotary_pos_emb: mx.array
     ) -> mx.array:
         seq_length = x.shape[0]
-        qkv = (
-            self.qkv(x).reshape(seq_length, 3, self.num_heads, -1).transpose(1, 0, 2, 3)
-        )
-        q, k, v = mx.split(qkv, 3)
-
-        q = _apply_rotary_pos_emb_vision(mx.expand_dims(q, 0), rotary_pos_emb)[0]
-        k = _apply_rotary_pos_emb_vision(mx.expand_dims(k, 0), rotary_pos_emb)[0]
-
-        q = q.transpose(0, 2, 1, 3)
-        k = k.transpose(0, 2, 1, 3)
-        v = v.transpose(0, 2, 1, 3)
+        packed = self.qkv(x)
+        rotated = _rotary_qkv(packed, rotary_pos_emb, self.num_heads)
+        if rotated is not None:
+            q, k, v = rotated
+        else:
+            q, k, v = _rotary_qkv_ops(packed, rotary_pos_emb, self.num_heads)
 
         # Attention is restricted to each frame; split_indices are the interior
         # cumulative sequence boundaries (empty for a single image).
