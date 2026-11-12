@@ -218,6 +218,20 @@ def gather_qmm(
     return y[: x.shape[0] - pad] if pad else y
 
 
+def inverse_permutation(order: mx.array) -> mx.array:
+    """``argsort(order)`` for a permutation ``order``, by one scatter.
+
+    The inverse of a permutation is unique, so ``inv[order[i]] = i`` is the
+    same array a second sort returns, element for element, in one pass over
+    the routed rows instead of a sort of them (M5 Max, 40,960 routed rows of a
+    4,096-row forward: 0.44 ms for the sort against 0.17 ms for the scatter,
+    each timed with its own sync, three repetitions; night-4 PREFILL receipts
+    moe-sort-0-smoke)."""
+
+    n = int(order.shape[0])
+    return mx.zeros((n,), dtype=order.dtype).at[order].add(mx.arange(n, dtype=order.dtype))
+
+
 def sort_rows(x: mx.array, indices: mx.array):
     """Expert-sort the routed rows of ``x`` without copying them.
 
@@ -232,7 +246,7 @@ def sort_rows(x: mx.array, indices: mx.array):
     top_k = int(indices.shape[-1])
     flat = indices.flatten()
     order = mx.argsort(flat)
-    inv_order = mx.argsort(order)
+    inv_order = inverse_permutation(order)
     row_map = (order // top_k).astype(mx.uint32)
     tokens = x.reshape(-1, 1, x.shape[-1])
     return tokens, row_map, flat[order], inv_order
