@@ -427,6 +427,9 @@ public final class MTPLXBackendStore: ObservableObject {
     private var launchedHermesHandoffLeases: [UUID: MTPLXTerminalHandoffLease] = [:]
     /// Claude Code and Codex Terminal handoffs, reaped like Pi's and Hermes's.
     private var launchedAgentCLIHandoffLeases: [UUID: (client: AgentCLIClient, lease: MTPLXTerminalHandoffLease)] = [:]
+    /// The Codex app copies MTPLX opened, by process: Stop and a daemon exit
+    /// end exactly these, never the user's own Codex app.
+    private var launchedCodexDesktopInstances: [Int32: CodexDesktopInstance] = [:]
     private let agentCLIIntegration: AgentCLIIntegration
     private var activeClientHandoffID: UUID?
     private var streamTask: Task<Void, Never>?
@@ -1821,6 +1824,7 @@ public final class MTPLXBackendStore: ObservableObject {
         let piHandoffsToStop = Array(launchedPiHandoffLeases.values)
         let hermesHandoffsToStop = Array(launchedHermesHandoffLeases.values)
         let agentCLIHandoffsToStop = Array(launchedAgentCLIHandoffLeases.values)
+        let codexDesktopInstancesToStop = Array(launchedCodexDesktopInstances.values)
         modelDownloadTask?.cancel()
         modelDownloadTask = nil
         isModelDownloading = false
@@ -1835,6 +1839,7 @@ public final class MTPLXBackendStore: ObservableObject {
         launchedPiHandoffLeases.removeAll()
         launchedHermesHandoffLeases.removeAll()
         launchedAgentCLIHandoffLeases.removeAll()
+        launchedCodexDesktopInstances.removeAll()
         piTerminalAgentRunning = false
         piTerminalAgentProcessIDs = []
         piTerminalLaunchCommand = nil
@@ -1880,6 +1885,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 )
             }
             await stopAgentCLIHandoffs(agentCLIHandoffsToStop, after: "")
+            await stopCodexDesktopInstances(codexDesktopInstancesToStop, after: "")
             let additionalPIDs = startupPID.map { [$0] } ?? []
             await supervisor.stop(graceSeconds: 1.5, additionalProcessIDs: additionalPIDs)
             let localFanRestoreSucceeded = await restoreFansLocally(
@@ -3071,6 +3077,7 @@ public final class MTPLXBackendStore: ObservableObject {
         let piHandoffsToStop = Array(launchedPiHandoffLeases.values)
         let hermesHandoffsToStop = Array(launchedHermesHandoffLeases.values)
         let agentCLIHandoffsToStop = Array(launchedAgentCLIHandoffLeases.values)
+        let codexDesktopInstancesToStop = Array(launchedCodexDesktopInstances.values)
         healthWatchTask?.cancel()
         healthWatchTask = nil
         streamTask?.cancel()
@@ -3144,6 +3151,9 @@ public final class MTPLXBackendStore: ObservableObject {
             for handoff in agentCLIHandoffsToStop {
                 launchedAgentCLIHandoffLeases.removeValue(forKey: handoff.lease.handoffID)
             }
+            for instance in codexDesktopInstancesToStop {
+                launchedCodexDesktopInstances.removeValue(forKey: instance.processID)
+            }
             let stoppedHermes = hermesHandoffsToStop.reduce(into: 0) { count, lease in
                 if hermesIntegration.cancelTerminalHandoff(lease) { count += 1 }
             }
@@ -3163,6 +3173,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 )
             }
             await stopAgentCLIHandoffs(agentCLIHandoffsToStop, after: " after daemon exit")
+            await stopCodexDesktopInstances(codexDesktopInstancesToStop, after: " after daemon exit")
             await refreshLogs()
         }
     }
@@ -3198,6 +3209,31 @@ public final class MTPLXBackendStore: ObservableObject {
         client: AgentCLIClient
     ) {
         launchedAgentCLIHandoffLeases[lease.handoffID] = (client, lease)
+    }
+
+    func recordLaunchedCodexDesktopInstance(_ instance: CodexDesktopInstance) {
+        launchedCodexDesktopInstances[instance.processID] = instance
+    }
+
+    var codexDesktopInstanceProcessIDsForTesting: Set<Int32> {
+        Set(launchedCodexDesktopInstances.keys)
+    }
+
+    /// Ends the Codex app copies MTPLX opened, each by its own process (off
+    /// the main actor: a copy gets a few seconds to close its databases).
+    private func stopCodexDesktopInstances(_ instances: [CodexDesktopInstance], after context: String) async {
+        guard !instances.isEmpty else { return }
+        let stopped = await Task.detached(priority: .userInitiated) {
+            instances.reduce(into: 0) { count, instance in
+                if CodexDesktopIntegration.end(instance) { count += 1 }
+            }
+        }.value
+        if stopped > 0 {
+            await supervisor.logs.append(
+                "closed \(stopped) Codex app copy (pid \(instances.map { String($0.processID) }.joined(separator: ", ")))\(context)",
+                stream: .system
+            )
+        }
     }
 
     var terminalHandoffLeaseIDsForTesting: Set<UUID> {
@@ -4929,6 +4965,17 @@ public final class MTPLXBackendStore: ObservableObject {
         var terminalNotice: ClientHandoffNotice?
         if client == .codex, let app = CodexDesktopIntegration.findApp() {
             if app.supported {
+                // A copy from an earlier Start is closed and reopened on this
+                // daemon (launchCodexDesktop also closes any copy on MTPLX's
+                // folder that this store did not record).
+                let previous = Array(launchedCodexDesktopInstances.values)
+                if replaceExisting {
+                    launchedCodexDesktopInstances.removeAll()
+                    await stopCodexDesktopInstances(previous, after: " before reopening it")
+                    guard isCurrent() else { return false }
+                } else if !previous.isEmpty {
+                    return isCurrent()
+                }
                 let desktop = await agentCLIIntegration.launchCodexDesktop(
                     app: app,
                     configuration: configuration,
@@ -4940,7 +4987,16 @@ public final class MTPLXBackendStore: ObservableObject {
                     "Codex desktop handoff \(desktop.action.rawValue): \(desktop.detail); command: \(desktop.command)",
                     stream: .system
                 )
-                guard isCurrent() else { return false }
+                if let instance = desktop.codexDesktopInstance {
+                    recordLaunchedCodexDesktopInstance(instance)
+                }
+                guard isCurrent() else {
+                    if let instance = desktop.codexDesktopInstance {
+                        launchedCodexDesktopInstances.removeValue(forKey: instance.processID)
+                        await stopCodexDesktopInstances([instance], after: " (launch superseded)")
+                    }
+                    return false
+                }
                 if desktop.action == .launched {
                     return true
                 }

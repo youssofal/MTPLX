@@ -1018,6 +1018,7 @@
 "opened Hermes Desktop pinned to profile %@%@" = "membuka Hermes Desktop yang disematkan ke profil %@%@";
 "opened Hermes in Terminal" = "membuka Hermes di Terminal";
 "opened Pi in Terminal" = "membuka Pi di Terminal";
+"Opens a separate copy of the Codex app with its own history, powered by MTPLX." = "Membuka salinan terpisah aplikasi Codex dengan riwayatnya sendiri, didukung oleh MTPLX.";
 "Optimizing setup for your hardware." = "Mengoptimalkan penyiapan untuk perangkat keras Anda.";
 "optional" = "opsional";
 "Optional mirror, e.g. https://hf-mirror.com" = "Mirror opsional, mis. https://hf-mirror.com";
@@ -1575,7 +1576,7 @@
 "Use a different model from Hugging Face" = "Gunakan model berbeda dari Hugging Face";
 "Use a local model folder" = "Gunakan folder model lokal";
 "Use Claude Code in the terminal, powered by MTPLX." = "Gunakan Claude Code di terminal, didukung oleh MTPLX.";
-"Use Codex, powered by MTPLX." = "Gunakan Codex, didukung oleh MTPLX.";
+"Use Codex in the terminal, powered by MTPLX." = "Gunakan Codex di terminal, didukung oleh MTPLX.";
 "Use Folder" = "Gunakan Folder";
 "Use for Downloads" = "Gunakan untuk unduhan";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Gunakan Hermes Desktop, didukung oleh MTPLX — alat terminal, file, web, browser, dan perpesanan.";

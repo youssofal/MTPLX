@@ -1018,6 +1018,7 @@
 "opened Hermes Desktop pinned to profile %@%@" = "Hermes Desktop %@%@ profiline sabitlenmiş olarak açıldı";
 "opened Hermes in Terminal" = "Hermes Terminal'de açıldı";
 "opened Pi in Terminal" = "Pi Terminal'de açıldı";
+"Opens a separate copy of the Codex app with its own history, powered by MTPLX." = "Codex uygulamasının kendi geçmişi olan ayrı bir kopyasını açar, MTPLX destekli.";
 "Optimizing setup for your hardware." = "Kurulum donanımınıza göre en iyi duruma getiriliyor.";
 "optional" = "isteğe bağlı";
 "Optional mirror, e.g. https://hf-mirror.com" = "İsteğe bağlı yansı, örn. https://hf-mirror.com";
@@ -1575,7 +1576,7 @@
 "Use a different model from Hugging Face" = "Hugging Face'ten farklı bir model kullan";
 "Use a local model folder" = "Yerel bir model klasörü kullan";
 "Use Claude Code in the terminal, powered by MTPLX." = "MTPLX destekli Claude Code'u terminalde kullanın.";
-"Use Codex, powered by MTPLX." = "MTPLX destekli Codex'i kullanın.";
+"Use Codex in the terminal, powered by MTPLX." = "MTPLX destekli Codex'i terminalde kullanın.";
 "Use Folder" = "Klasörü kullan";
 "Use for Downloads" = "İndirmeler için kullan";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX destekli Hermes Desktop'ı kullanın: terminal, dosya, web, tarayıcı ve mesajlaşma araçları.";

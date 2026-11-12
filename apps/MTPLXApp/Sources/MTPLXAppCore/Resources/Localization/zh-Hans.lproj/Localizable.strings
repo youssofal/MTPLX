@@ -1018,6 +1018,7 @@
 "opened Hermes Desktop pinned to profile %@%@" = "已打开固定到配置文件 %@%@ 的 Hermes Desktop";
 "opened Hermes in Terminal" = "已在 Terminal 中打开 Hermes";
 "opened Pi in Terminal" = "已在 Terminal 中打开 Pi";
+"Opens a separate copy of the Codex app with its own history, powered by MTPLX." = "打开拥有独立历史记录的 Codex 应用副本，由 MTPLX 提供支持。";
 "Optimizing setup for your hardware." = "正在针对你的硬件优化设置。";
 "optional" = "可选";
 "Optional mirror, e.g. https://hf-mirror.com" = "可选镜像，例如 https://hf-mirror.com";
@@ -1575,7 +1576,7 @@
 "Use a different model from Hugging Face" = "使用来自 Hugging Face 的不同模型";
 "Use a local model folder" = "使用本地模型文件夹";
 "Use Claude Code in the terminal, powered by MTPLX." = "在终端中使用由 MTPLX 提供支持的 Claude Code。";
-"Use Codex, powered by MTPLX." = "使用由 MTPLX 提供支持的 Codex。";
+"Use Codex in the terminal, powered by MTPLX." = "在终端中使用由 MTPLX 提供支持的 Codex。";
 "Use Folder" = "使用文件夹";
 "Use for Downloads" = "用于下载";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "使用由 MTPLX 提供支持的 Hermes Desktop — 终端、文件、网页、浏览器和消息传递工具。";

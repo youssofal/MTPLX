@@ -6448,6 +6448,98 @@ def cmd_folders_public(args: Any) -> int:
     return 0
 
 
+def cmd_clients_public(args: Any) -> int:
+    """``mtplx clients``: the client copies MTPLX keeps beside the user's own
+    apps (the Codex app's MTPLX copy), their size, and removing one."""
+
+    import shutil
+
+    from mtplx import agent_clients
+    from mtplx.ui import pretty_path
+
+    action = getattr(args, "clients_action", "list") or "list"
+    name = getattr(args, "name", None)
+    rows = agent_clients.client_copies()
+    as_json = bool(getattr(args, "json", False))
+
+    def fail(message: str) -> int:
+        if as_json:
+            _print({"action": action, "error": message, "clients": rows})
+        else:
+            print(f"mtplx clients: {message}", file=sys.stderr)
+        return 1
+
+    if action == "list":
+        if name:
+            return fail("mtplx clients lists the copies; use `mtplx clients remove NAME`")
+        if as_json:
+            _print({"action": "list", "clients": rows})
+            return 0
+        print("Client copies MTPLX keeps (your own apps are never changed):")
+        for row in rows:
+            if row["exists"]:
+                state = _format_bytes(row["bytes"])
+                if row["running_pids"]:
+                    state += ", open now (pid " + ", ".join(map(str, row["running_pids"])) + ")"
+            else:
+                state = "not created yet (made the first time it opens)"
+            print(f"  {row['name']}  {pretty_path(row['path'])}  ({state})")
+            print(f"    {row['description']}")
+            if row["exists"]:
+                print(f"    remove: mtplx clients remove {row['name']}")
+        return 0
+
+    row = next((item for item in rows if item["name"] == name), None)
+    if row is None:
+        return fail(
+            f"no client copy named {name!r}; one of: "
+            + ", ".join(item["name"] for item in rows)
+        )
+    if not row["exists"]:
+        return fail(f"{row['name']} has no folder to remove ({pretty_path(row['path'])})")
+    if row["running_pids"]:
+        return fail(
+            f"{row['name']} is open (pid {', '.join(map(str, row['running_pids']))}); "
+            "quit it, or stop the MTPLX server that opened it, then remove it"
+        )
+    # The folder must be MTPLX's own, directly under its clients folder.
+    target = Path(row["path"])
+    if target.is_symlink() or target.resolve().parent != agent_clients.clients_dir().resolve():
+        return fail(f"refusing to remove {target}: not a folder MTPLX made")
+    if not getattr(args, "yes", False):
+        if not sys.stdin.isatty():
+            return fail("removing deletes that copy's history; re-run with --yes to confirm")
+        answer = input(
+            f"Delete {pretty_path(str(target))} ({_format_bytes(row['bytes'])}), "
+            "including that copy's history? [y/N] "
+        )
+        if answer.strip().lower() not in {"y", "yes"}:
+            print("Nothing removed.")
+            return 1
+    try:
+        # The app unpacks some plugin folders read-only; make each folder
+        # writable (never following a link out of the copy) so it can go.
+        import stat
+
+        for root, dirs, _files in os.walk(target, followlinks=False):
+            for child in dirs:
+                path = os.path.join(root, child)
+                if not os.path.islink(path):
+                    os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) | stat.S_IRWXU)
+        shutil.rmtree(target)
+    except OSError as exc:
+        return fail(f"could not remove {target}: {exc}")
+    payload = {"action": "remove", "name": row["name"], "path": str(target), "bytes": row["bytes"]}
+    if as_json:
+        _print(payload)
+    else:
+        print(
+            f"Removed {pretty_path(str(target))} ({_format_bytes(row['bytes'])}). "
+            "It is made again the next time it opens."
+        )
+    return 0
+
+
 def cmd_remove_public(args: Any) -> int:
     from mtplx.hf_loader import (
         directory_size_bytes,
@@ -10377,6 +10469,8 @@ def cmd_serve_public(args: Any) -> int:
         agent_workspace = str(getattr(args, "agent_client_workspace", "") or "").strip()
         if agent_workspace:
             cmd.extend(["--agent-client-workspace", agent_workspace])
+        if bool(getattr(args, "agent_client_cli", False)):
+            cmd.append("--agent-client-cli")
     if bool(getattr(args, "stock_ar", False)):
         cmd.append("--stock-ar")
     elif getattr(args, "load_mtp", True) is False:
@@ -14225,9 +14319,30 @@ def _quickstart_agent_client_payload(
         api_key=getattr(args, "api_key", None),
     )
     executable = agent_clients.resolve_executable(client)
+    desktop_app = _agent_client_desktop_app_for_start(args, client)
+    desktop = None
+    if desktop_app is not None:
+        desktop_plan = agent_clients.build_codex_desktop_plan(
+            app_path=desktop_app["path"],
+            base_url=server_url,
+            model_id=model_id,
+            context_window=window,
+            api_key=getattr(args, "api_key", None),
+        )
+        desktop = {
+            "app": desktop_app,
+            "argv": desktop_plan["argv"],
+            "files": sorted(desktop_plan["files"]),
+            "folder": str(agent_clients.codex_desktop_root()),
+            "separate_history": True,
+        }
     return {
         "integration": client,
         "display_name": agent_clients.DISPLAY_NAMES[client],
+        # What opens: the Codex app as MTPLX's own copy, or the client's
+        # terminal program (the app's Start menu makes the same choice).
+        "surface": "desktop" if desktop is not None else "terminal",
+        "desktop": desktop,
         "server_url": server_url,
         "model_id": model_id,
         "context_window": window,
@@ -14260,11 +14375,25 @@ def _quickstart_agent_client_payload(
     }
 
 
+def _agent_client_desktop_app_for_start(args: Any, client: str) -> dict[str, Any] | None:
+    """``mtplx start codex`` opens the Codex app as MTPLX's own copy when a
+    supported one is installed; ``--cli`` (and Claude Code) get Terminal."""
+
+    if client != "codex" or bool(getattr(args, "agent_client_cli", False)):
+        return None
+    from mtplx import agent_clients
+
+    app = agent_clients.find_codex_desktop_app()
+    return app if app and app.get("supported") else None
+
+
 def _quickstart_require_agent_cli(args: Any, client: str) -> bool:
     """True when the client is installed; otherwise say how to get it, load nothing."""
 
     from mtplx import agent_clients
 
+    if _agent_client_desktop_app_for_start(args, client) is not None:
+        return True
     if agent_clients.resolve_executable(client):
         return True
     name = agent_clients.DISPLAY_NAMES[client]
@@ -14281,14 +14410,25 @@ def _quickstart_run_agent_client(
 ) -> int:
     model_id = _quickstart_served_model_id(args, runtime_model)
     payload = _quickstart_agent_client_payload(args, client=client, inspection=inspection)
-    _quickstart_line(
-        f"[3/4] {payload['display_name']} opens in Terminal once the model is ready, "
-        f"talking to {payload['server_url']} as {model_id}."
-    )
-    _quickstart_line(
-        "      Your own Claude Code and Codex settings are not edited; only that "
-        "session uses MTPLX."
-    )
+    if payload["surface"] == "desktop":
+        _quickstart_line(
+            "[3/4] Codex opens as MTPLX's own copy of the Codex app once the model "
+            f"is ready, talking to {payload['server_url']} as {model_id}."
+        )
+        _quickstart_line(
+            "      It is a separate copy with its own history (a second Codex icon in "
+            "the Dock); your own Codex app and ~/.codex are not touched. It closes "
+            "when this server stops. `--cli` opens the Codex CLI in Terminal instead."
+        )
+    else:
+        _quickstart_line(
+            f"[3/4] {payload['display_name']} opens in Terminal once the model is ready, "
+            f"talking to {payload['server_url']} as {model_id}."
+        )
+        _quickstart_line(
+            "      Your own Claude Code and Codex settings are not edited; only that "
+            "session uses MTPLX."
+        )
     serve_args = SimpleNamespace(
         model=runtime_model,
         cache_dir=getattr(args, "cache_dir", None),
@@ -14324,6 +14464,7 @@ def _quickstart_run_agent_client(
         quickstart_hermes=False,
         quickstart_agent_client=client,
         agent_client_workspace=payload["workspace"],
+        agent_client_cli=bool(getattr(args, "agent_client_cli", False)),
         open_browser=False,
         open_dashboard=bool(getattr(args, "open_dashboard", False)),
         enable_thermal_poll=bool(getattr(args, "enable_thermal_poll", False)),
@@ -14358,6 +14499,24 @@ def _open_agent_client_on_running_server(
     name = agent_clients.DISPLAY_NAMES[client]
     _print_serve_start_line("MTPLX is already running.")
     _print_serve_start_line(f"{name} model: {model_id}")
+    desktop_app = _agent_client_desktop_app_for_start(args, client)
+    if desktop_app is not None:
+        opened = agent_clients.open_codex_desktop(
+            base_url=base,
+            model_id=model_id,
+            context_window=window,
+            api_key=api_key,
+            app=desktop_app,
+        )
+        if opened.get("ok"):
+            _print_serve_start_line(
+                "Opened Codex as MTPLX's own copy of the Codex app "
+                f"({agent_clients.codex_desktop_root()}); quit it when you are done."
+            )
+            return
+        _print_serve_start_line(
+            f"Could not open the Codex app: {opened.get('error')}; opening the Codex CLI."
+        )
     result = agent_clients.open_in_terminal(plan, workspace=workspace)
     if result.get("ok"):
         _print_serve_start_line(f"Opening {name} in Terminal...")
@@ -15365,6 +15524,11 @@ def cmd_quickstart_public(args: Any) -> int:
             elif target == "hermes":
                 _quickstart_line(
                     f"then: write Hermes profile -> start local server -> run {hermes['launch_command']}"
+                )
+            elif target in AGENT_CLIENT_TARGETS and agent_client["surface"] == "desktop":
+                _quickstart_line(
+                    "then: start local server -> open the Codex app as MTPLX's own copy "
+                    f"({agent_client['desktop']['folder']}); `--cli` for the Codex CLI"
                 )
             elif target in AGENT_CLIENT_TARGETS:
                 _quickstart_line(

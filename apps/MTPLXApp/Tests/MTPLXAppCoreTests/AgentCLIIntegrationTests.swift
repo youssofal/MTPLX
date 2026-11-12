@@ -149,7 +149,11 @@ final class AgentCLIIntegrationTests: XCTestCase {
             let contents = directory.appendingPathComponent("\(name)/Contents", isDirectory: true)
             try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
             let data = try PropertyListSerialization.data(
-                fromPropertyList: ["CFBundleIdentifier": bundleID, "CFBundleShortVersionString": version],
+                fromPropertyList: [
+                    "CFBundleIdentifier": bundleID,
+                    "CFBundleShortVersionString": version,
+                    "CFBundleExecutable": (name as NSString).deletingPathExtension,
+                ],
                 format: .xml,
                 options: 0
             )
@@ -164,7 +168,8 @@ final class AgentCLIIntegrationTests: XCTestCase {
             CodexDesktopApp(
                 path: proven.appendingPathComponent("Codex.app").path,
                 version: "26.1106.51428",
-                supported: true
+                supported: true,
+                executablePath: proven.appendingPathComponent("Codex.app/Contents/MacOS/Codex").path
             )
         )
         let old = try fakeApp("c", "ChatGPT.app", CodexDesktopIntegration.bundleIdentifier, "26.1005.1")
@@ -173,6 +178,100 @@ final class AgentCLIIntegrationTests: XCTestCase {
         XCTAssertTrue(CodexDesktopIntegration.isAtLeast([27], [26, 1106]))
         XCTAssertFalse(CodexDesktopIntegration.isAtLeast([26], [26, 1106]))
         XCTAssertFalse(CodexDesktopIntegration.isAtLeast([], [26, 1106]))
+    }
+
+    /// The copy is the app's main process with MTPLX's own --user-data-dir
+    /// in its argv: never the user's own Codex app, a helper process, a
+    /// look-alike folder or the marker hidden in the environment.
+    func testTheCodexCopyIsTheMainProcessWithMTPLXsFolderOnly() {
+        let main = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
+        let folder = "/Users/someone/.mtplx/clients/codex-desktop/user-data"
+        let instance = CodexDesktopInstance(processID: 4242, executablePath: main, userDataPath: folder)
+        func check(_ executable: String, _ argv: [String]) -> Bool {
+            CodexDesktopIntegration.isRunning(instance) { pid in
+                pid == 4242 ? (executable, argv) : nil
+            }
+        }
+        XCTAssertTrue(check(main, [main, "--user-data-dir=\(folder)"]))
+        XCTAssertFalse(check(main, [main]), "the user's own Codex app has no MTPLX folder")
+        XCTAssertFalse(check(main, [main, "--user-data-dir=\(folder)-other"]))
+        XCTAssertFalse(check(main, ["--user-data-dir=\(folder)"]), "argv[0] is not an argument")
+        XCTAssertFalse(check(
+            "/Applications/ChatGPT.app/Contents/Frameworks/ChatGPT Helper (Renderer).app/Contents/MacOS/ChatGPT Helper (Renderer)",
+            ["helper", "--type=renderer", "--user-data-dir=\(folder)"]
+        ), "a helper process is not the copy")
+        XCTAssertFalse(CodexDesktopIntegration.isRunning(instance) { _ in nil }, "a gone process is not running")
+
+        // A KERN_PROCARGS2 image: argc, exec path, padding, argv, environment.
+        var image = withUnsafeBytes(of: Int32(2).littleEndian) { Array($0) }
+        for text in [main, "", "", main, "--user-data-dir=\(folder)", "MARK=--user-data-dir=/x", ""] {
+            image += Array(text.utf8) + [0]
+        }
+        let parsed = CodexDesktopIntegration.parseProcessArguments(image)
+        XCTAssertEqual(parsed?.executable, main)
+        XCTAssertEqual(parsed?.argv, [main, "--user-data-dir=\(folder)"])
+        XCTAssertNil(CodexDesktopIntegration.parseProcessArguments([1, 0]))
+        // The real kernel image of this test process.
+        let own = CodexDesktopIntegration.processArguments(getpid())
+        XCTAssertEqual(own?.argv.first.map { URL(fileURLWithPath: $0).lastPathComponent }?.isEmpty, false)
+    }
+
+    /// Stop ends exactly the Codex copy MTPLX opened (by its process), and
+    /// never a process that only looks like it.
+    @MainActor
+    func testStopClosesTheCodexCopyItOpenedAndNothingElse() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-codex-copy-\(UUID().uuidString.lowercased())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let folder = directory.appendingPathComponent("codex-desktop/user-data").path
+        func launchCopy(_ marker: String) throws -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/bash")
+            process.arguments = ["-c", "sleep 30; exit 0", marker]
+            try process.run()
+            return process
+        }
+        let copy = try launchCopy("--user-data-dir=\(folder)")
+        let lookalike = try launchCopy("--user-data-dir=\(folder)-not-mtplx")
+        defer {
+            for process in [copy, lookalike] where process.isRunning {
+                process.terminate()
+                process.waitUntilExit()
+            }
+        }
+        let backend = MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(host: "127.0.0.1", port: 9),
+            agentCLIIntegration: AgentCLIIntegration(
+                clientsDirectory: directory.appendingPathComponent("clients"),
+                handoffDirectory: directory.appendingPathComponent("handoffs")
+            ),
+            localFanRestorer: { true }
+        )
+        let instance = CodexDesktopInstance(
+            processID: copy.processIdentifier,
+            executablePath: "/bin/bash",
+            userDataPath: folder
+        )
+        XCTAssertTrue(CodexDesktopIntegration.isRunning(instance))
+        XCTAssertFalse(CodexDesktopIntegration.isRunning(CodexDesktopInstance(
+            processID: lookalike.processIdentifier, executablePath: "/bin/bash", userDataPath: folder
+        )))
+        backend.recordLaunchedCodexDesktopInstance(instance)
+        XCTAssertEqual(backend.codexDesktopInstanceProcessIDsForTesting, [copy.processIdentifier])
+
+        await backend.stopDaemon()
+
+        var exited = !copy.isRunning
+        for _ in 0..<200 where !exited {
+            try? await Task.sleep(for: .milliseconds(10))
+            exited = !copy.isRunning
+        }
+        XCTAssertTrue(exited, "Stop must close the Codex copy MTPLX opened")
+        XCTAssertTrue(lookalike.isRunning, "Stop must never signal a process that is not the copy")
+        XCTAssertTrue(backend.codexDesktopInstanceProcessIDsForTesting.isEmpty)
+        // Its pid is gone: ending it again signals nothing.
+        XCTAssertFalse(CodexDesktopIntegration.end(instance, graceSeconds: 0.1))
     }
 
     func testCodexDesktopFoldersAreMTPLXsOwnNeverTheUsersCodexHome() {

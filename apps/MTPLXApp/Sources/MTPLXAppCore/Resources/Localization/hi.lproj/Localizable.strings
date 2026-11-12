@@ -1018,6 +1018,7 @@
 "opened Hermes Desktop pinned to profile %@%@" = "प्रोफ़ाइल %1$@%2$@ पर पिन किया गया Hermes Desktop खोला";
 "opened Hermes in Terminal" = "Terminal में Hermes खोला";
 "opened Pi in Terminal" = "Terminal में Pi खोला";
+"Opens a separate copy of the Codex app with its own history, powered by MTPLX." = "Codex ऐप की एक अलग कॉपी खोलता है, जिसका अपना इतिहास है, MTPLX द्वारा संचालित।";
 "Optimizing setup for your hardware." = "आपके हार्डवेयर के लिए सेटअप को अनुकूलित किया जा रहा है।";
 "optional" = "वैकल्पिक";
 "Optional mirror, e.g. https://hf-mirror.com" = "वैकल्पिक मिरर, उदा. https://hf-mirror.com";
@@ -1575,7 +1576,7 @@
 "Use a different model from Hugging Face" = "Hugging Face से एक अलग मॉडल का उपयोग करें";
 "Use a local model folder" = "एक स्थानीय मॉडल फ़ोल्डर का उपयोग करें";
 "Use Claude Code in the terminal, powered by MTPLX." = "MTPLX द्वारा संचालित Claude Code का टर्मिनल में उपयोग करें।";
-"Use Codex, powered by MTPLX." = "MTPLX द्वारा संचालित Codex का उपयोग करें।";
+"Use Codex in the terminal, powered by MTPLX." = "MTPLX द्वारा संचालित Codex का टर्मिनल में उपयोग करें।";
 "Use Folder" = "फ़ोल्डर उपयोग करें";
 "Use for Downloads" = "डाउनलोड के लिए उपयोग करें";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX द्वारा संचालित Hermes Desktop का उपयोग करें — टर्मिनल, फ़ाइल, वेब, ब्राउज़र और मैसेजिंग टूल।";

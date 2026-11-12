@@ -176,6 +176,7 @@ def test_start_dry_run_reports_the_plan_and_lane(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(
         public, "_detect_total_ram_bytes_for_opencode_defaults", lambda: 128 * ll.GIB
     )
+    monkeypatch.setattr(ac, "find_codex_desktop_app", lambda: None)
     for client in ac.AGENT_CLIENTS:
         code = main(["start", client, "--dry-run", "--json", "--model", "models/example", "--yes"])
         payload = json.loads(capsys.readouterr().out)
@@ -272,7 +273,12 @@ def _fake_app(root: Path, name: str, bundle_id: str, version: str) -> None:
     contents.mkdir(parents=True)
     with (contents / "Info.plist").open("wb") as handle:
         plistlib.dump(
-            {"CFBundleIdentifier": bundle_id, "CFBundleShortVersionString": version}, handle
+            {
+                "CFBundleIdentifier": bundle_id,
+                "CFBundleShortVersionString": version,
+                "CFBundleExecutable": Path(name).stem,
+            },
+            handle,
         )
 
 
@@ -282,7 +288,12 @@ def test_codex_desktop_app_is_found_by_bundle_id_and_fenced_to_the_proven_versio
     other = tmp_path / "b"
     _fake_app(other, "Codex.app", ac.CODEX_DESKTOP_BUNDLE_ID, "26.1106.51428")
     found = ac.find_codex_desktop_app((tmp_path, other))
-    assert found == {"path": str(other / "Codex.app"), "version": "26.1106.51428", "supported": True}
+    assert found == {
+        "path": str(other / "Codex.app"),
+        "version": "26.1106.51428",
+        "supported": True,
+        "executable": str(other / "Codex.app" / "Contents" / "MacOS" / "Codex"),
+    }
     old = tmp_path / "c"
     _fake_app(old, "ChatGPT.app", ac.CODEX_DESKTOP_BUNDLE_ID, "26.1005.1")
     assert ac.find_codex_desktop_app((old,))["supported"] is False
@@ -303,9 +314,11 @@ def test_open_codex_desktop_keeps_the_previous_config_and_writes_owner_only(monk
     (home / "config.toml").write_text(previous, encoding="utf-8")
     app = {"path": "/Applications/ChatGPT.app", "version": "26.1106.51428", "supported": True}
     result = ac.open_codex_desktop(
-        base_url=BASE, model_id=MODEL, context_window=None, api_key=None, app=app
+        base_url=BASE, model_id=MODEL, context_window=None, api_key=None, app=app,
+        instance_timeout_s=0,
     )
     assert result["ok"] and calls == [result["plan"]["argv"]]
+    assert result["pid"] is None and result["closed_previous"] == []
     assert (home / "config.toml.mtplx-previous").read_text(encoding="utf-8") == previous
     written = home / "config.toml"
     assert stat.S_IMODE(written.stat().st_mode) == 0o600
@@ -315,6 +328,139 @@ def test_open_codex_desktop_keeps_the_previous_config_and_writes_owner_only(monk
         app={**app, "supported": False},
     )
     assert not unsupported["ok"] and len(calls) == 1
+
+
+def _launch_copy(marker: str):
+    import subprocess
+
+    # bash runs two commands, so it never execs sleep and keeps its argv.
+    return subprocess.Popen(["/bin/bash", "-c", "sleep 30; exit 0", marker])
+
+
+def test_the_codex_copy_is_the_main_process_with_mtplxs_folder_only():
+    main_exe = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
+    folder = "/Users/someone/.mtplx/clients/codex-desktop/user-data"
+
+    def check(executable, argv):
+        return ac.is_codex_desktop_instance(
+            4242, main_exe, folder, read_arguments=lambda pid: (executable, argv)
+        )
+
+    assert check(main_exe, [main_exe, f"--user-data-dir={folder}"])
+    assert not check(main_exe, [main_exe])  # the user's own Codex app
+    assert not check(main_exe, [main_exe, f"--user-data-dir={folder}-other"])
+    assert not check(main_exe, [f"--user-data-dir={folder}"])  # argv[0] is no argument
+    helper = "/Applications/ChatGPT.app/Contents/Frameworks/ChatGPT Helper.app/Contents/MacOS/ChatGPT Helper"
+    assert not check(helper, [helper, "--type=renderer", f"--user-data-dir={folder}"])
+    assert not ac.is_codex_desktop_instance(4242, main_exe, folder, read_arguments=lambda pid: None)
+    # A KERN_PROCARGS2 image: argc, exec path, padding, argv, then the
+    # environment, which never counts.
+    image = (2).to_bytes(4, "little") + b"\0".join(
+        s.encode() for s in [main_exe, "", "", main_exe, f"--user-data-dir={folder}",
+                             "MARK=--user-data-dir=/x", ""]
+    )
+    assert ac._parse_procargs(image) == (main_exe, [main_exe, f"--user-data-dir={folder}"])
+    assert ac._parse_procargs(b"\x01\x00") is None
+
+
+@pytest.mark.skipif(not Path("/bin/bash").exists(), reason="needs /bin/bash")
+def test_closing_the_codex_copy_ends_exactly_that_process(tmp_path):
+    if ac.sys.platform != "darwin":
+        pytest.skip("KERN_PROCARGS2 is macOS")
+    folder = tmp_path / "codex-desktop" / "user-data"
+    app = {"executable": "/bin/bash"}
+    copy = _launch_copy(f"--user-data-dir={folder}")
+    lookalike = _launch_copy(f"--user-data-dir={folder}-not-mtplx")
+    try:
+        import time
+
+        deadline = time.monotonic() + 5
+        while ac.codex_desktop_instances(app, folder) != [copy.pid] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ac.codex_desktop_instances(app, folder) == [copy.pid]
+        assert ac.end_codex_desktop_instance(copy.pid, app, folder)
+        copy.wait(timeout=5)
+        assert lookalike.poll() is None, "never signal a process that is not the copy"
+        assert not ac.end_codex_desktop_instance(lookalike.pid, app, folder)
+        assert lookalike.poll() is None
+        assert ac.codex_desktop_instances(app, folder) == []
+    finally:
+        for process in (copy, lookalike):
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def test_start_codex_opens_the_app_copy_by_default_and_the_cli_with_cli(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from mtplx.commands import public
+
+    monkeypatch.setattr(
+        public, "_detect_total_ram_bytes_for_opencode_defaults", lambda: 128 * ll.GIB
+    )
+    app = {
+        "path": "/Applications/ChatGPT.app",
+        "version": "26.1106.51428",
+        "supported": True,
+        "executable": "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+    }
+    monkeypatch.setattr(ac, "find_codex_desktop_app", lambda: app)
+    code = main(["start", "codex", "--dry-run", "--json", "--model", "models/example", "--yes"])
+    agent = json.loads(capsys.readouterr().out)["agent_client"]
+    assert code == 0 and agent["surface"] == "desktop"
+    assert agent["desktop"]["argv"][:2] == ["/usr/bin/open", "-n"]
+    assert agent["desktop"]["folder"] == str(ac.codex_desktop_root())
+    assert agent["desktop"]["separate_history"] is True
+    # Claude Code and `--cli` stay in Terminal; no installed CLI is needed
+    # for the app copy.
+    code = main(["start", "codex", "--cli", "--dry-run", "--json", "--model", "models/example", "--yes"])
+    assert code == 0 and json.loads(capsys.readouterr().out)["agent_client"]["surface"] == "terminal"
+    code = main(["start", "claude-code", "--dry-run", "--json", "--model", "models/example", "--yes"])
+    assert code == 0 and json.loads(capsys.readouterr().out)["agent_client"]["surface"] == "terminal"
+    monkeypatch.setattr(ac, "resolve_executable", lambda client: None)
+    assert public._quickstart_require_agent_cli(SimpleNamespace(agent_client_cli=False), "codex")
+    assert not public._quickstart_require_agent_cli(SimpleNamespace(agent_client_cli=True), "codex")
+    capsys.readouterr()
+    # The server child gets --agent-client-cli only when asked.
+    from mtplx.server import openai as server
+
+    assert server._agent_client_desktop_app(
+        SimpleNamespace(launch_agent_client="codex", agent_client_cli=False)
+    ) == app
+    assert server._agent_client_desktop_app(
+        SimpleNamespace(launch_agent_client="codex", agent_client_cli=True)
+    ) is None
+    assert server._agent_client_desktop_app(
+        SimpleNamespace(launch_agent_client="claude-code", agent_client_cli=False)
+    ) is None
+
+
+def test_clients_lists_the_codex_copy_and_removes_it_only_when_asked(monkeypatch, capsys):
+    monkeypatch.setattr(ac, "find_codex_desktop_app", lambda: None)
+    code = main(["clients", "--json"])
+    rows = json.loads(capsys.readouterr().out)["clients"]
+    assert code == 0 and rows[0]["name"] == "codex-desktop" and rows[0]["exists"] is False
+    root = ac.codex_desktop_root()
+    (root / "user-data" / "plugins" / "locked").mkdir(parents=True)
+    (root / "user-data" / "plugins" / "locked" / "a.bin").write_bytes(b"x" * 10)
+    (root / "user-data" / "plugins" / "locked").chmod(0o555)  # as the app unpacks some
+    (root / "home").mkdir()
+    code = main(["clients", "--json"])
+    row = json.loads(capsys.readouterr().out)["clients"][0]
+    assert code == 0 and row["exists"] and row["bytes"] == 10
+    # Non-interactive removal needs --yes; an open copy is never removed.
+    monkeypatch.setattr(ac.sys.stdin, "isatty", lambda: False)
+    assert main(["clients", "remove", "codex-desktop"]) == 1
+    assert "--yes" in capsys.readouterr().err and root.is_dir()
+    monkeypatch.setattr(ac, "codex_desktop_instances", lambda app, user_data=None: [4242])
+    monkeypatch.setattr(ac, "find_codex_desktop_app", lambda: {"executable": "/x"})
+    assert main(["clients", "remove", "codex-desktop", "--yes"]) == 1
+    assert "is open" in capsys.readouterr().err and root.is_dir()
+    monkeypatch.setattr(ac, "codex_desktop_instances", lambda app, user_data=None: [])
+    assert main(["clients", "remove", "codex-desktop", "--yes", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["bytes"] == 10 and not root.exists()
+    assert main(["clients", "remove", "nothing-here"]) == 1
 
 
 def test_connect_codex_desktop_says_what_is_missing(monkeypatch, capsys):
@@ -378,3 +524,40 @@ def test_the_swift_fixture_is_current():
     assert FIXTURE.read_text(encoding="utf-8") == module.render(), (
         "stale fixture: run `python scripts/write_agent_client_plans.py`"
     )
+
+
+def test_the_server_opens_the_codex_copy_and_closes_it_when_it_exits(monkeypatch, capsys):
+    """`mtplx start codex`: the server opens the copy once ready and registers
+    its pid to be closed at exit, as the app's Stop does."""
+
+    import atexit
+    from types import SimpleNamespace
+
+    from mtplx.server import openai as server
+
+    app = {"path": "/Applications/ChatGPT.app", "supported": True, "executable": "/x/ChatGPT"}
+    monkeypatch.setattr(ac, "find_codex_desktop_app", lambda: app)
+    opened, registered = [], []
+    monkeypatch.setattr(
+        ac, "open_codex_desktop", lambda **kw: opened.append(kw) or {"ok": True, "pid": 4242}
+    )
+    monkeypatch.setattr(atexit, "register", lambda fn, *a: registered.append((fn, a)))
+
+    class Now:
+        def __init__(self, _delay, fn):
+            self.fn = fn
+            self.daemon = True
+
+        def start(self):
+            self.fn()
+
+    monkeypatch.setattr(server, "Timer", Now)
+    monkeypatch.setattr(server, "served_execution_window", lambda state: {"tokens": 65536})
+    args = SimpleNamespace(
+        launch_agent_client="codex", agent_client_cli=False, model_id="m",
+        host="127.0.0.1", port=8123, api_key=None, agent_client_workspace="",
+    )
+    server._open_agent_client_later(SimpleNamespace(args=args))
+    assert opened and opened[0]["context_window"] == 65536 and opened[0]["app"] == app
+    assert registered == [(ac.end_codex_desktop_instance, (4242, app))]
+    assert "closes when this server stops" in capsys.readouterr().out

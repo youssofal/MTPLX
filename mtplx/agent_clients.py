@@ -22,12 +22,12 @@ talks to the local server:
   line (TOML values, one run only) and the key through an environment
   variable the provider names. No file is written.
 
-Neither desktop app is targeted. The Claude desktop app reads a gateway only
-from its app-wide third-party inference configuration (developer mode, every
-session, a relaunch), so pointing it at MTPLX would take the user's whole app
-off claude.ai. The Codex desktop app reads the user's ``~/.codex/config.toml``
-for every session; changing its provider there would redirect the user's
-ordinary Codex use. Both clients open as their own terminal programs instead.
+The user's own desktop apps are never pointed at MTPLX either. The Codex
+desktop app opens as a separate copy on MTPLX's own folders (see "Codex
+desktop app" below): its own history, a second Dock icon, the user's own copy
+untouched. The Claude desktop app reads a gateway only from its app-wide
+third-party inference configuration, so Claude Code opens as its terminal
+program (an isolated Claude desktop copy is experimental and unverified).
 
 Pure data: no MLX import, no server import, no subprocess at import time.
 """
@@ -38,8 +38,10 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -394,12 +396,20 @@ def find_codex_desktop_app(search_dirs: tuple[Path, ...] | None = None) -> dict[
             if info.get("CFBundleIdentifier") != CODEX_DESKTOP_BUNDLE_ID:
                 continue
             version = str(info.get("CFBundleShortVersionString") or "")
+            executable = str(info.get("CFBundleExecutable") or "")
             return {
                 "path": str(bundle),
                 "version": version,
-                "supported": _version_tuple(version) >= CODEX_DESKTOP_MIN_VERSION,
+                # The main process is how MTPLX finds and closes its copy.
+                "supported": bool(executable)
+                and _version_tuple(version) >= CODEX_DESKTOP_MIN_VERSION,
+                "executable": str(bundle / "Contents" / "MacOS" / executable),
             }
     return None
+
+
+def codex_desktop_root() -> Path:
+    return clients_dir() / "codex-desktop"
 
 
 def codex_desktop_home() -> Path:
@@ -518,6 +528,145 @@ def build_codex_desktop_plan(
     }
 
 
+# The running copy: the app's main process with MTPLX's own --user-data-dir in
+# its argv, read from the kernel's argv image (KERN_PROCARGS2), never from
+# `ps` text. The user's own Codex app never carries that argument, so closing
+# the copy can never close theirs. Mirrored by CodexDesktopIntegration.swift.
+
+
+def _parse_procargs(raw: bytes) -> tuple[str, list[str]] | None:
+    """Exec path and argv from a KERN_PROCARGS2 image (argc, exec path,
+    padding, argc NUL-terminated strings, then the environment, not read)."""
+
+    if len(raw) < 4:
+        return None
+    argc = int.from_bytes(raw[:4], "little", signed=True)
+    if argc < 0:
+        return None
+    cursor = 4
+
+    def take() -> str | None:
+        nonlocal cursor
+        end = raw.find(b"\0", cursor)
+        if end < 0:
+            return None
+        text = raw[cursor:end].decode("utf-8", "replace")
+        cursor = end + 1
+        return text
+
+    executable = take()
+    if executable is None:
+        return None
+    while cursor < len(raw) and raw[cursor] == 0:
+        cursor += 1
+    argv: list[str] = []
+    for _ in range(argc):
+        argument = take()
+        if argument is None:
+            return None
+        argv.append(argument)
+    return executable, argv
+
+
+def _process_arguments(pid: int) -> tuple[str, list[str]] | None:
+    if sys.platform != "darwin" or int(pid) <= 1:
+        return None
+    try:
+        import ctypes
+        import ctypes.util
+
+        libc = ctypes.CDLL(ctypes.util.find_library("c"))
+        ctl_kern, kern_procargs2 = 1, 49
+        mib = (ctypes.c_int * 3)(ctl_kern, kern_procargs2, int(pid))
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+            return None
+        buffer = ctypes.create_string_buffer(max(1, size.value))
+        if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) != 0:
+            return None
+    except (OSError, AttributeError, ValueError):
+        return None
+    return _parse_procargs(buffer.raw[: size.value])
+
+
+def is_codex_desktop_instance(
+    pid: int,
+    executable: str,
+    user_data: str | Path | None = None,
+    *,
+    read_arguments: Any = None,
+) -> bool:
+    """True while ``pid`` is the app's main process on MTPLX's folder."""
+
+    image = (read_arguments or _process_arguments)(int(pid))
+    if not image:
+        return False
+    marker = f"--user-data-dir={user_data or codex_desktop_user_data()}"
+    return os.path.realpath(image[0]) == os.path.realpath(executable) and marker in image[1][1:]
+
+
+def codex_desktop_instances(
+    app: dict[str, Any], user_data: str | Path | None = None
+) -> list[int]:
+    """Pids of MTPLX's running copies of the app (normally one)."""
+
+    executable = str(app.get("executable") or "")
+    if sys.platform != "darwin" or not executable:
+        return []
+    try:
+        listing = subprocess.run(
+            ["/bin/ps", "-axww", "-o", "pid=,comm="],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pids: list[int] = []
+    for line in listing.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        # `comm` is only a filter; the kernel's argv image decides.
+        if os.path.basename(parts[1]) != os.path.basename(executable):
+            continue
+        if is_codex_desktop_instance(int(parts[0]), executable, user_data):
+            pids.append(int(parts[0]))
+    return pids
+
+
+def end_codex_desktop_instance(
+    pid: int,
+    app: dict[str, Any],
+    user_data: str | Path | None = None,
+    *,
+    grace_s: float = 3.0,
+) -> bool:
+    """Close one copy MTPLX opened: SIGTERM (it closes its windows and
+    databases), SIGKILL only if it is still that same process after
+    ``grace_s``. Never signals a process that is not the copy."""
+
+    executable = str(app.get("executable") or "")
+    if not executable or not is_codex_desktop_instance(pid, executable, user_data):
+        return False
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if not is_codex_desktop_instance(pid, executable, user_data):
+            return True
+        time.sleep(0.1)
+    if is_codex_desktop_instance(pid, executable, user_data):
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return True
+
+
 def open_codex_desktop(
     *,
     base_url: str,
@@ -525,14 +674,24 @@ def open_codex_desktop(
     context_window: int | None,
     api_key: str | None,
     app: dict[str, Any] | None = None,
+    instance_timeout_s: float = 15.0,
 ) -> dict[str, Any]:
-    """Open the Codex desktop app as MTPLX's own instance. Never ~/.codex."""
+    """Open the Codex desktop app as MTPLX's own instance. Never ~/.codex.
+
+    A copy MTPLX opened earlier is closed first, so the new one starts on
+    this server's address, model and window. ``pid`` in the result is the
+    new copy's main process (None if it did not appear in time).
+    """
 
     if sys.platform != "darwin":
         return {"ok": False, "error": "the Codex desktop app needs macOS"}
     app = app or find_codex_desktop_app()
     if not app or not app.get("supported"):
         return {"ok": False, "error": "no supported Codex desktop app", "app": app}
+    closed = []
+    for pid in codex_desktop_instances(app):
+        if end_codex_desktop_instance(pid, app):
+            closed.append(pid)
     config_path = codex_desktop_home() / "config.toml"
     try:
         existing = config_path.read_text(encoding="utf-8")
@@ -568,7 +727,62 @@ def open_codex_desktop(
             "error": (completed.stderr or "").strip() or f"open exited {completed.returncode}",
             "plan": plan,
         }
-    return {"ok": True, "plan": plan, "app": app}
+    # `open` returns once LaunchServices has the request; the copy's main
+    # process appears a moment later.
+    deadline = time.monotonic() + instance_timeout_s
+    pid = None
+    while pid is None:
+        found = codex_desktop_instances(app)
+        pid = found[0] if found else None
+        if pid is not None or time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    return {"ok": True, "plan": plan, "app": app, "pid": pid, "closed_previous": closed}
+
+
+def folder_size_bytes(path: Path) -> int:
+    """Bytes under ``path`` (files only, links not followed); 0 if absent."""
+
+    total = 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                continue
+    return total
+
+
+def client_copies() -> list[dict[str, Any]]:
+    """The client folders MTPLX keeps beside the user's own apps, for
+    ``mtplx clients``: where each is, its size and whether it is open."""
+
+    rows: list[dict[str, Any]] = []
+    root = codex_desktop_root()
+    app = find_codex_desktop_app()
+    rows.append(
+        {
+            "name": "codex-desktop",
+            "description": "the Codex app's MTPLX copy: its own history, settings and plugins",
+            "path": str(root),
+            "exists": root.is_dir(),
+            "bytes": folder_size_bytes(root) if root.is_dir() else 0,
+            "running_pids": codex_desktop_instances(app) if app else [],
+        }
+    )
+    claude = clients_dir() / "claude-desktop"
+    if claude.is_dir():
+        rows.append(
+            {
+                "name": "claude-desktop",
+                "description": "the experimental Claude app copy (mtplx connect claude-code --desktop)",
+                "path": str(claude),
+                "exists": True,
+                "bytes": folder_size_bytes(claude),
+                "running_pids": [],
+            }
+        )
+    return rows
 
 
 # Claude desktop app: an isolated instance (EXPERIMENTAL, NOT LIVE-TESTED) -------

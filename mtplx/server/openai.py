@@ -2745,22 +2745,82 @@ def _open_hermes_later(command: str, *, delay_s: float = 1.0) -> None:
     timer.start()
 
 
+def _agent_client_desktop_app(args: Any) -> dict[str, Any] | None:
+    """The Codex app ``mtplx start codex`` opens as MTPLX's own copy, or None
+    for the Codex CLI in Terminal (``--cli``, Claude Code, no supported app)."""
+
+    if str(getattr(args, "launch_agent_client", "") or "") != "codex":
+        return None
+    if bool(getattr(args, "agent_client_cli", False)):
+        return None
+    from mtplx import agent_clients
+
+    app = agent_clients.find_codex_desktop_app()
+    return app if app and app.get("supported") else None
+
+
 def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
-    """Open Claude Code or Codex in Terminal on this server (mtplx start).
+    """Open Claude Code or Codex on this server (mtplx start).
 
     The plan comes from mtplx.agent_clients, the one the app's Start menu
     mirrors, built here because only the running server knows the window it
-    serves. Nothing in the user's own client configuration is edited.
+    serves. Nothing in the user's own client configuration is edited. Codex
+    opens as MTPLX's own copy of the Codex app when a supported one is
+    installed (the CLI in Terminal with ``--cli``), and that copy is closed
+    when this server exits, as the app's Stop does.
     """
 
     args = state.args
     client = str(getattr(args, "launch_agent_client", "") or "").strip()
     if not client:
         return
+    desktop_app = _agent_client_desktop_app(args)
+
+    def open_desktop(app: dict[str, Any]) -> bool:
+        import atexit
+
+        from mtplx import agent_clients
+
+        result = agent_clients.open_codex_desktop(
+            base_url=_startup_server_url(args),
+            model_id=str(args.model_id),
+            context_window=int(served_execution_window(state).get("tokens") or 0) or None,
+            api_key=getattr(args, "api_key", None),
+            app=app,
+        )
+        if not result.get("ok"):
+            _startup_line(
+                f"warning: could not open the Codex app: {result.get('error')}; "
+                "opening the Codex CLI in Terminal instead."
+            )
+            return False
+        pid = result.get("pid")
+        if pid:
+            atexit.register(agent_clients.end_codex_desktop_instance, int(pid), app)
+            _startup_line(
+                f"Codex opened as MTPLX's own copy of the Codex app (pid {pid}); "
+                "it closes when this server stops."
+            )
+        else:
+            _startup_line(
+                "Codex opened as MTPLX's own copy of the Codex app; its process did "
+                "not appear in time, so quit it yourself when you stop this server."
+            )
+        _startup_line(
+            f"  Its own history and settings live in {agent_clients.codex_desktop_root()} "
+            "(`mtplx clients` shows its size and how to remove it)."
+        )
+        return True
 
     def open_client() -> None:
         from mtplx import agent_clients
 
+        if desktop_app is not None:
+            try:
+                if open_desktop(desktop_app):
+                    return
+            except Exception as exc:  # the server keeps serving; fall back
+                _startup_line(f"warning: could not open the Codex app: {exc}")
         plan = agent_clients.build_plan(
             client,
             base_url=_startup_server_url(args),
@@ -45681,12 +45741,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--launch-agent-client",
         choices=["claude-code", "codex"],
         default=None,
-        help="Open Claude Code or Codex in Terminal on this server once it is ready.",
+        help="Open Claude Code (Terminal) or Codex (the Codex app as MTPLX's own copy, else Terminal) on this server once it is ready.",
     )
     parser.add_argument(
         "--agent-client-workspace",
         default="",
         help="Folder the client opens in (default: the server's working folder).",
+    )
+    parser.add_argument(
+        "--agent-client-cli",
+        action="store_true",
+        help=(
+            "Codex: open the Codex CLI in Terminal even when the Codex app is "
+            "installed (by default the app opens as MTPLX's own copy)."
+        ),
     )
     args = parser.parse_args(raw_args)
     args._raw_args = list(raw_args)
@@ -45900,9 +45968,12 @@ def main(argv: list[str] | None = None) -> None:
                 "warning: --launch-hermes was set but no Hermes command was provided."
             )
     if getattr(args, "launch_agent_client", None):
-        _startup_line("Opening " + (
-            "Claude Code" if args.launch_agent_client == "claude-code" else "Codex"
-        ) + " in Terminal...")
+        if _agent_client_desktop_app(args) is not None:
+            _startup_line("Opening Codex as MTPLX's own copy of the Codex app...")
+        else:
+            _startup_line("Opening " + (
+                "Claude Code" if args.launch_agent_client == "claude-code" else "Codex"
+            ) + " in Terminal...")
         _open_agent_client_later(state)
     # Main-thread insurance for the mlx 0.32.1 TLS-destructor teardown
     # crash (#303): the owner thread parks (model_scheduler), and the main
