@@ -882,6 +882,41 @@ class Engine:
             return self._native.clone_layout(array, int(min_length))
         return self._native.clone_layout(array)
 
+    def mark_tail(self, array: Any, seed: int) -> int:
+        """Fill the room past ``array``'s end in its buffer (the allocator's
+        slack) with a pattern made from ``seed``; the bytes marked, 0 when
+        there is no such room or it is not the array's alone (a view or a
+        parent shares the buffer), or the module is older than 0.6.3."""
+
+        native = getattr(self._native, "mark_tail", None)
+        if native is None:
+            return 0
+        return int(native(array, int(seed) & 0xFFFFFFFFFFFFFFFF))
+
+    def tail_intact(self, array: Any, seed: int, marked: int) -> bool:
+        """True when the bytes ``mark_tail`` marked past ``array`` still hold the pattern."""
+
+        native = getattr(self._native, "tail_intact", None)
+        if native is None or not marked:
+            return False
+        return bool(native(array, int(seed) & 0xFFFFFFFFFFFFFFFF, int(marked)))
+
+    def relax_input(self, program: Program, index: int) -> bool:
+        """After a run left input ``index``'s marked tail intact: let later calls
+        hand that input in a buffer with less room than the recorded one (the
+        program needs nothing past the array). False when it cannot."""
+
+        native = getattr(self._native, "relax_input", None)
+        if native is None:
+            return False
+        return bool(native(program.native, int(index)))
+
+    def last_short_detail(self) -> str:
+        """Which input the last ``input_buffer_small`` answer was about, and its lengths."""
+
+        native = getattr(self._native, "last_short_detail", None)
+        return str(native()) if native is not None else ""
+
     def set_wait_floor_ms(self, ms: int) -> None:
         """The shortest bound on any wait for the GPU (default 2,000 ms; the
         bound of a replay is the larger of this and 50 times the program's

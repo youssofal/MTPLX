@@ -65,9 +65,62 @@ SPANS = {
 }
 
 
-def test_cold_rows_are_read_a_span_at_a_time_in_the_order_they_are_needed(monkeypatch):
+def _advice(monkeypatch, answers):
+    """Stand in for the kernel: record what is asked, answer from ``answers``
+    (a number of runs, or None for "cannot be advised")."""
+
+    asked: list[tuple] = []
+    replies = iter(answers)
+
+    def advise_rows(maps, rows):
+        reply = next(replies)
+        asked.append((len(maps), [int(r) for r in rows], reply))
+        return reply
+
+    monkeypatch.setattr(row_gather, "advise_rows", advise_rows)
+    return asked
+
+
+def test_cold_rows_are_asked_of_the_kernel_in_the_order_they_are_needed(monkeypatch):
     monkeypatch.setattr(row_gather, "warm_decision", lambda maps, rows, **_: ("pread", 0.5))
     monkeypatch.setattr(row_gather, "cold_map_names", lambda maps, rows, **_: ["weight"])
+    asked = _advice(monkeypatch, [3, 1, 2])
+    sidecar = _RecordingSidecar()
+    record: dict = {}
+    touched = qwen4_exp.NGramEmbedding.first_gather_prefetch_rest(
+        _embedding(sidecar, SPANS), np.arange(18, dtype=np.int64), 4, record
+    )
+    # The earliest span first, each row once, the cold map only; no thread
+    # of the pool reads anything.
+    assert asked == [(1, [10, 50, 90], 3), (1, [20], 1), (1, [5, 70], 2)]
+    assert sidecar.events == []
+    assert touched == 6 == record["prefetch_rest_rows"] == record["prefetch_rest_advised_rows"]
+    assert record["prefetch_rest_path"] == "advise"
+
+
+def test_a_refusal_hands_that_span_and_the_rest_to_the_pool(monkeypatch):
+    monkeypatch.setattr(row_gather, "warm_decision", lambda maps, rows, **_: ("pread", 0.5))
+    monkeypatch.setattr(row_gather, "cold_map_names", lambda maps, rows, **_: ["weight"])
+    asked = _advice(monkeypatch, [3, None])
+    sidecar = _RecordingSidecar()
+    record: dict = {}
+    qwen4_exp.NGramEmbedding.first_gather_prefetch_rest(
+        _embedding(sidecar, SPANS), np.arange(18, dtype=np.int64), 4, record
+    )
+    # Asked twice, never again after the refusal.
+    assert [reply for _maps, _rows, reply in asked] == [3, None]
+    assert sidecar.events == [
+        ("warm", [20], False, ("weight",)),
+        ("warm", [5, 70], False, ("weight",)),
+    ]
+    assert record["prefetch_rest_rows"] == 6 and record["prefetch_rest_advised_rows"] == 3
+    assert record["prefetch_rest_path"] == "advise_then_pread"
+
+
+def test_without_advice_cold_rows_are_read_a_span_at_a_time_by_the_pool(monkeypatch):
+    monkeypatch.setattr(row_gather, "warm_decision", lambda maps, rows, **_: ("pread", 0.5))
+    monkeypatch.setattr(row_gather, "cold_map_names", lambda maps, rows, **_: ["weight"])
+    _advice(monkeypatch, [None])
     sidecar = _RecordingSidecar()
     record: dict = {}
     touched = qwen4_exp.NGramEmbedding.first_gather_prefetch_rest(
@@ -85,10 +138,12 @@ def test_cold_rows_are_read_a_span_at_a_time_in_the_order_they_are_needed(monkey
 def test_unknown_residency_reads_every_map(monkeypatch):
     monkeypatch.setattr(row_gather, "warm_decision", lambda maps, rows, **_: ("pread", None))
     monkeypatch.setattr(row_gather, "cold_map_names", lambda maps, rows, **_: None)
+    asked = _advice(monkeypatch, [None])
     sidecar = _RecordingSidecar()
     qwen4_exp.NGramEmbedding.first_gather_prefetch_rest(
         _embedding(sidecar, SPANS), np.arange(18, dtype=np.int64), 4, {}
     )
+    assert asked[0][0] == 3  # all three maps were offered to the kernel
     assert [event[3] for event in sidecar.events] == [None, None, None]
 
 
