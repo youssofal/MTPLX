@@ -1004,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "公式MTPLXペアバンドル（ターゲット + ドラフト）。再構築する代わりにこれをインストールしてください。";
 "Offline" = "オフライン";
 "On" = "オン";
+"On the drive %@, which is not connected. Plug it in to use this model." = "未接続のドライブ %@ にあります。このモデルを使うには接続してください。";
 "On-device" = "オンデバイス";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "1行に1つ — Hugging Face IDまたはローカルパス、オプションでREF=served-id。/v1/embeddingsを提供します。";
 "Open %@ on huggingface.co" = "huggingface.coで%@を開く";

@@ -1004,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "공식 MTPLX 페어 번들(타깃 + 드래프트)입니다. 다시 빌드하는 대신 설치하십시오.";
 "Offline" = "오프라인";
 "On" = "켜짐";
+"On the drive %@, which is not connected. Plug it in to use this model." = "연결되지 않은 드라이브 %@에 있습니다. 이 모델을 사용하려면 연결하세요.";
 "On-device" = "온디바이스";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "한 줄에 하나씩 — Hugging Face ID 또는 로컬 경로(선택 사항으로 REF=served-id). /v1/embeddings를 제공합니다.";
 "Open %@ on huggingface.co" = "huggingface.co에서 %@ 열기";

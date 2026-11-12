@@ -1004,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Paket pasangan MTPLX resmi (target + draf). Pasang paket ini daripada membangun ulang.";
 "Offline" = "Offline";
 "On" = "Aktif";
+"On the drive %@, which is not connected. Plug it in to use this model." = "Di drive %@, yang tidak terhubung. Colokkan untuk memakai model ini.";
 "On-device" = "Di perangkat";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "Satu per baris — id Hugging Face atau jalur lokal, opsional REF=served-id. Melayani /v1/embeddings.";
 "Open %@ on huggingface.co" = "Buka %@ di huggingface.co";

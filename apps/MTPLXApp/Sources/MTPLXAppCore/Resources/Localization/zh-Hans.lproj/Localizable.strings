@@ -1004,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "官方 MTPLX 配对包（目标 + 草稿）。请安装它而非重新构建。";
 "Offline" = "离线";
 "On" = "开启";
+"On the drive %@, which is not connected. Plug it in to use this model." = "位于未连接的驱动器 %@ 上。连接后即可使用此模型。";
 "On-device" = "本地运行";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "每行一个 — Hugging Face ID 或本地路径，可选 REF=served-id。提供 /v1/embeddings 服务。";
 "Open %@ on huggingface.co" = "在 huggingface.co 上打开 %@";

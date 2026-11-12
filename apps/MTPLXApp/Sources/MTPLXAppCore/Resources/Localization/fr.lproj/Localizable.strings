@@ -1004,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Paquet de paire MTPLX officiel (cible + ébauche). Installez-le au lieu de le reconstruire.";
 "Offline" = "Hors ligne";
 "On" = "Activé";
+"On the drive %@, which is not connected. Plug it in to use this model." = "Sur le disque %@, qui n'est pas connecté. Branchez-le pour utiliser ce modèle.";
 "On-device" = "Sur l’appareil";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "Un par ligne — un identifiant Hugging Face ou un chemin local, facultativement REF=identifiant-servi. Sert /v1/embeddings.";
 "Open %@ on huggingface.co" = "Ouvrir %@ sur huggingface.co";

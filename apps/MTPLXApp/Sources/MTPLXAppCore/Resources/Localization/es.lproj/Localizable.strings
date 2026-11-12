@@ -998,6 +998,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Paquete de pareja oficial de MTPLX (objetivo + borrador). Instálalo en lugar de reconstruirlo.";
 "Offline" = "Desconectado";
 "On" = "Activado";
+"On the drive %@, which is not connected. Plug it in to use this model." = "En la unidad %@, que no está conectada. Conéctala para usar este modelo.";
 "On-device" = "En el dispositivo";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "Uno por línea: un id de Hugging Face o una ruta local, opcionalmente REF=id-servido. Sirve /v1/embeddings.";
 "Open %@ on huggingface.co" = "Abrir %@ en huggingface.co";

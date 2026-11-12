@@ -1004,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Resmi MTPLX ikili paketi (hedef + taslak). Yeniden derlemek yerine bunu kurun.";
 "Offline" = "Çevrimdışı";
 "On" = "Açık";
+"On the drive %@, which is not connected. Plug it in to use this model." = "Bağlı olmayan %@ sürücüsünde. Bu modeli kullanmak için sürücüyü takın.";
 "On-device" = "Cihazda";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "Her satıra bir tane: Hugging Face kimliği ya da yerel yol, isteğe bağlı olarak REF=served-id. /v1/embeddings uç noktasını sunar.";
 "Open %@ on huggingface.co" = "%@ modelini huggingface.co üzerinde aç";

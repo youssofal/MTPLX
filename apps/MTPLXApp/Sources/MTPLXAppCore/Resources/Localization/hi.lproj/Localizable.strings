@@ -1004,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "आधिकारिक MTPLX युग्म बंडल (टारगेट + ड्राफ़्ट)। दोबारा बनाने के बजाय इसे स्थापित करें।";
 "Offline" = "ऑफ़लाइन";
 "On" = "चालू";
+"On the drive %@, which is not connected. Plug it in to use this model." = "ड्राइव %@ पर, जो कनेक्ट नहीं है। इस मॉडल का उपयोग करने के लिए इसे लगाएँ।";
 "On-device" = "डिवाइस पर";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "प्रति पंक्ति एक — Hugging Face आईडी या स्थानीय पाथ, वैकल्पिक रूप से REF=served-id। /v1/embeddings प्रदान करता है।";
 "Open %@ on huggingface.co" = "huggingface.co पर %@ खोलें";

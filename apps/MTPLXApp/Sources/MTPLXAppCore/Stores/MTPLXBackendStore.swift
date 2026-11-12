@@ -3822,9 +3822,22 @@ public final class MTPLXBackendStore: ObservableObject {
     /// plug in. Nil for a repo id, an available path or a plain missing one.
     func modelDriveNotConnectedMessage(for configuration: MTPLXAppConfiguration) -> String? {
         let selected = NSString(string: configuration.model).expandingTildeInPath
-        guard selected.hasPrefix("/"),
-              case .notConnected(let volume) = SharedModelFolders.availability(of: selected)
-        else { return nil }
+        let volume: String
+        if selected.hasPrefix("/"),
+           case .notConnected(let pathVolume) = SharedModelFolders.availability(of: selected) {
+            volume = pathVolume
+        } else if !selected.hasPrefix("/"),
+                  let remembered = ModelFolderIndex.notConnectedPack(
+                      for: configuration.model, library: configuration.modelLibrary
+                  ),
+                  downloadableModelOption(for: configuration.model)?
+                      .installedLocalPath(in: configuration.modelLibrary) == nil {
+            // A repo id whose pack was last seen on a drive that is unplugged
+            // (and has no readable copy elsewhere).
+            volume = remembered.volume
+        } else {
+            return nil
+        }
         let folder = (selected as NSString).lastPathComponent
         let name = MTPLXModelOption.pickerCatalog(
             customModels: configuration.customModels,

@@ -80,6 +80,10 @@ public struct MTPLXSettingsStore: Sendable {
             self.sharedModelFoldersURL = isProductionSettings && !underTest
                 ? SharedModelFolders.configURL(environment: environment)
                 : nil
+            if isProductionSettings && !underTest {
+                ModelFolderIndex.location = settingsURL.deletingLastPathComponent()
+                    .appendingPathComponent("model-folders-seen.json")
+            }
         case .off:
             self.sharedModelFoldersURL = nil
         case .at(let url):

@@ -1004,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Официальный спаренный бандл MTPLX (целевая + черновая). Установите его вместо повторной сборки.";
 "Offline" = "Не в сети";
 "On" = "Вкл.";
+"On the drive %@, which is not connected. Plug it in to use this model." = "На диске %@, который не подключён. Подключите его, чтобы использовать эту модель.";
 "On-device" = "На устройстве";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "По одному на строку — идентификатор Hugging Face или локальный путь, опционально REF=served-id. Обслуживает /v1/embeddings.";
 "Open %@ on huggingface.co" = "Открыть %@ на huggingface.co";

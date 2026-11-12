@@ -1004,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding.";
 "Offline" = "Offline";
 "On" = "On";
+"On the drive %@, which is not connected. Plug it in to use this model." = "On the drive %@, which is not connected. Plug it in to use this model.";
 "On-device" = "On-device";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings.";
 "Open %@ on huggingface.co" = "Open %@ on huggingface.co";

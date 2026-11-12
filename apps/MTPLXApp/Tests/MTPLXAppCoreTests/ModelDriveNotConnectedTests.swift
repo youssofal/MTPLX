@@ -21,7 +21,73 @@ final class ModelDriveNotConnectedTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        ModelFolderIndex.location = nil
         try? FileManager.default.removeItem(at: scratch)
+    }
+
+    private func seedIndex(_ folders: [String: [ModelFolderIndex.Entry]]) throws -> URL {
+        let url = scratch.appendingPathComponent("model-folders-seen.json")
+        try JSONEncoder().encode(ModelFolderIndex.File(folders: folders)).write(to: url)
+        ModelFolderIndex.location = url
+        return url
+    }
+
+    private func completePack(in folder: URL, named name: String) throws -> URL {
+        let pack = folder.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: pack, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: pack.appendingPathComponent("config.json"))
+        try Data("{}".utf8).write(to: pack.appendingPathComponent("tokenizer.json"))
+        try Data("w".utf8).write(to: pack.appendingPathComponent("model.safetensors"))
+        return pack
+    }
+
+    /// The picker keeps listing the packs of a folder whose drive is
+    /// unplugged, marked as not connected: a row for that model (here a
+    /// remembered Hugging Face id) is marked instead of offered as a fresh
+    /// download, and a local build keeps its own row.
+    func testThePickerListsPacksOnAnUnpluggedDriveAsNotConnected() throws {
+        let root = unplugged + "/models"
+        let drive = ((root as NSString).deletingLastPathComponent as NSString).lastPathComponent
+        _ = try seedIndex([root: [
+            .init(path: root + "/someone--example-pack",
+                  reference: "someone/example-pack",
+                  displayName: "example-pack"),
+            .init(path: root + "/my-forged-pack", reference: "local/my-forged-pack", displayName: "my-forged-pack"),
+        ]])
+        let library = ModelLibrary(
+            primaryDirectory: scratch.appendingPathComponent("primary").path,
+            additionalDirectories: [root]
+        )
+        let remembered = try XCTUnwrap(MTPLXModelOption.customHuggingFaceModel(repoID: "someone/example-pack"))
+        let rows = MTPLXModelOption.pickerCatalog(customModels: [remembered], modelLibrary: library)
+        let row = try XCTUnwrap(rows.first { $0.matches("someone/example-pack") })
+        XCTAssertEqual(row.localizedDetail, ModelFolderIndex.notConnectedDetail(driveName: drive))
+        XCTAssertNil(row.installedLocalPath(in: library))
+        let forged = try XCTUnwrap(rows.first { $0.id == "local:\(root)/my-forged-pack" })
+        XCTAssertEqual(forged.localizedDetail, ModelFolderIndex.notConnectedDetail(driveName: drive))
+        // With no index (a fresh install, or tests) nothing extra is listed.
+        ModelFolderIndex.location = nil
+        XCTAssertFalse(MTPLXModelOption.pickerCatalog(customModels: [], modelLibrary: library)
+            .contains { $0.id.hasPrefix("local:\(root)") })
+    }
+
+    /// A readable folder's packs are recorded; an unplugged folder keeps its
+    /// last entry; a folder no longer configured is dropped.
+    func testTheIndexKeepsAnUnpluggedFolderAndDropsAnUnconfiguredOne() throws {
+        let ssd = scratch.appendingPathComponent("ssd", isDirectory: true)
+        let pack = try completePack(in: ssd, named: "someone--example")
+        let root = unplugged + "/models"
+        let url = try seedIndex([
+            root: [.init(path: root + "/a", reference: "x/a", displayName: "a")],
+            "/gone/folder": [.init(path: "/gone/folder/b", reference: "x/b", displayName: "b")],
+        ])
+        let library = ModelLibrary(primaryDirectory: ssd.path, additionalDirectories: [root])
+        _ = MTPLXModelOption.pickerCatalog(customModels: [], modelLibrary: library)
+        let file = ModelFolderIndex.read(url)
+        XCTAssertEqual(Set(file.folders.keys), [library.primaryDirectory.path, root])
+        XCTAssertEqual(file.folders[library.primaryDirectory.path]?.map(\.path),
+                       [ModelLibrary.canonicalURL(for: pack.path).path])
+        XCTAssertEqual(file.folders[root]?.map(\.reference), ["x/a"])
     }
 
     private var unplugged: String { "/Volumes/mtplx-test-unplugged-\(UUID().uuidString)" }
@@ -87,6 +153,21 @@ final class ModelDriveNotConnectedTests: XCTestCase {
         XCTAssertEqual(store.startupPhase, .failed(message))
         XCTAssertEqual(store.daemonState, .degraded(message))
         XCTAssertNil(store.health, "nothing was launched")
+
+        // A repo id whose pack was last seen on that drive: the same message,
+        // never a download.
+        let root = drive + "/models"
+        _ = try seedIndex([root: [.init(
+            path: root + "/someone--example-pack",
+            reference: "someone/example-pack",
+            displayName: "example-pack"
+        )]])
+        var byRepo = configuration
+        byRepo.model = "someone/example-pack"
+        byRepo.additionalModelDirectories = [root]
+        let byRepoMessage = try XCTUnwrap(store.modelDriveNotConnectedMessage(for: byRepo))
+        XCTAssertTrue(byRepoMessage.contains((drive as NSString).lastPathComponent), byRepoMessage)
+        ModelFolderIndex.location = nil
 
         // A plain path that is simply missing, or a repo id, is not this case.
         var missing = configuration
