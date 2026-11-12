@@ -39,7 +39,7 @@ from .checkpoint_anchors import (
     system_segment_end,
 )
 from .runtime import MTPLXRuntime
-from .token_ids import TokenTuple, as_token_tuple
+from .token_ids import TokenTuple, as_token_tuple, token_id_bytes
 from .runtime_options import block_prefix_restore_enabled
 from .token_prefix import common_prefix_len
 
@@ -317,10 +317,7 @@ class CacheMissReason(str, Enum):
 
 
 def token_prefix_hash(token_ids: list[int] | tuple[int, ...]) -> str:
-    h = hashlib.sha256()
-    for token in token_ids:
-        h.update(int(token).to_bytes(8, byteorder="little", signed=True))
-    return h.hexdigest()
+    return hashlib.sha256(token_id_bytes(token_ids)).hexdigest()
 
 
 _SHARED_LEN_MEMO_MAX = 128

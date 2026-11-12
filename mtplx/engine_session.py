@@ -34,7 +34,7 @@ from .session_bank import (
     block_aligned_prefix_len,
 )
 from .runtime_options import block_prefix_restore_enabled
-from .token_ids import as_token_tuple
+from .token_ids import as_token_tuple, token_id_bytes
 from .token_prefix import common_prefix_len
 
 
@@ -466,10 +466,7 @@ class EngineSessionBusy(RuntimeError):
 
 
 def token_hash_short(token_ids: list[int] | tuple[int, ...]) -> str:
-    h = hashlib.sha256()
-    for token in token_ids:
-        h.update(int(token).to_bytes(8, byteorder="little", signed=True))
-    return h.hexdigest()[:16]
+    return hashlib.sha256(token_id_bytes(token_ids)).hexdigest()[:16]
 
 
 def hash_text(text: str) -> str:
@@ -1862,11 +1859,30 @@ class EngineSession:
         nbytes: int = 0,
         snapshot_epoch: int | None = None,
     ) -> BoundarySnapshot:
+        return self._add_hashed_boundary(
+            kind,
+            len(token_ids),
+            token_hash_short(token_ids),
+            bank_token_hash=bank_token_hash,
+            nbytes=nbytes,
+            snapshot_epoch=snapshot_epoch,
+        )
+
+    def _add_hashed_boundary(
+        self,
+        kind: str,
+        token_len: int,
+        token_hash: str,
+        *,
+        bank_token_hash: str | None = None,
+        nbytes: int = 0,
+        snapshot_epoch: int | None = None,
+    ) -> BoundarySnapshot:
         epoch = len(self.boundaries) if snapshot_epoch is None else int(snapshot_epoch)
         boundary = BoundarySnapshot(
             kind=str(kind),
-            token_len=len(token_ids),
-            token_hash=token_hash_short(token_ids),
+            token_len=int(token_len),
+            token_hash=str(token_hash),
             bank_token_hash=bank_token_hash,
             nbytes=int(nbytes),
             snapshot_epoch=epoch,
@@ -1923,10 +1939,33 @@ class EngineSession:
         return max(candidates, key=lambda boundary: boundary.token_len)
 
     def _record_interval_boundaries(self, token_ids: tuple[int, ...], *, every: int = 512) -> None:
+        """A boundary every ``every`` tokens of the committed stream that has
+        none yet, each with the hash of the prefix it ends.
+
+        One pass: the prefix hashes extend one running hash. Hashing every
+        prefix from its first token made a commit cost O(context) per 512 new
+        tokens, on the worker that holds the response tail a tool round
+        waits on (12 Nov, window n4a7: after a 42,626-token answer at 22K
+        context the next Pi request waited 0.69 s; the 83 prefix hashes of
+        that commit took 0.32 s alone).
+        """
         existing = {boundary.token_len for boundary in self.boundaries}
-        for token_len in range(every, len(token_ids), every):
-            if token_len not in existing:
-                self.add_boundary("interval_512", token_ids[:token_len])
+        wanted = [
+            token_len
+            for token_len in range(every, len(token_ids), every)
+            if token_len not in existing
+        ]
+        if not wanted:
+            return
+        data = memoryview(token_id_bytes(token_ids[: wanted[-1]]))
+        running = hashlib.sha256()
+        hashed = 0
+        for token_len in wanted:
+            running.update(data[hashed * 8 : token_len * 8])
+            hashed = token_len
+            self._add_hashed_boundary(
+                "interval_512", token_len, running.copy().hexdigest()[:16]
+            )
 
     def to_admin_dict(self) -> dict[str, Any]:
         return {

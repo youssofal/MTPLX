@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from mtplx.cache_state import CacheSnapshot
+from mtplx.token_ids import token_id_bytes
 from mtplx.token_prefix import common_prefix_len
 
 from .blob_io import StagingBuffer, read_into_many, write_file
@@ -296,10 +297,7 @@ def parse_size_bytes(value: str | int | None, default: int) -> int:
 
 
 def token_hash(token_ids: tuple[int, ...]) -> str:
-    h = hashlib.sha256()
-    for token in token_ids:
-        h.update(int(token).to_bytes(8, byteorder="little", signed=True))
-    return h.hexdigest()
+    return hashlib.sha256(token_id_bytes(token_ids)).hexdigest()
 
 
 def _token_array(token_ids: list[int]) -> array | tuple[int, ...]:
@@ -366,15 +364,17 @@ def chain_block_hashes(
     identity: dict[str, Any] | None = None,
 ) -> list[str]:
     parent = ""
-    identity = identity or {}
+    identity_bytes = json.dumps(
+        identity or {}, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    data = memoryview(token_id_bytes(token_ids))
     hashes: list[str] = []
     for start in range(0, len(token_ids), block_size):
-        block = token_ids[start : start + block_size]
+        end = min(len(token_ids), start + block_size)
         h = hashlib.sha256()
-        h.update(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        h.update(identity_bytes)
         h.update(parent.encode("utf-8"))
-        for token in block:
-            h.update(int(token).to_bytes(8, byteorder="little", signed=True))
+        h.update(data[start * 8 : end * 8])
         parent = h.hexdigest()
         hashes.append(parent)
     return hashes
