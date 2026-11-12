@@ -107,6 +107,45 @@ def test_the_narrow_chunk_remains_when_the_wide_one_still_does_not_fit(monkeypat
     assert "refused" not in receipt
 
 
+def test_the_admission_settles_on_3072_when_4096_is_just_short(monkeypatch):
+    """12 Nov 2026: after an earlier session a cold 131K prompt was 224 MB over
+    the shed line at 4,096 rows and ran the 2,048-row plan. With the 3,072 rung
+    the ladder is 4,096 / 3,072 / 2,048 and the admission settles on 3,072."""
+
+    monkeypatch.setattr(
+        srv,
+        "_mlx_memory_stats_live",
+        lambda: {"ok": True, "active_memory_bytes": 95 * GIB, "cache_memory_bytes": 0},
+    )
+    priced = srv._prefill_admission_shed(
+        _state(), prompt_ids=PROMPT, session_bank=None, session_id=None,
+        wide_prefill_rungs=[4096, 3072],
+    )
+    growth = {int(width): int(bytes_) for width, bytes_ in priced["growth_by_chunk"].items()}
+    assert growth[4096] > growth[3072] > growth[2048]
+    # 224 MB over the line at 4,096 rows, nothing to reclaim.
+    engine = THRESHOLD - growth[4096] + 224 * 1024**2
+    monkeypatch.setattr(
+        srv,
+        "_mlx_memory_stats_live",
+        lambda: {"ok": True, "active_memory_bytes": int(engine), "cache_memory_bytes": 0},
+    )
+    pricing: dict = {}
+    receipt = srv._prefill_admission_shed(
+        _state(), prompt_ids=PROMPT, session_bank=None, session_id=None,
+        wide_prefill_rungs=[4096, 3072], pricing=pricing,
+    )
+    assert receipt["prefill_chunk_requested"] == 4096
+    assert receipt["prefill_chunk_tokens"] == 3072
+    assert pricing["growth"]["prefill_chunk_tokens"] == 3072
+    assert "refused" not in receipt
+    settled: dict = {}
+    assert settle_wide_prefill_chunk(
+        None, prompt_tokens=len(PROMPT), rungs=[4096, 3072], pricing=pricing, receipt=settled
+    ) == 3072
+    assert settled["granted"] is True and settled["granted_chunk_tokens"] == 3072
+
+
 def test_the_settled_width_is_the_one_that_runs():
     rungs = [4096]
     receipt: dict = {}
@@ -195,7 +234,7 @@ def test_the_request_runs_the_width_the_admission_settled_after_reclaim(monkeypa
     seen = _serve_one(monkeypatch, settled_width=4096, gate_width=None)
 
     assert seen["chunk"] == 4096
-    assert seen["rungs"] == [4096]
+    assert seen["rungs"] == [4096, 3072]
 
 
 def test_the_profile_plan_runs_when_the_admission_settles_narrow(monkeypatch):
@@ -204,7 +243,7 @@ def test_the_profile_plan_runs_when_the_admission_settles_narrow(monkeypatch):
     seen = _serve_one(monkeypatch, settled_width=2048, gate_width=4096)
 
     assert seen["chunk"] is None
-    assert seen["rungs"] == [4096]
+    assert seen["rungs"] == [4096, 3072]
 
 
 def test_the_gate_still_decides_when_nothing_priced_the_request(monkeypatch):
