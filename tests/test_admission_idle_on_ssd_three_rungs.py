@@ -44,7 +44,15 @@ from mtplx.server.prefill_safety import settle_wide_prefill_chunk
 
 pytestmark = pytest.mark.usefixtures("one_copy_on")
 
-RUNGS = _wide_prefill_rungs(4096)
+#: The ladder with the 3,072 rung offered (it sits behind
+#: MTPLX_QWEN4_PREFILL_MID_RUNG; tests/test_wide_prefill_mid_rung_switch.py
+#: holds the default).
+RUNGS = [4096, 3072]
+
+
+@pytest.fixture(autouse=True)
+def _mid_rung_offered(monkeypatch):
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_MID_RUNG", "1")
 
 
 def _scratch(state, *, rows, prompt_tokens, geometry):
@@ -120,7 +128,7 @@ def _admit(monkeypatch, *, published, over, idle_bytes=COPY_BYTES):
 
 
 def test_the_ladder_is_4096_3072_and_the_bill_prices_each_rung(monkeypatch):
-    assert RUNGS == [4096, 3072]
+    assert _wide_prefill_rungs(4096) == RUNGS
     growth = _admit(monkeypatch, published=False, over=0)[0]
     assert set(growth) == {4096, 3072, 2048}
     assert growth[4096] - growth[3072] == growth[3072] - growth[2048] == 1024 * _WIDE_PREFILL_FORWARD_BYTES_PER_ROW

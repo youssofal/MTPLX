@@ -31,6 +31,13 @@ PREFILL_KEYS = (
 GIB = 2**30
 
 
+@pytest.fixture(autouse=True)
+def _mid_rung_offered(monkeypatch):
+    # These seats price the 3,072 rung, which is offered only behind its
+    # switch (tests/test_wide_prefill_mid_rung_switch.py holds the default).
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_MID_RUNG", "1")
+
+
 def _lane_args(tmp_path, monkeypatch):
     for key in (
         *_FLASH_NEXT_LANE_KEYS,

@@ -2765,10 +2765,10 @@ def _qsa_prefill_compile_row_set() -> tuple[int, ...]:
     """The canonical width plus the family's wide prefill rungs, when armed.
 
     MTPLX_QWEN4_PREFILL_WIDE_CHUNK is granted per request against memory, a
-    rung at a time (``generation._wide_prefill_rungs``: 4,096, then 3,072),
-    and falls back to the 2,048 plan, so every rung is a full chunk of real
-    prompts and earns a captured graph.  One trace per rung, never one per
-    tail.
+    rung at a time (``generation._wide_prefill_rungs``: 4,096, then 3,072
+    where MTPLX_QWEN4_PREFILL_MID_RUNG offers it), and falls back to the
+    2,048 plan, so every rung offered is a full chunk of real prompts and
+    earns a captured graph.  One trace per rung, never one per tail.
     """
 
     rows = {_qsa_prefill_compile_rows()}

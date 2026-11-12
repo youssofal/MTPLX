@@ -1228,11 +1228,16 @@ def _qwen4_wide_prefill_need(
 #: count).  Like 4,096 against 2,048, it is not the same bits as the other
 #: widths: chunk boundaries and those two MLX regimes move rounding.
 _WIDE_PREFILL_MID_RUNG = 3072
+#: Offered only when this is set (1, true, yes, on): the rung is built and
+#: proven on the tiny pack, and no window has timed it on the real one yet
+#: (12 Nov: the lead's rule for what is unmeasured at the release cut).
+_WIDE_PREFILL_MID_RUNG_ENV = "MTPLX_QWEN4_PREFILL_MID_RUNG"
 
 
 def _wide_prefill_rungs(wide: int) -> list[int]:
     """Widths to try, widest first: the stamped width, the powers of two below
-    it down to 4,096, then 3,072.  2,048 is the refusal, not a rung."""
+    it down to 4,096, then 3,072 where ``MTPLX_QWEN4_PREFILL_MID_RUNG`` offers
+    it.  2,048 is the refusal, not a rung."""
 
     rungs = [int(wide)]
     step = 1 << (int(wide) - 1).bit_length()
@@ -1240,7 +1245,7 @@ def _wide_prefill_rungs(wide: int) -> list[int]:
         step //= 2
         if step < wide:
             rungs.append(step)
-    if int(wide) > _WIDE_PREFILL_MID_RUNG:
+    if int(wide) > _WIDE_PREFILL_MID_RUNG and _env_truthy(_WIDE_PREFILL_MID_RUNG_ENV):
         rungs.append(_WIDE_PREFILL_MID_RUNG)
     return rungs
 
@@ -1286,9 +1291,9 @@ def qwen4_wide_prefill_chunk_tokens(
     allocator bytes, the prompt's own KV growth and that width's itemized
     transient (``_qwen4_wide_prefill_need``) stay under 0.97 of the Metal
     limit (``MTPLX_QWEN4_PREFILL_WIDE_PRESSURE``).  The stamped width is
-    tried first, then the powers of two below it down to 4,096, then 3,072,
-    so a stamp of 8,192 degrades to 4,096 and 3,072 before it degrades to a
-    refusal.  A refusal
+    tried first, then the powers of two below it down to 4,096, then 3,072
+    where ``MTPLX_QWEN4_PREFILL_MID_RUNG`` offers it, so a stamp of 8,192
+    degrades to 4,096 (and 3,072) before it degrades to a refusal.  A refusal
     is the 2,048-row plan, which is what shipped through 2.11.3, so the gate
     can only ever give memory back.  An operator who moves the
     ``MTPLX_PREFILL_CHUNK_SIZE`` knobs off their profile defaults is obeyed

@@ -35,6 +35,9 @@ def _served_shape(monkeypatch):
     # the allocator's own reading here.
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
     monkeypatch.setattr(srv, "phys_footprint_bytes", lambda *_a, **_k: 0)
+    # These seats price the 3,072 rung, which is offered only behind its
+    # switch (tests/test_wide_prefill_mid_rung_switch.py holds the default).
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_MID_RUNG", "1")
 
 
 def _growth_by_width(monkeypatch) -> dict[int, int]:
