@@ -21135,6 +21135,13 @@ def _http_exception_detail_payload(exc: HTTPException) -> dict[str, Any] | None:
 # Seconds between two per-chunk reads of the Mac's memory during a prefill.
 _PREFILL_SYSTEM_CHECK_INTERVAL_S = 0.2
 
+# How far a prefill may grow past its admission's price before the guard
+# says so (``prefill_grew_past_price``). The bill leaves out a little on
+# purpose or by measurement (Flash-Next's eight restore anchors, 0.93 GB;
+# MLX's transients, 0.65 GB at 194K in n4l1); a second copy of a long
+# conversation is several GB (6.5 GB at 194K, 4.67 GB at 131K).
+_PREFILL_GROWTH_OVER_PRICE_BYTES = 2 * 1024**3
+
 
 def _generation_call_site(max_depth: int = 12) -> str | None:
     """``function:line`` of the generation frame that asked the per-chunk
@@ -21240,9 +21247,18 @@ class _PrefillSystemGuard:
         forward_rows_bytes: int | None = None,
         restore_bytes: int = 0,
         own_session_shed: Callable[[str], Mapping[str, Any] | None] | None = None,
+        priced_growth_bytes: int | None = None,
     ) -> None:
         self.state = state
         self.chunk_reserve_bytes = max(0, int(chunk_reserve_bytes))
+        # The admission's price for this request (its growth), and the most
+        # the request has grown past what it held when the check was made.
+        self.priced_growth_bytes = (
+            None if priced_growth_bytes is None else max(0, int(priced_growth_bytes))
+        )
+        self.grew_max: dict[str, Any] | None = None
+        self._grew_now: int | None = None
+        self.grew_past_price: dict[str, Any] | None = None
         self.tokens_done: int | None = None
         # The closest the engine came to its line (scalars only).
         self.engine_margin_min: dict[str, Any] | None = None
@@ -21280,8 +21296,10 @@ class _PrefillSystemGuard:
         limit = caps.get("memory_limit_bytes") if isinstance(caps, dict) else None
         self.limit = int(limit) if isinstance(limit, int) and limit > 0 else 0
         self.allow_swap = bool(getattr(state, "allow_swap", False))
+        # What the request holds before its restore and prefill: the base of
+        # the one-forward witness below and of the growth against the price.
         self.base_held: int | None = None
-        if self.forward_rows_bytes and not self.allow_swap:
+        if not self.allow_swap:
             stats = _mlx_memory_stats_live()
             if _allocator_reading_failure(stats) is None:
                 self.base_held = self._request_held(stats)
@@ -21377,6 +21395,10 @@ class _PrefillSystemGuard:
             ),
             "checks": int(self.checks),
             "shed_before_abort": dict(self.shed) if self.shed is not None else None,
+            # What this request grew by since the check was made, against its
+            # price: a copy the admission did not expect reads as the gap.
+            "request_grew_bytes": self._grew_now,
+            "priced_growth_bytes": self.priced_growth_bytes,
         }
         return True
 
@@ -21396,13 +21418,11 @@ class _PrefillSystemGuard:
         )
         active = 0 if failure is not None else int(stats.get("active_memory_bytes") or 0)
         pool = 0 if failure is not None else int(stats.get("cache_memory_bytes") or 0)
-        if (
-            self.prefill_done_by is None
-            and self.forward_rows_bytes
-            and self.base_held is not None
-            and failure is None
-        ):
+        grown = None
+        if failure is None and self.base_held is not None:
             grown = self._request_held(stats) - self.base_held
+            self._note_growth(grown)
+        if self.prefill_done_by is None and self.forward_rows_bytes and grown is not None:
             if grown >= self.restore_bytes + self.forward_rows_bytes // 2:
                 self.prefill_done_by = "forward_rows_resident"
         if self.prefill_done_by is not None:
@@ -21451,6 +21471,40 @@ class _PrefillSystemGuard:
         }
         self._note_engine_margin(verdict)
         return verdict
+
+    def _note_growth(self, grown: int) -> None:
+        """How much this request has grown past what it held when the check
+        was made (MLX's active memory less the bank's), against its price.
+
+        A restore that copies what the admission priced as free shows here,
+        once per request, while it still fits: n4l1 (2026-11-12) restored a
+        194K follow-up by clone on a lease's price, grew 6.5 GB and was refused
+        at the engine's line; at 131K the same copy fit, unseen (+4.67 GB)."""
+
+        self._grew_now = int(grown)
+        if self.grew_max is None or int(grown) > int(self.grew_max["grew_bytes"]):
+            self.grew_max = {
+                "grew_bytes": int(grown),
+                "tokens_done": self.tokens_done,
+                "check": int(self.checks),
+            }
+        priced = self.priced_growth_bytes
+        if (
+            self.grew_past_price is not None
+            or priced is None
+            or int(grown) - int(priced) <= _PREFILL_GROWTH_OVER_PRICE_BYTES
+        ):
+            return
+        self.grew_past_price = {
+            "action": "prefill_grew_past_price",
+            "grew_bytes": int(grown),
+            "priced_growth_bytes": int(priced),
+            "over_bytes": int(grown) - int(priced),
+            "tokens_done": self.tokens_done,
+            "check": int(self.checks),
+        }
+        _record_guard_event(self.state, dict(self.grew_past_price))
+        _safe_stdout_print("[mtplx] memory guard " + json.dumps(self.grew_past_price))
 
     def _note_engine_margin(self, verdict: Mapping[str, Any]) -> None:
         """Keep the reading closest to the engine's line, with where the
@@ -21553,6 +21607,11 @@ class _PrefillSystemGuard:
             "swap_growth_bytes": delta("swap_used_bytes"),
             "engine_margin_min": (
                 dict(self.engine_margin_min) if self.engine_margin_min else None
+            ),
+            "request_grew_max": dict(self.grew_max) if self.grew_max else None,
+            "priced_growth_bytes": self.priced_growth_bytes,
+            "grew_past_price": (
+                dict(self.grew_past_price) if self.grew_past_price else None
             ),
         }
 
