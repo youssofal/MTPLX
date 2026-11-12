@@ -114,6 +114,7 @@ from .one_copy import (
     held_qsa_rows,
     layers_to_resize,
     lease_return as one_copy_lease_return,
+    note_anchor as one_copy_note_anchor,
     one_copy_runtime,
     prefill_rows_scope,
     prefill_rows_target,
@@ -6821,6 +6822,9 @@ def restore_or_prefill_prompt_state(
             }
 
     def _emit_prefill_complete(state: PromptState) -> PromptState:
+        # What a prompt anchor of this cache holds, for the next admission's
+        # bill (one_copy.note_anchor); a read of shapes, once per process.
+        one_copy_note_anchor(rt, state.trunk_cache)
         if session_bank is not None:
             state.checkpoint_coverage = checkpoint_coverage(
                 state.gdn_boundaries,
