@@ -2745,6 +2745,48 @@ def _open_hermes_later(command: str, *, delay_s: float = 1.0) -> None:
     timer.start()
 
 
+def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
+    """Open Claude Code or Codex in Terminal on this server (mtplx start).
+
+    The plan comes from mtplx.agent_clients, the one the app's Start menu
+    mirrors, built here because only the running server knows the window it
+    serves. Nothing in the user's own client configuration is edited.
+    """
+
+    args = state.args
+    client = str(getattr(args, "launch_agent_client", "") or "").strip()
+    if not client:
+        return
+
+    def open_client() -> None:
+        from mtplx import agent_clients
+
+        plan = agent_clients.build_plan(
+            client,
+            base_url=_startup_server_url(args),
+            model_id=str(args.model_id),
+            context_window=int(served_execution_window(state).get("tokens") or 0) or None,
+            api_key=getattr(args, "api_key", None),
+        )
+        name = agent_clients.DISPLAY_NAMES[plan["client"]]
+        workspace = str(getattr(args, "agent_client_workspace", "") or "") or os.getcwd()
+        try:
+            result = agent_clients.open_in_terminal(plan, workspace=workspace)
+        except Exception as exc:  # the server keeps serving; say what to run
+            result = {"ok": False, "error": str(exc)}
+        if result.get("ok"):
+            _startup_line(f"{name} opened in Terminal.")
+        else:
+            _startup_line(
+                f"warning: could not open {name} automatically: {result.get('error')}"
+            )
+            _startup_line(f"run it yourself: {agent_clients.display_command(plan)}")
+
+    timer = Timer(delay_s, open_client)
+    timer.daemon = True
+    timer.start()
+
+
 def _server_console_enabled(state: Any) -> bool:
     return bool(getattr(getattr(state, "args", None), "server_console", False))
 
@@ -45635,6 +45677,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="Hermes command to open when --launch-hermes is set.",
     )
+    parser.add_argument(
+        "--launch-agent-client",
+        choices=["claude-code", "codex"],
+        default=None,
+        help="Open Claude Code or Codex in Terminal on this server once it is ready.",
+    )
+    parser.add_argument(
+        "--agent-client-workspace",
+        default="",
+        help="Folder the client opens in (default: the server's working folder).",
+    )
     args = parser.parse_args(raw_args)
     args._raw_args = list(raw_args)
     args._cli_flags = canonicalize_flag_tokens(
@@ -45846,6 +45899,11 @@ def main(argv: list[str] | None = None) -> None:
             _startup_line(
                 "warning: --launch-hermes was set but no Hermes command was provided."
             )
+    if getattr(args, "launch_agent_client", None):
+        _startup_line("Opening " + (
+            "Claude Code" if args.launch_agent_client == "claude-code" else "Codex"
+        ) + " in Terminal...")
+        _open_agent_client_later(state)
     # Main-thread insurance for the mlx 0.32.1 TLS-destructor teardown
     # crash (#303): the owner thread parks (model_scheduler), and the main
     # thread clears its own mlx streams before Py_Finalize.

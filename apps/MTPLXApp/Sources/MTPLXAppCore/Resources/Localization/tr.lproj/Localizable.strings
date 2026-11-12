@@ -44,6 +44,7 @@
 "%@ chars" = "%@ karakter";
 "%@ code block, %lld characters" = "%@ kod bloğu, %lld karakter";
 "%@ code block, streaming" = "%@ kod bloğu, akış sürüyor";
+"%@ did not start" = "%@ başlamadı";
 "%@ failed with exit code %@." = "%@ başarısız oldu, çıkış kodu %@.";
 "%@ failed with exit code %@: %@" = "%@ başarısız oldu, çıkış kodu %@: %@";
 "%@ handoff from MTPLX." = "MTPLX'ten %@ devri.";
@@ -342,6 +343,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "%2$.0f GB birleşik belleğe sahip %1$@ için seçildi.";
 "Chosen for Apple Silicon and MTPLX speed." = "Apple Silicon ve MTPLX hızı için seçildi.";
 "Chosen for this Mac with %.0f GB unified memory." = "%.0f GB birleşik belleğe sahip bu Mac için seçildi.";
+"Claude Code" = "Claude Code";
 "Clear" = "Temizle";
 "Clear All" = "Tümünü temizle";
 "Clear all cache entries?" = "Tüm önbellek kayıtları silinsin mi?";
@@ -364,6 +366,8 @@
 "Close chat" = "Sohbeti kapat";
 "Close chat (Esc)" = "Sohbeti kapat (Esc)";
 "CODE" = "KOD";
+"Codex" = "Codex";
+"Codex opened in Terminal" = "Codex Terminal'de açıldı";
 "Collapse %@" = "%@ bölümünü daralt";
 "Command" = "Komut";
 "compacted" = "sıkıştırıldı";
@@ -374,7 +378,7 @@
 "Concurrency cap" = "Eşzamanlılık üst sınırı";
 "config.json is unavailable (HTTP %@)." = "config.json kullanılamıyor (HTTP %@).";
 "config.json was malformed." = "config.json hatalı biçimlendirilmiş.";
-"Connect Cursor, Codex, Claude Code, or any compatible app." = "Cursor, Codex, Claude Code ya da uyumlu herhangi bir uygulamayı bağlayın.";
+"Connect Cursor, Cline, or any compatible app." = "Cursor, Cline ya da uyumlu herhangi bir uygulamayı bağlayın.";
 "CONNECT YOUR CLIENT TO" = "İSTEMCİNİZİ ŞURAYA BAĞLAYIN";
 "Connecting to live stats…" = "Canlı istatistiklere bağlanılıyor…";
 "Connecting…" = "Bağlanılıyor…";
@@ -864,6 +868,8 @@
 "MTPLX can test this model on your Mac and save the fastest MTP setting. Fans may ramp for a few minutes." = "MTPLX bu modeli Mac'inizde deneyip en hızlı MTP ayarını kaydedebilir. Fanlar birkaç dakika hızlanabilir.";
 "mtplx command ready." = "mtplx komutu hazır.";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "MTPLX komut satırı çalışma ortamı bulunamadı. Homebrew ile kurun: %@. Sonra MTPLX'i yeniden başlatın.";
+"MTPLX could not open Terminal for %@: %@" = "MTPLX, %@ için Terminal'i açamadı: %@";
+"MTPLX could not open the Codex app: %@" = "MTPLX, Codex uygulamasını açamadı: %@";
 "MTPLX couldn't start: %@" = "MTPLX başlatılamadı: %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX art arda çöktü; otomatik kurtarma %lld denemeden sonra durdu.";
 "MTPLX degraded" = "MTPLX düşük performansta";
@@ -887,6 +893,7 @@
 "MTPLX isn't running. Hit the play button to start a model." = "MTPLX çalışmıyor. Bir modeli başlatmak için oynat düğmesine basın.";
 "MTPLX lost contact with live metrics. Start it again." = "MTPLX canlı ölçümlerle bağlantısını kaybetti. Yeniden başlatın.";
 "MTPLX lost contact with the model server. Start it again." = "MTPLX model sunucusuyla bağlantısını kaybetti. Yeniden başlatın.";
+"MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX Terminal'i açtı, ancak %@ başlamadı. Terminal yüklü olmadığını söylüyorsa yükleyin ve yeniden seçin.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX Terminal'i açtı ama hiçbir Pi ajan işlemi algılanmadı. Pi'yi kurun, sonra Pi'yi yeniden seçin.";
 "MTPLX pair bundle detected%@. Ready to download." = "MTPLX ikili paketi algılandı%@. İndirmeye hazır.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX, uygulama yönetimli çalışma ortamını pakete gömülü wheel dosyasından otomatik olarak yeniden kurar.";
@@ -966,7 +973,9 @@
 "no work yet" = "henüz iş yok";
 "Non-localhost host: an API key is required." = "localhost dışı sunucu: API anahtarı gerekir.";
 "none loaded" = "hiçbiri yüklü değil";
+"Not a folder" = "Klasör değil";
 "not a readable image" = "okunabilir bir görsel değil";
+"Not connected" = "Bağlı değil";
 "not loaded — loads on first request" = "yüklü değil, ilk istekte yüklenir";
 "Not running." = "Çalışmıyor.";
 "Not solved yet" = "Henüz çözülmedi";
@@ -1021,6 +1030,7 @@
 "Pack sidecar" = "Yan dosyayı paketle";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "Hız tahmini başlığı paketleniyor. Sırada gerçek hız kazancını ölçeceğiz.";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "KV'yi token başına ölçeklerle 4 bitlik parçalara paketler; ölçülene kadar deneysel bırakın.";
+"Packs: %lld" = "Paketler: %lld";
 "Paged-attention KV cache precision. Restart required." = "Sayfalı dikkat KV önbelleği hassasiyeti. Yeniden başlatma gerekir.";
 "parser off" = "ayrıştırıcı kapalı";
 "Paste a complete MTPLX model directory on this Mac." = "Bu Mac'teki eksiksiz bir MTPLX model dizinini yapıştırın.";
@@ -1070,6 +1080,7 @@
 "Plan" = "Plan";
 "Plays a soft chime when your Mac hits a new top speed." = "Mac'iniz yeni bir en yüksek hıza ulaştığında hafif bir ses çalar.";
 "PLEASE WAIT…" = "LÜTFEN BEKLEYİN…";
+"Plug the drive back in and its packs show again." = "Sürücüyü yeniden takın, paketleri yeniden görünür.";
 "Policy" = "Politika";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Poolside kodlama modeli, karma hassasiyetli 4 bit. Yalnızca AR (henüz MTP başlığı yok).";
 "Port" = "Bağlantı noktası";
@@ -1323,12 +1334,14 @@
 "Settings · Performance mode on" = "Ayarlar · Performans modu açık";
 "Settings…" = "Ayarlar…";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "Derlemenizi dünyayla paylaşın. Token'ınız macOS Anahtar Zinciri'nde kalır, hiçbir zaman diske yazılmaz.";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "mtplx folders komutuyla paylaşılır. Hiçbir şey kopyalanmaz veya taşınmaz.";
 "Shorter prompts aren't worth the write churn." = "Daha kısa istemler, yazma yükünü hak etmiyor.";
 "Show" = "Göster";
 "Show %@" = "%@ göster";
 "Show %lld sources" = "%lld kaynağı göster";
 "Show all %lld sources" = "%lld kaynağın tümünü göster";
 "Show full reply" = "Yanıtın tamamını göster";
+"Show in Finder" = "Finder'da göster";
 "Show less" = "Daha az göster";
 "Show more" = "Daha fazla göster";
 "Show older messages" = "Eski mesajları göster";
@@ -1550,6 +1563,7 @@
 "Update failed" = "Güncelleme başarısız";
 "Update MTPLX to use Discover." = "Keşfet bölümünü kullanmak için MTPLX'i güncelleyin.";
 "Update Runtime" = "Çalışma Ortamını Güncelle";
+"Update the Codex app to %@ or later to use it with MTPLX." = "MTPLX ile kullanmak için Codex uygulamasını %@ veya sonrasına güncelleyin.";
 "Updated the mtplx command to %@ (was %@). Open a new terminal to use it." = "mtplx komutu %@ sürümüne güncellendi (önceki %@). Kullanmak için yeni bir terminal açın.";
 "UPDATES" = "GÜNCELLEMELER";
 "Updating your Homebrew CLI (%@ → %@)" = "Homebrew CLI'niz güncelleniyor (%@ → %@)";
@@ -1560,7 +1574,10 @@
 "Use %@" = "%@ kullan";
 "Use a different model from Hugging Face" = "Hugging Face'ten farklı bir model kullan";
 "Use a local model folder" = "Yerel bir model klasörü kullan";
+"Use Claude Code in the terminal, powered by MTPLX." = "MTPLX destekli Claude Code'u terminalde kullanın.";
+"Use Codex, powered by MTPLX." = "MTPLX destekli Codex'i kullanın.";
 "Use Folder" = "Klasörü kullan";
+"Use for Downloads" = "İndirmeler için kullan";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX destekli Hermes Desktop'ı kullanın: terminal, dosya, web, tarayıcı ve mesajlaşma araçları.";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX destekli OpenCode Desktop'ı kullanın.";
 "Use Pi in the terminal." = "Pi'yi terminalde kullanın.";

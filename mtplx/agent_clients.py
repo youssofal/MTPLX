@@ -1,0 +1,714 @@
+"""Claude Code and Codex on the local MTPLX server: one launch plan.
+
+The app's Start menu, ``mtplx start claude-code|codex`` and
+``mtplx connect claude-code|codex`` all open these two clients from the plan
+built here (the app's Swift twin is tested against
+``apps/MTPLXApp/Tests/Fixtures/agent_client_plans.json``, which
+``scripts/write_agent_client_plans.py`` writes from this module).
+
+Nothing in the user's own Claude Code or Codex setup is edited. Their usual
+cloud sessions keep working exactly as before; only the session MTPLX opens
+talks to the local server:
+
+* Claude Code reads a per-launch environment plus ``--settings <file>``. The
+  file is MTPLX's own (``~/.mtplx/clients/claude-code/settings.json``) and
+  only its ``env`` block is set. ``--settings`` sits above the user's and the
+  project's settings files, so a gateway the user configured there cannot
+  silently take this session elsewhere. A gateway credential is always set
+  (``mtplx-local`` when the server has no key), because a base URL without
+  one keeps the claude.ai login active and would send that login to the
+  local server.
+* Codex gets the ``mtplx`` provider through ``-c`` overrides on its command
+  line (TOML values, one run only) and the key through an environment
+  variable the provider names. No file is written.
+
+Neither desktop app is targeted. The Claude desktop app reads a gateway only
+from its app-wide third-party inference configuration (developer mode, every
+session, a relaunch), so pointing it at MTPLX would take the user's whole app
+off claude.ai. The Codex desktop app reads the user's ``~/.codex/config.toml``
+for every session; changing its provider there would redirect the user's
+ordinary Codex use. Both clients open as their own terminal programs instead.
+
+Pure data: no MLX import, no server import, no subprocess at import time.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+from mtplx import toml_lines
+
+AGENT_CLIENTS: tuple[str, ...] = ("claude-code", "codex")
+LOCAL_API_KEY = "mtplx-local"
+
+# Claude Code ---------------------------------------------------------------
+
+CLAUDE_CODE_EXECUTABLE = "claude"
+# Test and power-user override for every file this module writes (the
+# settings file and the Terminal scripts); the default is ~/.mtplx.
+CLIENTS_DIR_ENV = "MTPLX_AGENT_CLIENTS_DIR"
+# Five minutes of headers-wait per attempt would end a long cold prefill on a
+# small Mac; the server streams keep-alives but the headers wait is separate.
+CLAUDE_CODE_API_TIMEOUT_MS = "3000000"
+# Claude Code's own answer cap for a model it does not know is 32,000 tokens;
+# an xhigh answer from a reasoning model runs past that. A quarter of the
+# served window keeps most of the window for the conversation.
+CLAUDE_CODE_DEFAULT_OUTPUT_TOKENS = 32_000
+CLAUDE_CODE_MAX_OUTPUT_TOKENS_CAP = 128_000
+# Variables in the user's shell that would take this session somewhere else
+# or send their real credential to the local server.
+CLAUDE_CODE_UNSET_ENV: tuple[str, ...] = (
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+)
+
+# Codex ---------------------------------------------------------------------
+
+CODEX_EXECUTABLE = "codex"
+CODEX_PROVIDER_ID = "mtplx"
+CODEX_API_KEY_ENV = "MTPLX_API_KEY"
+# Codex adds a server-hosted web_search tool by default; a local server cannot
+# run it and refuses the request, so the MTPLX session turns it off.
+CODEX_WEB_SEARCH = "disabled"
+
+INSTALL_HINTS: dict[str, str] = {
+    "claude-code": "Install Claude Code from https://code.claude.com/docs/en/setup",
+    "codex": "Install the Codex CLI from https://developers.openai.com/codex/cli",
+}
+DISPLAY_NAMES: dict[str, str] = {"claude-code": "Claude Code", "codex": "Codex"}
+
+
+def normalize_client(name: str) -> str:
+    value = str(name or "").strip().lower().replace("_", "-")
+    if value in {"claude", "claude-code", "claudecode"}:
+        return "claude-code"
+    if value in {"codex", "codex-cli"}:
+        return "codex"
+    raise ValueError(f"unknown agent client {name!r}; choose claude-code or codex")
+
+
+def claude_code_output_tokens(context_window: int | None) -> int | None:
+    if not context_window or int(context_window) <= 0:
+        return None
+    return max(
+        CLAUDE_CODE_DEFAULT_OUTPUT_TOKENS,
+        min(CLAUDE_CODE_MAX_OUTPUT_TOKENS_CAP, int(context_window) // 4),
+    )
+
+
+def claude_code_env(
+    *, base_url: str, model_id: str, context_window: int | None, api_key: str | None
+) -> dict[str, str]:
+    env = {
+        "ANTHROPIC_BASE_URL": base_url.rstrip("/"),
+        "ANTHROPIC_AUTH_TOKEN": api_key or LOCAL_API_KEY,
+        "ANTHROPIC_MODEL": model_id,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": model_id,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": model_id,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": model_id,
+        "CLAUDE_CODE_SUBAGENT_MODEL": model_id,
+        "API_TIMEOUT_MS": CLAUDE_CODE_API_TIMEOUT_MS,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+    if context_window and int(context_window) > 0:
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(int(context_window))
+        env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(claude_code_output_tokens(context_window))
+    return env
+
+
+def codex_config_overrides(
+    *, base_url: str, context_window: int | None
+) -> list[str]:
+    """The ``-c key=value`` overrides, as TOML values, in a fixed order."""
+
+    api_base = base_url.rstrip("/") + "/v1"
+    provider = f"model_providers.{CODEX_PROVIDER_ID}"
+    overrides = [
+        f'model_provider="{CODEX_PROVIDER_ID}"',
+        f'{provider}.name="MTPLX"',
+        f"{provider}.base_url={json.dumps(api_base)}",
+        f'{provider}.wire_api="responses"',
+        f'{provider}.env_key="{CODEX_API_KEY_ENV}"',
+        f"{provider}.requires_openai_auth=false",
+        f'{provider}.http_headers={{ "x-mtplx-client" = "codex" }}',
+        f'web_search="{CODEX_WEB_SEARCH}"',
+    ]
+    if context_window and int(context_window) > 0:
+        overrides.append(f"model_context_window={int(context_window)}")
+    return overrides
+
+
+def build_plan(
+    client: str,
+    *,
+    base_url: str,
+    model_id: str,
+    context_window: int | None = None,
+    api_key: str | None = None,
+    settings_path: str | None = None,
+    executable: str | None = None,
+) -> dict[str, Any]:
+    """The launch plan: argv, env to set, env to remove, files to write.
+
+    ``api_key`` is the key the server requires (None for an open localhost
+    server). It travels in the environment or in an MTPLX-owned 0600 file,
+    never on the command line.
+    """
+
+    client = normalize_client(client)
+    if client == "claude-code":
+        env = claude_code_env(
+            base_url=base_url,
+            model_id=model_id,
+            context_window=context_window,
+            api_key=api_key,
+        )
+        settings = str(settings_path or default_claude_code_settings_path())
+        return {
+            "client": client,
+            "argv": [executable or CLAUDE_CODE_EXECUTABLE, "--settings", settings],
+            "env": env,
+            "unset_env": list(CLAUDE_CODE_UNSET_ENV),
+            "files": {settings: json.dumps({"env": env}, indent=2, sort_keys=True) + "\n"},
+        }
+    argv = [executable or CODEX_EXECUTABLE]
+    for override in codex_config_overrides(base_url=base_url, context_window=context_window):
+        argv.extend(["-c", override])
+    argv.extend(["-m", model_id])
+    return {
+        "client": client,
+        "argv": argv,
+        "env": {CODEX_API_KEY_ENV: api_key or LOCAL_API_KEY},
+        "unset_env": [],
+        "files": {},
+    }
+
+
+def clients_dir() -> Path:
+    override = os.environ.get(CLIENTS_DIR_ENV)
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".mtplx" / "clients"
+
+
+def handoff_dir() -> Path:
+    override = os.environ.get(CLIENTS_DIR_ENV)
+    if override:
+        return Path(override).expanduser() / "handoffs"
+    return Path.home() / ".mtplx" / "handoffs"
+
+
+def default_claude_code_settings_path() -> Path:
+    return clients_dir() / "claude-code" / "settings.json"
+
+
+def resolve_executable(client: str) -> str | None:
+    """The copy the user's own terminal would run, else a known install path."""
+
+    client = normalize_client(client)
+    name = CLAUDE_CODE_EXECUTABLE if client == "claude-code" else CODEX_EXECUTABLE
+    found = shutil.which(name)
+    if found:
+        return found
+    home = Path.home()
+    for candidate in (
+        home / ".local" / "bin" / name,
+        Path("/opt/homebrew/bin") / name,
+        Path("/usr/local/bin") / name,
+        home / ".npm-global" / "bin" / name,
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def write_plan_files(plan: dict[str, Any]) -> list[str]:
+    """Write the plan's MTPLX-owned files (0600). Returns their paths."""
+
+    written: list[str] = []
+    for raw_path, text in (plan.get("files") or {}).items():
+        path = Path(raw_path).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(path, 0o600)
+        written.append(str(path))
+    return written
+
+
+def shell_command(plan: dict[str, Any], *, workspace: str | None = None) -> str:
+    """One line a user can paste in their own terminal (secrets included)."""
+
+    parts: list[str] = []
+    if workspace:
+        parts.append(f"cd {shlex.quote(workspace)} &&")
+    parts.append("env")
+    for name in plan.get("unset_env") or ():
+        parts.extend(["-u", name])
+    for name, value in sorted((plan.get("env") or {}).items()):
+        parts.append(f"{name}={shlex.quote(str(value))}")
+    parts.append(" ".join(shlex.quote(str(arg)) for arg in plan["argv"]))
+    return " ".join(parts)
+
+
+def display_command(plan: dict[str, Any]) -> str:
+    """The command with credentials masked, for logs and dry runs."""
+
+    masked = dict(plan.get("env") or {})
+    for name in ("ANTHROPIC_AUTH_TOKEN", CODEX_API_KEY_ENV):
+        if name in masked and masked[name] != LOCAL_API_KEY:
+            masked[name] = "<api key>"
+    return shell_command({**plan, "env": masked})
+
+
+def terminal_script(plan: dict[str, Any], *, workspace: str, executable: str) -> str:
+    """The zsh script Terminal runs: cd, set the environment, exec the client.
+
+    The executable is resolved when the script runs, so the user's own PATH
+    picks the copy they would get by typing the name, and a missing client
+    prints how to install it instead of an opaque error.
+    """
+
+    name = plan["argv"][0]
+    lines = ["#!/bin/zsh", f"cd {shlex.quote(workspace)} || exit 1"]
+    for unset in plan.get("unset_env") or ():
+        lines.append(f"unset {unset}")
+    for key, value in sorted((plan.get("env") or {}).items()):
+        lines.append(f"export {key}={shlex.quote(str(value))}")
+    lines.append(f'_mtplx_bin="$(command -v {shlex.quote(name)} 2>/dev/null)"')
+    lines.append(f'[[ -z "$_mtplx_bin" && -x {shlex.quote(executable)} ]] && _mtplx_bin={shlex.quote(executable)}')
+    hint = INSTALL_HINTS[plan["client"]]
+    lines.append(
+        f'if [[ -z "$_mtplx_bin" ]]; then print -r -- {shlex.quote(hint)}; exit 127; fi'
+    )
+    lines.append(
+        'exec "$_mtplx_bin" ' + " ".join(shlex.quote(str(arg)) for arg in plan["argv"][1:])
+    )
+    return "\n".join(lines) + "\n"
+
+
+def open_in_terminal(
+    plan: dict[str, Any], *, workspace: str, handoff_dir_override: Path | None = None
+) -> dict[str, Any]:
+    """Write the plan's files and a 0700 script, then open it in Terminal."""
+
+    if sys.platform != "darwin":
+        return {"ok": False, "error": "opening a terminal client needs macOS Terminal"}
+    executable = resolve_executable(plan["client"]) or plan["argv"][0]
+    write_plan_files(plan)
+    directory = handoff_dir_override or handoff_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / f"open-{plan['client']}-{uuid.uuid4().hex}.command"
+    fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(terminal_script(plan, workspace=workspace, executable=executable))
+    try:
+        completed = subprocess.run(
+            ["/usr/bin/open", "-a", "Terminal", str(script)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc), "script": str(script)}
+    if completed.returncode != 0:
+        return {
+            "ok": False,
+            "error": (completed.stderr or "").strip() or f"open exited {completed.returncode}",
+            "script": str(script),
+        }
+    return {"ok": True, "script": str(script), "executable": executable}
+
+
+# Codex desktop app: an isolated MTPLX instance ---------------------------------
+#
+# The Codex desktop app (bundle com.openai.codex, shipped as ChatGPT.app) has
+# its own isolated-launch path: started with `open -n` and the environment
+# variables CODEX_HOME and CODEX_ELECTRON_USER_DATA_PATH plus a matching
+# --user-data-dir, it runs as a separate instance on those folders, beside the
+# user's own instance, and leaves ~/.codex and its normal data folder alone.
+# MTPLX owns both folders (~/.mtplx/clients/codex-desktop/). Proven on
+# 26.1106.51428 on 12 Nov 2026 (receipts/codex-desktop-isolation-0553): both
+# folders honoured, two instances side by side, no sign-in screen with the
+# mtplx provider, the user's folders unchanged. An older build may not know
+# the user-data variable, so it gets the Codex CLI in Terminal instead.
+
+CODEX_DESKTOP_BUNDLE_ID = "com.openai.codex"
+CODEX_DESKTOP_MIN_VERSION: tuple[int, ...] = (26, 1106)
+CODEX_DESKTOP_APP_NAMES: tuple[str, ...] = ("ChatGPT.app", "Codex.app")
+# Top-level keys and the provider table MTPLX writes; everything else in the
+# instance's config.toml (the app adds plugins, MCP servers and a notify hook
+# at start, the user may add more) is kept as it is.
+CODEX_DESKTOP_OWNED_KEYS: tuple[str, ...] = (
+    "model",
+    "model_provider",
+    "web_search",
+    "model_context_window",
+)
+CODEX_DESKTOP_PROVIDER_TABLE = f"model_providers.{CODEX_PROVIDER_ID}"
+CODEX_DESKTOP_CONFIG_HEADER = (
+    "# MTPLX sets model, model_provider, web_search, model_context_window and "
+    "[model_providers.mtplx] on each launch; everything else here is kept."
+)
+
+
+def _version_tuple(text: str | None) -> tuple[int, ...]:
+    parts: list[int] = []
+    for piece in str(text or "").split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+def find_codex_desktop_app(search_dirs: tuple[Path, ...] | None = None) -> dict[str, Any] | None:
+    """The installed Codex desktop app: its path, version and whether MTPLX can
+    open it as an isolated instance (``supported``)."""
+
+    import plistlib
+
+    roots = search_dirs or (Path("/Applications"), Path.home() / "Applications")
+    for root in roots:
+        for name in CODEX_DESKTOP_APP_NAMES:
+            bundle = Path(root) / name
+            try:
+                with (bundle / "Contents" / "Info.plist").open("rb") as handle:
+                    info = plistlib.load(handle)
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                continue
+            if info.get("CFBundleIdentifier") != CODEX_DESKTOP_BUNDLE_ID:
+                continue
+            version = str(info.get("CFBundleShortVersionString") or "")
+            return {
+                "path": str(bundle),
+                "version": version,
+                "supported": _version_tuple(version) >= CODEX_DESKTOP_MIN_VERSION,
+            }
+    return None
+
+
+def codex_desktop_home() -> Path:
+    return clients_dir() / "codex-desktop" / "home"
+
+
+def codex_desktop_user_data() -> Path:
+    return clients_dir() / "codex-desktop" / "user-data"
+
+
+def _is_owned_table(table: str | None) -> bool:
+    return table == CODEX_DESKTOP_PROVIDER_TABLE or str(table or "").startswith(
+        CODEX_DESKTOP_PROVIDER_TABLE + "."
+    )
+
+
+def codex_desktop_config_text(
+    existing: str | None,
+    *,
+    base_url: str,
+    model_id: str,
+    context_window: int | None,
+    api_key: str | None,
+) -> str:
+    """The instance's config.toml with MTPLX's keys set and the rest kept.
+
+    MTPLX's top-level keys go first, then every other top-level line as found,
+    then every other table as found, then ``[model_providers.mtplx]``. An
+    open localhost server needs no credential; a server with a key gets it as
+    the provider's bearer token inside this 0600 file, never on a command
+    line.
+    """
+
+    owned = [
+        f"model = {json.dumps(model_id)}",
+        f'model_provider = "{CODEX_PROVIDER_ID}"',
+        f'web_search = "{CODEX_WEB_SEARCH}"',
+    ]
+    if context_window and int(context_window) > 0:
+        owned.append(f"model_context_window = {int(context_window)}")
+    provider = [
+        f"[{CODEX_DESKTOP_PROVIDER_TABLE}]",
+        'name = "MTPLX"',
+        f"base_url = {json.dumps(base_url.rstrip('/') + '/v1')}",
+        'wire_api = "responses"',
+        "requires_openai_auth = false",
+        'http_headers = { "x-mtplx-client" = "codex" }',
+    ]
+    if api_key:
+        provider.append(f"experimental_bearer_token = {json.dumps(api_key)}")
+
+    top: list[str] = []
+    tables: list[str] = []
+    for table, key, block in toml_lines.statements(existing or ""):
+        if table == "":
+            if key in CODEX_DESKTOP_OWNED_KEYS or block == [CODEX_DESKTOP_CONFIG_HEADER]:
+                continue
+            top.extend(block)
+        elif not _is_owned_table(table):
+            tables.extend(block)
+    while top and not top[0].strip():
+        top.pop(0)
+    while top and not top[-1].strip():
+        top.pop()
+    while tables and not tables[-1].strip():
+        tables.pop()
+    out = [CODEX_DESKTOP_CONFIG_HEADER, *owned, *top, ""]
+    if tables:
+        out += tables + [""]
+    out += provider
+    return "\n".join(out) + "\n"
+
+
+def build_codex_desktop_plan(
+    *,
+    app_path: str,
+    base_url: str,
+    model_id: str,
+    context_window: int | None = None,
+    api_key: str | None = None,
+    existing_config: str | None = None,
+    home: str | Path | None = None,
+    user_data: str | Path | None = None,
+) -> dict[str, Any]:
+    """The isolated-instance launch: one ``open -n`` and one config file."""
+
+    home_dir = str(home or codex_desktop_home())
+    data_dir = str(user_data or codex_desktop_user_data())
+    config_path = str(Path(home_dir) / "config.toml")
+    return {
+        "client": "codex",
+        "surface": "desktop",
+        "argv": [
+            "/usr/bin/open",
+            "-n",
+            "--env",
+            f"CODEX_HOME={home_dir}",
+            "--env",
+            f"CODEX_ELECTRON_USER_DATA_PATH={data_dir}",
+            app_path,
+            "--args",
+            f"--user-data-dir={data_dir}",
+        ],
+        "env": {},
+        "unset_env": [],
+        "files": {
+            config_path: codex_desktop_config_text(
+                existing_config,
+                base_url=base_url,
+                model_id=model_id,
+                context_window=context_window,
+                api_key=api_key,
+            )
+        },
+        "folders": [home_dir, data_dir],
+    }
+
+
+def open_codex_desktop(
+    *,
+    base_url: str,
+    model_id: str,
+    context_window: int | None,
+    api_key: str | None,
+    app: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Open the Codex desktop app as MTPLX's own instance. Never ~/.codex."""
+
+    if sys.platform != "darwin":
+        return {"ok": False, "error": "the Codex desktop app needs macOS"}
+    app = app or find_codex_desktop_app()
+    if not app or not app.get("supported"):
+        return {"ok": False, "error": "no supported Codex desktop app", "app": app}
+    config_path = codex_desktop_home() / "config.toml"
+    try:
+        existing = config_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        existing = None
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"ok": False, "error": f"could not read {config_path}: {exc}"}
+    plan = build_codex_desktop_plan(
+        app_path=app["path"],
+        base_url=base_url,
+        model_id=model_id,
+        context_window=context_window,
+        api_key=api_key,
+        existing_config=existing,
+    )
+    for folder in plan["folders"]:
+        Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+    if existing is not None:
+        backup = config_path.with_name("config.toml.mtplx-previous")
+        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(existing)
+    write_plan_files(plan)
+    try:
+        completed = subprocess.run(
+            plan["argv"], capture_output=True, text=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc), "plan": plan}
+    if completed.returncode != 0:
+        return {
+            "ok": False,
+            "error": (completed.stderr or "").strip() or f"open exited {completed.returncode}",
+            "plan": plan,
+        }
+    return {"ok": True, "plan": plan, "app": app}
+
+
+# Claude desktop app: an isolated instance (EXPERIMENTAL, NOT LIVE-TESTED) -------
+#
+# Read from the app bundle (Claude 5.1231.2), never run tonight: signed builds
+# ignore CLAUDE_USER_DATA_DIR, but the app checks for Chromium's
+# --user-data-dir switch, and in third-party mode it reads a gateway from a
+# local "config library" under <userData>-3p/configLibrary (_meta.json names
+# the applied entry, <uuid>.json holds flat keys such as inferenceProvider,
+# inferenceGatewayBaseUrl, inferenceGatewayApiKey, inferenceModels and
+# deploymentMode). So `open -n` with an MTPLX-owned --user-data-dir and an
+# MTPLX-owned config library should give a separate Claude window on MTPLX
+# beside the user's own. Two limits are already known: the app keeps only
+# Anthropic model ids in inferenceModels, so MTPLX's model is listed under an
+# Anthropic name (MTPLX answers any chat model id with the served model), and
+# whether a signed build honours --user-data-dir needs the founder's click.
+
+CLAUDE_DESKTOP_BUNDLE_ID = "com.anthropic.claudefordesktop"
+CLAUDE_DESKTOP_MODEL_ALIAS = "claude-sonnet-4-5"
+# MTPLX's one entry in its own config library.
+CLAUDE_DESKTOP_CONFIG_ID = "6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10"
+
+
+def claude_desktop_user_data() -> Path:
+    return clients_dir() / "claude-desktop" / "user-data"
+
+
+def find_claude_desktop_app(search_dirs: tuple[Path, ...] | None = None) -> dict[str, Any] | None:
+    import plistlib
+
+    for root in search_dirs or (Path("/Applications"), Path.home() / "Applications"):
+        bundle = Path(root) / "Claude.app"
+        try:
+            with (bundle / "Contents" / "Info.plist").open("rb") as handle:
+                info = plistlib.load(handle)
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            continue
+        if info.get("CFBundleIdentifier") == CLAUDE_DESKTOP_BUNDLE_ID:
+            return {"path": str(bundle), "version": str(info.get("CFBundleShortVersionString") or "")}
+    return None
+
+
+def build_claude_desktop_plan(
+    *,
+    app_path: str,
+    base_url: str,
+    api_key: str | None,
+    user_data: str | Path | None = None,
+) -> dict[str, Any]:
+    """Claude desktop on MTPLX in its own instance. Not live-tested."""
+
+    data_dir = str(user_data or claude_desktop_user_data())
+    library = Path(data_dir + "-3p") / "configLibrary"
+    entry = {
+        "deploymentMode": "3p",
+        "inferenceProvider": "gateway",
+        "inferenceGatewayBaseUrl": base_url.rstrip("/"),
+        "inferenceGatewayApiKey": api_key or LOCAL_API_KEY,
+        "inferenceModels": [{"name": CLAUDE_DESKTOP_MODEL_ALIAS}],
+    }
+    return {
+        "client": "claude-code",
+        "surface": "desktop",
+        "verified": False,
+        "argv": ["/usr/bin/open", "-n", app_path, "--args", f"--user-data-dir={data_dir}"],
+        "env": {},
+        "unset_env": [],
+        "files": {
+            str(library / "_meta.json"): json.dumps(
+                {"appliedId": CLAUDE_DESKTOP_CONFIG_ID}, indent=2, sort_keys=True
+            )
+            + "\n",
+            str(library / f"{CLAUDE_DESKTOP_CONFIG_ID}.json"): json.dumps(
+                entry, indent=2, sort_keys=True
+            )
+            + "\n",
+        },
+        "folders": [data_dir, data_dir + "-3p"],
+    }
+
+
+# The fixture the app's Swift twin is compared against ------------------------
+
+FIXTURE_CASES: tuple[dict[str, Any], ...] = (
+    {"base_url": "http://127.0.0.1:8000", "model_id": "mtplx-qwen38-flash-next-optimized-speed", "context_window": 262144, "api_key": None},
+    {"base_url": "http://127.0.0.1:8123", "model_id": "mtplx-qwen38-27b-optimized-speed", "context_window": 65536, "api_key": "sk-local-test"},
+    {"base_url": "http://127.0.0.1:8000", "model_id": "mtplx-qwen35-4b-speed", "context_window": None, "api_key": None},
+)
+FIXTURE_SETTINGS_PATH = "<settings>"
+
+
+# Configs the Codex desktop merge must handle: none yet, the file the app
+# wrote on its first start in the 12 Nov test (provider block kept, plugins
+# and an MCP server added), a user's own provider and settings, multi-line
+# values with brackets and quotes, and an old provider written as subtables.
+FIXTURE_CODEX_DESKTOP_CONFIGS: tuple[str | None, ...] = (
+    None,
+    'model = "mtplx-mock-model"\nmodel_provider = "mtplx"\nweb_search = "disabled"\n'
+    "model_context_window = 65536\n\n"
+    'notify = ["/x/SkyComputerUseClient", "turn-ended"]\n\n'
+    '[model_providers.mtplx]\nname = "MTPLX"\nbase_url = "http://127.0.0.1:51738/v1"\n'
+    'wire_api = "responses"\nenv_key = "MTPLX_API_KEY"\nrequires_openai_auth = false\n'
+    'http_headers = { "x-mtplx-client" = "codex" }\n\n'
+    '[plugins."browser@openai-bundled"]\nenabled = true\n\n'
+    '[mcp_servers.node_repl]\nargs = []\ncommand = "/Applications/ChatGPT.app/node_repl"\n\n'
+    '[mcp_servers.node_repl.env]\nCODEX_HOME = "/x/home"\n',
+    '# my settings\nmodel_reasoning_effort = "high"\nmodel = "gpt-old"\n\n'
+    '[model_providers.other]\nname = "Other"\nbase_url = "https://example.invalid/v1"\n',
+    'approval_policy = "never"\nnotify = [\n  "a[1]",\n  ["nested", "]"],\n  """x\n[not.a.table]\n"""\n]\n'
+    '[tui]\nnotifications = true\n',
+    'model_provider = "mtplx"\n[model_providers.mtplx]\nname = "Old"\n\n'
+    '[model_providers.mtplx.http_headers]\nX-Old = "1"\n\n[history]\npersistence = "none"\n',
+)
+
+
+def app_parity_fixture() -> dict[str, Any]:
+    rows = []
+    for case in FIXTURE_CASES:
+        for client in AGENT_CLIENTS:
+            plan = build_plan(client, settings_path=FIXTURE_SETTINGS_PATH, **case)
+            rows.append({"inputs": {"client": client, **case}, "plan": plan})
+    desktop_rows = []
+    for existing in FIXTURE_CODEX_DESKTOP_CONFIGS:
+        for case in FIXTURE_CASES:
+            plan = build_codex_desktop_plan(
+                app_path="/Applications/ChatGPT.app",
+                existing_config=existing,
+                home="<home>",
+                user_data="<user-data>",
+                **case,
+            )
+            desktop_rows.append(
+                {"inputs": {**case, "existing_config": existing}, "plan": plan}
+            )
+    return {
+        "version": 2,
+        "generated_by": "scripts/write_agent_client_plans.py",
+        "local_api_key": LOCAL_API_KEY,
+        "codex_desktop_bundle_id": CODEX_DESKTOP_BUNDLE_ID,
+        "codex_desktop_min_version": list(CODEX_DESKTOP_MIN_VERSION),
+        "rows": rows,
+        "codex_desktop_rows": desktop_rows,
+    }
