@@ -9,9 +9,10 @@ been published to the SSD cache 40 s before the prompt arrived, and the pressure
 prompt evicted it anyway.
 
 A conversation the SSD cache holds whole loses nothing by leaving RAM now (a later turn reads it back
-from disk, about a second for that much), while a narrower chunk is a certain cost to the prompt in
-front of the user. So those conversations go first; one with anything not on disk yet, or with a
-postcommit still pending, keeps its RAM state and the narrower chunk serves as before.
+from disk), while a narrower chunk is a certain cost to the prompt in front of the user. So those
+conversations go first; one with anything not on disk yet, with a postcommit still pending, or larger
+than the state the prompt brings in (its restore would cost more than the wide chunk saves) keeps its
+RAM state and the narrower chunk serves as before.
 """
 
 from __future__ import annotations
@@ -196,3 +197,16 @@ def test_when_the_disk_copies_are_not_enough_the_chunk_still_narrows(monkeypatch
     assert receipt["prefill_chunk_tokens"] == 2048
     assert pricing["growth"]["prefill_chunk_tokens"] == 2048
     assert entry.token_ids not in manager.bank._entries
+
+
+def test_a_conversation_larger_than_the_prompts_state_stays(monkeypatch):
+    # A 5 GB idle conversation on SSD beside a 130,047-token prompt whose
+    # state is 4.25 GB: reading it back later would cost more than the wide
+    # chunk saves now, so it stays and the chunk narrows.
+    receipt, pricing, manager, entry = _admit(
+        monkeypatch, published=True, idle_bytes=5_000_000_000
+    )
+    assert receipt["growth"]["live_prefill_bytes"] < 5_000_000_000
+    assert receipt["reclamation_steps"] == ["narrower_prefill_chunk"]
+    assert receipt["prefill_chunk_tokens"] == 2048
+    assert entry.token_ids in manager.bank._entries
