@@ -355,6 +355,15 @@ def test_supported_mpp_dispatch_is_fail_closed_and_stride_explicit():
     assert "except" not in dispatch
     assert "return None" not in dispatch
     assert "raise ValueError" in dispatch
+    # The reuse score kernel keeps the same contract.
+    reuse_factory = ast.get_source_segment(source, _function("_prefill_mpp_score_reuse_kernel"))
+    reuse_dispatch = ast.get_source_segment(source, _function("qsa_indexer_prefill_scores_mpp_reuse"))
+    assert reuse_factory is not None and reuse_dispatch is not None
+    assert "ensure_row_contiguous=False" in reuse_factory
+    for segment in (reuse_factory, reuse_dispatch):
+        assert "try:" not in segment and "except" not in segment
+    assert "return None" not in reuse_dispatch
+    assert "raise ValueError" in reuse_dispatch
 
 
 def test_mpp_runtime_parity_gate_is_prepared_but_not_imported_here():
@@ -378,7 +387,18 @@ def test_two_stage_chunk_loop_feeds_scores_to_dedicated_topk():
     assert "qsa_indexer_prefill_score_chunk_rows" in calls
     assert "qsa_indexer_prefill_scores" in calls
     assert "qsa_indexer_prefill_scores_mpp_supported" in calls
-    assert "qsa_indexer_prefill_scores_mpp" in calls
+    # The MPP producer: the reuse kernel once proven, else the tile kernel.
+    assert "_mpp_scores" in calls
+    producer = _function("_mpp_scores")
+    producer_calls = {
+        node.func.id
+        for node in ast.walk(producer)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert {"qsa_indexer_prefill_scores_mpp", "qsa_indexer_prefill_scores_mpp_reuse"} <= producer_calls
+    producer_source = ast.get_source_segment(BACKEND.read_text(), producer)
+    assert producer_source is not None
+    assert "try:" not in producer_source and "except" not in producer_source
     assert "qsa_indexer_prefill_topk_metal" in calls
     assert any(isinstance(node, ast.For) for node in ast.walk(function))
 
