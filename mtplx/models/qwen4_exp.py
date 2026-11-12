@@ -5003,11 +5003,11 @@ class QSAIndexer(nn.Module):
         pooled_backing = cache.pooled
         large_prefill = not decode and _qsa_large_prefill_enabled(S, T)
         if large_prefill and self._prefill_selector_supported(q, pooled):
-            from mtplx.kernels.qsa_indexer_prefill import (
-                qsa_indexer_prefill_blocks_metal,
-            )
+            # The selector behind its first-use proof (the simd selector
+            # against the network one, once per process).
+            from mtplx.kernels import qsa_indexer_prefill_proof
 
-            block_ids, block_valid, _ = qsa_indexer_prefill_blocks_metal(
+            block_ids, block_valid, _ = qsa_indexer_prefill_proof.blocks_metal(
                 q,
                 pooled,
                 pos_start=pos_start,
@@ -5018,6 +5018,13 @@ class QSAIndexer(nn.Module):
                 score_workspace_bytes=_qsa_prefill_score_workspace_bytes(),
             )
             _qsa_prefill_count("metal_selector")
+            if os.environ.get("MTPLX_QWEN4_PREFILL_ATTENTION_DUMP"):
+                # Diagnostic only (mtplx.kernels.qsa_prefill_dump).
+                from mtplx.kernels import qsa_prefill_dump
+
+                qsa_prefill_dump.note_indexer(
+                    q, pooled[:, :nb_total], pos_start=pos_start, total_tokens=T
+                )
             return ("flash_prefill", block_ids, block_valid)
 
         # The original custom selector scores a row serially inside one
@@ -5555,6 +5562,21 @@ class Attention(nn.Module):
                     )
                     if grouped is not None:
                         return grouped
+                if os.environ.get("MTPLX_QWEN4_PREFILL_ATTENTION_DUMP"):
+                    # Diagnostic only: write this call's inputs for an offline
+                    # comparison of the lanes (mtplx.kernels.qsa_prefill_dump).
+                    from mtplx.kernels import qsa_prefill_dump
+
+                    qsa_prefill_dump.write(
+                        q,
+                        cache.kv.keys,
+                        cache.kv.values,
+                        block_ids,
+                        block_valid,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        scale=self.scale,
+                    )
                 return qsa_prefill_flash(
                     q,
                     cache.kv.keys,
@@ -6675,8 +6697,14 @@ class NGramEmbedding(nn.Module):
         pool, and the same GIL-releasing reads, that each chunk's gather would
         otherwise issue for itself one chunk at a time.
 
-        Cold rows are read in the order the prefill needs them, one span at a
-        time, each span waited for before the next is queued.  The pool is
+        Cold rows are asked for in the order the prefill needs them, a span
+        at a time.  The kernel is asked first (``ple_row_gather.advise_rows``:
+        it issues the reads itself, no thread reads a row and nothing waits),
+        and only the maps that are not in core.  A chunk whose rows are still
+        on their way when its own gather runs reads them through the pool as
+        before, and waits for those pages alone.  Where the maps cannot be
+        advised the pread pool reads the span, and each span is waited for
+        before the next is queued, for this reason: the pool is
         first in, first out and every chunk's own gather queues its reads
         there too: with the whole prompt's rows queued at once in file order
         (as this did until 2026-11-11) the third chunk's gather waited behind
@@ -6691,7 +6719,12 @@ class NGramEmbedding(nn.Module):
 
         import numpy as np
 
-        from mtplx.ple_row_gather import cold_map_names, touch_rows, warm_decision
+        from mtplx.ple_row_gather import (
+            advise_rows,
+            cold_map_names,
+            touch_rows,
+            warm_decision,
+        )
 
         sidecar = self.ngram_embedding._sidecar
         if sidecar is None:
@@ -6715,13 +6748,21 @@ class NGramEmbedding(nn.Module):
             touched = touch_rows(maps, rows)
         elif sidecar._pool is not None:
             only = cold_map_names(dict(zip(names, maps)), rows)
+            cold_maps = (
+                maps
+                if only is None
+                else [m for name, m in zip(names, maps) if name in set(only)]
+            )
             seen = None
             touched = 0
+            advised = 0
+            advising = True
             if record is not None:
-                # This now takes as long as the reads do: a status read while
-                # it runs shows the path and how far it has got.
-                record["prefetch_rest_path"] = path
+                # A status read while this runs shows the path and how far it
+                # has got.
+                record["prefetch_rest_path"] = "advise"
                 record["prefetch_rest_rows"] = 0
+                record["prefetch_rest_advised_rows"] = 0
             for piece in pieces:
                 fresh = (
                     piece
@@ -6730,14 +6771,26 @@ class NGramEmbedding(nn.Module):
                 )
                 if not fresh.size:
                     continue
-                if only is None:
-                    sidecar._warm(fresh, counted=False)
+                if advising and advise_rows(cold_maps, fresh) is not None:
+                    advised += int(fresh.size)
                 else:
-                    sidecar._warm(fresh, counted=False, only=only)
+                    # The maps cannot be advised: the pool reads this span
+                    # and every later one, each waited for.
+                    advising = False
+                    if only is None:
+                        sidecar._warm(fresh, counted=False)
+                    else:
+                        sidecar._warm(fresh, counted=False, only=only)
                 touched += int(fresh.size)
                 if record is not None:
                     record["prefetch_rest_rows"] = touched
+                    record["prefetch_rest_advised_rows"] = advised
                 seen = fresh if seen is None else np.union1d(seen, fresh)
+            path = (
+                "advise"
+                if advised == touched
+                else ("pread" if advised == 0 else "advise_then_pread")
+            )
         else:
             # Cold rows and MTPLX_NGRAM_PREFETCH=0: reading them here would be
             # serial demand faults with the GIL held, which is the generation
