@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ فشل برمز الخروج %@: %@";
 "%@ handoff from MTPLX." = "%@ تسليم من MTPLX.";
 "%@ hit" = "%@ إصابة";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ موجود على محرك الأقراص %@، وهو غير متصل. وصّله وابدأ من جديد، أو اختر نموذجًا آخر.";
 "%@ is ready" = "%@ جاهز";
 "%@ is ready." = "%@ جاهز.";
 "%@ model ready from this folder." = "%@: النموذج جاهز من هذا المجلد.";
@@ -1003,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "حزمة MTPLX الرسمية المزدوجة (الهدف + المسودة). ثبّتها بدلاً من إعادة البناء.";
 "Offline" = "غير متصل";
 "On" = "تشغيل";
+"On the drive %@, which is not connected. Plug it in to use this model." = "على محرك الأقراص %@، وهو غير متصل. وصّله لاستخدام هذا النموذج.";
 "On-device" = "على الجهاز";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "واحد في كل سطر — معرف Hugging Face أو مسار محلي، واختيارياً REF=served-id. يخدم /v1/embeddings.";
 "Open %@ on huggingface.co" = "فتح %@ على huggingface.co";
@@ -1030,6 +1032,7 @@
 "opened Hermes Desktop pinned to profile %@%@" = "تم فتح Hermes Desktop مثبتاً على ملف التعريف %@%@";
 "opened Hermes in Terminal" = "تم فتح Hermes في Terminal";
 "opened Pi in Terminal" = "تم فتح Pi في Terminal";
+"Opens a separate copy of the Codex app with its own history, powered by MTPLX." = "يفتح نسخة منفصلة من تطبيق Codex بسجلّها الخاص، المدعومة بواسطة MTPLX.";
 "Optimizing setup for your hardware." = "جارٍ تحسين الإعداد ليتناسب مع عتادك.";
 "optional" = "اختياري";
 "Optional mirror, e.g. https://hf-mirror.com" = "خادم متطابق اختياري، مثل https://hf-mirror.com";
@@ -1591,7 +1594,7 @@
 "Use a different model from Hugging Face" = "استخدام نموذج مختلف من Hugging Face";
 "Use a local model folder" = "استخدام مجلد نموذج محلي";
 "Use Claude Code in the terminal, powered by MTPLX." = "استخدم Claude Code في Terminal، المدعوم بواسطة MTPLX.";
-"Use Codex, powered by MTPLX." = "استخدم Codex، المدعوم بواسطة MTPLX.";
+"Use Codex in the terminal, powered by MTPLX." = "استخدم Codex في Terminal، المدعوم بواسطة MTPLX.";
 "Use Folder" = "استخدام المجلد";
 "Use for Downloads" = "استخدامه للتنزيلات";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "استخدم Hermes Desktop، المدعوم بواسطة MTPLX — أدوات Terminal والملفات والويب والمتصفح والمراسلة.";

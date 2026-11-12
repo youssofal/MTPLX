@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ 失败，退出码 %@：%@";
 "%@ handoff from MTPLX." = "来自 MTPLX 的 %@ 交接。";
 "%@ hit" = "%@ 命中";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ 位于未连接的驱动器 %@ 上。请连接后重新启动，或选择其他模型。";
 "%@ is ready" = "%@ 已就绪";
 "%@ is ready." = "%@ 已就绪。";
 "%@ model ready from this folder." = "此文件夹中的 %@ 模型已就绪。";
@@ -1003,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "官方 MTPLX 配对包（目标 + 草稿）。请安装它而非重新构建。";
 "Offline" = "离线";
 "On" = "开启";
+"On the drive %@, which is not connected. Plug it in to use this model." = "位于未连接的驱动器 %@ 上。连接后即可使用此模型。";
 "On-device" = "本地运行";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "每行一个 — Hugging Face ID 或本地路径，可选 REF=served-id。提供 /v1/embeddings 服务。";
 "Open %@ on huggingface.co" = "在 huggingface.co 上打开 %@";
@@ -1030,6 +1032,7 @@
 "opened Hermes Desktop pinned to profile %@%@" = "已打开固定到配置文件 %@%@ 的 Hermes Desktop";
 "opened Hermes in Terminal" = "已在 Terminal 中打开 Hermes";
 "opened Pi in Terminal" = "已在 Terminal 中打开 Pi";
+"Opens a separate copy of the Codex app with its own history, powered by MTPLX." = "打开拥有独立历史记录的 Codex 应用副本，由 MTPLX 提供支持。";
 "Optimizing setup for your hardware." = "正在针对你的硬件优化设置。";
 "optional" = "可选";
 "Optional mirror, e.g. https://hf-mirror.com" = "可选镜像，例如 https://hf-mirror.com";
@@ -1591,7 +1594,7 @@
 "Use a different model from Hugging Face" = "使用来自 Hugging Face 的不同模型";
 "Use a local model folder" = "使用本地模型文件夹";
 "Use Claude Code in the terminal, powered by MTPLX." = "在终端中使用由 MTPLX 提供支持的 Claude Code。";
-"Use Codex, powered by MTPLX." = "使用由 MTPLX 提供支持的 Codex。";
+"Use Codex in the terminal, powered by MTPLX." = "在终端中使用由 MTPLX 提供支持的 Codex。";
 "Use Folder" = "使用文件夹";
 "Use for Downloads" = "用于下载";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "使用由 MTPLX 提供支持的 Hermes Desktop — 终端、文件、网页、浏览器和消息传递工具。";

@@ -2745,22 +2745,82 @@ def _open_hermes_later(command: str, *, delay_s: float = 1.0) -> None:
     timer.start()
 
 
+def _agent_client_desktop_app(args: Any) -> dict[str, Any] | None:
+    """The Codex app ``mtplx start codex`` opens as MTPLX's own copy, or None
+    for the Codex CLI in Terminal (``--cli``, Claude Code, no supported app)."""
+
+    if str(getattr(args, "launch_agent_client", "") or "") != "codex":
+        return None
+    if bool(getattr(args, "agent_client_cli", False)):
+        return None
+    from mtplx import agent_clients
+
+    app = agent_clients.find_codex_desktop_app()
+    return app if app and app.get("supported") else None
+
+
 def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
-    """Open Claude Code or Codex in Terminal on this server (mtplx start).
+    """Open Claude Code or Codex on this server (mtplx start).
 
     The plan comes from mtplx.agent_clients, the one the app's Start menu
     mirrors, built here because only the running server knows the window it
-    serves. Nothing in the user's own client configuration is edited.
+    serves. Nothing in the user's own client configuration is edited. Codex
+    opens as MTPLX's own copy of the Codex app when a supported one is
+    installed (the CLI in Terminal with ``--cli``), and that copy is closed
+    when this server exits, as the app's Stop does.
     """
 
     args = state.args
     client = str(getattr(args, "launch_agent_client", "") or "").strip()
     if not client:
         return
+    desktop_app = _agent_client_desktop_app(args)
+
+    def open_desktop(app: dict[str, Any]) -> bool:
+        import atexit
+
+        from mtplx import agent_clients
+
+        result = agent_clients.open_codex_desktop(
+            base_url=_startup_server_url(args),
+            model_id=str(args.model_id),
+            context_window=int(served_execution_window(state).get("tokens") or 0) or None,
+            api_key=getattr(args, "api_key", None),
+            app=app,
+        )
+        if not result.get("ok"):
+            _startup_line(
+                f"warning: could not open the Codex app: {result.get('error')}; "
+                "opening the Codex CLI in Terminal instead."
+            )
+            return False
+        pid = result.get("pid")
+        if pid:
+            atexit.register(agent_clients.end_codex_desktop_instance, int(pid), app)
+            _startup_line(
+                f"Codex opened as MTPLX's own copy of the Codex app (pid {pid}); "
+                "it closes when this server stops."
+            )
+        else:
+            _startup_line(
+                "Codex opened as MTPLX's own copy of the Codex app; its process did "
+                "not appear in time, so quit it yourself when you stop this server."
+            )
+        _startup_line(
+            f"  Its own history and settings live in {agent_clients.codex_desktop_root()} "
+            "(`mtplx clients` shows its size and how to remove it)."
+        )
+        return True
 
     def open_client() -> None:
         from mtplx import agent_clients
 
+        if desktop_app is not None:
+            try:
+                if open_desktop(desktop_app):
+                    return
+            except Exception as exc:  # the server keeps serving; fall back
+                _startup_line(f"warning: could not open the Codex app: {exc}")
         plan = agent_clients.build_plan(
             client,
             base_url=_startup_server_url(args),
@@ -44079,6 +44139,32 @@ def create_app(state: ServerState) -> FastAPI:
                 top_k_field="logprobs",
             )
 
+        def register_completions_flight(
+            cancel_event: _AttributedCancelEvent, *, stream: bool
+        ) -> None:
+            # Both lanes publish the request where the cancel route and the
+            # dashboard read it; each lane deregisters and sweeps in teardown.
+            state.dashboard.in_flight.register(
+                InFlightHandle(
+                    request_id=response_id,
+                    cancel_event=cancel_event,
+                    started_s=time.time(),
+                    session_id=None,
+                    model=model,
+                    prompt_preview=_dashboard_prompt_preview(
+                        request, state.runtime.tokenizer
+                    ),
+                    prompt_tokens=len(prompt_ids),
+                )
+            )
+            _flight(state).begin(
+                response_id,
+                session_id=None,
+                model=model,
+                prompt_tokens=len(prompt_ids),
+                stream=stream,
+            )
+
         ttft_clock.mark("prologue")
         if request.stream:
             # Real incremental streaming: tokens flow through a queue from the
@@ -44089,9 +44175,12 @@ def create_app(state: ServerState) -> FastAPI:
             async def event_stream():
                 queue = _LoopFedStreamQueue(asyncio.get_running_loop())
                 cancel_event = _AttributedCancelEvent()
+                register_completions_flight(cancel_event, stream=True)
                 decoder = _IncrementalTokenDecoder(state.runtime.tokenizer)
                 stop_monitor = _StopSequenceStreamMonitor(stop_sequences)
                 streamed_completion_tokens = 0
+                stream_started_s = time.perf_counter()
+                completion_client_disconnected = False
                 generated: dict[str, Any] | None = None
                 stop_hit = False
                 owner_stall_probe = _OwnerStallProbe(deadline_s=STREAM_STALL_DEADLINE_S)
@@ -44376,6 +44465,7 @@ def create_app(state: ServerState) -> FastAPI:
                             yield "data: [DONE]\n\n"
                             return
                 except asyncio.CancelledError:
+                    completion_client_disconnected = True
                     _cancel_stream_generation(
                         cancel_event, generation_future, origin="client_disconnect"
                     )
@@ -44384,15 +44474,43 @@ def create_app(state: ServerState) -> FastAPI:
                     # Client disconnect closes the async generator; yielding
                     # from the catch-all below would raise "async generator
                     # ignored GeneratorExit". Re-raise untouched (#F36).
+                    completion_client_disconnected = True
                     raise
                 except BaseException as exc:
                     yield error_chunk(exc)
                     yield "data: [DONE]\n\n"
                     return
                 finally:
+                    # Snapshot before teardown trips the event on every exit,
+                    # and record before deregistering: the dashboard, request
+                    # log and bus event are what prove the Stop reached us.
+                    cancelled = cancel_event.is_set() and generated is None
+                    cancel_reason = (
+                        "client_disconnected"
+                        if completion_client_disconnected
+                        else (
+                            getattr(cancel_event, "origin", None)
+                            or "stream_cancelled"
+                        )
+                    )
                     _cancel_stream_generation(
                         cancel_event, generation_future, origin="stream_teardown"
                     )
+                    if cancelled:
+                        state.dashboard.lifetime.record_cancellation()
+                        _record_stream_cancellation_metric(
+                            state,
+                            response_id=response_id,
+                            session_id=None,
+                            prompt_tokens=len(prompt_ids),
+                            streamed_completion_tokens=streamed_completion_tokens,
+                            stream_started_s=stream_started_s,
+                            reason=cancel_reason,
+                            request_observability=request_observability,
+                            client_disconnected=completion_client_disconnected,
+                        )
+                    state.dashboard.in_flight.deregister(response_id)
+                    _flight(state).sweep(response_id)
 
                 if generated is None:
                     yield error_chunk(RuntimeError("generation ended without a result"))
@@ -44437,13 +44555,32 @@ def create_app(state: ServerState) -> FastAPI:
         nonstream_stop_monitor: _StopSequenceStreamMonitor | None = None
         nonstream_stop_decoder: _IncrementalTokenDecoder | None = None
         nonstream_completion_tokens = 0
+        nonstream_client_disconnected = False
         if stop_sequences:
             nonstream_stop_monitor = _StopSequenceStreamMonitor(stop_sequences)
             nonstream_stop_decoder = _IncrementalTokenDecoder(state.runtime.tokenizer)
 
-        def nonstream_stop_on_tokens(new_tokens: list[int]) -> None:
+        def mark_nonstream_client_disconnected() -> None:
+            nonlocal nonstream_client_disconnected
+            nonstream_client_disconnected = True
+
+        def nonstream_on_tokens(new_tokens: list[int]) -> None:
+            # The serial lane's only in-decode cancellation point is this
+            # per-batch callback: raise before the next batch is produced,
+            # exactly as the chat non-stream lane does. Without it a cancel
+            # trip left the decoder running to max_tokens while the route
+            # already answered cancelled: true.
             nonlocal nonstream_completion_tokens
             nonstream_completion_tokens += len(new_tokens)
+            _flight(state).on_tokens(response_id, len(new_tokens), time.perf_counter())
+            _raise_if_stream_cancelled(
+                cancel_event,
+                (
+                    "client disconnected"
+                    if nonstream_client_disconnected
+                    else "request cancelled"
+                ),
+            )
             if nonstream_stop_monitor is None or nonstream_stop_decoder is None:
                 return
             delta = nonstream_stop_decoder.feed([int(token) for token in new_tokens])
@@ -44453,6 +44590,17 @@ def create_app(state: ServerState) -> FastAPI:
             if nonstream_stop_monitor.stopped:
                 raise _StopSequenceHit(nonstream_stop_monitor.matched_stop or "")
 
+        # Also watch the transport, so a client that gives up releases the lock.
+        cancel_event = _AttributedCancelEvent()
+        register_completions_flight(cancel_event, stream=False)
+        disconnect_monitor_task = asyncio.create_task(
+            _monitor_request_disconnect(
+                raw_request,
+                cancel_event,
+                on_disconnect=mark_nonstream_client_disconnected,
+            )
+        )
+        nonstream_started_s = time.perf_counter()
         try:
             generated = await asyncio.to_thread(
                 lambda: _run_generation_dispatched(
@@ -44472,12 +44620,12 @@ def create_app(state: ServerState) -> FastAPI:
                     depth=request_depth,
                     resolved_mtp_depth=effective_request_depth,
                     request_observability=request_observability,
-                    token_callback=(
-                        nonstream_stop_on_tokens
-                        if nonstream_stop_monitor is not None
-                        else None
-                    ),
+                    token_callback=nonstream_on_tokens,
                     first_token_logprobs_top_k=requested_logprobs,
+                    cancel_event=cancel_event,
+                    # Pre-change equivalence: the callback (and so the
+                    # engine's response_is_streaming) existed only with stop.
+                    streaming_response=nonstream_stop_monitor is not None,
                 )
             )
         except _StopSequenceHit:
@@ -44498,6 +44646,44 @@ def create_app(state: ServerState) -> FastAPI:
                     "stop_sequence_matched": (nonstream_stop_monitor.matched_stop),
                 },
             )
+        except _StreamCancelled as exc:
+            # Cancelled via POST /v1/mtplx/cancel or a client disconnect:
+            # answer like the chat non-stream lane instead of a 500. (A stop
+            # hit is a subclass and is handled above as a normal completion.)
+            # The cancel receipt is what the dashboard's cancelled count and
+            # the request log read, so the completions lane records it too.
+            cancel_reason = (
+                "client_disconnected"
+                if nonstream_client_disconnected
+                else (getattr(cancel_event, "origin", None) or "request_cancelled")
+            )
+            state.dashboard.lifetime.record_cancellation()
+            _record_stream_cancellation_metric(
+                state,
+                response_id=response_id,
+                session_id=None,
+                prompt_tokens=len(prompt_ids),
+                streamed_completion_tokens=nonstream_completion_tokens,
+                stream_started_s=nonstream_started_s,
+                reason=cancel_reason,
+                request_observability=request_observability,
+                client_disconnected=nonstream_client_disconnected,
+            )
+            return JSONResponse(
+                status_code=499,
+                content=_openai_error_content(
+                    str(exc),
+                    status_code=499,
+                    code="request_cancelled",
+                    error_type="request_cancelled",
+                ),
+            )
+        finally:
+            disconnect_monitor_task.cancel()
+            with suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(disconnect_monitor_task, timeout=0.25)
+            state.dashboard.in_flight.deregister(response_id)
+            _flight(state).sweep(response_id)
         finish_reason = str(generated.get("finish_reason") or "stop")
         if stop_sequences and not generated.get("stats", {}).get("stop_sequence_hit"):
             # Post-trim safety net for matches the incremental monitor cannot
@@ -45825,12 +46011,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--launch-agent-client",
         choices=["claude-code", "codex"],
         default=None,
-        help="Open Claude Code or Codex in Terminal on this server once it is ready.",
+        help="Open Claude Code (Terminal) or Codex (the Codex app as MTPLX's own copy, else Terminal) on this server once it is ready.",
     )
     parser.add_argument(
         "--agent-client-workspace",
         default="",
         help="Folder the client opens in (default: the server's working folder).",
+    )
+    parser.add_argument(
+        "--agent-client-cli",
+        action="store_true",
+        help=(
+            "Codex: open the Codex CLI in Terminal even when the Codex app is "
+            "installed (by default the app opens as MTPLX's own copy)."
+        ),
     )
     args = parser.parse_args(raw_args)
     args._raw_args = list(raw_args)
@@ -46044,9 +46238,12 @@ def main(argv: list[str] | None = None) -> None:
                 "warning: --launch-hermes was set but no Hermes command was provided."
             )
     if getattr(args, "launch_agent_client", None):
-        _startup_line("Opening " + (
-            "Claude Code" if args.launch_agent_client == "claude-code" else "Codex"
-        ) + " in Terminal...")
+        if _agent_client_desktop_app(args) is not None:
+            _startup_line("Opening Codex as MTPLX's own copy of the Codex app...")
+        else:
+            _startup_line("Opening " + (
+                "Claude Code" if args.launch_agent_client == "claude-code" else "Codex"
+            ) + " in Terminal...")
         _open_agent_client_later(state)
     # Main-thread insurance for the mlx 0.32.1 TLS-destructor teardown
     # crash (#303): the owner thread parks (model_scheduler), and the main

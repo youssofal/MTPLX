@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ завершился с кодом ошибки %@: %@";
 "%@ handoff from MTPLX." = "Передача в %@ из MTPLX.";
 "%@ hit" = "попадания: %@";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ находится на диске %@, который не подключён. Подключите его и запустите снова или выберите другую модель.";
 "%@ is ready" = "Модель %@ готова";
 "%@ is ready." = "Модель %@ готова.";
 "%@ model ready from this folder." = "Модель %@ из этой папки готова.";
@@ -1003,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Официальный спаренный бандл MTPLX (целевая + черновая). Установите его вместо повторной сборки.";
 "Offline" = "Не в сети";
 "On" = "Вкл.";
+"On the drive %@, which is not connected. Plug it in to use this model." = "На диске %@, который не подключён. Подключите его, чтобы использовать эту модель.";
 "On-device" = "На устройстве";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "По одному на строку — идентификатор Hugging Face или локальный путь, опционально REF=served-id. Обслуживает /v1/embeddings.";
 "Open %@ on huggingface.co" = "Открыть %@ на huggingface.co";
@@ -1030,6 +1032,7 @@
 "opened Hermes Desktop pinned to profile %@%@" = "открыт Hermes Desktop, закреплённый за профилем %@%@";
 "opened Hermes in Terminal" = "открыт Hermes в Terminal";
 "opened Pi in Terminal" = "открыт Pi в Terminal";
+"Opens a separate copy of the Codex app with its own history, powered by MTPLX." = "Открывает отдельную копию приложения Codex со своей историей, на базе MTPLX.";
 "Optimizing setup for your hardware." = "Оптимизация конфигурации под ваше оборудование.";
 "optional" = "необязательно";
 "Optional mirror, e.g. https://hf-mirror.com" = "Необязательное зеркало, например https://hf-mirror.com";
@@ -1591,7 +1594,7 @@
 "Use a different model from Hugging Face" = "Использовать другую модель с Hugging Face";
 "Use a local model folder" = "Использовать локальную папку с моделью";
 "Use Claude Code in the terminal, powered by MTPLX." = "Используйте Claude Code в терминале на базе MTPLX.";
-"Use Codex, powered by MTPLX." = "Используйте Codex на базе MTPLX.";
+"Use Codex in the terminal, powered by MTPLX." = "Используйте Codex в терминале на базе MTPLX.";
 "Use Folder" = "Использовать папку";
 "Use for Downloads" = "Использовать для загрузок";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Используйте Hermes Desktop на базе MTPLX — инструменты для терминала, файлов, веба, браузера и сообщений.";

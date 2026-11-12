@@ -51,6 +51,7 @@
 "%@ failed with exit code %@: %@" = "%@ başarısız oldu, çıkış kodu %@: %@";
 "%@ handoff from MTPLX." = "MTPLX'ten %@ devri.";
 "%@ hit" = "%@ isabet";
+"%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@, bağlı olmayan %@ sürücüsünde. Sürücüyü takıp yeniden başlatın veya başka bir model seçin.";
 "%@ is ready" = "%@ hazır";
 "%@ is ready." = "%@ hazır.";
 "%@ model ready from this folder." = "%@ modeli bu klasörden hazır.";
@@ -1003,6 +1004,7 @@
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Resmi MTPLX ikili paketi (hedef + taslak). Yeniden derlemek yerine bunu kurun.";
 "Offline" = "Çevrimdışı";
 "On" = "Açık";
+"On the drive %@, which is not connected. Plug it in to use this model." = "Bağlı olmayan %@ sürücüsünde. Bu modeli kullanmak için sürücüyü takın.";
 "On-device" = "Cihazda";
 "One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings." = "Her satıra bir tane: Hugging Face kimliği ya da yerel yol, isteğe bağlı olarak REF=served-id. /v1/embeddings uç noktasını sunar.";
 "Open %@ on huggingface.co" = "%@ modelini huggingface.co üzerinde aç";
@@ -1030,6 +1032,7 @@
 "opened Hermes Desktop pinned to profile %@%@" = "Hermes Desktop %@%@ profiline sabitlenmiş olarak açıldı";
 "opened Hermes in Terminal" = "Hermes Terminal'de açıldı";
 "opened Pi in Terminal" = "Pi Terminal'de açıldı";
+"Opens a separate copy of the Codex app with its own history, powered by MTPLX." = "Codex uygulamasının kendi geçmişi olan ayrı bir kopyasını açar, MTPLX destekli.";
 "Optimizing setup for your hardware." = "Kurulum donanımınıza göre en iyi duruma getiriliyor.";
 "optional" = "isteğe bağlı";
 "Optional mirror, e.g. https://hf-mirror.com" = "İsteğe bağlı yansı, örn. https://hf-mirror.com";
@@ -1591,7 +1594,7 @@
 "Use a different model from Hugging Face" = "Hugging Face'ten farklı bir model kullan";
 "Use a local model folder" = "Yerel bir model klasörü kullan";
 "Use Claude Code in the terminal, powered by MTPLX." = "MTPLX destekli Claude Code'u terminalde kullanın.";
-"Use Codex, powered by MTPLX." = "MTPLX destekli Codex'i kullanın.";
+"Use Codex in the terminal, powered by MTPLX." = "MTPLX destekli Codex'i terminalde kullanın.";
 "Use Folder" = "Klasörü kullan";
 "Use for Downloads" = "İndirmeler için kullan";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX destekli Hermes Desktop'ı kullanın: terminal, dosya, web, tarayıcı ve mesajlaşma araçları.";
