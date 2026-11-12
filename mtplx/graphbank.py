@@ -3773,7 +3773,9 @@ class CompiledVerifyBank:
                 native_site = None  # the switch is off: nothing more is computed
             else:
                 native_key, quiet = self._native_geometry(dispatch, width, committed_count)
-                if not native_site.plan(native_key, quiet=quiet):
+                if not native_site.plan(
+                    native_key, quiet=quiet, family=self._native_family(native_key)
+                ):
                     native_site = None
         if native_site is None and boundary in ("both", "pre"):
             # A pending evaluation holds every array it is handed until it
@@ -3997,6 +3999,14 @@ class CompiledVerifyBank:
         # The start of an answer: its first text is not out yet, and a short
         # answer must never pay for a recording.
         return geometry, quiet_start(committed_count)
+
+    @staticmethod
+    def _native_family(geometry):
+        """``_native_geometry``'s geometry without the bank's capacity: the
+        same step at every capacity a growing session passes through, which
+        the site's ``plan`` takes as one family."""
+
+        return (geometry[0], *geometry[2:])
 
     def _native_begin(
         self, site, geometry, quiet: bool, dispatch, input_ids, compiled_aux, state_in,
@@ -4425,7 +4435,9 @@ class CompiledVerifyBank:
         if engine_runtime.mode() == "0" or site._resolve_engine() is None:
             return "engine_off"
         geometry, quiet = self._native_geometry(self._fixed_m4_dispatch, width, committed_count)
-        if site.plan(geometry, quiet=quiet, count_decline=False):
+        if site.plan(
+            geometry, quiet=quiet, count_decline=False, family=self._native_family(geometry)
+        ):
             return None
         return f"engine_{site.last_decline or 'declined'}"
 
