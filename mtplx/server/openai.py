@@ -14567,10 +14567,11 @@ def _splice_committed_token_ids(
     never matched. Returns the ids and a receipt.
     """
 
+    from mtplx.token_prefix import common_run_len
     from mtplx.vision.splice import is_image_key
 
-    prompt = [int(token) for token in prompt_ids]
-    stream = [int(token) for token in committed]
+    prompt = list(map(int, prompt_ids))
+    stream = list(map(int, committed))
     receipt: dict[str, Any] = {"spans": 0, "tokens_in": 0, "tokens_out": 0}
     if not prompt or not stream:
         return prompt, receipt
@@ -14597,9 +14598,13 @@ def _splice_committed_token_ids(
     spans = 0
     while p < len(prompt) and c < len(stream):
         if prompt[p] == stream[c]:
-            out.append(prompt[p])
-            p += 1
-            c += 1
+            # The whole equal run at once (C-speed slices): a token at a time
+            # this walk cost 10 ms on a 150K-token prompt, and a request runs
+            # it more than once.
+            run = common_run_len(prompt, p, stream, c)
+            out += prompt[p : p + run]
+            p += run
+            c += run
             continue
         if spans >= max_spans:
             break
