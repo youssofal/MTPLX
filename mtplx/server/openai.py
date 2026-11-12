@@ -1063,8 +1063,8 @@ def _server_runtime_env_overrides(
             # below, and a pack contract value is carried unchanged. The
             # two gates that are consumed at model LOAD and refuse a
             # mismatched pack loudly (the stage-3 combine tail pins every
-            # MoE layer's group sizes, FR-Spec prunes the native Q8/g64
-            # lm_head) are pack-checked from config.json here, so a catalog
+            # MoE layer's group sizes, FR-Spec prunes the native lm_head of a
+            # supported layout) are pack-checked from config.json here, so a
             # pack outside their contract boots on the rest of the lane
             # instead of dying at load.
             lane_defaults = [
@@ -1163,7 +1163,7 @@ def _server_runtime_env_overrides(
             # rows-gather engage floor and under MTPLX_QSA_GATHER=0.
             if os.environ.get("MTPLX_QSA_GATHER_MAX_ROWS") is None:
                 overrides.setdefault("MTPLX_QSA_GATHER_MAX_ROWS", "32")
-            if mtp_head_loads and _served_model_lm_head_is_q8_g64(args):
+            if mtp_head_loads and _served_model_lm_head_serves_frspec(args):
                 if os.environ.get("MTPLX_FRSPEC_DRAFT") is None:
                     overrides.setdefault("MTPLX_FRSPEC_DRAFT", "1")
                 if (
@@ -1464,26 +1464,26 @@ def _served_module_quantization(
     return bits, group_size, str(entry.get("mode") or "affine")
 
 
-def _served_model_lm_head_is_q8_g64(args: argparse.Namespace) -> bool:
+def _served_model_lm_head_serves_frspec(args: argparse.Namespace) -> bool:
     """FR-Spec pack predicate.
 
-    The builtin ranked table prunes the native Q8/g64 affine lm_head
-    (frspec_draft.install_frspec_draft_head) and any other head layout
-    fails the model LOAD (draft_lm_head raises), so the default only stamps
-    the lever on packs carrying that head. Catalog receipt 2026-09-02:
-    Optimized-Speed ships lm_head Q8/g64, Bare-Speed ships Q4/g64.
+    The builtin ranked table prunes the native lm_head
+    (frspec_draft.install_frspec_draft_head), and a head layout outside
+    ``frspec_draft.NATIVE_HEAD_LAYOUTS`` fails the model LOAD (draft_lm_head
+    raises), so the default stamps the lever only on packs carrying one of
+    those heads. Catalog receipt 2026-09-02: Optimized-Speed ships lm_head
+    Q8/g64, Bare-Speed ships Q4/g64; both are in the set.
     """
+    from mtplx.frspec_draft import native_head_layout_supported
+
     config = _served_model_config(args)
     if config is None:
         return False
     text = config.get("text_config")
     if isinstance(text, Mapping) and text.get("tie_word_embeddings"):
         return False
-    return _served_module_quantization(config, "language_model.lm_head") == (
-        8,
-        64,
-        "affine",
-    )
+    layout = _served_module_quantization(config, "language_model.lm_head")
+    return layout is not None and native_head_layout_supported(*layout)
 
 
 # Per-module quantization the M=4 stage-3 combine tail pins for every MoE

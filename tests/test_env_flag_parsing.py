@@ -471,40 +471,51 @@ def test_flash_next_speed_lane_is_default_on_and_pack_gated(
     assert overrides["MTPLX_NGRAM_PREWARM"] == "auto"
     assert normalize_runtime_env_overrides(overrides) == overrides
 
-    # Bare-Speed shape (lm_head Q4/g64 over a flat Q4/g64 MoE): the two
-    # load-time gates that would refuse the pack stay off, the rest stays on.
+    # Bare-Speed shape (lm_head Q4/g64 over a flat Q4/g64 MoE): the FR-Spec
+    # head is built from its 4-bit head as well, with the two draft readers
+    # that follow it; the stage-3 gate still checks the MoE layout.
     bare = _flash_next_fixed_m4_config()
     bare["quantization"] = _flash_next_quantization(lm_head_bits=4, stage3=False)
     write(bare)
     overrides = _server_runtime_env_overrides(args, {})
     assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
     assert overrides["MTPLX_QSA_M4_FUSED_KV_GATHER"] == "1"
+    assert overrides["MTPLX_FRSPEC_DRAFT"] == "1"
+    assert overrides["MTPLX_FRSPEC_VOCAB"] == "builtin:qwen38-code-64k"
+    assert overrides["MTPLX_QWEN4_DRAFT_K20_PRESCATTER"] == "1"
+    assert overrides["MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN"] == "1"
     assert "MTPLX_QWEN4_M4_STAGE3" not in overrides
-    assert "MTPLX_FRSPEC_DRAFT" not in overrides
-    assert "MTPLX_FRSPEC_VOCAB" not in overrides
-    # No stage 3: none of its children; no FR-Spec head: no pre-scatter read.
-    # The glue rides the fixed-M4 verifier, which this shape still runs.
+    # No stage 3: none of its children.  The glue rides the fixed-M4
+    # verifier, which this shape still runs.
     for key in (
         "MTPLX_QWEN4_M4_ROUTED_DOWN_REDUCE",
         "MTPLX_QWEN4_M4_ROUTED_DOWN_RESIDUAL_TAIL",
         "MTPLX_QWEN4_M4_ROUTED_GLU",
         "MTPLX_QWEN4_ROUTE_KERNEL",
-        "MTPLX_QWEN4_DRAFT_K20_PRESCATTER",
     ):
         assert key not in overrides, key
     assert overrides["MTPLX_QWEN4_VERIFY_GLUE"] == "1"
+    # A head layout the pruned head was not tested on keeps the full head.
+    other_head = _flash_next_fixed_m4_config()
+    other_head["quantization"] = _flash_next_quantization(lm_head_bits=4, stage3=False)
+    other_head["quantization"]["language_model.lm_head"] = {"bits": 6, "group_size": 64, "mode": "affine"}
+    write(other_head)
+    overrides = _server_runtime_env_overrides(args, {})
+    assert "MTPLX_FRSPEC_DRAFT" not in overrides
+    assert "MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN" not in overrides
     # The exact block-verify lane is opt-in (2026-09-16 A/B: 3.5% fewer
     # accepted draft tokens per round than the standard verify on a long
     # xhigh reasoning turn); never stamped, honoured when exported.
     assert "MTPLX_QWEN4_BLOCK_VERIFY" not in overrides
     # A pack with no per-module entries resolves every module to the
-    # pack-wide values, which can never satisfy the stage-3 contract.
+    # pack-wide values, which can never satisfy the stage-3 contract (its
+    # router would be 4-bit); its Q4/g64 head still carries FR-Spec.
     flat = _flash_next_fixed_m4_config()
     flat["quantization"] = {"bits": 4, "group_size": 64, "mode": "affine"}
     write(flat)
     overrides = _server_runtime_env_overrides(args, {})
     assert "MTPLX_QWEN4_M4_STAGE3" not in overrides
-    assert "MTPLX_FRSPEC_DRAFT" not in overrides
+    assert overrides["MTPLX_FRSPEC_DRAFT"] == "1"
     write(optimized)
 
     # An explicit =0 export wins for every lane key and drops its companions.
