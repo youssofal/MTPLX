@@ -9,11 +9,14 @@ pack runs.
 
 This module builds the real geometry without the real weights:
 
-* every tensor has the shape, dtype and packing the Optimized Speed recipe
-  gives it (``Model.quant_predicate``: 4-bit group 32 body; 8-bit group 64
-  embeddings, head, GDN output projection, router, shared expert and indexer
-  projection; bfloat16 hyper-connection mixes and n-gram projections), filled
-  with seeded random values in a sane range;
+* every tensor has the shape, dtype and packing a shipped pack gives it,
+  filled with seeded random values in a sane range.  Two recipes
+  (``RECIPES``): Optimized Speed (``Model.quant_predicate``: 4-bit group 32
+  body; 8-bit group 64 embeddings, head, GDN output projection, router,
+  shared expert and indexer projection) and Bare Speed (4-bit group 64 body,
+  head and embeddings; 8-bit group 64 router and indexer projection only;
+  its draft head keeps 4-bit group 32 experts, as the pack's sidecar does).
+  Both keep the hyper-connection mixes and n-gram projections in bfloat16;
 * the 48 layers alias the arrays of four (two GDN layers, the GDN layer with
   the n-gram layer, one attention layer), all MoE blocks alias one set of 512
   experts, and the embedding and the head alias one table, so the process
@@ -63,6 +66,91 @@ SERVE_ARGV = [
     "--draft-top-k", "20", "--temperature", "1.0", "--top-p", "0.95", "--top-k", "20",
     "--reasoning-parser", "qwen3", "--reasoning-effort", "xhigh",
 ]
+
+#: The packs whose packing the synthetic model can carry, by catalog name.
+OPTIMIZED_SPEED = "optimized-speed"
+BARE_SPEED = "bare-speed"
+RECIPES = (OPTIMIZED_SPEED, BARE_SPEED)
+
+#: Modules every recipe keeps in bfloat16 (``Model.quant_predicate``'s list).
+_KEEP_BF16 = (
+    "input_mix_weight_down",
+    "input_mix_weight_up",
+    "block_inject_weight",
+    "ple.key_proj",
+    "ple.value_proj",
+    "ngram_embedding",
+)
+#: Bare Speed's only 8-bit trunk modules (its config.json: ``eight_bit``).
+_BARE_EIGHT = ("mlp.gate", "indexer.index_qk_proj")
+
+
+def _check_recipe(recipe: str) -> str:
+    if recipe not in RECIPES:
+        raise ValueError(f"unknown recipe {recipe!r}; one of {RECIPES}")
+    return recipe
+
+
+def base_group_size(recipe: str) -> int:
+    """The pack-wide group size of the 4-bit body."""
+
+    return 64 if _check_recipe(recipe) == BARE_SPEED else 32
+
+
+def trunk_rule(recipe: str, model):
+    """``(path, module) -> False | True | {bits, group_size}`` for the recipe's trunk."""
+
+    if _check_recipe(recipe) == OPTIMIZED_SPEED:
+        return model.quant_predicate
+
+    def predicate(path: str, module):
+        if not hasattr(module, "to_quantized"):
+            return False
+        if any(path.endswith(s) or s in path for s in _KEEP_BF16):
+            return False
+        if any(path.endswith(s) for s in _BARE_EIGHT):
+            return {"bits": 8, "group_size": 64}
+        return True
+
+    return predicate
+
+
+def draft_head_rule(recipe: str, weight_key: str):
+    """``(bits, group)`` of a draft-head weight (``mtp.``-less key), or None for bfloat16.
+
+    Optimized Speed is the forge's rule.  Bare Speed's sidecar (read from the
+    pack's safetensors header): experts 4-bit group 32, router and indexer
+    projection 8-bit group 64, shared expert, its gate and the attention
+    projections 4-bit group 64.
+    """
+
+    from mtplx.commands.forge_qwen4_exp import QSA_PROJ_SUFFIXES, mtp_module_rule
+
+    if _check_recipe(recipe) == OPTIMIZED_SPEED:
+        return mtp_module_rule(weight_key, mtp_bits=4, mtp_group=32, qsa_8bit=False)
+    if "switch_mlp." in weight_key:
+        return (4, 32)
+    if any(weight_key.endswith(s + ".weight") for s in _BARE_EIGHT):
+        return (8, 64)
+    shared = ("shared_expert_gate", "shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert.down_proj")
+    if any(weight_key.endswith(s + ".weight") for s in (*shared, *QSA_PROJ_SUFFIXES)):
+        return (4, 64)
+    return None
+
+
+def serve_argv(recipe: str) -> list[str]:
+    """``SERVE_ARGV`` with the recipe's catalog id."""
+
+    argv = list(SERVE_ARGV)
+    argv[argv.index("--model-id") + 1] = f"mtplx-flash-next-{_check_recipe(recipe)}"
+    return argv
+
+
+def runtime_json(recipe: str) -> dict[str, Any]:
+    out = json.loads(json.dumps(RUNTIME_JSON))
+    out["public_model_id"] = f"mtplx-flash-next-{_check_recipe(recipe)}"
+    return out
+
 
 RUNTIME_JSON = {
     "arch_id": "qwen4-next",
@@ -220,7 +308,9 @@ def _module_weights(source: _Source, module, path: str, rule, shared: dict[str, 
     return out
 
 
-def synth_trunk_weights(model, *, seed: int, shared: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def synth_trunk_weights(
+    model, *, seed: int, shared: dict[str, Any], recipe: str = OPTIMIZED_SPEED
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Weights for every trunk parameter, and the pack's quantization map."""
 
     import mlx.core as mx
@@ -229,9 +319,10 @@ def synth_trunk_weights(model, *, seed: int, shared: dict[str, Any]) -> tuple[di
     source = _Source(seed)
     args = model.language_model.args
     layer_types = list(args.layer_types)
-    predicate = model.quant_predicate
+    predicate = trunk_rule(recipe, model)
+    base_group = base_group_size(recipe)
     modules = dict(model.named_modules())
-    quantization: dict[str, Any] = {"group_size": 32, "bits": 4, "mode": "affine"}
+    quantization: dict[str, Any] = {"group_size": base_group, "bits": 4, "mode": "affine"}
     weights: dict[str, Any] = {}
     unique: dict[str, dict[str, Any]] = {}  # tensors of the unique layers, by path below the layer
 
@@ -242,7 +333,7 @@ def synth_trunk_weights(model, *, seed: int, shared: dict[str, Any]) -> tuple[di
         if isinstance(decision, dict):
             quantization[path] = {"bits": int(decision["bits"]), "group_size": int(decision["group_size"])}
             return decision
-        return {"bits": 4, "group_size": 32}
+        return {"bits": 4, "group_size": base_group}
 
     layer_prefix = "language_model.model.layers."
 
@@ -318,7 +409,14 @@ def _alias_after_sanitize(weights: dict[str, Any], layer_types: list[str]) -> No
             weights[key] = weights[source]
 
 
-def build_model(config: dict[str, Any], *, seed: int = 7, workdir: Path | None = None, shared: dict | None = None):
+def build_model(
+    config: dict[str, Any],
+    *,
+    seed: int = 7,
+    workdir: Path | None = None,
+    shared: dict | None = None,
+    recipe: str = OPTIMIZED_SPEED,
+):
     """The trunk, loaded the way ``mlx_lm.utils.load_model`` loads a pack."""
 
     import mlx.core as mx
@@ -332,7 +430,7 @@ def build_model(config: dict[str, Any], *, seed: int = 7, workdir: Path | None =
     # so two processes build the same model bit for bit.
     mx.random.seed(seed)
     model = Model(ModelArgs.from_dict(config))
-    weights, quantization = synth_trunk_weights(model, seed=seed, shared=shared)
+    weights, quantization = synth_trunk_weights(model, seed=seed, shared=shared, recipe=recipe)
     weights = model.sanitize(weights)
     _alias_after_sanitize(weights, list(model.language_model.args.layer_types))
 
@@ -343,7 +441,7 @@ def build_model(config: dict[str, Any], *, seed: int = 7, workdir: Path | None =
             return False
         return f"{path}.scales" in weights
 
-    nn.quantize(model, group_size=32, bits=4, mode="affine", class_predicate=predicate)
+    nn.quantize(model, group_size=base_group_size(recipe), bits=4, mode="affine", class_predicate=predicate)
     model.load_weights(list(weights.items()), strict=True)
     model.eval()
     mx.eval(model.parameters())
@@ -352,6 +450,7 @@ def build_model(config: dict[str, Any], *, seed: int = 7, workdir: Path | None =
         model.post_weight_load(Path(workdir))
     object.__setattr__(model, "_mtplx_synth_shared", shared)
     object.__setattr__(model, "_mtplx_synth_quantization", quantization)
+    object.__setattr__(model, "_mtplx_synth_recipe", recipe)
     return model
 
 
@@ -372,20 +471,22 @@ def write_ngram_sidecar(model, folder: Path, *, seed: int) -> Path:
     return path
 
 
-def attach_synthetic_mtp(model, *, seed: int = 11) -> bool:
-    """The draft head with the recipe the pack's sidecar carries.
+def attach_synthetic_mtp(model, *, seed: int = 11, recipe: str | None = None) -> bool:
+    """The draft head with the recipe the pack's sidecar carries (``draft_head_rule``).
 
-    4-bit group 32 experts and attention projections, 8-bit group 64 router,
-    shared expert and indexer projection, bfloat16 elsewhere.  Its experts
-    alias the trunk's, so the head adds its own attention layer only.
+    Optimized Speed: 4-bit group 32 experts and attention projections, 8-bit
+    group 64 router, shared expert and indexer projection, bfloat16 elsewhere;
+    its experts alias the trunk's, so the head adds its own attention layer
+    only.  Bare Speed's head keeps 4-bit group 32 experts beside a group 64
+    trunk, so it holds its own set of experts.
     """
 
     import mlx.core as mx
     import mlx.nn as nn
 
-    from mtplx.commands.forge_qwen4_exp import mtp_module_rule
     from mtplx.models.qwen4_exp import Qwen4ExpMTP
 
+    recipe = recipe or getattr(model, "_mtplx_synth_recipe", OPTIMIZED_SPEED)
     args = model.language_model.args
     shared = getattr(model, "_mtplx_synth_shared", {})
     mx.random.seed(seed)  # the head's own initial values, as in build_model
@@ -398,7 +499,7 @@ def attach_synthetic_mtp(model, *, seed: int = 11) -> bool:
             continue
         rule = None
         if hasattr(module, "to_quantized"):
-            decided = mtp_module_rule(path + ".weight", mtp_bits=4, mtp_group=32, qsa_8bit=False)
+            decided = draft_head_rule(recipe, path + ".weight")
             if decided is not None:
                 rule = {"bits": int(decided[0]), "group_size": int(decided[1])}
                 rules[path] = rule
@@ -437,19 +538,21 @@ class _Tokenizer:
         return [int(part) for part in str(text).split() if part.isdigit()]
 
 
-def lane_environment(pack: Path) -> dict[str, str]:
+def lane_environment(pack: Path, *, recipe: str = OPTIMIZED_SPEED) -> dict[str, str]:
     """What the server stamps into the environment for this pack, by its own code."""
 
     from mtplx.backends.registry import load_runtime_contract
     from mtplx.server import openai as server
 
-    args = server.parse_args(["--model", str(pack), "--host", "127.0.0.1", "--port", "18499", *SERVE_ARGV])
+    args = server.parse_args(["--model", str(pack), "--host", "127.0.0.1", "--port", "18499", *serve_argv(recipe)])
     contract, _error = load_runtime_contract(pack)
     model_overrides = dict(contract.runtime_env_overrides or {}) if contract is not None else {}
     return dict(server._server_runtime_env_overrides(args, model_overrides))
 
 
-def write_pack_stub(folder: Path, *, layers: int = 48, vocab: int = 248_320) -> dict[str, Any]:
+def write_pack_stub(
+    folder: Path, *, layers: int = 48, vocab: int = 248_320, recipe: str = OPTIMIZED_SPEED
+) -> dict[str, Any]:
     """The pack's small files: the config the product's predicates read."""
 
     from mtplx.models.qwen4_exp import Model, ModelArgs
@@ -459,8 +562,8 @@ def write_pack_stub(folder: Path, *, layers: int = 48, vocab: int = 248_320) -> 
     # The quantization map is the recipe applied to the module tree; no tensor
     # is evaluated to compute it.
     skeleton = Model(ModelArgs.from_dict({"model_type": "qwen4_exp", "text_config": text_config(layers=layers, vocab=vocab)}))
-    quantization: dict[str, Any] = {"group_size": 32, "bits": 4, "mode": "affine"}
-    predicate = skeleton.quant_predicate
+    quantization: dict[str, Any] = {"group_size": base_group_size(recipe), "bits": 4, "mode": "affine"}
+    predicate = trunk_rule(recipe, skeleton)
     for path, module in skeleton.named_modules():
         if hasattr(module, "to_quantized"):
             decision = predicate(path, module)
@@ -468,7 +571,7 @@ def write_pack_stub(folder: Path, *, layers: int = 48, vocab: int = 248_320) -> 
                 quantization[path] = {"bits": int(decision["bits"]), "group_size": int(decision["group_size"])}
     config = pack_config(real, quantization)
     (folder / "config.json").write_text(json.dumps(config, indent=1))
-    (folder / "mtplx_runtime.json").write_text(json.dumps(RUNTIME_JSON, indent=1))
+    (folder / "mtplx_runtime.json").write_text(json.dumps(runtime_json(recipe), indent=1))
     return config
 
 
@@ -501,20 +604,22 @@ def load_runtime(
     mtp: bool = True,
     env: dict[str, str] | None = None,
     draft_head: bool = True,
+    recipe: str = OPTIMIZED_SPEED,
 ):
     """``mtplx.runtime.load`` on the synthetic model, as the server loads the pack.
 
     ``env`` is applied after the server's own stamps (use it to flip a switch
-    under test).  Returns ``(runtime, report)``.
+    under test).  ``recipe`` picks the pack whose packing it carries
+    (``RECIPES``).  Returns ``(runtime, report)``.
     """
 
     _install_arrays_cache_fix()
     workdir = Path(workdir) if workdir is not None else Path(tempfile.mkdtemp(prefix="mtplx-synth-"))
-    config = write_pack_stub(workdir, layers=layers, vocab=vocab)
+    config = write_pack_stub(workdir, layers=layers, vocab=vocab, recipe=recipe)
 
     from mtplx.profiles import apply_profile_env
 
-    stamps = lane_environment(workdir)
+    stamps = lane_environment(workdir, recipe=recipe)
     apply_profile_env("turbo", runtime_env_overrides=stamps)
     os.environ.setdefault("MTPLX_SSD_SESSION_CACHE", "off")
     for key, value in (env or {}).items():
@@ -528,10 +633,10 @@ def load_runtime(
     def load_base(path: Path, loaded_config: dict[str, Any]):
         local = dict(loaded_config)
         local["text_config"] = dict(local["text_config"], ngram_vocab_size_base=1024)
-        model = build_model(local, seed=seed, workdir=Path(path), shared=shared)
+        model = build_model(local, seed=seed, workdir=Path(path), shared=shared, recipe=recipe)
         # The sidecar read is the only part of attach_mtp replaced: the head is
         # built, quantized and published the same way.
-        model.attach_mtp = lambda _path: attach_synthetic_mtp(model, seed=seed + 4)
+        model.attach_mtp = lambda _path: attach_synthetic_mtp(model, seed=seed + 4, recipe=recipe)
         return model, _Tokenizer()
 
     original = runtime_module._load_base_model
@@ -545,7 +650,7 @@ def load_runtime(
     finally:
         runtime_module._load_base_model = original
 
-    report = {"stamps": stamps, "workdir": str(workdir), "config": config}
+    report = {"stamps": stamps, "workdir": str(workdir), "config": config, "recipe": recipe}
     if mtp and draft_head and getattr(rt, "mtp_enabled", False):
         from mtplx.draft_lm_head import _install_draft_lm_head
 
@@ -645,6 +750,7 @@ def census_round(
     vocab: int = 248_320,
     prompt_tokens: int = 48,
     seed: int = 7,
+    recipe: str = OPTIMIZED_SPEED,
 ):
     """A census of steady rounds on the synthetic model, marked by phase."""
 
@@ -653,9 +759,9 @@ def census_round(
     import mtplx.graphbank as graphbank
     from mtplx.engine.tools import census
 
-    rt, report = load_runtime(layers=layers, vocab=vocab, seed=seed)
+    rt, report = load_runtime(layers=layers, vocab=vocab, seed=seed, recipe=recipe)
     notes = [
-        f"synthetic Flash-Next: {layers} layers aliasing 4, 512 experts aliasing one set, vocab {vocab:,}",
+        f"synthetic Flash-Next ({recipe} packing): {layers} layers aliasing 4, 512 experts aliasing one set, vocab {vocab:,}",
         "lane stamps: " + ", ".join(f"{k}={v}" for k, v in sorted(report["stamps"].items())),
     ]
     # Warm every kernel and trace outside the tape.
@@ -749,6 +855,7 @@ def fingerprint(
     seed: int = 7,
     prompt_tokens: int = 48,
     image: bool = False,
+    recipe: str = OPTIMIZED_SPEED,
 ) -> dict[str, Any]:
     """Checksums of everything a verify forward returns, round by round.
 
@@ -764,7 +871,7 @@ def fingerprint(
 
     import mtplx.graphbank as graphbank
 
-    rt, report = load_runtime(layers=layers, vocab=vocab, seed=seed)
+    rt, report = load_runtime(layers=layers, vocab=vocab, seed=seed, recipe=recipe)
     records: list[dict[str, Any]] = []
     bank_cls = graphbank.CompiledVerifyBank
     real_forward = bank_cls._forward_installed_fixed_m4
@@ -829,6 +936,7 @@ def fingerprint(
 
     return {
         "switch": os.environ.get(launch_cuts.ENV, ""),
+        "recipe": recipe,
         "image": bool(image),
         "positions": state.get("positions"),
         "cuts": launch_cuts.report(),
@@ -873,12 +981,15 @@ def main(argv: list[str] | None = None) -> int:
             default=48,
             help="context length; 16,384 or more puts the fixed bank on the rows-gather attention lane",
         )
+        parser.add_argument("--recipe", choices=RECIPES, default=OPTIMIZED_SPEED, help="whose packing the model carries")
         args = parser.parse_args(argv[1:])
         from mtplx.engine.tools import census
 
         census.refuse_if_held()
         widths = tuple(int(v) for v in args.widths.split(",") if v.strip())
-        result = fingerprint(rounds=args.rounds, widths=widths, image=args.image, prompt_tokens=args.prompt_tokens)
+        result = fingerprint(
+            rounds=args.rounds, widths=widths, image=args.image, prompt_tokens=args.prompt_tokens, recipe=args.recipe
+        )
         Path(args.out).write_text(json.dumps(result))
         print(json.dumps({"records": len(result["records"]), "tokens": len(result["tokens"]),
                           "positions": result["positions"],
@@ -896,13 +1007,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vocab", type=int, default=248_320)
     parser.add_argument("--max-tokens", type=int, default=16)
     parser.add_argument("--prompt-tokens", type=int, default=48)
+    parser.add_argument("--recipe", choices=RECIPES, default=OPTIMIZED_SPEED, help="whose packing the model carries")
     args = parser.parse_args(argv)
     from mtplx.engine.tools import census
 
     census.refuse_if_held()
     import mlx.core as mx
 
-    rt, report = load_runtime(layers=args.layers, vocab=args.vocab)
+    rt, report = load_runtime(layers=args.layers, vocab=args.vocab, recipe=args.recipe)
     out = generate(rt, max_tokens=args.max_tokens, prompt_tokens=args.prompt_tokens)
     stats = out.stats
     bank = (getattr(stats, "graphbank", None) or {}).get("compiled_verify") or {}

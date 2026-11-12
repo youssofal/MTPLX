@@ -46,6 +46,7 @@ from typing import Any, Optional
 
 import mlx.core as mx
 
+from mtplx.kernels import expert_packing as _packing
 from mtplx.kernels import launch_cuts
 from mtplx.kernels import moe_shared as _shared
 from mtplx.kernels import qwen4_m4_route as _route
@@ -96,20 +97,28 @@ _GLU_EDITS = (
 )
 
 
-@lru_cache(maxsize=1)
-def _glu_kernel():
+def _packing_of(block: Any) -> _packing.ExpertPacking:
+    """The block's packing: as the four-row lane recorded it, else read from its packs."""
+
+    recorded = getattr(block, _shared._PACKING_ATTR, None)
+    return recorded if recorded is not None else _packing.of_block(block)
+
+
+@lru_cache(maxsize=None)
+def _glu_kernel(routed_group: int = 32):
+    name = "mtplx_moe_rows_paired_routed_glu"
     return mx.fast.metal_kernel(
-        name="mtplx_moe_rows_paired_routed_glu",
+        name=name if int(routed_group) == 32 else f"{name}_g{int(routed_group)}",
         input_names=["value", "weights", "scales", "biases", "expert_ids", "silu_table"],
         output_names=["routed_h"],
-        header=_glu._HEADER,
+        header=_glu.header(routed_group),
         source=_edited(_glu._SOURCE, _GLU_EDITS, "routed gate and up"),
         ensure_row_contiguous=True,
     )
 
 
-def routed_glu(x, weights, scales, biases, expert_ids, table, rows: int):
-    (routed_h,) = _glu_kernel()(
+def routed_glu(x, weights, scales, biases, expert_ids, table, rows: int, routed_group: int = 32):
+    (routed_h,) = _glu_kernel(int(routed_group))(
         inputs=[x, weights, scales, biases, expert_ids, table],
         grid=(INTERMEDIATE // _glu.OUTPUTS_PER_THREADGROUP * _glu.THREADS, rows * TOP_K, 1),
         threadgroup=(_glu.THREADS, 1, 1),
@@ -128,11 +137,11 @@ def routed_glu(x, weights, scales, biases, expert_ids, table, rows: int):
 _FACTOR_TABLE = "float(gate_table[as_type<ushort>(shared_factor[row])])"
 
 
-@lru_cache(maxsize=2)
-def _down_kernel(merged: bool):
+@lru_cache(maxsize=None)
+def _down_kernel(merged: bool, packing: _packing.ExpertPacking = _packing.OPTIMIZED_SPEED):
     if merged:
         source = _edited(
-            _shared.routed_down_shared_source(),
+            _shared.routed_down_shared_source(packing.shared_bits),
             (("float(shared_factor[row]) * float(bfloat(shared_dots[out]))", _FACTOR_TABLE + " * float(bfloat(shared_dots[out]))"),),
             "routed down with the shared pass",
         )
@@ -151,19 +160,21 @@ def _down_kernel(merged: bool):
             "routed_h", "weights", "scales", "biases", "expert_ids", "route_scores",
             "shared_down", "shared_factor", "hyper", "inject", "gate_table",
         ]
+    # The unmerged form has no shared pass: only the routed group size enters it.
+    suffix = _packing.suffix(packing) if merged else ("" if packing.routed_group == 32 else f"_g{packing.routed_group}")
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_rows_routed_down_{'shared_' if merged else ''}residual_tail",
+        name=f"mtplx_moe_rows_routed_down_{'shared_' if merged else ''}residual_tail{suffix}",
         input_names=names,
         output_names=["output"],
-        header=_down._HEADER,
+        header=_down.header(packing.routed_group),
         source=source,
         ensure_row_contiguous=True,
     )
 
 
-def _routed_down(inputs, rows: int, merged: bool, shape):
+def _routed_down(inputs, rows: int, merged: bool, shape, packing: _packing.ExpertPacking = _packing.OPTIMIZED_SPEED):
     threads = _shared.THREADS if merged else _down.PARALLEL_THREADS
-    (output,) = _down_kernel(merged)(
+    (output,) = _down_kernel(merged, packing)(
         inputs=inputs,
         grid=(HIDDEN // 4 * threads, rows, 1),
         threadgroup=(threads, 1, 1),
@@ -186,17 +197,18 @@ def _vec_lanes(rows: int) -> int:
 
 
 @lru_cache(maxsize=None)
-def _logits_kernel(rows: int):
+def _logits_kernel(rows: int, shared_bits: int = 8):
     source = _edited(
-        _shared.logits_shared_source(),
+        _shared.logits_shared_source(shared_bits),
         (
             ("constexpr int RVECS = 4;", f"constexpr int RVECS = {rows};"),
             ("constexpr int SVECS = 4;", f"constexpr int SVECS = {rows};"),
         ),
         "router logits with the shared rows",
     )
+    suffix = "" if int(shared_bits) == 8 else f"_s{int(shared_bits)}"
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_rows_route_logits_shared_r{rows}",
+        name=f"mtplx_moe_rows_route_logits_shared_r{rows}{suffix}",
         input_names=[
             "x", "router_weights", "router_scales", "router_biases",
             "gate_weights", "gate_scales", "gate_biases",
@@ -301,12 +313,35 @@ _JOINED_SOURCE = r"""
 """
 
 
+#: The joined form with the router's own template arguments, for packs whose
+#: shared expert is narrower than the router (Bare Speed: router 8-bit, shared
+#: expert and its gate 4-bit, all group 64).  The same statements; only the
+#: router rows' product reads JOINED_ROUTER_GROUP and JOINED_ROUTER_BITS.
+_JOINED_ROUTER_EDIT = (
+    """        qmv_fast_impl<T, JOINED_GROUP, JOINED_BITS>(
+            router_weights, router_scales, router_biases, x, logits,""",
+    """        qmv_fast_impl<T, JOINED_ROUTER_GROUP, JOINED_ROUTER_BITS>(
+            router_weights, router_scales, router_biases, x, logits,""",
+)
+
+
 @lru_cache(maxsize=None)
-def _joined_kernel(group_size: int, bits: int):
+def _joined_kernel(group_size: int, bits: int, router_group: Optional[int] = None, router_bits: Optional[int] = None):
+    """The joined launch; ``group_size`` and ``bits`` are the shared gate's and
+    the shared gate+up pack's, ``router_*`` the router's when they differ."""
+
     templates, why = _qmv_templates()
     if templates is None:
         raise RuntimeError(why)
-    header = templates + (
+    mixed = router_group is not None and (int(router_group), int(router_bits)) != (int(group_size), int(bits))
+    source = _edited(_JOINED_SOURCE, (_JOINED_ROUTER_EDIT,), "joined launch") if mixed else _JOINED_SOURCE
+    router_lines = (
+        f"constant constexpr int JOINED_ROUTER_GROUP = {int(router_group)};\n"
+        f"constant constexpr int JOINED_ROUTER_BITS = {int(router_bits)};\n"
+        if mixed
+        else ""
+    )
+    header = templates + router_lines + (
         f"constant int JOINED_IN = {HIDDEN};\n"
         f"constant int JOINED_ROUTER = {_route.NUM_EXPERTS};\n"
         f"constant int JOINED_GU = {2 * INTERMEDIATE};\n"
@@ -317,8 +352,11 @@ def _joined_kernel(group_size: int, bits: int):
         f"constant constexpr uint JOINED_ROUTER_BLOCKS = {_route.NUM_EXPERTS // 8}u;\n"
         f"constant constexpr uint JOINED_PAIR_BLOCKS = {INTERMEDIATE // 8}u;\n"
     )
+    name = f"mtplx_moe_rows_joined_one_row_g{int(group_size)}_b{int(bits)}"
+    if mixed:
+        name += f"_router_g{int(router_group)}_b{int(router_bits)}"
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_rows_joined_one_row_g{int(group_size)}_b{int(bits)}",
+        name=name,
         input_names=[
             "x", "router_weights", "router_scales", "router_biases",
             "gate_weights", "gate_scales", "gate_biases",
@@ -326,12 +364,18 @@ def _joined_kernel(group_size: int, bits: int):
         ],
         output_names=["logits", "shared_logits", "shared_h", "gu_raw"],
         header=header,
-        source=_JOINED_SOURCE,
+        source=source,
     )
 
 
 def _joined_reason(block: Any) -> Optional[str]:
-    """Why this block's packs are not the shapes the joined launch calls the library for, or None."""
+    """Why this block's packs are not the shapes the joined launch calls the library for, or None.
+
+    The shared gate and the shared expert's gate+up pack share one packing;
+    the router has the same one, or is the 8-bit group-64 router beside a
+    4-bit shared expert (Bare Speed), whose rows the joined launch then runs
+    through the library's template at the router's own arguments.
+    """
 
     shared = block.shared_expert
     packs = (
@@ -339,15 +383,27 @@ def _joined_reason(block: Any) -> Optional[str]:
         (block.shared_expert_gate, block.shared_expert_gate.weight, 1),
         (shared, shared.gu_weight, 2 * INTERMEDIATE),
     )
-    first = (int(block.gate.group_size), int(block.gate.bits))
+    router = (int(block.gate.group_size), int(block.gate.bits))
+    first = (int(block.shared_expert_gate.group_size), int(block.shared_expert_gate.bits))
+    if router != first and not (router == (_packing.ROUTER_GROUP, _packing.ROUTER_BITS) and first == (64, 4)):
+        return "the router, shared gate and shared expert packs differ in quantization"
     for owner, weight, rows in packs:
-        if (int(owner.group_size), int(owner.bits)) != first or getattr(owner, "mode", "affine") != "affine":
+        want = router if owner is block.gate else first
+        if (int(owner.group_size), int(owner.bits)) != want or getattr(owner, "mode", "affine") != "affine":
             return "the router, shared gate and shared expert packs differ in quantization"
         if "bias" in owner or int(weight.shape[0]) != rows:
             return "a pack has a bias or another row count"
-    if first[1] not in (4, 8) or HIDDEN % 512 != 0:
+    if first[1] not in (4, 8) or router[1] not in (4, 8) or HIDDEN % 512 != 0:
         return "the library serves these shapes with other kernels"
     return None
+
+
+def _joined_kernel_for(block: Any):
+    shared = (int(block.shared_expert_gate.group_size), int(block.shared_expert_gate.bits))
+    router = (int(block.gate.group_size), int(block.gate.bits))
+    if router == shared:
+        return _joined_kernel(*shared)
+    return _joined_kernel(*shared, *router)
 
 
 def joined_logits(block: Any, flat: mx.array, silu: mx.array):
@@ -355,7 +411,7 @@ def joined_logits(block: Any, flat: mx.array, silu: mx.array):
 
     router, gate, gu, _down_pack, _shared_down = _shared._block_packs(block)
     blocks = _route.NUM_EXPERTS // 8 + INTERMEDIATE // 8 + 1
-    logits, shared_logits, shared_h, _gu_raw = _joined_kernel(int(block.gate.group_size), int(block.gate.bits))(
+    logits, shared_logits, shared_h, _gu_raw = _joined_kernel_for(block)(
         inputs=[flat.reshape(-1), *router, *gate, *gu, silu],
         template=[("T", flat.dtype)],
         grid=(JOINED_THREADS, blocks, 1),
@@ -388,7 +444,9 @@ _ONE_ROW_SHARED_PASS = """
 
 
 @lru_cache(maxsize=None)
-def _joined_down_kernel(group_size: int, bits: int):
+def _joined_down_kernel(group_size: int, bits: int, routed_group: int = 32):
+    """``group_size`` and ``bits`` are the shared down pack's; ``routed_group`` the routed down pack's."""
+
     templates, why = _qmv_templates()
     if templates is None:
         raise RuntimeError(why)
@@ -407,14 +465,15 @@ def _joined_down_kernel(group_size: int, bits: int):
         if source.count(before) != 1:
             raise RuntimeError("the routed-down source changed; an edit of the one-row form no longer applies once")
         source = source.replace(before, after)
-    header = _down._HEADER + templates + (
+    header = _down.header(routed_group) + templates + (
         f"constant int JOINED_DK = {INTERMEDIATE};\n"
         f"constant int JOINED_DOUT = {HIDDEN};\n"
         f"constant constexpr int JOINED_GROUP = {int(group_size)};\n"
         f"constant constexpr int JOINED_BITS = {int(bits)};\n"
     )
+    routed_suffix = "" if int(routed_group) == 32 else f"_routed_g{int(routed_group)}"
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_rows_routed_down_shared_one_row_g{int(group_size)}_b{int(bits)}",
+        name=f"mtplx_moe_rows_routed_down_shared_one_row_g{int(group_size)}_b{int(bits)}{routed_suffix}",
         input_names=[
             "routed_h", "weights", "scales", "biases", "expert_ids", "route_scores",
             "shared_h", "shared_weights", "shared_scales", "shared_biases",
@@ -440,7 +499,8 @@ def _joined_down_reason(block: Any) -> Optional[str]:
 
 def _joined_routed_down(block: Any, inputs, shape):
     proj = block.shared_expert.down_proj
-    output, _shared_raw = _joined_down_kernel(int(proj.group_size), int(proj.bits))(
+    routed_group = int(block.switch_mlp.down_proj.group_size)
+    output, _shared_raw = _joined_down_kernel(int(proj.group_size), int(proj.bits), routed_group)(
         inputs=inputs,
         grid=(HIDDEN // 4 * _shared.THREADS, 1, 1),
         threadgroup=(_shared.THREADS, 1, 1),
@@ -450,15 +510,15 @@ def _joined_routed_down(block: Any, inputs, shape):
     return output.reshape(*shape)
 
 
-def _library_one_row(x, router, gate, gu, *, group_size: int, bits: int):
+def _library_one_row(x, router, gate, gu, *, group_size: int, bits: int, router_group: Optional[int] = None, router_bits: Optional[int] = None):
     """The three library products and the stock activation of one row: what the joined launch replaces."""
 
     import mlx.nn as nn
 
-    def product(pack):
-        return mx.quantized_matmul(x, *pack, transpose=True, group_size=group_size, bits=bits)
+    def product(pack, g=group_size, b=bits):
+        return mx.quantized_matmul(x, *pack, transpose=True, group_size=g, bits=b)
 
-    logits = product(router)
+    logits = product(router, router_group or group_size, router_bits or bits)
     shared_logits = product(gate)
     gate_rows, up_rows = mx.split(product(gu), 2, axis=-1)
     return logits.reshape(1, -1), shared_logits.reshape(1), (nn.silu(gate_rows) * up_rows).reshape(1, -1)
@@ -480,14 +540,17 @@ def _joined_probe() -> Optional[str]:
         def __contains__(self, name):
             return False
 
-    for group_size, bits in ((64, 8), (32, 4)):
+    # (shared group, shared bits, router group, router bits): uniform packs, and
+    # Bare Speed's 8-bit router beside its 4-bit shared expert.
+    for group_size, bits, router_group, router_bits in ((64, 8, 64, 8), (32, 4, 32, 4), (64, 4, 64, 8)):
         for seed in (1, 2):
-            keys = mx.random.split(mx.random.key(9100 + seed + bits), 4)
+            keys = mx.random.split(mx.random.key(9100 + seed + bits + (router_bits != bits)), 4)
             packs = []
             for key, rows in zip(keys[:3], (_route.NUM_EXPERTS, 1, 2 * INTERMEDIATE)):
+                g, b = (router_group, router_bits) if rows == _route.NUM_EXPERTS else (group_size, bits)
                 dense = mx.random.normal((rows, HIDDEN), key=key) * 0.05
-                weight, scales, biases = mx.quantize(dense, group_size=group_size, bits=bits)
-                packs.append(_Pack(weight, scales.astype(mx.bfloat16), biases.astype(mx.bfloat16), group_size, bits))
+                weight, scales, biases = mx.quantize(dense, group_size=g, bits=b)
+                packs.append(_Pack(weight, scales.astype(mx.bfloat16), biases.astype(mx.bfloat16), g, b))
             x = (mx.random.normal((1, 1, HIDDEN), key=keys[3]) * (2.0 if seed == 1 else 30.0)).astype(mx.bfloat16)
 
             class _Block:
@@ -501,7 +564,11 @@ def _joined_probe() -> Optional[str]:
             for context in (launch_cuts.COMPILED, launch_cuts.EAGER_PLAIN):
                 silu, _gates = _tables(context)
                 want = _in_context(
-                    context, lambda a: _library_one_row(a, *fields, group_size=group_size, bits=bits), x
+                    context,
+                    lambda a: _library_one_row(
+                        a, *fields, group_size=group_size, bits=bits, router_group=router_group, router_bits=router_bits
+                    ),
+                    x,
                 )
                 got = _in_context(context, lambda a: joined_logits(_Block, a.reshape(1, HIDDEN), silu), x)
                 for name, left, right in zip(("router logits", "shared gate logit", "shared activation"), want, got):
@@ -576,10 +643,11 @@ def forward(block: Any, x: mx.array, hyper: mx.array, inject: mx.array, context:
     silu, gates = _tables(context)
     router, gate, gu, down, shared_down = _shared._block_packs(block)
     routed = block.switch_mlp
+    packing = _packing_of(block)
     if form == "merged":
         vec_lanes = _vec_lanes(rows)
         threads = _route.ROWS_PER_TG * _route.K_LANES * vec_lanes
-        logits, shared_logits, shared_h = _logits_kernel(rows)(
+        logits, shared_logits, shared_h = _logits_kernel(rows, packing.shared_bits)(
             inputs=[flat, *router, *gate, *gu, silu],
             template=[("VEC_LANES", vec_lanes)],
             grid=(threads * (_shared.ROUTER_BLOCKS + _shared.PAIR_BLOCKS), 1, 1),
@@ -598,7 +666,9 @@ def forward(block: Any, x: mx.array, hyper: mx.array, inject: mx.array, context:
     from mtplx.kernels import expert_count
 
     expert_count.collect(expert_ids)  # measuring switch; nothing unless it is set
-    routed_h = routed_glu(flat, routed.gu_weight, routed.gu_scales, routed.gu_biases, expert_ids, silu, rows)
+    routed_h = routed_glu(
+        flat, routed.gu_weight, routed.gu_scales, routed.gu_biases, expert_ids, silu, rows, packing.routed_group
+    )
     if form == "merged":
         inputs = [routed_h, *down, expert_ids, route_scores, shared_h, *shared_down, shared_logits, hyper, inject, gates]
     elif form == "joined":
@@ -615,7 +685,7 @@ def forward(block: Any, x: mx.array, hyper: mx.array, inject: mx.array, context:
         else:
             stock_shared = block.shared_expert(x).reshape(rows, HIDDEN)
         inputs = [routed_h, *down, expert_ids, route_scores, stock_shared, shared_logits, hyper, inject, gates]
-    return _routed_down(inputs, rows, form == "merged", hyper.shape)
+    return _routed_down(inputs, rows, form == "merged", hyper.shape, packing)
 
 
 def _stock(block: Any, x: mx.array, hyper: mx.array, inject: mx.array) -> mx.array:
@@ -814,7 +884,7 @@ def install_draft_layer(layer: Any) -> dict[str, Any]:
         try:
             from mtplx.qwen4_m4_stage3 import _validate_block_contract
 
-            _validate_block_contract(block, index=0)
+            setattr(block, _shared._PACKING_ATTR, _validate_block_contract(block, index=0))
             why = _shared._contract(block) or _joined_reason(block) or _joined_down_reason(block)
             if why is None:
                 for seed in (8901, 8902, 8903):
