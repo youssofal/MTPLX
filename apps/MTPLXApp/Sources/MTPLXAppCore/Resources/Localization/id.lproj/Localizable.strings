@@ -34,6 +34,8 @@
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "%.2f× dari baseline";
 "%@  ·  Step %lld of %lld" = "%@  ·  Langkah %lld dari %lld";
+"%@ (%@ counted)" = "%@ (%@ dihitung)";
+"%@ (%@ of limit)" = "%@ (%@ dari batas)";
 "%@ (%@)" = "%@ (%@)";
 "%@ / call" = "%@ / panggilan";
 "%@ active tools" = "%@ alat aktif";
@@ -52,8 +54,11 @@
 "%@ new" = "%@ baru";
 "%@ next-read hints" = "%@ petunjuk pembacaan berikutnya";
 "%@ of %@" = "%@ dari %@";
+"%@ of limit" = "%@ dari batas";
+"%@ of the %@ limit" = "%@ dari batas %@";
 "%@ output tok" = "%@ tok keluaran";
 "%@ prompt tok" = "%@ tok prompt";
+"%@ room" = "sisa %@";
 "%@ runtime needs a manual update: %@" = "Runtime %@ perlu diperbarui secara manual: %@";
 "%@ saved" = "%@ disimpan";
 "%@ timed out after %llds and was terminated" = "%@ melewati batas waktu setelah %lld dtk dan dihentikan";
@@ -361,6 +366,7 @@
 "CODE" = "KODE";
 "Collapse %@" = "Ciutkan %@";
 "Command" = "Perintah";
+"compacted" = "dipadatkan";
 "Completed requests will appear here as the daemon serves traffic." = "Permintaan yang selesai akan muncul di sini saat daemon melayani lalu lintas.";
 "Compress for size" = "Kompres agar lebih kecil";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
@@ -445,6 +451,7 @@
 "Decode" = "Dekode";
 "decode %@" = "dekode %@";
 "Decode batch max" = "Batch dekode maks";
+"decode healthy" = "dekode sehat";
 "DECODE TPS · LAST 5 MIN" = "TPS DEKODE · 5 MNT TERAKHIR";
 "DeepSeek" = "DeepSeek";
 "DeepSeek MTP" = "DeepSeek MTP";
@@ -527,6 +534,8 @@
 "ENDPOINTS" = "ENDPOINT";
 "Engine" = "Mesin";
 "Engine and app logs for this session." = "Log mesin dan aplikasi untuk sesi ini.";
+"engine fallback" = "mesin beralih ke jalur cadangan";
+"Engine memory limit" = "Batas memori mesin";
 "Engine plan: %@ usable of %@ memory, context window %lld tokens." = "Rencana mesin: %@ dapat dipakai dari %@ memori, jendela konteks %lld token.";
 "Engine plan: %@ usable of %@ memory." = "Rencana mesin: %@ dapat dipakai dari %@ memori.";
 "Engine Sessions" = "Sesi Engine";
@@ -637,11 +646,13 @@
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "Core GPU";
 "Group size" = "Ukuran grup";
+"Guard trimming cache" = "Penjaga memangkas cache";
 "Handle multiple at once" = "Tangani beberapa sekaligus";
 "Hardware" = "Perangkat keras";
 "Hardware fit" = "Kesesuaian perangkat keras";
 "Headroom" = "Kapasitas tersisa";
 "Heads up" = "Perhatian";
+"healthy" = "sehat";
 "Hermes" = "Hermes";
 "Hermes Agent" = "Agen Hermes";
 "Hermes chats in a Terminal window. This panel shows its tools, messaging, and status." = "Hermes mengobrol di jendela Terminal. Panel ini menampilkan alat, perpesanan, dan statusnya.";
@@ -695,6 +706,8 @@
 "Homebrew was not found, so MTPLX could not install its command-line runtime automatically. Install Homebrew from brew.sh, then press Retry." = "Homebrew tidak ditemukan, sehingga MTPLX tidak dapat memasang runtime baris perintah secara otomatis. Pasang Homebrew dari brew.sh, lalu tekan Coba Lagi.";
 "Homebrew was not found, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrew tidak ditemukan, sehingga terminal Anda sekarang menggunakan CLI aplikasi (%@, sebelumnya %@). Buka terminal baru.";
 "Host / Port" = "Host / Port";
+"Host memory" = "Memori host";
+"Host memory outside MLX" = "Memori host di luar MLX";
 "How long the scheduler waits for peers before firing." = "Berapa lama penjadwal menunggu rekan sebelum memproses.";
 "How MTPLX looks and starts." = "Tampilan MTPLX dan cara memulainya.";
 "How much of this Mac the engine may plan with. Restart required." = "Berapa banyak dari Mac ini yang boleh direncanakan mesin. Perlu mulai ulang.";
@@ -731,6 +744,7 @@
 "Keep BF16" = "Pertahankan BF16";
 "Keeps %@ and closes this prompt." = "Mempertahankan %@ dan menutup dialog ini.";
 "Keeps one tiny RAM entry and disables block-prefix restore." = "Menyimpan satu entri RAM kecil dan menonaktifkan pemulihan prefiks blok.";
+"Kept for macOS and other apps" = "Disisakan untuk macOS dan aplikasi lain";
 "KV cache" = "Cache KV";
 "KV QUANTIZATION" = "KUANTISASI KV";
 "KV quantization" = "Kuantisasi KV";
@@ -777,6 +791,8 @@
 "LOGS" = "LOG";
 "Logs" = "Log";
 "Long agent tasks" = "Tugas agen berdurasi panjang";
+"long turn healthy" = "giliran panjang sehat";
+"long turn slow" = "giliran panjang lambat";
 "Mac model" = "Model Mac";
 "Manual runtime update required" = "Pembaruan runtime manual diperlukan";
 "Mapping weights and building the draft head. Large Step loads can take a minute or two cold." = "Memetakan bobot dan membangun head draf. Pemuatan Step besar bisa memakan waktu satu atau dua menit saat dingin.";
@@ -794,6 +810,7 @@
 "Memory" = "Memori";
 "Memory Cache (RAM)" = "Cache Memori (RAM)";
 "Memory Detail" = "Detail Memori";
+"Memory guard reading" = "Pembacaan penjaga memori";
 "Memory limit" = "Batas memori";
 "Memory pressure — engine shedding caches" = "Tekanan memori — engine membuang cache";
 "Memory running high" = "Memori hampir habis";
@@ -890,6 +907,9 @@
 "My Models" = "Model Saya";
 "N-gram table (streamed from SSD)" = "Tabel N-gram (di-stream dari SSD)";
 "Name" = "Nama";
+"native %@ of %@ rounds" = "native %@ dari %@ putaran";
+"native engine %@" = "mesin native: %@";
+"native engine off" = "mesin native mati";
 "Native MTP sampler" = "Sampler MTP native";
 "native MTP · Apple Silicon" = "MTP native · Apple Silicon";
 "Need a token? Get one at huggingface.co/settings/tokens (with write access)." = "Perlu token? Dapatkan di huggingface.co/settings/tokens (dengan akses tulis).";
@@ -937,6 +957,7 @@
 "No search provider could be reached (%@)." = "Tidak ada penyedia pencarian yang dapat dihubungi (%@).";
 "No settings match “%@”." = "Tidak ada pengaturan yang cocok dengan “%@”.";
 "No speed data yet." = "Belum ada data kecepatan.";
+"no speed sample" = "tidak ada sampel kecepatan";
 "No tool data yet." = "Belum ada data alat.";
 "No transcript data yet." = "Belum ada data transkrip.";
 "No verified models right now" = "Tidak ada model terverifikasi saat ini";
@@ -966,6 +987,7 @@
 "Open %@ on huggingface.co" = "Buka %@ di huggingface.co";
 "Open a new Terminal" = "Buka Terminal baru";
 "Open Benchmark" = "Buka Benchmark";
+"Open Cooling settings" = "Buka pengaturan pendinginan";
 "Open Dashboard" = "Buka Dashboard";
 "Open diagnostics for the latest unfinished build" = "Buka diagnostik untuk build terbaru yang belum selesai";
 "Open diagnostics for this partial build" = "Buka diagnostik untuk build parsial ini";
@@ -993,6 +1015,7 @@
 "Other" = "Lainnya";
 "Otherwise you start MTPLX from the toolbar manually." = "Jika tidak, Anda memulai MTPLX dari bilah alat secara manual.";
 "out" = "keluar";
+"over by %@" = "lebih %@";
 "Override" = "Ganti";
 "p%lld %lld%%" = "p%lld %lld%%";
 "Pack sidecar" = "Kemas sidecar";
@@ -1080,6 +1103,7 @@
 "PROBLEM" = "MASALAH";
 "Problem %lld" = "Soal %lld";
 "Problem %lld of %lld" = "Soal %lld dari %lld";
+"Process footprint (macOS)" = "Jejak proses (macOS)";
 "Processing…" = "Memproses…";
 "Profile" = "Profil";
 "Profiles" = "Profil";
@@ -1221,6 +1245,7 @@
 "Revert" = "Kembalikan";
 "Review the build" = "Tinjau build";
 "Review your model" = "Tinjau model Anda";
+"Room" = "Sisa";
 "rpm" = "rpm";
 "Run %@. Score %lld of %lld. Accuracy %@." = "Jalankan %@. Skor %lld dari %lld. Akurasi %@.";
 "Run a Forge build under the Create tab and your models will land here for re-verification, publishing, and inspection." = "Jalankan build Forge di bawah tab Buat dan model Anda akan berada di sini untuk verifikasi ulang, publikasi, dan inspeksi.";
@@ -1322,6 +1347,7 @@
 "Skipping…" = "Melewati…";
 "Skips reasoning. Fastest replies, weaker on hard prompts." = "Melewati penalaran. Balasan tercepat, lebih lemah pada prompt sulit.";
 "Slack configured." = "Slack dikonfigurasi.";
+"slow" = "lambat";
 "Smaller 4-bit model. A little faster for short chats." = "Model 4-bit lebih kecil. Sedikit lebih cepat untuk obrolan singkat.";
 "Smart" = "Cerdas";
 "Smart boosts fans only during generation; Max stays available for sustained benchmark runs." = "Cerdas meningkatkan kipas hanya selama pembuatan; Maks tetap tersedia untuk proses benchmark berkelanjutan.";
@@ -1498,6 +1524,7 @@
 "Tuning failed." = "Penyetelan gagal.";
 "Tuning for your Mac" = "Menyetel untuk Mac Anda";
 "Turbo" = "Turbo";
+"Turn it on in Settings → Cooling to see live fan speeds." = "Aktifkan di Pengaturan → Pendinginan untuk melihat kecepatan kipas langsung.";
 "Turn it on in Settings → Thermal to see live fan speeds." = "Aktifkan di Pengaturan → Termal untuk melihat kecepatan kipas langsung.";
 "Turn on Thermal Polling above to confirm fan state." = "Aktifkan Poling Termal di atas untuk mengonfirmasi status kipas.";
 "Turn on Thermal Polling in Settings to confirm. Performance Lock also calms the UI so it doesn't compete with the model." = "Aktifkan Poling Termal di Pengaturan untuk mengonfirmasi. Kunci Performa juga menenangkan UI agar tidak bersaing dengan model.";
@@ -1555,6 +1582,7 @@
 "View on HF" = "Lihat di HF";
 "Wait for startup or shutdown to finish." = "Tunggu hingga mulai atau matikan selesai.";
 "Wait for the current model download or update to finish." = "Tunggu hingga pengunduhan atau pembaruan model yang sedang berjalan selesai.";
+"waiting" = "menunggu";
 "Waiting for fan data…" = "Menunggu data kipas…";
 "WAITING FOR MODEL" = "MENUNGGU MODEL";
 "Waiting for problem…" = "Menunggu soal…";
@@ -1566,12 +1594,14 @@
 "Warming model..." = "Memanaskan model...";
 "Warming up %@" = "Memanaskan %@";
 "Warning" = "Peringatan";
+"watch" = "pantau";
 "Watch your Mac solve all 30 AIME 2026 problems live — reasoning, decode speed, and a per-question score grid as it goes." = "Saksikan Mac Anda menyelesaikan semua 30 soal AIME 2026 secara langsung — penalaran, kecepatan dekode, dan kisi skor per soal seiring berjalannya proses.";
 "Web" = "Web";
 "Web search" = "Pencarian web";
 "Web search is on for this conversation" = "Pencarian web aktif untuk percakapan ini";
 "Web UI" = "Web UI";
 "Welcome to MTPLX" = "Selamat datang di MTPLX";
+"What MTPLX holds, against the limit its memory guard works to." = "Memori yang dipakai MTPLX, dibandingkan batas yang dipakai penjaga memorinya.";
 "What the engine is actually holding vs your Mac's total." = "Apa yang sebenarnya disimpan oleh engine vs total Mac Anda.";
 "WhatsApp enabled." = "WhatsApp diaktifkan.";
 "When set, clients must send this key." = "Jika diisi, klien wajib mengirim kunci ini.";

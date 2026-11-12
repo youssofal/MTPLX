@@ -34,6 +34,8 @@
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "%.2f× من الخط الأساسي";
 "%@  ·  Step %lld of %lld" = "%@  ·  الخطوة %lld من %lld";
+"%@ (%@ counted)" = "%@ (المحتسب %@)";
+"%@ (%@ of limit)" = "%@ (%@ من الحد)";
 "%@ (%@)" = "%@ (%@)";
 "%@ / call" = "%@ / استدعاء";
 "%@ active tools" = "%@ أدوات نشطة";
@@ -52,8 +54,11 @@
 "%@ new" = "%@ جديد";
 "%@ next-read hints" = "%@ تلميحات القراءة التالية";
 "%@ of %@" = "%@ من %@";
+"%@ of limit" = "%@ من الحد";
+"%@ of the %@ limit" = "%@ من حد %@";
 "%@ output tok" = "%@ tok إخراج";
 "%@ prompt tok" = "%@ tok مطالبة";
+"%@ room" = "متبقٍّ %@";
 "%@ runtime needs a manual update: %@" = "%@: بيئة التشغيل تحتاج إلى تحديث يدوي: %@";
 "%@ saved" = "%@ محفوظ";
 "%@ timed out after %llds and was terminated" = "%@ انتهت مهلته بعد %lld ثانية وتم إنهاؤه";
@@ -361,6 +366,7 @@
 "CODE" = "الكود";
 "Collapse %@" = "طي %@";
 "Command" = "الأمر";
+"compacted" = "مضغوط";
 "Completed requests will appear here as the daemon serves traffic." = "ستظهر الطلبات المكتملة هنا أثناء خدمة العملية الخلفية (daemon) للطلبات.";
 "Compress for size" = "ضغط لتصغير الحجم";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
@@ -445,6 +451,7 @@
 "Decode" = "فك الترميز";
 "decode %@" = "فك ترميز %@";
 "Decode batch max" = "الحد الأقصى لدفعة فك الترميز";
+"decode healthy" = "فك الترميز بحالة جيدة";
 "DECODE TPS · LAST 5 MIN" = "TPS فك الترميز · آخر 5 دقائق";
 "DeepSeek" = "DeepSeek";
 "DeepSeek MTP" = "DeepSeek MTP";
@@ -527,6 +534,8 @@
 "ENDPOINTS" = "نقاط النهاية";
 "Engine" = "المحرك";
 "Engine and app logs for this session." = "سجلات المحرك والتطبيق لهذه الجلسة.";
+"engine fallback" = "رجوع عن المحرك الأصلي";
+"Engine memory limit" = "حد ذاكرة المحرك";
 "Engine plan: %@ usable of %@ memory, context window %lld tokens." = "خطة المحرك: %@ قابلة للاستخدام من %@ من الذاكرة، نافذة السياق %lld رمزًا.";
 "Engine plan: %@ usable of %@ memory." = "خطة المحرك: %@ قابلة للاستخدام من %@ من الذاكرة.";
 "Engine Sessions" = "جلسات المحرك";
@@ -637,11 +646,13 @@
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "أنوية GPU";
 "Group size" = "حجم المجموعة";
+"Guard trimming cache" = "الحارس يقلّص الذاكرة المؤقتة";
 "Handle multiple at once" = "معالجة طلبات متعددة في وقت واحد";
 "Hardware" = "العتاد";
 "Hardware fit" = "ملاءمة العتاد";
 "Headroom" = "المساحة الاحتياطية";
 "Heads up" = "تنبيه";
+"healthy" = "بحالة جيدة";
 "Hermes" = "Hermes";
 "Hermes Agent" = "وكيل Hermes";
 "Hermes chats in a Terminal window. This panel shows its tools, messaging, and status." = "يجري Hermes محادثات في نافذة Terminal. تعرض هذه اللوحة أدواته ومراسلاته وحالته.";
@@ -695,6 +706,8 @@
 "Homebrew was not found, so MTPLX could not install its command-line runtime automatically. Install Homebrew from brew.sh, then press Retry." = "لم يتم العثور على Homebrew، لذا تعذر على MTPLX تثبيت بيئة تشغيل سطر الأوامر تلقائياً. ثبّت Homebrew من brew.sh، ثم اضغط على إعادة المحاولة.";
 "Homebrew was not found, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "لم يتم العثور على Homebrew، لذا يستخدم Terminal الآن واجهة أسطر الأوامر (CLI) الخاصة بالتطبيق (%@، كان %@). افتح نافذة Terminal جديدة.";
 "Host / Port" = "المضيف / المنفذ";
+"Host memory" = "ذاكرة المضيف";
+"Host memory outside MLX" = "ذاكرة المضيف خارج MLX";
 "How long the scheduler waits for peers before firing." = "المدة التي ينتظرها المجدول للنظراء قبل الانطلاق.";
 "How MTPLX looks and starts." = "مظهر MTPLX وطريقة بدء تشغيله.";
 "How much of this Mac the engine may plan with. Restart required." = "مقدار ما يمكن للمحرك التخطيط به من هذا الـ Mac. يلزم إعادة التشغيل.";
@@ -731,6 +744,7 @@
 "Keep BF16" = "الاحتفاظ بـ BF16";
 "Keeps %@ and closes this prompt." = "يحتفظ بـ %@ ويغلق هذه النافذة.";
 "Keeps one tiny RAM entry and disables block-prefix restore." = "يحتفظ بإدخال RAM واحد صغير ويعطل استعادة بادئة الكتلة.";
+"Kept for macOS and other apps" = "محجوز لـ macOS والتطبيقات الأخرى";
 "KV cache" = "ذاكرة KV المؤقتة";
 "KV QUANTIZATION" = "تكميم KV";
 "KV quantization" = "تكميم KV";
@@ -777,6 +791,8 @@
 "LOGS" = "السجلات";
 "Logs" = "السجلات";
 "Long agent tasks" = "مهام الوكيل الطويلة";
+"long turn healthy" = "دور طويل بحالة جيدة";
+"long turn slow" = "دور طويل بطيء";
 "Mac model" = "طراز الـ Mac";
 "Manual runtime update required" = "يلزم تحديث بيئة التشغيل يدوياً";
 "Mapping weights and building the draft head. Large Step loads can take a minute or two cold." = "جارٍ تعيين الأوزان وبناء رأس المسودة. قد يستغرق تحميل نماذج Step الكبيرة دقيقة أو دقيقتين في التشغيل البارد.";
@@ -794,6 +810,7 @@
 "Memory" = "الذاكرة";
 "Memory Cache (RAM)" = "التخزين المؤقت في الذاكرة (RAM)";
 "Memory Detail" = "تفاصيل الذاكرة";
+"Memory guard reading" = "قراءة حارس الذاكرة";
 "Memory limit" = "حد الذاكرة";
 "Memory pressure — engine shedding caches" = "ضغط الذاكرة — المحرك يفرغ ذاكرات التخزين المؤقت";
 "Memory running high" = "الذاكرة قاربت على النفاد";
@@ -890,6 +907,9 @@
 "My Models" = "نماذجي";
 "N-gram table (streamed from SSD)" = "جدول N-gram (يتم بثه من SSD)";
 "Name" = "الاسم";
+"native %@ of %@ rounds" = "أصلي %@ من %@ جولة";
+"native engine %@" = "المحرك الأصلي: %@";
+"native engine off" = "المحرك الأصلي متوقف";
 "Native MTP sampler" = "مأخذ عينات MTP الأصلي";
 "native MTP · Apple Silicon" = "MTP أصلي · Apple Silicon";
 "Need a token? Get one at huggingface.co/settings/tokens (with write access)." = "هل تحتاج إلى رمز وصول؟ احصل على واحد من huggingface.co/settings/tokens (بصلاحية كتابة).";
@@ -937,6 +957,7 @@
 "No search provider could be reached (%@)." = "تعذّر الوصول إلى أي مزوّد بحث (%@).";
 "No settings match “%@”." = "لا توجد إعدادات تطابق “%@”.";
 "No speed data yet." = "لا توجد بيانات للسرعة بعد.";
+"no speed sample" = "لا توجد عينة سرعة";
 "No tool data yet." = "لا توجد بيانات للأداة بعد.";
 "No transcript data yet." = "لا توجد بيانات للنص بعد.";
 "No verified models right now" = "لا توجد نماذج تم التحقق منها حالياً";
@@ -966,6 +987,7 @@
 "Open %@ on huggingface.co" = "فتح %@ على huggingface.co";
 "Open a new Terminal" = "فتح نافذة Terminal جديدة";
 "Open Benchmark" = "فتح اختبار الأداء";
+"Open Cooling settings" = "فتح إعدادات التبريد";
 "Open Dashboard" = "فتح لوحة التحكم";
 "Open diagnostics for the latest unfinished build" = "فتح التشخيصات لآخر بناء غير مكتمل";
 "Open diagnostics for this partial build" = "فتح التشخيصات لهذا البناء الجزئي";
@@ -993,6 +1015,7 @@
 "Other" = "أخرى";
 "Otherwise you start MTPLX from the toolbar manually." = "بخلاف ذلك، يمكنك تشغيل MTPLX من شريط الأدوات يدوياً.";
 "out" = "خروج";
+"over by %@" = "تجاوز بمقدار %@";
 "Override" = "تجاوز";
 "p%lld %lld%%" = "p%lld %lld%%";
 "Pack sidecar" = "حزم الملحق الجانبي";
@@ -1080,6 +1103,7 @@
 "PROBLEM" = "المسألة";
 "Problem %lld" = "المسألة %lld";
 "Problem %lld of %lld" = "المسألة %lld من %lld";
+"Process footprint (macOS)" = "بصمة العملية (macOS)";
 "Processing…" = "جارٍ المعالجة…";
 "Profile" = "ملف التعريف";
 "Profiles" = "ملفات التعريف";
@@ -1221,6 +1245,7 @@
 "Revert" = "استرجاع";
 "Review the build" = "مراجعة البناء";
 "Review your model" = "مراجعة نموذجك";
+"Room" = "المتبقي";
 "rpm" = "rpm";
 "Run %@. Score %lld of %lld. Accuracy %@." = "تشغيل %@. النتيجة %lld من %lld. الدقة %@.";
 "Run a Forge build under the Create tab and your models will land here for re-verification, publishing, and inspection." = "شغّل بناء Forge أسفل علامة تبويب \"إنشاء\" وستستقر نماذجك هنا لإعادة التحقق والنشر والفحص.";
@@ -1322,6 +1347,7 @@
 "Skipping…" = "جارٍ التخطي…";
 "Skips reasoning. Fastest replies, weaker on hard prompts." = "يتخطى التفكير المنطقي. أسرع الردود، لكنه أضعف في المطالبات الصعبة.";
 "Slack configured." = "تم تكوين Slack.";
+"slow" = "بطيء";
 "Smaller 4-bit model. A little faster for short chats." = "نموذج 4 بت أصغر. أسرع قليلاً للمحادثات القصيرة.";
 "Smart" = "ذكي";
 "Smart boosts fans only during generation; Max stays available for sustained benchmark runs." = "يعزز الذكي المراوح أثناء التوليد فقط؛ ويبقى الأقصى متاحاً لعمليات اختبار الأداء المستمرة.";
@@ -1498,6 +1524,7 @@
 "Tuning failed." = "فشل الضبط.";
 "Tuning for your Mac" = "جارٍ الضبط لجهاز الـ Mac الخاص بك";
 "Turbo" = "Turbo";
+"Turn it on in Settings → Cooling to see live fan speeds." = "فعّله في الإعدادات ← التبريد لرؤية سرعات المراوح المباشرة.";
 "Turn it on in Settings → Thermal to see live fan speeds." = "فعّله في الإعدادات ← الحرارة لرؤية سرعات المراوح المباشرة.";
 "Turn on Thermal Polling above to confirm fan state." = "فعّل الاستقصاء الحراري أعلاه لتأكيد حالة المروحة.";
 "Turn on Thermal Polling in Settings to confirm. Performance Lock also calms the UI so it doesn't compete with the model." = "فعّل الاستقصاء الحراري في الإعدادات للتأكيد. كما يهدئ قفل الأداء واجهة المستخدم حتى لا تنافس النموذج.";
@@ -1555,6 +1582,7 @@
 "View on HF" = "عرض على HF";
 "Wait for startup or shutdown to finish." = "انتظر حتى ينتهي بدء التشغيل أو إيقاف التشغيل.";
 "Wait for the current model download or update to finish." = "انتظر حتى ينتهي تنزيل النموذج أو تحديثه الجاري.";
+"waiting" = "في الانتظار";
 "Waiting for fan data…" = "في انتظار بيانات المروحة…";
 "WAITING FOR MODEL" = "في انتظار النموذج";
 "Waiting for problem…" = "في انتظار المسألة…";
@@ -1566,12 +1594,14 @@
 "Warming model..." = "جارٍ إحماء النموذج...";
 "Warming up %@" = "جارٍ إحماء %@";
 "Warning" = "تحذير";
+"watch" = "تحت المراقبة";
 "Watch your Mac solve all 30 AIME 2026 problems live — reasoning, decode speed, and a per-question score grid as it goes." = "شاهد جهاز الـ Mac الخاص بك يحل جميع مسائل AIME 2026 الثلاثين مباشرة — التفكير المنطقي، وسرعة فك الترميز، وشبكة نتائج لكل سؤال بالتتابع.";
 "Web" = "الويب";
 "Web search" = "البحث في الويب";
 "Web search is on for this conversation" = "البحث في الويب مفعّل لهذه المحادثة";
 "Web UI" = "واجهة مستخدم الويب";
 "Welcome to MTPLX" = "مرحباً بك في MTPLX";
+"What MTPLX holds, against the limit its memory guard works to." = "ما يشغله MTPLX، مقارنةً بالحد الذي يعمل وفقه حارس الذاكرة.";
 "What the engine is actually holding vs your Mac's total." = "ما يحتفظ به المحرك فعلياً مقابل إجمالي جهاز الـ Mac الخاص بك.";
 "WhatsApp enabled." = "تم تفعيل WhatsApp.";
 "When set, clients must send this key." = "عند تعيينه، يجب أن ترسل التطبيقات العميلة هذا المفتاح.";

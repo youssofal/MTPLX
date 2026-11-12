@@ -34,6 +34,8 @@
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "베이스라인 대비 %.2f배";
 "%@  ·  Step %lld of %lld" = "%@  ·  %lld/%lld단계";
+"%@ (%@ counted)" = "%1$@ (%2$@ 반영)";
+"%@ (%@ of limit)" = "%1$@ (한도의 %2$@)";
 "%@ (%@)" = "%@ (%@)";
 "%@ / call" = "%@ / 호출";
 "%@ active tools" = "%@개 활성 도구";
@@ -52,8 +54,11 @@
 "%@ new" = "%@ 새로 생성됨";
 "%@ next-read hints" = "%@개의 다음 읽기 힌트";
 "%@ of %@" = "%@ / %@";
+"%@ of limit" = "한도의 %@";
+"%@ of the %@ limit" = "한도 %2$@ 중 %1$@";
 "%@ output tok" = "%@ 출력 tok";
 "%@ prompt tok" = "%@ 프롬프트 tok";
+"%@ room" = "여유 %@";
 "%@ runtime needs a manual update: %@" = "%@ 런타임에 수동 업데이트가 필요합니다: %@";
 "%@ saved" = "%@ 저장됨";
 "%@ timed out after %llds and was terminated" = "%@이(가) %lld초 후 시간 초과되어 종료되었습니다";
@@ -361,6 +366,7 @@
 "CODE" = "코드";
 "Collapse %@" = "%@ 접기";
 "Command" = "명령어";
+"compacted" = "압축됨";
 "Completed requests will appear here as the daemon serves traffic." = "데몬이 트래픽을 처리함에 따라 완료된 요청이 여기에 표시됩니다.";
 "Compress for size" = "크기를 위해 압축";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
@@ -445,6 +451,7 @@
 "Decode" = "디코드";
 "decode %@" = "디코드 %@";
 "Decode batch max" = "최대 디코드 배치";
+"decode healthy" = "디코드 정상";
 "DECODE TPS · LAST 5 MIN" = "디코드 TPS · 최근 5분";
 "DeepSeek" = "DeepSeek";
 "DeepSeek MTP" = "DeepSeek MTP";
@@ -527,6 +534,8 @@
 "ENDPOINTS" = "엔드포인트";
 "Engine" = "엔진";
 "Engine and app logs for this session." = "이 세션의 엔진 및 앱 로그.";
+"engine fallback" = "엔진 폴백";
+"Engine memory limit" = "엔진 메모리 한도";
 "Engine plan: %@ usable of %@ memory, context window %lld tokens." = "엔진 계획: 메모리 %2$@ 중 %1$@ 사용 가능, 컨텍스트 윈도우 %3$lld 토큰.";
 "Engine plan: %@ usable of %@ memory." = "엔진 계획: 메모리 %2$@ 중 %1$@ 사용 가능.";
 "Engine Sessions" = "엔진 세션";
@@ -637,11 +646,13 @@
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "GPU 코어";
 "Group size" = "그룹 크기";
+"Guard trimming cache" = "가드가 캐시를 줄이는 중";
 "Handle multiple at once" = "동시에 여러 개 처리";
 "Hardware" = "하드웨어";
 "Hardware fit" = "하드웨어 적합도";
 "Headroom" = "여유 공간";
 "Heads up" = "알림";
+"healthy" = "정상";
 "Hermes" = "Hermes";
 "Hermes Agent" = "Hermes 에이전트";
 "Hermes chats in a Terminal window. This panel shows its tools, messaging, and status." = "Hermes는 Terminal 창에서 채팅합니다. 이 패널에는 도구, 메시징 및 상태가 표시됩니다.";
@@ -695,6 +706,8 @@
 "Homebrew was not found, so MTPLX could not install its command-line runtime automatically. Install Homebrew from brew.sh, then press Retry." = "Homebrew를 찾을 수 없어 MTPLX가 명령줄 런타임을 자동으로 설치하지 못했습니다. brew.sh에서 Homebrew를 설치한 다음 재시도를 누르십시오.";
 "Homebrew was not found, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrew를 찾을 수 없어 터미널에서 이제 앱 내 CLI(%@, 이전 %@)를 사용합니다. 새 터미널을 여십시오.";
 "Host / Port" = "호스트 / 포트";
+"Host memory" = "호스트 메모리";
+"Host memory outside MLX" = "MLX 밖의 호스트 메모리";
 "How long the scheduler waits for peers before firing." = "스케줄러가 작업을 시작하기 전 피어를 기다리는 시간입니다.";
 "How MTPLX looks and starts." = "MTPLX의 모양과 시작 방식.";
 "How much of this Mac the engine may plan with. Restart required." = "엔진이 이 Mac에서 계획에 쓸 수 있는 양입니다. 재시작이 필요합니다.";
@@ -731,6 +744,7 @@
 "Keep BF16" = "BF16 유지";
 "Keeps %@ and closes this prompt." = "%@을(를) 유지하고 이 프롬프트를 닫습니다.";
 "Keeps one tiny RAM entry and disables block-prefix restore." = "하나의 작은 RAM 항목만 유지하고 블록 접두사 복원을 비활성화합니다.";
+"Kept for macOS and other apps" = "macOS와 다른 앱용으로 남겨 둠";
 "KV cache" = "KV 캐시";
 "KV QUANTIZATION" = "KV 양자화";
 "KV quantization" = "KV 양자화";
@@ -777,6 +791,8 @@
 "LOGS" = "로그";
 "Logs" = "로그";
 "Long agent tasks" = "긴 에이전트 작업";
+"long turn healthy" = "긴 턴 정상";
+"long turn slow" = "긴 턴 느림";
 "Mac model" = "Mac 모델";
 "Manual runtime update required" = "수동 런타임 업데이트 필요";
 "Mapping weights and building the draft head. Large Step loads can take a minute or two cold." = "가중치를 매핑하고 드래프트 헤드를 빌드하는 중입니다. 대형 Step 모델은 콜드 로드 시 1~2분 정도 걸릴 수 있습니다.";
@@ -794,6 +810,7 @@
 "Memory" = "메모리";
 "Memory Cache (RAM)" = "메모리 캐시 (RAM)";
 "Memory Detail" = "메모리 세부 정보";
+"Memory guard reading" = "메모리 가드 측정값";
 "Memory limit" = "메모리 한도";
 "Memory pressure — engine shedding caches" = "메모리 압박 — 엔진이 캐시를 정리하는 중입니다";
 "Memory running high" = "메모리 사용량 높음";
@@ -890,6 +907,9 @@
 "My Models" = "내 모델";
 "N-gram table (streamed from SSD)" = "N-gram 테이블 (SSD에서 스트리밍됨)";
 "Name" = "이름";
+"native %@ of %@ rounds" = "%2$@ 라운드 중 %1$@ 네이티브";
+"native engine %@" = "네이티브 엔진: %@";
+"native engine off" = "네이티브 엔진 꺼짐";
 "Native MTP sampler" = "네이티브 MTP 샘플러";
 "native MTP · Apple Silicon" = "네이티브 MTP · Apple Silicon";
 "Need a token? Get one at huggingface.co/settings/tokens (with write access)." = "토큰이 필요하신가요? huggingface.co/settings/tokens에서 쓰기 권한이 있는 토큰을 받으세요.";
@@ -937,6 +957,7 @@
 "No search provider could be reached (%@)." = "검색 제공자에 연결할 수 없습니다 (%@).";
 "No settings match “%@”." = "“%@”와(과) 일치하는 설정이 없습니다.";
 "No speed data yet." = "아직 속도 데이터가 없습니다.";
+"no speed sample" = "속도 샘플 없음";
 "No tool data yet." = "아직 도구 데이터가 없습니다.";
 "No transcript data yet." = "아직 대화 기록 데이터가 없습니다.";
 "No verified models right now" = "현재 검증된 모델이 없습니다";
@@ -966,6 +987,7 @@
 "Open %@ on huggingface.co" = "huggingface.co에서 %@ 열기";
 "Open a new Terminal" = "새 Terminal 열기";
 "Open Benchmark" = "벤치마크 열기";
+"Open Cooling settings" = "냉각 설정 열기";
 "Open Dashboard" = "대시보드 열기";
 "Open diagnostics for the latest unfinished build" = "가장 최근의 미완료 빌드 진단 열기";
 "Open diagnostics for this partial build" = "이 부분 빌드의 진단 열기";
@@ -993,6 +1015,7 @@
 "Other" = "기타";
 "Otherwise you start MTPLX from the toolbar manually." = "그렇지 않으면 툴바에서 MTPLX를 수동으로 시작해야 합니다.";
 "out" = "출력";
+"over by %@" = "%@ 초과";
 "Override" = "재정의";
 "p%lld %lld%%" = "p%lld %lld%%";
 "Pack sidecar" = "사이드카 패키징";
@@ -1080,6 +1103,7 @@
 "PROBLEM" = "문제";
 "Problem %lld" = "문제 %lld";
 "Problem %lld of %lld" = "문제 %lld / %lld";
+"Process footprint (macOS)" = "프로세스 풋프린트 (macOS)";
 "Processing…" = "처리 중…";
 "Profile" = "프로필";
 "Profiles" = "프로필";
@@ -1221,6 +1245,7 @@
 "Revert" = "되돌리기";
 "Review the build" = "빌드 검토";
 "Review your model" = "모델 검토";
+"Room" = "여유";
 "rpm" = "rpm";
 "Run %@. Score %lld of %lld. Accuracy %@." = "%@ 실행. 점수 %lld/%lld. 정확도 %@.";
 "Run a Forge build under the Create tab and your models will land here for re-verification, publishing, and inspection." = "생성 탭에서 Forge 빌드를 실행하면 모델이 재검증, 게시 및 검사를 위해 여기에 저장됩니다.";
@@ -1322,6 +1347,7 @@
 "Skipping…" = "건너뛰는 중…";
 "Skips reasoning. Fastest replies, weaker on hard prompts." = "추론을 건너뜁니다. 응답이 가장 빠르지만 난이도 높은 프롬프트에는 취약합니다.";
 "Slack configured." = "Slack 구성됨.";
+"slow" = "느림";
 "Smaller 4-bit model. A little faster for short chats." = "더 작은 4비트 모델입니다. 짧은 대화에서 조금 더 빠릅니다.";
 "Smart" = "스마트";
 "Smart boosts fans only during generation; Max stays available for sustained benchmark runs." = "스마트 모드는 생성 중에만 팬을 가속하며, 지속적인 벤치마크 실행에는 최대 모드를 사용할 수 있습니다.";
@@ -1498,6 +1524,7 @@
 "Tuning failed." = "튜닝 실패.";
 "Tuning for your Mac" = "사용자의 Mac에 맞춰 튜닝 중";
 "Turbo" = "Turbo";
+"Turn it on in Settings → Cooling to see live fan speeds." = "실시간 팬 속도를 보려면 설정 → 냉각에서 켜십시오.";
 "Turn it on in Settings → Thermal to see live fan speeds." = "실시간 팬 속도를 보려면 설정 → 발열에서 켜십시오.";
 "Turn on Thermal Polling above to confirm fan state." = "팬 상태를 확인하려면 위에서 발열 폴링을 켜십시오.";
 "Turn on Thermal Polling in Settings to confirm. Performance Lock also calms the UI so it doesn't compete with the model." = "확인하려면 설정에서 발열 폴링을 켜십시오. 성능 고정 기능은 UI 처리를 완화하여 모델과 리소스를 경쟁하지 않도록 합니다.";
@@ -1555,6 +1582,7 @@
 "View on HF" = "HF에서 보기";
 "Wait for startup or shutdown to finish." = "시작 또는 종료가 완료될 때까지 기다려 주십시오.";
 "Wait for the current model download or update to finish." = "현재 진행 중인 모델 다운로드 또는 업데이트가 끝날 때까지 기다리십시오.";
+"waiting" = "대기 중";
 "Waiting for fan data…" = "팬 데이터 대기 중…";
 "WAITING FOR MODEL" = "모델 대기 중";
 "Waiting for problem…" = "문제 대기 중…";
@@ -1566,12 +1594,14 @@
 "Warming model..." = "모델 워밍 중...";
 "Warming up %@" = "%@ 워밍업 중";
 "Warning" = "경고";
+"watch" = "주의";
 "Watch your Mac solve all 30 AIME 2026 problems live — reasoning, decode speed, and a per-question score grid as it goes." = "Mac이 30개의 AIME 2026 문제를 실시간으로 푸는 과정을 지켜보세요 — 진행에 따른 추론, 디코드 속도 및 문항별 점수 격자가 표시됩니다.";
 "Web" = "웹";
 "Web search" = "웹 검색";
 "Web search is on for this conversation" = "이 대화에서 웹 검색이 켜져 있습니다";
 "Web UI" = "웹 UI";
 "Welcome to MTPLX" = "MTPLX에 오신 것을 환영합니다";
+"What MTPLX holds, against the limit its memory guard works to." = "MTPLX가 사용하는 메모리를 메모리 가드가 기준으로 삼는 한도와 비교합니다.";
 "What the engine is actually holding vs your Mac's total." = "엔진이 실제로 점유 중인 메모리 대 Mac의 전체 메모리.";
 "WhatsApp enabled." = "WhatsApp 활성화됨.";
 "When set, clients must send this key." = "설정하면 클라이언트가 이 키를 보내야 합니다.";

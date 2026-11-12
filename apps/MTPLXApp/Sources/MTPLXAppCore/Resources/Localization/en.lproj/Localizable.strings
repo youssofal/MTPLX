@@ -34,6 +34,8 @@
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "%.2f× baseline";
 "%@  ·  Step %lld of %lld" = "%@  ·  Step %lld of %lld";
+"%@ (%@ counted)" = "%@ (%@ counted)";
+"%@ (%@ of limit)" = "%@ (%@ of limit)";
 "%@ (%@)" = "%@ (%@)";
 "%@ / call" = "%@ / call";
 "%@ active tools" = "%@ active tools";
@@ -52,8 +54,11 @@
 "%@ new" = "%@ new";
 "%@ next-read hints" = "%@ next-read hints";
 "%@ of %@" = "%@ of %@";
+"%@ of limit" = "%@ of limit";
+"%@ of the %@ limit" = "%@ of the %@ limit";
 "%@ output tok" = "%@ output tok";
 "%@ prompt tok" = "%@ prompt tok";
+"%@ room" = "%@ room";
 "%@ runtime needs a manual update: %@" = "%@ runtime needs a manual update: %@";
 "%@ saved" = "%@ saved";
 "%@ timed out after %llds and was terminated" = "%@ timed out after %llds and was terminated";
@@ -361,6 +366,7 @@
 "CODE" = "CODE";
 "Collapse %@" = "Collapse %@";
 "Command" = "Command";
+"compacted" = "compacted";
 "Completed requests will appear here as the daemon serves traffic." = "Completed requests will appear here as the daemon serves traffic.";
 "Compress for size" = "Compress for size";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
@@ -445,6 +451,7 @@
 "Decode" = "Decode";
 "decode %@" = "decode %@";
 "Decode batch max" = "Decode batch max";
+"decode healthy" = "decode healthy";
 "DECODE TPS · LAST 5 MIN" = "DECODE TPS · LAST 5 MIN";
 "DeepSeek" = "DeepSeek";
 "DeepSeek MTP" = "DeepSeek MTP";
@@ -527,6 +534,8 @@
 "ENDPOINTS" = "ENDPOINTS";
 "Engine" = "Engine";
 "Engine and app logs for this session." = "Engine and app logs for this session.";
+"engine fallback" = "engine fallback";
+"Engine memory limit" = "Engine memory limit";
 "Engine plan: %@ usable of %@ memory, context window %lld tokens." = "Engine plan: %@ usable of %@ memory, context window %lld tokens.";
 "Engine plan: %@ usable of %@ memory." = "Engine plan: %@ usable of %@ memory.";
 "Engine Sessions" = "Engine Sessions";
@@ -637,11 +646,13 @@
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "GPU Cores";
 "Group size" = "Group size";
+"Guard trimming cache" = "Guard trimming cache";
 "Handle multiple at once" = "Handle multiple at once";
 "Hardware" = "Hardware";
 "Hardware fit" = "Hardware fit";
 "Headroom" = "Headroom";
 "Heads up" = "Heads up";
+"healthy" = "healthy";
 "Hermes" = "Hermes";
 "Hermes Agent" = "Hermes Agent";
 "Hermes chats in a Terminal window. This panel shows its tools, messaging, and status." = "Hermes chats in a Terminal window. This panel shows its tools, messaging, and status.";
@@ -695,6 +706,8 @@
 "Homebrew was not found, so MTPLX could not install its command-line runtime automatically. Install Homebrew from brew.sh, then press Retry." = "Homebrew was not found, so MTPLX could not install its command-line runtime automatically. Install Homebrew from brew.sh, then press Retry.";
 "Homebrew was not found, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrew was not found, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal.";
 "Host / Port" = "Host / Port";
+"Host memory" = "Host memory";
+"Host memory outside MLX" = "Host memory outside MLX";
 "How long the scheduler waits for peers before firing." = "How long the scheduler waits for peers before firing.";
 "How MTPLX looks and starts." = "How MTPLX looks and starts.";
 "How much of this Mac the engine may plan with. Restart required." = "How much of this Mac the engine may plan with. Restart required.";
@@ -731,6 +744,7 @@
 "Keep BF16" = "Keep BF16";
 "Keeps %@ and closes this prompt." = "Keeps %@ and closes this prompt.";
 "Keeps one tiny RAM entry and disables block-prefix restore." = "Keeps one tiny RAM entry and disables block-prefix restore.";
+"Kept for macOS and other apps" = "Kept for macOS and other apps";
 "KV cache" = "KV cache";
 "KV QUANTIZATION" = "KV QUANTIZATION";
 "KV quantization" = "KV quantization";
@@ -777,6 +791,8 @@
 "LOGS" = "LOGS";
 "Logs" = "Logs";
 "Long agent tasks" = "Long agent tasks";
+"long turn healthy" = "long turn healthy";
+"long turn slow" = "long turn slow";
 "Mac model" = "Mac model";
 "Manual runtime update required" = "Manual runtime update required";
 "Mapping weights and building the draft head. Large Step loads can take a minute or two cold." = "Mapping weights and building the draft head. Large Step loads can take a minute or two cold.";
@@ -794,6 +810,7 @@
 "Memory" = "Memory";
 "Memory Cache (RAM)" = "Memory Cache (RAM)";
 "Memory Detail" = "Memory Detail";
+"Memory guard reading" = "Memory guard reading";
 "Memory limit" = "Memory limit";
 "Memory pressure — engine shedding caches" = "Memory pressure — engine shedding caches";
 "Memory running high" = "Memory running high";
@@ -890,6 +907,9 @@
 "My Models" = "My Models";
 "N-gram table (streamed from SSD)" = "N-gram table (streamed from SSD)";
 "Name" = "Name";
+"native %@ of %@ rounds" = "native %@ of %@ rounds";
+"native engine %@" = "native engine %@";
+"native engine off" = "native engine off";
 "Native MTP sampler" = "Native MTP sampler";
 "native MTP · Apple Silicon" = "native MTP · Apple Silicon";
 "Need a token? Get one at huggingface.co/settings/tokens (with write access)." = "Need a token? Get one at huggingface.co/settings/tokens (with write access).";
@@ -937,6 +957,7 @@
 "No search provider could be reached (%@)." = "No search provider could be reached (%@).";
 "No settings match “%@”." = "No settings match “%@”.";
 "No speed data yet." = "No speed data yet.";
+"no speed sample" = "no speed sample";
 "No tool data yet." = "No tool data yet.";
 "No transcript data yet." = "No transcript data yet.";
 "No verified models right now" = "No verified models right now";
@@ -966,6 +987,7 @@
 "Open %@ on huggingface.co" = "Open %@ on huggingface.co";
 "Open a new Terminal" = "Open a new Terminal";
 "Open Benchmark" = "Open Benchmark";
+"Open Cooling settings" = "Open Cooling settings";
 "Open Dashboard" = "Open Dashboard";
 "Open diagnostics for the latest unfinished build" = "Open diagnostics for the latest unfinished build";
 "Open diagnostics for this partial build" = "Open diagnostics for this partial build";
@@ -993,6 +1015,7 @@
 "Other" = "Other";
 "Otherwise you start MTPLX from the toolbar manually." = "Otherwise you start MTPLX from the toolbar manually.";
 "out" = "out";
+"over by %@" = "over by %@";
 "Override" = "Override";
 "p%lld %lld%%" = "p%lld %lld%%";
 "Pack sidecar" = "Pack sidecar";
@@ -1080,6 +1103,7 @@
 "PROBLEM" = "PROBLEM";
 "Problem %lld" = "Problem %lld";
 "Problem %lld of %lld" = "Problem %lld of %lld";
+"Process footprint (macOS)" = "Process footprint (macOS)";
 "Processing…" = "Processing…";
 "Profile" = "Profile";
 "Profiles" = "Profiles";
@@ -1221,6 +1245,7 @@
 "Revert" = "Revert";
 "Review the build" = "Review the build";
 "Review your model" = "Review your model";
+"Room" = "Room";
 "rpm" = "rpm";
 "Run %@. Score %lld of %lld. Accuracy %@." = "Run %@. Score %lld of %lld. Accuracy %@.";
 "Run a Forge build under the Create tab and your models will land here for re-verification, publishing, and inspection." = "Run a Forge build under the Create tab and your models will land here for re-verification, publishing, and inspection.";
@@ -1322,6 +1347,7 @@
 "Skipping…" = "Skipping…";
 "Skips reasoning. Fastest replies, weaker on hard prompts." = "Skips reasoning. Fastest replies, weaker on hard prompts.";
 "Slack configured." = "Slack configured.";
+"slow" = "slow";
 "Smaller 4-bit model. A little faster for short chats." = "Smaller 4-bit model. A little faster for short chats.";
 "Smart" = "Smart";
 "Smart boosts fans only during generation; Max stays available for sustained benchmark runs." = "Smart boosts fans only during generation; Max stays available for sustained benchmark runs.";
@@ -1498,6 +1524,7 @@
 "Tuning failed." = "Tuning failed.";
 "Tuning for your Mac" = "Tuning for your Mac";
 "Turbo" = "Turbo";
+"Turn it on in Settings → Cooling to see live fan speeds." = "Turn it on in Settings → Cooling to see live fan speeds.";
 "Turn it on in Settings → Thermal to see live fan speeds." = "Turn it on in Settings → Thermal to see live fan speeds.";
 "Turn on Thermal Polling above to confirm fan state." = "Turn on Thermal Polling above to confirm fan state.";
 "Turn on Thermal Polling in Settings to confirm. Performance Lock also calms the UI so it doesn't compete with the model." = "Turn on Thermal Polling in Settings to confirm. Performance Lock also calms the UI so it doesn't compete with the model.";
@@ -1555,6 +1582,7 @@
 "View on HF" = "View on HF";
 "Wait for startup or shutdown to finish." = "Wait for startup or shutdown to finish.";
 "Wait for the current model download or update to finish." = "Wait for the current model download or update to finish.";
+"waiting" = "waiting";
 "Waiting for fan data…" = "Waiting for fan data…";
 "WAITING FOR MODEL" = "WAITING FOR MODEL";
 "Waiting for problem…" = "Waiting for problem…";
@@ -1566,12 +1594,14 @@
 "Warming model..." = "Warming model...";
 "Warming up %@" = "Warming up %@";
 "Warning" = "Warning";
+"watch" = "watch";
 "Watch your Mac solve all 30 AIME 2026 problems live — reasoning, decode speed, and a per-question score grid as it goes." = "Watch your Mac solve all 30 AIME 2026 problems live — reasoning, decode speed, and a per-question score grid as it goes.";
 "Web" = "Web";
 "Web search" = "Web search";
 "Web search is on for this conversation" = "Web search is on for this conversation";
 "Web UI" = "Web UI";
 "Welcome to MTPLX" = "Welcome to MTPLX";
+"What MTPLX holds, against the limit its memory guard works to." = "What MTPLX holds, against the limit its memory guard works to.";
 "What the engine is actually holding vs your Mac's total." = "What the engine is actually holding vs your Mac's total.";
 "WhatsApp enabled." = "WhatsApp enabled.";
 "When set, clients must send this key." = "When set, clients must send this key.";

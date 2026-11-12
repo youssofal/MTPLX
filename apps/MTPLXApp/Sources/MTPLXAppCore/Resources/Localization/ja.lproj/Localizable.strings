@@ -34,6 +34,8 @@
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "ベースラインの%.2f倍";
 "%@  ·  Step %lld of %lld" = "%@  ·  ステップ%lld/%lld";
+"%@ (%@ counted)" = "%1$@（うち %2$@ を計上）";
+"%@ (%@ of limit)" = "%1$@（上限の %2$@）";
 "%@ (%@)" = "%@ (%@)";
 "%@ / call" = "%@ / 呼び出し";
 "%@ active tools" = "アクティブなツール%@個";
@@ -52,8 +54,11 @@
 "%@ new" = "新規%@件";
 "%@ next-read hints" = "次回読み取りヒント%@件";
 "%@ of %@" = "%@/%@";
+"%@ of limit" = "上限の %@";
+"%@ of the %@ limit" = "上限 %2$@ のうち %1$@";
 "%@ output tok" = "出力%@ tok";
 "%@ prompt tok" = "プロンプト%@ tok";
+"%@ room" = "残り %@";
 "%@ runtime needs a manual update: %@" = "%@ランタイムは手動でのアップデートが必要です: %@";
 "%@ saved" = "保存済み: %@";
 "%@ timed out after %llds and was terminated" = "%@は%lld秒後にタイムアウトし、終了されました";
@@ -361,6 +366,7 @@
 "CODE" = "コード";
 "Collapse %@" = "%@を折りたたむ";
 "Command" = "コマンド";
+"compacted" = "圧縮済み";
 "Completed requests will appear here as the daemon serves traffic." = "デーモンがトラフィックを処理すると、完了したリクエストがここに表示されます。";
 "Compress for size" = "サイズ優先で圧縮";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
@@ -445,6 +451,7 @@
 "Decode" = "デコード";
 "decode %@" = "デコード %@";
 "Decode batch max" = "デコードバッチ最大数";
+"decode healthy" = "デコード良好";
 "DECODE TPS · LAST 5 MIN" = "デコードTPS · 直近5分";
 "DeepSeek" = "DeepSeek";
 "DeepSeek MTP" = "DeepSeek MTP";
@@ -527,6 +534,8 @@
 "ENDPOINTS" = "エンドポイント";
 "Engine" = "エンジン";
 "Engine and app logs for this session." = "このセッションのエンジンとアプリのログ。";
+"engine fallback" = "エンジンのフォールバック";
+"Engine memory limit" = "エンジンのメモリ上限";
 "Engine plan: %@ usable of %@ memory, context window %lld tokens." = "エンジンの計画: メモリ %2$@ のうち %1$@ が利用可能、コンテキストウインドウ %3$lld トークン。";
 "Engine plan: %@ usable of %@ memory." = "エンジンの計画: メモリ %2$@ のうち %1$@ が利用可能。";
 "Engine Sessions" = "エンジンセッション";
@@ -637,11 +646,13 @@
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "GPUコア";
 "Group size" = "グループサイズ";
+"Guard trimming cache" = "ガードがキャッシュを削減中";
 "Handle multiple at once" = "複数を同時に処理";
 "Hardware" = "ハードウェア";
 "Hardware fit" = "ハードウェア適合度";
 "Headroom" = "ヘッドルーム";
 "Heads up" = "注意";
+"healthy" = "良好";
 "Hermes" = "Hermes";
 "Hermes Agent" = "Hermes Agent";
 "Hermes chats in a Terminal window. This panel shows its tools, messaging, and status." = "HermesはTerminalウインドウでチャットします。このパネルにはツール、メッセージング、ステータスが表示されます。";
@@ -695,6 +706,8 @@
 "Homebrew was not found, so MTPLX could not install its command-line runtime automatically. Install Homebrew from brew.sh, then press Retry." = "Homebrewが見つからなかったため、MTPLXはコマンドラインランタイムを自動的にインストールできませんでした。brew.shからHomebrewをインストールし、「再試行」を押してください。";
 "Homebrew was not found, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrewが見つからなかったため、ターミナルではアプリのCLI（%@、旧: %@）が使用されます。新しいターミナルを開いてください。";
 "Host / Port" = "ホスト / ポート";
+"Host memory" = "ホストメモリ";
+"Host memory outside MLX" = "MLX 外のホストメモリ";
 "How long the scheduler waits for peers before firing." = "スケジューラが起動前にピアを待機する時間。";
 "How MTPLX looks and starts." = "MTPLX の外観と起動のしかた。";
 "How much of this Mac the engine may plan with. Restart required." = "エンジンがこの Mac のどれだけを見込んでよいか。再起動が必要です。";
@@ -731,6 +744,7 @@
 "Keep BF16" = "BF16を保持";
 "Keeps %@ and closes this prompt." = "%@を維持して、このプロンプトを閉じます。";
 "Keeps one tiny RAM entry and disables block-prefix restore." = "極小のRAMエントリを1つ保持し、ブロックプレフィックスの復元を無効にします。";
+"Kept for macOS and other apps" = "macOS とほかのアプリ用に確保";
 "KV cache" = "KVキャッシュ";
 "KV QUANTIZATION" = "KV量子化";
 "KV quantization" = "KV量子化";
@@ -777,6 +791,8 @@
 "LOGS" = "ログ";
 "Logs" = "ログ";
 "Long agent tasks" = "長時間の自律型エージェントタスク";
+"long turn healthy" = "長いターン: 良好";
+"long turn slow" = "長いターン: 低速";
 "Mac model" = "Macモデル";
 "Manual runtime update required" = "手動でのランタイムアップデートが必要です";
 "Mapping weights and building the draft head. Large Step loads can take a minute or two cold." = "重みをマッピングし、ドラフトヘッドを構築しています。サイズの大きいStepのコールドロードには1〜2分かかる場合があります。";
@@ -794,6 +810,7 @@
 "Memory" = "メモリ";
 "Memory Cache (RAM)" = "メモリキャッシュ（RAM）";
 "Memory Detail" = "メモリ詳細";
+"Memory guard reading" = "メモリガードの計測値";
 "Memory limit" = "メモリ上限";
 "Memory pressure — engine shedding caches" = "メモリ負荷 — エンジンがキャッシュを解放中";
 "Memory running high" = "メモリ使用量が高くなっています";
@@ -890,6 +907,9 @@
 "My Models" = "マイモデル";
 "N-gram table (streamed from SSD)" = "N-gramテーブル（SSDからストリーミング）";
 "Name" = "名前";
+"native %@ of %@ rounds" = "%2$@ ラウンド中 %1$@ がネイティブ";
+"native engine %@" = "ネイティブエンジン: %@";
+"native engine off" = "ネイティブエンジン オフ";
 "Native MTP sampler" = "ネイティブMTPサンプラー";
 "native MTP · Apple Silicon" = "ネイティブMTP · Apple Silicon";
 "Need a token? Get one at huggingface.co/settings/tokens (with write access)." = "トークンが必要ですか？huggingface.co/settings/tokens で（書き込み権限付きで）取得してください。";
@@ -937,6 +957,7 @@
 "No search provider could be reached (%@)." = "検索プロバイダーに接続できませんでした（%@）。";
 "No settings match “%@”." = "「%@」に一致する設定はありません。";
 "No speed data yet." = "速度データはまだありません。";
+"no speed sample" = "速度サンプルなし";
 "No tool data yet." = "ツールデータはまだありません。";
 "No transcript data yet." = "文字起こしデータはまだありません。";
 "No verified models right now" = "現在検証済みのモデルはありません";
@@ -966,6 +987,7 @@
 "Open %@ on huggingface.co" = "huggingface.coで%@を開く";
 "Open a new Terminal" = "新しいTerminalを開く";
 "Open Benchmark" = "ベンチマークを開く";
+"Open Cooling settings" = "冷却の設定を開く";
 "Open Dashboard" = "ダッシュボードを開く";
 "Open diagnostics for the latest unfinished build" = "最新の未完了ビルドの診断を開く";
 "Open diagnostics for this partial build" = "この不完全なビルドの診断を開く";
@@ -993,6 +1015,7 @@
 "Other" = "その他";
 "Otherwise you start MTPLX from the toolbar manually." = "それ以外の場合は、ツールバーから手動でMTPLXを開始します。";
 "out" = "出力";
+"over by %@" = "%@ 超過";
 "Override" = "上書き";
 "p%lld %lld%%" = "p%lld %lld%%";
 "Pack sidecar" = "サイドカーをパック";
@@ -1080,6 +1103,7 @@
 "PROBLEM" = "問題";
 "Problem %lld" = "問題 %lld";
 "Problem %lld of %lld" = "問題 %lld/%lld";
+"Process footprint (macOS)" = "プロセスのフットプリント (macOS)";
 "Processing…" = "処理中…";
 "Profile" = "プロファイル";
 "Profiles" = "プロファイル";
@@ -1221,6 +1245,7 @@
 "Revert" = "元に戻す";
 "Review the build" = "ビルドを確認";
 "Review your model" = "モデルを確認";
+"Room" = "残り";
 "rpm" = "rpm";
 "Run %@. Score %lld of %lld. Accuracy %@." = "実行%@。スコア%lld/%lld。正答率%@。";
 "Run a Forge build under the Create tab and your models will land here for re-verification, publishing, and inspection." = "「作成」タブでForgeビルドを実行すると、モデルがここに表示され、再検証、公開、検査を行えます。";
@@ -1322,6 +1347,7 @@
 "Skipping…" = "スキップ中…";
 "Skips reasoning. Fastest replies, weaker on hard prompts." = "推論をスキップします。最速で応答しますが、難度の高いプロンプトには弱くなります。";
 "Slack configured." = "Slackが設定されました。";
+"slow" = "低速";
 "Smaller 4-bit model. A little faster for short chats." = "小型の4ビットモデル。短いチャットでは少し高速です。";
 "Smart" = "スマート";
 "Smart boosts fans only during generation; Max stays available for sustained benchmark runs." = "「スマート」は生成中のみファンをブーストします。「最大」は長時間のベンチマーク実行でも維持されます。";
@@ -1498,6 +1524,7 @@
 "Tuning failed." = "チューニングに失敗しました。";
 "Tuning for your Mac" = "お使いのMac向けにチューニング中";
 "Turbo" = "ターボ";
+"Turn it on in Settings → Cooling to see live fan speeds." = "ファンのリアルタイム回転速度を確認するには、「設定」→「冷却」でオンにしてください。";
 "Turn it on in Settings → Thermal to see live fan speeds." = "ファンのリアルタイム回転速度を確認するには、「設定」→「温度」でオンにしてください。";
 "Turn on Thermal Polling above to confirm fan state." = "ファンの状態を確認するには、上記の温度ポーリングをオンにしてください。";
 "Turn on Thermal Polling in Settings to confirm. Performance Lock also calms the UI so it doesn't compete with the model." = "確認するには「設定」で温度ポーリングをオンにしてください。パフォーマンスロックはUIの負荷も抑え、モデルとの競合を防ぎます。";
@@ -1555,6 +1582,7 @@
 "View on HF" = "HFで表示";
 "Wait for startup or shutdown to finish." = "起動または終了が完了するまでお待ちください。";
 "Wait for the current model download or update to finish." = "現在のモデルのダウンロードまたはアップデートが完了するまでお待ちください。";
+"waiting" = "待機中";
 "Waiting for fan data…" = "ファンデータを待機中…";
 "WAITING FOR MODEL" = "モデルを待機中";
 "Waiting for problem…" = "問題を待機中…";
@@ -1566,12 +1594,14 @@
 "Warming model..." = "モデルをウォームアップ中...";
 "Warming up %@" = "%@をウォームアップ中";
 "Warning" = "警告";
+"watch" = "要注意";
 "Watch your Mac solve all 30 AIME 2026 problems live — reasoning, decode speed, and a per-question score grid as it goes." = "お使いのMacがAIME 2026の全30問をリアルタイムで解く様子をご覧ください — 推論、デコード速度、問題ごとのスコアグリッドが順次表示されます。";
 "Web" = "Web";
 "Web search" = "Web検索";
 "Web search is on for this conversation" = "この会話でWeb検索がオンになっています";
 "Web UI" = "Web UI";
 "Welcome to MTPLX" = "MTPLXへようこそ";
+"What MTPLX holds, against the limit its memory guard works to." = "MTPLX が使っているメモリを、メモリガードが基準にする上限と比べて表示します。";
 "What the engine is actually holding vs your Mac's total." = "Mac全体の容量に対してエンジンが実際に保持している容量。";
 "WhatsApp enabled." = "WhatsAppが有効化されました。";
 "When set, clients must send this key." = "設定すると、クライアントはこのキーを送信する必要があります。";

@@ -34,6 +34,8 @@
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "%.2f× la línea base";
 "%@  ·  Step %lld of %lld" = "%@  ·  Paso %lld de %lld";
+"%@ (%@ counted)" = "%@ (%@ contabilizados)";
+"%@ (%@ of limit)" = "%@ (%@ del límite)";
 "%@ (%@)" = "%@ (%@)";
 "%@ / call" = "%@ / llamada";
 "%@ active tools" = "%@ herramientas activas";
@@ -52,8 +54,11 @@
 "%@ new" = "%@ nuevos";
 "%@ next-read hints" = "%@ pistas de próxima lectura";
 "%@ of %@" = "%@ de %@";
+"%@ of limit" = "%@ del límite";
+"%@ of the %@ limit" = "%@ del límite de %@";
 "%@ output tok" = "%@ tok de salida";
 "%@ prompt tok" = "%@ tok de prompt";
+"%@ room" = "%@ libres";
 "%@ runtime needs a manual update: %@" = "El runtime de %@ necesita una actualización manual: %@";
 "%@ saved" = "%@ ahorrados";
 "%@ timed out after %llds and was terminated" = "%@ superó el tiempo de espera tras %llds y se terminó";
@@ -360,6 +365,7 @@
 "CODE" = "CÓDIGO";
 "Collapse %@" = "Contraer %@";
 "Command" = "Comando";
+"compacted" = "compactado";
 "Completed requests will appear here as the daemon serves traffic." = "Las solicitudes completadas aparecerán aquí a medida que el daemon atienda tráfico.";
 "Compress for size" = "Comprimir para reducir el tamaño";
 "compressed-tensors AWQ" = "AWQ compressed-tensors";
@@ -443,6 +449,7 @@
 "Decode" = "Decodificación";
 "decode %@" = "decodificación %@";
 "Decode batch max" = "Máx. de lote en decodificación";
+"decode healthy" = "decodificación saludable";
 "DECODE TPS · LAST 5 MIN" = "TPS DE DECODIFICACIÓN · ÚLTIMOS 5 MIN";
 "DeepSeek" = "DeepSeek";
 "DeepSeek MTP" = "MTP de DeepSeek";
@@ -525,6 +532,8 @@
 "ENDPOINTS" = "ENDPOINTS";
 "Engine" = "Motor";
 "Engine and app logs for this session." = "Registros del motor y de la app de esta sesión.";
+"engine fallback" = "respaldo del motor";
+"Engine memory limit" = "Límite de memoria del motor";
 "Engine plan: %@ usable of %@ memory, context window %lld tokens." = "Plan del motor: %@ utilizables de %@ de memoria, ventana de contexto %lld tokens.";
 "Engine plan: %@ usable of %@ memory." = "Plan del motor: %@ utilizables de %@ de memoria.";
 "Engine Sessions" = "Sesiones del motor";
@@ -635,11 +644,13 @@
 "GLM MTP" = "MTP de GLM";
 "GPU Cores" = "Núcleos de GPU";
 "Group size" = "Tamaño de grupo";
+"Guard trimming cache" = "El guardián recorta la caché";
 "Handle multiple at once" = "Atender varias a la vez";
 "Hardware" = "Hardware";
 "Hardware fit" = "Ajuste al hardware";
 "Headroom" = "Margen";
 "Heads up" = "Aviso";
+"healthy" = "saludable";
 "Hermes" = "Hermes";
 "Hermes Agent" = "Agente Hermes";
 "Hermes chats in a Terminal window. This panel shows its tools, messaging, and status." = "Hermes chatea en una ventana de Terminal. Este panel muestra sus herramientas, mensajería y estado.";
@@ -693,6 +704,8 @@
 "Homebrew was not found, so MTPLX could not install its command-line runtime automatically. Install Homebrew from brew.sh, then press Retry." = "No se encontró Homebrew, así que MTPLX no pudo instalar automáticamente su runtime de línea de comandos. Instala Homebrew desde brew.sh y pulsa Reintentar.";
 "Homebrew was not found, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "No se encontró Homebrew, así que tu terminal ahora usa la CLI de la app (%@, antes %@). Abre un terminal nuevo.";
 "Host / Port" = "Host / Puerto";
+"Host memory" = "Memoria del host";
+"Host memory outside MLX" = "Memoria del host fuera de MLX";
 "How long the scheduler waits for peers before firing." = "Cuánto espera el planificador a otras solicitudes antes de ejecutarse.";
 "How MTPLX looks and starts." = "Cómo se ve MTPLX y cómo se inicia.";
 "How much of this Mac the engine may plan with. Restart required." = "Cuánto de este Mac puede planificar el motor. Se requiere reiniciar.";
@@ -727,6 +740,7 @@
 "Keep BF16" = "Mantener BF16";
 "Keeps %@ and closes this prompt." = "Conserva %@ y cierra este mensaje.";
 "Keeps one tiny RAM entry and disables block-prefix restore." = "Mantiene una única entrada mínima en RAM y desactiva la restauración de prefijo por bloques.";
+"Kept for macOS and other apps" = "Reservado para macOS y otras apps";
 "KV cache" = "Caché KV";
 "KV QUANTIZATION" = "CUANTIZACIÓN DE KV";
 "KV quantization" = "Cuantización de KV";
@@ -771,6 +785,8 @@
 "LOGS" = "REGISTROS";
 "Logs" = "Registros";
 "Long agent tasks" = "Tareas largas de agente";
+"long turn healthy" = "turno largo saludable";
+"long turn slow" = "turno largo lento";
 "Mac model" = "Modelo de Mac";
 "Manual runtime update required" = "Se requiere actualizar el runtime manualmente";
 "Mapping weights and building the draft head. Large Step loads can take a minute or two cold." = "Mapeando pesos y construyendo la cabeza de borrador. Las cargas grandes de Step pueden tardar uno o dos minutos en frío.";
@@ -788,6 +804,7 @@
 "Memory" = "Memoria";
 "Memory Cache (RAM)" = "Caché en memoria (RAM)";
 "Memory Detail" = "Detalle de memoria";
+"Memory guard reading" = "Lectura del guardián de memoria";
 "Memory limit" = "Límite de memoria";
 "Memory pressure — engine shedding caches" = "Presión de memoria: el motor está liberando cachés";
 "Memory running high" = "Memoria alta";
@@ -884,6 +901,9 @@
 "My Models" = "Mis modelos";
 "N-gram table (streamed from SSD)" = "Tabla de n-gramas (transmitida desde SSD)";
 "Name" = "Nombre";
+"native %@ of %@ rounds" = "nativo en %@ de %@ rondas";
+"native engine %@" = "motor nativo: %@";
+"native engine off" = "motor nativo desactivado";
 "Native MTP sampler" = "Muestreador MTP nativo";
 "native MTP · Apple Silicon" = "MTP nativo · Apple Silicon";
 "Need a token? Get one at huggingface.co/settings/tokens (with write access)." = "¿Necesitas un token? Consigue uno en huggingface.co/settings/tokens (con acceso de escritura).";
@@ -931,6 +951,7 @@
 "No search provider could be reached (%@)." = "No se pudo contactar con ningún proveedor de búsqueda (%@).";
 "No settings match “%@”." = "Ningún ajuste coincide con “%@”.";
 "No speed data yet." = "Aún no hay datos de velocidad.";
+"no speed sample" = "sin muestra de velocidad";
 "No tool data yet." = "Aún no hay datos de herramientas.";
 "No transcript data yet." = "Aún no hay datos de transcripción.";
 "No verified models right now" = "No hay modelos verificados por ahora";
@@ -960,6 +981,7 @@
 "Open %@ on huggingface.co" = "Abrir %@ en huggingface.co";
 "Open a new Terminal" = "Abrir un Terminal nuevo";
 "Open Benchmark" = "Abrir prueba de rendimiento";
+"Open Cooling settings" = "Abrir ajustes de refrigeración";
 "Open Dashboard" = "Abrir panel";
 "Open diagnostics for the latest unfinished build" = "Abrir el diagnóstico de la última construcción sin terminar";
 "Open diagnostics for this partial build" = "Abrir el diagnóstico de esta construcción parcial";
@@ -985,6 +1007,7 @@
 "Optional mirror, e.g. https://hf-mirror.com" = "Espejo opcional, p. ej. https://hf-mirror.com";
 "Other" = "Otro";
 "Otherwise you start MTPLX from the toolbar manually." = "De lo contrario, iniciarás MTPLX manualmente desde la barra de herramientas.";
+"over by %@" = "excedido en %@";
 "Override" = "Manual";
 "p%lld %lld%%" = "p%lld %lld%%";
 "Pack sidecar" = "Empaquetar sidecar";
@@ -1072,6 +1095,7 @@
 "PROBLEM" = "PROBLEMA";
 "Problem %lld" = "Problema %lld";
 "Problem %lld of %lld" = "Problema %lld de %lld";
+"Process footprint (macOS)" = "Huella del proceso (macOS)";
 "Processing…" = "Procesando…";
 "Profile" = "Perfil";
 "Profiles" = "Perfiles";
@@ -1221,6 +1245,7 @@
 "Revert" = "Revertir";
 "Review the build" = "Revisar la construcción";
 "Review your model" = "Revisar tu modelo";
+"Room" = "Libre";
 "rpm" = "rpm";
 "Run %@. Score %lld of %lld. Accuracy %@." = "Ejecución %@. Puntuación %lld de %lld. Precisión %@.";
 "Run a Forge build under the Create tab and your models will land here for re-verification, publishing, and inspection." = "Ejecuta una construcción de Forge en la pestaña Crear y tus modelos aparecerán aquí para su reverificación, publicación e inspección.";
@@ -1322,6 +1347,7 @@
 "Skipping…" = "Omitiendo…";
 "Skips reasoning. Fastest replies, weaker on hard prompts." = "Omite el razonamiento. Respuestas más rápidas, más débiles en prompts difíciles.";
 "Slack configured." = "Slack configurado.";
+"slow" = "lento";
 "Smaller 4-bit model. A little faster for short chats." = "Modelo más pequeño de 4 bits. Un poco más rápido para chats cortos.";
 "Smart" = "Inteligente";
 "Smart boosts fans only during generation; Max stays available for sustained benchmark runs." = "Inteligente acelera los ventiladores solo durante la generación; Máximo permanece disponible para ejecuciones continuas de pruebas de rendimiento.";
@@ -1498,6 +1524,7 @@
 "Tuning failed." = "Error en el ajuste automático.";
 "Tuning for your Mac" = "Ajuste automático para tu Mac";
 "Turbo" = "Turbo";
+"Turn it on in Settings → Cooling to see live fan speeds." = "Actívalo en Ajustes → Refrigeración para ver la velocidad de los ventiladores en tiempo real.";
 "Turn it on in Settings → Thermal to see live fan speeds." = "Actívalo en Ajustes → Térmico para ver la velocidad de los ventiladores en tiempo real.";
 "Turn on Thermal Polling above to confirm fan state." = "Activa el sondeo térmico arriba para confirmar el estado de los ventiladores.";
 "Turn on Thermal Polling in Settings to confirm. Performance Lock also calms the UI so it doesn't compete with the model." = "Activa el sondeo térmico en Ajustes para confirmarlo. El Bloqueo de rendimiento también calma la interfaz para que no compita con el modelo.";
@@ -1555,6 +1582,7 @@
 "View on HF" = "Ver en HF";
 "Wait for startup or shutdown to finish." = "Espera a que finalice el inicio o el apagado.";
 "Wait for the current model download or update to finish." = "Espera a que termine la descarga o actualización del modelo en curso.";
+"waiting" = "esperando";
 "Waiting for fan data…" = "Esperando datos de ventiladores…";
 "WAITING FOR MODEL" = "ESPERANDO AL MODELO";
 "Waiting for problem…" = "Esperando problema…";
@@ -1566,12 +1594,14 @@
 "Warming model..." = "Precalentando modelo...";
 "Warming up %@" = "Precalentando %@";
 "Warning" = "Advertencia";
+"watch" = "vigilar";
 "Watch your Mac solve all 30 AIME 2026 problems live — reasoning, decode speed, and a per-question score grid as it goes." = "Mira cómo tu Mac resuelve los 30 problemas de AIME 2026 en vivo: razonamiento, velocidad de decodificación y una cuadrícula de puntuación por pregunta sobre la marcha.";
 "Web" = "Web";
 "Web search" = "Búsqueda web";
 "Web search is on for this conversation" = "La búsqueda web está activada para esta conversación";
 "Web UI" = "Interfaz web";
 "Welcome to MTPLX" = "Te damos la bienvenida a MTPLX";
+"What MTPLX holds, against the limit its memory guard works to." = "Lo que ocupa MTPLX, frente al límite con el que trabaja su guardián de memoria.";
 "What the engine is actually holding vs your Mac's total." = "Lo que el motor realmente retiene frente al total de tu Mac.";
 "WhatsApp enabled." = "WhatsApp activado.";
 "When set, clients must send this key." = "Si se define, los clientes deben enviar esta clave.";
