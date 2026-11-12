@@ -83,8 +83,9 @@ KINDS: dict[str, str] = {
     ),
     "copy_round_eager": (
         "A copy-block round ran on the eager forward (the Flash-Next batched "
-        "lane compiles copy blocks only with MTPLX_FIXED_M4_COPY_WINDOWS=1, "
-        "and then only full-length blocks on a bucketed rows-gather bank)."
+        "lane replays a copy block natively only once the executor has its "
+        "program: a full-length block on a bucketed rows-gather bank, past the "
+        "window's warm calls; MTPLX_FIXED_M4_COPY_WINDOWS=0 keeps every block eager)."
     ),
     "fixed_m4_copy_windows_retired": (
         "Flash-Next compiled copy windows failed to dispatch on this GPU and "

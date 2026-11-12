@@ -22,7 +22,7 @@ struct SettingsTab: View {
 
     // Working copy of the persisted configuration. Saved on demand.
     // Live-mutable sampling/depth/reasoning knobs live in the
-    // chrome-strip Quick settings popover — they aren't duplicated here.
+    // chrome-strip Model controls popover — they aren't duplicated here.
     // The draft is owned above this tab (`SettingsDraftStore`, injected
     // at the app root): the dashboard rebuilds the tab on every
     // selection, so a draft kept in `@State` here died — with every
@@ -354,9 +354,13 @@ struct SettingsTab: View {
                 Text(language.nativeName)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Brand.typeHi)
-                Text(language.englishName)
-                    .font(.system(size: 10))
-                    .foregroundStyle(Brand.typeTertiary)
+                // One line when the two names match ("English", not
+                // "English / English").
+                if language.englishName != language.nativeName {
+                    Text(language.englishName)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Brand.typeTertiary)
+                }
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel(tr("Current language: %@", language.nativeName))
@@ -1253,7 +1257,7 @@ struct SettingsTab: View {
             return 2
         case .other:
             return 4
-        case .openCode, .hermes:
+        case .openCode, .hermes, .claudeCode, .codex:
             return 1
         case .openWebUI, .benchmark, nil:
             // Benchmark is single-stream like Open WebUI: one math run
@@ -1268,7 +1272,7 @@ struct SettingsTab: View {
             return 2
         case .other:
             return 4
-        case .openCode, .hermes:
+        case .openCode, .hermes, .claudeCode, .codex:
             return 1
         case .openWebUI, .benchmark, nil:
             return 1
@@ -1279,7 +1283,7 @@ struct SettingsTab: View {
         switch draftLaunchTarget {
         case .chat, .pi, .other:
             return 50
-        case .openCode, .hermes:
+        case .openCode, .hermes, .claudeCode, .codex:
             return 0
         case .openWebUI, .benchmark, nil:
             return 0
@@ -1506,7 +1510,7 @@ struct SettingsTab: View {
 
     private func defaultSSDSessionCache(for target: LaunchTarget?) -> String {
         switch target {
-        case .openCode, .hermes, .other:
+        case .openCode, .hermes, .claudeCode, .codex, .other:
             return "on"
         default:
             return "off"

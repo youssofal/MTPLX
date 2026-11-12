@@ -22,6 +22,7 @@
 "%.1f MB/s" = "%.1f MB/s";
 "%.1f ms" = "%.1f ms";
 "%.1f tok/s" = "%.1f tok/s";
+"%.1f tok/s at build time" = "作成時 %.1f tok/s";
 "%.1f tok/s · %.0f%% mean accept at D%d · verified on %@" = "%.1f tok/s · 平均受理率%.0f%%（D%d） · %@で検証済み";
 "%.1f tokens per second" = "毎秒%.1fトークン";
 "%.1f tps" = "%.1f tps";
@@ -33,6 +34,7 @@
 "%.2f tok/s" = "%.2f tok/s";
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "ベースラインの%.2f倍";
+"%.2f× baseline at depth %lld" = "深さ %2$lld でベースラインの%1$.2f倍";
 "%@  ·  Step %lld of %lld" = "%@  ·  ステップ%lld/%lld";
 "%@ (%@ counted)" = "%1$@（うち %2$@ を計上）";
 "%@ (%@ of limit)" = "%1$@（上限の %2$@）";
@@ -44,6 +46,7 @@
 "%@ chars" = "%@文字";
 "%@ code block, %lld characters" = "%@コードブロック、%lld文字";
 "%@ code block, streaming" = "%@コードブロック、ストリーミング中";
+"%@ did not start" = "%@は起動しませんでした";
 "%@ failed with exit code %@." = "%@は終了コード%@で失敗しました。";
 "%@ failed with exit code %@: %@" = "%@は終了コード%@で失敗しました: %@";
 "%@ handoff from MTPLX." = "MTPLXから%@へのハンドオフ。";
@@ -119,6 +122,7 @@
 "%lld%% · %@" = "%lld%% · %@";
 "%lld-bit" = "%lldビット";
 "%lld-bit body" = "%lldビット本体";
+"%lld-bit, group size %lld" = "%lld ビット、グループサイズ %lld";
 "%lld-problem Quick Check" = "%lld問クイックチェック";
 "%lld/%lld loaded" = "%lld/%lld読み込み済み";
 "%lldh %lldm" = "%lld時間%lld分";
@@ -253,6 +257,7 @@
 "Bank capacity" = "バンク容量";
 "Bank size" = "バンクサイズ";
 "Base" = "ベース";
+"Base model" = "ベースモデル";
 "Baseline" = "ベースライン";
 "baseline" = "ベースライン";
 "Baseline is fastest on this Mac." = "このMacではベースラインが最速です。";
@@ -282,6 +287,7 @@
 "Build failed" = "ビルドに失敗しました";
 "Building a model and running one share the same memory. Unloading the running model first is safer." = "モデルのビルドと実行は同じメモリを共有します。実行中のモデルを先にアンロードする方が安全です。";
 "Building will share memory with the running model. You can unload it first when you start the build." = "ビルドは実行中のモデルとメモリを共有します。ビルド開始時に先にアンロードすることもできます。";
+"Built with" = "作成バージョン";
 "Bundle ID" = "バンドルID";
 "Bundle path" = "バンドルパス";
 "Cache" = "キャッシュ";
@@ -342,6 +348,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "%@（ユニファイドメモリ%.0f GB）向けに選択されました。";
 "Chosen for Apple Silicon and MTPLX speed." = "Apple SiliconとMTPLXの速度に合わせて選択されました。";
 "Chosen for this Mac with %.0f GB unified memory." = "ユニファイドメモリ%.0f GBのこのMac向けに選択されました。";
+"Claude Code" = "Claude Code";
 "Clear" = "消去";
 "Clear All" = "すべて消去";
 "Clear all cache entries?" = "すべてのキャッシュエントリを消去しますか？";
@@ -364,6 +371,8 @@
 "Close chat" = "チャットを閉じる";
 "Close chat (Esc)" = "チャットを閉じる（Esc）";
 "CODE" = "コード";
+"Codex" = "Codex";
+"Codex opened in Terminal" = "Codexをターミナルで開きました";
 "Collapse %@" = "%@を折りたたむ";
 "Command" = "コマンド";
 "compacted" = "圧縮済み";
@@ -374,7 +383,7 @@
 "Concurrency cap" = "同時実行数の上限";
 "config.json is unavailable (HTTP %@)." = "config.jsonを取得できません（HTTP %@）。";
 "config.json was malformed." = "config.jsonの形式が不正です。";
-"Connect Cursor, Codex, Claude Code, or any compatible app." = "Cursor、Codex、Claude Code、またはその他の互換アプリを接続します。";
+"Connect Cursor, Cline, or any compatible app." = "Cursor、Cline、またはその他の互換アプリを接続します。";
 "CONNECT YOUR CLIENT TO" = "クライアントの接続先";
 "Connecting to live stats…" = "ライブ統計に接続中…";
 "Connecting…" = "接続中…";
@@ -546,7 +555,7 @@
 "ERRORED" = "エラー";
 "ETA %@" = "残り%@";
 "ETA %@ · %@" = "残り%@ · %@";
-"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` or `https://huggingface.co/Qwen/Qwen3.6-27B`." = "例: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` または `https://huggingface.co/Qwen/Qwen3.6-27B`。";
+"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nor `https://huggingface.co/Qwen/Qwen3.6-27B`." = "例: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nまたは `https://huggingface.co/Qwen/Qwen3.6-27B`。";
 "Executable path" = "実行ファイルのパス";
 "exit %@" = "終了 %@";
 "Expand %@" = "%@を展開";
@@ -713,6 +722,7 @@
 "How much of this Mac the engine may plan with. Restart required." = "エンジンがこの Mac のどれだけを見込んでよいか。再起動が必要です。";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi、Hermes、OpenCode などのアプリが MTPLX に接続する方法。";
 "HTTP %@: %@" = "HTTP %@: %@";
+"Hugging Face" = "Hugging Face";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "モデルダウンロード用のHugging Faceエンドポイント。HFトークンがミラーに送信されることはありません。";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Hugging Faceソース。ForgeがMLXに変換し、MTPサイドカーをパックします。";
 "Hugging Face token missing. Paste a write token to publish." = "Hugging Faceトークンがありません。公開するには書き込みトークンを貼り付けてください。";
@@ -727,6 +737,7 @@
 "in progress" = "進行中";
 "In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis." = "処理中のリクエストがリアルタイムでここに表示されます。各行にはワーカーのcancel_eventをベストエフォートで設定するキャンセルボタンがあります。";
 "Info" = "情報";
+"Install" = "インストール";
 "Install Homebrew from brew.sh, then press Retry." = "brew.shからHomebrewをインストールし、「再試行」を押してください。";
 "Install instead" = "代わりにインストール";
 "Install Now" = "今すぐインストール";
@@ -737,6 +748,7 @@
 "Installed the mtplx command — open a new terminal to use it." = "mtplxコマンドをインストールしました — 新しいターミナルを開いて使用してください。";
 "Installing fan control" = "ファン制御をインストール中";
 "Installing MTPLX runtime" = "MTPLXランタイムをインストール中";
+"Installing…" = "インストール中…";
 "Insufficient disk — needs ~%.0f GB free" = "ディスク容量不足 — 約%.0f GBの空き容量が必要です";
 "Insufficient memory — needs ~%.0f GB safely" = "メモリ不足 — 安全のために約%.0f GBが必要です";
 "Interface" = "インターフェイス";
@@ -832,6 +844,8 @@
 "Model" = "モデル";
 "model" = "モデル";
 "Model already installed. Skipping download." = "モデルは既にインストールされています。ダウンロードをスキップします。";
+"Model controls" = "モデルのコントロール";
+"Model controls · Performance mode on" = "モデルのコントロール · パフォーマンスモードオン";
 "Model decides per turn based on prompt difficulty." = "プロンプトの難易度に基づいて、モデルがターンごとに決定します。";
 "Model declares MTP but mtp.safetensors isn't published. Speed will drop to standard decoding." = "モデルはMTPを宣言していますが、mtp.safetensorsが公開されていません。速度は標準デコードに低下します。";
 "Model defaults selected." = "モデルのデフォルトが選択されました。";
@@ -858,12 +872,15 @@
 "MTP: extract from sidecar" = "MTP: サイドカーから抽出";
 "MTP: keep BF16" = "MTP: BF16を保持";
 "MTP: requantise (degraded)" = "MTP: 再量子化（品質低下）";
+"MTPLX %@" = "MTPLX %@";
 "MTPLX %@ (%@)" = "MTPLX %@ (%@)";
 "MTPLX %@ ready" = "MTPLX %@の準備完了";
 "MTPLX can install the command-line runtime with Homebrew." = "MTPLXはHomebrewを使用してコマンドラインランタイムをインストールできます。";
 "MTPLX can test this model on your Mac and save the fastest MTP setting. Fans may ramp for a few minutes." = "MTPLXはこのモデルをお使いのMacでテストし、最速のMTP設定を保存できます。ファンが数分間高速回転する場合があります。";
 "mtplx command ready." = "mtplxコマンドの準備ができました。";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "MTPLXコマンドラインランタイムが見つかりませんでした。Homebrewでインストールしてください: %@。その後MTPLXを再起動してください。";
+"MTPLX could not open Terminal for %@: %@" = "MTPLXは%@のためにターミナルを開けませんでした: %@";
+"MTPLX could not open the Codex app: %@" = "MTPLXはCodexアプリを開けませんでした: %@";
 "MTPLX couldn't start: %@" = "MTPLXを開始できませんでした: %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLXが繰り返しクラッシュしました。自動復旧は%lld回の試行後に停止しました。";
 "MTPLX degraded" = "MTPLX機能低下";
@@ -887,6 +904,7 @@
 "MTPLX isn't running. Hit the play button to start a model." = "MTPLXは実行されていません。再生ボタンを押してモデルを開始してください。";
 "MTPLX lost contact with live metrics. Start it again." = "MTPLXがライブメトリクスとの接続を失いました。再起動してください。";
 "MTPLX lost contact with the model server. Start it again." = "MTPLXがモデルサーバーとの接続を失いました。再起動してください。";
+"MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLXはターミナルを開きましたが、%@は起動しませんでした。ターミナルに未インストールと表示された場合は、インストールしてからもう一度選択してください。";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLXがTerminalを開きましたが、Piエージェントプロセスが検出されませんでした。Piをインストールしてから、再度Piを選択してください。";
 "MTPLX pair bundle detected%@. Ready to download." = "MTPLXペアバンドルが検出されました%@。ダウンロード準備完了。";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLXはバンドルされたwheelからアプリ管理ランタイムを自動的に再インストールします。";
@@ -966,8 +984,11 @@
 "no work yet" = "作業はまだありません";
 "Non-localhost host: an API key is required." = "localhost以外のホスト: APIキーが必要です。";
 "none loaded" = "読み込みなし";
+"Not a folder" = "フォルダではありません";
 "not a readable image" = "読み取り可能な画像ではありません";
+"Not connected" = "未接続";
 "not loaded — loads on first request" = "未読み込み — 最初のリクエスト時に読み込まれます";
+"Not published" = "未公開";
 "Not running." = "実行されていません。";
 "Not solved yet" = "未解決";
 "nothing" = "なし";
@@ -1021,6 +1042,7 @@
 "Pack sidecar" = "サイドカーをパック";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "速度予測ヘッドをパックしています。次に実際の速度を測定します。";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "KVをトークンごとのスケールを持つ4ビットニブルにパックします。測定されるまでは実験的機能として保持してください。";
+"Packs: %lld" = "パック: %lld";
 "Paged-attention KV cache precision. Restart required." = "Paged-attention KVキャッシュの精度。再起動が必要です。";
 "parser off" = "パーサーオフ";
 "Paste a complete MTPLX model directory on this Mac." = "このMac上の完全なMTPLXモデルディレクトリを貼り付けてください。";
@@ -1070,6 +1092,7 @@
 "Plan" = "プラン";
 "Plays a soft chime when your Mac hits a new top speed." = "お使いのMacが最高速度を更新したときにチャイム音を鳴らします。";
 "PLEASE WAIT…" = "お待ちください…";
+"Plug the drive back in and its packs show again." = "ドライブを再接続すると、そのパックが再び表示されます。";
 "Policy" = "ポリシー";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Poolsideコーディングモデル、混合精度4ビット。ARのみ（MTPヘッドはまだありません）。";
 "Port" = "ポート";
@@ -1120,8 +1143,6 @@
 "Quantization" = "量子化";
 "Querying DuckDuckGo + Brave…" = "DuckDuckGo + Braveに問い合わせ中…";
 "Quick Check" = "クイックチェック";
-"Quick settings" = "クイック設定";
-"Quick settings · Performance mode on" = "クイック設定 · パフォーマンスモードオン";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "最速のバーストチャット速度。品質は低めで、長時間のコーディングタスクでは遅くなります。";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "最速のバーストチャット速度。品質は低めで、長時間のコーディングタスクでは遅くなります。M1およびM2 Mac向けのFP16ビルド。";
 "Quit MTPLX" = "MTPLXを終了";
@@ -1272,12 +1293,15 @@
 "RUNS ON YOUR MAC · 127.0.0.1:%@" = "お使いのMacで実行中 · 127.0.0.1:%@";
 "Runs the first 3 AIME 2026 problems as a bounded health check." = "限定的なヘルスチェックとして、AIME 2026の最初の3問を実行します。";
 "RUNTIME" = "ランタイム";
+"Runtime file" = "ランタイムファイル";
 "Runtime missing" = "ランタイムがありません";
 "Runtime ready" = "ランタイムの準備完了";
 "Runtime update available" = "ランタイムのアップデートが利用可能";
 "Runtime update required" = "ランタイムのアップデートが必要";
 "Safe default selected." = "安全なデフォルトが選択されました。";
+"Sampler" = "サンプラー";
 "SAMPLING" = "サンプリング";
+"Sampling, reasoning, speed and context for the loaded model." = "読み込んだモデルのサンプリング、推論、速度、コンテキスト。";
 "Save" = "保存";
 "Save prompts ≥" = "プロンプトを保存 ≥";
 "Saved" = "保存済み";
@@ -1323,12 +1347,14 @@
 "Settings · Performance mode on" = "設定 · パフォーマンスモードオン";
 "Settings…" = "設定…";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "ビルドを世界中に共有しましょう。トークンはmacOSのKeychainに保存され、ディスクに保存されることはありません。";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "mtplx folders コマンドと共有されます。何もコピーや移動はされません。";
 "Shorter prompts aren't worth the write churn." = "短いプロンプトは書き込み負荷に見合いません。";
 "Show" = "表示";
 "Show %@" = "%@を表示";
 "Show %lld sources" = "%lld件のソースを表示";
 "Show all %lld sources" = "全%lld件のソースを表示";
 "Show full reply" = "返答全体を表示";
+"Show in Finder" = "Finderに表示";
 "Show less" = "折りたたむ";
 "Show more" = "もっと見る";
 "Show older messages" = "過去のメッセージを表示";
@@ -1337,6 +1363,7 @@
 "Show the unfinished forges with per-build actions" = "ビルドごとのアクションを伴う未完了のForgeを表示";
 "Shutting down." = "終了中。";
 "Size" = "サイズ";
+"Size on disk" = "ディスク上のサイズ";
 "Skip" = "スキップ";
 "Skip and Use Default" = "スキップしてデフォルトを使用";
 "Skip failed: %@" = "スキップに失敗しました: %@";
@@ -1363,6 +1390,7 @@
 "Source checkout runtime active. Existing terminal command left unchanged." = "ソースチェックアウトランタイムがアクティブです。既存のターミナルコマンドは変更されません。";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "ソースが検出されましたがフォーマットが不明です。ForgeはBF16ネイティブレシピを試行します。「プラン」ステップを慎重に確認してください。";
 "Spawning the hidden mtplx serve process." = "非表示のmtplx serveプロセスを生成中。";
+"Speed" = "速度";
 "Speed and batching. Needs a restart to apply." = "速度とバッチ処理。適用するには再起動が必要です。";
 "Speed Truth" = "速度の実態";
 "SSD %@" = "SSD %@";
@@ -1444,6 +1472,7 @@
 "Telegram configured with a home channel." = "Telegramがホームチャンネル付きで設定されました。";
 "Telegram configured; no home channel set." = "Telegramが設定されました（ホームチャンネル未設定）。";
 "Temperature" = "温度";
+"temperature %@ · top-p %@ · top-k %lld" = "温度 %@ · top-p %@ · top-k %lld";
 "Terminal command line" = "Terminalコマンドライン";
 "texts" = "テキスト";
 "That folder doesn't exist on this Mac." = "そのフォルダはこのMac上に存在しません。";
@@ -1550,6 +1579,7 @@
 "Update failed" = "アップデートに失敗しました";
 "Update MTPLX to use Discover." = "Discoverを使用するにはMTPLXをアップデートしてください。";
 "Update Runtime" = "ランタイムをアップデート";
+"Update the Codex app to %@ or later to use it with MTPLX." = "MTPLXで使うには、Codexアプリを%@以降に更新してください。";
 "Updated the mtplx command to %@ (was %@). Open a new terminal to use it." = "mtplxコマンドを%@に更新しました（旧: %@）。使用するには新しいターミナルを開いてください。";
 "UPDATES" = "アップデート";
 "Updating your Homebrew CLI (%@ → %@)" = "Homebrew CLIをアップデート中（%@ → %@）";
@@ -1560,7 +1590,10 @@
 "Use %@" = "%@を使用";
 "Use a different model from Hugging Face" = "Hugging Faceから別のモデルを使用";
 "Use a local model folder" = "ローカルモデルフォルダを使用";
+"Use Claude Code in the terminal, powered by MTPLX." = "MTPLX搭載のClaude Codeをターミナルで使用。";
+"Use Codex, powered by MTPLX." = "MTPLX搭載のCodexを使用。";
 "Use Folder" = "フォルダを使用";
+"Use for Downloads" = "ダウンロード先にする";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX搭載のHermes Desktopを使用 — ターミナル、ファイル、Web、ブラウザ、メッセージングツール。";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX搭載のOpenCode Desktopを使用。";
 "Use Pi in the terminal." = "ターミナルでPiを使用。";
@@ -1600,6 +1633,7 @@
 "Web search" = "Web検索";
 "Web search is on for this conversation" = "この会話でWeb検索がオンになっています";
 "Web UI" = "Web UI";
+"Weights" = "重み";
 "Welcome to MTPLX" = "MTPLXへようこそ";
 "What MTPLX holds, against the limit its memory guard works to." = "MTPLX が使っているメモリを、メモリガードが基準にする上限と比べて表示します。";
 "What the engine is actually holding vs your Mac's total." = "Mac全体の容量に対してエンジンが実際に保持している容量。";

@@ -42,11 +42,17 @@ def _switch(monkeypatch):
 
 
 def _step(bank, rows, at):
-    """A verify step's shape: write this round's rows at the bank's offset, read the bank."""
+    """A verify step's shape: write this round's rows at the bank's offset, read the bank.
+
+    The read of the whole bank is a sum along each row: a wrong write
+    anywhere changes the output, and, like the verify step's reads, its
+    working set does not grow with the bank (a sum down the columns stages a
+    float32 partial of half a bank on this geometry, which would hide what
+    the check itself holds)."""
 
     bank = mx.slice_update(bank, rows, at, axes=(0,))
     window = mx.slice(bank, at, axes=(0,), slice_size=(STEP, WIDTH))
-    return [bank, (window.astype(mx.float32) * 2.0).sum(axis=0), bank.sum(axis=0)]
+    return [bank, (window.astype(mx.float32) * 2.0).sum(axis=0), bank.sum(axis=1)]
 
 
 def _rows(n: int):
@@ -58,16 +64,23 @@ class _Conversation:
     entry, handed to the site with the call's own list, and replaced by the
     lazy outputs before MLX evaluates them (so MLX writes the bank in place)."""
 
-    def __init__(self, site, engine, *, room: int):
+    def __init__(self, site, engine, *, room: int, rows: int = ROWS):
         self.site = site
         self.engine = engine
-        bank = mx.random.normal((ROWS, WIDTH), key=mx.random.key(7)).astype(mx.float16)
+        self.bank_bytes = rows * WIDTH * 2
+        bank = mx.random.normal((rows, WIDTH), key=mx.random.key(7)).astype(mx.float16)
         mx.eval(bank)
-        self.cache = {"bank": engine.clone_layout(bank, min_length=BANK_BYTES + room) if room else bank}
+        self.cache = {
+            "bank": engine.clone_layout(bank, min_length=self.bank_bytes + room) if room else bank
+        }
         self.reference = mx.array(bank)  # what MLX alone computes, for comparison
         mx.eval(self.reference)
         self.offset = 16
         self.kinds: list[str] = []
+        # MLX's peak over its active memory, round by round, from just before
+        # the site sees the round to its outputs evaluated: what serving the
+        # round held, without the test's own reference computation.
+        self.peaks: list[int] = []
 
     def bank_room(self) -> int:
         ref = self.engine.describe([self.cache["bank"]])[0]
@@ -82,7 +95,7 @@ class _Conversation:
         self.cache["bank"] = exact
         assert self.bank_room() == 0, self.bank_room()
 
-    def round(self, n: int, *, admit=None) -> None:
+    def round(self, n: int, *, admit=None, windows=None, declared_offset: int = 0) -> None:
         rows = _rows(n)
         at = mx.array(self.offset, dtype=mx.int32)
         mx.eval(rows, at)
@@ -90,17 +103,29 @@ class _Conversation:
         mx.eval(*expected)
         self.reference = expected[0]
         inputs = [self.cache["bank"], rows, at]
-        ticket = self.site.begin("bank", inputs, admit=admit, extra_refs=1)
-        del inputs
-        if ticket.native:
-            outputs = ticket.outputs
-            self.cache["bank"] = outputs[0]
-        else:
-            outputs = _step(self.cache["bank"], rows, at)
-            self.cache["bank"] = outputs[0]
-            mx.async_eval(*outputs)
-        ticket.finish(outputs)
-        mx.eval(*outputs)
+        if declared_offset:
+            # A window named wrong: the offset input of the declaration says
+            # rows other than the ones the call writes.
+            inputs.append(mx.array(self.offset + declared_offset, dtype=mx.int32))
+            mx.eval(inputs[-1])
+        mx.synchronize()
+        active = mx.get_active_memory()
+        mx.reset_peak_memory()
+        try:
+            ticket = self.site.begin("bank", inputs, admit=admit, extra_refs=1, windows=windows)
+            del inputs
+            if ticket.native:
+                outputs = ticket.outputs
+                self.cache["bank"] = outputs[0]
+            else:
+                outputs = _step(self.cache["bank"], rows, at)
+                self.cache["bank"] = outputs[0]
+                mx.async_eval(*outputs)
+            ticket.finish(outputs)
+            mx.eval(*outputs)
+            mx.synchronize()
+        finally:
+            self.peaks.append(mx.get_peak_memory() - active)
         assert compare_outputs(list(outputs), list(expected)) is None, n
         self.kinds.append(ticket.kind)
         self.offset += STEP
@@ -147,3 +172,99 @@ def test_without_the_room_check_a_restored_bank_leaves_the_engine(monkeypatch):
         talk.round(n)
     assert site.counters["native"] == native_before
     assert _fallbacks(site).get("input_buffer_small") == 6, _fallbacks(site)
+
+
+# The bank is written at rows [at, at + STEP) of axis 0, ``at`` being input 2.
+WINDOWS = [(0, 0, 2, STEP)]
+
+
+def _no_room_for_a_bank(need: int) -> bool:
+    """The memory line at long context: a copy of a bank never fits."""
+
+    return need < (1 << 20)
+
+
+def _check_extra(talk) -> int:
+    """What the checked round held beyond a round MLX served alone."""
+
+    checked = talk.kinds.index("verify")
+    plain = [peak for peak, kind in zip(talk.peaks, talk.kinds) if kind == "fallback"]
+    assert plain, talk.kinds
+    return talk.peaks[checked] - max(plain)
+
+
+def _checked_conversation(rows: int, *, admit, windows):
+    engine = runtime.engine()
+    site = ReplaySite(f"long.check.{rows}", engine=engine, log=lambda line: None)
+    talk = _Conversation(site, engine, room=0, rows=rows)
+    for n in range(10):
+        talk.round(n, admit=admit, windows=windows)
+    return site, talk
+
+
+def test_at_long_context_the_first_use_check_needs_no_copy_of_the_state():
+    """The founder's session above about 115K tokens: the check's private copy
+    of the banks never fit, so every new program stayed off the engine
+    (verify_memory). Checked on the banks themselves, the program goes live
+    and every round after gives MLX's bits; what the check holds beyond the
+    round itself (digests, the chunks of the round's rows) does not grow
+    with the bank: the same at 9 MiB and at 36 MiB, far under one bank."""
+
+    extras = {}
+    for rows in (ROWS, 4 * ROWS):
+        site, talk = _checked_conversation(rows, admit=_no_room_for_a_bank, windows=WINDOWS)
+        assert site.counters["programs_live"] == 1, site.counters
+        assert site.counters["checks_in_place"] == 1, site.counters
+        assert "verify_memory" not in _fallbacks(site), _fallbacks(site)
+        assert site.counters["native"] >= 5, site.counters
+        extras[rows] = _check_extra(talk)
+        assert extras[rows] < (1 << 20), (rows, extras[rows], talk.peaks, talk.kinds)
+    # Four times the bank: the check's extra memory moves by its digests
+    # (8 bytes a 32 KiB chunk), not by the 27 MiB a copy would add.
+    assert abs(extras[4 * ROWS] - extras[ROWS]) < (256 << 10), extras
+
+
+def test_the_copying_check_holds_a_whole_bank():
+    """The control for the test above: with the copy allowed (no windows, no
+    memory line), the check's private copy is visible in the same
+    measurement as a whole bank beyond the round."""
+
+    site, talk = _checked_conversation(ROWS, admit=None, windows=None)
+    assert site.counters["programs_live"] == 1, site.counters
+    assert not site.counters.get("checks_in_place"), site.counters
+    assert _check_extra(talk) >= BANK_BYTES, (talk.peaks, talk.kinds)
+
+
+def test_without_windows_the_check_waits_for_memory_that_never_comes():
+    """The same conversation without the declaration: what the engine did
+    before (the check declined on every call)."""
+
+    engine = runtime.engine()
+    site = ReplaySite("long.check.copy", engine=engine, log=lambda line: None)
+    talk = _Conversation(site, engine, room=0)
+    for n in range(10):
+        talk.round(n, admit=_no_room_for_a_bank)
+    assert site.counters["programs_live"] == 0, site.counters
+    assert site.counters["native"] == 0
+    assert _fallbacks(site).get("verify_memory", 0) >= 5, _fallbacks(site)
+
+
+def test_a_replay_that_writes_outside_its_named_rows_ends_the_request():
+    """A check run on the live banks cannot restore what a wrong replay wrote:
+    a write outside the named rows refuses the key and ends the request, as a
+    replay lost on the GPU does (the session's state is dropped upstream)."""
+
+    engine = runtime.engine()
+    site = ReplaySite("long.check.outside", engine=engine, log=lambda line: None)
+    talk = _Conversation(site, engine, room=0)
+    wrong = [(0, 0, 3, STEP)]  # rows named by input 3, which says other rows
+    lost = None
+    for n in range(10):
+        try:
+            talk.round(n, admit=_no_room_for_a_bank, windows=wrong, declared_offset=64)
+        except runtime.ReplayLost as exc:
+            lost = exc
+            break
+    assert lost is not None and "outside" in str(lost), lost
+    assert site.counters["programs_refused"].get("wrote_outside_window") == 1, site.counters
+    assert site.counters["native"] == 0
