@@ -22,8 +22,6 @@ frontier advances, in this order:
   before its first image, where a turn that changes that image resumes;
 * the restore point this prefill resumed from (the previous prompt's end);
 * the stable prompt-prefix edge (the turn the tool-continuation hint rides);
-* the end of the prompt's system segment (``system_segment_end``), where a
-  new session of the same client resumes;
 * the newest checkpoint;
 * a fixed absolute grid: the first checkpoint in every ``grid_tokens`` cell,
   thinned by halving its resolution when the budget cannot hold every cell
@@ -55,12 +53,10 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable
 
 #: Cell width of the absolute grid, in tokens.
 GRID_TOKENS = 8192
-#: A system segment shorter than this gets no checkpoint of its own.
-SYSTEM_SEGMENT_MIN_TOKENS = 2048
 #: Checkpoints kept when the caller gives no byte budget (the count the
 #: prefill memory plan has always priced: eight boundary snapshots).
 DEFAULT_CHECKPOINT_COUNT = 8
@@ -93,37 +89,6 @@ def default_tail_backoff() -> int:
         return DEFAULT_TAIL_BACKOFF
 
 
-def system_segment_end(tokens: Sequence[int]) -> int | None:
-    """Where a chat prompt's first turn ends, in tokens: the next occurrence
-    of the token the prompt opens with (ChatML's ``<|im_start|>``), when that
-    turn is at least ``SYSTEM_SEGMENT_MIN_TOKENS`` long.
-
-    For an agent client the first turn is its system prompt and tools, which
-    every new session of the client in the same project, a subagent and a
-    compacted conversation send again token for token before a different
-    first message (the founder's bank, 12 Nov: a Pi pair and an OpenCode pair
-    matched exactly to this point plus the next turn's 3-token header; a Pi
-    pair from two project folders differed 373 tokens before it, at a path).
-    Prefill records a checkpoint here for such prompts and every retention
-    keeps it. It is read from the tokens alone, so the session bank needs no
-    tokenizer; a template that opens with a BOS token has none.
-    ``MTPLX_SYSTEM_PROMPT_CHECKPOINT=0`` turns the checkpoint off.
-    """
-
-    raw = str(os.environ.get("MTPLX_SYSTEM_PROMPT_CHECKPOINT", "1")).strip().lower()
-    if raw in {"0", "false", "off", "no"} or len(tokens) < 2:
-        return None
-    if not hasattr(tokens, "index"):
-        tokens = tuple(tokens)
-    try:
-        # A C-level scan that stops at the segment's end, a few thousand
-        # tokens in for an agent prompt.
-        end = int(tokens.index(tokens[0], 1))
-    except ValueError:
-        return None
-    return end if end >= SYSTEM_SEGMENT_MIN_TOKENS else None
-
-
 @dataclass(frozen=True)
 class AnchorPlan:
     """What one prefill knows about its checkpoints before capturing any.
@@ -139,10 +104,6 @@ class AnchorPlan:
     content-keyed near-prefix lane, 2026-09-30); a checkpoint between or
     after images is a state a cold prefill of the same keyed prefix reaches
     exactly.
-    ``system_end``: the end of the prompt's system segment
-    (``system_segment_end``), protected: the checkpoint there shares the
-    grid's first cell with the chunk-grid checkpoint below it, which the
-    grid keeps first, so it was the first one dropped.
     """
 
     budget_bytes: int | None = None
@@ -154,7 +115,6 @@ class AnchorPlan:
     ceiling: int | None = None
     image_spans: tuple[tuple[int, int], ...] = ()
     grid_tokens: int = GRID_TOKENS
-    system_end: int | None = None
 
     def admits(self, position: int) -> bool:
         position = int(position)
@@ -256,7 +216,6 @@ def retain_checkpoints(records: Iterable[Any], plan: AnchorPlan) -> list:
         pre_image[-1] if pre_image else None,
         plan.restore_point,
         plan.stable_prefix,
-        plan.system_end,
         newest,
     ):
         if position is None:
