@@ -15353,7 +15353,8 @@ def cmd_quickstart_public(args: Any) -> int:
     if raw_target is None:
         raw_target = "cli" if has_prompt else "web"
     raw_target = str(raw_target).lower()
-    if raw_target in {"open-webui", "openwebui", "web"}:
+    if raw_target in {"open-webui", "openwebui", "web", "webui"}:
+        # "webui" is the app's name for this target ("Web UI").
         target = "openwebui"
     elif raw_target in {"cli", "terminal"}:
         target = "terminal"

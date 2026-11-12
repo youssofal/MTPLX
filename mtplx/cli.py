@@ -335,7 +335,7 @@ Inside terminal chat:
   /exit            Quit
 
 Aliases:
-  `web` and `openwebui` -> browser chat (same as default)
+  `web`, `webui` and `openwebui` -> browser chat (same as default)
   `terminal`            -> terminal chat (same as `cli`)
   `pi`                  -> Pi coding-agent connection
   `opencode`, `oc`      -> OpenCode Desktop coding-agent connection
@@ -2300,6 +2300,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         choices=[
             "web",
+            "webui",
             "openwebui",
             "open-webui",
             "cli",

@@ -569,3 +569,51 @@ def test_the_server_opens_the_codex_copy_and_closes_it_when_it_exits(monkeypatch
     assert opened and opened[0]["context_window"] == 65536 and opened[0]["app"] == app
     assert registered == [(ac.end_codex_desktop_instance, (4242, app))]
     assert "closes when this server stops" in capsys.readouterr().out
+
+
+# --- CLI and app: every client on both surfaces (D6) ------------------------
+
+# Each lane client the app's Start menu offers (mtplx/launch_lane.py CLIENTS,
+# the list the Swift parity test maps to LaunchTarget) and how the CLI starts
+# it; and each `mtplx start` target and the lane it runs. A client added to
+# one surface without the other fails here until it is placed or declared.
+APP_CLIENT_ON_THE_CLI = {
+    "chat": "start cli",          # the app's own chat; the terminal chat is the CLI's
+    "openwebui": "start web",
+    "opencode": "start opencode",
+    "pi": "start pi",
+    "hermes": "start hermes",
+    "claude-code": "start claude-code",
+    "codex": "start codex",
+    "other": "serve",             # any OpenAI/Anthropic client: a bare server
+    "benchmark": "bench",          # the app's AIME overlay; `mtplx bench` on the CLI
+}
+CLI_TARGET_IN_THE_APP = {
+    "terminal": "chat",
+    "openwebui": "openwebui",
+    "pi": "pi",
+    "opencode": "opencode",
+    "hermes": "hermes",
+    "claude-code": "claude-code",
+    "codex": "codex",
+    # Declared CLI-only: Swival is left out of the app at the founder's
+    # request; the app shows its own live dashboard.
+    "swival": None,
+    "dashboard": None,
+}
+
+
+def test_every_client_is_on_both_surfaces_or_declared():
+    from mtplx.commands.public import QUICKSTART_TARGETS
+
+    assert set(APP_CLIENT_ON_THE_CLI) == set(ll.CLIENTS)
+    assert set(CLI_TARGET_IN_THE_APP) == set(QUICKSTART_TARGETS) - {"open-webui"}
+    for target, client in CLI_TARGET_IN_THE_APP.items():
+        assert client is None or client in ll.CLIENTS, target
+
+
+@pytest.mark.parametrize("alias", ["web", "webui", "openwebui", "open-webui"])
+def test_the_apps_web_ui_name_works_on_the_cli(alias, capsys):
+    code = main(["start", alias, "--dry-run", "--json", "--model", "models/example", "--yes"])
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["target"] == "openwebui"
