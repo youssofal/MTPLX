@@ -49,6 +49,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import sys
 import time
 from collections import OrderedDict, deque
@@ -348,6 +349,34 @@ def launch_difference(first: ProgramIR, second: ProgramIR, limit: int = 4) -> st
     if len(parts) > len(shown):
         shown.append(f"and {len(parts) - len(shown)} other kernels")
     return ", ".join(shown)
+
+
+# MLX's copy kernels by name (``v_copy``, ``g1_copy``, ``gg2_dynamic_copy`` and
+# their type suffixes): what MLX launches when it copies an array, either one
+# it cannot write in place because something else still holds it or one that
+# is not laid out as the next kernel needs it.
+_COPY_KERNEL = re.compile(r"^[a-z]+\d*_(?:dynamic_)?copy")
+
+
+def copy_moved(first: ProgramIR, second: ProgramIR) -> str | None:
+    """Where two recordings of one length first launch different kernels, when
+    one of the two kernels there is one of MLX's copies; else None.
+
+    A recording carries a copy the steady program does not make when an array
+    it writes was still held by something else at that moment. Two such
+    recordings can be of one length and still differ: each copied another
+    array. Kernels launched the same way up to that point are the same
+    program up to it, so the first differing kernel name tells the two cases
+    apart: a copy on either side is that transient, anything else is not.
+    """
+
+    for position, (a, b) in enumerate(zip(first.steps, second.steps)):
+        if a.kernel_name == b.kernel_name:
+            continue
+        if _COPY_KERNEL.match(a.kernel_name or "") or _COPY_KERNEL.match(b.kernel_name or ""):
+            return f"launch {position}: {a.kernel_name} against {b.kernel_name}"
+        return None
+    return None
 
 
 def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
@@ -1409,32 +1438,8 @@ class ReplaySite:
         first = entry.ir
         same_layout = first.input_layout() == ir.input_layout()
         was, now = len(first.steps), len(ir.steps)
-        if was != now:
-            entry.rechecks += 1
-            # Which kernels make the difference: a whole-bank copy reads as
-            # one copy kernel per bank, anything else is another question.
-            extra = launch_difference(first, ir)
-            if entry.rechecks <= _RECHECKS:
-                self.counters["rechecks"] += 1
-                self._say("recheck", f"recordings of {entry.digest} differ in length "
-                                     f"({was} launches, then {now}: {extra}); the shorter "
-                                     f"is kept and the next call is recorded again", limit=4)
-                return "shorter" if now < was else "longer"
-            if entry.rests < _RESTS:
-                entry.rests += 1
-                entry.rechecks = 0
-                entry.rest_until = entry.calls + _REST_CALLS
-                self.counters["rests"] += 1
-                self._say("rest", f"recordings of {entry.digest} still differ in length after "
-                                  f"{_RECHECKS} more ({was} launches, then {now}: {extra}); MLX "
-                                  f"serves its next {_REST_CALLS} calls, then it is recorded again",
-                          limit=4)
-                return "shorter" if now < was else "longer"
-            difference = (
-                f"{was} launches against {now}, after {_RECHECKS} more recordings "
-                f"{_RESTS + 1} times over ({extra})"
-            )
-        else:
+        difference: str | None = None
+        if was == now:
             difference = compare_structure(first, ir)
             if difference is None:
                 self.counters["stability_checked"] += 1
@@ -1444,6 +1449,43 @@ class ReplaySite:
                 self._say("layout", f"second recording of {entry.digest} made at another "
                                     f"input layout, not compared: {difference}", limit=2)
                 return "same"
+            # One length, and the first launch where the two differ is a copy
+            # in one of them: the copy MLX makes of an array it cannot write
+            # in place (something still held it) moved to another array, so
+            # each recording carries one transient copy where the steady
+            # program has none (the real-pack refusal of 12 November: "launch
+            # 546: kernel g1_copybfloat16bfloat16 against" a GDN kernel, after
+            # which MLX served 2,377 rounds of that answer). That is the same
+            # transient as a length difference and takes the same patience;
+            # any other difference is the program's own and refuses the key.
+            moved = copy_moved(first, ir)
+            if moved is not None:
+                what = f"have one length ({was} launches) and a copy in another place ({moved})"
+                spent = f"{was} launches each, a copy in another place ({moved})"
+                difference = None
+        else:
+            # Which kernels make the difference: a whole-bank copy reads as
+            # one copy kernel per bank, anything else is another question.
+            extra = launch_difference(first, ir)
+            what = f"differ in length ({was} launches, then {now}: {extra})"
+            spent = f"{was} launches against {now} ({extra})"
+        if difference is None:
+            entry.rechecks += 1
+            if entry.rechecks <= _RECHECKS:
+                self.counters["rechecks"] += 1
+                self._say("recheck", f"recordings of {entry.digest} {what}; the shorter "
+                                     f"is kept and the next call is recorded again", limit=4)
+                return "shorter" if now < was else "longer"
+            if entry.rests < _RESTS:
+                entry.rests += 1
+                entry.rechecks = 0
+                entry.rest_until = entry.calls + _REST_CALLS
+                self.counters["rests"] += 1
+                self._say("rest", f"recordings of {entry.digest} still {what} after "
+                                  f"{_RECHECKS} more; MLX serves its next {_REST_CALLS} calls, "
+                                  f"then it is recorded again", limit=4)
+                return "shorter" if now < was else "longer"
+            difference = f"{spent}, after {_RECHECKS} more recordings {_RESTS + 1} times over"
         # Keep both recordings for whoever reads the refusal (the first was
         # never sealed, so nothing else has written it).
         second = self._dump_path(entry, "second.ir.json")
@@ -1830,4 +1872,6 @@ __all__ = [
     "replay_allowed",
     "key_digest",
     "compare_structure",
+    "copy_moved",
+    "launch_difference",
 ]

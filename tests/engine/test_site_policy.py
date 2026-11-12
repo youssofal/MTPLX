@@ -1111,3 +1111,85 @@ def test_a_key_that_spent_its_rechecks_rests_and_is_sealed_when_the_steady_progr
     assert report["rests"] == 1 and report["rechecks"] == 8
     assert report["programs_refused"] == {} and report["programs_live"] == 1
     assert report["fallback"]["resting"] == 64
+
+
+_COPY = "g1_copybfloat16bfloat16"
+_GDN = "custom_kernel_mtplx_gdn_rows_fused_t512__bfloat16_t_float_4"
+
+
+def test_recordings_of_one_length_with_a_copy_in_another_place_are_recorded_again():
+    """The shape of the real-pack refusal of 12 November ("launch 546: kernel
+    g1_copybfloat16bfloat16 against" a GDN kernel, then 2,377 rounds of one
+    answer on MLX): two recordings of one length, each with one transient copy
+    of another array. Neither is the steady program; the next clean recording
+    is, and it is sealed instead of the key being refused."""
+
+    steady = ["fake_kernel_0", _GDN, "fake_kernel_1"]
+    engine = FakeEngine(_fn)
+    engine.kernels_by_build = [
+        ["fake_kernel_0", _COPY, _GDN, "fake_kernel_1"],  # copies the array the GDN kernel reads
+        ["fake_kernel_0", _GDN, _COPY, "fake_kernel_1"],  # one length, the copy elsewhere
+        steady,
+        steady,
+    ]
+    driver = _Driver(_site(engine))
+    for step in range(9):
+        driver.call("k", _inputs(step))
+    assert driver.kinds == ["fallback"] + ["record"] * 4 + ["fallback", "verify", "native", "native"]
+    report = driver.site.report()
+    assert report["programs_refused"] == {} and report["programs_live"] == 1
+    # One recheck for the moved copy, one for the shorter steady recording,
+    # which replaced the first.
+    assert report["rechecks"] == 2 and report["programs_rerecorded"] == 1
+    entry = driver.site._entries[next(iter(driver.site._entries))]
+    assert [step.kernel_name for step in entry.ir.steps] == steady
+
+
+def test_recordings_of_one_length_that_keep_moving_a_copy_rest_before_any_refusal():
+    """Every recording copies another array (the copy at another launch each
+    time, never twice in one place): the budget is spent, the key rests and is
+    not refused."""
+
+    engine = FakeEngine(_fn)
+    engine.kernels_by_build = [
+        [_GDN] * position + [_COPY] + [_GDN] * (12 - position) for position in range(12)
+    ]
+    driver = _Driver(_site(engine))
+    for step in range(1 + 10 + 64):
+        driver.call("k", _inputs(step))
+    report = driver.site.report()
+    assert report["programs_refused"] == {}
+    assert report["rests"] == 1 and report["fallback"]["resting"] == 64
+
+
+def test_recordings_of_one_length_that_differ_in_a_kernel_that_is_no_copy_refuse_the_key():
+    engine = FakeEngine(_fn)
+    engine.kernels_by_build = [
+        ["fake_kernel_0", _GDN, "fake_kernel_1"],
+        ["fake_kernel_0", "fake_kernel_2", "fake_kernel_1"],
+    ]
+    driver = _Driver(_site(engine))
+    for step in range(5):
+        driver.call("k", _inputs(step))
+    report = driver.site.report()
+    assert report["programs_refused"] == {"signature_unstable": 1}
+    assert "fake_kernel_2" in driver.site.last_refusal["detail"]
+
+
+def test_copy_moved_reads_only_the_first_differing_kernel():
+    from mtplx.engine.ir import ProgramIR, StepIR
+    from mtplx.engine.site import copy_moved
+
+    def program(*names):
+        steps = [StepIR(kernel=1, kernel_name=name, bindings=[], inline=[],
+                        dispatch=("threads", (1, 1, 1), (1, 1, 1))) for name in names]
+        return ProgramIR(name="p", buffers=[], steps=steps, inputs=[], outputs=[])
+
+    a = program("k0", "v_copybfloat16float32", "k1")
+    assert copy_moved(a, program("k0", "k1", "gg2_dynamic_copybfloat16bfloat16")) == (
+        "launch 1: v_copybfloat16float32 against k1"
+    )
+    assert copy_moved(program("k0", "k1"), program("k0", "gn4_copyfloat32float32")) is not None
+    assert copy_moved(program("k0", "k1"), program("k0", "k2")) is None
+    assert copy_moved(program("k0", "custom_kernel_mtplx_kv_copy_t"), program("k0", "k2")) is None
+    assert copy_moved(a, a) is None
