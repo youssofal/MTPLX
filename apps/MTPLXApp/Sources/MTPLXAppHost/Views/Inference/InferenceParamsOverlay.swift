@@ -383,7 +383,7 @@ struct InferenceParamsOverlay: View, Equatable {
     @ViewBuilder
     private var header: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(tr("Quick settings"))
+            Text(tr("Model controls"))
                 .font(.system(.callout, design: .rounded).weight(.semibold))
                 .foregroundStyle(Brand.typeBody)
             Text(modelControls?.displayName ?? fallbackDisplayName)

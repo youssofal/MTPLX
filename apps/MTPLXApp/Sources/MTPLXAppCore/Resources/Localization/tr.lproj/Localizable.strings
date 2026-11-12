@@ -22,6 +22,7 @@
 "%.1f MB/s" = "%.1f MB/s";
 "%.1f ms" = "%.1f ms";
 "%.1f tok/s" = "%.1f tok/s";
+"%.1f tok/s at build time" = "oluşturulurken %.1f tok/s";
 "%.1f tok/s · %.0f%% mean accept at D%d · verified on %@" = "%.1f tok/s · %.0f%% ortalama kabul (D%d) · %@ üzerinde doğrulandı";
 "%.1f tokens per second" = "saniyede %.1f token";
 "%.1f tps" = "%.1f tps";
@@ -33,6 +34,7 @@
 "%.2f tok/s" = "%.2f tok/s";
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "%.2f× referans";
+"%.2f× baseline at depth %lld" = "%2$lld derinlikte %1$.2f× referans";
 "%@  ·  Step %lld of %lld" = "%@  ·  Adım %lld / %lld";
 "%@ (%@ counted)" = "%@ (%@ sayılan)";
 "%@ (%@ of limit)" = "%1$@ (sınırın %2$@ kadarı)";
@@ -120,6 +122,7 @@
 "%lld%% · %@" = "%lld%% · %@";
 "%lld-bit" = "%lld bit";
 "%lld-bit body" = "%lld bit gövde";
+"%lld-bit, group size %lld" = "%lld bit, grup boyutu %lld";
 "%lld-problem Quick Check" = "%lld problemlik Hızlı kontrol";
 "%lld/%lld loaded" = "%lld/%lld yüklendi";
 "%lldh %lldm" = "%lld sa %lld dk";
@@ -254,6 +257,7 @@
 "Bank capacity" = "Banka kapasitesi";
 "Bank size" = "Banka boyutu";
 "Base" = "Temel";
+"Base model" = "Temel model";
 "Baseline" = "Referans";
 "baseline" = "referans";
 "Baseline is fastest on this Mac." = "Bu Mac'te en hızlısı referans.";
@@ -283,6 +287,7 @@
 "Build failed" = "Derleme başarısız";
 "Building a model and running one share the same memory. Unloading the running model first is safer." = "Model derlemek ve model çalıştırmak aynı belleği paylaşır. Önce çalışan modeli boşaltmak daha güvenlidir.";
 "Building will share memory with the running model. You can unload it first when you start the build." = "Derleme, çalışan modelle belleği paylaşır. Derlemeyi başlatırken modeli önce boşaltabilirsiniz.";
+"Built with" = "Oluşturulduğu sürüm";
 "Bundle ID" = "Paket kimliği";
 "Bundle path" = "Paket yolu";
 "Cache" = "Önbellek";
@@ -550,7 +555,7 @@
 "ERRORED" = "HATA VERDİ";
 "ETA %@" = "Tahmini süre %@";
 "ETA %@ · %@" = "Tahmini süre %@ · %@";
-"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` or `https://huggingface.co/Qwen/Qwen3.6-27B`." = "Örnek: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` ya da `https://huggingface.co/Qwen/Qwen3.6-27B`.";
+"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nor `https://huggingface.co/Qwen/Qwen3.6-27B`." = "Örnek: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nya da `https://huggingface.co/Qwen/Qwen3.6-27B`.";
 "Executable path" = "Çalıştırılabilir dosya yolu";
 "exit %@" = "çıkış %@";
 "Expand %@" = "%@ bölümünü genişlet";
@@ -717,6 +722,7 @@
 "How much of this Mac the engine may plan with. Restart required." = "Motorun bu Mac'in ne kadarıyla plan yapabileceği. Yeniden başlatma gerekir.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi, Hermes, OpenCode ve diğer uygulamaların MTPLX'e nasıl bağlandığı.";
 "HTTP %@: %@" = "HTTP %@: %@";
+"Hugging Face" = "Hugging Face";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "Model indirmeleri için Hugging Face uç noktası. HF token'ınız hiçbir zaman bir yansıya gönderilmez.";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Hugging Face kaynağı. Forge MLX'e dönüştürecek ve MTP yan dosyasını paketleyecek.";
 "Hugging Face token missing. Paste a write token to publish." = "Hugging Face token'ı eksik. Yayımlamak için bir yazma token'ı yapıştırın.";
@@ -731,6 +737,7 @@
 "in progress" = "sürüyor";
 "In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis." = "İşlemdeki istekler burada gerçek zamanlı görünür. Her satırda, çalışanın cancel_event bayrağını elden geldiğince çeviren bir İptal düğmesi bulunur.";
 "Info" = "Bilgi";
+"Install" = "Kur";
 "Install Homebrew from brew.sh, then press Retry." = "Homebrew'u brew.sh adresinden kurun, sonra Yeniden dene düğmesine basın.";
 "Install instead" = "Bunun yerine kur";
 "Install Now" = "Şimdi kur";
@@ -741,6 +748,7 @@
 "Installed the mtplx command — open a new terminal to use it." = "mtplx komutu kuruldu, kullanmak için yeni bir terminal açın.";
 "Installing fan control" = "Fan denetimi kuruluyor";
 "Installing MTPLX runtime" = "MTPLX çalışma ortamı kuruluyor";
+"Installing…" = "Kuruluyor…";
 "Insufficient disk — needs ~%.0f GB free" = "Disk yetersiz, ~%.0f GB boş alan gerekiyor";
 "Insufficient memory — needs ~%.0f GB safely" = "Bellek yetersiz, güvenli çalışma için ~%.0f GB gerekiyor";
 "Interface" = "Arayüz";
@@ -836,6 +844,8 @@
 "Model" = "Model";
 "model" = "model";
 "Model already installed. Skipping download." = "Model zaten kurulu. İndirme atlanıyor.";
+"Model controls" = "Model kontrolleri";
+"Model controls · Performance mode on" = "Model kontrolleri · Performans modu açık";
 "Model decides per turn based on prompt difficulty." = "Model, istem zorluğuna göre her turda karar verir.";
 "Model declares MTP but mtp.safetensors isn't published. Speed will drop to standard decoding." = "Model MTP bildiriyor ama mtp.safetensors yayımlanmamış. Hız standart kod çözme düzeyine düşer.";
 "Model defaults selected." = "Model varsayılanları seçildi.";
@@ -862,6 +872,7 @@
 "MTP: extract from sidecar" = "MTP: yan dosyadan çıkar";
 "MTP: keep BF16" = "MTP: BF16 olarak koru";
 "MTP: requantise (degraded)" = "MTP: yeniden nicele (kalite düşer)";
+"MTPLX %@" = "MTPLX %@";
 "MTPLX %@ (%@)" = "MTPLX %@ (%@)";
 "MTPLX %@ ready" = "MTPLX %@ hazır";
 "MTPLX can install the command-line runtime with Homebrew." = "MTPLX komut satırı çalışma ortamını Homebrew ile kurabilir.";
@@ -977,6 +988,7 @@
 "not a readable image" = "okunabilir bir görsel değil";
 "Not connected" = "Bağlı değil";
 "not loaded — loads on first request" = "yüklü değil, ilk istekte yüklenir";
+"Not published" = "Yayımlanmadı";
 "Not running." = "Çalışmıyor.";
 "Not solved yet" = "Henüz çözülmedi";
 "nothing" = "hiçbiri";
@@ -1132,8 +1144,6 @@
 "Quantization" = "Niceleme";
 "Querying DuckDuckGo + Brave…" = "DuckDuckGo + Brave sorgulanıyor…";
 "Quick Check" = "Hızlı kontrol";
-"Quick settings" = "Hızlı ayarlar";
-"Quick settings · Performance mode on" = "Hızlı ayarlar · Performans modu açık";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "Kısa sohbetlerde en yüksek anlık hız. Daha düşük kalite ve uzun kodlama görevlerinde daha yavaş.";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "Kısa sohbetlerde en yüksek anlık hız. Daha düşük kalite ve uzun kodlama görevlerinde daha yavaş. M1 ve M2 Mac'ler için FP16 yapısı.";
 "Quit MTPLX" = "MTPLX'ten çık";
@@ -1284,12 +1294,15 @@
 "RUNS ON YOUR MAC · 127.0.0.1:%@" = "MAC'İNİZDE ÇALIŞIR · 127.0.0.1:%@";
 "Runs the first 3 AIME 2026 problems as a bounded health check." = "Sınırlı bir sağlık kontrolü olarak ilk 3 AIME 2026 problemini çalıştırır.";
 "RUNTIME" = "ÇALIŞMA ORTAMI";
+"Runtime file" = "Çalışma zamanı dosyası";
 "Runtime missing" = "Çalışma ortamı eksik";
 "Runtime ready" = "Çalışma ortamı hazır";
 "Runtime update available" = "Çalışma ortamı güncellemesi var";
 "Runtime update required" = "Çalışma ortamı güncellemesi gerekli";
 "Safe default selected." = "Güvenli varsayılan seçildi.";
+"Sampler" = "Örnekleyici";
 "SAMPLING" = "ÖRNEKLEME";
+"Sampling, reasoning, speed and context for the loaded model." = "Yüklü model için örnekleme, akıl yürütme, hız ve bağlam.";
 "Save" = "Kaydet";
 "Save prompts ≥" = "İstemleri kaydet ≥";
 "Saved" = "Kaydedildi";
@@ -1351,6 +1364,7 @@
 "Show the unfinished forges with per-build actions" = "Tamamlanmamış Forge derlemelerini derleme bazlı eylemlerle göster";
 "Shutting down." = "Kapatılıyor.";
 "Size" = "Boyut";
+"Size on disk" = "Diskteki boyut";
 "Skip" = "Atla";
 "Skip and Use Default" = "Atla ve Varsayılanı Kullan";
 "Skip failed: %@" = "Atlama başarısız: %@";
@@ -1377,6 +1391,7 @@
 "Source checkout runtime active. Existing terminal command left unchanged." = "Kaynak kopyası çalışma ortamı etkin. Mevcut terminal komutu değiştirilmedi.";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Kaynak algılandı ama biçim tanıdık değil. Forge BF16 yerel tarifini deneyecek; Plan adımını dikkatle gözden geçirin.";
 "Spawning the hidden mtplx serve process." = "Gizli mtplx serve işlemi başlatılıyor.";
+"Speed" = "Hız";
 "Speed and batching. Needs a restart to apply." = "Hız ve toplu işleme. Uygulanması için yeniden başlatma gerekir.";
 "Speed Truth" = "Hız gerçeği";
 "SSD %@" = "SSD %@";
@@ -1458,6 +1473,7 @@
 "Telegram configured with a home channel." = "Telegram bir ana kanalla yapılandırıldı.";
 "Telegram configured; no home channel set." = "Telegram yapılandırıldı; ana kanal ayarlanmadı.";
 "Temperature" = "Sıcaklık";
+"temperature %@ · top-p %@ · top-k %lld" = "sıcaklık %@ · top-p %@ · top-k %lld";
 "Terminal command line" = "Terminal komut satırı";
 "texts" = "metinler";
 "That folder doesn't exist on this Mac." = "Bu klasör bu Mac'te yok.";
@@ -1618,6 +1634,7 @@
 "Web search" = "Web araması";
 "Web search is on for this conversation" = "Bu konuşma için web araması açık";
 "Web UI" = "Web arayüzü";
+"Weights" = "Ağırlıklar";
 "Welcome to MTPLX" = "MTPLX'e hoş geldiniz";
 "What MTPLX holds, against the limit its memory guard works to." = "MTPLX'in kullandığı bellek, bellek korumasının esas aldığı sınıra göre.";
 "What the engine is actually holding vs your Mac's total." = "Motorun gerçekte tuttuğu miktar ile Mac'inizin toplamı.";

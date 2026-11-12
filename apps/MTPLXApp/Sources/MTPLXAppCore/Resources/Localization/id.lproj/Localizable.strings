@@ -22,6 +22,7 @@
 "%.1f MB/s" = "%.1f MB/s";
 "%.1f ms" = "%.1f ms";
 "%.1f tok/s" = "%.1f tok/s";
+"%.1f tok/s at build time" = "%.1f tok/s saat dibuat";
 "%.1f tok/s · %.0f%% mean accept at D%d · verified on %@" = "%.1f tok/s · penerimaan rata-rata %.0f%% pada D%d · diverifikasi di %@";
 "%.1f tokens per second" = "%.1f token per detik";
 "%.1f tps" = "%.1f tps";
@@ -33,6 +34,7 @@
 "%.2f tok/s" = "%.2f tok/s";
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "%.2f× dari baseline";
+"%.2f× baseline at depth %lld" = "%.2f× dari baseline pada kedalaman %lld";
 "%@  ·  Step %lld of %lld" = "%@  ·  Langkah %lld dari %lld";
 "%@ (%@ counted)" = "%@ (%@ dihitung)";
 "%@ (%@ of limit)" = "%@ (%@ dari batas)";
@@ -120,6 +122,7 @@
 "%lld%% · %@" = "%lld%% · %@";
 "%lld-bit" = "%lld-bit";
 "%lld-bit body" = "Badan %lld-bit";
+"%lld-bit, group size %lld" = "%lld-bit, ukuran grup %lld";
 "%lld-problem Quick Check" = "Pemeriksaan Cepat %lld soal";
 "%lld/%lld loaded" = "%lld/%lld dimuat";
 "%lldh %lldm" = "%lld j %lld mnt";
@@ -254,6 +257,7 @@
 "Bank capacity" = "Kapasitas bank";
 "Bank size" = "Ukuran bank";
 "Base" = "Basis";
+"Base model" = "Model dasar";
 "Baseline" = "Baseline";
 "baseline" = "baseline";
 "Baseline is fastest on this Mac." = "Baseline paling cepat di Mac ini.";
@@ -283,6 +287,7 @@
 "Build failed" = "Build gagal";
 "Building a model and running one share the same memory. Unloading the running model first is safer." = "Membangun model dan menjalankan model memakai memori yang sama. Lebih aman jika model yang berjalan dilepas terlebih dahulu.";
 "Building will share memory with the running model. You can unload it first when you start the build." = "Proses build akan berbagi memori dengan model yang sedang berjalan. Anda bisa melepasnya terlebih dahulu saat memulai build.";
+"Built with" = "Dibuat dengan";
 "Bundle ID" = "ID Bundle";
 "Bundle path" = "Jalur bundle";
 "Cache" = "Cache";
@@ -550,7 +555,7 @@
 "ERRORED" = "GALAT";
 "ETA %@" = "ETA %@";
 "ETA %@ · %@" = "ETA %@ · %@";
-"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` or `https://huggingface.co/Qwen/Qwen3.6-27B`." = "Contoh: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` atau `https://huggingface.co/Qwen/Qwen3.6-27B`.";
+"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nor `https://huggingface.co/Qwen/Qwen3.6-27B`." = "Contoh: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\natau `https://huggingface.co/Qwen/Qwen3.6-27B`.";
 "Executable path" = "Jalur executable";
 "exit %@" = "keluar %@";
 "Expand %@" = "Perluas %@";
@@ -717,6 +722,7 @@
 "How much of this Mac the engine may plan with. Restart required." = "Berapa banyak dari Mac ini yang boleh direncanakan mesin. Perlu mulai ulang.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Cara Pi, Hermes, OpenCode, dan aplikasi lain terhubung ke MTPLX.";
 "HTTP %@: %@" = "HTTP %@: %@";
+"Hugging Face" = "Hugging Face";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "Endpoint Hugging Face untuk unduhan model. Token HF Anda tidak pernah dikirim ke mirror.";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Sumber Hugging Face. Forge akan mengonversi ke MLX dan mengemas sidecar MTP.";
 "Hugging Face token missing. Paste a write token to publish." = "Token Hugging Face tidak ada. Tempel token tulis untuk memublikasikan.";
@@ -731,6 +737,7 @@
 "in progress" = "sedang berlangsung";
 "In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis." = "Permintaan yang sedang berjalan muncul di sini secara real-time. Setiap baris memiliki tombol Batal yang mengaktifkan cancel_event pekerja dengan upaya terbaik.";
 "Info" = "Info";
+"Install" = "Pasang";
 "Install Homebrew from brew.sh, then press Retry." = "Pasang Homebrew dari brew.sh, lalu tekan Coba Lagi.";
 "Install instead" = "Pasang sebagai gantinya";
 "Install Now" = "Pasang Sekarang";
@@ -741,6 +748,7 @@
 "Installed the mtplx command — open a new terminal to use it." = "Perintah mtplx telah dipasang — buka terminal baru untuk menggunakannya.";
 "Installing fan control" = "Memasang kontrol kipas";
 "Installing MTPLX runtime" = "Memasang runtime MTPLX";
+"Installing…" = "Memasang…";
 "Insufficient disk — needs ~%.0f GB free" = "Ruang disk tidak cukup — membutuhkan ruang kosong ~%.0f GB";
 "Insufficient memory — needs ~%.0f GB safely" = "Memori tidak cukup — membutuhkan ~%.0f GB agar aman";
 "Interface" = "Antarmuka";
@@ -836,6 +844,8 @@
 "Model" = "Model";
 "model" = "model";
 "Model already installed. Skipping download." = "Model sudah terpasang. Melewati unduhan.";
+"Model controls" = "Kontrol model";
+"Model controls · Performance mode on" = "Kontrol model · Mode performa aktif";
 "Model decides per turn based on prompt difficulty." = "Model menentukan per giliran berdasarkan tingkat kesulitan prompt.";
 "Model declares MTP but mtp.safetensors isn't published. Speed will drop to standard decoding." = "Model mendeklarasikan MTP tetapi mtp.safetensors tidak dipublikasikan. Kecepatan akan turun ke dekode standar.";
 "Model defaults selected." = "Default model dipilih.";
@@ -862,6 +872,7 @@
 "MTP: extract from sidecar" = "MTP: ekstrak dari sidecar";
 "MTP: keep BF16" = "MTP: pertahankan BF16";
 "MTP: requantise (degraded)" = "MTP: kuantisasi ulang (terdegradasi)";
+"MTPLX %@" = "MTPLX %@";
 "MTPLX %@ (%@)" = "MTPLX %@ (%@)";
 "MTPLX %@ ready" = "MTPLX %@ siap";
 "MTPLX can install the command-line runtime with Homebrew." = "MTPLX dapat memasang runtime baris perintah dengan Homebrew.";
@@ -977,6 +988,7 @@
 "not a readable image" = "bukan gambar yang dapat dibaca";
 "Not connected" = "Tidak terhubung";
 "not loaded — loads on first request" = "tidak dimuat — dimuat pada permintaan pertama";
+"Not published" = "Belum dipublikasikan";
 "Not running." = "Tidak berjalan.";
 "Not solved yet" = "Belum terselesaikan";
 "nothing" = "tidak ada";
@@ -1132,8 +1144,6 @@
 "Quantization" = "Kuantisasi";
 "Querying DuckDuckGo + Brave…" = "Membuat kueri ke DuckDuckGo + Brave…";
 "Quick Check" = "Pemeriksaan Cepat";
-"Quick settings" = "Pengaturan cepat";
-"Quick settings · Performance mode on" = "Pengaturan cepat · Mode performa aktif";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "Kecepatan obrolan burst tercepat. Kualitas lebih rendah dan lebih lambat pada tugas coding panjang.";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "Kecepatan obrolan burst tercepat. Kualitas lebih rendah dan lebih lambat pada tugas coding panjang. Build FP16 untuk Mac M1 dan M2.";
 "Quit MTPLX" = "Keluar dari MTPLX";
@@ -1284,12 +1294,15 @@
 "RUNS ON YOUR MAC · 127.0.0.1:%@" = "BERJALAN DI MAC ANDA · 127.0.0.1:%@";
 "Runs the first 3 AIME 2026 problems as a bounded health check." = "Menjalankan 3 soal pertama AIME 2026 sebagai pemeriksaan kondisi terikat.";
 "RUNTIME" = "RUNTIME";
+"Runtime file" = "Berkas runtime";
 "Runtime missing" = "Runtime tidak ada";
 "Runtime ready" = "Runtime siap";
 "Runtime update available" = "Pembaruan runtime tersedia";
 "Runtime update required" = "Pembaruan runtime diperlukan";
 "Safe default selected." = "Default aman dipilih.";
+"Sampler" = "Sampler";
 "SAMPLING" = "SAMPLING";
+"Sampling, reasoning, speed and context for the loaded model." = "Sampling, penalaran, kecepatan, dan konteks untuk model yang dimuat.";
 "Save" = "Simpan";
 "Save prompts ≥" = "Simpan prompt ≥";
 "Saved" = "Disimpan";
@@ -1351,6 +1364,7 @@
 "Show the unfinished forges with per-build actions" = "Tampilkan build Forge yang belum selesai dengan tindakan per-build";
 "Shutting down." = "Mematikan.";
 "Size" = "Ukuran";
+"Size on disk" = "Ukuran di disk";
 "Skip" = "Lewati";
 "Skip and Use Default" = "Lewati dan Gunakan Default";
 "Skip failed: %@" = "Gagal melewati: %@";
@@ -1377,6 +1391,7 @@
 "Source checkout runtime active. Existing terminal command left unchanged." = "Runtime checkout sumber aktif. Perintah terminal yang ada dibiarkan tidak berubah.";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Sumber terdeteksi tetapi format tidak dikenali. Forge akan mencoba resep BF16-native; tinjau langkah Rencana dengan cermat.";
 "Spawning the hidden mtplx serve process." = "Memunculkan proses mtplx serve tersembunyi.";
+"Speed" = "Kecepatan";
 "Speed and batching. Needs a restart to apply." = "Kecepatan dan batching. Perlu mulai ulang untuk menerapkan.";
 "Speed Truth" = "Fakta Kecepatan";
 "SSD %@" = "SSD %@";
@@ -1458,6 +1473,7 @@
 "Telegram configured with a home channel." = "Telegram dikonfigurasi dengan saluran utama.";
 "Telegram configured; no home channel set." = "Telegram dikonfigurasi; tidak ada saluran utama yang ditetapkan.";
 "Temperature" = "Suhu";
+"temperature %@ · top-p %@ · top-k %lld" = "suhu %@ · top-p %@ · top-k %lld";
 "Terminal command line" = "Baris perintah terminal";
 "texts" = "teks";
 "That folder doesn't exist on this Mac." = "Folder itu tidak ada di Mac ini.";
@@ -1618,6 +1634,7 @@
 "Web search" = "Pencarian web";
 "Web search is on for this conversation" = "Pencarian web aktif untuk percakapan ini";
 "Web UI" = "Web UI";
+"Weights" = "Bobot";
 "Welcome to MTPLX" = "Selamat datang di MTPLX";
 "What MTPLX holds, against the limit its memory guard works to." = "Memori yang dipakai MTPLX, dibandingkan batas yang dipakai penjaga memorinya.";
 "What the engine is actually holding vs your Mac's total." = "Apa yang sebenarnya disimpan oleh engine vs total Mac Anda.";

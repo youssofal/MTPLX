@@ -22,6 +22,7 @@
 "%.1f MB/s" = "%.1f MB/s";
 "%.1f ms" = "%.1f ms";
 "%.1f tok/s" = "%.1f tok/s";
+"%.1f tok/s at build time" = "%.1f tok/s at build time";
 "%.1f tok/s · %.0f%% mean accept at D%d · verified on %@" = "%.1f tok/s · %.0f%% mean accept at D%d · verified on %@";
 "%.1f tokens per second" = "%.1f tokens per second";
 "%.1f tps" = "%.1f tps";
@@ -33,6 +34,7 @@
 "%.2f tok/s" = "%.2f tok/s";
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "%.2f× baseline";
+"%.2f× baseline at depth %lld" = "%.2f× baseline at depth %lld";
 "%@  ·  Step %lld of %lld" = "%@  ·  Step %lld of %lld";
 "%@ (%@ counted)" = "%@ (%@ counted)";
 "%@ (%@ of limit)" = "%@ (%@ of limit)";
@@ -120,6 +122,7 @@
 "%lld%% · %@" = "%lld%% · %@";
 "%lld-bit" = "%lld-bit";
 "%lld-bit body" = "%lld-bit body";
+"%lld-bit, group size %lld" = "%lld-bit, group size %lld";
 "%lld-problem Quick Check" = "%lld-problem Quick Check";
 "%lld/%lld loaded" = "%lld/%lld loaded";
 "%lldh %lldm" = "%lldh %lldm";
@@ -254,6 +257,7 @@
 "Bank capacity" = "Bank capacity";
 "Bank size" = "Bank size";
 "Base" = "Base";
+"Base model" = "Base model";
 "Baseline" = "Baseline";
 "baseline" = "baseline";
 "Baseline is fastest on this Mac." = "Baseline is fastest on this Mac.";
@@ -283,6 +287,7 @@
 "Build failed" = "Build failed";
 "Building a model and running one share the same memory. Unloading the running model first is safer." = "Building a model and running one share the same memory. Unloading the running model first is safer.";
 "Building will share memory with the running model. You can unload it first when you start the build." = "Building will share memory with the running model. You can unload it first when you start the build.";
+"Built with" = "Built with";
 "Bundle ID" = "Bundle ID";
 "Bundle path" = "Bundle path";
 "Cache" = "Cache";
@@ -550,7 +555,7 @@
 "ERRORED" = "ERRORED";
 "ETA %@" = "ETA %@";
 "ETA %@ · %@" = "ETA %@ · %@";
-"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` or `https://huggingface.co/Qwen/Qwen3.6-27B`." = "Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` or `https://huggingface.co/Qwen/Qwen3.6-27B`.";
+"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nor `https://huggingface.co/Qwen/Qwen3.6-27B`." = "Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nor `https://huggingface.co/Qwen/Qwen3.6-27B`.";
 "Executable path" = "Executable path";
 "exit %@" = "exit %@";
 "Expand %@" = "Expand %@";
@@ -717,6 +722,7 @@
 "How much of this Mac the engine may plan with. Restart required." = "How much of this Mac the engine may plan with. Restart required.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "How Pi, Hermes, OpenCode and other apps reach MTPLX.";
 "HTTP %@: %@" = "HTTP %@: %@";
+"Hugging Face" = "Hugging Face";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror.";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar.";
 "Hugging Face token missing. Paste a write token to publish." = "Hugging Face token missing. Paste a write token to publish.";
@@ -731,6 +737,7 @@
 "in progress" = "in progress";
 "In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis." = "In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis.";
 "Info" = "Info";
+"Install" = "Install";
 "Install Homebrew from brew.sh, then press Retry." = "Install Homebrew from brew.sh, then press Retry.";
 "Install instead" = "Install instead";
 "Install Now" = "Install Now";
@@ -741,6 +748,7 @@
 "Installed the mtplx command — open a new terminal to use it." = "Installed the mtplx command — open a new terminal to use it.";
 "Installing fan control" = "Installing fan control";
 "Installing MTPLX runtime" = "Installing MTPLX runtime";
+"Installing…" = "Installing…";
 "Insufficient disk — needs ~%.0f GB free" = "Insufficient disk — needs ~%.0f GB free";
 "Insufficient memory — needs ~%.0f GB safely" = "Insufficient memory — needs ~%.0f GB safely";
 "Interface" = "Interface";
@@ -836,6 +844,8 @@
 "Model" = "Model";
 "model" = "model";
 "Model already installed. Skipping download." = "Model already installed. Skipping download.";
+"Model controls" = "Model controls";
+"Model controls · Performance mode on" = "Model controls · Performance mode on";
 "Model decides per turn based on prompt difficulty." = "Model decides per turn based on prompt difficulty.";
 "Model declares MTP but mtp.safetensors isn't published. Speed will drop to standard decoding." = "Model declares MTP but mtp.safetensors isn't published. Speed will drop to standard decoding.";
 "Model defaults selected." = "Model defaults selected.";
@@ -862,6 +872,7 @@
 "MTP: extract from sidecar" = "MTP: extract from sidecar";
 "MTP: keep BF16" = "MTP: keep BF16";
 "MTP: requantise (degraded)" = "MTP: requantise (degraded)";
+"MTPLX %@" = "MTPLX %@";
 "MTPLX %@ (%@)" = "MTPLX %@ (%@)";
 "MTPLX %@ ready" = "MTPLX %@ ready";
 "MTPLX can install the command-line runtime with Homebrew." = "MTPLX can install the command-line runtime with Homebrew.";
@@ -977,6 +988,7 @@
 "not a readable image" = "not a readable image";
 "Not connected" = "Not connected";
 "not loaded — loads on first request" = "not loaded — loads on first request";
+"Not published" = "Not published";
 "Not running." = "Not running.";
 "Not solved yet" = "Not solved yet";
 "nothing" = "nothing";
@@ -1132,8 +1144,6 @@
 "Quantization" = "Quantization";
 "Querying DuckDuckGo + Brave…" = "Querying DuckDuckGo + Brave…";
 "Quick Check" = "Quick Check";
-"Quick settings" = "Quick settings";
-"Quick settings · Performance mode on" = "Quick settings · Performance mode on";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "Quickest burst chat speeds. Lower quality and slower on long coding tasks.";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs.";
 "Quit MTPLX" = "Quit MTPLX";
@@ -1284,12 +1294,15 @@
 "RUNS ON YOUR MAC · 127.0.0.1:%@" = "RUNS ON YOUR MAC · 127.0.0.1:%@";
 "Runs the first 3 AIME 2026 problems as a bounded health check." = "Runs the first 3 AIME 2026 problems as a bounded health check.";
 "RUNTIME" = "RUNTIME";
+"Runtime file" = "Runtime file";
 "Runtime missing" = "Runtime missing";
 "Runtime ready" = "Runtime ready";
 "Runtime update available" = "Runtime update available";
 "Runtime update required" = "Runtime update required";
 "Safe default selected." = "Safe default selected.";
+"Sampler" = "Sampler";
 "SAMPLING" = "SAMPLING";
+"Sampling, reasoning, speed and context for the loaded model." = "Sampling, reasoning, speed and context for the loaded model.";
 "Save" = "Save";
 "Save prompts ≥" = "Save prompts ≥";
 "Saved" = "Saved";
@@ -1351,6 +1364,7 @@
 "Show the unfinished forges with per-build actions" = "Show the unfinished forges with per-build actions";
 "Shutting down." = "Shutting down.";
 "Size" = "Size";
+"Size on disk" = "Size on disk";
 "Skip" = "Skip";
 "Skip and Use Default" = "Skip and Use Default";
 "Skip failed: %@" = "Skip failed: %@";
@@ -1377,6 +1391,7 @@
 "Source checkout runtime active. Existing terminal command left unchanged." = "Source checkout runtime active. Existing terminal command left unchanged.";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully.";
 "Spawning the hidden mtplx serve process." = "Spawning the hidden mtplx serve process.";
+"Speed" = "Speed";
 "Speed and batching. Needs a restart to apply." = "Speed and batching. Needs a restart to apply.";
 "Speed Truth" = "Speed Truth";
 "SSD %@" = "SSD %@";
@@ -1458,6 +1473,7 @@
 "Telegram configured with a home channel." = "Telegram configured with a home channel.";
 "Telegram configured; no home channel set." = "Telegram configured; no home channel set.";
 "Temperature" = "Temperature";
+"temperature %@ · top-p %@ · top-k %lld" = "temperature %@ · top-p %@ · top-k %lld";
 "Terminal command line" = "Terminal command line";
 "texts" = "texts";
 "That folder doesn't exist on this Mac." = "That folder doesn't exist on this Mac.";
@@ -1618,6 +1634,7 @@
 "Web search" = "Web search";
 "Web search is on for this conversation" = "Web search is on for this conversation";
 "Web UI" = "Web UI";
+"Weights" = "Weights";
 "Welcome to MTPLX" = "Welcome to MTPLX";
 "What MTPLX holds, against the limit its memory guard works to." = "What MTPLX holds, against the limit its memory guard works to.";
 "What the engine is actually holding vs your Mac's total." = "What the engine is actually holding vs your Mac's total.";

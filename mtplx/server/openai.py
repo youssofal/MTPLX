@@ -19640,7 +19640,42 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         "profile_env_overridden": profile_env_overridden,
         "nax": nax,
         "demotions": demotions,
+        "prefill_lanes": _health_prefill_lanes_payload(),
     }
+
+
+def _health_prefill_lanes_payload() -> dict[str, Any]:
+    """The positive receipts of the per-process proven prefill lanes: whether
+    each proved itself on this GPU (True, False, or None before its first
+    eligible call) and, for the block selectors, how many calls it served,
+    checked and handed back. A demotion says when a lane failed; this says it
+    ran (BARE's note of 2026-11-12: "kept-keys selector on" alone could not
+    be told from "on and never called"). Every read is defensive."""
+
+    lanes: dict[str, Any] = {}
+    try:
+        from mtplx.kernels import qsa_indexer_prefill as _selectors
+
+        lanes["simd_selector"] = {
+            "proven": _selectors.simd_topk_proven(),
+            **_selectors.simd_topk_stats(),
+        }
+        lanes["kept_selector"] = {
+            "proven": _selectors.kept_topk_proven(),
+            **_selectors.kept_topk_stats(),
+        }
+    except Exception:
+        pass
+    try:
+        from mtplx.vision import qwen3_vl_tower as _tower
+
+        lanes["vision_attention_own_width"] = {
+            "proven": _tower._NATIVE_SDPA_STATE.get("passed"),
+            "mode": _tower._sdpa_heads_mode(),
+        }
+    except Exception:
+        pass
+    return lanes
 
 
 def _server_fan_mode(state: Any) -> str:
@@ -24028,6 +24063,43 @@ def _run_prefill_admission(
                 return w
         return widths[-1]
 
+    def same_cost_wider(snapshot: Mapping[str, Any], base: Any) -> Any:
+        # What a request that fits nowhere runs at once reclamation is done:
+        # ``base`` (``cheapest``), or a wider rung that costs it the same.
+        # Reclamation keeps pricing ``base``, so nobody's state is taken for
+        # the wider rung. It must keep the request's growth within
+        # _NARROW_CHUNK_MIN_SAVING_BYTES of the least, never turn an admitted
+        # request into a refused one, and its forwards must fit as any
+        # admitted prefill's do: each reserves at most that much more than
+        # base's, or the prefill alone clears both shed lines (so the
+        # per-chunk check keeps the same headroom). Both happen on the 128 GB
+        # Mac with Flash-Next: a 2,105-token screenshot turn at 148K and 151K
+        # (his 2026-11-12 session, rows 701 and 703: 2.48 against 2.45 GB)
+        # read in two forwards at 2,048 rows instead of one at 4,096, 0.3 to
+        # 0.5 s more; a 193,533-token cold prompt whose peak is the start of
+        # its answer (12.66 GB at either width, window n4a2) read all of it at
+        # 2,048 rows.
+        held = models[base]
+        if refusal_deficit(snapshot, held) > 0:
+            return base  # refused either way: the receipt keeps base's arithmetic
+        least = min(int(models[w]["growth_bytes"]) for w in widths)
+        for w in widths:
+            if w == base:
+                break
+            model = models[w]
+            if int(model["growth_bytes"]) > least + _NARROW_CHUNK_MIN_SAVING_BYTES:
+                continue
+            if refusal_deficit(snapshot, model) > 0:
+                continue
+            extra = int(model["chunk_bytes"]) - int(held["chunk_bytes"])
+            prefill_alone = {"growth_bytes": int(model["prefill_end_bytes"])}
+            if (
+                extra <= _NARROW_CHUNK_MIN_SAVING_BYTES
+                or shed_deficit(snapshot, prefill_alone) <= 0
+            ):
+                return w
+        return base
+
     models = price()
     chosen = widest_fit(now, models)
     early_pool_clear: dict[str, Any] | None = None
@@ -24560,7 +24632,15 @@ def _run_prefill_admission(
         # the abort lines.
         chosen = widest_fit(now, models)
         if chosen is _ADMISSION_NO_FIT:
-            chosen = narrow
+            chosen = same_cost_wider(now, narrow)
+            if chosen != narrow:
+                receipt["same_cost_wider_chunk"] = {
+                    "instead_of": narrow,
+                    "growth_bytes": int(models[chosen]["growth_bytes"]),
+                    "instead_growth_bytes": int(models[narrow]["growth_bytes"]),
+                    "chunk_bytes": int(models[chosen]["chunk_bytes"]),
+                    "instead_chunk_bytes": int(models[narrow]["chunk_bytes"]),
+                }
     current = models[chosen]
     settle(current)
     receipt["prefill_chunk_tokens"] = chosen

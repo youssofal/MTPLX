@@ -22,7 +22,7 @@ struct SettingsTab: View {
 
     // Working copy of the persisted configuration. Saved on demand.
     // Live-mutable sampling/depth/reasoning knobs live in the
-    // chrome-strip Quick settings popover — they aren't duplicated here.
+    // chrome-strip Model controls popover — they aren't duplicated here.
     // The draft is owned above this tab (`SettingsDraftStore`, injected
     // at the app root): the dashboard rebuilds the tab on every
     // selection, so a draft kept in `@State` here died — with every
@@ -354,9 +354,13 @@ struct SettingsTab: View {
                 Text(language.nativeName)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Brand.typeHi)
-                Text(language.englishName)
-                    .font(.system(size: 10))
-                    .foregroundStyle(Brand.typeTertiary)
+                // One line when the two names match ("English", not
+                // "English / English").
+                if language.englishName != language.nativeName {
+                    Text(language.englishName)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Brand.typeTertiary)
+                }
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel(tr("Current language: %@", language.nativeName))

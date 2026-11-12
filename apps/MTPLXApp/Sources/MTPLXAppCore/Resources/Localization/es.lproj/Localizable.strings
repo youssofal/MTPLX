@@ -22,6 +22,7 @@
 "%.1f MB/s" = "%.1f MB/s";
 "%.1f ms" = "%.1f ms";
 "%.1f tok/s" = "%.1f tok/s";
+"%.1f tok/s at build time" = "%.1f tok/s al crearlo";
 "%.1f tok/s · %.0f%% mean accept at D%d · verified on %@" = "%.1f tok/s · %.0f%% de aceptación media en D%d · verificado en %@";
 "%.1f tokens per second" = "%.1f tokens por segundo";
 "%.1f tps" = "%.1f tps";
@@ -33,6 +34,7 @@
 "%.2f tok/s" = "%.2f tok/s";
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "%.2f× la línea base";
+"%.2f× baseline at depth %lld" = "%.2f× la línea base con profundidad %lld";
 "%@  ·  Step %lld of %lld" = "%@  ·  Paso %lld de %lld";
 "%@ (%@ counted)" = "%@ (%@ contabilizados)";
 "%@ (%@ of limit)" = "%@ (%@ del límite)";
@@ -120,6 +122,7 @@
 "%lld%% · %@" = "%lld%% · %@";
 "%lld-bit" = "%lld bits";
 "%lld-bit body" = "cuerpo de %lld bits";
+"%lld-bit, group size %lld" = "%lld bits, tamaño de grupo %lld";
 "%lld-problem Quick Check" = "Comprobación rápida de %lld problemas";
 "%lld/%lld loaded" = "%lld/%lld cargados";
 "%lldh %lldm" = "%lldh %lldm";
@@ -254,6 +257,7 @@
 "Bank capacity" = "Capacidad del banco";
 "Bank size" = "Tamaño del banco";
 "Base" = "Base";
+"Base model" = "Modelo base";
 "Baseline" = "Línea base";
 "baseline" = "línea base";
 "Baseline is fastest on this Mac." = "La línea base es lo más rápido en este Mac.";
@@ -283,6 +287,7 @@
 "Build failed" = "Error de construcción";
 "Building a model and running one share the same memory. Unloading the running model first is safer." = "Construir un modelo y ejecutar otro comparten la misma memoria. Es más seguro descargar antes el modelo en ejecución.";
 "Building will share memory with the running model. You can unload it first when you start the build." = "La construcción compartirá memoria con el modelo en ejecución. Puedes descargarlo de la memoria al iniciar la construcción.";
+"Built with" = "Creado con";
 "Bundle ID" = "ID del paquete";
 "Bundle path" = "Ruta del paquete";
 "Cache" = "Caché";
@@ -548,7 +553,7 @@
 "ERRORED" = "CON ERROR";
 "ETA %@" = "Tiempo restante %@";
 "ETA %@ · %@" = "Tiempo restante %@ · %@";
-"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` or `https://huggingface.co/Qwen/Qwen3.6-27B`." = "Ejemplo: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` o `https://huggingface.co/Qwen/Qwen3.6-27B`.";
+"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nor `https://huggingface.co/Qwen/Qwen3.6-27B`." = "Ejemplo: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\no `https://huggingface.co/Qwen/Qwen3.6-27B`.";
 "Executable path" = "Ruta del ejecutable";
 "exit %@" = "salida %@";
 "Expand %@" = "Expandir %@";
@@ -715,6 +720,7 @@
 "How much of this Mac the engine may plan with. Restart required." = "Cuánto de este Mac puede planificar el motor. Se requiere reiniciar.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Cómo llegan a MTPLX Pi, Hermes, OpenCode y otras apps.";
 "HTTP %@: %@" = "HTTP %@: %@";
+"Hugging Face" = "Hugging Face";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "Endpoint de Hugging Face para descargar modelos. Tu token de HF nunca se envía a un espejo.";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Fuente de Hugging Face. Forge convertirá a MLX y empaquetará el sidecar MTP.";
 "Hugging Face token missing. Paste a write token to publish." = "Falta el token de Hugging Face. Pega un token de escritura para publicar.";
@@ -727,6 +733,7 @@
 "in progress" = "en curso";
 "In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis." = "Las solicitudes en curso aparecen aquí en tiempo real. Cada fila tiene un botón Cancelar que activa el cancel_event del worker sin garantías.";
 "Info" = "Información";
+"Install" = "Instalar";
 "Install Homebrew from brew.sh, then press Retry." = "Instala Homebrew desde brew.sh y pulsa Reintentar.";
 "Install instead" = "Instalar en su lugar";
 "Install Now" = "Instalar ahora";
@@ -737,6 +744,7 @@
 "Installed the mtplx command — open a new terminal to use it." = "Se instaló el comando mtplx: abre un terminal nuevo para usarlo.";
 "Installing fan control" = "Instalando el control de ventiladores";
 "Installing MTPLX runtime" = "Instalando el runtime de MTPLX";
+"Installing…" = "Instalando…";
 "Insufficient disk — needs ~%.0f GB free" = "Disco insuficiente: necesita ~%.0f GB libres";
 "Insufficient memory — needs ~%.0f GB safely" = "Memoria insuficiente: necesita ~%.0f GB con seguridad";
 "Interface" = "Interfaz";
@@ -830,6 +838,8 @@
 "Model" = "Modelo";
 "model" = "modelo";
 "Model already installed. Skipping download." = "Modelo ya instalado. Se omite la descarga.";
+"Model controls" = "Controles del modelo";
+"Model controls · Performance mode on" = "Controles del modelo · Modo de rendimiento activado";
 "Model decides per turn based on prompt difficulty." = "El modelo decide en cada turno según la dificultad del prompt.";
 "Model declares MTP but mtp.safetensors isn't published. Speed will drop to standard decoding." = "El modelo declara MTP, pero mtp.safetensors no está publicado. La velocidad bajará a la decodificación estándar.";
 "Model defaults selected." = "Valores predeterminados del modelo seleccionados.";
@@ -856,6 +866,7 @@
 "MTP: extract from sidecar" = "MTP: extraer del sidecar";
 "MTP: keep BF16" = "MTP: mantener BF16";
 "MTP: requantise (degraded)" = "MTP: recuantizar (degradado)";
+"MTPLX %@" = "MTPLX %@";
 "MTPLX %@ (%@)" = "MTPLX %@ (%@)";
 "MTPLX %@ ready" = "MTPLX %@ listo";
 "MTPLX can install the command-line runtime with Homebrew." = "MTPLX puede instalar el runtime de línea de comandos con Homebrew.";
@@ -971,6 +982,7 @@
 "not a readable image" = "no es una imagen legible";
 "Not connected" = "No conectado";
 "not loaded — loads on first request" = "no cargado: se carga en la primera solicitud";
+"Not published" = "Sin publicar";
 "Not running." = "No está en ejecución.";
 "Not solved yet" = "Aún sin resolver";
 "nothing" = "nada";
@@ -1123,8 +1135,6 @@
 "Quantization" = "Cuantización";
 "Querying DuckDuckGo + Brave…" = "Consultando DuckDuckGo + Brave…";
 "Quick Check" = "Comprobación rápida";
-"Quick settings" = "Ajustes rápidos";
-"Quick settings · Performance mode on" = "Ajustes rápidos · Modo de rendimiento activado";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "Las velocidades de chat en ráfaga más altas. Menor calidad y más lento en tareas largas de código.";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "Las velocidades de chat en ráfaga más altas. Menor calidad y más lento en tareas largas de código. Versión FP16 para Mac M1 y M2.";
 "Quit MTPLX" = "Salir de MTPLX";
@@ -1284,12 +1294,15 @@
 "RUNS ON YOUR MAC · 127.0.0.1:%@" = "SE EJECUTA EN TU MAC · 127.0.0.1:%@";
 "Runs the first 3 AIME 2026 problems as a bounded health check." = "Ejecuta los primeros 3 problemas de AIME 2026 como una comprobación de estado acotada.";
 "RUNTIME" = "RUNTIME";
+"Runtime file" = "Archivo de ejecución";
 "Runtime missing" = "Falta el runtime";
 "Runtime ready" = "Runtime listo";
 "Runtime update available" = "Actualización de runtime disponible";
 "Runtime update required" = "Actualización de runtime necesaria";
 "Safe default selected." = "Valor predeterminado seguro seleccionado.";
+"Sampler" = "Muestreador";
 "SAMPLING" = "MUESTREO";
+"Sampling, reasoning, speed and context for the loaded model." = "Muestreo, razonamiento, velocidad y contexto del modelo cargado.";
 "Save" = "Guardar";
 "Save prompts ≥" = "Guardar prompts ≥";
 "Saved" = "Guardado";
@@ -1351,6 +1364,7 @@
 "Show the unfinished forges with per-build actions" = "Mostrar las forjas sin terminar con acciones por construcción";
 "Shutting down." = "Apagando.";
 "Size" = "Tamaño";
+"Size on disk" = "Tamaño en disco";
 "Skip" = "Omitir";
 "Skip and Use Default" = "Omitir y usar predeterminado";
 "Skip failed: %@" = "Error al omitir: %@";
@@ -1377,6 +1391,7 @@
 "Source checkout runtime active. Existing terminal command left unchanged." = "Runtime de la copia de trabajo activo. El comando existente del terminal se mantuvo sin cambios.";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Código fuente detectado pero el formato no es reconocido. Forge intentará una receta nativa en BF16; revisa el paso Plan atentamente.";
 "Spawning the hidden mtplx serve process." = "Generando el proceso oculto mtplx serve.";
+"Speed" = "Velocidad";
 "Speed and batching. Needs a restart to apply." = "Velocidad y procesamiento por lotes. Requiere reiniciar para aplicar.";
 "Speed Truth" = "Velocidad real";
 "SSD %@" = "SSD %@";
@@ -1458,6 +1473,7 @@
 "Telegram configured with a home channel." = "Telegram configurado con un canal principal.";
 "Telegram configured; no home channel set." = "Telegram configurado; sin canal principal establecido.";
 "Temperature" = "Temperatura";
+"temperature %@ · top-p %@ · top-k %lld" = "temperatura %@ · top-p %@ · top-k %lld";
 "Terminal command line" = "Línea de comandos de Terminal";
 "texts" = "textos";
 "That folder doesn't exist on this Mac." = "Esa carpeta no existe en este Mac.";
@@ -1618,6 +1634,7 @@
 "Web search" = "Búsqueda web";
 "Web search is on for this conversation" = "La búsqueda web está activada para esta conversación";
 "Web UI" = "Interfaz web";
+"Weights" = "Pesos";
 "Welcome to MTPLX" = "Te damos la bienvenida a MTPLX";
 "What MTPLX holds, against the limit its memory guard works to." = "Lo que ocupa MTPLX, frente al límite con el que trabaja su guardián de memoria.";
 "What the engine is actually holding vs your Mac's total." = "Lo que el motor realmente retiene frente al total de tu Mac.";

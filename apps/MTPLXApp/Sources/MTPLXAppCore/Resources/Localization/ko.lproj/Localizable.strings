@@ -22,6 +22,7 @@
 "%.1f MB/s" = "%.1f MB/s";
 "%.1f ms" = "%.1f ms";
 "%.1f tok/s" = "%.1f tok/s";
+"%.1f tok/s at build time" = "생성 시 %.1f tok/s";
 "%.1f tok/s · %.0f%% mean accept at D%d · verified on %@" = "%1$.1f tok/s · D%3$d에서 평균 수락률 %2$.0f%% · %4$@에서 검증됨";
 "%.1f tokens per second" = "초당 %.1f개 토큰";
 "%.1f tps" = "%.1f tps";
@@ -33,6 +34,7 @@
 "%.2f tok/s" = "%.2f tok/s";
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "베이스라인 대비 %.2f배";
+"%.2f× baseline at depth %lld" = "깊이 %2$lld에서 베이스라인 대비 %1$.2f배";
 "%@  ·  Step %lld of %lld" = "%@  ·  %lld/%lld단계";
 "%@ (%@ counted)" = "%1$@ (%2$@ 반영)";
 "%@ (%@ of limit)" = "%1$@ (한도의 %2$@)";
@@ -120,6 +122,7 @@
 "%lld%% · %@" = "%lld%% · %@";
 "%lld-bit" = "%lld비트";
 "%lld-bit body" = "%lld비트 본문";
+"%lld-bit, group size %lld" = "%lld비트, 그룹 크기 %lld";
 "%lld-problem Quick Check" = "%lld개 문제 빠른 확인";
 "%lld/%lld loaded" = "%lld/%lld 로드됨";
 "%lldh %lldm" = "%lld시간 %lld분";
@@ -254,6 +257,7 @@
 "Bank capacity" = "Bank 용량";
 "Bank size" = "Bank 크기";
 "Base" = "베이스";
+"Base model" = "기본 모델";
 "Baseline" = "베이스라인";
 "baseline" = "베이스라인";
 "Baseline is fastest on this Mac." = "이 Mac에서는 베이스라인이 가장 빠릅니다.";
@@ -283,6 +287,7 @@
 "Build failed" = "빌드 실패";
 "Building a model and running one share the same memory. Unloading the running model first is safer." = "모델 빌드와 실행은 동일한 메모리를 공유합니다. 실행 중인 모델을 먼저 언로드하는 것이 더 안전합니다.";
 "Building will share memory with the running model. You can unload it first when you start the build." = "빌드 시 실행 중인 모델과 메모리를 공유하게 됩니다. 빌드를 시작할 때 먼저 언로드할 수 있습니다.";
+"Built with" = "생성 버전";
 "Bundle ID" = "번들 ID";
 "Bundle path" = "번들 경로";
 "Cache" = "캐시";
@@ -550,7 +555,7 @@
 "ERRORED" = "오류 발생";
 "ETA %@" = "예상 시간 %@";
 "ETA %@ · %@" = "예상 시간 %@ · %@";
-"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` or `https://huggingface.co/Qwen/Qwen3.6-27B`." = "예: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` 또는 `https://huggingface.co/Qwen/Qwen3.6-27B`.";
+"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nor `https://huggingface.co/Qwen/Qwen3.6-27B`." = "예: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\n또는 `https://huggingface.co/Qwen/Qwen3.6-27B`.";
 "Executable path" = "실행 파일 경로";
 "exit %@" = "종료 %@";
 "Expand %@" = "%@ 펼치기";
@@ -717,6 +722,7 @@
 "How much of this Mac the engine may plan with. Restart required." = "엔진이 이 Mac에서 계획에 쓸 수 있는 양입니다. 재시작이 필요합니다.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi, Hermes, OpenCode 등 다른 앱이 MTPLX에 연결하는 방식.";
 "HTTP %@: %@" = "HTTP %@: %@";
+"Hugging Face" = "Hugging Face";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "모델 다운로드를 위한 Hugging Face 엔드포인트입니다. HF 토큰은 미러로 전송되지 않습니다.";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Hugging Face 소스입니다. Forge가 MLX로 변환하고 MTP 사이드카를 패키징합니다.";
 "Hugging Face token missing. Paste a write token to publish." = "Hugging Face 토큰이 누락되었습니다. 게시하려면 쓰기 토큰을 붙여넣으십시오.";
@@ -731,6 +737,7 @@
 "in progress" = "진행 중";
 "In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis." = "처리 중인 요청이 실시간으로 여기에 표시됩니다. 각 행에는 작업자의 cancel_event를 최선형(best-effort)으로 전환하는 취소 버튼이 있습니다.";
 "Info" = "정보";
+"Install" = "설치";
 "Install Homebrew from brew.sh, then press Retry." = "brew.sh에서 Homebrew를 설치한 다음 재시도를 누르십시오.";
 "Install instead" = "대신 설치";
 "Install Now" = "지금 설치";
@@ -741,6 +748,7 @@
 "Installed the mtplx command — open a new terminal to use it." = "mtplx 명령어가 설치되었습니다 — 새 터미널을 열어 사용하십시오.";
 "Installing fan control" = "팬 제어 설치 중";
 "Installing MTPLX runtime" = "MTPLX 런타임 설치 중";
+"Installing…" = "설치 중…";
 "Insufficient disk — needs ~%.0f GB free" = "디스크 공간 부족 — 약 %.0f GB의 여유 공간 필요";
 "Insufficient memory — needs ~%.0f GB safely" = "메모리 부족 — 안전하게 실행하려면 약 %.0f GB 필요";
 "Interface" = "인터페이스";
@@ -836,6 +844,8 @@
 "Model" = "모델";
 "model" = "모델";
 "Model already installed. Skipping download." = "모델이 이미 설치되어 있습니다. 다운로드를 건너뜁니다.";
+"Model controls" = "모델 컨트롤";
+"Model controls · Performance mode on" = "모델 컨트롤 · 성능 모드 켜짐";
 "Model decides per turn based on prompt difficulty." = "프롬프트 난이도에 따라 모델이 턴마다 결정합니다.";
 "Model declares MTP but mtp.safetensors isn't published. Speed will drop to standard decoding." = "모델이 MTP를 선언하지만 mtp.safetensors가 게시되지 않았습니다. 속도가 표준 디코딩 수준으로 떨어집니다.";
 "Model defaults selected." = "모델 기본값이 선택되었습니다.";
@@ -862,6 +872,7 @@
 "MTP: extract from sidecar" = "MTP: 사이드카에서 추출";
 "MTP: keep BF16" = "MTP: BF16 유지";
 "MTP: requantise (degraded)" = "MTP: 재양자화 (성능 저하됨)";
+"MTPLX %@" = "MTPLX %@";
 "MTPLX %@ (%@)" = "MTPLX %@ (%@)";
 "MTPLX %@ ready" = "MTPLX %@ 준비 완료";
 "MTPLX can install the command-line runtime with Homebrew." = "MTPLX는 Homebrew를 통해 명령줄 런타임을 설치할 수 있습니다.";
@@ -977,6 +988,7 @@
 "not a readable image" = "읽을 수 있는 이미지가 아닙니다";
 "Not connected" = "연결되지 않음";
 "not loaded — loads on first request" = "로드되지 않음 — 첫 요청 시 로드됨";
+"Not published" = "게시되지 않음";
 "Not running." = "실행 중이 아닙니다.";
 "Not solved yet" = "아직 해결되지 않음";
 "nothing" = "없음";
@@ -1132,8 +1144,6 @@
 "Quantization" = "양자화";
 "Querying DuckDuckGo + Brave…" = "DuckDuckGo + Brave 쿼리 중…";
 "Quick Check" = "빠른 확인";
-"Quick settings" = "빠른 설정";
-"Quick settings · Performance mode on" = "빠른 설정 · 성능 모드 켜짐";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "가장 빠른 버스트 채팅 속도. 긴 코딩 작업에서는 품질이 낮고 속도가 느립니다.";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "가장 빠른 버스트 채팅 속도. 긴 코딩 작업에서는 품질이 낮고 속도가 느립니다. M1 및 M2 Mac용 FP16 빌드.";
 "Quit MTPLX" = "MTPLX 종료";
@@ -1284,12 +1294,15 @@
 "RUNS ON YOUR MAC · 127.0.0.1:%@" = "Mac에서 로컬 실행 · 127.0.0.1:%@";
 "Runs the first 3 AIME 2026 problems as a bounded health check." = "제한된 상태 점검으로 처음 3개의 AIME 2026 문제를 실행합니다.";
 "RUNTIME" = "런타임";
+"Runtime file" = "런타임 파일";
 "Runtime missing" = "런타임 누락됨";
 "Runtime ready" = "런타임 준비 완료";
 "Runtime update available" = "런타임 업데이트 가능";
 "Runtime update required" = "런타임 업데이트 필요";
 "Safe default selected." = "안전한 기본값이 선택되었습니다.";
+"Sampler" = "샘플러";
 "SAMPLING" = "샘플링";
+"Sampling, reasoning, speed and context for the loaded model." = "로드된 모델의 샘플링, 추론, 속도, 컨텍스트.";
 "Save" = "저장";
 "Save prompts ≥" = "프롬프트 저장 기준 ≥";
 "Saved" = "저장됨";
@@ -1351,6 +1364,7 @@
 "Show the unfinished forges with per-build actions" = "빌드별 작업과 함께 미완료된 Forge 표시";
 "Shutting down." = "종료 중입니다.";
 "Size" = "크기";
+"Size on disk" = "디스크 크기";
 "Skip" = "건너뛰기";
 "Skip and Use Default" = "건너뛰고 기본값 사용";
 "Skip failed: %@" = "건너뛰기 실패: %@";
@@ -1377,6 +1391,7 @@
 "Source checkout runtime active. Existing terminal command left unchanged." = "소스 체크아웃 런타임이 활성화되었습니다. 기존 터미널 명령어는 변경되지 않았습니다.";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "소스가 감지되었으나 형식이 생소합니다. Forge가 BF16 네이티브 레시피를 시도합니다. 계획 단계를 신중히 검토하십시오.";
 "Spawning the hidden mtplx serve process." = "숨겨진 mtplx serve 프로세스를 생성하는 중입니다.";
+"Speed" = "속도";
 "Speed and batching. Needs a restart to apply." = "속도 및 배치 처리. 적용하려면 재시작이 필요합니다.";
 "Speed Truth" = "속도 현황";
 "SSD %@" = "SSD %@";
@@ -1458,6 +1473,7 @@
 "Telegram configured with a home channel." = "기본 채널과 함께 Telegram이 구성되었습니다.";
 "Telegram configured; no home channel set." = "Telegram이 구성되었으나 기본 채널이 설정되지 않았습니다.";
 "Temperature" = "온도";
+"temperature %@ · top-p %@ · top-k %lld" = "온도 %@ · top-p %@ · top-k %lld";
 "Terminal command line" = "Terminal 명령줄";
 "texts" = "텍스트";
 "That folder doesn't exist on this Mac." = "해당 폴더는 이 Mac에 존재하지 않습니다.";
@@ -1618,6 +1634,7 @@
 "Web search" = "웹 검색";
 "Web search is on for this conversation" = "이 대화에서 웹 검색이 켜져 있습니다";
 "Web UI" = "웹 UI";
+"Weights" = "가중치";
 "Welcome to MTPLX" = "MTPLX에 오신 것을 환영합니다";
 "What MTPLX holds, against the limit its memory guard works to." = "MTPLX가 사용하는 메모리를 메모리 가드가 기준으로 삼는 한도와 비교합니다.";
 "What the engine is actually holding vs your Mac's total." = "엔진이 실제로 점유 중인 메모리 대 Mac의 전체 메모리.";
