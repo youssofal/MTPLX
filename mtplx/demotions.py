@@ -137,6 +137,12 @@ KINDS: dict[str, str] = {
         "cache is windowed, reset or on an explicit position mode); only the "
         "draft acceptance rate is affected, the verifier stays exact."
     ),
+    "vision_attention_native_check_failed": (
+        "The image model's attention at its heads' own width (72) failed its "
+        "first-use check on this GPU, so it runs on heads padded to 80 (about "
+        "an eighth more time in that step, three more copies) for the life of "
+        "the process."
+    ),
     "vision_mrope_tensor_offset_call": (
         "An attention route reached a tensor-offset cache that owns no rotary "
         "origin during an image request and kept the stock positions (a "
