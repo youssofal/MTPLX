@@ -120,6 +120,7 @@ from .one_copy import (
     prefill_rows_target,
     prompt_lease_fields,
     qsa_buffers_short,
+    qsa_entries,
     resize_bill,
     resize_qsa_buffers,
 )
@@ -4459,6 +4460,38 @@ def _trim_repeated_suffix(
     return result
 
 
+def _resize_restored_qsa_buffers(cache: Any) -> int:
+    """Give a restored cache's QSA buffers the request's rows, one layer at a
+    time, before its suffix is read. Returns the layers resized.
+
+    A restore from a snapshot (the SSD tier's, or a copy of a durable entry)
+    hands over buffers of exactly the restored rows, and the suffix's first
+    forward grows every QSA layer to the request's rows target
+    (``qwen4_exp.qsa_rows_target``) inside one evaluation: MLX allocates
+    every new buffer before the GPU lets go of the old ones, so the
+    conversation is held twice (window n4l2, 2026-11-12: a 247,546-token
+    follow-up restored from SSD stopped past the engine's limit). Resizing
+    one layer at a time holds one layer beside the conversation instead
+    (``one_copy.resize_qsa_buffers``), and the buffers the forward and the
+    verifier's bank then use are the same ones. A lease already holds the
+    bank's rows and is left as it is, as is a cache outside a rows target
+    (the dense lane, other models) or one with a layer that cannot be
+    resized in place (the forward grows it as before).
+    """
+
+    from .models.qwen4_exp import qsa_rows_target_value
+
+    rows = int(qsa_rows_target_value() or 0)
+    if rows <= 0 or not qsa_entries(cache) or not qsa_buffers_short(cache, rows):
+        return 0
+    try:
+        layers = layers_to_resize(cache, rows)
+    except ValueError:
+        return 0
+    resize_qsa_buffers(cache, rows)
+    return int(layers)
+
+
 def _prefill_restored_prompt_suffix(
     rt: MTPLXRuntime,
     restored: Any,
@@ -4490,6 +4523,7 @@ def _prefill_restored_prompt_suffix(
     if not suffix:
         raise ValueError("suffix must not be empty")
     _check_postcommit_abort(abort_check)
+    _resize_restored_qsa_buffers(restored.cache)
     target_forward_time = 0.0
     mtp_history_time = 0.0
     final_logits_only = _final_logits_prefill_enabled()
@@ -5430,6 +5464,9 @@ def _restore_near_prefix_prompt_state(
             )
 
             _check_postcommit_abort(abort_check)
+            # Before any forward writes into it (the seed forward below
+            # included), so no forward grows every layer at once.
+            _resize_restored_qsa_buffers(cache)
             if boundary_restore:
                 # Boundary-true restore: KV and recurrent state both sit exactly
                 # at restore_point; token restore_point-1 must NOT be re-run (the
