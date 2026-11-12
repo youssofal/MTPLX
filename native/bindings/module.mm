@@ -483,7 +483,17 @@ NB_MODULE(_engine, m) {
             return out;
           })
       .def_prop_ro("n_inputs", [](PyProgram& self) { return self.program->inputs.size(); })
-      .def_prop_ro("n_outputs", [](PyProgram& self) { return self.program->outputs.size(); });
+      .def_prop_ro("n_outputs", [](PyProgram& self) { return self.program->outputs.size(); })
+      .def_prop_ro(
+          "required",
+          [](PyProgram& self) {
+            // Per buffer: the bytes a run needs to exist in an input's buffer.
+            nb::list out;
+            for (uint64_t bytes : self.program->required) {
+              out.append(bytes);
+            }
+            return out;
+          });
 
   nb::class_<PyEngine>(m, "Engine")
       .def(
@@ -558,6 +568,33 @@ NB_MODULE(_engine, m) {
           "array"_a,
           "min_length"_a = 0,
           "pad"_a = 0)
+      .def(
+          "mark_tail",
+          [](PyEngine& self, nb::handle array, uint64_t seed) {
+            const mx::array* a = as_array(array);
+            nb::gil_scoped_release release;
+            return self.engine->mark_tail(*a, seed);
+          },
+          "array"_a,
+          "seed"_a)
+      .def(
+          "tail_intact",
+          [](PyEngine& self, nb::handle array, uint64_t seed, uint64_t marked) {
+            const mx::array* a = as_array(array);
+            nb::gil_scoped_release release;
+            return self.engine->tail_intact(*a, seed, marked);
+          },
+          "array"_a,
+          "seed"_a,
+          "marked"_a)
+      .def(
+          "relax_input",
+          [](PyEngine& self, PyProgram& program, int index) {
+            return self.engine->relax_input(*program.program, index);
+          },
+          "program"_a,
+          "index"_a)
+      .def("last_short_detail", [](PyEngine& self) { return self.engine->last_short_detail(); })
       .def(
           "set_wait_floor_ms",
           [](PyEngine& self, uint64_t ms) { self.engine->set_wait_floor_ms(ms); },
