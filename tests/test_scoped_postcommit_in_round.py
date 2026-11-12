@@ -165,8 +165,10 @@ def test_without_committed_stream_the_legacy_render_is_kept(tok, scoped):
 # --- Anthropic bridge: client bookkeeping after tool results ---------------------------
 
 
-def _bridge(content):
-    return oa._anthropic_message_to_chat_messages(oa.AnthropicMessage(role="user", content=content))
+def _bridge(content, *, fold=True):
+    return oa._anthropic_message_to_chat_messages(
+        oa.AnthropicMessage(role="user", content=content), fold_client_metadata=fold
+    )
 
 
 def test_trailing_client_metadata_folds_into_the_tool_response():
@@ -208,7 +210,7 @@ def test_claude_code_shaped_round_keeps_its_reasoning_in_the_prompt(tok, scoped)
     ]
     messages = [oa.ChatMessage(role="system", content=SYSTEM["content"])]
     for m in anthropic:
-        messages.extend(oa._anthropic_message_to_chat_messages(m))
+        messages.extend(oa._anthropic_message_to_chat_messages(m, fold_client_metadata=True))
     ids = oa._encode_messages(
         tok, messages, enable_thinking=True, scoped_reasoning_history=True,
         tools=TOOLS, template_observability={},
@@ -224,7 +226,11 @@ def test_thinking_off_tool_round_prefix_extends_with_client_metadata(tok, scoped
     def conv(msgs):
         out = [oa.ChatMessage(role="system", content=SYSTEM["content"])]
         for m in msgs:
-            out.extend(oa._anthropic_message_to_chat_messages(oa.AnthropicMessage(**m)))
+            out.extend(
+                oa._anthropic_message_to_chat_messages(
+                    oa.AnthropicMessage(**m), fold_client_metadata=True
+                )
+            )
         return out
 
     def step(n):
@@ -257,3 +263,60 @@ def test_thinking_off_tool_round_prefix_extends_with_client_metadata(tok, scoped
     next_prompt = enc(conv([U1, a1, r1, a2, r2]))
     assert predicted[: len(prompt) + len(generated)] == prompt + generated
     assert next_prompt[: len(predicted)] == predicted
+
+
+# --- The fold is for scoped reasoning history only ------------------------------------
+
+
+def test_without_scoped_history_the_bookkeeping_stays_its_own_user_message():
+    """Qwen 3.8 and Flash-Next resolve preserve, where a trailing user message
+    drops nothing: their prompt keeps the shape it had before the fold."""
+    out = _bridge(
+        [
+            {"type": "tool_result", "tool_use_id": "call_1", "content": "Part 1: the harbour."},
+            {"type": "text", "text": "<total_tokens>198629 tokens left</total_tokens>"},
+        ],
+        fold=False,
+    )
+    assert [m.role for m in out] == ["tool", "user"]
+    assert out[0].content == "Part 1: the harbour."
+    assert out[1].content == "<total_tokens>198629 tokens left</total_tokens>"
+
+
+def _anthropic_request():
+    return oa.AnthropicMessagesRequest(
+        model="m",
+        max_tokens=16,
+        messages=[
+            {"role": "user", "content": "Read part 1."},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "call_1", "name": "read_notes", "input": {"part": 1}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_1", "content": "Part 1."},
+                {"type": "text", "text": "<total_tokens>99 tokens left</total_tokens>"},
+            ]},
+        ],
+    )
+
+
+def test_the_request_translation_folds_only_when_asked():
+    roles = lambda req: [m.role for m in req.messages]  # noqa: E731
+    assert roles(oa._anthropic_to_chat_request(_anthropic_request())) == [
+        "user", "assistant", "tool", "user",
+    ]
+    assert roles(
+        oa._anthropic_to_chat_request(_anthropic_request(), fold_client_metadata=True)
+    ) == ["user", "assistant", "tool"]
+
+
+def test_the_messages_routes_pass_the_servers_own_reasoning_history_mode():
+    """Both /v1/messages and /v1/messages/count_tokens decide the fold from
+    the loaded template's resolved mode, not a fixed value."""
+    import inspect
+
+    source = inspect.getsource(oa.create_app)
+    calls = source.count("_anthropic_to_chat_request(")
+    gated = source.count("fold_client_metadata=_reasoning_history_scoped_active(state)")
+    assert calls == 2
+    assert gated == calls

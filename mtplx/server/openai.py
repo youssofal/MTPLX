@@ -6720,7 +6720,14 @@ def _fold_metadata_into_tool_message(
 
 def _anthropic_message_to_chat_messages(
     message: AnthropicMessage,
+    *,
+    fold_client_metadata: bool = False,
 ) -> list[ChatMessage]:
+    """``fold_client_metadata``: fold a client's one-tag bookkeeping blocks
+    after tool results into the tool response. The server sets it only when
+    it resolves scoped reasoning history (_reasoning_history_scoped_active),
+    the one mode where a trailing user message changes what the template
+    renders; every other family's prompt stays as it was."""
     role = str(message.role or "").strip().lower()
     if role == "assistant":
         text_parts: list[str] = []
@@ -6786,7 +6793,8 @@ def _anthropic_message_to_chat_messages(
             else:
                 pending_blocks.append(block)
         if (
-            pending_blocks
+            fold_client_metadata
+            and pending_blocks
             and messages
             and messages[-1].role == "tool"
             and all(_is_anthropic_client_metadata_block(b) for b in pending_blocks)
@@ -6949,13 +6957,19 @@ def _anthropic_output_config_effort(output_config: Any) -> str | None:
 
 def _anthropic_to_chat_request(
     request: AnthropicMessagesRequest,
+    *,
+    fold_client_metadata: bool = False,
 ) -> ChatCompletionRequest:
     messages: list[ChatMessage] = []
     system_text = _anthropic_system_to_text(request.system)
     if system_text:
         messages.append(ChatMessage(role="system", content=system_text))
     for message in request.messages:
-        messages.extend(_anthropic_message_to_chat_messages(message))
+        messages.extend(
+            _anthropic_message_to_chat_messages(
+                message, fold_client_metadata=fold_client_metadata
+            )
+        )
     enable_thinking = _anthropic_thinking_to_enable_thinking(request.thinking)
     extra_fields: dict[str, Any] = {}
     if isinstance(request.chat_template_kwargs, dict):
@@ -44363,7 +44377,10 @@ def create_app(state: ServerState) -> FastAPI:
     ) -> Any:
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
-        chat_request = _anthropic_to_chat_request(request)
+        chat_request = _anthropic_to_chat_request(
+            request,
+            fold_client_metadata=_reasoning_history_scoped_active(state),
+        )
         chat_request.stream = bool(request.stream)
         response = await chat_completions(raw_request, chat_request)
         if request.stream:
@@ -44395,7 +44412,10 @@ def create_app(state: ServerState) -> FastAPI:
     ) -> Any:
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
-        chat_request = _anthropic_to_chat_request(request)
+        chat_request = _anthropic_to_chat_request(
+            request,
+            fold_client_metadata=_reasoning_history_scoped_active(state),
+        )
         headers = dict(raw_request.headers)
         metadata = _request_metadata(chat_request)
         policy = resolve_request_policy(
