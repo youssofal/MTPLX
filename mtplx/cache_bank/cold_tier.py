@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from mtplx.cache_state import CacheSnapshot
+from mtplx.checkpoint_anchors import system_prompt_checkpoint_enabled
 from mtplx.token_ids import token_id_bytes
 from mtplx.token_prefix import common_prefix_len
 
@@ -175,6 +176,10 @@ class ColdRestoreRecord:
     # decoded KV only covers the boundary it will actually serve.
     cache_snapshot_prefix_len: int | None = None
     mtp_history_snapshot_prefix_len: int | None = None
+    # The match point a sub-prefix restore was decoded for, when the
+    # lookup's token-exact point replaced its block edge (see
+    # lookup_prefix_boundary); None otherwise.
+    prefix_restore_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1283,7 +1288,10 @@ class SessionBankColdTier:
 
             def rank_row(
                 row: sqlite3.Row,
-            ) -> tuple[tuple[int, int, int], sqlite3.Row, int, str, int] | None:
+            ) -> (
+                tuple[tuple[int, int, int], sqlite3.Row, int, str, int, int | None]
+                | None
+            ):
                 prefix = self._row_token_ids(row)
                 if not prefix:
                     return None
@@ -1302,12 +1310,28 @@ class SessionBankColdTier:
                     and safe_block >= 2
                     and safe_block <= matched
                 )
+                exact_point: int | None = None
                 if near_match:
                     candidate_matched = int(matched)
                     restore_kind = "near_prefix"
                 elif block_match:
                     candidate_matched = int(safe_block)
                     restore_kind = "block_prefix"
+                    # The token-exact match, as an addition to the block edge
+                    # (which still ranks the row and decides eligibility):
+                    # _decode_restore_row takes it only when a hybrid row
+                    # holds a newer recurrent checkpoint at or below it than
+                    # at or below the edge. The edge hid the checkpoint at
+                    # the end of a system prompt from a new session (12 Nov
+                    # bank: a Pi and an OpenCode pair matched 8,277 and 8,749
+                    # tokens, block 8,192 and 8,704, system prompts ending at
+                    # 8,274 and 8,746). One token short of the prompt's end:
+                    # a hybrid restore resumes AT its checkpoint, and a
+                    # checkpoint at the prompt's last token (an identical
+                    # first turn's prompt-end anchor) leaves no token to read.
+                    exact = min(int(matched), len(tokens) - 1)
+                    if exact > candidate_matched and system_prompt_checkpoint_enabled():
+                        exact_point = exact
                 else:
                     return None
                 return (
@@ -1316,9 +1340,12 @@ class SessionBankColdTier:
                     candidate_matched,
                     restore_kind,
                     len(prefix),
+                    exact_point,
                 )
 
-            ranked: list[tuple[tuple[int, int, int], sqlite3.Row, int, str, int]] = []
+            ranked: list[
+                tuple[tuple[int, int, int], sqlite3.Row, int, str, int, int | None]
+            ] = []
             for row in rows:
                 item = rank_row(row)
                 if item is not None:
@@ -1368,7 +1395,7 @@ class SessionBankColdTier:
             # and the next one is tried: a new conversation shares its system
             # prompt with every older one, and the longest of them is often a
             # conversation without a boundary there.
-            for _key, row, candidate_matched, restore_kind, prefix_len in ranked[
+            for _key, row, candidate_matched, restore_kind, prefix_len, exact_point in ranked[
                 :_PREFIX_BOUNDARY_ROWS_TRIED
             ]:
                 if candidate_matched < int(min_useful_matched_tokens):
@@ -1390,12 +1417,16 @@ class SessionBankColdTier:
                     require_exact_prefix=False,
                     include_gdn_boundaries=True,
                     prefix_restore_tokens=int(candidate_matched),
+                    exact_restore_tokens=exact_point,
                     min_restore_point=int(min_restore_point),
                 )
                 if record is not None:
                     return ColdPrefixRestoreRecord(
                         record=record,
-                        matched_tokens=int(candidate_matched),
+                        matched_tokens=int(
+                            getattr(record, "prefix_restore_tokens", None)
+                            or candidate_matched
+                        ),
                         restore_kind=str(restore_kind),
                     )
             return None
@@ -2811,6 +2842,7 @@ class SessionBankColdTier:
         require_exact_prefix: bool = True,
         include_gdn_boundaries: bool = False,
         prefix_restore_tokens: int | None = None,
+        exact_restore_tokens: int | None = None,
         min_restore_point: int = 0,
     ) -> ColdRestoreRecord | None:
         metadata = dict(row)
@@ -2871,6 +2903,7 @@ class SessionBankColdTier:
                 require_exact_prefix=require_exact_prefix,
                 include_gdn_boundaries=include_gdn_boundaries,
                 prefix_restore_tokens=prefix_restore_tokens,
+                exact_restore_tokens=exact_restore_tokens,
                 min_restore_point=min_restore_point,
             )
         finally:
@@ -2887,6 +2920,7 @@ class SessionBankColdTier:
         require_exact_prefix: bool,
         include_gdn_boundaries: bool,
         prefix_restore_tokens: int | None,
+        exact_restore_tokens: int | None = None,
         min_restore_point: int,
     ) -> ColdRestoreRecord | None:
         payload_spec = payload["payload_spec"]
@@ -2895,12 +2929,31 @@ class SessionBankColdTier:
             and not require_exact_prefix
             and int(prefix_restore_tokens) > 0
         )
+        exact_point_taken: int | None = None
         if partial_restore:
             requested_prefix = int(prefix_restore_tokens)
             has_recurrent = bool(payload_spec.get("has_recurrent", False))
             boundary_prefix = _payload_boundary_at_or_below(
                 payload_spec, requested_prefix
             )
+            if (
+                has_recurrent
+                and exact_restore_tokens is not None
+                and int(exact_restore_tokens) > requested_prefix
+            ):
+                # The lookup's token-exact point, taken only when this row
+                # holds a newer recurrent checkpoint at or below it than at
+                # or below the block edge; otherwise the edge stands and the
+                # restore is the one it always was.
+                exact_boundary = _payload_boundary_at_or_below(
+                    payload_spec, int(exact_restore_tokens)
+                )
+                if exact_boundary is not None and (
+                    boundary_prefix is None or exact_boundary > boundary_prefix
+                ):
+                    requested_prefix = int(exact_restore_tokens)
+                    boundary_prefix = exact_boundary
+                    exact_point_taken = requested_prefix
             if has_recurrent and boundary_prefix is None:
                 from mtplx.session_bank import _boundary_true_restore_enabled
 
@@ -2986,6 +3039,8 @@ class SessionBankColdTier:
             )
         restore_s = time.perf_counter() - started_s
         self._inc("restore_hits")
+        if exact_point_taken is not None:
+            self._inc("prefix_restores_at_exact_point")
         with self._stats_lock:
             self._stats["last_restore_s"] = time.time()
             self._stats["last_miss_reason"] = None
@@ -3026,6 +3081,7 @@ class SessionBankColdTier:
             mtp_history_snapshot_prefix_len=(
                 decoded.mtp_history_snapshot_prefix_len
             ),
+            prefix_restore_tokens=exact_point_taken,
         )
 
     def _candidate_rows(

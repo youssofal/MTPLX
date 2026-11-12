@@ -32,7 +32,12 @@ from .cache_state import (
     snapshot_cache_lazy_hybrid,
 )
 from .cache_bank.codec import ColdEncodeInterrupted
-from .checkpoint_anchors import AnchorPlan, default_tail_backoff, retain_checkpoints
+from .checkpoint_anchors import (
+    AnchorPlan,
+    default_tail_backoff,
+    retain_checkpoints,
+    system_segment_end,
+)
 from .runtime import MTPLXRuntime
 from .token_ids import TokenTuple, as_token_tuple, token_id_bytes
 from .runtime_options import block_prefix_restore_enabled
@@ -1539,14 +1544,16 @@ class SessionBank:
         if normalized_boundaries:
             # Every stored set keeps its anchors within the checkpoint budget,
             # whatever produced it (a prefill, an inheriting commit, a set
-            # read back from disk, the batched lane's plain list). A set
-            # already within it is kept whole.
+            # read back from disk, the batched lane's plain list), and the
+            # one at the end of the system prompt, where a new session of the
+            # same client resumes. A set already within it is kept whole.
             normalized_boundaries = retain_checkpoints(
                 normalized_boundaries,
                 AnchorPlan(
                     budget_bytes=self.checkpoint_budget_bytes,
                     prompt_end=len(tokens) - 1,
                     tail_backoff=default_tail_backoff(),
+                    system_end=system_segment_end(tokens),
                 ),
             )
         def live_ref_entry(reason: str, nbytes: int) -> SessionBankEntry | None:
