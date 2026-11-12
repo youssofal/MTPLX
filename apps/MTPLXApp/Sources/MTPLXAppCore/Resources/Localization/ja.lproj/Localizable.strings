@@ -176,7 +176,6 @@
 "Activity" = "アクティビティ";
 "Add a model" = "モデルを追加";
 "Add a model from Hugging Face" = "Hugging Faceからモデルを追加";
-"Admission window" = "受付ウインドウ";
 "Advanced" = "詳細";
 "Agent" = "エージェント";
 "Agent Handoff" = "エージェントハンドオフ";
@@ -264,7 +263,6 @@
 "Baseline is fastest on this Mac." = "このMacではベースラインが最速です。";
 "Baseline or no speculative verify calls." = "ベースライン、または投機的検証の呼び出しがありません。";
 "baseline — no MTP predictions" = "ベースライン — MTP予測なし";
-"Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "複数のリクエストにまたがってMTP検証ステップをバッチ処理します。オフ = 単独MTP（厳密性を維持）、オン = 実験的なコホートバッチ処理。";
 "Batch step size" = "バッチステップサイズ";
 "Batching" = "バッチ処理";
 "Be the first — head to Create and build one." = "最初の1人になりましょう — 「作成」に移動してビルドしてください。";
@@ -381,7 +379,6 @@
 "Compress for size" = "サイズ優先で圧縮";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "速度予測の重みを圧縮すると、精度が約80%から約10%に低下します。ビルドしたモデルは、低速なベースラインより実際には速くなりません。";
-"Concurrency cap" = "同時実行数の上限";
 "config.json is unavailable (HTTP %@)." = "config.jsonを取得できません（HTTP %@）。";
 "config.json was malformed." = "config.jsonの形式が不正です。";
 "Connect Cursor, Cline, or any compatible app." = "Cursor、Cline、またはその他の互換アプリを接続します。";
@@ -460,7 +457,6 @@
 "DECODE" = "デコード";
 "Decode" = "デコード";
 "decode %@" = "デコード %@";
-"Decode batch max" = "デコードバッチ最大数";
 "decode healthy" = "デコード良好";
 "DECODE TPS · LAST 5 MIN" = "デコードTPS · 直近5分";
 "DeepSeek" = "DeepSeek";
@@ -562,7 +558,6 @@
 "Expand %@" = "%@を展開";
 "EXPECTED" = "正解";
 "expected %lld" = "正解は%lld";
-"Experimental MTP cohorts" = "実験的なMTPコホート";
 "External Client" = "外部クライアント";
 "External terminal client launched by MTPLX." = "MTPLXが起動した外部ターミナルクライアント。";
 "Extract MTP weights" = "MTPの重みを抽出";
@@ -718,7 +713,6 @@
 "Host / Port" = "ホスト / ポート";
 "Host memory" = "ホストメモリ";
 "Host memory outside MLX" = "MLX 外のホストメモリ";
-"How long the scheduler waits for peers before firing." = "スケジューラが起動前にピアを待機する時間。";
 "How MTPLX looks and starts." = "MTPLX の外観と起動のしかた。";
 "How much of this Mac the engine may plan with. Restart required." = "エンジンがこの Mac のどれだけを見込んでよいか。再起動が必要です。";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi、Hermes、OpenCode などのアプリが MTPLX に接続する方法。";
@@ -814,7 +808,6 @@
 "max %@" = "最大 %@";
 "Max entries" = "最大エントリ数";
 "Max for %@: %@." = "%@の最大値: %@。";
-"Max parallel completions in flight." = "処理中の最大並列補完数。";
 "Max size" = "最大サイズ";
 "Maximum quality. Moderate speeds." = "最高品質。標準的な速度。";
 "Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "1つの会話で保持される最大RAMキャッシュ。自動では合計上限の2/3に保たれます。";
@@ -1226,7 +1219,6 @@
 "request uncapped" = "リクエスト上限なし";
 "request —" = "リクエスト —";
 "Requests" = "リクエスト";
-"Requests in a single decode step." = "単一のデコードステップ内のリクエスト数。";
 "Required to verify fan ramp before benchmarks." = "ベンチマーク前にファンの立ち上がりを検証するために必要です。";
 "Reranker models" = "リランカーモデル";
 "Rerun" = "再実行";
@@ -1394,7 +1386,6 @@
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "ソースが検出されましたがフォーマットが不明です。ForgeはBF16ネイティブレシピを試行します。「プラン」ステップを慎重に確認してください。";
 "Spawning the hidden mtplx serve process." = "非表示のmtplx serveプロセスを生成中。";
 "Speed" = "速度";
-"Speed and batching. Needs a restart to apply." = "速度とバッチ処理。適用するには再起動が必要です。";
 "Speed Truth" = "速度の実態";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "SSD復元 %@";
@@ -1788,3 +1779,18 @@
 "The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "ポート%@のMTPLXサーバーはアプリ外で起動されたため、この変更でアプリが再起動することはできません。変更は保存され、次にアプリが自分でMTPLXを起動したときに適用されます。";
 "Using the MTPLX server already running" = "すでに動いているMTPLXサーバーを使用中";
 "MTPLX is still running" = "MTPLXはまだ動いています";
+"thought for %@, %@ tokens" = "%1$@考えた（%2$@トークン）";
+"thought for %@" = "%@考えた";
+"first answer at %@" = "最初の回答は%@";
+"%@ s" = "%@秒";
+"Thinking" = "思考";
+"How MTPLX handles several requests at once. Changes apply after a restart." = "MTPLXが複数のリクエストを同時に扱う方法。変更は再起動後に反映されます。";
+"Requests at once" = "同時リクエスト数";
+"How many requests run together; the rest wait their turn. Used only by the modes “Handle multiple at once” and “Long agent tasks”. Flash-Next answers one request at a time whatever this says." = "一緒に処理するリクエストの数です。残りは順番を待ちます。「複数を同時に処理」と「長時間の自律型エージェントタスク」のモードでのみ使われます。Flash-Nextはこの値にかかわらず、リクエストを1件ずつ処理します。";
+"Answers per step" = "1ステップあたりの回答数";
+"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same two modes; not used by Flash-Next." = "複数のリクエストを一緒に処理するとき、GPUの各ステップを共有する回答の数です。多いほど全体でより多くのクライアントに応えられますが、それぞれは少し遅くなります。同じ2つのモードのみ。Flash-Nextでは使われません。";
+"Wait to group requests" = "リクエストをまとめる待ち時間";
+"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same two modes; not used by Flash-Next." = "新しいリクエストが、ほかのリクエストと一緒に始めるために待つ時間です。0ならすぐに始まります。待った分だけ、そのリクエストの最初のトークンが遅れます。同じ2つのモードのみ。Flash-Nextでは使われません。";
+"Faster parallel requests (experimental)" = "並列リクエストの高速化（実験的）";
+"A switch for a feature still in testing. In this version it changes nothing on any model; leave it off." = "まだテスト中の機能のためのスイッチです。このバージョンでは、どのモデルでも何も変わりません。オフのままにしてください。";
+"All of MTPLX's settings: model, performance, memory, cache, clients, cooling." = "MTPLXのすべての設定：モデル、パフォーマンス、メモリ、キャッシュ、クライアント、冷却。";

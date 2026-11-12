@@ -176,7 +176,6 @@
 "Activity" = "活动";
 "Add a model" = "添加模型";
 "Add a model from Hugging Face" = "从 Hugging Face 添加模型";
-"Admission window" = "准入窗口";
 "Advanced" = "高级";
 "Agent" = "智能体";
 "Agent Handoff" = "智能体交接";
@@ -264,7 +263,6 @@
 "Baseline is fastest on this Mac." = "基线在这台 Mac 上最快。";
 "Baseline or no speculative verify calls." = "基线或无推测验证调用。";
 "baseline — no MTP predictions" = "基线 — 无 MTP 预测";
-"Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "跨请求批处理 MTP 验证步骤。关闭 = 单独 MTP（保持精确性），开启 = 实验性分组批处理。";
 "Batch step size" = "批处理步长";
 "Batching" = "批处理";
 "Be the first — head to Create and build one." = "成为第一个：前往“创建”构建一个。";
@@ -381,7 +379,6 @@
 "Compress for size" = "压缩以减小体积";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "压缩速度预测权重会导致准确率从约 80% 下降至约 10%。构建出的模型实际运行速度不会快于较慢的基线。";
-"Concurrency cap" = "并发上限";
 "config.json is unavailable (HTTP %@)." = "config.json 不可用（HTTP %@）。";
 "config.json was malformed." = "config.json 格式错误。";
 "Connect Cursor, Cline, or any compatible app." = "连接 Cursor、Cline 或任何兼容的应用。";
@@ -460,7 +457,6 @@
 "DECODE" = "解码";
 "Decode" = "解码";
 "decode %@" = "解码 %@";
-"Decode batch max" = "最大解码批次";
 "decode healthy" = "解码正常";
 "DECODE TPS · LAST 5 MIN" = "解码 TPS · 最近 5 分钟";
 "DeepSeek" = "DeepSeek";
@@ -562,7 +558,6 @@
 "Expand %@" = "展开 %@";
 "EXPECTED" = "预期";
 "expected %lld" = "预期 %lld";
-"Experimental MTP cohorts" = "实验性 MTP 分组";
 "External Client" = "外部客户端";
 "External terminal client launched by MTPLX." = "由 MTPLX 启动的外部终端客户端。";
 "Extract MTP weights" = "提取 MTP 权重";
@@ -718,7 +713,6 @@
 "Host / Port" = "主机 / 端口";
 "Host memory" = "主机内存";
 "Host memory outside MLX" = "MLX 之外的主机内存";
-"How long the scheduler waits for peers before firing." = "调度器在开始执行前等待其他可批处理请求的时长。";
 "How MTPLX looks and starts." = "MTPLX 的外观与启动方式。";
 "How much of this Mac the engine may plan with. Restart required." = "引擎可将这台 Mac 的多少内存纳入资源规划。需要重启。";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi、Hermes、OpenCode 等应用如何连接 MTPLX。";
@@ -814,7 +808,6 @@
 "max %@" = "最大 %@";
 "Max entries" = "最大条目数";
 "Max for %@: %@." = "%@ 的最大值：%@。";
-"Max parallel completions in flight." = "进行中的最大并行补全数。";
 "Max size" = "最大大小";
 "Maximum quality. Moderate speeds." = "最高质量。适中速度。";
 "Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "单个对话占用的最大内存缓存。“自动”会将其保持在总上限的 2/3。";
@@ -1226,7 +1219,6 @@
 "request uncapped" = "请求无上限";
 "request —" = "请求 —";
 "Requests" = "请求";
-"Requests in a single decode step." = "单个解码步骤中的请求数。";
 "Required to verify fan ramp before benchmarks." = "基准测试前验证风扇加速所必需。";
 "Reranker models" = "重排模型";
 "Rerun" = "重新运行";
@@ -1394,7 +1386,6 @@
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "检测到源但格式未知。Forge 将尝试采用 BF16 原生方案；请仔细检查“规划”步骤。";
 "Spawning the hidden mtplx serve process." = "正在启动隐藏的 mtplx serve 进程。";
 "Speed" = "速度";
-"Speed and batching. Needs a restart to apply." = "速度和批处理。需要重启以应用。";
 "Speed Truth" = "速度实况";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "SSD 恢复 %@";
@@ -1788,3 +1779,18 @@
 "The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "端口 %@ 上的 MTPLX 服务器是在应用外部启动的，因此应用无法用此更改重启它。更改已保存，将在应用下次自行启动 MTPLX 时生效。";
 "Using the MTPLX server already running" = "正在使用已在运行的 MTPLX 服务器";
 "MTPLX is still running" = "MTPLX 仍在运行";
+"thought for %@, %@ tokens" = "思考了 %1$@，%2$@ 个 token";
+"thought for %@" = "思考了 %@";
+"first answer at %@" = "首个回答在 %@";
+"%@ s" = "%@ 秒";
+"Thinking" = "思考";
+"How MTPLX handles several requests at once. Changes apply after a restart." = "MTPLX 如何同时处理多个请求。更改在重启后生效。";
+"Requests at once" = "同时处理的请求数";
+"How many requests run together; the rest wait their turn. Used only by the modes “Handle multiple at once” and “Long agent tasks”. Flash-Next answers one request at a time whatever this says." = "一起运行的请求数，其余请求排队等候。仅在“同时处理多个”和“长时间智能体任务”模式下使用。无论此值为何，Flash-Next 都一次只回答一个请求。";
+"Answers per step" = "每步回答数";
+"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same two modes; not used by Flash-Next." = "多个请求一起运行时，每个 GPU 步骤由多少个回答共享。数值越大，总体可服务的客户端越多，但每个都会稍慢。仅限这两种模式；Flash-Next 不使用。";
+"Wait to group requests" = "为合并请求而等待";
+"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same two modes; not used by Flash-Next." = "新请求等待其他请求以便一起开始的时长。0 表示立即开始；任何等待都会计入该请求的首个 token 时间。仅限这两种模式；Flash-Next 不使用。";
+"Faster parallel requests (experimental)" = "更快的并行请求（实验性）";
+"A switch for a feature still in testing. In this version it changes nothing on any model; leave it off." = "这是一个仍在测试中的功能开关。在此版本中，它对任何模型都不起作用；请保持关闭。";
+"All of MTPLX's settings: model, performance, memory, cache, clients, cooling." = "MTPLX 的全部设置：模型、性能、内存、缓存、客户端、冷却。";

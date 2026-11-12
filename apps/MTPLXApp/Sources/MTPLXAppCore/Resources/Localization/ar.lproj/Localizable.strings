@@ -176,7 +176,6 @@
 "Activity" = "النشاط";
 "Add a model" = "إضافة نموذج";
 "Add a model from Hugging Face" = "إضافة نموذج من Hugging Face";
-"Admission window" = "نافذة القبول";
 "Advanced" = "متقدم";
 "Agent" = "الوكيل";
 "Agent Handoff" = "تسليم الوكيل";
@@ -264,7 +263,6 @@
 "Baseline is fastest on this Mac." = "الخط الأساسي هو الأسرع على هذا الـ Mac.";
 "Baseline or no speculative verify calls." = "الخط الأساسي أو لا توجد استدعاءات تحقق تخميني.";
 "baseline — no MTP predictions" = "الخط الأساسي — بدون تنبؤات MTP";
-"Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "تجميع خطوات التحقق من MTP عبر الطلبات بالدفعات. إيقاف = MTP فردي (الحفاظ على الدقة)، تشغيل = تجميع دفعات تجريبي.";
 "Batch step size" = "حجم خطوة الدفعة";
 "Batching" = "التجميع";
 "Be the first — head to Create and build one." = "كن أول من يقوم بذلك — توجه إلى \"إنشاء\" وقم ببناء واحد.";
@@ -381,7 +379,6 @@
 "Compress for size" = "ضغط لتصغير الحجم";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "ضغط أوزان التنبؤ بالسرعة يقلل الدقة من ~80% إلى ~10%. لن يعمل النموذج المبني بشكل أسرع فعلياً من الخط الأساسي البطيء.";
-"Concurrency cap" = "الحد الأقصى للتزامن";
 "config.json is unavailable (HTTP %@)." = "config.json غير متاح (HTTP %@).";
 "config.json was malformed." = "كان ملف config.json مشوهاً.";
 "Connect Cursor, Cline, or any compatible app." = "اتصل بـ Cursor أو Cline أو أي تطبيق متوافق.";
@@ -460,7 +457,6 @@
 "DECODE" = "فك الترميز";
 "Decode" = "فك الترميز";
 "decode %@" = "فك ترميز %@";
-"Decode batch max" = "الحد الأقصى لدفعة فك الترميز";
 "decode healthy" = "فك الترميز بحالة جيدة";
 "DECODE TPS · LAST 5 MIN" = "TPS فك الترميز · آخر 5 دقائق";
 "DeepSeek" = "DeepSeek";
@@ -562,7 +558,6 @@
 "Expand %@" = "توسيع %@";
 "EXPECTED" = "المتوقع";
 "expected %lld" = "المتوقع %lld";
-"Experimental MTP cohorts" = "مجموعات MTP تجريبية";
 "External Client" = "عميل خارجي";
 "External terminal client launched by MTPLX." = "عميل Terminal خارجي تم تشغيله بواسطة MTPLX.";
 "Extract MTP weights" = "استخراج أوزان MTP";
@@ -718,7 +713,6 @@
 "Host / Port" = "المضيف / المنفذ";
 "Host memory" = "ذاكرة المضيف";
 "Host memory outside MLX" = "ذاكرة المضيف خارج MLX";
-"How long the scheduler waits for peers before firing." = "المدة التي ينتظرها المجدول للنظراء قبل الانطلاق.";
 "How MTPLX looks and starts." = "مظهر MTPLX وطريقة بدء تشغيله.";
 "How much of this Mac the engine may plan with. Restart required." = "مقدار ما يمكن للمحرك التخطيط به من هذا الـ Mac. يلزم إعادة التشغيل.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "كيف تصل Pi وHermes وOpenCode والتطبيقات الأخرى إلى MTPLX.";
@@ -814,7 +808,6 @@
 "max %@" = "الأقصى %@";
 "Max entries" = "الحد الأقصى للإدخالات";
 "Max for %@: %@." = "الحد الأقصى لـ %@: %@.";
-"Max parallel completions in flight." = "الحد الأقصى للإكمالات المتوازية قيد التنفيذ.";
 "Max size" = "الحجم الأقصى";
 "Maximum quality. Moderate speeds." = "أقصى جودة. سرعات متوسطة.";
 "Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "الحد الأقصى لذاكرة التخزين المؤقت في RAM لمحادثة واحدة. يضبط الوضع التلقائي النسبة عند 2/3 من إجمالي الحد الأقصى.";
@@ -1226,7 +1219,6 @@
 "request uncapped" = "طلب غير مقيد";
 "request —" = "طلب —";
 "Requests" = "الطلبات";
-"Requests in a single decode step." = "الطلبات في خطوة فك ترميز واحدة.";
 "Required to verify fan ramp before benchmarks." = "مطلوب للتحقق من تسارع المروحة قبل اختبارات الأداء.";
 "Reranker models" = "نماذج إعادة الترتيب";
 "Rerun" = "إعادة التشغيل";
@@ -1394,7 +1386,6 @@
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "تم اكتشاف المصدر ولكن التنسيق غير مألوف. سيحاول Forge تطبيق وصفة BF16 أصلية؛ راجع خطوة الخطة بعناية.";
 "Spawning the hidden mtplx serve process." = "جارٍ تشغيل عملية خادم mtplx المخفية.";
 "Speed" = "السرعة";
-"Speed and batching. Needs a restart to apply." = "السرعة وتجميع الدفعات. يلزم إعادة التشغيل للتطبيق.";
 "Speed Truth" = "حقيقة السرعة";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "استعادة SSD %@";
@@ -1788,3 +1779,18 @@
 "The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "تم تشغيل خادم MTPLX على المنفذ %@ خارج التطبيق، لذا لا يستطيع التطبيق إعادة تشغيله بهذا التغيير. تم حفظ التغيير وسيُطبق في المرة القادمة التي يشغّل فيها التطبيق MTPLX بنفسه.";
 "Using the MTPLX server already running" = "يتم استخدام خادم MTPLX الذي يعمل بالفعل";
 "MTPLX is still running" = "لا يزال MTPLX قيد التشغيل";
+"thought for %@, %@ tokens" = "فكّر لمدة %1$@، %2$@ رمزًا";
+"thought for %@" = "فكّر لمدة %@";
+"first answer at %@" = "أول إجابة بعد %@";
+"%@ s" = "%@ ث";
+"Thinking" = "التفكير";
+"How MTPLX handles several requests at once. Changes apply after a restart." = "كيف يعالج MTPLX عدة طلبات في وقت واحد. تُطبق التغييرات بعد إعادة التشغيل.";
+"Requests at once" = "الطلبات في وقت واحد";
+"How many requests run together; the rest wait their turn. Used only by the modes “Handle multiple at once” and “Long agent tasks”. Flash-Next answers one request at a time whatever this says." = "عدد الطلبات التي تعمل معًا؛ وينتظر الباقي دوره. يُستخدم فقط في وضعي «معالجة طلبات متعددة في وقت واحد» و«مهام الوكيل الطويلة». يجيب Flash-Next على طلب واحد في كل مرة أيًا كانت هذه القيمة.";
+"Answers per step" = "الإجابات في كل خطوة";
+"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same two modes; not used by Flash-Next." = "عدد الإجابات التي تتشارك كل خطوة على GPU عندما تعمل عدة طلبات معًا. القيمة الأكبر تخدم عملاء أكثر إجمالًا، وكل منهم أبطأ قليلًا. الوضعان نفسهما؛ لا يستخدمه Flash-Next.";
+"Wait to group requests" = "الانتظار لتجميع الطلبات";
+"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same two modes; not used by Flash-Next." = "المدة التي ينتظرها طلب جديد طلبات أخرى لتبدأ معًا. القيمة 0 تبدأ فورًا؛ وأي انتظار يُضاف إلى أول رمز لذلك الطلب. الوضعان نفسهما؛ لا يستخدمه Flash-Next.";
+"Faster parallel requests (experimental)" = "طلبات متوازية أسرع (تجريبي)";
+"A switch for a feature still in testing. In this version it changes nothing on any model; leave it off." = "مفتاح لميزة لا تزال قيد الاختبار. في هذا الإصدار لا يغيّر شيئًا في أي نموذج؛ اتركه متوقفًا.";
+"All of MTPLX's settings: model, performance, memory, cache, clients, cooling." = "كل إعدادات MTPLX: النموذج، الأداء، الذاكرة، التخزين المؤقت، العملاء، التبريد.";

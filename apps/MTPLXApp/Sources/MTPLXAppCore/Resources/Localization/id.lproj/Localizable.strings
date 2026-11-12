@@ -176,7 +176,6 @@
 "Activity" = "Aktivitas";
 "Add a model" = "Tambahkan model";
 "Add a model from Hugging Face" = "Tambahkan model dari Hugging Face";
-"Admission window" = "Jendela admisi";
 "Advanced" = "Lanjutan";
 "Agent" = "Agen";
 "Agent Handoff" = "Serah Terima Agen";
@@ -264,7 +263,6 @@
 "Baseline is fastest on this Mac." = "Baseline paling cepat di Mac ini.";
 "Baseline or no speculative verify calls." = "Baseline atau tanpa panggilan verifikasi spekulatif.";
 "baseline — no MTP predictions" = "baseline — tanpa prediksi MTP";
-"Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "Gabungkan langkah verifikasi MTP lintas permintaan. Nonaktif = MTP tunggal (ketepatan dipertahankan), aktif = pengelompokan kohort eksperimental.";
 "Batch step size" = "Ukuran langkah batch";
 "Batching" = "Pengelompokan";
 "Be the first — head to Create and build one." = "Jadilah yang pertama — buka Buat dan bangun satu.";
@@ -381,7 +379,6 @@
 "Compress for size" = "Kompres agar lebih kecil";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "Mengompresi bobot prediksi kecepatan menurunkan akurasi dari ~80% menjadi ~10%. Model yang dibangun tidak akan benar-benar berjalan lebih cepat daripada baseline yang lambat.";
-"Concurrency cap" = "Batas konkurensi";
 "config.json is unavailable (HTTP %@)." = "config.json tidak tersedia (HTTP %@).";
 "config.json was malformed." = "Format config.json tidak valid.";
 "Connect Cursor, Cline, or any compatible app." = "Hubungkan Cursor, Cline, atau aplikasi kompatibel lainnya.";
@@ -460,7 +457,6 @@
 "DECODE" = "DEKODE";
 "Decode" = "Dekode";
 "decode %@" = "dekode %@";
-"Decode batch max" = "Batch dekode maks";
 "decode healthy" = "dekode sehat";
 "DECODE TPS · LAST 5 MIN" = "TPS DEKODE · 5 MNT TERAKHIR";
 "DeepSeek" = "DeepSeek";
@@ -562,7 +558,6 @@
 "Expand %@" = "Perluas %@";
 "EXPECTED" = "DIHARAPKAN";
 "expected %lld" = "diharapkan %lld";
-"Experimental MTP cohorts" = "Kohort MTP eksperimental";
 "External Client" = "Klien Eksternal";
 "External terminal client launched by MTPLX." = "Klien terminal eksternal diluncurkan oleh MTPLX.";
 "Extract MTP weights" = "Ekstrak bobot MTP";
@@ -718,7 +713,6 @@
 "Host / Port" = "Host / Port";
 "Host memory" = "Memori host";
 "Host memory outside MLX" = "Memori host di luar MLX";
-"How long the scheduler waits for peers before firing." = "Berapa lama penjadwal menunggu rekan sebelum memproses.";
 "How MTPLX looks and starts." = "Tampilan MTPLX dan cara memulainya.";
 "How much of this Mac the engine may plan with. Restart required." = "Berapa banyak dari Mac ini yang boleh direncanakan mesin. Perlu mulai ulang.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Cara Pi, Hermes, OpenCode, dan aplikasi lain terhubung ke MTPLX.";
@@ -814,7 +808,6 @@
 "max %@" = "maks %@";
 "Max entries" = "Entri maks";
 "Max for %@: %@." = "Maks untuk %@: %@.";
-"Max parallel completions in flight." = "Penyelesaian paralel maksimum yang sedang berjalan.";
 "Max size" = "Ukuran maks";
 "Maximum quality. Moderate speeds." = "Kualitas maksimum. Kecepatan moderat.";
 "Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "Cache RAM maksimum yang disimpan oleh satu percakapan. Otomatis menjaganya pada 2/3 dari batas total.";
@@ -1226,7 +1219,6 @@
 "request uncapped" = "permintaan tidak dibatasi";
 "request —" = "permintaan —";
 "Requests" = "Permintaan";
-"Requests in a single decode step." = "Permintaan dalam satu langkah dekode tunggal.";
 "Required to verify fan ramp before benchmarks." = "Diperlukan untuk memverifikasi peningkatan kipas sebelum benchmark.";
 "Reranker models" = "Model reranker";
 "Rerun" = "Jalankan ulang";
@@ -1394,7 +1386,6 @@
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Sumber terdeteksi tetapi format tidak dikenali. Forge akan mencoba resep BF16-native; tinjau langkah Rencana dengan cermat.";
 "Spawning the hidden mtplx serve process." = "Memunculkan proses mtplx serve tersembunyi.";
 "Speed" = "Kecepatan";
-"Speed and batching. Needs a restart to apply." = "Kecepatan dan batching. Perlu mulai ulang untuk menerapkan.";
 "Speed Truth" = "Fakta Kecepatan";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "Pemulihan SSD %@";
@@ -1788,3 +1779,18 @@
 "The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "Server MTPLX di port %@ dimulai di luar aplikasi, jadi aplikasi tidak dapat memulai ulang server itu dengan perubahan ini. Perubahan sudah disimpan dan berlaku saat aplikasi berikutnya memulai MTPLX sendiri.";
 "Using the MTPLX server already running" = "Memakai server MTPLX yang sudah berjalan";
 "MTPLX is still running" = "MTPLX masih berjalan";
+"thought for %@, %@ tokens" = "berpikir %1$@, %2$@ token";
+"thought for %@" = "berpikir %@";
+"first answer at %@" = "jawaban pertama pada %@";
+"%@ s" = "%@ dtk";
+"Thinking" = "Berpikir";
+"How MTPLX handles several requests at once. Changes apply after a restart." = "Cara MTPLX menangani beberapa permintaan sekaligus. Perubahan berlaku setelah dimulai ulang.";
+"Requests at once" = "Permintaan sekaligus";
+"How many requests run together; the rest wait their turn. Used only by the modes “Handle multiple at once” and “Long agent tasks”. Flash-Next answers one request at a time whatever this says." = "Berapa banyak permintaan berjalan bersama; sisanya menunggu giliran. Hanya dipakai mode “Tangani beberapa sekaligus” dan “Tugas agen berdurasi panjang”. Flash-Next menjawab satu permintaan setiap kali, apa pun nilai ini.";
+"Answers per step" = "Jawaban per langkah";
+"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same two modes; not used by Flash-Next." = "Berapa banyak jawaban berbagi setiap langkah GPU saat beberapa permintaan berjalan bersama. Lebih banyak melayani lebih banyak klien secara total, masing-masing sedikit lebih lambat. Dua mode yang sama; tidak dipakai Flash-Next.";
+"Wait to group requests" = "Tunggu untuk mengelompokkan permintaan";
+"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same two modes; not used by Flash-Next." = "Berapa lama permintaan baru menunggu yang lain agar mulai bersama. 0 langsung mulai; setiap penantian menambah waktu token pertama permintaan itu. Dua mode yang sama; tidak dipakai Flash-Next.";
+"Faster parallel requests (experimental)" = "Permintaan paralel lebih cepat (eksperimental)";
+"A switch for a feature still in testing. In this version it changes nothing on any model; leave it off." = "Sakelar untuk fitur yang masih diuji. Di versi ini sakelar ini tidak mengubah apa pun pada model mana pun; biarkan mati.";
+"All of MTPLX's settings: model, performance, memory, cache, clients, cooling." = "Semua pengaturan MTPLX: model, performa, memori, cache, klien, pendinginan.";

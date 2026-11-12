@@ -176,7 +176,6 @@
 "Activity" = "गतिविधि";
 "Add a model" = "एक मॉडल जोड़ें";
 "Add a model from Hugging Face" = "Hugging Face से एक मॉडल जोड़ें";
-"Admission window" = "एडमिशन विंडो";
 "Advanced" = "उन्नत";
 "Agent" = "Agent";
 "Agent Handoff" = "Agent हैंडऑफ़";
@@ -264,7 +263,6 @@
 "Baseline is fastest on this Mac." = "इस Mac पर बेसलाइन सबसे तेज़ है।";
 "Baseline or no speculative verify calls." = "बेसलाइन या कोई स्पेक्युलेटिव वेरिफ़ाई कॉल नहीं।";
 "baseline — no MTP predictions" = "बेसलाइन — कोई MTP भविष्यवाणी नहीं";
-"Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "अनुरोधों में बैच MTP वेरिफ़ाई चरण। बंद = सोलो MTP (सटीकता संरक्षित), चालू = प्रायोगिक कोहॉर्ट बैचिंग।";
 "Batch step size" = "बैच चरण आकार";
 "Batching" = "बैचिंग";
 "Be the first — head to Create and build one." = "पहले बनें — बनाएं पर जाएं और एक मॉडल बनाएं।";
@@ -381,7 +379,6 @@
 "Compress for size" = "आकार के लिए कंप्रेस करें";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "गति-अनुमान वज़न को कंप्रेस करने से सटीकता ~80% से गिरकर ~10% हो जाती है। बनाया गया मॉडल वास्तव में धीमी बेसलाइन से तेज़ नहीं चलेगा।";
-"Concurrency cap" = "समवर्ती सीमा";
 "config.json is unavailable (HTTP %@)." = "config.json अनुपलब्ध है (HTTP %@)।";
 "config.json was malformed." = "config.json विकृत था।";
 "Connect Cursor, Cline, or any compatible app." = "Cursor, Cline या किसी भी संगत ऐप को कनेक्ट करें।";
@@ -460,7 +457,6 @@
 "DECODE" = "डिकोड";
 "Decode" = "डिकोड";
 "decode %@" = "डिकोड %@";
-"Decode batch max" = "डिकोड बैच अधिकतम";
 "decode healthy" = "डिकोड ठीक";
 "DECODE TPS · LAST 5 MIN" = "डिकोड TPS · पिछले 5 मिनट";
 "DeepSeek" = "DeepSeek";
@@ -562,7 +558,6 @@
 "Expand %@" = "%@ विस्तृत करें";
 "EXPECTED" = "अपेक्षित";
 "expected %lld" = "अपेक्षित %lld";
-"Experimental MTP cohorts" = "प्रायोगिक MTP कोहॉर्ट्स";
 "External Client" = "बाहरी क्लाइंट";
 "External terminal client launched by MTPLX." = "MTPLX द्वारा लॉन्च किया गया बाहरी टर्मिनल क्लाइंट।";
 "Extract MTP weights" = "MTP वज़न निकालें";
@@ -718,7 +713,6 @@
 "Host / Port" = "होस्ट / पोर्ट";
 "Host memory" = "होस्ट मेमोरी";
 "Host memory outside MLX" = "MLX के बाहर होस्ट मेमोरी";
-"How long the scheduler waits for peers before firing." = "शेड्यूलर निष्पादित करने से पहले साथियों के लिए कितनी देर प्रतीक्षा करता है।";
 "How MTPLX looks and starts." = "MTPLX कैसा दिखता है और कैसे शुरू होता है।";
 "How much of this Mac the engine may plan with. Restart required." = "इंजन इस Mac का कितना हिस्सा योजना में ले सकता है। पुनरारंभ आवश्यक है।";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi, Hermes, OpenCode और दूसरे ऐप MTPLX तक कैसे पहुँचते हैं।";
@@ -814,7 +808,6 @@
 "max %@" = "अधिकतम %@";
 "Max entries" = "अधिकतम प्रविष्टियां";
 "Max for %@: %@." = "%@ के लिए अधिकतम: %@।";
-"Max parallel completions in flight." = "प्रगति में अधिकतम समानांतर पूर्णताएं।";
 "Max size" = "अधिकतम आकार";
 "Maximum quality. Moderate speeds." = "अधिकतम गुणवत्ता। मध्यम गति।";
 "Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "एक बातचीत द्वारा रखी गई अधिकतम RAM कैश। ऑटो इसे कुल सीमा के 2/3 पर रखता है।";
@@ -1226,7 +1219,6 @@
 "request uncapped" = "अनुरोध असीमित";
 "request —" = "अनुरोध —";
 "Requests" = "अनुरोध";
-"Requests in a single decode step." = "एकल डिकोड चरण में अनुरोध।";
 "Required to verify fan ramp before benchmarks." = "बेंचमार्क से पहले फ़ैन रैंप सत्यापित करने के लिए आवश्यक।";
 "Reranker models" = "रीरैंकर मॉडल";
 "Rerun" = "फिर से चलाएं";
@@ -1394,7 +1386,6 @@
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "स्रोत का पता चला लेकिन प्रारूप अपरिचित है। Forge BF16-नेटिव रेसिपी का प्रयास करेगा; योजना चरण की सावधानीपूर्वक समीक्षा करें।";
 "Spawning the hidden mtplx serve process." = "छिपी हुई mtplx serve प्रक्रिया शुरू की जा रही है।";
 "Speed" = "गति";
-"Speed and batching. Needs a restart to apply." = "गति और बैचिंग। लागू करने के लिए पुनरारंभ आवश्यक है।";
 "Speed Truth" = "गति सत्य";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "SSD पुनर्स्थापना %@";
@@ -1788,3 +1779,18 @@
 "The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "पोर्ट %@ पर MTPLX सर्वर ऐप के बाहर शुरू किया गया था, इसलिए ऐप इस बदलाव के साथ इसे फिर से शुरू नहीं कर सकता। बदलाव सहेज लिया गया है और अगली बार ऐप के स्वयं MTPLX शुरू करने पर लागू होगा।";
 "Using the MTPLX server already running" = "पहले से चल रहे MTPLX सर्वर का उपयोग हो रहा है";
 "MTPLX is still running" = "MTPLX अभी भी चल रहा है";
+"thought for %@, %@ tokens" = "%1$@ सोचा, %2$@ टोकन";
+"thought for %@" = "%@ सोचा";
+"first answer at %@" = "पहला उत्तर %@ पर";
+"%@ s" = "%@ से.";
+"Thinking" = "सोचना";
+"How MTPLX handles several requests at once. Changes apply after a restart." = "MTPLX एक साथ कई अनुरोधों को कैसे संभालता है। बदलाव रीस्टार्ट के बाद लागू होते हैं।";
+"Requests at once" = "एक साथ अनुरोध";
+"How many requests run together; the rest wait their turn. Used only by the modes “Handle multiple at once” and “Long agent tasks”. Flash-Next answers one request at a time whatever this says." = "कितने अनुरोध साथ चलते हैं; बाकी अपनी बारी का इंतज़ार करते हैं। केवल “एक साथ कई को संभालें” और “लंबे एजेंट कार्य” मोड में उपयोग होता है। Flash-Next इस मान के बावजूद एक समय में एक अनुरोध का उत्तर देता है।";
+"Answers per step" = "प्रति चरण उत्तर";
+"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same two modes; not used by Flash-Next." = "जब कई अनुरोध साथ चलते हैं, तो हर GPU चरण कितने उत्तर साझा करते हैं। अधिक मान कुल मिलाकर अधिक क्लाइंट को सेवा देता है, पर हर एक थोड़ा धीमा होता है। वही दो मोड; Flash-Next इसका उपयोग नहीं करता।";
+"Wait to group requests" = "अनुरोधों को समूह में लेने के लिए प्रतीक्षा";
+"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same two modes; not used by Flash-Next." = "नया अनुरोध दूसरों के साथ शुरू होने के लिए कितनी देर प्रतीक्षा करता है। 0 तुरंत शुरू करता है; हर प्रतीक्षा उस अनुरोध के पहले टोकन में जुड़ती है। वही दो मोड; Flash-Next इसका उपयोग नहीं करता।";
+"Faster parallel requests (experimental)" = "तेज़ समानांतर अनुरोध (प्रायोगिक)";
+"A switch for a feature still in testing. In this version it changes nothing on any model; leave it off." = "अभी परीक्षण में चल रही सुविधा का स्विच। इस संस्करण में यह किसी भी मॉडल पर कुछ नहीं बदलता; इसे बंद रखें।";
+"All of MTPLX's settings: model, performance, memory, cache, clients, cooling." = "MTPLX की सभी सेटिंग्स: मॉडल, परफ़ॉर्मेंस, मेमोरी, कैश, क्लाइंट, कूलिंग।";

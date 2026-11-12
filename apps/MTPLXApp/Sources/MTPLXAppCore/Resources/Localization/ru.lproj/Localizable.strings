@@ -176,7 +176,6 @@
 "Activity" = "Активность";
 "Add a model" = "Добавить модель";
 "Add a model from Hugging Face" = "Добавить модель с Hugging Face";
-"Admission window" = "Окно допуска";
 "Advanced" = "Дополнительно";
 "Agent" = "Агент";
 "Agent Handoff" = "Передача агенту";
@@ -264,7 +263,6 @@
 "Baseline is fastest on this Mac." = "Базовый режим быстрее всего на этом Mac.";
 "Baseline or no speculative verify calls." = "Базовый режим или отсутствие спекулятивных вызовов проверки.";
 "baseline — no MTP predictions" = "базовый — без предсказаний MTP";
-"Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "Объединять шаги проверки MTP между запросами. Выкл. — одиночный MTP (точность сохраняется), вкл. — экспериментальное когортное батчирование.";
 "Batch step size" = "Размер шага батча";
 "Batching" = "Пакетная обработка";
 "Be the first — head to Create and build one." = "Станьте первым — перейдите в «Создать» и соберите модель.";
@@ -380,7 +378,6 @@
 "Compress for size" = "Сжать ради размера";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "Сжатие весов предсказания скорости снижает точность с ~80% до ~10%. Собранная модель на деле не будет быстрее медленного базового режима.";
-"Concurrency cap" = "Лимит параллельности";
 "config.json is unavailable (HTTP %@)." = "config.json недоступен (HTTP %@).";
 "config.json was malformed." = "config.json имеет неверный формат.";
 "Connect Cursor, Cline, or any compatible app." = "Подключите Cursor, Cline или любое совместимое приложение.";
@@ -458,7 +455,6 @@
 "DECODE" = "ДЕКОДИРОВАНИЕ";
 "Decode" = "Декодирование";
 "decode %@" = "декодирование %@";
-"Decode batch max" = "Макс. батч декодирования";
 "decode healthy" = "декодирование в норме";
 "DECODE TPS · LAST 5 MIN" = "TPS ДЕКОДИРОВАНИЯ · ПОСЛЕДНИЕ 5 МИН";
 "DeepSeek" = "DeepSeek";
@@ -560,7 +556,6 @@
 "Expand %@" = "Развернуть %@";
 "EXPECTED" = "ОЖИДАЛОСЬ";
 "expected %lld" = "ожидалось %lld";
-"Experimental MTP cohorts" = "Экспериментальные когорты MTP";
 "External Client" = "Внешний клиент";
 "External terminal client launched by MTPLX." = "Внешний терминальный клиент, запущенный MTPLX.";
 "Extract MTP weights" = "Извлечь веса MTP";
@@ -718,7 +713,6 @@
 "Host / Port" = "Хост / Порт";
 "Host memory" = "Память хоста";
 "Host memory outside MLX" = "Память хоста вне MLX";
-"How long the scheduler waits for peers before firing." = "Сколько времени планировщик ожидает пиров перед запуском.";
 "How MTPLX looks and starts." = "Как выглядит и запускается MTPLX.";
 "How much of this Mac the engine may plan with. Restart required." = "Какую часть этого Mac движок может закладывать в план. Требуется перезапуск.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Как Pi, Hermes, OpenCode и другие приложения подключаются к MTPLX.";
@@ -814,7 +808,6 @@
 "max %@" = "макс. %@";
 "Max entries" = "Макс. записей";
 "Max for %@: %@." = "Максимум для %@: %@.";
-"Max parallel completions in flight." = "Макс. число параллельных генераций в обработке.";
 "Max size" = "Максимальный размер";
 "Maximum quality. Moderate speeds." = "Максимальное качество. Умеренная скорость.";
 "Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "Максимальный кэш в RAM для одного диалога. «Авто» удерживает его на уровне 2/3 от общего лимита.";
@@ -1226,7 +1219,6 @@
 "request uncapped" = "запрос без ограничений";
 "request —" = "запрос —";
 "Requests" = "Запросы";
-"Requests in a single decode step." = "Запросов за один шаг декодирования.";
 "Required to verify fan ramp before benchmarks." = "Требуется для проверки разгона вентиляторов перед бенчмарками.";
 "Reranker models" = "Модели реранкера";
 "Rerun" = "Перезапустить";
@@ -1394,7 +1386,6 @@
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Источник обнаружен, но формат неизвестен. Forge попытается применить собственный рецепт BF16; внимательно просмотрите шаг «План».";
 "Spawning the hidden mtplx serve process." = "Запуск скрытого процесса mtplx serve.";
 "Speed" = "Скорость";
-"Speed and batching. Needs a restart to apply." = "Скорость и пакетирование. Для применения требуется перезапуск.";
 "Speed Truth" = "Правда о скорости";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "Восстановление с SSD %@";
@@ -1788,3 +1779,18 @@
 "The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "Сервер MTPLX на порту %@ запущен вне приложения, поэтому приложение не может перезапустить его с этим изменением. Изменение сохранено и вступит в силу, когда приложение в следующий раз само запустит MTPLX.";
 "Using the MTPLX server already running" = "Используется уже работающий сервер MTPLX";
 "MTPLX is still running" = "MTPLX продолжает работать";
+"thought for %@, %@ tokens" = "размышление %1$@, %2$@ токенов";
+"thought for %@" = "размышление %@";
+"first answer at %@" = "первый ответ через %@";
+"%@ s" = "%@ с";
+"Thinking" = "Размышление";
+"How MTPLX handles several requests at once. Changes apply after a restart." = "Как MTPLX обрабатывает несколько запросов одновременно. Изменения вступают в силу после перезапуска.";
+"Requests at once" = "Запросов одновременно";
+"How many requests run together; the rest wait their turn. Used only by the modes “Handle multiple at once” and “Long agent tasks”. Flash-Next answers one request at a time whatever this says." = "Сколько запросов выполняется вместе; остальные ждут своей очереди. Используется только в режимах «Обработка нескольких одновременно» и «Длительные задачи агентов». Flash-Next отвечает на запросы по одному, независимо от этого значения.";
+"Answers per step" = "Ответов за шаг";
+"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same two modes; not used by Flash-Next." = "Сколько ответов делят каждый шаг GPU, когда несколько запросов выполняются вместе. Больше — больше клиентов в сумме, но каждый чуть медленнее. Те же два режима; Flash-Next это не использует.";
+"Wait to group requests" = "Ожидание для группировки запросов";
+"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same two modes; not used by Flash-Next." = "Сколько новый запрос ждёт другие, чтобы начать вместе. 0 — начать сразу; любое ожидание добавляется к первому токену этого запроса. Те же два режима; Flash-Next это не использует.";
+"Faster parallel requests (experimental)" = "Ускорение параллельных запросов (эксперимент)";
+"A switch for a feature still in testing. In this version it changes nothing on any model; leave it off." = "Переключатель для функции, которая ещё тестируется. В этой версии он ничего не меняет ни для одной модели; оставьте его выключенным.";
+"All of MTPLX's settings: model, performance, memory, cache, clients, cooling." = "Все настройки MTPLX: модель, производительность, память, кэш, клиенты, охлаждение.";
