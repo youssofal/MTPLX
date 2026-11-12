@@ -308,6 +308,10 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
   const size_t n_buffers = program->buffers.size();
   program->table.assign(n_buffers, nil);
   program->delta.assign(n_buffers, 0);
+  program->required.assign(n_buffers, 0);
+  for (size_t b = 0; b < n_buffers; ++b) {
+    program->required[b] = program->buffers[b].nbytes;
+  }
   program->owned_of.assign(n_buffers, -1);
   program->temp_slot.assign(n_buffers, -1);
   program->members.assign(n_buffers, {});
@@ -737,7 +741,10 @@ std::string Engine::can_run(
       // is then written far past the array's own end.  So every byte of the
       // recorded buffer must exist in the buffer handed in now: a smaller one
       // (a plain copy of the array, say) would be written past its end.
-      const int64_t recorded = (int64_t)program.buffers[(size_t)b].nbytes;
+      // What a run needs of it is the recorded length, or less once a run
+      // has shown the program leaves the room past the array alone
+      // (Program::required, relax_input).
+      const int64_t recorded = (int64_t)program.required[(size_t)b];
       const int64_t length = (int64_t)metal_buffer(first.buffer()).length;
       if (shift < 0 || recorded + shift > length) {
         // A buffer of the recorded length can be made for it: the run copies
@@ -749,6 +756,14 @@ std::string Engine::can_run(
         const int64_t pad = shift < 0 ? -shift : 0;
         const int64_t need = std::max(recorded + (shift > 0 ? shift : 0), pad + length);
         if (grow == nullptr || members.size() != 1 || (uint64_t)need > kGrowLimit) {
+          const int member = members[0];
+          last_short_detail_ = "input " + std::to_string(member) + ": buffer " +
+              std::to_string(length) + " bytes, the program needs " +
+              std::to_string(recorded) + (shift != 0 ? " at shift " + std::to_string(shift) : "") +
+              " (recorded " + std::to_string(program.buffers[(size_t)b].nbytes) +
+              ", the array ends at " +
+              std::to_string(first.offset() + (int64_t)first.data_size() * (int64_t)first.itemsize()) +
+              ")";
           return "input_buffer_small";
         }
         grow->push_back(b);
@@ -1123,7 +1138,7 @@ std::string Engine::bind_run(
       }
       const int64_t shift = source.offset() - program.inputs[member].offset;
       const uint64_t pad = shift < 0 ? (uint64_t)(-shift) : 0;
-      const uint64_t need = program.buffers[(size_t)b].nbytes + (shift > 0 ? (uint64_t)shift : 0);
+      const uint64_t need = program.required[(size_t)b] + (shift > 0 ? (uint64_t)shift : 0);
       grown_now_bytes_ += metal_buffer(source.buffer()).length;
       held_[member] = copy_layout(source, need, pad);
       grown_now_ += 1;
@@ -1726,6 +1741,106 @@ mx::array Engine::copy_layout(const mx::array& source, uint64_t min_length, uint
       source.offset() + (int64_t)pad, mx::allocator::free);
   out.set_status(mx::array::Status::available);
   return out;
+}
+
+namespace {
+
+// The pattern of a marked tail: one 64-bit word per 8 bytes, from a counter.
+inline uint64_t tail_word(uint64_t seed, uint64_t index) {
+  uint64_t z = seed + 0x9E3779B97F4A7C15ull * (index + 1);
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+}
+
+// [end, length) of the array's buffer, or an empty range when that room is
+// not the array's alone to mark.
+bool tail_range(const mx::array& array, uint64_t* end, uint64_t* length) {
+  if (array.status() != mx::array::Status::available || array.buffer().ptr() == nullptr) {
+    return false;
+  }
+  // Another holder of the data is a view or a parent: the bytes past this
+  // array may be its.
+  if (array.data_shared_ptr().use_count() > 1 || array.offset() < 0) {
+    return false;
+  }
+  const uint64_t stop =
+      (uint64_t)array.offset() + (uint64_t)array.data_size() * (uint64_t)array.itemsize();
+  const uint64_t size = (uint64_t)metal_buffer(array.buffer()).length;
+  if (stop >= size) {
+    return false;
+  }
+  *end = stop;
+  *length = size;
+  return true;
+}
+
+}  // namespace
+
+uint64_t Engine::mark_tail(const mx::array& array, uint64_t seed) {
+  uint64_t end = 0;
+  uint64_t length = 0;
+  if (!tail_range(array, &end, &length)) {
+    return 0;
+  }
+  // Nothing may be writing the buffer while its tail is written from here:
+  // MLX's queue first (the array is complete, but the queue may still hold
+  // work that uses the buffer as working memory).
+  wait_for_mlx(wait_floor_ns_);
+  uint8_t* bytes = host_bytes(array.buffer());
+  for (uint64_t at = end, index = 0; at < length; at += 8, ++index) {
+    const uint64_t word = tail_word(seed, index);
+    std::memcpy(bytes + at, &word, (size_t)std::min<uint64_t>(8, length - at));
+  }
+  return length - end;
+}
+
+bool Engine::tail_intact(const mx::array& array, uint64_t seed, uint64_t marked) {
+  if (marked == 0 || array.buffer().ptr() == nullptr) {
+    return false;
+  }
+  const uint64_t end =
+      (uint64_t)array.offset() + (uint64_t)array.data_size() * (uint64_t)array.itemsize();
+  const uint64_t length = (uint64_t)metal_buffer(array.buffer()).length;
+  if (end + marked != length) {
+    return false;
+  }
+  const uint8_t* bytes = host_bytes(array.buffer());
+  for (uint64_t at = end, index = 0; at < length; at += 8, ++index) {
+    const uint64_t word = tail_word(seed, index);
+    if (std::memcmp(bytes + at, &word, (size_t)std::min<uint64_t>(8, length - at)) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool Engine::relax_input(Program& program, int index) {
+  if (index < 0 || (size_t)index >= program.inputs.size()) {
+    return false;
+  }
+  const ArraySpec& spec = program.inputs[(size_t)index];
+  const int b = spec.buffer;
+  if (b < 0 || program.members[(size_t)b].size() != 1 || spec.offset < 0) {
+    return false;
+  }
+  const uint64_t itemsize = (uint64_t)spec.dtype.size();
+  const uint64_t end = (uint64_t)spec.offset + spec.data_size * itemsize;
+  if (end >= program.required[(size_t)b]) {
+    return end == program.required[(size_t)b];
+  }
+  // A launch bound past the array's end works in room that is not the
+  // array's: that program keeps the recorded length.
+  for (const ExecStep& step : program.steps) {
+    for (uint32_t k = 0; k < step.bind_len; ++k) {
+      const ExecBind& bind = program.binds[step.bind_pos + k];
+      if ((int)bind.buffer == b && bind.offset >= end) {
+        return false;
+      }
+    }
+  }
+  program.required[(size_t)b] = end;
+  return true;
 }
 
 void Engine::synchronize() {
