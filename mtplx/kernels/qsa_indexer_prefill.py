@@ -965,7 +965,25 @@ _SIMD_TOPK_CANDIDATES = 32
 #: reads) and is level with the network selector at this limit (3.74 against
 #: 3.60), behind it above.
 _SIMD_TOPK_MAX_BLOCKS = 36_864
-_TOPK_KERNEL_VARIANTS = ("auto", "network", "simd")
+_TOPK_KERNEL_VARIANTS = ("auto", "network", "simd", "kept")
+
+#: The kept-keys selector (``_KEPT_TOPK_SOURCE``): threads a row, composite keys
+#: each thread keeps in registers on its one read of the row, and the row lengths
+#: it serves. It reads the row once where the simd selector reads it six times and
+#: the network one four, so it serves the long rows; below ``_KEPT_TOPK_MIN_BLOCKS``
+#: the simd selector's lighter fixed cost wins. Its block bitmap (one bit a block,
+#: in threadgroup memory) bounds the row at ``_KEPT_TOPK_MAX_BLOCKS``: 65,536
+#: blocks, 262,144 tokens at four tokens a block. Kernel alone on an M5 Max,
+#: MLX 0.32.2, 4,096 rows a forward, one layer, interleaved in one process
+#: (2026-11-12, ``agents/n4-prefill/receipts/bound2-topk-2.json``), milliseconds:
+#: 4,096 blocks 1.19 against the simd selector's 0.88; 8,192 blocks 1.47 against
+#: 1.72; 16,384 blocks 2.17 against 4.21; 32,768 blocks 3.75 against 11.96 (the
+#: network selector 13.49); 49,152 blocks 5.18 against the network selector's
+#: 14.39; 65,536 blocks 9.72 against 16.27. 128 and 512 threads a row lost.
+_KEPT_TOPK_THREADS = 256
+_KEPT_TOPK_LOCAL = 12
+_KEPT_TOPK_MIN_BLOCKS = 8_192
+_KEPT_TOPK_MAX_BLOCKS = 65_536
 
 _SIMD_TOPK_SOURCE = r"""
         const uint lane = uint(thread_index_in_simdgroup);
@@ -1154,6 +1172,288 @@ _SIMD_TOPK_SOURCE = r"""
 """
 
 
+_KEPT_TOPK_SOURCE = r"""
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = tid & 31u;
+        const uint simd = tid >> 5;
+        const uint row = threadgroup_position_in_grid.x;
+        const int qpos = pos_start[0] + int(row);
+        const int logical_value = logical_blocks[0];
+        const uint logical = logical_value > 0
+            ? metal::min(uint(logical_value), BACKING_BLOCKS) : 0u;
+        const int complete_value = (qpos + 1) / int(RATIO);
+        const uint complete = complete_value > 0 ? uint(complete_value) : 0u;
+        const uint valid_count = metal::min(logical, complete);
+        const uint k_eff = metal::min(TOP_K, valid_count);
+        const size_t score_base = (size_t)row * BACKING_BLOCKS;
+        const size_t out_base = (size_t)row * TOP_K;
+
+        threadgroup atomic_uint bitmap[BITMAP_WORDS];
+        threadgroup uint4 simd_counts[SIMDGROUPS * 4u];
+        threadgroup uint simd_totals[SIMDGROUPS];
+        threadgroup atomic_uint saturated;
+        threadgroup ulong found_key;
+
+        if (k_eff == valid_count) {
+            // Every visible block wins: slot = block, ascending.
+            for (uint slot = tid; slot < TOP_K; slot += THREADS) {
+                const bool ok = slot < valid_count;
+                block_ids[out_base + slot] = ok ? int(slot) : 0;
+                block_valid[out_base + slot] = ok;
+                adjusted_scores[out_base + slot] = ok
+                    ? scores[score_base + slot] - float(slot) * 1.0e-12f
+                    : -INFINITY;
+            }
+            return;
+        }
+
+        // 1. The one read of the row: every thread keeps the LOCAL largest
+        //    composite keys (the adjusted score's order key above the block id)
+        //    of the blocks it reads, in registers, largest first.
+        ulong top[LOCAL];
+        for (uint i = 0u; i < LOCAL; ++i) {
+            top[i] = 0ul;
+        }
+        uint block = tid;
+        for (; block + 3u * THREADS < valid_count; block += 4u * THREADS) {
+            float values[4];
+            for (uint u = 0u; u < 4u; ++u) {
+                values[u] = scores[score_base + block + u * THREADS];
+            }
+            for (uint u = 0u; u < 4u; ++u) {
+                const uint b = block + u * THREADS;
+                const ulong key = qsa_composite_key(values[u] - float(b) * 1.0e-12f, b);
+                if (key > top[LOCAL - 1u]) {
+                    top[LOCAL - 1u] = key;
+                    for (uint i = LOCAL - 1u; i > 0u; --i) {
+                        if (top[i] > top[i - 1u]) {
+                            const ulong t = top[i - 1u];
+                            top[i - 1u] = top[i];
+                            top[i] = t;
+                        }
+                    }
+                }
+            }
+        }
+        for (; block < valid_count; block += THREADS) {
+            const ulong key = qsa_composite_key(
+                scores[score_base + block] - float(block) * 1.0e-12f, block);
+            if (key > top[LOCAL - 1u]) {
+                top[LOCAL - 1u] = key;
+                for (uint i = LOCAL - 1u; i > 0u; --i) {
+                    if (top[i] > top[i - 1u]) {
+                        const ulong t = top[i - 1u];
+                        top[i - 1u] = top[i];
+                        top[i] = t;
+                    }
+                }
+            }
+        }
+        if (tid == 0u) {
+            atomic_store_explicit(&saturated, 0u, memory_order_relaxed);
+        }
+
+        // 2. The k_eff-th largest of the kept keys, four bits a step: sixteen
+        //    register counters a thread (one-hot vector adds), simd sums, one
+        //    exchange of the simdgroups' counts through threadgroup memory. It
+        //    stops as soon as one kept key carries the resolved bits.
+        ulong prefix = 0ul;
+        uint rank = k_eff - 1u;
+        uint resolved = 0u;
+        bool unique = false;
+        while (resolved < 64u) {
+            const uint shift = 60u - resolved;
+            const ulong high_mask = resolved == 0u ? 0ul : (~0ul << (64u - resolved));
+            uint4 c0 = uint4(0u), c1 = uint4(0u), c2 = uint4(0u), c3 = uint4(0u);
+            for (uint i = 0u; i < LOCAL; ++i) {
+                const ulong key = top[i];
+                const uint d = (key & high_mask) == prefix
+                    ? uint((key >> shift) & 0xful) : 0xffffu;
+                c0 += uint4(d == uint4(0u, 1u, 2u, 3u));
+                c1 += uint4(d == uint4(4u, 5u, 6u, 7u));
+                c2 += uint4(d == uint4(8u, 9u, 10u, 11u));
+                c3 += uint4(d == uint4(12u, 13u, 14u, 15u));
+            }
+            c0 = simd_sum(c0); c1 = simd_sum(c1); c2 = simd_sum(c2); c3 = simd_sum(c3);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0u) {
+                simd_counts[simd * 4u + 0u] = c0;
+                simd_counts[simd * 4u + 1u] = c1;
+                simd_counts[simd * 4u + 2u] = c2;
+                simd_counts[simd * 4u + 3u] = c3;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint4 totals[4] = {uint4(0u), uint4(0u), uint4(0u), uint4(0u)};
+            for (uint s = 0u; s < SIMDGROUPS; ++s) {
+                for (uint v = 0u; v < 4u; ++v) {
+                    totals[v] += simd_counts[s * 4u + v];
+                }
+            }
+            uint chosen = 0u;
+            uint count = 0u;
+            bool found = false;
+            for (int v = 3; v >= 0; --v) {
+                for (int e = 3; e >= 0; --e) {
+                    const uint n = totals[v][e];
+                    if (!found) {
+                        if (rank < n) {
+                            chosen = uint(v) * 4u + uint(e);
+                            count = n;
+                            found = true;
+                        } else {
+                            rank -= n;
+                        }
+                    }
+                }
+            }
+            prefix |= ulong(chosen) << shift;
+            resolved += 4u;
+            if (count == 1u) {
+                unique = true;
+                break;
+            }
+        }
+        if (unique) {
+            const ulong mask = resolved >= 64u ? ~0ul : (~0ul << (64u - resolved));
+            for (uint i = 0u; i < LOCAL; ++i) {
+                if ((top[i] & mask) == prefix) {
+                    found_key = top[i];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ulong kept_kth = unique ? found_key : prefix;
+
+        // 3. The row holds at least k_eff keys at or above kept_kth (the kept
+        //    ones), and the kept keys are every such key of the row unless some
+        //    thread kept LOCAL keys that are all at or above it: that thread may
+        //    have dropped one.
+        if (top[LOCAL - 1u] >= kept_kth) {
+            atomic_fetch_add_explicit(&saturated, 1u, memory_order_relaxed);
+        }
+        const uint words = (valid_count + 31u) >> 5;
+        for (uint w = tid; w < words; w += THREADS) {
+            atomic_store_explicit(&bitmap[w], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool kept_all = atomic_load_explicit(&saturated, memory_order_relaxed) == 0u;
+
+        ulong threshold = kept_kth;
+        if (!kept_all) {
+            // Rare: the exact k_eff-th largest composite key of the whole row,
+            // four bits a read, the same counters over every key of the row.
+            ulong full = 0ul;
+            uint full_rank = k_eff - 1u;
+            for (uint done = 0u; done < 64u; done += 4u) {
+                const uint shift = 60u - done;
+                const ulong high_mask = done == 0u ? 0ul : (~0ul << (64u - done));
+                uint4 c0 = uint4(0u), c1 = uint4(0u), c2 = uint4(0u), c3 = uint4(0u);
+                for (uint b = tid; b < valid_count; b += THREADS) {
+                    const ulong key = qsa_composite_key(
+                        scores[score_base + b] - float(b) * 1.0e-12f, b);
+                    const uint d = (key & high_mask) == full
+                        ? uint((key >> shift) & 0xful) : 0xffffu;
+                    c0 += uint4(d == uint4(0u, 1u, 2u, 3u));
+                    c1 += uint4(d == uint4(4u, 5u, 6u, 7u));
+                    c2 += uint4(d == uint4(8u, 9u, 10u, 11u));
+                    c3 += uint4(d == uint4(12u, 13u, 14u, 15u));
+                }
+                c0 = simd_sum(c0); c1 = simd_sum(c1); c2 = simd_sum(c2); c3 = simd_sum(c3);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (lane == 0u) {
+                    simd_counts[simd * 4u + 0u] = c0;
+                    simd_counts[simd * 4u + 1u] = c1;
+                    simd_counts[simd * 4u + 2u] = c2;
+                    simd_counts[simd * 4u + 3u] = c3;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint4 totals[4] = {uint4(0u), uint4(0u), uint4(0u), uint4(0u)};
+                for (uint s = 0u; s < SIMDGROUPS; ++s) {
+                    for (uint v = 0u; v < 4u; ++v) {
+                        totals[v] += simd_counts[s * 4u + v];
+                    }
+                }
+                uint chosen = 0u;
+                bool found = false;
+                for (int v = 3; v >= 0; --v) {
+                    for (int e = 3; e >= 0; --e) {
+                        const uint n = totals[v][e];
+                        if (!found) {
+                            if (full_rank < n) {
+                                chosen = uint(v) * 4u + uint(e);
+                                found = true;
+                            } else {
+                                full_rank -= n;
+                            }
+                        }
+                    }
+                }
+                full |= ulong(chosen) << shift;
+            }
+            threshold = full;
+        }
+
+        // 4. The winners are the keys at or above the threshold (exactly k_eff:
+        //    composite keys are unique), set as bits of a block bitmap; a
+        //    winner's slot is the number of winners below its block, so the row
+        //    is written in ascending block order.
+        if (kept_all) {
+            for (uint i = 0u; i < LOCAL; ++i) {
+                const ulong key = top[i];
+                if (key >= threshold) {
+                    const uint b = uint(key & 0xfffffffful);
+                    atomic_fetch_or_explicit(
+                        &bitmap[b >> 5], 1u << (b & 31u), memory_order_relaxed);
+                }
+            }
+        } else {
+            for (uint b = tid; b < valid_count; b += THREADS) {
+                const ulong key = qsa_composite_key(
+                    scores[score_base + b] - float(b) * 1.0e-12f, b);
+                if (key >= threshold) {
+                    atomic_fetch_or_explicit(
+                        &bitmap[b >> 5], 1u << (b & 31u), memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint per = (words + THREADS - 1u) / THREADS;
+        const uint w0 = metal::min(tid * per, words);
+        const uint w1 = metal::min(w0 + per, words);
+        uint mine = 0u;
+        for (uint w = w0; w < w1; ++w) {
+            mine += popcount(atomic_load_explicit(&bitmap[w], memory_order_relaxed));
+        }
+        const uint within = simd_prefix_exclusive_sum(mine);
+        const uint simd_total = simd_sum(mine);
+        if (lane == 0u) {
+            simd_totals[simd] = simd_total;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint slot = within;
+        for (uint s = 0u; s < simd; ++s) {
+            slot += simd_totals[s];
+        }
+        for (uint w = w0; w < w1; ++w) {
+            uint bits = atomic_load_explicit(&bitmap[w], memory_order_relaxed);
+            while (bits != 0u) {
+                const uint b = (w << 5) + ctz(bits);
+                bits &= bits - 1u;
+                block_ids[out_base + slot] = int(b);
+                block_valid[out_base + slot] = true;
+                adjusted_scores[out_base + slot] =
+                    scores[score_base + b] - float(b) * 1.0e-12f;
+                slot += 1u;
+            }
+        }
+        for (uint s = k_eff + tid; s < TOP_K; s += THREADS) {
+            block_ids[out_base + s] = 0;
+            block_valid[out_base + s] = false;
+            adjusted_scores[out_base + s] = -INFINITY;
+        }
+"""
+
+
 def _prefill_topk_variant() -> str:
     raw = (os.environ.get("MTPLX_QSA_PREFILL_TOPK_KERNEL") or "auto").strip().lower()
     return raw if raw in _TOPK_KERNEL_VARIANTS else "auto"
@@ -1174,13 +1474,99 @@ def _simd_topk_applies(
     """
 
     variant = kernel if kernel in _TOPK_KERNEL_VARIANTS else _prefill_topk_variant()
-    if mode != "blocks" or variant == "network":
+    if mode != "blocks" or variant in ("network", "kept"):
         return False
     if not qsa_indexer_select_nax_available():
         return False
     if variant == "simd":
         return True
     return _SIMD_TOPK_STATE["passed"] is not False and int(blocks) <= _SIMD_TOPK_MAX_BLOCKS
+
+
+def _kept_topk_applies(
+    mode: QSAPrefillMode, blocks: int, kernel: str | None = None
+) -> bool:
+    """Whether the kept-keys selector serves this call.
+
+    ``blocks`` mode, tensor-unit GPUs (the GPU class it was measured and proven
+    on; an M1 to M4 keeps the network selector, as it does for the simd one),
+    rows of at most ``_KEPT_TOPK_MAX_BLOCKS`` blocks (its bitmap). Unnamed, it
+    serves from ``_KEPT_TOPK_MIN_BLOCKS`` up unless its first-use proof failed;
+    named for the call or by ``MTPLX_QSA_PREFILL_TOPK_KERNEL=kept`` it serves any
+    row it can hold. Naming another selector keeps it off.
+    """
+
+    variant = kernel if kernel in _TOPK_KERNEL_VARIANTS else _prefill_topk_variant()
+    if mode != "blocks" or variant in ("network", "simd"):
+        return False
+    if int(blocks) > _KEPT_TOPK_MAX_BLOCKS or not qsa_indexer_select_nax_available():
+        return False
+    if variant == "kept":
+        return True
+    return _KEPT_TOPK_STATE["passed"] is not False and int(blocks) >= _KEPT_TOPK_MIN_BLOCKS
+
+
+@lru_cache(maxsize=32)
+def _prefill_topk_kept_kernel(topk: int, ratio: int, static_blocks: int = 0):
+    """Exact top-k of one score row in one read: the kept-keys selector.
+
+    One threadgroup of 256 threads a row; thread ``t`` reads blocks ``t``,
+    ``t + 256``, ... (each simdgroup's loads are adjacent), and keeps the twelve
+    largest composite keys it saw in registers. The composite key is the one
+    every selector here ranks by: the order key of the adjusted score
+    (``score - block * 1e-12``) above the block id, so equal adjusted scores go
+    to the larger block id.
+
+    * The ``k``-th largest of the 3,072 kept keys is resolved four bits a step
+      on register counters and simd sums, as the simd selector resolves a row,
+      but over twelve keys a thread instead of the row: no further read of the
+      row. Call it ``kept_kth``.
+    * The row has at least ``k`` keys at or above ``kept_kth`` (the kept ones),
+      and the kept keys are every such key of the row unless a thread kept
+      twelve keys that are all at or above it. That thread could have dropped a
+      thirteenth. Then, and only then, the row's own ``k``-th largest key is
+      resolved by reading the row once a digit, which is exact on any row; on
+      a score row the top 512 of tens of thousands of blocks fall about two to
+      a thread, and twelve to one thread is about one row in 25,000.
+    * The winners (exactly ``k`` keys at or above the threshold, composite keys
+      being unique) are set as bits of a block bitmap in threadgroup memory; a
+      winner's slot is the number of winners with a smaller block id, from a
+      prefix sum of the bitmap's population counts, so the row is written in
+      ascending block order, with the adjusted score the other selectors write.
+
+    Same key, same winners, same slots: every output element equals the network
+    and simd selectors' on normal, ReLU, tied, constant, inf / -inf / -0.0,
+    clustered and strided score planes, rows that see fewer than ``k`` blocks,
+    logical rows shorter than the plane, 2,049 to 262,144 tokens
+    (``tests/test_qsa_indexer_prefill_kept_topk.py``).
+    """
+
+    header = (
+        _SELECT_HEADER
+        + f"""
+{_blocks_constant(static_blocks)}
+constant constexpr uint TOP_K = {topk};
+constant constexpr uint RATIO = {ratio};
+constant constexpr uint THREADS = {_KEPT_TOPK_THREADS};
+constant constexpr uint SIMDGROUPS = {_KEPT_TOPK_THREADS // 32};
+constant constexpr uint LOCAL = {_KEPT_TOPK_LOCAL};
+constant constexpr uint BITMAP_WORDS = {_KEPT_TOPK_MAX_BLOCKS // 32};
+"""
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            "mtplx_qsa_prefill_topk_blocks_kept_"
+            + (f"n{static_blocks}" if static_blocks > 0 else "nrt")
+            + f"_k{topk}_r{ratio}"
+        ),
+        input_names=["scores", "pos_start", "total_tokens", "logical_blocks"],
+        output_names=["block_ids", "block_valid", "adjusted_scores"],
+        header=header,
+        source=(
+            ("" if static_blocks > 0 else _RUNTIME_BLOCKS_PREAMBLE) + _KEPT_TOPK_SOURCE
+        ),
+        ensure_row_contiguous=True,
+    )
 
 
 @lru_cache(maxsize=128)
@@ -1295,6 +1681,53 @@ def note_simd_topk_proof(passed: bool, detail: str) -> None:
     demotions.note("qsa_prefill_simd_selector_check_failed", detail)
 
 
+#: The kept-keys selector's first-use proof, as the simd selector's: None until
+#: an eager call has compared it with the network selector, then True or False
+#: for the process.
+_KEPT_TOPK_STATE: dict[str, bool | None] = {"passed": None}
+_KEPT_TOPK_STATS = {
+    "kept_calls": 0,
+    "kept_checks": 0,
+    "kept_check_failures": 0,
+    "kept_fallbacks": 0,
+    "kept_unchecked_calls": 0,
+}
+
+
+def kept_topk_proven() -> bool | None:
+    return _KEPT_TOPK_STATE["passed"]
+
+
+def kept_topk_stats() -> dict:
+    """Calls the kept-keys selector served, its first-use proofs, and the calls
+    another selector served in its place: after a failed proof
+    (``kept_fallbacks``) or from inside a compiled trace before any proof
+    (``kept_unchecked_calls``)."""
+
+    return dict(_KEPT_TOPK_STATS)
+
+
+def note_kept_topk_proof(passed: bool, detail: str) -> None:
+    """Record the outcome of the kept-keys selector's first-use proof; a failure
+    switches it off for the process, printed once and counted as a demotion."""
+
+    _KEPT_TOPK_STATE["passed"] = bool(passed)
+    _KEPT_TOPK_STATS["kept_checks"] += 1
+    if passed:
+        print(f"[qsa-prefill-topk] kept-keys selector on: {detail}", file=sys.stderr, flush=True)
+        return
+    _KEPT_TOPK_STATS["kept_check_failures"] += 1
+    print(
+        f"[qsa-prefill-topk] kept-keys selector off: {detail}; the simd and network "
+        "selectors serve",
+        file=sys.stderr,
+        flush=True,
+    )
+    from mtplx import demotions
+
+    demotions.note("qsa_prefill_kept_selector_check_failed", detail)
+
+
 def qsa_indexer_prefill_topk_metal(
     scores: mx.array,
     *,
@@ -1356,6 +1789,24 @@ def qsa_indexer_prefill_topk_metal(
         "logical_blocks",
     )
     static_blocks = blocks if _topk_static_blocks() else 0
+    if _kept_topk_applies(mode, blocks, topk_kernel):
+        _KEPT_TOPK_STATS["kept_calls"] += 1
+        return tuple(
+            _prefill_topk_kept_kernel(topk, ratio, static_blocks)(
+                inputs=[scores, pos_scalar, total_scalar, logical_scalar],
+                grid=(rows * _KEPT_TOPK_THREADS, 1, 1),
+                threadgroup=(_KEPT_TOPK_THREADS, 1, 1),
+                output_shapes=output_shapes,
+                output_dtypes=output_dtypes,
+            )
+        )
+    if (
+        mode == "blocks"
+        and topk_kernel is None
+        and _KEPT_TOPK_STATE["passed"] is False
+        and _KEPT_TOPK_MIN_BLOCKS <= blocks <= _KEPT_TOPK_MAX_BLOCKS
+    ):
+        _KEPT_TOPK_STATS["kept_fallbacks"] += 1
     if _simd_topk_applies(mode, blocks, topk_kernel):
         _SIMD_TOPK_STATS["simd_calls"] += 1
         return tuple(

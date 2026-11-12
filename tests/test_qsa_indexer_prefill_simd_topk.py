@@ -195,9 +195,13 @@ from mtplx.kernels import qsa_indexer_prefill_proof as proof  # noqa: E402
 
 @pytest.fixture
 def unproven(monkeypatch):
-    monkeypatch.setitem(backend._SIMD_TOPK_STATE, "passed", None)
-    for name in backend._SIMD_TOPK_STATS:
-        monkeypatch.setitem(backend._SIMD_TOPK_STATS, name, 0)
+    for state, stats in (
+        (backend._SIMD_TOPK_STATE, backend._SIMD_TOPK_STATS),
+        (backend._KEPT_TOPK_STATE, backend._KEPT_TOPK_STATS),
+    ):
+        monkeypatch.setitem(state, "passed", None)
+        for name in stats:
+            monkeypatch.setitem(stats, name, 0)
     monkeypatch.setattr(backend, "qsa_indexer_select_nax_available", lambda: True)
     monkeypatch.delenv("MTPLX_QSA_PREFILL_TOPK_KERNEL", raising=False)
     from mtplx import demotions
@@ -296,11 +300,15 @@ def test_a_call_inside_a_compiled_trace_waits_for_an_eager_proof(unproven, monke
 
 
 def test_rows_the_network_selector_serves_anyway_are_not_a_proof(unproven, monkeypatch):
+    # Past the simd selector's limit the kept-keys selector serves (its own
+    # proof, tests/test_qsa_indexer_prefill_kept_topk.py); past both, the network
+    # selector serves and nothing is proven.
     right = _selection([[7]])
     calls = _selector(monkeypatch, {None: right})
-    long_rows = mx.zeros((1, backend._SIMD_TOPK_MAX_BLOCKS + 1, 128))
+    long_rows = mx.zeros((1, backend._KEPT_TOPK_MAX_BLOCKS + 1, 128))
     proof.blocks_metal(Q, long_rows, pos_start=0)
     assert calls == [None] and backend.simd_topk_proven() is None
+    assert backend.kept_topk_proven() is None
 
 
 def test_not_a_number_in_both_selections_is_not_a_difference(unproven, monkeypatch):

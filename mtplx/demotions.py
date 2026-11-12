@@ -48,6 +48,12 @@ KINDS: dict[str, str] = {
         "times the time of that step at 16K tokens of context, twice at 64K) "
         "for the life of the process."
     ),
+    "qsa_prefill_kept_selector_check_failed": (
+        "The one-read block selector of Flash-Next sparse prefill failed its "
+        "first-use check on this GPU, so the earlier selectors serve prompts "
+        "past 32K tokens (about twice the time of that step at 64K tokens of "
+        "context, three times at 131K) for the life of the process."
+    ),
     "gdn_wide_recurrence_check_failed": (
         "The faster GDN prefill recurrence kernel failed its first-use check on "
         "this GPU, so prefill runs the stock recurrence (about twice the time "
