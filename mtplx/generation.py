@@ -4667,6 +4667,7 @@ def _prefill_restored_prompt_suffix(
         fused_array = mx.array([suffix])
         fused_embeddings = _suffix_chunk_embeddings(fused_array)
         started = time.perf_counter()
+        fused_gather_before = _ple_stage_seconds()
         # One fused forward is one `stage()`: nothing to look ahead TO, which
         # is the lane's own `single_span` decline -- counted in the W84
         # receipt by the scope, never a raise.
@@ -4691,6 +4692,16 @@ def _prefill_restored_prompt_suffix(
             _eval(suffix_logits, suffix_hidden)
         chunk_elapsed = time.perf_counter() - started
         target_forward_time += chunk_elapsed
+        # The same per-forward record the chunked loops keep (the n-gram
+        # gather is a host stall inside this wall), so a warm turn's prefill
+        # can be split into "the GPU was slow" and "the host was late".
+        _record_prefill_chunk(
+            start=float(cached_tokens),
+            end=float(cached_tokens + len(suffix)),
+            wall_s=chunk_elapsed,
+            ple_gather_s=_ple_stage_seconds() - fused_gather_before,
+            group_chunks=1.0,
+        )
         _runtime_count(rt, "restored_suffix_prefill_fused")
         _runtime_count(rt, "prefill_chunks")
         suffix_done = suffix_total
@@ -4706,6 +4717,14 @@ def _prefill_restored_prompt_suffix(
             rt, restored.cache
         )
         _check_splice_consumed()
+        if _prefill_chunk_trace_enabled():
+            _emit_prefill_chunk_trace(
+                "restored_suffix_fused",
+                suffix_tokens=float(len(suffix)),
+                cached_tokens=float(cached_tokens),
+                target_forward_s=target_forward_time,
+                mtp_history_s=mtp_history_time,
+            )
         return (
             suffix_logits[:, -1, :],
             suffix_hidden[:, -1:, :] if suffix_hidden is not None else None,
@@ -4867,11 +4886,21 @@ def _prefill_restored_prompt_suffix(
         _eval(suffix_logits, suffix_hidden)
     chunk_elapsed = time.perf_counter() - started
     target_forward_time += chunk_elapsed
+    final_token_s = chunk_elapsed
     target_forward_time += _maybe_repage_target_prefill_cache(rt, restored.cache)
     suffix_done = suffix_total
     emit_chunk(1, chunk_elapsed, started)
     _check_postcommit_abort(abort_check)
     _check_splice_consumed()
+    if _prefill_chunk_trace_enabled():
+        _emit_prefill_chunk_trace(
+            "restored_suffix_chunked",
+            suffix_tokens=float(len(suffix)),
+            cached_tokens=float(cached_tokens),
+            target_forward_s=target_forward_time,
+            mtp_history_s=mtp_history_time,
+            final_token_s=final_token_s,
+        )
     return (
         suffix_logits[:, -1, :],
         suffix_hidden[:, -1:, :] if suffix_hidden is not None else None,
