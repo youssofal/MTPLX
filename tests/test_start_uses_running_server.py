@@ -23,12 +23,12 @@ from mtplx.default_models import public_model_id_for_ref
 REPO = "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
 
 
-def _daemon(port, model=None, *, launch_id="app-launch"):
+def _daemon(port, model=None, *, launch_id="app-launch", model_path=None):
     return daemon_client.RunningDaemon(
         host="127.0.0.1",
         port=port,
         model=model or public_model_id_for_ref(REPO),
-        model_path=None,
+        model_path=model_path,
         launch_id=launch_id,
         pid=4242,
         api_key_required=False,
@@ -127,11 +127,49 @@ def test_the_app_daemon_on_a_moved_port_is_found_for_pi(probe, monkeypatch):
     assert args.port == 8001
 
 
+def test_without_a_model_the_running_servers_model_is_the_one_checked(probe, tmp_path):
+    """No model menu and no offer to download this Mac's default when the
+    model that will answer is the running server's, here on the target's own
+    port as well as on another one."""
+    pack = tmp_path / "Qwen3.8-Flash-Next-MTPLX-Optimized-Speed"
+    pack.mkdir()
+    for own, running in ((18083, 8000), (8000, 8000)):
+        probe.running[:] = [_daemon(running, model_path=str(pack))]
+        args = _args(own, model=None)
+        args._cli_flags = set()
+        public._quickstart_use_running_server(args, target="opencode" if own != 8000 else "pi", cli_flags=set())
+        assert (args.port, args.model, args._model_explicit) == (8000, str(pack), True)
+        assert "model" in args._cli_flags and args._running_server_model is True
+    # A model the user named stays theirs; a path this Mac cannot read is
+    # left to the usual check.
+    probe.running[:] = [_daemon(8000, model_path=str(pack))]
+    named = _args(18083, model=REPO, explicit=True)
+    public._quickstart_use_running_server(named, target="opencode", cli_flags={"model"})
+    assert named.model == REPO
+    probe.running[:] = [_daemon(8000, model_path=str(tmp_path / "gone"))]
+    unread = _args(18083, model=None)
+    public._quickstart_use_running_server(unread, target="opencode", cli_flags=set())
+    assert unread.port == 8000 and unread.model is None
+
+
+def test_the_model_menu_is_skipped_for_the_running_servers_model(monkeypatch, tmp_path):
+    monkeypatch.setattr(public.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda *_a: (_ for _ in ()).throw(AssertionError("asked")))
+    args = SimpleNamespace(model=str(tmp_path), _model_explicit=True, _running_server_model=True, download=False)
+    assert public._quickstart_choose_model(args, target="pi") == (str(tmp_path), False)
+
+
 def test_start_opencode_beside_the_app_hands_opencode_to_the_app_daemon(probe, monkeypatch, tmp_path):
     monkeypatch.setenv("MTPLX_CONFIG", str(tmp_path / "missing-config.toml"))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(public.sys, "stdin", SimpleNamespace(isatty=lambda: False))
-    monkeypatch.setattr(public, "_quickstart_resolve_model", lambda *a, **k: ("models/example", {}))
+    resolved = []
+
+    def fake_resolve(model, *a, **k):
+        resolved.append(model)
+        return model, {}
+
+    monkeypatch.setattr(public, "_quickstart_resolve_model", fake_resolve)
     monkeypatch.setattr(
         public,
         "_model_gate",
@@ -144,10 +182,13 @@ def test_start_opencode_beside_the_app_hands_opencode_to_the_app_daemon(probe, m
         return 0
 
     monkeypatch.setattr(public, "cmd_serve_public", fake_serve)
-    probe.running.append(_daemon(8000))
+    pack = tmp_path / "Qwen3.8-Flash-Next-MTPLX-Optimized-Speed"
+    pack.mkdir()
+    probe.running.append(_daemon(8000, model_path=str(pack)))
 
     assert main(["start", "opencode", "--yes"]) == 0
 
     serve_args = captured["args"]
     assert serve_args.quickstart_opencode is True
     assert serve_args.port == 8000
+    assert resolved == [str(pack)]

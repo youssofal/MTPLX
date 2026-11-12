@@ -11606,6 +11606,7 @@ def _quickstart_choose_model(
     download = bool(getattr(args, "download", False))
     if (
         target == "openwebui"
+        or getattr(args, "_running_server_model", False)
         or getattr(args, "yes", False)
         or getattr(args, "prompt", None)
         or getattr(args, "dry_run", False)
@@ -14631,6 +14632,9 @@ def _quickstart_use_running_server(
     so the "MTPLX is already running" path in ``cmd_serve_public`` sets the
     client up against it, as terminal chat does. A different model named
     with ``--model`` is the user's call and still starts its own server.
+    Without ``--model``, the model checked is the one that server runs, so
+    the user is neither asked to pick a model nor offered a download of this
+    Mac's default that would not be used.
     """
 
     if target not in _CLIENT_SERVER_TARGETS or "port" in cli_flags:
@@ -14650,21 +14654,27 @@ def _quickstart_use_running_server(
         daemons = probe_running_daemons(host=host, ports=ports)
     except Exception:
         return
-    if not daemons or daemons[0].port == own_port:
+    if not daemons:
         return
     daemon = daemons[0]
-    if bool(getattr(args, "_model_explicit", False)) and not _daemon_runs_model(
-        daemon, str(getattr(args, "model", "") or "")
-    ):
-        return
-    _quickstart_line(
-        f"MTPLX is already running on port {daemon.port} (model: {daemon.model}, "
-        f"started by {daemon.owner_label})."
-    )
-    _quickstart_line(
-        f"Using it instead of loading a second copy of the model on port {own_port}."
-    )
-    args.port = daemon.port
+    explicit = bool(getattr(args, "_model_explicit", False))
+    if daemon.port != own_port:
+        if explicit and not _daemon_runs_model(daemon, str(getattr(args, "model", "") or "")):
+            return
+        _quickstart_line(
+            f"MTPLX is already running on port {daemon.port} (model: {daemon.model}, "
+            f"started by {daemon.owner_label})."
+        )
+        _quickstart_line(
+            f"Using it instead of loading a second copy of the model on port {own_port}."
+        )
+        args.port = daemon.port
+    model_path = str(daemon.model_path or "")
+    if not explicit and model_path and Path(model_path).is_dir():
+        args.model = model_path
+        args._model_explicit = True
+        args._cli_flags = set(getattr(args, "_cli_flags", set()) or set()) | {"model"}
+        args._running_server_model = True
 
 
 def _quickstart_autoselect_busy_port(
