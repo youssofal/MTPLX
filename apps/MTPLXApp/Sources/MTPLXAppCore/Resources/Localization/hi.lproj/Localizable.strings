@@ -22,6 +22,7 @@
 "%.1f MB/s" = "%.1f MB/s";
 "%.1f ms" = "%.1f ms";
 "%.1f tok/s" = "%.1f tok/s";
+"%.1f tok/s at build time" = "बनाते समय %.1f tok/s";
 "%.1f tok/s · %.0f%% mean accept at D%d · verified on %@" = "%.1f tok/s · %.0f%% औसत स्वीकृति (D%d) · %@ पर सत्यापित";
 "%.1f tokens per second" = "%.1f टोकन प्रति सेकंड";
 "%.1f tps" = "%.1f tps";
@@ -33,6 +34,7 @@
 "%.2f tok/s" = "%.2f tok/s";
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "बेसलाइन का %.2f×";
+"%.2f× baseline at depth %lld" = "गहराई %2$lld पर बेसलाइन का %1$.2f×";
 "%@  ·  Step %lld of %lld" = "%@  ·  चरण %lld / %lld";
 "%@ (%@ counted)" = "%@ (%@ गिना गया)";
 "%@ (%@ of limit)" = "%1$@ (सीमा का %2$@)";
@@ -119,6 +121,7 @@
 "%lld%% · %@" = "%lld%% · %@";
 "%lld-bit" = "%lld-बिट";
 "%lld-bit body" = "%lld-बिट बॉडी";
+"%lld-bit, group size %lld" = "%lld-बिट, ग्रुप आकार %lld";
 "%lld-problem Quick Check" = "%lld-प्रश्न क्विक चेक";
 "%lld/%lld loaded" = "%lld/%lld लोड हुए";
 "%lldh %lldm" = "%lld घं %lld मि";
@@ -253,6 +256,7 @@
 "Bank capacity" = "बैंक क्षमता";
 "Bank size" = "बैंक का आकार";
 "Base" = "बेस";
+"Base model" = "बेस मॉडल";
 "Baseline" = "बेसलाइन";
 "baseline" = "बेसलाइन";
 "Baseline is fastest on this Mac." = "इस Mac पर बेसलाइन सबसे तेज़ है।";
@@ -282,6 +286,7 @@
 "Build failed" = "बिल्ड विफल रहा";
 "Building a model and running one share the same memory. Unloading the running model first is safer." = "मॉडल बनाना और चलाना एक ही मेमोरी साझा करते हैं। पहले चल रहे मॉडल को अनलोड करना अधिक सुरक्षित है।";
 "Building will share memory with the running model. You can unload it first when you start the build." = "बिल्ड चल रहे मॉडल के साथ मेमोरी साझा करेगा। बिल्ड शुरू करते समय आप पहले इसे अनलोड कर सकते हैं।";
+"Built with" = "इससे बनाया गया";
 "Bundle ID" = "Bundle ID";
 "Bundle path" = "बंडल पाथ";
 "Cache" = "कैश";
@@ -546,7 +551,7 @@
 "ERRORED" = "त्रुटिग्रस्त";
 "ETA %@" = "ETA %@";
 "ETA %@ · %@" = "ETA %@ · %@";
-"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` or `https://huggingface.co/Qwen/Qwen3.6-27B`." = "उदाहरण: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` या `https://huggingface.co/Qwen/Qwen3.6-27B`।";
+"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nor `https://huggingface.co/Qwen/Qwen3.6-27B`." = "उदाहरण: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nया `https://huggingface.co/Qwen/Qwen3.6-27B`।";
 "Executable path" = "निष्पादन योग्य पाथ";
 "exit %@" = "एग्ज़िट %@";
 "Expand %@" = "%@ विस्तृत करें";
@@ -713,6 +718,7 @@
 "How much of this Mac the engine may plan with. Restart required." = "इंजन इस Mac का कितना हिस्सा योजना में ले सकता है। पुनरारंभ आवश्यक है।";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi, Hermes, OpenCode और दूसरे ऐप MTPLX तक कैसे पहुँचते हैं।";
 "HTTP %@: %@" = "HTTP %@: %@";
+"Hugging Face" = "Hugging Face";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "मॉडल डाउनलोड के लिए Hugging Face एंडपॉइंट। आपका HF टोकन कभी भी मिरर पर नहीं भेजा जाता है।";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Hugging Face स्रोत। Forge MLX में बदलेगा और MTP साइडकार पैक करेगा।";
 "Hugging Face token missing. Paste a write token to publish." = "Hugging Face टोकन गायब है। प्रकाशित करने के लिए राइट टोकन पेस्ट करें।";
@@ -727,6 +733,7 @@
 "in progress" = "प्रगति में";
 "In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis." = "प्रगति में अनुरोध यहां वास्तविक समय में दिखाई देते हैं। प्रत्येक पंक्ति में एक रद्द करें बटन होता है जो कार्यकर्ता के cancel_event को सर्वोत्तम प्रयास के आधार पर फ्लिप करता है।";
 "Info" = "जानकारी";
+"Install" = "स्थापित करें";
 "Install Homebrew from brew.sh, then press Retry." = "brew.sh से Homebrew स्थापित करें, फिर पुनः प्रयास दबाएं।";
 "Install instead" = "इसके बजाय स्थापित करें";
 "Install Now" = "अभी स्थापित करें";
@@ -737,6 +744,7 @@
 "Installed the mtplx command — open a new terminal to use it." = "mtplx कमांड स्थापित की गई — इसका उपयोग करने के लिए एक नया टर्मिनल खोलें।";
 "Installing fan control" = "फ़ैन नियंत्रण स्थापित किया जा रहा है";
 "Installing MTPLX runtime" = "MTPLX रनटाइम स्थापित किया जा रहा है";
+"Installing…" = "स्थापित हो रहा है…";
 "Insufficient disk — needs ~%.0f GB free" = "अपर्याप्त डिस्क — ~%.0f GB खाली होना चाहिए";
 "Insufficient memory — needs ~%.0f GB safely" = "अपर्याप्त मेमोरी — सुरक्षित रूप से ~%.0f GB की आवश्यकता है";
 "Interface" = "इंटरफ़ेस";
@@ -832,6 +840,8 @@
 "Model" = "मॉडल";
 "model" = "मॉडल";
 "Model already installed. Skipping download." = "मॉडल पहले से स्थापित है। डाउनलोड छोड़ दिया गया।";
+"Model controls" = "मॉडल नियंत्रण";
+"Model controls · Performance mode on" = "मॉडल नियंत्रण · परफ़ॉर्मेंस मोड चालू";
 "Model decides per turn based on prompt difficulty." = "मॉडल प्रॉम्प्ट की कठिनाई के आधार पर प्रति मोड़ निर्णय लेता है।";
 "Model declares MTP but mtp.safetensors isn't published. Speed will drop to standard decoding." = "मॉडल MTP घोषित करता है लेकिन mtp.safetensors प्रकाशित नहीं है। गति मानक डिकोडिंग तक गिर जाएगी।";
 "Model defaults selected." = "मॉडल डिफ़ॉल्ट चयनित।";
@@ -858,6 +868,7 @@
 "MTP: extract from sidecar" = "MTP: साइडकार से निकालें";
 "MTP: keep BF16" = "MTP: BF16 रखें";
 "MTP: requantise (degraded)" = "MTP: पुनः क्वांटाइज़ करें (क्षीण)";
+"MTPLX %@" = "MTPLX %@";
 "MTPLX %@ (%@)" = "MTPLX %@ (%@)";
 "MTPLX %@ ready" = "MTPLX %@ तैयार है";
 "MTPLX can install the command-line runtime with Homebrew." = "MTPLX Homebrew के साथ कमांड-लाइन रनटाइम स्थापित कर सकता है।";
@@ -968,6 +979,7 @@
 "none loaded" = "कोई लोड नहीं हुआ";
 "not a readable image" = "पढ़ने योग्य छवि नहीं है";
 "not loaded — loads on first request" = "लोड नहीं हुआ — पहले अनुरोध पर लोड होता है";
+"Not published" = "प्रकाशित नहीं";
 "Not running." = "चल नहीं रहा है।";
 "Not solved yet" = "अभी तक हल नहीं हुआ";
 "nothing" = "कुछ नहीं";
@@ -1120,8 +1132,6 @@
 "Quantization" = "क्वांटाइज़ेशन";
 "Querying DuckDuckGo + Brave…" = "DuckDuckGo + Brave से क्वेरी की जा रही है…";
 "Quick Check" = "क्विक चेक";
-"Quick settings" = "त्वरित सेटिंग्स";
-"Quick settings · Performance mode on" = "त्वरित सेटिंग्स · परफ़ॉर्मेंस मोड चालू";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "सबसे तेज़ बर्स्ट चैट गति। कम गुणवत्ता और लंबे कोडिंग कार्यों पर धीमी गति।";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "सबसे तेज़ बर्स्ट चैट गति। कम गुणवत्ता और लंबे कोडिंग कार्यों पर धीमी गति। M1 और M2 Mac के लिए FP16 बिल्ड।";
 "Quit MTPLX" = "MTPLX से बाहर निकलें";
@@ -1272,12 +1282,15 @@
 "RUNS ON YOUR MAC · 127.0.0.1:%@" = "आपके MAC पर चलता है · 127.0.0.1:%@";
 "Runs the first 3 AIME 2026 problems as a bounded health check." = "एक सीमित स्वास्थ्य जांच के रूप में पहले 3 AIME 2026 प्रश्नों को चलाता है।";
 "RUNTIME" = "रनटाइम";
+"Runtime file" = "रनटाइम फ़ाइल";
 "Runtime missing" = "रनटाइम गायब है";
 "Runtime ready" = "रनटाइम तैयार है";
 "Runtime update available" = "रनटाइम अपडेट उपलब्ध है";
 "Runtime update required" = "रनटाइम अपडेट आवश्यक है";
 "Safe default selected." = "सुरक्षित डिफ़ॉल्ट चयनित।";
+"Sampler" = "सैंपलर";
 "SAMPLING" = "सैंपलिंग";
+"Sampling, reasoning, speed and context for the loaded model." = "लोड किए गए मॉडल के लिए सैंपलिंग, तर्क, गति और संदर्भ।";
 "Save" = "सहेजें";
 "Save prompts ≥" = "प्रॉम्प्ट सहेजें ≥";
 "Saved" = "सहेजा गया";
@@ -1337,6 +1350,7 @@
 "Show the unfinished forges with per-build actions" = "प्रति-बिल्ड कार्रवाइयों के साथ अधूरे Forge बिल्ड दिखाएं";
 "Shutting down." = "शट डाउन हो रहा है।";
 "Size" = "आकार";
+"Size on disk" = "डिस्क पर आकार";
 "Skip" = "छोड़ें";
 "Skip and Use Default" = "छोड़ें और डिफ़ॉल्ट का उपयोग करें";
 "Skip failed: %@" = "छोड़ना विफल रहा: %@";
@@ -1363,6 +1377,7 @@
 "Source checkout runtime active. Existing terminal command left unchanged." = "स्रोत चेकआउट रनटाइम सक्रिय। मौजूदा टर्मिनल कमांड अपरिवर्तित रही।";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "स्रोत का पता चला लेकिन प्रारूप अपरिचित है। Forge BF16-नेटिव रेसिपी का प्रयास करेगा; योजना चरण की सावधानीपूर्वक समीक्षा करें।";
 "Spawning the hidden mtplx serve process." = "छिपी हुई mtplx serve प्रक्रिया शुरू की जा रही है।";
+"Speed" = "गति";
 "Speed and batching. Needs a restart to apply." = "गति और बैचिंग। लागू करने के लिए पुनरारंभ आवश्यक है।";
 "Speed Truth" = "गति सत्य";
 "SSD %@" = "SSD %@";
@@ -1444,6 +1459,7 @@
 "Telegram configured with a home channel." = "Telegram एक होम चैनल के साथ कॉन्फ़िगर किया गया।";
 "Telegram configured; no home channel set." = "Telegram कॉन्फ़िगर किया गया; कोई होम चैनल सेट नहीं।";
 "Temperature" = "तापमान";
+"temperature %@ · top-p %@ · top-k %lld" = "तापमान %@ · top-p %@ · top-k %lld";
 "Terminal command line" = "टर्मिनल कमांड लाइन";
 "texts" = "टेक्स्ट";
 "That folder doesn't exist on this Mac." = "वह फ़ोल्डर इस Mac पर मौजूद नहीं है।";
@@ -1600,6 +1616,7 @@
 "Web search" = "वेब खोज";
 "Web search is on for this conversation" = "इस बातचीत के लिए वेब खोज चालू है";
 "Web UI" = "वेब UI";
+"Weights" = "वज़न";
 "Welcome to MTPLX" = "MTPLX में आपका स्वागत है";
 "What MTPLX holds, against the limit its memory guard works to." = "MTPLX कितनी मेमोरी रखता है, उस सीमा के मुकाबले जिस पर उसका मेमोरी गार्ड काम करता है।";
 "What the engine is actually holding vs your Mac's total." = "इंजन वास्तव में क्या धारण कर रहा है बनाम आपके Mac का कुल।";
