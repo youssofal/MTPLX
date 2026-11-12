@@ -194,7 +194,12 @@ TAIL_THREADS = NUM_EXPERTS // SOFTMAX_N_READS  # 128
 EAGER_DISPATCHES_PER_LAYER = 10
 FUSED_DISPATCHES_PER_LAYER = 2
 
-_LOGITS_KERNEL: Any | None = None
+#: Bits of the shared-expert gate's group-64 pack, the row K1 folds in beside
+#: the router rows: 8 (Optimized Speed) or 4 (Bare Speed).  The router itself
+#: is 8-bit group 64 in both packs.
+SHARED_GATE_BITS = (8, 4)
+
+_LOGITS_KERNELS: dict[int, Any] = {}
 _TAIL_KERNEL: Any | None = None
 
 
@@ -476,10 +481,65 @@ _TAIL_SOURCE = """
 """
 
 
-def logits_source() -> str:
-    """Return the exact folded router/shared-gate q8 GEMV source."""
+# The one place K1 decodes weights.  A 4-bit shared-gate row is decoded the
+# way ``dequantize<float, 8, 4>`` decodes it inside ``qmv_wide_impl``
+# (quantized.h): two values a byte, low nibble first, scaled by {s, s / 16},
+# from byte ``k0 / 2`` of the row; the router rows keep the 8-bit decode.
+_Q8_DEQUANT = """            const device uchar* wc = wrow + k0;
+            float w_dq[RSUB];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < RSUB; ++i) {
+                // dequantize<float, 8, 8>: static_cast<U>(s * w[i] + b)
+                w_dq[i] = float(scale * wc[i] + bias);
+            }
+"""
+_Q4_SHARED_DEQUANT = """            const device uchar* wc = wrow + (is_shared ? k0 / 2 : k0);
+            float w_dq[RSUB];
+            if (is_shared) {
+                // dequantize<float, 8, 4>: two values a byte at {s, s / 16}
+                const float sc4[2] = {scale, scale / 16.0f};
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < RSUB / 2; ++i) {
+                    w_dq[2 * i] = float(sc4[0] * (wc[i] & 0x0f) + bias);
+                    w_dq[2 * i + 1] = float(sc4[1] * (wc[i] & 0xf0) + bias);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < RSUB; ++i) {
+                    // dequantize<float, 8, 8>: static_cast<U>(s * w[i] + b)
+                    w_dq[i] = float(scale * wc[i] + bias);
+                }
+            }
+"""
 
-    return _LOGITS_HEADER + _LOGITS_SOURCE
+
+def _check_shared_gate_bits(shared_gate_bits: int) -> int:
+    if int(shared_gate_bits) not in SHARED_GATE_BITS:
+        raise ValueError(
+            f"route kernel: shared gate bits {shared_gate_bits} is not one of {SHARED_GATE_BITS}"
+        )
+    return int(shared_gate_bits)
+
+
+def logits_body(shared_gate_bits: int = 8) -> str:
+    """K1's body for the shared gate's width (8 is the shipped text, byte for byte)."""
+
+    if _check_shared_gate_bits(shared_gate_bits) == 8:
+        return _LOGITS_SOURCE
+    if _LOGITS_SOURCE.count(_Q8_DEQUANT) != 1:
+        raise RuntimeError("route kernel: K1's weight decode changed; the 4-bit edit no longer applies once")
+    return _LOGITS_SOURCE.replace(_Q8_DEQUANT, _Q4_SHARED_DEQUANT)
+
+
+def logits_kernel_name(shared_gate_bits: int = 8) -> str:
+    base = "mtplx_qwen4_m4_route_logits"
+    return base if _check_shared_gate_bits(shared_gate_bits) == 8 else f"{base}_sg{int(shared_gate_bits)}"
+
+
+def logits_source(shared_gate_bits: int = 8) -> str:
+    """Return the exact folded router/shared-gate GEMV source."""
+
+    return _LOGITS_HEADER + logits_body(shared_gate_bits)
 
 
 def tail_source() -> str:
@@ -546,19 +606,26 @@ def check_contract(block: Any, *, index: int) -> None:
             f"{label}: requires top-k probability normalization; the kernel "
             "always renormalises"
         )
+    shared_gate_bits = int(getattr(block.shared_expert_gate, "bits", -1))
+    if shared_gate_bits not in SHARED_GATE_BITS:
+        raise ValueError(
+            f"{label}: mlp.shared_expert_gate bits={shared_gate_bits} "
+            f"(want one of {SHARED_GATE_BITS})"
+        )
     specs = (
-        ("mlp.gate", block.gate, (NUM_EXPERTS, BYTES_PER_ROW // 4)),
+        ("mlp.gate", block.gate, BITS, (NUM_EXPERTS, BYTES_PER_ROW // 4)),
         (
             "mlp.shared_expert_gate",
             block.shared_expert_gate,
-            (1, BYTES_PER_ROW // 4),
+            shared_gate_bits,
+            (1, HIDDEN * shared_gate_bits // 32),
         ),
     )
-    for name, projection, weight_shape in specs:
-        if int(getattr(projection, "bits", -1)) != BITS:
+    for name, projection, bits, weight_shape in specs:
+        if int(getattr(projection, "bits", -1)) != bits:
             raise ValueError(
                 f"{label}: {name} bits={getattr(projection, 'bits', None)} "
-                f"(want {BITS})"
+                f"(want {bits})"
             )
         if int(getattr(projection, "group_size", -1)) != GROUP_SIZE:
             raise ValueError(
@@ -605,24 +672,26 @@ def check_input(x: mx.array) -> None:
         )
 
 
-def bind(vec_lanes: int = DEFAULT_VEC_LANES) -> Callable[..., tuple]:
+def bind(vec_lanes: int = DEFAULT_VEC_LANES, shared_gate_bits: int = 8) -> Callable[..., tuple]:
     """Bind the two-dispatch route head.
 
     The returned callable takes the MoE block's own hidden view and the two
     quantized packs and returns the tuple the retained kernels consume:
     ``(expert_ids [4,10] uint32, route_scores [4,10] bf16,
-    shared_factor [4] bf16)``.
+    shared_factor [4] bf16)``.  ``shared_gate_bits`` is the width of the
+    shared-expert gate's pack (``SHARED_GATE_BITS``).
     """
 
     if vec_lanes not in VEC_LANES_CHOICES:
         raise ValueError(
             f"route kernel vec_lanes={vec_lanes}: want one of {VEC_LANES_CHOICES}"
         )
+    shared_gate_bits = _check_shared_gate_bits(shared_gate_bits)
 
-    global _LOGITS_KERNEL, _TAIL_KERNEL
-    if _LOGITS_KERNEL is None:
-        _LOGITS_KERNEL = mx.fast.metal_kernel(
-            name="mtplx_qwen4_m4_route_logits",
+    global _TAIL_KERNEL
+    if shared_gate_bits not in _LOGITS_KERNELS:
+        _LOGITS_KERNELS[shared_gate_bits] = mx.fast.metal_kernel(
+            name=logits_kernel_name(shared_gate_bits),
             input_names=[
                 "x",
                 "router_weights",
@@ -634,7 +703,7 @@ def bind(vec_lanes: int = DEFAULT_VEC_LANES) -> Callable[..., tuple]:
             ],
             output_names=["logits", "shared_logits"],
             header=_LOGITS_HEADER,
-            source=_LOGITS_SOURCE,
+            source=logits_body(shared_gate_bits),
             ensure_row_contiguous=True,
         )
     if _TAIL_KERNEL is None:
@@ -646,7 +715,7 @@ def bind(vec_lanes: int = DEFAULT_VEC_LANES) -> Callable[..., tuple]:
             source=_TAIL_SOURCE,
             ensure_row_contiguous=True,
         )
-    logits_kernel = _LOGITS_KERNEL
+    logits_kernel = _LOGITS_KERNELS[shared_gate_bits]
     tail_kernel = _TAIL_KERNEL
     logits_grid, logits_threadgroup = logits_geometry(vec_lanes)
     tail_grid, tail_threadgroup = tail_geometry()
@@ -741,12 +810,15 @@ __all__ = [
     "K_LANES",
     "NUM_EXPERTS",
     "ROWS",
+    "SHARED_GATE_BITS",
     "TOP_K",
     "VEC_LANES_CHOICES",
     "bind",
     "check_contract",
     "check_input",
+    "logits_body",
     "logits_geometry",
+    "logits_kernel_name",
     "logits_source",
     "metal_order_reference",
     "router_bytes_per_layer",

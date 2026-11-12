@@ -1257,7 +1257,7 @@ struct SettingsTab: View {
             return 2
         case .other:
             return 4
-        case .openCode, .hermes:
+        case .openCode, .hermes, .claudeCode, .codex:
             return 1
         case .openWebUI, .benchmark, nil:
             // Benchmark is single-stream like Open WebUI: one math run
@@ -1272,7 +1272,7 @@ struct SettingsTab: View {
             return 2
         case .other:
             return 4
-        case .openCode, .hermes:
+        case .openCode, .hermes, .claudeCode, .codex:
             return 1
         case .openWebUI, .benchmark, nil:
             return 1
@@ -1283,7 +1283,7 @@ struct SettingsTab: View {
         switch draftLaunchTarget {
         case .chat, .pi, .other:
             return 50
-        case .openCode, .hermes:
+        case .openCode, .hermes, .claudeCode, .codex:
             return 0
         case .openWebUI, .benchmark, nil:
             return 0
@@ -1510,7 +1510,7 @@ struct SettingsTab: View {
 
     private func defaultSSDSessionCache(for target: LaunchTarget?) -> String {
         switch target {
-        case .openCode, .hermes, .other:
+        case .openCode, .hermes, .claudeCode, .codex, .other:
             return "on"
         default:
             return "off"

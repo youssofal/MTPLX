@@ -46,6 +46,7 @@
 "%@ chars" = "%@ 个字符";
 "%@ code block, %lld characters" = "%@ 代码块，%lld 个字符";
 "%@ code block, streaming" = "%@ 代码块，正在流式输出";
+"%@ did not start" = "%@ 未启动";
 "%@ failed with exit code %@." = "%@ 失败，退出码 %@。";
 "%@ failed with exit code %@: %@" = "%@ 失败，退出码 %@：%@";
 "%@ handoff from MTPLX." = "来自 MTPLX 的 %@ 交接。";
@@ -347,6 +348,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "已为配备 %2$.0f GB 统一内存的 %1$@ 选用。";
 "Chosen for Apple Silicon and MTPLX speed." = "专为 Apple Silicon 和 MTPLX 速度选用。";
 "Chosen for this Mac with %.0f GB unified memory." = "已为配备 %.0f GB 统一内存的这台 Mac 选用。";
+"Claude Code" = "Claude Code";
 "Clear" = "清除";
 "Clear All" = "全部清除";
 "Clear all cache entries?" = "清除所有缓存条目？";
@@ -369,6 +371,8 @@
 "Close chat" = "关闭聊天";
 "Close chat (Esc)" = "关闭聊天 (Esc)";
 "CODE" = "代码";
+"Codex" = "Codex";
+"Codex opened in Terminal" = "Codex 已在终端中打开";
 "Collapse %@" = "收起 %@";
 "Command" = "命令";
 "compacted" = "已压缩";
@@ -379,7 +383,7 @@
 "Concurrency cap" = "并发上限";
 "config.json is unavailable (HTTP %@)." = "config.json 不可用（HTTP %@）。";
 "config.json was malformed." = "config.json 格式错误。";
-"Connect Cursor, Codex, Claude Code, or any compatible app." = "连接 Cursor、Codex、Claude Code 或任何兼容的应用。";
+"Connect Cursor, Cline, or any compatible app." = "连接 Cursor、Cline 或任何兼容的应用。";
 "CONNECT YOUR CLIENT TO" = "将客户端连接至";
 "Connecting to live stats…" = "正在连接实时统计…";
 "Connecting…" = "正在连接…";
@@ -875,6 +879,8 @@
 "MTPLX can test this model on your Mac and save the fastest MTP setting. Fans may ramp for a few minutes." = "MTPLX 可以在你的 Mac 上测试此模型并保存最快的 MTP 设置。风扇可能会加速运转几分钟。";
 "mtplx command ready." = "mtplx 命令就绪。";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "未找到 MTPLX 命令行运行时。请使用 Homebrew 安装：%@。然后重新启动 MTPLX。";
+"MTPLX could not open Terminal for %@: %@" = "MTPLX 无法为 %@ 打开终端：%@";
+"MTPLX could not open the Codex app: %@" = "MTPLX 无法打开 Codex 应用：%@";
 "MTPLX couldn't start: %@" = "MTPLX 无法启动：%@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX 反复崩溃；自动恢复在尝试 %lld 次后已停止。";
 "MTPLX degraded" = "MTPLX 已降级";
@@ -898,6 +904,7 @@
 "MTPLX isn't running. Hit the play button to start a model." = "MTPLX 未在运行。点按播放按钮以启动模型。";
 "MTPLX lost contact with live metrics. Start it again." = "MTPLX 失去了与实时指标的连接。请重新启动。";
 "MTPLX lost contact with the model server. Start it again." = "MTPLX 失去了与模型服务器的连接。请重新启动。";
+"MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX 已打开终端，但 %@ 没有启动。如果终端提示未安装，请先安装，然后再次选择它。";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX 打开了 Terminal，但未检测到 Pi 智能体进程。请安装 Pi，然后重新选择 Pi。";
 "MTPLX pair bundle detected%@. Ready to download." = "检测到 MTPLX 配对包%@。准备下载。";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX 会从附带的 wheel 自动重新安装应用托管的运行时。";
@@ -977,7 +984,9 @@
 "no work yet" = "尚无工作";
 "Non-localhost host: an API key is required." = "非本地主机：需要 API 密钥。";
 "none loaded" = "未加载任何内容";
+"Not a folder" = "不是文件夹";
 "not a readable image" = "不是可读取的图片";
+"Not connected" = "未连接";
 "not loaded — loads on first request" = "未加载 — 将在首次请求时加载";
 "Not published" = "未发布";
 "Not running." = "未在运行。";
@@ -1033,6 +1042,7 @@
 "Pack sidecar" = "打包边车";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "正在打包速度预测头。接下来我们将测量实际速度。";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "将 KV 打包为带有每个词元缩放因子的 4 位半字节；在实测之前请作为试验性功能保留。";
+"Packs: %lld" = "模型包：%lld";
 "Paged-attention KV cache precision. Restart required." = "分页注意力 KV 缓存精度。需要重启。";
 "parser off" = "解析器已关闭";
 "Paste a complete MTPLX model directory on this Mac." = "粘贴此 Mac 上完整的 MTPLX 模型目录。";
@@ -1082,6 +1092,7 @@
 "Plan" = "规划";
 "Plays a soft chime when your Mac hits a new top speed." = "当你的 Mac 达到新的最高速度时播放轻柔的提示音。";
 "PLEASE WAIT…" = "请稍候…";
+"Plug the drive back in and its packs show again." = "重新连接该驱动器后，其中的模型包会再次显示。";
 "Policy" = "策略";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Poolside 编程模型，混合精度 4 位。仅限自回归（尚无 MTP 头）。";
 "Port" = "端口";
@@ -1336,12 +1347,14 @@
 "Settings · Performance mode on" = "设置 · 性能模式已开启";
 "Settings…" = "设置…";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "与全世界分享你的构建。你的令牌保存在 macOS 钥匙串中 — 绝不会写入磁盘。";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "与 mtplx folders 命令共享。不会复制或移动任何内容。";
 "Shorter prompts aren't worth the write churn." = "较短的提示词不值得产生额外的写盘开销。";
 "Show" = "显示";
 "Show %@" = "显示 %@";
 "Show %lld sources" = "显示 %lld 个来源";
 "Show all %lld sources" = "显示全部 %lld 个来源";
 "Show full reply" = "显示完整回复";
+"Show in Finder" = "在访达中显示";
 "Show less" = "显示更少";
 "Show more" = "显示更多";
 "Show older messages" = "显示较早的消息";
@@ -1566,6 +1579,7 @@
 "Update failed" = "更新失败";
 "Update MTPLX to use Discover." = "更新 MTPLX 以使用“发现”。";
 "Update Runtime" = "更新运行时";
+"Update the Codex app to %@ or later to use it with MTPLX." = "请将 Codex 应用更新到 %@ 或更高版本，以便与 MTPLX 一起使用。";
 "Updated the mtplx command to %@ (was %@). Open a new terminal to use it." = "已将 mtplx 命令更新为 %1$@（原为 %2$@）。打开新终端即可使用。";
 "UPDATES" = "更新";
 "Updating your Homebrew CLI (%@ → %@)" = "正在更新你的 Homebrew CLI（%@ → %@）";
@@ -1576,7 +1590,10 @@
 "Use %@" = "使用 %@";
 "Use a different model from Hugging Face" = "使用来自 Hugging Face 的不同模型";
 "Use a local model folder" = "使用本地模型文件夹";
+"Use Claude Code in the terminal, powered by MTPLX." = "在终端中使用由 MTPLX 提供支持的 Claude Code。";
+"Use Codex, powered by MTPLX." = "使用由 MTPLX 提供支持的 Codex。";
 "Use Folder" = "使用文件夹";
+"Use for Downloads" = "用于下载";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "使用由 MTPLX 提供支持的 Hermes Desktop — 终端、文件、网页、浏览器和消息传递工具。";
 "Use OpenCode Desktop, powered by MTPLX." = "使用由 MTPLX 提供支持的 OpenCode Desktop。";
 "Use Pi in the terminal." = "在终端中使用 Pi。";

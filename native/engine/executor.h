@@ -172,6 +172,13 @@ class Program : public std::enable_shared_from_this<Program> {
   std::vector<int> input_buffers;
   std::vector<int> output_buffers;
   std::vector<int> clobbered_inputs;  // inputs the program writes into
+  // Per buffer: the bytes, counted from the start of the recorded buffer, that
+  // a run needs to exist in an input's buffer.  The recorded length at seal
+  // (a program may write all of a buffer it was recorded in); lowered to the
+  // end of the input's own array by Engine::relax_input once a run has shown
+  // that the program never touches the room past it (the allocator's slack,
+  // which another buffer of the same array may not have).
+  std::vector<uint64_t> required;
   // Per output buffer (same order as output_buffers): the length a fresh one
   // is allocated at.  At least the recorded length, and at least the recorded
   // length of every buffer the program writes into whose input has the shape
@@ -338,6 +345,26 @@ class Engine {
 
   // The largest buffer a run copies to give a short input the recorded length.
   static constexpr uint64_t kGrowLimit = 8ull << 20;
+
+  // The room past an array's own end in its buffer (the allocator's slack).
+  // mark_tail fills it with a pattern made from `seed` and returns how many
+  // bytes it marked: 0 when there is no room, the array is not evaluated, or
+  // its data has another holder (a view or a parent shares the buffer, so the
+  // room may be someone's data).  tail_intact says whether those bytes still
+  // hold the pattern.  Together they show whether a run wrote past the array.
+  uint64_t mark_tail(const mx::array& array, uint64_t seed);
+  bool tail_intact(const mx::array& array, uint64_t seed, uint64_t marked);
+  // After a run on `array` as input `index` left its marked tail intact: the
+  // program needs no byte past the array's end in that buffer, so a later
+  // call may hand the same array in a buffer with less room (see `required`).
+  // Refused (false) for a buffer that holds several inputs, or that a launch
+  // binds at an offset past the array's end.
+  bool relax_input(Program& program, int index);
+  // Why the last legality check answered input_buffer_small: which input, the
+  // buffer it arrived in and what the program needs ("" when none yet).
+  const std::string& last_short_detail() const {
+    return last_short_detail_;
+  }
   uint64_t grown_inputs() const {
     return grown_inputs_;
   }
@@ -498,6 +525,7 @@ class Engine {
   uint64_t grown_now_ = 0;  // ... and how many and how many bytes that was
   uint64_t grown_now_bytes_ = 0;
   std::unordered_map<std::string, uint64_t> refusals_;
+  std::string last_short_detail_;
 };
 
 // Dtype names as Python spells them.

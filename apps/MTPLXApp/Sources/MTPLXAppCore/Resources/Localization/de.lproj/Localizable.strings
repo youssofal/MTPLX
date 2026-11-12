@@ -46,6 +46,7 @@
 "%@ chars" = "%@ Zeichen";
 "%@ code block, %lld characters" = "%@-Codeblock, %lld Zeichen";
 "%@ code block, streaming" = "%@-Codeblock, wird gestreamt";
+"%@ did not start" = "%@ ist nicht gestartet";
 "%@ failed with exit code %@." = "%@ ist mit Exit-Code %@ fehlgeschlagen.";
 "%@ failed with exit code %@: %@" = "%@ ist mit Exit-Code %@ fehlgeschlagen: %@";
 "%@ handoff from MTPLX." = "%@-Übergabe von MTPLX.";
@@ -347,6 +348,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "Ausgewählt für %@ mit %.0f GB gemeinsamem Arbeitsspeicher.";
 "Chosen for Apple Silicon and MTPLX speed." = "Ausgewählt für Apple Silicon und MTPLX-Geschwindigkeit.";
 "Chosen for this Mac with %.0f GB unified memory." = "Ausgewählt für diesen Mac mit %.0f GB gemeinsamem Arbeitsspeicher.";
+"Claude Code" = "Claude Code";
 "Clear" = "Löschen";
 "Clear All" = "Alles leeren";
 "Clear all cache entries?" = "Alle Cache-Einträge leeren?";
@@ -369,6 +371,8 @@
 "Close chat" = "Chat schließen";
 "Close chat (Esc)" = "Chat schließen (Esc)";
 "CODE" = "CODE";
+"Codex" = "Codex";
+"Codex opened in Terminal" = "Codex wurde im Terminal geöffnet";
 "Collapse %@" = "%@ einklappen";
 "Command" = "Befehl";
 "compacted" = "verdichtet";
@@ -379,7 +383,7 @@
 "Concurrency cap" = "Parallelitätslimit";
 "config.json is unavailable (HTTP %@)." = "config.json ist nicht verfügbar (HTTP %@).";
 "config.json was malformed." = "config.json war fehlerhaft.";
-"Connect Cursor, Codex, Claude Code, or any compatible app." = "Verbinde Cursor, Codex, Claude Code oder jede kompatible App.";
+"Connect Cursor, Cline, or any compatible app." = "Verbinde Cursor, Cline oder jede kompatible App.";
 "CONNECT YOUR CLIENT TO" = "VERBINDE DEINEN CLIENT MIT";
 "Connecting to live stats…" = "Verbindung zu Live-Statistiken wird hergestellt…";
 "Connecting…" = "Verbinden…";
@@ -875,6 +879,8 @@
 "MTPLX can test this model on your Mac and save the fastest MTP setting. Fans may ramp for a few minutes." = "MTPLX kann dieses Modell auf deinem Mac testen und die schnellste MTP-Einstellung sichern. Die Lüfter können für einige Minuten hochdrehen.";
 "mtplx command ready." = "mtplx-Befehl bereit.";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "MTPLX-Befehlszeilen-Runtime wurde nicht gefunden. Installiere sie mit Homebrew: %@. Starte MTPLX anschließend neu.";
+"MTPLX could not open Terminal for %@: %@" = "MTPLX konnte Terminal für %@ nicht öffnen: %@";
+"MTPLX could not open the Codex app: %@" = "MTPLX konnte die Codex-App nicht öffnen: %@";
 "MTPLX couldn't start: %@" = "MTPLX konnte nicht starten: %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX ist wiederholt abgestürzt; die automatische Wiederherstellung wurde nach %lld Versuchen gestoppt.";
 "MTPLX degraded" = "MTPLX beeinträchtigt";
@@ -898,6 +904,7 @@
 "MTPLX isn't running. Hit the play button to start a model." = "MTPLX läuft nicht. Klicke auf die Wiedergabetaste, um ein Modell zu starten.";
 "MTPLX lost contact with live metrics. Start it again." = "MTPLX hat die Verbindung zu den Live-Metriken verloren. Starte es erneut.";
 "MTPLX lost contact with the model server. Start it again." = "MTPLX hat die Verbindung zum Modellserver verloren. Starte es erneut.";
+"MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX hat Terminal geöffnet, aber %@ ist nicht gestartet. Wenn Terminal meldet, dass es nicht installiert ist, installiere es und wähle es erneut.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX hat Terminal geöffnet, aber es wurde kein Pi-Agentenprozess erkannt. Installiere Pi und wähle Pi dann erneut aus.";
 "MTPLX pair bundle detected%@. Ready to download." = "MTPLX-Paarbündel erkannt%@. Bereit zum Herunterladen.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX installiert seine app-verwaltete Runtime automatisch aus dem gebündelten Wheel neu.";
@@ -977,7 +984,9 @@
 "no work yet" = "noch keine Arbeit";
 "Non-localhost host: an API key is required." = "Nicht-Localhost-Host: Ein API-Schlüssel ist erforderlich.";
 "none loaded" = "keine geladen";
+"Not a folder" = "Kein Ordner";
 "not a readable image" = "kein lesbares Bild";
+"Not connected" = "Nicht verbunden";
 "not loaded — loads on first request" = "nicht geladen — lädt bei erster Anfrage";
 "Not published" = "Nicht veröffentlicht";
 "Not running." = "Läuft nicht.";
@@ -1033,6 +1042,7 @@
 "Pack sidecar" = "Sidecar packen";
 "Packing the speed-prediction head. We'll measure the real speed up next." = "Geschwindigkeitsvorhersage-Head wird gepackt. Als Nächstes messen wir die tatsächliche Geschwindigkeit.";
 "Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "Packt KV in 4-Bit-Nibbles mit Skalierungen pro Token; bis zur Messung experimentell beibehalten.";
+"Packs: %lld" = "Pakete: %lld";
 "Paged-attention KV cache precision. Restart required." = "Präzision des Paged-Attention-KV-Cache. Neustart erforderlich.";
 "parser off" = "Parser aus";
 "Paste a complete MTPLX model directory on this Mac." = "Füge ein vollständiges MTPLX-Modellverzeichnis auf diesem Mac ein.";
@@ -1082,6 +1092,7 @@
 "Plan" = "Plan";
 "Plays a soft chime when your Mac hits a new top speed." = "Spielt einen dezenten Ton ab, wenn dein Mac eine neue Höchstgeschwindigkeit erreicht.";
 "PLEASE WAIT…" = "BITTE WARTEN …";
+"Plug the drive back in and its packs show again." = "Schließe das Laufwerk wieder an, dann erscheinen seine Pakete wieder.";
 "Policy" = "Richtlinie";
 "Poolside coding model, mixed-precision 4-bit. AR-only (no MTP head yet)." = "Poolside-Coding-Modell, Mixed-Precision 4-Bit. Nur AR (noch kein MTP-Head).";
 "Port" = "Port";
@@ -1336,12 +1347,14 @@
 "Settings · Performance mode on" = "Einstellungen · Leistungsmodus an";
 "Settings…" = "Einstellungen…";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "Teile deinen Build mit der Welt. Dein Token bleibt im macOS-Keychain — niemals auf der Festplatte.";
+"Shared with the mtplx folders command. Nothing is copied or moved." = "Gemeinsam mit dem Befehl mtplx folders. Nichts wird kopiert oder verschoben.";
 "Shorter prompts aren't worth the write churn." = "Kürzere Prompts rechtfertigen den Schreibaufwand nicht.";
 "Show" = "Einblenden";
 "Show %@" = "%@ einblenden";
 "Show %lld sources" = "%lld Quellen anzeigen";
 "Show all %lld sources" = "Alle %lld Quellen anzeigen";
 "Show full reply" = "Vollständige Antwort anzeigen";
+"Show in Finder" = "Im Finder zeigen";
 "Show less" = "Weniger anzeigen";
 "Show more" = "Mehr anzeigen";
 "Show older messages" = "Ältere Nachrichten anzeigen";
@@ -1566,6 +1579,7 @@
 "Update failed" = "Update fehlgeschlagen";
 "Update MTPLX to use Discover." = "Aktualisiere MTPLX, um Entdecken zu nutzen.";
 "Update Runtime" = "Runtime aktualisieren";
+"Update the Codex app to %@ or later to use it with MTPLX." = "Aktualisiere die Codex-App auf %@ oder neuer, um sie mit MTPLX zu verwenden.";
 "Updated the mtplx command to %@ (was %@). Open a new terminal to use it." = "Befehl mtplx auf %@ aktualisiert (war %@). Öffne ein neues Terminal, um ihn zu verwenden.";
 "UPDATES" = "UPDATES";
 "Updating your Homebrew CLI (%@ → %@)" = "Deine Homebrew-CLI wird aktualisiert (%@ → %@)";
@@ -1576,7 +1590,10 @@
 "Use %@" = "%@ verwenden";
 "Use a different model from Hugging Face" = "Ein anderes Modell von Hugging Face verwenden";
 "Use a local model folder" = "Einen lokalen Modellordner verwenden";
+"Use Claude Code in the terminal, powered by MTPLX." = "Verwende Claude Code im Terminal, powered by MTPLX.";
+"Use Codex, powered by MTPLX." = "Verwende Codex, powered by MTPLX.";
 "Use Folder" = "Ordner verwenden";
+"Use for Downloads" = "Für Downloads verwenden";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Verwende Hermes Desktop, powered by MTPLX — Terminal-, Datei-, Web-, Browser- und Messaging-Tools.";
 "Use OpenCode Desktop, powered by MTPLX." = "Verwende OpenCode Desktop, powered by MTPLX.";
 "Use Pi in the terminal." = "Verwende Pi im Terminal.";

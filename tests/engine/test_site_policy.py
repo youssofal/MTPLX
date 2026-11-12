@@ -803,8 +803,8 @@ class _Lane(_Driver):
     is dispatched, ``begin`` only for a call the site takes. A call it leaves
     is the MLX path's alone ("mlx")."""
 
-    def call(self, key, inputs, admit=None, quiet=False):
-        if not self.site.plan(key, quiet=quiet):
+    def call(self, key, inputs, admit=None, quiet=False, family=None):
+        if not self.site.plan(key, quiet=quiet, family=family):
             self.mlx_calls += 1
             outputs = list(self.fn(list(inputs)))
             mx.eval(*outputs)
@@ -846,6 +846,50 @@ def test_the_site_says_before_the_dispatch_which_calls_it_takes(monkeypatch):
     # A second geometry's first call is counted as a new key.
     lane.call("h", _inputs(0, width=6))
     assert lane.kinds[-1] == "mlx" and site.report()["fallback"]["key_new"] == 1
+
+
+def test_a_new_capacity_of_a_step_that_served_live_waits_one_call_not_its_warm_calls(monkeypatch):
+    """A growing session crosses a bank capacity edge: the same step at a new
+    capacity is a new geometry. Once a geometry of its family has served a live
+    program, the new one waits only the call that grew the bank; recording,
+    sealing and the first-use check are unchanged, and so is any geometry of a
+    family that never was live, or that names no family."""
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "6")
+    engine = FakeEngine(_fn)
+    lane = _Lane(_site(engine))
+    life = ["record", "record", "fallback", "verify"]
+    for step in range(12):
+        lane.call(("step", 512), _inputs(step), family="step")
+    assert lane.kinds == ["mlx"] * 6 + life + ["native"] * 2
+    # The session grows into the next capacity.
+    for step in range(12, 20):
+        lane.call(("step", 1024), _inputs(step), family="step")
+    assert lane.kinds[12:] == ["mlx"] + life + ["native"] * 3
+    report = lane.site.report()
+    assert report["fallback"] == {"warming": 6, "key_new": 1, "recording": 4, "sealing": 2, "verifying": 2}
+    assert report["native"] == 5 and report["programs_live"] == 2
+    # Another family, and a call that names none, still wait their warm calls.
+    for family, key in (("copy", ("copy", 1024)), (None, ("plain", 1024))):
+        before = len(lane.kinds)
+        for step in range(8):
+            lane.call(key, _inputs(step, width=6), family=family)
+        assert lane.kinds[before:] == ["mlx"] * 6 + ["record", "record"]
+
+
+def test_a_new_capacity_of_a_live_step_still_leaves_an_answers_first_tokens_alone(monkeypatch):
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "6")
+    engine = FakeEngine(_fn)
+    lane = _Lane(_site(engine))
+    for step in range(12):
+        lane.call(("step", 512), _inputs(step), family="step")
+    assert lane.kinds[-1] == "native"
+    for step in range(12, 16):
+        lane.call(("step", 1024), _inputs(step), quiet=True, family="step")
+    assert lane.kinds[12:] == ["mlx"] * 4 and engine.recordings == 2
+    assert lane.site.report()["fallback"]["request_start"] == 3
+    lane.call(("step", 1024), _inputs(16), family="step")
+    assert lane.kinds[-1] == "record"
 
 
 def test_the_plan_leaves_an_answers_first_tokens_alone_unless_a_program_is_live():
