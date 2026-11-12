@@ -52,7 +52,12 @@ dependencies = [
   # the tool chat template (thinking on and off) and plain encodes give token
   # ids identical to 5.14.1 on the Qwen 3.8 27B, Flash-Next, Qwen 3.6 A3B,
   # Qwen 3.5 9B and LFM2.5 pack tokenizers; 5.16.1 brings tokenizers 0.23.2
-  # with the same ids. 5.17 is not verified, so the ceiling stays below it.
+  # with the same ids. 5.22.2 verified 2026-11-12 (PR #684): mlx-lm 0.31.3
+  # imports, and the same tool template (thinking on and off) and plain
+  # encodes give token ids identical to 5.16.1 on the Flash-Next Optimized
+  # and Bare Speed, Qwen 3.8 27B, Bonsai 27B, Qwen 3.6 27B and A3B, Qwen 3.5
+  # 9B and 4B, MiMo 9B and LFM2.5 pack tokenizers (tokenizers 0.23.3 both
+  # sides). 5.23 is not verified, so the ceiling stays below it.
   "transformers>=5.10.0,!=5.13.0,<5.23; sys_platform == 'darwin' and platform_machine == 'arm64'",
   "nanobind>=2; sys_platform == 'darwin' and platform_machine == 'arm64'",
   "numpy>=2",
