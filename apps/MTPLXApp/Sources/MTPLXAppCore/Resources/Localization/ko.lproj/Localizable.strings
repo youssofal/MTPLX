@@ -42,6 +42,7 @@
 "%@ chars" = "%@자";
 "%@ code block, %lld characters" = "%@ 코드 블록, %lld자";
 "%@ code block, streaming" = "%@ 코드 블록, 스트리밍 중";
+"%@ did not start" = "%@이(가) 시작되지 않음";
 "%@ failed with exit code %@." = "%@이(가) 종료 코드 %@(으)로 실패했습니다.";
 "%@ failed with exit code %@: %@" = "%@이(가) 종료 코드 %@(으)로 실패했습니다: %@";
 "%@ handoff from MTPLX." = "MTPLX에서 %@(으)로 핸드오프되었습니다.";
@@ -335,6 +336,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "%2$.0f GB 통합 메모리가 장착된 %1$@에 최적화됨.";
 "Chosen for Apple Silicon and MTPLX speed." = "Apple Silicon 및 MTPLX 속도에 최적화됨.";
 "Chosen for this Mac with %.0f GB unified memory." = "%.0f GB 통합 메모리가 장착된 이 Mac에 최적화됨.";
+"Claude Code" = "Claude Code";
 "Clear All" = "모두 지우기";
 "Clear all cache entries?" = "모든 캐시 항목을 지우시겠습니까?";
 "Clear all SessionBank entries?" = "모든 SessionBank 항목을 지우시겠습니까?";
@@ -355,6 +357,7 @@
 "Close chat" = "대화 닫기";
 "Close chat (Esc)" = "대화 닫기 (Esc)";
 "CODE" = "코드";
+"Codex" = "Codex";
 "Collapse %@" = "%@ 접기";
 "Command" = "명령어";
 "Completed requests will appear here as the daemon serves traffic." = "데몬이 트래픽을 처리함에 따라 완료된 요청이 여기에 표시됩니다.";
@@ -364,7 +367,7 @@
 "Concurrency cap" = "동시성 상한";
 "config.json is unavailable (HTTP %@)." = "config.json을 사용할 수 없습니다 (HTTP %@).";
 "config.json was malformed." = "config.json 형식이 올바르지 않습니다.";
-"Connect Cursor, Codex, Claude Code, or any compatible app." = "Cursor, Codex, Claude Code 또는 호환되는 앱을 연결하세요.";
+"Connect Cursor, Cline, or any compatible app." = "Cursor, Cline 또는 호환되는 앱을 연결하세요.";
 "CONNECT YOUR CLIENT TO" = "클라이언트를 다음에 연결";
 "Connecting to live stats…" = "실시간 통계에 연결 중…";
 "Connecting…" = "연결 중…";
@@ -828,6 +831,7 @@
 "MTPLX can test this model on your Mac and save the fastest MTP setting. Fans may ramp for a few minutes." = "MTPLX가 Mac에서 이 모델을 테스트하고 가장 빠른 MTP 설정을 저장할 수 있습니다. 몇 분간 팬 속도가 올라갈 수 있습니다.";
 "mtplx command ready." = "mtplx 명령어 준비 완료.";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "MTPLX 명령줄 런타임을 찾을 수 없습니다. Homebrew를 통해 설치하십시오: %@. 그런 다음 MTPLX를 다시 시작하십시오.";
+"MTPLX could not open Terminal for %@: %@" = "MTPLX가 %@용 터미널을 열 수 없습니다: %@";
 "MTPLX couldn't start: %@" = "MTPLX를 시작할 수 없음: %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX가 반복적으로 충돌했습니다. %lld회 시도 후 자동 복구가 중단되었습니다.";
 "MTPLX degraded" = "MTPLX 성능 저하됨";
@@ -851,6 +855,7 @@
 "MTPLX isn't running. Hit the play button to start a model." = "MTPLX가 실행 중이 아닙니다. 재생 버튼을 눌러 모델을 시작하십시오.";
 "MTPLX lost contact with live metrics. Start it again." = "MTPLX 실시간 메트릭 연결이 끊어졌습니다. 다시 시작하십시오.";
 "MTPLX lost contact with the model server. Start it again." = "MTPLX 모델 서버 연결이 끊어졌습니다. 다시 시작하십시오.";
+"MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX가 터미널을 열었지만 %@이(가) 시작되지 않았습니다. 터미널에 설치되어 있지 않다고 표시되면 설치한 후 다시 선택하세요.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX가 Terminal을 열었으나 Pi 에이전트 프로세스가 감지되지 않았습니다. Pi를 설치한 후 다시 선택하십시오.";
 "MTPLX pair bundle detected%@. Ready to download." = "MTPLX 페어 번들 감지됨%@. 다운로드 준비 완료.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX가 번들된 wheel 파일에서 앱 관리 런타임을 자동으로 다시 설치합니다.";
@@ -1502,6 +1507,8 @@
 "Use %@" = "%@ 사용";
 "Use a different model from Hugging Face" = "Hugging Face에서 다른 모델 사용";
 "Use a local model folder" = "로컬 모델 폴더 사용";
+"Use Claude Code in the terminal, powered by MTPLX." = "MTPLX 기반의 Claude Code를 터미널에서 사용하세요.";
+"Use Codex in the terminal, powered by MTPLX." = "MTPLX 기반의 Codex를 터미널에서 사용하세요.";
 "Use Folder" = "폴더 사용";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX 기반의 Hermes Desktop을 사용하세요 — 터미널, 파일, 웹, 브라우저 및 메시징 도구 제공.";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX 기반의 OpenCode Desktop을 사용하세요.";

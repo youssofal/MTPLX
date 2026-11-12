@@ -42,6 +42,7 @@
 "%@ chars" = "%@ karakter";
 "%@ code block, %lld characters" = "%@ kod bloğu, %lld karakter";
 "%@ code block, streaming" = "%@ kod bloğu, akış sürüyor";
+"%@ did not start" = "%@ başlamadı";
 "%@ failed with exit code %@." = "%@ başarısız oldu, çıkış kodu %@.";
 "%@ failed with exit code %@: %@" = "%@ başarısız oldu, çıkış kodu %@: %@";
 "%@ handoff from MTPLX." = "MTPLX'ten %@ devri.";
@@ -335,6 +336,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "%2$.0f GB birleşik belleğe sahip %1$@ için seçildi.";
 "Chosen for Apple Silicon and MTPLX speed." = "Apple Silicon ve MTPLX hızı için seçildi.";
 "Chosen for this Mac with %.0f GB unified memory." = "%.0f GB birleşik belleğe sahip bu Mac için seçildi.";
+"Claude Code" = "Claude Code";
 "Clear All" = "Tümünü temizle";
 "Clear all cache entries?" = "Tüm önbellek kayıtları silinsin mi?";
 "Clear all SessionBank entries?" = "Tüm SessionBank kayıtları silinsin mi?";
@@ -355,6 +357,7 @@
 "Close chat" = "Sohbeti kapat";
 "Close chat (Esc)" = "Sohbeti kapat (Esc)";
 "CODE" = "KOD";
+"Codex" = "Codex";
 "Collapse %@" = "%@ bölümünü daralt";
 "Command" = "Komut";
 "Completed requests will appear here as the daemon serves traffic." = "Arka plan servisi trafiği karşıladıkça tamamlanan istekler burada görünür.";
@@ -364,7 +367,7 @@
 "Concurrency cap" = "Eşzamanlılık üst sınırı";
 "config.json is unavailable (HTTP %@)." = "config.json kullanılamıyor (HTTP %@).";
 "config.json was malformed." = "config.json hatalı biçimlendirilmiş.";
-"Connect Cursor, Codex, Claude Code, or any compatible app." = "Cursor, Codex, Claude Code ya da uyumlu herhangi bir uygulamayı bağlayın.";
+"Connect Cursor, Cline, or any compatible app." = "Cursor, Cline ya da uyumlu herhangi bir uygulamayı bağlayın.";
 "CONNECT YOUR CLIENT TO" = "İSTEMCİNİZİ ŞURAYA BAĞLAYIN";
 "Connecting to live stats…" = "Canlı istatistiklere bağlanılıyor…";
 "Connecting…" = "Bağlanılıyor…";
@@ -828,6 +831,7 @@
 "MTPLX can test this model on your Mac and save the fastest MTP setting. Fans may ramp for a few minutes." = "MTPLX bu modeli Mac'inizde deneyip en hızlı MTP ayarını kaydedebilir. Fanlar birkaç dakika hızlanabilir.";
 "mtplx command ready." = "mtplx komutu hazır.";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "MTPLX komut satırı çalışma ortamı bulunamadı. Homebrew ile kurun: %@. Sonra MTPLX'i yeniden başlatın.";
+"MTPLX could not open Terminal for %@: %@" = "MTPLX, %@ için Terminal'i açamadı: %@";
 "MTPLX couldn't start: %@" = "MTPLX başlatılamadı: %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX art arda çöktü; otomatik kurtarma %lld denemeden sonra durdu.";
 "MTPLX degraded" = "MTPLX düşük performansta";
@@ -851,6 +855,7 @@
 "MTPLX isn't running. Hit the play button to start a model." = "MTPLX çalışmıyor. Bir modeli başlatmak için oynat düğmesine basın.";
 "MTPLX lost contact with live metrics. Start it again." = "MTPLX canlı ölçümlerle bağlantısını kaybetti. Yeniden başlatın.";
 "MTPLX lost contact with the model server. Start it again." = "MTPLX model sunucusuyla bağlantısını kaybetti. Yeniden başlatın.";
+"MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX Terminal'i açtı, ancak %@ başlamadı. Terminal yüklü olmadığını söylüyorsa yükleyin ve yeniden seçin.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX Terminal'i açtı ama hiçbir Pi ajan işlemi algılanmadı. Pi'yi kurun, sonra Pi'yi yeniden seçin.";
 "MTPLX pair bundle detected%@. Ready to download." = "MTPLX ikili paketi algılandı%@. İndirmeye hazır.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX, uygulama yönetimli çalışma ortamını pakete gömülü wheel dosyasından otomatik olarak yeniden kurar.";
@@ -1502,6 +1507,8 @@
 "Use %@" = "%@ kullan";
 "Use a different model from Hugging Face" = "Hugging Face'ten farklı bir model kullan";
 "Use a local model folder" = "Yerel bir model klasörü kullan";
+"Use Claude Code in the terminal, powered by MTPLX." = "MTPLX destekli Claude Code'u terminalde kullanın.";
+"Use Codex in the terminal, powered by MTPLX." = "MTPLX destekli Codex'i terminalde kullanın.";
 "Use Folder" = "Klasörü kullan";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "MTPLX destekli Hermes Desktop'ı kullanın: terminal, dosya, web, tarayıcı ve mesajlaşma araçları.";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX destekli OpenCode Desktop'ı kullanın.";

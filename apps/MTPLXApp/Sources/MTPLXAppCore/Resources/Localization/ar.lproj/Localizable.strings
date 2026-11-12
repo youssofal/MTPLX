@@ -42,6 +42,7 @@
 "%@ chars" = "%@ أحرف";
 "%@ code block, %lld characters" = "%@ كتلة برمجية، %lld حرفاً";
 "%@ code block, streaming" = "%@ كتلة برمجية، جارٍ البث";
+"%@ did not start" = "لم يبدأ %@";
 "%@ failed with exit code %@." = "%@ فشل برمز الخروج %@.";
 "%@ failed with exit code %@: %@" = "%@ فشل برمز الخروج %@: %@";
 "%@ handoff from MTPLX." = "%@ تسليم من MTPLX.";
@@ -335,6 +336,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "تم اختياره لـ %@ مع ذاكرة موحدة %.0f GB.";
 "Chosen for Apple Silicon and MTPLX speed." = "تم اختياره لأجل Apple Silicon وسرعة MTPLX.";
 "Chosen for this Mac with %.0f GB unified memory." = "تم اختياره لهذا الـ Mac مع ذاكرة موحدة %.0f GB.";
+"Claude Code" = "Claude Code";
 "Clear All" = "مسح الكل";
 "Clear all cache entries?" = "هل تريد مسح جميع إدخالات التخزين المؤقت؟";
 "Clear all SessionBank entries?" = "هل تريد مسح جميع إدخالات SessionBank؟";
@@ -355,6 +357,7 @@
 "Close chat" = "إغلاق الدردشة";
 "Close chat (Esc)" = "إغلاق الدردشة (Esc)";
 "CODE" = "الكود";
+"Codex" = "Codex";
 "Collapse %@" = "طي %@";
 "Command" = "الأمر";
 "Completed requests will appear here as the daemon serves traffic." = "ستظهر الطلبات المكتملة هنا أثناء خدمة العملية الخلفية (daemon) للطلبات.";
@@ -364,7 +367,7 @@
 "Concurrency cap" = "الحد الأقصى للتزامن";
 "config.json is unavailable (HTTP %@)." = "config.json غير متاح (HTTP %@).";
 "config.json was malformed." = "كان ملف config.json مشوهاً.";
-"Connect Cursor, Codex, Claude Code, or any compatible app." = "اتصل بـ Cursor أو Codex أو Claude Code أو أي تطبيق متوافق.";
+"Connect Cursor, Cline, or any compatible app." = "اتصل بـ Cursor أو Cline أو أي تطبيق متوافق.";
 "CONNECT YOUR CLIENT TO" = "قم بتوصيل عميلك بـ";
 "Connecting to live stats…" = "جارٍ الاتصال بالإحصائيات المباشرة…";
 "Connecting…" = "جارٍ الاتصال…";
@@ -828,6 +831,7 @@
 "MTPLX can test this model on your Mac and save the fastest MTP setting. Fans may ramp for a few minutes." = "يمكن لـ MTPLX اختبار هذا النموذج على جهاز الـ Mac الخاص بك وحفظ إعداد MTP الأسرع. قد تتسارع المراوح لبضع دقائق.";
 "mtplx command ready." = "أمر mtplx جاهز.";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "لم يتم العثور على بيئة تشغيل سطر أوامر MTPLX. ثبّتها باستخدام Homebrew: %@. ثم أعد تشغيل MTPLX.";
+"MTPLX could not open Terminal for %@: %@" = "تعذر على MTPLX فتح Terminal لـ %@: %@";
 "MTPLX couldn't start: %@" = "تعذر تشغيل MTPLX: %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "تعطل MTPLX بشكل متكرر؛ توقف الاسترداد التلقائي بعد %lld محاولات.";
 "MTPLX degraded" = "MTPLX متدهور";
@@ -851,6 +855,7 @@
 "MTPLX isn't running. Hit the play button to start a model." = "MTPLX لا يعمل. اضغط على زر التشغيل لبدء نموذج.";
 "MTPLX lost contact with live metrics. Start it again." = "فقد MTPLX الاتصال بالمقاييس المباشرة. ابدأ تشغيله مرة أخرى.";
 "MTPLX lost contact with the model server. Start it again." = "فقد MTPLX الاتصال بخادم النموذج. ابدأ تشغيله مرة أخرى.";
+"MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "فتح MTPLX تطبيق Terminal، لكن %@ لم يبدأ. إذا أشار Terminal إلى أنه غير مثبت، فثبّته ثم اختره مرة أخرى.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "فتح MTPLX تطبيق Terminal، ولكن لم يتم اكتشاف عملية لوكيل Pi. ثبّت Pi، ثم اختر Pi مرة أخرى.";
 "MTPLX pair bundle detected%@. Ready to download." = "تم اكتشاف حزمة زوجية لـ MTPLX%@. جاهز للتنزيل.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "يعيد MTPLX تثبيت بيئة التشغيل المدارة بالتطبيق من ملف wheel المدمج تلقائياً.";
@@ -1502,6 +1507,8 @@
 "Use %@" = "استخدام %@";
 "Use a different model from Hugging Face" = "استخدام نموذج مختلف من Hugging Face";
 "Use a local model folder" = "استخدام مجلد نموذج محلي";
+"Use Claude Code in the terminal, powered by MTPLX." = "استخدم Claude Code في Terminal، المدعوم بواسطة MTPLX.";
+"Use Codex in the terminal, powered by MTPLX." = "استخدم Codex في Terminal، المدعوم بواسطة MTPLX.";
 "Use Folder" = "استخدام المجلد";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "استخدم Hermes Desktop، المدعوم بواسطة MTPLX — أدوات Terminal والملفات والويب والمتصفح والمراسلة.";
 "Use OpenCode Desktop, powered by MTPLX." = "استخدم OpenCode Desktop، المدعوم بواسطة MTPLX.";

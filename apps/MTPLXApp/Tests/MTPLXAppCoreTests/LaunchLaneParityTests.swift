@@ -63,6 +63,8 @@ final class LaunchLaneParityTests: XCTestCase {
         "opencode": .openCode,
         "pi": .pi,
         "hermes": .hermes,
+        "claude-code": .claudeCode,
+        "codex": .codex,
         "other": .other,
         "benchmark": .benchmark,
     ]
@@ -195,7 +197,7 @@ final class LaunchLaneParityTests: XCTestCase {
                 }
             }
         }
-        // 2 families x 7 clients x 3 switch states x 7 seats.
-        XCTAssertEqual(cells, 2 * 7 * 3 * 7)
+        // 2 families x 9 clients x 3 switch states x 7 seats.
+        XCTAssertEqual(cells, 2 * 9 * 3 * 7)
     }
 }

@@ -17,6 +17,9 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
     case pi          // Pi terminal
     case openCode    // OpenCode Desktop D3 MTP; reasoning follows MTPLXApp
     case hermes      // Hermes Agent launched in Terminal against MTPLX
+    case claudeCode  // Claude Code CLI in Terminal; MTPLX-owned --settings
+                     // file and per-launch env, the user's setup untouched
+    case codex       // Codex CLI in Terminal; provider from -c overrides
     case benchmark   // AIME 2026 native benchmark overlay. The overlay
                      // starts a benchmark-tuned daemon if none is
                      // reachable, then runs against that daemon.
@@ -31,6 +34,8 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
         case .pi: return tr("Pi")
         case .openCode: return tr("OpenCode")
         case .hermes: return tr("Hermes")
+        case .claudeCode: return tr("Claude Code")
+        case .codex: return tr("Codex")
         case .benchmark: return tr("Benchmark")
         case .other: return tr("Other")
         }
@@ -49,10 +54,14 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
             return tr("Use OpenCode Desktop, powered by MTPLX.")
         case .hermes:
             return tr("Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools.")
+        case .claudeCode:
+            return tr("Use Claude Code in the terminal, powered by MTPLX.")
+        case .codex:
+            return tr("Use Codex in the terminal, powered by MTPLX.")
         case .benchmark:
             return tr("Run AIME 2026.")
         case .other:
-            return tr("Connect Cursor, Codex, Claude Code, or any compatible app.")
+            return tr("Connect Cursor, Cline, or any compatible app.")
         }
     }
 
@@ -68,6 +77,7 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
     ///     mathematical reasoning"; the bullseye / target glyphs
     ///     visually clashed with the other launch icons.
     ///   - other → curly-braces ellipsis to suggest "custom client".
+    ///   - claudeCode → asterisk; codex → terminal prompt.
     public var systemImage: String {
         switch self {
         case .chat: return "text.bubble"
@@ -75,6 +85,8 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
         case .pi: return "pi"
         case .openCode: return "square"
         case .hermes: return "sparkles"  // fallback only; launch picker renders the real Hermes logo
+        case .claudeCode: return "asterisk"
+        case .codex: return "terminal"
         case .benchmark: return "function"
         case .other: return "ellipsis.curlybraces"
         }

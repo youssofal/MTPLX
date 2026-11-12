@@ -42,6 +42,7 @@
 "%@ chars" = "%@ caracteres";
 "%@ code block, %lld characters" = "Bloque de código %@, %lld caracteres";
 "%@ code block, streaming" = "Bloque de código %@, en transmisión";
+"%@ did not start" = "%@ no se inició";
 "%@ failed with exit code %@." = "%@ falló con el código de salida %@.";
 "%@ failed with exit code %@: %@" = "%@ falló con el código de salida %@: %@";
 "%@ handoff from MTPLX." = "Traspaso a %@ desde MTPLX.";
@@ -334,6 +335,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "Elegido para %@ con %.0f GB de memoria unificada.";
 "Chosen for Apple Silicon and MTPLX speed." = "Elegido por su velocidad en Apple Silicon y MTPLX.";
 "Chosen for this Mac with %.0f GB unified memory." = "Elegido para este Mac con %.0f GB de memoria unificada.";
+"Claude Code" = "Claude Code";
 "Clear All" = "Borrar todo";
 "Clear all cache entries?" = "¿Borrar todas las entradas de la caché?";
 "Clear all SessionBank entries?" = "¿Borrar todas las entradas de SessionBank?";
@@ -354,6 +356,7 @@
 "Close chat" = "Cerrar chat";
 "Close chat (Esc)" = "Cerrar chat (Esc)";
 "CODE" = "CÓDIGO";
+"Codex" = "Codex";
 "Collapse %@" = "Contraer %@";
 "Command" = "Comando";
 "Completed requests will appear here as the daemon serves traffic." = "Las solicitudes completadas aparecerán aquí a medida que el daemon atienda tráfico.";
@@ -363,7 +366,7 @@
 "Concurrency cap" = "Límite de concurrencia";
 "config.json is unavailable (HTTP %@)." = "config.json no está disponible (HTTP %@).";
 "config.json was malformed." = "config.json tenía un formato incorrecto.";
-"Connect Cursor, Codex, Claude Code, or any compatible app." = "Conecta Cursor, Codex, Claude Code o cualquier app compatible.";
+"Connect Cursor, Cline, or any compatible app." = "Conecta Cursor, Cline o cualquier app compatible.";
 "CONNECT YOUR CLIENT TO" = "CONECTA TU CLIENTE A";
 "Connecting to live stats…" = "Conectando a las estadísticas en vivo…";
 "Connecting…" = "Conectando…";
@@ -822,6 +825,7 @@
 "MTPLX can test this model on your Mac and save the fastest MTP setting. Fans may ramp for a few minutes." = "MTPLX puede probar este modelo en tu Mac y guardar el ajuste MTP más rápido. Los ventiladores pueden acelerar durante unos minutos.";
 "mtplx command ready." = "Comando mtplx listo.";
 "MTPLX command-line runtime was not found. Install it with Homebrew: %@. Then relaunch MTPLX." = "No se encontró el runtime de línea de comandos de MTPLX. Instálalo con Homebrew: %@. Luego vuelve a abrir MTPLX.";
+"MTPLX could not open Terminal for %@: %@" = "MTPLX no pudo abrir Terminal para %@: %@";
 "MTPLX couldn't start: %@" = "MTPLX no pudo iniciarse: %@";
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX falló repetidamente; la recuperación automática se detuvo tras %lld intentos.";
 "MTPLX degraded" = "MTPLX degradado";
@@ -845,6 +849,7 @@
 "MTPLX isn't running. Hit the play button to start a model." = "MTPLX no está en ejecución. Pulsa el botón de reproducción para iniciar un modelo.";
 "MTPLX lost contact with live metrics. Start it again." = "MTPLX perdió el contacto con las métricas en vivo. Inícialo de nuevo.";
 "MTPLX lost contact with the model server. Start it again." = "MTPLX perdió el contacto con el servidor de modelos. Inícialo de nuevo.";
+"MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX abrió Terminal, pero %@ no se inició. Si Terminal indica que no está instalado, instálalo y vuelve a elegirlo.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX abrió Terminal, pero no se detectó ningún proceso del agente Pi. Instala Pi y vuelve a elegir Pi.";
 "MTPLX pair bundle detected%@. Ready to download." = "Paquete de pareja MTPLX detectado%@. Listo para descargar.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX reinstala automáticamente su runtime gestionado por la app a partir del wheel incluido.";
@@ -1502,6 +1507,8 @@
 "Use %@" = "Usar %@";
 "Use a different model from Hugging Face" = "Usar otro modelo de Hugging Face";
 "Use a local model folder" = "Usar una carpeta local de modelo";
+"Use Claude Code in the terminal, powered by MTPLX." = "Usa Claude Code en el terminal, con tecnología de MTPLX.";
+"Use Codex in the terminal, powered by MTPLX." = "Usa Codex en el terminal, con tecnología de MTPLX.";
 "Use Folder" = "Usar carpeta";
 "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools." = "Usa Hermes Desktop, con tecnología de MTPLX: herramientas de terminal, archivos, web, navegador y mensajería.";
 "Use OpenCode Desktop, powered by MTPLX." = "Usa OpenCode Desktop, con tecnología de MTPLX.";

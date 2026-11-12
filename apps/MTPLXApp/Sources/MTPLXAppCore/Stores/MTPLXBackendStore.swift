@@ -207,6 +207,17 @@ public struct ClientHandoffNotice: Equatable, Sendable {
             isWarning: true
         )
     }
+
+    /// Claude Code and Codex: a notice only when the client did not start.
+    public static func agentCLI(result: AgentCLILaunchResult) -> ClientHandoffNotice? {
+        guard result.action == .unavailable else { return nil }
+        return ClientHandoffNotice(
+            target: result.client.target,
+            status: tr("%@ did not start", result.client.displayName),
+            detail: result.detail,
+            isWarning: true
+        )
+    }
 }
 
 @MainActor
@@ -414,6 +425,9 @@ public final class MTPLXBackendStore: ObservableObject {
     /// by a process-list scan. The PID set remains presentation-only.
     private var launchedPiHandoffLeases: [UUID: MTPLXTerminalHandoffLease] = [:]
     private var launchedHermesHandoffLeases: [UUID: MTPLXTerminalHandoffLease] = [:]
+    /// Claude Code and Codex Terminal handoffs, reaped like Pi's and Hermes's.
+    private var launchedAgentCLIHandoffLeases: [UUID: (client: AgentCLIClient, lease: MTPLXTerminalHandoffLease)] = [:]
+    private let agentCLIIntegration: AgentCLIIntegration
     private var activeClientHandoffID: UUID?
     private var streamTask: Task<Void, Never>?
     private var healthWatchTask: Task<Void, Never>?
@@ -473,6 +487,7 @@ public final class MTPLXBackendStore: ObservableObject {
         openCodeIntegration: OpenCodeIntegration = OpenCodeIntegration(),
         piIntegration: PiIntegration = PiIntegration(),
         hermesIntegration: HermesIntegration = HermesIntegration(),
+        agentCLIIntegration: AgentCLIIntegration = AgentCLIIntegration(),
         modelDownloader: ModelDownloader = ModelDownloader(),
         autoTuner: AutoTuner = AutoTuner(),
         runtimeUpdateService: MTPLXRuntimeUpdateService? = nil,
@@ -496,6 +511,7 @@ public final class MTPLXBackendStore: ObservableObject {
         self.openCodeIntegration = openCodeIntegration
         self.piIntegration = piIntegration
         self.hermesIntegration = hermesIntegration
+        self.agentCLIIntegration = agentCLIIntegration
         self.modelDownloader = modelDownloader
         self.modelUpdateChecker = modelUpdateChecker
         self.autoTuner = autoTuner
@@ -1804,6 +1820,7 @@ public final class MTPLXBackendStore: ObservableObject {
         portLoss = nil
         let piHandoffsToStop = Array(launchedPiHandoffLeases.values)
         let hermesHandoffsToStop = Array(launchedHermesHandoffLeases.values)
+        let agentCLIHandoffsToStop = Array(launchedAgentCLIHandoffLeases.values)
         modelDownloadTask?.cancel()
         modelDownloadTask = nil
         isModelDownloading = false
@@ -1817,6 +1834,7 @@ public final class MTPLXBackendStore: ObservableObject {
         launchedPiAgentPIDs.removeAll()
         launchedPiHandoffLeases.removeAll()
         launchedHermesHandoffLeases.removeAll()
+        launchedAgentCLIHandoffLeases.removeAll()
         piTerminalAgentRunning = false
         piTerminalAgentProcessIDs = []
         piTerminalLaunchCommand = nil
@@ -1861,6 +1879,7 @@ public final class MTPLXBackendStore: ObservableObject {
                     stream: .system
                 )
             }
+            await stopAgentCLIHandoffs(agentCLIHandoffsToStop, after: "")
             let additionalPIDs = startupPID.map { [$0] } ?? []
             await supervisor.stop(graceSeconds: 1.5, additionalProcessIDs: additionalPIDs)
             let localFanRestoreSucceeded = await restoreFansLocally(
@@ -3051,6 +3070,7 @@ public final class MTPLXBackendStore: ObservableObject {
         let shouldRestoreFans = shouldRestoreFansAfterTerminalExit()
         let piHandoffsToStop = Array(launchedPiHandoffLeases.values)
         let hermesHandoffsToStop = Array(launchedHermesHandoffLeases.values)
+        let agentCLIHandoffsToStop = Array(launchedAgentCLIHandoffLeases.values)
         healthWatchTask?.cancel()
         healthWatchTask = nil
         streamTask?.cancel()
@@ -3121,6 +3141,9 @@ public final class MTPLXBackendStore: ObservableObject {
             for lease in piHandoffsToStop {
                 launchedPiHandoffLeases.removeValue(forKey: lease.handoffID)
             }
+            for handoff in agentCLIHandoffsToStop {
+                launchedAgentCLIHandoffLeases.removeValue(forKey: handoff.lease.handoffID)
+            }
             let stoppedHermes = hermesHandoffsToStop.reduce(into: 0) { count, lease in
                 if hermesIntegration.cancelTerminalHandoff(lease) { count += 1 }
             }
@@ -3139,6 +3162,7 @@ public final class MTPLXBackendStore: ObservableObject {
                     stream: .system
                 )
             }
+            await stopAgentCLIHandoffs(agentCLIHandoffsToStop, after: " after daemon exit")
             await refreshLogs()
         }
     }
@@ -3169,8 +3193,35 @@ public final class MTPLXBackendStore: ObservableObject {
         launchedHermesHandoffLeases[lease.handoffID] = lease
     }
 
+    func recordLaunchedAgentCLITerminalHandoffLease(
+        _ lease: MTPLXTerminalHandoffLease,
+        client: AgentCLIClient
+    ) {
+        launchedAgentCLIHandoffLeases[lease.handoffID] = (client, lease)
+    }
+
     var terminalHandoffLeaseIDsForTesting: Set<UUID> {
-        Set(launchedPiHandoffLeases.keys).union(launchedHermesHandoffLeases.keys)
+        Set(launchedPiHandoffLeases.keys)
+            .union(launchedHermesHandoffLeases.keys)
+            .union(launchedAgentCLIHandoffLeases.keys)
+    }
+
+    /// Reaps Claude Code and Codex handoffs by their exact receipts.
+    private func stopAgentCLIHandoffs(
+        _ handoffs: [(client: AgentCLIClient, lease: MTPLXTerminalHandoffLease)],
+        after context: String
+    ) async {
+        for client in AgentCLIClient.allCases {
+            let stopped = handoffs.filter { $0.client == client }.reduce(into: 0) { count, handoff in
+                if agentCLIIntegration.cancelTerminalHandoff(handoff.lease) { count += 1 }
+            }
+            if stopped > 0 {
+                await supervisor.logs.append(
+                    "stopped \(stopped) \(client.displayName) Terminal handoff(s)\(context)",
+                    stream: .system
+                )
+            }
+        }
     }
 
     /// Package tests can exercise transport-failure policy without starting a
@@ -4499,6 +4550,16 @@ public final class MTPLXBackendStore: ObservableObject {
                 handoffID: handoffID
             ) else { return false }
         }
+        if let client = AgentCLIClient(target: target) {
+            let handoffID = UUID()
+            guard await launchAgentCLITerminalHandoff(
+                client: client,
+                configuration: configuration,
+                replaceExisting: replaceExisting,
+                isCurrent: isCurrent,
+                handoffID: handoffID
+            ) else { return false }
+        }
         guard isCurrent() else { return false }
         onDaemonReady?(target)
         return isCurrent()
@@ -4828,6 +4889,80 @@ public final class MTPLXBackendStore: ObservableObject {
             return false
         }
         return true
+    }
+
+    /// Claude Code or Codex in Terminal, on the daemon that just came up: its
+    /// address, its key, the model it serves and the window it executes.
+    private func launchAgentCLITerminalHandoff(
+        client: AgentCLIClient,
+        configuration: MTPLXAppConfiguration,
+        replaceExisting: Bool,
+        isCurrent: @escaping () -> Bool,
+        handoffID: UUID
+    ) async -> Bool {
+        guard isCurrent() else { return false }
+        let existing = launchedAgentCLIHandoffLeases.values.filter { $0.client == client }
+        if replaceExisting {
+            let stopped = existing.reduce(into: 0) { count, handoff in
+                if agentCLIIntegration.cancelTerminalHandoff(handoff.lease) { count += 1 }
+            }
+            for handoff in existing {
+                launchedAgentCLIHandoffLeases.removeValue(forKey: handoff.lease.handoffID)
+            }
+            if stopped > 0 {
+                guard isCurrent() else { return false }
+                await supervisor.logs.append(
+                    "stopped \(stopped) previous \(client.displayName) Terminal handoff(s)",
+                    stream: .system
+                )
+                guard isCurrent() else { return false }
+            }
+        } else if !existing.isEmpty {
+            return isCurrent()
+        }
+
+        guard isCurrent() else { return false }
+        await beforeClientHandoffLaunch(client.target)
+        guard isCurrent() else { return false }
+        let launch = await agentCLIIntegration.launchInTerminal(
+            client: client,
+            configuration: configuration,
+            baseURL: baseURL,
+            apiKey: activeAPIKey,
+            servedWindow: health?.executionWindow,
+            isCurrent: isCurrent
+        )
+        guard isCurrent() else {
+            reapStaleAgentCLIHandoff(launch, handoffID: handoffID)
+            return false
+        }
+        if let lease = launch.terminalHandoffLease {
+            recordLaunchedAgentCLITerminalHandoffLease(lease, client: client)
+        }
+        if let notice = ClientHandoffNotice.agentCLI(result: launch) {
+            clientHandoffNotice = notice
+            activeClientHandoffID = handoffID
+        }
+        await supervisor.logs.append(
+            "\(client.displayName) handoff \(launch.action.rawValue): \(launch.detail); command: \(launch.command)",
+            stream: .system
+        )
+        guard isCurrent() else {
+            reapStaleAgentCLIHandoff(launch, handoffID: handoffID)
+            return false
+        }
+        return true
+    }
+
+    private func reapStaleAgentCLIHandoff(
+        _ launch: AgentCLILaunchResult,
+        handoffID: UUID
+    ) {
+        if let lease = launch.terminalHandoffLease {
+            _ = agentCLIIntegration.cancelTerminalHandoff(lease)
+            launchedAgentCLIHandoffLeases.removeValue(forKey: lease.handoffID)
+        }
+        clearClientHandoffNotice(for: handoffID)
     }
 
     private func clearClientHandoffNotice(for handoffID: UUID) {
