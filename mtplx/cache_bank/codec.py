@@ -1016,6 +1016,21 @@ def _decode_tensor_blocks(
         shape = (*shape[:axis], size, *shape[axis + 1 :])
     if shape:
         arr = arr.reshape(shape)
+    if len(chunks) > 1:
+        # The tensor is built here, and what it was read into goes before the
+        # next one is read. The blocks (or the one buffer they are views of)
+        # are the tensor's bytes once; the concatenate writes them a second
+        # time. Left lazy, every tensor's blocks waited for one evaluation at
+        # the end of the decode, which allocated every concatenate while the
+        # blocks it read were still held: the decode peaked at twice the
+        # state it restores (window n4l2, 2026-11-12: a 247,546-token
+        # follow-up's restore grew 16.1 GB for an 8.66 GB entry and stopped
+        # 3.2 GB past the engine's limit). A buffer the GPU read is let go
+        # when its command buffer completes, which ``eval`` does not wait
+        # for (``one_copy._resize_layer``).
+        mx.eval(arr)
+        del chunks
+        mx.synchronize()
     return arr
 
 

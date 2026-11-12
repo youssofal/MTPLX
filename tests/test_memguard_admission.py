@@ -1177,7 +1177,7 @@ class TestPerChunkSupplyCheck:
     _AT_ABORT = 97_416_433_015
     _LEASE_PRICE = 400_000_000
 
-    def _priced_guard(self, monkeypatch, *, priced, active, bank=_BANK):
+    def _priced_guard(self, monkeypatch, *, priced, active, bank=_BANK, lease=0):
         box = {"active": int(active)}
         readings = iter(
             [self._reading(available_gib=20.7, free_gib=8.7, compressor_gib=4.1, at_s=0.0)]
@@ -1205,7 +1205,11 @@ class TestPerChunkSupplyCheck:
             allow_swap=False,
             metal_memory_caps={"memory_limit_bytes": self._LIMIT},
             sessions=SimpleNamespace(
-                bank=SimpleNamespace(total_nbytes=int(bank), queued_persistence_bytes=0)
+                bank=SimpleNamespace(
+                    total_nbytes=int(bank),
+                    lease_nbytes=int(lease),
+                    queued_persistence_bytes=0,
+                )
             ),
         )
         events: list = []
@@ -1278,6 +1282,43 @@ class TestPerChunkSupplyCheck:
         guard.state.sessions.bank.total_nbytes = 0
         assert guard() is False
         assert guard.trajectory()["request_grew_max"]["grew_bytes"] == 0
+
+    def test_taking_the_conversations_lease_is_not_growth(self, monkeypatch):
+        # Window n4l2 (2026-11-12), Bare Speed follow-up at 247,590 tokens:
+        # the lease held 8.41 GB of live cache in the bank's account, the
+        # restore took it, MLX's active memory went from 83.71 to 83.82 GB,
+        # and the receipt read 8.52 GB of growth against a 1.30 GB price.
+        lease, before, after, priced = (
+            8_413_941_968, 83_712_516_774, 83_822_682_792, 1_304_672_384,
+        )
+        guard, box = self._priced_guard(
+            monkeypatch, priced=priced, active=before, bank=lease, lease=lease
+        )
+        assert guard() is False
+        box["active"] = after
+        guard.state.sessions.bank.total_nbytes = 0
+        guard.state.sessions.bank.lease_nbytes = 0
+        guard.note_prefill_progress({"phase": "completed", "tokens_total": 247_590})
+        assert guard() is False
+        trajectory = guard.trajectory()
+        assert trajectory["request_grew_max"]["grew_bytes"] == after - before
+        assert trajectory["grew_past_price"] is None
+        assert guard.events == []
+
+    def test_a_copy_beside_a_lease_the_bank_keeps_is_growth(self, monkeypatch):
+        # n4l1's shape with the bank's entry read as the lease it was: the
+        # restore copied it and the bank kept it, so the copy is the growth.
+        guard, box = self._priced_guard(
+            monkeypatch, priced=self._LEASE_PRICE, active=self._BEFORE, lease=self._BANK
+        )
+        assert guard() is False
+        box["active"] = self._AT_ABORT
+        guard.note_prefill_progress({"phase": "completed", "tokens_total": 194_089})
+        assert guard() is True
+        assert guard.tripped["request_grew_bytes"] == self._AT_ABORT - self._BEFORE
+        assert guard.trajectory()["grew_past_price"]["over_bytes"] == (
+            self._AT_ABORT - self._BEFORE - self._LEASE_PRICE
+        )
 
 
 def test_a_refusal_queued_for_the_stream_holds_no_prefill_frames():

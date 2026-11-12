@@ -648,6 +648,15 @@ def _one_copy_cache(cache: list[Any] | None) -> bool:
     return one_copy_enabled() and bool(qsa_entries(cache))
 
 
+def _decoded_for_one_request(entry: Any) -> bool:
+    """Whether ``entry`` is a snapshot the SSD tier decoded for one lookup and
+    the bank never held (``_cold_near_prefix_candidate``): its arrays are
+    referenced by nothing else, so a restore may take them instead of
+    copying them. The caller checks the bank does not hold it."""
+
+    return bool(getattr(entry, "decoded_for_request", False))
+
+
 def _cache_kv_offset(cache: list[Any] | None) -> int | None:
     """Tokens the attention layers of a stock cache hold, or None."""
 
@@ -2397,6 +2406,9 @@ class SessionBank:
         setattr(entry, "ssd_cache_hit", True)
         setattr(entry, "ssd_cached_tokens", matched)
         setattr(entry, "ssd_restore_s", float(getattr(record, "restore_s", 0.0) or 0.0))
+        # Decoded for this lookup alone and never put in the bank: its restore
+        # takes the arrays rather than copying them (restore_entry_prefix_cache).
+        setattr(entry, "decoded_for_request", True)
         return entry, matched
 
     def _record_oversized_skip(
@@ -2970,12 +2982,24 @@ class SessionBank:
             _factory_started = time.perf_counter()
             cache = cache_factory() if cache_factory is not None else runtime.make_cache()
             _install_started = time.perf_counter()
+            # A candidate the SSD tier decoded for this request alone hands its
+            # arrays to the request's cache: nothing else holds them, so a copy
+            # would only sit beside them until the entry went (window n4l2,
+            # 2026-11-12: a 247,546-token follow-up restored from SSD held the
+            # decoded 8.66 GB and a copy of it, and stopped past the engine's
+            # limit). The entry lets go of them here, so the cache's first
+            # write may take the buffers in place.
+            private = _decoded_for_one_request(entry) and (
+                self._entries.get(entry.token_ids) is not entry
+            )
             restore_cache(
                 cache,
                 entry.cache_snapshot,
                 restore_meta_state=cache_factory is None,
-                clone_states=not entry.lazy_kv,
+                clone_states=not (entry.lazy_kv or private),
             )
+            if private:
+                entry.cache_snapshot = None
             _trim_started = time.perf_counter()
             if not trim_to_target(cache):
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
@@ -3037,7 +3061,14 @@ class SessionBank:
                 if mtp_cache_factory is not None
                 else runtime.make_mtp_cache()
             )
-            restore_cache(mtp_history_cache, entry.mtp_history_snapshot)
+            private = _decoded_for_one_request(entry) and (
+                self._entries.get(entry.token_ids) is not entry
+            )
+            restore_cache(
+                mtp_history_cache, entry.mtp_history_snapshot, clone_states=not private
+            )
+            if private:
+                entry.mtp_history_snapshot = None
             if not _trim_cache_ref_by_tokens(
                 mtp_history_cache,
                 mtp_history_trim_tokens,
@@ -3729,10 +3760,25 @@ class SessionBank:
         # 16 to 48 s with the default layout, 5 to 8 s with the request's). As in the RAM
         # restore, the stored meta state is not imposed on the request's cache.
         cache = cache_factory() if cache_factory is not None else runtime.make_cache()
+        # The one-copy store (mtplx/one_copy.py) keeps a conversation once: the
+        # request's cache takes the decoded arrays, and the bank does not keep
+        # them beside it, since the prefill publishes the prompt as a lease on
+        # that same cache. Kept, the decoded entry and the request's copy were
+        # the conversation twice for the whole turn: at 247K, 8.66 GB of entry
+        # beside 8.2 GB of request, past the engine's limit on a 128 GB Mac
+        # (window n4l2, 2026-11-12, the same shape in the near-prefix lane).
+        # A turn with nothing past the stored prefix inherits the entry's
+        # recurrent boundaries from the banked entry at its final commit, so
+        # there they are read now and reach the commit through the prompt
+        # state; a turn that prefills a suffix commits its own boundaries,
+        # beside which a banked entry's loader was never merged. Other caches
+        # keep the banked entry and a copy, as before.
+        one_copy = _one_copy_cache(cache)
         restore_cache(
             cache,
             entry.cache_snapshot,
             restore_meta_state=cache_factory is None,
+            clone_states=not one_copy,
         )
         # Read back from disk, the entry's floor is its restored caches'.
         entry.restore_floor_tokens = _cache_restore_floor(cache)
@@ -3744,14 +3790,25 @@ class SessionBank:
                 if mtp_cache_factory is not None
                 else runtime.make_mtp_cache()
             )
-            restore_cache(mtp_history_cache, entry.mtp_history_snapshot)
+            restore_cache(
+                mtp_history_cache, entry.mtp_history_snapshot, clone_states=not one_copy
+            )
         entry.hits += 1
         entry.last_access_s = time.time()
-        self._entries[entry.token_ids] = entry
-        # The session is being served from disk into a fresh cache: any
-        # lease it still holds pins a cache this turn is not using (#456).
-        self._release_stale_session_leases(entry)
-        self._evict_if_needed(protected_tokens=entry.token_ids)
+        if one_copy:
+            if len(as_token_tuple(token_ids)) <= entry.prefix_len:
+                entry._ensure_boundaries_loaded()
+            entry.cache_snapshot = None
+            entry.mtp_history_snapshot = None
+            # As at an insertion: a lease the session still holds pins a
+            # cache this turn is not using (#456).
+            self._release_stale_session_leases(entry)
+        else:
+            self._entries[entry.token_ids] = entry
+            # The session is being served from disk into a fresh cache: any
+            # lease it still holds pins a cache this turn is not using (#456).
+            self._release_stale_session_leases(entry)
+            self._evict_if_needed(protected_tokens=entry.token_ids)
         self.last_restore_source = "ssd"
         self.last_ssd_restore_s = float(getattr(record, "restore_s", 0.0) or 0.0)
         self.last_miss_reason = None

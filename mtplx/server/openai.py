@@ -21458,14 +21458,27 @@ class _PrefillSystemGuard:
                 self.base_held = self._request_held(stats)
 
     def _request_held(self, stats: Mapping[str, Any]) -> int:
-        """MLX's active memory less what the bank and its queued jobs hold:
-        a bank trim during the forward must not read as the forward undone."""
+        """MLX's active memory less what the bank's durable entries and its
+        queued jobs hold: a bank trim during the forward must not read as the
+        forward undone.
+
+        A lease's bytes stay in: they are the live cache it pins, and the
+        request that takes the lease holds the same buffers, so taking it is
+        no growth (n4l2, 2026-11-12, Bare Speed follow-up at 247,590 tokens:
+        the lease moved 8.41 GB from the bank's account to the request's
+        while MLX's active memory grew 0.11 GB, and the growth receipt read
+        8.52 GB against a 1.30 GB price). Another conversation's lease let go
+        during the prefill lowers this figure: the one-forward witness below
+        then fires later, never earlier, and the growth receipt can under-say
+        by that lease, never over-say."""
 
         bank = getattr(getattr(self.state, "sessions", None), "bank", None)
         held = 0
         if bank is not None:
-            held = int(getattr(bank, "total_nbytes", 0) or 0) + int(
-                getattr(bank, "queued_persistence_bytes", 0) or 0
+            held = (
+                int(getattr(bank, "total_nbytes", 0) or 0)
+                - int(getattr(bank, "lease_nbytes", 0) or 0)
+                + int(getattr(bank, "queued_persistence_bytes", 0) or 0)
             )
         return int(stats.get("active_memory_bytes") or 0) - held
 
