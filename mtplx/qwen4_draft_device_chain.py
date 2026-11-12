@@ -103,6 +103,122 @@ def pipeline_enabled(env: Any | None = None) -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+_DEPTH_GATE_ENV_VAR = "MTPLX_QWEN4_DRAFT_DEPTH_GATE"
+# The largest probability of the first draft's distribution, by band: what a
+# row of the gate's table is keyed by (``DepthGateTable``).
+_DEPTH_GATE_BANDS = (0.25, 0.5, 0.75, 0.9, 0.97)
+
+
+def depth_gate(env: Any | None = None) -> float | None:
+    """A round's own choice of draft depth: its threshold, or None (off, the default).
+
+    At draft depth 3 every round drafts three tokens and verifies four rows,
+    and the third draft is accepted in about a quarter of the rounds (0.26 on
+    the 2026-11-11 Flash-Next rows): most rounds pay a draft step and a verify
+    row for a token they do not get. With a threshold the pipelined chain
+    hands the GPU its first two drafts as before and every later draft only
+    while the draft head has been sure enough so far: draft ``k + 2`` is
+    issued when the product of the largest probabilities of the distributions
+    of drafts ``1..k`` is at least the threshold. The host reads draft ``k``
+    while the GPU runs draft ``k + 1``, so the choice costs no wait. A round
+    that stops early verifies fewer rows (``graphbank.replay_fixed_m4_narrow``).
+
+    On the real pack's trace of 11 November (859 rounds) all three drafts
+    were accepted in 0.37 of the rounds whose first distribution was a point
+    (0.97 and up) and in 0.18 to 0.22 of the others, against a break-even of
+    0.31 for the third draft's step and row: the threshold that pays is 0.99.
+
+    Exact in distribution, not per seed (class B). The choice reads the shape
+    of distributions, never a sampled token's own probability, and the choice
+    to attempt position ``j`` reads only what was known before draft ``j``'s
+    token was drawn. So given what was committed before it every position is
+    still produced by the unchanged accept test of a draft from its own
+    distribution, or by a sample of the target row. (Dropping a draft because
+    of ITS OWN probability would not be: the drafts that stay are then no
+    longer draws from the distribution the accept test divides by.) The
+    uniforms a round draws are the same; fewer of them are used, so the
+    tokens of a seed differ from the ungated run's.
+
+    ``observe`` runs the gate with a threshold of 0 (every draft is issued)
+    and fills the table (``DepthGateTable``) a threshold is chosen from. Off
+    until a row shows the gain: unset, empty, ``0`` or ``off``.
+    """
+
+    source = os.environ if env is None else env
+    raw = str(source.get(_DEPTH_GATE_ENV_VAR, "")).strip().lower()
+    if raw in {"", "0", "off", "false", "no"}:
+        return None
+    if raw == "observe":
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if 0.0 < value <= 1.0 else None
+
+
+def top_probability(distribution: SparseDistribution) -> float:
+    """The largest probability of ``distribution``: how sure the draft head
+    was, whatever token is then drawn from it."""
+
+    return float(np.max(distribution.probs)) / float(np.sum(distribution.probs))
+
+
+class DepthGateTable:
+    """What the gate saw in a request: rounds by the band of the largest
+    probability of their first draft's distribution, the drafts each band
+    issued and how many of its rounds had at least one, two, three drafts
+    accepted. With ``observe``
+    every round issues its full depth, and the table says what a threshold
+    would have kept and lost."""
+
+    def __init__(self, threshold: float, depth: int) -> None:
+        self.threshold = float(threshold)
+        self.depth = int(depth)
+        self.rounds = 0
+        self.stopped = 0
+        self.bands: dict[str, dict[str, Any]] = {}
+        self._band: dict[str, Any] | None = None
+
+    @staticmethod
+    def _label(probability: float) -> str:
+        for edge in _DEPTH_GATE_BANDS:
+            if probability < edge:
+                return f"<{edge}"
+        return f">={_DEPTH_GATE_BANDS[-1]}"
+
+    def note_round(self, first_top_probability: float, issued: int, stopped: bool) -> None:
+        band = self.bands.setdefault(
+            self._label(float(first_top_probability)),
+            {"rounds": 0, "issued": 0, "accepted_at_least": [0] * self.depth},
+        )
+        band["rounds"] += 1
+        band["issued"] += int(issued)
+        self.rounds += 1
+        self.stopped += int(bool(stopped))
+        self._band = band
+
+    def note_accepted(self, accepted: int) -> None:
+        """The accepted drafts of the round last noted (once per round)."""
+
+        band, self._band = self._band, None
+        if band is None:
+            return
+        for index in range(min(int(accepted), self.depth)):
+            band["accepted_at_least"][index] += 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "threshold": self.threshold,
+            "rounds": self.rounds,
+            "stopped_early": self.stopped,
+            "by_first_distribution_top_probability": {
+                label: {**band, "accepted_at_least": list(band["accepted_at_least"])}
+                for label, band in sorted(self.bands.items())
+            },
+        }
+
+
 @dataclass(frozen=True)
 class SampledChainPlan:
     """Request-bound view of the FR-Spec head's compact draft row."""
