@@ -25510,18 +25510,25 @@ def _session_keep_live_refs_for_request(
     if _anonymous_coding_agent_tool_request(tool_names):
         return True
     if one_copy and session_id:
-        # A one-copy runtime keeps the conversation in buffers sized to the
-        # conversation, so its live cache IS the snapshot a copying store
-        # would take: a lease holds no byte the snapshot would not, and the
-        # follow-up adopts it instead of copying it back. The snapshot cost
-        # a client that names no session a second copy of its state at every
-        # follow-up (4.24 GB restored by copy at 131K tokens, window n4a1),
-        # and above the per-session budget nothing at all: the answer's state
-        # was dropped and the whole 194K conversation re-read in the
-        # background for 136 s, after which the follow-up was refused for
-        # memory (window n4a2, 12 Nov). The prompt of the same request was
-        # already banked as a lease (prompt_lease_fields); the answer now is
-        # too. Leases count against the bank's byte budget like snapshots.
+        # The reason below is a paged cache's: its live containers reserve
+        # the request's capacity. A one-copy runtime sizes the conversation's
+        # buffers to the conversation plus the answer's first reserve (at
+        # most 1,024 rows, whatever max_tokens says), rounded to the bank's
+        # capacity class (graphbank.FixedM4CapacityPlan), so a lease pins
+        # that and never max_tokens, and the bank counts it at its buffers'
+        # real size (held_nbytes). That is up to a quarter more than a
+        # compact snapshot holds at rest (tiny pack, 40 one-off prompts at
+        # max_tokens 65,536: tests/engine/test_sessionless_lease_tiny.py),
+        # where the snapshot cost a client that names no session a second
+        # copy of its state at every answer and follow-up (4.24 GB restored
+        # by copy at 131K tokens, window n4a1), and above the per-session
+        # budget nothing at all: the answer's state was dropped and the
+        # whole 194K conversation re-read in the background for 136 s, after
+        # which the follow-up was refused for memory (window n4a2, 12 Nov).
+        # The follow-up that resolves to this session adopts the lease;
+        # another session sharing the prefix is served a copy
+        # (session_bank._lease_owned_by). The prompt of the same request was
+        # already banked as a lease (prompt_lease_fields).
         return True
     # Anonymous auto sessions are useful as cloneable prefix snapshots, but
     # retaining their live paged-KV containers preserves the full request
