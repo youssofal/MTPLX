@@ -56,22 +56,32 @@ _DECLINED: dict[str, dict[str, int]] = {}
 _ANNOUNCED: set[str] = set()
 #: The class A cuts that are on with the switch unset.  Every other cut is
 #: served only when the switch names it.
+#: ``hc_down_split``, ``hc_read_widths``, ``qsa_block_topk``,
+#: ``qsa_rows_attend`` and ``qsa_select_widths`` joined on 12 Nov 2026: the
+#: same text as the tree without them on Flash-Next Optimized Speed at fixed
+#: seeds (a cold 130K prompt, its follow-up turn, six turns of file rewrites
+#: at 16K to 24K with a screenshot), each one seen in the recorded programs.
 DEFAULT_ON = frozenset(
     {
         "decode_widths",
         "gdn_commit",
         "gdn_qkv_view",
         "gdn_rows",
+        "hc_down_split",
         "hc_mixer_row",
+        "hc_read_widths",
         "hc_v3_pending",
         "moe_draft_row",
         "moe_one_row",
         "moe_shared",
+        "qsa_block_topk",
         "qsa_epilogue",
         "qsa_epilogue_row",
         "qsa_idx_f32",
         "qsa_pooled_inplace",
         "qsa_q_heads",
+        "qsa_rows_attend",
+        "qsa_select_widths",
     }
 )
 
@@ -200,6 +210,7 @@ HOMES = (
     "mtplx.kernels.hyper_connection_v3",
     "mtplx.kernels.qsa_verify_select",
     "mtplx.kernels.topk_select",
+    "mtplx.kernels.qsa_draft_rows",
 )
 
 

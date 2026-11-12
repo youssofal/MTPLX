@@ -3162,6 +3162,16 @@ _QSA_HISTORY_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "qwen4_exp_qsa_history_only", default=False
 )
 
+# Launch cut ``qsa_draft_rows`` (mtplx/kernels/qsa_draft_rows.py): armed by
+# ``Attention._indexer_select`` around the indexer for a one-row step the cut
+# can serve. The eager selector then returns its selection (the sorted blocks
+# and the tail's start) instead of the boolean mask over every row it would
+# build from it, and the attention runs over exactly the rows that mask lets
+# through.
+_QSA_DRAFT_ROWS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "qwen4_exp_qsa_draft_rows", default=False
+)
+
 
 def _mtp_history_cache_only_enabled() -> bool:
     """``MTPLX_QWEN4_MTP_HISTORY_CACHE_ONLY=0`` restores the full layer pass."""
@@ -4216,6 +4226,22 @@ class QSAIndexer(nn.Module):
             _qsa_prefill_count("eager_selector")
             return ("flash_prefill", block_ids, block_valid)
 
+        if (
+            S == 1
+            and not fixed_capacity
+            and _QSA_DRAFT_ROWS.get()
+            and not _qsa_flash_enabled()
+            and not _qsa_gather_decode_enabled()
+        ):
+            # Launch cut qsa_draft_rows, asked for by the caller: the same
+            # selection, handed over as blocks instead of a mask. One row's
+            # complete blocks are all valid here (the selection runs past the
+            # budget only), so the visible rows are the chosen blocks' rows and
+            # the open tail: what the mask below would hold.
+            blk_ids = mx.sort(top_idx[0].astype(mx.int32))
+            tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+            return ("draft_rows", blk_ids, tail_start)
+
         selected = mx.zeros((S, nb_total), dtype=mx.bool_)
         selected = mx.put_along_axis(
             selected, top_idx.astype(mx.int64), mx.array(True), axis=-1
@@ -5116,6 +5142,14 @@ class QSAIndexer(nn.Module):
         return self._call_prefill(hidden, pos_start, cache, qk_rows)
 
 
+def _qsa_draft_rows_wanted(attention: "Attention", x: mx.array, total: int) -> bool:
+    from mtplx.kernels import qsa_draft_rows
+
+    return qsa_draft_rows.wanted(
+        attention.n_heads, attention.n_kv_heads, attention.head_dim, x.dtype, total
+    )
+
+
 def _qsa_rows_gather_attention(
     q: mx.array,
     k: mx.array,
@@ -5342,6 +5376,18 @@ class Attention(nn.Module):
             else None
         )
 
+    def _indexer_select(self, x, pos_start, cache, qk_rows, draft_rows: bool):
+        """The indexer's answer for this forward; its selection itself when
+        ``draft_rows`` (launch cut qsa_draft_rows)."""
+
+        if not draft_rows:
+            return self.indexer(x, pos_start, cache, qk_rows=qk_rows)
+        token = _QSA_DRAFT_ROWS.set(True)
+        try:
+            return self.indexer(x, pos_start, cache, qk_rows=qk_rows)
+        finally:
+            _QSA_DRAFT_ROWS.reset(token)
+
     def _verify_glue_rope(self, rows: int) -> bool:
         """True when ``MTPLX_QWEN4_VERIFY_GLUE``'s ``qsa_rope`` serves this call.
 
@@ -5371,6 +5417,14 @@ class Attention(nn.Module):
         fixed = bool(getattr(cache, "fixed_capacity", False))
         rope_start = cache.rope_offset if fixed else pos_start
         vrope = None if fixed else vision_rope_state()
+        # Launch cut qsa_draft_rows: a one-row step past 32K rows asks the
+        # indexer for its selection instead of a mask.
+        draft_rows = (
+            S == 1
+            and not fixed
+            and self.indexer is not None
+            and _qsa_draft_rows_wanted(self, x, pos_start + 1)
+        )
 
         fused = getattr(self, "qkv_fused", None)
         if fused is not None:
@@ -5385,14 +5439,14 @@ class Attention(nn.Module):
                 q, k, v = outs
                 idx_rows = None
             sel_mask = (
-                self.indexer(x, pos_start, cache, qk_rows=idx_rows)
+                self._indexer_select(x, pos_start, cache, idx_rows, draft_rows)
                 if self.indexer is not None
                 else None
             )
         else:
             sel_mask = None
             if self.indexer is not None:
-                sel_mask = self.indexer(x, pos_start, cache)
+                sel_mask = self._indexer_select(x, pos_start, cache, None, draft_rows)
             q = self.q_proj(x)
             k = self.k_proj(x)
             v = self.v_proj(x)
@@ -5489,6 +5543,23 @@ class Attention(nn.Module):
             # Diagnostic rollback only. The reference model applies QSA to
             # images too; dropping selection changed its attention function.
             sel_mask = None
+
+        if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "draft_rows":
+            # Launch cut qsa_draft_rows: the stock call's two passes over the
+            # visible rows only, read in the cache's own buffers.
+            from mtplx.kernels import launch_cuts, qsa_draft_rows
+
+            _, blk_ids, tail_start = sel_mask
+            keys, values = cache.kv.keys, cache.kv.values
+            if qsa_draft_rows.serves(q, keys, values, int(T)):
+                launch_cuts.engaged(qsa_draft_rows.CUT)
+                out = qsa_draft_rows.attention(
+                    q, keys, values, blk_ids, tail_start, int(T), self.scale,
+                    ratio=self.indexer.ratio,
+                )
+                return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+            launch_cuts.declined(qsa_draft_rows.CUT, "layout")
+            sel_mask = qsa_draft_rows.dense_mask(blk_ids, tail_start, int(T), self.indexer.ratio)
 
         if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "flash":
             # Block-sparse flash attention over the indexer's exact visible

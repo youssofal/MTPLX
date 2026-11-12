@@ -83,13 +83,15 @@ _SOURCE = r"""
     const size_t VS = (size_t)vrow_strides[0];
     const size_t AS = (size_t)arow_strides[0];
     const size_t BS = (size_t)brow_strides[0];
+    const size_t SS = (size_t)state_strides[0];        // the flat states' steps: 1 for every
+    const size_t DS = (size_t)dstate_strides[0];       // state a layer writes (see replay_step)
 
     threadgroup float decay[KEEP];
     threadgroup float beta[KEEP];
 
     // ---- the conv window after the kept rows: stream(t) is window row t
     //      for t < 3, else kept row t - 3 ----
-    #define GDN_STREAM(t, g) ((t) < 3 ? state[(t) * C + (g)] : xnew[(size_t)((t) - 3) * XS + (g)])
+    #define GDN_STREAM(t, g) ((t) < 3 ? state[(size_t)((t) * C + (g)) * SS] : xnew[(size_t)((t) - 3) * XS + (g)])
     for (uint i = tid; i < 3u * (uint)HD; i += (uint)THREADS) {
         uint g;
         if (i < (uint)HD) {
@@ -126,8 +128,9 @@ _SOURCE = r"""
     for (uint dv = sg; dv < (uint)HD; dv += (uint)NSG) {
         const size_t srow = ((size_t)hv * HD + dv) * HD + 4u * lane;
         float st[4];
+        const auto drow = dstate + srow * DS;          // this lane's four columns, DS apart
         for (int i = 0; i < 4; ++i) {
-            st[i] = static_cast<float>(dstate[srow + i]);
+            st[i] = static_cast<float>(drow[(size_t)i * DS]);
         }
         for (int t = 0; t < KEEP; ++t) {
             const float g_t = decay[t];
@@ -191,6 +194,10 @@ def replay_step(
     dtype = qkv_rows.dtype
     if threads is None:
         threads = _rows.serving_threads()
+    # The states as their flat reshape, read at the step MLX hands the kernel,
+    # never through ``mx.contiguous`` (it copies a state whose recycled buffer
+    # is 16 KB larger than the state, round to round differently: see
+    # gdn_rows_fused.rows_step).
     return _kernel(int(threads))(
         inputs=[
             qkv_rows,
@@ -198,10 +205,10 @@ def replay_step(
             v_rows,
             a_rows,
             b_rows,
-            mx.contiguous(conv_state.reshape(-1)),
+            conv_state.reshape(-1),
             A_log,
             dt_bias,
-            mx.contiguous(delta_state.reshape(-1)),
+            delta_state.reshape(-1),
             _rows.beta_table(dtype),
         ],
         template=[("T", dtype), ("StT", delta_state.dtype), ("KEEP", int(keep))],

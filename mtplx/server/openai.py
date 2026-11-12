@@ -3287,6 +3287,33 @@ def _arm_gpu_keepalive(state: "ServerState") -> dict[str, Any]:
     return receipt
 
 
+def _wire_cold_tier_to_scheduler(cold_tier: Any, scheduler: Any) -> None:
+    """Connect the SSD cold tier to the model-owner scheduler.
+
+    Foreground yield (2026-08-07): the tier's encode runs on the owner
+    thread and its writer thread moves GBs through unified memory; both
+    stand down while a request is queued or running (the encode aborts
+    between tensor evals and re-dispatches, the writer pauses between entry
+    writes). Without it the SSD write of each fresh postcommit entry
+    overlapped the next turn: -30% decode and 0.66-0.75 s of unattributed
+    prompt-state wall (gate254-c4s).
+
+    Residency (12 Nov): the spill and the restore run on the owner thread
+    for seconds with no command buffer of their own, and the keepalive
+    beats only between items, so between their units they beat it
+    (``ModelWorkScheduler.beat_within_item``); otherwise the process lost
+    its Metal residency in the middle of a long answer's spill, at Stop's
+    flush too, and the next request paid to bring the weights back.
+    """
+
+    if cold_tier is None:
+        return
+    if hasattr(scheduler, "foreground_busy"):
+        cold_tier.foreground_busy = scheduler.foreground_busy
+    if hasattr(scheduler, "beat_within_item"):
+        cold_tier.owner_beat = scheduler.beat_within_item
+
+
 def _gpu_keepalive_health(state: "ServerState") -> dict[str, Any]:
     payload = dict(getattr(state, "gpu_keepalive", None) or {"enabled": False})
     scheduler = getattr(state, "model_scheduler", None)
@@ -4250,19 +4277,9 @@ class ServerState:
                 _bank.cold_enqueue_dispatch = lambda job: (
                     _scheduler.submit_idle_postcommit(job, batch_key="ssd.cold_enqueue")
                 )
-        # Foreground-yield wiring (2026-08-07): the cold tier's encode runs
-        # on the model-owner thread and its writer thread moves GBs through
-        # unified memory — both must stand down while a request is queued or
-        # running (encode aborts between tensor evals and re-dispatches;
-        # writer pauses between entry writes). Without this the SSD write of
-        # each fresh postcommit entry overlapped the next turn: -30% decode
-        # + 0.66-0.75 s unattributed prompt-state wall (gate254-c4s).
-        if self.session_bank_cold_tier is not None and hasattr(
-            self.model_scheduler, "foreground_busy"
-        ):
-            self.session_bank_cold_tier.foreground_busy = (
-                self.model_scheduler.foreground_busy
-            )
+        _wire_cold_tier_to_scheduler(
+            self.session_bank_cold_tier, self.model_scheduler
+        )
         self.last_metrics: list[dict[str, Any]] = []
         # Per-request flight recorder (second-by-second telemetry + live
         # in-flight endpoint). Inert when resolved off; hot paths only touch
@@ -21140,6 +21157,13 @@ def _http_exception_detail_payload(exc: HTTPException) -> dict[str, Any] | None:
 # Seconds between two per-chunk reads of the Mac's memory during a prefill.
 _PREFILL_SYSTEM_CHECK_INTERVAL_S = 0.2
 
+# How far a prefill may grow past its admission's price before the guard
+# says so (``prefill_grew_past_price``). The bill leaves out a little on
+# purpose or by measurement (Flash-Next's eight restore anchors, 0.93 GB;
+# MLX's transients, 0.65 GB at 194K in n4l1); a second copy of a long
+# conversation is several GB (6.5 GB at 194K, 4.67 GB at 131K).
+_PREFILL_GROWTH_OVER_PRICE_BYTES = 2 * 1024**3
+
 
 def _generation_call_site(max_depth: int = 12) -> str | None:
     """``function:line`` of the generation frame that asked the per-chunk
@@ -21245,9 +21269,18 @@ class _PrefillSystemGuard:
         forward_rows_bytes: int | None = None,
         restore_bytes: int = 0,
         own_session_shed: Callable[[str], Mapping[str, Any] | None] | None = None,
+        priced_growth_bytes: int | None = None,
     ) -> None:
         self.state = state
         self.chunk_reserve_bytes = max(0, int(chunk_reserve_bytes))
+        # The admission's price for this request (its growth), and the most
+        # the request has grown past what it held when the check was made.
+        self.priced_growth_bytes = (
+            None if priced_growth_bytes is None else max(0, int(priced_growth_bytes))
+        )
+        self.grew_max: dict[str, Any] | None = None
+        self._grew_now: int | None = None
+        self.grew_past_price: dict[str, Any] | None = None
         self.tokens_done: int | None = None
         # The closest the engine came to its line (scalars only).
         self.engine_margin_min: dict[str, Any] | None = None
@@ -21285,8 +21318,10 @@ class _PrefillSystemGuard:
         limit = caps.get("memory_limit_bytes") if isinstance(caps, dict) else None
         self.limit = int(limit) if isinstance(limit, int) and limit > 0 else 0
         self.allow_swap = bool(getattr(state, "allow_swap", False))
+        # What the request holds before its restore and prefill: the base of
+        # the one-forward witness below and of the growth against the price.
         self.base_held: int | None = None
-        if self.forward_rows_bytes and not self.allow_swap:
+        if not self.allow_swap:
             stats = _mlx_memory_stats_live()
             if _allocator_reading_failure(stats) is None:
                 self.base_held = self._request_held(stats)
@@ -21382,6 +21417,10 @@ class _PrefillSystemGuard:
             ),
             "checks": int(self.checks),
             "shed_before_abort": dict(self.shed) if self.shed is not None else None,
+            # What this request grew by since the check was made, against its
+            # price: a copy the admission did not expect reads as the gap.
+            "request_grew_bytes": self._grew_now,
+            "priced_growth_bytes": self.priced_growth_bytes,
         }
         return True
 
@@ -21401,13 +21440,11 @@ class _PrefillSystemGuard:
         )
         active = 0 if failure is not None else int(stats.get("active_memory_bytes") or 0)
         pool = 0 if failure is not None else int(stats.get("cache_memory_bytes") or 0)
-        if (
-            self.prefill_done_by is None
-            and self.forward_rows_bytes
-            and self.base_held is not None
-            and failure is None
-        ):
+        grown = None
+        if failure is None and self.base_held is not None:
             grown = self._request_held(stats) - self.base_held
+            self._note_growth(grown)
+        if self.prefill_done_by is None and self.forward_rows_bytes and grown is not None:
             if grown >= self.restore_bytes + self.forward_rows_bytes // 2:
                 self.prefill_done_by = "forward_rows_resident"
         if self.prefill_done_by is not None:
@@ -21456,6 +21493,40 @@ class _PrefillSystemGuard:
         }
         self._note_engine_margin(verdict)
         return verdict
+
+    def _note_growth(self, grown: int) -> None:
+        """How much this request has grown past what it held when the check
+        was made (MLX's active memory less the bank's), against its price.
+
+        A restore that copies what the admission priced as free shows here,
+        once per request, while it still fits: n4l1 (2026-11-12) restored a
+        194K follow-up by clone on a lease's price, grew 6.5 GB and was refused
+        at the engine's line; at 131K the same copy fit, unseen (+4.67 GB)."""
+
+        self._grew_now = int(grown)
+        if self.grew_max is None or int(grown) > int(self.grew_max["grew_bytes"]):
+            self.grew_max = {
+                "grew_bytes": int(grown),
+                "tokens_done": self.tokens_done,
+                "check": int(self.checks),
+            }
+        priced = self.priced_growth_bytes
+        if (
+            self.grew_past_price is not None
+            or priced is None
+            or int(grown) - int(priced) <= _PREFILL_GROWTH_OVER_PRICE_BYTES
+        ):
+            return
+        self.grew_past_price = {
+            "action": "prefill_grew_past_price",
+            "grew_bytes": int(grown),
+            "priced_growth_bytes": int(priced),
+            "over_bytes": int(grown) - int(priced),
+            "tokens_done": self.tokens_done,
+            "check": int(self.checks),
+        }
+        _record_guard_event(self.state, dict(self.grew_past_price))
+        _safe_stdout_print("[mtplx] memory guard " + json.dumps(self.grew_past_price))
 
     def _note_engine_margin(self, verdict: Mapping[str, Any]) -> None:
         """Keep the reading closest to the engine's line, with where the
@@ -21558,6 +21629,11 @@ class _PrefillSystemGuard:
             "swap_growth_bytes": delta("swap_used_bytes"),
             "engine_margin_min": (
                 dict(self.engine_margin_min) if self.engine_margin_min else None
+            ),
+            "request_grew_max": dict(self.grew_max) if self.grew_max else None,
+            "priced_growth_bytes": self.priced_growth_bytes,
+            "grew_past_price": (
+                dict(self.grew_past_price) if self.grew_past_price else None
             ),
         }
 
@@ -23539,7 +23615,11 @@ def _prefill_admission_shed(
     order, measuring again after each step:
 
       0. a narrower prefill chunk, when the request's wide one is what
-         crosses the line;
+         crosses the line; before it, what costs nothing now: the
+         allocator pool when the Mac's line needs its pages, then the RAM
+         copies of what the SSD cache already holds (this conversation's
+         entries the prompt does not restore from, then idle conversations
+         held whole on disk, ``release_idle_sessions(durable_only=True)``);
       1. the allocator pool;
       2. this request's banked copy of its prompt, when that copy is what
          crosses the line (the generation-final commit still banks the
@@ -24170,17 +24250,83 @@ def _run_prefill_admission(
                 pass
             now = measure()
             chosen = widest_fit(now, models)
+    idle_moved: dict[str, Any] | None = None
+    idle_moved_error: BaseException | None = None
+    sessions_manager = getattr(state, "sessions", None)
+    release_on_ssd = getattr(sessions_manager, "release_idle_sessions", None)
+    if (
+        chosen is not _ADMISSION_NO_FIT
+        and chosen != widths[0]
+        and callable(release_on_ssd)
+        and shed_deficit(now, models[widths[0]]) > 0
+    ):
+        # Then idle conversations the SSD cache holds whole: their RAM copies
+        # go before the request gives up its chunk width, and one that comes
+        # back is read from disk (about a second for a couple of GB). A
+        # narrower chunk is a certain cost to this prompt: window n4d1
+        # (2026-11-12, 128 GB, Flash-Next) read a cold 130,047-token prompt at
+        # 2,048 rows for 224 MB, 1,808 against 2,028 tok/s and 8 to 10 s more
+        # first text, beside a six-turn session's 1.80 GB lease that had been
+        # on SSD for 40 s; the pressure trim after the prompt evicted that
+        # lease anyway. A conversation with anything not on disk yet, or a
+        # postcommit still pending, keeps its RAM state, and the narrower
+        # chunk serves as before.
+        keep_ids = set(_in_flight_session_ids(state))
+        if session_id:
+            keep_ids.add(str(session_id))
+        try:
+            idle_moved = release_on_ssd(
+                shed_deficit(now, models[widths[0]]),
+                keep_session_ids=keep_ids,
+                protect_tokens=probe_ids,
+                restore_identity=identity,
+                reason="prefill_admission_idle_on_ssd",
+                durable_only=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Reported with the reclamation steps (and the guard's health),
+            # never dropped; the narrower chunk still serves.
+            idle_moved_error = exc
+            partial = getattr(exc, "receipt", None)
+            idle_moved = dict(partial) if isinstance(partial, dict) else {}
+            idle_moved["error"] = repr(exc)
+        # Until this step runs cleanly again, /health says it failed.
+        _note_guard_health(
+            state, where="prefill_admission_idle_on_ssd", error=idle_moved_error
+        )
+        if int((idle_moved or {}).get("entries") or 0) > 0:
+            try:
+                import mlx.core as _mx
+
+                _mx.clear_cache()
+            except Exception:
+                pass
+            now = measure()
+            # What the restore reads may have been another conversation's.
+            restore = plan_restore()
+            reused_tokens = restore["reused_tokens"]
+            reused_mode = restore["reused_mode"]
+            copies = restore["copies"]
+            miss_tokens = max(0, prompt_tokens - reused_tokens)
+            models = price()
+            chosen = widest_fit(now, models)
+        elif idle_moved_error is None:
+            idle_moved = None
     if chosen is not _ADMISSION_NO_FIT and chosen == widths[0]:
         settle(models[chosen])
-        if early_pool_clear is not None or own_moved is not None:
+        if early_pool_clear is not None or own_moved is not None or idle_moved is not None:
             steps0 = ["allocator_pool"] if early_pool_clear is not None else []
             if own_moved is not None:
                 steps0.append("own_session_to_ssd")
+            if idle_moved is not None:
+                steps0.append("idle_sessions_to_ssd")
             return {
                 "action": (
                     "prefill_admission_pool_clear"
                     if early_pool_clear is not None
                     else "prefill_admission_own_session_to_ssd"
+                    if own_moved is not None
+                    else "prefill_admission_idle_on_ssd"
                 ),
                 "prompt_tokens": int(prompt_tokens),
                 "prefill_chunk_requested": widths[0],
@@ -24190,6 +24336,11 @@ def _run_prefill_admission(
                 **(
                     {"own_session_moved_to_ssd": own_moved}
                     if own_moved is not None
+                    else {}
+                ),
+                **(
+                    {"idle_sessions_moved_to_ssd": idle_moved}
+                    if idle_moved is not None
                     else {}
                 ),
             }
@@ -24233,11 +24384,16 @@ def _run_prefill_admission(
     if own_moved is not None:
         steps.append("own_session_to_ssd")
         receipt["own_session_moved_to_ssd"] = own_moved
+    if idle_moved is not None:
+        steps.append("idle_sessions_to_ssd")
+        receipt["idle_sessions_moved_to_ssd"] = idle_moved
     # A reclamation step that raises is recorded in the receipt and must not
     # cost the request, but it must not pass silently either: the guard's
     # health reports it (_note_guard_health) until a later admission gets
     # through reclamation cleanly.
     step_errors: list[BaseException] = []
+    if idle_moved_error is not None:
+        step_errors.append(idle_moved_error)
     # The session's entry that holds the most of this prompt beyond what the
     # restore reuses (same_conversation_entries: in RAM or held by a queued
     # SSD write, sharing at least half of itself with the prompt). It is the

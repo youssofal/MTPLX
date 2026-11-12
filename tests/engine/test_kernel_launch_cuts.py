@@ -45,17 +45,25 @@ DEFAULT_SET = {
     "gdn_commit",
     "gdn_qkv_view",
     "gdn_rows",
+    "hc_down_split",
     "hc_mixer_row",
+    "hc_read_widths",
     "hc_v3_pending",
     "moe_draft_row",
     "moe_one_row",
     "moe_shared",
+    "qsa_block_topk",
     "qsa_epilogue",
     "qsa_epilogue_row",
     "qsa_idx_f32",
     "qsa_pooled_inplace",
     "qsa_q_heads",
+    "qsa_rows_attend",
+    "qsa_select_widths",
 }
+
+#: Class A cuts that are built and proven here but have no real-pack row yet: named only.
+NAMED_ONLY = ("topk_select", "qsa_draft_rows")
 
 
 def _class_a() -> list[str]:
@@ -89,9 +97,7 @@ def _bits(a, b) -> bool:
 def test_switch_default_is_the_default_set_and_zero_is_none(monkeypatch):
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     names = _class_a()
-    assert DEFAULT_SET | {
-        "qsa_rows_attend", "qsa_block_topk", "hc_down_split", "topk_select", "hc_read_widths", "qsa_select_widths"
-    } <= set(names)
+    assert DEFAULT_SET | set(NAMED_ONLY) <= set(names)
     assert set(launch_cuts.DEFAULT_ON) == DEFAULT_SET
     for value in (None, "a"):
         if value is not None:
@@ -147,7 +153,7 @@ def test_a_new_class_a_cut_is_off_until_the_switch_names_it(monkeypatch):
         assert not launch_cuts.requested("test_new_cut")
     finally:
         launch_cuts.CUTS.pop("test_new_cut", None)
-    for name in ("qsa_rows_attend", "qsa_block_topk", "hc_down_split", "topk_select", "hc_read_widths", "qsa_select_widths"):
+    for name in NAMED_ONLY:
         monkeypatch.delenv(launch_cuts.ENV, raising=False)
         assert not launch_cuts.requested(name), name
         assert launch_cuts.report()[name]["default"] is False
