@@ -200,6 +200,7 @@ HOMES = (
     "mtplx.kernels.hyper_connection_v3",
     "mtplx.kernels.qsa_verify_select",
     "mtplx.kernels.topk_select",
+    "mtplx.kernels.qsa_draft_rows",
 )
 
 
