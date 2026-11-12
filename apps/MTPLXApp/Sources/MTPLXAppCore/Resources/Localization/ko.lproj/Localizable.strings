@@ -178,6 +178,7 @@
 "AIME 2026" = "AIME 2026";
 "ALL" = "전체";
 "All" = "전체";
+"All settings…" = "모든 설정…";
 "ALL-TIME MAX %@ TPS" = "역대 최고 %@ TPS";
 "Allocation policy" = "할당 정책";
 "Allow swap" = "스왑 허용";
@@ -254,6 +255,7 @@
 "baseline — no MTP predictions" = "베이스라인 — MTP 예측 없음";
 "Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "여러 요청에 걸쳐 MTP 검증 단계를 일괄 처리합니다. 꺼짐 = 단독 MTP(정확성 유지), 켜짐 = 실험적 코호트 일괄 처리.";
 "Batch step size" = "배치 단계 크기";
+"Batching" = "일괄 처리";
 "Be the first — head to Create and build one." = "첫 번째 주인공이 되어 보세요 — 생성으로 이동하여 직접 빌드하세요.";
 "BEFORE" = "이전";
 "BEFORE · tok/s" = "이전 · tok/s";
@@ -335,6 +337,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "%2$.0f GB 통합 메모리가 장착된 %1$@에 최적화됨.";
 "Chosen for Apple Silicon and MTPLX speed." = "Apple Silicon 및 MTPLX 속도에 최적화됨.";
 "Chosen for this Mac with %.0f GB unified memory." = "%.0f GB 통합 메모리가 장착된 이 Mac에 최적화됨.";
+"Clear" = "지우기";
 "Clear All" = "모두 지우기";
 "Clear all cache entries?" = "모든 캐시 항목을 지우시겠습니까?";
 "Clear all SessionBank entries?" = "모든 SessionBank 항목을 지우시겠습니까?";
@@ -348,6 +351,7 @@
 "CLI latest" = "CLI 최신 버전";
 "CLI path" = "CLI 경로";
 "CLI version" = "CLI 버전";
+"Clients" = "클라이언트";
 "Close" = "닫기";
 "Close (Esc). The run keeps going — press Cmd+B to bring it back." = "닫기 (Esc). 실행은 계속 진행됩니다 — Cmd+B를 눌러 다시 불러올 수 있습니다.";
 "Close Benchmark" = "벤치마크 닫기";
@@ -369,6 +373,7 @@
 "Connecting to live stats…" = "실시간 통계에 연결 중…";
 "Connecting…" = "연결 중…";
 "CONNECTION" = "연결";
+"Connection" = "연결";
 "Connection dropped mid-reply. Try again." = "응답 도중 연결이 끊어졌습니다. 다시 시도하십시오.";
 "Context" = "컨텍스트";
 "context cap" = "컨텍스트 상한";
@@ -381,7 +386,7 @@
 "Convert to MLX" = "MLX로 변환";
 "Converted, not accelerated" = "변환됨, 가속되지 않음";
 "Converting to MLX" = "MLX로 변환 중";
-"Cooling" = "냉각 중";
+"Cooling" = "냉각";
 "Copied" = "복사됨";
 "copy" = "복사";
 "Copy" = "복사";
@@ -496,6 +501,7 @@
 "Downloaded" = "다운로드됨";
 "Downloading" = "다운로드 중";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "모델을 다운로드하고 Mac에서 실행할 수 있도록 변환하는 중입니다. 언제든지 취소할 수 있으며 진행 상황은 저장됩니다.";
+"Downloads" = "다운로드";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "다운로드 시 huggingface.co 대신 미러 사이트를 사용합니다. HF 토큰은 미러로 전송되지 않습니다.";
 "Draft control is not available for this model." = "이 모델에서는 드래프트 제어를 사용할 수 없습니다.";
 "Drop this session's cached prefix" = "이 세션의 캐시된 접두사 버리기";
@@ -511,6 +517,7 @@
 "Elapsed %@, %lld of %lld resolved, %@ %@" = "경과 시간 %@, 해결됨 %lld/%lld, %@ %@";
 "Embedding and reranking served by this daemon." = "이 데몬에서 임베딩 및 리랭킹을 제공합니다.";
 "Embedding models" = "임베딩 모델";
+"Empty serves the largest window this Mac fits." = "비워 두면 이 Mac에 맞는 가장 큰 윈도우를 사용합니다.";
 "Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "비워 두면 엔진 자체 계획, 즉 이 Mac 메모리의 약 4분의 3을 사용합니다. 여유가 있는 Mac에서 더 긴 컨텍스트를 서비스하려면 값을 높이세요.";
 "Enable thermal polling" = "발열 폴링 활성화";
 "Enable thermal polling in Settings to verify fan ramp before benchmarking. Headline numbers without verified fans are diagnostic-only." = "벤치마크 전에 팬 가속을 검증하려면 설정에서 발열 폴링을 활성화하십시오. 검증된 팬 속도 없이 측정된 대표 수치는 진단용일 뿐입니다.";
@@ -518,6 +525,8 @@
 "Endpoint" = "엔드포인트";
 "Endpoint name" = "엔드포인트 이름";
 "ENDPOINTS" = "엔드포인트";
+"Engine" = "엔진";
+"Engine and app logs for this session." = "이 세션의 엔진 및 앱 로그.";
 "Engine plan: %@ usable of %@ memory, context window %lld tokens." = "엔진 계획: 메모리 %2$@ 중 %1$@ 사용 가능, 컨텍스트 윈도우 %3$lld 토큰.";
 "Engine plan: %@ usable of %@ memory." = "엔진 계획: 메모리 %2$@ 중 %1$@ 사용 가능.";
 "Engine Sessions" = "엔진 세션";
@@ -544,6 +553,7 @@
 "Failed: %@" = "실패: %@";
 "FAN" = "팬";
 "Fan %lld" = "팬 %lld";
+"Fan behavior while MTPLX generates." = "MTPLX가 생성하는 동안의 팬 동작.";
 "Fan control" = "팬 제어";
 "Fan control ready" = "팬 제어 준비됨";
 "Fan control unavailable — tuning will use safe defaults." = "팬 제어를 사용할 수 없음 — 튜닝 시 안전한 기본값을 사용합니다.";
@@ -579,6 +589,7 @@
 "Flash-Next keeps KV on 12 of 48 layers (~24 KB/token), and its QSA attention has no validated quantized-cache lane yet." = "Flash-Next는 48개 레이어 중 12개에 KV를 유지하며(~24 KB/토큰), 해당 QSA 어텐션은 아직 검증된 양자화 캐시 레인이 없습니다.";
 "Flat 4-bit quantization. Quickest Flash-Next speeds for chat and coding." = "단일 4비트 양자화. 채팅 및 코딩을 위한 가장 빠른 Flash-Next 속도.";
 "Folder" = "폴더";
+"Folders" = "폴더";
 "For accurate benchmarks, your fans need to be at max. Thermal throttling makes numbers meaningless." = "정확한 벤치마크 측정을 위해 팬을 최대로 회전해야 합니다. 발열로 인한 쓰로틀링이 발생하면 측정값이 무의미해집니다.";
 "Forge" = "Forge";
 "Forge backend not available" = "Forge 백엔드를 사용할 수 없음";
@@ -614,6 +625,7 @@
 "Gemma" = "Gemma";
 "Gemma assistant MTP" = "Gemma 어시스턴트 MTP";
 "Gemma sampler defaults" = "Gemma 샘플러 기본값";
+"General" = "일반";
 "Generating" = "생성 중";
 "Generation" = "생성";
 "generation %@" = "생성 %@";
@@ -684,7 +696,9 @@
 "Homebrew was not found, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrew를 찾을 수 없어 터미널에서 이제 앱 내 CLI(%@, 이전 %@)를 사용합니다. 새 터미널을 여십시오.";
 "Host / Port" = "호스트 / 포트";
 "How long the scheduler waits for peers before firing." = "스케줄러가 작업을 시작하기 전 피어를 기다리는 시간입니다.";
+"How MTPLX looks and starts." = "MTPLX의 모양과 시작 방식.";
 "How much of this Mac the engine may plan with. Restart required." = "엔진이 이 Mac에서 계획에 쓸 수 있는 양입니다. 재시작이 필요합니다.";
+"How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi, Hermes, OpenCode 등 다른 앱이 MTPLX에 연결하는 방식.";
 "HTTP %@: %@" = "HTTP %@: %@";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "모델 다운로드를 위한 Hugging Face 엔드포인트입니다. HF 토큰은 미러로 전송되지 않습니다.";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Hugging Face 소스입니다. Forge가 MLX로 변환하고 MTP 사이드카를 패키징합니다.";
@@ -712,10 +726,12 @@
 "Installing MTPLX runtime" = "MTPLX 런타임 설치 중";
 "Insufficient disk — needs ~%.0f GB free" = "디스크 공간 부족 — 약 %.0f GB의 여유 공간 필요";
 "Insufficient memory — needs ~%.0f GB safely" = "메모리 부족 — 안전하게 실행하려면 약 %.0f GB 필요";
+"Interface" = "인터페이스";
 "Interrupted reply" = "중단된 응답";
 "Keep BF16" = "BF16 유지";
 "Keeps %@ and closes this prompt." = "%@을(를) 유지하고 이 프롬프트를 닫습니다.";
 "Keeps one tiny RAM entry and disables block-prefix restore." = "하나의 작은 RAM 항목만 유지하고 블록 접두사 복원을 비활성화합니다.";
+"KV cache" = "KV 캐시";
 "KV QUANTIZATION" = "KV 양자화";
 "KV quantization" = "KV 양자화";
 "KV Quantization" = "KV 양자화";
@@ -734,6 +750,7 @@
 "lease %@" = "임대 %@";
 "License" = "라이선스";
 "lifetime %@ tok" = "총 수명 %@ tok";
+"Limits" = "한도";
 "Live" = "실시간";
 "live" = "실시간";
 "Live frontier" = "실시간 프론티어";
@@ -758,6 +775,7 @@
 "Lock" = "잠금";
 "Locked" = "잠김";
 "LOGS" = "로그";
+"Logs" = "로그";
 "Long agent tasks" = "긴 에이전트 작업";
 "Mac model" = "Mac 모델";
 "Manual runtime update required" = "수동 런타임 업데이트 필요";
@@ -813,6 +831,7 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "MTP 심도";
 "MTP did not accelerate this model." = "MTP가 이 모델을 가속하지 못했습니다.";
+"MTP drafts several tokens per step. Baseline decodes one token at a time." = "MTP는 한 단계에 여러 토큰을 초안으로 만듭니다. 베이스라인은 한 번에 토큰 하나씩 디코딩합니다.";
 "MTP HEADS" = "MTP 헤드";
 "MTP heads detected. Ready to download." = "MTP 헤드가 감지되었습니다. 다운로드 준비 완료.";
 "MTP off" = "MTP 꺼짐";
@@ -916,6 +935,7 @@
 "No request completed yet." = "아직 완료된 요청이 없습니다.";
 "No saved agents" = "저장된 에이전트 없음";
 "No search provider could be reached (%@)." = "검색 제공자에 연결할 수 없습니다 (%@).";
+"No settings match “%@”." = "“%@”와(과) 일치하는 설정이 없습니다.";
 "No speed data yet." = "아직 속도 데이터가 없습니다.";
 "No tool data yet." = "아직 도구 데이터가 없습니다.";
 "No transcript data yet." = "아직 대화 기록 데이터가 없습니다.";
@@ -937,6 +957,7 @@
 "Number of warm prefixes allowed to stay in RAM." = "RAM에 유지할 수 있는 웜 접두사의 수입니다.";
 "of %@" = "/ %@";
 "Off" = "꺼짐";
+"Off is the speed path. q8 saves memory when the selected model supports it; q4 is experimental." = "끄기가 가장 빠른 경로입니다. 선택한 모델이 지원하면 q8로 메모리를 절약할 수 있으며, q4는 실험적입니다.";
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "공식 MTPLX 페어 번들(타깃 + 드래프트)입니다. 다시 빌드하는 대신 설치하십시오.";
 "Offline" = "오프라인";
 "On" = "켜짐";
@@ -988,6 +1009,7 @@
 "Paste any org/repo. Added models stay in this list." = "아무 org/repo나 붙여넣으십시오. 추가된 모델은 이 목록에 유지됩니다.";
 "Paste the original repo it was made from instead and Forge can convert it." = "대신 해당 모델이 생성된 원본 저장소를 붙여넣으면 Forge가 변환할 수 있습니다.";
 "Pasted image" = "붙여넣은 이미지";
+"Path or Hugging Face id of the model MTPLX serves. The model menu in the top bar sets it for you." = "MTPLX가 제공하는 모델의 경로 또는 Hugging Face ID. 상단 바의 모델 메뉴에서 자동으로 설정됩니다.";
 "Pause" = "일시 정지";
 "Pause failed: %@" = "일시 정지 실패: %@";
 "Paused" = "일시 정지됨";
@@ -1074,6 +1096,8 @@
 "Quantization" = "양자화";
 "Querying DuckDuckGo + Brave…" = "DuckDuckGo + Brave 쿼리 중…";
 "Quick Check" = "빠른 확인";
+"Quick settings" = "빠른 설정";
+"Quick settings · Performance mode on" = "빠른 설정 · 성능 모드 켜짐";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "가장 빠른 버스트 채팅 속도. 긴 코딩 작업에서는 품질이 낮고 속도가 느립니다.";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "가장 빠른 버스트 채팅 속도. 긴 코딩 작업에서는 품질이 낮고 속도가 느립니다. M1 및 M2 Mac용 FP16 빌드.";
 "Quit MTPLX" = "MTPLX 종료";
@@ -1086,6 +1110,7 @@
 "Qwen native MTP" = "Qwen 네이티브 MTP";
 "RAMPING FANS" = "팬 가속 중";
 "range %lld–%lld" = "범위 %lld–%lld";
+"Rarely needed. Change these with care." = "거의 필요하지 않습니다. 신중하게 변경하세요.";
 "rate %@" = "속도 %@";
 "Re-publish" = "다시 게시";
 "Read" = "읽기";
@@ -1234,6 +1259,7 @@
 "saved %@" = "저장됨 %@";
 "Saved as %@" = "%@(으)로 저장됨";
 "Saved on your Mac" = "Mac에 저장됨";
+"Saved prompts, so the next turn starts without reading everything again." = "저장된 프롬프트 덕분에 다음 턴을 처음부터 다시 읽지 않고 시작합니다.";
 "Saved to %@" = "%@에 저장됨";
 "Saved to %@." = "%@에 저장되었습니다.";
 "SCORE" = "점수";
@@ -1243,6 +1269,7 @@
 "Search failed: %@" = "검색 실패: %@";
 "Search languages" = "언어 검색";
 "Search models, creators…" = "모델, 제작자 검색…";
+"Search settings" = "설정 검색";
 "Searching" = "검색 중";
 "Searching the web" = "웹 검색 중";
 "Searching: %@" = "검색 중: %@";
@@ -1254,7 +1281,9 @@
 "server cap" = "서버 상한";
 "server cap %@" = "서버 상한 %@";
 "Serves /v1/rerank. Listing the same reference here and above loads one copy of the weights for both roles." = "/v1/rerank를 제공합니다. 여기에 위와 동일한 참조를 기재하면 두 역할 모두에 가중치 사본 하나만 로드됩니다.";
+"Serves on every interface (LAN). An API key is required." = "모든 인터페이스(LAN)에서 제공합니다. API 키가 필요합니다.";
 "service definition stale" = "서비스 정의 만료됨";
+"Serving" = "모델 실행";
 "Session" = "세션";
 "session %@" = "세션 %@";
 "Session cache (RAM)" = "세션 캐시 (RAM)";
@@ -1267,6 +1296,7 @@
 "Settings file" = "설정 파일";
 "SETTINGS POLICY" = "설정 정책";
 "Settings · Performance mode on" = "설정 · 성능 모드 켜짐";
+"Settings…" = "설정…";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "빌드를 전 세계와 공유하세요. 토큰은 디스크가 아닌 macOS Keychain에 안전하게 보관됩니다.";
 "Shorter prompts aren't worth the write churn." = "더 짧은 프롬프트는 쓰기 부하를 감수할 가치가 없습니다.";
 "Show" = "보기";
@@ -1342,6 +1372,7 @@
 "Starting — click to cancel" = "시작 중 — 클릭하여 취소";
 "Starting — tap to stop" = "시작 중 — 탭하여 중지";
 "STARTING…" = "시작 중…";
+"Startup" = "시작";
 "Startup failed" = "시작 실패";
 "startup failed" = "시작 실패";
 "STATE" = "상태";
@@ -1519,6 +1550,7 @@
 "VERIFY WATERFALL" = "검증 워터폴";
 "Verifying model files" = "모델 파일 확인 중";
 "Version" = "버전";
+"Version, build and licenses." = "버전, 빌드 및 라이선스.";
 "View" = "보기";
 "View on HF" = "HF에서 보기";
 "Wait for startup or shutdown to finish." = "시작 또는 종료가 완료될 때까지 기다려 주십시오.";
@@ -1542,8 +1574,12 @@
 "Welcome to MTPLX" = "MTPLX에 오신 것을 환영합니다";
 "What the engine is actually holding vs your Mac's total." = "엔진이 실제로 점유 중인 메모리 대 Mac의 전체 메모리.";
 "WhatsApp enabled." = "WhatsApp 활성화됨.";
+"When set, clients must send this key." = "설정하면 클라이언트가 이 키를 보내야 합니다.";
 "Where" = "위치";
+"Where clients reach MTPLX on this Mac." = "이 Mac에서 클라이언트가 MTPLX에 연결하는 주소.";
 "Where the last agent turn spent time." = "지난 에이전트 턴에서 시간이 소요된 위치.";
+"Where these settings are saved." = "이 설정이 저장되는 위치.";
+"Which model MTPLX serves, where models are kept, and how it generates." = "MTPLX가 제공하는 모델, 모델 저장 위치, 생성 방식.";
 "Why the last agent turn was fast or slow." = "지난 에이전트 턴이 빠르거나 느렸던 이유.";
 "Will run, but memory will be tight on long chats." = "실행은 되지만 긴 대화에서는 메모리가 부족할 수 있습니다.";
 "Window" = "윈도우";

@@ -178,6 +178,7 @@
 "AIME 2026" = "AIME 2026";
 "ALL" = "TÜMÜ";
 "All" = "Tümü";
+"All settings…" = "Tüm ayarlar…";
 "ALL-TIME MAX %@ TPS" = "TÜM ZAMANLARIN EN YÜKSEĞİ %@ TPS";
 "Allocation policy" = "Ayırma politikası";
 "Allow swap" = "Takasa izin ver";
@@ -254,6 +255,7 @@
 "baseline — no MTP predictions" = "referans, MTP tahmini yok";
 "Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "MTP doğrulama adımlarını istekler arasında toplu işle. Kapalı = tekil MTP (tam eşitlik korunur), açık = deneysel grup toplama.";
 "Batch step size" = "Toplu adım boyutu";
+"Batching" = "Toplu işleme";
 "Be the first — head to Create and build one." = "İlk siz olun, Oluştur bölümüne gidip bir tane derleyin.";
 "BEFORE" = "ÖNCE";
 "BEFORE · tok/s" = "ÖNCE · tok/s";
@@ -335,6 +337,7 @@
 "Chosen for %@ with %.0f GB unified memory." = "%2$.0f GB birleşik belleğe sahip %1$@ için seçildi.";
 "Chosen for Apple Silicon and MTPLX speed." = "Apple Silicon ve MTPLX hızı için seçildi.";
 "Chosen for this Mac with %.0f GB unified memory." = "%.0f GB birleşik belleğe sahip bu Mac için seçildi.";
+"Clear" = "Temizle";
 "Clear All" = "Tümünü temizle";
 "Clear all cache entries?" = "Tüm önbellek kayıtları silinsin mi?";
 "Clear all SessionBank entries?" = "Tüm SessionBank kayıtları silinsin mi?";
@@ -348,6 +351,7 @@
 "CLI latest" = "CLI en son";
 "CLI path" = "CLI yolu";
 "CLI version" = "CLI sürümü";
+"Clients" = "İstemciler";
 "Close" = "Kapat";
 "Close (Esc). The run keeps going — press Cmd+B to bring it back." = "Kapat (Esc). Çalışma sürer, geri getirmek için Cmd+B tuşlarına basın.";
 "Close Benchmark" = "Kıyaslamayı kapat";
@@ -369,6 +373,7 @@
 "Connecting to live stats…" = "Canlı istatistiklere bağlanılıyor…";
 "Connecting…" = "Bağlanılıyor…";
 "CONNECTION" = "BAĞLANTI";
+"Connection" = "Bağlantı";
 "Connection dropped mid-reply. Try again." = "Bağlantı yanıtın ortasında koptu. Yeniden deneyin.";
 "Context" = "Bağlam";
 "context cap" = "bağlam üst sınırı";
@@ -496,6 +501,7 @@
 "Downloaded" = "İndirildi";
 "Downloading" = "İndiriliyor";
 "Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved." = "Model indiriliyor ve Mac'inizde çalışacak biçime dönüştürülüyor. İstediğiniz zaman iptal edebilirsiniz, ilerlemeniz kaydedilir.";
+"Downloads" = "İndirmeler";
 "Downloads use the mirror instead of huggingface.co. Your HF token is never sent to a mirror." = "İndirmeler huggingface.co yerine yansıyı kullanır. HF token'ınız hiçbir zaman bir yansıya gönderilmez.";
 "Draft control is not available for this model." = "Bu model için taslak denetimi kullanılamıyor.";
 "Drop this session's cached prefix" = "Bu oturumun önbellekteki önekini at";
@@ -511,6 +517,7 @@
 "Elapsed %@, %lld of %lld resolved, %@ %@" = "Geçen süre %@, %lld / %lld çözüldü, %@ %@";
 "Embedding and reranking served by this daemon." = "Bu arka plan servisinin sunduğu gömme ve yeniden sıralama.";
 "Embedding models" = "Gömme modelleri";
+"Empty serves the largest window this Mac fits." = "Boş bırakılırsa bu Mac'e sığan en büyük pencere kullanılır.";
 "Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "Boş bırakılırsa motorun kendi planı kullanılır, yani bu Mac'in belleğinin yaklaşık dörtte üçü. Yeterli alanı olan bir Mac'te daha uzun bağlamlar sunmak için değeri artırın.";
 "Enable thermal polling" = "Isı yoklamasını aç";
 "Enable thermal polling in Settings to verify fan ramp before benchmarking. Headline numbers without verified fans are diagnostic-only." = "Kıyaslamadan önce fan yükselişini doğrulamak için Ayarlar'da ısı yoklamasını açın. Fanlar doğrulanmadan alınan sonuçlar yalnızca tanılama amaçlıdır.";
@@ -518,6 +525,8 @@
 "Endpoint" = "Uç nokta";
 "Endpoint name" = "Uç nokta adı";
 "ENDPOINTS" = "UÇ NOKTALAR";
+"Engine" = "Motor";
+"Engine and app logs for this session." = "Bu oturumun motor ve uygulama günlükleri.";
 "Engine plan: %@ usable of %@ memory, context window %lld tokens." = "Motor planı: kullanılabilir %@ / toplam %@ bellek, bağlam penceresi %lld token.";
 "Engine plan: %@ usable of %@ memory." = "Motor planı: kullanılabilir %@ / toplam %@ bellek.";
 "Engine Sessions" = "Motor oturumları";
@@ -544,6 +553,7 @@
 "Failed: %@" = "Başarısız: %@";
 "FAN" = "FAN";
 "Fan %lld" = "Fan %lld";
+"Fan behavior while MTPLX generates." = "MTPLX üretim yaparken fanların davranışı.";
 "Fan control" = "Fan denetimi";
 "Fan control ready" = "Fan denetimi hazır";
 "Fan control unavailable — tuning will use safe defaults." = "Fan denetimi kullanılamıyor, ayarlama güvenli varsayılanları kullanacak.";
@@ -579,6 +589,7 @@
 "Flash-Next keeps KV on 12 of 48 layers (~24 KB/token), and its QSA attention has no validated quantized-cache lane yet." = "Flash-Next, 48 katmanın 12'sinde KV tutar (~24 KB/token) ve QSA dikkat mekanizmasının henüz doğrulanmış bir nicelenmiş önbellek hattı yok.";
 "Flat 4-bit quantization. Quickest Flash-Next speeds for chat and coding." = "Düz 4 bit niceleme. Sohbet ve kodlama için en hızlı Flash-Next hızları.";
 "Folder" = "Klasör";
+"Folders" = "Klasörler";
 "For accurate benchmarks, your fans need to be at max. Thermal throttling makes numbers meaningless." = "Doğru kıyaslama için fanlarınızın en yüksekte olması gerekir. Isıya bağlı kısıtlama sonuçları anlamsız kılar.";
 "Forge" = "Forge";
 "Forge backend not available" = "Forge arka ucu kullanılamıyor";
@@ -614,6 +625,7 @@
 "Gemma" = "Gemma";
 "Gemma assistant MTP" = "Gemma asistan MTP";
 "Gemma sampler defaults" = "Gemma örnekleyici varsayılanları";
+"General" = "Genel";
 "Generating" = "Üretiliyor";
 "Generation" = "Üretim";
 "generation %@" = "üretim %@";
@@ -684,7 +696,9 @@
 "Homebrew was not found, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrew bulunamadı, bu yüzden terminaliniz artık uygulamanın CLI'sini kullanıyor (%@, önceki %@). Yeni bir terminal açın.";
 "Host / Port" = "Sunucu / bağlantı noktası";
 "How long the scheduler waits for peers before firing." = "Zamanlayıcının tetiklenmeden önce eşleri ne kadar beklediği.";
+"How MTPLX looks and starts." = "MTPLX'in görünümü ve başlatılması.";
 "How much of this Mac the engine may plan with. Restart required." = "Motorun bu Mac'in ne kadarıyla plan yapabileceği. Yeniden başlatma gerekir.";
+"How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi, Hermes, OpenCode ve diğer uygulamaların MTPLX'e nasıl bağlandığı.";
 "HTTP %@: %@" = "HTTP %@: %@";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "Model indirmeleri için Hugging Face uç noktası. HF token'ınız hiçbir zaman bir yansıya gönderilmez.";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Hugging Face kaynağı. Forge MLX'e dönüştürecek ve MTP yan dosyasını paketleyecek.";
@@ -712,10 +726,12 @@
 "Installing MTPLX runtime" = "MTPLX çalışma ortamı kuruluyor";
 "Insufficient disk — needs ~%.0f GB free" = "Disk yetersiz, ~%.0f GB boş alan gerekiyor";
 "Insufficient memory — needs ~%.0f GB safely" = "Bellek yetersiz, güvenli çalışma için ~%.0f GB gerekiyor";
+"Interface" = "Arayüz";
 "Interrupted reply" = "Yarıda kesilen yanıt";
 "Keep BF16" = "BF16 olarak koru";
 "Keeps %@ and closes this prompt." = "%@ ayarını korur ve bu pencereyi kapatır.";
 "Keeps one tiny RAM entry and disables block-prefix restore." = "Tek bir küçük RAM kaydı tutar ve blok öneki geri yüklemesini kapatır.";
+"KV cache" = "KV önbelleği";
 "KV QUANTIZATION" = "KV NİCELEME";
 "KV quantization" = "KV niceleme";
 "KV Quantization" = "KV Niceleme";
@@ -734,6 +750,7 @@
 "lease %@" = "kiralama %@";
 "License" = "Lisans";
 "lifetime %@ tok" = "ömür boyu %@ tok";
+"Limits" = "Sınırlar";
 "Live" = "Canlı";
 "live" = "canlı";
 "Live frontier" = "Canlı uç";
@@ -758,6 +775,7 @@
 "Lock" = "Kilitle";
 "Locked" = "Kilitli";
 "LOGS" = "GÜNLÜKLER";
+"Logs" = "Günlükler";
 "Long agent tasks" = "Uzun ajan görevleri";
 "Mac model" = "Mac modeli";
 "Manual runtime update required" = "Çalışma ortamının elle güncellenmesi gerekiyor";
@@ -813,6 +831,7 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "MTP derinliği";
 "MTP did not accelerate this model." = "MTP bu modeli hızlandırmadı.";
+"MTP drafts several tokens per step. Baseline decodes one token at a time." = "MTP her adımda birkaç token taslağı çıkarır. Referans modu her seferinde bir token çözer.";
 "MTP HEADS" = "MTP BAŞLIKLARI";
 "MTP heads detected. Ready to download." = "MTP başlıkları algılandı. İndirmeye hazır.";
 "MTP off" = "MTP kapalı";
@@ -916,6 +935,7 @@
 "No request completed yet." = "Henüz tamamlanan istek yok.";
 "No saved agents" = "Kayıtlı ajan yok";
 "No search provider could be reached (%@)." = "Hiçbir arama sağlayıcısına ulaşılamadı (%@).";
+"No settings match “%@”." = "“%@” ile eşleşen ayar yok.";
 "No speed data yet." = "Henüz hız verisi yok.";
 "No tool data yet." = "Henüz araç verisi yok.";
 "No transcript data yet." = "Henüz döküm verisi yok.";
@@ -937,6 +957,7 @@
 "Number of warm prefixes allowed to stay in RAM." = "RAM'de kalmasına izin verilen sıcak önek sayısı.";
 "of %@" = "/ %@";
 "Off" = "Kapalı";
+"Off is the speed path. q8 saves memory when the selected model supports it; q4 is experimental." = "Kapalı en hızlı yoldur. q8, seçilen model destekliyorsa bellek tasarrufu sağlar; q4 deneyseldir.";
 "Official MTPLX pair bundle (target + draft). Install it instead of rebuilding." = "Resmi MTPLX ikili paketi (hedef + taslak). Yeniden derlemek yerine bunu kurun.";
 "Offline" = "Çevrimdışı";
 "On" = "Açık";
@@ -988,6 +1009,7 @@
 "Paste any org/repo. Added models stay in this list." = "Herhangi bir org/depo adresini yapıştırın. Eklenen modeller bu listede kalır.";
 "Paste the original repo it was made from instead and Forge can convert it." = "Bunun yerine türetildiği özgün depoyu yapıştırın, Forge onu dönüştürebilir.";
 "Pasted image" = "Yapıştırılan görsel";
+"Path or Hugging Face id of the model MTPLX serves. The model menu in the top bar sets it for you." = "MTPLX'in sunduğu modelin yolu veya Hugging Face kimliği. Üst çubuktaki model menüsü bunu sizin için ayarlar.";
 "Pause" = "Duraklat";
 "Pause failed: %@" = "Duraklatma başarısız: %@";
 "Paused" = "Duraklatıldı";
@@ -1074,6 +1096,8 @@
 "Quantization" = "Niceleme";
 "Querying DuckDuckGo + Brave…" = "DuckDuckGo + Brave sorgulanıyor…";
 "Quick Check" = "Hızlı kontrol";
+"Quick settings" = "Hızlı ayarlar";
+"Quick settings · Performance mode on" = "Hızlı ayarlar · Performans modu açık";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "Kısa sohbetlerde en yüksek anlık hız. Daha düşük kalite ve uzun kodlama görevlerinde daha yavaş.";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "Kısa sohbetlerde en yüksek anlık hız. Daha düşük kalite ve uzun kodlama görevlerinde daha yavaş. M1 ve M2 Mac'ler için FP16 yapısı.";
 "Quit MTPLX" = "MTPLX'ten çık";
@@ -1086,6 +1110,7 @@
 "Qwen native MTP" = "Qwen yerel MTP";
 "RAMPING FANS" = "FANLAR HIZLANIYOR";
 "range %lld–%lld" = "aralık %lld-%lld";
+"Rarely needed. Change these with care." = "Nadiren gerekir. Dikkatle değiştirin.";
 "rate %@" = "oran %@";
 "Re-publish" = "Yeniden yayımla";
 "Read" = "Okuma";
@@ -1234,6 +1259,7 @@
 "saved %@" = "tasarruf %@";
 "Saved as %@" = "%@ olarak kaydedildi";
 "Saved on your Mac" = "Mac'inizde kaydedildi";
+"Saved prompts, so the next turn starts without reading everything again." = "Kaydedilmiş istemler sayesinde sonraki tur her şeyi yeniden okumadan başlar.";
 "Saved to %@" = "%@ konumuna kaydedildi";
 "Saved to %@." = "%@ konumuna kaydedildi.";
 "SCORE" = "SKOR";
@@ -1243,6 +1269,7 @@
 "Search failed: %@" = "Arama başarısız: %@";
 "Search languages" = "Dillerde ara";
 "Search models, creators…" = "Modelleri, üreticileri arayın…";
+"Search settings" = "Ayarlarda ara";
 "Searching" = "Aranıyor";
 "Searching the web" = "Web'de aranıyor";
 "Searching: %@" = "Aranıyor: %@";
@@ -1254,7 +1281,9 @@
 "server cap" = "sunucu üst sınırı";
 "server cap %@" = "sunucu üst sınırı %@";
 "Serves /v1/rerank. Listing the same reference here and above loads one copy of the weights for both roles." = "/v1/rerank uç noktasını sunar. Aynı referansı burada ve yukarıda listelemek, ağırlıkların tek bir kopyasını her iki rol için de yükler.";
+"Serves on every interface (LAN). An API key is required." = "Tüm arayüzlerde (LAN) hizmet verir. API anahtarı gerekir.";
 "service definition stale" = "servis tanımı güncel değil";
+"Serving" = "Model çalıştırma";
 "Session" = "Oturum";
 "session %@" = "oturum %@";
 "Session cache (RAM)" = "Oturum önbelleği (RAM)";
@@ -1267,6 +1296,7 @@
 "Settings file" = "Ayarlar dosyası";
 "SETTINGS POLICY" = "AYARLAR POLİTİKASI";
 "Settings · Performance mode on" = "Ayarlar · Performans modu açık";
+"Settings…" = "Ayarlar…";
 "Share your build with the world. Your token stays in the macOS Keychain — never on disk." = "Derlemenizi dünyayla paylaşın. Token'ınız macOS Anahtar Zinciri'nde kalır, hiçbir zaman diske yazılmaz.";
 "Shorter prompts aren't worth the write churn." = "Daha kısa istemler, yazma yükünü hak etmiyor.";
 "Show" = "Göster";
@@ -1342,6 +1372,7 @@
 "Starting — click to cancel" = "Başlatılıyor, iptal etmek için tıklayın";
 "Starting — tap to stop" = "Başlatılıyor, durdurmak için dokunun";
 "STARTING…" = "BAŞLATILIYOR…";
+"Startup" = "Başlangıç";
 "Startup failed" = "Başlatma başarısız";
 "startup failed" = "başlatma başarısız";
 "STATE" = "DURUM";
@@ -1519,6 +1550,7 @@
 "VERIFY WATERFALL" = "DOĞRULAMA ŞELALESİ";
 "Verifying model files" = "Model dosyaları doğrulanıyor";
 "Version" = "Sürüm";
+"Version, build and licenses." = "Sürüm, derleme ve lisanslar.";
 "View" = "Görüntüle";
 "View on HF" = "HF'de görüntüle";
 "Wait for startup or shutdown to finish." = "Başlatmanın ya da kapatmanın bitmesini bekleyin.";
@@ -1542,8 +1574,12 @@
 "Welcome to MTPLX" = "MTPLX'e hoş geldiniz";
 "What the engine is actually holding vs your Mac's total." = "Motorun gerçekte tuttuğu miktar ile Mac'inizin toplamı.";
 "WhatsApp enabled." = "WhatsApp etkinleştirildi.";
+"When set, clients must send this key." = "Ayarlanırsa istemcilerin bu anahtarı göndermesi gerekir.";
 "Where" = "Nerede";
+"Where clients reach MTPLX on this Mac." = "İstemcilerin bu Mac'te MTPLX'e ulaştığı adres.";
 "Where the last agent turn spent time." = "Son ajan turunun zamanı nerede harcadığı.";
+"Where these settings are saved." = "Bu ayarların kaydedildiği yer.";
+"Which model MTPLX serves, where models are kept, and how it generates." = "MTPLX'in hangi modeli sunduğu, modellerin nerede tutulduğu ve nasıl ürettiği.";
 "Why the last agent turn was fast or slow." = "Son ajan turunun neden hızlı ya da yavaş olduğu.";
 "Will run, but memory will be tight on long chats." = "Çalışır ama uzun sohbetlerde bellek sınırda kalır.";
 "Window" = "Pencere";
