@@ -252,6 +252,9 @@ from mtplx.server.omlx_bridge import (
 from mtplx.server.omlx_bridge.tool_calling import (
     PYTHONIC_TOOL_CALL_END,
     PYTHONIC_TOOL_CALL_START,
+    decode_escaped_tool_text as _decode_escaped_tool_text,
+    order_tool_arguments_for_client_display as _order_tool_arguments_for_client_display,
+    tool_arguments_exact as _tool_arguments_exact,
 )
 from mtplx.server_urls import (
     bind_label,
@@ -6694,9 +6697,40 @@ def _anthropic_tool_result_id(block: dict[str, Any]) -> str:
     return str(block.get("tool_use_id") or block.get("id") or "").strip()
 
 
+_ANTHROPIC_CLIENT_METADATA_RE = re.compile(r"^\s*<([A-Za-z][\w.-]*)>[\s\S]*</\1>\s*$")
+
+
+def _is_anthropic_client_metadata_block(block: Any) -> bool:
+    """A text block that is one client-emitted tag and nothing else, such as
+    ``<total_tokens>…</total_tokens>`` or ``<system-reminder>…</system-reminder>``."""
+    if not isinstance(block, dict) or str(block.get("type") or "") != "text":
+        return False
+    return bool(_ANTHROPIC_CLIENT_METADATA_RE.match(str(block.get("text") or "")))
+
+
+def _fold_metadata_into_tool_message(
+    tool_message: ChatMessage, blocks: list[Any]
+) -> ChatMessage:
+    extra = "\n\n".join(str(block.get("text") or "").strip() for block in blocks)
+    content = tool_message.content
+    if isinstance(content, list):
+        folded: Any = [*content, {"type": "text", "text": "\n\n" + extra}]
+    else:
+        base = _content_to_text(content)
+        folded = f"{base}\n\n{extra}" if base else extra
+    return tool_message.model_copy(update={"content": folded})
+
+
 def _anthropic_message_to_chat_messages(
     message: AnthropicMessage,
+    *,
+    fold_client_metadata: bool = False,
 ) -> list[ChatMessage]:
+    """``fold_client_metadata``: fold a client's one-tag bookkeeping blocks
+    after tool results into the tool response. The server sets it only when
+    it resolves scoped reasoning history (_reasoning_history_scoped_active),
+    the one mode where a trailing user message changes what the template
+    renders; every other family's prompt stays as it was."""
     role = str(message.role or "").strip().lower()
     if role == "assistant":
         text_parts: list[str] = []
@@ -6761,6 +6795,22 @@ def _anthropic_message_to_chat_messages(
                 )
             else:
                 pending_blocks.append(block)
+        if (
+            fold_client_metadata
+            and pending_blocks
+            and messages
+            and messages[-1].role == "tool"
+            and all(_is_anthropic_client_metadata_block(b) for b in pending_blocks)
+        ):
+            # Agent clients append their own bookkeeping after the tool
+            # results of a turn (Claude Code: a `<total_tokens>` budget, a
+            # `<system-reminder>`). As a separate user message it counts as a
+            # real user query for the Qwen rolling checkpoint, so every tool
+            # step closed the round and the prompt dropped the reasoning of
+            # the whole active round. Folded into the tool response it stays
+            # visible to the model and the round stays open.
+            messages[-1] = _fold_metadata_into_tool_message(messages[-1], pending_blocks)
+            pending_blocks = []
         if pending_blocks or not messages:
             messages.append(
                 ChatMessage(
@@ -6910,13 +6960,19 @@ def _anthropic_output_config_effort(output_config: Any) -> str | None:
 
 def _anthropic_to_chat_request(
     request: AnthropicMessagesRequest,
+    *,
+    fold_client_metadata: bool = False,
 ) -> ChatCompletionRequest:
     messages: list[ChatMessage] = []
     system_text = _anthropic_system_to_text(request.system)
     if system_text:
         messages.append(ChatMessage(role="system", content=system_text))
     for message in request.messages:
-        messages.extend(_anthropic_message_to_chat_messages(message))
+        messages.extend(
+            _anthropic_message_to_chat_messages(
+                message, fold_client_metadata=fold_client_metadata
+            )
+        )
     enable_thinking = _anthropic_thinking_to_enable_thinking(request.thinking)
     extra_fields: dict[str, Any] = {}
     if isinstance(request.chat_template_kwargs, dict):
@@ -7781,8 +7837,11 @@ _TOOL_FUNCTION_START_RE = re.compile(
     r"^\s*<function=([^>\s]+)>\s*(.*?)\s*$",
     re.IGNORECASE | re.DOTALL,
 )
+# The template writes a parameter as "<parameter=k>\n{value}\n</parameter>":
+# capture between exactly those two formatting newlines, so a value's own
+# leading or trailing whitespace stays part of it (#691).
 _TOOL_PARAMETER_BLOCK_RE = re.compile(
-    r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>",
+    r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>",
     re.IGNORECASE | re.DOTALL,
 )
 _TOOL_PARAMETER_TYPE_WRAPPER_RE = re.compile(
@@ -10164,39 +10223,6 @@ def _json_object_string(value: Any, *, context: str) -> str:
     return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
 
 
-_TOOL_ARGUMENT_PRIMARY_ORDER: dict[str, tuple[str, ...]] = {
-    "read": ("filePath", "path", "offset", "limit"),
-    "grep": ("pattern", "path", "include", "limit"),
-    "glob": ("pattern", "path"),
-    "bash": ("command", "description", "timeout"),
-    "write": ("filePath", "path", "content"),
-    "edit": ("filePath", "path", "oldString", "newString", "replaceAll"),
-    "webfetch": ("url", "format", "timeout"),
-    "skill": ("name",),
-    "question": ("questions",),
-}
-
-
-def _order_tool_arguments_for_client_display(
-    *,
-    tool_name: str,
-    arguments: dict[str, Any],
-) -> dict[str, Any]:
-    if not arguments:
-        return arguments
-    order = _TOOL_ARGUMENT_PRIMARY_ORDER.get(str(tool_name or "").strip().lower())
-    if not order:
-        return arguments
-    ordered: dict[str, Any] = {}
-    for key in order:
-        if key in arguments:
-            ordered[key] = arguments[key]
-    for key, value in arguments.items():
-        if key not in ordered:
-            ordered[key] = value
-    return ordered
-
-
 def _schema_type_names(schema: Any) -> set[str]:
     if not isinstance(schema, dict):
         return set()
@@ -10233,51 +10259,92 @@ def _tool_parameter_schema(
     return None
 
 
+def _tool_parameter_placeholder_text(text: str, schema_types: set[str]) -> str | None:
+    """The inner text of a placeholder type wrapper (``<string>x</string>``)."""
+    wrapper = _TOOL_PARAMETER_TYPE_WRAPPER_RE.match(text)
+    if wrapper is None:
+        return None
+    tag = wrapper.group(1).strip().casefold()
+    expected = {item.casefold() for item in schema_types if item != "null"}
+    placeholder_tags = {
+        "array",
+        "bool",
+        "boolean",
+        "float",
+        "int",
+        "integer",
+        "json",
+        "number",
+        "object",
+        "str",
+        "string",
+        "text",
+        "value",
+    }
+    aliases = {
+        "bool": "boolean",
+        "float": "number",
+        "int": "integer",
+        "json": "object",
+        "str": "string",
+        "text": "string",
+        "value": "string",
+    }
+    normalized_tag = aliases.get(tag, tag)
+    if tag in placeholder_tags and (
+        not expected or normalized_tag in expected or tag == "value"
+    ):
+        return wrapper.group(2).strip()
+    return None
+
+
 def _decode_tool_parameter_value(value: str, schema: Any | None = None) -> Any:
+    """A tool parameter's text as the client's argument value.
+
+    ``value`` is the text between ``<parameter=k>`` and ``</parameter>`` with
+    the template's one formatting newline on each side already removed by the
+    parser. A string comes back exactly as the model wrote it: a file keeps
+    its last newline and its indentation, an entity in an HTML page stays an
+    entity (the template writes values raw, so the model does too) (#691).
+    Only a value written wholly XML-escaped is decoded
+    (_decode_escaped_tool_text). A value the schema types as something else
+    (a number, a boolean, an array) is trimmed and read as JSON; with no
+    schema, text that parses as JSON is read as JSON and anything else stays
+    as written. A placeholder type wrapper is still unwrapped. Decoding a
+    decoded string again with the same schema changes nothing (the stream
+    parser decodes once and the schema normalization runs over the result).
+    ``MTPLX_TOOL_ARGUMENTS_EXACT=0`` brings back the earlier handling: every
+    value trimmed and entity-decoded.
+    """
+    exact = _tool_arguments_exact()
+    schema_types = _schema_type_names(schema)
+    string_only = bool(schema_types) and schema_types <= {"string", "null"}
     text = value.strip()
     if not text:
-        return ""
-    schema_types = _schema_type_names(schema)
-    wrapper = _TOOL_PARAMETER_TYPE_WRAPPER_RE.match(text)
-    if wrapper is not None:
-        tag = wrapper.group(1).strip().casefold()
-        expected = {item.casefold() for item in schema_types if item != "null"}
-        placeholder_tags = {
-            "array",
-            "bool",
-            "boolean",
-            "float",
-            "int",
-            "integer",
-            "json",
-            "number",
-            "object",
-            "str",
-            "string",
-            "text",
-            "value",
-        }
-        aliases = {
-            "bool": "boolean",
-            "float": "number",
-            "int": "integer",
-            "json": "object",
-            "str": "string",
-            "text": "string",
-            "value": "string",
-        }
-        normalized_tag = aliases.get(tag, tag)
-        if tag in placeholder_tags and (
-            not expected or normalized_tag in expected or tag == "value"
-        ):
-            text = wrapper.group(2).strip()
-    text = html.unescape(text)
-    if schema_types and schema_types <= {"string", "null"}:
-        return text
+        return value if exact and (string_only or not schema_types) else ""
+    inner = _tool_parameter_placeholder_text(text, schema_types)
+    if inner is not None:
+        inner = html.unescape(inner)
+        if string_only:
+            return inner
+        try:
+            return json.loads(inner)
+        except json.JSONDecodeError:
+            return inner
+    if not exact:
+        text = html.unescape(text)
+        if string_only:
+            return text
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return text
+    if string_only:
+        return _decode_escaped_tool_text(value)
     try:
-        return json.loads(text)
+        return json.loads(_decode_escaped_tool_text(text))
     except json.JSONDecodeError:
-        return text
+        return _decode_escaped_tool_text(value)
 
 
 def _repair_tool_argument_keys_for_schema(
@@ -10364,6 +10431,10 @@ def _normalize_tool_arguments_for_schema(
         tools=tools,
     )
     normalized: dict[str, Any] = {}
+    # The model's own argument order is kept: the client sends the call back
+    # in the next request and the template renders it in that order, so a
+    # reordered call no longer matched the tokens the model generated and the
+    # end-of-answer save was refused (#691: "read" with limit before path).
     for key, value in arguments.items():
         if isinstance(value, str):
             normalized[key] = _decode_tool_parameter_value(
@@ -10376,10 +10447,9 @@ def _normalize_tool_arguments_for_schema(
             )
         else:
             normalized[key] = value
-    return _order_tool_arguments_for_client_display(
-        tool_name=tool_name,
-        arguments=normalized,
-    )
+    if not _tool_arguments_exact():
+        return _order_tool_arguments_for_client_display(tool_name, normalized)
+    return normalized
 
 
 def _parse_json_tool_call(block: str) -> tuple[str, Any] | None:
@@ -10445,7 +10515,16 @@ def _parse_xml_tool_call(
             raise _tool_protocol_error(
                 f"tool '{name}' contains an empty parameter name"
             )
-        arguments[param_name] = _decode_tool_parameter_value(param_match.group(2))
+        # The text as written: the value's type comes from the tool schema in
+        # _normalize_tool_arguments_for_schema, after the tool name and keys
+        # are resolved. Reading it as JSON here, with no schema, turned a
+        # written JSON file or a file holding only "42" into an object or a
+        # number that the string schema then refused (#691).
+        arguments[param_name] = (
+            param_match.group(2)
+            if _tool_arguments_exact()
+            else _decode_tool_parameter_value(param_match.group(2))
+        )
         consumed.append(param_match.span())
     if consumed:
         residue_parts: list[str] = []
@@ -10499,7 +10578,12 @@ def _parse_invoke_tool_call(block: str) -> tuple[str, Any] | None:
             raise _tool_protocol_error(
                 f"tool '{name}' contains an empty parameter name"
             )
-        arguments[param_name] = _decode_tool_parameter_value(param_match.group(2))
+        # Typed against the schema later, as in _parse_xml_tool_call.
+        arguments[param_name] = (
+            param_match.group(2)
+            if _tool_arguments_exact()
+            else _decode_tool_parameter_value(param_match.group(2))
+        )
         consumed.append(param_match.span())
     if consumed:
         residue_parts: list[str] = []
@@ -10534,7 +10618,12 @@ def _parse_poolside_tool_call(block: str) -> tuple[str, Any] | None:
             raise _tool_protocol_error(
                 f"tool '{name}' contains duplicate arg_key '{key}'"
             )
-        arguments[key] = _decode_tool_parameter_value(pair.group(2))
+        # Typed against the schema later, as in _parse_xml_tool_call.
+        arguments[key] = (
+            pair.group(2)
+            if _tool_arguments_exact()
+            else _decode_tool_parameter_value(pair.group(2))
+        )
         consumed.append(pair.span())
     residue_parts: list[str] = []
     cursor = 0
@@ -11263,6 +11352,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         self._name: str | None = None
         self._current_key: str | None = None
         self._current_value_parts: list[str] = []
+        self._value_lead_newline_pending = False
         self._params: dict[str, Any] = {}
         self._done = False
         self._tool_calls: list[dict[str, Any]] | None = None
@@ -11476,32 +11566,41 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     return deltas
                 self._current_key = key
                 self._current_value_parts = []
+                self._value_lead_newline_pending = True
                 self._buf = self._buf[param_end + 1 :]
                 self._stage = "in_parameter"
                 continue
 
             if self._stage == "in_parameter":
+                # The template writes "<parameter=k>\n{value}\n</parameter>":
+                # exactly one formatting newline comes off each side and every
+                # other character is the value (#691: a written file keeps its
+                # last newline). The value is cut off in pieces as it streams.
                 close_start = _find_casefold(self._buf, self._PARAM_CLOSE)
                 if close_start < 0:
-                    hold = len(self._PARAM_CLOSE) - 1
+                    # Hold a whole closing tag's length: a partial
+                    # "</parameter" plus the formatting newline before it.
+                    # Holding one less let that newline into the value when a
+                    # chunk ended inside the closing tag.
+                    hold = len(self._PARAM_CLOSE)
                     if len(self._buf) <= hold:
                         return deltas
                     value_piece = self._buf[:-hold]
                     self._buf = self._buf[-hold:]
-                    if not self._current_value_parts and value_piece.startswith("\n"):
-                        value_piece = value_piece[1:]
+                    if self._value_lead_newline_pending:
+                        self._value_lead_newline_pending = False
+                        if value_piece.startswith("\n"):
+                            value_piece = value_piece[1:]
                     if value_piece:
                         self._current_value_parts.append(value_piece)
                     return deltas
                 value_piece = self._buf[:close_start]
-                # Qwen usually formats XML parameters as newline-delimited
-                # blocks. Preserve user payload text, but drop the formatting
-                # newline immediately before the closing tag to match the
-                # existing final parser's stripped value semantics.
                 if value_piece.endswith("\n"):
                     value_piece = value_piece[:-1]
-                if not self._current_value_parts and value_piece.startswith("\n"):
-                    value_piece = value_piece[1:]
+                if self._value_lead_newline_pending:
+                    self._value_lead_newline_pending = False
+                    if value_piece.startswith("\n"):
+                        value_piece = value_piece[1:]
                 if value_piece:
                     self._current_value_parts.append(value_piece)
                 key = str(self._current_key or "")
@@ -17195,11 +17294,22 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
     except Exception:
         pass
     path = _request_log_path(state)
+    # A chat stream still sending writes its row itself (_StreamRows).
+    held, superseded = _STREAM_ROWS.hold(safe, path)
+    if superseded is not None:
+        _append_request_log_line(*superseded)
+    if not held:
+        _append_request_log_line(safe, path)
+
+
+def _append_request_log_line(record: dict[str, Any], path: str | None) -> None:
+    """One durable request-log line (best-effort, like every telemetry write)."""
+
     if not path:
         return
     try:
         line = json.dumps(
-            {"logged_at_s": time.time(), **_redact_request_log_record(safe)},
+            {"logged_at_s": time.time(), **_redact_request_log_record(record)},
             ensure_ascii=False,
             default=str,
         )
@@ -28573,6 +28683,49 @@ def _history_ids_for_postcommit(
                     )
                     history_messages[-1:] = current
                 substitution_walked = True
+    if (
+        not substitution_walked
+        and committed_stream_ids
+        and thinking_enabled
+        and _committed_reasoning_canonicalization_enabled()
+        and _reasoning_history_scoped_active(state)
+        and history_messages
+        and history_messages[-1].role == "assistant"
+    ):
+        # Scoped mode skips the walk above, but the turn generated THIS
+        # request is appended without reasoning_content, while the next
+        # request carries it back (the client echo) and the rolling
+        # checkpoint keeps it in-round. The predicted prefix then renders an
+        # empty think scaffold where the next prompt has the interior, so
+        # every in-round generation-final commit was refused with
+        # reasoning_history_scoping_mismatch. Carry this turn's own interior
+        # from the committed stream; the template keeps or drops it exactly
+        # as it will for the next prompt, and earlier turns keep their echo.
+        try:
+            committed_text = state.runtime.tokenizer.decode(
+                [int(token) for token in committed_stream_ids]
+            )
+        except Exception:
+            committed_text = ""
+        committed_turns = (
+            _committed_assistant_turns(
+                committed_text,
+                gemma4=_reasoning_parser_for_state(state) == "gemma4",
+            )
+            if committed_text
+            else []
+        )
+        if committed_turns and committed_turns[-1][0]:
+            current, _ = _substitute_committed_reasoning_messages(
+                history_messages[-1:],
+                committed_turns[-1:],
+                strip_tool_call_preamble_text=strip_tool_call_preamble_text,
+            )
+            history_messages = [
+                _scrub_inbound_committed_reasoning(message)
+                for message in history_messages[:-1]
+            ] + current
+            substitution_walked = True
     if not substitution_walked:
         history_messages = [
             _scrub_inbound_committed_reasoning(message) for message in history_messages
@@ -29410,14 +29563,28 @@ def _stream_terminal_frame_before_commit_enabled() -> bool:
     return str(raw).strip().lower() not in {"0", "false", "off", "no"}
 
 
-# The delta keys a client counts as its first token (the chat stream writes
-# each delta as json.dumps of a one-key dict after this prefix).
-_SSE_VISIBLE_DELTA_PREFIXES = (
-    '"delta": {"content": "',
-    '"delta": {"reasoning_content": "',
-    '"delta": {"reasoning": "',
-    '"delta": {"tool_calls": [',
+# The delta keys a client counts as its first token, and what its reader
+# sees of each (the chat stream writes each delta as json.dumps of a one-key
+# dict after this prefix).
+_SSE_DELTA_CHANNELS = (
+    ('"delta": {"content": "', "answer"),
+    ('"delta": {"reasoning_content": "', "reasoning"),
+    ('"delta": {"reasoning": "', "reasoning"),
+    ('"delta": {"tool_calls": [', "tool_call"),
 )
+
+
+def _sse_delta_channel(chunk: str) -> str | None:
+    """``"answer"``, ``"reasoning"`` or ``"tool_call"`` for an SSE chunk that
+    carries a non-empty delta of that kind; None for the role chunk, a
+    progress or heartbeat chunk and the terminal frame."""
+
+    for prefix, channel in _SSE_DELTA_CHANNELS:
+        at = chunk.find(prefix)
+        if at >= 0:
+            empty = chunk[at + len(prefix) : at + len(prefix) + 1] in {'"', "]"}
+            return None if empty else channel
+    return None
 
 
 def _sse_chunk_carries_visible_delta(chunk: str) -> bool:
@@ -29425,11 +29592,109 @@ def _sse_chunk_carries_visible_delta(chunk: str) -> bool:
     tool-call delta (not the role chunk, a progress or heartbeat chunk, or
     the terminal frame)."""
 
-    for prefix in _SSE_VISIBLE_DELTA_PREFIXES:
-        at = chunk.find(prefix)
-        if at >= 0:
-            return chunk[at + len(prefix) : at + len(prefix) + 1] not in {'"', "]"}
-    return False
+    return _sse_delta_channel(chunk) is not None
+
+
+class _StreamVisibility:
+    """When a chat stream's reader saw the model think and answer.
+
+    Fed every chunk the stream sends. ``reasoning_s``: from the request's
+    arrival to its last reasoning delta; ``first_visible_s``: to its first
+    answer text or tool call, the end of the wait a user watches the model
+    think through (12 Nov: Pi at xhigh had its first token at a median 0.74 s
+    and its first answer or tool call at a median 5.5 s, 34.6 s at 88K; the
+    request log said only the first). None when the stream sent none.
+    """
+
+    __slots__ = ("origin_s", "last_reasoning_s", "first_visible_s")
+
+    def __init__(self, origin_s: float) -> None:
+        self.origin_s = float(origin_s)
+        self.last_reasoning_s: float | None = None
+        self.first_visible_s: float | None = None
+
+    def saw(self, channel: str | None, sent_s: float) -> None:
+        if channel == "reasoning":
+            self.last_reasoning_s = sent_s
+        elif channel is not None and self.first_visible_s is None:
+            self.first_visible_s = sent_s
+
+    def fields(self, reasoning_tokens: Any) -> dict[str, Any]:
+        def since_arrival(sent_s: float | None) -> float | None:
+            return None if sent_s is None else round(max(0.0, sent_s - self.origin_s), 4)
+
+        return {
+            "reasoning_tokens": (
+                int(reasoning_tokens) if isinstance(reasoning_tokens, int) else None
+            ),
+            "reasoning_s": since_arrival(self.last_reasoning_s),
+            "first_visible_s": since_arrival(self.first_visible_s),
+        }
+
+
+class _StreamRows:
+    """Request-log rows of chat streams that are still sending.
+
+    The generation records a stream's row when the engine's last token is
+    out, before the stream has sent its last deltas: a tool call held until
+    its markup is whole goes out after that, and the stream counts the
+    reasoning tokens then. A registered stream's row is held instead of
+    written until the stream releases it with what it saw, just before its
+    terminal frame (so a client that reads the log after ``[DONE]`` finds
+    the row) or on any other exit. Still one row per attempt; the RAM ring
+    holds the same dict, so the app's record gets the fields too.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rows: dict[str, tuple[dict[str, Any], str | None] | None] = {}
+
+    def open(self, request_id: str) -> None:
+        with self._lock:
+            self._rows[str(request_id)] = None
+
+    def hold(
+        self, row: dict[str, Any], path: str | None
+    ) -> tuple[bool, tuple[dict[str, Any], str | None] | None]:
+        """``(held, superseded)``: whether ``row`` waits for its stream, and
+        an earlier attempt's held row for the caller to write now."""
+
+        request_id = row.get("request_id")
+        if request_id is None:
+            return False, None
+        with self._lock:
+            key = str(request_id)
+            if key not in self._rows:
+                return False, None
+            superseded = self._rows[key]
+            self._rows[key] = (row, path)
+        return True, superseded
+
+    def release(self, request_id: str) -> tuple[dict[str, Any], str | None] | None:
+        with self._lock:
+            return self._rows.pop(str(request_id), None)
+
+
+_STREAM_ROWS = _StreamRows()
+
+
+def _release_stream_row(
+    state: "ServerState", request_id: str, fields: dict[str, Any]
+) -> None:
+    """Write a chat stream's held row with the stream's own fields. A row
+    written already (the generation ended after the stream did) or not yet
+    recorded gets them in the RAM ring only."""
+
+    held = _STREAM_ROWS.release(request_id)
+    fields = _json_safe(fields)
+    if held is None:
+        row = _metric_for_request(state, request_id)
+        if row is not None:
+            row.update(fields)
+        return
+    row, path = held
+    row.update(fields)
+    _append_request_log_line(row, path)
 
 
 def _session_named_by_client(session_source: str | None) -> bool:
@@ -34292,6 +34557,14 @@ class _ThinkingContentStreamSplitter:
         self._trim_visible_content_edges = bool(trim_visible_content_edges)
         self._stream_lead_ws_pending = True
         self._stream_trailing_ws_hold = ""
+        # Whether the content stream is between a "<tool_call" and its
+        # "</tool_call>", where the edge trim stands down, and the unmatched
+        # tail of the last chunk, so a marker split across chunks is still
+        # found (see _trim_visible_edges). Not followed with
+        # MTPLX_TOOL_ARGUMENTS_EXACT=0 (the earlier trim inside calls).
+        self._follow_tool_calls = _tool_arguments_exact()
+        self._trim_inside_tool_call = False
+        self._tool_scan_tail = ""
         self._thinking_enabled = thinking_enabled
         self._recover_unclosed_reasoning_as_content = (
             recover_unclosed_reasoning_as_content
@@ -34389,6 +34662,47 @@ class _ThinkingContentStreamSplitter:
         self._pending += text
         return self._trim_visible_edges(self._drain(final=False))
 
+    # A call opens at "<tool_call" and closes at "</tool_call" (whatever
+    # follows the name: ">", "s>", ":name>").
+    _TOOL_SCAN_CLOSE_PREFIX = "</tool_call"
+
+    def _advance_tool_call_scan(self, text: str) -> int:
+        """Follow tool calls through one content chunk.
+
+        Sets whether the stream is inside a call after ``text`` and returns
+        the offset in ``text`` just past the closing marker of the call that
+        was open when ``text`` began, or -1. Markers match without regard to
+        case, as the tool translator matches them; one split across two
+        chunks is found through the tail of the previous chunk that could
+        still begin one.
+        """
+        tail = self._tool_scan_tail
+        scan = tail + text.lower()
+        started_inside = self._trim_inside_tool_call
+        inside = started_inside
+        close_end = -1
+        cursor = 0
+        while True:
+            marker = (
+                self._TOOL_SCAN_CLOSE_PREFIX if inside else self._TOOL_CALL_MARKER
+            )
+            found = scan.find(marker, cursor)
+            if found < 0:
+                break
+            cursor = found + len(marker)
+            if inside:
+                # The closing tag runs to its ">" when that is in this chunk.
+                gt = scan.find(">", cursor, cursor + 64)
+                if gt >= 0 and scan.find("<", cursor, gt) < 0:
+                    cursor = gt + 1
+                if started_inside and close_end < 0:
+                    close_end = cursor - len(tail)
+            inside = not inside
+        self._trim_inside_tool_call = inside
+        marker = self._TOOL_SCAN_CLOSE_PREFIX if inside else self._TOOL_CALL_MARKER
+        self._tool_scan_tail = scan[max(cursor, len(scan) - len(marker) + 1) :]
+        return close_end
+
     def _trim_visible_edges(
         self, chunks: list[tuple[str, str]], *, final: bool = False
     ) -> list[tuple[str, str]]:
@@ -34399,6 +34713,10 @@ class _ThinkingContentStreamSplitter:
         ahead of tool-call markup (interior whitespace passes untouched, so
         markdown structure is preserved). Tool-protocol markup chunks are
         never padded or trimmed — the tool translator consumes them verbatim.
+        Inside a tool call nothing is trimmed at all: every character there is
+        argument data, and a run of newlines before "</parameter>" is the end
+        of a file the model is writing (#691: holding it at a chunk edge and
+        dropping it ahead of the closing tag cut the file's last newline).
         """
         if not self._trim_visible_content_edges:
             return chunks
@@ -34407,16 +34725,33 @@ class _ThinkingContentStreamSplitter:
             if channel != "content" or not text:
                 out.append((channel, text))
                 continue
-            if not self._tool_markup_is_content and text.lstrip().startswith(
-                self._TOOL_CONTROL_MARKERS
-            ):
-                # The pre-tool separator ("...\n\n<tool_call>") rides at the
-                # head of the markup chunk; non-stream strips it, so drop it
-                # here too along with any held run. The markup itself passes
-                # verbatim for the tool translator.
-                self._stream_trailing_ws_hold = ""
-                out.append((channel, text.lstrip()))
-                continue
+            hold_trailing = True
+            if not self._tool_markup_is_content:
+                started_inside = self._trim_inside_tool_call
+                close_end = (
+                    self._advance_tool_call_scan(text)
+                    if self._follow_tool_calls
+                    else -1
+                )
+                if started_inside:
+                    if close_end < 0:
+                        out.append((channel, text))
+                        continue
+                    out.append((channel, text[:close_end]))
+                    text = text[close_end:]
+                    if not text:
+                        continue
+                if text.lstrip().startswith(self._TOOL_CONTROL_MARKERS):
+                    # The pre-tool separator ("...\n\n<tool_call>") rides at
+                    # the head of the markup chunk; non-stream strips it, so
+                    # drop it here too along with any held run. The markup
+                    # itself passes verbatim for the tool translator.
+                    self._stream_trailing_ws_hold = ""
+                    out.append((channel, text.lstrip()))
+                    continue
+                # A chunk that opens a call and ends inside it keeps its
+                # trailing whitespace: that is argument data too.
+                hold_trailing = not self._trim_inside_tool_call
             if self._stream_lead_ws_pending:
                 text = text.lstrip()
                 if not text:
@@ -34425,7 +34760,7 @@ class _ThinkingContentStreamSplitter:
             if self._stream_trailing_ws_hold:
                 text = self._stream_trailing_ws_hold + text
                 self._stream_trailing_ws_hold = ""
-            body = text.rstrip()
+            body = text.rstrip() if hold_trailing else text
             if len(body) != len(text):
                 self._stream_trailing_ws_hold = text[len(body):]
             if body:
@@ -40536,6 +40871,16 @@ def create_app(state: ServerState) -> FastAPI:
                 stream_started_s = time.perf_counter()
                 last_sse_sent_s = stream_started_s
                 first_delta_marked = False
+                # When this stream's reader saw the model think and answer;
+                # its request-log row carries them (_StreamRows).
+                visibility_origin_s = request_observability.get(
+                    "request_received_monotonic_s"
+                )
+                visibility = _StreamVisibility(
+                    visibility_origin_s
+                    if isinstance(visibility_origin_s, (int, float))
+                    else stream_started_s
+                )
                 last_token_s: float | None = None
                 # Enqueue stamp of the token item currently being drained
                 # (generation-thread perf_counter). The census subtracts it
@@ -40548,9 +40893,10 @@ def create_app(state: ServerState) -> FastAPI:
                 def mark_sse_sent(chunk: str) -> str:
                     nonlocal last_sse_sent_s, first_delta_marked
                     last_sse_sent_s = time.perf_counter()
-                    if not first_delta_marked and _sse_chunk_carries_visible_delta(
-                        chunk
-                    ):
+                    channel = _sse_delta_channel(chunk)
+                    if channel is not None:
+                        visibility.saw(channel, last_sse_sent_s)
+                    if not first_delta_marked and channel is not None:
                         # The client's TTFT ends at its first non-empty
                         # content, reasoning or tool-call delta, whichever
                         # path writes it (a tool call held until its markup
@@ -41841,6 +42187,9 @@ def create_app(state: ServerState) -> FastAPI:
                         if not generation_future.done():
                             generation_future.set_result(None)
 
+                # The worker's row waits for this stream (released in the
+                # drain's finally, before the terminal frame).
+                _STREAM_ROWS.open(response_id)
                 Thread(
                     target=run_worker_thread,
                     name=f"mtplx-stream-worker-{response_id[-8:]}",
@@ -42394,10 +42743,16 @@ def create_app(state: ServerState) -> FastAPI:
                 stream_cancelled_by_client = False
                 cancelled_metric_recorded = False
                 stream_error_item: BaseException | None = None
-                for field, text in splitter.start():
-                    if text:
-                        for chunk in stream_content_delta_chunks(field, text):
-                            yield mark_sse_sent(chunk)
+                try:
+                    for field, text in splitter.start():
+                        if text:
+                            for chunk in stream_content_delta_chunks(field, text):
+                                yield mark_sse_sent(chunk)
+                except BaseException:
+                    # Gone before the drain, whose finally would have
+                    # released the row: release it here.
+                    _release_stream_row(state, response_id, visibility.fields(None))
+                    raise
 
                 try:
                     while True:
@@ -43672,6 +44027,17 @@ def create_app(state: ServerState) -> FastAPI:
                     state.dashboard.in_flight.deregister(response_id)
                     _flight(state).sweep(response_id)
                     state.dashboard.progress_events.forget(response_id)
+                    # Every delta but the terminal frame is out: the row
+                    # gets when the reader saw the model think and answer.
+                    _release_stream_row(
+                        state,
+                        response_id,
+                        visibility.fields(
+                            (generated.get("stats") or {}).get("reasoning_tokens")
+                            if generated is not None
+                            else None
+                        ),
+                    )
 
                 if generated is None:
                     yield mark_sse_sent(
@@ -44140,7 +44506,10 @@ def create_app(state: ServerState) -> FastAPI:
     ) -> Any:
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
-        chat_request = _anthropic_to_chat_request(request)
+        chat_request = _anthropic_to_chat_request(
+            request,
+            fold_client_metadata=_reasoning_history_scoped_active(state),
+        )
         chat_request.stream = bool(request.stream)
         response = await chat_completions(raw_request, chat_request)
         if request.stream:
@@ -44172,7 +44541,10 @@ def create_app(state: ServerState) -> FastAPI:
     ) -> Any:
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
-        chat_request = _anthropic_to_chat_request(request)
+        chat_request = _anthropic_to_chat_request(
+            request,
+            fold_client_metadata=_reasoning_history_scoped_active(state),
+        )
         headers = dict(raw_request.headers)
         metadata = _request_metadata(chat_request)
         policy = resolve_request_policy(
