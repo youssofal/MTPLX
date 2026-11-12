@@ -40,7 +40,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable, Sendable {
         switch self {
         case .general: return tr("How MTPLX looks and starts.")
         case .model: return tr("Which model MTPLX serves, where models are kept, and how it generates.")
-        case .performance: return tr("Speed and batching. Needs a restart to apply.")
+        case .performance: return tr("How MTPLX handles several requests at once. Changes apply after a restart.")
         case .memory: return tr("How much of this Mac the engine may plan with. Restart required.")
         case .cache: return tr("Saved prompts, so the next turn starts without reading everything again.")
         case .clients: return tr("How Pi, Hermes, OpenCode and other apps reach MTPLX.")
@@ -198,10 +198,10 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .modelFolders: return tr("Folders")
         case .downloadMirror: return tr("HF download mirror")
         case .schedulingMode: return tr("Mode")
-        case .concurrencyCap: return tr("Concurrency cap")
-        case .decodeBatchMax: return tr("Decode batch max")
-        case .admissionWindow: return tr("Admission window")
-        case .mtpCohorts: return tr("Experimental MTP cohorts")
+        case .concurrencyCap: return tr("Requests at once")
+        case .decodeBatchMax: return tr("Answers per step")
+        case .admissionWindow: return tr("Wait to group requests")
+        case .mtpCohorts: return tr("Faster parallel requests (experimental)")
         case .memoryLimit: return tr("Memory limit")
         case .allowSwap: return tr("Allow swap")
         case .kvQuantization: return tr("KV quantization")
@@ -251,10 +251,10 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .modelFolders: return tr("Downloads and Forge write to the primary folder. Additional folders are searched in order.")
         case .downloadMirror: return tr("Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror.")
         case .schedulingMode: return tr("Auto picks the best mode for what you're using. Pick a mode below to use it everywhere. Saved as soon as you pick it. Benchmark runs keep their own single-stream setup.")
-        case .concurrencyCap: return tr("Max parallel completions in flight.")
-        case .decodeBatchMax: return tr("Requests in a single decode step.")
-        case .admissionWindow: return tr("How long the scheduler waits for peers before firing.")
-        case .mtpCohorts: return tr("Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching.")
+        case .concurrencyCap: return tr("How many requests run together; the rest wait their turn. Used when MTPLX runs requests side by side: the modes “Handle multiple at once” and “Long agent tasks”, and Auto for a custom client. Flash-Next answers one request at a time whatever this says.")
+        case .decodeBatchMax: return tr("How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next.")
+        case .admissionWindow: return tr("How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next.")
+        case .mtpCohorts: return tr("A switch for a feature still in testing. In this version it changes nothing on any model; leave it off.")
         case .memoryLimit: return tr("Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom.")
         case .allowSwap: return tr("Serve contexts larger than what fits in memory. macOS pages to SSD, so speed drops sharply, but long sessions stop being refused.")
         case .kvQuantization: return nil
@@ -304,10 +304,10 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .modelFolders: return ["folder", "ssd", "drive", "external", "directory", "library"]
         case .downloadMirror: return ["hf", "huggingface", "endpoint", "mirror"]
         case .schedulingMode: return ["scheduler", "latency", "throughput", "agent"]
-        case .concurrencyCap: return ["parallel", "concurrency", "requests"]
-        case .decodeBatchMax: return ["batch"]
-        case .admissionWindow: return ["batch", "wait", "ms"]
-        case .mtpCohorts: return ["mtp", "batch", "experimental"]
+        case .concurrencyCap: return ["parallel", "concurrency", "requests", "cap", "max active"]
+        case .decodeBatchMax: return ["batch", "decode", "batch max"]
+        case .admissionWindow: return ["batch", "wait", "ms", "admission", "window"]
+        case .mtpCohorts: return ["mtp", "batch", "experimental", "cohorts"]
         case .memoryLimit: return ["ram", "gb", "limit"]
         case .allowSwap: return ["swap", "ssd", "pager"]
         case .kvQuantization: return ["kv", "q8", "q4", "int8"]

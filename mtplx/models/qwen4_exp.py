@@ -5949,7 +5949,7 @@ class _SidecarGather:
         import numpy as np
         from collections import OrderedDict
 
-        from mtplx.ple_row_gather import madvise_choice
+        from mtplx.ple_row_gather import madvise_choice, prefill_warm_choice
 
         self.bits = bits
         self.group_size = group_size
@@ -5957,6 +5957,8 @@ class _SidecarGather:
         self._row_meta = []
         self.vectorized_gathers = 0
         self.pread_gathers = 0
+        self.advised_gathers = 0
+        self.prefill_warm = prefill_warm_choice()
         self.madvise_applied, _advice_value = madvise_choice()
         self._fd = os.open(str(path), os.O_RDONLY)
         for name, (info, data_start) in entries.items():
@@ -6141,6 +6143,7 @@ class _SidecarGather:
         *,
         vectorized: bool | None = None,
         record=None,
+        warm: str | None = None,
     ):
         """Worker-thread half of the big-gather branch of `_rows_matrices`.
 
@@ -6151,6 +6154,12 @@ class _SidecarGather:
         prefill chunk is far above `_HOT_PATH_MAX_ROWS`, but this checks it
         rather than assuming it.
 
+        Cold rows are brought in as ``warm`` says, else as the sidecar's
+        ``prefill_warm`` choice says (``ple_row_gather.PREFILL_WARM_ENV``):
+        ``advise`` asks the kernel for their pages and gathers at once,
+        ``pool`` reads them first on the pread pool.  Where the maps cannot be
+        advised the pool reads them, as before.
+
         Safe off the owner thread: the memmaps are read-only, `flat` is the
         caller's private array, and the only shared mutation is the separate
         `lookahead_batches` counter.  Bit-identical by construction -- it is
@@ -6160,6 +6169,7 @@ class _SidecarGather:
         import numpy as np
 
         from mtplx.ple_row_gather import (
+            advise_rows,
             cold_map_names,
             gather_matrices,
             warm_decision,
@@ -6175,7 +6185,8 @@ class _SidecarGather:
             from mtplx.ple_row_gather import enabled as _vectorized_enabled
 
             vectorized = _vectorized_enabled()
-        if vectorized and len(uniq) > self._HOT_PATH_MAX_ROWS:
+        decided = bool(vectorized) and len(uniq) > self._HOT_PATH_MAX_ROWS
+        if decided:
             # MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY: the warm pass is ~165 ms of
             # GIL-contended pread per 32,768 rows and the fancy index behind
             # it is 0.44 ms, so on a page-warm table the warm pass IS the
@@ -6189,6 +6200,24 @@ class _SidecarGather:
             cold = None
         if path == "vectorized":
             self.vectorized_gathers += 1
+        elif (
+            decided
+            and self._pool is not None
+            and len(uniq)
+            and (warm or self.prefill_warm) == "advise"
+            and advise_rows(
+                [maps[name] for name in cold] if cold else list(maps.values()),
+                uniq,
+            )
+            is not None
+        ):
+            # The kernel reads the cold pages (one madvise per run of pages,
+            # on this thread; no thread reads a row) and the gather below
+            # waits only for the pages still on their way, with the GIL
+            # released in the fancy index.  The same pages the pool would
+            # read, so the same bytes: class A.
+            self.advised_gathers += 1
+            path = "advise"
         else:
             self.pread_gathers += 1
             if self._pool is not None and len(uniq):
@@ -6725,6 +6754,7 @@ class NGramEmbedding(nn.Module):
         *,
         vectorized: bool | None = None,
         record=None,
+        warm: str | None = None,
     ):
         """Hash one PLANNED prompt span and gather its rows -- worker thread."""
 
@@ -6737,6 +6767,7 @@ class NGramEmbedding(nn.Module):
             self._sidecar_map_names(sidecar),
             vectorized=vectorized,
             record=record,
+            warm=warm,
         )
         if prepared is None:
             return None
@@ -6747,12 +6778,14 @@ class NGramEmbedding(nn.Module):
         """The first chunk's gather, started at request arrival.
 
         Same expression, same maps, same ids as `prefill_lookahead_prepare`;
-        it exists only to match the early lane's submit signature and to carry
-        the receipt dict the worker fills in.
+        it exists only to match the early lane's submit signature, to carry
+        the receipt dict the worker fills in, and to read cold rows on the
+        pread pool: this gather runs before any forward, so its read time is
+        the time to first token, and there the pool is the faster reader.
         """
 
         return self.prefill_lookahead_prepare(
-            plan_ids, start, end, vectorized=True, record=record
+            plan_ids, start, end, vectorized=True, record=record, warm="pool"
         )
 
     def first_gather_prefetch_rest(self, plan_ids, start: int, record):

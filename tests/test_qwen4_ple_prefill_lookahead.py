@@ -335,6 +335,8 @@ class FakeSidecar:
         self.lookahead_batches = 0
         self.vectorized_gathers = 0
         self.pread_gathers = 0
+        self.advised_gathers = 0
+        self.prefill_warm = "advise"
 
     def close(self):
         self._pool.shutdown(wait=True)
@@ -572,7 +574,9 @@ class _EchoSidecar:
 
     bits = 4
 
-    def prepare_rows_np(self, flat, names, *, vectorized=False, record=None):
+    def prepare_rows_np(
+        self, flat, names, *, vectorized=False, record=None, warm=None
+    ):
         return (int(len(np.unique(flat))), {name: flat for name in names})
 
 
@@ -646,7 +650,9 @@ def test_worker_returns_none_when_the_sidecar_never_attached():
 
 def test_worker_returns_none_when_the_gather_would_take_the_hot_lru():
     class _LruSidecar(_EchoSidecar):
-        def prepare_rows_np(self, flat, names, *, vectorized=False, record=None):
+        def prepare_rows_np(
+            self, flat, names, *, vectorized=False, record=None, warm=None
+        ):
             return None
 
     prepare = _bind_method("NGramEmbedding", "prefill_lookahead_prepare")

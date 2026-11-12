@@ -176,7 +176,6 @@
 "Activity" = "Etkinlik";
 "Add a model" = "Model ekle";
 "Add a model from Hugging Face" = "Hugging Face'ten model ekle";
-"Admission window" = "Kabul penceresi";
 "Advanced" = "Gelişmiş";
 "Agent" = "Ajan";
 "Agent Handoff" = "Ajan devri";
@@ -264,7 +263,6 @@
 "Baseline is fastest on this Mac." = "Bu Mac'te en hızlısı referans.";
 "Baseline or no speculative verify calls." = "Referans ya da spekülatif doğrulama çağrısı yok.";
 "baseline — no MTP predictions" = "referans, MTP tahmini yok";
-"Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "MTP doğrulama adımlarını istekler arasında toplu işle. Kapalı = tekil MTP (tam eşitlik korunur), açık = deneysel grup toplama.";
 "Batch step size" = "Toplu adım boyutu";
 "Batching" = "Toplu işleme";
 "Be the first — head to Create and build one." = "İlk siz olun, Oluştur bölümüne gidip bir tane derleyin.";
@@ -381,7 +379,6 @@
 "Compress for size" = "Boyut için sıkıştır";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "Hız tahmini ağırlıklarını sıkıştırmak doğruluğu ~%80 düzeyinden ~%10 düzeyine düşürür. Derlenen model, yavaş referanstan gerçekte daha hızlı çalışmaz.";
-"Concurrency cap" = "Eşzamanlılık üst sınırı";
 "config.json is unavailable (HTTP %@)." = "config.json kullanılamıyor (HTTP %@).";
 "config.json was malformed." = "config.json hatalı biçimlendirilmiş.";
 "Connect Cursor, Cline, or any compatible app." = "Cursor, Cline ya da uyumlu herhangi bir uygulamayı bağlayın.";
@@ -460,7 +457,6 @@
 "DECODE" = "KOD ÇÖZME";
 "Decode" = "Kod çözme";
 "decode %@" = "kod çözme %@";
-"Decode batch max" = "Kod çözme toplu iş üst sınırı";
 "decode healthy" = "çözme sağlıklı";
 "DECODE TPS · LAST 5 MIN" = "KOD ÇÖZME TPS · SON 5 DK";
 "DeepSeek" = "DeepSeek";
@@ -562,7 +558,6 @@
 "Expand %@" = "%@ bölümünü genişlet";
 "EXPECTED" = "BEKLENEN";
 "expected %lld" = "beklenen %lld";
-"Experimental MTP cohorts" = "Deneysel MTP grupları";
 "External Client" = "Harici istemci";
 "External terminal client launched by MTPLX." = "MTPLX tarafından başlatılan harici terminal istemcisi.";
 "Extract MTP weights" = "MTP ağırlıklarını çıkar";
@@ -718,7 +713,6 @@
 "Host / Port" = "Sunucu / bağlantı noktası";
 "Host memory" = "Ana bellek";
 "Host memory outside MLX" = "MLX dışındaki ana bellek";
-"How long the scheduler waits for peers before firing." = "Zamanlayıcının tetiklenmeden önce eşleri ne kadar beklediği.";
 "How MTPLX looks and starts." = "MTPLX'in görünümü ve başlatılması.";
 "How much of this Mac the engine may plan with. Restart required." = "Motorun bu Mac'in ne kadarıyla plan yapabileceği. Yeniden başlatma gerekir.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi, Hermes, OpenCode ve diğer uygulamaların MTPLX'e nasıl bağlandığı.";
@@ -814,7 +808,6 @@
 "max %@" = "maks %@";
 "Max entries" = "En fazla kayıt";
 "Max for %@: %@." = "%@ için en yüksek: %@.";
-"Max parallel completions in flight." = "Aynı anda işlenebilecek en fazla tamamlama.";
 "Max size" = "En büyük boyut";
 "Maximum quality. Moderate speeds." = "En yüksek kalite. Orta düzey hız.";
 "Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "Tek bir konuşmanın tutabileceği en fazla RAM önbelleği. Otomatik mod bunu toplam üst sınırın 2/3'ünde tutar.";
@@ -1226,7 +1219,6 @@
 "request uncapped" = "istek sınırsız";
 "request —" = "istek yok";
 "Requests" = "İstekler";
-"Requests in a single decode step." = "Tek bir kod çözme adımındaki istekler.";
 "Required to verify fan ramp before benchmarks." = "Kıyaslamalardan önce fan yükselişini doğrulamak için gereklidir.";
 "Reranker models" = "Yeniden sıralayıcı modeller";
 "Rerun" = "Yeniden çalıştır";
@@ -1394,7 +1386,6 @@
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Kaynak algılandı ama biçim tanıdık değil. Forge BF16 yerel tarifini deneyecek; Plan adımını dikkatle gözden geçirin.";
 "Spawning the hidden mtplx serve process." = "Gizli mtplx serve işlemi başlatılıyor.";
 "Speed" = "Hız";
-"Speed and batching. Needs a restart to apply." = "Hız ve toplu işleme. Uygulanması için yeniden başlatma gerekir.";
 "Speed Truth" = "Hız gerçeği";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "SSD geri yükleme %@";
@@ -1783,3 +1774,23 @@
 "Free disk space is %@. The SSD cache needs room for two copies of your largest conversation (%@) while it saves a new one, so it may skip saving new progress. Copies it already saved are kept." = "Boş disk alanı %@. SSD önbelleği yenisini kaydederken en büyük konuşmanızın (%@) iki kopyası için yere ihtiyaç duyar, bu yüzden yeni ilerlemeyi kaydetmeyi atlayabilir. Önceden kaydedilen kopyalar korunur.";
 "Free disk space is low. The SSD cache may skip saving new progress. Copies it already saved are kept." = "Boş disk alanı az. SSD önbelleği yeni ilerlemeyi kaydetmeyi atlayabilir. Önceden kaydedilen kopyalar korunur.";
 "macOS is slowing the GPU because the Mac is hot. Speed returns as it cools." = "Mac ısındığı için macOS GPU'yu yavaşlatıyor. Soğudukça hız geri gelir.";
+"Port %@ already serves this model from an MTPLX server started outside the app, so the app shows that server instead of loading the model a second time. Stop disconnects the app and leaves that server running." = "%@ bağlantı noktası bu modeli zaten uygulama dışında başlatılmış bir MTPLX sunucusundan sunuyor; bu yüzden uygulama modeli ikinci kez yüklemek yerine o sunucuyu gösteriyor. Durdur yalnızca uygulamanın bağlantısını keser, sunucu çalışmaya devam eder.";
+"The MTPLX server on port %@ keeps running: it was started outside the app, so Stop only disconnected the app. To stop it, press Ctrl-C in its terminal or run `mtplx stop --port %@`." = "%1$@ bağlantı noktasındaki MTPLX sunucusu çalışmaya devam ediyor: uygulama dışında başlatıldığı için Durdur yalnızca uygulamanın bağlantısını kesti. Durdurmak için terminalinde Ctrl-C tuşlarına basın ya da `mtplx stop --port %2$@` komutunu çalıştırın.";
+"The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "%@ bağlantı noktasındaki MTPLX sunucusu uygulama dışında başlatıldı; bu yüzden uygulama onu bu değişiklikle yeniden başlatamaz. Değişiklik kaydedildi ve uygulama MTPLX'i bir dahaki sefere kendisi başlattığında geçerli olur.";
+"Using the MTPLX server already running" = "Zaten çalışan MTPLX sunucusu kullanılıyor";
+"MTPLX is still running" = "MTPLX hâlâ çalışıyor";
+"thought for %@, %@ tokens" = "%1$@ düşündü, %2$@ token";
+"thought for %@" = "%@ düşündü";
+"first answer at %@" = "ilk yanıt %@ sonra";
+"%@ s" = "%@ sn";
+"Thinking" = "Düşünme";
+"How MTPLX handles several requests at once. Changes apply after a restart." = "MTPLX'in aynı anda birden fazla isteği nasıl karşıladığı. Değişiklikler yeniden başlatmadan sonra geçerli olur.";
+"Requests at once" = "Aynı anda istek";
+"Answers per step" = "Adım başına yanıt";
+"Wait to group requests" = "İstekleri gruplamak için bekle";
+"Faster parallel requests (experimental)" = "Daha hızlı paralel istekler (deneysel)";
+"A switch for a feature still in testing. In this version it changes nothing on any model; leave it off." = "Hâlâ test edilen bir özellik için bir anahtar. Bu sürümde hiçbir modelde bir şey değiştirmez; kapalı bırakın.";
+"All of MTPLX's settings: model, performance, memory, cache, clients, cooling." = "MTPLX'in tüm ayarları: model, performans, bellek, önbellek, istemciler, soğutma.";
+"How many requests run together; the rest wait their turn. Used when MTPLX runs requests side by side: the modes “Handle multiple at once” and “Long agent tasks”, and Auto for a custom client. Flash-Next answers one request at a time whatever this says." = "Kaç isteğin birlikte çalıştığı; diğerleri sırasını bekler. MTPLX istekleri yan yana çalıştırdığında kullanılır: “Aynı anda birden fazlasını karşıla” ve “Uzun ajan görevleri” modları ile özel istemci için Otomatik. Flash-Next, bu değer ne olursa olsun istekleri tek tek yanıtlar.";
+"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next." = "Birden fazla istek birlikte çalışırken her GPU adımını kaç yanıtın paylaştığı. Daha fazlası toplamda daha çok istemciye hizmet eder, her biri biraz yavaşlar. Yukarıdaki modların aynısı; Flash-Next kullanmaz.";
+"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next." = "Yeni bir isteğin, birlikte başlamak için diğerlerini ne kadar beklediği. 0 hemen başlatır; her bekleme o isteğin ilk token süresine eklenir. Yukarıdaki modların aynısı; Flash-Next kullanmaz.";

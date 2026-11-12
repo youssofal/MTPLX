@@ -135,4 +135,57 @@ final class ReadoutsTests: XCTestCase {
         XCTAssertEqual(stale.usedBytes, 42_000_000_000)
         XCTAssertNil(EngineMemoryReading(mem: snapshot, allocatorFraction: 0.5, limitBytes: nil))
     }
+
+    // MARK: Thinking before the answer
+
+    private func thinkingRow(tokens: Int?, seconds: Double?, firstAnswer: Double?) -> MetricsLatest {
+        var values: [String: JSONValue] = ["decode_tok_s": .number(70)]
+        if let tokens { values["reasoning_tokens"] = .number(Double(tokens)) }
+        if let seconds { values["reasoning_s"] = .number(seconds) }
+        values["first_visible_s"] = firstAnswer.map { .number($0) } ?? .null
+        return row(values)
+    }
+
+    private func tenths(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(1)))
+    }
+
+    func testATurnThatThoughtSaysForHowLongAndWhenItAnswered() throws {
+        L10n.activate(.english)
+        let thinking = try XCTUnwrap(TurnThinking(thinkingRow(tokens: 1850, seconds: 34.2, firstAnswer: 35.0)))
+        XCTAssertEqual(
+            thinking.summary,
+            "thought for 34 s, \(Format.integer(1850)) tokens · first answer at 35 s"
+        )
+    }
+
+    func testATurnThatDidNotThinkShowsNothing() {
+        XCTAssertNil(TurnThinking(thinkingRow(tokens: nil, seconds: nil, firstAnswer: 0.7)))
+        XCTAssertNil(TurnThinking(thinkingRow(tokens: 0, seconds: nil, firstAnswer: 0.7)))
+        XCTAssertNil(TurnThinking(thinkingRow(tokens: 0, seconds: 0.4, firstAnswer: 0.7)))
+        XCTAssertNil(TurnThinking(row(["decode_tok_s": .number(70)])), "an engine that does not report it")
+    }
+
+    func testShortThinkingKeepsATenthAndLongThinkingReadsInMinutes() throws {
+        L10n.activate(.english)
+        let short = try XCTUnwrap(TurnThinking(thinkingRow(tokens: 300, seconds: 5.46, firstAnswer: 5.52)))
+        XCTAssertEqual(short.summary, "thought for \(tenths(5.5)) s, 300 tokens · first answer at \(tenths(5.5)) s")
+        let long = try XCTUnwrap(TurnThinking(thinkingRow(tokens: 9000, seconds: 125, firstAnswer: nil)))
+        XCTAssertEqual(long.summary, "thought for \(Format.duration(125)), \(Format.integer(9000)) tokens")
+    }
+
+    /// A cold prompt read before the first token is TTFT, not thinking.
+    func testThinkingStartsAtTheFirstTokenNotAtArrival() throws {
+        L10n.activate(.english)
+        var values = thinkingRow(tokens: 1850, seconds: 95.0, firstAnswer: 95.1).values
+        values["ttft_s"] = .number(60.0)
+        let thinking = try XCTUnwrap(TurnThinking(row(values)))
+        XCTAssertEqual(thinking.summary, "thought for 35 s, \(Format.integer(1850)) tokens · first answer at \(Format.duration(95.1))")
+    }
+
+    func testAThinkingTurnWithoutATokenCountStillSaysHowLong() throws {
+        L10n.activate(.english)
+        let thinking = try XCTUnwrap(TurnThinking(thinkingRow(tokens: nil, seconds: 12.4, firstAnswer: 12.9)))
+        XCTAssertEqual(thinking.summary, "thought for 12 s · first answer at 13 s")
+    }
 }
