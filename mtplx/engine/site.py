@@ -662,6 +662,10 @@ class ReplaySite:
             # one first (a copy of a few kilobytes; the round stays native).
             "inputs_grown": 0,
             "inputs_grown_bytes": 0,
+            # Written inputs a first-use check showed the program leaves the
+            # room past alone (``_relax_tails``): later calls may hand them in
+            # a buffer of their own size.
+            "inputs_relaxed": 0,
         }
         self.last_refusal: dict[str, Any] | None = None
         # Why the last ``plan`` that declined did (for a caller that counts
@@ -774,7 +778,8 @@ class ReplaySite:
         )
         if unavailable:
             report["unavailable"] = unavailable
-        for name in ("shadow_checks", "shadow_mismatches", "inputs_grown", "inputs_grown_bytes"):
+        for name in ("shadow_checks", "shadow_mismatches", "inputs_grown", "inputs_grown_bytes",
+                     "inputs_relaxed"):
             value = delta(name)
             if value:
                 report[name] = value
@@ -1183,8 +1188,14 @@ class ReplaySite:
                 if replay_inputs is None:
                     self._count(VERIFY_MEMORY)
                     return Ticket(self, entry, "fallback", VERIFY_MEMORY)
+            # The room past each written input in its buffer, marked: whether
+            # the program leaves it alone decides how long a buffer later
+            # calls must hand that input in (``_relax_tails``).
+            marks = self._mark_tails(engine, entry, replay_inputs)
             # The private copies are held by this list alone.
             replayed, illegal = engine.try_run(entry.program, replay_inputs, extra_refs=0)
+            if not illegal:
+                self._relax_tails(engine, entry, replay_inputs, marks)
             del replay_inputs
             if illegal:
                 # Nothing was touched. A reason that belongs to this call
@@ -1232,14 +1243,107 @@ class ReplaySite:
         if admit is not None and need and not admit(need):
             return None
         clone = getattr(engine, "clone_layout", None)
+        recorded = self._recorded_lengths(entry)
         replay_inputs = list(inputs)
         for index in entry.clobbered:
             source = inputs[index]
-            replay_inputs[index] = clone(source) if clone is not None else private_copy(source)
+            if clone is None:
+                replay_inputs[index] = private_copy(source)
+                continue
+            # At least as long as the buffer the program was recorded with:
+            # the copy is then never too short to run on, and the room past
+            # the array is there to be marked.
+            length = recorded.get(index, 0)
+            if length:
+                length += max(0, int(engine.describe([source])[0].offset))
+                replay_inputs[index] = clone(source, min_length=length)
+            else:
+                replay_inputs[index] = clone(source)
         # No other name may hold a copy: the executor writes only into arrays
         # that this list alone references.
         mx.eval(*[replay_inputs[index] for index in entry.clobbered])
         return replay_inputs
+
+    @staticmethod
+    def _recorded_lengths(entry: _Entry) -> dict[int, int]:
+        """Per written input: the length of the buffer it was recorded in."""
+
+        ir = entry.ir
+        if ir is None:
+            return {}
+        by_id = {buf.id: buf for buf in ir.buffers}
+        out: dict[int, int] = {}
+        for index in entry.clobbered:
+            arr = ir.inputs[index]
+            buf = by_id.get(arr.buffer)
+            if buf is not None:
+                # Counted from the array's start: the copy keeps the array's
+                # offset inside its buffer, and adds as much room before it.
+                out[index] = max(0, int(buf.nbytes) - max(0, int(arr.offset)))
+        return out
+
+    def _mark_tails(self, engine: Any, entry: _Entry, replay_inputs: list) -> dict[int, tuple[int, int]]:
+        """Mark the room past every written input of a check (its private copy),
+        so the run can show whether the program uses it: ``{index: (seed, bytes)}``."""
+
+        mark = getattr(engine, "mark_tail", None)
+        if mark is None or not entry.clobbered:
+            return {}
+        arrays = [replay_inputs[index] for index in entry.clobbered]
+        # Right after an evaluation MLX's command buffer still holds what it
+        # touched; a tail is only marked on data nobody else holds.
+        self._settle(engine, arrays)
+        del arrays
+        marks: dict[int, tuple[int, int]] = {}
+        for index in entry.clobbered:
+            seed = (hash((entry.digest, index, entry.calls)) & 0xFFFFFFFFFFFF) | 1
+            marked = int(mark(replay_inputs[index], seed) or 0)
+            if marked:
+                marks[index] = (seed, marked)
+        return marks
+
+    def _relax_tails(
+        self, engine: Any, entry: _Entry, replay_inputs: list, marks: dict[int, tuple[int, int]]
+    ) -> None:
+        """After a run on marked inputs: an input whose marked room is untouched
+        may arrive later in a buffer without that room (the program needs
+        nothing past the array), so a bank in a buffer of its own size (a
+        restored state, a round MLX served) stays on the engine.
+
+        The room is the allocator's: MLX hands out a cached buffer up to two
+        pages longer than asked for, and writes an array in place only while
+        its buffer is at most 16 KiB longer than it. So two buffers of the
+        same bank can differ by 16 KiB, and a program recorded in the longer
+        one declined the shorter (``input_buffer_small``) for every round of
+        a request once the bank was larger than the executor copies (8 MiB):
+        98 of 154 rounds of a cold 130K prompt on 12 November.
+        """
+
+        intact = getattr(engine, "tail_intact", None)
+        relax = getattr(engine, "relax_input", None)
+        if not marks or intact is None or relax is None:
+            return
+        try:
+            grown = int((engine.last_run() or {}).get("grown", 0) or 0)
+        except Exception:  # noqa: BLE001 - without the run's figures nothing is relaxed
+            return
+        if grown:
+            # The run worked on a longer copy of some input, not on the marked
+            # one: its marks say nothing.
+            return
+        relaxed = 0
+        kept = []
+        for index, (seed, marked) in marks.items():
+            if intact(replay_inputs[index], seed, marked):
+                if relax(entry.program, index):
+                    relaxed += 1
+            else:
+                kept.append(index)
+        if relaxed:
+            self.counters["inputs_relaxed"] += relaxed
+        if kept:
+            self._say("tail", f"program {entry.digest} writes past the array of inputs "
+                              f"{kept[:8]}: they keep their recorded buffer length", limit=4)
 
     def _begin_native(
         self, engine: Any, entry: _Entry, inputs: list, extra_refs: int, started: float,
@@ -1282,6 +1386,12 @@ class ReplaySite:
             # has another holder, so MLX itself would copy instead of writing
             # in place): MLX serves it.
             self._count(illegal)
+            if illegal == "input_buffer_small":
+                detail = getattr(engine, "last_short_detail", None)
+                self._say("short", f"program {entry.digest}: a written input arrived in a "
+                                   f"buffer shorter than the program needs "
+                                   f"({detail() if detail is not None else 'no detail'}); MLX serves",
+                          limit=3)
             return Ticket(self, entry, "fallback", illegal)
         ticket = Ticket(self, entry, "native", "")
         ticket.outputs = list(outputs)

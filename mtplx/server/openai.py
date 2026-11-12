@@ -25503,6 +25503,7 @@ def _session_keep_live_refs_for_request(
     session_source: str | None,
     session_id: str | None,
     tool_names: list[str] | tuple[str, ...] | None = None,
+    one_copy: bool = False,
 ) -> bool:
     if os.environ.get(
         "MTPLX_SESSIONBANK_LIVE_REFS_FOR_IMPLICIT_SESSIONS", ""
@@ -25514,6 +25515,20 @@ def _session_keep_live_refs_for_request(
     if source in {"user", "chat_id", "conversation_id"}:
         return True
     if _anonymous_coding_agent_tool_request(tool_names):
+        return True
+    if one_copy and session_id:
+        # A one-copy runtime keeps the conversation in buffers sized to the
+        # conversation, so its live cache IS the snapshot a copying store
+        # would take: a lease holds no byte the snapshot would not, and the
+        # follow-up adopts it instead of copying it back. The snapshot cost
+        # a client that names no session a second copy of its state at every
+        # follow-up (4.24 GB restored by copy at 131K tokens, window n4a1),
+        # and above the per-session budget nothing at all: the answer's state
+        # was dropped and the whole 194K conversation re-read in the
+        # background for 136 s, after which the follow-up was refused for
+        # memory (window n4a2, 12 Nov). The prompt of the same request was
+        # already banked as a lease (prompt_lease_fields); the answer now is
+        # too. Leases count against the bank's byte budget like snapshots.
         return True
     # Anonymous auto sessions are useful as cloneable prefix snapshots, but
     # retaining their live paged-KV containers preserves the full request
@@ -28551,6 +28566,98 @@ def _generation_final_prompt_boundaries(
     return [record for record in records if 0 < int(record[0]) <= shared]
 
 
+# A caller that does not say which vision splice its prompt was served with
+# (None for a text prompt) keeps the prediction-only contract below.
+_PROMPT_SPLICE_UNKNOWN: Any = object()
+
+# The server's guess of how the client will render the turn it just answered
+# disagreed with what the model wrote. Not in this set: the two reshapes the
+# server applies itself (reasoning stripped or scoped out of the next prompt),
+# where the server renders that prompt and knows the reasoning will not be in
+# it, and every refusal about the engine's own state.
+_PREDICTION_MISMATCH_REASONS = frozenset(
+    {"retokenized_history_mismatch", "stop_token_boundary_mismatch"}
+)
+
+
+def _keep_live_state_over_prediction_enabled() -> bool:
+    """MTPLX_POSTCOMMIT_KEEP_LIVE_STATE=0 restores the prediction-only refusal."""
+
+    raw = os.environ.get("MTPLX_POSTCOMMIT_KEEP_LIVE_STATE", "1")
+    return str(raw).strip().lower() not in {"0", "false", "off", "no"}
+
+
+def _live_state_over_prediction(
+    compatibility: Mapping[str, Any],
+    *,
+    prompt_ids: Sequence[int],
+    generated: Mapping[str, Any],
+    prompt_vision_splice: Any,
+) -> dict[str, Any] | None:
+    """Keep the state that wrote the answer when only the guess disagrees.
+
+    At the end of a turn the engine holds the state of exactly the prompt it
+    was served plus the tokens it wrote. The compatibility check compares those
+    tokens with the server's own prediction of how the client will send the
+    turn back, and a disagreement used to refuse the live state, re-read the
+    turn in the background and let the next request wait 0.6 s, cancel that
+    re-read and do it again itself: 31,920 tokens and 32.9 s to first text on
+    2.12.3, 19,422 and 10.0 s on the candidate (rows h2h3a-1110-1454 and
+    n3f4-1111-2223). Both times the next prompt was the written tokens plus the
+    new ones and the prediction was the wrong side (it left 3,397 tokens of
+    reasoning out that Pi sent back). The state is the truth of what was
+    written: it is banked under those tokens, and the next request decides by
+    its real prompt, restoring all of it when it matches and resuming at the
+    last recurrent checkpoint before the first differing token when it does
+    not (the prompt's checkpoints ride the entry, as on every commit). Banked
+    tokens are the prompt in the bank's view (images keyed by their content,
+    as the session commit keys them) followed by the generated ids.
+
+    None (the old refusal stands) for any other refusal, when the caller did
+    not say how its prompt's images were spliced, when the images cannot be
+    keyed, or when the switch is off.
+    """
+
+    if not _keep_live_state_over_prediction_enabled():
+        return None
+    if str(compatibility.get("reason") or "") not in _PREDICTION_MISMATCH_REASONS:
+        return None
+    if prompt_vision_splice is _PROMPT_SPLICE_UNKNOWN:
+        return None
+    final_state = generated.get("_final_state")
+    if final_state is None or not bool(getattr(final_state, "safe_to_commit", False)):
+        return None
+    generated_tokens = [int(token) for token in generated.get("tokens") or []]
+    written = [
+        int(token)
+        for token in getattr(final_state, "generated_token_ids", tuple(generated_tokens))
+    ]
+    if written != generated_tokens:
+        return None
+    frontier = _session_frontier_ids(prompt_ids, prompt_vision_splice)
+    if frontier is None or len(frontier) != len(prompt_ids):
+        return None
+    prediction = {
+        key: compatibility[key]
+        for key in (
+            "reason",
+            "history_tokens",
+            "generation_boundary_tokens",
+            "divergence_token",
+            "divergence_offset_in_turn",
+        )
+        if key in compatibility
+    }
+    return {
+        "safe": True,
+        "mode": "generation_final_live",
+        "reason": "live_state_kept_over_prediction",
+        "token_ids": frontier + written,
+        "history_suffix_tokens": 0,
+        "prediction": prediction,
+    }
+
+
 def _store_generation_final_history_snapshot(
     state: ServerState,
     *,
@@ -28568,6 +28675,7 @@ def _store_generation_final_history_snapshot(
     tool_prompt_mode: str | None = None,
     strip_tool_call_preamble_text: bool = False,
     session: Any | None = None,
+    prompt_vision_splice: Any = _PROMPT_SPLICE_UNKNOWN,
 ) -> dict[str, Any]:
     if session_id is None:
         return {"stored": False, "mode": "unsafe", "reason": "no_session_id"}
@@ -28608,6 +28716,15 @@ def _store_generation_final_history_snapshot(
         final_state is not None
         and _generation_final_prompt_boundary_available(state, final_state)
     )
+    if not bool(compatibility.get("safe")) and not prompt_boundary_safe:
+        kept = _live_state_over_prediction(
+            compatibility,
+            prompt_ids=prompt_ids,
+            generated=generated,
+            prompt_vision_splice=prompt_vision_splice,
+        )
+        if kept is not None:
+            compatibility = kept
     if not bool(compatibility.get("safe")) and not prompt_boundary_safe:
         outcome = {
             "stored": False,
@@ -28723,6 +28840,10 @@ def _store_generation_final_history_snapshot(
     }
     if "token_splice" in compatibility:
         outcome["token_splice"] = compatibility["token_splice"]
+    if "prediction" in compatibility:
+        # What the refused guess would have been: kept per turn so a client
+        # whose next prompt really does differ shows up in the flight log.
+        outcome["prediction"] = compatibility["prediction"]
     _flight(state).pc(session_id, {"action": "generation_final", **outcome})
     return outcome
 
@@ -29285,6 +29406,21 @@ def _skipped_idle_postcommit_snapshot(
             "stored": False,
             "mode": "skipped",
             "reason": "gemma4_retokenized_postcommit_unsupported",
+            "unsafe_reason": unsafe_reason,
+            "assistant_tool_calls": len(assistant_tool_calls or []),
+            "prompt_prefix_len": int(prompt_prefix_len or 0),
+        }
+    if unsafe_reason == "sessionbank_snapshot_skipped":
+        # The bank refused to keep a snapshot of this conversation (over the
+        # per-session budget with no live reference to lease instead). A
+        # background re-read builds the same state at the same size and is
+        # refused the same way: on window n4a2 (12 Nov) it re-read all
+        # 194,044 tokens for 136 s, kept nothing, and the memory it churned
+        # left the follow-up turn refused. The prompt stays banked.
+        return {
+            "stored": False,
+            "mode": "skipped",
+            "reason": "bank_refused_this_size",
             "unsafe_reason": unsafe_reason,
             "assistant_tool_calls": len(assistant_tool_calls or []),
             "prompt_prefix_len": int(prompt_prefix_len or 0),
@@ -32310,7 +32446,7 @@ def _run_generation(
                 final_state,
                 token_count=len(bank_token_ids),
             )
-            session_bank.put(
+            final_entry = session_bank.put(
                 runtime=state.runtime,
                 token_ids=bank_token_ids,
                 keep_live_ref=bool(session_keep_live_ref),
@@ -32321,6 +32457,11 @@ def _run_generation(
                 snapshot_epoch=len(bank_token_ids),
                 **bank_values,
                 **bank_metadata,
+            )
+            # The state that wrote the answer, banked under what it wrote: the
+            # postcommit reads this to know the next turn needs no re-read.
+            stats["session_final_state_banked_tokens"] = (
+                int(final_entry.prefix_len) if final_entry is not None else 0
             )
             stats["sessionbank_snapshot_bytes"] = int(
                 getattr(session_bank, "last_put_nbytes", 0) or 0
@@ -39334,6 +39475,7 @@ def create_app(state: ServerState) -> FastAPI:
             session_source=session_source,
             session_id=session_id,
             tool_names=_tool_names(tool_specs) if tools_active else None,
+            one_copy=one_copy_runtime(getattr(state, "runtime", None)),
         )
         live_frontier_policy = "none"
         if agent_transcript_tools_active:
@@ -39665,6 +39807,34 @@ def create_app(state: ServerState) -> FastAPI:
             generated_mode = str(
                 generated.get("stats", {}).get("generation_mode") or ""
             )
+            banked_tokens = int(
+                generated.get("stats", {}).get("session_final_state_banked_tokens") or 0
+            )
+            kept = (
+                _live_state_over_prediction(
+                    compatibility,
+                    prompt_ids=prompt_ids,
+                    generated=generated,
+                    prompt_vision_splice=vision_splice,
+                )
+                if banked_tokens
+                else None
+            )
+            if kept is not None and banked_tokens == len(kept["token_ids"]):
+                # The generation already banked the state that wrote this
+                # answer under what it wrote (and the session committed it):
+                # a background re-read of the guessed history would be a
+                # second pass the next request then waits for and cancels.
+                generated["stats"]["session_postcommit_snapshot"] = {
+                    "stored": True,
+                    "mode": kept["mode"],
+                    "reason": kept["reason"],
+                    "prefix_len": banked_tokens,
+                    "elapsed_s": time.perf_counter() - started,
+                    "history_suffix_tokens": 0,
+                    "prediction": kept["prediction"],
+                }
+                return
             skipped = _skipped_idle_postcommit_snapshot(
                 state=state,
                 unsafe_reason=unsafe_reason,
@@ -41067,6 +41237,7 @@ def create_app(state: ServerState) -> FastAPI:
                                                     keep_live_ref=session_keep_live_ref,
                                                     tool_prompt_mode=postcommit_tool_prompt_mode,
                                                     strip_tool_call_preamble_text=strip_tool_call_preamble_text,
+                                                    prompt_vision_splice=vision_splice,
                                                 )
                                             ),
                                             batch_key=(
