@@ -120,3 +120,24 @@ def test_a_tower_with_72_wide_heads_gives_the_same_bits(monkeypatch):
     mx.eval(native)
     assert vt._NATIVE_SDPA_STATE["passed"] is True
     assert mx.array_equal(native, padded).item()
+
+
+def test_health_names_the_proven_prefill_lanes(monkeypatch):
+    """/health's degradation block carries each per-process proven prefill
+    lane's state and, for the block selectors, its call counts."""
+
+    from types import SimpleNamespace
+
+    import mtplx.server.openai as srv
+    from mtplx.kernels import qsa_indexer_prefill as selectors
+
+    lanes = srv._health_degradation_payload(SimpleNamespace())["prefill_lanes"]
+    assert lanes["kept_selector"]["proven"] is selectors.kept_topk_proven()
+    assert lanes["kept_selector"]["kept_calls"] == selectors.kept_topk_stats()["kept_calls"]
+    assert lanes["simd_selector"]["proven"] is selectors.simd_topk_proven()
+    assert "simd_calls" in lanes["simd_selector"]
+    assert lanes["vision_attention_own_width"] == {"proven": None, "mode": "auto"}
+    q, k, v = _heads(32)
+    vt._fused_sdpa(q, k, v, 72**-0.5)
+    lanes = srv._health_degradation_payload(SimpleNamespace())["prefill_lanes"]
+    assert lanes["vision_attention_own_width"]["proven"] is True
