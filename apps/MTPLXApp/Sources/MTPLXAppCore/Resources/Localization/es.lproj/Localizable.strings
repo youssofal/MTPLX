@@ -176,7 +176,6 @@
 "Activity" = "Actividad";
 "Add a model" = "Añadir un modelo";
 "Add a model from Hugging Face" = "Añadir un modelo desde Hugging Face";
-"Admission window" = "Ventana de admisión";
 "Advanced" = "Avanzado";
 "Agent" = "Agente";
 "Agent Handoff" = "Traspaso al agente";
@@ -264,7 +263,6 @@
 "Baseline is fastest on this Mac." = "La línea base es lo más rápido en este Mac.";
 "Baseline or no speculative verify calls." = "Línea base o sin llamadas de verificación especulativa.";
 "baseline — no MTP predictions" = "línea base — sin predicciones MTP";
-"Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "Agrupa los pasos de verificación MTP entre solicitudes. Desactivado = MTP individual (se conserva la exactitud); activado = agrupación experimental por cohortes.";
 "Batch step size" = "Tamaño del paso por lotes";
 "Batching" = "Agrupación";
 "Be the first — head to Create and build one." = "Sé el primero: ve a Crear y construye uno.";
@@ -380,7 +378,6 @@
 "Compress for size" = "Comprimir para reducir el tamaño";
 "compressed-tensors AWQ" = "AWQ compressed-tensors";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "Comprimir los pesos de predicción de velocidad reduce la precisión de ~80% a ~10%. El modelo construido no será realmente más rápido que la línea base lenta.";
-"Concurrency cap" = "Límite de concurrencia";
 "config.json is unavailable (HTTP %@)." = "config.json no está disponible (HTTP %@).";
 "config.json was malformed." = "config.json tenía un formato incorrecto.";
 "Connect Cursor, Cline, or any compatible app." = "Conecta Cursor, Cline o cualquier app compatible.";
@@ -458,7 +455,6 @@
 "DECODE" = "DECODIFICACIÓN";
 "Decode" = "Decodificación";
 "decode %@" = "decodificación %@";
-"Decode batch max" = "Máx. de lote en decodificación";
 "decode healthy" = "decodificación saludable";
 "DECODE TPS · LAST 5 MIN" = "TPS DE DECODIFICACIÓN · ÚLTIMOS 5 MIN";
 "DeepSeek" = "DeepSeek";
@@ -560,7 +556,6 @@
 "Expand %@" = "Expandir %@";
 "EXPECTED" = "ESPERADO";
 "expected %lld" = "se esperaba %lld";
-"Experimental MTP cohorts" = "Cohortes MTP experimentales";
 "External Client" = "Cliente externo";
 "External terminal client launched by MTPLX." = "Cliente de terminal externo lanzado por MTPLX.";
 "Extract MTP weights" = "Extraer pesos MTP";
@@ -716,7 +711,6 @@
 "Host / Port" = "Host / Puerto";
 "Host memory" = "Memoria del host";
 "Host memory outside MLX" = "Memoria del host fuera de MLX";
-"How long the scheduler waits for peers before firing." = "Cuánto espera el planificador a otras solicitudes antes de ejecutarse.";
 "How MTPLX looks and starts." = "Cómo se ve MTPLX y cómo se inicia.";
 "How much of this Mac the engine may plan with. Restart required." = "Cuánto de este Mac puede planificar el motor. Se requiere reiniciar.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Cómo llegan a MTPLX Pi, Hermes, OpenCode y otras apps.";
@@ -808,7 +802,6 @@
 "max %@" = "máx. %@";
 "Max entries" = "Entradas máx.";
 "Max for %@: %@." = "Máximo para %@: %@.";
-"Max parallel completions in flight." = "Máximo de completados en paralelo en curso.";
 "Max size" = "Tamaño máx.";
 "Maximum quality. Moderate speeds." = "Calidad máxima. Velocidad moderada.";
 "Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "Caché en RAM máxima que puede ocupar una conversación. Automático la mantiene en 2/3 del límite total.";
@@ -1226,7 +1219,6 @@
 "request uncapped" = "solicitud sin límite";
 "request —" = "solicitud —";
 "Requests" = "Solicitudes";
-"Requests in a single decode step." = "Solicitudes en un solo paso de decodificación.";
 "Required to verify fan ramp before benchmarks." = "Necesario para verificar la aceleración de ventiladores antes de las pruebas de rendimiento.";
 "Reranker models" = "Modelos de reranker";
 "Rerun" = "Volver a ejecutar";
@@ -1394,7 +1386,6 @@
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Código fuente detectado pero el formato no es reconocido. Forge intentará una receta nativa en BF16; revisa el paso Plan atentamente.";
 "Spawning the hidden mtplx serve process." = "Generando el proceso oculto mtplx serve.";
 "Speed" = "Velocidad";
-"Speed and batching. Needs a restart to apply." = "Velocidad y procesamiento por lotes. Requiere reiniciar para aplicar.";
 "Speed Truth" = "Velocidad real";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "Restauración de SSD %@";
@@ -1783,3 +1774,23 @@
 "Free disk space is %@. The SSD cache needs room for two copies of your largest conversation (%@) while it saves a new one, so it may skip saving new progress. Copies it already saved are kept." = "El espacio libre en disco es de %@. La caché SSD necesita espacio para dos copias de tu conversación más grande (%@) mientras guarda una nueva, así que puede omitir guardar el progreso nuevo. Las copias ya guardadas se conservan.";
 "Free disk space is low. The SSD cache may skip saving new progress. Copies it already saved are kept." = "Queda poco espacio libre en disco. La caché SSD puede omitir guardar el progreso nuevo. Las copias ya guardadas se conservan.";
 "macOS is slowing the GPU because the Mac is hot. Speed returns as it cools." = "macOS está reduciendo la velocidad de la GPU porque el Mac está caliente. La velocidad vuelve cuando se enfría.";
+"Port %@ already serves this model from an MTPLX server started outside the app, so the app shows that server instead of loading the model a second time. Stop disconnects the app and leaves that server running." = "El puerto %@ ya sirve este modelo desde un servidor MTPLX iniciado fuera de la app, así que la app muestra ese servidor en lugar de cargar el modelo por segunda vez. Detener solo desconecta la app y deja ese servidor en marcha.";
+"The MTPLX server on port %@ keeps running: it was started outside the app, so Stop only disconnected the app. To stop it, press Ctrl-C in its terminal or run `mtplx stop --port %@`." = "El servidor MTPLX del puerto %1$@ sigue en marcha: se inició fuera de la app, así que Detener solo desconectó la app. Para detenerlo, pulsa Ctrl-C en su terminal o ejecuta `mtplx stop --port %2$@`.";
+"The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "El servidor MTPLX del puerto %@ se inició fuera de la app, así que la app no puede reiniciarlo con este cambio. El cambio queda guardado y se aplicará la próxima vez que la app inicie MTPLX por sí misma.";
+"Using the MTPLX server already running" = "Usando el servidor MTPLX que ya está en marcha";
+"MTPLX is still running" = "MTPLX sigue en marcha";
+"thought for %@, %@ tokens" = "pensó %1$@, %2$@ tokens";
+"thought for %@" = "pensó %@";
+"first answer at %@" = "primera respuesta a los %@";
+"%@ s" = "%@ s";
+"Thinking" = "Razonamiento";
+"How MTPLX handles several requests at once. Changes apply after a restart." = "Cómo MTPLX atiende varias solicitudes a la vez. Los cambios se aplican tras reiniciar.";
+"Requests at once" = "Solicitudes a la vez";
+"Answers per step" = "Respuestas por paso";
+"Wait to group requests" = "Esperar para agrupar solicitudes";
+"Faster parallel requests (experimental)" = "Solicitudes en paralelo más rápidas (experimental)";
+"A switch for a feature still in testing. In this version it changes nothing on any model; leave it off." = "Un interruptor para una función todavía en pruebas. En esta versión no cambia nada en ningún modelo; déjalo desactivado.";
+"All of MTPLX's settings: model, performance, memory, cache, clients, cooling." = "Todos los ajustes de MTPLX: modelo, rendimiento, memoria, caché, clientes, refrigeración.";
+"How many requests run together; the rest wait their turn. Used when MTPLX runs requests side by side: the modes “Handle multiple at once” and “Long agent tasks”, and Auto for a custom client. Flash-Next answers one request at a time whatever this says." = "Cuántas solicitudes se ejecutan juntas; las demás esperan su turno. Se usa cuando MTPLX atiende solicitudes a la par: los modos «Atender varias a la vez» y «Tareas largas de agente», y Automático para un cliente personalizado. Flash-Next responde una solicitud cada vez, diga lo que diga este ajuste.";
+"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next." = "Cuántas respuestas comparten cada paso de la GPU cuando varias solicitudes se ejecutan juntas. Más atiende a más clientes en total, cada uno algo más lento. Los mismos modos de arriba; Flash-Next no lo usa.";
+"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next." = "Cuánto espera una solicitud nueva a otras para empezar juntas. 0 empieza al instante; cualquier espera se suma al primer token de esa solicitud. Los mismos modos de arriba; Flash-Next no lo usa.";

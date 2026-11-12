@@ -176,7 +176,6 @@
 "Activity" = "활동";
 "Add a model" = "모델 추가";
 "Add a model from Hugging Face" = "Hugging Face에서 모델 추가";
-"Admission window" = "허용 윈도우";
 "Advanced" = "고급";
 "Agent" = "에이전트";
 "Agent Handoff" = "에이전트 핸드오프";
@@ -264,7 +263,6 @@
 "Baseline is fastest on this Mac." = "이 Mac에서는 베이스라인이 가장 빠릅니다.";
 "Baseline or no speculative verify calls." = "베이스라인 또는 추측 검증 호출 없음.";
 "baseline — no MTP predictions" = "베이스라인 — MTP 예측 없음";
-"Batch MTP verify steps across requests. Off = solo MTP (exactness preserved), on = experimental cohort batching." = "여러 요청에 걸쳐 MTP 검증 단계를 일괄 처리합니다. 꺼짐 = 단독 MTP(정확성 유지), 켜짐 = 실험적 코호트 일괄 처리.";
 "Batch step size" = "배치 단계 크기";
 "Batching" = "일괄 처리";
 "Be the first — head to Create and build one." = "첫 번째 주인공이 되어 보세요 — 생성으로 이동하여 직접 빌드하세요.";
@@ -381,7 +379,6 @@
 "Compress for size" = "크기를 위해 압축";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "속도 예측 가중치를 압축하면 정확도가 약 80%에서 약 10%로 떨어집니다. 빌드된 모델은 실제 느린 베이스라인보다 빨라지지 않습니다.";
-"Concurrency cap" = "동시성 상한";
 "config.json is unavailable (HTTP %@)." = "config.json을 사용할 수 없습니다 (HTTP %@).";
 "config.json was malformed." = "config.json 형식이 올바르지 않습니다.";
 "Connect Cursor, Cline, or any compatible app." = "Cursor, Cline 또는 호환되는 앱을 연결하세요.";
@@ -460,7 +457,6 @@
 "DECODE" = "디코드";
 "Decode" = "디코드";
 "decode %@" = "디코드 %@";
-"Decode batch max" = "최대 디코드 배치";
 "decode healthy" = "디코드 정상";
 "DECODE TPS · LAST 5 MIN" = "디코드 TPS · 최근 5분";
 "DeepSeek" = "DeepSeek";
@@ -562,7 +558,6 @@
 "Expand %@" = "%@ 펼치기";
 "EXPECTED" = "예상값";
 "expected %lld" = "예상값 %lld";
-"Experimental MTP cohorts" = "실험적 MTP 코호트";
 "External Client" = "외부 클라이언트";
 "External terminal client launched by MTPLX." = "MTPLX에서 실행한 외부 터미널 클라이언트입니다.";
 "Extract MTP weights" = "MTP 가중치 추출";
@@ -718,7 +713,6 @@
 "Host / Port" = "호스트 / 포트";
 "Host memory" = "호스트 메모리";
 "Host memory outside MLX" = "MLX 밖의 호스트 메모리";
-"How long the scheduler waits for peers before firing." = "스케줄러가 작업을 시작하기 전 피어를 기다리는 시간입니다.";
 "How MTPLX looks and starts." = "MTPLX의 모양과 시작 방식.";
 "How much of this Mac the engine may plan with. Restart required." = "엔진이 이 Mac에서 계획에 쓸 수 있는 양입니다. 재시작이 필요합니다.";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi, Hermes, OpenCode 등 다른 앱이 MTPLX에 연결하는 방식.";
@@ -814,7 +808,6 @@
 "max %@" = "최대 %@";
 "Max entries" = "최대 항목 수";
 "Max for %@: %@." = "%@의 최댓값: %@.";
-"Max parallel completions in flight." = "동시 처리되는 최대 병렬 완성 수.";
 "Max size" = "최대 크기";
 "Maximum quality. Moderate speeds." = "최고 품질. 중간 속도.";
 "Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "단일 대화가 보유할 수 있는 최대 RAM 캐시입니다. 자동 모드는 전체 상한의 2/3를 유지합니다.";
@@ -1226,7 +1219,6 @@
 "request uncapped" = "요청 상한 없음";
 "request —" = "요청 —";
 "Requests" = "요청";
-"Requests in a single decode step." = "단일 디코드 단계의 요청 수.";
 "Required to verify fan ramp before benchmarks." = "벤치마크 전에 팬 가속을 검증하는 데 필요합니다.";
 "Reranker models" = "리랭커 모델";
 "Rerun" = "다시 실행";
@@ -1394,7 +1386,6 @@
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "소스가 감지되었으나 형식이 생소합니다. Forge가 BF16 네이티브 레시피를 시도합니다. 계획 단계를 신중히 검토하십시오.";
 "Spawning the hidden mtplx serve process." = "숨겨진 mtplx serve 프로세스를 생성하는 중입니다.";
 "Speed" = "속도";
-"Speed and batching. Needs a restart to apply." = "속도 및 배치 처리. 적용하려면 재시작이 필요합니다.";
 "Speed Truth" = "속도 현황";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "SSD 복원 %@";
@@ -1783,3 +1774,23 @@
 "Free disk space is %@. The SSD cache needs room for two copies of your largest conversation (%@) while it saves a new one, so it may skip saving new progress. Copies it already saved are kept." = "디스크 여유 공간이 %@입니다. SSD 캐시는 새 사본을 저장하는 동안 가장 큰 대화(%@)의 사본 두 개를 둘 공간이 필요하므로 새 진행 상황 저장을 건너뛸 수 있습니다. 이미 저장된 사본은 유지됩니다.";
 "Free disk space is low. The SSD cache may skip saving new progress. Copies it already saved are kept." = "디스크 여유 공간이 부족합니다. SSD 캐시가 새 진행 상황 저장을 건너뛸 수 있습니다. 이미 저장된 사본은 유지됩니다.";
 "macOS is slowing the GPU because the Mac is hot. Speed returns as it cools." = "Mac이 뜨거워 macOS가 GPU 속도를 낮추고 있습니다. 식으면 속도가 돌아옵니다.";
+"Port %@ already serves this model from an MTPLX server started outside the app, so the app shows that server instead of loading the model a second time. Stop disconnects the app and leaves that server running." = "포트 %@에서 앱 외부에서 시작된 MTPLX 서버가 이미 이 모델을 제공하고 있으므로, 앱은 모델을 두 번째로 불러오는 대신 그 서버를 표시합니다. 중지는 앱의 연결만 끊으며 그 서버는 계속 실행됩니다.";
+"The MTPLX server on port %@ keeps running: it was started outside the app, so Stop only disconnected the app. To stop it, press Ctrl-C in its terminal or run `mtplx stop --port %@`." = "포트 %1$@의 MTPLX 서버는 계속 실행됩니다. 앱 외부에서 시작되었으므로 중지는 앱의 연결만 끊었습니다. 서버를 중지하려면 해당 터미널에서 Ctrl-C를 누르거나 `mtplx stop --port %2$@`를 실행하십시오.";
+"The MTPLX server on port %@ was started outside the app, so the app cannot restart it with this change. The change is saved and applies the next time the app starts MTPLX itself." = "포트 %@의 MTPLX 서버는 앱 외부에서 시작되었으므로 앱이 이 변경으로 서버를 다시 시작할 수 없습니다. 변경 사항은 저장되었으며 다음에 앱이 직접 MTPLX를 시작할 때 적용됩니다.";
+"Using the MTPLX server already running" = "이미 실행 중인 MTPLX 서버 사용 중";
+"MTPLX is still running" = "MTPLX가 아직 실행 중입니다";
+"thought for %@, %@ tokens" = "%1$@ 동안 생각함, 토큰 %2$@개";
+"thought for %@" = "%@ 동안 생각함";
+"first answer at %@" = "첫 응답 %@";
+"%@ s" = "%@초";
+"Thinking" = "생각";
+"How MTPLX handles several requests at once. Changes apply after a restart." = "MTPLX가 여러 요청을 동시에 처리하는 방식입니다. 변경 사항은 다시 시작한 후 적용됩니다.";
+"Requests at once" = "동시 요청 수";
+"Answers per step" = "단계당 응답 수";
+"Wait to group requests" = "요청을 묶기 위한 대기 시간";
+"Faster parallel requests (experimental)" = "더 빠른 병렬 요청(실험적)";
+"A switch for a feature still in testing. In this version it changes nothing on any model; leave it off." = "아직 테스트 중인 기능을 위한 스위치입니다. 이 버전에서는 어떤 모델에서도 아무것도 바꾸지 않으니 꺼 두십시오.";
+"All of MTPLX's settings: model, performance, memory, cache, clients, cooling." = "MTPLX의 모든 설정: 모델, 성능, 메모리, 캐시, 클라이언트, 냉각.";
+"How many requests run together; the rest wait their turn. Used when MTPLX runs requests side by side: the modes “Handle multiple at once” and “Long agent tasks”, and Auto for a custom client. Flash-Next answers one request at a time whatever this says." = "함께 실행되는 요청 수입니다. 나머지는 차례를 기다립니다. MTPLX가 요청을 나란히 처리할 때 사용됩니다: ‘동시에 여러 개 처리’와 ‘긴 에이전트 작업’ 모드, 그리고 사용자 지정 클라이언트의 자동 모드. Flash-Next는 이 값과 관계없이 요청에 하나씩 답합니다.";
+"How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next." = "여러 요청이 함께 실행될 때 각 GPU 단계를 공유하는 응답 수입니다. 많을수록 전체적으로 더 많은 클라이언트를 처리하지만 각각은 조금 느려집니다. 위와 같은 모드에서만 사용되며 Flash-Next는 사용하지 않습니다.";
+"How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next." = "새 요청이 다른 요청과 함께 시작하려고 기다리는 시간입니다. 0이면 바로 시작하며, 기다린 시간만큼 그 요청의 첫 토큰이 늦어집니다. 위와 같은 모드에서만 사용되며 Flash-Next는 사용하지 않습니다.";
