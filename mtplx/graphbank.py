@@ -110,12 +110,29 @@ def retire_fixed_m4_copy_windows(reason: str) -> None:
 # widths whose program traced cleanly in this process and, after a trace
 # failure, the one-line reason those rounds run the eager forward for the rest
 # of the process. The four-row lane is not touched by it.
-_FIXED_M4_NARROW: dict[str, Any] = {"proven": set(), "retired": None}
+_FIXED_M4_NARROW: dict[str, Any] = {"proven": set(), "retired": None, "recurring": set()}
 _FIXED_M4_NARROW_WIDTHS = (2, 3)
 # A width's first rounds of a request stay eager: a program is traced for a
-# width the request keeps coming back to, never for the one short round that
-# ends an answer at its token limit.
+# width a request keeps coming back to, never for the one short round that
+# ends an answer at its token limit. A width that some request of this process
+# did come back to ("recurring": a depth chosen per round, a draft depth below
+# 3) is compiled from its first round in every later request: its program
+# exists, and an eager round over a long context costs far more than a replay.
 _FIXED_M4_NARROW_EAGER_ROUNDS = 2
+
+
+_FIXED_M4_NARROW_ENV = "MTPLX_QWEN4_FIXED_M4_NARROW"
+
+
+def fixed_m4_narrow_enabled() -> bool:
+    """Two- and three-row verify rounds replay the lane's step (default on).
+
+    ``MTPLX_QWEN4_FIXED_M4_NARROW=0`` is the rollback: those rounds run the
+    eager short window they ran before, counted as ``switched_off``. Same
+    tokens either way; the switch isolates a fault or measures the step.
+    """
+
+    return os.environ.get(_FIXED_M4_NARROW_ENV, "").strip().lower() not in {"0", "false", "no", "off"}
 
 
 def fixed_m4_narrow_retired_reason() -> str | None:
@@ -4126,6 +4143,8 @@ class CompiledVerifyBank:
             return "not_installed"
         if int(width) not in _FIXED_M4_NARROW_WIDTHS:
             return "width_has_no_program"
+        if not fixed_m4_narrow_enabled():
+            return "switched_off"
         if _FIXED_M4_LANE["retired"] is not None:
             return "lane_retired"
         if _FIXED_M4_NARROW["retired"] is not None:
@@ -4155,7 +4174,9 @@ class CompiledVerifyBank:
 
         A width's first rounds of a request stay eager
         (``_FIXED_M4_NARROW_EAGER_ROUNDS``), so the one short round that ends
-        an answer at its token limit never pays for a trace.
+        an answer at its token limit never pays for a trace; once a request
+        of this process has come back to a width, later requests replay it
+        from their first round.
         """
 
         width = _decode_length(input_ids)
@@ -4166,7 +4187,9 @@ class CompiledVerifyBank:
         if refusal is None:
             seen = self._narrow_seen.get(width, 0) + 1
             self._narrow_seen[width] = seen
-            if seen <= _FIXED_M4_NARROW_EAGER_ROUNDS:
+            if seen > _FIXED_M4_NARROW_EAGER_ROUNDS:
+                _FIXED_M4_NARROW["recurring"].add(width)
+            elif width not in _FIXED_M4_NARROW["recurring"]:
                 refusal = "width_new_to_request"
         traces_before = int(self.stats.get("traces", 0))
         result = None

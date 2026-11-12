@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,6 +85,39 @@ def _preflight_laguna_system_memory(config: dict[str, Any]) -> None:
         f"{required / 1024**3:.1f} GiB unified memory "
         "for weights, runtime headroom, and the system reserve"
     )
+
+
+#: Per function: (the keyword names it takes, whether it takes ``**kwargs``).
+_KEYWORDS: "weakref.WeakKeyDictionary[Any, tuple[frozenset[str], bool]]" = weakref.WeakKeyDictionary()
+
+
+def _keywords(fn: Any) -> tuple[frozenset[str], bool]:
+    """The parameter names ``fn`` takes and whether it takes ``**kwargs``.
+
+    Read once per function. The draft entry points ask before every draft
+    step and every history append, and building a signature each time was 5
+    microseconds of host time per call (the answer cannot change: a function
+    replaced by another one is another key).
+    """
+
+    key = getattr(fn, "__func__", fn)
+    try:
+        return _KEYWORDS[key]
+    except (KeyError, TypeError):
+        pass
+    try:
+        params = py_inspect.signature(fn).parameters
+    except Exception:
+        params = {}
+    view = (
+        frozenset(params),
+        any(param.kind == py_inspect.Parameter.VAR_KEYWORD for param in params.values()),
+    )
+    try:
+        _KEYWORDS[key] = view
+    except TypeError:
+        pass  # not weakly referenceable: asked again at the next call
+    return view
 
 
 @dataclass
@@ -366,10 +400,7 @@ class MTPLXRuntime:
                 "mtp_hidden_variant": resolved_hidden_variant,
                 "position_offset": position_offset,
             }
-            try:
-                params = py_inspect.signature(self.model.mtp_forward).parameters
-            except Exception:
-                params = {}
+            params, _accepts_kwargs = _keywords(self.model.mtp_forward)
             if "mtp_depth" in params:
                 kwargs["mtp_depth"] = mtp_depth
             return self.model.mtp_forward(hidden_states, next_token_ids, **kwargs)
@@ -397,14 +428,7 @@ class MTPLXRuntime:
         )
         update = getattr(self.model, "mtp_update_cache", None)
         if update is not None:
-            try:
-                params = py_inspect.signature(update).parameters
-            except Exception:
-                params = {}
-            accepts_kwargs = any(
-                param.kind == py_inspect.Parameter.VAR_KEYWORD
-                for param in params.values()
-            )
+            params, accepts_kwargs = _keywords(update)
             candidates = {
                 "mtp_cache": mtp_cache,
                 "concat_order": resolved_concat_order,

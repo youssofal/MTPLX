@@ -39,6 +39,7 @@ class FakeEngine:
         self.unstable_signature = False  # every build has one more launch than the last
         self.unstable_inline = False  # every build has other inline bytes
         self.launches_by_build: list[int] | None = None  # launches of build 1, 2, ...
+        self.kernels_by_build: list[list[str]] | None = None  # kernel names of build 1, 2, ...
         self.wrong_on_run: int | None = None  # 1-based run number that returns wrong bits
         self.wrong_always = False
         self.can_run_reason = ""
@@ -97,15 +98,18 @@ class FakeEngine:
         if self.launches_by_build is not None:
             launches = self.launches_by_build[min(self.builds, len(self.launches_by_build)) - 1]
         inline = bytes([self.builds % 251, 1]) if self.unstable_inline else b"\x00\x01"
+        names = [f"fake_kernel_{n % 2}" for n in range(launches)]
+        if self.kernels_by_build is not None:
+            names = list(self.kernels_by_build[min(self.builds, len(self.kernels_by_build)) - 1])
         steps = [
             StepIR(
                 kernel=1,
-                kernel_name=f"fake_kernel_{n % 2}",
+                kernel_name=name,
                 bindings=[(0, 0, 0, "r"), (1, base, 0, "w"), (2, const_id, 0, "r")],
                 inline=[(3, inline)],
                 dispatch=("threads", (4, 1, 1), (4, 1, 1)),
             )
-            for n in range(launches)
+            for name in names
         ]
         return ProgramIR(
             name=name, buffers=buffers, steps=steps, inputs=input_arrays, outputs=output_arrays,

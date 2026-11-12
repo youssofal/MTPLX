@@ -20,6 +20,7 @@ import pytest
 from e2e_tiny import (
     GREEDY,
     NATIVE,
+    RoundTap,
     bank_report,
     bind_runtime,
     build_pack,
@@ -27,7 +28,6 @@ from e2e_tiny import (
     native_report,
     real_engine_available,
 )
-from test_e2e_verify_site import _LogitTap
 
 import mtplx.graphbank as graphbank
 from mtplx import demotions, fast_sampling
@@ -65,6 +65,7 @@ def _lane(monkeypatch):
     monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
     monkeypatch.setitem(graphbank._FIXED_M4_NARROW, "proven", set())
     monkeypatch.setitem(graphbank._FIXED_M4_NARROW, "retired", None)
+    monkeypatch.setitem(graphbank._FIXED_M4_NARROW, "recurring", set())
     monkeypatch.setitem(fast_sampling._STEP_READ, "verdict", None)
     monkeypatch.setitem(fast_sampling._STEP_READ, "checked", set())
     demotions.reset()
@@ -128,7 +129,7 @@ REQUESTS = {
 @pytest.mark.parametrize("sampler", [NATIVE, GREEDY], ids=["native_sampler", "greedy"])
 @pytest.mark.parametrize("shape", sorted(REQUESTS))
 def test_narrow_rounds_are_served_and_change_nothing(pack, monkeypatch, shape, sampler, executor):
-    tap = _LogitTap(monkeypatch)
+    tap = RoundTap(monkeypatch)
     base = dict(sampler=sampler, max_tokens=160)
     reference, reference_rounds = _eager_reference(
         pack, monkeypatch, tap, **base, **REQUESTS[shape]()
@@ -164,12 +165,32 @@ def test_narrow_rounds_are_served_and_change_nothing(pack, monkeypatch, shape, s
         engine = native_report(result)
         assert engine["native"] > 0 and not engine["programs_refused"], engine
 
+    # The next request of the process: the widths this one came back to are
+    # replayed from their first round, and the answer is still the eager one.
+    assert graphbank._FIXED_M4_NARROW["recurring"] >= {int(width) for width in widths}
+    again = generate(pack, rt, monkeypatch, **base, **REQUESTS[shape]())
+    assert list(again.tokens) == list(reference.tokens)
+    assert tap.take() == reference_rounds
+    later = _narrow(again)
+    for width in widths:
+        # The two rounds the first request ran eager are replayed now.
+        assert later["compiled"][width] == narrow["compiled"][width] + 2, (later, narrow)
+    # (A width the request meets once, its short last round, is still eager.)
+    assert set(later["eager"]) <= {"width_new_to_request"}, later
+    assert later["eager"].get("width_new_to_request", 0) <= 1, later
+    if executor == "native":
+        # No new key for a width the site has: the request is native from its
+        # first rounds (every call that is not is one the request's start owes).
+        engine = native_report(again)
+        assert not engine["programs_refused"], engine
+        assert set(engine["fallback"]) <= {"request_start"}, engine
+
 
 def test_a_trace_that_raises_retires_the_narrow_rounds_and_the_request_goes_on(pack, monkeypatch):
     """A width whose program cannot be traced: one line, one ledger entry, the
     round and every later narrow round on the eager forward, same output."""
 
-    tap = _LogitTap(monkeypatch)
+    tap = RoundTap(monkeypatch)
     request = dict(sampler=NATIVE, max_tokens=96, speculative_depth=3)
     reference, reference_rounds = _eager_reference(
         pack, monkeypatch, tap, **request, adaptive_policy=_Cycle()
@@ -194,6 +215,32 @@ def test_a_trace_that_raises_retires_the_narrow_rounds_and_the_request_goes_on(p
     assert graphbank.fixed_m4_lane_retired_reason() is None
 
 
+@pytest.mark.parametrize("depth", [2, 1])
+def test_the_rollback_switch_keeps_those_rounds_on_the_eager_window(pack, monkeypatch, depth):
+    """``MTPLX_QWEN4_FIXED_M4_NARROW=0``: no narrow program is traced or
+    replayed, every such round is counted, and the answer is the one the
+    narrower steps give, round for round."""
+
+    tap = RoundTap(monkeypatch)
+    request = dict(sampler=NATIVE, max_tokens=96, speculative_depth=depth)
+    rt, _site = bind_runtime(pack, monkeypatch, executor="native" if real_engine_available() else "stand_in")
+    on = generate(pack, rt, monkeypatch, **request)
+    on_rounds = tap.take()
+    assert _narrow(on)["compiled"].get(str(depth + 1), 0) > 8
+
+    assert graphbank.fixed_m4_narrow_enabled()
+    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_NARROW", "0")
+    assert not graphbank.fixed_m4_narrow_enabled()
+    rt, _site = bind_runtime(pack, monkeypatch, executor="native" if real_engine_available() else "stand_in")
+    off = generate(pack, rt, monkeypatch, **request)
+    assert list(off.tokens) == list(on.tokens)
+    assert tap.take() == on_rounds
+    narrow = _narrow(off)
+    assert not narrow["compiled"] and not narrow["traces"], narrow
+    assert set(narrow["eager"]) == {"switched_off"} and narrow["eager"]["switched_off"] > 8, narrow
+    assert narrow["retired"] is None and not demotions.counts().get("fixed_m4_narrow_retired")
+
+
 def test_one_short_last_round_never_pays_for_a_trace(pack, monkeypatch):
     """Draft depth 3 and a token limit that leaves one short round at the end:
     it runs the eager short window, counted, and no narrow program is traced."""
@@ -208,3 +255,4 @@ def test_one_short_last_round_never_pays_for_a_trace(pack, monkeypatch):
         seen.append(sum(narrow["eager"].values()))
     assert any(seen), "no request of the six ended on a short round"
     assert not graphbank._FIXED_M4_NARROW["proven"]
+    assert not graphbank._FIXED_M4_NARROW["recurring"]
