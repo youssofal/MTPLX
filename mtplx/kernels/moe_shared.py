@@ -37,7 +37,12 @@ before a layer is bound.  A layer that fails keeps the seven launches.
 
 Scope: the 4-row expert lane (``mtplx/qwen4_m4_stage3.py``) with the router
 kernels on, which is where the neighbours exist.  Text and image turns take
-the same expert lane.
+the same expert lane.  Both shipped packings (``expert_packing``): Optimized
+Speed's 8-bit shared expert, whose kernels are the sources above, and Bare
+Speed's 4-bit one, whose kernels are the same sources with each 8-bit decode
+replaced by the decode ``qmv_wide_impl`` applies to a 4-bit group of 64 (two
+values a byte, low nibble first, at ``{s, s / 16}``), the product rows then
+accumulated by the same statements.
 """
 
 from __future__ import annotations
@@ -47,6 +52,7 @@ from typing import Any, Optional
 
 import mlx.core as mx
 
+from mtplx.kernels import expert_packing as _packing
 from mtplx.kernels import launch_cuts
 from mtplx.kernels import qwen4_m4_route as _route
 from mtplx.kernels import qwen4_m4_routed_down as _down
@@ -63,6 +69,15 @@ ROUTER_BLOCKS = (_route.NTOT + _route.ROWS_PER_TG - 1) // _route.ROWS_PER_TG  # 
 PAIR_BLOCKS = INTERMEDIATE // _route.ROWS_PER_TG  # 80
 
 _ATTR = "_mtplx_moe_shared"
+_PACKING_ATTR = "_mtplx_moe_shared_packing"
+
+
+def _edit(source: str, edits, what: str) -> str:
+    for before, after in edits:
+        if source.count(before) != 1:
+            raise RuntimeError(f"moe_shared: the {what} source changed; an edit no longer applies once")
+        source = source.replace(before, after)
+    return source
 
 # ---------------------------------------------------------------------------
 # Kernel 1: router logits (the shipped source, in its own threadgroups) and,
@@ -174,7 +189,66 @@ _PAIR_SOURCE = """
 """
 
 
-def logits_shared_source() -> str:
+_PAIR_Q4_EDITS = (
+    (
+        "(const device uchar*)gu_weights + (size_t)pair * SK;",
+        "(const device uchar*)gu_weights + (size_t)pair * (SK / 2);",
+    ),
+    (
+        "(const device uchar*)gu_weights + (size_t)(SI + pair) * SK;",
+        "(const device uchar*)gu_weights + (size_t)(SI + pair) * (SK / 2);",
+    ),
+    (
+        """                const device uchar* gate_wc = gate_row + k0;
+                const device uchar* up_wc = up_row + k0;
+                float gate_dq[SSUB];
+                float up_dq[SSUB];
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < SSUB; ++i) {
+                    gate_dq[i] = float(gate_scale * gate_wc[i] + gate_bias);
+                }
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < SSUB; ++i) {
+                    up_dq[i] = float(up_scale * up_wc[i] + up_bias);
+                }
+""",
+        """                const device uchar* gate_wc = gate_row + k0 / 2;
+                const device uchar* up_wc = up_row + k0 / 2;
+                float gate_dq[SSUB];
+                float up_dq[SSUB];
+                // dequantize<float, 8, 4>: two values a byte at {s, s / 16}
+                const float gate_sc4[2] = {gate_scale, gate_scale / 16.0f};
+                const float up_sc4[2] = {up_scale, up_scale / 16.0f};
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < SSUB / 2; ++i) {
+                    gate_dq[2 * i] = float(gate_sc4[0] * (gate_wc[i] & 0x0f) + gate_bias);
+                    gate_dq[2 * i + 1] = float(gate_sc4[1] * (gate_wc[i] & 0xf0) + gate_bias);
+                }
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < SSUB / 2; ++i) {
+                    up_dq[2 * i] = float(up_sc4[0] * (up_wc[i] & 0x0f) + up_bias);
+                    up_dq[2 * i + 1] = float(up_sc4[1] * (up_wc[i] & 0xf0) + up_bias);
+                }
+""",
+    ),
+)
+
+
+def _check_shared_bits(shared_bits: int) -> int:
+    if int(shared_bits) not in _packing.SHARED_BITS:
+        raise ValueError(f"moe_shared: shared bits {shared_bits} is not one of {_packing.SHARED_BITS}")
+    return int(shared_bits)
+
+
+def pair_source(shared_bits: int = 8) -> str:
+    """The shared gate and up rows' source at the shared expert's width (8: the shipped text)."""
+
+    if _check_shared_bits(shared_bits) == 8:
+        return _PAIR_SOURCE
+    return _edit(_PAIR_SOURCE, _PAIR_Q4_EDITS, "shared gate and up rows")
+
+
+def logits_shared_source(shared_bits: int = 8) -> str:
     """Kernel 1's body: the shipped router source, then the pair rows."""
 
     return (
@@ -183,21 +257,25 @@ def logits_shared_source() -> str:
     const uint moe_block = threadgroup_position_in_grid.x;
     if (moe_block < ROUTER_BLOCKS) {{
 """
-        + _route._LOGITS_SOURCE
+        + _route.logits_body(shared_bits)
         + """
     } else {
 """
-        + _PAIR_SOURCE
+        + pair_source(shared_bits)
         + """
     }
 """
     )
 
 
-@lru_cache(maxsize=1)
-def _logits_shared_kernel():
+def _bits_suffix(shared_bits: int) -> str:
+    return "" if _check_shared_bits(shared_bits) == 8 else f"_s{int(shared_bits)}"
+
+
+@lru_cache(maxsize=None)
+def _logits_shared_kernel(shared_bits: int = 8):
     return mx.fast.metal_kernel(
-        name="mtplx_moe_route_logits_shared",
+        name="mtplx_moe_route_logits_shared" + _bits_suffix(shared_bits),
         input_names=[
             "x",
             "router_weights",
@@ -213,7 +291,7 @@ def _logits_shared_kernel():
         ],
         output_names=["logits", "shared_logits", "shared_h"],
         header=_route._LOGITS_HEADER,
-        source=logits_shared_source(),
+        source=logits_shared_source(shared_bits),
         ensure_row_contiguous=True,
     )
 
@@ -223,15 +301,16 @@ def logits_shared_geometry(vec_lanes: int):
     return ((threads * (ROUTER_BLOCKS + PAIR_BLOCKS), 1, 1), (threads, 1, 1))
 
 
-def route_shared(x, router, gate, gu, table, *, vec_lanes: int):
+def route_shared(x, router, gate, gu, table, *, vec_lanes: int, shared_bits: int = 8):
     """``(expert_ids, route_scores, shared_factor, shared_h)`` in two launches.
 
     ``router``, ``gate`` and ``gu`` are ``(weight, scales, biases)`` of the
-    router, the shared-expert gate and the shared expert's fused gate+up pack.
+    router, the shared-expert gate and the shared expert's fused gate+up pack;
+    ``shared_bits`` is the width of the last two.
     """
 
     grid, threadgroup = logits_shared_geometry(vec_lanes)
-    logits, shared_logits, shared_h = _logits_shared_kernel()(
+    logits, shared_logits, shared_h = _logits_shared_kernel(int(shared_bits))(
         inputs=[x, *router, *gate, *gu, table],
         template=[("VEC_LANES", int(vec_lanes))],
         grid=grid,
@@ -334,21 +413,65 @@ _DOWN_EDITS = (
 )
 
 
-def routed_down_shared_source() -> str:
-    source = _down._PARALLEL_RESIDUAL_SOURCE
-    for before, after in _DOWN_EDITS:
-        if source.count(before) != 1:
-            raise RuntimeError(
-                "moe_shared: the routed-down source changed; an edit no longer applies once"
-            )
-        source = source.replace(before, after)
-    return source
+_SHARED_PASS_Q4_EDITS = (
+    (
+        """        // The shared expert's down product for these four outputs: the 8-bit
+        // group-64 product at 640 inputs, one output per lane octet.""",
+        """        // The shared expert's down product for these four outputs: the 4-bit
+        // group-64 product at 640 inputs, one output per lane octet.""",
+    ),
+    (
+        "(const device uchar*)shared_weights + d_column * DK;",
+        "(const device uchar*)shared_weights + d_column * (DK / 2);",
+    ),
+    (
+        """                const device uchar* d_wc = d_wrow + k0;
+                float d_dq[DSUB];
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < DSUB; ++i) {
+                    d_dq[i] = float(d_scale * d_wc[i] + d_bias);
+                }
+""",
+        """                const device uchar* d_wc = d_wrow + k0 / 2;
+                float d_dq[DSUB];
+                // dequantize<float, 8, 4>: two values a byte at {s, s / 16}
+                const float d_sc4[2] = {d_scale, d_scale / 16.0f};
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < DSUB / 2; ++i) {
+                    d_dq[2 * i] = float(d_sc4[0] * (d_wc[i] & 0x0f) + d_bias);
+                    d_dq[2 * i + 1] = float(d_sc4[1] * (d_wc[i] & 0xf0) + d_bias);
+                }
+""",
+    ),
+)
 
 
-@lru_cache(maxsize=1)
-def _routed_down_shared_kernel():
+def shared_pass(shared_bits: int = 8) -> str:
+    """The routed-down kernel's shared pass at the shared expert's width (8: the shipped text)."""
+
+    if _check_shared_bits(shared_bits) == 8:
+        return _SHARED_PASS
+    return _edit(_SHARED_PASS, _SHARED_PASS_Q4_EDITS, "shared down pass")
+
+
+def down_edits(shared_bits: int = 8):
+    """``_DOWN_EDITS`` with the shared pass at the shared expert's width."""
+
+    return tuple(
+        (before, shared_pass(shared_bits) if after is _SHARED_PASS else after)
+        for before, after in _DOWN_EDITS
+    )
+
+
+def routed_down_shared_source(shared_bits: int = 8) -> str:
+    return _edit(_down._PARALLEL_RESIDUAL_SOURCE, down_edits(shared_bits), "routed-down")
+
+
+@lru_cache(maxsize=None)
+def _routed_down_shared_kernel(routed_group: int = 32, shared_bits: int = 8):
+    packing = _packing.ExpertPacking(int(routed_group), int(shared_bits))
     return mx.fast.metal_kernel(
-        name="mtplx_moe_routed_down_shared_residual_tail",
+        name="mtplx_moe_routed_down_shared_residual_tail" + _packing.suffix(packing),
         input_names=[
             "routed_h",
             "weights",
@@ -365,21 +488,32 @@ def _routed_down_shared_kernel():
             "inject",
         ],
         output_names=["output"],
-        header=_down._HEADER,
-        source=routed_down_shared_source(),
+        header=_down.header(packing.routed_group),
+        source=routed_down_shared_source(packing.shared_bits),
         ensure_row_contiguous=True,
     )
 
 
-def routed_down_shared(routed_h, down, expert_ids, route_scores, shared_h, shared_down, shared_factor, hyper, inject):
+def routed_down_shared(
+    routed_h,
+    down,
+    expert_ids,
+    route_scores,
+    shared_h,
+    shared_down,
+    shared_factor,
+    hyper,
+    inject,
+    packing: _packing.ExpertPacking = _packing.OPTIMIZED_SPEED,
+):
     """The streams after the block: routed sum, shared expert, inject, residual.
 
     ``down`` and ``shared_down`` are ``(weight, scales, biases)`` of the routed
-    and the shared down packs.
+    and the shared down packs, packed as ``packing`` says.
     """
 
     grid, threadgroup = ((HIDDEN // 4 * THREADS, ROWS, 1), (THREADS, 1, 1))
-    (output,) = _routed_down_shared_kernel()(
+    (output,) = _routed_down_shared_kernel(int(packing.routed_group), int(packing.shared_bits))(
         inputs=[
             routed_h,
             *down,
@@ -444,12 +578,12 @@ def _table_for_call() -> mx.array:
     return silu_table(True if _tables_agree() else bool(in_compiled_step_body()))
 
 
-def _stock_shared_h(x: mx.array, gu, compiled: bool) -> mx.array:
+def _stock_shared_h(x: mx.array, gu, compiled: bool, shared_bits: int = BITS) -> mx.array:
     """The seven-launch form's shared activation rows, ``[4, 640]``."""
 
     def body(rows):
         product = mx.quantized_matmul(
-            rows, gu[0], gu[1], gu[2], transpose=True, group_size=GROUP_SIZE, bits=BITS, mode="affine"
+            rows, gu[0], gu[1], gu[2], transpose=True, group_size=GROUP_SIZE, bits=int(shared_bits), mode="affine"
         )
         gate, up = mx.split(product, 2, axis=-1)
         return _stock_activation(gate, up)
@@ -458,7 +592,7 @@ def _stock_shared_h(x: mx.array, gu, compiled: bool) -> mx.array:
     return out.reshape(ROWS, INTERMEDIATE)
 
 
-def _stock_shared_down(shared_h: mx.array, shared_down) -> mx.array:
+def _stock_shared_down(shared_h: mx.array, shared_down, shared_bits: int = BITS) -> mx.array:
     return mx.quantized_matmul(
         shared_h.reshape(1, ROWS, INTERMEDIATE),
         shared_down[0],
@@ -466,7 +600,7 @@ def _stock_shared_down(shared_h: mx.array, shared_down) -> mx.array:
         shared_down[2],
         transpose=True,
         group_size=GROUP_SIZE,
-        bits=BITS,
+        bits=int(shared_bits),
         mode="affine",
     ).reshape(ROWS, HIDDEN)
 
@@ -487,19 +621,37 @@ def _pack(key, rows: int, columns: int, *, bits: int, group: int, spread: float)
     return words, scales, biases
 
 
-def _check_packs(x, router, gate, gu, down, shared_down, expert_ids, route_scores, hyper, inject, *, vec_lanes, routed_h=None) -> Optional[str]:
+def _check_packs(
+    x,
+    router,
+    gate,
+    gu,
+    down,
+    shared_down,
+    expert_ids,
+    route_scores,
+    hyper,
+    inject,
+    *,
+    vec_lanes,
+    routed_h=None,
+    packing: _packing.ExpertPacking = _packing.OPTIMIZED_SPEED,
+) -> Optional[str]:
     """Both kernels against the seven-launch form on these packs; None when equal.
 
     ``routed_h`` defaults to a row pattern derived from ``x`` (the routed-down
     kernel's arithmetic does not depend on where its activations came from).
     """
 
-    stock_route = _route.bind(vec_lanes=vec_lanes)
+    shared_bits = int(packing.shared_bits)
+    stock_route = _route.bind(vec_lanes=vec_lanes, shared_gate_bits=shared_bits)
     want_ids, want_scores, want_factor = stock_route(x, *router, *gate)
     for compiled in ((True,) if _tables_agree() else (True, False)):
         table = silu_table(compiled)
-        ids, scores, factor, shared_h = route_shared(x, router, gate, gu, table, vec_lanes=vec_lanes)
-        want_h = _stock_shared_h(x, gu, compiled)
+        ids, scores, factor, shared_h = route_shared(
+            x, router, gate, gu, table, vec_lanes=vec_lanes, shared_bits=shared_bits
+        )
+        want_h = _stock_shared_h(x, gu, compiled, shared_bits)
         mx.eval(want_ids, want_scores, want_factor, ids, scores, factor, shared_h, want_h)
         for name, want, got in (
             ("expert ids", want_ids, ids),
@@ -514,12 +666,19 @@ def _check_packs(x, router, gate, gu, down, shared_down, expert_ids, route_score
             routed_h = (routed_h.astype(mx.float32) * (1.0 + 0.125 * mx.arange(TOP_K)[None, :, None])).astype(mx.bfloat16)
         use_ids = want_ids if expert_ids is None else expert_ids
         use_scores = want_scores if route_scores is None else route_scores
-        stock_tail = _down.bind_residual_tail()
+        stock_tail = _down.bind_residual_tail(int(packing.routed_group))
         want_out = stock_tail(
-            routed_h, *down, use_ids, use_scores, _stock_shared_down(want_h, shared_down), want_factor, hyper, inject
+            routed_h,
+            *down,
+            use_ids,
+            use_scores,
+            _stock_shared_down(want_h, shared_down, shared_bits),
+            want_factor,
+            hyper,
+            inject,
         )
         got_out = routed_down_shared(
-            routed_h, down, use_ids, use_scores, shared_h, shared_down, factor, hyper, inject
+            routed_h, down, use_ids, use_scores, shared_h, shared_down, factor, hyper, inject, packing=packing
         )
         mx.eval(want_out, got_out)
         if not launch_cuts.bits_equal(want_out, got_out):
@@ -528,7 +687,11 @@ def _check_packs(x, router, gate, gu, down, shared_down, expert_ids, route_score
 
 
 def _probe() -> Optional[str]:
-    """The table at every input, then both kernels on random packs at the real shapes."""
+    """The table at every input, then both kernels on random packs at the real shapes.
+
+    The packs are Optimized Speed's; another packing is probed on random packs
+    of its own once, when a model carrying it is installed (``_probe_packing``).
+    """
 
     for compiled in (True, False):
         values = _all_values()
@@ -542,16 +705,23 @@ def _probe() -> Optional[str]:
         mx.eval(ok)
         if not bool(ok.item()):
             return f"the activation no longer matches its table ({'compiled' if compiled else 'eager'})"
+    return _random_pack_cases(_packing.OPTIMIZED_SPEED)
+
+
+def _random_pack_cases(packing: _packing.ExpertPacking) -> Optional[str]:
+    """Both kernels against the seven-launch form on random packs of ``packing``."""
+
+    sb, rg = int(packing.shared_bits), int(packing.routed_group)
     experts = 4  # expert ids below stay under this; the kernel indexes the pack by id
     for seed in range(3):
         keys = mx.random.split(mx.random.key(4100 + seed), 12)
         scale = (0.25, 1.0, 6.0)[seed]
         x = (mx.random.normal((ROWS, HIDDEN), key=keys[0]) * scale).astype(mx.bfloat16)
         router = _pack(keys[1], _route.NUM_EXPERTS, HIDDEN, bits=8, group=64, spread=0.05)
-        gate = _pack(keys[2], 1, HIDDEN, bits=8, group=64, spread=0.05)
-        gu = _pack(keys[3], 2 * INTERMEDIATE, HIDDEN, bits=8, group=64, spread=0.03)
-        shared_down = _pack(keys[4], HIDDEN, INTERMEDIATE, bits=8, group=64, spread=0.05)
-        weight, scales, biases = _pack(keys[5], experts * HIDDEN, INTERMEDIATE, bits=4, group=32, spread=0.05)
+        gate = _pack(keys[2], 1, HIDDEN, bits=sb, group=64, spread=0.05)
+        gu = _pack(keys[3], 2 * INTERMEDIATE, HIDDEN, bits=sb, group=64, spread=0.03)
+        shared_down = _pack(keys[4], HIDDEN, INTERMEDIATE, bits=sb, group=64, spread=0.05)
+        weight, scales, biases = _pack(keys[5], experts * HIDDEN, INTERMEDIATE, bits=4, group=rg, spread=0.05)
         down = (weight, scales, biases)
         expert_ids = mx.random.randint(0, experts, (ROWS, TOP_K), key=keys[6]).astype(mx.uint32)
         route_scores = mx.softmax(mx.random.normal((ROWS, TOP_K), key=keys[7]), axis=-1).astype(mx.bfloat16)
@@ -561,11 +731,21 @@ def _probe() -> Optional[str]:
         for vec_lanes in _route.VEC_LANES_CHOICES:
             why = _check_packs(
                 x, router, gate, gu, down, shared_down, expert_ids, route_scores, hyper, inject,
-                vec_lanes=vec_lanes, routed_h=routed_h,
+                vec_lanes=vec_lanes, routed_h=routed_h, packing=packing,
             )
             if why is not None:
-                return f"{why} (random packs, seed {seed}, vector lanes {vec_lanes})"
+                return f"{why} (random packs {tuple(packing)}, seed {seed}, vector lanes {vec_lanes})"
     return None
+
+
+@lru_cache(maxsize=None)
+def _probe_packing(packing: _packing.ExpertPacking) -> Optional[str]:
+    """``_probe``'s random-pack cases for a packing other than Optimized Speed's, once a process."""
+
+    try:
+        return _random_pack_cases(packing)
+    except Exception as exc:  # noqa: BLE001 - a kernel that cannot build leaves the stock form serving
+        return f"probe raised {type(exc).__name__}: {exc}"
 
 
 launch_cuts.register(
@@ -602,20 +782,25 @@ def _contract(block: Any) -> Optional[str]:
     shared = getattr(block, "shared_expert", None)
     if shared is None or getattr(shared, "gu_weight", None) is None:
         return "the shared expert's gate and up are not one pack"
-    if int(getattr(shared, "bits", 0)) != BITS or int(getattr(shared, "group_size", 0)) != GROUP_SIZE:
-        return "shared gate+up is not 8-bit group 64"
+    bits = int(getattr(shared, "bits", 0))
+    if bits not in _packing.SHARED_BITS or int(getattr(shared, "group_size", 0)) != GROUP_SIZE:
+        return "shared gate+up is not 8-bit or 4-bit group 64"
     if str(getattr(shared, "mode", "")) != "affine":
         return "shared gate+up is not affine"
     down = shared.down_proj
-    if int(getattr(down, "bits", 0)) != BITS or int(getattr(down, "group_size", 0)) != GROUP_SIZE:
-        return "shared down is not 8-bit group 64"
+    if int(getattr(down, "bits", 0)) != bits or int(getattr(down, "group_size", 0)) != GROUP_SIZE:
+        return "shared down is not packed like shared gate+up"
     if "bias" in down:
         return "shared down has a bias"
+    shared_gate = getattr(block, "shared_expert_gate", None)
+    if int(getattr(shared_gate, "bits", 0)) != bits:
+        return "the shared expert's gate is not packed like the shared expert"
+    per_word = 32 // bits
     shapes = (
-        (shared.gu_weight, (2 * INTERMEDIATE, HIDDEN // 4), mx.uint32),
+        (shared.gu_weight, (2 * INTERMEDIATE, HIDDEN // per_word), mx.uint32),
         (shared.gu_scales, (2 * INTERMEDIATE, HIDDEN // GROUP_SIZE), mx.bfloat16),
         (shared.gu_biases, (2 * INTERMEDIATE, HIDDEN // GROUP_SIZE), mx.bfloat16),
-        (down.weight, (HIDDEN, INTERMEDIATE // 4), mx.uint32),
+        (down.weight, (HIDDEN, INTERMEDIATE // per_word), mx.uint32),
         (down.scales, (HIDDEN, INTERMEDIATE // GROUP_SIZE), mx.bfloat16),
         (down.biases, (HIDDEN, INTERMEDIATE // GROUP_SIZE), mx.bfloat16),
     )
@@ -644,6 +829,14 @@ def install(layers, *, routed_glu, vec_lanes: Optional[int]) -> dict[str, Any]:
         block = layer.mlp
         report["layers"] += 1
         why = _contract(block)
+        packing = None
+        if why is None:
+            try:
+                packing = _packing.of_block(block)
+            except ValueError as exc:
+                why = str(exc)
+        if why is None and packing != _packing.OPTIMIZED_SPEED:
+            why = _probe_packing(packing)
         if why is None:
             router, gate, gu, down, shared_down = _block_packs(block)
             keys = mx.random.split(mx.random.key(7700 + index), 3)
@@ -651,15 +844,18 @@ def install(layers, *, routed_glu, vec_lanes: Optional[int]) -> dict[str, Any]:
             hyper = mx.random.normal((1, ROWS, 4 * HIDDEN), key=keys[1]).astype(mx.bfloat16)
             inject = mx.random.normal((1, ROWS, 4), key=keys[2]).astype(mx.bfloat16)
             # The routed activations of this layer's own experts on this input.
-            ids, _scores, _factor = _route.bind(vec_lanes=vec_lanes)(x, *router, *gate)
+            ids, _scores, _factor = _route.bind(vec_lanes=vec_lanes, shared_gate_bits=packing.shared_bits)(
+                x, *router, *gate
+            )
             routed = block.switch_mlp
             routed_h = routed_glu(x, routed.gu_weight, routed.gu_scales, routed.gu_biases, ids)
             why = _check_packs(
                 x, router, gate, gu, down, shared_down, None, None, hyper, inject,
-                vec_lanes=vec_lanes, routed_h=routed_h,
+                vec_lanes=vec_lanes, routed_h=routed_h, packing=packing,
             )
         if why is None:
             setattr(block, _ATTR, int(vec_lanes))
+            setattr(block, _PACKING_ATTR, packing)
             report["bound"] += 1
         else:
             setattr(block, _ATTR, None)
@@ -680,9 +876,10 @@ def forward(block: Any, rows: mx.array, routed_glu, hyper: mx.array, inject: mx.
     """The expert block at the verify width in four launches."""
 
     vec_lanes = int(getattr(block, _ATTR))
+    packing = getattr(block, _PACKING_ATTR, None) or _packing.OPTIMIZED_SPEED
     router, gate, gu, down, shared_down = _block_packs(block)
     expert_ids, route_scores, shared_factor, shared_h = route_shared(
-        rows, router, gate, gu, _table_for_call(), vec_lanes=vec_lanes
+        rows, router, gate, gu, _table_for_call(), vec_lanes=vec_lanes, shared_bits=packing.shared_bits
     )
     from mtplx.kernels import expert_count
 
@@ -700,4 +897,5 @@ def forward(block: Any, rows: mx.array, routed_glu, hyper: mx.array, inject: mx.
         shared_factor.astype(mx.bfloat16),
         hyper,
         inject,
+        packing=packing,
     )

@@ -1486,23 +1486,38 @@ def _served_model_lm_head_serves_frspec(args: argparse.Namespace) -> bool:
     return layout is not None and native_head_layout_supported(*layout)
 
 
-# Per-module quantization the M=4 stage-3 combine tail pins for every MoE
-# layer (qwen4_m4_stage3 contracts: router and shared expert Q8/g64, routed
-# experts Q4/g32); the installer raises on any other geometry at model load.
-_QWEN4_STAGE3_MODULE_CONTRACT = (
-    ("mlp.gate", (8, 64, "affine")),
-    ("mlp.shared_expert_gate", (8, 64, "affine")),
-    ("mlp.shared_expert.gate_proj", (8, 64, "affine")),
-    ("mlp.shared_expert.up_proj", (8, 64, "affine")),
-    ("mlp.shared_expert.down_proj", (8, 64, "affine")),
-    ("mlp.switch_mlp.gate_proj", (4, 32, "affine")),
-    ("mlp.switch_mlp.up_proj", (4, 32, "affine")),
-    ("mlp.switch_mlp.down_proj", (4, 32, "affine")),
-)
+def _qwen4_stage3_module_contract(routed_group: int, shared_bits: int) -> tuple:
+    """Per-module quantization the M=4 stage-3 expert lane pins for every MoE
+    layer of one packing (mtplx.kernels.expert_packing: router Q8/g64, shared
+    expert and its gate Q{shared_bits}/g64, routed experts Q4/g{routed_group});
+    the installer raises on any other geometry at model load."""
+    shared = (int(shared_bits), 64, "affine")
+    routed = (4, int(routed_group), "affine")
+    return (
+        ("mlp.gate", (8, 64, "affine")),
+        ("mlp.shared_expert_gate", shared),
+        ("mlp.shared_expert.gate_proj", shared),
+        ("mlp.shared_expert.up_proj", shared),
+        ("mlp.shared_expert.down_proj", shared),
+        ("mlp.switch_mlp.gate_proj", routed),
+        ("mlp.switch_mlp.up_proj", routed),
+        ("mlp.switch_mlp.down_proj", routed),
+    )
+
+
+# Optimized Speed's contract (router and shared expert Q8/g64, routed Q4/g32).
+_QWEN4_STAGE3_MODULE_CONTRACT = _qwen4_stage3_module_contract(32, 8)
 
 
 def _served_model_pack_is_stage3_geometry(args: argparse.Namespace) -> bool:
-    """Stage-3 pack predicate over config.json's per-module quantization."""
+    """Stage-3 pack predicate over config.json's per-module quantization.
+
+    Every MoE layer must carry one packing the expert lane serves: Optimized
+    Speed's (routed Q4/g32, shared Q8/g64) or Bare Speed's (routed Q4/g64,
+    shared Q4/g64), the same in every layer.
+    """
+    from mtplx.kernels.expert_packing import ExpertPacking, supported
+
     config = _served_model_config(args)
     if config is None:
         return False
@@ -1510,13 +1525,25 @@ def _served_model_pack_is_stage3_geometry(args: argparse.Namespace) -> bool:
     layers = text.get("num_hidden_layers") if isinstance(text, Mapping) else None
     if not isinstance(layers, int) or layers <= 0:
         return False
+    routed = _served_module_quantization(
+        config, "language_model.model.layers.0.mlp.switch_mlp.gate_proj"
+    )
+    shared = _served_module_quantization(
+        config, "language_model.model.layers.0.mlp.shared_expert.gate_proj"
+    )
+    if routed is None or shared is None:
+        return False
+    packing = ExpertPacking(int(routed[1]), int(shared[0]))
+    if not supported(packing):
+        return False
+    contract = _qwen4_stage3_module_contract(packing.routed_group, packing.shared_bits)
     return all(
         _served_module_quantization(
             config, f"language_model.model.layers.{index}.{module}"
         )
         == expected
         for index in range(layers)
-        for module, expected in _QWEN4_STAGE3_MODULE_CONTRACT
+        for module, expected in contract
     )
 
 

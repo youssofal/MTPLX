@@ -471,22 +471,39 @@ def test_flash_next_speed_lane_is_default_on_and_pack_gated(
     assert overrides["MTPLX_NGRAM_PREWARM"] == "auto"
     assert normalize_runtime_env_overrides(overrides) == overrides
 
-    # Bare-Speed shape (lm_head Q4/g64 over a flat Q4/g64 MoE): the FR-Spec
-    # head is built from its 4-bit head as well, with the two draft readers
-    # that follow it; the stage-3 gate still checks the MoE layout.
+    # Bare-Speed shape (lm_head Q4/g64 over a flat Q4/g64 MoE with its 8-bit
+    # router): the same lane as Optimized Speed, key for key. The FR-Spec
+    # head is built from its 4-bit head, and the expert lane's kernels are
+    # built for its packing (mtplx.kernels.expert_packing).
+    optimized_overrides = overrides
     bare = _flash_next_fixed_m4_config()
     bare["quantization"] = _flash_next_quantization(lm_head_bits=4, stage3=False)
     write(bare)
     overrides = _server_runtime_env_overrides(args, {})
-    assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
-    assert overrides["MTPLX_QSA_M4_FUSED_KV_GATHER"] == "1"
-    assert overrides["MTPLX_FRSPEC_DRAFT"] == "1"
-    assert overrides["MTPLX_FRSPEC_VOCAB"] == "builtin:qwen38-code-64k"
-    assert overrides["MTPLX_QWEN4_DRAFT_K20_PRESCATTER"] == "1"
-    assert overrides["MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN"] == "1"
+    assert overrides == optimized_overrides
+    for key in (
+        "MTPLX_QWEN4_FIXED_M4_VERIFY",
+        "MTPLX_QSA_M4_FUSED_KV_GATHER",
+        "MTPLX_FRSPEC_DRAFT",
+        "MTPLX_QWEN4_DRAFT_K20_PRESCATTER",
+        "MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN",
+        "MTPLX_QWEN4_M4_STAGE3",
+        "MTPLX_QWEN4_M4_ROUTED_DOWN_REDUCE",
+        "MTPLX_QWEN4_M4_ROUTED_DOWN_RESIDUAL_TAIL",
+        "MTPLX_QWEN4_M4_ROUTED_GLU",
+        "MTPLX_QWEN4_ROUTE_KERNEL",
+        "MTPLX_QWEN4_VERIFY_GLUE",
+    ):
+        assert overrides.get(key) == "1", key
+    # A layer whose packs mix the two packings is neither.
+    mixed = _flash_next_fixed_m4_config()
+    mixed["quantization"] = _flash_next_quantization(lm_head_bits=4, stage3=False)
+    mixed["quantization"]["language_model.model.layers.7.mlp.switch_mlp.down_proj"] = {
+        "bits": 4, "group_size": 32, "mode": "affine",
+    }
+    write(mixed)
+    overrides = _server_runtime_env_overrides(args, {})
     assert "MTPLX_QWEN4_M4_STAGE3" not in overrides
-    # No stage 3: none of its children.  The glue rides the fixed-M4
-    # verifier, which this shape still runs.
     for key in (
         "MTPLX_QWEN4_M4_ROUTED_DOWN_REDUCE",
         "MTPLX_QWEN4_M4_ROUTED_DOWN_RESIDUAL_TAIL",
