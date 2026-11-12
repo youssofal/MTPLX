@@ -1306,7 +1306,16 @@ class SessionBankColdTier:
                     candidate_matched = int(matched)
                     restore_kind = "near_prefix"
                 elif block_match:
-                    candidate_matched = int(safe_block)
+                    # Token-exact, like the RAM lane for entries that restore
+                    # at any offset: _restore_row resumes a hybrid row at its
+                    # newest recurrent checkpoint at or below this point (or
+                    # refuses it) and trims any other row here. The block
+                    # edge below the match hid the checkpoint at the end of a
+                    # system prompt from a new session (12 Nov bank: a Pi and
+                    # an OpenCode pair matched 8,277 and 8,749 tokens, block
+                    # 8,192 and 8,704, system prompts ending at 8,274 and
+                    # 8,746). The block floor still decides eligibility.
+                    candidate_matched = int(matched)
                     restore_kind = "block_prefix"
                 else:
                     return None
