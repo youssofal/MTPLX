@@ -449,6 +449,12 @@ class SessionBankColdTier:
         # prompt-state wall, gate254-c4s receipts 2026-08-07). None (e.g.
         # standalone/test construction) keeps legacy behavior.
         self.foreground_busy: Callable[[], bool] | None = None
+        # The server wires this to ModelWorkScheduler.beat_within_item: an
+        # encode or a restore on the model-owner thread is seconds of CPU
+        # work with no command buffer, so it beats between its units to keep
+        # the model's GPU working set resident (the beat is a no-op off the
+        # owner thread and between beats).
+        self.owner_beat: Callable[[], Any] | None = None
         self._writer_pause_enabled = _env_flag(
             "MTPLX_SSD_WRITER_FOREGROUND_PAUSE", default=True
         )
@@ -2834,16 +2840,25 @@ class SessionBankColdTier:
             return entry_dir / "tensors" / f"{name}.bin"
 
         def read_tensor(name: str) -> bytes:
+            self._beat_owner()
             path = tensor_path(name)
             if not path.exists():
                 raise FileNotFoundError(str(path))
             return path.read_bytes()
 
+        def read_into(items: Any) -> None:
+            # One tensor's blobs per call: the owner thread waits on the read
+            # pool here, so it beats first, as the serial read does per blob,
+            # and again while the pool reads.
+            self._beat_owner()
+            read_into_many(
+                ((tensor_path(name), view) for name, view in items),
+                waiting=self._beat_owner,
+            )
+
         # The codec reads through these when present: a tensor's blobs land
         # in one buffer from parallel reads instead of one read_bytes each.
-        read_tensor.read_into = lambda items: read_into_many(  # type: ignore[attr-defined]
-            (tensor_path(name), view) for name, view in items
-        )
+        read_tensor.read_into = read_into  # type: ignore[attr-defined]
         staging = StagingBuffer()
         read_tensor.allocate = staging.allocate  # type: ignore[attr-defined]
         try:
@@ -3544,6 +3559,14 @@ class SessionBankColdTier:
                 kind,
                 int(nbytes),
             )
+        self._beat_owner()
+
+    def _beat_owner(self) -> None:
+        """Keep the model's GPU working set resident between units of SSD
+        work on the owner thread (``owner_beat``; a no-op when unwired)."""
+        beat = self.owner_beat
+        if beat is not None:
+            beat()
 
     def _set_last_miss(self, reason: str) -> None:
         with self._stats_lock:
