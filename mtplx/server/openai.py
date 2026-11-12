@@ -18309,6 +18309,9 @@ def _metrics_envelope(
         ),
         "sampled_draft_chain_cuts": int(stats.get("sampled_draft_chain_cuts") or 0),
         "sampled_draft_chain_status": stats.get("sampled_draft_chain_status"),
+        # The round's own depth choice (off by default): emitted when it ran.
+        **({"sampled_draft_chain_gate": stats["sampled_draft_chain_gate"]}
+           if stats.get("sampled_draft_chain_gate") else {}),
         "verify_joint_eval_time_s": float(stats.get("verify_joint_eval_time_s") or 0.0),
         "verify_target_distribution_time_s": float(
             stats.get("verify_target_distribution_time_s") or 0.0

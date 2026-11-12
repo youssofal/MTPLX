@@ -16,6 +16,7 @@ exercises the whole site policy inside the real generation loop.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.utils
+import numpy as np
 
 import mtplx.generation as generation
 import mtplx.graphbank as graphbank
@@ -50,12 +52,35 @@ def smoke_module():
     return module
 
 
-def build_pack(layer_types: list[str] | None = None):
+NGRAM_FILE = "ngram-table.safetensors"
+NGRAM_SEED = 4242
+
+
+def ngram_table(model):
+    """The table of the layer that carries the n-gram embedding."""
+
+    inner = model.language_model.model
+    return inner.layers[int(inner._ple_stage_idx)].ple.ple_embedding.ngram_embedding
+
+
+def build_pack(
+    layer_types: list[str] | None = None,
+    *,
+    ngram: str = "zero",
+    sidecar_dir: Path | None = None,
+):
     """(smoke module, model, image rows the tower would emit, restore callable).
 
     ``layer_types`` replaces the fixture's two layers (one recurrent layer,
     which carries the n-gram embedding, and one attention layer): a test of
     the recurrent layers' commit needs recurrent layers without it.
+
+    ``ngram`` is the n-gram table. ``zero`` is the fixture's own: every row
+    zero, on the device, so no test can see WHICH rows a round read.
+    ``device`` gives it values. ``host`` gives it the same values in a file
+    under ``sidecar_dir``, read on the host by the product's own reader: the
+    real pack's form, which puts the verify step on the lane a request's
+    report names ``staged_sidecar`` with ``host_ledger`` inputs.
     """
 
     import mlx_lm.models.cache as cache_module
@@ -99,6 +124,25 @@ def build_pack(layer_types: list[str] | None = None):
     model.eval()
     mx.eval(model.parameters())
     assert validate_mtp_support(model)
+    if ngram != "zero":
+        table = ngram_table(model)
+        mx.random.seed(NGRAM_SEED)
+        weight = (0.5 * mx.random.normal(table.weight.shape)).astype(mx.bfloat16)
+        mx.eval(weight)
+        if ngram == "device":
+            table.weight = weight
+        elif ngram == "host":
+            path = Path(sidecar_dir) / NGRAM_FILE
+            # Raw rows (the real table is 4-bit in groups of 32; these rows
+            # are 16 wide, below one group).
+            mx.save_safetensors(
+                str(path),
+                {"ngram.weight": weight},
+                metadata={"ngram_bits": "0", "ngram_group_size": "32"},
+            )
+            table.attach_sidecar(path)
+        else:
+            raise ValueError(f"no n-gram table called {ngram!r}")
     mx.random.seed(99)
     rows = mx.random.normal((IMAGE_TOKENS, args.hidden_size)).astype(mx.bfloat16)
     mx.eval(rows)
@@ -161,6 +205,50 @@ def bind_runtime(pack, monkeypatch, *, executor: str):
         site = sites_qwen4.verify_site(rt)
         return rt, site
     return rt, install_stand_in(rt, monkeypatch)
+
+
+class _WholeVocabularyHead:
+    """The draft head's capture surface with a table of every token id: the
+    compact row the chain reads is the head's whole row."""
+
+    def __init__(self, ids) -> None:
+        self._ids = mx.array(ids.astype("int32"))
+        self._vocab_rows = int(ids.shape[0])
+
+    def arm_prescatter_capture(self, enabled: bool) -> None:
+        pass
+
+    def take_prescatter_row(self, dense):
+        return dense.reshape(-1, dense.shape[-1])[-1]
+
+
+def install_sampled_chain(rt, monkeypatch, sampler: SamplerConfig = NATIVE):
+    """Draft as the product drafts Flash-Next: the pipelined sampled chain.
+
+    The real pack binds the chain to its draft head's ranked table; the tiny
+    pack has no such head, so the chain is bound to a table of the whole tiny
+    vocabulary. The relaxed-tie reader is the family's draft reader.
+    """
+
+    from mtplx import qwen4_draft_device_chain as chain
+
+    vocab = int(rt.model.language_model.args.vocab_size)
+    ids = np.arange(vocab, dtype=np.int64)
+    head = _WholeVocabularyHead(ids)
+    plan = chain.SampledChainPlan(
+        head=head,
+        ids_np=ids,
+        ids_mx=head._ids,
+        rows=vocab,
+        vocab_rows=vocab,
+        top_k=int(sampler.top_k),
+        temperature=float(sampler.temperature),
+        top_p=float(sampler.top_p),
+    )
+    monkeypatch.setenv("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", "1")
+    monkeypatch.setattr(generation._qwen4_sampled_chain, "claim", lambda _rt, _sampler: (plan, None))
+    rt.qwen4_relaxed_draft_ties = True
+    return plan
 
 
 def install_stand_in(rt, monkeypatch) -> ReplaySite:
@@ -239,6 +327,47 @@ def generate(
         kwargs["token_callback"] = token_callback
     kwargs.update(extra)
     return generation.generate_mtpk(rt, list(ids if ids is not None else TEXT_IDS), **kwargs)
+
+
+class RoundTap:
+    """A hash of the verify logits and hidden of every round, in order,
+    whichever of the lane's entries served it: the four-row step, the step at
+    two or three rows, or the eager window."""
+
+    ENTRIES = ("forward_fixed_m4", "replay_fixed_m4_narrow", "forward_ar_capture")
+
+    def __init__(self, monkeypatch):
+        self.rounds: list[str] = []
+        self._inside = 0
+        for name in self.ENTRIES:
+            monkeypatch.setattr(graphbank.CompiledVerifyBank, name, self._tapped(name))
+
+    def _tapped(self, name: str):
+        real = getattr(graphbank.CompiledVerifyBank, name)
+        tap = self
+
+        def tapped(bank, *args, **kwargs):
+            tap._inside += 1
+            try:
+                out = real(bank, *args, **kwargs)
+            finally:
+                tap._inside -= 1
+            # (An entry that hands the round to another returns None, or is
+            # the outer of two calls: the round is hashed once.)
+            if out is not None and tap._inside == 0:
+                arrays = [leaf for leaf in out[:2] if isinstance(leaf, mx.array)]
+                mx.eval(*arrays)
+                digest = hashlib.blake2b(digest_size=12)
+                for array in arrays:
+                    digest.update(np.asarray(array.astype(mx.float32)).tobytes())
+                tap.rounds.append(digest.hexdigest())
+            return out
+
+        return tapped
+
+    def take(self) -> list[str]:
+        rounds, self.rounds = self.rounds, []
+        return rounds
 
 
 def bank_report(result) -> dict:

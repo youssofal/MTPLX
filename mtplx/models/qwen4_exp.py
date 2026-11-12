@@ -3118,13 +3118,21 @@ def _fuse_mtp_gate_up(mtp, out: dict) -> int:
 # ``tests/engine/test_commit_site_tiny.py`` holds the two forms to the same
 # tokens and logits.
 #
-# OFF. Measured on the real pack on 11 November 2026 (window n3i2, 926 rounds
-# cold and 915 warm): the next verify call's wait for its inputs stayed at
-# 1.0 ms a round (1.0 to 1.2 before), so that wait is the evaluation of the
-# commit itself and not this layer's replay, and the form bought nothing. It
-# is also only tested on the lane that keeps the n-gram history on the device;
-# the product keeps it on the host. It goes on when a row shows a gain and a
-# test holds it on the product's lane.
+# OFF, and not exact on the real pack. Measured there on 11 November 2026:
+# with it on the answer at seed 17 parted from the baseline's at about token
+# 40 (windows n3i2 and n3i3, text hash 7c7ad8dd against d0c6c4aa), and with it
+# off the baseline's text came back (window n3l4). The cause is not found.
+# The tiny pack holds the two forms to the same tokens and logits, and still
+# does in the product's shape (a table with values read on the host, the
+# sampled draft chain, this capture-commit: the pack of
+# tests/engine/test_product_shape_tiny.py, 137 rounds on 11 November), so
+# where the n-gram history is kept is not the cause. What the real pack runs
+# and no tiny pack can: the kernels bound to the production head geometry,
+# among them the fused row kernels of the verify forward that capture these
+# rows and the one-launch commit kernel, and a 4-bit table dequantized after
+# the gather. It also bought nothing: the next verify call's wait for its
+# inputs stayed at 1.0 ms a round. It stays off until the difference is
+# reproduced and found.
 _PLE_COMMIT_FROM_ROWS = False
 _VERIFY_CAPTURE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "qwen4_exp_verify_capture", default=False
@@ -7001,6 +7009,22 @@ class DecoderLayer(nn.Module):
         hidden = _hyper_residual_write(hyper, block_out, inject)
         return hidden
 
+    def replay_state(self, hidden, *, input_ids, ssm_mask, cache) -> None:
+        """The statements of ``__call__`` that write ``cache``, and none after them.
+
+        A commit replays a recurrent layer over the rows it keeps for what
+        that leaves in the layer's cache (``commit_verified_window``). The
+        layer's output is not read there: the second hyper-connection read,
+        the expert block and the residual write were built on the host at
+        every commit and never evaluated. The cache gets the same statements
+        on the same values, so every slot holds the bits ``__call__`` leaves.
+        """
+
+        if "ple" in self:
+            hidden = hidden + self.ple(hidden, input_ids, cache)
+        mixed, _hyper, _inject = self.attn_hyper_connection(hidden)
+        self.linear_attn(mixed, ssm_mask, cache)
+
 
 class Qwen4ExpTextModel(nn.Module):
     def __init__(self, args: TextArgs):
@@ -7530,7 +7554,10 @@ class Qwen4ExpTextModel(nn.Module):
                 ple = layer.ple
                 kept_ids = ids[:, :keep_tokens]
                 ple.ple_embedding.stage(kept_ids, entry, ple.NGRAM_IDX)
-                layer(
+                # Only what the layer leaves in its cache is wanted here: the
+                # statements up to the recurrent block, the same ones on the
+                # same values (``DecoderLayer.replay_state``).
+                layer.replay_state(
                     h_in[:, :keep_tokens],
                     input_ids=kept_ids,
                     ssm_mask=None,
