@@ -76,6 +76,12 @@ SWITCHES: tuple[Switch, ...] = (
         "rows a verify bank under 16,384 tokens rounds up to inside its attention class; 0: exact",
     ),
     Switch(
+        "MTPLX_FIXED_M4_COPY_WINDOWS", "rollback",
+        "a full-length copy window replays on the fixed-M4 lane once the executor takes it, else eager",
+        "0: every copy window runs the eager forward, as in 2.12.3 (same tokens); "
+        "1: every eligible window through the compiled step, executor or not (measuring)",
+    ),
+    Switch(
         "MTPLX_QWEN4_FIXED_M4_NARROW", "rollback",
         "a verify round of two or three rows replays the lane's step at its width, from the width's third round",
         "0: those rounds run the eager short window, as in 2.12.3 (same tokens)",

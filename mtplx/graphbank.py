@@ -64,18 +64,40 @@ def retire_fixed_m4_lane(reason: str) -> None:
         pass
 
 
-# Process-wide state of compiled copy windows on the same lane
-# (MTPLX_FIXED_M4_COPY_WINDOWS=1): the widths whose program traced cleanly in
-# this process, and, after a trace failure, the one-line reason every copy
-# window runs the eager forward for the rest of the process. The four-row lane
-# is not touched by it.
+# Process-wide state of compiled copy windows on the same lane: the widths
+# whose program traced cleanly in this process, and, after a trace failure,
+# the one-line reason every copy window runs the eager forward for the rest of
+# the process. The four-row lane is not touched by it.
 _FIXED_M4_COPY_WINDOWS: dict[str, Any] = {"proven": set(), "retired": None}
 
 
 def fixed_m4_copy_windows_enabled() -> bool:
-    """Compiled copy windows on the fixed-M4 lane (opt-in, MTPLX_FIXED_M4_COPY_WINDOWS=1)."""
+    """Copy windows on the fixed-M4 lane's program, replayed by the native
+    executor: on unless ``MTPLX_FIXED_M4_COPY_WINDOWS=0`` (the rollback).
 
-    return _env_enabled("MTPLX_FIXED_M4_COPY_WINDOWS")
+    A window takes the compiled step only for the calls the executor takes
+    (``CompiledVerifyBank._copy_window_engine_plan``): every other call keeps
+    the eager forward, which costs less than the compiled step through MLX at
+    those widths. Until 12 Nov this was an opt-in that ran every window
+    through MLX's compiled step, which measured no faster than the eager
+    forward (10 Nov, window ``wa``) and slower on the synthetic model.
+    """
+
+    return fixed_m4_copy_windows_mode() != "off"
+
+
+def fixed_m4_copy_windows_mode() -> str:
+    """``engine`` (unset, the default: the compiled step only for calls the
+    native executor takes), ``off`` (``0``) or ``compiled`` (``1``: every
+    eligible window through the compiled step, executor or not, the opt-in
+    lane as it was until 12 Nov; a measuring setting)."""
+
+    raw = os.environ.get("MTPLX_FIXED_M4_COPY_WINDOWS", "").strip().lower()
+    if raw in {"0", "off", "false", "no"}:
+        return "off"
+    if raw in {"1", "on", "true", "yes", "compiled"}:
+        return "compiled"
+    return "engine"
 
 
 def fixed_m4_copy_windows_retired_reason() -> str | None:
@@ -122,6 +144,20 @@ _FIXED_M4_NARROW_EAGER_ROUNDS = 2
 
 
 _FIXED_M4_NARROW_ENV = "MTPLX_QWEN4_FIXED_M4_NARROW"
+
+
+def reset_fixed_m4_process_state() -> None:
+    """Forget what this process learned about the fixed-M4 lane: whether it
+    is proven or retired, which copy and narrow widths traced, which narrow
+    widths a request came back to. What a fresh process starts from. For the
+    test harness (tests/conftest.py): a test that proves, retires or makes a
+    width recurring must not hand that to the next test of the worker. The
+    dictionaries are emptied in place, so every reference to them stays the
+    one the lane reads."""
+
+    _FIXED_M4_LANE.update(proven=False, retired=None)
+    _FIXED_M4_COPY_WINDOWS.update(proven=set(), retired=None)
+    _FIXED_M4_NARROW.update(proven=set(), retired=None, recurring=set())
 
 
 def fixed_m4_narrow_enabled() -> bool:
@@ -3655,7 +3691,13 @@ class CompiledVerifyBank:
         completion_tokens,
         committed_count: int,
         cache: Any,
+        *,
+        native_planned: bool = False,
     ):
+        """``native_planned``: the caller already asked the native site's
+        ``plan`` for this call and was told True (a copy window, which runs
+        its eager forward when the site would not take the call)."""
+
         dispatch = self._fixed_m4_dispatch
         assert dispatch is not None
         entered = time.perf_counter()
@@ -3724,12 +3766,16 @@ class CompiledVerifyBank:
         # call, with the engine on or off, is the sequence below unchanged.
         native_site = getattr(self, "_native_site", None)
         native_key = quiet = None
-        if native_site is not None:
+        if native_site is not None and native_planned:
+            native_key, quiet = self._native_geometry(dispatch, width, committed_count)
+        elif native_site is not None:
             if native_site.declined():
                 native_site = None  # the switch is off: nothing more is computed
             else:
                 native_key, quiet = self._native_geometry(dispatch, width, committed_count)
-                if not native_site.plan(native_key, quiet=quiet):
+                if not native_site.plan(
+                    native_key, quiet=quiet, family=self._native_family(native_key)
+                ):
                     native_site = None
         if native_site is None and boundary in ("both", "pre"):
             # A pending evaluation holds every array it is handed until it
@@ -3953,6 +3999,14 @@ class CompiledVerifyBank:
         # The start of an answer: its first text is not out yet, and a short
         # answer must never pay for a recording.
         return geometry, quiet_start(committed_count)
+
+    @staticmethod
+    def _native_family(geometry):
+        """``_native_geometry``'s geometry without the bank's capacity: the
+        same step at every capacity a growing session passes through, which
+        the site's ``plan`` takes as one family."""
+
+        return (geometry[0], *geometry[2:])
 
     def _native_begin(
         self, site, geometry, quiet: bool, dispatch, input_ids, compiled_aux, state_in,
@@ -4331,6 +4385,10 @@ class CompiledVerifyBank:
             if width in widths
             else "width_off_the_ladder"
         )
+        planned = False
+        if refusal is None and fixed_m4_copy_windows_mode() != "compiled":
+            refusal = self._copy_window_engine_plan(width, committed_count)
+            planned = refusal is None
         if refusal is None and width not in _FIXED_M4_COPY_WINDOWS["proven"]:
             refusal = self._prove_fixed_m4_copy_window(
                 input_ids, host_input_ids, completion_tokens, committed_count, cache
@@ -4340,7 +4398,8 @@ class CompiledVerifyBank:
             return None
         self.stats["calls"] += 1
         logits, hidden, _captures = self._forward_installed_fixed_m4(
-            input_ids, host_input_ids, completion_tokens, committed_count, cache
+            input_ids, host_input_ids, completion_tokens, committed_count, cache,
+            native_planned=planned,
         )
         key = str(width)
         receipt["compiled"][key] = receipt["compiled"].get(key, 0) + 1
@@ -4348,6 +4407,39 @@ class CompiledVerifyBank:
         if traced:
             receipt["traces"][key] = receipt["traces"].get(key, 0) + traced
         return logits, hidden
+
+    def _copy_window_engine_plan(self, width: int, committed_count: int) -> str | None:
+        """None when the native executor takes this copy window (a live
+        program serves it, or it is the window's turn to be recorded, sealed
+        or checked); otherwise why the window runs its eager forward.
+
+        A copy window is only worth the compiled lane when the executor runs
+        it. On the synthetic model at the pack's geometry (20,000 tokens of
+        context, 12 Nov) the compiled step through MLX cost 114, 139, 178 and
+        210 ms at 9, 13, 17 and 25 rows, the eager forward 83, 110, 146 and
+        176 ms, and the executor's replay 58, 77 and 135 ms at 9, 13 and 25
+        rows (``agents/n4-decode/probes/out/copywin-1.json``). So every call
+        the executor would not take (a geometry's warm calls, an answer's
+        first tokens, a refused key, the engine off) keeps the eager forward,
+        and the compiled step runs only for the few calls that record, seal
+        and check a window's program. Asked with ``count_decline=False``: the
+        call is counted as an eager copy round (here, with the site's
+        reason), not as a declined verify call.
+        """
+
+        site = getattr(self, "_native_site", None)
+        if site is None:
+            return "engine_off"
+        from .engine import runtime as engine_runtime
+
+        if engine_runtime.mode() == "0" or site._resolve_engine() is None:
+            return "engine_off"
+        geometry, quiet = self._native_geometry(self._fixed_m4_dispatch, width, committed_count)
+        if site.plan(
+            geometry, quiet=quiet, count_decline=False, family=self._native_family(geometry)
+        ):
+            return None
+        return f"engine_{site.last_decline or 'declined'}"
 
     def _prove_fixed_m4_copy_window(
         self, input_ids, host_input_ids, completion_tokens, committed_count, cache
