@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+from mtplx.server import openai
 from mtplx.server import responses as R
 
 
@@ -128,3 +129,113 @@ def test_an_original_detail_image_is_accepted():
     }
     content = _translate(body).chat["messages"][0]["content"]
     assert content[0]["image_url"]["detail"] == "original"
+
+
+# Through the server: the same request shape the app sends on every turn
+# (receipts/codex-copy-effort-switch), with our own text and a few tools.
+
+PNG = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+    "/x8AAwMCAO+aL1sAAAAASUVORK5CYII="
+)
+
+
+def _function(name):
+    return {
+        "type": "function",
+        "name": name,
+        "description": f"{name} tool",
+        "strict": False,
+        "parameters": {"type": "object", "properties": {"value": {"type": "string"}}},
+    }
+
+
+def _app_turn(effort, inputs):
+    return {
+        "model": "mtplx-test-model",
+        "stream": True,
+        "store": False,
+        "include": ["reasoning.encrypted_content"],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "prompt_cache_key": "thread-1",
+        "client_metadata": {"thread_id": "thread-1", "turn_id": "turn-1"},
+        "reasoning": {"effort": effort, "summary": "detailed"},
+        "tools": [
+            _function("exec_command"),
+            {
+                "type": "namespace",
+                "name": "multi_agent_v1",
+                "description": "Agents",
+                "tools": [_function("spawn_agent"), _function("wait_agent")],
+            },
+        ],
+        "input": inputs,
+    }
+
+
+def _developer(text):
+    return {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
+
+
+def _assistant(text):
+    return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+
+
+def _post(monkeypatch, body):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from tests.test_server_openai import CaptureTokenizer, _fake_state, _fake_streaming_generation
+
+    state = _fake_state()
+    state.args.stats_footer = False
+    state.context_window = 262144
+    state.runtime.tokenizer = CaptureTokenizer()
+    monkeypatch.setattr(openai, "_run_generation", _fake_streaming_generation("ok"))
+    response = TestClient(openai.create_app(state)).post(
+        "/v1/responses", headers={"x-mtplx-cache-mode": "bypass"}, json=body
+    )
+    return response, state.runtime.tokenizer.calls
+
+
+def test_an_app_turn_streams_through_the_server(monkeypatch):
+    response, calls = _post(monkeypatch, _app_turn("low", [_developer("Be brief."), _user("hi")]))
+    assert response.status_code == 200, response.text
+    assert "event: response.completed" in response.text
+    _messages, kwargs = calls[-1]
+    assert [tool["function"]["name"] for tool in kwargs["tools"]][0] == "exec_command"
+    assert len(kwargs["tools"]) == 3
+    assert kwargs["reasoning_effort"] == "low"
+
+
+def test_an_effort_change_mid_thread_arrives_on_the_next_turn(monkeypatch):
+    """The app's effort slider sends no item of its own: the next turn simply
+    carries the new effort, with the thread's messages unchanged before it.
+    The Qwen 3.8 family has no "high", so the app's High is that family's
+    next level up, "xhigh"."""
+    first = [_developer("Be brief."), _user("First.")]
+    response, calls = _post(monkeypatch, _app_turn("medium", first))
+    assert response.status_code == 200, response.text
+    first_messages, first_kwargs = calls[-1]
+    second = [*first, _assistant("ok"), _user("Second.")]
+    response, calls = _post(monkeypatch, _app_turn("high", second))
+    assert response.status_code == 200, response.text
+    second_messages, second_kwargs = calls[-1]
+    assert (first_kwargs["reasoning_effort"], second_kwargs["reasoning_effort"]) == ("medium", "xhigh")
+    assert second_messages[: len(first_messages)] == first_messages
+    assert second_kwargs["tools"] == first_kwargs["tools"]
+
+
+def test_an_app_image_turn_reaches_the_vision_path(monkeypatch):
+    """The app sends a sketch or screenshot as input_image (detail "high")
+    after the text. The test runtime has no vision tower, so the request is
+    answered by the server's vision check, not by the translator: the image
+    was accepted and extracted. On a pack with its tower it is read."""
+    image_turn = {"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "What is in this sketch? One word."},
+        {"type": "input_image", "image_url": PNG, "detail": "high"},
+    ]}
+    response, _calls = _post(monkeypatch, _app_turn("medium", [_developer("Be brief."), image_turn]))
+    assert response.status_code == 400
+    assert "no vision tower" in response.json()["error"]["message"]
