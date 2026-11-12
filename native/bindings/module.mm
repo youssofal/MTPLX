@@ -103,7 +103,10 @@ nb::tuple describe_one(const mx::array& array, PyHeld* held) {
 }
 
 std::string os_version() {
-  NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+  NSOperatingSystemVersion v;
+  @autoreleasepool {  // a Python thread has none of its own
+    v = NSProcessInfo.processInfo.operatingSystemVersion;
+  }
   return std::to_string(v.majorVersion) + "." + std::to_string(v.minorVersion) + "." +
       std::to_string(v.patchVersion);
 }

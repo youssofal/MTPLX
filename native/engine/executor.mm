@@ -58,8 +58,25 @@ inline uint64_t thread_cpu_ns() {
   return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
 }
 
-inline id<MTLBuffer> metal_buffer(const mx::allocator::Buffer& buffer) {
+// Always inlined: a call that returned the buffer would hand it back
+// autoreleased whenever the return handshake fails.
+__attribute__((always_inline)) inline id<MTLBuffer> metal_buffer(
+    const mx::allocator::Buffer& buffer) {
   return (__bridge id<MTLBuffer>)const_cast<void*>(buffer.ptr());
+}
+
+// The CPU address of a buffer's bytes, read through MLX's accessor and never
+// with -contents on an id: -contents returns an inner pointer, so ARC retains
+// and autoreleases the receiver to keep it alive while the pointer is in use.
+// The engine is called from Python threads, which have no autorelease pool,
+// so that reference was never given back: the buffer stayed allocated after
+// MLX freed it, for the life of the thread, and outside MLX's count.
+inline uint8_t* host_bytes(const mx::allocator::Buffer& buffer) {
+  return static_cast<uint8_t*>(mx::allocator::Buffer(const_cast<void*>(buffer.ptr())).raw_ptr());
+}
+
+inline uint8_t* host_bytes(__unsafe_unretained id<MTLBuffer> buffer) {
+  return static_cast<uint8_t*>(mx::allocator::Buffer((__bridge void*)buffer).raw_ptr());
 }
 
 inline mx::array::Flags unpack_flags(uint8_t bits) {
@@ -187,10 +204,21 @@ Program::~Program() {
 Engine::Engine() = default;
 
 Engine::~Engine() {
-  for (auto& slot : pool_) {
-    if (slot.buffer.ptr() != nullptr) {
-      mx::allocator::free(slot.buffer);
+  // Releasing the queue makes Metal purge its resource pool, which
+  // autoreleases.  An engine can end on a thread with no pool of its own (the
+  // module's self-check, the interpreter's exit), so the Metal objects are
+  // let go of inside one.
+  @autoreleasepool {
+    for (auto& slot : pool_) {
+      if (slot.buffer.ptr() != nullptr) {
+        mx::allocator::free(slot.buffer);
+      }
     }
+    flight_ = Flight();
+    stuck_buffer_ = nil;
+    fences_.clear();
+    null_encoder_ = nil;
+    queue_ = nil;
   }
 }
 
@@ -357,7 +385,7 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
           program->owned.push_back(made);
           id<MTLBuffer> metal = metal_buffer(made);
           program->table[b] = metal;
-          std::memcpy(metal.contents, buffer.data.data(), buffer.data.size());
+          std::memcpy(host_bytes(made), buffer.data.data(), buffer.data.size());
           program->const_bytes += metal.length;
           if (buffer.role == Role::Seed) {
             program->seed_buffers.push_back((int)b);
@@ -509,7 +537,7 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
       }
       program->owned.push_back(made);
       id<MTLBuffer> metal = metal_buffer(made);
-      std::memcpy(metal.contents, program->bytes.data(), program->bytes.size());
+      std::memcpy(host_bytes(made), program->bytes.data(), program->bytes.size());
       program->constants = metal;
       program->const_bytes += metal.length;
     } catch (const std::exception& failure) {
@@ -1125,17 +1153,17 @@ std::string Engine::bind_run(
     if (options.fill >= 0) {
       for (size_t b = 0; b < program.temp_slot.size(); ++b) {
         if (program.temp_slot[b] >= 0) {
-          std::memset(program.table[b].contents, options.fill, program.table[b].length);
+          std::memset(host_bytes(program.table[b]), options.fill, program.table[b].length);
         }
       }
       for (int b : program.output_buffers) {
         std::memset(
-            program.table[(size_t)b].contents, options.fill, program.table[(size_t)b].length);
+            host_bytes(program.table[(size_t)b]), options.fill, program.table[(size_t)b].length);
       }
     }
     for (int b : program.seed_buffers) {
       const BufferSpec& seed = program.buffers[(size_t)b];
-      std::memcpy(program.table[(size_t)b].contents, seed.data.data(), seed.data.size());
+      std::memcpy(host_bytes(program.table[(size_t)b]), seed.data.data(), seed.data.size());
     }
   } catch (const std::exception& error) {
     return std::string("failed:prepare: ") + error.what();
@@ -1213,8 +1241,12 @@ std::string Engine::flight_verdict(const Flight& flight, RunStats* stats) {
     }
   }
   if (bad != nil) {
-    return std::string("failed:command_buffer: ") +
-        (bad.error.localizedDescription.UTF8String ?: "unknown");
+    // collect() calls this on a Python thread, outside any pool: the error's
+    // strings come back autoreleased.
+    @autoreleasepool {
+      return std::string("failed:command_buffer: ") +
+          (bad.error.localizedDescription.UTF8String ?: "unknown");
+    }
   }
   stats->gpu_ns = (uint64_t)((flight.last.GPUEndTime - flight.first.GPUStartTime) * 1e9);
   // The command buffer's times are seconds on the clock now_ns() reads.
@@ -1614,7 +1646,7 @@ Engine::Peek Engine::peek(const Program& program, int index) const {
   if (buffer == nil) {
     return peek;
   }
-  peek.bytes = (const uint8_t*)buffer.contents;
+  peek.bytes = host_bytes(buffer);
   peek.length = (size_t)buffer.length;
   peek.shift = program.delta[(size_t)index];
   return peek;
@@ -1687,7 +1719,7 @@ mx::array Engine::copy_layout(const mx::array& source, uint64_t min_length, uint
   if (made.ptr() == nullptr) {
     throw std::runtime_error("allocation_failed");
   }
-  std::memcpy((uint8_t*)metal_buffer(made).contents + pad, from.contents, length);
+  std::memcpy(host_bytes(made) + pad, host_bytes(source.buffer()), length);
   mx::array out(source.shape(), source.dtype(), nullptr, {});
   out.set_data(
       made, source.data_size(), source.strides(), source.flags(),

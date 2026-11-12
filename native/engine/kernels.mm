@@ -237,13 +237,17 @@ KernelInfo* kernel_for_pipeline(void* pso) {
   }
   // Created before the hooks.  Newer systems keep reflection on the pipeline
   // when it was built with it; otherwise the arguments stay unknown and a
-  // program that launches this kernel is refused.
-  id<MTLComputePipelineState> state = (__bridge id<MTLComputePipelineState>)pso;
-  MTLComputePipelineReflection* reflection = nil;
-  if (@available(macOS 26.0, *)) {
-    reflection = state.reflection;
+  // program that launches this kernel is refused.  Reached from Python (a
+  // trace's export), which has no autorelease pool: the label and the
+  // reflection come back autoreleased.
+  @autoreleasepool {
+    id<MTLComputePipelineState> state = (__bridge id<MTLComputePipelineState>)pso;
+    MTLComputePipelineReflection* reflection = nil;
+    if (@available(macOS 26.0, *)) {
+      reflection = state.reflection;
+    }
+    return file_pipeline(state, state.label, reflection);
   }
-  return file_pipeline(state, state.label, reflection);
 }
 
 KernelInfo* kernel_by_id(int kernel_id) {
