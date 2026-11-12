@@ -6,8 +6,8 @@ import MTPLXAppCore
 // Merged surface that replaces the V0 Cache + Requests pair. One
 // dashboard tab that answers "what is the engine doing right NOW and
 // what just happened?" — in-flight first because that's what the user
-// usually came to see, then recent completions, then SessionBank
-// state.
+// usually came to see, then why the last turn was fast or slow (speed
+// and cache truth), then recent completions, then SessionBank state.
 //
 // The original `CacheTab.swift` and `RequestsTab.swift` are kept
 // intact (no longer referenced by `AppTab` / `DashboardSurface` after
@@ -52,10 +52,13 @@ struct ActivityTab: View {
                         if shouldShowPiHandoff {
                             piHandoffCard()
                         }
-                        recentRequestsCard(recent: recent)
+                        // Why the last turn was fast or slow comes before the
+                        // history: the 32-row table used to push both truth
+                        // cards a few screens down.
                         speedTruthCard(latest: backend.latest)
-                        cacheSummaryCard(sessions: sessions, sessionBank: sessionBank)
                         cacheTruthCard(latest: backend.latest, sessionBank: sessionBank)
+                        recentRequestsCard(recent: recent)
+                        cacheSummaryCard(sessions: sessions, sessionBank: sessionBank)
                         bankCard(sessionBank: sessionBank)
                         sessionsListCard(sessions: sessions)
                     }
@@ -177,10 +180,12 @@ struct ActivityTab: View {
             }
         } content: {
             if requests.isEmpty {
+                // One line, not an 80 pt box: an idle engine is the common
+                // case and the card held the top of the tab empty.
                 Text(tr("Live requests will show up here. Hit Cancel to stop one."))
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 80, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 VStack(spacing: 8) {
                     ForEach(requests) { request in
@@ -299,15 +304,17 @@ struct ActivityTab: View {
         }
     }
 
+    /// The session column takes the spare width and the figures sit at the
+    /// card's right edge, under the "live updates" badge; with fixed
+    /// columns the table filled the left 480 pt and left the rest empty.
     private var recentHeaderRow: some View {
         HStack {
-            Text(tr("Session")).frame(width: 120, alignment: .leading)
+            Text(tr("Session")).frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
             Text(tr("Decode")).frame(width: 80, alignment: .trailing)
             Text(tr("Prefill")).frame(width: 80, alignment: .trailing)
             Text(tr("TTFT")).frame(width: 70, alignment: .trailing)
             Text(tr("Tokens")).frame(width: 70, alignment: .trailing)
             Text(tr("Cache")).frame(width: 60, alignment: .trailing)
-            Spacer()
         }
         .font(.system(size: 10, weight: .semibold))
         .tracking(0.6)
@@ -319,7 +326,7 @@ struct ActivityTab: View {
         HStack {
             Text(metric.sessionId.map { String($0.prefix(12)) } ?? "—")
                 .font(.system(.caption, design: .monospaced))
-                .frame(width: 120, alignment: .leading)
+                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
             Text(Format.tps(metric.decodeTokS))
                 .font(.system(.caption, design: .rounded))
@@ -342,7 +349,6 @@ struct ActivityTab: View {
                 .font(.caption2)
                 .foregroundStyle(cacheVerdictTint(metric.requestCacheVerdict))
                 .frame(width: 60, alignment: .trailing)
-            Spacer()
         }
         .padding(.vertical, 4)
     }
@@ -667,7 +673,7 @@ struct ActivityTab: View {
     @ViewBuilder
     private func cacheSummaryCard(sessions: SessionsPayload?, sessionBank: SessionBank?) -> some View {
         Card(tr("Cache Summary")) {
-            HStack(spacing: 24) {
+            HStack(alignment: .top, spacing: 24) {
                 StatTile(
                     label: tr("Sessions"),
                     value: Format.integer(sessions?.count ?? sessions?.sessions.count),
@@ -694,7 +700,8 @@ struct ActivityTab: View {
                     value: CacheExplanation.missReason(sessionBank?.lastMissReason) ?? "—",
                     systemImage: "questionmark.circle",
                     tint: (sessionBank?.lastMissReason).flatMap { $0.isEmpty ? nil : $0 } == nil
-                        ? .secondary : .mtplxWarning
+                        ? .secondary : .mtplxWarning,
+                    isSentence: CacheExplanation.missReason(sessionBank?.lastMissReason) != nil
                 )
             }
         }

@@ -22,6 +22,7 @@
 "%.1f MB/s" = "%.1f MB/s";
 "%.1f ms" = "%.1f ms";
 "%.1f tok/s" = "%.1f tok/s";
+"%.1f tok/s at build time" = "构建时 %.1f tok/s";
 "%.1f tok/s · %.0f%% mean accept at D%d · verified on %@" = "%.1f tok/s · 平均接受率 %.0f%%（D%d）· 已在 %@ 上验证";
 "%.1f tokens per second" = "每秒 %.1f 个词元";
 "%.1f tps" = "%.1f tps";
@@ -33,6 +34,7 @@
 "%.2f tok/s" = "%.2f tok/s";
 "%.2f×" = "%.2f×";
 "%.2f× baseline" = "基线的 %.2f 倍";
+"%.2f× baseline at depth %lld" = "深度 %2$lld 时为基线的 %1$.2f 倍";
 "%@  ·  Step %lld of %lld" = "%@  ·  第 %lld 步，共 %lld 步";
 "%@ (%@ counted)" = "%1$@（计入 %2$@）";
 "%@ (%@ of limit)" = "%1$@（上限的 %2$@）";
@@ -120,6 +122,7 @@
 "%lld%% · %@" = "%lld%% · %@";
 "%lld-bit" = "%lld 位";
 "%lld-bit body" = "%lld 位主体";
+"%lld-bit, group size %lld" = "%lld 位，分组大小 %lld";
 "%lld-problem Quick Check" = "%lld 题快速检查";
 "%lld/%lld loaded" = "已加载 %lld/%lld";
 "%lldh %lldm" = "%lld 小时 %lld 分钟";
@@ -254,6 +257,7 @@
 "Bank capacity" = "会话库容量";
 "Bank size" = "会话库大小";
 "Base" = "基础";
+"Base model" = "基础模型";
 "Baseline" = "基线";
 "baseline" = "基线";
 "Baseline is fastest on this Mac." = "基线在这台 Mac 上最快。";
@@ -283,6 +287,7 @@
 "Build failed" = "构建失败";
 "Building a model and running one share the same memory. Unloading the running model first is safer." = "构建模型与运行模型共用同一内存。先卸载正在运行的模型更安全。";
 "Building will share memory with the running model. You can unload it first when you start the build." = "构建将与正在运行的模型共用内存。开始构建时你可以先将其卸载。";
+"Built with" = "构建版本";
 "Bundle ID" = "捆绑包 ID";
 "Bundle path" = "捆绑包路径";
 "Cache" = "缓存";
@@ -550,7 +555,7 @@
 "ERRORED" = "出错";
 "ETA %@" = "预计剩余时间 %@";
 "ETA %@ · %@" = "预计剩余时间 %@ · %@";
-"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` or `https://huggingface.co/Qwen/Qwen3.6-27B`." = "示例：`cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit` 或 `https://huggingface.co/Qwen/Qwen3.6-27B`。";
+"Example: `cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\nor `https://huggingface.co/Qwen/Qwen3.6-27B`." = "示例：`cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit`\n或 `https://huggingface.co/Qwen/Qwen3.6-27B`。";
 "Executable path" = "可执行文件路径";
 "exit %@" = "退出 %@";
 "Expand %@" = "展开 %@";
@@ -717,6 +722,7 @@
 "How much of this Mac the engine may plan with. Restart required." = "引擎可将这台 Mac 的多少内存纳入资源规划。需要重启。";
 "How Pi, Hermes, OpenCode and other apps reach MTPLX." = "Pi、Hermes、OpenCode 等应用如何连接 MTPLX。";
 "HTTP %@: %@" = "HTTP %@：%@";
+"Hugging Face" = "Hugging Face";
 "Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror." = "用于模型下载的 Hugging Face 端点。你的 HF 令牌绝不会发送至镜像站。";
 "Hugging Face source. Forge will convert to MLX and pack the MTP sidecar." = "Hugging Face 源。Forge 将转换为 MLX 并打包 MTP 边车文件。";
 "Hugging Face token missing. Paste a write token to publish." = "缺少 Hugging Face 令牌。粘贴具有写入权限的令牌以发布。";
@@ -731,6 +737,7 @@
 "in progress" = "处理中";
 "In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis." = "进行中的请求在此实时显示。每行带有一个“取消”按钮，会尽力翻转工作线程的 cancel_event。";
 "Info" = "信息";
+"Install" = "安装";
 "Install Homebrew from brew.sh, then press Retry." = "从 brew.sh 安装 Homebrew，然后按“重试”。";
 "Install instead" = "改为安装";
 "Install Now" = "立即安装";
@@ -741,6 +748,7 @@
 "Installed the mtplx command — open a new terminal to use it." = "已安装 mtplx 命令 — 打开新终端即可使用。";
 "Installing fan control" = "正在安装风扇控制";
 "Installing MTPLX runtime" = "正在安装 MTPLX 运行时";
+"Installing…" = "正在安装…";
 "Insufficient disk — needs ~%.0f GB free" = "磁盘空间不足 — 需要约 %.0f GB 可用空间";
 "Insufficient memory — needs ~%.0f GB safely" = "内存不足 — 安全运行需要约 %.0f GB";
 "Interface" = "界面";
@@ -836,6 +844,8 @@
 "Model" = "模型";
 "model" = "模型";
 "Model already installed. Skipping download." = "模型已安装。跳过下载。";
+"Model controls" = "模型控制";
+"Model controls · Performance mode on" = "模型控制 · 性能模式已开启";
 "Model decides per turn based on prompt difficulty." = "模型会根据提示词难度逐轮决定。";
 "Model declares MTP but mtp.safetensors isn't published. Speed will drop to standard decoding." = "模型声明了 MTP 但未发布 mtp.safetensors。速度将降至标准解码速度。";
 "Model defaults selected." = "已选择模型默认设置。";
@@ -862,6 +872,7 @@
 "MTP: extract from sidecar" = "MTP：从边车提取";
 "MTP: keep BF16" = "MTP：保留 BF16";
 "MTP: requantise (degraded)" = "MTP：重新量化（已降级）";
+"MTPLX %@" = "MTPLX %@";
 "MTPLX %@ (%@)" = "MTPLX %@ (%@)";
 "MTPLX %@ ready" = "MTPLX %@ 就绪";
 "MTPLX can install the command-line runtime with Homebrew." = "MTPLX 可以使用 Homebrew 安装命令行运行时。";
@@ -977,6 +988,7 @@
 "not a readable image" = "不是可读取的图片";
 "Not connected" = "未连接";
 "not loaded — loads on first request" = "未加载 — 将在首次请求时加载";
+"Not published" = "未发布";
 "Not running." = "未在运行。";
 "Not solved yet" = "尚未解决";
 "nothing" = "无";
@@ -1131,8 +1143,6 @@
 "Quantization" = "量化";
 "Querying DuckDuckGo + Brave…" = "正在查询 DuckDuckGo + Brave…";
 "Quick Check" = "快速检查";
-"Quick settings" = "快速设置";
-"Quick settings · Performance mode on" = "快速设置 · 性能模式已开启";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks." = "最快的突发聊天速度。质量较低，且在长代码任务中较慢。";
 "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs." = "最快的突发聊天速度。质量较低，且在长代码任务中较慢。适用于 M1 和 M2 Mac 的 FP16 构建。";
 "Quit MTPLX" = "退出 MTPLX";
@@ -1283,12 +1293,15 @@
 "RUNS ON YOUR MAC · 127.0.0.1:%@" = "在你的 Mac 上运行 · 127.0.0.1:%@";
 "Runs the first 3 AIME 2026 problems as a bounded health check." = "运行前 3 道 AIME 2026 题目作为有界运行状况检查。";
 "RUNTIME" = "运行时";
+"Runtime file" = "运行时文件";
 "Runtime missing" = "运行时缺失";
 "Runtime ready" = "运行时已就绪";
 "Runtime update available" = "有可用运行时更新";
 "Runtime update required" = "需要更新运行时";
 "Safe default selected." = "已选择安全默认值。";
+"Sampler" = "采样器";
 "SAMPLING" = "采样";
+"Sampling, reasoning, speed and context for the loaded model." = "已加载模型的采样、推理、速度和上下文。";
 "Save" = "保存";
 "Save prompts ≥" = "保存提示 ≥";
 "Saved" = "已保存";
@@ -1350,6 +1363,7 @@
 "Show the unfinished forges with per-build actions" = "显示未完成的构建及针对各构建的操作";
 "Shutting down." = "正在关闭。";
 "Size" = "大小";
+"Size on disk" = "磁盘占用";
 "Skip" = "跳过";
 "Skip and Use Default" = "跳过并使用默认值";
 "Skip failed: %@" = "跳过失败：%@";
@@ -1376,6 +1390,7 @@
 "Source checkout runtime active. Existing terminal command left unchanged." = "源代码检出运行时处于活跃状态。现有终端命令保持不变。";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "检测到源但格式未知。Forge 将尝试采用 BF16 原生方案；请仔细检查“规划”步骤。";
 "Spawning the hidden mtplx serve process." = "正在启动隐藏的 mtplx serve 进程。";
+"Speed" = "速度";
 "Speed and batching. Needs a restart to apply." = "速度和批处理。需要重启以应用。";
 "Speed Truth" = "速度实况";
 "SSD %@" = "SSD %@";
@@ -1457,6 +1472,7 @@
 "Telegram configured with a home channel." = "Telegram 已配置主频道。";
 "Telegram configured; no home channel set." = "Telegram 已配置；未设置主频道。";
 "Temperature" = "温度";
+"temperature %@ · top-p %@ · top-k %lld" = "温度 %@ · top-p %@ · top-k %lld";
 "Terminal command line" = "Terminal 命令行";
 "texts" = "文本";
 "That folder doesn't exist on this Mac." = "该文件夹在这台 Mac 上不存在。";
@@ -1617,6 +1633,7 @@
 "Web search" = "网页搜索";
 "Web search is on for this conversation" = "已为此对话开启网页搜索";
 "Web UI" = "Web UI";
+"Weights" = "权重";
 "Welcome to MTPLX" = "欢迎使用 MTPLX";
 "What MTPLX holds, against the limit its memory guard works to." = "MTPLX 占用的内存，与内存保护机制所依据的上限对比。";
 "What the engine is actually holding vs your Mac's total." = "引擎实际持有的内存与你的 Mac 总内存的对比。";
