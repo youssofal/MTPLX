@@ -31,8 +31,8 @@ import mmap
 import os
 import sys
 import threading
-from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 # fcntl.F_NOCACHE is only exported on macOS builds; 48 is its value in
@@ -41,6 +41,8 @@ _F_NOCACHE = 48
 DEFAULT_READ_THREADS = 8
 # A blob larger than twice this is read as several ranges in parallel.
 READ_RANGE_BYTES = 4 * 1024 * 1024
+# How often a caller waiting on the read pool gets its ``waiting`` callback.
+WAIT_TICK_S = 0.02
 
 _pool: ThreadPoolExecutor | None = None
 _pool_workers = 0
@@ -193,13 +195,23 @@ def _executor(workers: int) -> ThreadPoolExecutor:
         return _pool
 
 
-def read_into_many(items: Iterable[tuple[Path, memoryview]]) -> None:
+def read_into_many(
+    items: Iterable[tuple[Path, memoryview]],
+    *,
+    waiting: Callable[[], None] | None = None,
+) -> None:
     """Fill every ``view`` with the whole file at its ``path``.
 
     Each file must be exactly ``len(view)`` bytes. Raises FileNotFoundError
     for a missing file and ValueError for a size mismatch, after every read
     already started has finished, so no thread is still writing into a
     caller's buffer once this returns or raises.
+
+    ``waiting`` is called on the caller's thread about every
+    ``WAIT_TICK_S`` while reads are outstanding (and between reads when
+    they run in line): the cold tier passes the model owner's keepalive
+    beat, so a batch on a slow disk does not leave the GPU working set
+    idle for its whole length.
     """
     tasks: list[tuple[Path, memoryview, int, int]] = []
     for path, view in items:
@@ -217,8 +229,16 @@ def read_into_many(items: Iterable[tuple[Path, memoryview]]) -> None:
     if workers <= 1 or len(tasks) == 1:
         for task in tasks:
             _read_range(*task)
+            if waiting is not None:
+                waiting()
         return
     futures = [_executor(workers).submit(_read_range, *task) for task in tasks]
+    if waiting is not None:
+        pending = set(futures)
+        while pending:
+            _done, pending = wait(pending, timeout=WAIT_TICK_S)
+            if pending:
+                waiting()
     error: BaseException | None = None
     for future in futures:
         try:

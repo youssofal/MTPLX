@@ -22,6 +22,7 @@ from pathlib import Path
 
 import mlx.core as mx
 
+from mtplx.cache_bank import blob_io
 from mtplx.model_scheduler import ModelWorkScheduler
 from mtplx.server import openai
 from mtplx.session_bank import SessionBank
@@ -144,7 +145,10 @@ def test_an_ssd_restore_beats_the_keepalive_while_it_reads(tmp_path, monkeypatch
     cold, job = _lease_spill_job(tmp_path, scheduler, server_wiring=True)
     try:
         assert scheduler.submit_idle_persistence(job).result(timeout=30) is True
-        # A disk at test scale on the way back: 5 ms per blob read.
+        # A disk at test scale on the way back: 5 ms per blob read on the
+        # serial path, and a quarter second per read on the read pool's (its
+        # reads run side by side: the owner thread waits for a tensor's batch
+        # and must beat while it waits).
         read_bytes = Path.read_bytes
 
         def slow_read(self):
@@ -152,6 +156,13 @@ def test_an_ssd_restore_beats_the_keepalive_while_it_reads(tmp_path, monkeypatch
             return read_bytes(self)
 
         monkeypatch.setattr(Path, "read_bytes", slow_read)
+        read_range = blob_io._read_range
+
+        def slow_range(*args):
+            time.sleep(0.25)
+            return read_range(*args)
+
+        monkeypatch.setattr(blob_io, "_read_range", slow_range)
         span: dict[str, float] = {}
         restore = _timed(lambda: cold.lookup(TOKENS, **LOOKUP_IDENTITY), span)
         # A request's restore runs inside its foreground item.

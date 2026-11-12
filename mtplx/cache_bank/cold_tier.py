@@ -2848,9 +2848,13 @@ class SessionBankColdTier:
 
         def read_into(items: Any) -> None:
             # One tensor's blobs per call: the owner thread waits on the read
-            # pool here, so it beats first, as the serial read does per blob.
+            # pool here, so it beats first, as the serial read does per blob,
+            # and again while the pool reads.
             self._beat_owner()
-            read_into_many((tensor_path(name), view) for name, view in items)
+            read_into_many(
+                ((tensor_path(name), view) for name, view in items),
+                waiting=self._beat_owner,
+            )
 
         # The codec reads through these when present: a tensor's blobs land
         # in one buffer from parallel reads instead of one read_bytes each.
