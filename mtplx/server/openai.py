@@ -6694,9 +6694,40 @@ def _anthropic_tool_result_id(block: dict[str, Any]) -> str:
     return str(block.get("tool_use_id") or block.get("id") or "").strip()
 
 
+_ANTHROPIC_CLIENT_METADATA_RE = re.compile(r"^\s*<([A-Za-z][\w.-]*)>[\s\S]*</\1>\s*$")
+
+
+def _is_anthropic_client_metadata_block(block: Any) -> bool:
+    """A text block that is one client-emitted tag and nothing else, such as
+    ``<total_tokens>…</total_tokens>`` or ``<system-reminder>…</system-reminder>``."""
+    if not isinstance(block, dict) or str(block.get("type") or "") != "text":
+        return False
+    return bool(_ANTHROPIC_CLIENT_METADATA_RE.match(str(block.get("text") or "")))
+
+
+def _fold_metadata_into_tool_message(
+    tool_message: ChatMessage, blocks: list[Any]
+) -> ChatMessage:
+    extra = "\n\n".join(str(block.get("text") or "").strip() for block in blocks)
+    content = tool_message.content
+    if isinstance(content, list):
+        folded: Any = [*content, {"type": "text", "text": "\n\n" + extra}]
+    else:
+        base = _content_to_text(content)
+        folded = f"{base}\n\n{extra}" if base else extra
+    return tool_message.model_copy(update={"content": folded})
+
+
 def _anthropic_message_to_chat_messages(
     message: AnthropicMessage,
+    *,
+    fold_client_metadata: bool = False,
 ) -> list[ChatMessage]:
+    """``fold_client_metadata``: fold a client's one-tag bookkeeping blocks
+    after tool results into the tool response. The server sets it only when
+    it resolves scoped reasoning history (_reasoning_history_scoped_active),
+    the one mode where a trailing user message changes what the template
+    renders; every other family's prompt stays as it was."""
     role = str(message.role or "").strip().lower()
     if role == "assistant":
         text_parts: list[str] = []
@@ -6761,6 +6792,22 @@ def _anthropic_message_to_chat_messages(
                 )
             else:
                 pending_blocks.append(block)
+        if (
+            fold_client_metadata
+            and pending_blocks
+            and messages
+            and messages[-1].role == "tool"
+            and all(_is_anthropic_client_metadata_block(b) for b in pending_blocks)
+        ):
+            # Agent clients append their own bookkeeping after the tool
+            # results of a turn (Claude Code: a `<total_tokens>` budget, a
+            # `<system-reminder>`). As a separate user message it counts as a
+            # real user query for the Qwen rolling checkpoint, so every tool
+            # step closed the round and the prompt dropped the reasoning of
+            # the whole active round. Folded into the tool response it stays
+            # visible to the model and the round stays open.
+            messages[-1] = _fold_metadata_into_tool_message(messages[-1], pending_blocks)
+            pending_blocks = []
         if pending_blocks or not messages:
             messages.append(
                 ChatMessage(
@@ -6910,13 +6957,19 @@ def _anthropic_output_config_effort(output_config: Any) -> str | None:
 
 def _anthropic_to_chat_request(
     request: AnthropicMessagesRequest,
+    *,
+    fold_client_metadata: bool = False,
 ) -> ChatCompletionRequest:
     messages: list[ChatMessage] = []
     system_text = _anthropic_system_to_text(request.system)
     if system_text:
         messages.append(ChatMessage(role="system", content=system_text))
     for message in request.messages:
-        messages.extend(_anthropic_message_to_chat_messages(message))
+        messages.extend(
+            _anthropic_message_to_chat_messages(
+                message, fold_client_metadata=fold_client_metadata
+            )
+        )
     enable_thinking = _anthropic_thinking_to_enable_thinking(request.thinking)
     extra_fields: dict[str, Any] = {}
     if isinstance(request.chat_template_kwargs, dict):
@@ -28576,6 +28629,49 @@ def _history_ids_for_postcommit(
                     )
                     history_messages[-1:] = current
                 substitution_walked = True
+    if (
+        not substitution_walked
+        and committed_stream_ids
+        and thinking_enabled
+        and _committed_reasoning_canonicalization_enabled()
+        and _reasoning_history_scoped_active(state)
+        and history_messages
+        and history_messages[-1].role == "assistant"
+    ):
+        # Scoped mode skips the walk above, but the turn generated THIS
+        # request is appended without reasoning_content, while the next
+        # request carries it back (the client echo) and the rolling
+        # checkpoint keeps it in-round. The predicted prefix then renders an
+        # empty think scaffold where the next prompt has the interior, so
+        # every in-round generation-final commit was refused with
+        # reasoning_history_scoping_mismatch. Carry this turn's own interior
+        # from the committed stream; the template keeps or drops it exactly
+        # as it will for the next prompt, and earlier turns keep their echo.
+        try:
+            committed_text = state.runtime.tokenizer.decode(
+                [int(token) for token in committed_stream_ids]
+            )
+        except Exception:
+            committed_text = ""
+        committed_turns = (
+            _committed_assistant_turns(
+                committed_text,
+                gemma4=_reasoning_parser_for_state(state) == "gemma4",
+            )
+            if committed_text
+            else []
+        )
+        if committed_turns and committed_turns[-1][0]:
+            current, _ = _substitute_committed_reasoning_messages(
+                history_messages[-1:],
+                committed_turns[-1:],
+                strip_tool_call_preamble_text=strip_tool_call_preamble_text,
+            )
+            history_messages = [
+                _scrub_inbound_committed_reasoning(message)
+                for message in history_messages[:-1]
+            ] + current
+            substitution_walked = True
     if not substitution_walked:
         history_messages = [
             _scrub_inbound_committed_reasoning(message) for message in history_messages
@@ -44286,7 +44382,10 @@ def create_app(state: ServerState) -> FastAPI:
     ) -> Any:
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
-        chat_request = _anthropic_to_chat_request(request)
+        chat_request = _anthropic_to_chat_request(
+            request,
+            fold_client_metadata=_reasoning_history_scoped_active(state),
+        )
         chat_request.stream = bool(request.stream)
         response = await chat_completions(raw_request, chat_request)
         if request.stream:
@@ -44318,7 +44417,10 @@ def create_app(state: ServerState) -> FastAPI:
     ) -> Any:
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
-        chat_request = _anthropic_to_chat_request(request)
+        chat_request = _anthropic_to_chat_request(
+            request,
+            fold_client_metadata=_reasoning_history_scoped_active(state),
+        )
         headers = dict(raw_request.headers)
         metadata = _request_metadata(chat_request)
         policy = resolve_request_policy(
