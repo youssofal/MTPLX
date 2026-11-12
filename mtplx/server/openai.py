@@ -3287,6 +3287,33 @@ def _arm_gpu_keepalive(state: "ServerState") -> dict[str, Any]:
     return receipt
 
 
+def _wire_cold_tier_to_scheduler(cold_tier: Any, scheduler: Any) -> None:
+    """Connect the SSD cold tier to the model-owner scheduler.
+
+    Foreground yield (2026-08-07): the tier's encode runs on the owner
+    thread and its writer thread moves GBs through unified memory; both
+    stand down while a request is queued or running (the encode aborts
+    between tensor evals and re-dispatches, the writer pauses between entry
+    writes). Without it the SSD write of each fresh postcommit entry
+    overlapped the next turn: -30% decode and 0.66-0.75 s of unattributed
+    prompt-state wall (gate254-c4s).
+
+    Residency (12 Nov): the spill and the restore run on the owner thread
+    for seconds with no command buffer of their own, and the keepalive
+    beats only between items, so between their units they beat it
+    (``ModelWorkScheduler.beat_within_item``); otherwise the process lost
+    its Metal residency in the middle of a long answer's spill, at Stop's
+    flush too, and the next request paid to bring the weights back.
+    """
+
+    if cold_tier is None:
+        return
+    if hasattr(scheduler, "foreground_busy"):
+        cold_tier.foreground_busy = scheduler.foreground_busy
+    if hasattr(scheduler, "beat_within_item"):
+        cold_tier.owner_beat = scheduler.beat_within_item
+
+
 def _gpu_keepalive_health(state: "ServerState") -> dict[str, Any]:
     payload = dict(getattr(state, "gpu_keepalive", None) or {"enabled": False})
     scheduler = getattr(state, "model_scheduler", None)
@@ -4250,19 +4277,9 @@ class ServerState:
                 _bank.cold_enqueue_dispatch = lambda job: (
                     _scheduler.submit_idle_postcommit(job, batch_key="ssd.cold_enqueue")
                 )
-        # Foreground-yield wiring (2026-08-07): the cold tier's encode runs
-        # on the model-owner thread and its writer thread moves GBs through
-        # unified memory — both must stand down while a request is queued or
-        # running (encode aborts between tensor evals and re-dispatches;
-        # writer pauses between entry writes). Without this the SSD write of
-        # each fresh postcommit entry overlapped the next turn: -30% decode
-        # + 0.66-0.75 s unattributed prompt-state wall (gate254-c4s).
-        if self.session_bank_cold_tier is not None and hasattr(
-            self.model_scheduler, "foreground_busy"
-        ):
-            self.session_bank_cold_tier.foreground_busy = (
-                self.model_scheduler.foreground_busy
-            )
+        _wire_cold_tier_to_scheduler(
+            self.session_bank_cold_tier, self.model_scheduler
+        )
         self.last_metrics: list[dict[str, Any]] = []
         # Per-request flight recorder (second-by-second telemetry + live
         # in-flight endpoint). Inert when resolved off; hot paths only touch

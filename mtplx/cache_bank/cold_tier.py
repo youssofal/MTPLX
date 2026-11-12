@@ -448,6 +448,12 @@ class SessionBankColdTier:
         # prompt-state wall, gate254-c4s receipts 2026-08-07). None (e.g.
         # standalone/test construction) keeps legacy behavior.
         self.foreground_busy: Callable[[], bool] | None = None
+        # The server wires this to ModelWorkScheduler.beat_within_item: an
+        # encode or a restore on the model-owner thread is seconds of CPU
+        # work with no command buffer, so it beats between its units to keep
+        # the model's GPU working set resident (the beat is a no-op off the
+        # owner thread and between beats).
+        self.owner_beat: Callable[[], Any] | None = None
         self._writer_pause_enabled = _env_flag(
             "MTPLX_SSD_WRITER_FOREGROUND_PAUSE", default=True
         )
@@ -2827,6 +2833,7 @@ class SessionBankColdTier:
         tensor_blobs = dict(payload.get("tensor_blobs") or {})
 
         def read_tensor(name: str) -> bytes:
+            self._beat_owner()
             blob = tensor_blobs.get(name)
             if blob:
                 path = self._blob_path(str(blob["sha256"]))
@@ -3508,6 +3515,14 @@ class SessionBankColdTier:
                 kind,
                 int(nbytes),
             )
+        self._beat_owner()
+
+    def _beat_owner(self) -> None:
+        """Keep the model's GPU working set resident between units of SSD
+        work on the owner thread (``owner_beat``; a no-op when unwired)."""
+        beat = self.owner_beat
+        if beat is not None:
+            beat()
 
     def _set_last_miss(self, reason: str) -> None:
         with self._stats_lock:
