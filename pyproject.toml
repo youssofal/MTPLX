@@ -53,11 +53,14 @@ dependencies = [
   # ids identical to 5.14.1 on the Qwen 3.8 27B, Flash-Next, Qwen 3.6 A3B,
   # Qwen 3.5 9B and LFM2.5 pack tokenizers; 5.16.1 brings tokenizers 0.23.2
   # with the same ids. 5.22.2 verified 2026-11-12 (PR #684): mlx-lm 0.31.3
-  # imports, and the same tool template (thinking on and off) and plain
-  # encodes give token ids identical to 5.16.1 on the Flash-Next Optimized
-  # and Bare Speed, Qwen 3.8 27B, Bonsai 27B, Qwen 3.6 27B and A3B, Qwen 3.5
-  # 9B and 4B, MiMo 9B and LFM2.5 pack tokenizers (tokenizers 0.23.3 both
-  # sides). 5.23 is not verified, so the ceiling stays below it.
+  # imports; a 40-message agent transcript (tool calls, reasoning, image
+  # placeholders) through both server encode paths, at every reasoning
+  # effort with thinking and preserve_thinking on and off, gives token ids
+  # identical to 5.16.1 on 19 catalog pack tokenizers (every Flash-Next,
+  # Qwen 3.8 27B, Bonsai 2, Qwen 3.6, Qwen 3.5, MiMo and Gemma 4 pack on the
+  # test Mac: 380 of 380 cases), with the same tokenizer type for
+  # llguidance (tokenizers 0.23.3 both sides). 5.23 is not verified, so the
+  # ceiling stays below it.
   "transformers>=5.10.0,!=5.13.0,<5.23; sys_platform == 'darwin' and platform_machine == 'arm64'",
   "nanobind>=2; sys_platform == 'darwin' and platform_machine == 'arm64'",
   "numpy>=2",
