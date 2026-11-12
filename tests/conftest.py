@@ -105,9 +105,20 @@ def _process_state_does_not_outlive_its_test():
     Declared before ``_hermetic_mtplx_state``, so it is set up before
     ``monkeypatch`` and torn down after it: by then the test's patches are
     undone and what is put back here is what the test found.
+
+    MLX's global random generator is the one piece of state a fresh worker
+    does not fix: MLX seeds it from the clock at import, and 131 test files
+    reseed it. A test that builds a random model without a seed of its own
+    got other weights from run to run and from order to order
+    (``test_deepseek_v4_moe_tail``'s K3 repair test fails for 4 of 40 seeds,
+    the gate of 12 Nov on 739d2371 drew one of them). Every test starts from
+    seed 0 instead; a test that seeds for itself is unchanged.
     """
 
     saved = dict(os.environ)
+    mlx_core = sys.modules.get("mlx.core")
+    if mlx_core is not None:
+        mlx_core.random.seed(0)
     yield
     if os.environ != saved:
         for name in [name for name in os.environ if name not in saved]:
