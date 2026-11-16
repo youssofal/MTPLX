@@ -34,7 +34,13 @@ pytestmark = pytest.mark.skipif(
 SHAPES = [shape for shape in candidate_shapes.SHAPES if shape.geometry().streams > 1]
 #: A folder with tokenizer files, for the one test that runs mlx-lm's converter.
 TOKENIZER = Path(os.environ.get("TINY_FLASH_NEXT_PACKS") or "/nonexistent") / "tiny-flash-next-long"
-SPEED = day_zero.Pack(day_zero.OPTIMIZED_SPEED, day_zero.HYPER_TRUNK_RECIPES[day_zero.OPTIMIZED_SPEED])
+#: The release day's Speed recipe.  Its n-gram table is packed in groups of
+#: 32, which a row must be a multiple of: release rows are (160 and 320 wide),
+#: the suite's are 16 wide, so here, and only here, the table's group is 16.
+SPEED = day_zero.Pack(
+    day_zero.OPTIMIZED_SPEED,
+    {**day_zero.HYPER_TRUNK_RECIPES[day_zero.OPTIMIZED_SPEED], "ngram": {"bits": 4, "group_size": 16}},
+)
 
 
 def _load(pack):

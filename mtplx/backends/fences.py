@@ -86,6 +86,10 @@ def _fixed_verify_limits(geometry: Geometry) -> str:
 
     if not geometry.recurrent_layers or not geometry.attention_layers:
         return "the step commits recurrent state and grows attention banks: it needs layers of both kinds"
+    if geometry.selected_rows is None:
+        # mtplx.graphbank.TensorOffsetQSACache is built from an attention
+        # cache's key rows and pooled blocks, which only an indexer writes.
+        return "attention without an indexer; the step's attention bank is built from an indexer's key rows"
     ngram = geometry.ngram
     if ngram is None:
         return ""

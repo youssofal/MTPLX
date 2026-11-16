@@ -72,6 +72,20 @@ def test_the_fixed_verify_step_states_its_shape_limits(edit, reason):
     assert reason in fences.FIXED_VERIFY.why_not(geometry)
 
 
+def test_a_trunk_of_ordinary_attention_is_outside_the_fixed_verify_step():
+    """The step's attention bank is built from an indexer's key rows. A trunk
+    without an indexer is told so before it boots, with what it runs instead,
+    rather than failing to build that bank on every round."""
+
+    plan = fences.plan(candidate_shapes.DENSE_ORDINARY_ATTENTION.config())
+
+    assert not plan.serves(fences.FIXED_VERIFY)
+    assert "attention without an indexer" in plan.verdict(fences.FIXED_VERIFY).why_not
+    assert any("fixed_verify off for this pack" in line and "native engine has nothing to replay" in line for line in plan.lines())
+    served = [shape.name for shape in candidate_shapes.SHAPES if (found := fences.plan(shape.config())) and found.serves(fences.FIXED_VERIFY)]
+    assert served == ["flash-next", "dense-ngram", "midsize-experts", "dense-no-ngram", "two-layer-head"]
+
+
 def test_the_fixed_verify_step_serves_with_and_without_ngram_rows():
     assert fences.FIXED_VERIFY.why_not(FLASH_NEXT) == ""
     assert fences.FIXED_VERIFY.why_not(dataclasses.replace(FLASH_NEXT, ngram=None)) == ""

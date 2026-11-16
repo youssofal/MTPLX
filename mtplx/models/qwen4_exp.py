@@ -2016,9 +2016,12 @@ def _fuse_qsa_qkv_sanitize(model, out: dict) -> dict:
         ):
             parts = parts[:3]
             fused_subs = fused_subs[:3]
-        # An attention layer without an indexer (it reads all its rows) fuses
-        # its three projections the same way; the forward takes either form.
+        # An attention layer without an indexer keeps its three products: the
+        # fused form is proven on layers that have one, and a trunk of
+        # ordinary attention is outside the verify lane that asks for it.
         attn = model.layers[idx].self_attn
+        if getattr(attn, "indexer", None) is None:
+            continue
         k_in = _trunk_width(model)  # attention input dim = hidden (same contract as gate_up)
         group_size = k_in // n_groups
         bits = (k_words * 32) // k_in

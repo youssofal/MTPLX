@@ -6,8 +6,11 @@ draft head. With the native engine on, the tokens and every round's verify
 logits and hidden rows must be those of the engine off, bit for bit: text
 turns and image turns, at the native sampler and greedy.
 
-A shape that cannot take the lane fails here, today, instead of booting slow
-on the day its weights are published.
+A shape the lane does not serve is in ``OFF_THE_LANE`` by the fence's own
+answer, never by a list kept here: it is shown to decode, drafted, on MLX's
+own rounds, and its plan says what it lacks. So a shape either takes the lane
+in this file today or is known to boot slow, and why, before its weights are
+published.
 """
 
 from __future__ import annotations
@@ -41,6 +44,9 @@ pytestmark = pytest.mark.skipif(
 
 #: The hyper-connection shapes; the plain trunk is the dense backend's.
 SHAPES = [shape for shape in candidate_shapes.SHAPES if shape is not candidate_shapes.DENSE_PLAIN]
+#: Those the compiled verify step serves: where the engine has something to replay.
+ON_THE_LANE = [shape for shape in SHAPES if fences.plan(shape.config()).serves(fences.FIXED_VERIFY)]
+OFF_THE_LANE = [shape for shape in SHAPES if shape not in ON_THE_LANE]
 EXECUTORS = [
     "stand_in",
     pytest.param(
@@ -50,12 +56,20 @@ EXECUTORS = [
 ]
 
 
-@pytest.fixture(scope="module", params=SHAPES, ids=lambda shape: shape.name)
-def shaped(request):
-    shape = request.param
+def _pack_of(shape):
     pack = build_pack(config=shape.config(tiny=True), ngram="device")
     yield shape, pack
     pack[3]()
+
+
+@pytest.fixture(scope="module", params=ON_THE_LANE, ids=lambda shape: shape.name)
+def shaped(request):
+    yield from _pack_of(request.param)
+
+
+@pytest.fixture(scope="module", params=OFF_THE_LANE, ids=lambda shape: shape.name)
+def off_the_lane(request):
+    yield from _pack_of(request.param)
 
 
 @pytest.fixture(autouse=True)
@@ -134,12 +148,28 @@ def test_an_image_turn_takes_the_same_lane(shaped, monkeypatch, executor):
     assert report["programs_refused"] == {} and report["native"] > 0, report
 
 
-def test_the_lane_plan_says_what_a_shape_does_not_get(shaped):
+def test_a_shape_outside_the_verify_step_still_decodes_with_its_draft_head(off_the_lane, monkeypatch):
+    """No compiled step, so nothing for the engine to replay: every round is
+    MLX's own. The shape is served all the same, drafted, and its plan says
+    which fast path it lacks and why (``test_fences.py``)."""
+
+    shape, pack = off_the_lane
+    smoke, model, _rows, _restore = pack
+    assert fences.FIXED_VERIFY.why_not(shape.geometry(tiny=True))
+    assert model.language_model.model.layers[shape.geometry(tiny=True).attention_layers[0]].self_attn.indexer is None
+
+    result = generate(pack, smoke._tiny_runtime(model), monkeypatch, sampler=NATIVE, max_tokens=64, compiled="0")
+
+    assert len(result.tokens) == 64
+    assert native_report(result).get("native", 0) == 0
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda shape: shape.name)
+def test_the_lane_plan_says_what_a_shape_does_not_get(shape):
     """Nothing declines in silence: a shape outside a fence is told so, with what it costs."""
 
-    shape, _pack = shaped
     plan = fences.plan(shape.config())
-    assert plan is not None and plan.serves(fences.FIXED_VERIFY)
+    assert plan is not None and plan.serves(fences.FIXED_VERIFY) is (shape in ON_THE_LANE)
     if shape is candidate_shapes.FLASH_NEXT:
         assert plan.declined == () and plan.lines() == []
         return
