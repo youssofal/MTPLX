@@ -19931,9 +19931,9 @@ def _coerce_setting(name: str, value: Any) -> Any:
         return coerced
     if name == "adaptive_policy":
         text = str(value).strip().lower()
-        if text not in {"none", "streak", "expected_value", "cost"}:
+        if text not in {"none", "streak", "expected_value", "cost", "rounds"}:
             raise ValueError(
-                "adaptive_policy must be one of none, streak, expected_value, cost"
+                "adaptive_policy must be one of none, streak, expected_value, cost, rounds"
             )
         return text
     if name == "generation_mode":
@@ -28077,6 +28077,10 @@ def _make_adaptive_policy(
             increase_after=int(args.adaptive_increase_after),
             decrease_after=int(args.adaptive_decrease_after),
         )
+    if policy == "rounds":
+        from mtplx.round_depth import RoundDepth
+
+        return RoundDepth(max_depth=effective_max_depth, min_depth=effective_min_depth)
     if policy == "cost":
         from mtplx.adaptive import CostModelDepthPolicy
 
@@ -46233,7 +46237,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--adaptive-policy",
-        choices=["none", "streak", "expected_value", "cost"],
+        choices=["none", "streak", "expected_value", "cost", "rounds"],
         default="none",
         help="Optional per-request native-MTP depth policy. Exact sampler semantics remain unchanged.",
     )
