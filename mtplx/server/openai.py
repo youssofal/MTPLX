@@ -17435,10 +17435,11 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
     # that already knows a more precise instant keeps it.
     record.setdefault("completed_at_s", time.time())
     # Thermal pressure (the kernel's throttle verdict, not the fan state):
-    # the level at completion and the worst level in effect since the request
-    # arrived, from the background sampler's cache. No OS call here.
+    # the level at completion, the worst level in effect since the request
+    # arrived, and the worst while its prompt was read, from the background
+    # sampler's cache. No OS call here.
     for key, value in _thermal_pressure.receipt_fields(
-        record.get("request_received_monotonic_s")
+        record.get("request_received_monotonic_s"), record.get("ttft_s")
     ).items():
         record.setdefault(key, value)
     # Why this request re-read part of its prompt, as its prefill events said.
@@ -19197,6 +19198,18 @@ def _dashboard_record_completion(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cached_tokens=cached_tokens,
+        )
+        # The session's prompt-read speed, weighted by tokens, and whether
+        # each read ran on a throttled chip (the app's Avg Prefill tile).
+        dashboard.lifetime.record_prefill_read(
+            tokens=int(envelope.get("new_prefill_tokens") or 0),
+            tok_s=envelope.get("prefill_tok_s"),
+            throttled=_thermal_pressure.is_throttling(
+                _thermal_pressure.prefill_level(
+                    envelope.get("request_received_monotonic_s"),
+                    envelope.get("ttft_s"),
+                )
+            ),
         )
         is_new_max = False
         if isinstance(decode_tok_s, (int, float)) and decode_tok_s > 0:

@@ -1794,3 +1794,6 @@
 "How many requests run together; the rest wait their turn. Used when MTPLX runs requests side by side: the modes “Handle multiple at once” and “Long agent tasks”, and Auto for a custom client. Flash-Next answers one request at a time whatever this says." = "一起运行的请求数，其余请求排队等候。在 MTPLX 并行处理请求时使用：“同时处理多个”和“长时间智能体任务”模式，以及自定义客户端的“自动”模式。无论此值为何，Flash-Next 都一次只回答一个请求。";
 "How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next." = "多个请求一起运行时，每个 GPU 步骤由多少个回答共享。数值越大，总体可服务的客户端越多，但每个都会稍慢。仅限上述模式；Flash-Next 不使用。";
 "How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next." = "新请求等待其他请求以便一起开始的时长。0 表示立即开始；任何等待都会计入该请求的首个 token 时间。仅限上述模式；Flash-Next 不使用。";
+"%@ of %@ reads throttled" = "%2$@ 次读取中有 %1$@ 次因过热降速";
+"Read while macOS was slowing the GPU because the Mac was hot." = "读取时 Mac 温度过高，macOS 正在降低 GPU 速度。";
+"%@ tok/s, throttled" = "%@ tok/s，因过热降速";

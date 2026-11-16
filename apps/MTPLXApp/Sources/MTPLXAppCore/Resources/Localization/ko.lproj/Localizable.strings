@@ -1794,3 +1794,6 @@
 "How many requests run together; the rest wait their turn. Used when MTPLX runs requests side by side: the modes “Handle multiple at once” and “Long agent tasks”, and Auto for a custom client. Flash-Next answers one request at a time whatever this says." = "함께 실행되는 요청 수입니다. 나머지는 차례를 기다립니다. MTPLX가 요청을 나란히 처리할 때 사용됩니다: ‘동시에 여러 개 처리’와 ‘긴 에이전트 작업’ 모드, 그리고 사용자 지정 클라이언트의 자동 모드. Flash-Next는 이 값과 관계없이 요청에 하나씩 답합니다.";
 "How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next." = "여러 요청이 함께 실행될 때 각 GPU 단계를 공유하는 응답 수입니다. 많을수록 전체적으로 더 많은 클라이언트를 처리하지만 각각은 조금 느려집니다. 위와 같은 모드에서만 사용되며 Flash-Next는 사용하지 않습니다.";
 "How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next." = "새 요청이 다른 요청과 함께 시작하려고 기다리는 시간입니다. 0이면 바로 시작하며, 기다린 시간만큼 그 요청의 첫 토큰이 늦어집니다. 위와 같은 모드에서만 사용되며 Flash-Next는 사용하지 않습니다.";
+"%@ of %@ reads throttled" = "읽기 %2$@회 중 %1$@회 발열로 감속";
+"Read while macOS was slowing the GPU because the Mac was hot." = "Mac이 뜨거워 macOS가 GPU 속도를 낮추는 동안 읽었습니다.";
+"%@ tok/s, throttled" = "%@ tok/s, 발열로 감속";

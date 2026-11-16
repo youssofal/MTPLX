@@ -790,6 +790,15 @@ public struct LifetimeSnapshot: Codable, Equatable, Sendable {
     public var tokensTotal: Int
     public var requestsTotal: Int
     public var cancelledTotal: Int
+    /// Prompt reads of 2,048 or more new tokens since the server started,
+    /// their tokens and their seconds (the token-weighted read speed), the
+    /// fastest one, and how many ran on a throttled chip. Nil from servers
+    /// before V3.
+    public var prefillReadsTotal: Int?
+    public var prefillReadTokensTotal: Int?
+    public var prefillReadSecondsTotal: Double?
+    public var prefillReadPeakTokS: Double?
+    public var prefillThrottledReadsTotal: Int?
 
     enum CodingKeys: String, CodingKey {
         case startedAtS = "started_at_s"
@@ -800,6 +809,11 @@ public struct LifetimeSnapshot: Codable, Equatable, Sendable {
         case tokensTotal = "tokens_total"
         case requestsTotal = "requests_total"
         case cancelledTotal = "cancelled_total"
+        case prefillReadsTotal = "prefill_reads_total"
+        case prefillReadTokensTotal = "prefill_read_tokens_total"
+        case prefillReadSecondsTotal = "prefill_read_seconds_total"
+        case prefillReadPeakTokS = "prefill_read_peak_tok_s"
+        case prefillThrottledReadsTotal = "prefill_throttled_reads_total"
     }
 }
 
