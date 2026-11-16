@@ -126,11 +126,14 @@ EXPERT_LANE = Fence(
     },
 )
 
-#: One-row and prefill reads of the hyper-connection streams.
+#: One-row and prefill reads of the hyper-connection streams.  The read at
+#: verify widths (``mtplx.kernels.hc_verify_read``) takes its sizes from the
+#: module and proves itself on the loaded weights, so it is not fenced here,
+#: and it is what serves one row for a pack outside this fence.
 STREAM_KERNELS = Fence(
     name="stream_kernels",
-    without="the hyper-connection read runs its stock chain at one row and in prefill "
-    "(the verify-width read proves itself on the loaded weights and is not fenced here)",
+    without="the hyper-connection read runs its stock chain in prefill, and at one row "
+    "wherever the verify-width read has not proved itself for one row on this pack",
     built_for={"width": 2560, "streams": 4, "stream_rank": 320},
 )
 
