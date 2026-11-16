@@ -1172,8 +1172,9 @@ final class MTPLXAppCoreTests: XCTestCase {
             )
         )
 
-        XCTAssertTrue(command.arguments.containsInOrder(["--depth", "1"]))
-        XCTAssertTrue(command.arguments.containsInOrder(["--verify-strategy", "target_prefix"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--depth", "3"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--verify-strategy", "capture_commit"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--adaptive-policy", "rounds"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--temperature", "0.6"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--top-p", "0.95"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--top-k", "20"]))

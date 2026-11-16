@@ -7653,8 +7653,9 @@ def test_serve_uses_measured_qwen36_35b_speed_defaults(monkeypatch):
 
     cmd = calls["cmd"]
     assert exc.value.code == 0
-    assert cmd[cmd.index("--depth") + 1] == "1"
-    assert cmd[cmd.index("--verify-strategy") + 1] == "target_prefix"
+    assert cmd[cmd.index("--depth") + 1] == "3"
+    assert cmd[cmd.index("--verify-strategy") + 1] == "capture_commit"
+    assert cmd[cmd.index("--adaptive-policy") + 1] == "rounds"
     assert cmd[cmd.index("--draft-temperature") + 1] == "0.6"
     assert cmd[cmd.index("--draft-top-p") + 1] == "0.95"
     assert cmd[cmd.index("--draft-top-k") + 1] == "20"

@@ -973,6 +973,21 @@ def _server_runtime_env_overrides(
         and verify_strategy not in VERIFY_SNAPSHOT_OPTIONAL_STRATEGIES
     ):
         overrides["MTPLX_SKIP_VERIFY_SNAPSHOT"] = "0"
+    if (
+        generation_mode == "mtp"
+        and verify_strategy == "capture_commit"
+        and scheduler_mode != SchedulerMode.MTP_BATCH.value
+        and _served_model_type_is_qwen3_5_moe(args)
+    ):
+        # The Qwen 3.6 35B-A3B verifies on the compiled bank, where the native
+        # verify site serves it and its dense KV grows in steps
+        # (graphbank.DENSE_CAPACITY_STEP); its sustained profile leaves the
+        # bank off. Capture-commit only, the lane measured (V3 night 1 window
+        # moe-1). The bank's bits gate keeps a body it has no measured row for
+        # (the 6-bit Balance pack) on the eager verify, counted per round. "When
+        # unset" only: an operator export, =0 included, wins.
+        if os.environ.get("MTPLX_COMPILED_VERIFY") is None:
+            overrides.setdefault("MTPLX_COMPILED_VERIFY", "1")
     if generation_mode == "mtp" and _served_model_type_is_qwen4_exp(args):
         # Flash-Next rejection rollback REQUIRES the recurrent-state
         # snapshot: it is both the safety fallback and the pre-state source
@@ -1334,6 +1349,13 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
         )
     except Exception:
         return {}
+
+
+def _served_model_type_is_qwen3_5_moe(args: argparse.Namespace) -> bool:
+    """The Qwen 3.6 35B-A3B family: its packs and their FP16 siblings."""
+
+    config = _served_model_config(args) or {}
+    return str(config.get("model_type") or "").strip().lower() == "qwen3_5_moe"
 
 
 def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:

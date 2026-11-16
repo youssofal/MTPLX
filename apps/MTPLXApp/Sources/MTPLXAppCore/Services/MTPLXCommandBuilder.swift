@@ -1617,8 +1617,13 @@ private struct TargetPreset {
 
     private func applyingQwen36_35BOptimizedSpeedDefaults() -> TargetPreset {
         var preset = self
-        preset.depth = 1
-        preset.verifyStrategy = "target_prefix"
+        // The engine's twin (_apply_qwen36_35b_optimized_speed_defaults):
+        // capture-commit verification on the compiled bank, up to three
+        // drafted tokens with the depth chosen each round. The adaptive
+        // depth switch, turned off, still launches a fixed depth.
+        preset.depth = 3
+        preset.verifyStrategy = "capture_commit"
+        preset.adaptivePolicy = "rounds"
         preset.temperature = 0.6
         preset.topP = 0.95
         preset.topK = 20

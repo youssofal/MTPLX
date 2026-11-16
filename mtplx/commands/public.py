@@ -1311,10 +1311,22 @@ def _apply_qwen36_35b_optimized_speed_defaults(args: Any, model_id: str) -> None
         return
     cli_flags = getattr(args, "_cli_flags", set()) or set()
     injected = set(getattr(args, "_injected_default_flags", set()) or set())
+    # Capture-commit verification, which the server runs on the compiled bank
+    # for this family (_server_runtime_env_overrides), drafting up to three
+    # tokens with the depth chosen each round from the rounds already done.
+    # Until V3 night 1 this pack ran target_prefix at depth 1, where every
+    # rejected round re-forwards the trunk, so each depth above 1 lost. On
+    # this MoE an extra draft step still costs more than it gains on most
+    # text (each verify row reads eight more experts in every layer), so the
+    # per-round policy drafts one token most rounds and more only where the
+    # drafts it sees pay. Receipt: V3 night 1 window moe-1 (round split by
+    # depth on both lanes).
     if "depth" not in cli_flags:
-        args.depth = 1
+        args.depth = 3
     if "verify-strategy" not in cli_flags:
-        args.verify_strategy = "target_prefix"
+        args.verify_strategy = "capture_commit"
+    if "adaptive-policy" not in cli_flags and getattr(args, "adaptive_policy", None) in (None, "none"):
+        args.adaptive_policy = "rounds"
     if "draft-temperature" not in cli_flags:
         args.draft_temperature = 0.6
         injected.add("draft-temperature")

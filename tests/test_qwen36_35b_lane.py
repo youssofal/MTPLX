@@ -1,0 +1,69 @@
+"""The Qwen 3.6 35B-A3B's lane: the server turns its compiled verify bank on.
+
+``mtplx serve`` and ``start`` launch the Speed pack on capture-commit at depth 3
+with the per-round depth (``tests/test_public_cli.py``); the app's preset says
+the same (``MTPLXAppCoreTests``). The compiled bank, which that lane runs on, is
+switched on inside the server process for this family, so the three surfaces
+resolve one lane. These cases hold the fence: the family, the strategy, the
+scheduler, and an operator's export.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+
+import pytest
+
+from mtplx.profiles import normalize_runtime_env_overrides
+from mtplx.server.openai import _server_runtime_env_overrides
+
+
+def _pack(tmp_path, model_type: str):
+    model = tmp_path / model_type
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps({"model_type": model_type, "text_config": {"model_type": f"{model_type}_text"}})
+    )
+    return str(model)
+
+
+def _args(model: str, *, strategy: str = "capture_commit", scheduler: str = "serial", mode: str = "mtp"):
+    return argparse.Namespace(
+        model=model, verify_strategy=strategy, generation_mode=mode, scheduler_mode=scheduler
+    )
+
+
+@pytest.fixture(autouse=True)
+def _unset(monkeypatch):
+    monkeypatch.delenv("MTPLX_COMPILED_VERIFY", raising=False)
+
+
+def test_the_35b_on_capture_commit_verifies_on_the_compiled_bank(tmp_path):
+    overrides = _server_runtime_env_overrides(_args(_pack(tmp_path, "qwen3_5_moe")), {})
+    assert overrides["MTPLX_COMPILED_VERIFY"] == "1"
+    # Every key the server stamps passes the boot-time validator.
+    assert normalize_runtime_env_overrides(overrides) == overrides
+
+
+def test_a_pack_stamp_or_an_export_wins(tmp_path, monkeypatch):
+    model = _pack(tmp_path, "qwen3_5_moe")
+    stamped = _server_runtime_env_overrides(_args(model), {"MTPLX_COMPILED_VERIFY": "0"})
+    assert stamped["MTPLX_COMPILED_VERIFY"] == "0"
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "0")
+    assert "MTPLX_COMPILED_VERIFY" not in _server_runtime_env_overrides(_args(model), {})
+
+
+@pytest.mark.parametrize("strategy", ["target_prefix", "batched"])
+def test_another_strategy_keeps_its_own_verify(tmp_path, strategy):
+    overrides = _server_runtime_env_overrides(_args(_pack(tmp_path, "qwen3_5_moe"), strategy=strategy), {})
+    assert "MTPLX_COMPILED_VERIFY" not in overrides
+
+
+def test_plain_decoding_and_other_families_are_untouched(tmp_path):
+    moe = _pack(tmp_path, "qwen3_5_moe")
+    assert "MTPLX_COMPILED_VERIFY" not in _server_runtime_env_overrides(_args(moe, mode="ar"), {})
+    dense = _pack(tmp_path, "qwen3_5")
+    assert "MTPLX_COMPILED_VERIFY" not in _server_runtime_env_overrides(_args(dense), {})
+    unreadable = str(tmp_path / "missing")
+    assert "MTPLX_COMPILED_VERIFY" not in _server_runtime_env_overrides(_args(unreadable), {})
