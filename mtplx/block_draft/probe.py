@@ -11,6 +11,7 @@ full-width run gives tokens per round at every width.
 from __future__ import annotations
 
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -285,6 +286,8 @@ def time_verify_widths(
     room for the widest width). Widths are interleaved and the starting width
     rotates every round, so a clock that drifts moves every width alike. The
     rows are the prompt's own last tokens: the cost does not depend on them.
+    The bank may decline a width and run it eager; each width reports the
+    route every timed call took, so a declined width is never read as compiled.
     """
 
     from ..graphbank import CompiledVerifyBank
@@ -308,15 +311,18 @@ def time_verify_widths(
         for width in widths:  # first use of each shape (a compile, a promotion), untimed
             session.timed_verify(forward, filler[:width], start)
         samples: dict[int, list[float]] = {width: [] for width in widths}
+        routes: dict[int, Counter] = {width: Counter() for width in widths}
         for round_index in range(rounds):
             shift = round_index % len(widths)
             for width in [*widths[shift:], *widths[:shift]]:
                 samples[width].append(session.timed_verify(forward, filler[:width], start))
+                routes[width][bank.last_dispatch_route() if forward is compiled else "eager"] += 1
         report[name] = {
             str(width): {
                 "median_ms": round(1000 * float(np.median(values)), 3),
                 "p10_ms": round(1000 * float(np.percentile(values, 10)), 3),
                 "p90_ms": round(1000 * float(np.percentile(values, 90)), 3),
+                "routes": dict(routes[width]),
             }
             for width, values in samples.items()
         }

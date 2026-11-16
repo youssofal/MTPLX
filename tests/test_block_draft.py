@@ -340,6 +340,9 @@ def test_verify_widths_are_timed_on_the_eager_and_the_compiled_route(tmp_path):
     for route in ("eager", "compiled"):
         assert set(report[route]) == {"1", "2", "4"}
         assert all(cell["median_ms"] > 0 for cell in report[route].values())
+        assert all(sum(cell["routes"].values()) == 2 for cell in report[route].values())
+    assert report["eager"]["4"]["routes"] == {"eager": 2}
+    assert not any(name.startswith("bank_eager") for name in report["compiled"]["4"]["routes"])
     assert report["compiled_bank"]["compiled_calls"] > 0
 
 
