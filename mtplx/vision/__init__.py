@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from mtplx.backends import signature
 from mtplx.vision.qwen3_vl_tower import (
     Qwen3VLVisionConfig,
     Qwen3VLVisionTower,
@@ -47,7 +48,10 @@ class VisionSpec:
     # its own attention, the dense qwen3_5 packs through mtplx.dense_mrope
     # (which reads the section layout from the config at load). None when the
     # family doesn't declare sections; serving then keeps plain sequential
-    # rope, which is what pre-mrope families expect.
+    # rope, which is what pre-mrope families expect. ``model_type`` is the
+    # family the config's contents sign as (mtplx/backends/signature.py) when
+    # they sign as one, so a hyper-connection trunk under a new name keeps
+    # its own rope; otherwise it is the config's string.
     model_type: str = ""
     mrope_section: tuple[int, ...] | None = None
     mrope_interleaved: bool = False
@@ -101,7 +105,7 @@ def vision_spec_for_model_dir(path: str | Path) -> VisionSpec | None:
         patch_size=int(vision_config.get("patch_size", 16)),
         temporal_patch_size=int(vision_config.get("temporal_patch_size", 2)),
         out_hidden_size=int(vision_config.get("out_hidden_size", 5120)),
-        model_type=str(config.get("model_type", "")),
+        model_type=signature.family(config) or str(config.get("model_type", "")),
         mrope_section=mrope_section,
         mrope_interleaved=mrope_interleaved,
     )

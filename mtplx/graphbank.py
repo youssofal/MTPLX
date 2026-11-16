@@ -2298,9 +2298,6 @@ _FIXED_M4_DENSE_BUCKET = 1024
 #: small-query attention; the classes below are that kernel family's.
 _FIXED_M4_WINDOW_ROWS = 4
 
-#: The head dimension the dense bucket is proven at (Flash-Next).
-_DENSE_BUCKET_HEAD_DIM = 256
-
 # Key lengths at which MLX 0.32.2's attention for a query of at most 8 rows
 # changes its arithmetic, over every GPU class it knows: it reduces the keys
 # in parallel blocks (key i in block i modulo their count) and takes its
@@ -2357,7 +2354,9 @@ def _fixed_m4_dense_bucket(args: Any = None) -> int:
             return max(0, int(raw))
         except (TypeError, ValueError):
             pass
-    if int(getattr(args, "head_dim", 0) or 0) != _DENSE_BUCKET_HEAD_DIM:
+    from .backends import fences
+
+    if args is None or not fences.ROUNDED_BANK.admits(head_dim=int(getattr(args, "head_dim", 0) or 0)):
         return 0
     if mx.default_device() != mx.gpu:
         return 0

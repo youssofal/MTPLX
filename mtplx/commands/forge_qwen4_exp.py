@@ -38,14 +38,16 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from mtplx.backends.fences import STAGED_NGRAM_LAYOUT
+
 NGRAM_FILE = "ngram-table.safetensors"
 MTP_FILE = "mtp.safetensors"
 NGRAM_KEY = "model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_{index}.weight"
 
 #: The runtime's fixed-M4 verify lane (qwen4_fixed_verify) pins the production
 #: sidecar layout to 4-bit / 32-group; other widths load but are refused at the
-#: first request. Kept as data so the guard and this lane cannot disagree.
-NGRAM_PRODUCTION_LAYOUT = (4, 32)
+#: first request. One value, read by the guard and by this lane.
+NGRAM_PRODUCTION_LAYOUT = STAGED_NGRAM_LAYOUT
 
 QUALITY_RECIPE = "flash-next-optimized-quality"
 SPEED_RECIPE = "flash-next-optimized-speed"
@@ -120,8 +122,10 @@ def _text_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def is_qwen4_exp_source(config: dict[str, Any]) -> bool:
-    types = {str(config.get("model_type") or "").lower(), str(_text_config(config).get("model_type") or "").lower()}
-    return "qwen4_exp" in types
+    """A hyper-connection trunk, by what its config contains (not by its name)."""
+    from mtplx.backends import signature
+
+    return signature.is_qwen4(config)
 
 
 # --------------------------------------------------------------------------- recipe
@@ -186,9 +190,25 @@ def ngram_sidecar_layout(rows: int, dim: int, *, bits: int, group: int) -> dict[
     return header
 
 
+def ngram_layer(config: dict[str, Any]) -> int | None:
+    """The zero-based layer whose n-gram table becomes the sidecar, or None
+    for a trunk without n-gram rows.  The sidecar holds one table."""
+    from mtplx.backends.geometry import Geometry
+
+    ngram = Geometry.from_config(config).ngram
+    if ngram is None:
+        return None
+    if len(ngram.layers) != 1:
+        raise Qwen4ForgeError(
+            f"n-gram rows at layers {list(ngram.layers)}: the sidecar and the runtime's gather hold one table"
+        )
+    return ngram.layers[0]
+
+
 def ngram_shards(source: Path, config: dict[str, Any]) -> list[tuple[str, Path]]:
-    text = _text_config(config)
-    layer = int((text.get("ple_layer_ids") or [2])[0]) - 1  # one-indexed in the HF config
+    layer = ngram_layer(config)
+    if layer is None:
+        return []
     weight_map = _load_json(source / "model.safetensors.index.json")["weight_map"]
     shards: list[tuple[str, Path]] = []
     index = 0
@@ -304,7 +324,8 @@ def convert_body(
     from mtplx.models.qwen4_exp import Model, ModelArgs
 
     config = _load_json(source / "config.json")
-    config.setdefault("text_config", {})["ngram_sidecar"] = True
+    if ngram_layer(config) is not None:
+        config.setdefault("text_config", {})["ngram_sidecar"] = True
     config.pop("model_file", None)
     model = Model(ModelArgs.from_dict(config))
 
@@ -401,9 +422,13 @@ def convert_body(
 
 
 # --------------------------------------------------------------------------- MTP sidecar
+#: A dense head's MLP: the same role as the routed experts, so the same bits.
+MTP_DENSE_MLP_SUFFIXES = ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
+
+
 def mtp_module_rule(name: str, *, mtp_bits: int, mtp_group: int, qsa_8bit: bool = False):
     """``(bits, group)`` for a stripped (``mtp.``-less) weight key, or None for bf16."""
-    if "switch_mlp." in name:
+    if "switch_mlp." in name or any(name.endswith(s + ".weight") for s in MTP_DENSE_MLP_SUFFIXES):
         return (mtp_bits, mtp_group) if mtp_bits else None
     if any(name.endswith(s + ".weight") for s in MTP_EIGHT_BIT_SUFFIXES):
         return (8, 64)
@@ -499,10 +524,15 @@ def run_lane(
         validate_bf16_source(source)
     qsa_8bit = bool(recipe.get("qwen4_qsa_8bit", False))
     report: dict[str, Any] = {"recipe": params}
-    progress("convert", 0.0, "ngram_sidecar", False)
-    report["ngram"] = write_ngram_sidecar(
-        source, destination, bits=params["ngram_bits"], group=params["ngram_group"], progress=progress
-    )
+    has_ngram = ngram_layer(_load_json(source / "config.json")) is not None
+    if has_ngram:
+        progress("convert", 0.0, "ngram_sidecar", False)
+        report["ngram"] = write_ngram_sidecar(
+            source, destination, bits=params["ngram_bits"], group=params["ngram_group"], progress=progress
+        )
+    else:
+        _log("no n-gram rows in this trunk: no table sidecar is written")
+        report["ngram"] = None
     body_recipe = dict(recipe)
     if qsa_8bit:
         body_recipe.setdefault("module_overrides", [])
@@ -520,16 +550,17 @@ def run_lane(
     )
     config_path = destination / "config.json"
     config = _load_json(config_path)
-    config.setdefault("text_config", {})["ngram_sidecar"] = True
     extra = config.get("mlx_lm_extra_tensors") if isinstance(config.get("mlx_lm_extra_tensors"), dict) else {}
-    extra["ngram_file"] = NGRAM_FILE
+    if has_ngram:
+        config.setdefault("text_config", {})["ngram_sidecar"] = True
+        extra["ngram_file"] = NGRAM_FILE
     if report["mtp"].get("written"):
         extra["mtp_file"] = MTP_FILE
     config["mlx_lm_extra_tensors"] = extra
     config["mtplx_recipe"] = {
         "name": recipe.get("name"),
         "base": {"bits": params["body_bits"], "group_size": params["body_group"]},
-        "ngram": {"bits": params["ngram_bits"], "group_size": params["ngram_group"]},
+        "ngram": {"bits": params["ngram_bits"], "group_size": params["ngram_group"]} if has_ngram else None,
         "mtp": {"bits": params["mtp_bits"], "group_size": params["mtp_group"]},
         "qsa_8bit": qsa_8bit,
         "lane": "qwen4_exp",

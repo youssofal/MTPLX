@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from pathlib import Path
 from typing import Any, Callable
 
 _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
@@ -84,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from mlx_lm.convert import convert
 
+    renamed = _name_the_module_of_a_renamed_trunk(Path(args.source))
     convert(
         hf_path=args.source,
         mlx_path=args.destination,
@@ -94,7 +96,36 @@ def main(argv: list[str] | None = None) -> int:
         dtype=args.dtype,
         quant_predicate=build_predicate(recipe),
     )
+    if renamed:
+        _write_the_pack_under_the_familys_name(Path(args.destination))
     return 0
+
+
+def _name_the_module_of_a_renamed_trunk(source: Path) -> bool:
+    """A plain trunk published under a new ``model_type`` has no module of
+    that name in mlx-lm.  Its config's contents say which module reads it
+    (``mtplx.backends.signature``); point the new name at that module for
+    this process, so the converter builds the right model.  False when the
+    source is under a name mlx-lm knows, or is not such a trunk."""
+
+    from mtplx.backends import signature
+    from mtplx.runtime import _install_architectures_declared_module_alias
+
+    config = json.loads((source / "config.json").read_text(encoding="utf-8"))
+    if signature.renamed_plain_trunk(config) is None:
+        return False
+    return _install_architectures_declared_module_alias(config)
+
+
+def _write_the_pack_under_the_familys_name(destination: Path) -> None:
+    """The pack carries the family's own ``model_type``: every name check in
+    the product, and every released build, already serves it."""
+
+    from mtplx.backends import signature
+
+    path = destination / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(signature.under_own_name(config), indent=4, sort_keys=True), encoding="utf-8")
 
 
 if __name__ == "__main__":

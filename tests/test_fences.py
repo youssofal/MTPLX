@@ -1,0 +1,139 @@
+"""Every size fence stands where Flash-Next is, and says so to anything else."""
+
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+
+from mtplx.backends import candidate_shapes, fences
+from mtplx.backends.geometry import FLASH_NEXT, Geometry
+
+
+@pytest.fixture(autouse=True)
+def _fresh_counts():
+    fences.reset_declines()
+    yield
+    fences.reset_declines()
+
+
+def test_flash_next_is_inside_every_fence():
+    plan = fences.survey(FLASH_NEXT)
+    assert plan.declined == ()
+    assert all(verdict.serves for verdict in plan.verdicts)
+    assert plan.lines() == []
+    assert plan.report()["serves"] == [fence.name for fence in fences.FENCES]
+
+
+def test_a_fence_names_the_first_size_that_differs():
+    midsize = candidate_shapes.MIDSIZE_EXPERTS.geometry()
+    assert fences.EXPERT_LANE.why_not(midsize) == "width is 2048, built for 2560"
+    assert fences.STREAM_KERNELS.why_not(midsize) == "width is 2048, built for 2560"
+    assert fences.RECURRENT_KERNELS.why_not(midsize) == "conv width is 8192, built for 10240"
+    assert fences.ROUNDED_BANK.why_not(midsize) == ""
+    assert fences.DRAFT_VOCABULARY.why_not(midsize) == ""
+
+
+def test_a_fence_around_a_block_has_nothing_to_say_to_a_pack_without_it():
+    plan = fences.survey(candidate_shapes.DENSE_NGRAM.geometry())
+    verdict = plan.verdict(fences.EXPERT_LANE)
+    assert verdict.absent and not verdict.serves and verdict.why_not == ""
+    assert "expert_lane" in plan.report()["not_applicable"]
+    assert "expert_lane" not in plan.report()["declined"]
+
+
+def test_a_dense_27b_keeps_the_recurrent_kernels():
+    """They live in the recurrent layer's own head space, which the 27B shares with Flash-Next."""
+
+    plan = fences.survey(candidate_shapes.DENSE_NGRAM.geometry())
+    assert plan.serves(fences.RECURRENT_KERNELS)
+    assert not plan.serves(fences.RECURRENT_OUTPUT_KERNEL)  # that one writes the trunk's width
+    assert not plan.serves(fences.STREAM_KERNELS)
+
+
+def test_the_startup_lines_name_each_fence_and_what_the_pack_runs_instead():
+    lines = fences.survey(candidate_shapes.MIDSIZE_EXPERTS.geometry()).lines()
+    assert lines[0].startswith("[mtplx] pack geometry: 2048 wide, 40 layers")
+    assert any(line.startswith("[mtplx] expert_lane off for this pack: width is 2048") for line in lines)
+    assert all("Without it, " in line for line in lines[1:])
+    besides = fences.survey(candidate_shapes.MIDSIZE_EXPERTS.geometry()).lines(besides=(fences.EXPERT_LANE,))
+    assert not any("expert_lane" in line for line in besides)
+
+
+@pytest.mark.parametrize(
+    "edit, reason",
+    [
+        ({"layer_kinds": ("linear_attention",) * 4}, "layers of both kinds"),
+        ({"layer_kinds": ("full_attention",) * 4}, "layers of both kinds"),
+    ],
+)
+def test_the_fixed_verify_step_states_its_shape_limits(edit, reason):
+    geometry = dataclasses.replace(FLASH_NEXT, **edit, ngram=None)
+    assert reason in fences.FIXED_VERIFY.why_not(geometry)
+
+
+def test_the_fixed_verify_step_serves_with_and_without_ngram_rows():
+    assert fences.FIXED_VERIFY.why_not(FLASH_NEXT) == ""
+    assert fences.FIXED_VERIFY.why_not(dataclasses.replace(FLASH_NEXT, ngram=None)) == ""
+    two = dataclasses.replace(FLASH_NEXT, ngram=dataclasses.replace(FLASH_NEXT.ngram, layers=(1, 5)))
+    assert "n-gram rows at 2 layers" in fences.FIXED_VERIFY.why_not(two)
+    on_attention = dataclasses.replace(FLASH_NEXT, ngram=dataclasses.replace(FLASH_NEXT.ngram, layers=(3,)))
+    assert "attention layer" in fences.FIXED_VERIFY.why_not(on_attention)
+    four = dataclasses.replace(FLASH_NEXT, ngram=dataclasses.replace(FLASH_NEXT.ngram, size=4))
+    assert "n-grams of 4 tokens" in fences.FIXED_VERIFY.why_not(four)
+    narrow = dataclasses.replace(FLASH_NEXT, ngram=dataclasses.replace(FLASH_NEXT.ngram, dim=1280))
+    assert "n-gram rows 1280 wide in a trunk 2560 wide" in fences.FIXED_VERIFY.why_not(narrow)
+
+
+def test_a_refused_call_is_counted_under_the_fence_and_its_reason():
+    assert fences.STREAM_KERNELS.admits(width=2560, streams=4, stream_rank=320)
+    assert fences.declines() == {}
+    assert not fences.STREAM_KERNELS.admits(width=5120, streams=4, stream_rank=640)
+    assert not fences.STREAM_KERNELS.admits(width=5120, streams=4, stream_rank=640)
+    assert not fences.ROUNDED_BANK.admits(head_dim=128)
+    assert fences.declines() == {
+        "stream_kernels": {"width is 5120, built for 2560": 2},
+        "rounded_attention_bank": {"head dim is 128, built for 256": 1},
+    }
+    assert fences.survey(FLASH_NEXT).report()["calls_declined"] == fences.declines()
+
+
+def test_a_module_asks_only_about_the_sizes_its_kernel_depends_on():
+    # The convolution kernel of a recurrent layer does not care about value heads.
+    assert fences.RECURRENT_KERNELS.admits(conv_width=10_240, key_width=2048, conv_kernel=4, key_head_dim=128)
+    assert not fences.RECURRENT_KERNELS.admits(value_heads=32, value_head_dim=128, key_heads=16)
+    with pytest.raises(KeyError):
+        fences.RECURRENT_KERNELS.admits(width=2560)  # not a size that fence is built for
+
+
+def test_only_a_hyper_connection_trunk_has_a_plan():
+    assert fences.plan(candidate_shapes.DENSE_PLAIN.config()) is None
+    assert fences.plan({"model_type": "llama"}) is None
+    assert fences.plan(None) is None
+    named_only = fences.plan({"model_type": "qwen4_exp"})
+    assert named_only is not None and named_only.declined == ()  # the loader's defaults are Flash-Next's
+
+
+def test_a_config_that_omits_a_size_gets_the_loaders_default():
+    from mtplx.backends.geometry import _HYPER_TRUNK_DEFAULTS
+    from mtplx.models.qwen4_exp import TextArgs
+
+    defaults = dataclasses.asdict(TextArgs())
+    assert {key: defaults[key] for key in _HYPER_TRUNK_DEFAULTS} == _HYPER_TRUNK_DEFAULTS
+    assert Geometry.from_config({"model_type": "qwen4_exp", "text_config": {"hidden_size": 3072}}).width == 3072
+    # A named config that lists no n-gram layers has none, as the loader builds it.
+    assert Geometry.from_config({"model_type": "qwen4_exp"}).ngram is None
+
+
+def test_the_memory_plan_counts_every_layer_of_the_draft_head():
+    """Context that fits is planned from the config; a second head layer
+    keeps its own keys, values and indexer rows for every token."""
+
+    from mtplx.memory_plan import qsa_aux_bytes_per_token_from_config as per_token
+
+    assert per_token(candidate_shapes.FLASH_NEXT.config()) == 7872  # unchanged: one head layer
+    one = per_token(candidate_shapes.DENSE_NGRAM.config())
+    two = per_token(candidate_shapes.TWO_LAYER_HEAD.config())
+    keys_and_values = 2 * 4 * 256 * 2  # K and V, 4 KV heads of 256, bfloat16
+    indexer_rows = 128 * 2 + 128 * 2 // 4 + 128 * 4 // 4
+    assert two - one == keys_and_values + indexer_rows

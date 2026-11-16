@@ -2373,9 +2373,9 @@ def _model_config_is_qwen4_exp(model: str) -> bool:
             cfg = json.load(fh)
     except Exception:
         return False
-    mt = str(cfg.get("model_type") or "").lower()
-    tmt = str((cfg.get("text_config") or {}).get("model_type") or "").lower()
-    return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+    from mtplx.backends import signature
+
+    return signature.is_qwen4(cfg)
 
 def _depth_sweep_native60(
     *,
@@ -2695,9 +2695,9 @@ def _doctor_explain_family_settings(health: dict[str, Any] | None) -> dict[str, 
             config = None
     family = "unknown"
     try:
-        if config is not None and "qwen4_exp" in json.dumps(
-            [config.get("model_type"), (config.get("text_config") or {}).get("model_type")]
-        ):
+        from mtplx.backends import signature
+
+        if signature.is_qwen4(config):
             family = "qwen4_exp"
         else:
             family = str(model_family_from_inspection(None, model_ref=model_ref))

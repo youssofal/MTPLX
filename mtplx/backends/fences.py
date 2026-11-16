@@ -1,0 +1,294 @@
+"""What each fast path is built for, as data, and what a pack gets of it.
+
+A fused kernel has sizes compiled into its Metal source; a lane is proven at
+the shapes it was measured on.  Both used to be an ``if width != 2560: return
+False`` somewhere near the call, or one tuple of twenty-one numbers that
+decided the whole lane, and a pack of any other size ran the slow path
+without a word.  Here every such limit is a ``Fence``: a name, the sizes it is
+built for, and what a pack runs without it.
+
+Two questions are asked of a fence.  Before a model is loaded, ``plan`` asks
+all of them about the pack's geometry and gets a ``LanePlan``: what the server
+stamps, the lines it prints at startup, and the block ``/health`` shows.  At a
+call, a kernel's own gate asks ``admits`` with the module's sizes; a refusal
+is counted under the fence's name, so a fallback is a number somebody can
+read and never a silence.
+
+Widening a fence is a kernel change with its own proof; this file only says
+where the fences stand.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping
+
+from . import signature
+from .geometry import Geometry
+
+_DECLINES: dict[str, dict[str, int]] = {}
+
+#: ``(bits, group)`` of the n-gram table the verify step's staged gather is
+#: validated at.  The forge writes this packing and the step refuses another,
+#: so the two read it from here.
+STAGED_NGRAM_LAYOUT = (4, 32)
+
+
+@dataclass(frozen=True)
+class Fence:
+    """A fast path and the sizes it serves."""
+
+    name: str
+    #: What a pack on the wrong side of the fence runs instead.
+    without: str
+    #: Size (a name of ``Geometry.sizes``) -> the value the path has compiled
+    #: in or is proven at.
+    built_for: Mapping[str, Any] = field(default_factory=dict)
+    #: For a limit that is not a list of sizes: the reason it declines, or "".
+    check: Callable[[Geometry], str] | None = None
+
+    def why_not(self, geometry: Geometry) -> str:
+        """Why ``geometry`` is outside the fence; empty when it is inside."""
+
+        if self.check is not None:
+            return self.check(geometry)
+        return _first_mismatch(self.built_for, geometry.sizes())
+
+    def admits(self, **sizes: Any) -> bool:
+        """A module's own sizes against the fence; a refusal is counted.
+
+        The caller names the sizes its kernels depend on (a recurrent layer's
+        convolution kernel does not care how many value heads follow it);
+        each must be one the fence is built for.
+        """
+
+        why = _first_mismatch({name: self.built_for[name] for name in sizes}, sizes)
+        if not why:
+            return True
+        bucket = _DECLINES.setdefault(self.name, {})
+        bucket[why] = bucket.get(why, 0) + 1
+        return False
+
+
+def _first_mismatch(built_for: Mapping[str, Any], sizes: Mapping[str, Any]) -> str:
+    for name, wanted in built_for.items():
+        if sizes[name] != wanted:
+            return f"{name.replace('_', ' ')} is {_plain(sizes[name])}, built for {_plain(wanted)}"
+    return ""
+
+
+def _plain(value: Any) -> str:
+    return "absent" if value is None else str(value)
+
+
+def _fixed_verify_limits(geometry: Geometry) -> str:
+    """The compiled verify step is generic in every size; these are its shape limits."""
+
+    if not geometry.recurrent_layers or not geometry.attention_layers:
+        return "the step commits recurrent state and grows attention banks: it needs layers of both kinds"
+    ngram = geometry.ngram
+    if ngram is None:
+        return ""
+    if len(ngram.layers) != 1:
+        return f"n-gram rows at {len(ngram.layers)} layers; the step stages the rows of one"
+    if ngram.layers[0] not in geometry.recurrent_layers:
+        return "the n-gram layer is an attention layer; the step stages rows into a recurrent layer's state"
+    if ngram.size != 3:
+        return f"n-grams of {ngram.size} tokens; the staged gather hashes a token with the two before it"
+    if ngram.dim != geometry.width:
+        return f"n-gram rows {ngram.dim} wide in a trunk {geometry.width} wide; the step stages rows of the trunk's width"
+    return ""
+
+
+#: The compiled verify step.  The native engine replays what this step
+#: launches, so a pack outside it has no engine at all.
+FIXED_VERIFY = Fence(
+    name="fixed_verify",
+    without="every decode round is built and encoded by MLX; the native engine has nothing to replay",
+    check=_fixed_verify_limits,
+)
+
+#: Routed-expert kernels of the four-row verify forward and the draft rows.
+EXPERT_LANE = Fence(
+    name="expert_lane",
+    without="routed experts run MLX's gather products: more launches and bytes in every expert block",
+    built_for={
+        "width": 2560,
+        "streams": 4,
+        "experts": 512,
+        "experts_per_token": 10,
+        "expert_width": 640,
+        "shared_expert_width": 640,
+    },
+)
+
+#: One-row and prefill reads of the hyper-connection streams.
+STREAM_KERNELS = Fence(
+    name="stream_kernels",
+    without="the hyper-connection read runs its stock chain at one row and in prefill "
+    "(the verify-width read proves itself on the loaded weights and is not fenced here)",
+    built_for={"width": 2560, "streams": 4, "stream_rank": 320},
+)
+
+#: Fused steps of a recurrent layer; they live in the layer's own head space
+#: and do not depend on the trunk's width.
+RECURRENT_KERNELS = Fence(
+    name="recurrent_kernels",
+    without="each recurrent layer runs its convolution, norm and state update as separate launches",
+    built_for={
+        "conv_width": 10_240,
+        "key_width": 2048,
+        "conv_kernel": 4,
+        "key_head_dim": 128,
+        "key_heads": 16,
+        "value_heads": 48,
+        "value_head_dim": 128,
+    },
+)
+
+#: The recurrent layer's fused output projection, which also writes the trunk's width.
+RECURRENT_OUTPUT_KERNEL = Fence(
+    name="recurrent_output_kernel",
+    without="the recurrent layer's gated norm and output projection stay two launches",
+    built_for={"value_heads": 48, "value_head_dim": 128, "width": 2560},
+)
+
+#: The draft head pruned to a ranked list of this tokenizer's ids.
+DRAFT_VOCABULARY = Fence(
+    name="draft_vocabulary",
+    without="every draft step reads the whole vocabulary head",
+    built_for={"vocab": 248_320},
+)
+
+#: The attention bank rounded up so its capacity recurs across requests.
+ROUNDED_BANK = Fence(
+    name="rounded_attention_bank",
+    without="below 16K of context the verify step is traced again in every request, "
+    "and the engine's programs do not carry over to the next one",
+    built_for={"head_dim": 256},
+)
+
+FENCES: tuple[Fence, ...] = (
+    FIXED_VERIFY,
+    EXPERT_LANE,
+    STREAM_KERNELS,
+    RECURRENT_KERNELS,
+    RECURRENT_OUTPUT_KERNEL,
+    DRAFT_VOCABULARY,
+    ROUNDED_BANK,
+)
+
+#: Fences around a block: a pack without the block has nothing to lose.
+_NEEDS_BLOCK = {EXPERT_LANE.name: "experts"}
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """One fence asked about one geometry."""
+
+    fence: Fence
+    #: Empty when the pack is inside the fence.
+    why_not: str = ""
+    #: The pack has no such block, so the fence has nothing to say.
+    absent: bool = False
+
+    @property
+    def serves(self) -> bool:
+        return not self.why_not and not self.absent
+
+
+@dataclass(frozen=True)
+class LanePlan:
+    """Every fence's answer for one pack."""
+
+    geometry: Geometry
+    verdicts: tuple[Verdict, ...]
+
+    def verdict(self, fence: Fence) -> Verdict:
+        return next(verdict for verdict in self.verdicts if verdict.fence is fence)
+
+    def serves(self, fence: Fence) -> bool:
+        return self.verdict(fence).serves
+
+    @property
+    def declined(self) -> tuple[Verdict, ...]:
+        return tuple(verdict for verdict in self.verdicts if verdict.why_not)
+
+    def lines(self, *, besides: tuple[Fence, ...] = ()) -> list[str]:
+        """What a server prints at startup: nothing for a pack inside every
+        fence; otherwise the geometry, then each fast path it does not get.
+
+        ``besides`` are fences the caller reports in its own words.
+        """
+
+        declined = [verdict for verdict in self.declined if verdict.fence not in besides]
+        if not declined:
+            return []
+        return [f"[mtplx] pack geometry: {self.geometry.describe()}"] + [
+            f"[mtplx] {verdict.fence.name} off for this pack: {verdict.why_not}. Without it, {verdict.fence.without}."
+            for verdict in declined
+        ]
+
+    def report(self) -> dict[str, Any]:
+        """The block ``/health`` shows, with the calls each fence turned away so far."""
+
+        return {
+            "geometry": self.geometry.describe(),
+            "serves": [verdict.fence.name for verdict in self.verdicts if verdict.serves],
+            "not_applicable": [verdict.fence.name for verdict in self.verdicts if verdict.absent],
+            "declined": {
+                verdict.fence.name: {"why": verdict.why_not, "without": verdict.fence.without}
+                for verdict in self.declined
+            },
+            "calls_declined": declines(),
+        }
+
+
+def survey(geometry: Geometry) -> LanePlan:
+    """Ask every fence about ``geometry``."""
+
+    verdicts = []
+    for fence in FENCES:
+        block = _NEEDS_BLOCK.get(fence.name)
+        if block is not None and getattr(geometry, block) is None:
+            verdicts.append(Verdict(fence, absent=True))
+        else:
+            verdicts.append(Verdict(fence, why_not=fence.why_not(geometry)))
+    return LanePlan(geometry=geometry, verdicts=tuple(verdicts))
+
+
+def plan(config: Mapping[str, Any] | None) -> LanePlan | None:
+    """The lane plan of a pack's config, or None when it is not a hyper-connection trunk."""
+
+    if not signature.is_qwen4(config):
+        return None
+    return survey(Geometry.from_config(config))
+
+
+def declines() -> dict[str, dict[str, int]]:
+    """Calls each fence refused in this process, by reason."""
+
+    return {name: dict(reasons) for name, reasons in _DECLINES.items()}
+
+
+def reset_declines() -> None:
+    _DECLINES.clear()
+
+
+__all__ = [
+    "DRAFT_VOCABULARY",
+    "EXPERT_LANE",
+    "FENCES",
+    "FIXED_VERIFY",
+    "Fence",
+    "LanePlan",
+    "RECURRENT_KERNELS",
+    "RECURRENT_OUTPUT_KERNEL",
+    "ROUNDED_BANK",
+    "STREAM_KERNELS",
+    "Verdict",
+    "declines",
+    "plan",
+    "reset_declines",
+    "survey",
+]
