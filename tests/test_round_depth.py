@@ -185,6 +185,12 @@ def test_the_loop_asks_after_its_last_step_too():
         policy.observe(attempted_depth=drafted, accepted_depths=accepted, cycle_ms=10 + 1.0 * drafted)
     # A stop at the loop's own last step is not the policy's: it says continue there.
     assert 3 not in stops
+    # A round that ends without being observed leaves nothing for the next one.
+    policy.should_continue_after_draft(drafted_depth=1, max_depth=3, draft_metrics={"top1_prob_topk": 0.9})
+    policy.should_continue_after_draft(drafted_depth=2, max_depth=3, draft_metrics={"top1_prob_topk": 0.9})
+    for step in (1, 2, 3):
+        policy.should_continue_after_draft(drafted_depth=step, max_depth=3, draft_metrics={"top1_prob_topk": 0.9})
+    assert len(policy._confidence) == 3
     # A loop bound below the policy's (an answer's last tokens) is honoured the same way,
     # and the policy's own deepest step stops a loop that would go further.
     assert policy.should_continue_after_draft(drafted_depth=2, max_depth=2, draft_metrics={})["continue"]

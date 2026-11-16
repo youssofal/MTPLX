@@ -135,6 +135,10 @@ class RoundDepth:
     def should_continue_after_draft(self, *, drafted_depth: int, max_depth: int, draft_metrics: dict) -> dict:
         """Whether the round drafts step ``drafted_depth + 1``."""
 
+        if drafted_depth <= 1:
+            # A round's first draft: what a round that ended without being
+            # observed left here is not this round's.
+            self._confidence = []
         self._confidence.append(float(draft_metrics.get("top1_prob_topk", 0.5)))
         # The loop asks after every step, its last one too, and ends the round
         # at its own bound itself: there is nothing to decide (and no deeper
