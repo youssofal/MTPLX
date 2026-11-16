@@ -161,8 +161,17 @@ def summary(choices: list[Choice], bits_of: dict[str, int] | None = None) -> dic
 
 
 def recipe(choices: list[Choice], *, name: str, description: str, rounding: str = "plain") -> dict[str, Any]:
+    # The body is the width most of the weights are at, so the pack's config
+    # states the trunk's real width (servers read it), and only the groups at
+    # another width are overrides, as a shipped mixed pack writes them.
+    params_at: dict[int, int] = {}
+    for choice in choices:
+        params_at[choice.bits] = params_at.get(choice.bits, 0) + choice.params
+    body = max(params_at, key=lambda bits: (params_at[bits], bits))
     overrides = []
     for choice in choices:
+        if choice.bits == body:
+            continue
         entry: dict[str, Any] = {"bits": choice.bits, "group_size": GROUP_SIZE}
         if choice.layers is not None:
             entry["layers"] = choice.layers
@@ -170,9 +179,7 @@ def recipe(choices: list[Choice], *, name: str, description: str, rounding: str 
     return {
         "name": name,
         "description": description,
-        # Every quantizable module belongs to a group; anything a future
-        # checkpoint adds outside them keeps the widest width.
-        "body_bits": max(c.bits for c in choices),
+        "body_bits": body,
         "body_group_size": GROUP_SIZE,
         "body_mode": "affine",
         "rounding": rounding,

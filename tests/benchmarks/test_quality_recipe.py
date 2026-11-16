@@ -126,8 +126,10 @@ def test_allocation_spends_bits_where_they_buy_the_most():
     bits = {c.name: c.bits for c in choices}
     assert bits["routers"] == 8 and bits["head"] == 8 and bits["experts"] == 4
     built = recipe(choices, name="t", description="d", rounding="clip")
-    assert {"suffix": "experts.proj", "bits": 4, "group_size": 64, "layers": [0, 1]} in built["module_overrides"]
-    assert built["body_bits"] == 8 and built["allocation"] == bits and built["rounding"] == "clip"
+    # The body is the width most weights are at (the experts' 4 bits); only the other groups are overrides.
+    assert built["body_bits"] == 4 and built["allocation"] == bits and built["rounding"] == "clip"
+    assert built["module_overrides"] == [{"suffix": "head.proj", "bits": 8, "group_size": 64},
+                                         {"suffix": "routers.proj", "bits": 8, "group_size": 64}]
 
 
 def test_choices_come_from_the_rows_of_the_pack_rounding():
