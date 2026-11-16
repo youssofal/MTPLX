@@ -4,9 +4,9 @@
 rows started, then was refused mid-prompt ("the engine held 85.1 GiB and its
 next prefill chunk needs 5.2 GiB, past its 90.0 GiB limit"), where 4,096 rows
 finished the same read (rows hflash8k-1116-1507/02-candk against 01-cand).
-Behind MTPLX_QWEN4_PREFILL_WIDTH_STEPS the width is priced again before every
-chunk with the guard's own per-chunk reserve, against what the engine holds
-there, and the read goes on at the widest rung that fits. Off, the plan is
+The width is priced again before every chunk with the guard's own per-chunk
+reserve, against what the engine holds there, and the read goes on at the
+widest rung that fits. With MTPLX_QWEN4_PREFILL_WIDTH_STEPS=0 the plan is
 untouched.
 """
 
@@ -86,8 +86,8 @@ def test_the_step_is_the_widest_rung_that_fits_and_never_wider_than_now():
     assert prefill_width_step([8192, 4096, 2048], 4096, 10 * GIB, limit, prices.get) == 4096
 
 
-def test_off_by_default_and_the_plan_is_untouched(monkeypatch):
-    monkeypatch.delenv(PREFILL_WIDTH_STEPS_ENV, raising=False)
+def test_switched_off_the_plan_is_untouched(monkeypatch):
+    monkeypatch.setenv(PREFILL_WIDTH_STEPS_ENV, "0")
     state = _state()
     guard = srv._PrefillSystemGuard(state, chunk_reserve_bytes=_price(8192))
     assert (

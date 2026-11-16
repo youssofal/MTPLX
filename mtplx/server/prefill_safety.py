@@ -108,15 +108,20 @@ _WIDE_CHUNK_ADMISSION_REFUSED_REASON = (
     "arithmetic"
 )
 
-#: Width steps for a wide Flash-Next read (off by default). It turns on once a
-#: cold 130K pair on Optimized Speed and on Bare Speed shows prefill
-#: flat-or-better and peak memory lower, with the same answers.
+#: Width steps for a wide Flash-Next read: the buffer pool is handed back after
+#: every chunk, and a chunk that no longer fits steps down a rung instead of
+#: being refused.  On by default.  At the served 4,096-token width a cold 130K
+#: read on Optimized Speed peaked at 93.5 GB against 96.1 to 97.2 GB, at the
+#: same speed, with the same answer (M5 Max 128 GB, 16 November 2026: one arm
+#: against the day's four baseline reads).  Still owed: the interleaved pair
+#: on Optimized Speed and on Bare Speed.  ``MTPLX_QWEN4_PREFILL_WIDTH_STEPS=0``
+#: restores the fixed plan.
 PREFILL_WIDTH_STEPS_ENV = "MTPLX_QWEN4_PREFILL_WIDTH_STEPS"
 
 
 def prefill_width_steps_enabled() -> bool:
     raw = (os.environ.get(PREFILL_WIDTH_STEPS_ENV) or "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    return raw not in {"0", "false", "no", "off"}
 
 
 def prefill_width_step(
