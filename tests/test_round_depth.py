@@ -38,11 +38,13 @@ def _decode(policy, rounds, *, cost, kept_chance, confidence, seed=0):
         while True:
             drafted += 1
             sure.append(confidence(index, drafted, rng))
-            if drafted >= planned:
-                break
+            # As generate_mtpk does: the policy is asked after every step, the
+            # last one too, and the loop's own bound ends the round.
             if hasattr(policy, "should_continue_after_draft") and not policy.should_continue_after_draft(
                 drafted_depth=drafted, max_depth=planned, draft_metrics={"top1_prob_topk": sure[-1]}
             )["continue"]:
+                break
+            if drafted >= planned:
                 break
         accepted = 0
         while accepted < drafted and rng.random() < kept_chance(index, accepted + 1, sure[accepted]):
@@ -162,6 +164,37 @@ def test_every_depth_is_measured_first_and_then_again_now_and_then():
                               kept_chance=_steady(0.4), confidence=_steady(0.4))
     assert depths[:3] == [3, 2, 1]
     assert 3 in depths[PROBE_EVERY:]  # the deep round is measured again although it does not pay
+
+
+def test_the_loop_asks_after_its_last_step_too():
+    """``generate_mtpk`` calls the policy after every draft step, the last one
+    included, and ends the round itself at its own bound. With every depth
+    measured and drafts worth going deeper for, that last call reached the
+    estimate of a step past the deepest (V3 night 1 window moew2: an
+    IndexError, HTTP 500, on a file rewrite, a 9K-token answer and four Pi
+    requests). Driven here as the loop drives it."""
+
+    policy = RoundDepth(max_depth=3)
+    rng = random.Random(3)
+    stops = []
+    for _ in range(200):
+        drafted = 0
+        for step in range(1, 4):  # the loop's own bound: the request's depth
+            drafted = step
+            decision = policy.should_continue_after_draft(
+                drafted_depth=step, max_depth=3, draft_metrics={"top1_prob_topk": 0.95}
+            )
+            if not decision["continue"]:
+                stops.append(step)
+                break
+        accepted = sum(1 for _ in range(drafted) if rng.random() < 0.9)
+        policy.observe(attempted_depth=drafted, accepted_depths=accepted, cycle_ms=10 + 1.0 * drafted)
+    # A stop at the loop's own last step is not the policy's: it says continue there.
+    assert 3 not in stops
+    # A loop bound below the policy's (an answer's last tokens) is honoured the same way,
+    # and the policy's own deepest step stops a loop that would go further.
+    assert policy.should_continue_after_draft(drafted_depth=2, max_depth=2, draft_metrics={})["continue"]
+    assert not policy.should_continue_after_draft(drafted_depth=3, max_depth=5, draft_metrics={})["continue"]
 
 
 def test_the_loop_interface():
