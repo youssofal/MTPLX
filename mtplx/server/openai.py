@@ -29755,6 +29755,19 @@ _RESPONSE_TAIL_SNAPSHOT_MARKER: dict[str, Any] = {
 }
 
 
+def _failed_commit_snapshot(exc: BaseException) -> dict[str, Any]:
+    """What a streamed turn records when its commit raised. The session bank
+    is a cache: failing to fill it costs the next turn a re-read and never
+    the answer the client already holds."""
+
+    return {
+        "stored": False,
+        "mode": "failed",
+        "reason": "commit_error",
+        "error": f"{type(exc).__name__}: {exc}",
+    }
+
+
 async def _await_session_response_tail(session: Any) -> dict[str, Any] | None:
     """Wait until the previous streamed turn's commit landed (its response
     tail ended) before this request reads the session. None when no tail
@@ -41918,14 +41931,39 @@ def create_app(state: ServerState) -> FastAPI:
                             ),
                         )
                     tail_stats = generated.get("stats") or {}
-                    outcome = {
-                        key: tail_stats[key]
-                        for key in (
-                            "session_postcommit_snapshot",
-                            "session_prompt_prefix_commit",
-                        )
-                        if key in tail_stats
-                    }
+                    land_tail_outcome(
+                        {
+                            key: tail_stats[key]
+                            for key in (
+                                "session_postcommit_snapshot",
+                                "session_prompt_prefix_commit",
+                            )
+                            if key in tail_stats
+                        }
+                    )
+
+                def hand_off_failed_commit(exc: BaseException) -> None:
+                    """The answer is complete and the stream has all of it:
+                    only its commit failed (#696). The stream still ends as
+                    a finished answer, the session stays at its last good
+                    commit, so the next turn reads this one again, and the
+                    request's row says why."""
+
+                    failure = _failed_commit_snapshot(exc)
+                    _safe_stdout_print(
+                        "[mtplx] session commit failed after a finished "
+                        f"answer; the next turn re-reads it: {exc!r}"
+                    )
+                    if commit_state.get("early"):
+                        land_tail_outcome({"session_postcommit_snapshot": failure})
+                    else:
+                        queue.put(("commit_failed", failure))
+
+                def land_tail_outcome(outcome: dict[str, Any]) -> None:
+                    """Record what the commit did after the terminal frame:
+                    on the session, for the request that waits for this
+                    tail, and in this request's own metrics row."""
+
                     commit_state["tail_outcome"] = outcome
                     try:
                         # Queued before the tail ends, so a request that
@@ -42186,19 +42224,13 @@ def create_app(state: ServerState) -> FastAPI:
                             ("error", HTTPException(status_code=409, detail=str(exc)))
                         )
                     except BaseException as exc:
-                        if (
-                            session is not None
-                            and commit_event.is_set()
-                            and state.args.session_postcommit_mode == "async"
-                        ):
-                            _safe_stdout_print(
-                                f"[mtplx] async session postcommit failed: {exc!r}"
-                            )
-                        if commit_state.get("early"):
-                            commit_state["tail_outcome"] = {
-                                "error": f"{type(exc).__name__}: {exc}"
-                            }
-                        queue.put(_stream_error_queue_item(exc))
+                        # The stream asks for the commit only once it holds
+                        # the finished answer, so from then on a failure is
+                        # the commit's and never the answer's.
+                        if commit_state.get("commit"):
+                            hand_off_failed_commit(exc)
+                        else:
+                            queue.put(_stream_error_queue_item(exc))
                     else:
                         queue.put(("done", generated))
                     finally:
@@ -43728,6 +43760,10 @@ def create_app(state: ServerState) -> FastAPI:
                                     # lands the outcome in this request's
                                     # metrics row.
                                     pass
+                                elif commit_kind == "commit_failed":
+                                    generated["stats"][
+                                        "session_postcommit_snapshot"
+                                    ] = commit_item
                                 elif commit_kind == "error":
                                     yield mark_sse_sent(error_chunk(commit_item))
                                     yield mark_sse_sent("data: [DONE]\n\n")
