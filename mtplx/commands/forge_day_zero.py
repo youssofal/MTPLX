@@ -45,10 +45,33 @@ DISK_RESERVE_BYTES = 24 * 2**30
 PACK_SHARE_OF_SOURCE = 0.6
 
 OPTIMIZED_SPEED = "Optimized Speed"
+BARE_SPEED = "Bare Speed"
 OPTIMIZED_QUALITY = "Optimized Quality"
 
-#: The recipes of a hyper-connection trunk, by pack.  A plain trunk reuses the
-#: recipe recorded in one of our published packs (``--pack KIND=<pack folder>``).
+_NGRAM_TABLE = {"bits": 4, "group_size": 32}
+#: Bare Speed is flat: these modules, which the model's own convert-time rule
+#: lifts to 8 bits, stay at the pack's base (the router and the indexer
+#: projection keep their 8 bits, as in the published pack), and the head's
+#: attention is named so that it stays at the base beside group-32 experts.
+_BARE_AT_THE_BASE = (
+    "embed_tokens",
+    "lm_head",
+    "linear_attn.out_proj",
+    "shared_expert_gate",
+    "shared_expert.gate_proj",
+    "shared_expert.up_proj",
+    "shared_expert.down_proj",
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+)
+
+#: The recipes of a hyper-connection trunk, by pack, in the order the catalog
+#: offers them.  Each is the packing of the Flash-Next pack of that name (read
+#: from the published packs' own configs; the forge's lane mirrors a recipe
+#: into the draft head).  A plain trunk reuses the recipe recorded in one of
+#: our published packs (``--pack KIND=<pack folder>``).
 #:
 #: ``recommended_profile`` is what the pack is stamped to serve under.  The
 #: launcher promotes a list of known flagship ids to turbo; a pack of a model
@@ -61,16 +84,25 @@ HYPER_TRUNK_RECIPES: Mapping[str, Mapping[str, Any]] = {
         "body_bits": 4,
         "body_group_size": 32,
         "body_mode": "affine",
-        "ngram": {"bits": 4, "group_size": 32},
+        "ngram": _NGRAM_TABLE,
         "qwen4_mtp_bits": 4,
-        "qwen4_qsa_8bit": True,
+        "recommended_profile": "turbo",
+    },
+    BARE_SPEED: {
+        "body_bits": 4,
+        "body_group_size": 64,
+        "body_mode": "affine",
+        "ngram": _NGRAM_TABLE,
+        "qwen4_mtp_bits": 4,
+        "qwen4_mtp_group_size": 32,
+        "module_overrides": [{"suffix": suffix, "bits": 4, "group_size": 64} for suffix in _BARE_AT_THE_BASE],
         "recommended_profile": "turbo",
     },
     OPTIMIZED_QUALITY: {
         "body_bits": 8,
         "body_group_size": 64,
         "body_mode": "affine",
-        "ngram": {"bits": 4, "group_size": 32},
+        "ngram": _NGRAM_TABLE,
         "qwen4_mtp_bits": 8,
         "qwen4_qsa_8bit": True,
         "recommended_profile": "sustained",
@@ -78,6 +110,7 @@ HYPER_TRUNK_RECIPES: Mapping[str, Mapping[str, Any]] = {
 }
 DETAILS = {
     OPTIMIZED_SPEED: "4-bit dynamic quant. Great coding speeds and good quality.",
+    BARE_SPEED: "Flat 4-bit quantization. The smallest pack and the quickest speeds.",
     OPTIMIZED_QUALITY: "8-bit dynamic quant. Good coding speeds and the closest to the original model.",
 }
 
@@ -468,7 +501,7 @@ def _run_handoff(day: Day, step: Step, say: Callable[[str], None]) -> int:
 
 def packs_for(family: str | None, chosen: list[str] | None) -> tuple[Pack, ...]:
     """``--pack KIND=RECIPE`` (a JSON object, a JSON file, or one of our packs,
-    whose recorded recipe is reused), or the family's own two."""
+    whose recorded recipe is reused), or the family's own three."""
 
     if chosen:
         return tuple(Pack(kind.strip(), _recipe(source)) for kind, _, source in (item.partition("=") for item in chosen))

@@ -230,11 +230,62 @@ def test_a_float16_sibling_is_described_for_the_macs_it_is_for(tmp_path, monkeyp
     assert "recommendedFor: [.legacyApple]" in (day.out / "texts" / "catalog-entries.swift.txt").read_text()
 
 
-def test_a_hyper_connection_trunk_gets_its_two_packs():
+def test_a_hyper_connection_trunk_gets_its_three_packs():
     packs = day_zero.packs_for(signature.QWEN4, None)
 
-    assert [pack.kind for pack in packs] == [day_zero.OPTIMIZED_SPEED, day_zero.OPTIMIZED_QUALITY]
-    assert packs[0].recipe["ngram"] == {"bits": 4, "group_size": 32}
+    assert [pack.kind for pack in packs] == [day_zero.OPTIMIZED_SPEED, day_zero.BARE_SPEED, day_zero.OPTIMIZED_QUALITY]
+    assert all(pack.recipe["ngram"] == {"bits": 4, "group_size": 32} for pack in packs)
+    assert [pack.recipe["recommended_profile"] for pack in packs] == ["turbo", "turbo", "sustained"]
+
+
+def _packing(decision, base):
+    """A packing rule's answer as ``(bits, group)``, or None for a module kept in its float type."""
+
+    if decision is False:
+        return None
+    return base if decision is True else (int(decision["bits"]), int(decision["group_size"]))
+
+
+@pytest.mark.parametrize(
+    "kind, published",
+    [(day_zero.OPTIMIZED_SPEED, "optimized-speed"), (day_zero.BARE_SPEED, "bare-speed")],
+)
+def test_a_speed_recipe_packs_every_module_as_the_published_flash_next_pack_of_that_name(kind, published):
+    """Both Flash-Next speed packs were converted outside the forge and record
+    no recipe. Their packing is written down module by module where the
+    synthetic real-geometry model mirrors them (from the packs' own configs
+    and sidecar headers); a new model's pack of the same name is packed the
+    same way, in the trunk and in the draft head."""
+
+    from mlx.utils import tree_flatten
+
+    from mtplx.commands import forge_qwen4_exp as lane
+    from mtplx.engine.tools import synth_flash_next as synth
+    from mtplx.models.qwen4_exp import Model, ModelArgs, Qwen4ExpMTP
+
+    recipe = dict(day_zero.HYPER_TRUNK_RECIPES[kind])
+    sizes = lane.recipe_params(recipe)
+    base = (sizes["body_bits"], sizes["body_group"])
+    assert base == (4, synth.base_group_size(published))
+
+    model = Model(ModelArgs.from_dict(synth.pack_config(synth.text_config(), {})))  # release sizes; nothing is evaluated
+    ours, theirs = lane.body_rule(model, recipe), synth.trunk_rule(published, model)
+    modules = list(model.named_modules())
+    assert len(modules) > 1000
+    for path, module in modules:
+        assert _packing(ours(path, module), base) == _packing(theirs(path, module), base), path
+
+    head_keys = [key for key, _ in tree_flatten(Qwen4ExpMTP(model.language_model.args).parameters()) if key.endswith(".weight")]
+    assert any("switch_mlp." in key for key in head_keys)
+    for key in head_keys:
+        packed = lane.mtp_module_rule(
+            key,
+            mtp_bits=sizes["mtp_bits"],
+            mtp_group=sizes["mtp_group"],
+            qsa_8bit=bool(recipe.get("qwen4_qsa_8bit")),
+            overrides=lane.head_overrides(recipe),
+        )
+        assert packed == synth.draft_head_rule(published, key), key
 
 
 def test_a_plain_trunk_reuses_the_recipe_recorded_in_a_published_pack(tmp_path):

@@ -160,7 +160,9 @@ def recipe_params(recipe: dict[str, Any]) -> dict[str, int]:
     return {
         "body_bits": body_bits, "body_group": body_group,
         "ngram_bits": ngram_bits, "ngram_group": ngram_group,
-        "mtp_bits": mtp_bits, "mtp_group": body_group,
+        # The head follows the trunk's group unless pinned (Bare Speed's head
+        # keeps group-32 experts beside a group-64 trunk).
+        "mtp_bits": mtp_bits, "mtp_group": int(recipe.get("qwen4_mtp_group_size") or body_group),
     }
 
 
@@ -306,6 +308,29 @@ def write_ngram_sidecar(
 
 
 # --------------------------------------------------------------------------- body
+def body_rule(model: Any, recipe: dict[str, Any]) -> Callable[[str, Any], Any]:
+    """``(path, module) -> False | True | {bits, group_size, mode}`` for the
+    trunk: the recipe's ``module_overrides`` first, then the model's own
+    convert-time rule (Optimized Speed's); True is the recipe's base."""
+    model_predicate = getattr(model, "quant_predicate", None)
+    overrides = None
+    if recipe.get("module_overrides"):
+        from mtplx.commands.forge_mixed_convert import build_predicate
+
+        overrides = build_predicate(recipe)
+
+    def predicate(path: str, module: Any):
+        if not hasattr(module, "to_quantized"):
+            return False
+        if overrides is not None:
+            decision = overrides(path, module)
+            if decision is not True:
+                return decision
+        return model_predicate(path, module) if model_predicate is not None else True
+
+    return predicate
+
+
 def convert_body(
     source: Path,
     destination: Path,
@@ -349,24 +374,10 @@ def convert_body(
     model.load_weights(list(weights.items()), strict=True)
     del weights
 
-    model_predicate = getattr(model, "quant_predicate", None)
-    overrides = None
-    if recipe.get("module_overrides"):
-        from mtplx.commands.forge_mixed_convert import build_predicate
-
-        overrides = build_predicate(recipe)
-
-    def predicate(path: str, module: Any):
-        if not hasattr(module, "to_quantized"):
-            return False
-        if overrides is not None:
-            decision = overrides(path, module)
-            if decision is not True:
-                return decision
-        return model_predicate(path, module) if model_predicate is not None else True
-
     progress("convert", 0.35, "quantize_body", False)
-    model, config = quantize_model(model, config, body_group, body_bits, mode="affine", quant_predicate=predicate)
+    model, config = quantize_model(
+        model, config, body_group, body_bits, mode="affine", quant_predicate=body_rule(model, recipe)
+    )
     params = tree_flatten(model.parameters())
     model.update(tree_map(lambda _: mx.array([]), model.parameters()))
     del model
@@ -426,8 +437,32 @@ def convert_body(
 MTP_DENSE_MLP_SUFFIXES = ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
 
 
-def mtp_module_rule(name: str, *, mtp_bits: int, mtp_group: int, qsa_8bit: bool = False):
+def head_overrides(recipe: dict[str, Any]) -> tuple[tuple[str, tuple[int, int] | None], ...]:
+    """The recipe's ``module_overrides`` that reach the draft head, as
+    ``(suffix, (bits, group) or None for bf16)``.  An override that names
+    trunk layers is the trunk's alone; the head mirrors every other one, so a
+    recipe that packs a module differently packs it so in both places."""
+    out = []
+    for entry in recipe.get("module_overrides") or []:
+        if not isinstance(entry, dict) or entry.get("layers") is not None:
+            continue
+        packed = None if entry.get("quantize") is False else (int(entry.get("bits") or 8), int(entry.get("group_size") or 64))
+        out.append((str(entry.get("suffix") or ""), packed))
+    return tuple(out)
+
+
+def mtp_module_rule(
+    name: str,
+    *,
+    mtp_bits: int,
+    mtp_group: int,
+    qsa_8bit: bool = False,
+    overrides: tuple[tuple[str, tuple[int, int] | None], ...] = (),
+):
     """``(bits, group)`` for a stripped (``mtp.``-less) weight key, or None for bf16."""
+    for suffix, packed in overrides:
+        if suffix and name.endswith(suffix + ".weight"):
+            return packed
     if "switch_mlp." in name or any(name.endswith(s + ".weight") for s in MTP_DENSE_MLP_SUFFIXES):
         return (mtp_bits, mtp_group) if mtp_bits else None
     if any(name.endswith(s + ".weight") for s in MTP_EIGHT_BIT_SUFFIXES):
@@ -462,6 +497,7 @@ def write_mtp_sidecar(
     mtp_bits: int,
     mtp_group: int,
     qsa_8bit: bool = False,
+    overrides: tuple[tuple[str, tuple[int, int] | None], ...] = (),
 ) -> dict[str, Any]:
     import mlx.core as mx
 
@@ -489,7 +525,7 @@ def write_mtp_sidecar(
     packed: dict[str, Any] = {}
     modules: dict[str, str] = {}
     for key, value in tensors.items():
-        rule = mtp_module_rule(key, mtp_bits=mtp_bits, mtp_group=mtp_group, qsa_8bit=qsa_8bit)
+        rule = mtp_module_rule(key, mtp_bits=mtp_bits, mtp_group=mtp_group, qsa_8bit=qsa_8bit, overrides=overrides)
         if rule is None or value.ndim < 2:
             packed["mtp." + key] = value.astype(mx.bfloat16) if value.dtype == mx.float32 else value
             modules[key] = "bf16"
@@ -546,7 +582,12 @@ def run_lane(
     )
     progress("convert", 0.97, "extract_mtp", False)
     report["mtp"] = write_mtp_sidecar(
-        source, destination, mtp_bits=params["mtp_bits"], mtp_group=params["mtp_group"], qsa_8bit=qsa_8bit
+        source,
+        destination,
+        mtp_bits=params["mtp_bits"],
+        mtp_group=params["mtp_group"],
+        qsa_8bit=qsa_8bit,
+        overrides=head_overrides(recipe),
     )
     config_path = destination / "config.json"
     config = _load_json(config_path)
