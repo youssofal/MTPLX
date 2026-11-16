@@ -1481,6 +1481,10 @@ class SessionBank:
                 file=sys.stderr,
                 flush=True,
             )
+        # The reader of records a donor still holds on disk. Only a put that
+        # supplies no records can inherit one. A put whose own records are all
+        # shed to fit its budget stores none and reads none back (#696).
+        inherited_loader = None
         if not normalized_boundaries:
             # Same-key replacement must not lose interior boundaries: the idle
             # postcommit re-put of a prompt-boundary entry (which restores
