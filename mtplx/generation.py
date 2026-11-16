@@ -11195,11 +11195,16 @@ def generate_mtpk(
     # fall onto the compiled route hard-fails its sampler validator (solo
     # requests 500'd on the composite daemon while penalty cohorts already took
     # the batch scheduler's dense host fallback).
+    # An image request roped at its grid positions (mtplx.dense_mrope) stays
+    # off the A3B route: its fixed caches carry no rotary delta, so its rows
+    # after the prompt would rotate at the plain index. It takes the generic
+    # route, whose caches the admission below hands the delta.
     exact_a3b_target_prefix_factory = (
         rt.a3b_compiled_target_prefix_factory
         if target_prefix_verify and constraint is None
         and not _ccopy_takes_over_lane
         and not _penalty_bearing_request
+        and _dense_mrope_request is None
         else None
     )
     exact_a3b_target_prefix = exact_a3b_target_prefix_factory is not None
