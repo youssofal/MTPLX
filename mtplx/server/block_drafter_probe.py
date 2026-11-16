@@ -77,16 +77,18 @@ def register_block_drafter_probe(app: FastAPI, state: Any) -> None:
 
     def block_drafter(body: dict[str, Any]) -> dict[str, Any]:
         from ..block_draft.chain import Sampler
-        from ..block_draft.probe import measure
+        from ..block_draft.probe import measure, product_cache_layout
 
         drafters = [drafter(str(name)) for name in body["drafters"]]
         tokenizer = state.runtime.tokenizer
         stop_ids = frozenset(int(t) for t in (getattr(tokenizer, "eos_token_ids", None) or [tokenizer.eos_token_id]))
+        ids = prompt(body)
+        make_cache, finish_prefill = product_cache_layout(state.runtime, len(ids))
         return measure(
             text_model(),
-            state.runtime.make_cache,
+            make_cache,
             drafters,
-            prompt(body),
+            ids,
             sampler=Sampler(
                 temperature=float(body.get("temperature", 1.0)),
                 top_p=float(body.get("top_p", 0.95)),
@@ -97,6 +99,7 @@ def register_block_drafter_probe(app: FastAPI, state: Any) -> None:
             stop_ids=stop_ids,
             context_positions=int(body["context_positions"]) if body.get("context_positions") else None,
             deadline_s=_deadline(body),
+            finish_prefill=finish_prefill,
         )
 
     def verify_widths(body: dict[str, Any]) -> dict[str, Any]:

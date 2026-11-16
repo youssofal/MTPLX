@@ -69,6 +69,27 @@ class Phases:
         return self._deadline is not None and time.perf_counter() > self._deadline
 
 
+def product_cache_layout(runtime: Any, prompt_tokens: int) -> tuple[Callable[[], list[Any]], Callable[[list[Any]], Any]]:
+    """The cache the product reads a prompt of this length into, and the step that lays it out for decoding.
+
+    The product reads a prompt into a contiguous cache with the paged attention
+    routes off, then installs its decode layout (``generation._prefill``); both
+    depend on the prompt's length, which a request publishes before its read.
+    A read into the decode layout itself is far slower at long context (an 88K
+    read through it outran a 14-minute window cell on the 27B).
+    """
+
+    import os
+
+    from .. import generation
+
+    os.environ["MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS"] = str(int(prompt_tokens))
+    return (
+        lambda: generation._make_target_prefill_cache(runtime),
+        lambda cache: generation._maybe_repage_target_prefill_cache(runtime, cache),
+    )
+
+
 class TargetSession:
     """One conversation on the target: read a prompt, then verify and commit blocks.
 
@@ -76,13 +97,21 @@ class TargetSession:
     it, so each takes the same kernels and routes it would there. This class
     serves the hybrid trunks the MTP patch wraps (the Qwen 3.5 to 3.8 dense
     models and the 35B-A3B); ``WidenedTargetSession`` serves Flash-Next.
+    ``finish_prefill`` runs on the cache once the prompt is read: the
+    product's switch to its decode layout (``product_cache_layout``).
     """
 
-    def __init__(self, text_model: Any, make_cache: Callable[[], list[Any]]):
+    def __init__(
+        self,
+        text_model: Any,
+        make_cache: Callable[[], list[Any]],
+        finish_prefill: Callable[[list[Any]], Any] | None = None,
+    ):
         self.model = text_model
         self.cache = make_cache()
         self.length = 0
         self._pending: tuple[Any, int] | None = None
+        self._finish_prefill = finish_prefill
 
     def _rows(self, tap: mx.array) -> mx.array:
         """One layer's output as a drafter reads it, ``[1, rows, hidden]``."""
@@ -125,6 +154,8 @@ class TargetSession:
                 fresh.append(tails[layer][-1])
             mx.eval([entry.state for entry in self.cache], fresh, logits if last else [])
             mx.clear_cache()
+        if self._finish_prefill is not None:
+            self._finish_prefill(self.cache)
         self.length = total
         return logits[0, -1], {layer: mx.concatenate(rows, axis=0) for layer, rows in tails.items() if rows}
 
@@ -197,11 +228,15 @@ class WidenedTargetSession(TargetSession):
         )
 
 
-def session_for(text_model: Any, make_cache: Callable[[], list[Any]]) -> TargetSession:
+def session_for(
+    text_model: Any,
+    make_cache: Callable[[], list[Any]],
+    finish_prefill: Callable[[list[Any]], Any] | None = None,
+) -> TargetSession:
     """A session of the kind this target's trunk needs."""
 
     widened = int(getattr(getattr(text_model, "args", None), "hc_count", 1) or 1) > 1
-    return (WidenedTargetSession if widened else TargetSession)(text_model, make_cache)
+    return (WidenedTargetSession if widened else TargetSession)(text_model, make_cache, finish_prefill)
 
 
 @dataclass
@@ -326,11 +361,14 @@ def measure(
     stop_ids: frozenset[int],
     context_positions: int | None = None,
     deadline_s: float | None = None,
+    finish_prefill: Callable[[list[Any]], Any] | None = None,
 ) -> dict[str, Any]:
     """Tokens per round for each drafter on ``prompt_ids``, all from one read of the prompt.
 
     With ``deadline_s``, what is left of it after the read is shared evenly
     between the drafters; a drafter that runs out is marked truncated.
+    ``make_cache`` and ``finish_prefill`` are the product's layout on a real
+    runtime (``product_cache_layout``).
     """
 
     clock = Phases("block drafter probe", deadline_s)
@@ -346,7 +384,7 @@ def measure(
     windows = [d.spec.context_window for d in drafters]
     tap_tail = len(prompt_ids) if any(w is None for w in windows) else max(windows)
 
-    session = session_for(text_model, make_cache)
+    session = session_for(text_model, make_cache, finish_prefill)
     last_logits, prompt_taps = session.prefill(prompt_ids, tap_layers, tap_tail)
     clock.done("prefill", f"{len(prompt_ids)} tokens")
     start = session.checkpoint()
@@ -404,14 +442,15 @@ def time_verify_widths(
     route every timed call took, so a declined width is never read as compiled.
     Each width's first, untimed call (where a compile or a cache promotion
     lands) is reported on its own. With ``deadline_s``, timing stops once it
-    has passed, after the round in progress, and the report says so.
+    has passed, after the round in progress, and the report says so. The
+    prompt is read, and the verifies run, in the product's own cache layouts.
     """
 
     from ..graphbank import CompiledVerifyBank
 
     clock = Phases("verify width probe", deadline_s)
     text_model = getattr(runtime.model, "language_model", runtime.model)
-    session = TargetSession(text_model, runtime.make_cache)
+    session = TargetSession(text_model, *product_cache_layout(runtime, len(prompt_ids)))
     session.prefill(prompt_ids, (), tail=0)
     clock.done("prefill", f"{len(prompt_ids)} tokens")
     start = session.checkpoint()

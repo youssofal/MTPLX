@@ -388,6 +388,41 @@ def test_verify_widths_are_timed_on_the_eager_and_the_compiled_route(tmp_path):
     assert compiled_only["rounds_done"] == {"compiled": 1} and not compiled_only["truncated_at_deadline"]
 
 
+def test_the_probe_reads_its_prompt_in_the_product_layout_then_switches_to_the_decode_one(tmp_path, monkeypatch):
+    import os
+
+    import mtplx.generation as generation
+    from mtplx.block_draft.probe import product_cache_layout
+
+    model, make_cache = _tiny_target(tmp_path)
+    calls = []
+    monkeypatch.setattr(generation, "_make_target_prefill_cache", lambda rt: calls.append(("make", rt)) or make_cache())
+    monkeypatch.setattr(generation, "_maybe_repage_target_prefill_cache", lambda rt, cache: calls.append(("repage", rt)))
+    runtime = object()
+    monkeypatch.delenv("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", raising=False)
+    factory, finish = product_cache_layout(runtime, 10)
+    assert os.environ["MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS"] == "10"  # what a request publishes
+
+    session = TargetSession(model, factory, finish)
+    assert calls == [("make", runtime)]
+    session.prefill([3, 9, 4, 22, 17, 8, 30, 31, 2, 64], (), tail=0)
+    assert calls == [("make", runtime), ("repage", runtime)]  # once, after the whole prompt
+
+
+def test_a_verify_width_probe_reads_and_times_in_the_contiguous_then_repaged_layout(tmp_path, monkeypatch):
+    from mtplx.attention_split import configure_split_full_attention
+    from mtplx.mtp_patch import MTPContract
+    from mtplx.runtime import MTPLXRuntime
+
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL_LAYOUT", "contiguous_then_repage")
+    model = synth.model_with_draft_head(tmp_path, tie=False)
+    configure_split_full_attention(model)
+    runtime = MTPLXRuntime(model=model, tokenizer=None, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
+    report = time_verify_widths(runtime, [3, 9, 4, 22, 17, 8, 30, 31], widths=[1, 4], rounds=1)
+    assert set(report["eager"]) == set(report["compiled"]) == {"1", "4"}
+    assert report["rounds_done"] == {"eager": 1, "compiled": 1}
+
+
 def test_a_verify_width_probe_past_its_deadline_returns_what_it_has(tmp_path):
     from mtplx.attention_split import configure_split_full_attention
     from mtplx.mtp_patch import MTPContract
