@@ -114,6 +114,24 @@ def test_the_day_runs_to_the_first_handoff_and_resumes_from_its_receipts(tmp_pat
     assert "done     build/optimized-speed" in text and "earlier" in text
 
 
+def test_a_half_float_pack_of_a_hyper_connection_trunk_stops_instead_of_being_mislabelled(tmp_path, monkeypatch):
+    """The family's lane writes the checkpoint's own float type whatever the
+    recipe says, so the pack would be bfloat16 under an FP16 name."""
+
+    from mtplx.commands import forge_qwen4_exp
+
+    monkeypatch.setattr(forge_qwen4_exp, "run_lane", lambda *args, **kwargs: pytest.fail("built a mislabelled pack"))
+    sibling = day_zero.Pack("Optimized Speed FP16", {**SPEED.recipe, "body_dtype": "fp16"})
+    day = _day(tmp_path, _source(tmp_path), packs=(sibling,))
+
+    code, text = _run(day)
+
+    assert sibling.half_floats and sibling.detail.endswith("For M1 and M2 Macs.")
+    assert code == 1 and "STOP     build/optimized-speed-fp16" in text
+    assert "no half-float option yet" in text
+    assert not (day.out / "packs").exists()
+
+
 def test_a_disk_that_cannot_hold_the_packs_and_the_reserve_stops_the_day_before_any_build(tmp_path, monkeypatch):
     """A source already on disk skipped the disk check: its packs were then
     written into the space a serving Mac needs for its session cache."""

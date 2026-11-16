@@ -284,6 +284,14 @@ def _require_disk(day: Day, *, source_bytes: int, to_fetch: int) -> None:
 
 def _build(day: Day, pack: Pack) -> dict[str, Any]:
     census = day.result("census")
+    if census["family"] == signature.QWEN4 and pack.half_floats:
+        # forge_qwen4_exp.convert_body casts to the checkpoint's own float
+        # type and reads no body_dtype: the pack would be bfloat16 under a
+        # name and a picker line that promise M1 and M2 owners half floats.
+        raise Stop(
+            f"{pack.kind}: the hyper-connection lane has no half-float option yet, so this pack would be "
+            "bfloat16 under an FP16 name. Build the sibling for M1 and M2 once the lane can write one"
+        )
     if not census["draft_head"].get("present"):
         return _build_without_head(day, pack, family=census["family"])
     log = day.out / "logs" / f"build-{pack.slug}.log"
