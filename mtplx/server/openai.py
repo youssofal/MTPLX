@@ -20234,7 +20234,38 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         "nax": nax,
         "demotions": demotions,
         "prefill_lanes": _health_prefill_lanes_payload(),
+        "launch_cuts": _health_launch_cuts_payload(),
     }
+
+
+def _health_launch_cuts_payload() -> dict[str, Any]:
+    """Every launch cut this process was asked for or has counted: whether it
+    proved itself on this GPU (True, False, or None before its first eligible
+    call), why not when it did not, how many graphs were built with it, and
+    how many calls it could have served and handed to the stock path, by
+    reason. A cut whose proof fails prints one line and the stock path serves;
+    until this block that line was the only place it showed, and a decline
+    showed nowhere. Every read is defensive."""
+
+    cuts: dict[str, Any] = {}
+    try:
+        from mtplx.kernels import launch_cuts as _cuts
+
+        for name, entry in _cuts.report().items():
+            if not (
+                entry.get("requested")
+                or entry.get("engaged")
+                or entry.get("declined")
+                or entry.get("proven") is not None
+            ):
+                continue
+            cuts[name] = {
+                key: entry.get(key)
+                for key in ("requested", "default", "proven", "off_reason", "engaged", "declined")
+            }
+    except Exception:
+        return {}
+    return cuts
 
 
 def _health_prefill_lanes_payload() -> dict[str, Any]:

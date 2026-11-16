@@ -7,10 +7,13 @@ staged key tile; the tile kernel reads them for every 32-key tile.  Same MMA
 operands per score in the same order, so every float32 score must be equal,
 at every shape, edge tiles included.  The
 first-use proof (``mtplx.kernels.qsa_prefill_probe``) decides per process, a
-failed proof keeps the tile kernel and is counted.  It is asked for with
-``MTPLX_QSA_PREFILL_SCORE_KERNEL=reuse`` until a real-pack window has timed it;
-unset or ``tile``, the tile kernel serves and nothing is proven.  Synthetic
-inputs, no model; the numeric half needs the tensor-unit route.
+failed proof keeps the tile kernel and is counted.  It serves by default on
+the GPU class a real-pack window timed it on (the Max, 16 November 2026,
+Flash-Next Optimized Speed: a cold 130K prompt 1.8% sooner with the same
+answer); another class keeps the tile kernel until it has a row, unless
+``MTPLX_QSA_PREFILL_SCORE_KERNEL=reuse`` names it.  ``=tile`` keeps the tile
+kernel anywhere and proves nothing.  Synthetic inputs, no model; the numeric
+half needs the tensor-unit route.
 """
 
 from __future__ import annotations
@@ -131,12 +134,103 @@ def test_a_dispatch_failure_is_a_failed_proof(monkeypatch):
     assert demotions.counts()["qsa_prefill_score_reuse_check_failed"] == 1
 
 
-@pytest.mark.parametrize("value", [None, "", "tile", "TILE", "1", "on"])
-def test_unless_asked_for_the_tile_kernel_serves_and_nothing_is_proven(monkeypatch, value):
-    if value is None:
-        monkeypatch.delenv(backend._SCORE_KERNEL_ENV, raising=False)
-    else:
-        monkeypatch.setenv(backend._SCORE_KERNEL_ENV, value)
+_DISPATCHES = [
+    ("qsa_indexer_prefill_scores_mpp", "_prefill_mpp_score_kernel"),
+    ("qsa_indexer_prefill_scores_mpp_reuse", "_prefill_mpp_score_reuse_kernel"),
+]
+
+
+@pytest.mark.parametrize("dispatch,factory", _DISPATCHES)
+def test_a_dispatch_called_for_a_signature_it_does_not_serve_raises(monkeypatch, dispatch, factory):
+    """Which signatures reach a score kernel is the caller's routing. A
+    dispatch that is called for another one raises and builds no kernel: it
+    never returns nothing, and never another producer's scores."""
+
+    built = []
+    monkeypatch.setattr(backend, factory, lambda *args: built.append(args))
+    # Three heads where the kernels serve four (never evaluated).
+    q = mx.zeros((1, 16, 3, 128), dtype=mx.bfloat16)
+    pooled = mx.zeros((1, 32, 128), dtype=mx.bfloat16)
+    assert backend.qsa_indexer_prefill_scores_mpp_supported(q, pooled) is False
+    with pytest.raises(ValueError, match="unsupported signature"):
+        getattr(backend, dispatch)(q, pooled)
+    assert built == []
+
+
+@pytest.mark.parametrize("dispatch,factory", _DISPATCHES)
+def test_a_kernel_that_fails_to_build_or_launch_propagates(monkeypatch, dispatch, factory):
+    q = mx.zeros((1, 16, 4, 128), dtype=mx.bfloat16)
+    pooled = mx.zeros((1, 32, 128), dtype=mx.bfloat16)
+    monkeypatch.setattr(backend, "qsa_indexer_prefill_scores_mpp_supported", lambda q, pooled: True)
+
+    def launch_fails(**kwargs):
+        raise RuntimeError("the launch failed")
+
+    monkeypatch.setattr(backend, factory, lambda *args: launch_fails)
+    with pytest.raises(RuntimeError, match="the launch failed"):
+        getattr(backend, dispatch)(q, pooled)
+
+    def build_fails(*args):
+        raise RuntimeError("the kernel did not compile")
+
+    monkeypatch.setattr(backend, factory, build_fails)
+    with pytest.raises(RuntimeError, match="the kernel did not compile"):
+        getattr(backend, dispatch)(q, pooled)
+
+
+@pytest.mark.parametrize("proven,served", [(True, "reuse"), (False, "tile"), (None, "tile")])
+def test_the_producer_lets_its_kernels_failure_through(monkeypatch, proven, served):
+    """The producer picks a kernel and calls it. When that kernel fails the
+    caller sees the failure: a proven reuse kernel that fails is not quietly
+    answered by the tile kernel, whose scores no receipt would then name."""
+
+    called = []
+
+    def failing(name):
+        def dispatch(q, pooled, **kwargs):
+            called.append(name)
+            raise RuntimeError(f"the {name} kernel failed")
+
+        return dispatch
+
+    monkeypatch.setattr(backend, "qsa_indexer_prefill_scores_mpp", failing("tile"))
+    monkeypatch.setattr(backend, "qsa_indexer_prefill_scores_mpp_reuse", failing("reuse"))
+    backend._SCORE_REUSE_STATE["passed"] = proven
+    with pytest.raises(RuntimeError, match=f"the {served} kernel failed"):
+        backend._mpp_scores(None, None)
+    assert called == [served]
+
+
+@pytest.mark.parametrize("factory,arguments", [
+    ("_prefill_mpp_score_kernel", ()),
+    ("_prefill_mpp_score_reuse_kernel", (8, 16)),
+])
+def test_the_score_kernels_are_built_to_read_their_inputs_own_strides(monkeypatch, factory, arguments):
+    """Both kernels walk ``q`` and ``pooled`` by the strides they are handed.
+    Built otherwise, MLX would copy a view into a dense buffer before every
+    launch, outside the graph's accounting."""
+
+    asked = []
+
+    def metal_kernel(**kwargs):
+        asked.append(kwargs)
+        return "kernel"
+
+    monkeypatch.setattr(backend.mx.fast, "metal_kernel", metal_kernel)
+    build = getattr(backend, factory)
+    build.cache_clear()
+    try:
+        assert build(*arguments) == "kernel"
+    finally:
+        build.cache_clear()
+    assert len(asked) == 1
+    assert asked[0]["ensure_row_contiguous"] is False
+    assert asked[0]["input_names"] == ["q", "pooled"] and asked[0]["output_names"] == ["scores"]
+
+
+@pytest.mark.parametrize("value", ["tile", " TILE ", "0", "off", "false", "no"])
+def test_named_off_the_tile_kernel_serves_and_nothing_is_proven(monkeypatch, value):
+    monkeypatch.setenv(backend._SCORE_KERNEL_ENV, value)
     assert backend.score_reuse_requested() is False
     assert qsa_prefill_probe.qsa_prefill_score_reuse_proof() is False
     assert backend.score_reuse_proven() is None
@@ -144,7 +238,7 @@ def test_unless_asked_for_the_tile_kernel_serves_and_nothing_is_proven(monkeypat
     seen = []
     monkeypatch.setattr(backend, "qsa_indexer_prefill_scores_mpp", lambda q, p: seen.append("tile") or "tile")
     monkeypatch.setattr(backend, "qsa_indexer_prefill_scores_mpp_reuse", lambda q, p, **kw: seen.append("reuse"))
-    backend._SCORE_REUSE_STATE["passed"] = True  # even a proven kernel waits to be asked for
+    backend._SCORE_REUSE_STATE["passed"] = True  # even a proven kernel stays out when the tile kernel is named
     assert backend._mpp_scores(None, None) == "tile"
     assert seen == ["tile"]
     assert backend._SCORE_REUSE_STATS["reuse_calls"] == 0
@@ -152,9 +246,37 @@ def test_unless_asked_for_the_tile_kernel_serves_and_nothing_is_proven(monkeypat
 
 
 @pytest.mark.parametrize("value", ["reuse", " Reuse "])
-def test_asked_for_it_is_requested(monkeypatch, value):
+def test_named_it_is_requested_on_any_gpu(monkeypatch, value):
+    monkeypatch.setattr(backend, "_score_reuse_timed_here", lambda: False)
     monkeypatch.setenv(backend._SCORE_KERNEL_ENV, value)
     assert backend.score_reuse_requested() is True
+
+
+@pytest.mark.parametrize("value", [None, "", "tiel"])
+def test_unnamed_it_serves_where_a_real_pack_row_timed_it(monkeypatch, value):
+    """The default is the reuse kernel on the GPU class it was timed on (the
+    Max, 16 November 2026) and the tile kernel on any other until that class
+    has a row.  A value that names neither kernel is the default."""
+
+    if value is None:
+        monkeypatch.delenv(backend._SCORE_KERNEL_ENV, raising=False)
+    else:
+        monkeypatch.setenv(backend._SCORE_KERNEL_ENV, value)
+    monkeypatch.setattr(backend, "_score_reuse_timed_here", lambda: True)
+    assert backend.score_reuse_requested() is True
+    monkeypatch.setattr(backend, "_score_reuse_timed_here", lambda: False)
+    assert backend.score_reuse_requested() is False
+
+
+def test_the_timed_class_is_read_from_the_gpus_architecture(monkeypatch):
+    cases = (("applegpu_g17s", True), ("applegpu_g17d", False), ("applegpu_g17g", False), ("", False))
+    try:
+        for architecture, timed in cases:
+            monkeypatch.setattr(backend, "_gpu_architecture", lambda found=architecture: found)
+            backend._score_reuse_timed_here.cache_clear()
+            assert backend._score_reuse_timed_here() is timed, architecture
+    finally:
+        backend._score_reuse_timed_here.cache_clear()
 
 
 def test_before_any_proof_the_tile_kernel_serves_and_is_counted(monkeypatch):

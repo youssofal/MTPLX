@@ -407,6 +407,49 @@ def test_health_degradation_block_is_additive_with_defensive_defaults():
     assert nax["available"] in (True, False, "unknown")
 
 
+def test_health_degradation_counts_the_launch_cuts(monkeypatch):
+    """A cut that served, one whose proof failed and one that handed calls to
+    the stock path are each told apart in /health; a cut nobody asked for and
+    nothing counted stays out of it."""
+
+    from mtplx.kernels import launch_cuts
+
+    cuts = {
+        "test_cut_serving": ("A", "serves"),
+        "test_cut_failed": ("A", "its proof failed here"),
+        "test_cut_declining": ("A", "hands some calls back"),
+        "test_cut_unasked": ("A", "nobody named it"),
+    }
+    monkeypatch.setattr(launch_cuts, "CUTS", cuts)
+    monkeypatch.setattr(
+        launch_cuts, "_VERDICT", {"test_cut_serving": "", "test_cut_failed": "bits differ at row 3"}
+    )
+    monkeypatch.setattr(launch_cuts, "_ENGAGED", {"test_cut_serving": 7, "test_cut_declining": 2})
+    monkeypatch.setattr(launch_cuts, "_DECLINED", {"test_cut_declining": {"layout": 5}})
+    monkeypatch.setenv(
+        launch_cuts.ENV, "a,+test_cut_serving,+test_cut_failed,+test_cut_declining"
+    )
+
+    block = openai._health_degradation_payload(SimpleNamespace())["launch_cuts"]
+
+    assert block["test_cut_serving"] == {
+        "requested": True, "default": False, "proven": True, "off_reason": None,
+        "engaged": 7, "declined": {},
+    }
+    assert block["test_cut_failed"]["proven"] is False
+    assert block["test_cut_failed"]["off_reason"] == "bits differ at row 3"
+    assert block["test_cut_failed"]["engaged"] == 0
+    assert block["test_cut_declining"]["proven"] is None
+    assert block["test_cut_declining"]["declined"] == {"layout": 5}
+    assert "test_cut_unasked" not in block
+
+    def boom():
+        raise RuntimeError("report failed")
+
+    monkeypatch.setattr(launch_cuts, "report", boom)
+    assert openai._health_degradation_payload(SimpleNamespace())["launch_cuts"] == {}
+
+
 def test_health_degradation_never_crashes_when_probes_blow_up(monkeypatch):
     import mtplx.graphbank as graphbank
     import mtplx.nax_verify as nax_verify
