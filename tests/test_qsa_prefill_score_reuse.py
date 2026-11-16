@@ -134,6 +134,100 @@ def test_a_dispatch_failure_is_a_failed_proof(monkeypatch):
     assert demotions.counts()["qsa_prefill_score_reuse_check_failed"] == 1
 
 
+_DISPATCHES = [
+    ("qsa_indexer_prefill_scores_mpp", "_prefill_mpp_score_kernel"),
+    ("qsa_indexer_prefill_scores_mpp_reuse", "_prefill_mpp_score_reuse_kernel"),
+]
+
+
+@pytest.mark.parametrize("dispatch,factory", _DISPATCHES)
+def test_a_dispatch_called_for_a_signature_it_does_not_serve_raises(monkeypatch, dispatch, factory):
+    """Which signatures reach a score kernel is the caller's routing. A
+    dispatch that is called for another one raises and builds no kernel: it
+    never returns nothing, and never another producer's scores."""
+
+    built = []
+    monkeypatch.setattr(backend, factory, lambda *args: built.append(args))
+    # Three heads where the kernels serve four (never evaluated).
+    q = mx.zeros((1, 16, 3, 128), dtype=mx.bfloat16)
+    pooled = mx.zeros((1, 32, 128), dtype=mx.bfloat16)
+    assert backend.qsa_indexer_prefill_scores_mpp_supported(q, pooled) is False
+    with pytest.raises(ValueError, match="unsupported signature"):
+        getattr(backend, dispatch)(q, pooled)
+    assert built == []
+
+
+@pytest.mark.parametrize("dispatch,factory", _DISPATCHES)
+def test_a_kernel_that_fails_to_build_or_launch_propagates(monkeypatch, dispatch, factory):
+    q = mx.zeros((1, 16, 4, 128), dtype=mx.bfloat16)
+    pooled = mx.zeros((1, 32, 128), dtype=mx.bfloat16)
+    monkeypatch.setattr(backend, "qsa_indexer_prefill_scores_mpp_supported", lambda q, pooled: True)
+
+    def launch_fails(**kwargs):
+        raise RuntimeError("the launch failed")
+
+    monkeypatch.setattr(backend, factory, lambda *args: launch_fails)
+    with pytest.raises(RuntimeError, match="the launch failed"):
+        getattr(backend, dispatch)(q, pooled)
+
+    def build_fails(*args):
+        raise RuntimeError("the kernel did not compile")
+
+    monkeypatch.setattr(backend, factory, build_fails)
+    with pytest.raises(RuntimeError, match="the kernel did not compile"):
+        getattr(backend, dispatch)(q, pooled)
+
+
+@pytest.mark.parametrize("proven,served", [(True, "reuse"), (False, "tile"), (None, "tile")])
+def test_the_producer_lets_its_kernels_failure_through(monkeypatch, proven, served):
+    """The producer picks a kernel and calls it. When that kernel fails the
+    caller sees the failure: a proven reuse kernel that fails is not quietly
+    answered by the tile kernel, whose scores no receipt would then name."""
+
+    called = []
+
+    def failing(name):
+        def dispatch(q, pooled, **kwargs):
+            called.append(name)
+            raise RuntimeError(f"the {name} kernel failed")
+
+        return dispatch
+
+    monkeypatch.setattr(backend, "qsa_indexer_prefill_scores_mpp", failing("tile"))
+    monkeypatch.setattr(backend, "qsa_indexer_prefill_scores_mpp_reuse", failing("reuse"))
+    backend._SCORE_REUSE_STATE["passed"] = proven
+    with pytest.raises(RuntimeError, match=f"the {served} kernel failed"):
+        backend._mpp_scores(None, None)
+    assert called == [served]
+
+
+@pytest.mark.parametrize("factory,arguments", [
+    ("_prefill_mpp_score_kernel", ()),
+    ("_prefill_mpp_score_reuse_kernel", (8, 16)),
+])
+def test_the_score_kernels_are_built_to_read_their_inputs_own_strides(monkeypatch, factory, arguments):
+    """Both kernels walk ``q`` and ``pooled`` by the strides they are handed.
+    Built otherwise, MLX would copy a view into a dense buffer before every
+    launch, outside the graph's accounting."""
+
+    asked = []
+
+    def metal_kernel(**kwargs):
+        asked.append(kwargs)
+        return "kernel"
+
+    monkeypatch.setattr(backend.mx.fast, "metal_kernel", metal_kernel)
+    build = getattr(backend, factory)
+    build.cache_clear()
+    try:
+        assert build(*arguments) == "kernel"
+    finally:
+        build.cache_clear()
+    assert len(asked) == 1
+    assert asked[0]["ensure_row_contiguous"] is False
+    assert asked[0]["input_names"] == ["q", "pooled"] and asked[0]["output_names"] == ["scores"]
+
+
 @pytest.mark.parametrize("value", ["tile", " TILE ", "0", "off", "false", "no"])
 def test_named_off_the_tile_kernel_serves_and_nothing_is_proven(monkeypatch, value):
     monkeypatch.setenv(backend._SCORE_KERNEL_ENV, value)

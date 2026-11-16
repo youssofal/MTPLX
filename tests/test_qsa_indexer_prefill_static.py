@@ -341,29 +341,9 @@ def test_compiled_graph_key_matches_mlx_shape_dtype_layout_contract():
     assert "actual C++ strides" in source
 
 
-def test_supported_mpp_dispatch_is_fail_closed_and_stride_explicit():
-    source = BACKEND.read_text()
-    factory = ast.get_source_segment(source, _function("_prefill_mpp_score_kernel"))
-    dispatch = ast.get_source_segment(
-        source, _function("qsa_indexer_prefill_scores_mpp")
-    )
-    assert factory is not None and dispatch is not None
-    assert "ensure_row_contiguous=False" in factory
-    assert "try:" not in factory
-    assert "except" not in factory
-    assert "try:" not in dispatch
-    assert "except" not in dispatch
-    assert "return None" not in dispatch
-    assert "raise ValueError" in dispatch
-    # The reuse score kernel keeps the same contract.
-    reuse_factory = ast.get_source_segment(source, _function("_prefill_mpp_score_reuse_kernel"))
-    reuse_dispatch = ast.get_source_segment(source, _function("qsa_indexer_prefill_scores_mpp_reuse"))
-    assert reuse_factory is not None and reuse_dispatch is not None
-    assert "ensure_row_contiguous=False" in reuse_factory
-    for segment in (reuse_factory, reuse_dispatch):
-        assert "try:" not in segment and "except" not in segment
-    assert "return None" not in reuse_dispatch
-    assert "raise ValueError" in reuse_dispatch
+# That both MPP score dispatches raise for a signature they do not serve, let a
+# failing kernel through, and are built to read their inputs' own strides is
+# asserted by calling them: tests/test_qsa_prefill_score_reuse.py.
 
 
 def test_mpp_runtime_parity_gate_is_prepared_but_not_imported_here():
@@ -396,9 +376,6 @@ def test_two_stage_chunk_loop_feeds_scores_to_dedicated_topk():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     }
     assert {"qsa_indexer_prefill_scores_mpp", "qsa_indexer_prefill_scores_mpp_reuse"} <= producer_calls
-    producer_source = ast.get_source_segment(BACKEND.read_text(), producer)
-    assert producer_source is not None
-    assert "try:" not in producer_source and "except" not in producer_source
     assert "qsa_indexer_prefill_topk_metal" in calls
     assert any(isinstance(node, ast.For) for node in ast.walk(function))
 
