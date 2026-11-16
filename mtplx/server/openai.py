@@ -27964,12 +27964,6 @@ def _policy_fingerprint(
         f"online_hidden={json.dumps(online_hidden, sort_keys=True, separators=(',', ':'))}",
     ]
     normalized_cache_scope = str(cache_scope or "").strip()
-    # A lossy dial position is part of a conversation's identity: history
-    # read at one precision is never continued at another. Empty at Quality,
-    # so every conversation banked before the dial keeps its identity.
-    dial_identity = getattr(getattr(getattr(state, "precision", None), "precision", None), "identity", "")
-    if dial_identity:
-        parts.append(f"precision={dial_identity}")
     if _model_family_for_state(state) == "qwen4_exp":
         from mtplx.models.qwen4_exp import vision_qsa_enabled
 
