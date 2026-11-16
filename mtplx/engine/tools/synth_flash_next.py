@@ -1070,6 +1070,8 @@ def main(argv: list[str] | None = None) -> int:
     census.refuse_if_held()
     import mlx.core as mx
 
+    from mtplx.engine import sites
+
     rt, report = load_runtime(layers=args.layers, vocab=args.vocab, recipe=args.recipe, shape=_shape(args.shape))
     out = generate(rt, max_tokens=args.max_tokens, prompt_tokens=args.prompt_tokens)
     stats = out.stats
@@ -1082,6 +1084,8 @@ def main(argv: list[str] | None = None) -> int:
         "lane_plan": report.get("lane_plan"),
         "compiled_verify": {k: bank.get(k) for k in ("calls", "compiled_calls", "fallback_calls", "traces")},
         "fixed_m4": bank.get("fixed_m4"),
+        # What /health says of the engine: how many calls each site replayed, and why the others were not.
+        "engine": sites.process_report(),
     }, indent=1, default=str))
     return 0
 
