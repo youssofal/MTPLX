@@ -1,4 +1,4 @@
-"""A checkpoint as its publisher would upload it, for any hyper-connection shape.
+"""A checkpoint as its publisher would upload it, for any candidate shape.
 
 The census and the forge read upstream repositories: shards under the
 publisher's tensor names and layouts (experts packed gate-with-up, the
@@ -48,19 +48,23 @@ def tensors(config: Mapping[str, Any], *, seed: int = 0, draft_head: bool = True
 
     import mlx.core as mx
 
+    mx.random.seed(seed)
+    out = _hyper_trunk(config, draft_head) if signature.is_qwen4(config) else _plain_trunk(config, draft_head)
+    if vision:
+        out.update(tower_tensors(config))
+    return out
+
+
+def _hyper_trunk(config: Mapping[str, Any], draft_head: bool) -> dict[str, Any]:
     from mtplx.models.qwen4_exp import Model, ModelArgs, Qwen4ExpMTP
 
-    if not signature.is_qwen4(config):
-        raise ValueError("a synthetic source is written for hyper-connection trunks only")
-    mx.random.seed(seed)
     built = json.loads(json.dumps(dict(config)))
     if built["text_config"].get("ple_layer_ids"):
         built["text_config"]["ngram_sidecar"] = True  # the table is shards here, never a parameter
     model = Model(ModelArgs.from_dict(built))
     args = model.language_model.args
 
-    out = _upstream(_parameters(model), prefix_from="language_model.model.", prefix_to="model.language_model.")
-    out["lm_head.weight"] = out.pop("language_model.lm_head.weight")
+    out = _published(model)
     for layer in sorted(index - 1 for index in args.ple_layer_ids):
         table = model.layers[layer].ple.ple_embedding.ngram_embedding
         rows = int(table.rows)
@@ -69,14 +73,41 @@ def tensors(config: Mapping[str, Any], *, seed: int = 0, draft_head: bool = True
     if draft_head:
         head = _upstream(_parameters(Qwen4ExpMTP(args)), prefix_from="", prefix_to="")
         out.update({"mtp." + name: value for name, value in head.items()})
-    if vision and isinstance(config.get("vision_config"), Mapping):
-        from mtplx.vision.qwen3_vl_tower import Qwen3VLVisionConfig, Qwen3VLVisionTower
+    return out
 
-        tower = Qwen3VLVisionTower(Qwen3VLVisionConfig.from_dict(dict(config["vision_config"])))
-        for name, value in _parameters(tower).items():
-            if name == "patch_embed.proj.weight":
-                value = value.transpose(0, 4, 1, 2, 3)  # channels first, as a publisher stores it
-            out["model.visual." + name] = value
+
+def _plain_trunk(config: Mapping[str, Any], draft_head: bool) -> dict[str, Any]:
+    """The dense precedent's trunk: written without its draft head only,
+    which is the case the release day's fallback has to be rehearsed on."""
+
+    import mlx_lm.models.qwen3_5 as plain
+
+    if signature.family(config) != signature.QWEN3_5 or draft_head:
+        raise ValueError("a synthetic source is a hyper-connection trunk, or a plain dense trunk without its draft head")
+    return _published(plain.Model(plain.ModelArgs.from_dict(dict(config))))
+
+
+def _published(model: Any) -> dict[str, Any]:
+    """A text model's parameters where a publisher puts them."""
+
+    out = _upstream(_parameters(model), prefix_from="language_model.model.", prefix_to="model.language_model.")
+    out["lm_head.weight"] = out.pop("language_model.lm_head.weight")
+    return out
+
+
+def tower_tensors(config: Mapping[str, Any]) -> dict[str, Any]:
+    """The vision tower ``config`` declares, under a publisher's names; none without one."""
+
+    if not isinstance(config.get("vision_config"), Mapping):
+        return {}
+    from mtplx.vision.qwen3_vl_tower import Qwen3VLVisionConfig, Qwen3VLVisionTower
+
+    out = {}
+    tower = Qwen3VLVisionTower(Qwen3VLVisionConfig.from_dict(dict(config["vision_config"])))
+    for name, value in _parameters(tower).items():
+        if name == "patch_embed.proj.weight":
+            value = value.transpose(0, 4, 1, 2, 3)  # channels first, as a publisher stores it
+        out["model.visual." + name] = value
     return out
 
 
@@ -231,7 +262,7 @@ def _write_small_files(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
-    parser.add_argument("shape", choices=sorted(shape.name for shape in candidate_shapes.SHAPES if shape.geometry().streams > 1))
+    parser.add_argument("shape", choices=sorted(candidate_shapes.BY_NAME))
     parser.add_argument("--out", required=True, help="folder to write the checkpoint into")
     parser.add_argument("--release-size", action="store_true", help="release geometry, as headers only (no data)")
     parser.add_argument("--no-draft-head", action="store_true", help="a size that ships without MTP heads")
@@ -239,16 +270,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
     shape = candidate_shapes.BY_NAME[args.shape]
-    if args.release_size:
-        folder = describe(args.out, shape.config(), draft_head=not args.no_draft_head)
-    else:
-        folder = write(
-            args.out,
-            shape.config(tiny=True),
-            seed=args.seed,
-            draft_head=not args.no_draft_head,
-            tokenizer_from=args.tokenizer_from,
-        )
+    try:
+        if args.release_size:
+            folder = describe(args.out, shape.config(), draft_head=not args.no_draft_head)
+        else:
+            folder = write(
+                args.out,
+                shape.config(tiny=True),
+                seed=args.seed,
+                draft_head=not args.no_draft_head,
+                tokenizer_from=args.tokenizer_from,
+            )
+    except ValueError as refusal:
+        parser.error(str(refusal))
     print(folder)
     return 0
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -108,35 +107,38 @@ def test_a_size_without_mtp_heads_becomes_a_pack_that_decodes_plainly(tmp_path):
     Qwen3VLVisionTower.from_model_dir(str(pack))
 
 
-@pytest.mark.skipif(not (TOKENIZER / "tokenizer.json").is_file(), reason="the converter loads a tokenizer: set TINY_FLASH_NEXT_PACKS")
-def test_a_plain_trunk_under_a_new_name_is_converted_and_packed_under_the_familys_own(tmp_path):
-    """The dense precedent published under a ``model_type`` nobody has seen:
-    the forge's driver names its module from the config's contents, and the
-    pack that comes out is a ``qwen3_5`` pack, which mlx-lm's own loader and
-    every name check in the product already serve."""
+needs_a_tokenizer = pytest.mark.skipif(
+    not (TOKENIZER / "tokenizer.json").is_file(), reason="the converter loads a tokenizer: set TINY_FLASH_NEXT_PACKS"
+)
+PLAIN_SPEED = day_zero.Pack(day_zero.OPTIMIZED_SPEED, {"body_bits": 4, "body_group_size": 32, "body_mode": "affine"})
 
-    import mlx_lm.models.qwen3_5 as plain
-    from mlx.utils import tree_flatten
+
+def _plain_source(folder, *, tower: bool):
+    """The dense precedent under a ``model_type`` nobody has seen, without its draft head."""
+
+    config = candidate_shapes.DENSE_PLAIN.config(tiny=True)
+    if not tower:
+        del config["vision_config"]
+    return synth_source.write(folder, config, seed=3, draft_head=False, shards=1, tokenizer_from=TOKENIZER), config
+
+
+@needs_a_tokenizer
+def test_a_plain_trunk_under_a_new_name_is_converted_and_packed_under_the_familys_own(tmp_path):
+    """The forge's driver names the trunk's module from the config's contents,
+    and the pack that comes out is a ``qwen3_5`` pack, which mlx-lm's own
+    loader and every name check in the product already serve."""
 
     from mtplx.commands import forge_mixed_convert
 
-    config = candidate_shapes.DENSE_PLAIN.config(tiny=True)
-    del config["vision_config"]  # the text converter is under test; the forge grafts the tower afterwards
-    source, pack = tmp_path / "source", tmp_path / "pack"
-    source.mkdir()
-    mx.random.seed(3)
-    weights = dict(tree_flatten(plain.Model(plain.ModelArgs.from_dict(config)).parameters()))
-    mx.save_safetensors(str(source / "model.safetensors"), weights)
-    (source / "config.json").write_text(json.dumps(config))
-    for name in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "chat_template.jinja"):
-        shutil.copy2(TOKENIZER / name, source / name)
+    source, config = _plain_source(tmp_path / "Qwen4-27B", tower=False)  # the text converter alone is under test
+    pack = tmp_path / "pack"
     alias = f"mlx_lm.models.{config['model_type']}"
 
     assert forge._renamed_plain_trunk(source) == signature.QWEN3_5
     sys.modules.pop(alias, None)
     try:
-        recipe = {"body_bits": 4, "body_group_size": 32, "body_mode": "affine"}
-        assert forge_mixed_convert.main(["--source", str(source), "--destination", str(pack), "--recipe-json", json.dumps(recipe)]) == 0
+        arguments = ["--source", str(source), "--destination", str(pack), "--recipe-json", json.dumps(PLAIN_SPEED.recipe)]
+        assert forge_mixed_convert.main(arguments) == 0
     finally:
         sys.modules.pop(alias, None)
 
@@ -148,3 +150,25 @@ def test_a_plain_trunk_under_a_new_name_is_converted_and_packed_under_the_family
     logits = model(mx.array([[1, 2, 3]]))
     mx.eval(logits)
     assert logits.shape == (1, 3, 128)
+
+
+@needs_a_tokenizer
+def test_a_plain_trunk_without_mtp_heads_becomes_a_pack_that_decodes_plainly(tmp_path):
+    """The same fallback for the dense precedent: the text converter in its
+    own process, then the tower, and Law 1 holds on what comes out."""
+
+    source, _config = _plain_source(tmp_path / "Qwen4-27B", tower=True)
+    census = forge_census.take(source)
+    assert census.stops == [] and census.draft_head["present"] is False
+
+    built = day_zero._build_without_head(_day(tmp_path, source), PLAIN_SPEED, family=signature.QWEN3_5)
+
+    pack = Path(built["path"])
+    assert (built["draft_head"], built["mtp_depth_max"]) == (False, None)
+    assert json.loads((pack / "config.json").read_text())["model_type"] == "qwen3_5"
+    assert day_zero._vision(_day(tmp_path, source, pack), PLAIN_SPEED)["tower"] is True
+    model, _config = load_model(pack)
+    logits = model(mx.array([[1, 2, 3]]))
+    mx.eval(logits)
+    assert logits.shape == (1, 3, 128)
+    Qwen3VLVisionTower.from_model_dir(str(pack))

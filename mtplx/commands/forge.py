@@ -1468,7 +1468,10 @@ def _convert_with_mlx_lm(
     recipe: dict[str, Any],
     source_format: str,
     run: Path,
+    env: dict[str, str] | None = None,
 ) -> None:
+    """``env`` is the converter process's environment (this process's when None)."""
+
     destination.parent.mkdir(parents=True, exist_ok=True)
     _write_progress(run, "convert", progress=0.05, label="to_mlx", finished=False)
     renamed = _renamed_plain_trunk(source)
@@ -1506,6 +1509,7 @@ def _convert_with_mlx_lm(
             stdout=stdout,
             stderr=stderr,
             text=True,
+            env=env,
         )
         tick = 0
         while proc.poll() is None:

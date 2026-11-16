@@ -580,7 +580,7 @@ def _check_sampler(census: Census, generation_config: Mapping[str, Any] | None) 
     }
     if same:
         return
-    if _SAMPLER_UNDECIDED.search(census.source.lower()) and not _PREVIEW_NAME.search(census.source.lower()):
+    if _sampler_is_undecided(census):
         census.stops.append(
             f"generation_config.json samples at {declared}; MTPLX would apply {law}. "
             "A new generation's sampler is the founder's call before any pack is stamped"
@@ -590,6 +590,14 @@ def _check_sampler(census: Census, generation_config: Mapping[str, Any] | None) 
             f"generation_config.json samples at {declared}; MTPLX applies {law}, "
             "the law already decided for this generation"
         )
+
+
+def _sampler_is_undecided(census: Census) -> bool:
+    """Nobody has decided this generation's sampler: its ``model_type`` is one
+    this build has never seen, or its name is Qwen 4's and not the preview's."""
+
+    name = census.source.lower()
+    return not census.named or bool(_SAMPLER_UNDECIDED.search(name) and not _PREVIEW_NAME.search(name))
 
 
 def _chat_template(source: Source) -> str | None:

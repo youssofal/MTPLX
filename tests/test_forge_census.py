@@ -221,6 +221,29 @@ def test_a_new_generation_with_another_sampler_than_we_would_apply_stops(tmp_pat
     assert any("samples at" in stop and "the founder's call" in stop for stop in census.stops)
 
 
+def test_a_model_type_nobody_has_seen_is_a_new_generation_whatever_its_folder_is_called(tmp_path):
+    """A download folder carries no model's name; the config still says the
+    checkpoint is new, and a new generation is never stamped with a guess."""
+
+    source = _checkpoint(tmp_path, candidate_shapes.DENSE_NGRAM, name="download")
+    _edit_json(source, "generation_config.json", lambda sampler: sampler.update(temperature=0.7))
+
+    assert "the founder's call" in _stops(source)
+
+
+def test_a_plain_trunk_without_its_draft_head_is_read_like_any_other(tmp_path):
+    """The dense precedent under a new name, as a size that ships without MTP
+    heads: nothing stops, and the missing head is said."""
+
+    source = _checkpoint(tmp_path, candidate_shapes.DENSE_PLAIN, name="Qwen4-27B", draft_head=False)
+
+    census = forge_census.take(source)
+
+    assert census.stops == []
+    assert (census.family, census.candidate, census.draft_head["present"]) == ("qwen3_5", "dense-plain", False)
+    assert census.sampler["law"] == {"temperature": 1.0, "top_p": 0.95, "top_k": 20}  # the newest dense law, by its name
+
+
 def test_a_generation_whose_sampler_is_decided_keeps_it_and_says_so(tmp_path):
     """Upstream's generation config and the law we decided for a generation
     have differed before; that is a line in the report, not a reason to stop."""

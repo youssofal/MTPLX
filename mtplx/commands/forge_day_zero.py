@@ -257,21 +257,35 @@ def _build_without_head(day: Day, pack: Pack, *, family: str) -> dict[str, Any]:
     """A size that ships without MTP heads: the trunk and the tower, decoded
     one token at a time.  No depth is stamped, because nothing drafts."""
 
-    if family != signature.QWEN4:
-        raise Stop(
-            "this size has no MTP head and a plain trunk: build it with the text-model converter and "
-            "graft the tower (the runbook's fallback section has the two commands)"
-        )
     from mtplx.commands import forge
-    from mtplx.commands.forge_qwen4_exp import run_lane
 
     destination = day.out / "packs" / day.pack_name(pack)
     if destination.exists():
         raise Stop(f"{destination} exists: move it away or remove its receipt's pack first")
-    report = run_lane(day.local_source, destination, recipe=dict(pack.recipe))
+    recipe = dict(pack.recipe)
+    if family == signature.QWEN4:
+        from mtplx.commands.forge_qwen4_exp import run_lane
+
+        recipe = run_lane(day.local_source, destination, recipe=recipe)["recipe"]
+    else:
+        # A plain trunk is a text model to its converter; a publisher's
+        # checkpoint is in its float type, which is what the converter is told.
+        run = day.out / "forge" / f"{pack.slug}-without-head"
+        run.mkdir(parents=True, exist_ok=True)
+        try:
+            forge._convert_with_mlx_lm(
+                day.local_source,
+                destination,
+                recipe=recipe,
+                source_format=forge.SOURCE_BF16_NATIVE,
+                run=run,
+                env=_this_code(),
+            )
+        except forge.ForgeError as error:
+            raise Stop(f"{error}\n(the converter's own output is in {run})") from error
     forge._ensure_vision_tower(day.local_source, destination)
     forge._validate_vision_payload(day.local_source, destination)
-    return {"path": str(destination), "draft_head": False, "mtp_depth_max": None, "lane": report["recipe"]}
+    return {"path": str(destination), "draft_head": False, "mtp_depth_max": None, "lane": recipe}
 
 
 def _vision(day: Day, pack: Pack) -> dict[str, Any]:
