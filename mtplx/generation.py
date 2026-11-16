@@ -42,6 +42,7 @@ from .checkpoint_anchors import (
     retain_checkpoints,
     system_segment_end,
 )
+from . import draft_replay
 from .demotions import mark as _demotion_mark, note as _note_demotion, since as _demotions_since
 from .deepseek_v4_adaptive_width import (
     validate_installed_deepseek_v4_adaptive_width_policy,
@@ -11209,6 +11210,7 @@ def generate_mtpk(
     )
     exact_a3b_target_prefix = exact_a3b_target_prefix_factory is not None
     draft_sampler = _effective_draft_sampler(sampler, draft_sampler)
+    draft_replay.begin(prompt_ids, sampler=sampler, draft_sampler=draft_sampler, depth=speculative_depth)
     _loop_guard_config = loop_guard_config_from_env(
         bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
     )
@@ -17594,6 +17596,7 @@ def generate_mtpk(
         events=events,
     )
     _attach_runtime_diagnostics(stats, rt, counter_start)
+    draft_replay.finish(rt, prompt_ids, tokens, events)
     return GenerationOutput(
         tokens=tokens,
         text=_decode(rt.tokenizer, _strip_terminal_stop(tokens, stop_token_ids)),
