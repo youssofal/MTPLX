@@ -66,8 +66,8 @@ def test_a_clients_cap_ends_the_thinking_at_the_cap(turns, endpoint):
     # The cap, then the few tokens that close the thought.
     assert CAP <= guard["think_tokens"] < 150
     if endpoint == "capped":
-        # What the reader was sent agrees. (A /v1/messages row does not carry
-        # the reader's thinking count or its first visible time.)
+        # What the reader was sent agrees. (The /v1/messages turn is not
+        # streamed, and only a stream's row carries the reader's count.)
         assert CAP <= row["reasoning_tokens"] < 150
     # A request that names no cap is left to think (the first turn of this file).
     free = turns["thinking"]["row"]
