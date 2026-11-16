@@ -164,6 +164,14 @@ def test_matching_a_uniform_pack_never_spends_more_and_predicts_no_worse(tmp_pat
     more = json.loads(roomier.read_text())["predicted"]
     assert more["predicted_kl"] <= built["predicted"]["predicted_kl"]
     assert more["read_gib_per_token"] <= 1.2 * uniform["read_gib_per_token"] + 1e-9
+    # A larger pack as well: never a worse prediction than either, never past either larger budget.
+    larger = tmp_path / "larger.json"
+    assert recipe_cli.main([str(source), "--match-uniform", "6", "--size-scale", "1.2", "--read-scale", "1.2",
+                            "--rounding", "plain", "--name", "t", "--out", str(larger)]) == 0
+    most = json.loads(larger.read_text())["predicted"]
+    assert most["predicted_kl"] <= more["predicted_kl"]
+    assert most["size_gib"] <= 1.2 * uniform["size_gib"] + 1e-9
+    assert most["read_gib_per_token"] <= 1.2 * uniform["read_gib_per_token"] + 1e-9
 
 
 def test_a_matched_pack_can_keep_a_shipped_packs_exceptions(tmp_path, capsys):

@@ -192,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--except", dest="exceptions", action="append", default=[], metavar="GROUP=BITS",
                         help="with --match-uniform: this group at these bits in the matched pack (a shipped pack's "
                              "8-bit routers, for example)")
+    parser.add_argument("--size-scale", type=float, default=1.0,
+                        help="with --match-uniform: the size budget times this (1.03 allows a pack 3%% larger)")
     parser.add_argument("--read-scale", type=float, default=1.0,
                         help="with --match-uniform: the read budget times this (1.03 allows 3%% more bytes per token)")
     parser.add_argument("--widths", default="4,6,8")
@@ -214,7 +216,8 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error(f"--except {spec!r}: no measured group named {group!r}")
             matched[group] = int(bits)
         like = summary(choices, matched)
-        size_budget, read_budget = like["size_gib"] * GIB, like["read_gib_per_token"] * GIB * args.read_scale
+        size_budget = like["size_gib"] * GIB * args.size_scale
+        read_budget = like["read_gib_per_token"] * GIB * args.read_scale
     elif args.size_gb is not None and args.read_gb is not None:
         size_budget, read_budget = args.size_gb * GIB, args.read_gb * GIB
     else:
