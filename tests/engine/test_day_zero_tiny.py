@@ -37,6 +37,8 @@ pytestmark = pytest.mark.skipif(
 SHAPES = [shape for shape in candidate_shapes.SHAPES if shape.geometry().streams > 1]
 #: A folder with tokenizer files, for the one test that runs mlx-lm's converter.
 TOKENIZER = Path(os.environ.get("TINY_FLASH_NEXT_PACKS") or "/nonexistent") / "tiny-flash-next-long"
+
+
 def _release_day_pack(kind: str) -> day_zero.Pack:
     return day_zero.Pack(kind, day_zero.HYPER_TRUNK_RECIPES[kind])
 
