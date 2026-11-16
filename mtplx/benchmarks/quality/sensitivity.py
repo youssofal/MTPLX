@@ -196,6 +196,7 @@ def measure(
     top_k: int = 64,
     rounding: str = "clip",
     witness: tuple[str, ...] = (),
+    extra: tuple[tuple[str, int], ...] = (),
 ) -> None:
     import mlx.core as mx
     from mlx_lm.utils import load_model
@@ -205,15 +206,21 @@ def measure(
     text = config.get("text_config", config)
     groups = default_groups(int(text["num_hidden_layers"]), int(text.get("num_experts") or 0),
                             int(text.get("num_experts_per_tok") or 0), band)
-    unknown = set(witness) - {group.name for group in groups}
+    unknown = (set(witness) | {name for name, _ in extra}) - {group.name for group in groups}
     if unknown:
-        raise ValueError(f"witness groups {sorted(unknown)} are not among {[g.name for g in groups]}")
+        raise ValueError(f"groups {sorted(unknown)} are not among {[g.name for g in groups]}")
     # Every group at ``rounding``; the witness groups also at the other
-    # rounding, so the table shows what the choice of rounding is worth.
+    # rounding, so the table shows what the choice of rounding is worth; the
+    # extra widths measure a few groups where the recipe would otherwise lean
+    # on the rounding law alone (8 bits, for example).
     other = next(r for r in ROUNDINGS if r != rounding)
     plan = [(group, b, rounding) for group in groups for b in bits]
     plan += [(group, b, rounding) for group in groups if group.routed for b in expert_bits]
     plan += [(group, b, other) for group in groups if group.name in witness for b in bits]
+    for name, b in extra:
+        step = next((group, b, rounding) for group in groups if group.name == name)
+        if step not in plan:
+            plan.append(step)
 
     info = mx.device_info()
     mx.set_wired_limit(int(info["max_recommended_working_set_size"]))
@@ -360,6 +367,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chunk", type=int, default=1024, help="tokens per forward")
     parser.add_argument("--rounding", choices=ROUNDINGS, default="clip", help="the rounding every row is measured with")
     parser.add_argument("--witness", default="", help="';'-separated groups also measured with the other rounding")
+    parser.add_argument("--extra", default="",
+                        help="';'-separated GROUP=BITS: a further width for one group (checks the rounding law)")
     parser.add_argument("--reference-scores", required=True, help="the corpus's reference scores (.jsonl.gz)")
     parser.add_argument("--tokenizer", required=True, help="folder of the tokenizer the served packs use")
     parser.add_argument("--top-k", type=int, default=64, help="top-K kept per position in the reference scores")
@@ -402,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
             top_k=args.top_k,
             rounding=args.rounding,
             witness=tuple(name.strip() for name in args.witness.split(";") if name.strip()),
+            extra=tuple((spec.rpartition("=")[0].strip(), int(spec.rpartition("=")[2]))
+                        for spec in args.extra.split(";") if spec.strip()),
         )
     return 0
 
