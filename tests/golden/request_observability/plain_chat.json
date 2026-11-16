@@ -203,6 +203,7 @@
  "prefill_chunks": 0,
  "prefill_compute_tok_s": "<float>",
  "prefill_dense_fallback_calls": 0,
+ "prefill_forwards": {},
  "prefill_large_q_split_sdpa_fallback_calls": 0,
  "prefill_partitioned_paged_calls": 0,
  "prefill_route": "",
