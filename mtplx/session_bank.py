@@ -576,13 +576,15 @@ def _a_prefill_ended_at(entry: Any, length: int) -> bool:
     """Whether a prompt of the stored conversation was ``length`` tokens long.
 
     The entry does not record its prompts' lengths, but a prefill does leave
-    its mark: recurrent checkpoints are taken only while a prompt is read,
-    and the last one of every read is one token before the prompt's end (the
-    last token's own forward gives the logits). So a checkpoint at
-    ``length - 1`` (or at ``length``, a lease's own end) says a prompt ended
-    here, and the state there was computed from prompt tokens alone. An entry
-    without checkpoints in memory (a model with no recurrent state, or one
-    whose checkpoints are still on SSD) cannot say, and is taken not to.
+    its mark: recurrent checkpoints are taken while a prompt is read, and the
+    last one of every read is one token before the prompt's end (the last
+    token's own forward gives the logits). So a checkpoint at ``length - 1``
+    says a prompt ended here. The one checkpoint not taken inside a read is
+    where a read took over the stored conversation (a lease's own end, the
+    end of an earlier finished turn): a conversation's boundary too, and the
+    state every continuation of it restores. An entry without checkpoints in
+    memory (a model with no recurrent state, or one whose checkpoints are
+    still on SSD) cannot say, and is taken not to.
     """
 
     return any(
