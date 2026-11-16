@@ -4284,6 +4284,11 @@ class PromptState:
     # SessionBank.put so sub-prefix restores can land on a recurrent-true
     # boundary instead of reusing recurrent state from the stored end.
     gdn_boundaries: list = field(default_factory=list)
+    # One more of them, kept apart: the checkpoint taken where a one-copy
+    # lease was restored at its end (LeaseReturn.anchor). Only the prompt's
+    # own lease keeps it (one_copy.prompt_lease_fields); None on every other
+    # restore.
+    lease_point: tuple | None = None
     # Telemetry only: elapsed/split timings when the store-on-prefill
     # snapshot ran for this prompt state ({} when it did not run). This
     # store executes outside the prompt_eval_time_s window, so without a
@@ -5264,6 +5269,7 @@ def _restore_near_prefix_prompt_state(
     draft_head_identity: str | None,
     policy_fingerprint: str | None,
     min_restore_tokens: int = 0,
+    floor_on_ssd: bool = False,
     allow_block_prefix: bool | None = None,
     abort_check: Callable[[], bool] | None = None,
     chunk_callback: Callable[[dict[str, Any]], None] | None = None,
@@ -5276,7 +5282,12 @@ def _restore_near_prefix_prompt_state(
     session_id: str | None = None,
     reread: Callable[[int, str], dict[str, Any]] | None = None,
 ) -> PromptState | None:
-    """match_ids: the prompt as the bank knows it, when that differs from the
+    """min_restore_tokens: the floor a candidate must beat, what the exact
+    lane would restore. floor_on_ssd: that floor is a spilled entry's length,
+    not a resident one's; a candidate in RAM then only has to reach it (see
+    the loop).
+
+    match_ids: the prompt as the bank knows it, when that differs from the
     model ids: an image prompt's content-keyed view (vision_bank_key_ids).
 
     checkpoint_image_spans: an image prompt's image spans; the suffix prefill
@@ -5370,13 +5381,23 @@ def _restore_near_prefix_prompt_state(
                 matched,
                 reforwards_last_token=not bool(getattr(entry, "has_recurrent", False)),
             )
+        cache_source = str(getattr(entry, "cache_source", "ram") or "ram")
+        ssd_cache_hit = bool(getattr(entry, "ssd_cache_hit", False)) or cache_source == "ssd"
+        # A candidate in RAM only has to reach a floor that stands for a
+        # spilled entry: it restores as much, reads nothing back and makes no
+        # second copy of the conversation. After a cancelled answer the next
+        # turn read 118K tokens from SSD for a point the cancelled prompt's
+        # own lease held (12 November).
+        floor = int(min_restore_tokens)
+        if floor_on_ssd and not ssd_cache_hit:
+            floor -= 1
 
         def _near_debug(reason: str) -> None:
             if os.environ.get("MTPLX_DEBUG_PREFIX_DIVERGENCE"):
                 print(
                     f"[mtplx] near-prefix reject: entry_len="
                     f"{int(getattr(entry, 'prefix_len', 0) or 0)} "
-                    f"matched={matched} min_restore={int(min_restore_tokens)} "
+                    f"matched={matched} min_restore={floor} "
                     f"reason={reason}",
                     file=sys.stderr,
                     flush=True,
@@ -5389,7 +5410,7 @@ def _restore_near_prefix_prompt_state(
                 first_reject = reason
             _near_debug(reason)
 
-        if matched <= int(min_restore_tokens):
+        if matched <= floor:
             _near_reject("matched_below_min_restore")
             continue
         if matched < 2 or matched >= int(getattr(entry, "prefix_len", 0) or 0):
@@ -5431,7 +5452,7 @@ def _restore_near_prefix_prompt_state(
                 boundary_probe = probe(matched)
                 if boundary_probe is not None:
                     achievable = int(boundary_probe[0])
-            if achievable <= int(min_restore_tokens):
+            if achievable <= floor:
                 _near_reject(f"boundary_not_better:{achievable}")
                 continue
 
@@ -5577,8 +5598,6 @@ def _restore_near_prefix_prompt_state(
                 # advance the recurrent state twice. Fail closed to the next
                 # candidate (or cold).
                 continue
-            cache_source = str(getattr(entry, "cache_source", "ram") or "ram")
-            ssd_cache_hit = bool(getattr(entry, "ssd_cache_hit", False)) or cache_source == "ssd"
             ssd_restore_s = float(getattr(entry, "ssd_restore_s", 0.0) or 0.0)
             ssd_cached_tokens = restore_point if ssd_cache_hit else 0
             total_cache_restore_time_s = (
@@ -7033,6 +7052,8 @@ def restore_or_prefill_prompt_state(
                     prompt_len=len(prompt_ids),
                     boundaries=boundaries,
                     runtime=rt,
+                    resumed_at=int(state.cached_tokens),
+                    lease_point=state.lease_point,
                 )
                 has_mtp = state.committed_mtp_cache is not None
             else:
@@ -7184,7 +7205,8 @@ def restore_or_prefill_prompt_state(
         # only the system prompt: 2026-10-09, a 58,529-token turn restored
         # 4,019 tokens and re-read the rest (143 s) while its own 57,989
         # tokens sat on disk, and held the hydrated copy (5.4 GB) through
-        # that prefill.
+        # that prefill. A candidate in RAM that reaches the same point is
+        # served ahead of the SSD read (``floor_on_ssd``).
         near_restore_floor = exact_prefix_len
         if exact_prefix_len == 0:
             try:
@@ -7257,6 +7279,7 @@ def restore_or_prefill_prompt_state(
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
                 min_restore_tokens=near_restore_floor,
+                floor_on_ssd=exact_prefix_len == 0 and near_restore_floor > 0,
                 allow_block_prefix=allow_block_prefix,
                 abort_check=abort_check,
                 chunk_callback=prefill_callback,
@@ -7492,6 +7515,7 @@ def restore_or_prefill_prompt_state(
                     else inherited_boundaries
                 ),
                 restore_served=exact_served,
+                lease_point=lease_back.anchor if lease_back is not None else None,
             ))
 
         near_prompt_state = _restore_near_prefix_prompt_state(
@@ -9674,6 +9698,8 @@ def _commit_ar_prompt_state(
                 prompt_len=len(prompt_ids),
                 boundaries=boundaries,
                 runtime=rt,
+                resumed_at=int(prompt_state.cached_tokens),
+                lease_point=prompt_state.lease_point,
             )
         else:
             bank_fields = {
@@ -11645,6 +11671,8 @@ def generate_mtpk(
                     prompt_len=len(prompt_ids),
                     boundaries=prompt_boundaries,
                     runtime=rt,
+                    resumed_at=int(prompt_state.cached_tokens),
+                    lease_point=prompt_state.lease_point,
                 )
             else:
                 # This prompt cache is committed before decode continues and

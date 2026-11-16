@@ -1442,10 +1442,14 @@ class SessionBank:
         timing_out: dict[str, Any] | None = None,
         lease_kv_offset: int | None = None,
         lease_mtp_offset: int | None = None,
+        resumed_at: int | None = None,
     ) -> SessionBankEntry | None:
         # lease_kv_offset / lease_mtp_offset: where the entry's own tokens end
         # in a leased cache that already ran past them (return_lease); by
         # default, where the cache is now.
+        # resumed_at: where the prefill behind this entry resumed a stored
+        # conversation. A checkpoint there is kept ahead of the grid: it is
+        # where the next turn resumes when this one's message is replaced.
         # timing_out: optional request-local dict the CALLER owns (never
         # shared bank state — puts run concurrently across the foreground,
         # postcommit, and batched lanes). Keys are written progressively as
@@ -1566,6 +1570,7 @@ class SessionBank:
                     budget_bytes=self.checkpoint_budget_bytes,
                     prompt_end=len(tokens) - 1,
                     tail_backoff=default_tail_backoff(),
+                    restore_point=resumed_at or None,
                     system_end=system_segment_end(tokens),
                 ),
             )
