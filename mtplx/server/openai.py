@@ -19306,18 +19306,6 @@ def _dashboard_record_completion(
             completion_tokens=completion_tokens,
             cached_tokens=cached_tokens,
         )
-        # The session's prompt-read speed, weighted by tokens, and whether
-        # each read ran on a throttled chip (the app's Avg Prefill tile).
-        dashboard.lifetime.record_prefill_read(
-            tokens=int(envelope.get("new_prefill_tokens") or 0),
-            tok_s=envelope.get("prefill_tok_s"),
-            throttled=_thermal_pressure.is_throttling(
-                _thermal_pressure.prefill_level(
-                    envelope.get("request_received_monotonic_s"),
-                    envelope.get("ttft_s"),
-                )
-            ),
-        )
         is_new_max = False
         if isinstance(decode_tok_s, (int, float)) and decode_tok_s > 0:
             is_new_max = dashboard.rolling.append(float(decode_tok_s), session_id)
@@ -19356,6 +19344,19 @@ def _dashboard_record_completion(
                     "raw_decode_tok_s": raw_decode_tok_s,
                 }
             )
+        # Last, so nothing in it can cost the gauges above their reading: the
+        # session's prompt-read speed weighted by tokens, and whether each
+        # read ran on a throttled chip (the app's Avg Prefill tile).
+        dashboard.lifetime.record_prefill_read(
+            tokens=int(envelope.get("new_prefill_tokens") or 0),
+            tok_s=envelope.get("prefill_tok_s"),
+            throttled=_thermal_pressure.is_throttling(
+                _thermal_pressure.prefill_level(
+                    envelope.get("request_received_monotonic_s"),
+                    envelope.get("ttft_s"),
+                )
+            ),
+        )
     except Exception as exc:
         # Never let a metrics bug break a user response.
         _safe_stdout_print(f"[dashboard] record_completion suppressed error: {exc!r}")
