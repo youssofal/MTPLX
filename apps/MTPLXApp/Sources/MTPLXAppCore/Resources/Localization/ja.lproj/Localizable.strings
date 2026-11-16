@@ -1823,3 +1823,16 @@
 "opened Pi in %@" = "Pi を %@ で開きました";
 "MTPLX's Metal engine serves this model on this Mac." = "この Mac では MTPLX の Metal エンジンがこのモデルを実行します。";
 "Served by the V3 Metal engine" = "V3 Metal エンジンで実行";
+"Speed and quality" = "速度と品質";
+"What it sets" = "設定される内容";
+"Quality is the model's full output. Balanced trades a little accuracy for memory. Applies when MTPLX restarts." = "品質はモデル本来の出力です。バランスはわずかな精度と引き換えにメモリを節約します。MTPLX の再起動後に適用されます。";
+"Quality" = "品質";
+"Balanced" = "バランス";
+"Attention history" = "アテンション履歴";
+"Wide matrix operands" = "幅の広い行列のオペランド";
+"%lld-bit, exact" = "%lld ビット（そのまま）";
+"MTPLX could not read this model's positions yet. It runs at Quality, the model's full output." = "MTPLX はこのモデルの設定位置をまだ読み取れていません。モデル本来の出力である品質で動作します。";
+"This model runs at Quality only on this Mac, the model's full output: it has no smaller attention history or operands to trade yet." = "このモデルはこの Mac では品質（モデル本来の出力）でのみ動作します。より小さいアテンション履歴やオペランドはまだありません。";
+"Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "アテンション履歴を 8 ビットで保持します。コンテキストのトークンあたりのメモリが約半分になり、より長いコンテキストが収まります。回答は品質とわずかに異なる場合があります。MTPLX の再起動後に適用されます。";
+"Answers can differ slightly from Quality. Applies when MTPLX restarts." = "回答は品質とわずかに異なる場合があります。MTPLX の再起動後に適用されます。";
+"Set by Speed and quality (Model) while it is away from Quality." = "速度と品質（モデル）が品質以外のときは、そちらで設定されます。";

@@ -1823,3 +1823,16 @@
 "opened Pi in %@" = "已在 %@ 中打开 Pi";
 "MTPLX's Metal engine serves this model on this Mac." = "在这台 Mac 上，MTPLX 的 Metal 引擎运行此模型。";
 "Served by the V3 Metal engine" = "由 V3 Metal 引擎运行";
+"Speed and quality" = "速度与质量";
+"What it sets" = "它设置的内容";
+"Quality is the model's full output. Balanced trades a little accuracy for memory. Applies when MTPLX restarts." = "“质量”即模型的完整输出。“均衡”以少许精度换取内存。MTPLX 重新启动后生效。";
+"Quality" = "质量";
+"Balanced" = "均衡";
+"Attention history" = "注意力历史";
+"Wide matrix operands" = "宽矩阵操作数";
+"%lld-bit, exact" = "%lld 位，精确";
+"MTPLX could not read this model's positions yet. It runs at Quality, the model's full output." = "MTPLX 暂时无法读取此模型的档位。它以“质量”运行，即模型的完整输出。";
+"This model runs at Quality only on this Mac, the model's full output: it has no smaller attention history or operands to trade yet." = "此模型在这台 Mac 上只能以“质量”运行，即模型的完整输出：它还没有可供取舍的更小注意力历史或操作数。";
+"Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "注意力历史以 8 位保存：每个上下文 token 约占一半内存，可容纳更长的上下文。回答可能与“质量”略有不同。MTPLX 重新启动后生效。";
+"Answers can differ slightly from Quality. Applies when MTPLX restarts." = "回答可能与“质量”略有不同。MTPLX 重新启动后生效。";
+"Set by Speed and quality (Model) while it is away from Quality." = "当“速度与质量”（模型）不是“质量”时，由该设置决定。";

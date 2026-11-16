@@ -1823,3 +1823,16 @@
 "opened Pi in %@" = "Pi in %@ geöffnet";
 "MTPLX's Metal engine serves this model on this Mac." = "MTPLXs Metal-Engine führt dieses Modell auf diesem Mac aus.";
 "Served by the V3 Metal engine" = "Von der V3-Metal-Engine ausgeführt";
+"Speed and quality" = "Geschwindigkeit und Qualität";
+"What it sets" = "Was es einstellt";
+"Quality is the model's full output. Balanced trades a little accuracy for memory. Applies when MTPLX restarts." = "Qualität ist die volle Ausgabe des Modells. Ausgewogen tauscht ein wenig Genauigkeit gegen Speicher. Gilt nach einem Neustart von MTPLX.";
+"Quality" = "Qualität";
+"Balanced" = "Ausgewogen";
+"Attention history" = "Attention-Verlauf";
+"Wide matrix operands" = "Operanden breiter Matrizen";
+"%lld-bit, exact" = "%lld-Bit, exakt";
+"MTPLX could not read this model's positions yet. It runs at Quality, the model's full output." = "MTPLX konnte die Stufen dieses Modells noch nicht lesen. Es läuft mit Qualität, der vollen Ausgabe des Modells.";
+"This model runs at Quality only on this Mac, the model's full output: it has no smaller attention history or operands to trade yet." = "Dieses Modell läuft auf diesem Mac nur mit Qualität, der vollen Ausgabe des Modells: Es hat noch keinen kleineren Attention-Verlauf und keine kleineren Operanden zum Tauschen.";
+"Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Attention-Verlauf in 8 Bit: etwa halber Speicher pro Kontext-Token, also passt ein längerer Kontext. Antworten können leicht von Qualität abweichen. Gilt nach einem Neustart von MTPLX.";
+"Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Antworten können leicht von Qualität abweichen. Gilt nach einem Neustart von MTPLX.";
+"Set by Speed and quality (Model) while it is away from Quality." = "Wird von Geschwindigkeit und Qualität (Modell) gesetzt, solange dort nicht Qualität gewählt ist.";

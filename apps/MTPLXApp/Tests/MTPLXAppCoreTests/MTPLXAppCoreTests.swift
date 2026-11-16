@@ -1886,6 +1886,41 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(longer.arguments.containsInOrder(["--stream-stall-deadline-s", "900"]))
     }
 
+    /// The speed and quality dial reaches the daemon as `--precision` only
+    /// away from Quality, the daemon's own default; a saved value the app
+    /// does not know reads as Quality.
+    func testCommandBuilderPassesPrecisionOnlyAwayFromQuality() throws {
+        let fake = try makeExecutable(named: "mtplx")
+        let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
+        let quality = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(executablePath: fake.path, model: "/models/qwen"),
+            target: nil,
+            launchID: "precision-default"
+        )
+        XCTAssertFalse(quality.arguments.contains("--precision"))
+        let balanced = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(
+                executablePath: fake.path,
+                model: "/models/qwen",
+                precision: "balanced"
+            ),
+            target: nil,
+            launchID: "precision-balanced"
+        )
+        XCTAssertTrue(balanced.arguments.containsInOrder(["--precision", "balanced"]))
+
+        let decoder = JSONDecoder()
+        let missing = try decoder.decode(MTPLXAppConfiguration.self, from: Data(#"{"model":"/models/qwen"}"#.utf8))
+        XCTAssertEqual(missing.precision, "quality")
+        let unknown = try decoder.decode(MTPLXAppConfiguration.self, from: Data(#"{"precision":"fast"}"#.utf8))
+        XCTAssertEqual(unknown.precision, "quality")
+        let saved = try decoder.decode(
+            MTPLXAppConfiguration.self,
+            from: JSONEncoder().encode(MTPLXAppConfiguration(precision: "Speed"))
+        )
+        XCTAssertEqual(saved.precision, "speed")
+    }
+
     func testStreamStallDeadlineDecodesWithDefaultAndClampsNegative() throws {
         let decoder = JSONDecoder()
         let legacy = try decoder.decode(

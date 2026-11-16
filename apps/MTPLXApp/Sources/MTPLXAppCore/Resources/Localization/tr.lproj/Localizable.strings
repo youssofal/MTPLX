@@ -1823,3 +1823,16 @@
 "opened Pi in %@" = "Pi %@ içinde açıldı";
 "MTPLX's Metal engine serves this model on this Mac." = "MTPLX'in Metal motoru bu modeli bu Mac'te çalıştırır.";
 "Served by the V3 Metal engine" = "V3 Metal motoruyla çalışır";
+"Speed and quality" = "Hız ve kalite";
+"What it sets" = "Neyi ayarlar";
+"Quality is the model's full output. Balanced trades a little accuracy for memory. Applies when MTPLX restarts." = "Kalite, modelin tam çıktısıdır. Dengeli, biraz doğruluğu bellekle takas eder. MTPLX yeniden başlatıldığında uygulanır.";
+"Quality" = "Kalite";
+"Balanced" = "Dengeli";
+"Attention history" = "Dikkat geçmişi";
+"Wide matrix operands" = "Geniş matris işlenenleri";
+"%lld-bit, exact" = "%lld bit, birebir";
+"MTPLX could not read this model's positions yet. It runs at Quality, the model's full output." = "MTPLX bu modelin konumlarını henüz okuyamadı. Model, tam çıktısı olan Kalite ile çalışır.";
+"This model runs at Quality only on this Mac, the model's full output: it has no smaller attention history or operands to trade yet." = "Bu model bu Mac'te yalnızca modelin tam çıktısı olan Kalite ile çalışır: henüz takas edilecek daha küçük bir dikkat geçmişi veya işlenen yok.";
+"Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Dikkat geçmişi 8 bitte: bağlamın her belirteci için yaklaşık yarı bellek, böylece daha uzun bir bağlam sığar. Yanıtlar Kalite'den biraz farklı olabilir. MTPLX yeniden başlatıldığında uygulanır.";
+"Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Yanıtlar Kalite'den biraz farklı olabilir. MTPLX yeniden başlatıldığında uygulanır.";
+"Set by Speed and quality (Model) while it is away from Quality." = "Hız ve kalite (Model) Kalite'de olmadığı sürece oradan ayarlanır.";

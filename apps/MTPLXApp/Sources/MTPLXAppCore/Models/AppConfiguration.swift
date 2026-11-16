@@ -232,6 +232,10 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     public var ramSessionCacheMaxSize: String
     public var ramSessionCachePerSessionMaxSize: String
     public var pagedKVQuantization: String
+    /// The speed and quality dial (`mtplx serve --precision`): "quality"
+    /// (the model's full output, the default), "balanced" or "speed". What
+    /// a position does depends on the model and the Mac (`mtplx precision`).
+    public var precision: String
     public var ssdSessionCache: String
     public var ssdSessionCacheDir: String?
     public var ssdSessionCacheMaxSize: String
@@ -403,6 +407,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         ramSessionCacheMaxSize: String = "auto",
         ramSessionCachePerSessionMaxSize: String = "auto",
         pagedKVQuantization: String = "off",
+        precision: String = MTPLXPrecision.quality.rawValue,
         ssdSessionCache: String = "target-default",
         ssdSessionCacheDir: String? = nil,
         ssdSessionCacheMaxSize: String = "auto",
@@ -480,6 +485,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         self.ramSessionCacheMaxSize = ramSessionCacheMaxSize
         self.ramSessionCachePerSessionMaxSize = ramSessionCachePerSessionMaxSize
         self.pagedKVQuantization = pagedKVQuantization
+        self.precision = MTPLXPrecision.normalized(precision).rawValue
         self.ssdSessionCache = ssdSessionCache
         self.ssdSessionCacheDir = ssdSessionCacheDir
         self.ssdSessionCacheMaxSize = ssdSessionCacheMaxSize
@@ -756,6 +762,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         case ramSessionCacheMaxSize = "ram_session_cache_max_size"
         case ramSessionCachePerSessionMaxSize = "ram_session_cache_per_session_max_size"
         case pagedKVQuantization = "paged_kv_quantization"
+        case precision
         case ssdSessionCache = "ssd_session_cache"
         case ssdSessionCacheDir = "ssd_session_cache_dir"
         case ssdSessionCacheMaxSize = "ssd_session_cache_max_size"
@@ -858,6 +865,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         ramSessionCacheMaxSize = field(String.self, .ramSessionCacheMaxSize) ?? defaults.ramSessionCacheMaxSize
         ramSessionCachePerSessionMaxSize = field(String.self, .ramSessionCachePerSessionMaxSize) ?? defaults.ramSessionCachePerSessionMaxSize
         pagedKVQuantization = field(String.self, .pagedKVQuantization) ?? defaults.pagedKVQuantization
+        precision = MTPLXPrecision.normalized(field(String.self, .precision)).rawValue
         ssdSessionCache = field(String.self, .ssdSessionCache) ?? defaults.ssdSessionCache
         ssdSessionCacheDir = field(String.self, .ssdSessionCacheDir)
         ssdSessionCacheMaxSize = field(String.self, .ssdSessionCacheMaxSize) ?? defaults.ssdSessionCacheMaxSize
