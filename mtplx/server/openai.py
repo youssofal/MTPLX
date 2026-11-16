@@ -27674,6 +27674,14 @@ def _policy_fingerprint(
                 f"{getattr(mtp_batch_lane, 'config_fingerprint', 'unknown')}",
             )
         )
+    # History kept at a lossy precision is another conversation state for the
+    # same tokens. A lossless server adds nothing here, so what it banked
+    # before the dial existed still restores.
+    from mtplx.precision import Precision
+
+    precision_identity = Precision.served(_effective_paged_kv_quantization()).identity
+    if precision_identity:
+        parts.append(f"precision={precision_identity}")
     if normalized_cache_scope and normalized_cache_scope != "stable":
         parts.append(f"cache_scope={normalized_cache_scope}")
     return ";".join(parts)
