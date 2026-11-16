@@ -82,6 +82,28 @@ def test_a_client_tables_policy_gives_way_but_a_typed_one_stays(typed, expected)
     assert args.adaptive_policy == expected
 
 
+def test_the_batch_service_keeps_its_own_contract():
+    """`--scheduler-mode mtp_batch` serves this pack at target_prefix and depth 1
+    (`_validate_mtp_batch_settings` refuses anything else), so the lane's
+    defaults leave a batch launch as it was."""
+    from types import SimpleNamespace
+
+    from mtplx.commands import public
+
+    args = SimpleNamespace(
+        _cli_flags=set(),
+        scheduler_mode="mtp_batch",
+        adaptive_policy="none",
+        depth=3,
+        verify_strategy="capture_commit",
+        chat_template_profile="local_qwen36",
+    )
+    public._apply_qwen36_35b_optimized_speed_defaults(
+        args, public.QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID
+    )
+    assert (args.depth, args.verify_strategy, args.adaptive_policy) == (1, "target_prefix", "none")
+
+
 def test_plain_decoding_and_other_families_are_untouched(tmp_path):
     moe = _pack(tmp_path, "qwen3_5_moe")
     assert "MTPLX_COMPILED_VERIFY" not in _server_runtime_env_overrides(_args(moe, mode="ar"), {})
