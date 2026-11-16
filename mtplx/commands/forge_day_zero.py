@@ -486,7 +486,11 @@ def _recipe(source: str) -> dict[str, Any]:
         from mtplx.commands.public import resolved_default_profile_name_for_ref
 
         stamp = json.loads((path / "mtplx_runtime.json").read_text(encoding="utf-8"))
-        recipe = dict(stamp["forge_provenance"]["forge_recipe"])
+        recipe = dict((stamp.get("forge_provenance") or {}).get("forge_recipe") or {})
+        if not recipe:
+            # Both Flash-Next packs: an empty recipe would build the lane's
+            # defaults and label them with this pack's name.
+            raise Stop(f"{path.name} records no recipe (it was converted outside the forge): give the recipe as JSON")
         # The new pack serves under the profile the pack it follows serves under.
         recipe.setdefault("recommended_profile", resolved_default_profile_name_for_ref(path))
         return recipe

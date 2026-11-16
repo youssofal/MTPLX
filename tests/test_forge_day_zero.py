@@ -252,6 +252,18 @@ def test_a_plain_trunk_reuses_the_recipe_recorded_in_a_published_pack(tmp_path):
     assert pack.recipe == {**recipe, "recommended_profile": "turbo"}
 
 
+def test_a_pack_that_records_no_recipe_is_not_followed(tmp_path):
+    """A pack converted outside the forge records an empty recipe. Following
+    it would build the lane's defaults under that pack's name."""
+
+    published = tmp_path / "Qwen3.8-Flash-Next-MTPLX-Bare-Speed"
+    published.mkdir()
+    (published / "mtplx_runtime.json").write_text(json.dumps({"forge_provenance": {"forge_recipe": {}}}))
+
+    with pytest.raises(day_zero.Stop, match="records no recipe"):
+        day_zero.packs_for(signature.QWEN4, [f"Bare Speed={published}"])
+
+
 def test_a_speed_pack_of_a_model_with_a_new_name_is_stamped_turbo_by_its_recipe(tmp_path):
     """The launcher promotes a list of known ids to turbo. A new model's pack
     is on no list: without its recipe's word it would be stamped, and served,
