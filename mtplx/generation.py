@@ -42,6 +42,7 @@ from .checkpoint_anchors import (
     retain_checkpoints,
     system_segment_end,
 )
+from . import draft_replay
 from .demotions import mark as _demotion_mark, note as _note_demotion, since as _demotions_since
 from .deepseek_v4_adaptive_width import (
     validate_installed_deepseek_v4_adaptive_width_policy,
@@ -11195,15 +11196,21 @@ def generate_mtpk(
     # fall onto the compiled route hard-fails its sampler validator (solo
     # requests 500'd on the composite daemon while penalty cohorts already took
     # the batch scheduler's dense host fallback).
+    # An image request roped at its grid positions (mtplx.dense_mrope) stays
+    # off the A3B route: its fixed caches carry no rotary delta, so its rows
+    # after the prompt would rotate at the plain index. It takes the generic
+    # route, whose caches the admission below hands the delta.
     exact_a3b_target_prefix_factory = (
         rt.a3b_compiled_target_prefix_factory
         if target_prefix_verify and constraint is None
         and not _ccopy_takes_over_lane
         and not _penalty_bearing_request
+        and _dense_mrope_request is None
         else None
     )
     exact_a3b_target_prefix = exact_a3b_target_prefix_factory is not None
     draft_sampler = _effective_draft_sampler(sampler, draft_sampler)
+    draft_replay.begin(prompt_ids, sampler=sampler, draft_sampler=draft_sampler, depth=speculative_depth)
     _loop_guard_config = loop_guard_config_from_env(
         bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
     )
@@ -17589,6 +17596,7 @@ def generate_mtpk(
         events=events,
     )
     _attach_runtime_diagnostics(stats, rt, counter_start)
+    draft_replay.finish(rt, prompt_ids, tokens, events)
     return GenerationOutput(
         tokens=tokens,
         text=_decode(rt.tokenizer, _strip_terminal_stop(tokens, stop_token_ids)),
