@@ -7,7 +7,9 @@ group size. On the Qwen 3.8 27B that is about a second, and it was paid inside
 the first rewrite of every server process, where a 512-token answer never earns
 it back (16 November 2026, window adense-1116-0843: 137.7 tok/s against 143.4
 with the lanes on, although its rounds ran at 520 tok/s against 330 once the
-pipelines existed). The server's warm-up calls this module instead.
+pipelines existed). The server's warm-up calls this module instead. Metal keeps
+a built pipeline on disk, so a later server start finds them built (0.04 s for
+all of them against 2.7 s the first time, same Mac, same day).
 
 Only pipelines are built. Every launch runs zeros of the served model's widths
 and dtype through the dispatch a copy round itself takes, so the lanes that are
@@ -86,9 +88,16 @@ def wide_lane_on() -> bool:
 
 
 def copy_round_widths() -> tuple[int, ...]:
-    """The verify widths of every full-length copy block, probation included."""
+    """Every verify width a copy round can forward on the wide lanes.
 
-    return tuple(sorted(ladder_widths((context_copy_block_k(), context_copy_probation_k()))))
+    A full block forwards one of the ladder's widths (9, 13, 17 and 25 at the
+    default caps). A block cut short by the token budget, the end of the prompt
+    or a grammar forwards any width under its own, and the attention kernel is
+    built per width, so every width from the shortest full block's up is warmed.
+    """
+
+    full = ladder_widths((context_copy_block_k(), context_copy_probation_k()))
+    return tuple(range(min(full), max(full) + 1))
 
 
 def warm_copy_round_pipelines() -> dict[str, int]:
