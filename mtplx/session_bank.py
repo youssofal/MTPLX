@@ -503,7 +503,9 @@ def _near_prefix_candidate_len(
     """The restore point one RAM entry offers a prompt on the near-prefix
     lane, or None: the tiny-gap path (tokenizer drift at the stored end),
     else the block path (token-granular for entries that can restore at any
-    offset, block-aligned for recurrent entries without boundaries). With
+    offset, block-aligned for recurrent entries without boundaries; it needs
+    ``block_min_match`` matched tokens unless the entry holds the whole
+    prompt). With
     ``diag``, a block-lane refusal records why as ``ram_miss_reason``
     (block_prefix_skip_reason), so a RAM-lane miss is not hidden behind the
     SSD tier's later ``ssd_prefix_miss``."""
@@ -549,7 +551,12 @@ def _near_prefix_candidate_len(
         entry.gdn_boundaries or getattr(entry, "gdn_boundary_loader", None)
     )
     candidate_len = matched if exact_capable else safe_block
-    if candidate_len < block_min_match:
+    # A prompt the entry contains whole is its conversation's own opening,
+    # asked again (a retry, a board's repeated question). Everything it needs
+    # is stored, so its length is no reason to read it again: a 76-token
+    # prompt was, at 0.23 s to first text every time (12 November).
+    asked_again = exact_capable and matched == len(tokens)
+    if candidate_len < block_min_match and not asked_again:
         if diag is not None:
             diag["ram_miss_reason"] = block_prefix_skip_reason(
                 matched_tokens=matched,
