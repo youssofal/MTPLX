@@ -1836,3 +1836,6 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "注意力历史以 8 位保存：每个上下文 token 约占一半内存，可容纳更长的上下文。回答可能与“质量”略有不同。MTPLX 重新启动后生效。";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "回答可能与“质量”略有不同。MTPLX 重新启动后生效。";
 "Set by Speed and quality (Model) while it is away from Quality." = "当“速度与质量”（模型）不是“质量”时，由该设置决定。";
+"Speed in the menu bar" = "在菜单栏显示速度";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "显示 MTPLX 是否在运行，以及回答时的速度。点击可打开快捷控制。";
+"Stop (loading…)" = "停止（加载中…）";

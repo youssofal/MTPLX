@@ -1836,3 +1836,6 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "История внимания в 8 битах: примерно вдвое меньше памяти на токен контекста, поэтому помещается более длинный контекст. Ответы могут немного отличаться от режима «Качество». Применяется после перезапуска MTPLX.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Ответы могут немного отличаться от режима «Качество». Применяется после перезапуска MTPLX.";
 "Set by Speed and quality (Model) while it is away from Quality." = "Задаётся настройкой «Скорость и качество» (Модель), пока она не в режиме «Качество».";
+"Speed in the menu bar" = "Скорость в строке меню";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "Показывает, работает ли MTPLX и с какой скоростью он отвечает. Нажмите, чтобы открыть быстрые настройки.";
+"Stop (loading…)" = "Остановить (загрузка…)";

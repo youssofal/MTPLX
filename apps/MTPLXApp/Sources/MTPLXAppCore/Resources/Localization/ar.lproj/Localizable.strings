@@ -1836,3 +1836,6 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "سجل الانتباه بدقة 8 بت: نحو نصف الذاكرة لكل رمز من السياق، فيتسع سياق أطول. قد تختلف الإجابات قليلًا عن وضع الجودة. يُطبَّق عند إعادة تشغيل MTPLX.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "قد تختلف الإجابات قليلًا عن وضع الجودة. يُطبَّق عند إعادة تشغيل MTPLX.";
 "Set by Speed and quality (Model) while it is away from Quality." = "يضبطه إعداد السرعة والجودة (النموذج) ما دام بعيدًا عن وضع الجودة.";
+"Speed in the menu bar" = "السرعة في شريط القوائم";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "يعرض ما إذا كان MTPLX يعمل، وسرعته أثناء الإجابة. انقر عليه للوصول إلى عناصر التحكم السريعة.";
+"Stop (loading…)" = "إيقاف (جارٍ التحميل…)";

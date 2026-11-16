@@ -1836,3 +1836,6 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "어텐션 기록을 8비트로 저장합니다. 컨텍스트 토큰당 메모리가 약 절반이 되어 더 긴 컨텍스트가 들어갑니다. 답변이 품질과 약간 다를 수 있습니다. MTPLX를 다시 시작하면 적용됩니다.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "답변이 품질과 약간 다를 수 있습니다. MTPLX를 다시 시작하면 적용됩니다.";
 "Set by Speed and quality (Model) while it is away from Quality." = "속도와 품질(모델)이 품질이 아닐 때는 그 설정을 따릅니다.";
+"Speed in the menu bar" = "메뉴 막대에 속도 표시";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "MTPLX가 실행 중인지, 답하는 동안 얼마나 빠른지 보여 줍니다. 클릭하면 빠른 제어가 열립니다.";
+"Stop (loading…)" = "중지 (불러오는 중…)";

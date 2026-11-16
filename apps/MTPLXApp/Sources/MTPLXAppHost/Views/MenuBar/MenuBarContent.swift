@@ -103,23 +103,23 @@ struct MenuBarContent: View {
         let (label, symbol, action): (String, String, () -> Void) = {
             switch kind {
             case .stopped, .crashed, .degraded:
-                return ("Start MTPLX", "play.fill", {
+                return (tr("Start MTPLX"), "play.fill", {
                     Task { await backend.startDaemon() }
                 })
             case .starting, .warming:
-                return ("Stop (loading…)", "stop.fill", {
+                return (tr("Stop (loading…)"), "stop.fill", {
                     Task {
                         await stopCoordinator.stopAll(reason: "menu_bar_stop_loading")
                     }
                 })
             case .running:
-                return ("Stop MTPLX", "stop.fill", {
+                return (tr("Stop MTPLX"), "stop.fill", {
                     Task {
                         await stopCoordinator.stopAll(reason: "menu_bar_stop_running")
                     }
                 })
             case .stopping:
-                return ("Stopping…", "hourglass", {})
+                return (tr("Stopping…"), "hourglass", {})
             }
         }()
 
@@ -148,17 +148,14 @@ struct MenuBarContent: View {
     private var actionsSection: some View {
         VStack(spacing: 0) {
             actionRow(tr("Open MTPLX"), symbol: "macwindow") {
-                NSApp.activate(ignoringOtherApps: true)
-                openWindow(id: "main")
+                showMainWindow()
             }
             actionRow(tr("Open Logs"), symbol: "doc.text") {
-                NSApp.activate(ignoringOtherApps: true)
-                openWindow(id: "main")
+                showMainWindow()
                 router.presentLogs()
             }
             actionRow(tr("About MTPLX…"), symbol: "info.circle") {
-                NSApp.activate(ignoringOtherApps: true)
-                openWindow(id: "main")
+                showMainWindow()
                 router.presentAbout()
             }
             Divider().overlay(Brand.separator).padding(.vertical, 4)
@@ -168,6 +165,33 @@ struct MenuBarContent: View {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 6)
+    }
+
+    /// MTPLX is one window: bring it forward when it is open (minimized,
+    /// hidden with the app or behind other apps), and open it only when it
+    /// was closed. `openWindow(id:)` on the main WindowGroup makes a new
+    /// window on every call, and each window runs the whole dashboard.
+    private func showMainWindow() {
+        NSApp.unhide(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        // Titled, not a panel, not a sheet: the status item, this menu's
+        // own window and sheets are none of these. Of those, the one the
+        // "main" group opened (SwiftUI names it after the group's id) over
+        // another titled window such as the update dialog. Not filtered on
+        // `canBecomeMain`: AppKit says false for a minimized window, and the
+        // first build opened a second window instead of bringing it back.
+        let candidates = NSApp.windows.filter { window in
+            window.styleMask.contains(.titled) && !(window is NSPanel) && window.sheetParent == nil
+                && (window.isVisible || window.isMiniaturized)
+        }
+        let open = candidates.first { $0.identifier?.rawValue.hasPrefix("main") == true }
+            ?? candidates.first
+        guard let window = open else {
+            openWindow(id: "main")
+            return
+        }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
     }
 
     @ViewBuilder

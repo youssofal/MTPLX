@@ -1836,3 +1836,6 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Historial de atención en 8 bits: cerca de la mitad de memoria por token de contexto, así cabe un contexto más largo. Las respuestas pueden diferir un poco de Calidad. Se aplica al reiniciar MTPLX.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Las respuestas pueden diferir un poco de Calidad. Se aplica al reiniciar MTPLX.";
 "Set by Speed and quality (Model) while it is away from Quality." = "Lo fija Velocidad y calidad (Modelo) mientras no esté en Calidad.";
+"Speed in the menu bar" = "Velocidad en la barra de menús";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "Muestra si MTPLX está en marcha y, mientras responde, a qué velocidad. Haz clic para ver los controles rápidos.";
+"Stop (loading…)" = "Detener (cargando…)";

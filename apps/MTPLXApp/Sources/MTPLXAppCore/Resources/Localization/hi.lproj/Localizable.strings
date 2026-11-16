@@ -1836,3 +1836,6 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "8 बिट में अटेंशन इतिहास: संदर्भ के हर टोकन पर लगभग आधी मेमोरी, इसलिए लंबा संदर्भ समा जाता है। जवाब गुणवत्ता से थोड़े अलग हो सकते हैं। MTPLX के दोबारा शुरू होने पर लागू होता है।";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "जवाब गुणवत्ता से थोड़े अलग हो सकते हैं। MTPLX के दोबारा शुरू होने पर लागू होता है।";
 "Set by Speed and quality (Model) while it is away from Quality." = "जब तक गति और गुणवत्ता (मॉडल) गुणवत्ता पर नहीं है, यह वहीं से सेट होता है।";
+"Speed in the menu bar" = "मेन्यू बार में गति";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "दिखाता है कि MTPLX चल रहा है या नहीं, और जवाब देते समय कितनी तेज़ी से। त्वरित नियंत्रणों के लिए इस पर क्लिक करें।";
+"Stop (loading…)" = "रोकें (लोड हो रहा है…)";

@@ -129,7 +129,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
 /// One setting (or one read-only line) on the Settings page.
 enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     // General
-    case appearance, language, speedRecordSound
+    case appearance, language, speedRecordSound, menuBarItem
     case launchOnOpen, autoRestart
     case about
     // Model
@@ -161,7 +161,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
 
     var group: SettingsGroupID {
         switch self {
-        case .appearance, .language, .speedRecordSound: return .appearance
+        case .appearance, .language, .speedRecordSound, .menuBarItem: return .appearance
         case .launchOnOpen, .autoRestart: return .startup
         case .about: return .info
         case .model, .profile, .generationMode, .loadMTP, .contextWindow: return .modelIdentity
@@ -194,6 +194,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .appearance: return tr("Appearance")
         case .language: return tr("Language")
         case .speedRecordSound: return tr("Sound on new speed record")
+        case .menuBarItem: return tr("Speed in the menu bar")
         case .launchOnOpen: return tr("Start MTPLX when the app opens")
         case .autoRestart: return tr("Restart this session's MTPLX after a crash")
         case .about: return tr("About MTPLX")
@@ -254,6 +255,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .appearance: return tr("Jet black, warm cream, or follow macOS.")
         case .language: return tr("The language MTPLX uses across the app. Changes apply immediately.")
         case .speedRecordSound: return tr("Plays a soft chime when your Mac hits a new top speed.")
+        case .menuBarItem: return tr("Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls.")
         case .launchOnOpen: return tr("Otherwise you start MTPLX from the toolbar manually.")
         case .autoRestart: return tr("Applies to daemons launched after enabling this setting. Retries up to three times with backoff; Stop cancels pending retries.")
         case .about: return tr("Version, build and licenses.")
@@ -314,6 +316,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .appearance: return ["dark", "light", "theme"]
         case .language: return ["locale"]
         case .speedRecordSound: return ["chime", "audio"]
+        case .menuBarItem: return ["menu bar", "status", "tok/s", "tray", "menubar"]
         case .launchOnOpen: return ["auto", "launch", "open"]
         case .autoRestart: return ["crash", "recover"]
         case .about: return ["version"]

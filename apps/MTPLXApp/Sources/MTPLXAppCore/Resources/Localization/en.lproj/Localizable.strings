@@ -1836,3 +1836,6 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Answers can differ slightly from Quality. Applies when MTPLX restarts.";
 "Set by Speed and quality (Model) while it is away from Quality." = "Set by Speed and quality (Model) while it is away from Quality.";
+"Speed in the menu bar" = "Speed in the menu bar";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls.";
+"Stop (loading…)" = "Stop (loading…)";

@@ -1836,3 +1836,6 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Dikkat geçmişi 8 bitte: bağlamın her belirteci için yaklaşık yarı bellek, böylece daha uzun bir bağlam sığar. Yanıtlar Kalite'den biraz farklı olabilir. MTPLX yeniden başlatıldığında uygulanır.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Yanıtlar Kalite'den biraz farklı olabilir. MTPLX yeniden başlatıldığında uygulanır.";
 "Set by Speed and quality (Model) while it is away from Quality." = "Hız ve kalite (Model) Kalite'de olmadığı sürece oradan ayarlanır.";
+"Speed in the menu bar" = "Menü çubuğunda hız";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "MTPLX'in çalışıp çalışmadığını ve yanıt verirken ne kadar hızlı olduğunu gösterir. Hızlı denetimler için tıklayın.";
+"Stop (loading…)" = "Durdur (yükleniyor…)";

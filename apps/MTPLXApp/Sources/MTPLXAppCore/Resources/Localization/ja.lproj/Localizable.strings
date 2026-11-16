@@ -1836,3 +1836,6 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "アテンション履歴を 8 ビットで保持します。コンテキストのトークンあたりのメモリが約半分になり、より長いコンテキストが収まります。回答は品質とわずかに異なる場合があります。MTPLX の再起動後に適用されます。";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "回答は品質とわずかに異なる場合があります。MTPLX の再起動後に適用されます。";
 "Set by Speed and quality (Model) while it is away from Quality." = "速度と品質（モデル）が品質以外のときは、そちらで設定されます。";
+"Speed in the menu bar" = "メニューバーに速度を表示";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "MTPLX が動作中かどうかと、応答中の速度を表示します。クリックするとクイックコントロールが開きます。";
+"Stop (loading…)" = "停止（読み込み中…）";

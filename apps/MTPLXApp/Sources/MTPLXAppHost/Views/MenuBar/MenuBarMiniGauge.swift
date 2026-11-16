@@ -3,44 +3,34 @@ import MTPLXAppCore
 
 // MARK: - MenuBarMiniGauge
 //
-// Compact version of `GaugeView` for the menubar popover. ~96pt diameter,
-// always TPS mode (no prefill morph — the menubar is a glance surface,
-// not the hero). Inherits the same Core Animation rendering so it
-// remains GPU-cheap on idle.
+// The speed in the menu bar's quick controls: the live decode speed in large
+// digits while a request decodes, a dash otherwise (the header beside it says
+// what the engine is doing). Same reading as the status item
+// (`MenuBarReadout.reading`), so the two never disagree. It was the Live
+// tab's dial drawn at 96 points, which that dial was never laid out for: its
+// scale labels ran over the number, and its scale and peak marker followed an
+// older version of the dial.
 
 struct MenuBarMiniGauge: View {
     @EnvironmentObject private var backend: MTPLXBackendStore
-    @EnvironmentObject private var themeStore: ThemeStore
 
     var body: some View {
-        let rolling = backend.rolling
-        let stickyMax = rolling?.stickyAllTimeMax ?? 0
-        let ceiling = Swift.max(80, ceil(stickyMax / 20) * 20)
-        // Same warm-up gate + held source as the hero gauge: read the
-        // gated `headlineDecode` (not raw `displayDecodeTokS`) so the
-        // menubar dial never flickers and never spawns at the ~30 tok/s
-        // warm-up reading before a real request has run.
-        let hasRealDecode = backend.observedCompletionCount > 0
-            || backend.inFlight.contains { $0.hasDecodeProgress }
-        let decode = hasRealDecode ? (backend.headlineDecode.value ?? 0) : 0
-        // Mirror the hero gauge lifecycle so the menubar dial shows the
-        // same loading spin while the model warms up and the same
-        // speedtest number once it's running — not a dead dim disc.
-        let mode: GaugeMode = {
-            switch backend.daemonState.kind {
-            case .stopped, .crashed: return .dim
-            case .degraded: return .degraded
-            case .starting, .warming, .stopping: return .loading(phase: .starting)
-            case .running: return .tps(decode: decode, max: ceiling)
-            }
-        }()
-
-        GaugeView(
-            mode: mode,
-            stickyMax: ceiling > 0 ? stickyMax / ceiling : 0,
-            ceiling: 1.0,
-            motionEnabled: !backend.configuration.performanceLock && !themeStore.reduceMotionPreference,
-            diameter: 96
+        let reading = MenuBarReadout.reading(
+            decode: backend.headlineDecode,
+            state: backend.daemonState,
+            decoding: backend.inFlight.contains { $0.hasDecodeProgress }
         )
+        VStack(spacing: 2) {
+            Text(reading.decodeTokS.map { String($0) } ?? "—")
+                .font(.system(size: 34, weight: .heavy, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(Brand.textHighlight.opacity(reading.decodeTokS == nil ? 0.35 : 1))
+            Text(tr("tok/s"))
+                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                .tracking(1.5)
+                .foregroundStyle(Brand.textHighlight.opacity(0.6))
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
     }
 }

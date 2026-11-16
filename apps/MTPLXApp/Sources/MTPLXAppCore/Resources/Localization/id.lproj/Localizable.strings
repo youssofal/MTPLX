@@ -1836,3 +1836,6 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Riwayat atensi dalam 8 bit: sekitar separuh memori per token konteks, sehingga konteks yang lebih panjang muat. Jawaban bisa sedikit berbeda dari Kualitas. Berlaku saat MTPLX dimulai ulang.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Jawaban bisa sedikit berbeda dari Kualitas. Berlaku saat MTPLX dimulai ulang.";
 "Set by Speed and quality (Model) while it is away from Quality." = "Diatur oleh Kecepatan dan kualitas (Model) selama tidak di Kualitas.";
+"Speed in the menu bar" = "Kecepatan di bar menu";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "Menunjukkan apakah MTPLX berjalan dan, saat menjawab, seberapa cepat. Klik untuk kontrol cepat.";
+"Stop (loading…)" = "Hentikan (memuat…)";
