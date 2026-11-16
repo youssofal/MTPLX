@@ -87,6 +87,10 @@ public struct AgentCLIIntegration: Sendable {
     static let claudeCodeAPITimeoutMS = "3000000"
     static let claudeCodeDefaultOutputTokens = 32_000
     static let claudeCodeMaxOutputTokensCap = 128_000
+    /// Claude Code sends every MCP tool definition in full to a host that is
+    /// not Anthropic's unless tool search is on (820 tools made a 254,636-token
+    /// first prompt); the server keeps deferred tools out of the prompt.
+    static let claudeCodeToolSearch = "true"
     static let claudeCodeUnsetEnv = [
         "ANTHROPIC_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
@@ -160,6 +164,7 @@ public struct AgentCLIIntegration: Sendable {
                 "CLAUDE_CODE_SUBAGENT_MODEL": modelID,
                 "API_TIMEOUT_MS": claudeCodeAPITimeoutMS,
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "ENABLE_TOOL_SEARCH": claudeCodeToolSearch,
             ]
             if let contextWindow,
                let outputTokens = claudeCodeOutputTokens(contextWindow: contextWindow) {

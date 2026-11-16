@@ -65,6 +65,12 @@ CLAUDE_CODE_API_TIMEOUT_MS = "3000000"
 # served window keeps most of the window for the conversation.
 CLAUDE_CODE_DEFAULT_OUTPUT_TOKENS = 32_000
 CLAUDE_CODE_MAX_OUTPUT_TOKENS_CAP = 128_000
+# Claude Code keeps MCP tools behind its tool search on Anthropic's own API,
+# and against any other host sends every definition in full on every request
+# unless this is set: 820 tools made a 254,636-token first prompt (12 Nov).
+# The server keeps deferred tools out of the prompt and writes a tool's
+# definition where Claude Code loads it.
+CLAUDE_CODE_TOOL_SEARCH = "true"
 # Variables in the user's shell that would take this session somewhere else
 # or send their real credential to the local server.
 CLAUDE_CODE_UNSET_ENV: tuple[str, ...] = (
@@ -123,6 +129,7 @@ def claude_code_env(
         "CLAUDE_CODE_SUBAGENT_MODEL": model_id,
         "API_TIMEOUT_MS": CLAUDE_CODE_API_TIMEOUT_MS,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "ENABLE_TOOL_SEARCH": CLAUDE_CODE_TOOL_SEARCH,
     }
     if context_window and int(context_window) > 0:
         env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(int(context_window))

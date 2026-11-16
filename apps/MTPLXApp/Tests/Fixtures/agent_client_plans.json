@@ -530,10 +530,11 @@
      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
      "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "262144",
      "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "65536",
-     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen38-flash-next-optimized-speed"
+     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen38-flash-next-optimized-speed",
+     "ENABLE_TOOL_SEARCH": "true"
     },
     "files": {
-     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"mtplx-local\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8000\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"262144\",\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"65536\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\"\n  }\n}\n"
+     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"mtplx-local\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8000\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"262144\",\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"65536\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ENABLE_TOOL_SEARCH\": \"true\"\n  }\n}\n"
     },
     "unset_env": [
      "ANTHROPIC_API_KEY",
@@ -611,10 +612,11 @@
      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
      "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "65536",
      "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000",
-     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen38-27b-optimized-speed"
+     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen38-27b-optimized-speed",
+     "ENABLE_TOOL_SEARCH": "true"
     },
     "files": {
-     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"sk-local-test\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8123\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"65536\",\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"32000\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen38-27b-optimized-speed\"\n  }\n}\n"
+     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"sk-local-test\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8123\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"65536\",\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"32000\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ENABLE_TOOL_SEARCH\": \"true\"\n  }\n}\n"
     },
     "unset_env": [
      "ANTHROPIC_API_KEY",
@@ -690,10 +692,11 @@
      "ANTHROPIC_MODEL": "mtplx-qwen35-4b-speed",
      "API_TIMEOUT_MS": "3000000",
      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen35-4b-speed"
+     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen35-4b-speed",
+     "ENABLE_TOOL_SEARCH": "true"
     },
     "files": {
-     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"mtplx-local\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8000\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen35-4b-speed\"\n  }\n}\n"
+     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"mtplx-local\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8000\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ENABLE_TOOL_SEARCH\": \"true\"\n  }\n}\n"
     },
     "unset_env": [
      "ANTHROPIC_API_KEY",

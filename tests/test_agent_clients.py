@@ -50,6 +50,16 @@ def test_claude_code_routes_every_model_alias_to_the_served_model():
         assert env[key] == MODEL
 
 
+def test_claude_code_keeps_mcp_tools_behind_its_tool_search():
+    # Against a host that is not Anthropic's, Claude Code sends every MCP tool
+    # definition in full unless this is set: 820 tools, a 254,636-token first
+    # prompt (12 Nov). The server keeps the deferred ones out of the prompt.
+    plan = _plan("claude-code")
+    assert plan["env"]["ENABLE_TOOL_SEARCH"] == "true"
+    settings = json.loads(next(iter(plan["files"].values())))
+    assert settings["env"]["ENABLE_TOOL_SEARCH"] == "true"
+
+
 def test_claude_code_learns_the_served_window_and_a_proportional_answer_budget():
     env = _plan("claude-code", context_window=262144)["env"]
     assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "262144"

@@ -1909,10 +1909,23 @@ class ChatCompletionRequest(BaseModel):
     # Set by the Anthropic conversion only. Pydantic does not read a private
     # attribute from client JSON, so a body field of the same name is ignored.
     _auto_mode_classifier: bool = PrivateAttr(default=False)
+    # Tools the client loads on demand (Anthropic tool search): declared, so
+    # the parser knows them, but kept out of the prompt's tool section. The
+    # conversation carries a loaded tool's definition where it was loaded.
+    _deferred_tool_names: frozenset[str] = PrivateAttr(default=frozenset())
+    _loaded_tool_names: tuple[str, ...] = PrivateAttr(default=())
 
     @property
     def auto_mode_classifier(self) -> bool:
         return self._auto_mode_classifier
+
+    @property
+    def deferred_tool_names(self) -> frozenset[str]:
+        return self._deferred_tool_names
+
+    @property
+    def loaded_tool_names(self) -> tuple[str, ...]:
+        return self._loaded_tool_names
 
     model: str | None = None
     messages: list[ChatMessage] = Field(default_factory=list)
@@ -6657,12 +6670,18 @@ def _anthropic_content_to_chat_content(content: Any) -> Any:
     return parts
 
 
+# Anthropic's own search tools (tool_search_tool_regex_*, _bm25_*) run on the
+# API's servers. This server cannot run them, so they are dropped like the
+# other server-side tools, and a request that declares one keeps every tool in
+# the tool section: nothing is deferred that the model could not reach.
+_ANTHROPIC_TOOL_SEARCH_SERVER_TYPE_PREFIX = "tool_search_tool_"
 _ANTHROPIC_SERVER_SIDE_TOOL_TYPE_PREFIXES = (
     "web_search_",
     "code_execution_",
     "bash_",
     "text_editor_",
     "computer_",
+    _ANTHROPIC_TOOL_SEARCH_SERVER_TYPE_PREFIX,
 )
 
 
@@ -6861,6 +6880,128 @@ def _anthropic_is_server_side_tool(tool: dict[str, Any]) -> bool:
     )
 
 
+def _anthropic_is_tool_search_server_tool(tool: Any) -> bool:
+    return isinstance(tool, dict) and str(tool.get("type") or "").strip().startswith(
+        _ANTHROPIC_TOOL_SEARCH_SERVER_TYPE_PREFIX
+    )
+
+
+@dataclass(frozen=True)
+class _AnthropicTools:
+    """A request's client tools as the chat path takes them.
+
+    ``specs`` holds every client tool, OpenAI-shaped, so the parser knows every
+    name the model may call. ``deferred`` names the tools declared with
+    ``defer_loading: true`` (Claude Code's tool search): they stay out of the
+    prompt's tool section, and a ``tool_reference`` block writes a tool's
+    definition (``definitions``) where the client loaded it. The tool section
+    is the same before and after a load, so the cached prefix survives it.
+    """
+
+    specs: list[dict[str, Any]] | None
+    deferred: frozenset[str]
+    definitions: Mapping[str, dict[str, Any]]
+
+
+def _anthropic_tools(tools: list[dict[str, Any]] | None) -> _AnthropicTools:
+    specs = _anthropic_tools_to_openai(tools)
+    definitions = {spec["function"]["name"]: spec for spec in specs or ()}
+    deferred: frozenset[str] = frozenset()
+    if not any(_anthropic_is_tool_search_server_tool(tool) for tool in tools or ()):
+        deferred = frozenset(
+            name
+            for tool in tools or ()
+            if isinstance(tool, dict)
+            and tool.get("defer_loading") is True
+            and (name := str(tool.get("name") or "").strip()) in definitions
+        )
+    if deferred and deferred.issuperset(definitions):
+        # The Anthropic API refuses this too: no tool would be left to load
+        # the others with.
+        raise HTTPException(
+            status_code=400,
+            detail="every tool has defer_loading set; at least one must be loaded up front",
+        )
+    return _AnthropicTools(specs=specs, deferred=deferred, definitions=definitions)
+
+
+def _anthropic_tool_reference_name(block: Any) -> str | None:
+    if not isinstance(block, dict) or block.get("type") != "tool_reference":
+        return None
+    name = str(block.get("tool_name") or "").strip()
+    return name or None
+
+
+def _anthropic_loaded_tools_block(
+    names: Sequence[str], definitions: Mapping[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """One text block for a run of ``tool_reference`` blocks.
+
+    The definitions are written in the encoding of the prompt's own tool
+    section (one JSON function per line inside ``<tools>``, keys sorted as the
+    template receives them), so the model reads a tool it loaded exactly as it
+    reads one declared up front.
+    """
+
+    known = [
+        json.dumps(definitions[name], sort_keys=True, ensure_ascii=False)
+        for name in names
+        if name in definitions
+    ]
+    missing = [name for name in names if name not in definitions]
+    parts: list[str] = []
+    if known:
+        parts.append(
+            "You now have access to the following functions:\n\n<tools>\n"
+            + "\n".join(known)
+            + "\n</tools>"
+        )
+    if missing:
+        parts.append("These tools are not available: " + ", ".join(missing))
+    return {"type": "text", "text": "\n\n".join(parts)}
+
+
+def _anthropic_expand_tool_references(
+    blocks: Any,
+    definitions: Mapping[str, dict[str, Any]],
+    loaded: list[str],
+) -> Any:
+    """``blocks`` with every run of ``tool_reference`` blocks, here or inside a
+    tool result, replaced by one text block carrying the loaded definitions.
+    The referenced names are appended to ``loaded``. Content without a
+    reference is returned as the same object, so its bytes cannot change."""
+
+    if not isinstance(blocks, list):
+        return blocks
+    expanded: list[Any] = []
+    run: list[str] = []
+    changed = False
+
+    def flush_run() -> None:
+        if run:
+            expanded.append(_anthropic_loaded_tools_block(run, definitions))
+            loaded.extend(run)
+            run.clear()
+
+    for block in blocks:
+        if (name := _anthropic_tool_reference_name(block)) is not None:
+            run.append(name)
+            changed = True
+            continue
+        flush_run()
+        if isinstance(block, dict) and block.get("type") == "tool_result":
+            content = block.get("content")
+            content_expanded = _anthropic_expand_tool_references(
+                content, definitions, loaded
+            )
+            if content_expanded is not content:
+                block = {**block, "content": content_expanded}
+                changed = True
+        expanded.append(block)
+    flush_run()
+    return expanded if changed else blocks
+
+
 def _anthropic_tools_to_openai(
     tools: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]] | None:
@@ -6993,7 +7134,14 @@ def _anthropic_to_chat_request(
     system_text = _anthropic_system_to_text(request.system)
     if system_text:
         messages.append(ChatMessage(role="system", content=system_text))
+    tools = _anthropic_tools(request.tools)
+    loaded: list[str] = []
     for message in request.messages:
+        content = _anthropic_expand_tool_references(
+            message.content, tools.definitions, loaded
+        )
+        if content is not message.content:
+            message = message.model_copy(update={"content": content})
         messages.extend(
             _anthropic_message_to_chat_messages(
                 message, fold_client_metadata=fold_client_metadata
@@ -7024,7 +7172,7 @@ def _anthropic_to_chat_request(
         temperature=request.temperature,
         top_p=request.top_p,
         top_k=request.top_k,
-        tools=_anthropic_tools_to_openai(request.tools),
+        tools=tools.specs,
         tool_choice=_anthropic_tool_choice_to_openai(request.tool_choice),
         parallel_tool_calls=(
             None if disable_parallel is None else not disable_parallel
@@ -7048,6 +7196,10 @@ def _anthropic_to_chat_request(
     # off for it, because it needs only a verdict.
     chat_request._auto_mode_classifier = _claude_code_auto_mode_classifier(
         request, system_text
+    )
+    chat_request._deferred_tool_names = tools.deferred
+    chat_request._loaded_tool_names = tuple(
+        dict.fromkeys(name for name in loaded if name in tools.deferred)
     )
     return chat_request
 
