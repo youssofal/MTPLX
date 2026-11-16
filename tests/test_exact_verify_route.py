@@ -124,13 +124,37 @@ def test_generation_wraps_verify_forward_with_exact_verify():
     assert "exact_verify(sampler.temperature <= 0)" in src
 
 
-def test_shared_verify_trace_key_carries_exactness_route():
+def test_shared_verify_trace_key_carries_exactness_route(monkeypatch):
     # An ARMED-guard t>0 compiled verify trace bakes vk/nax kernels into the
     # graph; the shared-trace key must therefore differ between routes or a
-    # greedy request replays non-exact kernels. Pin the key construction.
-    import inspect
+    # greedy request replays non-exact kernels. The key is the traced graph's
+    # identity, which the process-wide program registry and the native
+    # executor's geometry both use: pin the property on the key itself.
+    from types import SimpleNamespace
 
     import mtplx.graphbank as graphbank
 
-    src = inspect.getsource(graphbank.CompiledVerifyBank._shared_or_new_verify_step)
-    assert "exact_verify_required()" in src
+    bank = SimpleNamespace(
+        capture_backend="linear_gdn_from_conv_tape",
+        _capture_layout_override=None,
+        _extra_capture_layout=None,
+        _prepare_compiled_aux=None,
+        _spec=[(3, "full_attn", 3)],
+    )
+    key = (4, "post_norm", 0, False)
+
+    def identity():
+        return graphbank.CompiledVerifyBank._traced_graph_identity(bank, key)
+
+    monkeypatch.setattr(attention_context, "_EXACT_T0_GUARD_ARMED", True)
+    with exact_verify(True):
+        exact = identity()
+        assert identity() == exact
+    with exact_verify(False):
+        sampled = identity()
+    assert exact != sampled
+    # The dark default never marks a route, so both scopes share one key.
+    monkeypatch.setattr(attention_context, "_EXACT_T0_GUARD_ARMED", False)
+    with exact_verify(True):
+        dark = identity()
+    assert dark == sampled

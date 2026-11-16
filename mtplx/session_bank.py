@@ -503,7 +503,9 @@ def _near_prefix_candidate_len(
     """The restore point one RAM entry offers a prompt on the near-prefix
     lane, or None: the tiny-gap path (tokenizer drift at the stored end),
     else the block path (token-granular for entries that can restore at any
-    offset, block-aligned for recurrent entries without boundaries). With
+    offset, block-aligned for recurrent entries without boundaries; it needs
+    ``block_min_match`` matched tokens unless the prompt ends where one of
+    the entry's own prompts ended). With
     ``diag``, a block-lane refusal records why as ``ram_miss_reason``
     (block_prefix_skip_reason), so a RAM-lane miss is not hidden behind the
     SSD tier's later ``ssd_prefix_miss``."""
@@ -549,7 +551,14 @@ def _near_prefix_candidate_len(
         entry.gdn_boundaries or getattr(entry, "gdn_boundary_loader", None)
     )
     candidate_len = matched if exact_capable else safe_block
-    if candidate_len < block_min_match:
+    # A prompt that ends where a prompt of the stored conversation ended is
+    # that prompt asked again (a retry, a board's repeated question).
+    # Everything it needs is stored, so its length is no reason to read it
+    # again: a 76-token prompt was, at 0.23 s to first text every time (12
+    # November). A prompt that merely lies inside what the entry holds is not
+    # served by this: the rest of the entry may be text the model wrote.
+    asked_again = matched == len(tokens) and _a_prefill_ended_at(entry, matched)
+    if candidate_len < block_min_match and not asked_again:
         if diag is not None:
             diag["ram_miss_reason"] = block_prefix_skip_reason(
                 matched_tokens=matched,
@@ -561,6 +570,27 @@ def _near_prefix_candidate_len(
     if candidate_len < 2 or candidate_len > matched:
         return None
     return int(candidate_len)
+
+
+def _a_prefill_ended_at(entry: Any, length: int) -> bool:
+    """Whether a prompt of the stored conversation was ``length`` tokens long.
+
+    The entry does not record its prompts' lengths, but a prefill does leave
+    its mark: recurrent checkpoints are taken while a prompt is read, and the
+    last one of every read is one token before the prompt's end (the last
+    token's own forward gives the logits). So a checkpoint at ``length - 1``
+    says a prompt ended here. The one checkpoint not taken inside a read is
+    where a read took over the stored conversation (a lease's own end, the
+    end of an earlier finished turn): a conversation's boundary too, and the
+    state every continuation of it restores. An entry without checkpoints in
+    memory (a model with no recurrent state, or one whose checkpoints are
+    still on SSD) cannot say, and is taken not to.
+    """
+
+    return any(
+        int(record[0]) in (int(length) - 1, int(length))
+        for record in getattr(entry, "gdn_boundaries", None) or ()
+    )
 
 
 def _recurrent_restore_point(entry: Any, matched: int) -> int:
@@ -1442,10 +1472,14 @@ class SessionBank:
         timing_out: dict[str, Any] | None = None,
         lease_kv_offset: int | None = None,
         lease_mtp_offset: int | None = None,
+        resumed_at: int | None = None,
     ) -> SessionBankEntry | None:
         # lease_kv_offset / lease_mtp_offset: where the entry's own tokens end
         # in a leased cache that already ran past them (return_lease); by
         # default, where the cache is now.
+        # resumed_at: where the prefill behind this entry resumed a stored
+        # conversation. A checkpoint there is kept ahead of the grid: it is
+        # where the next turn resumes when this one's message is replaced.
         # timing_out: optional request-local dict the CALLER owns (never
         # shared bank state — puts run concurrently across the foreground,
         # postcommit, and batched lanes). Keys are written progressively as
@@ -1566,6 +1600,7 @@ class SessionBank:
                     budget_bytes=self.checkpoint_budget_bytes,
                     prompt_end=len(tokens) - 1,
                     tail_backoff=default_tail_backoff(),
+                    restore_point=resumed_at or None,
                     system_end=system_segment_end(tokens),
                 ),
             )

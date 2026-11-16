@@ -13,6 +13,12 @@ The predicate is called by ``mlx_lm.utils.quantize_model`` with
 and records the per-module entry in ``config["quantization"]``. An override
 with ``"quantize": false`` returns ``False`` so sensitive modules remain in
 their source precision.
+
+A recipe's ``rounding`` is ``"plain"`` (the default: each group's whole range,
+as ``mlx_lm`` rounds) or ``"clip"`` (each group's range chosen for the least
+rounding error, ``mtplx.quant_rounding``); both write the same layout. Clipped
+rounding reads every weight before the shards are written, so the whole source
+trunk is resident at its peak (plain rounding holds about one shard).
 """
 
 from __future__ import annotations
@@ -22,6 +28,8 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Callable
+
+from mtplx.quant_rounding import ROUNDINGS, clipping_predicate
 
 _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
 
@@ -82,6 +90,17 @@ def main(argv: list[str] | None = None) -> int:
     body_bits = int(4 if raw_body_bits is None else raw_body_bits)
     if body_bits <= 0:
         raise SystemExit("module_overrides recipes require body_bits > 0")
+    body = {
+        "bits": body_bits,
+        "group_size": int(recipe.get("body_group_size") or 64),
+        "mode": str(recipe.get("body_mode") or "affine"),
+    }
+    rounding = str(recipe.get("rounding") or "plain")
+    if rounding not in ROUNDINGS:
+        raise SystemExit(f"rounding must be one of {', '.join(ROUNDINGS)}, not {rounding!r}")
+    predicate = build_predicate(recipe)
+    if rounding == "clip":
+        predicate = clipping_predicate(predicate, body=body)
 
     from mlx_lm.convert import convert
 
@@ -90,11 +109,11 @@ def main(argv: list[str] | None = None) -> int:
         hf_path=args.source,
         mlx_path=args.destination,
         quantize=True,
-        q_bits=body_bits,
-        q_group_size=int(recipe.get("body_group_size") or 64),
-        q_mode=str(recipe.get("body_mode") or "affine"),
+        q_bits=body["bits"],
+        q_group_size=body["group_size"],
+        q_mode=body["mode"],
         dtype=args.dtype,
-        quant_predicate=build_predicate(recipe),
+        quant_predicate=predicate,
     )
     if renamed:
         _write_the_pack_under_the_familys_name(Path(args.destination))

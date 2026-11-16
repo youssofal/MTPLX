@@ -97,7 +97,10 @@ SWITCHES: tuple[Switch, ...] = (
     Switch("MTPLX_NATIVE_ENGINE_DIAGNOSE", "diagnostic", "off", "1 with a dump folder: on a mismatch, name the launch"),
     Switch("MTPLX_NATIVE_ENGINE_PROFILE", "diagnostic", "off", "1 with a dump folder: per-launch GPU times, once per program"),
     Switch("MTPLX_NATIVE_ENGINE_MIXED", "diagnostic", "off", "<seed>: serve live rounds from either path at random (QA)"),
-    Switch("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "diagnostic", "96", "tokens of an answer before a recording or a check"),
+    Switch(
+        "MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "diagnostic", "96",
+        "tokens of an answer before a recording or a check (unset: 8 for a step that has served live)",
+    ),
     Switch("MTPLX_NATIVE_ENGINE_WARM_CALLS", "diagnostic", "24", "calls of a new geometry MLX serves before one is recorded"),
     Switch("MTPLX_NATIVE_ENGINE_PROGRAMS", "diagnostic", "96", "most programs a site keeps"),
     Switch("MTPLX_NATIVE_ENGINE_PROGRAM_MB", "diagnostic", "256", "memory a site's programs may own, in MiB"),

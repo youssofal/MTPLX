@@ -4811,11 +4811,23 @@ public final class MTPLXBackendStore: ObservableObject {
             guard isCurrent() else { return false }
             await beforeClientHandoffLaunch(.openCode)
             guard isCurrent() else { return false }
-            let desktop = await openCodeIntegration.reloadDesktopAfterDaemonReady(isCurrent: isCurrent)
+            // OpenCode Desktop by default; OpenCode's terminal UI when a
+            // terminal is picked for it (Settings, or `opencode_opens_in`).
+            let inTerminal = ClientOpenings.currentSurface(.openCode) == ClientOpenings.terminalChoice
+            let desktop = inTerminal
+                ? await openCodeIntegration.launchInTerminal(configuration: configuration)
+                : await openCodeIntegration.reloadDesktopAfterDaemonReady(isCurrent: isCurrent)
             guard continueOpenCodeHandoff(desktop, handoffID: handoffID, isCurrent: isCurrent) else {
                 return false
             }
-            let notice = ClientHandoffNotice.openCode(result: desktop)
+            let notice = inTerminal
+                ? ClientHandoffNotice(
+                    target: .openCode,
+                    status: desktop.didOpen ? tr("OpenCode opened") : tr("OpenCode did not open"),
+                    detail: desktop.detail,
+                    isWarning: !desktop.didOpen
+                )
+                : ClientHandoffNotice.openCode(result: desktop)
             guard continueOpenCodeHandoff(desktop, handoffID: handoffID, isCurrent: isCurrent) else {
                 return false
             }
@@ -4825,7 +4837,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 return false
             }
             await supervisor.logs.append(
-                "OpenCode Desktop handoff \(desktop.action.rawValue): \(desktop.detail)",
+                "OpenCode \(inTerminal ? "terminal" : "Desktop") handoff \(desktop.action.rawValue): \(desktop.detail)",
                 stream: .system
             )
             guard continueOpenCodeHandoff(desktop, handoffID: handoffID, isCurrent: isCurrent) else {
@@ -5224,10 +5236,44 @@ public final class MTPLXBackendStore: ObservableObject {
         guard isCurrent() else { return false }
         await beforeClientHandoffLaunch(client.target)
         guard isCurrent() else { return false }
-        // Codex: the desktop app as MTPLX's own instance when a proven build
-        // is installed; the Codex CLI in Terminal otherwise or if it fails.
+        // Where the user picked (Settings, or `codex_opens_in` /
+        // `claude_code_opens_in`): Codex as MTPLX's own copy of its app by
+        // default when a proven build is installed, Claude Code as MTPLX's
+        // own copy of the Claude app only when picked (experimental); the
+        // client's CLI in the picked terminal otherwise or if that fails.
         var terminalNotice: ClientHandoffNotice?
-        if client == .codex, let app = CodexDesktopIntegration.findApp() {
+        let opensAppCopy = ClientOpenings.currentSurface(client.target) == ClientOpenings.mtplxApp
+        if client == .claudeCode, opensAppCopy {
+            if let app = ClaudeDesktopIntegration.findApp() {
+                let desktop = await agentCLIIntegration.launchClaudeDesktop(
+                    app: app,
+                    baseURL: baseURL,
+                    apiKey: activeAPIKey
+                )
+                await supervisor.logs.append(
+                    "Claude desktop handoff \(desktop.action.rawValue): \(desktop.detail); command: \(desktop.command)",
+                    stream: .system
+                )
+                guard isCurrent() else { return false }
+                if desktop.action == .launched {
+                    return true
+                }
+                terminalNotice = ClientHandoffNotice(
+                    target: .claudeCode,
+                    status: tr("%@ opened in %@", client.displayName, ClientOpenings.currentTerminal(.claudeCode).terminalName),
+                    detail: tr("MTPLX could not open the Claude app: %@", desktop.detail),
+                    isWarning: true
+                )
+            } else {
+                terminalNotice = ClientHandoffNotice(
+                    target: .claudeCode,
+                    status: tr("%@ opened in %@", client.displayName, ClientOpenings.currentTerminal(.claudeCode).terminalName),
+                    detail: tr("The Claude app is not installed, so Claude Code opened in the terminal."),
+                    isWarning: false
+                )
+            }
+        }
+        if client == .codex, opensAppCopy, let app = CodexDesktopIntegration.findApp() {
             if app.supported {
                 // A copy from an earlier Start is closed and reopened on this
                 // daemon (launchCodexDesktop also closes any copy on MTPLX's
@@ -5266,14 +5312,14 @@ public final class MTPLXBackendStore: ObservableObject {
                 }
                 terminalNotice = ClientHandoffNotice(
                     target: .codex,
-                    status: tr("Codex opened in Terminal"),
+                    status: tr("%@ opened in %@", client.displayName, ClientOpenings.currentTerminal(.codex).terminalName),
                     detail: tr("MTPLX could not open the Codex app: %@", desktop.detail),
                     isWarning: true
                 )
             } else {
                 terminalNotice = ClientHandoffNotice(
                     target: .codex,
-                    status: tr("Codex opened in Terminal"),
+                    status: tr("%@ opened in %@", client.displayName, ClientOpenings.currentTerminal(.codex).terminalName),
                     detail: tr(
                         "Update the Codex app to %@ or later to use it with MTPLX.",
                         CodexDesktopIntegration.minimumVersion.map(String.init).joined(separator: ".")
@@ -5490,7 +5536,8 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
-    private func apply(snapshot: DashboardSnapshot) {
+    private func apply(snapshot incoming: DashboardSnapshot) {
+        let snapshot = incoming.keepingRows(of: self.snapshot)
         self.snapshot = snapshot
         // Merge the snapshot's `latest` into the existing one rather than
         // replacing it wholesale. Snapshot frames interleave with the SSE

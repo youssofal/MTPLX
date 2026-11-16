@@ -644,15 +644,24 @@ class TensorOffsetKVCache(RotaryOrigin):
         # adds extra offset evals.
         self._granted = False
         self.growth_after_grant = False
+        # Rows the capacity is a multiple of; 0 rounds to ``step`` like the
+        # stock cache. A bank that grows in steps (CompiledVerifyBank.
+        # dense_capacity_step) sets it, so consecutive requests and the rows
+        # of a long answer meet the same few capacities. ``step`` stays the
+        # stock cache's own: ``demote`` hands it back unchanged.
+        self.capacity_step = 0
 
     @classmethod
-    def from_kv_cache(cls, entry: Any, *, reserve_tokens: int) -> "TensorOffsetKVCache":
+    def from_kv_cache(
+        cls, entry: Any, *, reserve_tokens: int, capacity_step: int = 0
+    ) -> "TensorOffsetKVCache":
         cache = cls(
             entry.keys,
             entry.values,
             entry.offset,
             step=getattr(entry, "step", 256),
         )
+        cache.capacity_step = int(capacity_step)
         cache.ensure_capacity(int(entry.offset) + reserve_tokens)
         return cache
 
@@ -708,7 +717,8 @@ class TensorOffsetKVCache(RotaryOrigin):
             return
         if self._granted:
             self.growth_after_grant = True
-        new_capacity = ((needed + self.step - 1) // self.step) * self.step
+        unit = self.capacity_step or self.step
+        new_capacity = ((needed + unit - 1) // unit) * unit
         extra = new_capacity - capacity
         k_shape = (*self.keys.shape[:2], extra, self.keys.shape[3])
         v_shape = (*self.values.shape[:2], extra, self.values.shape[3])
@@ -1530,6 +1540,7 @@ def promote_kv_cache_offsets(
     initial_reserve_tokens: int | None = None,
     qsa_capacity_bucket: int = 0,
     qsa_capacity_plan: FixedM4CapacityPlan | None = None,
+    dense_capacity_step: int = 0,
 ) -> tuple[int, dict[str, int]]:
     """Replace stock full-attention KV caches with tensor-offset adapters.
 
@@ -1545,7 +1556,9 @@ def promote_kv_cache_offsets(
 
     ``qsa_capacity_bucket`` is the strict fixed-M4 bank's capacity bucket for
     the QSA banks it promotes (``TensorOffsetQSACache._bank_capacity``); every
-    other caller leaves it 0.
+    other caller leaves it 0. ``dense_capacity_step`` is a stepped bank's
+    capacity step for the dense KV leaves it promotes
+    (``TensorOffsetKVCache.capacity_step``); 0 keeps the stock rounding.
     """
     promoted = 0
     failures: dict[str, int] = {}
@@ -1668,6 +1681,7 @@ def promote_kv_cache_offsets(
                 if initial_reserve_tokens is not None
                 else reserve_tokens
             ),
+            capacity_step=dense_capacity_step,
         )
         promoted += 1
     from .cache_state import link_paged_window_group
@@ -2237,6 +2251,31 @@ def _compiled_verify_growth_reserve() -> int:
         return max(0, int(raw))
     except (TypeError, ValueError):
         return 512
+
+
+#: Rows a stepped bank's dense KV leaves are a multiple of, and grow by.
+#:
+#: The generic lane grants a leaf its first headroom and demotes the request
+#: to eager once the answer outgrows it, because each growth retraces the
+#: compiled graph and a large grant costs memory (the 2.4.0 regression). On
+#: the 35B-A3B that rule put every answer longer than about 512 tokens on the
+#: eager path for good, and off the native executor; and since each request
+#: got its own capacity, consecutive turns of a session traced (and the
+#: executor recorded) anew. Its KV is small: 10 attention layers of 2 heads of
+#: 256, 20 KiB a row, so a step of 4,096 rows is 80 MiB. Stepped, a long
+#: answer retraces once per 4,096 rows and stays compiled, and the turns of a
+#: session meet the same capacity until the context crosses a step. The cost
+#: is up to one step of masked rows in every verify's attention.
+DENSE_CAPACITY_STEP = 4096
+
+
+def _grows_in_steps(runtime: Any) -> bool:
+    """Whether a generic bank on this runtime sizes its dense KV in steps:
+    where the native verify site serves (mtplx/engine/sites_qwen35.py)."""
+
+    from .engine import sites_qwen35
+
+    return sites_qwen35.serves(runtime)
 
 
 def _fixed_m4_initial_growth_reserve() -> int:
@@ -2923,6 +2962,15 @@ class CompiledVerifyBank:
         )
         if self.capacity_plan is not None:
             self.growth_reserve_tokens = self.capacity_plan.reserve_tokens
+        # On a trunk the native verify site serves (the 35B-A3B), the dense
+        # KV leaves are sized in steps of DENSE_CAPACITY_STEP rows and grow by
+        # one step when an answer reaches the edge, instead of demoting the
+        # request to eager (see DENSE_CAPACITY_STEP for the trade).
+        self.dense_capacity_step = (
+            DENSE_CAPACITY_STEP
+            if not self.strict_no_fallback and _grows_in_steps(runtime)
+            else 0
+        )
         self.capture_backend = resolve_gdn_capture_backend(capture_backend)
         self.parity = bool(parity)
         self.parity2 = bool(parity2)
@@ -3018,6 +3066,9 @@ class CompiledVerifyBank:
         # (bound by install_fixed_m4; see _native_begin).
         self._native_site: Any = None
         self._native_base: dict[str, Any] | None = None
+        # Whether the generic lane looked for its site yet (see
+        # _generic_native_site; mtplx/engine/sites_qwen35.py).
+        self._generic_site_checked = False
         # The site of the recurrent layers' commit (mtplx/engine/commit_qwen4)
         # and this request's counter base, for the request's report.
         self._commit_site: Any = None
@@ -3083,6 +3134,9 @@ class CompiledVerifyBank:
             "parity2_divergent_calls": 0,
             "parity2_first_divergence": None,
             "growth_demotions": 0,
+            # Steps a stepped bank's dense leaves grew by and stayed compiled
+            # (see DENSE_CAPACITY_STEP); always 0 on any other bank.
+            "dense_capacity_steps": 0,
             "growth_handoff_materializations": 0,
             "growth_handoff_state_leaves": 0,
             "growth_handoff_materialize_time_s": 0.0,
@@ -3151,6 +3205,43 @@ class CompiledVerifyBank:
             int(self._rope_delta is not None),
         )
         return key if read_plan is None else (*key, read_plan)
+
+    def _traced_graph_identity(self, key: tuple) -> tuple:
+        """What makes two verify calls of this runtime one traced graph, apart
+        from the shapes of the state they are given (``mx.compile`` keys those
+        itself): the capture layout, the state spec and the bank's ``key``.
+
+        It keys the process-wide program registry and the native executor's
+        geometry alike, so a replayed program is never one traced for another
+        graph.
+        """
+
+        from .attention_context import exact_verify_required
+
+        return (
+            self.capture_backend,
+            self._capture_layout_override,
+            self._extra_capture_layout,
+            self._prepare_compiled_aux is not None,
+            tuple(self._spec or []),
+            int(key[0]),
+            str(key[1] or ""),
+            int(key[2]),
+            # Kernel-route dimension: a trace compiled under the sampled
+            # (vk/nax) verify route bakes those kernels into the graph; a
+            # greedy (t<=0, stock-route) request must never replay it, and
+            # vice versa. Without this key a t=0.6 request's shared trace
+            # would silently serve a t=0 request with non-exact kernels.
+            bool(exact_verify_required()),
+            # Input-signature dimension: an image request's step takes the
+            # rotary delta as one more graph input. The VALUE never keys
+            # anything, so every image request of the process shares one
+            # trace whatever its delta, and text requests keep theirs.
+            bool(key[3]),
+            # The support read a step makes itself bakes the sampler's k and
+            # temperature into the graph.
+            key[4] if len(key) > 4 else None,
+        )
 
     def _rope_args(self) -> tuple[mx.array, ...]:
         """The delta as a positional graph input, or nothing for text."""
@@ -3976,7 +4067,6 @@ class CompiledVerifyBank:
         """
 
         from .attention_context import exact_verify_required
-        from .engine.site import quiet_start
         from .engine.sites_qwen4 import verify_key
 
         key = verify_key(
@@ -3996,8 +4086,10 @@ class CompiledVerifyBank:
             dispatch.get("read_plan") if width <= 4 else None,
         )
         # The start of an answer: its first text is not out yet, and a short
-        # answer must never pay for a recording.
-        return geometry, quiet_start(committed_count)
+        # answer must never pay to record a step this process has not seen
+        # run long.
+        quiet = self._native_site.quiet_start(committed_count, self._native_family(geometry))
+        return geometry, quiet
 
     @staticmethod
     def _native_family(geometry):
@@ -4033,6 +4125,55 @@ class CompiledVerifyBank:
             planned=True,
             windows=self._native_windows(dispatch, _decode_length(input_ids)),
         )
+
+    def _generic_native_begin(self, key, args, state_leaves: int, committed_count: int | None):
+        """The native executor's ticket for a generic compiled verify call, or
+        None when its site does not take the call (which then runs exactly as
+        before).
+
+        The geometry is the traced graph's identity (the one the program
+        registry keys on); the site adds the layout of the inputs, which
+        carries the bank capacity, so a grown bank is another program of the
+        same geometry.
+        """
+
+        if self.parity or self.parity2 or self._fixed_m4_dispatch is not None:
+            return None
+        site = self._generic_native_site()
+        if site is None:
+            return None
+        from .engine.site import quiet_start
+        from .engine.sites_qwen35 import windows
+
+        geometry = self._traced_graph_identity(key)
+        # An unknown answer length is treated as an answer's start: nothing
+        # is recorded or checked on such a call.
+        quiet = quiet_start(0 if committed_count is None else committed_count)
+        if not site.plan(geometry, quiet=quiet):
+            return None
+        return site.begin(
+            geometry,
+            args,
+            # Besides ``args``, a state leaf is held by its cache entry and by
+            # the caller's ``state_in`` list.
+            extra_refs=2,
+            quiet=quiet,
+            planned=True,
+            windows=windows(self._spec or [], len(args) - state_leaves, _decode_length(args[0])),
+        )
+
+    def _generic_native_site(self):
+        """The generic verify site of a model it serves, bound to this bank
+        (with this request's counter base) on first use; None otherwise."""
+
+        if self._native_site is None and not self._generic_site_checked:
+            from .engine import sites_qwen35
+
+            self._generic_site_checked = True
+            if sites_qwen35.serves(self.runtime):
+                self._native_site = sites_qwen35.verify_site(self.runtime)
+                self._native_base = self._native_site.snapshot()
+        return self._native_site
 
     @staticmethod
     def _native_windows(dispatch, width: int) -> list[tuple[int, int, int, int]]:
@@ -5288,20 +5429,27 @@ class CompiledVerifyBank:
                 if self._prepare_compiled_aux is not None
                 else None
             )
-            if boundary in ("both", "pre"):
+            # Same positional contract as the installed replay: ids, the
+            # auxiliary when the runtime prepares one, the rotary delta of an
+            # image request, the state leaves.
+            args = [
+                input_ids,
+                *((compiled_aux,) if compiled_aux is not None else ()),
+                *self._rope_args(),
+                *state_in,
+            ]
+            # The native executor's ticket when its site takes this call
+            # (it then evaluates the inputs itself); None leaves the call
+            # exactly as it was.
+            native = self._generic_native_begin(key, args, len(state_in), committed_count)
+            if native is None and boundary in ("both", "pre"):
                 mx.async_eval(
                     *((compiled_aux,) if compiled_aux is not None else ()),
                     *state_in,
                 )
-            # Same positional contract as the installed replay: ids, the
-            # auxiliary when the runtime prepares one, the rotary delta of an
-            # image request, the state leaves.
             with compiled_dispatch((id(fn), tuple(getattr(input_ids, "shape", ())))):
-                outputs = (
-                    fn(input_ids, compiled_aux, *self._rope_args(), *state_in)
-                    if compiled_aux is not None
-                    else fn(input_ids, *self._rope_args(), *state_in)
-                )
+                outputs = native.outputs if native is not None and native.native else fn(*args)
+            del args
             logits, hidden, captures_flat, state_out = self._unpack_outputs(outputs)
             if donate:
                 # A2.1 commit-first ownership handoff — commit + schedule
@@ -5323,6 +5471,13 @@ class CompiledVerifyBank:
                 if len(self._held_state_refs) > 3:
                     self._held_state_refs.pop(0)
         except Exception as exc:
+            from .engine.runtime import ReplayLost
+
+            if isinstance(exc, ReplayLost):
+                # A committed native replay that was lost has written the
+                # state the eager fallback would read: nothing can serve
+                # this round, and the request ends (mtplx/engine/site.py).
+                raise
             self._exception_failures += 1
             compiled_verify_status["transient_exception_count"] = (
                 int(compiled_verify_status.get("transient_exception_count", 0)) + 1
@@ -5392,7 +5547,12 @@ class CompiledVerifyBank:
             # never alias the current inputs.)
             state_in = None
             self._held_state_refs.clear()
-            mx.async_eval(*outputs)
+            if native is None or not native.native:
+                mx.async_eval(*outputs)  # a native call's outputs are computed
+        if native is not None:
+            # A recorded or checked call closes here, after MLX was free to
+            # write its state in place; a native call closes its times.
+            native.finish(outputs)
         return logits, hidden, captures
 
     def prewarm_ladder(
@@ -5659,6 +5819,23 @@ class CompiledVerifyBank:
             pass
         return _finish()
 
+    def _take_capacity_step(self, cache: Any) -> None:
+        """A stepped bank's dense leaves that just grew by a step stay on the
+        lane: the next call traces that capacity once (and the native site
+        records it once), and the answer stays compiled. Counted per step."""
+
+        grown = [
+            entry
+            for entry in cache
+            if isinstance(entry, TensorOffsetKVCache) and entry.growth_after_grant
+        ]
+        for entry in grown:
+            entry.growth_after_grant = False
+        if grown:
+            self.stats["dense_capacity_steps"] = (
+                int(self.stats.get("dense_capacity_steps", 0)) + 1
+            )
+
     def _materialize_growth_handoff_state(self, cache: Any) -> int:
         """Settle compiled state before the eager tail takes ownership.
 
@@ -5877,7 +6054,10 @@ class CompiledVerifyBank:
         )
         if length > window_ceiling:
             return "length_outside_bank"
-        if extended_window and length > self.max_verify_len:
+        if extended_window and length > self.max_verify_len and not self.dense_capacity_step:
+            # (A stepped bank grows by a step for such a window and stays
+            # compiled, ``_take_capacity_step``; this preflight is the rule
+            # of every other bank.)
             # Dense-capacity preflight: an extended window must never grow a
             # granted dense KV leaf (`promote_kv_cache_offsets` below would
             # call `ensure_capacity(size + length)` and flip
@@ -5930,9 +6110,12 @@ class CompiledVerifyBank:
             initial_reserve_tokens=max(length, self.growth_reserve_tokens),
             qsa_capacity_bucket=self.fixed_m4_capacity_bucket,
             qsa_capacity_plan=self.capacity_plan,
+            dense_capacity_step=self.dense_capacity_step,
         )
         self.stats["promoted"] += promoted
         self._stamp_rope_delta(cache)
+        if self.dense_capacity_step:
+            self._take_capacity_step(cache)
         for entry in cache:
             if isinstance(entry, TensorOffsetKVCache) and entry.growth_after_grant:
                 # A dense leaf outgrew its first-promotion grant: every
@@ -6195,34 +6378,7 @@ class CompiledVerifyBank:
                     read_plan=read_plan,
                 )
             )
-        spec_sig = tuple(self._spec or [])
-        from .attention_context import exact_verify_required
-
-        global_key = (
-            id(self.runtime),
-            self.capture_backend,
-            self._capture_layout_override,
-            self._extra_capture_layout,
-            self._prepare_compiled_aux is not None,
-            spec_sig,
-            int(length),
-            str(hidden_variant or ""),
-            int(key[2]),
-            # Kernel-route dimension: a trace compiled under the sampled
-            # (vk/nax) verify route bakes those kernels into the graph; a
-            # greedy (t<=0, stock-route) request must never replay it, and
-            # vice versa. Without this key a t=0.6 request's shared trace
-            # would silently serve a t=0 request with non-exact kernels.
-            bool(exact_verify_required()),
-            # Input-signature dimension: an image request's step takes the
-            # rotary delta as one more graph input. The VALUE never keys
-            # anything, so every image request of the process shares one
-            # trace whatever its delta, and text requests keep theirs.
-            rope_delta_input,
-            # The support read a step makes itself bakes the sampler's k and
-            # temperature into the graph.
-            read_plan,
-        )
+        global_key = (id(self.runtime), *self._traced_graph_identity(key))
         entry = _SHARED_VERIFY_STEPS.get(global_key)
         if entry is not None:
             fn, host, runtime_ref = entry

@@ -1,0 +1,93 @@
+"""The replay site of the Qwen 3.5 and 3.6 verify forward (first: the 35B-A3B).
+
+The generic compiled verify bank (``graphbank.CompiledVerifyBank``) makes a
+verify forward of these models a pure function of arrays: the token rows, the
+rotary delta of an image request, and every state leaf of the trunk's cache
+(a full-attention layer's keys, values and offset; a recurrent layer's
+convolution tail and state). That function is fixed-shape for a width and a
+bank capacity, so it is a replay site exactly like Flash-Next's fixed-width
+step: recorded from what MLX launches, checked bit for bit at first use, and
+from then on replayed as one command buffer while the MLX function is not
+called. The bank's own routing, promotion and fallbacks stay what they are.
+
+Which models it serves is decided from what the loaded model is, not from a
+name: a trunk whose layers mix gated delta-net and ordinary full attention
+(the Qwen3-Next attention module, a plain KV cache) and route every MLP
+through experts. Flash-Next's trunk has the same mix with its own sparse
+attention and is served by its own fixed-width lane; the dense 27B has no
+experts and keeps its own lane until the site is measured on it.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .site import ReplaySite
+
+# The family-free site constructor (the weights pinned, the persistent
+# operands pinned before each recording, the site registered) still lives
+# with Flash-Next's sites; it moves to a shared module with the size-generic
+# sites, and this import with it.
+from .sites_qwen4 import _site
+
+VERIFY = "qwen35.verify"
+_ATTRIBUTE = "_mtplx_native_qwen35_verify_site"
+
+
+def serves(runtime: Any) -> bool:
+    """True for a loaded hybrid trunk of ordinary attention and routed experts
+    (the 35B-A3B)."""
+
+    try:
+        from mlx_lm.models.qwen3_next import Qwen3NextAttention
+    except ImportError:  # an mlx-lm without the family serves no such model
+        return False
+    model = getattr(runtime, "model", None)
+    text = getattr(getattr(model, "language_model", model), "model", None)
+    layers = list(getattr(text, "layers", None) or ())
+    attention = [layer for layer in layers if not getattr(layer, "is_linear", False)]
+    if not attention or len(attention) == len(layers):
+        return False
+    ordinary = all(isinstance(getattr(layer, "self_attn", None), Qwen3NextAttention) for layer in attention)
+    routed = all(hasattr(getattr(layer, "mlp", None), "switch_mlp") for layer in layers)
+    return ordinary and routed
+
+
+def verify_site(runtime: Any) -> ReplaySite:
+    """The runtime's site (one per loaded model; its programs serve every request)."""
+
+    return _site(runtime, _ATTRIBUTE, VERIFY, _output_name)
+
+
+def _output_name(index: int) -> str:
+    if index == 0:
+        return "logits"
+    if index == 1:
+        return "hidden"
+    return f"output[{index}] (captures, then state leaves)"
+
+
+def windows(spec: list[tuple[int, str, int]], first_state: int, width: int) -> list[tuple[int, int, int, int]]:
+    """The banks a verify call writes only its own rows of (``ReplaySite.begin``).
+
+    A full-attention layer's leaves are its keys and values ``[1, heads,
+    capacity, dim]`` and its offset (a scalar): the call writes ``width`` rows
+    of each bank at the offset and reads them after, so its first-use check
+    runs on the banks in place instead of copies whose size grows with the
+    context. Recurrent state is small and is copied.
+    """
+
+    from ..graphbank import VERIFY_SPEC_KIND_FULL_ATTN
+
+    found: list[tuple[int, int, int, int]] = []
+    position = first_state
+    for _layer, kind, leaves in spec:
+        if kind == VERIFY_SPEC_KIND_FULL_ATTN and leaves == 3:
+            offset = position + 2
+            found.append((position, 2, offset, int(width)))
+            found.append((position + 1, 2, offset, int(width)))
+        position += int(leaves)
+    return found
+
+
+__all__ = ["VERIFY", "serves", "verify_site", "windows"]

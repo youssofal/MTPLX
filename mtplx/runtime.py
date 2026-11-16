@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import draft_replay
 from .artifacts import (
     inspect_model,
     load_config,
@@ -404,7 +405,14 @@ class MTPLXRuntime:
             params, _accepts_kwargs = _keywords(self.model.mtp_forward)
             if "mtp_depth" in params:
                 kwargs["mtp_depth"] = mtp_depth
-            return self.model.mtp_forward(hidden_states, next_token_ids, **kwargs)
+            recording = draft_replay.recording()
+            offset = draft_replay.cache_length(mtp_cache) if recording else 0
+            result = self.model.mtp_forward(hidden_states, next_token_ids, **kwargs)
+        if recording:
+            draft_replay.record(
+                hidden_states, next_token_ids, offset=offset, position=position_offset, depth=mtp_depth
+            )
+        return result
 
     def update_mtp_cache(
         self,
