@@ -320,9 +320,12 @@ class CostModelDepthPolicy:
     """Cost-model adaptive depth: maximize expected committed tokens per
     wall-clock cycle, not acceptance streaks.
 
-    There is no depth-0 park or exit: speculation always pays on our 27B
-    lanes (an escape hatch would matter for head_dim-512 and MoE models).
-    The design:
+    Ported from omlx's ``_DepthController`` (jundot/omlx v0.5.4rc1,
+    omlx/patches/mlx_lm_mtp/batch_generator.py) with the depth-0
+    park/exit machinery deliberately left out for now (our 27B lanes
+    always profit from speculation; the escape hatch matters for
+    head_dim-512/MoE models and can come later). Their measured design
+    decisions preserved verbatim:
 
     - ``score(d) = (1 + p1 + p1 p2 + ...) / t_est(d)``.
     - Acceptance is a token-domain EMA (a property of model/content);
@@ -332,10 +335,11 @@ class CostModelDepthPolicy:
     - The marginal cost of an extra verify row is the measured slope
       between the cheapest and priciest measured depths, not a constant.
     - Probes are bidirectional and staleness-directed, duty-bounded to
-      ~15% of cycles: re-measuring a SHALLOWER rival is what breaks a
-      depth-2 lock (a stale-high t[1] would hide depth 1 forever).
-    - The cost EMA is per-cycle, not weighted by staleness age: age
-      weighting injects probe-burst noise straight into the decision.
+      ~15% of cycles: re-measuring a SHALLOWER rival is what breaks the
+      depth-2 lock omlx measured (stale-high t[1] hides depth 1 forever).
+    - The cost EMA is per-cycle, NOT staleness-age-weighted: omlx
+      measured age-weighting worse (probe-burst noise injected straight
+      into the decision; prose re-over-drafted 1.6%).
 
     Drop-in for the ``AdaptiveDepthPolicy`` interface: ``current_depth``
     plus ``observe(attempted_depth=, accepted_depths=)``. Cycle cost is
