@@ -730,7 +730,7 @@ def _add_mtp_toggle_args(parser: argparse.ArgumentParser) -> None:
 # MLX/FastAPI-free, so the CLI can import it without dragging in the server).
 SCHEDULER_MODE_CHOICES = tuple(mode.value for mode in SchedulerMode)
 BATCHING_PRESET_CHOICES = ("solo", "latency", "agent", "throughput")
-ADAPTIVE_POLICY_CHOICES = ("none", "streak", "expected_value", "cost")
+ADAPTIVE_POLICY_CHOICES = ("none", "streak", "expected_value", "cost", "rounds")
 
 
 def _add_ngram_prewarm_args(parser: argparse.ArgumentParser) -> None:

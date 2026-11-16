@@ -311,6 +311,8 @@ def prompt_lease_fields(
     prompt_len: int,
     boundaries: Any,
     runtime: Any = None,
+    resumed_at: int = 0,
+    lease_point: tuple | None = None,
 ) -> dict[str, Any]:
     """``SessionBank.put`` arguments that bank a finished prompt as a lease.
 
@@ -324,6 +326,16 @@ def prompt_lease_fields(
     live recurrent buffers the verifier writes in place. Its size is recorded
     on ``runtime`` (``anchor_nbytes``): it is what the server's admission
     charges for publishing a prompt.
+
+    The lease also keeps a checkpoint where the prompt's prefill resumed the
+    stored conversation (``resumed_at``), for the client that cancels the
+    answer and sends another message in its place: that prompt leaves this
+    one where the last turn ended, below the anchor. ``lease_point`` is that
+    checkpoint when the restore took the conversation's only copy at its end,
+    where no checkpoint is stored (``LeaseReturn.anchor``). Without it the
+    next turn resumed at whatever older checkpoint the budget had kept, or
+    read the conversation back from SSD beside this lease (12 November: 1.83
+    s to first text and two copies for a moment, at 118K tokens).
     """
 
     import mlx.core as mx
@@ -347,11 +359,14 @@ def prompt_lease_fields(
         record for record in (boundaries or ())
         if int(record[0]) != prompt_len
     ]
+    if lease_point is not None:
+        kept.append(lease_point)
     return {
         "keep_live_ref": True,
         "mtp_history_snapshot": None,
         "mtp_history_cache_ref": committed_mtp_cache,
         "gdn_boundaries": [*kept, (prompt_len, snapshot, hidden)],
+        "resumed_at": int(resumed_at),
     }
 
 

@@ -382,6 +382,11 @@ def bank_report(result) -> dict:
 # report they compare such a round is the native round it would have been on
 # a quiet machine (and is kept under its own key); more than a few of them
 # fails the test, because that would be the code.
+#
+# The same late handler can fall inside a recording: MLX copies the array it
+# could not write in place, the recording is one launch longer than the next,
+# and the site keeps the shorter and records once more (its ``rechecks``). That
+# third recording is the loaded machine's too, and is counted the same way.
 LOAD_REASONS = ("state_shared",)
 LOAD_ROUNDS_ALLOWED = 3
 
@@ -390,11 +395,17 @@ def native_report(result) -> dict:
     report = dict(bank_report(result).get("native_engine") or {})
     fallback = dict(report.get("fallback") or {})
     given_back = sum(int(fallback.pop(reason, 0)) for reason in LOAD_REASONS)
-    if given_back:
-        assert given_back <= LOAD_ROUNDS_ALLOWED, (
-            f"{given_back} rounds were given back for a held state bank: {report.get('fallback')}"
+    recorded_again = min(int(report.get("rechecks", 0)), int(fallback.get("recording", 0)))
+    if given_back or recorded_again:
+        assert given_back + recorded_again <= LOAD_ROUNDS_ALLOWED, (
+            f"{given_back} rounds were given back for a held state bank and {recorded_again} "
+            f"recordings were made again: {report.get('fallback')}"
         )
+        if recorded_again:
+            fallback["recording"] -= recorded_again
+            report["recorded_again_under_load"] = recorded_again
+        if given_back:
+            report["given_back_under_load"] = given_back
         report["fallback"] = fallback
-        report["native"] = int(report.get("native", 0)) + given_back
-        report["given_back_under_load"] = given_back
+        report["native"] = int(report.get("native", 0)) + given_back + recorded_again
     return report

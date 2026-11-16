@@ -822,6 +822,9 @@ def resolve_request_policy(
     observability["request_reasoning_mode"] = request_reasoning_mode
     observability["request_enable_thinking"] = bool(thinking_enabled)
     observability["request_reasoning_effort"] = reasoning_effort
+    if thinking_enabled and thinking_controls_allowed:
+        # A cap on its own thinking is one of the client's thinking controls.
+        observability.update(srv._client_thinking_budget(request))
     observability.update(
         _responses_reasoning_observability(metadata, reasoning_effort)
     )

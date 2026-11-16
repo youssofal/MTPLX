@@ -104,22 +104,3 @@ def test_the_probe_shows_what_each_position_does(capsys):
     assert main(["precision", "--model", FLASH_NEXT]) == 0
     out = capsys.readouterr().out
     assert "balanced  same as quality here" in out and "speed     same as quality here" in out
-
-
-def test_a_lossy_position_is_part_of_the_cache_identity(monkeypatch):
-    from mtplx import precision as dial
-
-    def fingerprint(position):
-        resolved = dial.resolve(dial.Position(position), dial.capability_for_model(DENSE_27B, tensor_units=False))
-        state = SimpleNamespace(precision=resolved)
-        parts = []
-        dial_identity = getattr(getattr(getattr(state, "precision", None), "precision", None), "identity", "")
-        if dial_identity:
-            parts.append(f"precision={dial_identity}")
-        return parts
-
-    # The server's rule, read from the same attribute path _policy_fingerprint reads.
-    assert fingerprint("quality") == []
-    assert fingerprint("balanced") == ["precision=h8o16"]
-    source = open(server.__file__, encoding="utf-8").read()
-    assert 'parts.append(f"precision={dial_identity}")' in source

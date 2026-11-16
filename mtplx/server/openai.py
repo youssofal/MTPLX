@@ -1948,6 +1948,13 @@ class ChatCompletionRequest(BaseModel):
     seed: int | None = None
     enable_thinking: bool | None = None
     reasoning_effort: str | None = None
+    # The client's own cap on reasoning tokens, under the names clients send
+    # it by (_client_thinking_budget). Declared so that none of them is
+    # silently swallowed by extra="allow"; typed loosely so that a value this
+    # server does not read as a cap is ignored, not refused.
+    thinking_budget: Any = None
+    thinking_token_budget: Any = None
+    reasoning: Any = None
     stream: bool = False
     tools: list[dict[str, Any]] | None = None
     tool_choice: Any = None
@@ -7170,6 +7177,13 @@ def _anthropic_thinking_to_enable_thinking(thinking: Any) -> bool | None:
     return None
 
 
+def _anthropic_thinking_budget(thinking: Any) -> Any:
+    """``thinking.budget_tokens``: the request's own cap on reasoning tokens,
+    passed on as the chat request's ``thinking_budget``."""
+
+    return thinking.get("budget_tokens") if isinstance(thinking, dict) else None
+
+
 def _anthropic_disable_parallel_tool_use(tool_choice: Any) -> bool | None:
     """Anthropic's parallel-tools preference rides as a sibling key on
     tool_choice (``{"type": "auto", "disable_parallel_tool_use": true}``).
@@ -7264,6 +7278,7 @@ def _anthropic_to_chat_request(
         stop=request.stop_sequences,
         metadata=request.metadata,
         enable_thinking=enable_thinking,
+        thinking_budget=_anthropic_thinking_budget(request.thinking),
         depth=request.depth,
         draft_block_size=request.draft_block_size,
         gemma_draft_block_size=request.gemma_draft_block_size,
@@ -18967,6 +18982,10 @@ def _metrics_envelope(
         # Recurrent checkpoints the prompt left for later turns, and for an
         # image prompt how close to its first image the newest one sits.
         "session_checkpoints": stats.get("session_checkpoints") or {},
+        # The read split into its forwards: rows, wall and n-gram wait of
+        # each, so a slow read says whether it was the GPU, the width of the
+        # read or rows that were not in memory yet.
+        "prefill_forwards": stats.get("prefill_forwards") or {},
         "prompt_state_total_time_s": float(
             stats.get("prompt_state_total_time_s") or 0.0
         ),
@@ -20107,6 +20126,11 @@ def _health_prefill_lanes_payload() -> dict[str, Any]:
             "proven": _selectors.kept_topk_proven(),
             **_selectors.kept_topk_stats(),
         }
+        lanes["score_reuse"] = {
+            "proven": _selectors.score_reuse_proven(),
+            "requested": _selectors.score_reuse_requested(),
+            **_selectors.score_reuse_stats(),
+        }
     except Exception:
         pass
     try:
@@ -20213,9 +20237,9 @@ def _coerce_setting(name: str, value: Any) -> Any:
         return coerced
     if name == "adaptive_policy":
         text = str(value).strip().lower()
-        if text not in {"none", "streak", "expected_value", "cost"}:
+        if text not in {"none", "streak", "expected_value", "cost", "rounds"}:
             raise ValueError(
-                "adaptive_policy must be one of none, streak, expected_value, cost"
+                "adaptive_policy must be one of none, streak, expected_value, cost, rounds"
             )
         return text
     if name == "generation_mode":
@@ -27038,6 +27062,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "pre_first_token_setup_s",
     "session_restore_served",
     "session_checkpoints",
+    "prefill_forwards",
     "prompt_state_total_time_s",
     "prompt_state_unattributed_time_s",
     "first_primary_sample_time_s",
@@ -27986,12 +28011,6 @@ def _policy_fingerprint(
         f"online_hidden={json.dumps(online_hidden, sort_keys=True, separators=(',', ':'))}",
     ]
     normalized_cache_scope = str(cache_scope or "").strip()
-    # A lossy dial position is part of a conversation's identity: history
-    # read at one precision is never continued at another. Empty at Quality,
-    # so every conversation banked before the dial keeps its identity.
-    dial_identity = getattr(getattr(getattr(state, "precision", None), "precision", None), "identity", "")
-    if dial_identity:
-        parts.append(f"precision={dial_identity}")
     if _model_family_for_state(state) == "qwen4_exp":
         from mtplx.models.qwen4_exp import vision_qsa_enabled
 
@@ -28015,6 +28034,14 @@ def _policy_fingerprint(
                 f"{getattr(mtp_batch_lane, 'config_fingerprint', 'unknown')}",
             )
         )
+    # History kept at a lossy precision is another conversation state for the
+    # same tokens. A lossless server adds nothing here, so what it banked
+    # before the dial existed still restores.
+    from mtplx.precision import Precision
+
+    precision_identity = Precision.served(_effective_paged_kv_quantization()).identity
+    if precision_identity:
+        parts.append(f"precision={precision_identity}")
     if normalized_cache_scope and normalized_cache_scope != "stable":
         parts.append(f"cache_scope={normalized_cache_scope}")
     return ";".join(parts)
@@ -28418,6 +28445,10 @@ def _make_adaptive_policy(
             increase_after=int(args.adaptive_increase_after),
             decrease_after=int(args.adaptive_decrease_after),
         )
+    if policy == "rounds":
+        from mtplx.round_depth import RoundDepth
+
+        return RoundDepth(max_depth=effective_max_depth, min_depth=effective_min_depth)
     if policy == "cost":
         from mtplx.adaptive import CostModelDepthPolicy
 
@@ -37810,6 +37841,40 @@ def _request_chat_template_kwargs(request: Any) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def _client_thinking_budget(request: Any) -> dict[str, Any]:
+    """The cap on reasoning tokens a client sent with its request, as request
+    log fields; empty when it sent none.
+
+    Clients spell it ``thinking_budget`` (Qwen's own API, and what the
+    ``thinking.budget_tokens`` of a /v1/messages request arrives as),
+    ``thinking_token_budget``, ``reasoning.max_tokens``, or ``thinking_budget``
+    among the chat template's kwargs. The first of these that holds a positive
+    whole number is the cap. Anything else is no cap: whether the model thinks
+    at all is ``enable_thinking``'s to say, not a budget of zero's.
+    """
+
+    reasoning = getattr(request, "reasoning", None)
+    spellings = (
+        ("thinking_budget", getattr(request, "thinking_budget", None)),
+        ("thinking_token_budget", getattr(request, "thinking_token_budget", None)),
+        (
+            "reasoning.max_tokens",
+            reasoning.get("max_tokens") if isinstance(reasoning, dict) else None,
+        ),
+        (
+            "chat_template_kwargs.thinking_budget",
+            _request_chat_template_kwargs(request).get("thinking_budget"),
+        ),
+    )
+    for field_name, value in spellings:
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return {
+                "request_thinking_budget": value,
+                "request_thinking_budget_field": field_name,
+            }
+    return {}
+
+
 def _thinking_enabled_for_request(
     state: ServerState,
     request: ChatCompletionRequest,
@@ -37901,13 +37966,11 @@ def _thinking_guard_covers_chat() -> bool:
     return os.environ.get("MTPLX_THINKING_GUARD_SCOPE", "agent").strip().lower() == "all"
 
 
-def _thinking_guard_config_for_request(
-    state: ServerState,
-    *,
-    prompt_ids: list[int],
-    request_observability: Mapping[str, Any] | None,
-) -> Any | None:
-    """Resolve the agent-lane reasoning budget for this request, or None.
+def _agent_thinking_budget(
+    state: ServerState, observability: Mapping[str, Any]
+) -> tuple[bool, int] | None:
+    """The operator's reasoning budget for an agent-lane request, as
+    ``(switched on at launch, tokens)``; None outside its scope.
 
     DISABLED BY DEFAULT (project policy, 2026-07-20: no generation-policy
     intervention ships on). Opt-in surfaces: --agent-thinking-budget
@@ -37915,21 +37978,14 @@ def _thinking_guard_config_for_request(
     the env is consulted even when the CLI arg is off, so an operator can
     enable the guard on a stock launch.
 
-    Scope when enabled: requests that declare tools AND have thinking
-    enabled (the OpenCode/agent tool loop) — plain chat and no-think
-    requests never get a guard. ``MTPLX_THINKING_GUARD_SCOPE=all`` widens
-    the opt-in to plain chat with thinking enabled (xhigh chat marathons
-    and single-token collapses inside ``<think>`` have the same shape as
-    the agent-lane ones); no-think requests still never get a guard. The
-    guard is a surfaced budget (telemetry key thinking_guard); below the
-    budget decode is bit-exact. Mechanism and the 2026-07-20 chess-marathon
-    forensics: mtplx/thinking_guard.py.
+    Scope when enabled: requests that declare tools (the OpenCode/agent tool
+    loop) — plain chat never gets this budget.
+    ``MTPLX_THINKING_GUARD_SCOPE=all`` widens the opt-in to plain chat with
+    thinking enabled (xhigh chat marathons and single-token collapses inside
+    ``<think>`` have the same shape as the agent-lane ones).
     """
-    obs = request_observability or {}
-    if not bool(obs.get("request_enable_thinking")):
-        return None
     try:
-        tool_count = int(obs.get("request_tool_count") or 0)
+        tool_count = int(observability.get("request_tool_count") or 0)
     except (TypeError, ValueError):
         tool_count = 0
     if tool_count <= 0 and not _thinking_guard_covers_chat():
@@ -37939,32 +37995,66 @@ def _thinking_guard_config_for_request(
         .strip()
         .lower()
     )
-    arg_enabled = True
-    budget = 3072
     if raw in {"off", "0", "false", "no", "none"}:
-        arg_enabled = False
-    elif raw == "auto":
-        effort = str(obs.get("request_reasoning_effort") or "").strip().lower()
-        budget = _AGENT_THINKING_BUDGET_BY_EFFORT.get(effort, 3072)
+        return False, 3072
+    if raw == "auto":
+        effort = str(observability.get("request_reasoning_effort") or "").strip().lower()
+        return True, _AGENT_THINKING_BUDGET_BY_EFFORT.get(effort, 3072)
+    try:
+        budget = int(raw)
+    except ValueError:
+        return False, 3072
+    return budget > 0, budget
+
+
+def _thinking_guard_config_for_request(
+    state: ServerState,
+    *,
+    prompt_ids: list[int],
+    request_observability: Mapping[str, Any] | None,
+) -> Any | None:
+    """Resolve the reasoning budget for this request, or None.
+
+    A cap the client sent with its request (``request_thinking_budget``, see
+    ``_client_thinking_budget``) is the client's own instruction: it is
+    honoured on every thinking request, with or without tools. Without one
+    the operator's agent-lane budget applies (``_agent_thinking_budget``),
+    which is off unless asked for. An operator's MTPLX_THINKING_BUDGET can
+    lower a client's cap or, set to off, switch every budget off; it never
+    raises what the client asked for.
+
+    No-think requests never get a guard. The guard is a surfaced budget
+    (telemetry key thinking_guard); below the budget decode is bit-exact.
+    Mechanism and the 2026-07-20 chess-marathon forensics:
+    mtplx/thinking_guard.py.
+    """
+    obs = request_observability or {}
+    if not bool(obs.get("request_enable_thinking")):
+        return None
+    client_budget = int(obs.get("request_thinking_budget") or 0)
+    if client_budget > 0:
+        enabled, budget = True, client_budget
     else:
-        try:
-            budget = int(raw)
-        except ValueError:
-            arg_enabled = False
-        if budget <= 0:
-            arg_enabled = False
+        operator = _agent_thinking_budget(state, obs)
+        if operator is None:
+            return None
+        enabled, budget = operator
     tokenizer = getattr(state.runtime, "tokenizer", None)
     markers = think_marker_ids(tokenizer)
     if markers is None:
         return None
     starts_in_think = int(markers[0]) in {int(t) for t in prompt_ids[-8:]}
     config = thinking_guard_config_from_env(
-        arg_enabled,
+        enabled,
         budget_tokens=budget,
         tokenizer=tokenizer,
         starts_in_think=starts_in_think,
     )
-    return config if getattr(config, "enabled", False) else None
+    if not getattr(config, "enabled", False):
+        return None
+    if 0 < client_budget < config.budget_tokens:
+        config = replace(config, budget_tokens=client_budget)
+    return config
 
 
 def _aime_visible_working_for_request(metadata: Mapping[str, Any]) -> bool:
@@ -45839,6 +45929,10 @@ def create_app(state: ServerState) -> FastAPI:
             ),
         )
 
+    from .block_drafter_probe import register_block_drafter_probe
+
+    register_block_drafter_probe(app, state)
+
     # Mount the dashboard SPA last so its catch-all does not shadow the
     # explicit routes above (FastAPI/Starlette route resolution is order-
     # sensitive once a StaticFiles mount with html=True is involved).
@@ -46595,7 +46689,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--adaptive-policy",
-        choices=["none", "streak", "expected_value", "cost"],
+        choices=["none", "streak", "expected_value", "cost", "rounds"],
         default="none",
         help="Optional per-request native-MTP depth policy. Exact sampler semantics remain unchanged.",
     )

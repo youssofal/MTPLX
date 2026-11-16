@@ -55,6 +55,13 @@ class Precision:
     history_bits: int = 16
     operand_bits: int = 16
 
+    @classmethod
+    def served(cls, kv_quantization: str, operand_bits: int = 16) -> "Precision":
+        """The precision a running server has, from its history storage mode."""
+
+        history = {mode: bits for bits, mode in _KV_QUANTIZATION.items()}
+        return cls(history_bits=history[kv_quantization], operand_bits=operand_bits)
+
     @property
     def lossless(self) -> bool:
         return self.history_bits == 16 and self.operand_bits == 16

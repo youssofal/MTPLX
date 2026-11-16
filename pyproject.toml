@@ -116,7 +116,7 @@ include = ["mtplx*", "vllm_metal*"]
 
 [tool.setuptools.package-data]
 mtplx = ["templates/**/*.jinja", "data/*.npy"]
-"mtplx.benchmarks" = ["prompts/*.jsonl"]
+"mtplx.benchmarks" = ["prompts/*.jsonl", "prompts/quality/*.toml"]
 "mtplx.dashboard" = ["_static/**/*"]
 "vllm_metal.metal" = [
   "README.md",
