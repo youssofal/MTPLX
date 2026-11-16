@@ -131,6 +131,7 @@ from mtplx.server.stream_recovery import (
 )
 from mtplx.server.prefill_safety import (
     make_prefill_system_guard,
+    make_prefill_width_steps,
     score_prompt_with_memory_policy,
     settle_wide_prefill_chunk,
 )
@@ -22051,6 +22052,22 @@ class _PrefillSystemGuard:
         }
         return True
 
+    def engine_reading(self) -> tuple[int, int] | None:
+        """What the engine holds and its limit, read as the engine line below
+        reads them; None without a limit or an allocator reading."""
+
+        stats = _mlx_memory_stats_live()
+        if self.limit <= 0 or _allocator_reading_failure(stats) is not None:
+            return None
+        active = int(stats.get("active_memory_bytes") or 0)
+        pool = int(stats.get("cache_memory_bytes") or 0)
+        if active <= 0:
+            return None
+        live, _fields = _footprint_floor(
+            self.state, limit=self.limit, allocator_bytes=active + pool
+        )
+        return int(live) - pool, int(self.limit)
+
     def _evaluate(self) -> dict[str, Any]:
         """Read the engine and the Mac once and name the line crossed, if any."""
 
@@ -33507,6 +33524,21 @@ def _run_generation(
                 if _pressure_abort_requested(state):
                     return True
                 return prefill_system_guard()
+
+            # A wide read re-chooses its width at each chunk boundary (behind
+            # its switch); the streaming prefill finds it on the abort check.
+            _prefill_abort_check.prefill_width_steps = make_prefill_width_steps(
+                state, prompt_tokens=len(prompt_ids), granted=prefill_chunk_tokens,
+                rungs=wide_prefill_rungs, priced=admission_pricing.get("growth"),
+                guard=prefill_system_guard,
+            )
+            if (
+                _prefill_abort_check.prefill_width_steps is not None
+                and request_observability is not None
+            ):
+                request_observability["prefill_width_steps"] = (
+                    _prefill_abort_check.prefill_width_steps.receipt
+                )
 
             # The generation's prefill progress also tells the per-chunk
             # check when the forwards are done.

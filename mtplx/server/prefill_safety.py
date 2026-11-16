@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 
 def prompt_scoring_forward_widths(
@@ -106,6 +107,170 @@ _WIDE_CHUNK_ADMISSION_REFUSED_REASON = (
     "memory line; the request's prefill_admission_shed receipt carries the "
     "arithmetic"
 )
+
+#: Width steps for a wide Flash-Next read (off by default). It turns on once a
+#: cold 130K pair on Optimized Speed and on Bare Speed shows prefill
+#: flat-or-better and peak memory lower, with the same answers.
+PREFILL_WIDTH_STEPS_ENV = "MTPLX_QWEN4_PREFILL_WIDTH_STEPS"
+
+
+def prefill_width_steps_enabled() -> bool:
+    raw = (os.environ.get(PREFILL_WIDTH_STEPS_ENV) or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def prefill_width_step(
+    rungs: Sequence[int],
+    current: int,
+    engine_bytes: int,
+    limit_bytes: int,
+    price: Callable[[int], int],
+) -> int | None:
+    """The widest rung no wider than ``current`` whose next chunk fits.
+
+    ``price`` is the per-chunk reserve the memory guard charges a width. None
+    when even the narrowest rung would carry the engine past its limit: the
+    guard then refuses, as it does today.
+    """
+
+    for width in sorted({int(r) for r in rungs if 0 < int(r) <= int(current)}, reverse=True):
+        if int(engine_bytes) + int(price(width)) <= int(limit_bytes):
+            return width
+    return None
+
+
+class PrefillWidthSteps:
+    """A wide read whose chunk width is chosen again at every chunk boundary.
+
+    Before each chunk the widest rung (never wider than the one the request
+    was granted) is priced with the guard's own per-chunk reserve against what
+    the engine holds at that boundary; the read steps down instead of being
+    refused, and the guard is handed the narrower reserve. The buffer pool is
+    emptied after each chunk's blocking eval and once when the read ends, so
+    decode keeps its own pool. ``receipt`` is the request log's record.
+    """
+
+    def __init__(
+        self,
+        *,
+        granted: int,
+        rungs: Sequence[int],
+        price: Callable[[int], int],
+        reading: Callable[[], tuple[int, int] | None],
+        guard: Any = None,
+    ) -> None:
+        self.current = int(granted)
+        self.rungs = sorted({int(r) for r in rungs if 0 < int(r) <= int(granted)} | {int(granted)}, reverse=True)
+        self._price = price
+        self._prices: dict[int, int] = {}
+        self._reading = reading
+        self.guard = guard
+        self.receipt: dict[str, Any] = {
+            "granted_chunk_tokens": int(granted),
+            "rungs": list(self.rungs),
+            "chunks_by_width": {},
+            "step_downs": [],
+            "pool_empties": 0,
+            "pool_emptied_bytes": 0,
+            "no_rung_fits": None,
+        }
+
+    @property
+    def granted(self) -> int:
+        return int(self.receipt["granted_chunk_tokens"])
+
+    def price(self, width: int) -> int:
+        width = int(width)
+        if width not in self._prices:
+            self._prices[width] = max(0, int(self._price(width)))
+        return self._prices[width]
+
+    def width_before_chunk(self, position: int) -> int:
+        """The width the chunk starting at ``position`` runs at."""
+
+        reading = self._reading()
+        if reading is not None and self.receipt["no_rung_fits"] is None:
+            engine, limit = int(reading[0]), int(reading[1])
+            width = prefill_width_step(self.rungs, self.current, engine, limit, self.price)
+            if width is None:
+                # The guard's own check refuses this chunk with today's message.
+                width = self.rungs[-1]
+                self.receipt["no_rung_fits"] = {
+                    "at_token": int(position), "engine_bytes": engine,
+                    "limit_bytes": limit, "needed_bytes": self.price(width),
+                }
+            if width < self.current:
+                self.receipt["step_downs"].append({
+                    "at_token": int(position),
+                    "from_chunk_tokens": int(self.current),
+                    "to_chunk_tokens": int(width),
+                    "engine_bytes": engine,
+                    "limit_bytes": limit,
+                    "from_needed_bytes": self.price(self.current),
+                    "to_needed_bytes": self.price(width),
+                })
+                self.current = int(width)
+            if self.guard is not None:
+                self.guard.chunk_reserve_bytes = self.price(self.current)
+        counts = self.receipt["chunks_by_width"]
+        counts[str(self.current)] = int(counts.get(str(self.current), 0)) + 1
+        return self.current
+
+    def empty_pool(self) -> float:
+        """Hand the buffer pool back after a blocking eval; seconds spent."""
+
+        import time
+
+        import mlx.core as mx
+
+        started = time.perf_counter()
+        held = int(mx.get_cache_memory())
+        mx.clear_cache()
+        self.receipt["pool_empties"] += 1
+        self.receipt["pool_emptied_bytes"] += max(0, held - int(mx.get_cache_memory()))
+        return time.perf_counter() - started
+
+
+def make_prefill_width_steps(
+    state: Any,
+    *,
+    prompt_tokens: int,
+    granted: int | None,
+    rungs: Sequence[int],
+    priced: Mapping[str, Any] | None,
+    guard: Any,
+) -> PrefillWidthSteps | None:
+    """The width steps for a read on the wide-chunk lane, or None (switch
+    off, no wide rung granted). Rungs: the request's wide rungs up to the one
+    it was granted, then the profile's own chunk."""
+
+    if not prefill_width_steps_enabled() or not granted or not rungs:
+        return None
+    from mtplx.generation import _prefill_chunk_size
+    from mtplx.server import openai as srv
+
+    granted = int(granted)
+
+    def price(width: int) -> int:
+        if (
+            isinstance(priced, Mapping)
+            and priced.get("chunk_bytes") is not None
+            and priced.get("prefill_chunk_tokens") == width
+        ):
+            return int(priced["chunk_bytes"])
+        return int(
+            srv._prefill_chunk_reserve_bytes(
+                state, prompt_tokens=prompt_tokens, chunk_tokens=width, priced=None
+            )
+        )
+
+    return PrefillWidthSteps(
+        granted=granted,
+        rungs=[*rungs, int(_prefill_chunk_size())],
+        price=price,
+        reading=getattr(guard, "engine_reading", lambda: None),
+        guard=guard,
+    )
 
 
 def settle_wide_prefill_chunk(

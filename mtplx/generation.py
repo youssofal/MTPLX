@@ -7,7 +7,7 @@ optimized runtime can tighten the same contracts after the MTP-1 gates pass.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 import contextlib
@@ -2550,6 +2550,29 @@ def _iter_prefill_chunk_spans(
         ),
         mandatory_edges,
     )
+
+
+def _stepped_prefill_spans(
+    spans: list[tuple[int, int]], steps: Any | None
+) -> Iterator[tuple[int, int]]:
+    """The plan's spans, each cut to the width its chunk boundary allows.
+
+    ``steps`` (``prefill_safety.PrefillWidthSteps``) is asked for the width
+    right before each chunk, once the previous chunk has finished; a span is
+    cut only after the width stepped below the granted one, so every edge of
+    the plan stays an edge. Without steps the plan is yielded unchanged.
+    """
+
+    if steps is None:
+        yield from spans
+        return
+    for start, end in spans:
+        cut = start
+        while cut < end:
+            width = int(steps.width_before_chunk(cut))
+            stop = end if width >= int(steps.granted) else min(end, cut + max(1, width))
+            yield cut, stop
+            cut = stop
 
 
 def _sustained_prefill_layout(context_tokens: int | None = None) -> str:
@@ -9030,6 +9053,9 @@ def _prefill_committed_mtp_history_streaming(
         mandatory_edges=_cold_edges,
         chunk_size=prefill_chunk_size,
     )
+    # A wide read's per-chunk width and pool handback (behind its switch,
+    # mtplx.server.prefill_safety.PrefillWidthSteps); None keeps the plan.
+    _width_steps = getattr(abort_check, "prefill_width_steps", None)
     # PLE n-gram prefill lookahead (MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD, off
     # by default). Every prompt token is known here, so a worker thread can
     # hash and page-warm chunk k+1's 32,768 sidecar rows while chunk k's
@@ -9037,7 +9063,7 @@ def _prefill_committed_mtp_history_streaming(
     # stalls totalling 2,313 ms with the GPU fully idle.
     with _ple_prefill_lookahead_scope(rt, body, mtp_streaming_spans):
         _chunk_trace = _prefill_chunk_trace_enabled()
-        for start, end in mtp_streaming_spans:
+        for start, end in _stepped_prefill_spans(mtp_streaming_spans, _width_steps):
             _iter_started = time.perf_counter()
             _check_postcommit_abort(abort_check)
             chunk_array = body_array[:, start:end]
@@ -9197,7 +9223,11 @@ def _prefill_committed_mtp_history_streaming(
             )
             del hidden_chunk
             del logits_chunk
-            _cleanup_s = _prefill_chunk_cache_cleanup(rt)
+            _cleanup_s = (
+                _width_steps.empty_pool()
+                if _width_steps is not None
+                else _prefill_chunk_cache_cleanup(rt)
+            )
             target_forward_time += _cleanup_s
             _boundary_started = time.perf_counter()
             if capture_boundaries:
@@ -9233,6 +9263,9 @@ def _prefill_committed_mtp_history_streaming(
     target_forward_time += _final_token_s
     _repage_s = _maybe_repage_target_prefill_cache(rt, cache)
     target_forward_time += _repage_s
+    if _width_steps is not None:
+        # The read's last handback, before decode starts with its own pool.
+        target_forward_time += _width_steps.empty_pool()
     _check_postcommit_abort(abort_check)
     if _prefill_chunk_trace_enabled():
         _emit_prefill_chunk_trace(
