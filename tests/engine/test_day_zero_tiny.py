@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -140,6 +142,19 @@ def test_a_size_without_mtp_heads_becomes_a_pack_that_decodes_plainly(tmp_path):
     Qwen3VLVisionTower.from_model_dir(str(pack))
 
 
+def _ended(command, *, seconds: float, **options) -> subprocess.CompletedProcess:
+    """Run ``command`` and its children to their end, or end them all after ``seconds``."""
+
+    process = subprocess.Popen(command, start_new_session=True, **options)
+    try:
+        process.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        pytest.fail(f"still running after {seconds:.0f} s: {' '.join(command[:6])} ...")
+    return process
+
+
 needs_a_tokenizer = pytest.mark.skipif(
     not (TOKENIZER / "tokenizer.json").is_file(), reason="the converter loads a tokenizer: set TINY_FLASH_NEXT_PACKS"
 )
@@ -205,3 +220,43 @@ def test_a_plain_trunk_without_mtp_heads_becomes_a_pack_that_decodes_plainly(tmp
     mx.eval(logits)
     assert logits.shape == (1, 3, 128)
     Qwen3VLVisionTower.from_model_dir(str(pack))
+
+
+@needs_a_tokenizer
+def test_the_days_build_command_takes_an_unseen_checkpoint_to_rows_measured_through_serve(tmp_path, monkeypatch):
+    """``mtplx forge build`` as the day's build step runs it, whole, on a
+    hyper-connection checkpoint under a ``model_type`` nobody has seen: the
+    lane, the tower, the head's contract probe, then ``mtplx serve`` on the
+    pack for the two rows the family measures (plain decode and its drafted
+    default).  The model is the suite's, with the real vocabulary so that the
+    real tokenizer serves it.
+
+    Random weights draft nothing worth keeping, so the build may end at its
+    speed gate; ending anywhere before that gate is a fault in the pipeline.
+    """
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # the server's own session bank and logs
+    monkeypatch.setenv("MTPLX_SSD_SESSION_CACHE", "off")
+    (tmp_path / "home").mkdir()
+    config = _suite_config(candidate_shapes.DENSE_NGRAM)
+    config["text_config"].update(vocab_size=248_320, eos_token_id=248_044, bos_token_id=248_044)
+    source = synth_source.write(tmp_path / "Qwen4-27B", config, seed=5, tokenizer_from=TOKENIZER)
+    day = _day(tmp_path, source)
+    log = tmp_path / "build.log"
+
+    with log.open("w") as stream:
+        done = _ended(day_zero.build_command(day, SPEED), seconds=900, stdout=stream, stderr=subprocess.STDOUT, env=day_zero._this_code())
+
+    run = tmp_path / "day" / "forge" / SPEED.slug
+    said = log.read_text()[-4000:]
+    assert (run / "verify.json").is_file(), said
+    measured = json.loads((run / "verify.json").read_text())
+    depths = sorted({int(row["depth"]) for row in measured["rows"]})
+    assert depths[0] == 0 and depths[-1] >= 1, measured  # plain decode, and a drafted depth
+    assert all(row.get("lane") == "family-serve" for row in measured["rows"]), measured
+    if done.returncode == 0:
+        stamp = json.loads((tmp_path / "day" / "packs" / day.pack_name(SPEED) / "mtplx_runtime.json").read_text())
+        assert stamp["recommended_profile"] == "turbo" and stamp["sampler"]["temperature"] == 1.0
+    else:
+        outcome = json.loads((run / "build_outcome.json").read_text())
+        assert outcome["phase"] == "verify", (outcome, said)

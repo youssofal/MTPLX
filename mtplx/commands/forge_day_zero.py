@@ -266,18 +266,10 @@ def _build(day: Day, pack: Pack) -> dict[str, Any]:
         return _build_without_head(day, pack, family=census["family"])
     log = day.out / "logs" / f"build-{pack.slug}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    command = [
-        sys.executable, "-m", "mtplx.cli", "forge", "build",
-        "--repo", str(day.local_source),
-        "--out", str(day.out / "forge"),
-        "--run-id", pack.slug,
-        "--recipe", json.dumps(pack.recipe),
-        "--branded-name", day.pack_name(pack),
-        "--model-root", str(day.out / "packs"),
-        "--json",
-    ]  # fmt: skip
     with log.open("w", encoding="utf-8") as stream:
-        done = subprocess.run(command, stdout=subprocess.PIPE, stderr=stream, text=True, check=False, env=_this_code())
+        done = subprocess.run(
+            build_command(day, pack), stdout=subprocess.PIPE, stderr=stream, text=True, check=False, env=_this_code()
+        )
     if done.returncode != 0:
         raise Stop(f"forge build failed for {pack.kind} (exit {done.returncode}); its last lines:\n{_tail(log)}")
     # The build's own report is the last thing it prints.
@@ -292,6 +284,21 @@ def _build(day: Day, pack: Pack) -> dict[str, Any]:
         "sampler": stamp.get("sampler"),
         "log": str(log),
     }
+
+
+def build_command(day: Day, pack: Pack) -> list[str]:
+    """``mtplx forge build`` for one pack of the day, run by this interpreter."""
+
+    return [
+        sys.executable, "-m", "mtplx.cli", "forge", "build",
+        "--repo", str(day.local_source),
+        "--out", str(day.out / "forge"),
+        "--run-id", pack.slug,
+        "--recipe", json.dumps(pack.recipe),
+        "--branded-name", day.pack_name(pack),
+        "--model-root", str(day.out / "packs"),
+        "--json",
+    ]  # fmt: skip
 
 
 def _build_without_head(day: Day, pack: Pack, *, family: str) -> dict[str, Any]:
