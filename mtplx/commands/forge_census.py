@@ -44,6 +44,8 @@ NGRAM_SHARD = re.compile(r"\.layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding\
 #: No config, weight index or chat template comes near this; a remote file is
 #: read up to here and no further.
 _SMALL_FILE_BYTES = 16 * 2**20
+#: Shard headers read at once.
+_HEADER_FETCHES = 8
 
 #: Top-level config keys the loader, the vision splice or the forge read.
 _TOP_LEVEL_READ = frozenset(
@@ -146,9 +148,16 @@ class Source:
     def tensors(self) -> dict[str, Tensor]:
         """Every tensor's dtype and shape, from the JSON header of each shard."""
 
+        from concurrent.futures import ThreadPoolExecutor
+
+        shards = self.shards()
+        # A repository has a shard for every few gigabytes; over the network
+        # the headers are fetched a few at a time.
+        with ThreadPoolExecutor(max_workers=_HEADER_FETCHES) as pool:
+            headers = list(pool.map(self._header, shards))
         found: dict[str, Tensor] = {}
-        for shard in self.shards():
-            for name, info in self._header(shard).items():
+        for shard, header in zip(shards, headers):
+            for name, info in header.items():
                 if name != "__metadata__":
                     found[name] = Tensor(str(info["dtype"]), tuple(int(dim) for dim in info["shape"]), shard)
         return found
