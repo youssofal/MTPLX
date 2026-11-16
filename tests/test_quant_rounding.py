@@ -87,3 +87,30 @@ def test_the_predicate_clips_for_the_bits_each_module_gets():
     assert mx.array_equal(modules["mlp.up_proj"].weight,
                           clip_for_rounding(original["mlp.up_proj"], bits=8, group_size=64)).item()
     assert decisions["mlp.gate"] is False and modules["mlp.gate"].weight is original["mlp.gate"]
+
+
+def test_each_quantized_module_is_evaluated_as_soon_as_it_is_built(monkeypatch):
+    """A converter's clipped rounding reads one module's source at a time: the
+    quantizer's result is evaluated module by module, quantized modules only."""
+
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    from mtplx.quant_rounding import evaluate_each_module
+
+    class Two(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.kept = nn.Linear(64, 8)
+            self.rounded = nn.Linear(64, 8)
+
+    def quantize(model, config):
+        model.rounded = model.rounded.to_quantized(group_size=64, bits=4)
+        return model, {**config, "quantization": {"bits": 4}}
+
+    evaluated = []
+    real_eval = mx.eval
+    monkeypatch.setattr(mx, "eval", lambda *trees: evaluated.append(trees) or real_eval(*trees))
+    model, config = evaluate_each_module(quantize)(Two(), {})
+    assert config == {"quantization": {"bits": 4}}
+    assert len(evaluated) == 1 and set(evaluated[0][0]) == {"weight", "scales", "biases", "bias"}

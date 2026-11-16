@@ -32,9 +32,11 @@ def clipping_predicate(decide: Callable[[str, Any], Any], *, body: dict[str, Any
     ``body`` parameters, or a parameter dict); affine modules it quantizes get
     their groups clamped by ``clip_for_rounding`` for exactly those parameters.
 
-    The cost: every quantized weight is read while the predicate runs, so the
-    whole source is resident before the shards are written (a 35B-A3B trunk:
-    about 65 GB), where plain rounding holds about one shard at a time.
+    The clamp and the search for it stay lazy here: a converter evaluates each
+    quantized module as soon as it is built (``evaluate_each_module``), so one
+    module's source is resident at a time. Evaluated here, every source would
+    be resident before the first shard is written (a 35B-A3B trunk: 65 GB,
+    which the memory watchdog ended twice on 16 November).
     """
 
     def predicate(path: str, module: Any) -> Any:
@@ -54,9 +56,9 @@ def clip_for_rounding(weight: Any, *, bits: int, group_size: int, shrinks: tuple
     """``weight`` with each group of ``group_size`` along its last axis clamped
     to the range whose affine rounding to ``bits`` errs least.
 
-    Only the per-group ends are computed here and the clamp itself stays lazy,
-    so no second copy is made; but choosing the ends reads ``weight``, so a
-    lazily loaded weight is resident from here until it is written.
+    Lazy: nothing is read until the result is evaluated. Each candidate range
+    depends on the best one before it, so an evaluation holds one candidate's
+    temporaries at a time beside the weight itself.
     """
 
     import mlx.core as mx
@@ -87,5 +89,22 @@ def _best_range(groups: Any, *, bits: int, group_size: int, shrinks: tuple[float
         else:
             better = error < best[0]
             best = tuple(mx.where(better, new, old) for new, old in zip((error, low, high), best))
-        mx.eval(*best)  # one shrink's temporaries at a time
     return best[1], best[2]
+
+
+def evaluate_each_module(quantize: Callable[..., Any]) -> Callable[..., Any]:
+    """``quantize`` (``mlx_lm``'s ``quantize_model``), then every quantized
+    module evaluated in turn, so each module's range search, clamp and rounding
+    run while only its own source is resident, and its source is freed before
+    the next one is read. The peak is the quantized model plus one module."""
+
+    import mlx.core as mx
+
+    def quantize_then_evaluate(model: Any, *args: Any, **kwargs: Any) -> Any:
+        model, config = quantize(model, *args, **kwargs)
+        for _, module in model.named_modules():
+            if getattr(module, "scales", None) is not None:
+                mx.eval(module.parameters())
+        return model, config
+
+    return quantize_then_evaluate
