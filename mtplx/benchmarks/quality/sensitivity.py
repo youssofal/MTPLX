@@ -248,7 +248,7 @@ def measure(
         originals = {path: module.weight for path, module in members.items()}
         for path, module in members.items():
             module.weight = _rounded(originals[path], b, how)
-        mx.eval([module.weight for module in members.values()])
+            mx.eval(module.weight)  # one module's rounding temporaries at a time
         divergence = _divergence(reader, chosen, reference)
         for path, module in members.items():
             module.weight = originals[path]
