@@ -82,7 +82,8 @@ WARM_CALLS = 24
 # check on one of its calls. Either costs a few rounds' time once per geometry,
 # so neither ever falls before a request's first text or inside a short answer
 # (64 tokens and a margin). A program that is already live serves from the
-# first round: that is what a geometry that recurs buys.
+# first round: that is what a geometry that recurs buys. A geometry of a
+# family that has been live waits ``_FAMILY_QUIET_TOKENS`` instead.
 QUIET_TOKENS = 96
 _DEFAULT_PROGRAMS = 96
 # What a program owns is small: its constants on the GPU (0.5 MB for the
@@ -146,6 +147,15 @@ _RESTS = 3
 # bucket spread over four widths, so its warm calls would be a large part of
 # them. The one call left is the one that grew the bank.
 _FAMILY_WARM_CALLS = 1
+# ... and the tokens of an answer such a geometry waits before it is recorded
+# (``ReplaySite.quiet_start``). ``QUIET_TOKENS`` keeps a short answer from paying
+# for a step that may never run long; a family that has been live has run
+# long, and with that wait a conversation of short tool turns never got a
+# program for the capacity it was in: in the founder's OpenCode session of 12
+# November 468 rounds waited out their answers' first tokens on MLX, at about
+# twice a native round's time past 100K tokens. The request's first rounds,
+# and so its first text, still come before the recording.
+_FAMILY_QUIET_TOKENS = 8
 _REMEMBERED_FAMILIES = 64
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -194,14 +204,15 @@ def load_early() -> None:
         pass
 
 
-def quiet_start(tokens: int) -> bool:
-    """True while an answer of ``tokens`` tokens is too short to record or check on."""
+def quiet_start(tokens: int, limit: int = QUIET_TOKENS) -> bool:
+    """True while an answer of ``tokens`` tokens is too short to record or
+    check on: shorter than ``limit``, or than ``QUIET_ENV`` when that is set."""
 
     raw = os.environ.get(QUIET_ENV, "").strip()
     try:
-        limit = max(0, int(raw)) if raw else QUIET_TOKENS
+        limit = max(0, int(raw)) if raw else limit
     except ValueError:
-        limit = QUIET_TOKENS
+        pass
     return max(0, int(tokens)) < limit
 
 
@@ -900,6 +911,15 @@ class ReplaySite:
         self._count(reason)
         return True
 
+    def quiet_start(self, tokens: int, family: Any = None) -> bool:
+        """``quiet_start`` for a call of this site: what the caller passes
+        ``plan`` and ``begin`` as ``quiet``. A geometry whose ``family`` has
+        served a live program here waits ``_FAMILY_QUIET_TOKENS``, every
+        other one ``QUIET_TOKENS``."""
+
+        live = family is not None and family in self._live_families
+        return quiet_start(tokens, _FAMILY_QUIET_TOKENS if live else QUIET_TOKENS)
+
     def plan(
         self, geometry: Any, *, quiet: bool = False, count_decline: bool = True, family: Any = None
     ) -> bool:
@@ -930,8 +950,9 @@ class ReplaySite:
         ``family`` is the caller's name for the geometries that are one step
         at different bank capacities (None: no family). Once one of them has
         served a live program, a new one waits ``_FAMILY_WARM_CALLS`` calls
-        instead of the warm calls; the rest of its life (an answer's first
-        tokens, two recordings, the seal, the first-use bit check) is the same.
+        instead of the warm calls, and its caller's ``quiet`` ends sooner
+        (``quiet_start``); the rest of its life (two recordings, the seal, the
+        first-use bit check) is the same.
         """
 
         def decline(reason: str) -> bool:

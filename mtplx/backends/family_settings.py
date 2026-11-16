@@ -175,8 +175,9 @@ QWEN4_EXP_SETTINGS: dict[str, ModelTunedSetting] = _block(
             "810 to 1,250 tok/s, 16K 1,208 to 1,340, 64K 1,002 to 1,126 with "
             "the tail ladder; 8,192 ties on speed with 3.4 GB more peak. "
             "Granted per request by the prefill admission after its "
-            "reclamation (prefill_safety.settle_wide_prefill_chunk), else the "
-            "2,048 plan"
+            "reclamation, a rung at a time (4,096, then 3,072 where "
+            "MTPLX_QWEN4_PREFILL_MID_RUNG offers it: "
+            "prefill_safety.settle_wide_prefill_chunk), else the 2,048 plan"
         ),
         env=("MTPLX_QWEN4_PREFILL_WIDE_CHUNK",),
         engine_default=0,
@@ -188,8 +189,9 @@ QWEN4_EXP_SETTINGS: dict[str, ModelTunedSetting] = _block(
         source=INHERITED,
         receipt=(
             "tied to the chunk width (qwen4_exp._qsa_prefill_compile_rows); "
-            "an armed wide chunk earns the second captured width "
-            "(_qsa_prefill_compile_row_set). Moves with P2.2"
+            "an armed wide chunk earns a captured width per rung "
+            "(_qsa_prefill_compile_row_set: 4,096, and 3,072 where offered). "
+            "Moves with P2.2"
         ),
         env=("MTPLX_QSA_PREFILL_COMPILE_ROWS",),
         engine_default=2048,

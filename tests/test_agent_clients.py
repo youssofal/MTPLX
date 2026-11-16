@@ -50,6 +50,16 @@ def test_claude_code_routes_every_model_alias_to_the_served_model():
         assert env[key] == MODEL
 
 
+def test_claude_code_keeps_mcp_tools_behind_its_tool_search():
+    # Against a host that is not Anthropic's, Claude Code sends every MCP tool
+    # definition in full unless this is set: 820 tools, a 254,636-token first
+    # prompt (12 Nov). The server keeps the deferred ones out of the prompt.
+    plan = _plan("claude-code")
+    assert plan["env"]["ENABLE_TOOL_SEARCH"] == "true"
+    settings = json.loads(next(iter(plan["files"].values())))
+    assert settings["env"]["ENABLE_TOOL_SEARCH"] == "true"
+
+
 def test_claude_code_learns_the_served_window_and_a_proportional_answer_budget():
     env = _plan("claude-code", context_window=262144)["env"]
     assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "262144"
@@ -144,11 +154,15 @@ def test_open_in_terminal_writes_into_mtplx_owned_folders_only(tmp_path, monkeyp
         returncode = 0
         stderr = ""
 
+    from mtplx import client_opening
+
     monkeypatch.setattr(ac.sys, "platform", "darwin")
     monkeypatch.setattr(ac.subprocess, "run", lambda argv, **kw: calls.append(argv) or Done())
+    monkeypatch.setattr(client_opening, "installed_terminals", lambda search_dirs=None: [])
     result = ac.open_in_terminal(_plan("claude-code"), workspace=str(tmp_path))
     assert result["ok"]
     assert calls == [["/usr/bin/open", "-a", "Terminal", result["script"]]]
+    assert result["terminal"] == "Terminal"
     script = Path(result["script"])
     assert script.parent == ac.handoff_dir()
     assert stat.S_IMODE(script.stat().st_mode) == 0o700

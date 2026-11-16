@@ -152,8 +152,9 @@ def test_indexer_routes_large_prefill_to_compact_blocks_in_both_paths():
 
 
 def test_compile_capture_is_limited_to_the_full_chunk_widths():
-    """One canonical width, plus the family's wide prefill chunk when the lane
-    arms it (2026-09-18): two traces at most, never one per suffix tail."""
+    """One canonical width, plus the family's wide prefill rungs when the lane
+    arms it (2026-09-18; the 3,072 rung 2026-11-12): one trace per full chunk
+    width, never one per suffix tail."""
 
     supported = _source(_class_method("QSAIndexer", "_compiled_route_supported"))
     constructor = _source(_class_method("QSAIndexer", "_get_compiled_indexer_core"))
@@ -165,6 +166,7 @@ def test_compile_capture_is_limited_to_the_full_chunk_widths():
     assert "rows = {_qsa_prefill_compile_rows()}" in row_set
     assert 'os.environ.get("MTPLX_QWEN4_PREFILL_WIDE_CHUNK")' in row_set
     assert "if wide > 2048:" in row_set
+    assert "rows.update(_wide_prefill_rungs(wide))" in row_set
     assert 'mode == "update_only"' in supported
     assert 'current_attention_phase() == "prefill"' in supported
     assert (

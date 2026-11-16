@@ -54,6 +54,12 @@ KINDS: dict[str, str] = {
         "past 32K tokens (about twice the time of that step at 64K tokens of "
         "context, three times at 131K) for the life of the process."
     ),
+    "qsa_prefill_score_reuse_check_failed": (
+        "The block indexer's faster score kernel of Flash-Next sparse prefill "
+        "(each query row read once for several key tiles) failed its first-use "
+        "check on this GPU, so the earlier score kernel serves (slower on long "
+        "prompts) for the life of the process."
+    ),
     "gdn_wide_recurrence_check_failed": (
         "The faster GDN prefill recurrence kernel failed its first-use check on "
         "this GPU, so prefill runs the stock recurrence (about twice the time "

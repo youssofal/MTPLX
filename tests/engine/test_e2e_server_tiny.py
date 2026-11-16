@@ -41,10 +41,15 @@ pytestmark = [
 ]
 
 # What a call that is not native may be counted as: the calls a new geometry
-# owes (the MLX path alone, two recordings, the sealing, the bit check), and a
+# owes (the MLX path alone, two recordings, the sealing, the bit check), a
 # request's first round when its state arrives as strided views (fenced since
-# 10 Nov: site.STRIDED_INPUTS).
-OWED = {"warming", "key_new", "recording", "sealing", "verifying", "strided_inputs"}
+# 10 Nov: site.STRIDED_INPUTS), and a round that finds a state bank still held
+# by someone else: the executor never writes into an array another holder
+# could read, and MLX copies it, as it always did. A writer of the turn
+# before can still hold one when the next request's first round comes, which
+# on a busy Mac it does (the gate of 16 November: one such round, on a loaded
+# machine only).
+OWED = {"warming", "key_new", "recording", "sealing", "verifying", "strided_inputs", "state_shared"}
 
 
 class _Arms:
@@ -128,9 +133,10 @@ def test_most_verify_calls_are_native_and_the_rest_are_owed(arms, executor):
         total_native += report["native"]
     assert total_calls > 300 and total_native / total_calls > 0.8
     # A turn at a geometry the process has already checked is native on
-    # every round a program can serve (all but a strided first round).
+    # every round a program can serve: all but one first round, whose state
+    # is strided or still held by a writer of the turn before.
     again = records["natural_end_1_again"]["native_engine"]
-    assert set(again["fallback"]) <= {"strided_inputs"}
+    assert set(again["fallback"]) <= {"strided_inputs", "state_shared"}
     assert again["native"] >= again["calls"] - 1
     health = on["health_native_engine"]
     assert health["mode"] == "auto"
