@@ -16,7 +16,9 @@ their source precision.
 
 A recipe's ``rounding`` is ``"plain"`` (the default: each group's whole range,
 as ``mlx_lm`` rounds) or ``"clip"`` (each group's range chosen for the least
-rounding error, ``mtplx.quant_rounding``); both write the same layout.
+rounding error, ``mtplx.quant_rounding``); both write the same layout. Clipped
+rounding reads every weight before the shards are written, so the whole source
+trunk is resident at its peak (plain rounding holds about one shard).
 """
 
 from __future__ import annotations

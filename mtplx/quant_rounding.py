@@ -31,6 +31,10 @@ def clipping_predicate(decide: Callable[[str, Any], Any], *, body: dict[str, Any
     the weight. ``decide`` returns what it always did (False, True for the
     ``body`` parameters, or a parameter dict); affine modules it quantizes get
     their groups clamped by ``clip_for_rounding`` for exactly those parameters.
+
+    The cost: every quantized weight is read while the predicate runs, so the
+    whole source is resident before the shards are written (a 35B-A3B trunk:
+    about 65 GB), where plain rounding holds about one shard at a time.
     """
 
     def predicate(path: str, module: Any) -> Any:
@@ -50,9 +54,9 @@ def clip_for_rounding(weight: Any, *, bits: int, group_size: int, shrinks: tuple
     """``weight`` with each group of ``group_size`` along its last axis clamped
     to the range whose affine rounding to ``bits`` errs least.
 
-    Only the per-group ends are computed here; the clamp itself stays lazy, so
-    a converter that quantizes module by module never holds a second copy of
-    the model.
+    Only the per-group ends are computed here and the clamp itself stays lazy,
+    so no second copy is made; but choosing the ends reads ``weight``, so a
+    lazily loaded weight is resident from here until it is written.
     """
 
     import mlx.core as mx
