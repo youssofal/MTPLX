@@ -504,8 +504,8 @@ def _near_prefix_candidate_len(
     lane, or None: the tiny-gap path (tokenizer drift at the stored end),
     else the block path (token-granular for entries that can restore at any
     offset, block-aligned for recurrent entries without boundaries; it needs
-    ``block_min_match`` matched tokens unless the entry holds the whole
-    prompt). With
+    ``block_min_match`` matched tokens unless the prompt ends where one of
+    the entry's own prompts ended). With
     ``diag``, a block-lane refusal records why as ``ram_miss_reason``
     (block_prefix_skip_reason), so a RAM-lane miss is not hidden behind the
     SSD tier's later ``ssd_prefix_miss``."""
@@ -551,11 +551,13 @@ def _near_prefix_candidate_len(
         entry.gdn_boundaries or getattr(entry, "gdn_boundary_loader", None)
     )
     candidate_len = matched if exact_capable else safe_block
-    # A prompt the entry contains whole is its conversation's own opening,
-    # asked again (a retry, a board's repeated question). Everything it needs
-    # is stored, so its length is no reason to read it again: a 76-token
-    # prompt was, at 0.23 s to first text every time (12 November).
-    asked_again = exact_capable and matched == len(tokens)
+    # A prompt that ends where a prompt of the stored conversation ended is
+    # that prompt asked again (a retry, a board's repeated question).
+    # Everything it needs is stored, so its length is no reason to read it
+    # again: a 76-token prompt was, at 0.23 s to first text every time (12
+    # November). A prompt that merely lies inside what the entry holds is not
+    # served by this: the rest of the entry may be text the model wrote.
+    asked_again = matched == len(tokens) and _a_prefill_ended_at(entry, matched)
     if candidate_len < block_min_match and not asked_again:
         if diag is not None:
             diag["ram_miss_reason"] = block_prefix_skip_reason(
@@ -568,6 +570,25 @@ def _near_prefix_candidate_len(
     if candidate_len < 2 or candidate_len > matched:
         return None
     return int(candidate_len)
+
+
+def _a_prefill_ended_at(entry: Any, length: int) -> bool:
+    """Whether a prompt of the stored conversation was ``length`` tokens long.
+
+    The entry does not record its prompts' lengths, but a prefill does leave
+    its mark: recurrent checkpoints are taken only while a prompt is read,
+    and the last one of every read is one token before the prompt's end (the
+    last token's own forward gives the logits). So a checkpoint at
+    ``length - 1`` (or at ``length``, a lease's own end) says a prompt ended
+    here, and the state there was computed from prompt tokens alone. An entry
+    without checkpoints in memory (a model with no recurrent state, or one
+    whose checkpoints are still on SSD) cannot say, and is taken not to.
+    """
+
+    return any(
+        int(record[0]) in (int(length) - 1, int(length))
+        for record in getattr(entry, "gdn_boundaries", None) or ()
+    )
 
 
 def _recurrent_restore_point(entry: Any, matched: int) -> int:

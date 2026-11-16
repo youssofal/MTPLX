@@ -15,7 +15,6 @@ Host tests on the matcher and the lane, then the same turn on the tiny pack.
 
 from __future__ import annotations
 
-import pytest
 
 import mtplx.generation as generation
 from mtplx.session_bank import SessionBank, _near_prefix_candidate_len
@@ -38,10 +37,29 @@ def _offered(entry, prompt):
     )
 
 
-@pytest.mark.parametrize("recurrent", [False, True])
-def test_the_entry_of_its_first_answer_offers_the_whole_prompt(recurrent):
-    entry = _entry(QUESTION + ANSWER, boundaries=(75, 76), recurrent=recurrent)
+def test_the_entry_of_its_first_answer_offers_the_whole_prompt():
+    # The first ask's prefill left its last checkpoint one token before the
+    # prompt's end: that is how the entry knows a prompt ended here.
+    entry = _entry(QUESTION + ANSWER, boundaries=(11, 75))
     assert _offered(entry, QUESTION) == len(QUESTION)
+
+
+def test_a_prompt_that_ends_inside_what_the_model_wrote_is_still_read():
+    """The entry holds it whole, but no prompt of the conversation ended
+    there: what follows the stored prompt is the model's own text, and a
+    prompt is never served from that (tests/test_session_bank.py guards the
+    same for the tiny-gap lane)."""
+
+    entry = _entry(QUESTION + ANSWER, boundaries=(11, 75))
+    assert _offered(entry, QUESTION + ANSWER[:10]) is None
+    assert _offered(entry, QUESTION[:40]) is None
+
+
+def test_an_entry_that_cannot_say_where_its_prompt_ended_offers_nothing():
+    """A model without recurrent state keeps no checkpoints, so its entry
+    does not know where the prompt stopped and the answer began."""
+
+    assert _offered(_entry(QUESTION + ANSWER, recurrent=False), QUESTION) is None
 
 
 def test_a_prompt_that_only_shares_its_opening_is_still_read():
@@ -56,20 +74,14 @@ def test_a_recurrent_entry_without_a_checkpoint_offers_nothing():
     assert _offered(_entry(QUESTION + ANSWER), QUESTION) is None
 
 
-def test_the_lane_serves_the_repeat_without_reading_it():
+def test_the_lane_does_not_serve_a_prompt_from_an_entry_without_checkpoints():
     model = _WatchingModel()
     rt = _toy_runtime(model)
     bank = SessionBank(max_entries=8, max_bytes=4096, per_session_max_bytes=4096)
     assert _put(bank, rt, QUESTION + ANSWER, "first") is not None
 
-    state = _near(rt, QUESTION, bank, session_id="second")
-
-    assert state is not None
-    assert state.cached_tokens == len(QUESTION)
-    assert state.suffix_tokens == 0
-    # An entry without recurrent state runs its last token again for the
-    # logits, and nothing else.
-    assert len(model.alive_per_forward) == 1
+    assert _near(rt, QUESTION, bank, session_id="second") is None
+    assert model.alive_per_forward == []
 
 
 def _answer(rt, bank, prompt, *, turn):
