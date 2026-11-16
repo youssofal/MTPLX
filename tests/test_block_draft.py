@@ -436,6 +436,15 @@ def flash():
     mx.set_default_device(device)
 
 
+def test_asking_for_taps_leaves_the_widened_trunk_bit_identical(flash):
+    prompt = mx.array([[3, 9, 4, 22, 17, 8]])
+    plain = flash(prompt, cache=flash.make_cache())
+    slots = {0: None, 2: None}
+    tapped = flash(prompt, cache=flash.make_cache(), taps=slots)
+    assert np.array_equal(np.array(plain), np.array(tapped))
+    assert all(slot is not None for slot in slots.values())
+
+
 def test_a_widened_trunk_is_read_as_the_mean_of_its_streams(flash):
     session = session_for(flash, flash.make_cache)
     assert isinstance(session, WidenedTargetSession)

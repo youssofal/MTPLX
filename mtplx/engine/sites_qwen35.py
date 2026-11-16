@@ -15,7 +15,7 @@ name: a trunk whose layers mix gated delta-net and ordinary full attention
 (the Qwen3-Next attention module, a plain KV cache) and route every MLP
 through experts. Flash-Next's trunk has the same mix with its own sparse
 attention and is served by its own fixed-width lane; the dense 27B has no
-experts and is DENSE's to turn on when measured.
+experts and keeps its own lane until the site is measured on it.
 """
 
 from __future__ import annotations
