@@ -74,7 +74,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable, Sendable {
 /// The titled groups inside each section, in page order.
 enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
     case appearance, startup, info
-    case modelIdentity, modelFolders, downloads
+    case modelIdentity, speedQuality, modelFolders, downloads
     case requests, batching
     case memoryLimits, kvQuantization
     case ramCache, ssdCache, cacheReset
@@ -85,7 +85,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
     var section: SettingsSection {
         switch self {
         case .appearance, .startup, .info: return .general
-        case .modelIdentity, .modelFolders, .downloads: return .model
+        case .modelIdentity, .speedQuality, .modelFolders, .downloads: return .model
         case .requests, .batching: return .performance
         case .memoryLimits, .kvQuantization: return .memory
         case .ramCache, .ssdCache, .cacheReset: return .cache
@@ -101,6 +101,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
         case .startup: return tr("Startup")
         case .info: return tr("Info")
         case .modelIdentity: return tr("Serving")
+        case .speedQuality: return tr("Speed and quality")
         case .modelFolders: return tr("Model libraries")
         case .downloads: return tr("Downloads")
         case .requests: return tr("Requests")
@@ -133,6 +134,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case about
     // Model
     case model, profile, generationMode, loadMTP, contextWindow
+    case precision, precisionParts
     case modelFolders
     case downloadMirror
     // Performance
@@ -163,6 +165,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .launchOnOpen, .autoRestart: return .startup
         case .about: return .info
         case .model, .profile, .generationMode, .loadMTP, .contextWindow: return .modelIdentity
+        case .precision, .precisionParts: return .speedQuality
         case .modelFolders: return .modelFolders
         case .downloadMirror: return .downloads
         case .schedulingMode, .concurrencyCap: return .requests
@@ -199,6 +202,8 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .generationMode: return tr("Generation mode")
         case .loadMTP: return tr("Load MTP head")
         case .contextWindow: return tr("Context window")
+        case .precision: return tr("Speed and quality")
+        case .precisionParts: return tr("What it sets")
         case .modelFolders: return tr("Folders")
         case .downloadMirror: return tr("HF download mirror")
         case .schedulingMode: return tr("Mode")
@@ -257,6 +262,8 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .generationMode: return tr("MTP drafts several tokens per step. Baseline decodes one token at a time.")
         case .loadMTP: return tr("Disable to fall back to baseline (no speculation).")
         case .contextWindow: return tr("Empty serves the largest window this Mac fits.")
+        case .precision: return tr("Quality is the model's full output. Balanced trades a little accuracy for memory. Applies when MTPLX restarts.")
+        case .precisionParts: return nil
         case .modelFolders: return tr("Downloads and Forge write to the primary folder. Additional folders are searched in order.")
         case .downloadMirror: return tr("Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror.")
         case .schedulingMode: return tr("Auto picks the best mode for what you're using. Pick a mode below to use it everywhere. Saved as soon as you pick it. Benchmark runs keep their own single-stream setup.")
@@ -315,6 +322,8 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .generationMode: return ["mtp", "ar", "speculative"]
         case .loadMTP: return ["mtp", "speculation", "draft"]
         case .contextWindow: return ["context", "tokens", "length"]
+        case .precision: return ["precision", "dial", "lossless", "balanced", "8-bit", "bits", "memory", "faster"]
+        case .precisionParts: return ["attention", "history", "kv", "operands", "bits"]
         case .modelFolders: return ["folder", "ssd", "drive", "external", "directory", "library"]
         case .downloadMirror: return ["hf", "huggingface", "endpoint", "mirror"]
         case .schedulingMode: return ["scheduler", "latency", "throughput", "agent"]

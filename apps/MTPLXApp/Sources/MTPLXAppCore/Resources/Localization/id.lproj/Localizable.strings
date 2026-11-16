@@ -1823,3 +1823,16 @@
 "opened Pi in %@" = "Pi dibuka di %@";
 "MTPLX's Metal engine serves this model on this Mac." = "Mesin Metal MTPLX menjalankan model ini di Mac ini.";
 "Served by the V3 Metal engine" = "Dijalankan oleh mesin Metal V3";
+"Speed and quality" = "Kecepatan dan kualitas";
+"What it sets" = "Yang diaturnya";
+"Quality is the model's full output. Balanced trades a little accuracy for memory. Applies when MTPLX restarts." = "Kualitas adalah keluaran penuh model. Seimbang menukar sedikit akurasi dengan memori. Berlaku saat MTPLX dimulai ulang.";
+"Quality" = "Kualitas";
+"Balanced" = "Seimbang";
+"Attention history" = "Riwayat atensi";
+"Wide matrix operands" = "Operand matriks lebar";
+"%lld-bit, exact" = "%lld-bit, persis";
+"MTPLX could not read this model's positions yet. It runs at Quality, the model's full output." = "MTPLX belum dapat membaca posisi model ini. Model berjalan di Kualitas, keluaran penuh model.";
+"This model runs at Quality only on this Mac, the model's full output: it has no smaller attention history or operands to trade yet." = "Model ini hanya berjalan di Kualitas pada Mac ini, keluaran penuh model: belum ada riwayat atensi atau operand yang lebih kecil untuk ditukar.";
+"Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Riwayat atensi dalam 8 bit: sekitar separuh memori per token konteks, sehingga konteks yang lebih panjang muat. Jawaban bisa sedikit berbeda dari Kualitas. Berlaku saat MTPLX dimulai ulang.";
+"Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Jawaban bisa sedikit berbeda dari Kualitas. Berlaku saat MTPLX dimulai ulang.";
+"Set by Speed and quality (Model) while it is away from Quality." = "Diatur oleh Kecepatan dan kualitas (Model) selama tidak di Kualitas.";

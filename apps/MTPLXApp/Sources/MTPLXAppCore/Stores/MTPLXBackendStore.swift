@@ -5536,7 +5536,8 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
-    private func apply(snapshot: DashboardSnapshot) {
+    private func apply(snapshot incoming: DashboardSnapshot) {
+        let snapshot = incoming.keepingRows(of: self.snapshot)
         self.snapshot = snapshot
         // Merge the snapshot's `latest` into the existing one rather than
         // replacing it wholesale. Snapshot frames interleave with the SSE
