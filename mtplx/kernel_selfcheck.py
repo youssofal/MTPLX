@@ -1203,6 +1203,13 @@ def maybe_run_model_selfcheck(model: Any) -> dict[str, Any] | None:
     Called once from ``runtime.load()`` before the runtime is returned; any
     failure inside the probe itself must never break model loading.
     """
+    try:
+        # The warm-up builds a copy round's pipelines for this model's widths.
+        from .kernels.copy_round_warmup import note_served_model
+
+        note_served_model(model)
+    except Exception as exc:  # noqa: BLE001 - a load never fails over a warm-up's bookkeeping
+        logger.warning("[mtplx] copy round warm-up could not read the model: %s", exc)
     prism_ternary = _prism_ternary_model(model)
     flash_next = _flash_next_model(model)
     if not selfcheck_enabled(prism_ternary=prism_ternary, flash_next=flash_next):
