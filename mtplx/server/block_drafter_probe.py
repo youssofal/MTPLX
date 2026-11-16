@@ -11,8 +11,10 @@ drafter checkpoints (a request names drafters by their folder inside it):
 
 Both take the model lock like a generation and read their prompt with the
 chat route's own encoder (``enable_thinking`` and ``reasoning_effort`` as
-request fields; thinking is off unless sent). Drafters stay loaded for the
-server's life.
+request fields; thinking is off unless sent). Both log each phase as it ends
+and return the phase timings; with ``deadline_s`` they stop measuring once it
+has passed and return what they have. Drafters stay loaded for the server's
+life.
 """
 
 from __future__ import annotations
@@ -27,6 +29,12 @@ from fastapi import FastAPI, HTTPException
 
 PROBE_DIR_ENV = "MTPLX_BLOCK_DRAFTER_PROBE_DIR"
 PREFIX = "/v1/mtplx/diagnostics"
+
+
+def _deadline(body: dict[str, Any]) -> float | None:
+    """``deadline_s``: past it, a probe stops measuring and returns what it has."""
+
+    return float(body["deadline_s"]) if body.get("deadline_s") else None
 
 
 def register_block_drafter_probe(app: FastAPI, state: Any) -> None:
@@ -69,16 +77,18 @@ def register_block_drafter_probe(app: FastAPI, state: Any) -> None:
 
     def block_drafter(body: dict[str, Any]) -> dict[str, Any]:
         from ..block_draft.chain import Sampler
-        from ..block_draft.probe import measure
+        from ..block_draft.probe import measure, product_cache_layout
 
         drafters = [drafter(str(name)) for name in body["drafters"]]
         tokenizer = state.runtime.tokenizer
         stop_ids = frozenset(int(t) for t in (getattr(tokenizer, "eos_token_ids", None) or [tokenizer.eos_token_id]))
+        ids = prompt(body)
+        make_cache, finish_prefill = product_cache_layout(state.runtime, len(ids))
         return measure(
             text_model(),
-            state.runtime.make_cache,
+            make_cache,
             drafters,
-            prompt(body),
+            ids,
             sampler=Sampler(
                 temperature=float(body.get("temperature", 1.0)),
                 top_p=float(body.get("top_p", 0.95)),
@@ -88,6 +98,8 @@ def register_block_drafter_probe(app: FastAPI, state: Any) -> None:
             seed=int(body.get("seed", 17)),
             stop_ids=stop_ids,
             context_positions=int(body["context_positions"]) if body.get("context_positions") else None,
+            deadline_s=_deadline(body),
+            finish_prefill=finish_prefill,
         )
 
     def verify_widths(body: dict[str, Any]) -> dict[str, Any]:
@@ -99,6 +111,7 @@ def register_block_drafter_probe(app: FastAPI, state: Any) -> None:
             widths=[int(w) for w in body.get("widths", (1, 4, 5, 6, 8, 12, 16))],
             rounds=int(body.get("rounds", 12)),
             routes=tuple(body.get("routes", ("eager", "compiled"))),
+            deadline_s=_deadline(body),
         )
 
     async def under_lock(work: Callable[[dict[str, Any]], dict[str, Any]], body: dict[str, Any]) -> dict[str, Any]:
