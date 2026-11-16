@@ -3660,12 +3660,54 @@ def _coerce_family_verify_strategy(args: argparse.Namespace) -> None:
         args.verify_strategy = "batched"
 
 
+def _resolve_precision(args: argparse.Namespace) -> tuple[Any, Any]:
+    """The dial's position for this model and Mac (mtplx/precision.py).
+
+    A lossy position sets ``args.paged_kv_quantization`` to its history
+    width; Quality leaves the KV switch as given, so an explicit ``--kv-quant``
+    still applies. Returns the resolution and the model's capability.
+    """
+
+    from mtplx import precision as dial
+    from mtplx.nax_detect import nax_available
+
+    position = dial.parse_position(getattr(args, "precision", None))
+    capability = dial.capability_for_model(
+        model_ref=str(getattr(args, "model", "") or "") or None,
+        descriptor=descriptor_for_backend_id(getattr(args, "backend_id", None)),
+        tensor_units=nax_available(),
+    )
+    resolved = dial.resolve(position, capability)
+    if position is not dial.Position.QUALITY:
+        args.paged_kv_quantization = resolved.precision.kv_quantization
+    return resolved, capability
+
+
+def _precision_receipt(resolved: Any, kv_quantization: str) -> dict[str, Any]:
+    """The dial's fields for every request-log row and /health: the position
+    asked for, the one it runs as, and the widths actually in use (a
+    ``--kv-quant`` given beside Quality shows as ``custom``)."""
+
+    fields = dict(resolved.to_dict())
+    history = {"off": 16, "q8": 8, "q4": 4}.get(str(kv_quantization), 16)
+    if history != resolved.precision.history_bits:
+        fields.update(
+            precision_effective="custom",
+            history_bits=history,
+            lossless=history == 16 and resolved.precision.operand_bits == 16,
+        )
+    return fields
+
+
 class ServerState:
     def __init__(self, args: argparse.Namespace) -> None:
         _coerce_family_verify_strategy(args)
         _validate_mtp_batch_settings(args)
         _validate_hyper_settings(args)
         self.args = args
+        # The dial sets the attention-history width (the KV switch below)
+        # for this model and Mac before that switch is checked and applied.
+        self.precision, self.precision_capability = _resolve_precision(args)
         try:
             args.paged_kv_quantization = normalize_paged_kv_quantization(
                 getattr(args, "paged_kv_quantization", "off")
@@ -3699,6 +3741,7 @@ class ServerState:
                 )
                 args.paged_kv_quantization = "off"
         apply_paged_kv_quantization_env(args.paged_kv_quantization)
+        self.precision_fields = _precision_receipt(self.precision, args.paged_kv_quantization)
         self.model_id = args.model_id
         # Retrieval models are independent of the MTP generation path: they are
         # loaded on first use and may be absent entirely.
@@ -17478,6 +17521,9 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
         record.get("request_received_monotonic_s"), record.get("ttft_s")
     ).items():
         record.setdefault(key, value)
+    # The speed and quality dial this row was served at (mtplx/precision.py).
+    for key, value in (getattr(state, "precision_fields", None) or {}).items():
+        record.setdefault(key, value)
     # Why this request re-read part of its prompt, as its prefill events said.
     rereads = getattr(getattr(state, "dashboard", None), "rereads", None)
     if rereads is not None and record.get("request_id"):
@@ -26064,6 +26110,47 @@ class _OwnerStallProbe:
         return None
 
 
+def _precision_startup_line(state: Any) -> None:
+    """One line when the dial is not at Quality, or a position does less here."""
+
+    fields = getattr(state, "precision_fields", None) or {}
+    requested = fields.get("precision")
+    effective = fields.get("precision_effective")
+    if not requested or (requested == "quality" and effective == "quality"):
+        return
+    if effective == "custom":
+        _startup_line(
+            f"Precision: {requested}, with attention history in {fields.get('history_bits')} bits "
+            "from --kv-quant."
+        )
+    elif effective != requested:
+        _startup_line(
+            f"Precision: {requested} runs as {effective} for this model on this Mac."
+        )
+    else:
+        _startup_line(
+            f"Precision: {requested} (attention history {fields.get('history_bits')}-bit, "
+            f"wide matrix operands {fields.get('operand_bits')}-bit; answers can differ "
+            "from quality)."
+        )
+
+
+def _precision_health(state: Any) -> dict[str, Any]:
+    """The dial for /health: what this server runs and what each position
+    does for this model on this Mac (the app shows only the ones that do
+    something)."""
+
+    capability = getattr(state, "precision_capability", None)
+    if capability is None:
+        return {}
+    from mtplx import precision as dial
+
+    return {
+        **(getattr(state, "precision_fields", None) or {}),
+        "positions": [resolved.to_dict() for resolved in dial.positions(capability)],
+    }
+
+
 def _native_engine_health() -> dict[str, Any]:
     """The native executor's switch, availability and per-site totals, for /health.
 
@@ -27852,6 +27939,12 @@ def _policy_fingerprint(
         f"online_hidden={json.dumps(online_hidden, sort_keys=True, separators=(',', ':'))}",
     ]
     normalized_cache_scope = str(cache_scope or "").strip()
+    # A lossy dial position is part of a conversation's identity: history
+    # read at one precision is never continued at another. Empty at Quality,
+    # so every conversation banked before the dial keeps its identity.
+    dial_identity = getattr(getattr(getattr(state, "precision", None), "precision", None), "identity", "")
+    if dial_identity:
+        parts.append(f"precision={dial_identity}")
     if _model_family_for_state(state) == "qwen4_exp":
         from mtplx.models.qwen4_exp import vision_qsa_enabled
 
@@ -38482,6 +38575,7 @@ def create_app(state: ServerState) -> FastAPI:
             ),
             "paged_kv_quantization": _effective_paged_kv_quantization(),
             "paged_kv_quantization_detail": _paged_kv_quantization_detail(),
+            "precision": _precision_health(state),
             "kernel_selfcheck": _kernel_selfcheck_health_payload(),
             "memory_guard": _memory_guard_health(state),
             "rate_limit_per_minute": int(state.args.rate_limit),
@@ -46302,6 +46396,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Paged KV cache quantization mode: off, q8, or q4.",
     )
     parser.add_argument(
+        "--precision",
+        choices=["quality", "balanced", "speed"],
+        default=None,
+        help=(
+            "The speed and quality dial (mtplx/precision.py): quality (default), "
+            "balanced (8-bit attention history where the model has a route), "
+            "speed (also 8-bit wide matrix operands where the Mac and model have "
+            "one). It sets --kv-quant for this model; a lossy position is part of "
+            "a conversation's cache identity."
+        ),
+    )
+    parser.add_argument(
         "--warmup-tokens",
         type=int,
         default=_env_int("MTPLX_WARMUP_COUNT", 16),
@@ -47037,6 +47143,7 @@ def main(argv: list[str] | None = None) -> None:
         _startup_line("Opening live dashboard in your browser...")
         _open_browser_later(_startup_browser_dashboard_url(args), delay_s=1.6)
     _sync_launched_client_window(state)
+    _precision_startup_line(state)
     if args.launch_pi:
         command = str(args.pi_launch_command or "").strip()
         if command:

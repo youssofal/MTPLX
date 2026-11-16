@@ -10272,6 +10272,8 @@ def cmd_serve_public(args: Any) -> int:
         "--fan-mode",
         fan_mode,
     ]
+    if getattr(args, "precision", None):
+        cmd.extend(["--precision", str(args.precision)])
     for attr, flag in (
         ("max_active_requests", "--max-active-requests"),
         ("decode_batch_max", "--decode-batch-max"),
@@ -12249,6 +12251,8 @@ def _batching_command_suffix(args: Any) -> str:
     paged_kv_quantization = str(getattr(args, "paged_kv_quantization", "off") or "off")
     if paged_kv_quantization != "off":
         parts.extend(["--paged-kv-quantization", shlex.quote(paged_kv_quantization)])
+    if getattr(args, "precision", None):
+        parts.extend(["--precision", shlex.quote(str(args.precision))])
     return (" " + " ".join(parts)) if parts else ""
 
 
@@ -13916,6 +13920,8 @@ def _with_server_policy_args(target: Any, source: Any) -> Any:
         ("default_presence_penalty", 0.0),
         ("default_frequency_penalty", 0.0),
         ("paged_kv_quantization", "off"),
+        # The dial (mtplx/precision.py); None: the server's default, Quality.
+        ("precision", None),
         # None = "the flag was not given", so the child falls back to
         # MTPLX_NGRAM_PREWARM / the default. Forwarding it as True here would
         # make every `mtplx start` overrule a shell-set value.
@@ -17240,6 +17246,8 @@ def cmd_config_public(args: Any) -> int:
         )
     if key == "reasoning" and value not in {"auto", "on", "off"}:
         raise SystemExit("reasoning must be auto, on, or off")
+    if key == "precision" and value not in {"quality", "balanced", "speed"}:
+        raise SystemExit("precision must be quality, balanced, or speed")
     if key == "reasoning_effort" and value not in REASONING_EFFORT_CHOICES:
         raise SystemExit(
             "reasoning_effort must be " + ", ".join(REASONING_EFFORT_CHOICES)

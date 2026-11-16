@@ -57,6 +57,7 @@ CONFIG_VALUE_KEYS = (
     "context_window",
     "reasoning",
     "reasoning_effort",
+    "precision",
     "temperature",
     "top_p",
     "top_k",
@@ -105,6 +106,7 @@ class UserConfig:
     context_window: int | None = None
     reasoning: str | None = None
     reasoning_effort: str | None = None
+    precision: str | None = None
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
@@ -227,6 +229,7 @@ def load_user_config(path: str | Path | None = None) -> UserConfig:
         context_window=read("context_window", _int_or_none),
         reasoning=read("reasoning", _str_or_none),
         reasoning_effort=read("reasoning_effort", _str_or_none),
+        precision=read("precision", _str_or_none),
         temperature=read("temperature", _float_or_none),
         top_p=read("top_p", _float_or_none),
         top_k=read("top_k", _int_or_none),
@@ -354,6 +357,7 @@ _RUNTIME_DEFAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "context_window": ("context_window", ("context-window",)),
     "reasoning": ("reasoning", ("reasoning",)),
     "reasoning_effort": ("reasoning_effort", ("reasoning-effort",)),
+    "precision": ("precision", ("precision",)),
     "temperature": ("temperature", ("temperature", "default-temperature")),
     "top_p": ("top_p", ("top-p", "default-top-p")),
     "top_k": ("top_k", ("top-k", "default-top-k")),
