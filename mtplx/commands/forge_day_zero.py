@@ -95,6 +95,19 @@ class Pack:
     def slug(self) -> str:
         return self.kind.lower().replace(" ", "-")
 
+    @property
+    def half_floats(self) -> bool:
+        """Built with float16 structural tensors: the sibling for M1 and M2, which have no native bfloat16."""
+
+        return str(self.recipe.get("body_dtype") or "").lower() in ("fp16", "float16", "f16")
+
+    @property
+    def detail(self) -> str:
+        """The sentence a person reads in the picker."""
+
+        base = DETAILS.get(self.kind.removesuffix(" FP16"), self.kind)
+        return f"{base} For M1 and M2 Macs." if self.half_floats else base
+
 
 @dataclass
 class Day:
@@ -337,7 +350,8 @@ def _texts(day: Day) -> dict[str, Any]:
                 day.pack_path(pack),
                 model=day.model,
                 kind=pack.kind,
-                detail=DETAILS.get(pack.kind, pack.kind),
+                detail=pack.detail,
+                tier=forge_release_kit.LEGACY_TIER if pack.half_floats else forge_release_kit.MODERN_TIER,
                 hf_owner=day.hf_owner,
                 base_model=day.base_model or day.source,
                 license=day.license,

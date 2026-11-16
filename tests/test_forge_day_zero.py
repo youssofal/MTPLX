@@ -205,6 +205,29 @@ def test_the_forge_sends_an_unseen_hyper_connection_checkpoint_to_its_own_lane(t
     assert probe["recommended_backend"] == "qwen4_exp"
 
 
+def test_a_float16_sibling_is_described_for_the_macs_it_is_for(tmp_path, monkeypatch):
+    """M1 and M2 have no native bfloat16; their sibling pack is a legacy-tier entry."""
+
+    sibling = day_zero.Pack("Optimized Speed FP16", {**SPEED.recipe, "body_dtype": "fp16"})
+    assert sibling.half_floats and not SPEED.half_floats
+    assert sibling.slug == "optimized-speed-fp16"
+    assert sibling.detail == "4-bit dynamic quant. Great coding speeds and good quality. For M1 and M2 Macs."
+
+    monkeypatch.setattr(day_zero, "_build", _fake_build)
+    day = _day(tmp_path, _source(tmp_path), packs=(sibling,))
+    _run(day)
+    for kind, payload in (
+        ("gate", {"same": True}),
+        ("rows", {"peak_memory_gib": 25.5, "rows": [{"run": "Coding task", "value": "40.0 tok/s", "source": "rows/x#flappy-cold"}]}),
+    ):
+        (day.out / kind).mkdir()
+        (day.out / kind / f"{sibling.slug}.json").write_text(json.dumps(payload))
+    _run(day)
+
+    assert "recommended_tiers=frozenset({LEGACY_TIER})" in (day.out / "texts" / "catalog-entries.py.txt").read_text()
+    assert "recommendedFor: [.legacyApple]" in (day.out / "texts" / "catalog-entries.swift.txt").read_text()
+
+
 def test_a_hyper_connection_trunk_gets_its_two_packs():
     packs = day_zero.packs_for(signature.QWEN4, None)
 
