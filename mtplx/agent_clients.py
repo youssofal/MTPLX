@@ -117,8 +117,16 @@ def claude_code_output_tokens(context_window: int | None) -> int | None:
 
 
 def claude_code_env(
-    *, base_url: str, model_id: str, context_window: int | None, api_key: str | None
+    *,
+    base_url: str,
+    model_id: str,
+    context_window: int | None,
+    api_key: str | None,
+    tool_search: bool = True,
 ) -> dict[str, str]:
+    """``tool_search``: the server can write a tool Claude Code loads in the
+    served template's own tool encoding (its health's
+    ``anthropic_tool_search``); off, every tool is sent up front."""
     env = {
         "ANTHROPIC_BASE_URL": base_url.rstrip("/"),
         "ANTHROPIC_AUTH_TOKEN": api_key or LOCAL_API_KEY,
@@ -129,7 +137,7 @@ def claude_code_env(
         "CLAUDE_CODE_SUBAGENT_MODEL": model_id,
         "API_TIMEOUT_MS": CLAUDE_CODE_API_TIMEOUT_MS,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-        "ENABLE_TOOL_SEARCH": CLAUDE_CODE_TOOL_SEARCH,
+        "ENABLE_TOOL_SEARCH": CLAUDE_CODE_TOOL_SEARCH if tool_search else "false",
     }
     if context_window and int(context_window) > 0:
         env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(int(context_window))
@@ -168,6 +176,7 @@ def build_plan(
     api_key: str | None = None,
     settings_path: str | None = None,
     executable: str | None = None,
+    tool_search: bool = True,
 ) -> dict[str, Any]:
     """The launch plan: argv, env to set, env to remove, files to write.
 
@@ -183,6 +192,7 @@ def build_plan(
             model_id=model_id,
             context_window=context_window,
             api_key=api_key,
+            tool_search=tool_search,
         )
         settings = str(settings_path or default_claude_code_settings_path())
         return {

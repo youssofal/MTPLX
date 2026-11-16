@@ -60,6 +60,16 @@ def test_claude_code_keeps_mcp_tools_behind_its_tool_search():
     assert settings["env"]["ENABLE_TOOL_SEARCH"] == "true"
 
 
+def test_claude_code_tool_search_stays_off_where_the_server_cannot_write_a_loaded_tool():
+    # /health says anthropic_tool_search false when the served template does
+    # not list tools the way a loaded one is written (Gemma 4, for one):
+    # every tool goes up front instead.
+    plan = _plan("claude-code", tool_search=False)
+    assert plan["env"]["ENABLE_TOOL_SEARCH"] == "false"
+    settings = json.loads(next(iter(plan["files"].values())))
+    assert settings["env"]["ENABLE_TOOL_SEARCH"] == "false"
+
+
 def test_claude_code_learns_the_served_window_and_a_proportional_answer_budget():
     env = _plan("claude-code", context_window=262144)["env"]
     assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "262144"

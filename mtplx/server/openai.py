@@ -1915,10 +1915,17 @@ class ChatCompletionRequest(BaseModel):
     # conversation carries a loaded tool's definition where it was loaded.
     _deferred_tool_names: frozenset[str] = PrivateAttr(default=frozenset())
     _loaded_tool_names: tuple[str, ...] = PrivateAttr(default=())
+    # Tools that asked to be loaded on demand but are declared up front: the
+    # served template does not list tools the way a loaded one is written.
+    _defer_loading_declined_names: frozenset[str] = PrivateAttr(default=frozenset())
 
     @property
     def auto_mode_classifier(self) -> bool:
         return self._auto_mode_classifier
+
+    @property
+    def defer_loading_declined_names(self) -> frozenset[str]:
+        return self._defer_loading_declined_names
 
     @property
     def deferred_tool_names(self) -> frozenset[str]:
@@ -2887,6 +2894,7 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
             model_id=str(args.model_id),
             context_window=int(served_execution_window(state).get("tokens") or 0) or None,
             api_key=getattr(args, "api_key", None),
+            tool_search=_served_template_lists_tools_as_json_lines(state),
         )
         name = agent_clients.DISPLAY_NAMES[plan["client"]]
         workspace = str(getattr(args, "agent_client_workspace", "") or "") or os.getcwd()
@@ -6987,14 +6995,20 @@ class _AnthropicTools:
     prompt's tool section, and a ``tool_reference`` block writes a tool's
     definition (``definitions``) where the client loaded it. The tool section
     is the same before and after a load, so the cached prefix survives it.
+    ``declined`` names the tools that asked for ``defer_loading`` but stay in
+    the tool section: the served template does not list tools in the
+    encoding a loaded definition is written in.
     """
 
     specs: list[dict[str, Any]] | None
     deferred: frozenset[str]
     definitions: Mapping[str, dict[str, Any]]
+    declined: frozenset[str] = frozenset()
 
 
-def _anthropic_tools(tools: list[dict[str, Any]] | None) -> _AnthropicTools:
+def _anthropic_tools(
+    tools: list[dict[str, Any]] | None, *, defer: bool = True
+) -> _AnthropicTools:
     specs = _anthropic_tools_to_openai(tools)
     definitions = {spec["function"]["name"]: spec for spec in specs or ()}
     deferred: frozenset[str] = frozenset()
@@ -7005,6 +7019,10 @@ def _anthropic_tools(tools: list[dict[str, Any]] | None) -> _AnthropicTools:
             if isinstance(tool, dict)
             and tool.get("defer_loading") is True
             and (name := str(tool.get("name") or "").strip()) in definitions
+        )
+    if not defer:
+        return _AnthropicTools(
+            specs=specs, deferred=frozenset(), definitions=definitions, declined=deferred
         )
     if deferred and deferred.issuperset(definitions):
         # The Anthropic API refuses this too: no tool would be left to load
@@ -7024,24 +7042,32 @@ def _anthropic_tool_reference_name(block: Any) -> str | None:
 
 
 def _anthropic_loaded_tools_block(
-    names: Sequence[str], definitions: Mapping[str, dict[str, Any]]
+    names: Sequence[str],
+    definitions: Mapping[str, dict[str, Any]],
+    *,
+    inline: bool = True,
 ) -> dict[str, Any]:
     """One text block for a run of ``tool_reference`` blocks.
 
-    The definitions are written in the encoding of the prompt's own tool
-    section (one JSON function per line inside ``<tools>``, keys sorted as the
-    template receives them), so the model reads a tool it loaded exactly as it
-    reads one declared up front.
+    ``inline``: the definitions are written in the encoding of the prompt's
+    own tool section (one JSON function per line inside ``<tools>``, keys
+    sorted as the template receives them), so the model reads a tool it
+    loaded exactly as it reads one declared up front. Only for a served
+    template that lists tools that way (`_served_template_lists_tools_as_json_lines`);
+    any other template already declares every tool up front, so a load only
+    names the tools.
     """
 
+    known_names = [name for name in names if name in definitions]
     known = [
         json.dumps(definitions[name], sort_keys=True, ensure_ascii=False)
-        for name in names
-        if name in definitions
+        for name in known_names
     ]
     missing = [name for name in names if name not in definitions]
     parts: list[str] = []
-    if known:
+    if known and not inline:
+        parts.append("Loaded: " + ", ".join(known_names))
+    elif known:
         parts.append(
             "You now have access to the following functions:\n\n<tools>\n"
             + "\n".join(known)
@@ -7056,6 +7082,8 @@ def _anthropic_expand_tool_references(
     blocks: Any,
     definitions: Mapping[str, dict[str, Any]],
     loaded: list[str],
+    *,
+    inline: bool = True,
 ) -> Any:
     """``blocks`` with every run of ``tool_reference`` blocks, here or inside a
     tool result, replaced by one text block carrying the loaded definitions.
@@ -7070,7 +7098,7 @@ def _anthropic_expand_tool_references(
 
     def flush_run() -> None:
         if run:
-            expanded.append(_anthropic_loaded_tools_block(run, definitions))
+            expanded.append(_anthropic_loaded_tools_block(run, definitions, inline=inline))
             loaded.extend(run)
             run.clear()
 
@@ -7083,7 +7111,7 @@ def _anthropic_expand_tool_references(
         if isinstance(block, dict) and block.get("type") == "tool_result":
             content = block.get("content")
             content_expanded = _anthropic_expand_tool_references(
-                content, definitions, loaded
+                content, definitions, loaded, inline=inline
             )
             if content_expanded is not content:
                 block = {**block, "content": content_expanded}
@@ -7227,16 +7255,20 @@ def _anthropic_to_chat_request(
     request: AnthropicMessagesRequest,
     *,
     fold_client_metadata: bool = False,
+    defer_tools: bool = True,
 ) -> ChatCompletionRequest:
+    """``defer_tools``: whether tools with ``defer_loading`` may stay out of
+    the prompt (`_served_template_lists_tools_as_json_lines`); when not, every
+    tool is declared up front and the request log counts the declined ones."""
     messages: list[ChatMessage] = []
     system_text = _anthropic_system_to_text(request.system)
     if system_text:
         messages.append(ChatMessage(role="system", content=system_text))
-    tools = _anthropic_tools(request.tools)
+    tools = _anthropic_tools(request.tools, defer=defer_tools)
     loaded: list[str] = []
     for message in request.messages:
         content = _anthropic_expand_tool_references(
-            message.content, tools.definitions, loaded
+            message.content, tools.definitions, loaded, inline=defer_tools
         )
         if content is not message.content:
             message = message.model_copy(update={"content": content})
@@ -7300,7 +7332,82 @@ def _anthropic_to_chat_request(
     chat_request._loaded_tool_names = tuple(
         dict.fromkeys(name for name in loaded if name in tools.deferred)
     )
+    chat_request._defer_loading_declined_names = tools.declined
     return chat_request
+
+
+# A one-tool render of the served chat template tells whether it lists tools
+# as one JSON object per line inside <tools>, the encoding a loaded tool's
+# definition is written in (`_anthropic_loaded_tools_block`). The Qwen
+# templates do; Gemma 4's and others do not, and a definition written that way
+# would reach their model in a format it was never trained on.
+_TOOL_ENCODING_PROBE_NAME = "mtplx_tool_encoding_probe"
+_TOOL_ENCODING_PROBE = {
+    "type": "function",
+    "function": {
+        "name": _TOOL_ENCODING_PROBE_NAME,
+        "description": "Probe.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+
+def _template_lists_tools_as_json_lines(rendered: str) -> bool:
+    """Whether ``rendered`` (a prompt rendered with the probe tool) carries
+    the probe as one JSON line inside ``<tools>`` ... ``</tools>``."""
+
+    start = rendered.find("<tools>")
+    end = rendered.find("</tools>", start + 1) if start >= 0 else -1
+    if start < 0 or end < 0:
+        return False
+    for line in rendered[start + len("<tools>"):end].splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            return False
+        function = item.get("function") if isinstance(item, dict) else None
+        if isinstance(function, dict) and function.get("name") == _TOOL_ENCODING_PROBE_NAME:
+            return True
+    return False
+
+
+def _served_template_lists_tools_as_json_lines(state: "ServerState") -> bool:
+    """Whether a tool Claude Code loads through its tool search can be written
+    inline for the served model (rendered once per tokenizer). False keeps
+    every tool up front: no deferral on a template this cannot read, and a
+    template that fails to render is treated the same way (logged once)."""
+
+    tokenizer = getattr(getattr(state, "runtime", None), "tokenizer", None)
+    if tokenizer is None:
+        return False
+    # Kept with the tokenizer it was rendered with, so a reloaded model is
+    # probed again.
+    cached = getattr(state, "_tool_json_lines_probe", None)
+    if isinstance(cached, tuple) and cached[0] is tokenizer:
+        return bool(cached[1])
+    try:
+        rendered = _render_messages_with_chat_template(
+            tokenizer,
+            [{"role": "user", "content": "Hi."}],
+            add_generation_prompt=True,
+            enable_thinking=False,
+            reasoning_effort=None,
+            preserve_thinking=False,
+            tools=[_TOOL_ENCODING_PROBE],
+        )
+        result = _template_lists_tools_as_json_lines(rendered or "")
+    except Exception as exc:
+        LOGGER.warning(
+            "tool search: the served chat template did not render a probe tool (%s); "
+            "every tool stays up front",
+            exc,
+        )
+        result = False
+    state._tool_json_lines_probe = (tokenizer, result)
+    return result
 
 
 # The first sentence of the system prompt of Claude Code's auto-mode safety
@@ -38710,6 +38817,10 @@ def create_app(state: ServerState) -> FastAPI:
             # What clients should configure: the window this server executes,
             # which is also their answer ceiling (mtplx/server/served_window.py).
             "execution_window": served_execution_window(state),
+            # Whether Claude Code's tool search can run here: a tool it loads
+            # is written in the served template's own tool encoding. False
+            # keeps every tool up front, and launchers leave tool search off.
+            "anthropic_tool_search": _served_template_lists_tools_as_json_lines(state),
             "max_response_tokens": state.args.max_response_tokens,
             "api_key_required": bool(state.args.api_key),
             "api_key_source": str(
@@ -45023,6 +45134,7 @@ def create_app(state: ServerState) -> FastAPI:
         chat_request = _anthropic_to_chat_request(
             request,
             fold_client_metadata=_reasoning_history_scoped_active(state),
+            defer_tools=_served_template_lists_tools_as_json_lines(state),
         )
         chat_request.stream = bool(request.stream)
         response = await chat_completions(raw_request, chat_request)
@@ -45058,6 +45170,7 @@ def create_app(state: ServerState) -> FastAPI:
         chat_request = _anthropic_to_chat_request(
             request,
             fold_client_metadata=_reasoning_history_scoped_active(state),
+            defer_tools=_served_template_lists_tools_as_json_lines(state),
         )
         headers = dict(raw_request.headers)
         metadata = _request_metadata(chat_request)

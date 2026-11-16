@@ -13031,6 +13031,8 @@ def _live_server_capabilities(
     served = health.get("execution_window")
     if isinstance(served, dict) and int(served.get("tokens") or 0) > 0:
         live["context_window"] = int(served["tokens"])
+    if health.get("anthropic_tool_search") is False:
+        live["anthropic_tool_search"] = False
     return live
 
 
@@ -14554,7 +14556,13 @@ def _open_agent_client_on_running_server(
         int(served.get("tokens") or 0) if isinstance(served, dict) else 0
     ) or None
     plan = agent_clients.build_plan(
-        client, base_url=base, model_id=model_id, context_window=window, api_key=api_key
+        client,
+        base_url=base,
+        model_id=model_id,
+        context_window=window,
+        api_key=api_key,
+        # An older server says nothing: it deferred on every template.
+        tool_search=health.get("anthropic_tool_search") is not False,
     )
     workspace = str(getattr(args, "agent_client_workspace", "") or os.getcwd())
     name = agent_clients.DISPLAY_NAMES[client]
@@ -16236,6 +16244,7 @@ def cmd_integrate_public(args: Any) -> int:
             model_id=model_id,
             context_window=context_window,
             api_key=os.environ.get(args.api_key_env) or None,
+            tool_search=live.get("anthropic_tool_search", True),
         )
         # Claude Code reads its MTPLX settings from a file MTPLX owns
         # (~/.mtplx/clients/claude-code/settings.json, 0600), never from the
