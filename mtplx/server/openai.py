@@ -306,6 +306,7 @@ def _safe_stdout_print(*values: Any, **kwargs: Any) -> bool:
 try:
     from mtplx.generation import (
         PostcommitAbort,
+        a3b_route_decline_counts as _a3b_route_decline_counts,
         _default_stop_tokens,
         _sample_from_logits,
         _strip_terminal_stop,
@@ -18936,6 +18937,7 @@ def _metrics_envelope(
             stats.get("context_copy_capacity_growths") or 0
         ),
         "context_copy_disabled_reason": stats.get("context_copy_disabled_reason"),
+        "a3b_route_declined": stats.get("a3b_route_declined"),
         "context_copy_index_reused_tokens": int(
             stats.get("context_copy_index_reused_tokens") or 0
         ),
@@ -27041,6 +27043,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "context_copy_suspended",
     "context_copy_backoff_tokens",
     "context_copy_disabled_reason",
+    "a3b_route_declined",
     "sampled_draft_chain_rounds",
     "sampled_draft_chain_cuts",
     "sampled_draft_chain_status",
@@ -38673,6 +38676,9 @@ def create_app(state: ServerState) -> FastAPI:
                 "enabled": _server_vision_spec(state) is not None,
                 "formats": ["png", "jpeg", "webp"],
             },
+            # Requests the A3B compiled target-prefix route (the batch
+            # service's) did not take, by reason: an image turn among them.
+            "a3b_route_declines": _a3b_route_decline_counts(),
             "generation_mode": state.args.generation_mode,
             "default_generation_mode": state.args.generation_mode,
             "runtime_mode": runtime_mode,

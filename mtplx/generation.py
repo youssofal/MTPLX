@@ -3707,6 +3707,47 @@ def _omit_speculative_bonus_enabled() -> bool:
     return _env_truthy("MTPLX_OMIT_SPECULATIVE_BONUS")
 
 
+#: Why the A3B compiled target-prefix route (installed for the batch
+#: service, ``--scheduler-mode mtp_batch``) did not take a target-prefix
+#: request, counted per process for /health; each request names its own
+#: reason in the request log (``a3b_route_declined``).
+_A3B_ROUTE_DECLINES: Counter = Counter()
+
+
+def _a3b_route_decline_reason(
+    rt: Any,
+    *,
+    target_prefix_verify: bool,
+    constrained: bool,
+    context_copy_takeover: bool,
+    penalties: bool,
+    image_grid_positions: bool,
+) -> str | None:
+    """The reason an installed A3B route did not take this request, or None
+    (it took it, the request is not target-prefix, or no route is installed).
+    The first reason that applies is the one named, in the guard's order."""
+
+    if not target_prefix_verify or getattr(rt, "a3b_compiled_target_prefix_factory", None) is None:
+        return None
+    for reason, applies in (
+        ("constrained_decoding", constrained),
+        ("context_copy_takeover", context_copy_takeover),
+        ("sampling_penalties", penalties),
+        # The route's fixed caches carry no rotary delta (an image turn).
+        ("image_grid_positions", image_grid_positions),
+    ):
+        if applies:
+            _A3B_ROUTE_DECLINES[reason] += 1
+            return reason
+    return None
+
+
+def a3b_route_decline_counts() -> dict[str, int]:
+    """Requests the installed A3B route did not take, by reason (/health)."""
+
+    return dict(_A3B_ROUTE_DECLINES)
+
+
 @dataclass
 class GenerationStats:
     mode: Mode
@@ -3956,6 +3997,10 @@ class GenerationStats:
     context_copy_suspended: bool = False
     context_copy_backoff_tokens: int = 0
     context_copy_disabled_reason: str | None = None
+    # Why the installed A3B compiled target-prefix route did not take this
+    # request (_a3b_route_decline_reason); None when it took it or none is
+    # installed.
+    a3b_route_declined: str | None = None
     # Prompt positions this turn's copy index took from the previous turn's
     # (0: built over the whole prompt: a first turn, another conversation).
     context_copy_index_reused_tokens: int = 0
@@ -11300,6 +11345,14 @@ def generate_mtpk(
         else None
     )
     exact_a3b_target_prefix = exact_a3b_target_prefix_factory is not None
+    a3b_route_declined = _a3b_route_decline_reason(
+        rt,
+        target_prefix_verify=bool(target_prefix_verify),
+        constrained=constraint is not None,
+        context_copy_takeover=bool(_ccopy_takes_over_lane),
+        penalties=bool(_penalty_bearing_request),
+        image_grid_positions=_dense_mrope_request is not None,
+    )
     draft_sampler = _effective_draft_sampler(sampler, draft_sampler)
     draft_replay.begin(prompt_ids, sampler=sampler, draft_sampler=draft_sampler, depth=speculative_depth)
     _loop_guard_config = loop_guard_config_from_env(
@@ -17594,6 +17647,7 @@ def generate_mtpk(
         context_copy_backoff_tokens=ccopy_backoff if ccopy_index is not None else 0,
         context_copy_disabled_reason=ccopy_disabled_reason,
         context_copy_index_reused_tokens=int(_ccopy_index_reused),
+        a3b_route_declined=a3b_route_declined,
         sampled_draft_chain_rounds=_sampled_chain_rounds,
         sampled_draft_chain_cuts=_sampled_chain_cuts,
         sampled_draft_chain_status=_sampled_chain_status,
