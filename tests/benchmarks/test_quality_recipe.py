@@ -166,6 +166,29 @@ def test_matching_a_uniform_pack_never_spends_more_and_predicts_no_worse(tmp_pat
     assert more["read_gib_per_token"] <= 1.2 * uniform["read_gib_per_token"] + 1e-9
 
 
+def test_a_matched_pack_can_keep_a_shipped_packs_exceptions(tmp_path, capsys):
+    import json
+
+    from mtplx.benchmarks.quality import recipe as recipe_cli
+
+    rows = [_row("head", 4, 0.05, 500_000_000, 500_000_000), _row("routers", 4, 0.01, 20_000_000, 20_000_000),
+            _row("experts", 4, 0.02, 3_000_000_000, 90_000_000, layers=[0])]
+    source = tmp_path / "rows.jsonl"
+    source.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    out = tmp_path / "recipe.json"
+    assert recipe_cli.main([str(source), "--match-uniform", "6", "--except", "routers=8", "--rounding", "plain",
+                            "--name", "t", "--out", str(out)]) == 0
+    shipped = summary(choices_from_rows(rows), {"head": 6, "routers": 8, "experts": 6})
+    predicted = json.loads(out.read_text())["predicted"]
+    assert predicted["size_gib"] <= shipped["size_gib"] + 1e-9
+    assert predicted["read_gib_per_token"] <= shipped["read_gib_per_token"] + 1e-9
+    assert predicted["predicted_kl"] <= shipped["predicted_kl"]
+    assert "| the matched pack: 6-bit, routers=8, plain rounding |" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        recipe_cli.main([str(source), "--match-uniform", "6", "--except", "router=8", "--rounding", "plain",
+                         "--name", "t", "--out", str(out)])
+
+
 def test_budgets_that_cannot_hold_the_narrowest_width_are_refused():
     choices = [Choice("a", 1000, 1000, {4: 0.1}, ["a"], None)]
     with pytest.raises(ValueError):
