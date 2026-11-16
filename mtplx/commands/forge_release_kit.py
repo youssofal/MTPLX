@@ -208,7 +208,8 @@ def card(facts: PackFacts, *, mtplx_version: str) -> str:
 
     if not facts.rows:
         raise ValueError("a card prints measured figures: no rows were given, so no card is written")
-    tags = ["mlx", "apple-silicon", "macos", "mtplx", "local-ai", "coding", "qwen"]
+    # The last tag is the model's family as people search for it: "qwen" for "Qwen 4 27B".
+    tags = ["mlx", "apple-silicon", "macos", "mtplx", "local-ai", "coding", facts.model.split()[0].lower()]
     if not facts.ar_only:
         tags += ["speculative-decoding", "multi-token-prediction", "mtp"]
     if facts.vision:
