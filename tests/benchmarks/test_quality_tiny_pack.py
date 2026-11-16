@@ -56,7 +56,7 @@ def test_one_load_writes_reference_scores_floor_and_group_rows(tiny_source):
     rows, scores = [], []
     measure(tiny_source, corpus, positions=40, context=None, bits=[4], expert_bits=[], band=4, chunk=32,
             emit=rows.append, write_score=scores.append, text_of=str, top_k=8, rounding="clip",
-            witness=("output head",))
+            witness=("output head",), extra=(("output head", 8), ("routers", 4)))
 
     by_group = {(r["group"], r.get("bits"), r.get("rounding")): r for r in rows}
     assert rows[0]["group"] == "reference" and rows[0]["scored_positions"] == 2 * 60
@@ -66,7 +66,13 @@ def test_one_load_writes_reference_scores_floor_and_group_rows(tiny_source):
     assert groups == {"routed experts, layers 0-3", "shared experts", "linear attention", "full attention",
                       "routers", "embeddings", "output head"}
     assert ("output head", 4, "plain") in by_group and ("output head", 4, "clip") in by_group
-    assert all(r["kl_mean"] > floor["kl_mean"] for r in rows if "bits" in r)
+    assert all(r["kl_mean"] > floor["kl_mean"] for r in rows if r.get("bits") == 4)
+    # An extra width is measured once, at the pack's rounding; one already planned is not read twice.
+    assert by_group[("output head", 8, "clip")]["kl_mean"] < by_group[("output head", 4, "clip")]["kl_mean"]
+    assert sum(r["group"] == "routers" for r in rows) == 1
+    with pytest.raises(ValueError):
+        measure(tiny_source, corpus, positions=40, context=None, bits=[4], expert_bits=[], band=4, chunk=32,
+                emit=rows.append, write_score=scores.append, text_of=str, extra=(("router", 8),))
     # The recipe reads the rows of its rounding; the reference scores compare like a server's.
     assert len(choices_from_rows(rows, "clip")) == 7 and len(choices_from_rows(rows, "plain")) == 1
     assert [len(s["positions"]) for s in scores] == [60, 60]

@@ -126,8 +126,10 @@ def test_allocation_spends_bits_where_they_buy_the_most():
     bits = {c.name: c.bits for c in choices}
     assert bits["routers"] == 8 and bits["head"] == 8 and bits["experts"] == 4
     built = recipe(choices, name="t", description="d", rounding="clip")
-    assert {"suffix": "experts.proj", "bits": 4, "group_size": 64, "layers": [0, 1]} in built["module_overrides"]
-    assert built["body_bits"] == 8 and built["allocation"] == bits and built["rounding"] == "clip"
+    # The body is the width most weights are at (the experts' 4 bits); only the other groups are overrides.
+    assert built["body_bits"] == 4 and built["allocation"] == bits and built["rounding"] == "clip"
+    assert built["module_overrides"] == [{"suffix": "head.proj", "bits": 8, "group_size": 64},
+                                         {"suffix": "routers.proj", "bits": 8, "group_size": 64}]
 
 
 def test_choices_come_from_the_rows_of_the_pack_rounding():
@@ -164,6 +166,37 @@ def test_matching_a_uniform_pack_never_spends_more_and_predicts_no_worse(tmp_pat
     more = json.loads(roomier.read_text())["predicted"]
     assert more["predicted_kl"] <= built["predicted"]["predicted_kl"]
     assert more["read_gib_per_token"] <= 1.2 * uniform["read_gib_per_token"] + 1e-9
+    # A larger pack as well: never a worse prediction than either, never past either larger budget.
+    larger = tmp_path / "larger.json"
+    assert recipe_cli.main([str(source), "--match-uniform", "6", "--size-scale", "1.2", "--read-scale", "1.2",
+                            "--rounding", "plain", "--name", "t", "--out", str(larger)]) == 0
+    most = json.loads(larger.read_text())["predicted"]
+    assert most["predicted_kl"] <= more["predicted_kl"]
+    assert most["size_gib"] <= 1.2 * uniform["size_gib"] + 1e-9
+    assert most["read_gib_per_token"] <= 1.2 * uniform["read_gib_per_token"] + 1e-9
+
+
+def test_a_matched_pack_can_keep_a_shipped_packs_exceptions(tmp_path, capsys):
+    import json
+
+    from mtplx.benchmarks.quality import recipe as recipe_cli
+
+    rows = [_row("head", 4, 0.05, 500_000_000, 500_000_000), _row("routers", 4, 0.01, 20_000_000, 20_000_000),
+            _row("experts", 4, 0.02, 3_000_000_000, 90_000_000, layers=[0])]
+    source = tmp_path / "rows.jsonl"
+    source.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    out = tmp_path / "recipe.json"
+    assert recipe_cli.main([str(source), "--match-uniform", "6", "--except", "routers=8", "--rounding", "plain",
+                            "--name", "t", "--out", str(out)]) == 0
+    shipped = summary(choices_from_rows(rows), {"head": 6, "routers": 8, "experts": 6})
+    predicted = json.loads(out.read_text())["predicted"]
+    assert predicted["size_gib"] <= shipped["size_gib"] + 1e-9
+    assert predicted["read_gib_per_token"] <= shipped["read_gib_per_token"] + 1e-9
+    assert predicted["predicted_kl"] <= shipped["predicted_kl"]
+    assert "| the matched pack: 6-bit, routers=8, plain rounding |" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        recipe_cli.main([str(source), "--match-uniform", "6", "--except", "router=8", "--rounding", "plain",
+                         "--name", "t", "--out", str(out)])
 
 
 def test_budgets_that_cannot_hold_the_narrowest_width_are_refused():

@@ -161,8 +161,17 @@ def summary(choices: list[Choice], bits_of: dict[str, int] | None = None) -> dic
 
 
 def recipe(choices: list[Choice], *, name: str, description: str, rounding: str = "plain") -> dict[str, Any]:
+    # The body is the width most of the weights are at, so the pack's config
+    # states the trunk's real width (servers read it), and only the groups at
+    # another width are overrides, as a shipped mixed pack writes them.
+    params_at: dict[int, int] = {}
+    for choice in choices:
+        params_at[choice.bits] = params_at.get(choice.bits, 0) + choice.params
+    body = max(params_at, key=lambda bits: (params_at[bits], bits))
     overrides = []
     for choice in choices:
+        if choice.bits == body:
+            continue
         entry: dict[str, Any] = {"bits": choice.bits, "group_size": GROUP_SIZE}
         if choice.layers is not None:
             entry["layers"] = choice.layers
@@ -170,9 +179,7 @@ def recipe(choices: list[Choice], *, name: str, description: str, rounding: str 
     return {
         "name": name,
         "description": description,
-        # Every quantizable module belongs to a group; anything a future
-        # checkpoint adds outside them keeps the widest width.
-        "body_bits": max(c.bits for c in choices),
+        "body_bits": body,
         "body_group_size": GROUP_SIZE,
         "body_mode": "affine",
         "rounding": rounding,
@@ -189,6 +196,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--size-gb", type=float, help="GiB for the quantized groups")
     parser.add_argument("--read-gb", type=float, help="GiB read per token by the quantized groups")
     parser.add_argument("--match-uniform", type=int, help="both budgets as a pack with every group at this width")
+    parser.add_argument("--except", dest="exceptions", action="append", default=[], metavar="GROUP=BITS",
+                        help="with --match-uniform: this group at these bits in the matched pack (a shipped pack's "
+                             "8-bit routers, for example)")
+    parser.add_argument("--size-scale", type=float, default=1.0,
+                        help="with --match-uniform: the size budget times this (1.03 allows a pack 3%% larger)")
     parser.add_argument("--read-scale", type=float, default=1.0,
                         help="with --match-uniform: the read budget times this (1.03 allows 3%% more bytes per token)")
     parser.add_argument("--widths", default="4,6,8")
@@ -204,8 +216,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"no rows measured with {args.rounding} rounding in {args.rows}")
     widths = [int(w) for w in args.widths.split(",")]
     if args.match_uniform is not None:
-        like = summary(choices, {c.name: args.match_uniform for c in choices})
-        size_budget, read_budget = like["size_gib"] * GIB, like["read_gib_per_token"] * GIB * args.read_scale
+        matched = {c.name: args.match_uniform for c in choices}
+        for spec in args.exceptions:
+            group, _, bits = spec.rpartition("=")
+            if group not in matched:
+                parser.error(f"--except {spec!r}: no measured group named {group!r}")
+            matched[group] = int(bits)
+        like = summary(choices, matched)
+        size_budget = like["size_gib"] * GIB * args.size_scale
+        read_budget = like["read_gib_per_token"] * GIB * args.read_scale
     elif args.size_gb is not None and args.read_gb is not None:
         size_budget, read_budget = args.size_gb * GIB, args.read_gb * GIB
     else:
@@ -222,8 +241,11 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print("| allocation | predicted KL | GiB | GiB read per token |")
     print("|---|---:|---:|---:|")
-    uniform = [(f"uniform {w}-bit, {args.rounding} rounding", {c.name: w for c in choices}) for w in widths]
-    for label, bits_of in [(args.name, None), *uniform]:
+    compared = [(f"uniform {w}-bit, {args.rounding} rounding", {c.name: w for c in choices}) for w in widths]
+    if args.exceptions:
+        compared.insert(0, (f"the matched pack: {args.match_uniform}-bit, {', '.join(args.exceptions)}, "
+                            f"{args.rounding} rounding", matched))
+    for label, bits_of in [(args.name, None), *compared]:
         s = summary(choices, bits_of)
         print(f"| {label} | {s['predicted_kl']:.5f} | {s['size_gib']:.2f} | {s['read_gib_per_token']:.3f} |")
     return 0

@@ -17,8 +17,8 @@ their source precision.
 A recipe's ``rounding`` is ``"plain"`` (the default: each group's whole range,
 as ``mlx_lm`` rounds) or ``"clip"`` (each group's range chosen for the least
 rounding error, ``mtplx.quant_rounding``); both write the same layout. Clipped
-rounding reads every weight before the shards are written, so the whole source
-trunk is resident at its peak (plain rounding holds about one shard).
+rounding evaluates each quantized module as soon as it is built, so its peak is
+the quantized model plus one module's source, like plain rounding's.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ import json
 import re
 from typing import Any, Callable
 
-from mtplx.quant_rounding import ROUNDINGS, clipping_predicate
+from mtplx.quant_rounding import ROUNDINGS, clipping_predicate, evaluate_each_module
 
 _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
 
@@ -101,18 +101,29 @@ def main(argv: list[str] | None = None) -> int:
     if rounding == "clip":
         predicate = clipping_predicate(predicate, body=body)
 
+    import importlib
+
     from mlx_lm.convert import convert
 
-    convert(
-        hf_path=args.source,
-        mlx_path=args.destination,
-        quantize=True,
-        q_bits=body["bits"],
-        q_group_size=body["group_size"],
-        q_mode=body["mode"],
-        dtype=args.dtype,
-        quant_predicate=predicate,
-    )
+    # ``convert`` quantizes through its module's ``quantize_model``; clipped
+    # rounding evaluates each module right after it is built (see above).
+    stock = importlib.import_module("mlx_lm.convert")
+    quantize_model = stock.quantize_model
+    if rounding == "clip":
+        stock.quantize_model = evaluate_each_module(quantize_model)
+    try:
+        convert(
+            hf_path=args.source,
+            mlx_path=args.destination,
+            quantize=True,
+            q_bits=body["bits"],
+            q_group_size=body["group_size"],
+            q_mode=body["mode"],
+            dtype=args.dtype,
+            quant_predicate=predicate,
+        )
+    finally:
+        stock.quantize_model = quantize_model
     return 0
 
 
