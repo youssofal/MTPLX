@@ -72,19 +72,29 @@ class PackFacts:
 
     @property
     def id(self) -> str:
-        """``qwen38-27b-optimized-speed``."""
-
-        return re.sub(r"[^a-z0-9]+", "-", _versioned(self.display_name).lower().replace(".", "")).strip("-")
+        return catalog_id(self.model, self.kind)
 
     @property
     def aliases(self) -> tuple[str, ...]:
-        return (f"mtplx-{self.id}", _versioned(self.display_name), *self.extra_aliases)
+        return (served_id(self.model, self.kind), _versioned(self.display_name), *self.extra_aliases)
 
 
 def repo_name(model: str, kind: str) -> str:
     """``Qwen 3.8 27B``, ``Optimized Speed`` -> ``Qwen3.8-27B-MTPLX-Optimized-Speed``."""
 
     return f"{_versioned(model)}-MTPLX-{kind}".replace(" ", "-")
+
+
+def catalog_id(model: str, kind: str) -> str:
+    """``Qwen 3.8 27B``, ``Optimized Speed`` -> ``qwen38-27b-optimized-speed``."""
+
+    return re.sub(r"[^a-z0-9]+", "-", _versioned(f"{model} {kind}").lower().replace(".", "")).strip("-")
+
+
+def served_id(model: str, kind: str) -> str:
+    """The id a server answers to for the pack: ``mtplx-qwen38-27b-optimized-speed``."""
+
+    return f"mtplx-{catalog_id(model, kind)}"
 
 
 def _versioned(name: str) -> str:

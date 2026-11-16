@@ -142,6 +142,14 @@ class Day:
     def pack_path(self, pack: Pack) -> Path:
         return Path(self.result(f"build/{pack.slug}")["path"])
 
+    def serve_as(self, pack: Pack, *arms: str) -> str:
+        """The launcher's argument that serves ``arms`` under the pack's own
+        id.  The harness knows the ids of published packs only; any other
+        pack it would serve under Flash-Next's, with that id's launch defaults."""
+
+        served = forge_release_kit.served_id(self.model, pack.kind)
+        return " ".join(f"--arm-model-id {arm}={served}" for arm in arms)
+
 
 @dataclass(frozen=True)
 class Step:
@@ -329,6 +337,7 @@ def _gate_line(day: Day, pack: Pack) -> str:
         "run a correctness window on the pack with the engine on and off, then record its verdict:\n"
         f"      <launcher> dzg-{pack.slug} --order cand,candoff --cells flappy,L4096,image --fixed-salt day-zero "
         f"--arm-pack cand={day.pack_path(pack)} --arm-pack candoff={day.pack_path(pack)} "
+        f"{day.serve_as(pack, 'cand', 'candoff')} "
         "--arm-env candoff=MTPLX_NATIVE_ENGINE=0 --min-cool 0 --die-max 99 --no-pulse\n"
         f"      same_answers.py <the window's rows folder> --out {_handoff_file(day, 'gate', pack)}"
     )
@@ -343,6 +352,7 @@ def _rows_line(day: Day, pack: Pack) -> str:
         f"      <launcher> dzr-{pack.slug} --order cand,candp,candb,cand,candp,candb "
         "--cells flappy,L4096,L16384,L65536,L131072,image "
         f"--arm-pack cand={day.pack_path(pack)} --arm-pack candp={day.pack_path(pack)} --arm-argv 'candp=--profile {other}' "
+        f"{day.serve_as(pack, 'cand', 'candp')} "
         "--arm-pack candb=<today's best pack> --hold --purge\n"
         f"      card_rows.py <the window's rows folder> --arm cand --out {_handoff_file(day, 'rows', pack)}\n"
         f"      if candp wins the task's wall-clock, set recommended_profile to {other} in the pack's mtplx_runtime.json "

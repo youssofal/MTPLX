@@ -102,6 +102,8 @@ def test_the_day_runs_to_the_first_handoff_and_resumes_from_its_receipts(tmp_pat
     assert code == 3  # waiting for a line a person runs
     assert "done     vision/optimized-speed" in text
     assert "WAITING  gate/optimized-speed" in text and "MTPLX_NATIVE_ENGINE=0" in text
+    # Both arms answer to the id the pack will have in the catalog, not to another model's.
+    assert "--arm-model-id cand=mtplx-qwen4-27b-optimized-speed --arm-model-id candoff=mtplx-qwen4-27b-optimized-speed" in text
     census = json.loads(day.receipt("census").read_text())
     assert census["result"]["candidate"] == "dense-ngram" and census["seconds"] >= 0
     assert json.loads(day.receipt("vision/optimized-speed").read_text())["result"]["tower"] is True
@@ -282,3 +284,4 @@ def test_the_scored_window_checks_the_stamped_profile_against_the_other(tmp_path
     _code, text = _run(day)
 
     assert "served turbo, as stamped" in text and "candp=--profile sustained" in text
+    assert "--arm-model-id candp=mtplx-qwen4-27b-optimized-speed" in text
