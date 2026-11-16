@@ -77,7 +77,9 @@ struct ModelPickerOverlay: View, Equatable {
     @State private var hardwareTask: Task<Void, Never>?
     @FocusState private var customRepoFocused: Bool
 
-    private let popoverWidth: CGFloat = 420
+    // 448: a Flash-Next name with its V3 and Installed badges fits whole
+    // (at 420 "Optimized Speed" lost its middle).
+    private let popoverWidth: CGFloat = 448
     private let modelListMaxHeight: CGFloat = 340
     private let modelRowEstimatedHeight: CGFloat = 76
     private let cornerRadius: CGFloat = Motion.overlayCornerRadius
