@@ -24,8 +24,22 @@ from mtplx.benchmarks.quality.divergence import (
 SCORE_SCHEMA = "mtplx.quality.score/1"
 
 
-def _digest(token_ids: list[int]) -> str:
+def tokens_digest(token_ids: list[int]) -> str:
+    """What two score rows must share to be compared: the text they scored."""
+
     return hashlib.sha256(json.dumps(token_ids).encode()).hexdigest()[:16]
+
+
+def top_map(ranked: list[tuple[int, float]], scored: tuple[int, float], text_of: Any) -> dict[str, float]:
+    """A position's top-K map as a server's scoring returns it: keyed by each
+    token's text, the higher log-probability kept where two tokens share a
+    text, and the token that follows always present with its own value."""
+
+    row: dict[str, float] = {}
+    for token_id, logprob in ranked:
+        row.setdefault(text_of(token_id), round(float(logprob), 5))
+    row[text_of(scored[0])] = round(float(scored[1]), 5)
+    return row
 
 
 def score_entry(server: Server, entry: dict[str, Any], *, top_k: int) -> dict[str, Any]:
@@ -43,7 +57,7 @@ def score_entry(server: Server, entry: dict[str, Any], *, top_k: int) -> dict[st
     return {
         "schema": SCORE_SCHEMA,
         "id": entry["id"],
-        "tokens_digest": _digest(entry["token_ids"]),
+        "tokens_digest": tokens_digest(entry["token_ids"]),
         "top_k": top_k,
         "positions": positions,
         "prompt_eval_time_s": (response.get("mtplx_stats") or {}).get("prompt_eval_time_s"),

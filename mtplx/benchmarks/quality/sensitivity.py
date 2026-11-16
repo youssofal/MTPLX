@@ -1,16 +1,23 @@
 """How far each group of weights moves the model's output when rounded to fewer
 bits: the measurement a pack recipe is built from.
 
-One load of the full-precision checkpoint. Its next-token distributions over
-the corpus's model-written positions are recorded first; then one group at a
-time (a band of layers' routed experts, the shared experts, attention, the
-routers, the embeddings, the output head) is rounded to ``b`` bits with the
-same affine rounding a pack stores (group size 64), the same positions are
-read again, and the group is put back. The exact full-vocabulary KL and the
-top-1 agreement against the recorded distributions are one row per group and
-bit width, beside the group's size and how much of it every token reads.
+One load of the full-precision checkpoint does everything the full-precision
+model is needed for:
 
-    python -m mtplx.benchmarks.quality.sensitivity SOURCE --corpus FILE --out FILE
+1. the reference scores: every model-written position of the corpus, in the
+   format a server's scoring returns (the top-K map keyed by the pack
+   tokenizer's strings, and the log-probability of the token that follows), so
+   any served pack's scores are compared with them as with another server's;
+2. the full next-token distributions at a sample of those positions;
+3. one group at a time (a band of layers' routed experts, the shared experts,
+   attention, the routers, the embeddings, the output head) rounded to ``b``
+   bits as a pack stores it (group size 64), the sample read again, the group
+   put back. The exact full-vocabulary KL and the top-1 agreement against the
+   recorded distributions are one row per group, width and rounding, beside the
+   group's size and how much of it every token reads.
+
+    python -m mtplx.benchmarks.quality.sensitivity SOURCE --corpus FILE --out FILE \\
+        --reference-scores FILE --tokenizer PACK
 
 A model process: run it alone, under the machine's load guard.
 """
@@ -18,6 +25,8 @@ A model process: run it alone, under the machine's load guard.
 from __future__ import annotations
 
 import argparse
+import functools
+import gzip
 import json
 import math
 import re
@@ -26,6 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from mtplx.benchmarks.quality.scoring import SCORE_SCHEMA, tokens_digest, top_map
 from mtplx.quant_rounding import ROUNDINGS, clip_for_rounding
 
 GROUP_SIZE = 64
@@ -181,9 +191,11 @@ def measure(
     band: int,
     chunk: int,
     emit: Callable[[dict[str, Any]], None],
+    write_score: Callable[[dict[str, Any]], None],
+    text_of: Callable[[int], str],
+    top_k: int = 64,
     rounding: str = "clip",
     witness: tuple[str, ...] = (),
-    server_scores: dict[str, dict[int, float]] | None = None,
 ) -> None:
     import mlx.core as mx
     from mlx_lm.utils import load_model
@@ -212,29 +224,11 @@ def measure(
     modules = _quantizable(model)
 
     chosen = select_positions(corpus, positions, context)
-    total = sum(len(rows) for _, _, rows in chosen)
-    reference = {}
-    differences: list[float] = []
-    for entry_id, token_ids, rows in chosen:
-        parts = list(reader(token_ids, rows))
-        joined = mx.concatenate(parts).astype(mx.float16)
-        if not bool(mx.all(mx.isfinite(joined)).item()):
-            raise RuntimeError(f"{entry_id}: the reference distributions are not finite")
-        reference[entry_id] = joined
-        served = (server_scores or {}).get(entry_id)
-        if served:
-            # The same model served: the log-probability of each token that
-            # follows should agree with what the server reported for it.
-            nexts = mx.array([token_ids[p + 1] for p in sorted(rows)])
-            ours = joined[mx.arange(len(rows)), nexts].astype(mx.float32).tolist()
-            differences += [abs(a - served[p + 1]) for a, p in zip(ours, sorted(rows)) if p + 1 in served]
-    mx.eval(list(reference.values()))
-    emit({"group": "reference", "positions": total, "entries": len(chosen),
-          "load_and_reference_s": round(time.monotonic() - started, 1)})
-    if differences:
-        emit({"group": "agreement with the served model", "positions": len(differences),
-              "mean_abs_logprob_difference": sum(differences) / len(differences),
-              "max_abs_logprob_difference": max(differences)})
+    loaded_s = time.monotonic() - started
+    reference, scored = _reference_pass(reader, corpus, chosen, top_k=top_k, text_of=text_of, write_score=write_score)
+    emit({"group": "reference", "scored_positions": scored, "sampled_positions": sum(len(r) for _, _, r in chosen),
+          "entries": len(corpus), "load_s": round(loaded_s, 1),
+          "reference_s": round(time.monotonic() - started - loaded_s, 1)})
 
     # The same weights read again: what the stored reference itself costs
     # (float16 storage, any run-to-run difference). Group rows near it say
@@ -274,6 +268,56 @@ def measure(
             **divergence,
             "seconds": round(time.monotonic() - t0, 1),
         })
+
+
+def _reference_pass(
+    reader: Reader,
+    corpus: list[dict[str, Any]],
+    chosen: list[tuple[str, list[int], list[int]]],
+    *,
+    top_k: int,
+    text_of: Callable[[int], str],
+    write_score: Callable[[dict[str, Any]], None],
+) -> tuple[dict[str, Any], int]:
+    """One read of the whole corpus: each entry's reference scores, written as
+    a server's scoring rows, and the full distributions at the sampled rows,
+    returned for the group passes. Also returns how many positions were scored."""
+
+    import mlx.core as mx
+
+    sampled = {entry_id: set(rows) for entry_id, _, rows in chosen}
+    reference: dict[str, Any] = {}
+    scored = 0
+    for entry in corpus:
+        rows = sorted(_scored_rows(entry))
+        if not rows:
+            continue
+        token_ids, wanted = entry["token_ids"], sampled.get(entry["id"], set())
+        positions: list[list[Any]] = []
+        kept = []
+        for logprobs in reader(token_ids, rows):
+            block = rows[len(positions) : len(positions) + logprobs.shape[0]]
+            top = mx.argpartition(-logprobs, kth=top_k - 1, axis=-1)[:, :top_k]
+            values = mx.take_along_axis(logprobs, top, axis=-1)
+            order = mx.argsort(-values, axis=-1)
+            top, values = mx.take_along_axis(top, order, axis=-1), mx.take_along_axis(values, order, axis=-1)
+            following = mx.array([token_ids[r + 1] for r in block])
+            actual = mx.take_along_axis(logprobs, following[:, None], axis=-1)[:, 0]
+            picks = [i for i, r in enumerate(block) if r in wanted]
+            if picks:
+                kept.append(logprobs[mx.array(picks)].astype(mx.float16))
+            mx.eval(top, values, actual, *kept[-1:])
+            for r, ids, lps, lp in zip(block, top.tolist(), values.tolist(), actual.tolist()):
+                positions.append([r + 1, round(lp, 5), top_map(list(zip(ids, lps)), (token_ids[r + 1], lp), text_of)])
+        write_score({"schema": SCORE_SCHEMA, "id": entry["id"], "tokens_digest": tokens_digest(token_ids),
+                     "top_k": top_k, "positions": positions, "scorer": "full precision, in process"})
+        scored += len(positions)
+        if kept:
+            joined = mx.concatenate(kept)
+            if not bool(mx.all(mx.isfinite(joined)).item()):
+                raise RuntimeError(f"{entry['id']}: the reference distributions are not finite")
+            reference[entry["id"]] = joined
+    return reference, scored
 
 
 def _divergence(reader: Reader, chosen: list[tuple[str, list[int], list[int]]], reference: dict[str, Any]) -> dict[str, Any]:
@@ -316,37 +360,49 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chunk", type=int, default=1024, help="tokens per forward")
     parser.add_argument("--rounding", choices=ROUNDINGS, default="clip", help="the rounding every row is measured with")
     parser.add_argument("--witness", default="", help="';'-separated groups also measured with the other rounding")
-    parser.add_argument("--server-scores", help="the same model's scores.jsonl.gz from a server, to cross-check")
+    parser.add_argument("--reference-scores", required=True, help="the corpus's reference scores (.jsonl.gz)")
+    parser.add_argument("--tokenizer", required=True, help="folder of the tokenizer the served packs use")
+    parser.add_argument("--top-k", type=int, default=64, help="top-K kept per position in the reference scores")
     args = parser.parse_args(argv)
 
     corpus = [json.loads(line) for line in Path(args.corpus).read_text().splitlines() if line.strip()]
-    out = Path(args.out)
-    server_scores = None
-    if args.server_scores:
-        from mtplx.benchmarks.quality.scoring import read_jsonl
+    out, scores = Path(args.out), Path(args.reference_scores)
+    if scores.exists():
+        raise SystemExit(f"{scores} exists: the reference is written once, by one load")
 
-        server_scores = {row["id"]: {int(i): float(lp) for i, lp, _ in row["positions"]}
-                         for row in read_jsonl(Path(args.server_scores))}
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+    # The served packs key their maps by tokenizer.decode([id]); so do these.
+    text_of = functools.lru_cache(maxsize=None)(lambda token_id: tokenizer.decode([token_id]))
 
     def emit(row: dict[str, Any]) -> None:
         with out.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row) + "\n")
         print(json.dumps(row), flush=True)
 
-    measure(
-        Path(args.source),
-        corpus,
-        positions=args.positions,
-        context=args.context or None,
-        bits=[int(b) for b in args.bits.split(",") if b],
-        expert_bits=[int(b) for b in args.expert_bits.split(",") if b],
-        band=args.band,
-        chunk=args.chunk,
-        emit=emit,
-        rounding=args.rounding,
-        witness=tuple(name.strip() for name in args.witness.split(";") if name.strip()),
-        server_scores=server_scores,
-    )
+    with gzip.open(scores, "wt", encoding="utf-8") as handle:
+
+        def write_score(row: dict[str, Any]) -> None:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            handle.flush()
+
+        measure(
+            Path(args.source),
+            corpus,
+            positions=args.positions,
+            context=args.context or None,
+            bits=[int(b) for b in args.bits.split(",") if b],
+            expert_bits=[int(b) for b in args.expert_bits.split(",") if b],
+            band=args.band,
+            chunk=args.chunk,
+            emit=emit,
+            write_score=write_score,
+            text_of=text_of,
+            top_k=args.top_k,
+            rounding=args.rounding,
+            witness=tuple(name.strip() for name in args.witness.split(";") if name.strip()),
+        )
     return 0
 
 

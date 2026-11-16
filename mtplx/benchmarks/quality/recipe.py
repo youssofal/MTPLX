@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mtplx.quant_rounding import ROUNDINGS
+
 GROUP_SIZE = 64
 GIB = 1024**3
 
@@ -58,10 +60,13 @@ class Choice:
         return stored_bytes(self.read_params, self.bits if bits is None else bits)
 
 
-def choices_from_rows(rows: list[dict[str, Any]]) -> list[Choice]:
+def choices_from_rows(rows: list[dict[str, Any]], rounding: str = "plain") -> list[Choice]:
+    """One choice per measured group, from the rows measured with ``rounding``
+    (rows that do not say were measured with plain rounding)."""
+
     by_group: dict[str, Choice] = {}
     for row in rows:
-        if row.get("group") == "reference" or "bits" not in row:
+        if "bits" not in row or row.get("rounding", "plain") != rounding:
             continue
         choice = by_group.setdefault(row["group"], Choice(
             row["group"], int(row["params"]), int(row["params_read_per_token"]), {}, row["suffixes"], row["layers"]))
@@ -155,7 +160,7 @@ def summary(choices: list[Choice], bits_of: dict[str, int] | None = None) -> dic
     }
 
 
-def recipe(choices: list[Choice], *, name: str, description: str) -> dict[str, Any]:
+def recipe(choices: list[Choice], *, name: str, description: str, rounding: str = "plain") -> dict[str, Any]:
     overrides = []
     for choice in choices:
         entry: dict[str, Any] = {"bits": choice.bits, "group_size": GROUP_SIZE}
@@ -170,6 +175,7 @@ def recipe(choices: list[Choice], *, name: str, description: str) -> dict[str, A
         "body_bits": max(c.bits for c in choices),
         "body_group_size": GROUP_SIZE,
         "body_mode": "affine",
+        "rounding": rounding,
         "mtp_policy": "keep_bf16",
         "module_overrides": overrides,
         "allocation": {c.name: c.bits for c in choices},
@@ -184,13 +190,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--read-gb", type=float, help="GiB read per token by the quantized groups")
     parser.add_argument("--match-uniform", type=int, help="both budgets as a pack with every group at this width")
     parser.add_argument("--widths", default="4,6,8")
+    parser.add_argument("--rounding", choices=ROUNDINGS, default="clip", help="the rounding the pack will be built with")
     parser.add_argument("--name", required=True)
     parser.add_argument("--description", default="")
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
 
     rows = [json.loads(line) for line in Path(args.rows).read_text().splitlines() if line.strip()]
-    choices = choices_from_rows(rows)
+    choices = choices_from_rows(rows, args.rounding)
+    if not choices:
+        parser.error(f"no rows measured with {args.rounding} rounding in {args.rows}")
     widths = [int(w) for w in args.widths.split(",")]
     if args.match_uniform is not None:
         like = summary(choices, {c.name: args.match_uniform for c in choices})
@@ -200,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         parser.error("give --size-gb and --read-gb, or --match-uniform")
     allocate(choices, widths=widths, size_budget=size_budget, read_budget=read_budget)
-    built = recipe(choices, name=args.name, description=args.description)
+    built = recipe(choices, name=args.name, description=args.description, rounding=args.rounding)
     built["predicted"] = summary(choices)
     Path(args.out).write_text(json.dumps(built, indent=2))
 
@@ -211,7 +220,8 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print("| allocation | predicted KL | GiB | GiB read per token |")
     print("|---|---:|---:|---:|")
-    for label, bits_of in [(args.name, None)] + [(f"uniform {w}-bit", {c.name: w for c in choices}) for w in widths]:
+    uniform = [(f"uniform {w}-bit, {args.rounding} rounding", {c.name: w for c in choices}) for w in widths]
+    for label, bits_of in [(args.name, None), *uniform]:
         s = summary(choices, bits_of)
         print(f"| {label} | {s['predicted_kl']:.5f} | {s['size_gib']:.2f} | {s['read_gib_per_token']:.3f} |")
     return 0

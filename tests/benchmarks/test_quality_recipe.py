@@ -1,11 +1,67 @@
-"""Groups, the rounding law and the bit allocation: pure arithmetic, no model."""
+"""Groups, the rounding law and the bit allocation (pure arithmetic), and the
+one-pass reference read on a toy model whose distributions are known."""
 
 from __future__ import annotations
 
+import mlx.core as mx
 import pytest
 
 from mtplx.benchmarks.quality.recipe import GIB, Choice, allocate, choices_from_rows, recipe, stored_bytes, summary
-from mtplx.benchmarks.quality.sensitivity import default_groups, select_positions
+from mtplx.benchmarks.quality.scoring import compare
+from mtplx.benchmarks.quality.sensitivity import (
+    Reader,
+    _divergence,
+    _reference_pass,
+    default_groups,
+    select_positions,
+)
+
+
+class _Toy:
+    """A model whose next-token distribution depends on the current token only."""
+
+    def __init__(self, vocab: int = 40, hidden: int = 8):
+        mx.random.seed(3)
+        self.table = mx.random.normal((vocab, hidden))
+        self.out = mx.random.normal((hidden, vocab)) * 3
+        self.language_model = self.model = self
+
+    def __call__(self, inputs, cache=None):
+        return self.table[inputs]
+
+    def lm_head(self, hidden):
+        return hidden @ self.out
+
+    def make_cache(self):
+        return None
+
+
+def test_one_read_writes_server_rows_and_keeps_the_sample():
+    toy = _Toy()
+    token_ids = [(7 * i) % 40 for i in range(1, 30)]
+    corpus = [{"id": "e", "token_ids": token_ids, "spans": [[5, 12], [20, 29]]}]
+    chosen = select_positions(corpus, 6)
+    rows: list[dict] = []
+    text_of = lambda i: "same" if i in (3, 4) else str(i)  # noqa: E731 - two tokens sharing a text
+    reference, scored = _reference_pass(Reader(toy, chunk=7), corpus, chosen, top_k=5, text_of=text_of,
+                                        write_score=rows.append)
+
+    assert scored == 16 and [p[0] for p in rows[0]["positions"]] == [*range(5, 12), *range(20, 29)]
+    logits = toy.lm_head(toy.table[mx.array(token_ids)])
+    logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    for index, value, top in rows[0]["positions"]:
+        row = logprobs[index - 1]
+        assert value == pytest.approx(row[token_ids[index]].item(), abs=1e-4)
+        assert top[text_of(token_ids[index])] == value  # the following token, always, with its own value
+        best = mx.argsort(-row)[:5].tolist()
+        assert {text_of(i) for i in best} <= set(top)
+        if 3 in best and 4 in best and token_ids[index] not in (3, 4):
+            assert top["same"] == pytest.approx(max(row[3].item(), row[4].item()), abs=1e-4)
+    assert compare(rows, rows)[0].mean_kl == 0
+
+    # The unchanged model read again: no divergence beyond the stored precision.
+    floor = _divergence(Reader(toy, chunk=7), chosen, reference)
+    assert floor["positions"] == 6 and floor["top1_agreement"] == 1.0 and abs(floor["kl_mean"]) < 1e-3
 
 
 def test_positions_are_shared_across_entries_and_spread_over_each():
@@ -69,9 +125,16 @@ def test_allocation_spends_bits_where_they_buy_the_most():
              read_budget=narrow["read_gib_per_token"] * GIB + 0.5 * GIB)
     bits = {c.name: c.bits for c in choices}
     assert bits["routers"] == 8 and bits["head"] == 8 and bits["experts"] == 4
-    built = recipe(choices, name="t", description="d")
+    built = recipe(choices, name="t", description="d", rounding="clip")
     assert {"suffix": "experts.proj", "bits": 4, "group_size": 64, "layers": [0, 1]} in built["module_overrides"]
-    assert built["body_bits"] == 8 and built["allocation"] == bits
+    assert built["body_bits"] == 8 and built["allocation"] == bits and built["rounding"] == "clip"
+
+
+def test_choices_come_from_the_rows_of_the_pack_rounding():
+    rows = [_row("a", 4, 0.03, 10, 10), {**_row("a", 4, 0.02, 10, 10), "rounding": "clip"},
+            {"group": "floor (no weight changed)", "kl_mean": 1e-5}]
+    assert choices_from_rows(rows)[0].kl(4) == pytest.approx(0.03)
+    assert choices_from_rows(rows, "clip")[0].kl(4) == pytest.approx(0.02)
 
 
 def test_matching_a_uniform_pack_never_spends_more_and_predicts_no_worse(tmp_path, capsys):
@@ -85,13 +148,15 @@ def test_matching_a_uniform_pack_never_spends_more_and_predicts_no_worse(tmp_pat
     source = tmp_path / "rows.jsonl"
     source.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     out = tmp_path / "recipe.json"
-    assert recipe_cli.main([str(source), "--match-uniform", "6", "--name", "t", "--out", str(out)]) == 0
+    assert recipe_cli.main([str(source), "--match-uniform", "6", "--rounding", "plain", "--name", "t",
+                            "--out", str(out)]) == 0
     built = json.loads(out.read_text())
+    assert built["rounding"] == "plain"
     uniform = summary(choices_from_rows(rows), {r["group"]: 6 for r in rows})
     assert built["predicted"]["size_gib"] <= uniform["size_gib"] + 1e-9
     assert built["predicted"]["read_gib_per_token"] <= uniform["read_gib_per_token"] + 1e-9
     assert built["predicted"]["predicted_kl"] <= uniform["predicted_kl"]
-    assert "| uniform 6-bit |" in capsys.readouterr().out
+    assert "| uniform 6-bit, plain rounding |" in capsys.readouterr().out
 
 
 def test_budgets_that_cannot_hold_the_narrowest_width_are_refused():
