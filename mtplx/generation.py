@@ -1216,9 +1216,32 @@ def _qwen4_wide_prefill_need(
     }
 
 
+#: The rung between 4,096 rows and the 2,048-row plan.  12 Nov 2026, 128 GB M5
+#: Max: after any earlier request in the same process a cold 131K prompt was
+#: 224 MB short of the 4,096-row bill, so it ran at 2,048 rows, 1,808 tok/s
+#: against 2,028 at 4,096 (rows n4d1-1112-0727/02-candk0 against
+#: n4a4-1112-0627/01-cand).  There the admission billed 7.47 GB of growth at
+#: 4,096 rows and 6.40 GB at 2,048, so 3,072 rows bill about 0.54 GB less than
+#: 4,096 (0.5 MiB of forward a row; 0.7 MiB more a row of pinned streams where
+#: the mid-loop eval is off).  It runs every kernel the other widths run: the
+#: routed experts take MLX's 32-row-tile regime as at 2,048 (30,720 routed
+#: rows, under 64 rows an expert), the hyper-connection down product splits K
+#: as at 2,048 (under 3,414 rows), the
+#: compiled indexer captures it as a third width, and every per-process proof
+#: covers it (the hyper-connection levers prove themselves once for its row
+#: count).  Like 4,096 against 2,048, it is not the same bits as the other
+#: widths: chunk boundaries and those two MLX regimes move rounding.
+_WIDE_PREFILL_MID_RUNG = 3072
+#: Offered only when this is set (1, true, yes, on): the rung is built and
+#: proven on the tiny pack, and no window has timed it on the real one yet
+#: (12 Nov: the lead's rule for what is unmeasured at the release cut).
+_WIDE_PREFILL_MID_RUNG_ENV = "MTPLX_QWEN4_PREFILL_MID_RUNG"
+
+
 def _wide_prefill_rungs(wide: int) -> list[int]:
-    """Widths to try, widest first: the stamped width, then the powers of two
-    below it down to 4,096.  2,048 is the refusal, not a rung."""
+    """Widths to try, widest first: the stamped width, the powers of two below
+    it down to 4,096, then 3,072 where ``MTPLX_QWEN4_PREFILL_MID_RUNG`` offers
+    it.  2,048 is the refusal, not a rung."""
 
     rungs = [int(wide)]
     step = 1 << (int(wide) - 1).bit_length()
@@ -1226,6 +1249,8 @@ def _wide_prefill_rungs(wide: int) -> list[int]:
         step //= 2
         if step < wide:
             rungs.append(step)
+    if int(wide) > _WIDE_PREFILL_MID_RUNG and _env_truthy(_WIDE_PREFILL_MID_RUNG_ENV):
+        rungs.append(_WIDE_PREFILL_MID_RUNG)
     return rungs
 
 
@@ -1270,8 +1295,9 @@ def qwen4_wide_prefill_chunk_tokens(
     allocator bytes, the prompt's own KV growth and that width's itemized
     transient (``_qwen4_wide_prefill_need``) stay under 0.97 of the Metal
     limit (``MTPLX_QWEN4_PREFILL_WIDE_PRESSURE``).  The stamped width is
-    tried first, then the powers of two below it down to 4,096, so a stamp
-    of 8,192 degrades to 4,096 before it degrades to a refusal.  A refusal
+    tried first, then the powers of two below it down to 4,096, then 3,072
+    where ``MTPLX_QWEN4_PREFILL_MID_RUNG`` offers it, so a stamp of 8,192
+    degrades to 4,096 (and 3,072) before it degrades to a refusal.  A refusal
     is the 2,048-row plan, which is what shipped through 2.11.3, so the gate
     can only ever give memory back.  An operator who moves the
     ``MTPLX_PREFILL_CHUNK_SIZE`` knobs off their profile defaults is obeyed
@@ -1292,7 +1318,9 @@ def qwen4_wide_prefill_chunk_tokens(
     released = False
     granted: int | None = None
     bill: dict[str, int] = {}
+    billed = 0
     for rung in rungs:
+        billed = int(rung)
         bill = _qwen4_wide_prefill_need(
             rt, rows=rung, prompt_tokens=prompt_tokens, per_token=per_token
         )
@@ -1309,6 +1337,9 @@ def qwen4_wide_prefill_chunk_tokens(
             wide_chunk_tokens=wide,
             granted=granted is not None,
             granted_chunk_tokens=int(granted or 0),
+            # The rung the bill below is for: the granted one, or the last
+            # (narrowest) one tried before the 2,048-row plan.
+            billed_chunk_tokens=billed,
             live_bytes=int(live),
             threshold_bytes=int(line),
             **bill,
@@ -1652,6 +1683,30 @@ def prefill_chunk_records() -> list[dict[str, float]]:
 def _record_prefill_chunk(**fields: float) -> None:
     if len(_PREFILL_CHUNK_RECORDS) < _PREFILL_CHUNK_RECORD_CAP:
         _PREFILL_CHUNK_RECORDS.append(fields)
+
+
+def _prefill_forwards() -> dict[str, list]:
+    """The forwards of the read that just ran, for the request log; empty
+    when nothing was read.
+
+    Per forward: its rows, its wall, and the part of that wall it waited for
+    its n-gram rows (host time: the GPU has nothing to do meanwhile). A read's
+    rate is these three: a forward costs about the same to start whatever its
+    width, so a turn that adds 700 tokens reads at half the rate of one that
+    adds 7,000 at the same context, and a wait for rows not yet in memory is
+    time no kernel can win back.
+    """
+
+    records = _PREFILL_CHUNK_RECORDS
+    if not records:
+        return {}
+    return {
+        "rows": [int(record["end"] - record["start"]) for record in records],
+        "wall_s": [round(float(record["wall_s"]), 4) for record in records],
+        "ngram_wait_s": [
+            round(float(record.get("ple_gather_s") or 0.0), 4) for record in records
+        ],
+    }
 
 
 def _prefill_chunk_trace_enabled() -> bool:
@@ -3748,6 +3803,9 @@ class GenerationStats:
     # Recurrent checkpoints the prompt left for later turns, and an image
     # prompt's pre-image coverage (PromptState.checkpoint_coverage).
     session_checkpoints: dict[str, object] = field(default_factory=dict)
+    # The forwards that read the prompt's new tokens: rows, wall and n-gram
+    # wait of each (PromptState.prefill_forwards).
+    prefill_forwards: dict[str, object] = field(default_factory=dict)
     prompt_state_total_time_s: float = 0.0
     prompt_state_unattributed_time_s: float = 0.0
     first_primary_sample_time_s: float = 0.0
@@ -4227,6 +4285,11 @@ class PromptState:
     # SessionBank.put so sub-prefix restores can land on a recurrent-true
     # boundary instead of reusing recurrent state from the stored end.
     gdn_boundaries: list = field(default_factory=list)
+    # One more of them, kept apart: the checkpoint taken where a one-copy
+    # lease was restored at its end (LeaseReturn.anchor). Only the prompt's
+    # own lease keeps it (one_copy.prompt_lease_fields); None on every other
+    # restore.
+    lease_point: tuple | None = None
     # Telemetry only: elapsed/split timings when the store-on-prefill
     # snapshot ran for this prompt state ({} when it did not run). This
     # store executes outside the prompt_eval_time_s window, so without a
@@ -4242,6 +4305,8 @@ class PromptState:
     # for an image prompt how close to its first image the newest one sits
     # ({} when no session bank took part).
     checkpoint_coverage: dict = field(default_factory=dict)
+    # The forwards that read this prompt's new tokens (_prefill_forwards).
+    prefill_forwards: dict = field(default_factory=dict)
 
 
 class PostcommitAbort(RuntimeError):
@@ -5205,6 +5270,7 @@ def _restore_near_prefix_prompt_state(
     draft_head_identity: str | None,
     policy_fingerprint: str | None,
     min_restore_tokens: int = 0,
+    floor_on_ssd: bool = False,
     allow_block_prefix: bool | None = None,
     abort_check: Callable[[], bool] | None = None,
     chunk_callback: Callable[[dict[str, Any]], None] | None = None,
@@ -5217,7 +5283,12 @@ def _restore_near_prefix_prompt_state(
     session_id: str | None = None,
     reread: Callable[[int, str], dict[str, Any]] | None = None,
 ) -> PromptState | None:
-    """match_ids: the prompt as the bank knows it, when that differs from the
+    """min_restore_tokens: the floor a candidate must beat, what the exact
+    lane would restore. floor_on_ssd: that floor is a spilled entry's length,
+    not a resident one's; a candidate in RAM then only has to reach it (see
+    the loop).
+
+    match_ids: the prompt as the bank knows it, when that differs from the
     model ids: an image prompt's content-keyed view (vision_bank_key_ids).
 
     checkpoint_image_spans: an image prompt's image spans; the suffix prefill
@@ -5311,13 +5382,23 @@ def _restore_near_prefix_prompt_state(
                 matched,
                 reforwards_last_token=not bool(getattr(entry, "has_recurrent", False)),
             )
+        cache_source = str(getattr(entry, "cache_source", "ram") or "ram")
+        ssd_cache_hit = bool(getattr(entry, "ssd_cache_hit", False)) or cache_source == "ssd"
+        # A candidate in RAM only has to reach a floor that stands for a
+        # spilled entry: it restores as much, reads nothing back and makes no
+        # second copy of the conversation. After a cancelled answer the next
+        # turn read 118K tokens from SSD for a point the cancelled prompt's
+        # own lease held (12 November).
+        floor = int(min_restore_tokens)
+        if floor_on_ssd and not ssd_cache_hit:
+            floor -= 1
 
         def _near_debug(reason: str) -> None:
             if os.environ.get("MTPLX_DEBUG_PREFIX_DIVERGENCE"):
                 print(
                     f"[mtplx] near-prefix reject: entry_len="
                     f"{int(getattr(entry, 'prefix_len', 0) or 0)} "
-                    f"matched={matched} min_restore={int(min_restore_tokens)} "
+                    f"matched={matched} min_restore={floor} "
                     f"reason={reason}",
                     file=sys.stderr,
                     flush=True,
@@ -5330,7 +5411,7 @@ def _restore_near_prefix_prompt_state(
                 first_reject = reason
             _near_debug(reason)
 
-        if matched <= int(min_restore_tokens):
+        if matched <= floor:
             _near_reject("matched_below_min_restore")
             continue
         if matched < 2 or matched >= int(getattr(entry, "prefix_len", 0) or 0):
@@ -5372,7 +5453,7 @@ def _restore_near_prefix_prompt_state(
                 boundary_probe = probe(matched)
                 if boundary_probe is not None:
                     achievable = int(boundary_probe[0])
-            if achievable <= int(min_restore_tokens):
+            if achievable <= floor:
                 _near_reject(f"boundary_not_better:{achievable}")
                 continue
 
@@ -5518,8 +5599,6 @@ def _restore_near_prefix_prompt_state(
                 # advance the recurrent state twice. Fail closed to the next
                 # candidate (or cold).
                 continue
-            cache_source = str(getattr(entry, "cache_source", "ram") or "ram")
-            ssd_cache_hit = bool(getattr(entry, "ssd_cache_hit", False)) or cache_source == "ssd"
             ssd_restore_s = float(getattr(entry, "ssd_restore_s", 0.0) or 0.0)
             ssd_cached_tokens = restore_point if ssd_cache_hit else 0
             total_cache_restore_time_s = (
@@ -6802,6 +6881,9 @@ def restore_or_prefill_prompt_state(
     here — the only cost is the bank's snapshot copy, taken only when the
     new-prefill suffix is large enough to have been a real miss.
     """
+    # The state's report names this call's read alone: a prompt served whole
+    # from the cache reads nothing and must not show the read before it.
+    _PREFILL_CHUNK_RECORDS.clear()
     bank_key_ids: list[int] | None = None
     vision_restore_spans: list[tuple[int, int]] | None = None
     if vision_splice is not None and session_bank is not None:
@@ -6971,6 +7053,8 @@ def restore_or_prefill_prompt_state(
                     prompt_len=len(prompt_ids),
                     boundaries=boundaries,
                     runtime=rt,
+                    resumed_at=int(state.cached_tokens),
+                    lease_point=state.lease_point,
                 )
                 has_mtp = state.committed_mtp_cache is not None
             else:
@@ -7028,6 +7112,7 @@ def restore_or_prefill_prompt_state(
         # What a prompt anchor of this cache holds, for the next admission's
         # bill (one_copy.note_anchor); a read of shapes, once per process.
         one_copy_note_anchor(rt, state.trunk_cache)
+        state.prefill_forwards = _prefill_forwards()
         if session_bank is not None:
             state.checkpoint_coverage = checkpoint_coverage(
                 state.gdn_boundaries,
@@ -7121,7 +7206,8 @@ def restore_or_prefill_prompt_state(
         # only the system prompt: 2026-10-09, a 58,529-token turn restored
         # 4,019 tokens and re-read the rest (143 s) while its own 57,989
         # tokens sat on disk, and held the hydrated copy (5.4 GB) through
-        # that prefill.
+        # that prefill. A candidate in RAM that reaches the same point is
+        # served ahead of the SSD read (``floor_on_ssd``).
         near_restore_floor = exact_prefix_len
         if exact_prefix_len == 0:
             try:
@@ -7194,6 +7280,7 @@ def restore_or_prefill_prompt_state(
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
                 min_restore_tokens=near_restore_floor,
+                floor_on_ssd=exact_prefix_len == 0 and near_restore_floor > 0,
                 allow_block_prefix=allow_block_prefix,
                 abort_check=abort_check,
                 chunk_callback=prefill_callback,
@@ -7429,6 +7516,7 @@ def restore_or_prefill_prompt_state(
                     else inherited_boundaries
                 ),
                 restore_served=exact_served,
+                lease_point=lease_back.anchor if lease_back is not None else None,
             ))
 
         near_prompt_state = _restore_near_prefix_prompt_state(
@@ -9611,6 +9699,8 @@ def _commit_ar_prompt_state(
                 prompt_len=len(prompt_ids),
                 boundaries=boundaries,
                 runtime=rt,
+                resumed_at=int(prompt_state.cached_tokens),
+                lease_point=prompt_state.lease_point,
             )
         else:
             bank_fields = {
@@ -10206,6 +10296,7 @@ def generate_ar(
         session_checkpoints=dict(
             getattr(prompt_state, "checkpoint_coverage", None) or {}
         ),
+        prefill_forwards=dict(getattr(prompt_state, "prefill_forwards", None) or {}),
         verify_time_s=target_decode_time,
         verify_forward_time_s=target_forward_graph_time,
         verify_eval_time_s=target_eval_time,
@@ -11587,6 +11678,8 @@ def generate_mtpk(
                     prompt_len=len(prompt_ids),
                     boundaries=prompt_boundaries,
                     runtime=rt,
+                    resumed_at=int(prompt_state.cached_tokens),
+                    lease_point=prompt_state.lease_point,
                 )
             else:
                 # This prompt cache is committed before decode continues and
@@ -17404,6 +17497,7 @@ def generate_mtpk(
         session_checkpoints=dict(
             getattr(prompt_state, "checkpoint_coverage", None) or {}
         ),
+        prefill_forwards=dict(getattr(prompt_state, "prefill_forwards", None) or {}),
         prompt_state_total_time_s=float(prompt_state_total_time_s),
         prompt_state_unattributed_time_s=float(
             max(

@@ -78,7 +78,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
     case requests, batching
     case memoryLimits, kvQuantization
     case ramCache, ssdCache, cacheReset
-    case connection, agents
+    case connection, openIn, agents
     case fans
     case engine, retrieval, diagnostics
 
@@ -89,7 +89,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
         case .requests, .batching: return .performance
         case .memoryLimits, .kvQuantization: return .memory
         case .ramCache, .ssdCache, .cacheReset: return .cache
-        case .connection, .agents: return .clients
+        case .connection, .openIn, .agents: return .clients
         case .fans: return .cooling
         case .engine, .retrieval, .diagnostics: return .advanced
         }
@@ -111,6 +111,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
         case .ssdCache: return tr("Persistent Cache (SSD)")
         case .cacheReset: return tr("Reset")
         case .connection: return tr("Connection")
+        case .openIn: return tr("Where clients open")
         case .agents: return tr("Agents")
         case .fans: return tr("Fans")
         case .engine: return tr("Engine")
@@ -146,6 +147,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case clearCache
     // Clients
     case hostPort, apiKey
+    case piOpensIn, openCodeOpensIn, hermesOpensIn, claudeCodeOpensIn, codexOpensIn
     case agentWorkspace
     case hermes
     // Cooling
@@ -171,6 +173,8 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .ssdPolicy, .ssdFolder, .ssdMaxSize, .ssdMinPrompt: return .ssdCache
         case .clearCache: return .cacheReset
         case .hostPort, .apiKey: return .connection
+        case .piOpensIn, .openCodeOpensIn, .hermesOpensIn, .claudeCodeOpensIn, .codexOpensIn:
+            return .openIn
         case .agentWorkspace: return .agents
         case .hermes: return .agents
         case .fanMode, .thermalPolling: return .fans
@@ -217,6 +221,11 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .clearCache: return tr("Clear prompt cache")
         case .hostPort: return tr("Host / Port")
         case .apiKey: return tr("API key (optional)")
+        case .piOpensIn: return tr("Pi")
+        case .openCodeOpensIn: return tr("OpenCode")
+        case .hermesOpensIn: return tr("Hermes")
+        case .claudeCodeOpensIn: return tr("Claude Code")
+        case .codexOpensIn: return tr("Codex")
         case .agentWorkspace: return tr("Agent workspace")
         case .hermes: return "Hermes"
         case .fanMode: return tr("Fan Mode")
@@ -270,6 +279,11 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .clearCache: return tr("Clears every saved prompt cache. Anything mid-flight keeps running.")
         case .hostPort: return tr("Where clients reach MTPLX on this Mac.")
         case .apiKey: return tr("When set, clients must send this key.")
+        case .piOpensIn: return tr("Pi runs in the terminal you pick.")
+        case .openCodeOpensIn: return tr("OpenCode Desktop, or OpenCode in the terminal you pick.")
+        case .hermesOpensIn: return tr("Hermes Desktop, or Hermes in the terminal you pick.")
+        case .claudeCodeOpensIn: return tr("Claude Code in the terminal you pick, or MTPLX's own copy of the Claude app (experimental).")
+        case .codexOpensIn: return tr("MTPLX's own copy of the Codex app, with its own history, or Codex in the terminal you pick.")
         case .agentWorkspace: return tr("Pi and Hermes terminal tools start in this folder.")
         case .hermes: return tr("Agent handoff, tools, and gateway state.")
         case .fanMode: return tr("Default uses Apple's curve. Smart boosts during requests. Max pins verified fans.")
@@ -318,6 +332,8 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .clearCache: return ["clear", "delete", "reset", "cache"]
         case .hostPort: return ["port", "host", "lan", "localhost", "127.0.0.1", "url"]
         case .apiKey: return ["key", "token", "auth", "password"]
+        case .piOpensIn, .openCodeOpensIn, .hermesOpensIn, .claudeCodeOpensIn, .codexOpensIn:
+            return ["terminal", "open in", "ghostty", "iterm", "warp", "desktop", "app"]
         case .agentWorkspace: return ["pi", "hermes", "folder", "project"]
         case .hermes: return ["gateway", "agent", "tools"]
         case .fanMode: return ["fan", "max", "smart", "thermal"]

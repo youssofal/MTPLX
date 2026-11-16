@@ -44,6 +44,15 @@ def test_lossless_precision_adds_nothing_to_a_cache_identity():
     assert Precision(history_bits=8, operand_bits=8).identity == "h8o8"
 
 
+def test_a_servers_history_mode_reads_back_as_its_precision():
+    assert Precision.served("off") == Precision()
+    assert Precision.served("q8") == Precision(history_bits=8)
+    assert Precision.served("q4").identity == "h4o16"
+    for position in Position:
+        preset = precision.PRESETS[position]
+        assert Precision.served(preset.kv_quantization, preset.operand_bits) == preset
+
+
 def test_balanced_stores_the_dense_27b_history_in_eight_bits_on_every_mac():
     for tensor_units in (False, True):
         capability = capability_for_model(DENSE_27B, tensor_units=tensor_units)

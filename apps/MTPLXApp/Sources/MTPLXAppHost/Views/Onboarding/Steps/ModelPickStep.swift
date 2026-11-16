@@ -163,6 +163,7 @@ struct ModelPickStep: View {
             detailLocalizationKey: row.detailLocalizationKey,
             verdict: verdict,
             isInstalled: isInstalled,
+            servedByNativeEngine: hardware?.nativeEngineServes(model) ?? false,
             shouldShow: shouldShow,
             isUsable: Self.isUsable(verdict)
         )
@@ -245,6 +246,9 @@ struct ModelPickStep: View {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 8) {
                             titleText(row.title)
+                            if row.servedByNativeEngine {
+                                V3Badge()
+                            }
                             badgeLine(
                                 model: model,
                                 selected: selected,
@@ -253,7 +257,12 @@ struct ModelPickStep: View {
                             )
                         }
                         VStack(alignment: .leading, spacing: 6) {
-                            titleText(row.title)
+                            HStack(spacing: 8) {
+                                titleText(row.title)
+                                if row.servedByNativeEngine {
+                                    V3Badge()
+                                }
+                            }
                             badgeLine(
                                 model: model,
                                 selected: selected,
@@ -790,6 +799,8 @@ private struct PreparedRecommendedModelRow: Identifiable, Equatable, Sendable {
     let detailLocalizationKey: String
     let verdict: ModelFeasibilityVerdict
     let isInstalled: Bool
+    /// The V3 badge: the Metal engine serves this model on this Mac.
+    let servedByNativeEngine: Bool
     let shouldShow: Bool
     let isUsable: Bool
 }
