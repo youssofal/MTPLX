@@ -237,6 +237,8 @@ class Geometry:
             "shared_expert_width": experts.shared_width if experts else None,
             "mlp_width": self.mlp_width,
             "selected_blocks": selected.blocks if selected else None,
+            "selected_budget": selected.budget if selected else None,
+            "selected_ratio": selected.ratio if selected else None,
         }
 
     def describe(self) -> str:

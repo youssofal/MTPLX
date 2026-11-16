@@ -670,6 +670,18 @@ def test_flash_next_speed_lane_is_default_on_and_pack_gated(
     assert overrides["MTPLX_COMPILED_VERIFY"] == "1"
     assert "MTPLX_QWEN4_M4_STAGE3" not in overrides
 
+    # Four key-and-value heads: the lane, without the one-launch gather of the
+    # selected rows, whose kernel is built for two (the attention bank refuses
+    # that switch on any other bank, which would end the first request).
+    assert overrides["MTPLX_QSA_M4_FUSED_KV_GATHER"] == "1"
+    wider = _flash_next_fixed_m4_config()
+    wider["text_config"]["num_key_value_heads"] = 4
+    wider["quantization"] = _flash_next_quantization(lm_head_bits=8, stage3=True)
+    write(wider)
+    overrides = _server_runtime_env_overrides(args, {})
+    assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
+    assert "MTPLX_QSA_M4_FUSED_KV_GATHER" not in overrides
+
     # A layout the step cannot serve (n-gram rows at two layers) arms nothing,
     # even with the Q8 head.
     outside = _flash_next_fixed_m4_config()

@@ -1156,10 +1156,16 @@ def _server_runtime_env_overrides(
             # on (graphbank.from_qsa_cache; the first port's 249,670-token
             # refusal was exactly the fused flag armed with rows-gather off),
             # so it is derived from the resolved pair, never stamped alone.
+            # Its kernel has the attention bank's shape compiled in and the
+            # promotion refuses any other, so a pack outside that fence boots
+            # on the lane without it (and is told so at startup).
+            from mtplx.backends import fences as _fences
+
             if (
                 _qwen4_port_opt_in(overrides, "MTPLX_QWEN4_FIXED_M4_VERIFY")
                 and _qwen4_port_opt_in(overrides, "MTPLX_QSA_GATHER")
                 and os.environ.get("MTPLX_QSA_M4_FUSED_KV_GATHER") is None
+                and not _served_fence_decline(args, _fences.SELECTED_ROW_GATHER)
             ):
                 overrides.setdefault("MTPLX_QSA_M4_FUSED_KV_GATHER", "1")
             # Rows-gather width 32 (2026-09-02 overnight window: ~3 ms/round

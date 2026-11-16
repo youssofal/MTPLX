@@ -86,6 +86,19 @@ def test_a_trunk_of_ordinary_attention_is_outside_the_fixed_verify_step():
     assert served == ["flash-next", "dense-ngram", "midsize-experts", "dense-no-ngram", "two-layer-head"]
 
 
+def test_the_one_launch_row_gather_is_fenced_to_the_bank_it_is_built_for():
+    """Found by the first run at release sizes: a dense 27B with four key and
+    value heads was stamped the switch and its first request ended at the
+    attention bank's own check."""
+
+    assert fences.survey(FLASH_NEXT).serves(fences.SELECTED_ROW_GATHER)
+    dense = fences.plan(candidate_shapes.DENSE_NGRAM.config())
+    assert dense.serves(fences.FIXED_VERIFY) and not dense.serves(fences.SELECTED_ROW_GATHER)
+    assert dense.verdict(fences.SELECTED_ROW_GATHER).why_not == "kv heads is 4, built for 2"
+    # A trunk without an indexer selects no rows: nothing to gather, nothing to say.
+    assert fences.plan(candidate_shapes.DENSE_ORDINARY_ATTENTION.config()).verdict(fences.SELECTED_ROW_GATHER).absent
+
+
 def test_the_fixed_verify_step_serves_with_and_without_ngram_rows():
     assert fences.FIXED_VERIFY.why_not(FLASH_NEXT) == ""
     assert fences.FIXED_VERIFY.why_not(dataclasses.replace(FLASH_NEXT, ngram=None)) == ""

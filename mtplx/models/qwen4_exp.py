@@ -1191,8 +1191,9 @@ class GatedResidual(nn.Module):
         self.input_mix_weight_up = nn.Linear(args.hc_lowrank, hc_hidden, bias=False)
         if use_combine:
             self.block_inject_weight = nn.Linear(hc_hidden, self.hc_count, bias=False)
-        # The one-row and prefill read kernels have these three sizes compiled
-        # in; asked once, a read of other sizes is counted and keeps its chain.
+        # The one-row read kernels have these three sizes compiled in (the
+        # prefill reads check an owner themselves and are asked every time);
+        # asked once, here: a module of other sizes is counted and keeps its chain.
         self._stream_kernels_fit = _fences.STREAM_KERNELS.admits(
             width=args.hidden_size, streams=args.hc_count, stream_rank=args.hc_lowrank
         )
@@ -1369,11 +1370,7 @@ class GatedResidual(nn.Module):
             mixed = hc_verify_read.mixer_row(self, hyper_input)
             if mixed is not None:
                 return mixed
-        if (
-            self._stream_kernels_fit
-            and hyper_input.ndim == 3
-            and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS
-        ):
+        if hyper_input.ndim == 3 and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS:
             # Prefill chunks: the read with fewer passes over its stream when a
             # switch is set (mtplx.kernels.prefill_hc_read; None otherwise).
             from mtplx.kernels import prefill_hc_read
@@ -1414,8 +1411,7 @@ class GatedResidual(nn.Module):
             inject = inject.reshape(*hyper_input.shape[:-1], self.hc_count)
             return mixed, hyper_input, inject
         if (
-            self._stream_kernels_fit
-            and hyper_input.ndim == 3
+            hyper_input.ndim == 3
             and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS
             and _hc_prefill_read_enabled()
         ):

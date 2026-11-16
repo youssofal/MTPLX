@@ -252,14 +252,16 @@ def _sidecar_storage_problem(sidecar: Any) -> str:
     the one the forge writes), at whatever row width the table has: a row of
     ``d`` values at ``b`` bits in groups of ``g`` is ``d * b / 32`` words with
     ``d / g`` scales and as many biases (Flash-Next: 160 values, 20 words, 5
-    and 5).  A raw table (0 bits) has no packing to agree with.
+    and 5).  A raw table (0 bits), or a gather that is not a packed table at
+    all (the suites bind their own), has no packing to agree with.
     """
 
     from .backends.fences import STAGED_NGRAM_LAYOUT
 
-    bits, group = int(sidecar.bits), int(sidecar.group_size)
+    bits = int(getattr(sidecar, "bits", 0) or 0)
     if bits <= 0:
         return ""
+    group = int(sidecar.group_size)
     if (bits, group) != STAGED_NGRAM_LAYOUT:
         return f"{bits} bits in groups of {group}; the staged gather is validated at {STAGED_NGRAM_LAYOUT}"
     columns = {name: (int(sidecar._maps[name][0].shape[1]), sidecar._maps[name][1]) for name in sidecar._maps}

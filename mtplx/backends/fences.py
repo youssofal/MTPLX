@@ -157,6 +157,16 @@ RECURRENT_OUTPUT_KERNEL = Fence(
     built_for={"value_heads": 48, "value_head_dim": 128, "width": 2560},
 )
 
+#: The verify step's one-launch gather of an attention layer's selected key
+#: and value rows (``mtplx.kernels.qwen4_qsa_m4_fused_kv_gather``).  The
+#: attention bank refuses the switch on a bank of any other shape, so the
+#: server stamps it only inside this fence.
+SELECTED_ROW_GATHER = Fence(
+    name="selected_row_gather",
+    without="each attention layer of the verify step gathers its selected key rows and value rows with MLX's own gathers",
+    built_for={"kv_heads": 2, "head_dim": 256, "selected_budget": 2048, "selected_ratio": 4},
+)
+
 #: The draft head pruned to a ranked list of this tokenizer's ids.
 DRAFT_VOCABULARY = Fence(
     name="draft_vocabulary",
@@ -178,12 +188,13 @@ FENCES: tuple[Fence, ...] = (
     STREAM_KERNELS,
     RECURRENT_KERNELS,
     RECURRENT_OUTPUT_KERNEL,
+    SELECTED_ROW_GATHER,
     DRAFT_VOCABULARY,
     ROUNDED_BANK,
 )
 
 #: Fences around a block: a pack without the block has nothing to lose.
-_NEEDS_BLOCK = {EXPERT_LANE.name: "experts"}
+_NEEDS_BLOCK = {EXPERT_LANE.name: "experts", SELECTED_ROW_GATHER.name: "selected_rows"}
 
 
 @dataclass(frozen=True)
@@ -289,6 +300,7 @@ __all__ = [
     "RECURRENT_KERNELS",
     "RECURRENT_OUTPUT_KERNEL",
     "ROUNDED_BANK",
+    "SELECTED_ROW_GATHER",
     "STREAM_KERNELS",
     "Verdict",
     "declines",
