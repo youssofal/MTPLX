@@ -3360,6 +3360,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     forge_probe_p.set_defaults(func=cmd_forge_public)
 
+    forge_census_p = forge_sub.add_parser(
+        "census",
+        help="Say what a checkpoint is from its small files, and every reason not to build it",
+    )
+    forge_census_p.add_argument("source", help="Hugging Face repo, HF URL, or local path")
+    forge_census_p.add_argument("--json", action="store_true", help="Emit the whole report as JSON")
+    forge_census_p.add_argument(
+        "--reference-template", help="A chat template file to diff the checkpoint's against"
+    )
+    forge_census_p.set_defaults(func=cmd_forge_public)
+
+    forge_day_zero_p = forge_sub.add_parser(
+        "day-zero",
+        help="From a repository id to verified packs, one resumable step at a time",
+    )
+    forge_day_zero_p.add_argument("source", help="Hugging Face repo, HF URL, or local path")
+    forge_day_zero_p.add_argument("--out", required=True, help="Folder for the source, packs, receipts and texts")
+    forge_day_zero_p.add_argument("--model", required=True, help='The model as people write it, for example "Qwen 4 27B"')
+    forge_day_zero_p.add_argument(
+        "--pack",
+        action="append",
+        help='KIND=RECIPE, repeatable: a JSON object, a JSON file, or a published pack whose recorded recipe is reused',
+    )
+    forge_day_zero_p.add_argument("--plan", action="store_true", help="Print the steps for this checkpoint and run none")
+    forge_day_zero_p.add_argument("--through", help="Stop after this step")
+    forge_day_zero_p.add_argument("--owner", help="Hugging Face owner of the packs (default Youssofal)")
+    forge_day_zero_p.add_argument("--base-model", help="The upstream repository id, when the source is a local folder")
+    forge_day_zero_p.add_argument("--license", help="SPDX licence id of the base model (default apache-2.0)")
+    forge_day_zero_p.set_defaults(func=cmd_forge_public)
+
     forge_build_p = forge_sub.add_parser(
         "build",
         help="Download/convert/verify/brand a local MTPLX artifact",

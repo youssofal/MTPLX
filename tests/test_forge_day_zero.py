@@ -1,0 +1,261 @@
+"""The release-day command: its steps, its receipts, where it stops and where it waits.
+
+The source is a synthetic checkpoint written as headers only and the build is
+replaced by one that writes a header-only pack, so no weight is evaluated.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from mtplx.backends import candidate_shapes, signature
+from mtplx.commands import forge_day_zero as day_zero
+from mtplx.engine.tools import synth_source
+
+SHARD = "model-00001-of-00001.safetensors"
+SPEED = day_zero.Pack(day_zero.OPTIMIZED_SPEED, day_zero.HYPER_TRUNK_RECIPES[day_zero.OPTIMIZED_SPEED])
+
+
+def _source(tmp_path: Path, **options) -> Path:
+    return synth_source.describe(tmp_path / "source", candidate_shapes.DENSE_NGRAM.config(tiny=True), **options)
+
+
+def _day(tmp_path: Path, source: Path, packs=(SPEED,)) -> day_zero.Day:
+    return day_zero.Day(source=str(source), out=tmp_path / "day", model="Qwen 4 27B", packs=tuple(packs), base_model="Qwen/Qwen4-27B")
+
+
+def _header(folder: Path) -> dict:
+    raw = (folder / SHARD).read_bytes()
+    return json.loads(raw[8 : 8 + int.from_bytes(raw[:8], "little")])
+
+
+def _fake_build(day: day_zero.Day, pack: day_zero.Pack, *, drop: str | None = None) -> dict:
+    """A pack as the forge leaves it, as far as headers go: the trunk under
+    runtime names (irrelevant here) and the tower renamed, never repacked."""
+
+    folder = day.out / "packs" / day.pack_name(pack)
+    folder.mkdir(parents=True)
+    tower = {
+        "vision_tower." + name[len("model.visual.") :]: info
+        for name, info in _header(day.local_source).items()
+        if name.startswith("model.visual.") and name != drop
+    }
+    encoded = json.dumps({"language_model.model.norm.weight": {"dtype": "BF16", "shape": [64], "data_offsets": [0, 128]}, **tower}).encode()
+    (folder / "model.safetensors").write_bytes(len(encoded).to_bytes(8, "little") + encoded)
+    (folder / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"language_model.model.norm.weight": "model.safetensors", **{name: "model.safetensors" for name in tower}}})
+    )
+    (folder / "config.json").write_text((day.local_source / "config.json").read_text())
+    return {"path": str(folder), "draft_head": True, "mtp_depth_max": 3}
+
+
+def _run(day: day_zero.Day, **options) -> tuple[int, str]:
+    said: list[str] = []
+    return day_zero.execute(day, say=said.append, **options), "\n".join(said)
+
+
+def test_the_plan_lists_every_step_in_order(tmp_path):
+    quality = day_zero.Pack(day_zero.OPTIMIZED_QUALITY, {})
+    day = _day(tmp_path, _source(tmp_path), packs=(SPEED, quality))
+
+    names = [step.name for step in day_zero.steps(day)]
+    code, text = _run(day, plan_only=True)
+
+    assert names == [
+        "census", "download",
+        "build/optimized-speed", "vision/optimized-speed", "gate/optimized-speed", "rows/optimized-speed",
+        "build/optimized-quality", "vision/optimized-quality", "gate/optimized-quality", "rows/optimized-quality",
+        "texts", "publish",
+    ]  # fmt: skip
+    assert code == 0 and not (day.out / "receipts").exists()
+    assert all(name in text for name in names)
+
+
+def test_a_census_stop_ends_the_day_before_anything_is_fetched(tmp_path):
+    source = _source(tmp_path)
+    config = json.loads((source / "config.json").read_text())
+    config["text_config"]["router_temperature"] = 0.5
+    (source / "config.json").write_text(json.dumps(config))
+
+    code, text = _run(_day(tmp_path, source))
+
+    assert code == 1
+    assert "STOP     census" in text and "router_temperature" in text
+    assert not (tmp_path / "day" / "receipts").exists()
+
+
+def test_the_day_runs_to_the_first_handoff_and_resumes_from_its_receipts(tmp_path, monkeypatch):
+    built: list[str] = []
+
+    def build(day, pack):
+        built.append(pack.kind)
+        return _fake_build(day, pack)
+
+    monkeypatch.setattr(day_zero, "_build", build)
+    day = _day(tmp_path, _source(tmp_path))
+
+    code, text = _run(day)
+
+    assert code == 3  # waiting for a line a person runs
+    assert "done     vision/optimized-speed" in text
+    assert "WAITING  gate/optimized-speed" in text and "MTPLX_NATIVE_ENGINE=0" in text
+    census = json.loads(day.receipt("census").read_text())
+    assert census["result"]["candidate"] == "dense-ngram" and census["seconds"] >= 0
+    assert json.loads(day.receipt("vision/optimized-speed").read_text())["result"]["tower"] is True
+
+    code, text = _run(_day(tmp_path, tmp_path / "source"))  # a new process, the same folder
+
+    assert code == 3 and built == [day_zero.OPTIMIZED_SPEED]  # built once
+    assert "done     build/optimized-speed" in text and "earlier" in text
+
+
+def test_through_stops_after_the_named_step(tmp_path):
+    day = _day(tmp_path, _source(tmp_path))
+
+    code, text = _run(day, through="download")
+
+    assert code == 0 and "build/" not in text
+    assert json.loads(day.receipt("download").read_text())["result"]["fetched"] is False
+
+
+def test_a_pack_that_lost_a_tower_tensor_stops_the_day(tmp_path, monkeypatch):
+    """Law 1, proven on the pack that would be uploaded."""
+
+    monkeypatch.setattr(day_zero, "_build", lambda day, pack: _fake_build(day, pack, drop="model.visual.merger.norm.weight"))
+
+    code, text = _run(_day(tmp_path, _source(tmp_path)))
+
+    assert code == 1
+    assert "STOP     vision/optimized-speed" in text
+    assert "1 tower tensor(s) missing from the pack, first merger.norm.weight" in text
+
+
+def test_the_texts_are_written_once_the_gate_and_the_rows_are_in(tmp_path, monkeypatch):
+    monkeypatch.setattr(day_zero, "_build", _fake_build)
+    day = _day(tmp_path, _source(tmp_path))
+    assert _run(day)[0] == 3
+
+    (day.out / "gate").mkdir()
+    (day.out / "gate" / "optimized-speed.json").write_text(json.dumps({"same": True, "cells": ["flappy-cold", "image-0"]}))
+    code, text = _run(day)
+    assert code == 3 and "WAITING  rows/optimized-speed" in text
+
+    (day.out / "rows").mkdir()
+    (day.out / "rows" / "optimized-speed.json").write_text(
+        json.dumps(
+            {
+                "peak_memory_gib": 24.5,
+                "measured_on": "16 November 2026",
+                "rows": [{"run": "Coding task", "value": "70.1 tok/s", "source": "rows/x/01-cand/boot.json#flappy-cold"}],
+            }
+        )
+    )
+    code, text = _run(day)
+
+    assert code == 3 and "WAITING  publish" in text and "the founder's word" in text
+    assert "hf upload Youssofal/Qwen4-27B-MTPLX-Optimized-Speed" in text
+    texts = day.out / "texts"
+    assert 'id="qwen4-27b-optimized-speed"' in (texts / "catalog-entries.py.txt").read_text()
+    assert 'id: "qwen4-27b-optimized-speed"' in (texts / "catalog-entries.swift.txt").read_text()
+    card = (day.out / "packs" / "Qwen4-27B-MTPLX-Optimized-Speed" / "README.md").read_text()
+    assert "pipeline_tag: image-text-to-text" in card and "| Coding task | 70.1 tok/s |" in card
+    assert "base_model: Qwen/Qwen4-27B" in card
+
+
+def test_no_text_is_written_about_a_pack_whose_answers_changed(tmp_path, monkeypatch):
+    monkeypatch.setattr(day_zero, "_build", _fake_build)
+    day = _day(tmp_path, _source(tmp_path))
+    _run(day)
+    for kind, payload in (("gate", {"same": False}), ("rows", {"peak_memory_gib": 1.0, "rows": []})):
+        (day.out / kind).mkdir()
+        (day.out / kind / "optimized-speed.json").write_text(json.dumps(payload))
+
+    code, text = _run(day)
+
+    assert code == 1 and "the engine changed an answer" in text
+    assert not (day.out / "texts").exists()
+
+
+def test_a_size_without_heads_is_not_sent_to_the_drafted_build(tmp_path, monkeypatch):
+    lanes: list[str] = []
+    monkeypatch.setattr(day_zero, "_build_without_head", lambda day, pack, family: lanes.append(family) or _fake_build(day, pack))
+    day = _day(tmp_path, _source(tmp_path, draft_head=False))
+
+    code, _text = _run(day, through="build/optimized-speed")
+
+    assert code == 0 and lanes == [signature.QWEN4]
+
+
+@pytest.mark.parametrize("shape", [candidate_shapes.DENSE_NGRAM, candidate_shapes.MIDSIZE_EXPERTS], ids=lambda shape: shape.name)
+def test_the_forge_sends_an_unseen_hyper_connection_checkpoint_to_its_own_lane(tmp_path, shape):
+    """``forge build`` picks its convert lane from the probe: a checkpoint
+    under a name nobody has seen must still reach the lane that can build it."""
+
+    from mtplx.commands import forge
+
+    source = synth_source.describe(tmp_path / "source", shape.config(tiny=True))
+    probe = forge.probe_source(str(source))
+
+    assert probe["forgeable"] is True, probe
+    assert probe["has_mtp_weights"] is True
+    assert probe["source_format"] == forge.SOURCE_BF16_NATIVE
+    assert probe["recommended_backend"] == "qwen4_exp"
+
+
+def test_a_hyper_connection_trunk_gets_its_two_packs():
+    packs = day_zero.packs_for(signature.QWEN4, None)
+
+    assert [pack.kind for pack in packs] == [day_zero.OPTIMIZED_SPEED, day_zero.OPTIMIZED_QUALITY]
+    assert packs[0].recipe["ngram"] == {"bits": 4, "group_size": 32}
+
+
+def test_a_plain_trunk_reuses_the_recipe_recorded_in_a_published_pack(tmp_path):
+    published = tmp_path / "Qwen3.8-27B-MTPLX-Optimized-Speed"
+    published.mkdir()
+    recipe = {"body_bits": 4, "body_group_size": 32, "module_overrides": [{"suffix": "lm_head", "bits": 8, "group_size": 64}]}
+    (published / "mtplx_runtime.json").write_text(json.dumps({"forge_provenance": {"forge_recipe": recipe}}))
+
+    with pytest.raises(day_zero.Stop, match="name the packs"):
+        day_zero.packs_for(signature.QWEN3_5, None)
+    (pack,) = day_zero.packs_for(signature.QWEN3_5, [f"Optimized Speed={published}"])
+
+    assert pack.kind == "Optimized Speed" and pack.slug == "optimized-speed"
+    # The recorded recipe, and the profile the pack it follows is served under.
+    assert pack.recipe == {**recipe, "recommended_profile": "turbo"}
+
+
+def test_a_speed_pack_of_a_model_with_a_new_name_is_stamped_turbo_by_its_recipe(tmp_path):
+    """The launcher promotes a list of known ids to turbo. A new model's pack
+    is on no list: without its recipe's word it would be stamped, and served,
+    on the slower default in silence."""
+
+    from mtplx.commands import forge
+
+    pack = tmp_path / "Qwen4-27B-MTPLX-Optimized-Speed"
+    pack.mkdir()
+    speed = day_zero.HYPER_TRUNK_RECIPES[day_zero.OPTIMIZED_SPEED]
+    quality = day_zero.HYPER_TRUNK_RECIPES[day_zero.OPTIMIZED_QUALITY]
+
+    assert forge._recommended_profile_stamp(pack, best_depth=3, recipe={}) == "sustained"  # what a new name got before
+    assert forge._recommended_profile_stamp(pack, best_depth=3, recipe=dict(speed)) == "turbo"
+    assert forge._recommended_profile_stamp(pack, best_depth=2, recipe=dict(quality)) == "sustained"
+    assert forge._recommended_profile_stamp(pack, best_depth=0, recipe=dict(speed)) == "stable"  # no depth won
+    assert forge._recommended_profile_stamp(pack, best_depth=3, recipe={"recommended_profile": "fastest"}) == "sustained"
+
+
+def test_the_scored_window_checks_the_stamped_profile_against_the_other(tmp_path, monkeypatch):
+    def build(day, pack):
+        return {**_fake_build(day, pack), "recommended_profile": "turbo"}
+
+    monkeypatch.setattr(day_zero, "_build", build)
+    day = _day(tmp_path, _source(tmp_path))
+    _run(day)
+    (day.out / "gate").mkdir()
+    (day.out / "gate" / "optimized-speed.json").write_text(json.dumps({"same": True}))
+
+    _code, text = _run(day)
+
+    assert "served turbo, as stamped" in text and "candp=--profile sustained" in text
