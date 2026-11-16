@@ -253,6 +253,7 @@ struct SettingsTab: View {
             || draft.generationMode != saved.generationMode
             || draft.loadMTP != saved.loadMTP
             || draft.contextWindow != saved.contextWindow
+            || draft.precision != saved.precision
             || draft.primaryModelDirectory != saved.primaryModelDirectory
             || draft.additionalModelDirectories != saved.additionalModelDirectories
             || draft.hfEndpoint != saved.hfEndpoint {
@@ -443,6 +444,10 @@ struct SettingsTab: View {
             }
         }
 
+        SettingsGroup(group: .speedQuality) {
+            PrecisionDialRows(model: draftConfig.model, selection: $drafts.draft.precision)
+        }
+
         // Model folders. APPFX hands over a self-contained view for this
         // group; until then it holds the folder list the page always had.
         SettingsGroup(group: .modelFolders) {
@@ -627,12 +632,17 @@ struct SettingsTab: View {
         let policy = settingsKVQuantPolicy
         let modes = settingsKVQuantModes(policy)
         let supported = settingsKVQuantSupported(policy)
+        // Away from Quality the dial sets the attention-history width the
+        // server runs; this switch applies again at Quality.
+        let setByDial = MTPLXPrecision.normalized(draftConfig.precision) != .quality
         SettingsGroup(group: .kvQuantization) {
             SettingsRow(
                 item: .kvQuantization,
-                caption: supported
-                    ? tr("Off is the speed path. q8 saves memory when the selected model supports it; q4 is experimental.")
-                    : policy.disabledReason ?? tr("KV quantization is not supported for this model.")
+                caption: !supported
+                    ? policy.disabledReason ?? tr("KV quantization is not supported for this model.")
+                    : setByDial
+                        ? tr("Set by Speed and quality (Model) while it is away from Quality.")
+                        : tr("Off is the speed path. q8 saves memory when the selected model supports it; q4 is experimental.")
             ) {
                 Picker(tr("Quantization"), selection: kvQuantSelectionBinding(policy)) {
                     ForEach(modes, id: \.self) { mode in
@@ -641,10 +651,10 @@ struct SettingsTab: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .disabled(!supported)
+                .disabled(!supported || setByDial)
                 .fixedSize()
             }
-            if supported {
+            if supported, !setByDial {
                 SettingsInfoRow(item: .kvQuantization) {
                     Label(kvQuantCaption, systemImage: "memorychip")
                         .fixedSize(horizontal: false, vertical: true)
@@ -859,6 +869,13 @@ struct SettingsTab: View {
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 240)
             }
+        }
+
+        SettingsGroup(
+            group: .openIn,
+            footer: tr("Shared with mtplx start: `mtplx clients` lists them, `mtplx config set pi_opens_in Ghostty` changes one.")
+        ) {
+            ClientOpeningRows()
         }
 
         SettingsGroup(group: .agents) {

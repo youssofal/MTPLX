@@ -83,6 +83,7 @@ public struct HardwareInspector: Sendable {
         let cpuCoreCount = raw["cpu_cores"] as? Int
             ?? raw["logical_cpu_cores"] as? Int
             ?? raw["physical_cpu_cores"] as? Int
+        let nativeEngine = raw["native_engine"] as? [String: Any]
         return DetectedHardware(
             chipName: chipName,
             appleSiliconGeneration: appleSiliconGeneration,
@@ -91,7 +92,8 @@ public struct HardwareInspector: Sendable {
                 ? unifiedMemoryBytes
                 : Int64(ProcessInfo.processInfo.physicalMemory),
             gpuCoreCount: gpuCoreCount,
-            cpuCoreCount: cpuCoreCount
+            cpuCoreCount: cpuCoreCount,
+            nativeEngineBackends: nativeEngine?["serves"] as? [String] ?? []
         )
     }
 

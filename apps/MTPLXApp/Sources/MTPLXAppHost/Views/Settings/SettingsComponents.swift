@@ -47,7 +47,9 @@ struct SettingsGroup<Content: View>: View {
                         .strokeBorder(Brand.separator, lineWidth: Brand.hairline)
                 }
                 if let footer {
-                    Text(footer)
+                    // Inline markdown: a command in `backticks` is drawn
+                    // monospaced, not as raw backticks.
+                    Text(Self.inlineMarkdown(footer))
                         .font(.system(size: 11))
                         .foregroundStyle(Brand.typeTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -55,6 +57,14 @@ struct SettingsGroup<Content: View>: View {
                 }
             }
         }
+    }
+
+    /// A footer that is not valid markdown is shown as written.
+    static func inlineMarkdown(_ text: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     }
 }
 

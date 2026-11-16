@@ -20,7 +20,12 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
-FIELDS = ("ttft_s", "reasoning_tokens", "reasoning_s", "first_visible_s")
+FIELDS = (
+    "ttft_s", "reasoning_tokens", "reasoning_s", "first_visible_s",
+    "request_thinking_budget", "request_thinking_budget_field", "thinking_guard",
+)
+# A client's own cap on its thinking, well under the pack's 150 reasoning tokens.
+CAP = 48
 
 
 def _stream(http, model: str, log_path: Path, name: str, body: dict) -> dict:
@@ -51,6 +56,27 @@ def _stream(http, model: str, log_path: Path, name: str, body: dict) -> dict:
         ),
         "streamed_reasoning_chars": len("".join(reasoning)),
         "streamed_answer_chars": len("".join(content)),
+    }
+
+
+def _message(http, model: str, log_path: Path, name: str, messages: list) -> dict:
+    """One /v1/messages turn that caps its thinking, and the row it leaves."""
+
+    rows_before = len(log_path.read_text().splitlines())
+    response = http.post(
+        "/v1/messages",
+        headers={"x-mtplx-session-id": name},
+        json={"model": model, "max_tokens": 512, "messages": messages,
+              "thinking": {"type": "enabled", "budget_tokens": CAP}},
+    )
+    if response.status_code != 200:
+        raise SystemExit(f"{name}: HTTP {response.status_code}")
+    rows = [json.loads(line) for line in log_path.read_text().splitlines()]
+    row = rows[-1] if len(rows) > rows_before else None
+    return {
+        "name": name,
+        "row_found_at_done": row is not None,
+        "row": {key: (row or {}).get(key, "absent") for key in FIELDS},
     }
 
 
@@ -91,6 +117,10 @@ def run(args) -> int:
             _stream(http, model, log_path, "no_thinking",
                     {"messages": question, "enable_thinking": False, "max_tokens": 64})
         )
+        out["turns"].append(
+            _stream(http, model, log_path, "capped", {"messages": question, "thinking_budget": CAP})
+        )
+        out["turns"].append(_message(http, model, log_path, "capped_messages", question))
     Path(args.out).write_text(json.dumps(out, indent=1, default=str))
     return 0
 

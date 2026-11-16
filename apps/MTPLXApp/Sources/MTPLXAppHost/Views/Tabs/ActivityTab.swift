@@ -347,11 +347,20 @@ struct ActivityTab: View {
                 .font(.system(.caption, design: .rounded))
                 .monospacedDigit()
                 .frame(width: 80, alignment: .trailing)
-            Text(prefillCell(metric))
-                .font(.system(.caption, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .frame(width: 80, alignment: .trailing)
+            HStack(spacing: 3) {
+                if metric.prefillThrottled, metric.readablePrefillTokS != nil {
+                    Image(systemName: "thermometer.high")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Brand.warning)
+                        .help(Self.throttledReadNote)
+                        .accessibilityLabel(Self.throttledReadNote)
+                }
+                Text(prefillCell(metric))
+                    .font(.system(.caption, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 80, alignment: .trailing)
             Text(Format.duration(metric.ttftS))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -365,6 +374,10 @@ struct ActivityTab: View {
                 .foregroundStyle(cacheVerdictTint(metric.requestCacheVerdict))
                 .frame(width: 60, alignment: .trailing)
         }
+    }
+
+    private static var throttledReadNote: String {
+        tr("Read while macOS was slowing the GPU because the Mac was hot.")
     }
 
     /// A turn's prefill rate only when it read 2K+ new tokens; "cached" for a
@@ -522,7 +535,9 @@ struct ActivityTab: View {
             parts.append(tr("TTFT %@", Format.duration(ttft)))
         }
         if let prefill = latest.readablePrefillTokS {
-            parts.append(tr("%@ tok/s", Format.tps(prefill)))
+            parts.append(latest.prefillThrottled
+                ? tr("%@ tok/s, throttled", Format.tps(prefill))
+                : tr("%@ tok/s", Format.tps(prefill)))
         }
         if let cached = latest.cachedTokens, cached > 0 {
             parts.append(tr("%@ cached", Format.integer(cached)))
@@ -661,6 +676,9 @@ struct ActivityTab: View {
 
     private func prefillTint(_ latest: MetricsLatest?) -> Color {
         guard let latest else { return .secondary }
+        if latest.prefillThrottled, latest.readablePrefillTokS != nil {
+            return Brand.warning
+        }
         if latest.sessionCacheHit == true || latest.cachedTokens ?? 0 > 0 {
             return Brand.success
         }

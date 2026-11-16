@@ -790,6 +790,15 @@ public struct LifetimeSnapshot: Codable, Equatable, Sendable {
     public var tokensTotal: Int
     public var requestsTotal: Int
     public var cancelledTotal: Int
+    /// Prompt reads of 2,048 or more new tokens since the server started,
+    /// their tokens and their seconds (the token-weighted read speed), the
+    /// fastest one, and how many ran on a throttled chip. Nil from servers
+    /// before V3.
+    public var prefillReadsTotal: Int?
+    public var prefillReadTokensTotal: Int?
+    public var prefillReadSecondsTotal: Double?
+    public var prefillReadPeakTokS: Double?
+    public var prefillThrottledReadsTotal: Int?
 
     enum CodingKeys: String, CodingKey {
         case startedAtS = "started_at_s"
@@ -800,6 +809,11 @@ public struct LifetimeSnapshot: Codable, Equatable, Sendable {
         case tokensTotal = "tokens_total"
         case requestsTotal = "requests_total"
         case cancelledTotal = "cancelled_total"
+        case prefillReadsTotal = "prefill_reads_total"
+        case prefillReadTokensTotal = "prefill_read_tokens_total"
+        case prefillReadSecondsTotal = "prefill_read_seconds_total"
+        case prefillReadPeakTokS = "prefill_read_peak_tok_s"
+        case prefillThrottledReadsTotal = "prefill_throttled_reads_total"
     }
 }
 
@@ -1482,6 +1496,10 @@ public struct DashboardSnapshot: Codable, Equatable, Sendable {
     /// during multi-session prefill showed the shedding banner while the
     /// ring was empty).
     public var memoryGuardEvents: [MemoryGuardEvent]?
+    /// True on a stream snapshot that left out the request rows because they
+    /// did not change since the stream last sent them (`latest` is null and
+    /// `recent` empty then): the rows already held still stand.
+    public var rowsUnchanged: Bool?
 
     enum CodingKeys: String, CodingKey {
         case ts
@@ -1510,6 +1528,17 @@ public struct DashboardSnapshot: Codable, Equatable, Sendable {
         case allocatorFraction = "allocator_fraction"
         case memoryPlan = "memory_plan"
         case memoryGuardEvents = "memory_guard_events"
+        case rowsUnchanged = "rows_unchanged"
+    }
+
+    /// This snapshot with the request rows of `held` when the stream left
+    /// them out as unchanged; otherwise this snapshot as it came.
+    public func keepingRows(of held: DashboardSnapshot?) -> DashboardSnapshot {
+        guard rowsUnchanged == true, let held else { return self }
+        var merged = self
+        merged.latest = held.latest
+        merged.recent = held.recent
+        return merged
     }
 }
 

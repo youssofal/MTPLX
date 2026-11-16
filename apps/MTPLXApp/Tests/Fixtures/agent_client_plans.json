@@ -1,4 +1,119 @@
 {
+ "claude_desktop_bundle_id": "com.anthropic.claudefordesktop",
+ "claude_desktop_rows": [
+  {
+   "inputs": {
+    "api_key": null,
+    "base_url": "http://127.0.0.1:8000"
+   },
+   "plan": {
+    "argv": [
+     "/usr/bin/open",
+     "-n",
+     "/Applications/Claude.app",
+     "--args",
+     "--user-data-dir=<user-data>"
+    ],
+    "client": "claude-code",
+    "env": {},
+    "files": {
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
+    },
+    "folders": [
+     "<user-data>",
+     "<user-data>-3p"
+    ],
+    "surface": "desktop",
+    "unset_env": [],
+    "verified": false
+   }
+  },
+  {
+   "inputs": {
+    "api_key": "sk-local-test",
+    "base_url": "http://127.0.0.1:8123"
+   },
+   "plan": {
+    "argv": [
+     "/usr/bin/open",
+     "-n",
+     "/Applications/Claude.app",
+     "--args",
+     "--user-data-dir=<user-data>"
+    ],
+    "client": "claude-code",
+    "env": {},
+    "files": {
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-local-test\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8123\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
+    },
+    "folders": [
+     "<user-data>",
+     "<user-data>-3p"
+    ],
+    "surface": "desktop",
+    "unset_env": [],
+    "verified": false
+   }
+  },
+  {
+   "inputs": {
+    "api_key": null,
+    "base_url": "http://127.0.0.1:8000"
+   },
+   "plan": {
+    "argv": [
+     "/usr/bin/open",
+     "-n",
+     "/Applications/Claude.app",
+     "--args",
+     "--user-data-dir=<user-data>"
+    ],
+    "client": "claude-code",
+    "env": {},
+    "files": {
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
+    },
+    "folders": [
+     "<user-data>",
+     "<user-data>-3p"
+    ],
+    "surface": "desktop",
+    "unset_env": [],
+    "verified": false
+   }
+  },
+  {
+   "inputs": {
+    "api_key": "sk-\"quoted\"",
+    "base_url": "http://127.0.0.1:8000/"
+   },
+   "plan": {
+    "argv": [
+     "/usr/bin/open",
+     "-n",
+     "/Applications/Claude.app",
+     "--args",
+     "--user-data-dir=<user-data>"
+    ],
+    "client": "claude-code",
+    "env": {},
+    "files": {
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-\\\"quoted\\\"\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
+    },
+    "folders": [
+     "<user-data>",
+     "<user-data>-3p"
+    ],
+    "surface": "desktop",
+    "unset_env": [],
+    "verified": false
+   }
+  }
+ ],
  "codex_desktop_bundle_id": "com.openai.codex",
  "codex_desktop_min_version": [
   26,
@@ -530,10 +645,11 @@
      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
      "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "262144",
      "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "65536",
-     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen38-flash-next-optimized-speed"
+     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen38-flash-next-optimized-speed",
+     "ENABLE_TOOL_SEARCH": "true"
     },
     "files": {
-     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"mtplx-local\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8000\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"262144\",\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"65536\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\"\n  }\n}\n"
+     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"mtplx-local\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8000\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"262144\",\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"65536\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen38-flash-next-optimized-speed\",\n    \"ENABLE_TOOL_SEARCH\": \"true\"\n  }\n}\n"
     },
     "unset_env": [
      "ANTHROPIC_API_KEY",
@@ -611,10 +727,11 @@
      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
      "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "65536",
      "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000",
-     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen38-27b-optimized-speed"
+     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen38-27b-optimized-speed",
+     "ENABLE_TOOL_SEARCH": "true"
     },
     "files": {
-     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"sk-local-test\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8123\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"65536\",\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"32000\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen38-27b-optimized-speed\"\n  }\n}\n"
+     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"sk-local-test\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8123\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"65536\",\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"32000\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen38-27b-optimized-speed\",\n    \"ENABLE_TOOL_SEARCH\": \"true\"\n  }\n}\n"
     },
     "unset_env": [
      "ANTHROPIC_API_KEY",
@@ -690,10 +807,11 @@
      "ANTHROPIC_MODEL": "mtplx-qwen35-4b-speed",
      "API_TIMEOUT_MS": "3000000",
      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen35-4b-speed"
+     "CLAUDE_CODE_SUBAGENT_MODEL": "mtplx-qwen35-4b-speed",
+     "ENABLE_TOOL_SEARCH": "true"
     },
     "files": {
-     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"mtplx-local\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8000\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen35-4b-speed\"\n  }\n}\n"
+     "<settings>": "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"mtplx-local\",\n    \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:8000\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ANTHROPIC_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"API_TIMEOUT_MS\": \"3000000\",\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"CLAUDE_CODE_SUBAGENT_MODEL\": \"mtplx-qwen35-4b-speed\",\n    \"ENABLE_TOOL_SEARCH\": \"true\"\n  }\n}\n"
     },
     "unset_env": [
      "ANTHROPIC_API_KEY",

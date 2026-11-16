@@ -17,7 +17,8 @@ extension MetricsLatest {
     /// forward pass costs about as much for 19 tokens as for a few hundred,
     /// so below this the figure is one pass's fixed cost divided by a small
     /// count. At 2,048 that fixed cost is under a tenth of the read on the
-    /// fastest Mac and smaller on every slower one.
+    /// fastest Mac and smaller on every slower one. The server counts its
+    /// session figure from the same number (`READABLE_PREFILL_TOKENS`).
     static let readablePrefillTokens = 2_048
 
     /// This turn's prefill rate when it read enough new tokens for the rate
@@ -28,21 +29,48 @@ extension MetricsLatest {
         else { return nil }
         return rate
     }
+
+    /// The worst thermal pressure while this turn's prompt was read, from its
+    /// arrival to its first token. Nil from servers before V3.
+    var prefillThermalPressure: String? { values["thermal_pressure_prefill_max"]?.stringValue }
+
+    /// The prompt was read while macOS was slowing the GPU, so its rate is a
+    /// throttled one (on 12 November two such reads ran at 845 and 868 tok/s
+    /// where a cool Mac read the same kind of turn at 1,684).
+    var prefillThrottled: Bool { ThermalPressureNotice.isThrottling(prefillThermalPressure) }
 }
 
-/// Prefill speed over recent turns that read a real amount of new tokens:
-/// all their new tokens over all the time spent reading them, so each turn
-/// weighs what it cost. Cached and short turns are left out, not averaged in.
+/// Prefill speed over turns that read a real amount of new tokens: all their
+/// new tokens over all the time spent reading them, so each turn weighs what
+/// it cost. Cached and short turns are left out, not averaged in, and the
+/// reads taken on a throttled chip are counted so a low figure says why.
 struct PrefillSpeedSummary: Equatable {
     var averageTokS: Double
-    var peakTokS: Double
+    var peakTokS: Double?
     var turns: Int
+    var throttledTurns: Int
 
+    /// Since the server started, from its own totals: the session's figure,
+    /// which a window of recent rows would lose its first long read from.
+    init?(lifetime: LifetimeSnapshot?) {
+        guard let lifetime,
+              let turns = lifetime.prefillReadsTotal, turns > 0,
+              let tokens = lifetime.prefillReadTokensTotal,
+              let seconds = lifetime.prefillReadSecondsTotal, seconds > 0
+        else { return nil }
+        averageTokS = Double(tokens) / seconds
+        peakTokS = lifetime.prefillReadPeakTokS
+        self.turns = turns
+        throttledTurns = lifetime.prefillThrottledReadsTotal ?? 0
+    }
+
+    /// Over the recent rows a server before V3 reports.
     init?(recent: [MetricsLatest]) {
         var tokens = 0.0
         var seconds = 0.0
         var peak = 0.0
         var turns = 0
+        var throttled = 0
         for row in recent {
             guard let rate = row.readablePrefillTokS,
                   let new = row.newPrefillTokens
@@ -51,11 +79,21 @@ struct PrefillSpeedSummary: Equatable {
             seconds += Double(new) / rate
             peak = max(peak, rate)
             turns += 1
+            throttled += row.prefillThrottled ? 1 : 0
         }
         guard turns > 0, seconds > 0 else { return nil }
         averageTokS = tokens / seconds
         peakTokS = peak
         self.turns = turns
+        throttledTurns = throttled
+    }
+
+    /// "2 of 9 reads throttled" when heat slowed any of them, else the peak.
+    var caption: String? {
+        if throttledTurns > 0 {
+            return tr("%@ of %@ reads throttled", Format.integer(throttledTurns), Format.integer(turns))
+        }
+        return peakTokS.map { tr("peak %@", Format.tps($0)) }
     }
 }
 

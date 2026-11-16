@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 
 @testable import MTPLXAppCore
@@ -127,5 +128,17 @@ final class SettingsCatalogTests: XCTestCase {
         router.openSettings()
         router.nextTab()
         XCTAssertEqual(router.selection, .system)
+    }
+
+    /// A footer naming a command in backticks shows the command, set in
+    /// code style, and never the backticks themselves.
+    func testFooterDrawsCommandsInCodeStyleWithoutBackticks() {
+        let footer = SettingsGroup<EmptyView>.inlineMarkdown("Run `mtplx clients` to see them.")
+        XCTAssertEqual(String(footer.characters), "Run mtplx clients to see them.")
+        let code = footer.runs.filter { $0.inlinePresentationIntent == .code }
+        XCTAssertEqual(code.map { String(footer[$0.range].characters) }, ["mtplx clients"])
+        // Plain text stays exactly as written.
+        let plain = "To stop or restart the model, use the play button in the top bar."
+        XCTAssertEqual(String(SettingsGroup<EmptyView>.inlineMarkdown(plain).characters), plain)
     }
 }

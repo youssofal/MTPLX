@@ -123,7 +123,13 @@ def test_installed_bank_releases_each_layer_during_publication(pack, lane, dtype
     retained = mx.get_active_memory()
     print(f"installed publication dtype={dtype} rows={offset} before={live_before} "
           f"peak={peak} retained={retained} logical_per_layer={logical_bytes}")
-    assert peak <= live_before + logical_bytes + 2 * 1024**2, "compaction retained prior layers"
+    # One layer's compact copy lives beside the bank while it is made. A
+    # layer's old buffers go back when the GPU's completion handler for its
+    # copy has run, which on a busy Mac can be after the next layer's copy is
+    # allocated (gate of 16 November: one 17 MB leaf late, on a loaded
+    # machine only). So the bound is two layers in flight; a bank kept whole
+    # beside its replacement is three.
+    assert peak <= live_before + 2 * logical_bytes + 2 * 1024**2, "compaction retained prior layers"
     assert retained <= live_before - bucket_bytes + 3 * logical_bytes + 2 * 1024**2
     assert all(ref() is None for ref in refs), "installed dispatch still owns demoted adapters"
     assert bank._fixed_m4_dispatch is None

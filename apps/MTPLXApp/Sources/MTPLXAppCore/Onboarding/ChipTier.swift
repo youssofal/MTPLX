@@ -57,6 +57,11 @@ public struct DetectedHardware: Equatable, Sendable {
     public var unifiedMemoryBytes: Int64
     public var gpuCoreCount: Int?
     public var cpuCoreCount: Int?
+    /// The backends the Metal engine (V3) serves on this Mac
+    /// (`native_engine.serves` of `mtplx hardware inspect`, from the checks
+    /// the engine makes before it serves); empty when it serves none or the
+    /// CLI was not reached.
+    public var nativeEngineBackends: [String]
 
     public init(
         chipName: String,
@@ -64,7 +69,8 @@ public struct DetectedHardware: Equatable, Sendable {
         modelIdentifier: String? = nil,
         unifiedMemoryBytes: Int64,
         gpuCoreCount: Int? = nil,
-        cpuCoreCount: Int? = nil
+        cpuCoreCount: Int? = nil,
+        nativeEngineBackends: [String] = []
     ) {
         self.chipName = chipName
         self.appleSiliconGeneration = appleSiliconGeneration
@@ -72,6 +78,12 @@ public struct DetectedHardware: Equatable, Sendable {
         self.unifiedMemoryBytes = unifiedMemoryBytes
         self.gpuCoreCount = gpuCoreCount
         self.cpuCoreCount = cpuCoreCount
+        self.nativeEngineBackends = nativeEngineBackends
+    }
+
+    /// Whether the Metal engine serves `option` on this Mac: the V3 badge.
+    public func nativeEngineServes(_ option: MTPLXModelOption) -> Bool {
+        nativeEngineBackends.contains(option.modelFamily)
     }
 
     /// Bucket the chip into the tier the onboarding model picker uses.

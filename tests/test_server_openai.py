@@ -14867,6 +14867,188 @@ def test_thinking_guard_scope_all_is_still_opt_in(monkeypatch):
     )
     assert config is None
 
+
+# --- The client's own cap on reasoning --------------------------------------
+#
+# A contract-review benchmark of November 2026 ran 34 model turns a task with
+# a thinking cap of 2,048 tokens a request. The server read no such field on
+# either endpoint, so every turn thought as long as the model liked: 10.8
+# minutes a run where two other engines took 6.7 and 5.0 for the same score.
+
+_PLAIN_THINKING_OBS = {"request_enable_thinking": True, "request_tool_count": 0}
+
+
+def _chat_request(**body):
+    return openai.ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}], **body
+    )
+
+
+def _guard_config(argv=(), **observability):
+    return openai._thinking_guard_config_for_request(
+        _guard_request_state(list(argv)),
+        prompt_ids=[1, 2, 3],
+        request_observability={**_PLAIN_THINKING_OBS, **observability},
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "field"),
+    [
+        ({"thinking_budget": 2048}, "thinking_budget"),
+        ({"thinking_token_budget": 2048}, "thinking_token_budget"),
+        ({"reasoning": {"max_tokens": 2048}}, "reasoning.max_tokens"),
+        (
+            {"chat_template_kwargs": {"thinking_budget": 2048}},
+            "chat_template_kwargs.thinking_budget",
+        ),
+    ],
+)
+def test_a_clients_thinking_budget_is_read_under_every_name_clients_send(body, field):
+    assert openai._client_thinking_budget(_chat_request(**body)) == {
+        "request_thinking_budget": 2048,
+        "request_thinking_budget_field": field,
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"thinking_budget": 0},
+        {"thinking_budget": -1},
+        {"thinking_budget": True},
+        {"thinking_budget": "2048"},
+        {"thinking_budget": 2048.5},
+        {"reasoning": "on"},
+        {"reasoning": {"effort": "medium"}},
+    ],
+)
+def test_a_value_that_is_not_a_token_count_is_no_cap_and_no_error(body):
+    assert openai._client_thinking_budget(_chat_request(**body)) == {}
+
+
+def test_the_flat_name_wins_over_the_nested_ones():
+    request = _chat_request(thinking_budget=1024, reasoning={"max_tokens": 4096})
+    assert openai._client_thinking_budget(request)["request_thinking_budget"] == 1024
+
+
+def test_a_clients_cap_holds_on_plain_chat_with_no_budget_set_at_launch(monkeypatch):
+    monkeypatch.delenv("MTPLX_THINKING_BUDGET", raising=False)
+    config = _guard_config(request_thinking_budget=2048)
+    assert config is not None and config.enabled
+    assert config.budget_tokens == 2048
+
+
+def test_a_clients_cap_replaces_the_operators_agent_budget(monkeypatch):
+    monkeypatch.delenv("MTPLX_THINKING_BUDGET", raising=False)
+    config = _guard_config(
+        ["--agent-thinking-budget", "auto"],
+        request_tool_count=4,
+        request_reasoning_effort="xhigh",
+        request_thinking_budget=2048,
+    )
+    assert config.budget_tokens == 2048
+
+
+def test_a_request_that_does_not_think_gets_no_cap(monkeypatch):
+    monkeypatch.delenv("MTPLX_THINKING_BUDGET", raising=False)
+    assert _guard_config(request_enable_thinking=False, request_thinking_budget=2048) is None
+
+
+@pytest.mark.parametrize(("operator", "expected"), [("1024", 1024), ("8192", 2048)])
+def test_the_operators_setting_lowers_a_clients_cap_and_never_raises_it(
+    monkeypatch, operator, expected
+):
+    monkeypatch.setenv("MTPLX_THINKING_BUDGET", operator)
+    assert _guard_config(request_thinking_budget=2048).budget_tokens == expected
+
+
+def test_the_operator_can_switch_every_budget_off(monkeypatch):
+    monkeypatch.setenv("MTPLX_THINKING_BUDGET", "off")
+    assert _guard_config(request_thinking_budget=2048) is None
+
+
+def test_a_messages_requests_budget_tokens_is_its_chat_requests_cap():
+    request = openai.AnthropicMessagesRequest(
+        max_tokens=4096,
+        messages=[{"role": "user", "content": "hi"}],
+        thinking={"type": "enabled", "budget_tokens": 2048},
+    )
+    chat = openai._anthropic_to_chat_request(request)
+    assert chat.enable_thinking is True
+    assert openai._client_thinking_budget(chat) == {
+        "request_thinking_budget": 2048,
+        "request_thinking_budget_field": "thinking_budget",
+    }
+
+
+def _captured_observability(monkeypatch, path, body, *, headers=None):
+    from mtplx.backends.descriptors import QWEN3_8_REASONING_CODEC
+
+    state = _fake_state()
+    state.runtime.tokenizer = StreamingTokenizer()
+    state.args.reasoning = "on"
+    state.args.enable_thinking = True
+    state.args.stats_footer = False
+    captured = {}
+    monkeypatch.setattr(
+        openai, "_reasoning_codec_for_state", lambda _state: QWEN3_8_REASONING_CODEC
+    )
+
+    def generate(_state, _prompt_ids, **kwargs):
+        captured.update(kwargs["request_observability"])
+        return _fake_generation("ok")
+
+    monkeypatch.setattr(openai, "_run_generation", generate)
+    response = TestClient(create_app(state)).post(
+        path, headers={"x-mtplx-cache-mode": "bypass", **(headers or {})}, json=body
+    )
+    assert response.status_code == 200, response.text
+    return captured
+
+
+_HI = [{"role": "user", "content": "hi"}]
+
+
+def test_the_chat_route_records_the_cap_the_client_sent(monkeypatch):
+    observability = _captured_observability(
+        monkeypatch,
+        "/v1/chat/completions",
+        {"messages": _HI, "max_tokens": 16, "thinking_budget": 2048},
+    )
+    assert observability["request_thinking_budget"] == 2048
+    assert observability["request_thinking_budget_field"] == "thinking_budget"
+
+
+def test_the_messages_route_records_the_cap_the_client_sent(monkeypatch):
+    observability = _captured_observability(
+        monkeypatch,
+        "/v1/messages",
+        {
+            "model": "mtplx-test-model",
+            "max_tokens": 4096,
+            "messages": _HI,
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+        },
+    )
+    assert observability["request_thinking_budget"] == 2048
+
+
+def test_a_request_with_thinking_off_records_no_cap(monkeypatch):
+    observability = _captured_observability(
+        monkeypatch,
+        "/v1/chat/completions",
+        {
+            "messages": _HI,
+            "max_tokens": 16,
+            "enable_thinking": False,
+            "thinking_budget": 2048,
+        },
+        headers={"x-mtplx-allow-client-controls": "1"},
+    )
+    assert "request_thinking_budget" not in observability
+
 # --- parallel_tool_calls wiring ---------------------------------------------
 
 
