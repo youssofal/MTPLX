@@ -45453,6 +45453,10 @@ def create_app(state: ServerState) -> FastAPI:
             ),
         )
 
+    from .block_drafter_probe import register_block_drafter_probe
+
+    register_block_drafter_probe(app, state)
+
     # Mount the dashboard SPA last so its catch-all does not shadow the
     # explicit routes above (FastAPI/Starlette route resolution is order-
     # sensitive once a StaticFiles mount with html=True is involved).

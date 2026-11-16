@@ -3003,7 +3003,14 @@ def forward_with_gdn_capture(
     *,
     hidden_variant: str | None = None,
     capture_backend: str | None = None,
+    taps: dict[int, mx.array] | None = None,
 ):
+    """The verify forward: logits plus the recurrent-state captures a commit needs.
+
+    ``taps`` maps layer indices to slots this forward fills with those layers'
+    outputs, so a block drafter's inputs come out of the verify itself.
+    """
+
     text_model = getattr(model, "language_model", model)
     inner = text_model.model
     hidden_states = inner.embed_tokens(inputs)
@@ -3088,6 +3095,8 @@ def forward_with_gdn_capture(
             h = hidden_states + r
             mlp_input = layer.post_attention_layernorm(h)
         hidden_states = h + layer.mlp(mlp_input)
+        if taps is not None and layer_idx in taps:
+            taps[layer_idx] = hidden_states
         if layer_eval_enabled and (layer_idx + 1) % layer_eval_every == 0:
             mx.eval(hidden_states)
 

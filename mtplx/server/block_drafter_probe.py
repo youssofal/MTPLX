@@ -1,0 +1,115 @@
+"""Diagnostic routes for the drafter lane, measured on the model this server holds.
+
+Registered only when ``MTPLX_BLOCK_DRAFTER_PROBE_DIR`` names a folder of
+drafter checkpoints (a request names drafters by their folder inside it):
+
+- ``block-drafter``: a block drafter's tokens per round on a prompt, with
+  exact acceptance at full block width.
+- ``verify-widths``: what one verify forward costs at each width, at a
+  prompt's context.
+
+Both take the model lock like a generation and read their prompt with the
+chat route's own encoder (``enable_thinking`` as a request field, off unless
+sent). Drafters stay loaded for the server's life.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+
+PROBE_DIR_ENV = "MTPLX_BLOCK_DRAFTER_PROBE_DIR"
+PREFIX = "/v1/mtplx/diagnostics"
+
+
+def register_block_drafter_probe(app: FastAPI, state: Any) -> None:
+    configured = os.environ.get(PROBE_DIR_ENV, "").strip()
+    if not configured:
+        return
+    root = Path(configured).expanduser().resolve()
+    loaded: dict[str, Any] = {}
+
+    def drafter(name: str):
+        path = (root / name).resolve()
+        if path.parent != root or not (path / "config.json").is_file():
+            raise HTTPException(status_code=404, detail=f"no drafter {name!r} in {root}")
+        if name not in loaded:
+            from ..block_draft.model import load_block_drafter
+
+            loaded[name] = load_block_drafter(path)
+        return loaded[name]
+
+    def prompt(body: dict[str, Any]) -> list[int]:
+        # The chat route's own encoder, so a probe reads the very ids a
+        # product request with the same messages reads.
+        from .openai import ChatMessage, _encode_messages
+
+        return _encode_messages(
+            state.runtime.tokenizer,
+            [ChatMessage(**message) for message in body["messages"]],
+            enable_thinking=bool(body.get("enable_thinking", False)),
+        )
+
+    def text_model() -> Any:
+        return getattr(state.runtime.model, "language_model", state.runtime.model)
+
+    def block_drafter(body: dict[str, Any]) -> dict[str, Any]:
+        from ..block_draft.chain import Sampler
+        from ..block_draft.probe import measure
+
+        drafters = [drafter(str(name)) for name in body["drafters"]]
+        tokenizer = state.runtime.tokenizer
+        stop_ids = frozenset(int(t) for t in (getattr(tokenizer, "eos_token_ids", None) or [tokenizer.eos_token_id]))
+        return measure(
+            text_model(),
+            state.runtime.make_cache,
+            drafters,
+            prompt(body),
+            sampler=Sampler(
+                temperature=float(body.get("temperature", 1.0)),
+                top_p=float(body.get("top_p", 0.95)),
+                top_k=int(body.get("top_k", 20)),
+            ),
+            max_new_tokens=int(body.get("max_new_tokens", 512)),
+            seed=int(body.get("seed", 17)),
+            stop_ids=stop_ids,
+        )
+
+    def verify_widths(body: dict[str, Any]) -> dict[str, Any]:
+        from ..block_draft.probe import time_verify_widths
+
+        return time_verify_widths(
+            state.runtime,
+            prompt(body),
+            widths=[int(w) for w in body.get("widths", (1, 4, 5, 6, 8, 12, 16))],
+            rounds=int(body.get("rounds", 12)),
+        )
+
+    async def under_lock(work: Callable[[dict[str, Any]], dict[str, Any]], body: dict[str, Any]) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            state.begin_foreground()
+            state.lock.acquire()
+            try:
+                return work(body)
+            finally:
+                state.lock.release()
+                state.end_foreground()
+
+        if not body.get("messages"):
+            raise HTTPException(status_code=400, detail="messages are required")
+        return await asyncio.to_thread(run)
+
+    @app.post(f"{PREFIX}/block-drafter")
+    async def block_drafter_route(body: dict[str, Any]) -> dict[str, Any]:
+        if not body.get("drafters"):
+            raise HTTPException(status_code=400, detail="drafters are required")
+        return await under_lock(block_drafter, body)
+
+    @app.post(f"{PREFIX}/verify-widths")
+    async def verify_widths_route(body: dict[str, Any]) -> dict[str, Any]:
+        return await under_lock(verify_widths, body)
