@@ -154,11 +154,15 @@ def test_open_in_terminal_writes_into_mtplx_owned_folders_only(tmp_path, monkeyp
         returncode = 0
         stderr = ""
 
+    from mtplx import client_opening
+
     monkeypatch.setattr(ac.sys, "platform", "darwin")
     monkeypatch.setattr(ac.subprocess, "run", lambda argv, **kw: calls.append(argv) or Done())
+    monkeypatch.setattr(client_opening, "installed_terminals", lambda search_dirs=None: [])
     result = ac.open_in_terminal(_plan("claude-code"), workspace=str(tmp_path))
     assert result["ok"]
     assert calls == [["/usr/bin/open", "-a", "Terminal", result["script"]]]
+    assert result["terminal"] == "Terminal"
     script = Path(result["script"])
     assert script.parent == ac.handoff_dir()
     assert stat.S_IMODE(script.stat().st_mode) == 0o700

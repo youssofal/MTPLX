@@ -103,7 +103,7 @@ PUBLIC_COMMANDS = (
     ("hardware", "Inspect Apple Silicon / MLX acceleration eligibility"),
     ("models", "List models in the local MTPLX cache"),
     ("folders", "Model folders: add an external drive, choose where downloads go"),
-    ("clients", "Client copies MTPLX keeps (the Codex app copy): where, how big, remove"),
+    ("clients", "Where each client opens, and the client copies MTPLX keeps"),
 )
 
 ADVANCED_COMMANDS = {
@@ -3576,8 +3576,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     clients_p = sub.add_parser(
         "clients",
-        help="Client copies MTPLX keeps beside your own apps: where, how big, remove",
+        help="Where each client opens, and the client copies MTPLX keeps beside your apps",
         description=(
+            "Where each client opens: the terminal app picked for it (Terminal, "
+            "Ghostty, iTerm, Warp, any installed) or its app, shared with the app's "
+            "Settings; `mtplx config set pi_opens_in Ghostty` changes one. "
             "Client copies MTPLX keeps beside your own apps. `mtplx start codex` and "
             "the app's Start menu open the Codex app as MTPLX's own copy, with its "
             "own history and settings (about 1 GB once it has started). `remove` "

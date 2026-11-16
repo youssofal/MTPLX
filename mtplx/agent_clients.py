@@ -312,11 +312,16 @@ def terminal_script(plan: dict[str, Any], *, workspace: str, executable: str) ->
 def open_in_terminal(
     plan: dict[str, Any], *, workspace: str, handoff_dir_override: Path | None = None
 ) -> dict[str, Any]:
-    """Write the plan's files and a 0700 script, then open it in Terminal."""
+    """Write the plan's files and a 0700 script, then open it in the terminal
+    app the user chose for this client (Terminal by default). ``terminal`` in
+    the result names the app, ``note`` says why it is not the saved choice."""
+
+    from mtplx import client_opening
 
     if sys.platform != "darwin":
-        return {"ok": False, "error": "opening a terminal client needs macOS Terminal"}
+        return {"ok": False, "error": "opening a terminal client needs macOS"}
     executable = resolve_executable(plan["client"]) or plan["argv"][0]
+    opening = client_opening.terminal_for(plan["client"], client_opening.saved_choice(plan["client"]))
     write_plan_files(plan)
     directory = handoff_dir_override or handoff_dir()
     directory.mkdir(parents=True, exist_ok=True)
@@ -324,23 +329,14 @@ def open_in_terminal(
     fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(terminal_script(plan, workspace=workspace, executable=executable))
-    try:
-        completed = subprocess.run(
-            ["/usr/bin/open", "-a", "Terminal", str(script)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "error": str(exc), "script": str(script)}
-    if completed.returncode != 0:
-        return {
-            "ok": False,
-            "error": (completed.stderr or "").strip() or f"open exited {completed.returncode}",
-            "script": str(script),
-        }
-    return {"ok": True, "script": str(script), "executable": executable}
+    result = client_opening.open_script(script, opening.terminal)
+    return {
+        **result,
+        "script": str(script),
+        "executable": executable,
+        "terminal": opening.terminal_name,
+        "note": opening.note,
+    }
 
 
 # Codex desktop app: an isolated MTPLX instance ---------------------------------
@@ -881,6 +877,80 @@ def build_claude_desktop_plan(
     }
 
 
+def open_claude_desktop(
+    *, base_url: str, api_key: str | None, app: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Open the Claude app as MTPLX's own instance. Never the user's own
+    Claude app, its data folder or ~/.claude. Experimental, not live-tested;
+    ``pid`` is always None (the copy is not tracked yet)."""
+
+    if sys.platform != "darwin":
+        return {"ok": False, "error": "the Claude desktop app needs macOS"}
+    app = app or find_claude_desktop_app()
+    if not app:
+        return {"ok": False, "error": "the Claude desktop app is not installed"}
+    plan = build_claude_desktop_plan(app_path=app["path"], base_url=base_url, api_key=api_key)
+    for folder in plan["folders"]:
+        Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_plan_files(plan)
+    try:
+        completed = subprocess.run(
+            plan["argv"], capture_output=True, text=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc), "plan": plan}
+    if completed.returncode != 0:
+        error = (completed.stderr or "").strip() or f"open exited {completed.returncode}"
+        return {"ok": False, "error": error, "plan": plan}
+    return {"ok": True, "plan": plan, "app": app, "pid": None, "closed_previous": []}
+
+
+def desktop_app_for(client: str, *, cli: bool = False, choice: str | None = None) -> dict[str, Any] | None:
+    """The desktop app ``mtplx start <client>`` opens as MTPLX's own copy, or
+    None for the client's CLI in a terminal: ``--cli``, a terminal chosen in
+    ``<client>_opens_in``, or no app MTPLX can open. ``choice`` is the saved
+    setting (``client_opening.saved_choice``); Codex's default is its copy,
+    Claude Code's the terminal (its copy is experimental)."""
+
+    from mtplx import client_opening
+
+    if cli or client not in AGENT_CLIENTS:
+        return None
+    # Only the surface matters here, so no terminal scan.
+    if client_opening.resolve(client, choice, []).surface != client_opening.MTPLX_APP:
+        return None
+    if client == "codex":
+        app = find_codex_desktop_app()
+        return app if app and app.get("supported") else None
+    return find_claude_desktop_app()
+
+
+def open_desktop_copy(
+    client: str,
+    app: dict[str, Any],
+    *,
+    base_url: str,
+    model_id: str,
+    context_window: int | None,
+    api_key: str | None,
+) -> dict[str, Any]:
+    """Open the copy ``desktop_app_for(client)`` found, on this server."""
+
+    if client == "claude-code":
+        return open_claude_desktop(base_url=base_url, api_key=api_key, app=app)
+    return open_codex_desktop(
+        base_url=base_url,
+        model_id=model_id,
+        context_window=context_window,
+        api_key=api_key,
+        app=app,
+    )
+
+
+def desktop_copy_root(client: str) -> Path:
+    return clients_dir() / "claude-desktop" if client == "claude-code" else codex_desktop_root()
+
+
 # The fixture the app's Swift twin is compared against ------------------------
 
 FIXTURE_CASES: tuple[dict[str, Any], ...] = (
@@ -934,6 +1004,21 @@ def app_parity_fixture() -> dict[str, Any]:
             desktop_rows.append(
                 {"inputs": {**case, "existing_config": existing}, "plan": plan}
             )
+    claude_desktop_rows = [
+        {
+            "inputs": {"base_url": base_url, "api_key": api_key},
+            "plan": build_claude_desktop_plan(
+                app_path="/Applications/Claude.app",
+                base_url=base_url,
+                api_key=api_key,
+                user_data="<user-data>",
+            ),
+        }
+        for base_url, api_key in [
+            *((case["base_url"], case["api_key"]) for case in FIXTURE_CASES),
+            ("http://127.0.0.1:8000/", 'sk-"quoted"'),
+        ]
+    ]
     return {
         "version": 2,
         "generated_by": "scripts/write_agent_client_plans.py",
@@ -942,4 +1027,6 @@ def app_parity_fixture() -> dict[str, Any]:
         "codex_desktop_min_version": list(CODEX_DESKTOP_MIN_VERSION),
         "rows": rows,
         "codex_desktop_rows": desktop_rows,
+        "claude_desktop_bundle_id": CLAUDE_DESKTOP_BUNDLE_ID,
+        "claude_desktop_rows": claude_desktop_rows,
     }

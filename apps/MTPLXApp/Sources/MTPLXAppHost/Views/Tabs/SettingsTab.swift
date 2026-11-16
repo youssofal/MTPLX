@@ -861,6 +861,13 @@ struct SettingsTab: View {
             }
         }
 
+        SettingsGroup(
+            group: .openIn,
+            footer: tr("Shared with mtplx start: `mtplx clients` lists them, `mtplx config set pi_opens_in Ghostty` changes one.")
+        ) {
+            ClientOpeningRows()
+        }
+
         SettingsGroup(group: .agents) {
             SettingsRow(item: .agentWorkspace, layout: .stacked) {
                 HStack(spacing: 8) {

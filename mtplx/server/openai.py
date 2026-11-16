@@ -2695,6 +2695,27 @@ def _sync_launched_client_window(state: Any) -> None:
         _startup_line(f"warning: could not set the client window: {exc}")
 
 
+def _client_opens_in(client: str, *, terminal: bool = False) -> str:
+    """Where a client opens, for startup lines: "Ghostty", "the OpenCode
+    app". ``terminal``: the terminal its command runs in."""
+
+    from mtplx import client_opening
+
+    choice = client_opening.saved_choice(client)
+    opening = (
+        client_opening.terminal_for(client, choice)
+        if terminal
+        else client_opening.resolve(client, choice)
+    )
+    return client_opening.describe(opening)
+
+
+def _opened_line(name: str, result: dict[str, Any]) -> None:
+    _startup_line(f"{name} opened in {result.get('terminal') or 'Terminal'}.")
+    if result.get("note"):
+        _startup_line(f"  ({result['note']})")
+
+
 def _open_pi_later(command: str, *, model_id: str, delay_s: float = 1.0) -> None:
     def open_pi() -> None:
         try:
@@ -2702,7 +2723,7 @@ def _open_pi_later(command: str, *, model_id: str, delay_s: float = 1.0) -> None
 
             result = launch_pi_in_terminal(command, model_ref=pi_model_ref(model_id))
             if result.get("ok"):
-                _startup_line("Pi opened in Terminal.")
+                _opened_line("Pi", result)
             else:
                 _startup_line(
                     f"warning: could not open Pi automatically: {result.get('error')}"
@@ -2717,14 +2738,16 @@ def _open_pi_later(command: str, *, model_id: str, delay_s: float = 1.0) -> None
     timer.start()
 
 
-def _open_opencode_later(*, delay_s: float = 1.0) -> None:
+def _open_opencode_later(*, model_id: str, delay_s: float = 1.0) -> None:
     def open_opencode() -> None:
         try:
-            from mtplx.opencode import launch_opencode_app
+            from mtplx.opencode import open_opencode
 
-            result = launch_opencode_app()
+            result = open_opencode(model_id)
             if result.get("ok"):
-                _startup_line("OpenCode Desktop opened.")
+                _startup_line(f"Opened {result.get('opened')}.")
+                if result.get("note"):
+                    _startup_line(f"  ({result['note']})")
             else:
                 _startup_line(
                     f"warning: could not open OpenCode automatically: {result.get('error')}"
@@ -2744,9 +2767,9 @@ def _open_hermes_later(command: str, *, delay_s: float = 1.0) -> None:
         try:
             from mtplx.pi import launch_pi_in_terminal
 
-            result = launch_pi_in_terminal(command)
+            result = launch_pi_in_terminal(command, client="hermes")
             if result.get("ok"):
-                _startup_line("Hermes Agent opened in Terminal.")
+                _opened_line("Hermes Agent", result)
             else:
                 _startup_line(
                     f"warning: could not open Hermes automatically: {result.get('error')}"
@@ -2762,17 +2785,21 @@ def _open_hermes_later(command: str, *, delay_s: float = 1.0) -> None:
 
 
 def _agent_client_desktop_app(args: Any) -> dict[str, Any] | None:
-    """The Codex app ``mtplx start codex`` opens as MTPLX's own copy, or None
-    for the Codex CLI in Terminal (``--cli``, Claude Code, no supported app)."""
+    """The app ``mtplx start codex|claude-code`` opens as MTPLX's own copy
+    (Codex by default; Claude Code when ``claude_code_opens_in`` picks it),
+    or None for the client's CLI in a terminal (``--cli``, a terminal chosen
+    in the client's setting, no app MTPLX can open)."""
 
-    if str(getattr(args, "launch_agent_client", "") or "") != "codex":
-        return None
-    if bool(getattr(args, "agent_client_cli", False)):
-        return None
-    from mtplx import agent_clients
+    from mtplx import agent_clients, client_opening
 
-    app = agent_clients.find_codex_desktop_app()
-    return app if app and app.get("supported") else None
+    client = str(getattr(args, "launch_agent_client", "") or "")
+    if client not in agent_clients.AGENT_CLIENTS:
+        return None
+    return agent_clients.desktop_app_for(
+        client,
+        cli=bool(getattr(args, "agent_client_cli", False)),
+        choice=client_opening.saved_choice(client),
+    )
 
 
 def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
@@ -2782,8 +2809,9 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
     mirrors, built here because only the running server knows the window it
     serves. Nothing in the user's own client configuration is edited. Codex
     opens as MTPLX's own copy of the Codex app when a supported one is
-    installed (the CLI in Terminal with ``--cli``), and that copy is closed
-    when this server exits, as the app's Stop does.
+    installed (the CLI with ``--cli`` or a terminal chosen in its setting),
+    and that copy is closed when this server exits, as the app's Stop does.
+    The CLI opens in the terminal chosen for the client, Terminal by default.
     """
 
     args = state.args
@@ -2791,39 +2819,47 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
     if not client:
         return
     desktop_app = _agent_client_desktop_app(args)
+    app_name = "Claude" if client == "claude-code" else "Codex"
 
     def open_desktop(app: dict[str, Any]) -> bool:
         import atexit
 
         from mtplx import agent_clients
 
-        result = agent_clients.open_codex_desktop(
+        name = agent_clients.DISPLAY_NAMES[client]
+        result = agent_clients.open_desktop_copy(
+            client,
+            app,
             base_url=_startup_server_url(args),
             model_id=str(args.model_id),
             context_window=int(served_execution_window(state).get("tokens") or 0) or None,
             api_key=getattr(args, "api_key", None),
-            app=app,
         )
         if not result.get("ok"):
             _startup_line(
-                f"warning: could not open the Codex app: {result.get('error')}; "
-                "opening the Codex CLI in Terminal instead."
+                f"warning: could not open the {app_name} app: {result.get('error')}; "
+                f"opening the {name} CLI in {_client_opens_in(client, terminal=True)} instead."
             )
             return False
         pid = result.get("pid")
         if pid:
             atexit.register(agent_clients.end_codex_desktop_instance, int(pid), app)
             _startup_line(
-                f"Codex opened as MTPLX's own copy of the Codex app (pid {pid}); "
+                f"{name} opened as MTPLX's own copy of the {app_name} app (pid {pid}); "
                 "it closes when this server stops."
             )
-        else:
+        elif client == "codex":
             _startup_line(
                 "Codex opened as MTPLX's own copy of the Codex app; its process did "
                 "not appear in time, so quit it yourself when you stop this server."
             )
+        else:
+            _startup_line(
+                "Claude Code opened as MTPLX's own copy of the Claude app (experimental); "
+                "quit it yourself when you stop this server."
+            )
         _startup_line(
-            f"  Its own history and settings live in {agent_clients.codex_desktop_root()} "
+            f"  Its own history and settings live in {agent_clients.desktop_copy_root(client)} "
             "(`mtplx clients` shows its size and how to remove it)."
         )
         return True
@@ -2836,7 +2872,7 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
                 if open_desktop(desktop_app):
                     return
             except Exception as exc:  # the server keeps serving; fall back
-                _startup_line(f"warning: could not open the Codex app: {exc}")
+                _startup_line(f"warning: could not open the {app_name} app: {exc}")
         plan = agent_clients.build_plan(
             client,
             base_url=_startup_server_url(args),
@@ -2851,7 +2887,7 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
         except Exception as exc:  # the server keeps serving; say what to run
             result = {"ok": False, "error": str(exc)}
         if result.get("ok"):
-            _startup_line(f"{name} opened in Terminal.")
+            _opened_line(name, result)
         else:
             _startup_line(
                 f"warning: could not open {name} automatically: {result.get('error')}"
@@ -47004,31 +47040,41 @@ def main(argv: list[str] | None = None) -> None:
     if args.launch_pi:
         command = str(args.pi_launch_command or "").strip()
         if command:
-            _startup_line("Opening Pi in Terminal...")
+            _startup_line(f"Opening Pi in {_client_opens_in('pi', terminal=True)}...")
             _open_pi_later(command, model_id=str(args.model_id))
         else:
             _startup_line(
                 "warning: --launch-pi was set but no Pi command was provided."
             )
     if args.launch_opencode:
-        _startup_line("Opening OpenCode Desktop...")
-        _open_opencode_later()
+        from mtplx import client_opening
+
+        opening = client_opening.resolve("opencode", client_opening.saved_choice("opencode"))
+        _startup_line(
+            "Opening OpenCode Desktop..."
+            if opening.surface == client_opening.OWN_APP
+            else f"Opening OpenCode in {opening.terminal_name}..."
+        )
+        _open_opencode_later(model_id=str(args.model_id))
     if args.launch_hermes:
         command = str(args.hermes_launch_command or "").strip()
         if command:
-            _startup_line("Opening Hermes Agent in Terminal...")
+            _startup_line(
+                f"Opening Hermes Agent in {_client_opens_in('hermes', terminal=True)}..."
+            )
             _open_hermes_later(command)
         else:
             _startup_line(
                 "warning: --launch-hermes was set but no Hermes command was provided."
             )
     if getattr(args, "launch_agent_client", None):
+        client = str(args.launch_agent_client)
+        name = "Claude Code" if client == "claude-code" else "Codex"
         if _agent_client_desktop_app(args) is not None:
-            _startup_line("Opening Codex as MTPLX's own copy of the Codex app...")
+            app_name = "Claude" if client == "claude-code" else "Codex"
+            _startup_line(f"Opening {name} as MTPLX's own copy of the {app_name} app...")
         else:
-            _startup_line("Opening " + (
-                "Claude Code" if args.launch_agent_client == "claude-code" else "Codex"
-            ) + " in Terminal...")
+            _startup_line(f"Opening {name} in {_client_opens_in(client, terminal=True)}...")
         _open_agent_client_later(state)
     # Main-thread insurance for the mlx 0.32.1 TLS-destructor teardown
     # crash (#303): the owner thread parks (model_scheduler), and the main

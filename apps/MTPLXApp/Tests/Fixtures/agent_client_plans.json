@@ -1,4 +1,119 @@
 {
+ "claude_desktop_bundle_id": "com.anthropic.claudefordesktop",
+ "claude_desktop_rows": [
+  {
+   "inputs": {
+    "api_key": null,
+    "base_url": "http://127.0.0.1:8000"
+   },
+   "plan": {
+    "argv": [
+     "/usr/bin/open",
+     "-n",
+     "/Applications/Claude.app",
+     "--args",
+     "--user-data-dir=<user-data>"
+    ],
+    "client": "claude-code",
+    "env": {},
+    "files": {
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
+    },
+    "folders": [
+     "<user-data>",
+     "<user-data>-3p"
+    ],
+    "surface": "desktop",
+    "unset_env": [],
+    "verified": false
+   }
+  },
+  {
+   "inputs": {
+    "api_key": "sk-local-test",
+    "base_url": "http://127.0.0.1:8123"
+   },
+   "plan": {
+    "argv": [
+     "/usr/bin/open",
+     "-n",
+     "/Applications/Claude.app",
+     "--args",
+     "--user-data-dir=<user-data>"
+    ],
+    "client": "claude-code",
+    "env": {},
+    "files": {
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-local-test\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8123\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
+    },
+    "folders": [
+     "<user-data>",
+     "<user-data>-3p"
+    ],
+    "surface": "desktop",
+    "unset_env": [],
+    "verified": false
+   }
+  },
+  {
+   "inputs": {
+    "api_key": null,
+    "base_url": "http://127.0.0.1:8000"
+   },
+   "plan": {
+    "argv": [
+     "/usr/bin/open",
+     "-n",
+     "/Applications/Claude.app",
+     "--args",
+     "--user-data-dir=<user-data>"
+    ],
+    "client": "claude-code",
+    "env": {},
+    "files": {
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
+    },
+    "folders": [
+     "<user-data>",
+     "<user-data>-3p"
+    ],
+    "surface": "desktop",
+    "unset_env": [],
+    "verified": false
+   }
+  },
+  {
+   "inputs": {
+    "api_key": "sk-\"quoted\"",
+    "base_url": "http://127.0.0.1:8000/"
+   },
+   "plan": {
+    "argv": [
+     "/usr/bin/open",
+     "-n",
+     "/Applications/Claude.app",
+     "--args",
+     "--user-data-dir=<user-data>"
+    ],
+    "client": "claude-code",
+    "env": {},
+    "files": {
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-\\\"quoted\\\"\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
+    },
+    "folders": [
+     "<user-data>",
+     "<user-data>-3p"
+    ],
+    "surface": "desktop",
+    "unset_env": [],
+    "verified": false
+   }
+  }
+ ],
  "codex_desktop_bundle_id": "com.openai.codex",
  "codex_desktop_min_version": [
   26,

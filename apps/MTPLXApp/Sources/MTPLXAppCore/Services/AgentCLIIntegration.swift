@@ -437,9 +437,12 @@ public struct AgentCLIIntegration: Sendable {
             return result(.unavailable, stale)
         }
 
+        // The terminal the user picked for this client (Settings, or
+        // `claude_code_opens_in` / `codex_opens_in`).
+        let opening = ClientOpenings.currentTerminal(client.target)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", "Terminal", commandURL.path]
+        process.arguments = ["-a", opening.openApplication, commandURL.path]
         let stderr = Pipe()
         process.standardError = stderr
         // Called from the main actor: a wedged LaunchServices `open` costs one
@@ -494,7 +497,7 @@ public struct AgentCLIIntegration: Sendable {
             _ = cancelTerminalHandoff(lease)
             return result(.unavailable, stale)
         }
-        return result(.launched, "opened \(client.displayName) in Terminal", lease: lease)
+        return result(.launched, "opened \(client.displayName) in \(opening.terminalName)", lease: lease)
         #else
         return result(.unavailable, "opening \(client.displayName) needs macOS Terminal")
         #endif
