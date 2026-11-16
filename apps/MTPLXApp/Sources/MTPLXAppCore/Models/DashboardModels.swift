@@ -1496,6 +1496,10 @@ public struct DashboardSnapshot: Codable, Equatable, Sendable {
     /// during multi-session prefill showed the shedding banner while the
     /// ring was empty).
     public var memoryGuardEvents: [MemoryGuardEvent]?
+    /// True on a stream snapshot that left out the request rows because they
+    /// did not change since the stream last sent them (`latest` is null and
+    /// `recent` empty then): the rows already held still stand.
+    public var rowsUnchanged: Bool?
 
     enum CodingKeys: String, CodingKey {
         case ts
@@ -1524,6 +1528,17 @@ public struct DashboardSnapshot: Codable, Equatable, Sendable {
         case allocatorFraction = "allocator_fraction"
         case memoryPlan = "memory_plan"
         case memoryGuardEvents = "memory_guard_events"
+        case rowsUnchanged = "rows_unchanged"
+    }
+
+    /// This snapshot with the request rows of `held` when the stream left
+    /// them out as unchanged; otherwise this snapshot as it came.
+    public func keepingRows(of held: DashboardSnapshot?) -> DashboardSnapshot {
+        guard rowsUnchanged == true, let held else { return self }
+        var merged = self
+        merged.latest = held.latest
+        merged.recent = held.recent
+        return merged
     }
 }
 
