@@ -105,6 +105,25 @@ def _names(specs) -> list[str]:
     return [spec["function"]["name"] for spec in specs or ()]
 
 
+class QwenToolsTokenizer(CaptureTokenizer):
+    """Lists tools as the Qwen templates do: one JSON object per line inside
+    <tools> ... </tools>, ahead of the conversation (the encoding a loaded
+    tool's definition is written in)."""
+
+    def apply_chat_template(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
+        tools = kwargs.get("tools") or []
+        text = "<tools>" + "".join(
+            "\n" + json.dumps(tool, ensure_ascii=False) for tool in tools
+        ) + "\n</tools>\n"
+        text += "\n".join(
+            f"{message['role']}:{message.get('content') or ''}" for message in messages
+        )
+        if kwargs.get("add_generation_prompt"):
+            text += "\nassistant:"
+        return self.encode(text) if kwargs.get("tokenize", True) else text
+
+
 def test_a_deferred_tool_is_declared_but_not_rendered():
     chat = _anthropic_to_chat_request(_request([ASK], [BASH, TOOL_SEARCH, STATUS]))
 
@@ -206,7 +225,7 @@ def test_every_tool_deferred_is_refused_as_the_anthropic_api_refuses_it():
 def test_loading_a_tool_leaves_the_tool_section_and_prefix_unchanged(monkeypatch):
     monkeypatch.setenv("MTPLX_CHAT_ENCODE_CACHE", "off")
     state = _fake_state()
-    state.runtime.tokenizer = JSONToolPrefixTokenizer()
+    state.runtime.tokenizer = QwenToolsTokenizer()
     state.args.stats_footer = False
     prompts: list[str] = []
 
@@ -234,7 +253,7 @@ def test_loading_a_tool_leaves_the_tool_section_and_prefix_unchanged(monkeypatch
         )
         assert response.status_code == 200, response.text
 
-    tool_section = [prompt.split("\n", 1)[0] for prompt in prompts]
+    tool_section = [prompt.split("</tools>", 1)[0] for prompt in prompts]
     assert tool_section[0] == tool_section[1]
     assert STATUS["name"] not in tool_section[1]
     # The definition rides the tool result, after everything the first turn read.
@@ -280,7 +299,7 @@ def test_the_model_can_call_a_tool_it_loaded(monkeypatch):
 
 def test_count_tokens_counts_the_prompt_the_model_reads():
     state = _fake_state()
-    state.runtime.tokenizer = CaptureTokenizer()
+    state.runtime.tokenizer = QwenToolsTokenizer()
     client = TestClient(create_app(state))
 
     response = client.post(
@@ -299,3 +318,81 @@ def test_count_tokens_counts_the_prompt_the_model_reads():
         '"name": "mcp__history__status"' in str(message.get("content") or "")
         for message in messages
     )
+
+
+
+def test_the_tool_encoding_probe_reads_how_the_template_lists_tools():
+    probe = openai._TOOL_ENCODING_PROBE
+    qwen = "<tools>\n" + json.dumps(probe) + "\n</tools>\nuser:Hi."
+    as_array = json.dumps([probe]) + "\nuser:Hi."
+    gemma_like = (
+        "<start_of_turn>system\ndeclaration:mtplx_tool_encoding_probe"
+        "{description:<escape>Probe.<escape>}<end_of_turn>"
+    )
+    assert openai._template_lists_tools_as_json_lines(qwen)
+    assert not openai._template_lists_tools_as_json_lines(as_array)
+    assert not openai._template_lists_tools_as_json_lines(gemma_like)
+    assert not openai._template_lists_tools_as_json_lines("<tools>\nnot json\n</tools>")
+
+
+def test_the_served_template_is_probed_once_per_tokenizer():
+    state = _fake_state()
+    state.runtime.tokenizer = QwenToolsTokenizer()
+    assert openai._served_template_lists_tools_as_json_lines(state) is True
+    assert openai._served_template_lists_tools_as_json_lines(state) is True
+    assert len(state.runtime.tokenizer.calls) == 1
+    # A reloaded model is probed again.
+    state.runtime.tokenizer = JSONToolPrefixTokenizer()
+    assert openai._served_template_lists_tools_as_json_lines(state) is False
+
+
+def test_without_that_encoding_every_tool_is_declared_up_front():
+    chat = _anthropic_to_chat_request(
+        _request([ASK, SEARCH_CALL, SEARCH_RESULT], [BASH, TOOL_SEARCH, STATUS]),
+        defer_tools=False,
+    )
+
+    assert chat.deferred_tool_names == frozenset()
+    assert chat.loaded_tool_names == ()
+    assert chat.defer_loading_declined_names == frozenset({STATUS["name"]})
+    policy = resolve_request_policy(_fake_state(), chat, headers={}, metadata={})
+    assert _names(policy.prompt_tool_specs) == ["Bash", "ToolSearch", STATUS["name"]]
+    assert policy.observability["request_deferred_tool_count"] == 0
+    assert policy.observability["request_defer_loading_declined_count"] == 1
+    # The reference names the tool and writes no definition in another
+    # template's encoding.
+    texts = [str(message.content) for message in chat.messages]
+    assert any("Loaded: mcp__history__status" in text for text in texts)
+    assert not any("<tools>" in text for text in texts)
+
+
+def test_a_server_whose_template_lists_tools_otherwise_keeps_them_up_front(monkeypatch):
+    monkeypatch.setenv("MTPLX_CHAT_ENCODE_CACHE", "off")
+    state = _fake_state()
+    # Tools as one JSON array, not one object per line inside <tools>.
+    state.runtime.tokenizer = JSONToolPrefixTokenizer()
+    state.args.stats_footer = False
+    prompts: list[str] = []
+
+    def fake_run_generation(_state, prompt_ids, **_kwargs):
+        prompts.append("".join(map(chr, prompt_ids)))
+        return _fake_generation("Checked.")
+
+    monkeypatch.setattr(openai, "_run_generation", fake_run_generation)
+    client = TestClient(create_app(state))
+    response = client.post(
+        "/v1/messages",
+        headers={"x-mtplx-cache-mode": "bypass"},
+        json={
+            "model": "mtplx-test-model",
+            "max_tokens": 16,
+            "messages": [ASK, SEARCH_CALL, SEARCH_RESULT],
+            "tools": [BASH, TOOL_SEARCH, STATUS],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert STATUS["name"] in prompts[-1].split("\n", 1)[0]
+    assert "<tools>" not in prompts[-1]
+    assert "Loaded: mcp__history__status" in prompts[-1]
+    assert client.get("/health").json()["anthropic_tool_search"] is False

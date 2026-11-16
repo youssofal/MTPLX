@@ -50,6 +50,12 @@ public final class ThemeStore: ObservableObject {
 
     @AppStorage("mtplx.app.soundEnabled") public var soundEnabled: Bool = false
     @AppStorage("mtplx.app.reduceMotion") public var reduceMotionPreference: Bool = false
+    /// MTPLX's status and live decode speed in the menu bar (#692), with the
+    /// quick controls one click away. Off for a new user: each new reading
+    /// redraws the menu bar, which measurably cost the window server CPU
+    /// during a decode (the commit that set this has the rows), and the item
+    /// goes on by default once it costs nothing during a decode.
+    @AppStorage("mtplx.app.menuBarItem") public var showMenuBarItem: Bool = false
 
     /// Appearance preference. Defaults to `dark` so a first launch renders
     /// exactly the Jet Chrome identity it always has.

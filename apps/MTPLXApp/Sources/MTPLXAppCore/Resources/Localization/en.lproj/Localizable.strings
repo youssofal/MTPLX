@@ -1836,3 +1836,17 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Answers can differ slightly from Quality. Applies when MTPLX restarts.";
 "Set by Speed and quality (Model) while it is away from Quality." = "Set by Speed and quality (Model) while it is away from Quality.";
+"Speed in the menu bar" = "Speed in the menu bar";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls.";
+"Stop (loading…)" = "Stop (loading…)";
+"Hugging Face checkpoint" = "Hugging Face checkpoint";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar.";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "Install or update MTPLX to use Forge. The rest of the app still works without it.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "Forge is not available in the installed MTPLX. Install or update MTPLX to use it.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "Forge is not available in the installed MTPLX. Install or update MTPLX to publish.";
+"A build is in progress. Go back to it." = "A build is in progress. Go back to it.";
+"Start a new build" = "Start a new build";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare.";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on.";
+"Performance Lock is on: 1 Hz polling, animations paused." = "Performance Lock is on: 1 Hz polling, animations paused.";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position.";

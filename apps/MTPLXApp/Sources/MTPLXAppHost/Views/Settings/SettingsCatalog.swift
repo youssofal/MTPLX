@@ -129,7 +129,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
 /// One setting (or one read-only line) on the Settings page.
 enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     // General
-    case appearance, language, speedRecordSound
+    case appearance, language, speedRecordSound, menuBarItem
     case launchOnOpen, autoRestart
     case about
     // Model
@@ -139,7 +139,11 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case downloadMirror
     // Performance
     case schedulingMode, concurrencyCap
-    case decodeBatchMax, admissionWindow, mtpCohorts
+    // No row for the experimental MTP cohorts flag: it changes nothing on any
+    // model in this version (the server only parses and reports it). The
+    // saved value and `--experimental-mtp-cohorts` stay; the row returns
+    // with the version that makes it do something.
+    case decodeBatchMax, admissionWindow
     // Memory
     case memoryLimit, allowSwap
     case kvQuantization
@@ -161,7 +165,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
 
     var group: SettingsGroupID {
         switch self {
-        case .appearance, .language, .speedRecordSound: return .appearance
+        case .appearance, .language, .speedRecordSound, .menuBarItem: return .appearance
         case .launchOnOpen, .autoRestart: return .startup
         case .about: return .info
         case .model, .profile, .generationMode, .loadMTP, .contextWindow: return .modelIdentity
@@ -169,7 +173,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .modelFolders: return .modelFolders
         case .downloadMirror: return .downloads
         case .schedulingMode, .concurrencyCap: return .requests
-        case .decodeBatchMax, .admissionWindow, .mtpCohorts: return .batching
+        case .decodeBatchMax, .admissionWindow: return .batching
         case .memoryLimit, .allowSwap: return .memoryLimits
         case .kvQuantization: return .kvQuantization
         case .ramPolicy, .ramBlockPrefix, .ramMaxEntries, .ramTotalCap, .ramPerSessionCap: return .ramCache
@@ -194,6 +198,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .appearance: return tr("Appearance")
         case .language: return tr("Language")
         case .speedRecordSound: return tr("Sound on new speed record")
+        case .menuBarItem: return tr("Speed in the menu bar")
         case .launchOnOpen: return tr("Start MTPLX when the app opens")
         case .autoRestart: return tr("Restart this session's MTPLX after a crash")
         case .about: return tr("About MTPLX")
@@ -210,7 +215,6 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .concurrencyCap: return tr("Requests at once")
         case .decodeBatchMax: return tr("Answers per step")
         case .admissionWindow: return tr("Wait to group requests")
-        case .mtpCohorts: return tr("Faster parallel requests (experimental)")
         case .memoryLimit: return tr("Memory limit")
         case .allowSwap: return tr("Allow swap")
         case .kvQuantization: return tr("KV quantization")
@@ -254,13 +258,14 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .appearance: return tr("Jet black, warm cream, or follow macOS.")
         case .language: return tr("The language MTPLX uses across the app. Changes apply immediately.")
         case .speedRecordSound: return tr("Plays a soft chime when your Mac hits a new top speed.")
+        case .menuBarItem: return tr("Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls.")
         case .launchOnOpen: return tr("Otherwise you start MTPLX from the toolbar manually.")
         case .autoRestart: return tr("Applies to daemons launched after enabling this setting. Retries up to three times with backoff; Stop cancels pending retries.")
         case .about: return tr("Version, build and licenses.")
         case .model: return tr("Path or Hugging Face id of the model MTPLX serves. The model menu in the top bar sets it for you.")
         case .profile: return tr("Auto picks the recommended profile for the selected model — Turbo for the 27B and Flash-Next models.")
-        case .generationMode: return tr("MTP drafts several tokens per step. Baseline decodes one token at a time.")
-        case .loadMTP: return tr("Disable to fall back to baseline (no speculation).")
+        case .generationMode: return tr("MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare.")
+        case .loadMTP: return tr("Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on.")
         case .contextWindow: return tr("Empty serves the largest window this Mac fits.")
         case .precision: return tr("Quality is the model's full output. Balanced trades a little accuracy for memory. Applies when MTPLX restarts.")
         case .precisionParts: return nil
@@ -270,7 +275,6 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .concurrencyCap: return tr("How many requests run together; the rest wait their turn. Used when MTPLX runs requests side by side: the modes “Handle multiple at once” and “Long agent tasks”, and Auto for a custom client. Flash-Next answers one request at a time whatever this says.")
         case .decodeBatchMax: return tr("How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next.")
         case .admissionWindow: return tr("How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next.")
-        case .mtpCohorts: return tr("A switch for a feature still in testing. In this version it changes nothing on any model; leave it off.")
         case .memoryLimit: return tr("Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom.")
         case .allowSwap: return tr("Serve contexts larger than what fits in memory. macOS pages to SSD, so speed drops sharply, but long sessions stop being refused.")
         case .kvQuantization: return nil
@@ -314,6 +318,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .appearance: return ["dark", "light", "theme"]
         case .language: return ["locale"]
         case .speedRecordSound: return ["chime", "audio"]
+        case .menuBarItem: return ["menu bar", "status", "tok/s", "tray", "menubar"]
         case .launchOnOpen: return ["auto", "launch", "open"]
         case .autoRestart: return ["crash", "recover"]
         case .about: return ["version"]
@@ -330,7 +335,6 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .concurrencyCap: return ["parallel", "concurrency", "requests", "cap", "max active"]
         case .decodeBatchMax: return ["batch", "decode", "batch max"]
         case .admissionWindow: return ["batch", "wait", "ms", "admission", "window"]
-        case .mtpCohorts: return ["mtp", "batch", "experimental", "cohorts"]
         case .memoryLimit: return ["ram", "gb", "limit"]
         case .allowSwap: return ["swap", "ssd", "pager"]
         case .kvQuantization: return ["kv", "q8", "q4", "int8"]

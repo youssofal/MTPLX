@@ -228,8 +228,8 @@ public struct HuggingFaceProbe: Sendable {
     /// `config.json` we already fetched. Detection priority:
     ///
     /// 1. `quantization_config.quant_method == "compressed-tensors"`
-    ///    or weight format hints → compressed-tensors AWQ (vLLM/SGLang
-    ///    target; cyankiwi pattern). Needs the AWQ → MLX-affine path.
+    ///    or weight format hints → compressed-tensors AWQ (a 4-bit layout
+    ///    made for GPU servers). Needs the AWQ → MLX-affine path.
     /// 2. `mlx_lm_extra_tensors.mtp_file` present → already an MLX
     ///    artifact with packed MTP sidecar. Verify-only.
     /// 3. `quantization` block with MLX-style fields → mlxAffine.
@@ -264,7 +264,7 @@ public struct HuggingFaceProbe: Sendable {
     private static func forgeableMessage(format: ForgeSourceFormat, hasSidecar: Bool) -> String {
         switch format {
         case .compressedTensorsAwq:
-            return tr("AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar.")
+            return tr("AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar.")
         case .mlxAffineWithMtp:
             return tr("MLX-affine artifact with packed MTP sidecar. Forge will requantize the body and re-pack.")
         case .mlxAffine:

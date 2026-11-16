@@ -1231,7 +1231,7 @@ struct InferenceParamsOverlay: View, Equatable {
             Picker(tr("KV quantization"), selection: Binding(
                 get: { kvQuantization },
                 set: { mode in
-                    guard kvQuantSupported else { return }
+                    guard kvQuantSupported, !kvSetByPrecisionDial else { return }
                     if mode != kvQuantization {
                         Haptics.tick(.levelChange)
                     }
@@ -1246,7 +1246,17 @@ struct InferenceParamsOverlay: View, Equatable {
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlHoverLift(motionEnabled: motionEnabled)
-            .disabled(!kvQuantSupported)
+            .disabled(!kvQuantSupported || kvSetByPrecisionDial)
+            if kvQuantSupported, kvSetByPrecisionDial {
+                // As on the Settings page: away from Quality the speed and
+                // quality dial sets the attention history's width (the
+                // server lets it win over `--kv-quant`), so a width applied
+                // here would only restart the engine for nothing.
+                Text(tr("Set by Speed and quality (Model) while it is away from Quality."))
+                    .font(.caption2)
+                    .foregroundStyle(Brand.typeTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if !kvQuantSupported {
                 Text(kvQuantPolicy?.disabledReason ?? tr("KV quantization is not supported for this model."))
                     .font(.caption2)
@@ -1641,6 +1651,12 @@ struct InferenceParamsOverlay: View, Equatable {
         Task {
             try? await backend.updateLiveSettings(live)
         }
+    }
+
+    /// The saved dial position is away from Quality, so it sets the KV
+    /// width the server runs (Settings > Model > Speed and quality).
+    private var kvSetByPrecisionDial: Bool {
+        MTPLXPrecision.normalized(snapshot.configuration.precision) != .quality
     }
 
     private var currentKVQuantization: String {

@@ -57,11 +57,12 @@ public struct DetectedHardware: Equatable, Sendable {
     public var unifiedMemoryBytes: Int64
     public var gpuCoreCount: Int?
     public var cpuCoreCount: Int?
-    /// The backends the Metal engine (V3) serves on this Mac
+    /// The checkpoint architectures the Metal engine (V3) serves on this Mac:
+    /// the `model_type` of a pack's config.json that its sites key on
     /// (`native_engine.serves` of `mtplx hardware inspect`, from the checks
     /// the engine makes before it serves); empty when it serves none or the
     /// CLI was not reached.
-    public var nativeEngineBackends: [String]
+    public var nativeEngineArchitectures: [String]
 
     public init(
         chipName: String,
@@ -70,7 +71,7 @@ public struct DetectedHardware: Equatable, Sendable {
         unifiedMemoryBytes: Int64,
         gpuCoreCount: Int? = nil,
         cpuCoreCount: Int? = nil,
-        nativeEngineBackends: [String] = []
+        nativeEngineArchitectures: [String] = []
     ) {
         self.chipName = chipName
         self.appleSiliconGeneration = appleSiliconGeneration
@@ -78,12 +79,16 @@ public struct DetectedHardware: Equatable, Sendable {
         self.unifiedMemoryBytes = unifiedMemoryBytes
         self.gpuCoreCount = gpuCoreCount
         self.cpuCoreCount = cpuCoreCount
-        self.nativeEngineBackends = nativeEngineBackends
+        self.nativeEngineArchitectures = nativeEngineArchitectures
     }
 
     /// Whether the Metal engine serves `option` on this Mac: the V3 badge.
+    /// Compared by the checkpoint's architecture, the key the engine's sites
+    /// use: a family name (`qwen3_6`) or a backend id (`qwen3_next`) is
+    /// shared by dense and mixture-of-experts packs alike.
     public func nativeEngineServes(_ option: MTPLXModelOption) -> Bool {
-        nativeEngineBackends.contains(option.modelFamily)
+        guard let architecture = option.checkpointArchitecture else { return false }
+        return nativeEngineArchitectures.contains(architecture)
     }
 
     /// Bucket the chip into the tier the onboarding model picker uses.

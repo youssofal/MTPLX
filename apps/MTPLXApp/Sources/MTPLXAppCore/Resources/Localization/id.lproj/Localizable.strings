@@ -1836,3 +1836,17 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Riwayat atensi dalam 8 bit: sekitar separuh memori per token konteks, sehingga konteks yang lebih panjang muat. Jawaban bisa sedikit berbeda dari Kualitas. Berlaku saat MTPLX dimulai ulang.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Jawaban bisa sedikit berbeda dari Kualitas. Berlaku saat MTPLX dimulai ulang.";
 "Set by Speed and quality (Model) while it is away from Quality." = "Diatur oleh Kecepatan dan kualitas (Model) selama tidak di Kualitas.";
+"Speed in the menu bar" = "Kecepatan di bar menu";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "Menunjukkan apakah MTPLX berjalan dan, saat menjawab, seberapa cepat. Klik untuk kontrol cepat.";
+"Stop (loading…)" = "Hentikan (memuat…)";
+"Hugging Face checkpoint" = "Checkpoint Hugging Face";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Sumber AWQ terdeteksi (format compressed-tensors). Forge akan mengonversi badan model ke MLX-affine dan mengekstrak sidecar MTP.";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "Instal atau perbarui MTPLX untuk memakai Forge. Bagian lain aplikasi tetap berfungsi tanpanya.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "Forge tidak tersedia di MTPLX yang terpasang. Instal atau perbarui MTPLX untuk memakainya.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "Forge tidak tersedia di MTPLX yang terpasang. Instal atau perbarui MTPLX untuk menerbitkan.";
+"A build is in progress. Go back to it." = "Ada build yang sedang berjalan. Kembali ke sana.";
+"Start a new build" = "Mulai build baru";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP menulis beberapa token per langkah, dari situlah kecepatan MTPLX. Baseline menulis satu token setiap kali: kualitas sama, lebih lambat. Gunakan untuk membandingkan.";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Jika mati, draft head tidak dimuat, jadi model berjalan sebagai Baseline apa pun mode generasinya: lebih lambat. Biarkan menyala.";
+"Performance Lock is on: 1 Hz polling, animations paused." = "Kunci Performa aktif: polling 1 Hz, animasi dijeda.";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Setelah perubahan, setiap percakapan yang Anda lanjutkan membaca ulang seluruh prompt-nya sekali: prompt tersimpan dipisahkan per posisi.";

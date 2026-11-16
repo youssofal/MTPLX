@@ -26,7 +26,7 @@ struct ForgeTab: View {
                 EmptyStateView(
                     symbol: "hammer.fill",
                     title: tr("Forge backend not available"),
-                    message: tr("Install or update MTPLX 1.x to use the model-creation surface. The rest of the app still works while Forge is offline.")
+                    message: tr("Install or update MTPLX to use Forge. The rest of the app still works without it.")
                 )
             } else {
                 VStack(spacing: 0) {

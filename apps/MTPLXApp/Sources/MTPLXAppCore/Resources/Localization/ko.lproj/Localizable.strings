@@ -1836,3 +1836,17 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "어텐션 기록을 8비트로 저장합니다. 컨텍스트 토큰당 메모리가 약 절반이 되어 더 긴 컨텍스트가 들어갑니다. 답변이 품질과 약간 다를 수 있습니다. MTPLX를 다시 시작하면 적용됩니다.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "답변이 품질과 약간 다를 수 있습니다. MTPLX를 다시 시작하면 적용됩니다.";
 "Set by Speed and quality (Model) while it is away from Quality." = "속도와 품질(모델)이 품질이 아닐 때는 그 설정을 따릅니다.";
+"Speed in the menu bar" = "메뉴 막대에 속도 표시";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "MTPLX가 실행 중인지, 답하는 동안 얼마나 빠른지 보여 줍니다. 클릭하면 빠른 제어가 열립니다.";
+"Stop (loading…)" = "중지 (불러오는 중…)";
+"Hugging Face checkpoint" = "Hugging Face 체크포인트";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ 소스를 감지했습니다(compressed-tensors 형식). Forge가 본체를 MLX-affine으로 변환하고 MTP 사이드카를 추출합니다.";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "Forge를 사용하려면 MTPLX를 설치하거나 업데이트하세요. 앱의 나머지 기능은 그대로 작동합니다.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "설치된 MTPLX에는 Forge가 없습니다. 사용하려면 MTPLX를 설치하거나 업데이트하세요.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "설치된 MTPLX에는 Forge가 없습니다. 게시하려면 MTPLX를 설치하거나 업데이트하세요.";
+"A build is in progress. Go back to it." = "빌드가 진행 중입니다. 그 빌드로 돌아갑니다.";
+"Start a new build" = "새 빌드 시작";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP는 한 단계에 여러 토큰을 씁니다. MTPLX의 속도가 여기서 나옵니다. Baseline은 한 번에 한 토큰씩 씁니다. 품질은 같고 더 느립니다. 비교할 때 사용하세요.";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "끄면 드래프트 헤드를 불러오지 않아 생성 모드와 상관없이 Baseline으로 실행됩니다. 더 느립니다. 켜 두세요.";
+"Performance Lock is on: 1 Hz polling, animations paused." = "성능 잠금이 켜져 있습니다: 1Hz 폴링, 애니메이션 일시 중지.";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "변경한 뒤에는 이어 가는 대화마다 전체 프롬프트를 한 번 다시 읽습니다. 저장된 프롬프트는 단계별로 따로 보관됩니다.";

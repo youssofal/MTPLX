@@ -94,7 +94,7 @@ final class ReadoutsTests: XCTestCase {
         let summary = try XCTUnwrap(PrefillSpeedSummary(lifetime: lifetime))
         XCTAssertEqual(summary.averageTokS, 56_843 / 30.611, accuracy: 0.001)
         XCTAssertEqual(summary.turns, 2)
-        XCTAssertEqual(summary.caption, "peak 2200")
+        XCTAssertEqual(summary.caption, "peak \(Format.integer(2200))")
         // A server before V3 sends no totals: the tile falls back to recent rows.
         let old = try JSONDecoder().decode(LifetimeSnapshot.self, from: Data("""
         {"started_at_s": 1, "uptime_s": 1, "prompt_tokens_total": 0, "completion_tokens_total": 0,

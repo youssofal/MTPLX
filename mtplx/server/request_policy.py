@@ -909,6 +909,11 @@ def resolve_request_policy(
             "request_loaded_tool_count": len(
                 getattr(request, "loaded_tool_names", ())
             ),
+            # Asked to load on demand, declared up front instead: the served
+            # template does not list tools the way a loaded one is written.
+            "request_defer_loading_declined_count": len(
+                getattr(request, "defer_loading_declined_names", ())
+            ),
         }
     )
     chat_template_report = getattr(state, "chat_template_report", {}) or {}

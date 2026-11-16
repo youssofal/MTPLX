@@ -63,12 +63,24 @@ def test_a_response_tail_landing_in_its_row_counts_as_a_change():
     assert state.metrics_revision == 6
 
 
-def test_every_append_to_the_rows_counts_as_a_change():
-    # The three places a finished request's row joins the ring, read from the
-    # source so a fourth one cannot be added without the note.
-    source = Path(server.__file__).read_text(encoding="utf-8")
-    appends = source.count("state.last_metrics.append(")
-    noted = source.count(
-        "state.last_metrics = state.last_metrics[-100:]\n        _note_metrics_rows_changed(state)"
-    )
-    assert appends == 3 and noted == 3
+def test_a_row_joining_the_ring_is_appended_trimmed_and_noted():
+    # _append_metrics_row is how every finished request's row joins the
+    # ring (the record sink and both completion paths call it).
+    rows = [{"request_id": str(index)} for index in range(100)]
+    state = SimpleNamespace(last_metrics=rows, metrics_revision=7)
+
+    server._append_metrics_row(state, {"request_id": "new"})
+
+    assert len(state.last_metrics) == 100
+    assert state.last_metrics[-1] == {"request_id": "new"}
+    assert state.last_metrics[0] == {"request_id": "1"}
+    assert state.metrics_revision == 8
+
+
+def test_a_row_joining_a_short_ring_keeps_every_row():
+    state = SimpleNamespace(last_metrics=[{"request_id": "a"}])
+
+    server._append_metrics_row(state, {"request_id": "b"})
+
+    assert [row["request_id"] for row in state.last_metrics] == ["a", "b"]
+    assert state.metrics_revision == 1

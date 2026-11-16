@@ -323,6 +323,7 @@ struct SettingsTab: View {
                 languageControl
             }
             SettingsToggleRow(item: .speedRecordSound, isOn: $themeStore.soundEnabled)
+            SettingsToggleRow(item: .menuBarItem, isOn: $themeStore.showMenuBarItem)
         }
 
         SettingsGroup(group: .startup) {
@@ -592,7 +593,6 @@ struct SettingsTab: View {
                     width: 64
                 )
             }
-            SettingsToggleRow(item: .mtpCohorts, isOn: $drafts.draft.experimentalMTPCohorts)
         }
     }
 

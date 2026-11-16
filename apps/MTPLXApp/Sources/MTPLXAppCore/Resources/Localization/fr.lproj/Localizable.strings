@@ -1836,3 +1836,17 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Historique d'attention sur 8 bits : environ moitié moins de mémoire par jeton de contexte, donc un contexte plus long tient. Les réponses peuvent différer légèrement de Qualité. S'applique au redémarrage de MTPLX.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Les réponses peuvent différer légèrement de Qualité. S'applique au redémarrage de MTPLX.";
 "Set by Speed and quality (Model) while it is away from Quality." = "Réglé par Vitesse et qualité (Modèle) tant que ce réglage n'est pas sur Qualité.";
+"Speed in the menu bar" = "Vitesse dans la barre des menus";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "Indique si MTPLX tourne et, pendant qu'il répond, à quelle vitesse. Cliquez pour les commandes rapides.";
+"Stop (loading…)" = "Arrêter (chargement…)";
+"Hugging Face checkpoint" = "Checkpoint Hugging Face";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Source AWQ détectée (format compressed-tensors). Forge convertira le corps en MLX-affine et extraira le sidecar MTP.";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "Installez ou mettez à jour MTPLX pour utiliser Forge. Le reste de l'app fonctionne sans.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "Forge n'est pas disponible dans le MTPLX installé. Installez ou mettez à jour MTPLX pour l'utiliser.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "Forge n'est pas disponible dans le MTPLX installé. Installez ou mettez à jour MTPLX pour publier.";
+"A build is in progress. Go back to it." = "Une compilation est en cours. Y revenir.";
+"Start a new build" = "Lancer une nouvelle compilation";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP écrit plusieurs tokens par étape : c'est de là que vient la vitesse de MTPLX. Baseline écrit un token à la fois : même qualité, plus lent. À utiliser pour comparer.";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Désactivé, la tête de brouillon n'est pas chargée : le modèle tourne en Baseline quel que soit le mode de génération, plus lentement. Laissez-le activé.";
+"Performance Lock is on: 1 Hz polling, animations paused." = "Le verrou de performance est activé : interrogation à 1 Hz, animations en pause.";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Après un changement, chaque conversation que vous poursuivez relit une fois tout son prompt : les prompts enregistrés sont gardés par position.";

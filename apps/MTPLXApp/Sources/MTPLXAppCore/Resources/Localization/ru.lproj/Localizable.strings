@@ -1836,3 +1836,17 @@
 "Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "История внимания в 8 битах: примерно вдвое меньше памяти на токен контекста, поэтому помещается более длинный контекст. Ответы могут немного отличаться от режима «Качество». Применяется после перезапуска MTPLX.";
 "Answers can differ slightly from Quality. Applies when MTPLX restarts." = "Ответы могут немного отличаться от режима «Качество». Применяется после перезапуска MTPLX.";
 "Set by Speed and quality (Model) while it is away from Quality." = "Задаётся настройкой «Скорость и качество» (Модель), пока она не в режиме «Качество».";
+"Speed in the menu bar" = "Скорость в строке меню";
+"Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "Показывает, работает ли MTPLX и с какой скоростью он отвечает. Нажмите, чтобы открыть быстрые настройки.";
+"Stop (loading…)" = "Остановить (загрузка…)";
+"Hugging Face checkpoint" = "Чекпойнт Hugging Face";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Обнаружен источник AWQ (формат compressed-tensors). Forge преобразует основную часть модели в MLX-affine и извлечёт MTP-сайдкар.";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "Установите или обновите MTPLX, чтобы пользоваться Forge. Остальное приложение работает и без него.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "В установленной версии MTPLX нет Forge. Установите или обновите MTPLX, чтобы им пользоваться.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "В установленной версии MTPLX нет Forge. Установите или обновите MTPLX, чтобы публиковать.";
+"A build is in progress. Go back to it." = "Идёт сборка. Вернуться к ней.";
+"Start a new build" = "Начать новую сборку";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP пишет несколько токенов за шаг, отсюда скорость MTPLX. Baseline пишет по одному токену: то же качество, но медленнее. Используйте для сравнения.";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Если выключить, черновая голова не загружается, и модель работает как Baseline, что бы ни стояло в режиме генерации: медленнее. Оставьте включённым.";
+"Performance Lock is on: 1 Hz polling, animations paused." = "Блокировка производительности включена: опрос раз в секунду, анимации приостановлены.";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "После изменения каждый продолжаемый разговор один раз заново читает весь свой промпт: сохранённые промпты хранятся отдельно для каждого положения.";

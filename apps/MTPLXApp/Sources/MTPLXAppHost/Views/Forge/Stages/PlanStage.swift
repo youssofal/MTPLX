@@ -10,8 +10,8 @@ import MTPLXAppCore
 //
 // Hard rule baked in: setting `mtpPolicy = .requantize` triggers a
 // loud warning chip + a checkbox the user has to tick before the
-// footer "Start build" pill unlocks. Evidence: mlx-lm PR #990 review
-// shows quantising MTP weights collapses MoE acceptance to 5-11%.
+// footer "Start build" pill unlocks: quantising the MTP weights lowers
+// draft acceptance sharply on MoE models, which costs most of MTP's speed.
 // The orchestrator's `state.canAdvance` already enforces the gate;
 // the warning chip is the user-visible half.
 
@@ -479,7 +479,7 @@ struct PlanStage: View {
         case .mlxAffine: return tr("MLX-affine")
         case .mlxAffineWithMtp: return tr("MLX-affine + MTP")
         case .compressedTensorsAwq: return tr("compressed-tensors AWQ")
-        case .hfVllm: return tr("HF / vLLM")
+        case .hfVllm: return tr("Hugging Face checkpoint")
         case .unknown: return tr("Unknown")
         }
     }

@@ -4,9 +4,9 @@ import MTPLXAppCore
 // MARK: - CalibrateStage
 //
 // Live progress while `mtplx forge build` is in its MTP head
-// packaging phase. Substages mirror what build_flat4_cyankiwi
-// _mtp_requant.py does internally — the reference pipeline the
-// backend agent is generalising:
+// packaging phase. Substages mirror what the reference MTP requant
+// script does internally — the pipeline the backend agent is
+// generalising:
 //
 //   • Extract MTP weights  — pull mtp.fc + mtp transformer layer
 //   • Requantise MTP body  — applies bit / group-size choice
