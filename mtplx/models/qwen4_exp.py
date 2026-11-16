@@ -2762,11 +2762,13 @@ def _qsa_prefill_flash_floor(rows: int) -> int:
 
 
 def _qsa_prefill_compile_row_set() -> tuple[int, ...]:
-    """The canonical width plus the family's wide prefill chunk, when armed.
+    """The canonical width plus the family's wide prefill rungs, when armed.
 
-    MTPLX_QWEN4_PREFILL_WIDE_CHUNK is granted per request against live memory
-    and falls back to the 2,048 plan, so both widths are full chunks of real
-    prompts and both earn a captured graph.  Two traces, never one per tail.
+    MTPLX_QWEN4_PREFILL_WIDE_CHUNK is granted per request against memory, a
+    rung at a time (``generation._wide_prefill_rungs``: 4,096, then 3,072
+    where MTPLX_QWEN4_PREFILL_MID_RUNG offers it), and falls back to the
+    2,048 plan, so every rung offered is a full chunk of real prompts and
+    earns a captured graph.  One trace per rung, never one per tail.
     """
 
     rows = {_qsa_prefill_compile_rows()}
@@ -2775,7 +2777,9 @@ def _qsa_prefill_compile_row_set() -> tuple[int, ...]:
     except ValueError:
         wide = 0
     if wide > 2048:
-        rows.add(wide)
+        from mtplx.generation import _wide_prefill_rungs
+
+        rows.update(_wide_prefill_rungs(wide))
     return tuple(sorted(rows))
 
 

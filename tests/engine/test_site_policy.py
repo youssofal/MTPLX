@@ -892,6 +892,61 @@ def test_a_new_capacity_of_a_live_step_still_leaves_an_answers_first_tokens_alon
     assert lane.kinds[-1] == "record"
 
 
+def test_how_long_an_answers_start_is_depends_on_whether_the_step_has_run_long(monkeypatch):
+    """The caller's ``quiet`` comes from the site. A step never seen live keeps
+    a short answer from paying for it (96 tokens); once a geometry of its
+    family has served live, the next capacity is recorded as soon as the
+    request's first rounds are out. A conversation of short tool turns
+    otherwise never got a program for the capacity it was in."""
+
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", raising=False)
+    lane = _Lane(_site(FakeEngine(_fn)))
+    site = lane.site
+    quiet = site_module._FAMILY_QUIET_TOKENS
+    assert 0 < quiet < site_module.QUIET_TOKENS
+    for tokens, early in ((0, True), (quiet, True), (95, True), (96, False)):
+        assert site.quiet_start(tokens, "step") is early
+        assert site.quiet_start(tokens) is early
+    for step in range(6):
+        lane.call(("step", 512), _inputs(step), family="step")
+    assert lane.kinds[-1] == "native"
+    for tokens, early in ((0, True), (quiet - 1, True), (quiet, False), (95, False)):
+        assert site.quiet_start(tokens, "step") is early
+    # Another family, and a call that names none, keep the long wait.
+    assert site.quiet_start(quiet, "copy") and site.quiet_start(quiet)
+    # The setting is one number for both, as the tests and a rollback use it.
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "96")
+    assert site.quiet_start(95, "step") and not site.quiet_start(96, "step")
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+    assert not site.quiet_start(0, "step") and not site.quiet_start(0, "copy")
+
+
+def test_a_short_turn_at_a_new_capacity_of_a_live_step_gets_its_program(monkeypatch):
+    """A 64-token answer, about twenty rounds, in a capacity the session just
+    grew into: the round that grew the bank and the answer's first tokens are
+    MLX's, then the program is recorded, sealed, checked and serves the rest."""
+
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", raising=False)
+    lane = _Lane(_site(FakeEngine(_fn)))
+    site = lane.site
+    for step in range(6):
+        lane.call(("step", 512), _inputs(step), family="step")
+    written = 0
+    for step in range(6, 26):
+        quiet = site.quiet_start(written, "step")
+        lane.call(("step", 1024), _inputs(step), quiet=quiet, family="step")
+        written += 3  # tokens a round commits
+    assert lane.kinds[6:] == ["mlx"] * 3 + ["record", "record", "fallback", "verify"] + ["native"] * 13
+    # The same turn in a family that never was live stays on MLX throughout.
+    written = 0
+    before = len(lane.kinds)
+    for step in range(20):
+        quiet = site.quiet_start(written, "copy")
+        lane.call(("copy", 1024), _inputs(step, width=6), quiet=quiet, family="copy")
+        written += 3
+    assert lane.kinds[before:] == ["mlx"] * 20
+
+
 def test_the_plan_leaves_an_answers_first_tokens_alone_unless_a_program_is_live():
     engine = FakeEngine(_fn)
     lane = _Lane(_site(engine))

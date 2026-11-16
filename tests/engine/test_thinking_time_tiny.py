@@ -4,8 +4,9 @@ in the request-log row, written before ``[DONE]``).
 
 Needs the tiny long pack (TINY_FLASH_NEXT_PACKS, as test_e2e_server_tiny.py): 150
 reasoning tokens, the think close, 60 answer tokens. One fresh server process, the
-tree's own ``mtplx serve`` argv: a thinking turn at the server's effort and a turn
-with thinking off. This pack never calls a tool; the tool-call-only turn is in
+tree's own ``mtplx serve`` argv: a thinking turn at the server's effort, a turn
+with thinking off, and two turns whose client caps the thinking (one on each
+endpoint). This pack never calls a tool; the tool-call-only turn is in
 tests/test_stream_thinking_time.py.
 """
 
@@ -47,6 +48,30 @@ def test_a_thinking_turn_records_its_reasoning_and_its_first_answer(turns):
     assert turn["streamed_reasoning_chars"] > 0 and turn["streamed_answer_chars"] > 0
     # Times are rounded to 0.1 ms in the row.
     assert row["ttft_s"] - 1e-3 <= row["reasoning_s"] < row["first_visible_s"]
+
+
+@pytest.mark.parametrize("endpoint", ["capped", "capped_messages"])
+def test_a_clients_cap_ends_the_thinking_at_the_cap(turns, endpoint):
+    """``thinking_budget`` on /v1/chat/completions and ``thinking.budget_tokens``
+    on /v1/messages: the pack would think for 150 tokens, the request allows 48."""
+    from thinking_time_scenarios import CAP
+
+    turn = turns[endpoint]
+    row = turn["row"]
+    assert turn["row_found_at_done"]
+    assert row["request_thinking_budget"] == CAP
+    assert row["request_thinking_budget_field"] == "thinking_budget"
+    guard = row["thinking_guard"]
+    assert guard["budget_tokens"] == CAP and guard["engaged"] == "budget"
+    # The cap, then the few tokens that close the thought.
+    assert CAP <= guard["think_tokens"] < 150
+    if endpoint == "capped":
+        # What the reader was sent agrees. (A /v1/messages row does not carry
+        # the reader's thinking count or its first visible time.)
+        assert CAP <= row["reasoning_tokens"] < 150
+    # A request that names no cap is left to think (the first turn of this file).
+    free = turns["thinking"]["row"]
+    assert free["request_thinking_budget"] == "absent" and not free["thinking_guard"]
 
 
 def test_a_turn_without_thinking_is_visible_at_its_first_token(turns):
