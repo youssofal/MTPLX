@@ -18726,6 +18726,10 @@ def _metrics_envelope(
         # Recurrent checkpoints the prompt left for later turns, and for an
         # image prompt how close to its first image the newest one sits.
         "session_checkpoints": stats.get("session_checkpoints") or {},
+        # The read split into its forwards: rows, wall and n-gram wait of
+        # each, so a slow read says whether it was the GPU, the width of the
+        # read or rows that were not in memory yet.
+        "prefill_forwards": stats.get("prefill_forwards") or {},
         "prompt_state_total_time_s": float(
             stats.get("prompt_state_total_time_s") or 0.0
         ),
@@ -26703,6 +26707,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "pre_first_token_setup_s",
     "session_restore_served",
     "session_checkpoints",
+    "prefill_forwards",
     "prompt_state_total_time_s",
     "prompt_state_unattributed_time_s",
     "first_primary_sample_time_s",

@@ -1653,6 +1653,30 @@ def _record_prefill_chunk(**fields: float) -> None:
         _PREFILL_CHUNK_RECORDS.append(fields)
 
 
+def _prefill_forwards() -> dict[str, list]:
+    """The forwards of the read that just ran, for the request log; empty
+    when nothing was read.
+
+    Per forward: its rows, its wall, and the part of that wall it waited for
+    its n-gram rows (host time: the GPU has nothing to do meanwhile). A read's
+    rate is these three: a forward costs about the same to start whatever its
+    width, so a turn that adds 700 tokens reads at half the rate of one that
+    adds 7,000 at the same context, and a wait for rows not yet in memory is
+    time no kernel can win back.
+    """
+
+    records = _PREFILL_CHUNK_RECORDS
+    if not records:
+        return {}
+    return {
+        "rows": [int(record["end"] - record["start"]) for record in records],
+        "wall_s": [round(float(record["wall_s"]), 4) for record in records],
+        "ngram_wait_s": [
+            round(float(record.get("ple_gather_s") or 0.0), 4) for record in records
+        ],
+    }
+
+
 def _prefill_chunk_trace_enabled() -> bool:
     """``MTPLX_PREFILL_CHUNK_TRACE=1``: a measuring instrument, off by default."""
 
@@ -3747,6 +3771,9 @@ class GenerationStats:
     # Recurrent checkpoints the prompt left for later turns, and an image
     # prompt's pre-image coverage (PromptState.checkpoint_coverage).
     session_checkpoints: dict[str, object] = field(default_factory=dict)
+    # The forwards that read the prompt's new tokens: rows, wall and n-gram
+    # wait of each (PromptState.prefill_forwards).
+    prefill_forwards: dict[str, object] = field(default_factory=dict)
     prompt_state_total_time_s: float = 0.0
     prompt_state_unattributed_time_s: float = 0.0
     first_primary_sample_time_s: float = 0.0
@@ -4241,6 +4268,8 @@ class PromptState:
     # for an image prompt how close to its first image the newest one sits
     # ({} when no session bank took part).
     checkpoint_coverage: dict = field(default_factory=dict)
+    # The forwards that read this prompt's new tokens (_prefill_forwards).
+    prefill_forwards: dict = field(default_factory=dict)
 
 
 class PostcommitAbort(RuntimeError):
@@ -6801,6 +6830,9 @@ def restore_or_prefill_prompt_state(
     here — the only cost is the bank's snapshot copy, taken only when the
     new-prefill suffix is large enough to have been a real miss.
     """
+    # The state's report names this call's read alone: a prompt served whole
+    # from the cache reads nothing and must not show the read before it.
+    _PREFILL_CHUNK_RECORDS.clear()
     bank_key_ids: list[int] | None = None
     vision_restore_spans: list[tuple[int, int]] | None = None
     if vision_splice is not None and session_bank is not None:
@@ -7027,6 +7059,7 @@ def restore_or_prefill_prompt_state(
         # What a prompt anchor of this cache holds, for the next admission's
         # bill (one_copy.note_anchor); a read of shapes, once per process.
         one_copy_note_anchor(rt, state.trunk_cache)
+        state.prefill_forwards = _prefill_forwards()
         if session_bank is not None:
             state.checkpoint_coverage = checkpoint_coverage(
                 state.gdn_boundaries,
@@ -10205,6 +10238,7 @@ def generate_ar(
         session_checkpoints=dict(
             getattr(prompt_state, "checkpoint_coverage", None) or {}
         ),
+        prefill_forwards=dict(getattr(prompt_state, "prefill_forwards", None) or {}),
         verify_time_s=target_decode_time,
         verify_forward_time_s=target_forward_graph_time,
         verify_eval_time_s=target_eval_time,
@@ -17397,6 +17431,7 @@ def generate_mtpk(
         session_checkpoints=dict(
             getattr(prompt_state, "checkpoint_coverage", None) or {}
         ),
+        prefill_forwards=dict(getattr(prompt_state, "prefill_forwards", None) or {}),
         prompt_state_total_time_s=float(prompt_state_total_time_s),
         prompt_state_unattributed_time_s=float(
             max(
