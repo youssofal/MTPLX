@@ -227,13 +227,19 @@ def decode_rounds(
     max_new_tokens: int,
     stop_ids: frozenset[int],
     rng: np.random.Generator,
+    context_positions: int | None = None,
 ) -> RoundLog:
-    """Decode from the session's current state with ``drafter`` proposing every block."""
+    """Decode from the session's current state with ``drafter`` proposing every block.
+
+    The drafter starts from the prompt's last positions, as many as its window
+    holds, or ``context_positions`` when fewer are given: what a drafter gets
+    when only a short tail of the conversation's hidden states is at hand.
+    """
 
     spec = drafter.spec
     log = RoundLog(drafts_per_block=spec.drafts_per_block)
     held = mx.concatenate([prompt_taps[layer] for layer in spec.tap_layers], axis=-1)
-    window = min(spec.context_window or int(held.shape[0]), int(held.shape[0]))
+    window = min(spec.context_window or int(held.shape[0]), int(held.shape[0]), context_positions or int(held.shape[0]))
     ring = drafter.new_ring()
     drafter.observe(ring, held[-window:], session.length - window)
     anchor = first_token
@@ -271,6 +277,7 @@ def measure(
     max_new_tokens: int,
     seed: int,
     stop_ids: frozenset[int],
+    context_positions: int | None = None,
 ) -> dict[str, Any]:
     """Tokens per round for each drafter on ``prompt_ids``, all from one read of the prompt."""
 
@@ -310,10 +317,12 @@ def measure(
             max_new_tokens=max_new_tokens,
             stop_ids=stop_ids,
             rng=rng,
+            context_positions=context_positions,
         )
         results.append({"head": drafter.spec.head.value, "block_size": drafter.spec.block_size, **log.summary()})
     return {
         "prompt_tokens": len(prompt_ids),
+        "context_positions": context_positions,
         "prefill_s": round(prefill_s, 3),
         "sampler": {"temperature": sampler.temperature, "top_p": sampler.top_p, "top_k": sampler.top_k},
         "drafters": results,

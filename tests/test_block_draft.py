@@ -335,6 +335,35 @@ def test_measure_reports_every_width_for_each_drafter(tmp_path):
         assert widths["2"] <= widths["3"] <= widths["4"]
 
 
+def test_a_drafter_can_start_from_a_short_tail_of_the_prompt(tmp_path):
+    model, make_cache = _tiny_target(tmp_path)
+    prompt = [3, 9, 4, 22, 17, 8, 30, 31, 2, 64]
+    drafter = random_drafter("pairwise")
+    session = TargetSession(model, make_cache)
+    last, taps = session.prefill(prompt, drafter.spec.tap_layers, tail=8)
+    observed = []
+    original = drafter.observe
+
+    def spy(ring, rows, position):
+        observed.append((int(rows.shape[0]), position))
+        original(ring, rows, position)
+
+    drafter.observe = spy
+    decode_rounds(
+        session,
+        drafter,
+        TargetHead(model),
+        prompt_taps=taps,
+        first_token=int(mx.argmax(last).item()),
+        sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0),
+        max_new_tokens=4,
+        stop_ids=frozenset(),
+        rng=np.random.default_rng(0),
+        context_positions=2,
+    )
+    assert observed[0] == (2, len(prompt) - 2)  # only the prompt's last two positions
+
+
 def test_verify_widths_are_timed_on_the_eager_and_the_compiled_route(tmp_path):
     from mtplx.attention_split import configure_split_full_attention
     from mtplx.mtp_patch import MTPContract

@@ -4,7 +4,8 @@ Registered only when ``MTPLX_BLOCK_DRAFTER_PROBE_DIR`` names a folder of
 drafter checkpoints (a request names drafters by their folder inside it):
 
 - ``block-drafter``: a block drafter's tokens per round on a prompt, with
-  exact acceptance at full block width.
+  exact acceptance at full block width (``context_positions`` starts each
+  drafter from only that many of the prompt's last positions).
 - ``verify-widths``: what one verify forward costs at each width, at a
   prompt's context.
 
@@ -78,6 +79,7 @@ def register_block_drafter_probe(app: FastAPI, state: Any) -> None:
             max_new_tokens=int(body.get("max_new_tokens", 512)),
             seed=int(body.get("seed", 17)),
             stop_ids=stop_ids,
+            context_positions=int(body["context_positions"]) if body.get("context_positions") else None,
         )
 
     def verify_widths(body: dict[str, Any]) -> dict[str, Any]:
