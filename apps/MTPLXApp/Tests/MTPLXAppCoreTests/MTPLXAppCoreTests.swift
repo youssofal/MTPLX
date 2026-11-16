@@ -1887,6 +1887,41 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(longer.arguments.containsInOrder(["--stream-stall-deadline-s", "900"]))
     }
 
+    /// The speed and quality dial reaches the daemon as `--precision` only
+    /// away from Quality, the daemon's own default; a saved value the app
+    /// does not know reads as Quality.
+    func testCommandBuilderPassesPrecisionOnlyAwayFromQuality() throws {
+        let fake = try makeExecutable(named: "mtplx")
+        let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
+        let quality = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(executablePath: fake.path, model: "/models/qwen"),
+            target: nil,
+            launchID: "precision-default"
+        )
+        XCTAssertFalse(quality.arguments.contains("--precision"))
+        let balanced = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(
+                executablePath: fake.path,
+                model: "/models/qwen",
+                precision: "balanced"
+            ),
+            target: nil,
+            launchID: "precision-balanced"
+        )
+        XCTAssertTrue(balanced.arguments.containsInOrder(["--precision", "balanced"]))
+
+        let decoder = JSONDecoder()
+        let missing = try decoder.decode(MTPLXAppConfiguration.self, from: Data(#"{"model":"/models/qwen"}"#.utf8))
+        XCTAssertEqual(missing.precision, "quality")
+        let unknown = try decoder.decode(MTPLXAppConfiguration.self, from: Data(#"{"precision":"fast"}"#.utf8))
+        XCTAssertEqual(unknown.precision, "quality")
+        let saved = try decoder.decode(
+            MTPLXAppConfiguration.self,
+            from: JSONEncoder().encode(MTPLXAppConfiguration(precision: "Speed"))
+        )
+        XCTAssertEqual(saved.precision, "speed")
+    }
+
     func testStreamStallDeadlineDecodesWithDefaultAndClampsNegative() throws {
         let decoder = JSONDecoder()
         let legacy = try decoder.decode(
@@ -7146,6 +7181,33 @@ final class MTPLXAppCoreTests: XCTestCase {
         }
     }
 
+    /// A stream snapshot that leaves the request rows out as unchanged keeps
+    /// the rows the app holds; a full one replaces them.
+    func testSnapshotWithUnchangedRowsKeepsTheRowsHeld() throws {
+        let decoder = JSONDecoder()
+        let full = try decoder.decode(DashboardSnapshot.self, from: Data(Self.snapshotJSON.utf8))
+        XCTAssertNil(full.rowsUnchanged)
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(Self.snapshotJSON.utf8)) as? [String: Any]
+        )
+        object["latest"] = NSNull()
+        object["recent"] = [Any]()
+        object["rows_unchanged"] = true
+        let lean = try decoder.decode(
+            DashboardSnapshot.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        XCTAssertEqual(lean.rowsUnchanged, true)
+        XCTAssertNil(lean.latest)
+
+        let kept = lean.keepingRows(of: full)
+        XCTAssertEqual(kept.latest, full.latest)
+        XCTAssertEqual(kept.recent, full.recent)
+        XCTAssertEqual(kept.ts, lean.ts)
+        XCTAssertEqual(full.keepingRows(of: lean), full)
+        XCTAssertEqual(lean.keepingRows(of: nil), lean)
+    }
+
     func testSSEDecoderHandlesFlatPrefillEvents() throws {
         let client = MetricsStreamClient(
             apiClient: MTPLXAPIClient(baseURL: URL(string: "http://127.0.0.1:8000")!)
@@ -7180,7 +7242,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let client = MTPLXAPIClient(baseURL: URL(string: "http://127.0.0.1:8000")!)
         XCTAssertEqual(
             client.metricsStreamURL(snapshotIntervalMs: 500).absoluteString,
-            "http://127.0.0.1:8000/v1/mtplx/metrics/stream?snapshot_interval_ms=500"
+            "http://127.0.0.1:8000/v1/mtplx/metrics/stream?snapshot_interval_ms=500&rows=changed"
         )
     }
 
@@ -7197,7 +7259,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(request.httpMethod, "GET")
         XCTAssertEqual(
             request.url?.absoluteString,
-            "http://127.0.0.1:8000/v1/mtplx/metrics/stream?snapshot_interval_ms=500"
+            "http://127.0.0.1:8000/v1/mtplx/metrics/stream?snapshot_interval_ms=500&rows=changed"
         )
         XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "text/event-stream")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Cache-Control"), "no-cache")

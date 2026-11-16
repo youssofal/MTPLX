@@ -124,6 +124,7 @@ from mtplx.token_prefix import common_prefix_len
 from mtplx.server.stream_recovery import (
     _ATTEMPT_PROMPT_IDS_KEY,
     _metric_for_request,
+    _note_metrics_rows_changed,
     _run_stream_recovery_chain,
     _update_recovery_metrics,
 )
@@ -4405,6 +4406,10 @@ class ServerState:
             self.session_bank_cold_tier, self.model_scheduler
         )
         self.last_metrics: list[dict[str, Any]] = []
+        # Bumped whenever a row of last_metrics is added or updated in place
+        # (_note_metrics_rows_changed): a metrics stream opened with
+        # rows=changed sends the rows only when they changed.
+        self.metrics_revision = 0
         # Per-request flight recorder (second-by-second telemetry + live
         # in-flight endpoint). Inert when resolved off; hot paths only touch
         # plain counters and a queue.
@@ -17584,6 +17589,7 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
     if not bool(safe.get("warmup")):
         state.last_metrics.append(safe)
         state.last_metrics = state.last_metrics[-100:]
+        _note_metrics_rows_changed(state)
     # Flight recorder terminal event: every completion path (normal, cancel,
     # disconnect) funnels through this sink, so the flight "end" is written
     # even for requests whose client-side accounting is lost (turn-13 class).
@@ -19322,18 +19328,6 @@ def _dashboard_record_completion(
             completion_tokens=completion_tokens,
             cached_tokens=cached_tokens,
         )
-        # The session's prompt-read speed, weighted by tokens, and whether
-        # each read ran on a throttled chip (the app's Avg Prefill tile).
-        dashboard.lifetime.record_prefill_read(
-            tokens=int(envelope.get("new_prefill_tokens") or 0),
-            tok_s=envelope.get("prefill_tok_s"),
-            throttled=_thermal_pressure.is_throttling(
-                _thermal_pressure.prefill_level(
-                    envelope.get("request_received_monotonic_s"),
-                    envelope.get("ttft_s"),
-                )
-            ),
-        )
         is_new_max = False
         if isinstance(decode_tok_s, (int, float)) and decode_tok_s > 0:
             is_new_max = dashboard.rolling.append(float(decode_tok_s), session_id)
@@ -19372,6 +19366,19 @@ def _dashboard_record_completion(
                     "raw_decode_tok_s": raw_decode_tok_s,
                 }
             )
+        # Last, so nothing in it can cost the gauges above their reading: the
+        # session's prompt-read speed weighted by tokens, and whether each
+        # read ran on a throttled chip (the app's Avg Prefill tile).
+        dashboard.lifetime.record_prefill_read(
+            tokens=int(envelope.get("new_prefill_tokens") or 0),
+            tok_s=envelope.get("prefill_tok_s"),
+            throttled=_thermal_pressure.is_throttling(
+                _thermal_pressure.prefill_level(
+                    envelope.get("request_received_monotonic_s"),
+                    envelope.get("ttft_s"),
+                )
+            ),
+        )
     except Exception as exc:
         # Never let a metrics bug break a user response.
         _safe_stdout_print(f"[dashboard] record_completion suppressed error: {exc!r}")
@@ -19726,6 +19733,10 @@ DASHBOARD_SNAPSHOT_INTERVAL_DEFAULT_MS = 200
 DASHBOARD_SNAPSHOT_INTERVAL_MIN_MS = 100
 DASHBOARD_SNAPSHOT_INTERVAL_MAX_MS = 5000
 DASHBOARD_SNAPSHOT_INTERVAL_IDLE_MIN_MS = 1000
+# A stream opened with rows=changed still sends the request rows this often
+# when no change was noted, so a row updated by a path that does not note it
+# is shown late, never wrong for long.
+DASHBOARD_ROWS_REFRESH_S = 5.0
 
 
 def _dashboard_snapshot_interval_s(snapshot_interval_ms: int | None) -> float:
@@ -19740,6 +19751,31 @@ def _dashboard_snapshot_interval_s(snapshot_interval_ms: int | None) -> float:
         min(DASHBOARD_SNAPSHOT_INTERVAL_MAX_MS, value),
     )
     return value / 1000.0
+
+
+class _DashboardRowsGate:
+    """One metrics stream's choice of whether its next snapshot carries the
+    request rows: always for a stream that did not ask for rows=changed;
+    otherwise when the rows changed (state.metrics_revision) since this
+    stream last sent them, and at least every DASHBOARD_ROWS_REFRESH_S."""
+
+    def __init__(self, only_when_changed: bool) -> None:
+        self.only_when_changed = only_when_changed
+        self._sent_revision: int | None = None
+        self._sent_at_s = 0.0
+
+    def rows_due(self, revision: Any, now_s: float) -> bool:
+        known = revision if isinstance(revision, int) else None
+        if (
+            self.only_when_changed
+            and known is not None
+            and known == self._sent_revision
+            and now_s - self._sent_at_s < DASHBOARD_ROWS_REFRESH_S
+        ):
+            return False
+        self._sent_revision = known
+        self._sent_at_s = now_s
+        return True
 
 
 def _dashboard_snapshot_interval_for_activity_s(
@@ -20902,8 +20938,17 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
     }
 
 
-def _mtplx_dashboard_snapshot(state: "ServerState") -> dict[str, Any]:
-    """Aggregate the dashboard snapshot served by SSE + the polling endpoint."""
+def _mtplx_dashboard_snapshot(
+    state: "ServerState", *, rows: bool = True
+) -> dict[str, Any]:
+    """Aggregate the dashboard snapshot served by SSE + the polling endpoint.
+
+    rows=False leaves out the request rows (`latest` null, `recent` empty)
+    and says so with `rows_unchanged`: a stream that already sent them sends
+    them again only when they change. They are most of a snapshot's bytes
+    (about 640 of 800 KB with 32 rows), built and encoded in the serving
+    process and decoded by the app, twice a second while a model decodes.
+    """
 
     dashboard = state.dashboard
     bank_dict: dict[str, Any]
@@ -20920,7 +20965,7 @@ def _mtplx_dashboard_snapshot(state: "ServerState") -> dict[str, Any]:
         }
         bank_dict = {}
     retrieval = getattr(state, "retrieval", None)
-    return {
+    snapshot = {
         "ts": time.time(),
         "model_id": state.model_id,
         # Always present, so a client can tell "no retrieval configured" apart
@@ -20932,8 +20977,8 @@ def _mtplx_dashboard_snapshot(state: "ServerState") -> dict[str, Any]:
         "context_window": state.context_window,
         "active_requests": state.dashboard.in_flight.count(),
         "in_flight": dashboard.in_flight.snapshot(),
-        "latest": state.last_metrics[-1] if state.last_metrics else None,
-        "recent": state.last_metrics[-32:],
+        "latest": state.last_metrics[-1] if rows and state.last_metrics else None,
+        "recent": state.last_metrics[-32:] if rows else [],
         "prefill_rates": dashboard.prefill_history.rates(),
         "rolling": dashboard.rolling.snapshot(),
         "lifetime": dashboard.lifetime.snapshot(),
@@ -20972,6 +21017,9 @@ def _mtplx_dashboard_snapshot(state: "ServerState") -> dict[str, Any]:
         "machine": _machine_info(),
         "uptime_s": dashboard.lifetime.snapshot()["uptime_s"],
     }
+    if not rows:
+        snapshot["rows_unchanged"] = True
+    return snapshot
 
 
 def _memory_pressure_level() -> int:
@@ -30070,6 +30118,7 @@ def _release_stream_row(
         return
     row, path = held
     row.update(fields)
+    _note_metrics_rows_changed(state)
     _append_request_log_line(row, path)
 
 
@@ -30194,6 +30243,7 @@ def _merge_response_tail_into_metrics(
         if isinstance(row, dict) and row.get("request_id") == response_id:
             for key, value in fields.items():
                 row[key] = _json_safe(value)
+            _note_metrics_rows_changed(state)
             return
 
 
@@ -31172,6 +31222,7 @@ def _finalize_batched_ar_generation(
     if not bool(envelope.get("warmup")):
         state.last_metrics.append(dict(envelope))
         state.last_metrics = state.last_metrics[-100:]
+        _note_metrics_rows_changed(state)
         # Warming generations are not user requests (adapting community PR
         # #300 by @Blakeolson21): stamping the traffic clock from a warm rung
         # made the ladder defer against its own output and made /health
@@ -31376,6 +31427,7 @@ def _finalize_mtp_batch_generation(
     if not bool(envelope.get("warmup")):
         state.last_metrics.append(dict(envelope))
         state.last_metrics = state.last_metrics[-100:]
+        _note_metrics_rows_changed(state)
         # Warming generations are not user requests (adapting community PR
         # #300 by @Blakeolson21): stamping the traffic clock from a warm rung
         # made the ladder defer against its own output and made /health
@@ -39704,15 +39756,23 @@ def create_app(state: ServerState) -> FastAPI:
     @app.get("/v1/mtplx/metrics/stream")
     async def mtplx_metrics_stream(
         snapshot_interval_ms: int | None = None,
+        rows: str | None = None,
     ) -> StreamingResponse:
         bus = state.dashboard.bus
         queue = bus.subscribe()
         snapshot_interval_s = _dashboard_snapshot_interval_s(snapshot_interval_ms)
+        rows_gate = _DashboardRowsGate(str(rows or "").strip().lower() == "changed")
+
+        def snapshot_frame() -> str:
+            include_rows = rows_gate.rows_due(
+                getattr(state, "metrics_revision", None), time.perf_counter()
+            )
+            snapshot = _mtplx_dashboard_snapshot(state, rows=include_rows)
+            return f"event: snapshot\ndata: {json.dumps(_json_safe(snapshot))}\n\n"
 
         async def event_stream():
             try:
-                snapshot = _mtplx_dashboard_snapshot(state)
-                yield (f"event: snapshot\ndata: {json.dumps(_json_safe(snapshot))}\n\n")
+                yield snapshot_frame()
                 last_snapshot_s = time.perf_counter()
                 while True:
                     effective_interval_s = _dashboard_snapshot_interval_for_activity_s(
@@ -39736,11 +39796,7 @@ def create_app(state: ServerState) -> FastAPI:
                         active_requests=_dashboard_in_flight_count(state),
                     )
                     if (time.perf_counter() - last_snapshot_s) >= effective_interval_s:
-                        snapshot = _mtplx_dashboard_snapshot(state)
-                        yield (
-                            "event: snapshot\n"
-                            f"data: {json.dumps(_json_safe(snapshot))}\n\n"
-                        )
+                        yield snapshot_frame()
                         last_snapshot_s = time.perf_counter()
             except asyncio.CancelledError:
                 raise

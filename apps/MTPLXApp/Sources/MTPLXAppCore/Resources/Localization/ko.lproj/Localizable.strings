@@ -1823,3 +1823,16 @@
 "opened Pi in %@" = "Pi를 %@에서 열었습니다";
 "MTPLX's Metal engine serves this model on this Mac." = "이 Mac에서는 MTPLX의 Metal 엔진이 이 모델을 실행합니다.";
 "Served by the V3 Metal engine" = "V3 Metal 엔진으로 실행";
+"Speed and quality" = "속도와 품질";
+"What it sets" = "설정하는 항목";
+"Quality is the model's full output. Balanced trades a little accuracy for memory. Applies when MTPLX restarts." = "품질은 모델의 온전한 출력입니다. 균형은 약간의 정확도를 메모리와 맞바꿉니다. MTPLX를 다시 시작하면 적용됩니다.";
+"Quality" = "품질";
+"Balanced" = "균형";
+"Attention history" = "어텐션 기록";
+"Wide matrix operands" = "넓은 행렬 피연산자";
+"%lld-bit, exact" = "%lld비트, 원본 그대로";
+"MTPLX could not read this model's positions yet. It runs at Quality, the model's full output." = "MTPLX가 아직 이 모델의 단계를 읽지 못했습니다. 모델의 온전한 출력인 품질로 실행됩니다.";
+"This model runs at Quality only on this Mac, the model's full output: it has no smaller attention history or operands to trade yet." = "이 모델은 이 Mac에서 모델의 온전한 출력인 품질로만 실행됩니다. 아직 맞바꿀 더 작은 어텐션 기록이나 피연산자가 없습니다.";
+"Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "어텐션 기록을 8비트로 저장합니다. 컨텍스트 토큰당 메모리가 약 절반이 되어 더 긴 컨텍스트가 들어갑니다. 답변이 품질과 약간 다를 수 있습니다. MTPLX를 다시 시작하면 적용됩니다.";
+"Answers can differ slightly from Quality. Applies when MTPLX restarts." = "답변이 품질과 약간 다를 수 있습니다. MTPLX를 다시 시작하면 적용됩니다.";
+"Set by Speed and quality (Model) while it is away from Quality." = "속도와 품질(모델)이 품질이 아닐 때는 그 설정을 따릅니다.";

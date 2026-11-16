@@ -1823,3 +1823,16 @@
 "opened Pi in %@" = "فُتح Pi في %@";
 "MTPLX's Metal engine serves this model on this Mac." = "محرّك Metal من MTPLX يشغّل هذا النموذج على جهاز Mac هذا.";
 "Served by the V3 Metal engine" = "يشغّله محرّك Metal في V3";
+"Speed and quality" = "السرعة والجودة";
+"What it sets" = "ما الذي يضبطه";
+"Quality is the model's full output. Balanced trades a little accuracy for memory. Applies when MTPLX restarts." = "الجودة هي المخرجات الكاملة للنموذج. المتوازن يتنازل عن قليل من الدقة مقابل الذاكرة. يُطبَّق عند إعادة تشغيل MTPLX.";
+"Quality" = "الجودة";
+"Balanced" = "متوازن";
+"Attention history" = "سجل الانتباه";
+"Wide matrix operands" = "معاملات المصفوفات العريضة";
+"%lld-bit, exact" = "%lld بت، دقيق";
+"MTPLX could not read this model's positions yet. It runs at Quality, the model's full output." = "لم يتمكن MTPLX بعد من قراءة أوضاع هذا النموذج. يعمل بوضع الجودة، أي المخرجات الكاملة للنموذج.";
+"This model runs at Quality only on this Mac, the model's full output: it has no smaller attention history or operands to trade yet." = "يعمل هذا النموذج بوضع الجودة فقط على جهاز Mac هذا، أي المخرجات الكاملة للنموذج: ليس لديه بعد سجل انتباه أو معاملات أصغر للمقايضة.";
+"Attention history in 8 bits: about half the memory per token of context, so a longer context fits. Answers can differ slightly from Quality. Applies when MTPLX restarts." = "سجل الانتباه بدقة 8 بت: نحو نصف الذاكرة لكل رمز من السياق، فيتسع سياق أطول. قد تختلف الإجابات قليلًا عن وضع الجودة. يُطبَّق عند إعادة تشغيل MTPLX.";
+"Answers can differ slightly from Quality. Applies when MTPLX restarts." = "قد تختلف الإجابات قليلًا عن وضع الجودة. يُطبَّق عند إعادة تشغيل MTPLX.";
+"Set by Speed and quality (Model) while it is away from Quality." = "يضبطه إعداد السرعة والجودة (النموذج) ما دام بعيدًا عن وضع الجودة.";
