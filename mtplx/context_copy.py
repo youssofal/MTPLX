@@ -33,6 +33,7 @@ points are shared, so the batched (qwen4_exp) copy lane inherits the policy
 through the same two functions.
 """
 import os
+import threading
 
 
 def context_copy_enabled() -> bool:
@@ -395,3 +396,52 @@ class NgramIndex:
                 if ext == max_ext:
                     break
         return best_pos, best_ext
+
+
+# The prompt's index, carried from one request of a conversation to the next. An agent sends its
+# whole conversation every turn, so a turn's prompt usually extends the previous turn's, and the
+# index was rebuilt from scratch before every first token: about 35 ms at 150K tokens on an idle
+# CPU, more when the 150K new tuples set off a full garbage collection (his 12 Nov session: the
+# setup before the first token was 0.13 to 0.16 s on half the turns past 130K). Every gram ends at
+# a position and depends only on the tokens before it, so extending the index of a prompt this one
+# starts with gives the same index, entry for entry and in the same order, as building it again.
+# An index is held by one request at a time: taken out here, given back when its decode is done.
+_PROMPT_INDEX_KEEP = 2
+_PROMPT_INDEX_LOCK = threading.Lock()
+_PROMPT_INDEXES: list[tuple[tuple[int, int], tuple, "NgramIndex"]] = []
+
+
+def take_prompt_ngram_index(prompt_ids, ng_min: int, ng_max: int) -> tuple["NgramIndex", tuple, int]:
+    """This prompt's n-gram index, the prompt it covers, and how many positions it reused.
+
+    Extends a kept index whose prompt is a prefix of this one (it leaves the keep for the length
+    of this request); otherwise builds a new one. RAMP's fuzzy anchor (opt-in) always builds anew.
+    """
+    prompt = tuple(prompt_ids)
+    index = None
+    if not (ramp_enabled() and ramp_fuzzy_enabled()):
+        with _PROMPT_INDEX_LOCK:
+            for i in range(len(_PROMPT_INDEXES) - 1, -1, -1):
+                key, covered, kept = _PROMPT_INDEXES[i]
+                if (
+                    key == (ng_min, ng_max)
+                    and len(covered) <= len(prompt)
+                    and prompt[: len(covered)] == covered
+                ):
+                    index = kept
+                    del _PROMPT_INDEXES[i]
+                    break
+    reused = 0 if index is None else int(index.indexed)
+    if index is None:
+        index = NgramIndex(ng_min, ng_max)
+    index.sync(prompt)
+    return index, prompt, reused
+
+
+def give_back_prompt_ngram_index(index: "NgramIndex", prompt: tuple) -> None:
+    """Keep a request's index for the conversation's next turn (the newest two are kept)."""
+    if index is None or index._ramp_fuzzy is not None or int(index.indexed) != len(prompt):
+        return
+    with _PROMPT_INDEX_LOCK:
+        _PROMPT_INDEXES.append(((index.ng_min, index.ng_max), prompt, index))
+        del _PROMPT_INDEXES[:-_PROMPT_INDEX_KEEP]

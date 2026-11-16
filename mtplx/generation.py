@@ -3856,6 +3856,9 @@ class GenerationStats:
     context_copy_suspended: bool = False
     context_copy_backoff_tokens: int = 0
     context_copy_disabled_reason: str | None = None
+    # Prompt positions this turn's copy index took from the previous turn's
+    # (0: built over the whole prompt: a first turn, another conversation).
+    context_copy_index_reused_tokens: int = 0
     # MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN: rounds drafted with one eval, rounds whose
     # device prediction the host did not confirm (finished serially), and why
     # the lane stood aside when it did ("installed" when it ran).
@@ -13004,8 +13007,10 @@ def generate_mtpk(
     # ---- context-copy (prompt-lookup) drafting: always on (kill switch
     # MTPLX_CONTEXT_COPY=0); any temperature, no repetition penalties, on
     # capture-commit verify strategies ----
-    from .context_copy import (JoinedTokens as _JoinedTokens, NgramIndex,
+    from .context_copy import (JoinedTokens as _JoinedTokens,
                                block_for_ext,
+                               give_back_prompt_ngram_index,
+                               take_prompt_ngram_index,
                                context_copy_batched_enabled,
                                context_copy_block_k,
                                context_copy_enabled, context_copy_min_ext,
@@ -13090,13 +13095,18 @@ def generate_mtpk(
     # Bank-route v2: one-time (per generation) opt-in extended-window prewarm
     # trigger; see the block-round dispatch site.
     _cc_bank_prewarmed = False
+    ccopy_index_prompt: tuple = ()
+    _ccopy_index_reused = 0
     if ccopy_active:
-        ccopy_index = NgramIndex(ccopy_ng_min, ccopy_ng_max)
         # Prompt-lookup semantics: the index covers the PROMPT only. Matches into
         # the model's own generated text (self-repetition) tend to have weak
         # continuation predictiveness and can cost more to verify than they commit,
         # while grounded re-emission matches into the prompt (see the PR benchmarks).
-        ccopy_index.sync(prompt_ids)
+        # A conversation's next turn extends this index instead of rebuilding it
+        # over the whole prompt before its first token (the same index either way).
+        ccopy_index, ccopy_index_prompt, _ccopy_index_reused = take_prompt_ngram_index(
+            prompt_ids, ccopy_ng_min, ccopy_ng_max
+        )
     wants_policy_metrics = bool(
         getattr(adaptive_policy, "wants_draft_metrics", False)
     )
@@ -17023,6 +17033,9 @@ def generate_mtpk(
         emit_new_tokens()
         emit_trace()
 
+    if ccopy_index is not None:
+        # Decode no longer reads it: keep it for the conversation's next turn.
+        give_back_prompt_ngram_index(ccopy_index, ccopy_index_prompt)
     if token_callback is not None and _stream_gate.window > 0:
         # Armed-stream reconcile (F35): the trim decision is known here —
         # flush the held tail in full (no trim) or the post-trim remainder.
@@ -17438,6 +17451,7 @@ def generate_mtpk(
         context_copy_suspended=len(tokens) < ccopy_suspend_until,
         context_copy_backoff_tokens=ccopy_backoff if ccopy_index is not None else 0,
         context_copy_disabled_reason=ccopy_disabled_reason,
+        context_copy_index_reused_tokens=int(_ccopy_index_reused),
         sampled_draft_chain_rounds=_sampled_chain_rounds,
         sampled_draft_chain_cuts=_sampled_chain_cuts,
         sampled_draft_chain_status=_sampled_chain_status,

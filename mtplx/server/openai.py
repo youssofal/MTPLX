@@ -18658,6 +18658,9 @@ def _metrics_envelope(
             stats.get("context_copy_capacity_growths") or 0
         ),
         "context_copy_disabled_reason": stats.get("context_copy_disabled_reason"),
+        "context_copy_index_reused_tokens": int(
+            stats.get("context_copy_index_reused_tokens") or 0
+        ),
         "sampled_draft_chain_rounds": int(
             stats.get("sampled_draft_chain_rounds") or 0
         ),
