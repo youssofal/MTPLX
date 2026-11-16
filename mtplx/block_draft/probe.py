@@ -20,7 +20,7 @@ import mlx.core as mx
 import numpy as np
 
 from ..attention_context import attention_phase, model_forward_kind
-from ..cache_state import rollback_after_verify, snapshot_untrimmable_cache
+from ..cache_state import rollback_after_verify, snapshot_untrimmable_cache, snapshot_untrimmable_cache_lazy
 from ..gdn_capture import commit_captured_prefix, forward_with_gdn_capture
 from .chain import Sampler, accept_chain, draft_chain, target_rows
 from .model import BlockDrafter, TargetHead
@@ -35,14 +35,30 @@ class TargetSession:
     """One conversation on the target: read a prompt, then verify and commit blocks.
 
     Every forward runs in the attention phase the product's own loop uses for
-    it, so each takes the same kernels and routes it would there.
+    it, so each takes the same kernels and routes it would there. This class
+    serves the hybrid trunks the MTP patch wraps (the Qwen 3.5 to 3.8 dense
+    models and the 35B-A3B); ``WidenedTargetSession`` serves Flash-Next.
     """
 
     def __init__(self, text_model: Any, make_cache: Callable[[], list[Any]]):
         self.model = text_model
         self.cache = make_cache()
         self.length = 0
-        self._pending: tuple[dict, int] | None = None
+        self._pending: tuple[Any, int] | None = None
+
+    def _rows(self, tap: mx.array) -> mx.array:
+        """One layer's output as a drafter reads it, ``[1, rows, hidden]``."""
+
+        return tap
+
+    def _verify_forward(self, ids: mx.array, taps: dict[int, Any]) -> tuple[mx.array, Any]:
+        """The family's verify forward: logits, and what its commit needs."""
+
+        with attention_phase("decode_verify"), model_forward_kind("target_verify"):
+            return forward_with_gdn_capture(self.model, ids, cache=self.cache, taps=taps)
+
+    def _commit(self, pending: Any, keep: int, verified: int) -> bool:
+        return commit_captured_prefix(self.cache, pending, keep, verified)
 
     def prefill(
         self, prompt_ids: Sequence[int], layers: Sequence[int], tail: int
@@ -66,8 +82,8 @@ class TargetSession:
                     taps=taps,
                 )
             fresh = []
-            for layer, rows in (taps or {}).items():
-                tails[layer].append(rows[0, max(0, tap_from - start) :])
+            for layer, tap in (taps or {}).items():
+                tails[layer].append(self._rows(tap)[0, max(0, tap_from - start) :])
                 fresh.append(tails[layer][-1])
             mx.eval([entry.state for entry in self.cache], fresh, logits if last else [])
             mx.clear_cache()
@@ -79,21 +95,18 @@ class TargetSession:
         concatenated in that order. ``commit`` must follow."""
 
         taps = dict.fromkeys(layers)
-        with attention_phase("decode_verify"), model_forward_kind("target_verify"):
-            logits, captures = forward_with_gdn_capture(
-                self.model, mx.array([list(block)], dtype=mx.int32), cache=self.cache, taps=taps
-            )
-        joined = mx.concatenate([taps[layer][0] for layer in layers], axis=-1)
+        logits, pending = self._verify_forward(mx.array([list(block)], dtype=mx.int32), taps)
+        joined = mx.concatenate([self._rows(taps[layer])[0] for layer in layers], axis=-1)
         mx.eval(logits, joined)
-        self._pending = (captures, len(block))
+        self._pending = (pending, len(block))
         return logits[0], joined
 
     def commit(self, keep: int) -> None:
         """Keep the first ``keep`` verified rows of the last block."""
 
-        captures, verified = self._pending
+        pending, verified = self._pending
         self._pending = None
-        if not commit_captured_prefix(self.cache, captures, keep, verified):
+        if not self._commit(pending, keep, verified):
             raise RuntimeError(f"the target cache could not commit {keep} of {verified} verified rows")
         self.length += keep
         mx.eval([entry.state for entry in self.cache])
@@ -117,6 +130,40 @@ class TargetSession:
         self.length += len(block)
         self.rewind(checkpoint)
         return elapsed
+
+
+class WidenedTargetSession(TargetSession):
+    """The same conversation on a trunk with widened residual streams (Flash-Next).
+
+    Each layer's output carries ``hc_count`` streams side by side; a drafter
+    for this family reads their mean. A verify runs under the family's capture
+    scope and commits through its own replay (``commit_verified_window``), as
+    the product's block rounds on this family do.
+    """
+
+    def _rows(self, tap: mx.array) -> mx.array:
+        streams = int(self.model.args.hc_count)
+        return tap.reshape(*tap.shape[:-1], streams, tap.shape[-1] // streams).mean(axis=-2)
+
+    def _verify_forward(self, ids: mx.array, taps: dict[int, Any]) -> tuple[mx.array, Any]:
+        from ..models.qwen4_exp import verify_capture_scope
+
+        before = snapshot_untrimmable_cache_lazy(self.cache)
+        with model_forward_kind("target_verify"), verify_capture_scope():
+            logits = self.model(ids, cache=self.cache, taps=taps)
+        return logits, before.states
+
+    def _commit(self, pending: Any, keep: int, verified: int) -> bool:
+        return self.model.model.commit_verified_window(
+            self.cache, pending, keep_tokens=keep, verified_tokens=verified
+        )
+
+
+def session_for(text_model: Any, make_cache: Callable[[], list[Any]]) -> TargetSession:
+    """A session of the kind this target's trunk needs."""
+
+    widened = int(getattr(getattr(text_model, "args", None), "hc_count", 1) or 1) > 1
+    return (WidenedTargetSession if widened else TargetSession)(text_model, make_cache)
 
 
 @dataclass
@@ -239,7 +286,7 @@ def measure(
     windows = [d.spec.context_window for d in drafters]
     tap_tail = len(prompt_ids) if any(w is None for w in windows) else max(windows)
 
-    session = TargetSession(text_model, make_cache)
+    session = session_for(text_model, make_cache)
     started = time.perf_counter()
     last_logits, prompt_taps = session.prefill(prompt_ids, tap_layers, tap_tail)
     prefill_s = time.perf_counter() - started
@@ -248,6 +295,9 @@ def measure(
 
     results = []
     for index, drafter in enumerate(drafters):
+        if index:  # every drafter starts from the state right after the prompt
+            session.rewind(start)
+            mx.clear_cache()
         rng = np.random.default_rng(seed + index)
         first_token = int(rng.choice(first_row.token_ids, p=first_row.probs))
         log = decode_rounds(
@@ -261,8 +311,6 @@ def measure(
             stop_ids=stop_ids,
             rng=rng,
         )
-        session.rewind(start)
-        mx.clear_cache()
         results.append({"head": drafter.spec.head.value, "block_size": drafter.spec.block_size, **log.summary()})
     return {
         "prompt_tokens": len(prompt_ids),

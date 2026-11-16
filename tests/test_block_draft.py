@@ -27,7 +27,14 @@ from mtplx.block_draft import (
     target_rows,
 )
 from mtplx.block_draft.model import _GatedConv
-from mtplx.block_draft.probe import TargetSession, decode_rounds, measure, time_verify_widths
+from mtplx.block_draft.probe import (
+    TargetSession,
+    WidenedTargetSession,
+    decode_rounds,
+    measure,
+    session_for,
+    time_verify_widths,
+)
 from mtplx.sampling import SamplerConfig, SparseDistribution, distribution_from_logits
 
 from tests import dense_mrope_synth as synth
@@ -344,6 +351,107 @@ def test_verify_widths_are_timed_on_the_eager_and_the_compiled_route(tmp_path):
     assert report["eager"]["4"]["routes"] == {"eager": 2}
     assert not any(name.startswith("bank_eager") for name in report["compiled"]["4"]["routes"])
     assert report["compiled_bank"]["compiled_calls"] > 0
+
+
+# --- probe on a widened (Flash-Next family) target -------------------------
+
+
+@pytest.fixture()
+def flash():
+    """A tiny Flash-Next-family trunk, on the CPU with the stock state cache,
+    as the family's own capture-commit tests run it."""
+
+    import mlx_lm.models.cache as cache_module
+
+    import mtplx.models.qwen4_exp as qwen4_exp
+
+    device, arrays_cache = mx.default_device(), qwen4_exp.ArraysCache
+    qwen4_exp.ArraysCache = cache_module.ArraysCache
+    mx.set_default_device(mx.cpu)
+    mx.random.seed(0)
+    model = qwen4_exp.TextModel(
+        qwen4_exp.TextArgs(
+            hidden_size=64,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            vocab_size=VOCAB,
+            linear_num_value_heads=4,
+            linear_num_key_heads=2,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            num_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=32,
+            shared_expert_intermediate_size=32,
+            hc_count=2,
+            hc_lowrank=16,
+            indexer_n_heads=2,
+            indexer_kv_heads=1,
+            indexer_head_dim=16,
+            indexer_budget=8,
+            indexer_compress_ratio=2,
+            ple_layer_ids=[2],
+            ngram_vocab_size_base=512,
+            heads_per_ngram=2,
+            ple_embed_dim=64,
+        )
+    )
+    mx.eval(model.parameters())
+    yield model
+    qwen4_exp.ArraysCache = arrays_cache
+    mx.set_default_device(device)
+
+
+def test_a_widened_trunk_is_read_as_the_mean_of_its_streams(flash):
+    session = session_for(flash, flash.make_cache)
+    assert isinstance(session, WidenedTargetSession)
+    prompt = [3, 9, 4, 22, 17, 8]
+    session.prefill(prompt, (0, 2), tail=4)
+    _, taps = session.verify([5, 6, 7], (2, 0))
+
+    reference = flash.make_cache()
+    flash(mx.array([prompt]), cache=reference)
+    slots = {0: None, 2: None}
+    flash(mx.array([[5, 6, 7]]), cache=reference, taps=slots)
+    streams = flash.args.hc_count
+    expected = mx.concatenate([slots[layer][0].reshape(3, streams, -1).mean(axis=1) for layer in (2, 0)], axis=-1)
+    np.testing.assert_allclose(np.array(taps), np.array(expected), rtol=1e-5, atol=1e-5)
+
+
+def test_greedy_block_drafting_on_a_widened_trunk_reproduces_plain_greedy_after_a_rewind(flash):
+    prompt = [3, 9, 4, 22, 17, 8, 30, 31, 2, 64]
+    drafters = [random_drafter("pairwise"), random_drafter("pairwise", seed=5)]
+    session = session_for(flash, flash.make_cache)
+    last, taps = session.prefill(prompt, drafters[0].spec.tap_layers, tail=8)
+    start = session.checkpoint()
+    runs = []
+    for index, drafter in enumerate(drafters):
+        if index:
+            session.rewind(start)
+        runs.append(
+            decode_rounds(
+                session,
+                drafter,
+                TargetHead(flash),
+                prompt_taps=taps,
+                first_token=int(mx.argmax(last).item()),
+                sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0),
+                max_new_tokens=12,
+                stop_ids=frozenset(),
+                rng=np.random.default_rng(0),
+            ).tokens
+        )
+
+    cache = flash.make_cache()
+    token = int(mx.argmax(flash(mx.array([prompt]), cache=cache)[0, -1]).item())
+    plain = []
+    for _ in range(max(map(len, runs))):
+        plain.append(token)
+        token = int(mx.argmax(flash(mx.array([[token]]), cache=cache)[0, -1]).item())
+    for tokens in runs:  # each drafter, the second after a rewind, commits the target's own greedy stream
+        assert tokens == plain[: len(tokens)]
 
 
 def test_a_published_layout_loads_under_our_names(tmp_path):
