@@ -1,0 +1,369 @@
+"""The 35B-A3B's verify forward on the native engine, inside the real generation loop.
+
+On the tiny Qwen3.5-MoE of ``tests/a3b_tiny_synth.py`` (three gated delta-net
+layers and one full-attention layer, routed and shared experts, 4-bit, a
+one-layer MoE draft head), driven through ``generation.generate_mtpk`` on the
+generic compiled verify bank (``capture_commit``, ``MTPLX_COMPILED_VERIFY=1``):
+
+* engine off and on give the same tokens and the same verify logits and hidden
+  rows in every round, bit for bit;
+* with the engine on, the site takes the calls once a geometry has been
+  recorded twice, sealed and checked, and nothing it records is refused;
+* a second request of the same shape replays the first one's program;
+* a long answer grows the bank in steps and never leaves the compiled lane;
+* an image turn, roped at its grid positions, takes the site with its delta.
+
+Each case runs against the compiled executor when it is built and against the
+stand-in that replays by calling the compiled MLX function again (see
+``e2e_tiny.ReplayByFunction``). Sampled at the family's settings (0.6, 0.95,
+20); greedy is an extra arm.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+pytest.importorskip("mlx_lm.models.qwen3_5_moe")
+
+from e2e_tiny import ReplayByFunction, native_report, real_engine_available  # noqa: E402
+
+import mtplx.graphbank as graphbank  # noqa: E402
+from mtplx import demotions, generation  # noqa: E402
+from mtplx.engine import sites_qwen35, sites_qwen4  # noqa: E402
+from mtplx.engine.site import ReplaySite  # noqa: E402
+from mtplx.graphbank import VERIFY_SPEC_KIND_FULL_ATTN, VERIFY_SPEC_KIND_GDN  # noqa: E402
+from mtplx.mtp_patch import MTPContract  # noqa: E402
+from mtplx.runtime import MTPLXRuntime  # noqa: E402
+from mtplx.sampling import SamplerConfig  # noqa: E402
+from mtplx.vision.splice import VisionSplice  # noqa: E402
+from tests import dense_mrope_synth as dsynth  # noqa: E402
+from tests.a3b_tiny_synth import prompt, tiny_model, tiny_model_with_draft_head  # noqa: E402
+
+gpu = pytest.mark.skipif(
+    not mx.metal.is_available(), reason="bfloat16 expert gathers need the GPU"
+)
+
+FAMILY = SamplerConfig(temperature=0.6, top_p=0.95, top_k=20)
+GREEDY = SamplerConfig(temperature=0.0, top_p=1.0, top_k=0)
+SEED = 11
+MAX_TOKENS = 64
+# What a call of the site's lifecycle is counted as when MLX serves it.
+LIFECYCLE = {"warming", "key_new", "recording", "sealing", "verifying"}
+
+EXECUTORS = [
+    "stand_in",
+    pytest.param(
+        "native",
+        marks=pytest.mark.skipif(not real_engine_available(), reason="the compiled executor is not built"),
+    ),
+]
+
+
+class _Tokenizer:
+    def decode(self, ids):
+        return " ".join(str(int(i)) for i in ids)
+
+
+@pytest.fixture(scope="module")
+def runtime(tmp_path_factory):
+    model = tiny_model_with_draft_head(tmp_path_factory.mktemp("qwen35-site-head"))
+    return MTPLXRuntime(
+        model=model,
+        tokenizer=_Tokenizer(),
+        model_path=Path("models/tiny-a3b-native-verify"),
+        mtp_enabled=True,
+        contract=MTPContract(),
+    )
+
+
+@pytest.fixture(scope="module")
+def image_runtime(tmp_path_factory):
+    """The tiny MoE as a vision pack of it loads: the product's attention hook
+    (a cache that owns a rotary origin rotates at it) and the image position
+    adapter (``mtplx.dense_mrope``) installed."""
+
+    from mtplx.attention_split import configure_split_full_attention
+    from mtplx.dense_mrope import configure_dense_mrope
+
+    model = tiny_model_with_draft_head(tmp_path_factory.mktemp("qwen35-site-image-head"), seed=1)
+    configure_split_full_attention(model)
+    install = configure_dense_mrope(model, dsynth.pack_config(model_type="qwen3_5_moe"))
+    assert install is not None and install.installed, install
+    assert install.trunk_layers == 1 and install.mtp_layers == 1
+    return MTPLXRuntime(
+        model=model,
+        tokenizer=_Tokenizer(),
+        model_path=Path("models/tiny-a3b-native-verify-image"),
+        mtp_enabled=True,
+        contract=MTPContract(),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _lane(monkeypatch):
+    for name in tuple(os.environ):
+        if name.startswith("MTPLX_NATIVE_ENGINE") or name.startswith("MTPLX_COMPILED_VERIFY"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "1")
+    # These tests count a geometry's calls: record on its second call, and
+    # from an answer's first token (the product waits 24 calls and 96 tokens).
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "1")
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+    # Prompt-lookup drafting adds windows of other widths; the case that keeps
+    # it on says so.
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
+    demotions.reset()
+    yield
+    demotions.reset()
+
+
+def _fresh_site(rt, monkeypatch, executor: str) -> ReplaySite:
+    """A new site on the runtime (programs belong to the runtime, so each test
+    starts from none), with the chosen executor."""
+
+    monkeypatch.setattr(rt, sites_qwen35._ATTRIBUTE, None, raising=False)
+    if executor == "native":
+        return sites_qwen35.verify_site(rt)
+    holder: dict[str, Any] = {}
+    site = ReplaySite(sites_qwen35.VERIFY, engine=ReplayByFunction(holder), log=lambda line: None)
+    setattr(rt, sites_qwen35._ATTRIBUTE, site)
+    sites_qwen4._SITES.add(site)
+    real = graphbank.CompiledVerifyBank._verify_program
+
+    def remember(bank, key, length, hidden_variant):
+        holder["fn"] = real(bank, key, length, hidden_variant)
+        return holder["fn"]
+
+    monkeypatch.setattr(graphbank.CompiledVerifyBank, "_verify_program", remember)
+    return site
+
+
+class _RoundTap:
+    """A hash of every verify round's logits and hidden rows, in order."""
+
+    def __init__(self, monkeypatch):
+        self.rounds: list[str] = []
+        real = graphbank.CompiledVerifyBank.forward_ar_capture
+        tap = self
+
+        def tapped(bank, *args, **kwargs):
+            logits, hidden, captures = real(bank, *args, **kwargs)
+            mx.eval(logits, hidden)
+            digest = hashlib.blake2b(digest_size=12)
+            for array in (logits, hidden):
+                digest.update(np.asarray(array.astype(mx.float32)).tobytes())
+            tap.rounds.append(digest.hexdigest())
+            return logits, hidden, captures
+
+        monkeypatch.setattr(graphbank.CompiledVerifyBank, "forward_ar_capture", tapped)
+
+    def take(self) -> list[str]:
+        rounds, self.rounds = self.rounds, []
+        return rounds
+
+
+def _image_turn() -> tuple[list[int], VisionSplice]:
+    """The image prompt of the dense position tests (a 2 x 3 image after
+    three tokens), its rows and its grid positions, as the serve layer
+    builds them."""
+
+    rows = (mx.random.normal((6, 128), key=mx.random.key(5)) * 0.05).astype(mx.bfloat16)
+    splice = VisionSplice(
+        image_pad_token_id=dsynth.PAD,
+        embeddings=rows,
+        image_digests=(1,),
+        pad_counts=(6,),
+        image_grids=(dsynth.GRID,),
+        dense_mrope=dsynth.position_state(),
+    )
+    return list(dsynth.PROMPT), splice
+
+
+def _answer(rt, *, sampler=FAMILY, seed=SEED, max_tokens=MAX_TOKENS, image=False, prompt_tokens=48):
+    ids, splice = _image_turn() if image else (prompt(prompt_tokens), None)
+    return generation.generate_mtpk(
+        rt,
+        ids,
+        max_tokens=max_tokens,
+        sampler=sampler,
+        draft_sampler=sampler,
+        speculative_depth=3,
+        seed=seed,
+        mtp_cache_policy="persistent",
+        mtp_history_policy="committed",
+        verify_strategy="capture_commit",
+        stop_token_ids=set(),
+        vision_splice=splice,
+    )
+
+
+def _bank(result) -> dict:
+    return (result.stats.graphbank or {}).get("compiled_verify") or {}
+
+
+def _reference(rt, monkeypatch, tap, **request):
+    """The same request with the engine switched off: today's path."""
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    monkeypatch.setattr(rt, sites_qwen35._ATTRIBUTE, None, raising=False)
+    result = _answer(rt, **request)
+    report = native_report(result)
+    assert report["native"] == 0 and set(report["fallback"]) == {"disabled"}
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE")
+    return result, tap.take()
+
+
+def test_the_site_serves_hybrid_expert_trunks_of_ordinary_attention_only(runtime):
+    assert sites_qwen35.serves(runtime)
+    layers = runtime.model.language_model.model.layers
+
+    def wrapped(trunk_layers):
+        return SimpleNamespace(model=SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=trunk_layers))))
+
+    # Flash-Next's shape: the same mix of recurrent and attention layers and
+    # routed experts, with its own (sparse) attention module.
+    other_attention = [
+        layer if layer.is_linear else SimpleNamespace(is_linear=False, self_attn=object(), mlp=layer.mlp)
+        for layer in layers
+    ]
+    assert not sites_qwen35.serves(wrapped(other_attention))
+    # Every layer recurrent, or no experts: not this site's model.
+    assert not sites_qwen35.serves(wrapped([layer for layer in layers if layer.is_linear]))
+    assert not sites_qwen35.serves(SimpleNamespace(model=tiny_model(dense=True)))
+    assert not sites_qwen35.serves(SimpleNamespace(model=None))
+
+
+def test_the_windows_are_the_keys_and_values_of_full_attention_layers():
+    spec = [
+        (0, VERIFY_SPEC_KIND_GDN, 2),
+        (1, VERIFY_SPEC_KIND_GDN, 2),
+        (2, VERIFY_SPEC_KIND_GDN, 2),
+        (3, VERIFY_SPEC_KIND_FULL_ATTN, 3),
+        (4, VERIFY_SPEC_KIND_GDN, 2),
+        (5, VERIFY_SPEC_KIND_FULL_ATTN, 3),
+    ]
+    # Inputs: the token rows, then the state leaves in the spec's order.
+    assert sites_qwen35.windows(spec, 1, 4) == [(7, 2, 9, 4), (8, 2, 9, 4), (12, 2, 14, 4), (13, 2, 14, 4)]
+    # A full-attention layer with other leaves than keys, values, offset is not a window.
+    assert sites_qwen35.windows([(0, VERIFY_SPEC_KIND_FULL_ATTN, 2)], 1, 4) == []
+
+
+@gpu
+@pytest.mark.parametrize("executor", EXECUTORS)
+@pytest.mark.parametrize("sampler", [FAMILY, GREEDY], ids=["family_sampler", "greedy"])
+def test_engine_on_gives_the_tokens_and_logits_of_engine_off(runtime, monkeypatch, executor, sampler):
+    tap = _RoundTap(monkeypatch)
+    off, off_rounds = _reference(runtime, monkeypatch, tap, sampler=sampler)
+    assert _bank(off)["compiled_calls"] >= 8  # the request ran on the compiled bank
+
+    site = _fresh_site(runtime, monkeypatch, executor)
+    on = _answer(runtime, sampler=sampler)
+    assert on.tokens == off.tokens and len(on.tokens) == MAX_TOKENS
+    assert tap.take() == off_rounds  # every round's logits and hidden, bit for bit
+    bank, report = _bank(on), native_report(on)
+    print(f"\n[qwen35-site] {executor}: {report}")
+    # Every compiled verify call was the site's to count; the ones MLX served
+    # are the lifecycle of each width's geometry, nothing else.
+    assert report["calls"] == bank["compiled_calls"]
+    assert bank["fallback_calls"] == 0
+    assert set(report["fallback"]) <= LIFECYCLE
+    assert report["native"] > 0 and report["programs_built"] >= 1
+    assert report["programs_refused"] == {}
+    assert site.report()["programs_live"] >= 1
+
+
+@gpu
+@pytest.mark.parametrize("executor", EXECUTORS)
+def test_a_second_request_replays_the_first_ones_program(runtime, monkeypatch, executor):
+    tap = _RoundTap(monkeypatch)
+    off, off_rounds = _reference(runtime, monkeypatch, tap)
+    _fresh_site(runtime, monkeypatch, executor)
+    first = _answer(runtime)
+    tap.take()
+    second = _answer(runtime)
+    assert first.tokens == off.tokens and second.tokens == off.tokens
+    assert tap.take() == off_rounds
+    report = native_report(second)
+    print(f"\n[qwen35-site] second request, {executor}: {report}")
+    assert report["programs_built"] == 0  # the first request's programs served
+    # MLX serves at most: the first round, when it arrives as views of the
+    # prefill's buffers (site.STRIDED_INPUTS), and the last rounds of the
+    # budget, which draft fewer than three tokens once each per request (their
+    # narrower geometries are still on their way to a program).
+    assert set(report["fallback"]) <= LIFECYCLE | {"strided_inputs"}
+    assert report["native"] >= report["calls"] - 4
+
+
+@gpu
+@pytest.mark.parametrize("executor", EXECUTORS)
+def test_a_long_answer_grows_the_bank_in_steps_and_stays_compiled(runtime, monkeypatch, executor):
+    """A small first grant and a step of 32 rows: the answer crosses the edge
+    twice. Each crossing grows the attention banks by a step, the next call
+    traces that capacity and the site records it, and no round leaves the
+    compiled lane (the rule before: the rest of the answer eager).
+
+    The prefill leaves the attention banks at a multiple of the stock cache's
+    256 rows, so the prompt is 250 tokens: the first grant (250 + 8 rows,
+    rounded to the step) is 288, and 96 tokens of answer cross 288 and 320."""
+
+    monkeypatch.setattr(graphbank, "DENSE_CAPACITY_STEP", 32)
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_GROWTH_RESERVE", "8")
+    request = dict(prompt_tokens=250, max_tokens=96)
+    tap = _RoundTap(monkeypatch)
+    off, off_rounds = _reference(runtime, monkeypatch, tap, **request)
+    _fresh_site(runtime, monkeypatch, executor)
+    on = _answer(runtime, **request)
+    assert on.tokens == off.tokens and tap.take() == off_rounds
+    bank, report = _bank(on), native_report(on)
+    print(f"\n[qwen35-site] stepped, {executor}: steps {bank.get('dense_capacity_steps')}, {report}")
+    assert bank.get("dense_capacity_steps", 0) >= 2
+    assert not bank.get("growth_demotions") and bank["fallback_calls"] == 0
+    assert report["programs_refused"] == {} and report["programs_built"] >= 2
+
+
+@gpu
+@pytest.mark.parametrize("executor", EXECUTORS)
+def test_an_image_turn_takes_the_site_with_its_rotary_delta(image_runtime, monkeypatch, executor):
+    """An image request roped at its grid positions is admitted to the
+    compiled bank with its delta (its own traced graph, one more input) and
+    replays on the site like a text request; engine on and off agree bit for
+    bit on every round."""
+
+    tap = _RoundTap(monkeypatch)
+    off, off_rounds = _reference(image_runtime, monkeypatch, tap, image=True)
+    _fresh_site(image_runtime, monkeypatch, executor)
+    on = _answer(image_runtime, image=True)
+    assert on.tokens == off.tokens and len(on.tokens) == MAX_TOKENS
+    assert tap.take() == off_rounds
+    admission = on.stats.compiled_verify_admission
+    assert admission["positions"] == "vision_delta" and admission["rope_delta"] == dsynth.DELTA
+    assert admission["engaged"] and admission["reason"] == "admitted"
+    bank, report = _bank(on), native_report(on)
+    print(f"\n[qwen35-site] image turn, {executor}: {report}")
+    assert bank["rope_delta_input"] is True and bank["fallback_calls"] == 0
+    assert report["native"] > 0 and report["programs_refused"] == {}
+    assert "vision_request_eager_verify" not in on.stats.demotions
+
+
+@gpu
+@pytest.mark.parametrize("executor", EXECUTORS)
+def test_prompt_lookup_windows_keep_the_tokens(runtime, monkeypatch, executor):
+    """The capture-commit lane's prompt-lookup rounds are wider windows of
+    the same bank: other geometries of the site, the same tokens."""
+
+    monkeypatch.delenv("MTPLX_CONTEXT_COPY")
+    tap = _RoundTap(monkeypatch)
+    off, off_rounds = _reference(runtime, monkeypatch, tap, seed=SEED + 1)
+    _fresh_site(runtime, monkeypatch, executor)
+    on = _answer(runtime, seed=SEED + 1)
+    assert on.tokens == off.tokens and tap.take() == off_rounds
+    assert native_report(on)["programs_refused"] == {}

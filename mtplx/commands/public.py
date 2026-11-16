@@ -6470,11 +6470,24 @@ def cmd_clients_public(args: Any) -> int:
         return 1
 
     if action == "list":
+        from mtplx import client_opening
+
         if name:
             return fail("mtplx clients lists the copies; use `mtplx clients remove NAME`")
+        openings = client_opening.summary()
         if as_json:
-            _print({"action": "list", "clients": rows})
+            _print({"action": "list", "clients": rows, "openings": openings})
             return 0
+        print("Where each client opens (the app's Settings shares these):")
+        for row in openings["clients"]:
+            print(f"  {row['name']:<12} {row['opens_in']}")
+        example = openings["terminals"][-1]["name"] if openings["terminals"] else "terminal"
+        print(f"  change one: mtplx config set pi_opens_in {shlex.quote(example)}")
+        print(
+            "  terminals found: "
+            + (", ".join(t["name"] for t in openings["terminals"]) or "none")
+        )
+        print()
         print("Client copies MTPLX keeps (your own apps are never changed):")
         for row in rows:
             if row["exists"]:
@@ -9978,7 +9991,7 @@ def cmd_serve_public(args: Any) -> int:
                 _quickstart_attach_client(
                     "opencode", args, health, model_id=str(model_id)
                 )
-                _quickstart_launch_opencode_now()
+                _quickstart_launch_opencode_now(model_id=str(model_id))
                 _print_serve_start_line(
                     "Use the existing server, or stop that terminal with Ctrl-C to restart."
                 )
@@ -10046,9 +10059,11 @@ def cmd_serve_public(args: Any) -> int:
                 if command:
                     from mtplx.pi import launch_pi_in_terminal
 
-                    result = launch_pi_in_terminal(command)
+                    result = launch_pi_in_terminal(command, client="hermes")
                     if result.get("ok"):
-                        _print_serve_start_line("Opening Hermes Agent in Terminal...")
+                        _print_serve_start_line(
+                            f"Opening Hermes Agent in {result.get('terminal') or 'Terminal'}..."
+                        )
                     else:
                         _print_serve_start_line(
                             f"Could not open Hermes automatically: {result.get('error')}"
@@ -10257,6 +10272,8 @@ def cmd_serve_public(args: Any) -> int:
         "--fan-mode",
         fan_mode,
     ]
+    if getattr(args, "precision", None):
+        cmd.extend(["--precision", str(args.precision)])
     for attr, flag in (
         ("max_active_requests", "--max-active-requests"),
         ("decode_batch_max", "--decode-batch-max"),
@@ -12234,6 +12251,8 @@ def _batching_command_suffix(args: Any) -> str:
     paged_kv_quantization = str(getattr(args, "paged_kv_quantization", "off") or "off")
     if paged_kv_quantization != "off":
         parts.extend(["--paged-kv-quantization", shlex.quote(paged_kv_quantization)])
+    if getattr(args, "precision", None):
+        parts.extend(["--precision", shlex.quote(str(args.precision))])
     return (" " + " ".join(parts)) if parts else ""
 
 
@@ -13461,7 +13480,7 @@ def _quickstart_launch_pi_now(*, model_id: str) -> None:
     command = pi_launch_command(str(model_id))
     result = launch_pi_in_terminal(command, model_ref=model_ref)
     if result.get("ok"):
-        _print_serve_start_line("Opening Pi in Terminal...")
+        _print_serve_start_line(f"Opening Pi in {result.get('terminal') or 'Terminal'}...")
     else:
         _print_serve_start_line(
             f"Could not open Pi automatically: {result.get('error')}"
@@ -13703,12 +13722,12 @@ def _quickstart_attach_client(
     )
 
 
-def _quickstart_launch_opencode_now() -> None:
-    from mtplx.opencode import launch_opencode_app
+def _quickstart_launch_opencode_now(*, model_id: str) -> None:
+    from mtplx.opencode import open_opencode
 
-    result = launch_opencode_app()
+    result = open_opencode(model_id)
     if result.get("ok"):
-        _print_serve_start_line("Opening OpenCode Desktop...")
+        _print_serve_start_line(f"Opening {result.get('opened')}...")
     else:
         _print_serve_start_line(
             f"Could not open OpenCode automatically: {result.get('error')}"
@@ -13901,6 +13920,8 @@ def _with_server_policy_args(target: Any, source: Any) -> Any:
         ("default_presence_penalty", 0.0),
         ("default_frequency_penalty", 0.0),
         ("paged_kv_quantization", "off"),
+        # The dial (mtplx/precision.py); None: the server's default, Quality.
+        ("precision", None),
         # None = "the flag was not given", so the child falls back to
         # MTPLX_NGRAM_PREWARM / the default. Forwarding it as True here would
         # make every `mtplx start` overrule a shell-set value.
@@ -14318,7 +14339,7 @@ def _quickstart_agent_client_payload(
     opens, as the app does.
     """
 
-    from mtplx import agent_clients
+    from mtplx import agent_clients, client_opening
 
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
@@ -14336,27 +14357,39 @@ def _quickstart_agent_client_payload(
     desktop_app = _agent_client_desktop_app_for_start(args, client)
     desktop = None
     if desktop_app is not None:
-        desktop_plan = agent_clients.build_codex_desktop_plan(
-            app_path=desktop_app["path"],
-            base_url=server_url,
-            model_id=model_id,
-            context_window=window,
-            api_key=getattr(args, "api_key", None),
+        desktop_plan = (
+            agent_clients.build_codex_desktop_plan(
+                app_path=desktop_app["path"],
+                base_url=server_url,
+                model_id=model_id,
+                context_window=window,
+                api_key=getattr(args, "api_key", None),
+            )
+            if client == "codex"
+            else agent_clients.build_claude_desktop_plan(
+                app_path=desktop_app["path"],
+                base_url=server_url,
+                api_key=getattr(args, "api_key", None),
+            )
         )
         desktop = {
             "app": desktop_app,
             "argv": desktop_plan["argv"],
             "files": sorted(desktop_plan["files"]),
-            "folder": str(agent_clients.codex_desktop_root()),
+            "folder": str(agent_clients.desktop_copy_root(client)),
             "separate_history": True,
+            "experimental": client == "claude-code",
         }
+    terminal = client_opening.terminal_for(client, client_opening.saved_choice(client))
     return {
         "integration": client,
         "display_name": agent_clients.DISPLAY_NAMES[client],
-        # What opens: the Codex app as MTPLX's own copy, or the client's
-        # terminal program (the app's Start menu makes the same choice).
+        # What opens: MTPLX's own copy of the client's app, or the client's
+        # terminal program in the terminal chosen for it (the app's Start
+        # menu makes the same choice).
         "surface": "desktop" if desktop is not None else "terminal",
         "desktop": desktop,
+        "terminal": terminal.terminal_name,
         "server_url": server_url,
         "model_id": model_id,
         "context_window": window,
@@ -14390,15 +14423,20 @@ def _quickstart_agent_client_payload(
 
 
 def _agent_client_desktop_app_for_start(args: Any, client: str) -> dict[str, Any] | None:
-    """``mtplx start codex`` opens the Codex app as MTPLX's own copy when a
-    supported one is installed; ``--cli`` (and Claude Code) get Terminal."""
+    """The app ``mtplx start codex|claude-code`` opens as MTPLX's own copy
+    (Codex by default when a supported one is installed; Claude Code when its
+    setting picks the copy), or None for the CLI in a terminal: ``--cli`` or
+    a terminal chosen in the client's setting."""
 
-    if client != "codex" or bool(getattr(args, "agent_client_cli", False)):
+    from mtplx import agent_clients, client_opening
+
+    if client not in agent_clients.AGENT_CLIENTS:
         return None
-    from mtplx import agent_clients
-
-    app = agent_clients.find_codex_desktop_app()
-    return app if app and app.get("supported") else None
+    return agent_clients.desktop_app_for(
+        client,
+        cli=bool(getattr(args, "agent_client_cli", False)),
+        choice=client_opening.saved_choice(client),
+    )
 
 
 def _quickstart_require_agent_cli(args: Any, client: str) -> bool:
@@ -14424,7 +14462,16 @@ def _quickstart_run_agent_client(
 ) -> int:
     model_id = _quickstart_served_model_id(args, runtime_model)
     payload = _quickstart_agent_client_payload(args, client=client, inspection=inspection)
-    if payload["surface"] == "desktop":
+    if payload["surface"] == "desktop" and client == "claude-code":
+        _quickstart_line(
+            "[3/4] Claude Code opens as MTPLX's own copy of the Claude app (experimental) "
+            f"once the model is ready, talking to {payload['server_url']}."
+        )
+        _quickstart_line(
+            "      It is a separate copy with its own data; your own Claude app and "
+            "~/.claude are not touched. `--cli` opens the Claude Code CLI instead."
+        )
+    elif payload["surface"] == "desktop":
         _quickstart_line(
             "[3/4] Codex opens as MTPLX's own copy of the Codex app once the model "
             f"is ready, talking to {payload['server_url']} as {model_id}."
@@ -14432,12 +14479,12 @@ def _quickstart_run_agent_client(
         _quickstart_line(
             "      It is a separate copy with its own history (a second Codex icon in "
             "the Dock); your own Codex app and ~/.codex are not touched. It closes "
-            "when this server stops. `--cli` opens the Codex CLI in Terminal instead."
+            f"when this server stops. `--cli` opens the Codex CLI in {payload['terminal']} instead."
         )
     else:
         _quickstart_line(
-            f"[3/4] {payload['display_name']} opens in Terminal once the model is ready, "
-            f"talking to {payload['server_url']} as {model_id}."
+            f"[3/4] {payload['display_name']} opens in {payload['terminal']} once the "
+            f"model is ready, talking to {payload['server_url']} as {model_id}."
         )
         _quickstart_line(
             "      Your own Claude Code and Codex settings are not edited; only that "
@@ -14515,25 +14562,27 @@ def _open_agent_client_on_running_server(
     _print_serve_start_line(f"{name} model: {model_id}")
     desktop_app = _agent_client_desktop_app_for_start(args, client)
     if desktop_app is not None:
-        opened = agent_clients.open_codex_desktop(
+        app_name = "Claude" if client == "claude-code" else "Codex"
+        opened = agent_clients.open_desktop_copy(
+            client,
+            desktop_app,
             base_url=base,
             model_id=model_id,
             context_window=window,
             api_key=api_key,
-            app=desktop_app,
         )
         if opened.get("ok"):
             _print_serve_start_line(
-                "Opened Codex as MTPLX's own copy of the Codex app "
-                f"({agent_clients.codex_desktop_root()}); quit it when you are done."
+                f"Opened {name} as MTPLX's own copy of the {app_name} app "
+                f"({agent_clients.desktop_copy_root(client)}); quit it when you are done."
             )
             return
         _print_serve_start_line(
-            f"Could not open the Codex app: {opened.get('error')}; opening the Codex CLI."
+            f"Could not open the {app_name} app: {opened.get('error')}; opening the {name} CLI."
         )
     result = agent_clients.open_in_terminal(plan, workspace=workspace)
     if result.get("ok"):
-        _print_serve_start_line(f"Opening {name} in Terminal...")
+        _print_serve_start_line(f"Opening {name} in {result.get('terminal') or 'Terminal'}...")
     else:
         _print_serve_start_line(f"Could not open {name} automatically: {result.get('error')}")
         _print_serve_start_line(f"Run it yourself: {agent_clients.display_command(plan)}")
@@ -17197,6 +17246,8 @@ def cmd_config_public(args: Any) -> int:
         )
     if key == "reasoning" and value not in {"auto", "on", "off"}:
         raise SystemExit("reasoning must be auto, on, or off")
+    if key == "precision" and value not in {"quality", "balanced", "speed"}:
+        raise SystemExit("precision must be quality, balanced, or speed")
     if key == "reasoning_effort" and value not in REASONING_EFFORT_CHOICES:
         raise SystemExit(
             "reasoning_effort must be " + ", ".join(REASONING_EFFORT_CHOICES)
@@ -17223,6 +17274,13 @@ def cmd_config_public(args: Any) -> int:
             raise SystemExit(f"{key} must be a number, got {value!r}") from None
     if key in {"experimental_mtp_cohorts", "ram_session_block_prefix_restore"}:
         value = _parse_config_bool(value, key=key)
+    from mtplx import client_opening
+
+    if key in client_opening.CONFIG_KEYS:
+        try:
+            value = client_opening.validate_choice(client_opening.CONFIG_KEYS[key], value)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
     values[key] = value
     if not getattr(args, "dry_run", False):
         path.parent.mkdir(parents=True, exist_ok=True)
