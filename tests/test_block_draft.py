@@ -383,6 +383,43 @@ def test_verify_widths_are_timed_on_the_eager_and_the_compiled_route(tmp_path):
 
     compiled_only = time_verify_widths(runtime, [3, 9, 4, 22, 17, 8, 30, 31], widths=[1, 4], rounds=1, routes=("compiled",))
     assert "eager" not in compiled_only and set(compiled_only["compiled"]) == {"1", "4"}
+    assert set(compiled_only["first_use_ms"]["compiled"]) == {"1", "4"}
+    assert set(compiled_only["phases_s"]) == {"prefill", "compiled first use", "compiled timed"}
+    assert compiled_only["rounds_done"] == {"compiled": 1} and not compiled_only["truncated_at_deadline"]
+
+
+def test_a_verify_width_probe_past_its_deadline_returns_what_it_has(tmp_path):
+    from mtplx.attention_split import configure_split_full_attention
+    from mtplx.mtp_patch import MTPContract
+    from mtplx.runtime import MTPLXRuntime
+
+    model = synth.model_with_draft_head(tmp_path, tie=False)
+    configure_split_full_attention(model)
+    runtime = MTPLXRuntime(model=model, tokenizer=None, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
+    report = time_verify_widths(runtime, [3, 9, 4, 22, 17, 8, 30, 31], widths=[1, 4], rounds=5, deadline_s=0.0)
+    assert report["truncated_at_deadline"]
+    assert report["rounds_done"] == {"eager": 0, "compiled": 0}
+    assert "eager" not in report and "compiled" not in report
+    assert set(report["phases_s"]) == {"prefill"}
+
+
+def test_a_drafter_past_its_deadline_stops_and_says_so(tmp_path):
+    model, make_cache = _tiny_target(tmp_path)
+    report = measure(
+        model,
+        make_cache,
+        [random_drafter("pairwise"), random_drafter("code_bridge", seed=4)],
+        [3, 9, 4, 22, 17, 8, 30, 31, 2, 64],
+        sampler=Sampler(1.0, 0.95, 20),
+        max_new_tokens=16,
+        seed=1,
+        stop_ids=frozenset(),
+        deadline_s=0.0,
+    )
+    assert [entry["truncated_at_deadline"] for entry in report["drafters"]] == [True, True]
+    assert [entry["rounds"] for entry in report["drafters"]] == [0, 0]
+    assert set(report["phases_s"]) == {"prefill", "drafter 0", "drafter 1"}
+    assert report["prefill_s"] == report["phases_s"]["prefill"]
 
 
 # --- probe on a widened (Flash-Next family) target -------------------------

@@ -31,6 +31,44 @@ PREFILL_CHUNK = 2048
 VerifyForward = Callable[[mx.array, list[Any]], tuple]
 
 
+class Phases:
+    """Where one probe request's time goes, phase by phase.
+
+    A probe of a long prompt runs for minutes inside the server. Each phase is
+    logged as it ends, so the server log shows how far a request has got, and
+    the totals travel with the result. ``deadline_s`` bounds the request: past
+    it, ``expired`` is true and the probe returns what it has measured.
+    """
+
+    def __init__(self, label: str, deadline_s: float | None = None):
+        self.label = label
+        self.seconds: dict[str, float] = {}
+        self._started = self._mark = time.perf_counter()
+        self._deadline = None if deadline_s is None else self._started + float(deadline_s)
+
+    def done(self, phase: str, detail: str = "") -> None:
+        now = time.perf_counter()
+        self.seconds[phase] = round(self.seconds.get(phase, 0.0) + now - self._mark, 3)
+        print(
+            f"[mtplx] {self.label}: {phase}{f' ({detail})' if detail else ''} {now - self._mark:.1f} s, "
+            f"{now - self._started:.1f} s in all",
+            flush=True,
+        )
+        self._mark = now
+
+    def share_left(self, parts: int) -> float | None:
+        """An even share of what is left before the deadline, as a ``perf_counter`` deadline."""
+
+        if self._deadline is None:
+            return None
+        now = time.perf_counter()
+        return now + max(0.0, self._deadline - now) / max(parts, 1)
+
+    @property
+    def expired(self) -> bool:
+        return self._deadline is not None and time.perf_counter() > self._deadline
+
+
 class TargetSession:
     """One conversation on the target: read a prompt, then verify and commit blocks.
 
@@ -181,6 +219,8 @@ class RoundLog:
     verify_s: float = 0.0
     committed: int = 0
     stopped: bool = False
+    #: The request's deadline ended decoding before ``max_new_tokens``.
+    truncated: bool = False
 
     def add(self, accepted: int, accept_probabilities: Sequence[float]) -> None:
         self.accepted.append(int(accepted))
@@ -202,6 +242,7 @@ class RoundLog:
             "rounds": rounds,
             "committed_tokens": self.committed,
             "stopped_at_eos": self.stopped,
+            "truncated_at_deadline": self.truncated,
             "accepted_histogram": np.bincount(accepted, minlength=self.drafts_per_block + 1).tolist()
             if rounds
             else [],
@@ -228,12 +269,15 @@ def decode_rounds(
     stop_ids: frozenset[int],
     rng: np.random.Generator,
     context_positions: int | None = None,
+    deadline: float | None = None,
 ) -> RoundLog:
     """Decode from the session's current state with ``drafter`` proposing every block.
 
     The drafter starts from the prompt's last positions, as many as its window
     holds, or ``context_positions`` when fewer are given: what a drafter gets
     when only a short tail of the conversation's hidden states is at hand.
+    Decoding ends early, marked ``truncated``, once ``time.perf_counter()``
+    passes ``deadline``.
     """
 
     spec = drafter.spec
@@ -244,6 +288,9 @@ def decode_rounds(
     drafter.observe(ring, held[-window:], session.length - window)
     anchor = first_token
     while log.committed < max_new_tokens and not log.stopped:
+        if deadline is not None and time.perf_counter() > deadline:
+            log.truncated = True
+            break
         started = time.perf_counter()
         proposal = drafter.propose(ring, anchor, head, candidates=sampler.top_k)
         drafts, q_rows = draft_chain(proposal, sampler, rng)
@@ -278,9 +325,15 @@ def measure(
     seed: int,
     stop_ids: frozenset[int],
     context_positions: int | None = None,
+    deadline_s: float | None = None,
 ) -> dict[str, Any]:
-    """Tokens per round for each drafter on ``prompt_ids``, all from one read of the prompt."""
+    """Tokens per round for each drafter on ``prompt_ids``, all from one read of the prompt.
 
+    With ``deadline_s``, what is left of it after the read is shared evenly
+    between the drafters; a drafter that runs out is marked truncated.
+    """
+
+    clock = Phases("block drafter probe", deadline_s)
     head = TargetHead(text_model)
     inner = text_model.model
     for drafter in drafters:
@@ -294,9 +347,8 @@ def measure(
     tap_tail = len(prompt_ids) if any(w is None for w in windows) else max(windows)
 
     session = session_for(text_model, make_cache)
-    started = time.perf_counter()
     last_logits, prompt_taps = session.prefill(prompt_ids, tap_layers, tap_tail)
-    prefill_s = time.perf_counter() - started
+    clock.done("prefill", f"{len(prompt_ids)} tokens")
     start = session.checkpoint()
     first_row = target_rows(last_logits[None], sampler)[0]
 
@@ -318,12 +370,15 @@ def measure(
             stop_ids=stop_ids,
             rng=rng,
             context_positions=context_positions,
+            deadline=clock.share_left(len(drafters) - index),
         )
+        clock.done(f"drafter {index}", f"{log.committed} tokens in {len(log.accepted)} rounds")
         results.append({"head": drafter.spec.head.value, "block_size": drafter.spec.block_size, **log.summary()})
     return {
         "prompt_tokens": len(prompt_ids),
         "context_positions": context_positions,
-        "prefill_s": round(prefill_s, 3),
+        "prefill_s": clock.seconds["prefill"],
+        "phases_s": clock.seconds,
         "sampler": {"temperature": sampler.temperature, "top_p": sampler.top_p, "top_k": sampler.top_k},
         "drafters": results,
     }
@@ -336,6 +391,7 @@ def time_verify_widths(
     widths: Sequence[int],
     rounds: int,
     routes: Sequence[str] = ("eager", "compiled"),
+    deadline_s: float | None = None,
 ) -> dict[str, Any]:
     """What one verify forward costs at each width, at this prompt's context.
 
@@ -346,13 +402,18 @@ def time_verify_widths(
     rows are the prompt's own last tokens: the cost does not depend on them.
     The bank may decline a width and run it eager; each width reports the
     route every timed call took, so a declined width is never read as compiled.
+    Each width's first, untimed call (where a compile or a cache promotion
+    lands) is reported on its own. With ``deadline_s``, timing stops once it
+    has passed, after the round in progress, and the report says so.
     """
 
     from ..graphbank import CompiledVerifyBank
 
+    clock = Phases("verify width probe", deadline_s)
     text_model = getattr(runtime.model, "language_model", runtime.model)
     session = TargetSession(text_model, runtime.make_cache)
     session.prefill(prompt_ids, (), tail=0)
+    clock.done("prefill", f"{len(prompt_ids)} tokens")
     start = session.checkpoint()
     filler = list(prompt_ids[-max(widths) :])
 
@@ -364,18 +425,27 @@ def time_verify_widths(
     def compiled(block: mx.array, cache: list[Any]) -> tuple:
         return bank.forward_ar_capture(block, cache=cache, return_hidden=True, committed_count=session.length)
 
-    report: dict[str, Any] = {"prompt_tokens": len(prompt_ids), "rounds": rounds}
+    report: dict[str, Any] = {"prompt_tokens": len(prompt_ids), "rounds": rounds, "first_use_ms": {}, "rounds_done": {}}
     for name in routes:
+        if clock.expired:
+            report["rounds_done"][name] = 0
+            continue
         forward = {"eager": eager, "compiled": compiled}[name]
-        for width in widths:  # first use of each shape (a compile, a promotion), untimed
-            session.timed_verify(forward, filler[:width], start)
+        report["first_use_ms"][name] = {
+            str(width): round(1000 * session.timed_verify(forward, filler[:width], start), 3) for width in widths
+        }
+        clock.done(f"{name} first use", _widths_line(report["first_use_ms"][name]))
         samples: dict[int, list[float]] = {width: [] for width in widths}
         taken: dict[int, Counter] = {width: Counter() for width in widths}
-        for round_index in range(rounds):
-            shift = round_index % len(widths)
+        done = 0
+        while done < rounds and not clock.expired:
+            shift = done % len(widths)
             for width in [*widths[shift:], *widths[:shift]]:
                 samples[width].append(session.timed_verify(forward, filler[:width], start))
                 taken[width][bank.last_dispatch_route() if forward is compiled else "eager"] += 1
+            done += 1
+        report["rounds_done"][name] = done
+        clock.done(f"{name} timed", f"{done} rounds")
         report[name] = {
             str(width): {
                 "median_ms": round(1000 * float(np.median(values)), 3),
@@ -384,9 +454,18 @@ def time_verify_widths(
                 "routes": dict(taken[width]),
             }
             for width, values in samples.items()
+            if values
         }
+    report["truncated_at_deadline"] = any(done < rounds for done in report["rounds_done"].values())
+    report["phases_s"] = clock.seconds
     report["compiled_bank"] = {
         key: bank.stats.get(key) for key in ("calls", "compiled_calls", "fallback_calls", "fallback_reasons", "traces")
     }
     mx.clear_cache()
     return report
+
+
+def _widths_line(ms_by_width: dict[str, float]) -> str:
+    """``{"4": 51.2, ...}`` as ``w4 51.2 ms, ...``, for a log line."""
+
+    return ", ".join(f"w{width} {ms:.1f} ms" for width, ms in ms_by_width.items())
