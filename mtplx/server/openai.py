@@ -123,6 +123,7 @@ from mtplx.chat_encoding import encode_chat_messages, is_gemma4_tokenizer
 from mtplx.token_prefix import common_prefix_len
 from mtplx.server.stream_recovery import (
     _ATTEMPT_PROMPT_IDS_KEY,
+    _append_metrics_row,
     _metric_for_request,
     _note_metrics_rows_changed,
     _run_stream_recovery_chain,
@@ -17672,9 +17673,7 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
     # counters. Flight end + the durable JSONL below still record warmup
     # rows so forensics keeps the full trail.
     if not bool(safe.get("warmup")):
-        state.last_metrics.append(safe)
-        state.last_metrics = state.last_metrics[-100:]
-        _note_metrics_rows_changed(state)
+        _append_metrics_row(state, safe)
     # Flight recorder terminal event: every completion path (normal, cancel,
     # disconnect) funnels through this sink, so the flight "end" is written
     # even for requests whose client-side accounting is lost (turn-13 class).
@@ -31305,9 +31304,7 @@ def _finalize_batched_ar_generation(
     # Warmup rows stay out of the dashboard ring (see
     # _record_request_metrics); real-request bookkeeping below still runs.
     if not bool(envelope.get("warmup")):
-        state.last_metrics.append(dict(envelope))
-        state.last_metrics = state.last_metrics[-100:]
-        _note_metrics_rows_changed(state)
+        _append_metrics_row(state, dict(envelope))
         # Warming generations are not user requests (adapting community PR
         # #300 by @Blakeolson21): stamping the traffic clock from a warm rung
         # made the ladder defer against its own output and made /health
@@ -31510,9 +31507,7 @@ def _finalize_mtp_batch_generation(
     # Warmup rows stay out of the dashboard ring (see
     # _record_request_metrics); real-request bookkeeping below still runs.
     if not bool(envelope.get("warmup")):
-        state.last_metrics.append(dict(envelope))
-        state.last_metrics = state.last_metrics[-100:]
-        _note_metrics_rows_changed(state)
+        _append_metrics_row(state, dict(envelope))
         # Warming generations are not user requests (adapting community PR
         # #300 by @Blakeolson21): stamping the traffic clock from a warm rung
         # made the ladder defer against its own output and made /health
