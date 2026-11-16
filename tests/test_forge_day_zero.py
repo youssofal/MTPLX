@@ -114,6 +114,25 @@ def test_the_day_runs_to_the_first_handoff_and_resumes_from_its_receipts(tmp_pat
     assert "done     build/optimized-speed" in text and "earlier" in text
 
 
+def test_a_disk_that_cannot_hold_the_packs_and_the_reserve_stops_the_day_before_any_build(tmp_path, monkeypatch):
+    """A source already on disk skipped the disk check: its packs were then
+    written into the space a serving Mac needs for its session cache."""
+
+    import shutil
+    from collections import namedtuple
+
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: usage(4000 * 2**30, 3990 * 2**30, 10 * 2**30))
+    monkeypatch.setattr(day_zero, "_build", lambda day, pack: pytest.fail("built on a full disk"))
+    day = _day(tmp_path, _source(tmp_path))
+
+    code, text = _run(day)
+
+    assert code == 1 and "STOP     download" in text
+    assert "the disk has 10 GiB free" in text and "a 24 GiB reserve" in text
+    assert SPEED.share_of_source == pytest.approx(0.35) and day_zero.Pack("Optimized Quality", {"body_bits": 8}).share_of_source == pytest.approx(0.6)
+
+
 def test_through_stops_after_the_named_step(tmp_path):
     day = _day(tmp_path, _source(tmp_path))
 

@@ -41,8 +41,11 @@ from mtplx.commands import forge_census, forge_release_kit
 #: Kept free after everything is written: a serving Mac with less has failed
 #: to save its session cache.
 DISK_RESERVE_BYTES = 24 * 2**30
-#: A pack is at most this share of a bfloat16 source (8-bit body, bfloat16 tower).
-PACK_SHARE_OF_SOURCE = 0.6
+#: What a pack adds to its body's bits over a bfloat16 source's sixteen: the
+#: packing's scales and biases, the modules kept at 8 bits, the tower and the
+#: small tensors in their float type.  (The published Flash-Next packs are
+#: 0.29 to 0.32 of their source at 4 bits.)
+PACK_OVERHEAD_SHARE = 0.1
 
 OPTIMIZED_SPEED = "Optimized Speed"
 BARE_SPEED = "Bare Speed"
@@ -133,6 +136,13 @@ class Pack:
         """Built with float16 structural tensors: the sibling for M1 and M2, which have no native bfloat16."""
 
         return str(self.recipe.get("body_dtype") or "").lower() in ("fp16", "float16", "f16")
+
+    @property
+    def share_of_source(self) -> float:
+        """At most this much of a bfloat16 source's bytes, for the disk check."""
+
+        bits = self.recipe.get("body_bits")
+        return min(1.0, (4 if bits is None else int(bits)) / 16 + PACK_OVERHEAD_SHARE)
 
     @property
     def detail(self) -> str:
@@ -244,20 +254,32 @@ def _census(day: Day) -> dict[str, Any]:
 def _download(day: Day) -> dict[str, Any]:
     local = Path(day.source).expanduser()
     if local.is_dir():
-        return {"path": str(local.resolve()), "bytes": _folder_bytes(local), "fetched": False}
+        size = _folder_bytes(local)
+        _require_disk(day, source_bytes=size, to_fetch=0)
+        return {"path": str(local.resolve()), "bytes": size, "fetched": False}
     from mtplx.commands.forge import probe_source
     from mtplx.hf_loader import pull_model
 
     size = int(probe_source(day.source).get("estimated_size_bytes") or 0)
-    need = int(size * (1 + PACK_SHARE_OF_SOURCE * len(day.packs))) + DISK_RESERVE_BYTES
-    free = shutil.disk_usage(day.out).free
-    if free < need:
-        raise Stop(
-            f"the disk has {free / 2**30:.0f} GiB free; the source ({size / 2**30:.0f} GiB), {len(day.packs)} pack(s) "
-            f"and a {DISK_RESERVE_BYTES / 2**30:.0f} GiB reserve need {need / 2**30:.0f} GiB"
-        )
+    _require_disk(day, source_bytes=size, to_fetch=size)
     pulled = pull_model(day.source, cache_dir=day.out / "source")
     return {"path": str(pulled["path"]), "bytes": int(pulled.get("size_bytes") or 0), "fetched": True}
+
+
+def _require_disk(day: Day, *, source_bytes: int, to_fetch: int) -> None:
+    """Stop before anything is written when the day would not leave the reserve free."""
+
+    packs = sum(int(source_bytes * pack.share_of_source) for pack in day.packs)
+    need = to_fetch + packs + DISK_RESERVE_BYTES
+    free = shutil.disk_usage(day.out).free
+    if free < need:
+        gib = 2**30
+        raise Stop(
+            f"the disk has {free / gib:.0f} GiB free; "
+            + (f"the source ({to_fetch / gib:.0f} GiB), " if to_fetch else "")
+            + f"{len(day.packs)} pack(s) (up to {packs / gib:.0f} GiB) and a {DISK_RESERVE_BYTES / gib:.0f} GiB reserve "
+            f"need {need / gib:.0f} GiB"
+        )
 
 
 def _build(day: Day, pack: Pack) -> dict[str, Any]:
