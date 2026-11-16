@@ -34539,6 +34539,10 @@ def _prewarm_gqa_packed_pipelines() -> bool:
             )
             if out is not None:
                 mx.eval(out)
+        # The wide verify lanes of a copy round, when one is switched on.
+        from mtplx.kernels.copy_round_warmup import warm_copy_round_pipelines
+
+        warm_copy_round_pipelines()
         return True
     except Exception:
         return False

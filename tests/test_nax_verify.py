@@ -470,3 +470,40 @@ def test_m32_tile_routes_only_when_switched_on(monkeypatch) -> None:
         assert mx.array_equal(y_on, direct)
     finally:
         uninstall_nax_qlinear_patch()
+
+
+def test_four_rows_go_to_mlx_only_when_switched_and_never_the_head(monkeypatch) -> None:
+    """MTPLX_VERIFY_M4_MLX=1 hands a layer's four-row verify product to MLX
+    (counted as ``m4_mlx``); other widths, the vocabulary head and a prefill
+    forward keep their routes, and with the switch off nothing changes."""
+    from mtplx import nax_verify
+    from mtplx.attention_context import attention_phase
+    from mtplx.nax_verify import M4_MLX_ENV, nax_qlinear_fallback_counts
+
+    layer = nn.QuantizedLinear(512, 256, bias=False, group_size=64, bits=4)
+    rows = lambda count: (mx.random.normal((count, 512), dtype=mx.float32) * 0.5).astype(mx.bfloat16)  # noqa: E731
+    stock = lambda x: _stock(x, layer["weight"], layer["scales"], layer["biases"])  # noqa: E731
+    served = lambda: nax_qlinear_fallback_counts.get("m4_mlx", 0)  # noqa: E731
+
+    report = install_nax_qlinear_patch()
+    assert report["installed"] is True
+    try:
+        four = rows(4)
+        monkeypatch.delenv(M4_MLX_ENV, raising=False)
+        before = served()
+        lane = layer(four)
+        assert served() == before
+
+        monkeypatch.setenv(M4_MLX_ENV, "1")
+        assert mx.array_equal(layer(four), stock(four))
+        assert served() == before + 1
+        assert not mx.array_equal(lane, stock(four)), "the fixture must tell the lane from MLX"
+
+        layer(rows(6))
+        with attention_phase("prefill"):
+            layer(four)
+        monkeypatch.setattr(nax_verify, "_HEAD_OUTPUTS", 256)
+        layer(four)
+        assert served() == before + 1
+    finally:
+        uninstall_nax_qlinear_patch()

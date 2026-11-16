@@ -1061,6 +1061,29 @@ def _count_qlinear_fallback(bits: int, m: int) -> None:
     nax_qlinear_fallback_counts[key] = nax_qlinear_fallback_counts.get(key, 0) + 1
 
 
+M4_MLX_ENV = "MTPLX_VERIFY_M4_MLX"
+# The vocabulary head has its own four-row lane, measured apart from the layers'.
+_HEAD_OUTPUTS = 100000
+
+
+def _four_rows_on_mlx(layer, x: mx.array) -> bool:
+    """MLX's own product serves this four-row call (``MTPLX_VERIFY_M4_MLX=1``).
+
+    A four-row product is the verify of a depth-3 draft, the default round.
+    Alone on an M5 Max with MLX 0.32.2, MLX's product is ahead of the four-row
+    lanes on the layers' shapes: 0.112 against 0.124 ms on the MLP's gate,
+    0.138 against 0.181 on its down projection, 0.065 against 0.074 on the
+    8-bit GDN output (``verify-1-products.json``, 2026-11-16). The lanes were
+    chosen through the server on earlier MLX builds, where small threadgroups
+    behaved differently beside the attention kernels, so the server decides
+    again: the switch is the arm, off until its row exists.
+    """
+
+    if not _env_flag(M4_MLX_ENV) or x.ndim < 2:
+        return False
+    return x.size // int(x.shape[-1]) == 4 and int(layer["weight"].shape[0]) < _HEAD_OUTPUTS
+
+
 def install_nax_qlinear_patch() -> dict[str, object]:
     """Route verify-shaped (M in 4..16) 4-bit QuantizedLinear calls through the
     NAX/m4 verify kernels. Decode (M=1..3) and prefill (M>16) stay stock.
@@ -1086,6 +1109,9 @@ def install_nax_qlinear_patch() -> dict[str, object]:
             nax_qlinear_fallback_counts["exact_t0"] = (
                 nax_qlinear_fallback_counts.get("exact_t0", 0) + 1
             )
+            return original(self, x)
+        if _four_rows_on_mlx(self, x) and current_attention_phase() != "prefill":
+            nax_qlinear_fallback_counts["m4_mlx"] = nax_qlinear_fallback_counts.get("m4_mlx", 0) + 1
             return original(self, x)
         bits = int(getattr(self, "bits", 0) or 0)
         group_size = int(getattr(self, "group_size", 0) or 0)
