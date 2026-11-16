@@ -90,6 +90,7 @@ def register_block_drafter_probe(app: FastAPI, state: Any) -> None:
             prompt(body),
             widths=[int(w) for w in body.get("widths", (1, 4, 5, 6, 8, 12, 16))],
             rounds=int(body.get("rounds", 12)),
+            routes=tuple(body.get("routes", ("eager", "compiled"))),
         )
 
     async def under_lock(work: Callable[[dict[str, Any]], dict[str, Any]], body: dict[str, Any]) -> dict[str, Any]:

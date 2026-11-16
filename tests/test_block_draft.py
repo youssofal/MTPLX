@@ -381,6 +381,9 @@ def test_verify_widths_are_timed_on_the_eager_and_the_compiled_route(tmp_path):
     assert not any(name.startswith("bank_eager") for name in report["compiled"]["4"]["routes"])
     assert report["compiled_bank"]["compiled_calls"] > 0
 
+    compiled_only = time_verify_widths(runtime, [3, 9, 4, 22, 17, 8, 30, 31], widths=[1, 4], rounds=1, routes=("compiled",))
+    assert "eager" not in compiled_only and set(compiled_only["compiled"]) == {"1", "4"}
+
 
 # --- probe on a widened (Flash-Next family) target -------------------------
 

@@ -335,11 +335,12 @@ def time_verify_widths(
     *,
     widths: Sequence[int],
     rounds: int,
+    routes: Sequence[str] = ("eager", "compiled"),
 ) -> dict[str, Any]:
     """What one verify forward costs at each width, at this prompt's context.
 
-    Two routes, from one read of the prompt: the eager capture forward, and
-    the compiled verify bank the product's MTP round uses (built here with
+    Up to two routes, from one read of the prompt: the eager capture forward,
+    and the compiled verify bank the product's MTP round uses (built here with
     room for the widest width). Widths are interleaved and the starting width
     rotates every round, so a clock that drifts moves every width alike. The
     rows are the prompt's own last tokens: the cost does not depend on them.
@@ -364,22 +365,23 @@ def time_verify_widths(
         return bank.forward_ar_capture(block, cache=cache, return_hidden=True, committed_count=session.length)
 
     report: dict[str, Any] = {"prompt_tokens": len(prompt_ids), "rounds": rounds}
-    for name, forward in (("eager", eager), ("compiled", compiled)):
+    for name in routes:
+        forward = {"eager": eager, "compiled": compiled}[name]
         for width in widths:  # first use of each shape (a compile, a promotion), untimed
             session.timed_verify(forward, filler[:width], start)
         samples: dict[int, list[float]] = {width: [] for width in widths}
-        routes: dict[int, Counter] = {width: Counter() for width in widths}
+        taken: dict[int, Counter] = {width: Counter() for width in widths}
         for round_index in range(rounds):
             shift = round_index % len(widths)
             for width in [*widths[shift:], *widths[:shift]]:
                 samples[width].append(session.timed_verify(forward, filler[:width], start))
-                routes[width][bank.last_dispatch_route() if forward is compiled else "eager"] += 1
+                taken[width][bank.last_dispatch_route() if forward is compiled else "eager"] += 1
         report[name] = {
             str(width): {
                 "median_ms": round(1000 * float(np.median(values)), 3),
                 "p10_ms": round(1000 * float(np.percentile(values, 10)), 3),
                 "p90_ms": round(1000 * float(np.percentile(values, 90)), 3),
-                "routes": dict(routes[width]),
+                "routes": dict(taken[width]),
             }
             for width, values in samples.items()
         }
