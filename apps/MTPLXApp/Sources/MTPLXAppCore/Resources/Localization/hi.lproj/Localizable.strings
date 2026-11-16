@@ -1821,3 +1821,5 @@
 "opened Hermes in %@" = "Hermes %@ में खुला";
 "opened OpenCode in %@" = "OpenCode %@ में खुला";
 "opened Pi in %@" = "Pi %@ में खुला";
+"MTPLX's Metal engine serves this model on this Mac." = "MTPLX का Metal इंजन इस Mac पर यह मॉडल चलाता है।";
+"Served by the V3 Metal engine" = "V3 Metal इंजन द्वारा चलाया जाता है";

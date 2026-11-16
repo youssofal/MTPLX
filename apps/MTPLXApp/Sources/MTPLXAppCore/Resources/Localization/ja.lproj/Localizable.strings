@@ -1821,3 +1821,5 @@
 "opened Hermes in %@" = "Hermes を %@ で開きました";
 "opened OpenCode in %@" = "OpenCode を %@ で開きました";
 "opened Pi in %@" = "Pi を %@ で開きました";
+"MTPLX's Metal engine serves this model on this Mac." = "この Mac では MTPLX の Metal エンジンがこのモデルを実行します。";
+"Served by the V3 Metal engine" = "V3 Metal エンジンで実行";

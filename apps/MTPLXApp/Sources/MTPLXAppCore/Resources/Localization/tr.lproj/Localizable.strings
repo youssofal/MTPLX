@@ -1821,3 +1821,5 @@
 "opened Hermes in %@" = "Hermes %@ içinde açıldı";
 "opened OpenCode in %@" = "OpenCode %@ içinde açıldı";
 "opened Pi in %@" = "Pi %@ içinde açıldı";
+"MTPLX's Metal engine serves this model on this Mac." = "MTPLX'in Metal motoru bu modeli bu Mac'te çalıştırır.";
+"Served by the V3 Metal engine" = "V3 Metal motoruyla çalışır";

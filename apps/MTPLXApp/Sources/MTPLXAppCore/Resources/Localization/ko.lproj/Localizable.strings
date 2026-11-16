@@ -1821,3 +1821,5 @@
 "opened Hermes in %@" = "Hermes를 %@에서 열었습니다";
 "opened OpenCode in %@" = "OpenCode를 %@에서 열었습니다";
 "opened Pi in %@" = "Pi를 %@에서 열었습니다";
+"MTPLX's Metal engine serves this model on this Mac." = "이 Mac에서는 MTPLX의 Metal 엔진이 이 모델을 실행합니다.";
+"Served by the V3 Metal engine" = "V3 Metal 엔진으로 실행";

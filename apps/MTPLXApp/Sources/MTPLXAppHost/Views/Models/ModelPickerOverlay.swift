@@ -342,6 +342,7 @@ struct ModelPickerOverlay: View, Equatable {
             displayName: row.displayName,
             detail: row.option.localizedDetail,
             isInstalled: row.isInstalled,
+            servedByNativeEngine: detectedHardware?.nativeEngineServes(row.option) ?? false,
             selected: row.selected,
             applying: applyingModelID == row.id,
             removing: removingModelID == row.id,
@@ -1066,6 +1067,8 @@ struct ModelRowView: View {
     let displayName: String
     let detail: String
     let isInstalled: Bool
+    /// The V3 badge: the Metal engine serves this model on this Mac.
+    var servedByNativeEngine = false
     let selected: Bool
     let applying: Bool
     let removing: Bool
@@ -1096,6 +1099,9 @@ struct ModelRowView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .help(displayName)
+                        if servedByNativeEngine {
+                            V3Badge()
+                        }
                         statusBadge
                     }
                     Text(detail)

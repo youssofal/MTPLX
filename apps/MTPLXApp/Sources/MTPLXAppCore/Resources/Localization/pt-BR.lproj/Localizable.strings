@@ -1821,3 +1821,5 @@
 "opened Hermes in %@" = "Hermes aberto no %@";
 "opened OpenCode in %@" = "OpenCode aberto no %@";
 "opened Pi in %@" = "Pi aberto no %@";
+"MTPLX's Metal engine serves this model on this Mac." = "O motor Metal do MTPLX executa este modelo neste Mac.";
+"Served by the V3 Metal engine" = "Executado pelo motor Metal V3";

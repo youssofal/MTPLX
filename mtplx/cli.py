@@ -948,9 +948,13 @@ def cmd_settings_public(args: argparse.Namespace) -> int:
 
 
 def cmd_hardware_public(args: argparse.Namespace) -> int:
+    from .engine import coverage
     from .hardware import inspect_hardware
 
     payload = inspect_hardware()
+    # Which models the Metal engine serves on this Mac (the app's V3 badge),
+    # from the checks the engine itself makes before it serves.
+    payload["native_engine"] = coverage.status()
     if getattr(args, "json", False):
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
@@ -972,6 +976,13 @@ def cmd_hardware_public(args: argparse.Namespace) -> int:
     # to a human reads as "your Mac failed a check", which is not what the
     # field means. The JSON document keeps both fields unchanged.
     print("acceleration profile: not measured by this command")
+    native = payload["native_engine"]
+    print(
+        "Metal engine (V3): serves "
+        + ", ".join(coverage.SERVED_BACKENDS.get(name, name) for name in native["serves"])
+        if native["serves"]
+        else f"Metal engine (V3): serves nothing here ({native['reason'] or 'unavailable'})"
+    )
     for warning in payload.get("warnings") or []:
         print(f"warning: {warning}")
     return 0

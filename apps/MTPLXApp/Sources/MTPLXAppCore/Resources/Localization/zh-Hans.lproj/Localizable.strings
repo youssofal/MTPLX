@@ -1821,3 +1821,5 @@
 "opened Hermes in %@" = "已在 %@ 中打开 Hermes";
 "opened OpenCode in %@" = "已在 %@ 中打开 OpenCode";
 "opened Pi in %@" = "已在 %@ 中打开 Pi";
+"MTPLX's Metal engine serves this model on this Mac." = "在这台 Mac 上，MTPLX 的 Metal 引擎运行此模型。";
+"Served by the V3 Metal engine" = "由 V3 Metal 引擎运行";
