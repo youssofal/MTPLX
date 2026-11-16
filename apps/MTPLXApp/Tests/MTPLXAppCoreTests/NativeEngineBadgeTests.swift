@@ -1,0 +1,44 @@
+import XCTest
+@testable import MTPLXAppCore
+
+/// The V3 badge follows the checkpoint architecture the Metal engine serves
+/// (`native_engine.serves`, a config.json `model_type`), never a family name
+/// or backend id that dense and mixture-of-experts packs share.
+final class NativeEngineBadgeTests: XCTestCase {
+    private func card(_ id: String) throws -> MTPLXModelOption {
+        try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == id }, id)
+    }
+
+    private func mac(serving architectures: [String]) -> DetectedHardware {
+        DetectedHardware(
+            chipName: "Apple M5 Max",
+            unifiedMemoryBytes: Int64(128) << 30,
+            nativeEngineArchitectures: architectures
+        )
+    }
+
+    func testTonightOnlyFlashNextCardsCarryTheBadge() throws {
+        let mac = mac(serving: ["qwen4_exp"])
+        XCTAssertTrue(mac.nativeEngineServes(try card("flash-next-optimized-speed")))
+        XCTAssertTrue(mac.nativeEngineServes(try card("flash-next-bare-speed")))
+        XCTAssertFalse(mac.nativeEngineServes(try card("qwen38-27b-optimized-speed")))
+        XCTAssertFalse(mac.nativeEngineServes(try card("qwen36-35b-a3b-optimized-speed")))
+    }
+
+    func testListingTheMoEArchitectureBadgesNoDenseQwen36Card() throws {
+        let mac = mac(serving: ["qwen4_exp", "qwen3_5_moe"])
+        XCTAssertTrue(mac.nativeEngineServes(try card("qwen36-35b-a3b-optimized-speed")))
+        let dense = MTPLXModelOption.officialCatalog.filter {
+            $0.modelFamily == "qwen3_6" && $0.checkpointArchitecture != "qwen3_5_moe"
+        }
+        XCTAssertFalse(dense.isEmpty)
+        for option in dense {
+            XCTAssertFalse(mac.nativeEngineServes(option), option.id)
+        }
+        XCTAssertFalse(mac.nativeEngineServes(try card("qwen38-27b-optimized-speed")))
+    }
+
+    func testAMacWhoseEngineServesNothingShowsNoBadge() throws {
+        XCTAssertFalse(mac(serving: []).nativeEngineServes(try card("flash-next-optimized-speed")))
+    }
+}

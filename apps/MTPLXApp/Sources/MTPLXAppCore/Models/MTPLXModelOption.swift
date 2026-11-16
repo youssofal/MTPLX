@@ -255,6 +255,28 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         Self.modelFamily(for: hfModelID)
     }
 
+    /// The checkpoint architecture the native engine's sites key on: the
+    /// `model_type` of the pack's config.json (16 November: `qwen4_exp` for
+    /// every Flash-Next pack, `qwen3_5_moe` for the 35B-A3B, `qwen3_5` for
+    /// the dense 27B). Named only where the catalog's name says it for sure;
+    /// nil means no claim, so no V3 badge. A lane that gives another
+    /// architecture an engine site adds its marker here with the value read
+    /// from its packs.
+    public var checkpointArchitecture: String? {
+        Self.checkpointArchitecture(for: hfModelID)
+    }
+
+    static func checkpointArchitecture(for model: String) -> String? {
+        let name = Self.normalized(model).replacingOccurrences(of: "_", with: "-")
+        if name.contains("flash-next") || name.contains("flashnext") {
+            return "qwen4_exp"
+        }
+        if name.contains("35b-a3b") {
+            return "qwen3_5_moe"
+        }
+        return nil
+    }
+
     public var supportsOnboardingTune: Bool {
         Self.supportsOnboardingTune(family: modelFamily)
     }
