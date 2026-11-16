@@ -82,8 +82,11 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
         }
     }
 
-    /// SF Symbol identifier. Picked so every glyph reads at the same
-    /// visual weight as a single-stroke monochrome shape:
+    /// SF Symbol identifier, shown where the target has no installed app
+    /// to take an icon from (the launch picker shows OpenCode, Hermes,
+    /// Codex and Claude with the installed app's own icon). Picked so
+    /// every glyph reads at the same visual weight as a single-stroke
+    /// monochrome shape:
     ///   - chat → single message bubble (`text.bubble`) — the dual
     ///     bubbles SF Symbol was visually heavier than its siblings.
     ///   - openCode → `square` is an outlined frame (the SF Symbol
@@ -101,7 +104,7 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
         case .openWebUI: return "globe"
         case .pi: return "pi"
         case .openCode: return "square"
-        case .hermes: return "sparkles"  // fallback only; launch picker renders the real Hermes logo
+        case .hermes: return "sparkles"
         case .claudeCode: return "asterisk"
         case .codex: return "terminal"
         case .benchmark: return "function"
