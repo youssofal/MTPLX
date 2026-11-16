@@ -1839,3 +1839,14 @@
 "Speed in the menu bar" = "Velocidade na barra de menus";
 "Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "Mostra se o MTPLX está rodando e, enquanto responde, a que velocidade. Clique para os controles rápidos.";
 "Stop (loading…)" = "Parar (carregando…)";
+"Hugging Face checkpoint" = "Checkpoint do Hugging Face";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Fonte AWQ detectada (formato compressed-tensors). O Forge vai converter o corpo para MLX-affine e extrair o sidecar MTP.";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "Instale ou atualize o MTPLX para usar o Forge. O restante do app continua funcionando sem ele.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "O Forge não está disponível no MTPLX instalado. Instale ou atualize o MTPLX para usá-lo.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "O Forge não está disponível no MTPLX instalado. Instale ou atualize o MTPLX para publicar.";
+"A build is in progress. Go back to it." = "Há uma compilação em andamento. Voltar a ela.";
+"Start a new build" = "Iniciar uma nova compilação";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "O MTP escreve vários tokens por passo, e é daí que vem a velocidade do MTPLX. O Baseline escreve um token por vez: a mesma qualidade, mais lento. Use para comparar.";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Desligado, a cabeça de rascunho não é carregada e o modelo roda como Baseline, seja qual for o modo de geração: mais lento. Deixe ligado.";
+"Performance Lock is on: 1 Hz polling, animations paused." = "O bloqueio de desempenho está ligado: consulta a 1 Hz, animações pausadas.";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Depois de uma mudança, cada conversa que você continuar lê o prompt inteiro de novo uma vez: os prompts salvos ficam guardados por posição.";

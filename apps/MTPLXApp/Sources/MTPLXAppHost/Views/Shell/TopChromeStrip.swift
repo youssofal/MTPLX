@@ -66,7 +66,12 @@ struct TopChromeStrip: View {
                                 .font(.system(size: 8, weight: .bold))
                         }
                         .foregroundStyle(Brand.typeSecondary)
-                        .frame(maxWidth: 280, alignment: .leading)
+                        // Room for the longest catalog name in full at the
+                        // default window size. At 280 points the end of the
+                        // name, the part that tells the packs apart, was cut
+                        // ("QWEN 3.8 FLASH-NEXT OPTIMIZED SPE…"). A narrower
+                        // window still shrinks it.
+                        .frame(maxWidth: 360, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)

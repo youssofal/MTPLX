@@ -1839,3 +1839,14 @@
 "Speed in the menu bar" = "Geschwindigkeit in der Menüleiste";
 "Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "Zeigt, ob MTPLX läuft und, während es antwortet, wie schnell. Klicken öffnet die Schnellsteuerung.";
 "Stop (loading…)" = "Stoppen (lädt…)";
+"Hugging Face checkpoint" = "Hugging-Face-Checkpoint";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ-Quelle erkannt (compressed-tensors-Format). Forge wandelt den Modellkörper in MLX-affine um und extrahiert das MTP-Sidecar.";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "Installiere oder aktualisiere MTPLX, um Forge zu nutzen. Der Rest der App funktioniert auch ohne.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "Forge ist in der installierten MTPLX-Version nicht verfügbar. Installiere oder aktualisiere MTPLX, um es zu nutzen.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "Forge ist in der installierten MTPLX-Version nicht verfügbar. Installiere oder aktualisiere MTPLX, um zu veröffentlichen.";
+"A build is in progress. Go back to it." = "Ein Build läuft. Zurück zu ihm.";
+"Start a new build" = "Neuen Build starten";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP schreibt mehrere Tokens pro Schritt, daher kommt die Geschwindigkeit von MTPLX. Baseline schreibt ein Token nach dem anderen: gleiche Qualität, langsamer. Zum Vergleichen gedacht.";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Aus lädt den Entwurfskopf nicht, das Modell läuft dann als Baseline, egal was der Generierungsmodus sagt: langsamer. Lass es an.";
+"Performance Lock is on: 1 Hz polling, animations paused." = "Leistungssperre ist an: Abfrage einmal pro Sekunde, Animationen pausiert.";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Nach einer Änderung liest jede Unterhaltung, die du fortsetzt, ihren ganzen Prompt einmal neu: Gespeicherte Prompts gelten je Stufe.";

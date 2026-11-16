@@ -48,11 +48,12 @@ public enum ForgeSubMode: String, CaseIterable, Equatable, Sendable {
 //   conversion; may still need MTP sidecar extraction/calibration.
 // - `mlxAffineWithMtp`: full MLX-affine artifact with the MTP sidecar
 //   already published. Verify-only path.
-// - `compressedTensorsAwq`: cyankiwi-style AWQ-4bit using vLLM's
+// - `compressedTensorsAwq`: an AWQ 4-bit checkpoint in the
 //   compressed-tensors layout. Needs the AWQ → MLX-affine converter
 //   the Python agent is writing; non-trivial.
-// - `hfVllm`: any other HF model that vLLM/SGLang can serve. May or
-//   may not have MTP — probe reports separately.
+// - `hfVllm`: any other Hugging Face checkpoint (the case and its raw
+//   value are the name saved runs and the Python side already use). May
+//   or may not have MTP — probe reports separately.
 // - `unknown`: probe completed but couldn't classify; surface as a
 //   warning in PlanStage, let the user override or abort.
 
@@ -71,8 +72,8 @@ public enum ForgeSourceFormat: String, Equatable, Sendable, Codable {
 // Defaults are auto-picked by `ForgeRecipe.defaultFor(format:)` and
 // rendered read-only unless the user opens the "Advanced" disclosure.
 //
-// MTP policy default is `.keepBf16` — mlx-lm PR #990 review evidence
-// shows quantizing MTP weights collapses MoE acceptance to 5-11%.
+// MTP policy default is `.keepBf16`: a quantized MTP head lowers draft
+// acceptance sharply on MoE models, which costs most of MTP's speed.
 // `.requantize` is allowed but gated by the user explicitly
 // acknowledging the warning in PlanStage, which sets
 // `hasAcknowledgedDegradedMTP = true` on the orchestrator.
@@ -165,9 +166,9 @@ public struct ForgeRecipe: Equatable, Sendable, Codable {
         }
     }
 
-    /// Whether this recipe would degrade MTP acceptance (per mlx-lm
-    /// PR #990 evidence). PlanStage uses this to drive the warning
-    /// chip + override gate.
+    /// Whether this recipe would degrade MTP acceptance (a quantized MTP
+    /// head lowers it sharply on MoE models). PlanStage uses this to drive
+    /// the warning chip + override gate.
     public var degradesMtp: Bool {
         mtpPolicy == .requantize
     }

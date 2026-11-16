@@ -1839,3 +1839,14 @@
 "Speed in the menu bar" = "السرعة في شريط القوائم";
 "Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "يعرض ما إذا كان MTPLX يعمل، وسرعته أثناء الإجابة. انقر عليه للوصول إلى عناصر التحكم السريعة.";
 "Stop (loading…)" = "إيقاف (جارٍ التحميل…)";
+"Hugging Face checkpoint" = "نقطة حفظ من Hugging Face";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "تم اكتشاف مصدر AWQ (بتنسيق compressed-tensors). سيحوّل Forge جسم النموذج إلى MLX-affine ويستخرج ملحق MTP.";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "ثبّت MTPLX أو حدّثه لاستخدام Forge. يظل باقي التطبيق يعمل بدونه.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "Forge غير متوفر في نسخة MTPLX المثبتة. ثبّت MTPLX أو حدّثه لاستخدامه.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "Forge غير متوفر في نسخة MTPLX المثبتة. ثبّت MTPLX أو حدّثه للنشر.";
+"A build is in progress. Go back to it." = "هناك عملية بناء قيد التنفيذ. عُد إليها.";
+"Start a new build" = "ابدأ عملية بناء جديدة";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "يكتب MTP عدة رموز في كل خطوة، ومن هنا تأتي سرعة MTPLX. يكتب الوضع الأساسي (Baseline) رمزًا واحدًا في كل مرة: الجودة نفسها، لكن أبطأ. استخدمه للمقارنة.";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "عند الإيقاف لا يُحمَّل رأس المسودة، فيعمل النموذج بالوضع الأساسي (Baseline) مهما كان وضع التوليد: أبطأ. اتركه مفعّلًا.";
+"Performance Lock is on: 1 Hz polling, animations paused." = "قفل الأداء مفعّل: تحديث مرة كل ثانية، والحركات متوقفة.";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "بعد أي تغيير، تقرأ كل محادثة تتابعها موجّهها كاملًا مرة أخرى مرة واحدة: تُحفظ الموجّهات لكل وضع على حدة.";

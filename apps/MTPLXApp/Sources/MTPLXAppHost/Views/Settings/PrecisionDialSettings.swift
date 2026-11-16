@@ -22,7 +22,7 @@ struct PrecisionDialRows: View {
             }
             if let shown {
                 SettingsInfoRow(item: .precisionParts) {
-                    parts(shown)
+                    parts(shown, changeable: (loaded?.offered.count ?? 0) > 1)
                 }
             }
         }
@@ -89,15 +89,26 @@ struct PrecisionDialRows: View {
         return tr("Answers can differ slightly from Quality. Applies when MTPLX restarts.")
     }
 
-    private func parts(_ position: PrecisionPositions.Position) -> some View {
-        Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 4) {
-            GridRow {
-                Text(tr("Attention history"))
-                Text(Self.width(position.historyBits))
+    /// The parts the shown position sets and, where the model offers a
+    /// choice, what a change costs: prompts are saved per position (the
+    /// position is part of a conversation's cache identity), so the next
+    /// turn of each conversation reads its prompt again.
+    private func parts(_ position: PrecisionPositions.Position, changeable: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 4) {
+                GridRow {
+                    Text(tr("Attention history"))
+                    Text(Self.width(position.historyBits))
+                }
+                GridRow {
+                    Text(tr("Wide matrix operands"))
+                    Text(Self.width(position.operandBits))
+                }
             }
-            GridRow {
-                Text(tr("Wide matrix operands"))
-                Text(Self.width(position.operandBits))
+            if changeable {
+                Text(tr("After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position."))
+                    .foregroundStyle(Brand.typeTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

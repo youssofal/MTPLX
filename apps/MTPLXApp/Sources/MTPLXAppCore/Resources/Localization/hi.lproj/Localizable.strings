@@ -1839,3 +1839,14 @@
 "Speed in the menu bar" = "मेन्यू बार में गति";
 "Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "दिखाता है कि MTPLX चल रहा है या नहीं, और जवाब देते समय कितनी तेज़ी से। त्वरित नियंत्रणों के लिए इस पर क्लिक करें।";
 "Stop (loading…)" = "रोकें (लोड हो रहा है…)";
+"Hugging Face checkpoint" = "Hugging Face चेकपॉइंट";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ स्रोत मिला (compressed-tensors फ़ॉर्मैट)। Forge मॉडल बॉडी को MLX-affine में बदलेगा और MTP साइडकार निकालेगा।";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "Forge इस्तेमाल करने के लिए MTPLX इंस्टॉल या अपडेट करें। बाकी ऐप इसके बिना भी काम करता है।";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "इंस्टॉल किए गए MTPLX में Forge उपलब्ध नहीं है। इसे इस्तेमाल करने के लिए MTPLX इंस्टॉल या अपडेट करें।";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "इंस्टॉल किए गए MTPLX में Forge उपलब्ध नहीं है। प्रकाशित करने के लिए MTPLX इंस्टॉल या अपडेट करें।";
+"A build is in progress. Go back to it." = "एक बिल्ड चल रहा है। उस पर वापस जाएँ।";
+"Start a new build" = "नया बिल्ड शुरू करें";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP हर चरण में कई टोकन लिखता है, MTPLX की गति यहीं से आती है। Baseline एक बार में एक टोकन लिखता है: वही गुणवत्ता, पर धीमा। इसे तुलना के लिए इस्तेमाल करें।";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "बंद करने पर ड्राफ़्ट हेड लोड नहीं होता, इसलिए जनरेशन मोड कुछ भी कहे, मॉडल Baseline की तरह चलता है: धीमा। इसे चालू रखें।";
+"Performance Lock is on: 1 Hz polling, animations paused." = "परफ़ॉर्मेंस लॉक चालू है: हर सेकंड एक बार पोलिंग, एनिमेशन रुके हुए।";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "बदलाव के बाद, आप जो भी बातचीत जारी रखते हैं वह अपना पूरा प्रॉम्प्ट एक बार फिर पढ़ती है: सहेजे गए प्रॉम्प्ट हर स्थिति के लिए अलग रखे जाते हैं।";

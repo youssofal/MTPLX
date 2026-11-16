@@ -1839,3 +1839,14 @@
 "Speed in the menu bar" = "在菜单栏显示速度";
 "Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "显示 MTPLX 是否在运行，以及回答时的速度。点击可打开快捷控制。";
 "Stop (loading…)" = "停止（加载中…）";
+"Hugging Face checkpoint" = "Hugging Face 检查点";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "检测到 AWQ 来源（compressed-tensors 格式）。Forge 会将主体转换为 MLX-affine，并提取 MTP 附属文件。";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "安装或更新 MTPLX 即可使用 Forge。应用的其他功能不受影响。";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "已安装的 MTPLX 中没有 Forge。安装或更新 MTPLX 后即可使用。";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "已安装的 MTPLX 中没有 Forge。安装或更新 MTPLX 后即可发布。";
+"A build is in progress. Go back to it." = "有构建正在进行。返回该构建。";
+"Start a new build" = "开始新的构建";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP 每步写出多个 token，这正是 MTPLX 速度的来源。Baseline 每次只写一个 token：质量相同，但更慢。用于对比。";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "关闭后不加载草稿头，无论生成模式如何设置，模型都以 Baseline 运行：更慢。请保持开启。";
+"Performance Lock is on: 1 Hz polling, animations paused." = "性能锁已开启：每秒轮询一次，动画已暂停。";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "更改后，你继续的每个对话都会重新读取一次完整提示：已保存的提示按档位分别保存。";

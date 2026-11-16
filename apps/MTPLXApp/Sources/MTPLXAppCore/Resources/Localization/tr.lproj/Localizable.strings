@@ -1839,3 +1839,14 @@
 "Speed in the menu bar" = "Menü çubuğunda hız";
 "Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "MTPLX'in çalışıp çalışmadığını ve yanıt verirken ne kadar hızlı olduğunu gösterir. Hızlı denetimler için tıklayın.";
 "Stop (loading…)" = "Durdur (yükleniyor…)";
+"Hugging Face checkpoint" = "Hugging Face checkpoint'i";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ kaynağı algılandı (compressed-tensors biçimi). Forge gövdeyi MLX-affine'e dönüştürecek ve MTP sidecar'ını çıkaracak.";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "Forge'u kullanmak için MTPLX'i yükleyin veya güncelleyin. Uygulamanın geri kalanı onsuz da çalışır.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "Yüklü MTPLX'te Forge yok. Kullanmak için MTPLX'i yükleyin veya güncelleyin.";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "Yüklü MTPLX'te Forge yok. Yayımlamak için MTPLX'i yükleyin veya güncelleyin.";
+"A build is in progress. Go back to it." = "Bir derleme sürüyor. Ona geri dönün.";
+"Start a new build" = "Yeni derleme başlat";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP her adımda birkaç token yazar; MTPLX'in hızı buradan gelir. Baseline her seferinde bir token yazar: aynı kalite, daha yavaş. Karşılaştırmak için kullanın.";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Kapalıyken taslak başlığı yüklenmez; model, üretim modu ne derse desin Baseline olarak çalışır: daha yavaş. Açık bırakın.";
+"Performance Lock is on: 1 Hz polling, animations paused." = "Performans Kilidi açık: 1 Hz yoklama, animasyonlar duraklatıldı.";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Bir değişiklikten sonra sürdürdüğünüz her konuşma tüm istemini bir kez yeniden okur: kayıtlı istemler her konum için ayrı tutulur.";

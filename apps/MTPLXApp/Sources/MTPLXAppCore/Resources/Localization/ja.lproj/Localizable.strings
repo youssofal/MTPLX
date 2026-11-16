@@ -1839,3 +1839,14 @@
 "Speed in the menu bar" = "メニューバーに速度を表示";
 "Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls." = "MTPLX が動作中かどうかと、応答中の速度を表示します。クリックするとクイックコントロールが開きます。";
 "Stop (loading…)" = "停止（読み込み中…）";
+"Hugging Face checkpoint" = "Hugging Face チェックポイント";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ ソースを検出しました（compressed-tensors 形式）。Forge は本体を MLX-affine に変換し、MTP サイドカーを取り出します。";
+"Install or update MTPLX to use Forge. The rest of the app still works without it." = "Forge を使うには MTPLX をインストールまたはアップデートしてください。アプリのほかの機能はそのまま使えます。";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "インストールされている MTPLX には Forge がありません。使うには MTPLX をインストールまたはアップデートしてください。";
+"Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "インストールされている MTPLX には Forge がありません。公開するには MTPLX をインストールまたはアップデートしてください。";
+"A build is in progress. Go back to it." = "ビルドが進行中です。そのビルドに戻ります。";
+"Start a new build" = "新しいビルドを開始";
+"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP は 1 ステップで複数のトークンを書きます。これが MTPLX の速さの源です。Baseline は 1 トークンずつ書きます。品質は同じで、より遅くなります。比較用に使ってください。";
+"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "オフにするとドラフトヘッドを読み込まず、生成モードの設定に関係なく Baseline で動きます。より遅くなります。オンのままにしてください。";
+"Performance Lock is on: 1 Hz polling, animations paused." = "パフォーマンスロックがオンです：ポーリングは 1 Hz、アニメーションは一時停止中。";
+"After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "変更すると、続ける会話はそれぞれプロンプト全体を一度だけ読み直します。保存されたプロンプトは設定位置ごとに分けて保持されます。";

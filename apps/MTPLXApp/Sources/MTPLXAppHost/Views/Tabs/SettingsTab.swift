@@ -593,7 +593,6 @@ struct SettingsTab: View {
                     width: 64
                 )
             }
-            SettingsToggleRow(item: .mtpCohorts, isOn: $drafts.draft.experimentalMTPCohorts)
         }
     }
 
