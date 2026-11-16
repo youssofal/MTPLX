@@ -1,9 +1,14 @@
 """Which models the native Metal engine serves on this Mac.
 
-A backend is listed when its product path installs an engine site: tonight
-Flash-Next (``qwen4_exp``), whose compiled verify step is a replay site
-(``mtplx/graphbank.py``, ``mtplx/engine/sites_qwen4.py``). A lane that gives
-another backend a site adds it here, and the app's V3 badge follows.
+A backend is listed when its product path installs an engine site: Flash-Next
+(``qwen4_exp``), whose compiled verify step is a replay site
+(``mtplx/graphbank.py``, ``mtplx/engine/sites_qwen4.py``), and the Qwen 3.6
+35B-A3B, whose default lane verifies on the generic compiled bank with its
+replay site (``mtplx/engine/sites_qwen35.py``). The 35B is listed by its model
+type, not its backend: the dense 27B shares that backend and has no site
+(``sites_qwen35.serves`` takes a hybrid trunk only when every MLP is routed
+through experts). A lane that gives another model a site adds it here, and the
+app's V3 badge follows.
 
 ``status()`` asks the same functions the engine asks before it serves
 (``runtime.mode()``, ``runtime.available()``): MLX and the compiled module
@@ -17,7 +22,11 @@ from typing import Any
 from . import runtime as _runtime
 
 # Backend id: the models it covers, as the CLI names them.
-SERVED_BACKENDS: dict[str, str] = {"qwen4_exp": "Qwen 3.8 Flash-Next"}
+SERVED_BACKENDS: dict[str, str] = {
+    "qwen4_exp": "Qwen 3.8 Flash-Next",
+    # sites_qwen35.MODEL_TYPE (not imported here: this module loads no MLX).
+    "qwen3_5_moe": "Qwen 3.6 35B-A3B",
+}
 
 
 def status() -> dict[str, Any]:

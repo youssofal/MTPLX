@@ -31,6 +31,10 @@ from .site import ReplaySite
 from .sites_qwen4 import _site
 
 VERIFY = "qwen35.verify"
+#: The model type of the trunks ``serves`` takes, the key under which the
+#: engine's coverage list (``coverage.SERVED_BACKENDS``) and the app's V3 badge
+#: name them: the dense 27B shares their backend and has no site.
+MODEL_TYPE = "qwen3_5_moe"
 _ATTRIBUTE = "_mtplx_native_qwen35_verify_site"
 
 
@@ -90,4 +94,4 @@ def windows(spec: list[tuple[int, str, int]], first_state: int, width: int) -> l
     return found
 
 
-__all__ = ["VERIFY", "serves", "verify_site", "windows"]
+__all__ = ["MODEL_TYPE", "VERIFY", "serves", "verify_site", "windows"]
