@@ -189,6 +189,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--size-gb", type=float, help="GiB for the quantized groups")
     parser.add_argument("--read-gb", type=float, help="GiB read per token by the quantized groups")
     parser.add_argument("--match-uniform", type=int, help="both budgets as a pack with every group at this width")
+    parser.add_argument("--read-scale", type=float, default=1.0,
+                        help="with --match-uniform: the read budget times this (1.03 allows 3%% more bytes per token)")
     parser.add_argument("--widths", default="4,6,8")
     parser.add_argument("--rounding", choices=ROUNDINGS, default="clip", help="the rounding the pack will be built with")
     parser.add_argument("--name", required=True)
@@ -203,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     widths = [int(w) for w in args.widths.split(",")]
     if args.match_uniform is not None:
         like = summary(choices, {c.name: args.match_uniform for c in choices})
-        size_budget, read_budget = like["size_gib"] * GIB, like["read_gib_per_token"] * GIB
+        size_budget, read_budget = like["size_gib"] * GIB, like["read_gib_per_token"] * GIB * args.read_scale
     elif args.size_gb is not None and args.read_gb is not None:
         size_budget, read_budget = args.size_gb * GIB, args.read_gb * GIB
     else:

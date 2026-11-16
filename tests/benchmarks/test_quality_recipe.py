@@ -157,6 +157,13 @@ def test_matching_a_uniform_pack_never_spends_more_and_predicts_no_worse(tmp_pat
     assert built["predicted"]["read_gib_per_token"] <= uniform["read_gib_per_token"] + 1e-9
     assert built["predicted"]["predicted_kl"] <= uniform["predicted_kl"]
     assert "| uniform 6-bit, plain rounding |" in capsys.readouterr().out
+    # More bytes per token allowed: never a worse prediction, never past the larger read budget.
+    roomier = tmp_path / "roomier.json"
+    assert recipe_cli.main([str(source), "--match-uniform", "6", "--read-scale", "1.2", "--rounding", "plain",
+                            "--name", "t", "--out", str(roomier)]) == 0
+    more = json.loads(roomier.read_text())["predicted"]
+    assert more["predicted_kl"] <= built["predicted"]["predicted_kl"]
+    assert more["read_gib_per_token"] <= 1.2 * uniform["read_gib_per_token"] + 1e-9
 
 
 def test_budgets_that_cannot_hold_the_narrowest_width_are_refused():
