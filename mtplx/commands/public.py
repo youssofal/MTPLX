@@ -1311,10 +1311,29 @@ def _apply_qwen36_35b_optimized_speed_defaults(args: Any, model_id: str) -> None
         return
     cli_flags = getattr(args, "_cli_flags", set()) or set()
     injected = set(getattr(args, "_injected_default_flags", set()) or set())
+    # Capture-commit verification, which the server runs on the compiled bank
+    # for this family (_server_runtime_env_overrides), drafting up to three
+    # tokens with the depth chosen each round from the rounds already done.
+    # Until V3 night 1 this pack ran target_prefix at depth 1, where every
+    # rejected round re-forwards the trunk, so each depth above 1 lost. On
+    # this MoE an extra draft step still costs more than it gains on most
+    # text (each verify row reads eight more experts in every layer), so the
+    # per-round policy drafts one token most rounds and more only where the
+    # drafts it sees pay. Receipt: V3 night 1 window moe-1 (round split by
+    # depth on both lanes). The batch service (`--scheduler-mode mtp_batch`)
+    # is its own contract, target_prefix at depth 1 (_validate_mtp_batch_
+    # settings), and keeps it.
+    scheduler = getattr(args, "scheduler_mode", "serial")
+    batch_service = str(getattr(scheduler, "value", scheduler)) == "mtp_batch"
     if "depth" not in cli_flags:
-        args.depth = 1
+        args.depth = 1 if batch_service else 3
     if "verify-strategy" not in cli_flags:
-        args.verify_strategy = "target_prefix"
+        args.verify_strategy = "target_prefix" if batch_service else "capture_commit"
+    # Over a client table's policy too (`mtplx start pi` and `hermes` set the
+    # expected-value one, unmeasured on this MoE), as the app's 35B preset
+    # replaces its targets' policy: only a policy the user typed stays.
+    if "adaptive-policy" not in cli_flags and not batch_service:
+        args.adaptive_policy = "rounds"
     if "draft-temperature" not in cli_flags:
         args.draft_temperature = 0.6
         injected.add("draft-temperature")
