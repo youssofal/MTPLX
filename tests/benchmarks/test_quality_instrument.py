@@ -289,3 +289,8 @@ def test_run_score_and_report_from_the_command_line(stand_in_server, tmp_path, c
     assert "| KL vs ref, mean (nats) | - | 0.0000 |" in table
     assert "| tasks passed | 2/2 | 2/2 |" in table
     assert "| requests that left a fast lane | 2/2; verify_eager 2 | 2/2; verify_eager 2 |" in table
+    # A report over some kinds only: the rows' own kind keeps them, another leaves none.
+    assert cli.main(["report", "--arm", f"ref={out}", "--kinds", "code"]) == 0
+    assert "| tasks passed | 2/2 |" in capsys.readouterr().out
+    assert cli.main(["report", "--arm", f"ref={out}", "--kinds", "agent"]) == 0
+    assert "| tasks passed | - |" in capsys.readouterr().out

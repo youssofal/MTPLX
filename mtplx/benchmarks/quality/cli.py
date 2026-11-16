@@ -128,9 +128,13 @@ def cmd_score(args: argparse.Namespace) -> int:
 
 def cmd_report(args: argparse.Namespace) -> int:
     arms = []
+    kinds = _list(args.kinds)
     for spec in args.arm:
         name, _, folder = spec.partition("=")
-        arms.append(Arm.load(name, Path(folder)))
+        arm = Arm.load(name, Path(folder))
+        if kinds:
+            arm.tasks = [row for row in arm.tasks if row["kind"] in kinds]
+        arms.append(arm)
     report = build_report(arms, base=args.base, reference=args.reference)
     if args.json:
         Path(args.json).write_text(json.dumps(report, indent=1))
@@ -178,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     report.add_argument("--arm", action="append", required=True, help="NAME=FOLDER, in column order")
     report.add_argument("--base", help="arm the others are paired with (tokens, pass flips)")
     report.add_argument("--reference", help="arm the divergence is measured from")
+    report.add_argument("--kinds", help="only these task kinds, comma-separated (default: all)")
     report.add_argument("--json", help="also write the full report here")
     report.set_defaults(func=cmd_report)
 
