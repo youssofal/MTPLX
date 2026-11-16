@@ -9,8 +9,7 @@ round keeps its drafts up to the first rejection. The policy must:
 * go deeper on confident rounds than on unsure ones;
 * never write fewer tokens per millisecond than fixed depth 1, and stay close
   to the best fixed depth, when the content changes halfway through;
-* beat every fixed depth and the policy that picks a depth before each round
-  (``--adaptive-policy cost``) on text where easy and hard rounds alternate;
+* beat every fixed depth on text where easy and hard rounds alternate;
 * settle despite the one-time cost of each width's first rounds;
 * re-measure a depth now and then, and keep its interface with the loop.
 """
@@ -21,7 +20,6 @@ import random
 
 import pytest
 
-from mtplx.adaptive import CostModelDepthPolicy
 from mtplx.round_depth import PROBE_EVERY, RoundDepth
 
 
@@ -104,16 +102,13 @@ def test_confident_rounds_draft_deeper_than_unsure_ones():
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_never_slower_than_depth_one_when_the_content_changes(seed):
-    """Easy text (drafts kept 90%) for 500 rounds, then hard text (30%).
-    Beside the fixed depths: the depth chosen before each round from the
-    rounds' costs and acceptance alone (``--adaptive-policy cost``)."""
+    """Easy text (drafts kept 90%) for 500 rounds, then hard text (30%)."""
 
     kept = lambda index, step, sure: 0.9 if index < 500 else 0.3
     sure_of = lambda index, step, rng: 0.9 if index < 500 else 0.3
     cost = lambda d: 12 + 2.5 * d
     rates = {}
-    arms = (("rounds", RoundDepth(max_depth=3)), ("d1", _Fixed(1)), ("d3", _Fixed(3)),
-            ("cost", CostModelDepthPolicy(max_depth=3)))
+    arms = (("rounds", RoundDepth(max_depth=3)), ("d1", _Fixed(1)), ("d3", _Fixed(3)))
     for name, policy in arms:
         tokens, ms, _depths = _decode(policy, 1000, cost=cost, kept_chance=kept, confidence=sure_of, seed=seed)
         rates[name] = tokens / ms
@@ -132,8 +127,7 @@ def test_a_rounds_own_confidence_beats_choosing_the_depth_before_it(seed):
     kept = lambda index, step, sure: sure
     cost = lambda d: 12 + 2.5 * d
     rates = {}
-    arms = (("rounds", RoundDepth(max_depth=3)), ("d1", _Fixed(1)), ("d2", _Fixed(2)), ("d3", _Fixed(3)),
-            ("cost", CostModelDepthPolicy(max_depth=3)))
+    arms = (("rounds", RoundDepth(max_depth=3)), ("d1", _Fixed(1)), ("d2", _Fixed(2)), ("d3", _Fixed(3)))
     for name, policy in arms:
         tokens, ms, _depths = _decode(policy, 1000, cost=cost, kept_chance=kept, confidence=sure_of, seed=seed)
         rates[name] = tokens / ms
@@ -206,3 +200,16 @@ def test_the_loop_interface():
     assert record["attempted_depth"] == 3 and record["accepted_depths"] == 1
     with pytest.raises(ValueError):
         RoundDepth(max_depth=2, min_depth=3)
+
+
+@pytest.mark.parametrize("name", ["rounds", "cost"])
+def test_both_policy_names_run_the_per_round_policy(name):
+    """`--adaptive-policy cost` runs this policy too (the server's factory)."""
+
+    import argparse
+
+    from mtplx.server.openai import _make_adaptive_policy
+
+    args = argparse.Namespace(adaptive_policy=name, adaptive_min_depth=1, depth=3)
+    policy = _make_adaptive_policy(args, max_depth=3)
+    assert isinstance(policy, RoundDepth) and policy.max_depth == 3

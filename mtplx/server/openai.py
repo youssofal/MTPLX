@@ -28407,9 +28407,8 @@ def _adaptive_config(
             }
         )
     elif policy == "cost":
-        config["marginal_ms_prior"] = float(
-            getattr(args, "adaptive_cost_marginal_ms", 7.0) or 7.0
-        )
+        # `cost` runs the per-round policy (see _make_adaptive_policy).
+        config["runs"] = "rounds"
     elif policy == "expected_value":
         configured_base_depth = max(1, int(args.adaptive_ev_base_depth))
         effective_base_depth = max(
@@ -28468,19 +28467,13 @@ def _make_adaptive_policy(
             increase_after=int(args.adaptive_increase_after),
             decrease_after=int(args.adaptive_decrease_after),
         )
-    if policy == "rounds":
+    if policy in {"rounds", "cost"}:
+        # `cost` asked for the depth that writes the most tokens per
+        # millisecond from the rounds' measured costs; the per-round policy
+        # does that, deciding after each draft step, so both names run it.
         from mtplx.round_depth import RoundDepth
 
         return RoundDepth(max_depth=effective_max_depth, min_depth=effective_min_depth)
-    if policy == "cost":
-        from mtplx.adaptive import CostModelDepthPolicy
-
-        return CostModelDepthPolicy(
-            max_depth=effective_max_depth,
-            min_depth=effective_min_depth,
-            marginal_ms=float(getattr(args, "adaptive_cost_marginal_ms", 0.0) or 0.0)
-            or None,
-        )
     if policy == "expected_value":
         effective_base_depth = max(
             effective_min_depth,
