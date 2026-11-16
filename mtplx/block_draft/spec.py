@@ -117,14 +117,23 @@ def load_spec(path: str | Path) -> BlockDrafterSpec:
     return spec_from_config(json.loads(config_path.read_text(encoding="utf-8")))
 
 
-#: The key under which a published drafter's config.json keeps its draft fields.
-DRAFT_SECTION = "dflash_config"
+#: Fields every block drafter's draft section carries: the mask token that
+#: fills the block and the target layers the drafter reads.
+_DRAFT_SECTION_FIELDS = frozenset({"mask_token_id", "target_layer_ids"})
+
+
+def _draft_section(raw: dict[str, Any]) -> dict[str, Any]:
+    """The config's block-drafting section, found by the fields it holds, not by its key."""
+
+    sections = [value for value in raw.values() if isinstance(value, dict) and _DRAFT_SECTION_FIELDS <= value.keys()]
+    if not sections:
+        raise DrafterSpecError("not a block drafter: the config has no draft section")
+    _require(len(sections) == 1, "the config has more than one draft section")
+    return sections[0]
 
 
 def spec_from_config(raw: dict[str, Any]) -> BlockDrafterSpec:
-    draft = raw.get(DRAFT_SECTION)
-    if not isinstance(draft, dict):
-        raise DrafterSpecError("not a block drafter: the config has no draft section")
+    draft = _draft_section(raw)
     _require(raw.get("model_type") == "qwen3", f"unsupported backbone {raw.get('model_type')!r}")
     _require(raw.get("hidden_act", "silu") == "silu", "only SiLU feed-forward layers are supported")
     _require(not raw.get("attention_bias", False), "attention biases are not supported")

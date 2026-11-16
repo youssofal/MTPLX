@@ -59,7 +59,7 @@ def tiny_config(head: str, **overrides) -> dict:
         "num_target_layers": 4,
         "layer_types": ["sliding_attention", "sliding_attention"],
         "sliding_window": 6,
-        "dflash_config": draft,
+        "draft": draft,  # found by its fields, whatever its key
     }
     if head == "pairwise":
         config["is_causal"] = False
@@ -120,9 +120,19 @@ def test_causality_follows_the_declaration_or_the_layer_kind():
     assert mixed.context_window is None
 
 
+def test_the_draft_section_is_found_by_its_fields_not_its_key():
+    config = tiny_config("pairwise")
+    config["block_drafting"] = config.pop("draft")
+    assert spec_from_config(config).head is ProposalHead.PAIRWISE
+    with pytest.raises(DrafterSpecError, match="no draft section"):
+        spec_from_config({**config, "block_drafting": {"block_size": 4}})
+    with pytest.raises(DrafterSpecError, match="more than one"):
+        spec_from_config({**config, "second": dict(config["block_drafting"])})
+
+
 def test_a_bridge_that_does_not_write_after_every_layer_is_refused():
     config = tiny_config("code_bridge")
-    config["dflash_config"]["selected_prefix_feature_layers"] = [2]
+    config["draft"]["selected_prefix_feature_layers"] = [2]
     with pytest.raises(DrafterSpecError, match="every layer"):
         spec_from_config(config)
 
