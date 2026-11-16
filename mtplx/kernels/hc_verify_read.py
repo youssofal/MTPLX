@@ -1408,7 +1408,10 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
         if width == 1:
             from mtplx.models.qwen4_exp import _fused_hc_enabled, _fused_hc_v3_enabled
 
-            if _fused_hc_enabled() or _fused_hc_v3_enabled():
+            # The pack's own one-row kernels have Flash-Next's sizes compiled
+            # in (mtplx.backends.fences.STREAM_KERNELS); a pack they do not
+            # fit has no read of its own at one row, so this one is tried.
+            if (_fused_hc_enabled() or _fused_hc_v3_enabled()) and getattr(reader, "_stream_kernels_fit", True):
                 reason = "the pack's own one-row read (MTPLX_FUSED_HC_V3 or MTPLX_FUSED_HC) serves one row"
             elif not one_row_supported(hc, _width, lowrank):
                 reason = f"the one-row kernels do not serve hc {hc}, low rank {lowrank}"

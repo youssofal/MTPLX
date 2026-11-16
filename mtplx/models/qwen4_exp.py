@@ -1295,8 +1295,10 @@ class GatedResidual(nn.Module):
             rows *= s
         if not hc_verify_read.MIN_ROWS <= rows <= hc_verify_read.MAX_ROWS:
             return None
-        if rows == 1 and (_fused_hc_enabled() or _fused_hc_v3_enabled()):
-            # The pack's own one-row read keeps one row: it is what ships there.
+        if rows == 1 and self._stream_kernels_fit and (_fused_hc_enabled() or _fused_hc_v3_enabled()):
+            # The pack's own one-row read keeps one row: it is what ships
+            # there.  (A pack its kernels do not fit has none, and takes this
+            # read at one row where the probes proved it.)
             return None
         if context != hc_verify_read.COMPILED and _fused_hc_enabled():
             # An operator's eager read (1 to 8 rows) keeps its eager calls.
