@@ -3135,6 +3135,9 @@ class CompiledVerifyBank:
             "parity2_divergent_calls": 0,
             "parity2_first_divergence": None,
             "growth_demotions": 0,
+            # Steps a stepped bank's dense leaves grew by and stayed compiled
+            # (see DENSE_CAPACITY_STEP); always 0 on any other bank.
+            "dense_capacity_steps": 0,
             "growth_handoff_materializations": 0,
             "growth_handoff_state_leaves": 0,
             "growth_handoff_materialize_time_s": 0.0,
