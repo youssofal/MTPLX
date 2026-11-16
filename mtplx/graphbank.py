@@ -3977,7 +3977,6 @@ class CompiledVerifyBank:
         """
 
         from .attention_context import exact_verify_required
-        from .engine.site import quiet_start
         from .engine.sites_qwen4 import verify_key
 
         key = verify_key(
@@ -3997,8 +3996,10 @@ class CompiledVerifyBank:
             dispatch.get("read_plan") if width <= 4 else None,
         )
         # The start of an answer: its first text is not out yet, and a short
-        # answer must never pay for a recording.
-        return geometry, quiet_start(committed_count)
+        # answer must never pay to record a step this process has not seen
+        # run long.
+        quiet = self._native_site.quiet_start(committed_count, self._native_family(geometry))
+        return geometry, quiet
 
     @staticmethod
     def _native_family(geometry):
