@@ -833,8 +833,12 @@ def inject_mtp_support(
             hidden_variant: str | None = None,
             emit_logits: bool = True,
             logits_keep: int | None = None,
+            taps: dict[int, mx.array] | None = None,
             **kwargs,
         ):
+            """``taps`` maps layer indices to slots this forward fills with
+            those layers' outputs (a block drafter reads them)."""
+
             inner = self.model
             hidden_states = input_embeddings if input_embeddings is not None else inner.embed_tokens(inputs)
             if cache is None:
@@ -842,9 +846,11 @@ def inject_mtp_support(
 
             fa_mask = create_attention_mask(hidden_states, cache[inner.fa_idx])
             ssm_mask = create_ssm_mask(hidden_states, cache[inner.ssm_idx])
-            for layer, layer_cache in zip(inner.layers, cache):
+            for layer_idx, (layer, layer_cache) in enumerate(zip(inner.layers, cache)):
                 mask = ssm_mask if layer.is_linear else fa_mask
                 hidden_states = layer(hidden_states, mask=mask, cache=layer_cache)
+                if taps is not None and layer_idx in taps:
+                    taps[layer_idx] = hidden_states
 
             pre_norm = hidden_states
             variant = hidden_variant or getattr(self, "_mtplx_hidden_variant", "post_norm")

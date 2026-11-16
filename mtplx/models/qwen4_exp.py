@@ -2762,11 +2762,13 @@ def _qsa_prefill_flash_floor(rows: int) -> int:
 
 
 def _qsa_prefill_compile_row_set() -> tuple[int, ...]:
-    """The canonical width plus the family's wide prefill chunk, when armed.
+    """The canonical width plus the family's wide prefill rungs, when armed.
 
-    MTPLX_QWEN4_PREFILL_WIDE_CHUNK is granted per request against live memory
-    and falls back to the 2,048 plan, so both widths are full chunks of real
-    prompts and both earn a captured graph.  Two traces, never one per tail.
+    MTPLX_QWEN4_PREFILL_WIDE_CHUNK is granted per request against memory, a
+    rung at a time (``generation._wide_prefill_rungs``: 4,096, then 3,072
+    where MTPLX_QWEN4_PREFILL_MID_RUNG offers it), and falls back to the
+    2,048 plan, so every rung offered is a full chunk of real prompts and
+    earns a captured graph.  One trace per rung, never one per tail.
     """
 
     rows = {_qsa_prefill_compile_rows()}
@@ -2775,7 +2777,9 @@ def _qsa_prefill_compile_row_set() -> tuple[int, ...]:
     except ValueError:
         wide = 0
     if wide > 2048:
-        rows.add(wide)
+        from mtplx.generation import _wide_prefill_rungs
+
+        rows.update(_wide_prefill_rungs(wide))
     return tuple(sorted(rows))
 
 
@@ -7351,13 +7355,18 @@ class Qwen4ExpTextModel(nn.Module):
 
         return take_boundary_captures(cache)
 
-    def __call__(self, inputs, cache=None, input_embeddings=None):
+    def __call__(self, inputs, cache=None, input_embeddings=None, taps=None):
         if qwen4_opdiet_enabled("rope"):
             with _rope_table_scope():
-                return self._forward(inputs, cache, input_embeddings)
-        return self._forward(inputs, cache, input_embeddings)
+                return self._forward(inputs, cache, input_embeddings, taps)
+        return self._forward(inputs, cache, input_embeddings, taps)
 
-    def _forward(self, inputs, cache=None, input_embeddings=None):
+    def _forward(self, inputs, cache=None, input_embeddings=None, taps=None):
+        """``taps`` maps layer indices to slots this forward fills with those
+        layers' widened outputs (a block drafter reads them); a forward asked
+        for taps runs the layer loop, since the compiled decode runs keep no
+        per-layer outputs."""
+
         h = input_embeddings if input_embeddings is not None else self.embed_tokens(inputs)
         if cache is None:
             cache = [None] * len(self.layers)
@@ -7373,6 +7382,7 @@ class Qwen4ExpTextModel(nn.Module):
             # GDN states are S-invariant so the same run fns serve all
             # widths. Prefill and masked/padded forwards stay eager.
             1 <= h.shape[1] <= 4
+            and taps is None
             and ssm_mask is None
             and not self._gdn_compile_explicit_off
             and self._gdn_compiled_env
@@ -7391,6 +7401,8 @@ class Qwen4ExpTextModel(nn.Module):
                 ):
                     c._mtplx_verify_ple = (h, inputs)
                 h = layer(h, input_ids=inputs, ssm_mask=ssm_mask, cache=c)
+                if taps is not None and index in taps:
+                    taps[index] = h
                 if midloop and index < last and (index + 1) % midloop == 0:
                     mx.async_eval(
                         h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
@@ -7742,6 +7754,7 @@ class TextModel(nn.Module):
         hidden_variant: str | None = None,
         emit_logits: bool = True,
         logits_keep: int = 0,
+        taps: dict | None = None,
     ):
         # hidden_variant is accepted for the runtime contract's sake but this
         # family has exactly one draft input: the pre-mixer WIDENED stream.
@@ -7749,7 +7762,8 @@ class TextModel(nn.Module):
         # cache-only chunk skips the [1, S, 248320] head matmul entirely
         # (~1.02 GB per 2048-token chunk that used to be built and thrown
         # away 128 times per 262K cold prefill — the #393 audit receipt).
-        out = self.model(inputs, cache, input_embeddings)
+        # taps: see Qwen4ExpTextModel._forward.
+        out = self.model(inputs, cache, input_embeddings, taps=taps)
         if not emit_logits:
             return (None, self.model._last_widened) if return_hidden else None
         if logits_keep:

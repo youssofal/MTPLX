@@ -194,3 +194,30 @@ def test_a_round_given_back_under_load_is_not_a_difference_these_tests_see():
     assert loaded == quiet
     with pytest.raises(AssertionError, match="held state bank"):
         e2e_tiny.native_report(result({"state_shared": e2e_tiny.LOAD_ROUNDS_ALLOWED + 1}, 6, 10))
+
+
+def test_a_recording_made_again_under_load_is_not_a_difference_these_tests_see():
+    """The late handler inside a recording: one launch more than the next
+    recording has, so the site records a third time and counts a recheck
+    (seen on the real pack, 1,182 launches then 1,181, and in this suite beside
+    two other model jobs on 16 November: 191 then 190)."""
+
+    from types import SimpleNamespace
+
+    import e2e_tiny
+
+    def result(site: dict):
+        return SimpleNamespace(stats=SimpleNamespace(graphbank={"compiled_verify": {"native_engine": site}}))
+
+    owed = {"warming": 1, "recording": 2, "sealing": 1, "verifying": 1}
+    quiet = e2e_tiny.native_report(result({"fallback": dict(owed), "native": 5, "calls": 10}))
+    loaded = e2e_tiny.native_report(
+        result({"fallback": owed | {"recording": 3}, "native": 4, "calls": 10, "rechecks": 1})
+    )
+    assert "recorded_again_under_load" not in quiet
+    assert loaded.pop("recorded_again_under_load") == 1 and loaded.pop("rechecks") == 1
+    assert loaded == quiet
+    with pytest.raises(AssertionError, match="recordings were made again"):
+        e2e_tiny.native_report(
+            result({"fallback": {"recording": 6}, "native": 0, "calls": 10, "rechecks": 4})
+        )

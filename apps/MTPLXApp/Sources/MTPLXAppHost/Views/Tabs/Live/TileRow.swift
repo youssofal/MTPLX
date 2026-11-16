@@ -136,7 +136,8 @@ struct TileRow: View {
         let smoothed = backend.smoothedMetrics
         let sessionBank = backend.sessionBank
         let engineMemory = backend.engineMemoryReading
-        let prefillSpeed = PrefillSpeedSummary(recent: snapshot?.recent ?? [])
+        let prefillSpeed = PrefillSpeedSummary(lifetime: lifetime)
+            ?? PrefillSpeedSummary(recent: snapshot?.recent ?? [])
 
         // Same warm-up gate as the gauge — until we've actually
         // observed a `.completed` SSE event, treat lifetime / rolling
@@ -354,9 +355,10 @@ struct TileRow: View {
         return "miss"
     }
 
-    // Average prefill over recent turns that read 2K+ new tokens. A cached
-    // turn's "rate" (19 new tokens at 153 tok/s) is a pass's fixed cost, not
-    // a speed; the tile says "cached" for those instead of averaging them in.
+    // The session's prompt-read speed: every read of 2K+ new tokens since the
+    // server started, weighted by tokens. A cached turn's "rate" (19 new
+    // tokens at 153 tok/s) is a pass's fixed cost, not a speed, so it is left
+    // out; the caption counts the reads heat slowed.
     private func prefillValue(speed: PrefillSpeedSummary?, latest: MetricsLatest?) -> String {
         if let speed { return Format.tps(speed.averageTokS) }
         if let cached = latest?.cachedTokens, cached > 0 { return tr("cached") }
@@ -364,7 +366,7 @@ struct TileRow: View {
     }
 
     private func prefillCaption(speed: PrefillSpeedSummary?, latest: MetricsLatest?) -> String? {
-        if let speed { return tr("peak %@", Format.tps(speed.peakTokS)) }
+        if let speed { return speed.caption }
         if let new = latest?.newPrefillTokens { return tr("%@ new", Format.integer(new)) }
         return nil
     }

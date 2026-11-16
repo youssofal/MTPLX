@@ -54,6 +54,55 @@ final class ReadoutsTests: XCTestCase {
         XCTAssertNil(PrefillSpeedSummary(recent: []))
     }
 
+    private func throttledRow(new: Int, rate: Double, pressure: String) -> MetricsLatest {
+        var values = prefillRow(new: new, rate: rate).values
+        values["thermal_pressure_prefill_max"] = .string(pressure)
+        return row(values)
+    }
+
+    func testAReadOnAThrottledChipSaysSo() {
+        // 12 November: 6,843 new tokens at 91K read at 868 tok/s, heavy pressure.
+        XCTAssertTrue(throttledRow(new: 6_843, rate: 868, pressure: "heavy").prefillThrottled)
+        XCTAssertTrue(throttledRow(new: 6_843, rate: 868, pressure: "trapping").prefillThrottled)
+        XCTAssertFalse(throttledRow(new: 6_843, rate: 1_684, pressure: "moderate").prefillThrottled)
+        XCTAssertFalse(throttledRow(new: 6_843, rate: 1_684, pressure: "nominal").prefillThrottled)
+        // A server before V3 reports no prefill level: no claim either way.
+        XCTAssertFalse(prefillRow(new: 6_843, rate: 868).prefillThrottled)
+    }
+
+    func testRecentRowsCountTheReadsHeatSlowed() throws {
+        let summary = try XCTUnwrap(PrefillSpeedSummary(recent: [
+            prefillRow(new: 50_000, rate: 2_200),
+            throttledRow(new: 6_843, rate: 868, pressure: "heavy"),
+            throttledRow(new: 19, rate: 153, pressure: "heavy"),  // cached, not a read
+        ]))
+        XCTAssertEqual(summary.turns, 2)
+        XCTAssertEqual(summary.throttledTurns, 1)
+        XCTAssertEqual(summary.caption, "1 of 2 reads throttled")
+    }
+
+    func testTheSessionFigureComesFromTheServersOwnTotals() throws {
+        let json = """
+        {"started_at_s": 1, "uptime_s": 3600, "prompt_tokens_total": 900000,
+         "completion_tokens_total": 59420, "cached_tokens_total": 840000, "tokens_total": 959420,
+         "requests_total": 43, "cancelled_total": 0,
+         "prefill_reads_total": 2, "prefill_read_tokens_total": 56843,
+         "prefill_read_seconds_total": 30.611, "prefill_read_peak_tok_s": 2200,
+         "prefill_throttled_reads_total": 0}
+        """
+        let lifetime = try JSONDecoder().decode(LifetimeSnapshot.self, from: Data(json.utf8))
+        let summary = try XCTUnwrap(PrefillSpeedSummary(lifetime: lifetime))
+        XCTAssertEqual(summary.averageTokS, 56_843 / 30.611, accuracy: 0.001)
+        XCTAssertEqual(summary.turns, 2)
+        XCTAssertEqual(summary.caption, "peak 2200")
+        // A server before V3 sends no totals: the tile falls back to recent rows.
+        let old = try JSONDecoder().decode(LifetimeSnapshot.self, from: Data("""
+        {"started_at_s": 1, "uptime_s": 1, "prompt_tokens_total": 0, "completion_tokens_total": 0,
+         "cached_tokens_total": 0, "tokens_total": 0, "requests_total": 0, "cancelled_total": 0}
+        """.utf8))
+        XCTAssertNil(PrefillSpeedSummary(lifetime: old))
+    }
+
     // MARK: Native engine coverage
 
     private func nativeRounds(
