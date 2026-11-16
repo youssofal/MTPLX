@@ -60,6 +60,28 @@ def test_another_strategy_keeps_its_own_verify(tmp_path, strategy):
     assert "MTPLX_COMPILED_VERIFY" not in overrides
 
 
+@pytest.mark.parametrize(("typed", "expected"), [(False, "rounds"), (True, "expected_value")])
+def test_a_client_tables_policy_gives_way_but_a_typed_one_stays(typed, expected):
+    """`mtplx start pi` and `hermes` set the expected-value policy from their
+    client table; on the 35B the pack's lane replaces it, as the app's 35B
+    preset replaces its targets' policy. A policy the user typed stays."""
+    from types import SimpleNamespace
+
+    from mtplx.commands import public
+
+    args = SimpleNamespace(
+        _cli_flags={"adaptive-policy"} if typed else set(),
+        adaptive_policy="expected_value",
+        depth=3,
+        verify_strategy="capture_commit",
+        chat_template_profile="local_qwen36",
+    )
+    public._apply_qwen36_35b_optimized_speed_defaults(
+        args, public.QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID
+    )
+    assert args.adaptive_policy == expected
+
+
 def test_plain_decoding_and_other_families_are_untouched(tmp_path):
     moe = _pack(tmp_path, "qwen3_5_moe")
     assert "MTPLX_COMPILED_VERIFY" not in _server_runtime_env_overrides(_args(moe, mode="ar"), {})

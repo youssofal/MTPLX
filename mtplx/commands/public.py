@@ -1325,7 +1325,10 @@ def _apply_qwen36_35b_optimized_speed_defaults(args: Any, model_id: str) -> None
         args.depth = 3
     if "verify-strategy" not in cli_flags:
         args.verify_strategy = "capture_commit"
-    if "adaptive-policy" not in cli_flags and getattr(args, "adaptive_policy", None) in (None, "none"):
+    # Over a client table's policy too (`mtplx start pi` and `hermes` set the
+    # expected-value one, unmeasured on this MoE), as the app's 35B preset
+    # replaces its targets' policy: only a policy the user typed stays.
+    if "adaptive-policy" not in cli_flags:
         args.adaptive_policy = "rounds"
     if "draft-temperature" not in cli_flags:
         args.draft_temperature = 0.6
