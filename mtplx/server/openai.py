@@ -1909,10 +1909,23 @@ class ChatCompletionRequest(BaseModel):
     # Set by the Anthropic conversion only. Pydantic does not read a private
     # attribute from client JSON, so a body field of the same name is ignored.
     _auto_mode_classifier: bool = PrivateAttr(default=False)
+    # Tools the client loads on demand (Anthropic tool search): declared, so
+    # the parser knows them, but kept out of the prompt's tool section. The
+    # conversation carries a loaded tool's definition where it was loaded.
+    _deferred_tool_names: frozenset[str] = PrivateAttr(default=frozenset())
+    _loaded_tool_names: tuple[str, ...] = PrivateAttr(default=())
 
     @property
     def auto_mode_classifier(self) -> bool:
         return self._auto_mode_classifier
+
+    @property
+    def deferred_tool_names(self) -> frozenset[str]:
+        return self._deferred_tool_names
+
+    @property
+    def loaded_tool_names(self) -> tuple[str, ...]:
+        return self._loaded_tool_names
 
     model: str | None = None
     messages: list[ChatMessage] = Field(default_factory=list)
@@ -2689,6 +2702,27 @@ def _sync_launched_client_window(state: Any) -> None:
         _startup_line(f"warning: could not set the client window: {exc}")
 
 
+def _client_opens_in(client: str, *, terminal: bool = False) -> str:
+    """Where a client opens, for startup lines: "Ghostty", "the OpenCode
+    app". ``terminal``: the terminal its command runs in."""
+
+    from mtplx import client_opening
+
+    choice = client_opening.saved_choice(client)
+    opening = (
+        client_opening.terminal_for(client, choice)
+        if terminal
+        else client_opening.resolve(client, choice)
+    )
+    return client_opening.describe(opening)
+
+
+def _opened_line(name: str, result: dict[str, Any]) -> None:
+    _startup_line(f"{name} opened in {result.get('terminal') or 'Terminal'}.")
+    if result.get("note"):
+        _startup_line(f"  ({result['note']})")
+
+
 def _open_pi_later(command: str, *, model_id: str, delay_s: float = 1.0) -> None:
     def open_pi() -> None:
         try:
@@ -2696,7 +2730,7 @@ def _open_pi_later(command: str, *, model_id: str, delay_s: float = 1.0) -> None
 
             result = launch_pi_in_terminal(command, model_ref=pi_model_ref(model_id))
             if result.get("ok"):
-                _startup_line("Pi opened in Terminal.")
+                _opened_line("Pi", result)
             else:
                 _startup_line(
                     f"warning: could not open Pi automatically: {result.get('error')}"
@@ -2711,14 +2745,16 @@ def _open_pi_later(command: str, *, model_id: str, delay_s: float = 1.0) -> None
     timer.start()
 
 
-def _open_opencode_later(*, delay_s: float = 1.0) -> None:
+def _open_opencode_later(*, model_id: str, delay_s: float = 1.0) -> None:
     def open_opencode() -> None:
         try:
-            from mtplx.opencode import launch_opencode_app
+            from mtplx.opencode import open_opencode
 
-            result = launch_opencode_app()
+            result = open_opencode(model_id)
             if result.get("ok"):
-                _startup_line("OpenCode Desktop opened.")
+                _startup_line(f"Opened {result.get('opened')}.")
+                if result.get("note"):
+                    _startup_line(f"  ({result['note']})")
             else:
                 _startup_line(
                     f"warning: could not open OpenCode automatically: {result.get('error')}"
@@ -2738,9 +2774,9 @@ def _open_hermes_later(command: str, *, delay_s: float = 1.0) -> None:
         try:
             from mtplx.pi import launch_pi_in_terminal
 
-            result = launch_pi_in_terminal(command)
+            result = launch_pi_in_terminal(command, client="hermes")
             if result.get("ok"):
-                _startup_line("Hermes Agent opened in Terminal.")
+                _opened_line("Hermes Agent", result)
             else:
                 _startup_line(
                     f"warning: could not open Hermes automatically: {result.get('error')}"
@@ -2756,17 +2792,21 @@ def _open_hermes_later(command: str, *, delay_s: float = 1.0) -> None:
 
 
 def _agent_client_desktop_app(args: Any) -> dict[str, Any] | None:
-    """The Codex app ``mtplx start codex`` opens as MTPLX's own copy, or None
-    for the Codex CLI in Terminal (``--cli``, Claude Code, no supported app)."""
+    """The app ``mtplx start codex|claude-code`` opens as MTPLX's own copy
+    (Codex by default; Claude Code when ``claude_code_opens_in`` picks it),
+    or None for the client's CLI in a terminal (``--cli``, a terminal chosen
+    in the client's setting, no app MTPLX can open)."""
 
-    if str(getattr(args, "launch_agent_client", "") or "") != "codex":
-        return None
-    if bool(getattr(args, "agent_client_cli", False)):
-        return None
-    from mtplx import agent_clients
+    from mtplx import agent_clients, client_opening
 
-    app = agent_clients.find_codex_desktop_app()
-    return app if app and app.get("supported") else None
+    client = str(getattr(args, "launch_agent_client", "") or "")
+    if client not in agent_clients.AGENT_CLIENTS:
+        return None
+    return agent_clients.desktop_app_for(
+        client,
+        cli=bool(getattr(args, "agent_client_cli", False)),
+        choice=client_opening.saved_choice(client),
+    )
 
 
 def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
@@ -2776,8 +2816,9 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
     mirrors, built here because only the running server knows the window it
     serves. Nothing in the user's own client configuration is edited. Codex
     opens as MTPLX's own copy of the Codex app when a supported one is
-    installed (the CLI in Terminal with ``--cli``), and that copy is closed
-    when this server exits, as the app's Stop does.
+    installed (the CLI with ``--cli`` or a terminal chosen in its setting),
+    and that copy is closed when this server exits, as the app's Stop does.
+    The CLI opens in the terminal chosen for the client, Terminal by default.
     """
 
     args = state.args
@@ -2785,39 +2826,47 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
     if not client:
         return
     desktop_app = _agent_client_desktop_app(args)
+    app_name = "Claude" if client == "claude-code" else "Codex"
 
     def open_desktop(app: dict[str, Any]) -> bool:
         import atexit
 
         from mtplx import agent_clients
 
-        result = agent_clients.open_codex_desktop(
+        name = agent_clients.DISPLAY_NAMES[client]
+        result = agent_clients.open_desktop_copy(
+            client,
+            app,
             base_url=_startup_server_url(args),
             model_id=str(args.model_id),
             context_window=int(served_execution_window(state).get("tokens") or 0) or None,
             api_key=getattr(args, "api_key", None),
-            app=app,
         )
         if not result.get("ok"):
             _startup_line(
-                f"warning: could not open the Codex app: {result.get('error')}; "
-                "opening the Codex CLI in Terminal instead."
+                f"warning: could not open the {app_name} app: {result.get('error')}; "
+                f"opening the {name} CLI in {_client_opens_in(client, terminal=True)} instead."
             )
             return False
         pid = result.get("pid")
         if pid:
             atexit.register(agent_clients.end_codex_desktop_instance, int(pid), app)
             _startup_line(
-                f"Codex opened as MTPLX's own copy of the Codex app (pid {pid}); "
+                f"{name} opened as MTPLX's own copy of the {app_name} app (pid {pid}); "
                 "it closes when this server stops."
             )
-        else:
+        elif client == "codex":
             _startup_line(
                 "Codex opened as MTPLX's own copy of the Codex app; its process did "
                 "not appear in time, so quit it yourself when you stop this server."
             )
+        else:
+            _startup_line(
+                "Claude Code opened as MTPLX's own copy of the Claude app (experimental); "
+                "quit it yourself when you stop this server."
+            )
         _startup_line(
-            f"  Its own history and settings live in {agent_clients.codex_desktop_root()} "
+            f"  Its own history and settings live in {agent_clients.desktop_copy_root(client)} "
             "(`mtplx clients` shows its size and how to remove it)."
         )
         return True
@@ -2830,7 +2879,7 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
                 if open_desktop(desktop_app):
                     return
             except Exception as exc:  # the server keeps serving; fall back
-                _startup_line(f"warning: could not open the Codex app: {exc}")
+                _startup_line(f"warning: could not open the {app_name} app: {exc}")
         plan = agent_clients.build_plan(
             client,
             base_url=_startup_server_url(args),
@@ -2845,7 +2894,7 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
         except Exception as exc:  # the server keeps serving; say what to run
             result = {"ok": False, "error": str(exc)}
         if result.get("ok"):
-            _startup_line(f"{name} opened in Terminal.")
+            _opened_line(name, result)
         else:
             _startup_line(
                 f"warning: could not open {name} automatically: {result.get('error')}"
@@ -3618,12 +3667,54 @@ def _coerce_family_verify_strategy(args: argparse.Namespace) -> None:
         args.verify_strategy = "batched"
 
 
+def _resolve_precision(args: argparse.Namespace) -> tuple[Any, Any]:
+    """The dial's position for this model and Mac (mtplx/precision.py).
+
+    A lossy position sets ``args.paged_kv_quantization`` to its history
+    width; Quality leaves the KV switch as given, so an explicit ``--kv-quant``
+    still applies. Returns the resolution and the model's capability.
+    """
+
+    from mtplx import precision as dial
+    from mtplx.nax_detect import nax_available
+
+    position = dial.parse_position(getattr(args, "precision", None))
+    capability = dial.capability_for_model(
+        model_ref=str(getattr(args, "model", "") or "") or None,
+        descriptor=descriptor_for_backend_id(getattr(args, "backend_id", None)),
+        tensor_units=nax_available(),
+    )
+    resolved = dial.resolve(position, capability)
+    if position is not dial.Position.QUALITY:
+        args.paged_kv_quantization = resolved.precision.kv_quantization
+    return resolved, capability
+
+
+def _precision_receipt(resolved: Any, kv_quantization: str) -> dict[str, Any]:
+    """The dial's fields for every request-log row and /health: the position
+    asked for, the one it runs as, and the widths actually in use (a
+    ``--kv-quant`` given beside Quality shows as ``custom``)."""
+
+    fields = dict(resolved.to_dict())
+    history = {"off": 16, "q8": 8, "q4": 4}.get(str(kv_quantization), 16)
+    if history != resolved.precision.history_bits:
+        fields.update(
+            precision_effective="custom",
+            history_bits=history,
+            lossless=history == 16 and resolved.precision.operand_bits == 16,
+        )
+    return fields
+
+
 class ServerState:
     def __init__(self, args: argparse.Namespace) -> None:
         _coerce_family_verify_strategy(args)
         _validate_mtp_batch_settings(args)
         _validate_hyper_settings(args)
         self.args = args
+        # The dial sets the attention-history width (the KV switch below)
+        # for this model and Mac before that switch is checked and applied.
+        self.precision, self.precision_capability = _resolve_precision(args)
         try:
             args.paged_kv_quantization = normalize_paged_kv_quantization(
                 getattr(args, "paged_kv_quantization", "off")
@@ -3657,6 +3748,7 @@ class ServerState:
                 )
                 args.paged_kv_quantization = "off"
         apply_paged_kv_quantization_env(args.paged_kv_quantization)
+        self.precision_fields = _precision_receipt(self.precision, args.paged_kv_quantization)
         self.model_id = args.model_id
         # Retrieval models are independent of the MTP generation path: they are
         # loaded on first use and may be absent entirely.
@@ -6664,12 +6756,18 @@ def _anthropic_content_to_chat_content(content: Any) -> Any:
     return parts
 
 
+# Anthropic's own search tools (tool_search_tool_regex_*, _bm25_*) run on the
+# API's servers. This server cannot run them, so they are dropped like the
+# other server-side tools, and a request that declares one keeps every tool in
+# the tool section: nothing is deferred that the model could not reach.
+_ANTHROPIC_TOOL_SEARCH_SERVER_TYPE_PREFIX = "tool_search_tool_"
 _ANTHROPIC_SERVER_SIDE_TOOL_TYPE_PREFIXES = (
     "web_search_",
     "code_execution_",
     "bash_",
     "text_editor_",
     "computer_",
+    _ANTHROPIC_TOOL_SEARCH_SERVER_TYPE_PREFIX,
 )
 
 
@@ -6868,6 +6966,128 @@ def _anthropic_is_server_side_tool(tool: dict[str, Any]) -> bool:
     )
 
 
+def _anthropic_is_tool_search_server_tool(tool: Any) -> bool:
+    return isinstance(tool, dict) and str(tool.get("type") or "").strip().startswith(
+        _ANTHROPIC_TOOL_SEARCH_SERVER_TYPE_PREFIX
+    )
+
+
+@dataclass(frozen=True)
+class _AnthropicTools:
+    """A request's client tools as the chat path takes them.
+
+    ``specs`` holds every client tool, OpenAI-shaped, so the parser knows every
+    name the model may call. ``deferred`` names the tools declared with
+    ``defer_loading: true`` (Claude Code's tool search): they stay out of the
+    prompt's tool section, and a ``tool_reference`` block writes a tool's
+    definition (``definitions``) where the client loaded it. The tool section
+    is the same before and after a load, so the cached prefix survives it.
+    """
+
+    specs: list[dict[str, Any]] | None
+    deferred: frozenset[str]
+    definitions: Mapping[str, dict[str, Any]]
+
+
+def _anthropic_tools(tools: list[dict[str, Any]] | None) -> _AnthropicTools:
+    specs = _anthropic_tools_to_openai(tools)
+    definitions = {spec["function"]["name"]: spec for spec in specs or ()}
+    deferred: frozenset[str] = frozenset()
+    if not any(_anthropic_is_tool_search_server_tool(tool) for tool in tools or ()):
+        deferred = frozenset(
+            name
+            for tool in tools or ()
+            if isinstance(tool, dict)
+            and tool.get("defer_loading") is True
+            and (name := str(tool.get("name") or "").strip()) in definitions
+        )
+    if deferred and deferred.issuperset(definitions):
+        # The Anthropic API refuses this too: no tool would be left to load
+        # the others with.
+        raise HTTPException(
+            status_code=400,
+            detail="every tool has defer_loading set; at least one must be loaded up front",
+        )
+    return _AnthropicTools(specs=specs, deferred=deferred, definitions=definitions)
+
+
+def _anthropic_tool_reference_name(block: Any) -> str | None:
+    if not isinstance(block, dict) or block.get("type") != "tool_reference":
+        return None
+    name = str(block.get("tool_name") or "").strip()
+    return name or None
+
+
+def _anthropic_loaded_tools_block(
+    names: Sequence[str], definitions: Mapping[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """One text block for a run of ``tool_reference`` blocks.
+
+    The definitions are written in the encoding of the prompt's own tool
+    section (one JSON function per line inside ``<tools>``, keys sorted as the
+    template receives them), so the model reads a tool it loaded exactly as it
+    reads one declared up front.
+    """
+
+    known = [
+        json.dumps(definitions[name], sort_keys=True, ensure_ascii=False)
+        for name in names
+        if name in definitions
+    ]
+    missing = [name for name in names if name not in definitions]
+    parts: list[str] = []
+    if known:
+        parts.append(
+            "You now have access to the following functions:\n\n<tools>\n"
+            + "\n".join(known)
+            + "\n</tools>"
+        )
+    if missing:
+        parts.append("These tools are not available: " + ", ".join(missing))
+    return {"type": "text", "text": "\n\n".join(parts)}
+
+
+def _anthropic_expand_tool_references(
+    blocks: Any,
+    definitions: Mapping[str, dict[str, Any]],
+    loaded: list[str],
+) -> Any:
+    """``blocks`` with every run of ``tool_reference`` blocks, here or inside a
+    tool result, replaced by one text block carrying the loaded definitions.
+    The referenced names are appended to ``loaded``. Content without a
+    reference is returned as the same object, so its bytes cannot change."""
+
+    if not isinstance(blocks, list):
+        return blocks
+    expanded: list[Any] = []
+    run: list[str] = []
+    changed = False
+
+    def flush_run() -> None:
+        if run:
+            expanded.append(_anthropic_loaded_tools_block(run, definitions))
+            loaded.extend(run)
+            run.clear()
+
+    for block in blocks:
+        if (name := _anthropic_tool_reference_name(block)) is not None:
+            run.append(name)
+            changed = True
+            continue
+        flush_run()
+        if isinstance(block, dict) and block.get("type") == "tool_result":
+            content = block.get("content")
+            content_expanded = _anthropic_expand_tool_references(
+                content, definitions, loaded
+            )
+            if content_expanded is not content:
+                block = {**block, "content": content_expanded}
+                changed = True
+        expanded.append(block)
+    flush_run()
+    return expanded if changed else blocks
+
+
 def _anthropic_tools_to_openai(
     tools: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]] | None:
@@ -7007,7 +7227,14 @@ def _anthropic_to_chat_request(
     system_text = _anthropic_system_to_text(request.system)
     if system_text:
         messages.append(ChatMessage(role="system", content=system_text))
+    tools = _anthropic_tools(request.tools)
+    loaded: list[str] = []
     for message in request.messages:
+        content = _anthropic_expand_tool_references(
+            message.content, tools.definitions, loaded
+        )
+        if content is not message.content:
+            message = message.model_copy(update={"content": content})
         messages.extend(
             _anthropic_message_to_chat_messages(
                 message, fold_client_metadata=fold_client_metadata
@@ -7038,7 +7265,7 @@ def _anthropic_to_chat_request(
         temperature=request.temperature,
         top_p=request.top_p,
         top_k=request.top_k,
-        tools=_anthropic_tools_to_openai(request.tools),
+        tools=tools.specs,
         tool_choice=_anthropic_tool_choice_to_openai(request.tool_choice),
         parallel_tool_calls=(
             None if disable_parallel is None else not disable_parallel
@@ -7063,6 +7290,10 @@ def _anthropic_to_chat_request(
     # off for it, because it needs only a verdict.
     chat_request._auto_mode_classifier = _claude_code_auto_mode_classifier(
         request, system_text
+    )
+    chat_request._deferred_tool_names = tools.deferred
+    chat_request._loaded_tool_names = tuple(
+        dict.fromkeys(name for name in loaded if name in tools.deferred)
     )
     return chat_request
 
@@ -17298,11 +17529,15 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
     # that already knows a more precise instant keeps it.
     record.setdefault("completed_at_s", time.time())
     # Thermal pressure (the kernel's throttle verdict, not the fan state):
-    # the level at completion and the worst level in effect since the request
-    # arrived, from the background sampler's cache. No OS call here.
+    # the level at completion, the worst level in effect since the request
+    # arrived, and the worst while its prompt was read, from the background
+    # sampler's cache. No OS call here.
     for key, value in _thermal_pressure.receipt_fields(
-        record.get("request_received_monotonic_s")
+        record.get("request_received_monotonic_s"), record.get("ttft_s")
     ).items():
+        record.setdefault(key, value)
+    # The speed and quality dial this row was served at (mtplx/precision.py).
+    for key, value in (getattr(state, "precision_fields", None) or {}).items():
         record.setdefault(key, value)
     # Why this request re-read part of its prompt, as its prefill events said.
     rereads = getattr(getattr(state, "dashboard", None), "rereads", None)
@@ -19064,6 +19299,18 @@ def _dashboard_record_completion(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cached_tokens=cached_tokens,
+        )
+        # The session's prompt-read speed, weighted by tokens, and whether
+        # each read ran on a throttled chip (the app's Avg Prefill tile).
+        dashboard.lifetime.record_prefill_read(
+            tokens=int(envelope.get("new_prefill_tokens") or 0),
+            tok_s=envelope.get("prefill_tok_s"),
+            throttled=_thermal_pressure.is_throttling(
+                _thermal_pressure.prefill_level(
+                    envelope.get("request_received_monotonic_s"),
+                    envelope.get("ttft_s"),
+                )
+            ),
         )
         is_new_max = False
         if isinstance(decode_tok_s, (int, float)) and decode_tok_s > 0:
@@ -25887,6 +26134,47 @@ class _OwnerStallProbe:
         return None
 
 
+def _precision_startup_line(state: Any) -> None:
+    """One line when the dial is not at Quality, or a position does less here."""
+
+    fields = getattr(state, "precision_fields", None) or {}
+    requested = fields.get("precision")
+    effective = fields.get("precision_effective")
+    if not requested or (requested == "quality" and effective == "quality"):
+        return
+    if effective == "custom":
+        _startup_line(
+            f"Precision: {requested}, with attention history in {fields.get('history_bits')} bits "
+            "from --kv-quant."
+        )
+    elif effective != requested:
+        _startup_line(
+            f"Precision: {requested} runs as {effective} for this model on this Mac."
+        )
+    else:
+        _startup_line(
+            f"Precision: {requested} (attention history {fields.get('history_bits')}-bit, "
+            f"wide matrix operands {fields.get('operand_bits')}-bit; answers can differ "
+            "from quality)."
+        )
+
+
+def _precision_health(state: Any) -> dict[str, Any]:
+    """The dial for /health: what this server runs and what each position
+    does for this model on this Mac (the app shows only the ones that do
+    something)."""
+
+    capability = getattr(state, "precision_capability", None)
+    if capability is None:
+        return {}
+    from mtplx import precision as dial
+
+    return {
+        **(getattr(state, "precision_fields", None) or {}),
+        "positions": [resolved.to_dict() for resolved in dial.positions(capability)],
+    }
+
+
 def _native_engine_health() -> dict[str, Any]:
     """The native executor's switch, availability and per-site totals, for /health.
 
@@ -27676,6 +27964,12 @@ def _policy_fingerprint(
         f"online_hidden={json.dumps(online_hidden, sort_keys=True, separators=(',', ':'))}",
     ]
     normalized_cache_scope = str(cache_scope or "").strip()
+    # A lossy dial position is part of a conversation's identity: history
+    # read at one precision is never continued at another. Empty at Quality,
+    # so every conversation banked before the dial keeps its identity.
+    dial_identity = getattr(getattr(getattr(state, "precision", None), "precision", None), "identity", "")
+    if dial_identity:
+        parts.append(f"precision={dial_identity}")
     if _model_family_for_state(state) == "qwen4_exp":
         from mtplx.models.qwen4_exp import vision_qsa_enabled
 
@@ -38377,6 +38671,7 @@ def create_app(state: ServerState) -> FastAPI:
             ),
             "paged_kv_quantization": _effective_paged_kv_quantization(),
             "paged_kv_quantization_detail": _paged_kv_quantization_detail(),
+            "precision": _precision_health(state),
             "kernel_selfcheck": _kernel_selfcheck_health_payload(),
             "memory_guard": _memory_guard_health(state),
             "rate_limit_per_minute": int(state.args.rate_limit),
@@ -46201,6 +46496,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Paged KV cache quantization mode: off, q8, or q4.",
     )
     parser.add_argument(
+        "--precision",
+        choices=["quality", "balanced", "speed"],
+        default=None,
+        help=(
+            "The speed and quality dial (mtplx/precision.py): quality (default), "
+            "balanced (8-bit attention history where the model has a route), "
+            "speed (also 8-bit wide matrix operands where the Mac and model have "
+            "one). It sets --kv-quant for this model; a lossy position is part of "
+            "a conversation's cache identity."
+        ),
+    )
+    parser.add_argument(
         "--warmup-tokens",
         type=int,
         default=_env_int("MTPLX_WARMUP_COUNT", 16),
@@ -46936,34 +47243,45 @@ def main(argv: list[str] | None = None) -> None:
         _startup_line("Opening live dashboard in your browser...")
         _open_browser_later(_startup_browser_dashboard_url(args), delay_s=1.6)
     _sync_launched_client_window(state)
+    _precision_startup_line(state)
     if args.launch_pi:
         command = str(args.pi_launch_command or "").strip()
         if command:
-            _startup_line("Opening Pi in Terminal...")
+            _startup_line(f"Opening Pi in {_client_opens_in('pi', terminal=True)}...")
             _open_pi_later(command, model_id=str(args.model_id))
         else:
             _startup_line(
                 "warning: --launch-pi was set but no Pi command was provided."
             )
     if args.launch_opencode:
-        _startup_line("Opening OpenCode Desktop...")
-        _open_opencode_later()
+        from mtplx import client_opening
+
+        opening = client_opening.resolve("opencode", client_opening.saved_choice("opencode"))
+        _startup_line(
+            "Opening OpenCode Desktop..."
+            if opening.surface == client_opening.OWN_APP
+            else f"Opening OpenCode in {opening.terminal_name}..."
+        )
+        _open_opencode_later(model_id=str(args.model_id))
     if args.launch_hermes:
         command = str(args.hermes_launch_command or "").strip()
         if command:
-            _startup_line("Opening Hermes Agent in Terminal...")
+            _startup_line(
+                f"Opening Hermes Agent in {_client_opens_in('hermes', terminal=True)}..."
+            )
             _open_hermes_later(command)
         else:
             _startup_line(
                 "warning: --launch-hermes was set but no Hermes command was provided."
             )
     if getattr(args, "launch_agent_client", None):
+        client = str(args.launch_agent_client)
+        name = "Claude Code" if client == "claude-code" else "Codex"
         if _agent_client_desktop_app(args) is not None:
-            _startup_line("Opening Codex as MTPLX's own copy of the Codex app...")
+            app_name = "Claude" if client == "claude-code" else "Codex"
+            _startup_line(f"Opening {name} as MTPLX's own copy of the {app_name} app...")
         else:
-            _startup_line("Opening " + (
-                "Claude Code" if args.launch_agent_client == "claude-code" else "Codex"
-            ) + " in Terminal...")
+            _startup_line(f"Opening {name} in {_client_opens_in(client, terminal=True)}...")
         _open_agent_client_later(state)
     # Main-thread insurance for the mlx 0.32.1 TLS-destructor teardown
     # crash (#303): the owner thread parks (model_scheduler), and the main

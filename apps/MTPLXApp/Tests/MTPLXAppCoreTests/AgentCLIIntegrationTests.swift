@@ -74,12 +74,29 @@ final class AgentCLIIntegrationTests: XCTestCase {
             let plan: DesktopPlan
         }
 
+        struct ClaudeDesktopInputs: Decodable {
+            let baseURL: String
+            let apiKey: String?
+
+            enum CodingKeys: String, CodingKey {
+                case baseURL = "base_url"
+                case apiKey = "api_key"
+            }
+        }
+
+        struct ClaudeDesktopRow: Decodable {
+            let inputs: ClaudeDesktopInputs
+            let plan: DesktopPlan
+        }
+
         let version: Int
         let localAPIKey: String
         let codexDesktopBundleID: String
         let codexDesktopMinVersion: [Int]
         let rows: [Row]
         let codexDesktopRows: [DesktopRow]
+        let claudeDesktopBundleID: String
+        let claudeDesktopRows: [ClaudeDesktopRow]
 
         enum CodingKeys: String, CodingKey {
             case version, rows
@@ -87,6 +104,8 @@ final class AgentCLIIntegrationTests: XCTestCase {
             case codexDesktopBundleID = "codex_desktop_bundle_id"
             case codexDesktopMinVersion = "codex_desktop_min_version"
             case codexDesktopRows = "codex_desktop_rows"
+            case claudeDesktopBundleID = "claude_desktop_bundle_id"
+            case claudeDesktopRows = "claude_desktop_rows"
         }
     }
 
@@ -96,6 +115,30 @@ final class AgentCLIIntegrationTests: XCTestCase {
             .deletingLastPathComponent()
             .appendingPathComponent("Fixtures/agent_client_plans.json")
         return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
+    }
+
+    /// MTPLX's own copy of the Claude app (experimental, never launched in
+    /// a test): the same `open -n` line, folders and config-library bytes as
+    /// `mtplx connect claude-code --desktop`, only under MTPLX's folder.
+    func testClaudeDesktopPlanMatchesTheCLIByteForByte() throws {
+        let fixture = try loadFixture()
+        XCTAssertEqual(fixture.claudeDesktopBundleID, ClaudeDesktopIntegration.bundleIdentifier)
+        XCTAssertGreaterThanOrEqual(fixture.claudeDesktopRows.count, 4)
+        for (index, row) in fixture.claudeDesktopRows.enumerated() {
+            let plan = ClaudeDesktopIntegration.plan(
+                appPath: "/Applications/Claude.app",
+                baseURL: row.inputs.baseURL,
+                apiKey: row.inputs.apiKey,
+                userData: "<user-data>"
+            )
+            XCTAssertEqual(plan.argv, row.plan.argv, "row \(index)")
+            XCTAssertEqual(plan.folders, row.plan.folders, "row \(index)")
+            XCTAssertEqual(plan.files, row.plan.files, "config bytes for row \(index)")
+            XCTAssertTrue(plan.files.keys.allSatisfy { $0.hasPrefix("<user-data>-3p/") }, "row \(index)")
+            if let key = row.inputs.apiKey {
+                XCTAssertFalse(plan.argv.contains { $0.contains(key) }, "row \(index): key on argv")
+            }
+        }
     }
 
     /// The Codex desktop instance: the same `open -n` line and the same

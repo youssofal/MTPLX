@@ -8097,33 +8097,33 @@ def test_quickstart_pi_passes_launch_command_to_server(monkeypatch):
     assert command == "pi --model mtplx/example"
 
 
-def test_launch_pi_in_terminal_does_not_false_positive_on_server_command(monkeypatch):
-    from mtplx import pi
+def test_launch_pi_in_terminal_does_not_false_positive_on_server_command(
+    monkeypatch, tmp_path
+):
+    from mtplx import client_opening, pi
 
     calls = {}
-    monkeypatch.setattr(pi.sys, "platform", "darwin")
+    monkeypatch.setattr(client_opening.sys, "platform", "darwin")
+    monkeypatch.setattr(client_opening, "installed_terminals", lambda search_dirs=None: [])
 
-    def fake_popen(cmd, stdout=None, stderr=None):
+    def fake_run(cmd, **_kwargs):
         calls["cmd"] = cmd
-        calls["stdout"] = stdout
-        calls["stderr"] = stderr
+        return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        class Proc:
-            pass
-
-        return Proc()
-
-    monkeypatch.setattr(pi.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(client_opening.subprocess, "run", fake_run)
 
     result = pi.launch_pi_in_terminal(
         "pi --model mtplx/mtplx-qwen36-27b-optimized-speed",
         model_ref="mtplx/mtplx-qwen36-27b-optimized-speed",
+        workspace=str(tmp_path),
     )
 
     assert result["status"] == "launched"
-    assert calls["cmd"][0] == "osascript"
-    script = calls["cmd"][2]
-    assert "do script" in script
+    assert result["terminal"] == "Terminal"
+    assert calls["cmd"][:3] == ["/usr/bin/open", "-a", "Terminal"]
+    script = Path(calls["cmd"][3]).read_text()
+    assert script.startswith("#!/bin/zsh\n")
+    assert f"cd {tmp_path} || exit 1" in script
     assert "pi --model mtplx/mtplx-qwen36-27b-optimized-speed" in script
 
 
@@ -9865,7 +9865,7 @@ def test_already_running_server_window_reaches_pi_and_opencode(
         public, "_quickstart_launch_pi_now", lambda **_kwargs: launched.append("pi")
     )
     monkeypatch.setattr(
-        public, "_quickstart_launch_opencode_now", lambda: launched.append("opencode")
+        public, "_quickstart_launch_opencode_now", lambda **_kwargs: launched.append("opencode")
     )
 
     def start(client):
@@ -9977,7 +9977,7 @@ def test_attach_to_a_server_running_another_model_sets_the_client_up_for_it(
         lambda **kwargs: launched.append(("pi", kwargs["model_id"])),
     )
     monkeypatch.setattr(
-        public, "_quickstart_launch_opencode_now", lambda: launched.append(("opencode",))
+        public, "_quickstart_launch_opencode_now", lambda **_kwargs: launched.append(("opencode",))
     )
 
     def start(client, **flags):
