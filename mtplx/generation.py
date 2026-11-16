@@ -1215,9 +1215,32 @@ def _qwen4_wide_prefill_need(
     }
 
 
+#: The rung between 4,096 rows and the 2,048-row plan.  12 Nov 2026, 128 GB M5
+#: Max: after any earlier request in the same process a cold 131K prompt was
+#: 224 MB short of the 4,096-row bill, so it ran at 2,048 rows, 1,808 tok/s
+#: against 2,028 at 4,096 (rows n4d1-1112-0727/02-candk0 against
+#: n4a4-1112-0627/01-cand).  There the admission billed 7.47 GB of growth at
+#: 4,096 rows and 6.40 GB at 2,048, so 3,072 rows bill about 0.54 GB less than
+#: 4,096 (0.5 MiB of forward a row; 0.7 MiB more a row of pinned streams where
+#: the mid-loop eval is off).  It runs every kernel the other widths run: the
+#: routed experts take MLX's 32-row-tile regime as at 2,048 (30,720 routed
+#: rows, under 64 rows an expert), the hyper-connection down product splits K
+#: as at 2,048 (under 3,414 rows), the
+#: compiled indexer captures it as a third width, and every per-process proof
+#: covers it (the hyper-connection levers prove themselves once for its row
+#: count).  Like 4,096 against 2,048, it is not the same bits as the other
+#: widths: chunk boundaries and those two MLX regimes move rounding.
+_WIDE_PREFILL_MID_RUNG = 3072
+#: Offered only when this is set (1, true, yes, on): the rung is built and
+#: proven on the tiny pack, and no window has timed it on the real one yet
+#: (12 Nov: the lead's rule for what is unmeasured at the release cut).
+_WIDE_PREFILL_MID_RUNG_ENV = "MTPLX_QWEN4_PREFILL_MID_RUNG"
+
+
 def _wide_prefill_rungs(wide: int) -> list[int]:
-    """Widths to try, widest first: the stamped width, then the powers of two
-    below it down to 4,096.  2,048 is the refusal, not a rung."""
+    """Widths to try, widest first: the stamped width, the powers of two below
+    it down to 4,096, then 3,072 where ``MTPLX_QWEN4_PREFILL_MID_RUNG`` offers
+    it.  2,048 is the refusal, not a rung."""
 
     rungs = [int(wide)]
     step = 1 << (int(wide) - 1).bit_length()
@@ -1225,6 +1248,8 @@ def _wide_prefill_rungs(wide: int) -> list[int]:
         step //= 2
         if step < wide:
             rungs.append(step)
+    if int(wide) > _WIDE_PREFILL_MID_RUNG and _env_truthy(_WIDE_PREFILL_MID_RUNG_ENV):
+        rungs.append(_WIDE_PREFILL_MID_RUNG)
     return rungs
 
 
@@ -1269,8 +1294,9 @@ def qwen4_wide_prefill_chunk_tokens(
     allocator bytes, the prompt's own KV growth and that width's itemized
     transient (``_qwen4_wide_prefill_need``) stay under 0.97 of the Metal
     limit (``MTPLX_QWEN4_PREFILL_WIDE_PRESSURE``).  The stamped width is
-    tried first, then the powers of two below it down to 4,096, so a stamp
-    of 8,192 degrades to 4,096 before it degrades to a refusal.  A refusal
+    tried first, then the powers of two below it down to 4,096, then 3,072
+    where ``MTPLX_QWEN4_PREFILL_MID_RUNG`` offers it, so a stamp of 8,192
+    degrades to 4,096 (and 3,072) before it degrades to a refusal.  A refusal
     is the 2,048-row plan, which is what shipped through 2.11.3, so the gate
     can only ever give memory back.  An operator who moves the
     ``MTPLX_PREFILL_CHUNK_SIZE`` knobs off their profile defaults is obeyed
@@ -1291,7 +1317,9 @@ def qwen4_wide_prefill_chunk_tokens(
     released = False
     granted: int | None = None
     bill: dict[str, int] = {}
+    billed = 0
     for rung in rungs:
+        billed = int(rung)
         bill = _qwen4_wide_prefill_need(
             rt, rows=rung, prompt_tokens=prompt_tokens, per_token=per_token
         )
@@ -1308,6 +1336,9 @@ def qwen4_wide_prefill_chunk_tokens(
             wide_chunk_tokens=wide,
             granted=granted is not None,
             granted_chunk_tokens=int(granted or 0),
+            # The rung the bill below is for: the granted one, or the last
+            # (narrowest) one tried before the 2,048-row plan.
+            billed_chunk_tokens=billed,
             live_bytes=int(live),
             threshold_bytes=int(line),
             **bill,

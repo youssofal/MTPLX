@@ -19844,6 +19844,11 @@ def _health_prefill_lanes_payload() -> dict[str, Any]:
             "proven": _selectors.kept_topk_proven(),
             **_selectors.kept_topk_stats(),
         }
+        lanes["score_reuse"] = {
+            "proven": _selectors.score_reuse_proven(),
+            "requested": _selectors.score_reuse_requested(),
+            **_selectors.score_reuse_stats(),
+        }
     except Exception:
         pass
     try:
