@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -304,8 +305,15 @@ class SampledChainPlan:
         }
 
 
+@lru_cache(maxsize=4)
+def _vocabulary_ids(rows: int):
+    import mlx.core as mx
+
+    return mx.arange(rows, dtype=mx.uint32), np.arange(rows, dtype=np.int32)
+
+
 def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | None, str | None]:
-    """Bind the chain to the live FR-Spec draft head; ``(None, reason)`` if it cannot.
+    """Bind the chain to the projection the draft forward actually reads; ``(None, reason)`` if it cannot.
 
     Every refusal is a routing answer (the stock serial reader runs), never an
     error: this lane removes syncs, it does not own correctness.
@@ -315,23 +323,29 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
     if text is None:
         text = getattr(rt, "model", None)
     head = getattr(text, "_mtplx_frspec_draft_head", None)
+    configured = getattr(text, "_mtplx_draft_lm_head", None)
+    direct = bool(getattr(text, "_mtplx_uses_configured_draft_head", False))
     if head is None:
-        return None, "no_frspec_head"
-    native = getattr(text, "_mtp_draft_head_logits", None)
-    if native is None or getattr(native, "__self__", None) is not head:
-        return None, "frspec_head_not_live"
-    if not hasattr(head, "arm_prescatter_capture"):
-        return None, "no_capture_surface"
-    ids = getattr(head, "_ids", None)
-    if ids is None:
-        return None, "no_ranked_table"
-    ids_np = np.asarray(ids, dtype=np.int64).reshape(-1)
-    rows = int(ids_np.shape[0])
-    if rows < 2 or not bool(np.all(ids_np[1:] > ids_np[:-1])):
-        return None, "ranked_table_not_ascending"
-    vocab_rows = int(getattr(head, "_vocab_rows", 0))
-    if vocab_rows <= rows or int(ids_np[-1]) >= vocab_rows:
-        return None, "vocab_does_not_admit_table"
+        if not direct or not hasattr(configured, "weight"):
+            return None, "no_frspec_head"
+        rows = vocab_rows = int(configured.weight.shape[0])
+        ids, ids_np = _vocabulary_ids(rows)
+    else:
+        native = getattr(text, "_mtp_draft_head_logits", None)
+        if getattr(native, "__self__", None) is not head and not (direct and configured is head):
+            return None, "frspec_head_not_live"
+        if not hasattr(head, "arm_prescatter_capture"):
+            return None, "no_capture_surface"
+        ids = getattr(head, "_ids", None)
+        if ids is None:
+            return None, "no_ranked_table"
+        ids_np = np.asarray(ids, dtype=np.int64).reshape(-1)
+        rows = int(ids_np.shape[0])
+        if rows < 2 or not bool(np.all(ids_np[1:] > ids_np[:-1])):
+            return None, "ranked_table_not_ascending"
+        vocab_rows = int(getattr(head, "_vocab_rows", 0))
+        if vocab_rows <= rows or int(ids_np[-1]) >= vocab_rows:
+            return None, "ranked_table_out_of_bounds"
     top_k = int(draft_sampler.top_k)
     if float(draft_sampler.temperature) <= 0.0 or top_k <= 0 or top_k > rows:
         return None, "not_a_sampled_top_k_draft"
@@ -340,7 +354,8 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
         or float(draft_sampler.frequency_penalty) != 0.0
     ):
         return None, "draft_penalties"
-    head.arm_prescatter_capture(True)
+    if head is not None:
+        head.arm_prescatter_capture(True)
     return (
         SampledChainPlan(
             head=head,
@@ -357,12 +372,12 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
 
 
 def release(plan: SampledChainPlan | None) -> None:
-    if plan is not None:
+    if plan is not None and plan.head is not None:
         plan.head.arm_prescatter_capture(False)
 
 
 def _compact_row(plan: SampledChainPlan, draft_logits: Any) -> Any:
-    stashed = plan.head.take_prescatter_row(draft_logits)
+    stashed = draft_logits if plan.head is None else plan.head.take_prescatter_row(draft_logits)
     if stashed is None:
         raise RuntimeError(
             "the FR-Spec head did not capture a pre-scatter row for this draft step"

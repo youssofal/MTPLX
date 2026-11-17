@@ -832,6 +832,9 @@ def inject_mtp_support(
     original_text_class = text_model.__class__
 
     class _MTPLXTextModel(original_text_class):
+        # _mtp_core below calls the configured projection directly.
+        _mtplx_uses_configured_draft_head = True
+
         def __call__(
             self,
             inputs,

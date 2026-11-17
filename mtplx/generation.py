@@ -13670,7 +13670,6 @@ def generate_mtpk(
                     bool(online_correction_cache or prompt_correction_cache),
                 ),
                 ("penalties", bool(_penalties_active)),
-                ("frspec_legacy", _frspec_legacy_ids is not None),
                 ("combined_greedy_read", bool(combine_greedy_draft_read)),
                 ("mtp_cache_policy", mtp_cache_policy != "persistent"),
                 (

@@ -408,3 +408,20 @@ def test_the_one_launch_pick_predicts_what_the_statements_predict(monkeypatch):
                     # (The statements order equal values by position, which is
                     # the row order only for candidates handed over sorted.)
                     assert statements == host, (top_p, trial)
+
+
+def test_sampled_chain_reads_the_configured_full_vocabulary_in_id_order():
+    from types import SimpleNamespace
+
+    head = SimpleNamespace(weight=mx.zeros((256, 16)))
+    text = SimpleNamespace(_mtplx_uses_configured_draft_head=True, _mtplx_draft_lm_head=head)
+    runtime = SimpleNamespace(model=text)
+    sampler = SamplerConfig(temperature=0.6, top_k=20, top_p=0.95)
+    plan, reason = chain.claim(runtime, sampler)
+    assert plan is not None, reason
+    row = mx.random.normal((1, 1, 256), key=mx.random.key(31))
+    assert mx.array_equal(chain._compact_row(plan, row), row.reshape(-1)).item()
+    np.testing.assert_array_equal(plan.ids_np, np.arange(256))
+    token, distribution = chain.serial_read(plan, row, 0.5)
+    assert token in distribution.token_ids
+    chain.release(plan)
