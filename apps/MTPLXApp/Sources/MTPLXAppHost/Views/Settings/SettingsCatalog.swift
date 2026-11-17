@@ -153,7 +153,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case clearCache
     // Clients
     case hostPort, apiKey
-    case piOpensIn, openCodeOpensIn, hermesOpensIn, claudeCodeOpensIn, codexOpensIn
+    case piOpensIn, openCodeOpensIn, hermesOpensIn, claudeCodeOpensIn, codexOpensIn, deepseekHarnessOpensIn
     case agentWorkspace
     case hermes
     // Cooling
@@ -180,7 +180,8 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .ssdPolicy, .ssdFolder, .ssdMaxSize, .ssdMinPrompt: return .ssdCache
         case .clearCache: return .cacheReset
         case .hostPort, .apiKey: return .connection
-        case .piOpensIn, .openCodeOpensIn, .hermesOpensIn, .claudeCodeOpensIn, .codexOpensIn:
+        case .piOpensIn, .openCodeOpensIn, .hermesOpensIn, .claudeCodeOpensIn, .codexOpensIn,
+             .deepseekHarnessOpensIn:
             return .openIn
         case .agentWorkspace: return .agents
         case .hermes: return .agents
@@ -235,6 +236,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .hermesOpensIn: return tr("Hermes")
         case .claudeCodeOpensIn: return tr("Claude Code")
         case .codexOpensIn: return tr("Codex")
+        case .deepseekHarnessOpensIn: return tr("DeepSeek Harness")
         case .agentWorkspace: return tr("Agent workspace")
         case .hermes: return "Hermes"
         case .fanMode: return tr("Fan Mode")
@@ -295,6 +297,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .hermesOpensIn: return tr("Hermes Desktop, or Hermes in the terminal you pick.")
         case .claudeCodeOpensIn: return tr("Claude Code in the terminal you pick, or MTPLX's own copy of the Claude app (experimental).")
         case .codexOpensIn: return tr("MTPLX's own copy of the Codex app, with its own history, or Codex in the terminal you pick.")
+        case .deepseekHarnessOpensIn: return tr("DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way.")
         case .agentWorkspace: return tr("Pi and Hermes terminal tools start in this folder.")
         case .hermes: return tr("Agent handoff, tools, and gateway state.")
         case .fanMode: return tr("Default uses Apple's curve. Smart boosts during requests. Max pins verified fans.")
@@ -347,6 +350,8 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .apiKey: return ["key", "token", "auth", "password"]
         case .piOpensIn, .openCodeOpensIn, .hermesOpensIn, .claudeCodeOpensIn, .codexOpensIn:
             return ["terminal", "open in", "ghostty", "iterm", "warp", "desktop", "app"]
+        case .deepseekHarnessOpensIn:
+            return ["terminal", "open in", "browser", "web", "dsh", "deepseek", "telemetry"]
         case .agentWorkspace: return ["pi", "hermes", "folder", "project"]
         case .hermes: return ["gateway", "agent", "tools"]
         case .fanMode: return ["fan", "max", "smart", "thermal"]

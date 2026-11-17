@@ -3084,9 +3084,14 @@ class CompiledVerifyBank:
         # and this request's counter base, for the request's report.
         self._commit_site: Any = None
         self._commit_base: dict[str, Any] | None = None
-        # The last four-row step's own support read: (its logits, the read's
-        # arrays, the plan it was made under), or None.
+        # The last step's own support read: (its logits, the read's arrays,
+        # the plan it was made under), or None. The fixed-M4 lane's four-row
+        # step makes it under its install's plan; a generic step under
+        # ``set_step_read``'s.
         self._step_read: tuple | None = None
+        # The plan every generic compiled step of this bank reads its own
+        # logits under (``set_step_read``); None: the steps make no read.
+        self._generic_read_plan: tuple | None = None
         # Verify rounds of two and three rows this request has asked for, by
         # width (``replay_fixed_m4_narrow``).
         self._narrow_seen: dict[int, int] = {}
@@ -3453,6 +3458,34 @@ class CompiledVerifyBank:
                 + ("text" if self._rope_delta is None else "vision_delta"),
                 flush=True,
             )
+
+    def set_step_read(self, read_sampler: Any) -> tuple | None:
+        """Make every generic compiled verify step read the support of its own
+        logits for ``read_sampler``; returns the plan, or None.
+
+        The generic lane's counterpart of ``install_fixed_m4(read_sampler=...)``:
+        the step builds ``fast_sampling.step_read`` (the selected read's device
+        statements) after its logits and returns their results after its state
+        leaves, so a sampled round's batched read (``step_read_distributions``)
+        comes back with the forward instead of costing a second trip to the GPU.
+        On the native executor's site the read is part of the replayed program.
+        The same statements in another place: the round's distributions are
+        the ones the separate read gives (class A), and the first read of each
+        geometry is compared with that read bit for bit before it serves.
+
+        None (greedy, a grammar, a round that reads another way, the selected
+        read off or unproven on this GPU) keeps every step as it was. The
+        parity modes compare each leaf with the eager verifier's and keep
+        their steps too.
+        """
+
+        self._generic_read_plan = None
+        if read_sampler is None or self.parity or self.parity2:
+            return None
+        from .fast_sampling import step_read_plan
+
+        self._generic_read_plan = step_read_plan(read_sampler)
+        return self._generic_read_plan
 
     def fixed_m4_capacity_receipt(self) -> dict[str, Any] | None:
         """The installed fixed-M4 bank's capacity, for the Route Tape.
@@ -4153,14 +4186,29 @@ class CompiledVerifyBank:
         site = self._generic_native_site()
         if site is None:
             return None
-        from .engine.site import quiet_start
         from .engine.sites_qwen35 import windows
 
         geometry = self._traced_graph_identity(key)
+        # The step at every verify width is one family (the site adds the
+        # bank's capacity to the key itself): once one width has replayed in
+        # this process, another width or a capacity the session grows into is
+        # recorded after a live family's short wait, not an answer's first 96
+        # tokens and 24 warm calls (``ReplaySite.plan``, ``quiet_start``). A
+        # copy-block window wider than the bank's verify length keeps a
+        # family of its own length.
+        family = (
+            self._traced_graph_identity((0, *key[1:]))
+            if int(key[0]) <= int(self.max_verify_len)
+            else geometry
+        )
         # An unknown answer length is treated as an answer's start: nothing
         # is recorded or checked on such a call.
-        quiet = quiet_start(0 if committed_count is None else committed_count)
-        if not site.plan(geometry, quiet=quiet):
+        quiet = (
+            True
+            if committed_count is None
+            else site.quiet_start(int(committed_count), family)
+        )
+        if not site.plan(geometry, quiet=quiet, family=family):
             return None
         return site.begin(
             geometry,
@@ -5347,6 +5395,8 @@ class CompiledVerifyBank:
         self.last_fallback_reason = None
         self.last_fallback_transition = False
         self.stats["calls"] += 1
+        # A call that falls back returns other logits than any step read.
+        self._step_read = None
         reason = self._fallback_reason(
             input_ids, cache, return_hidden, extended_window=extended_window
         )
@@ -5424,7 +5474,10 @@ class CompiledVerifyBank:
                 # donation. The traced body re-seeds every slot from the
                 # explicit inputs before any read, so the held refs are dead.
                 self._clear_shadow_leaf_refs()
-            key = self._verify_key(length, hidden_variant, bucket)
+            # A step that reads the support of its own logits is another
+            # trace and another native program (the plan is in the key).
+            read_plan = self._generic_read_plan
+            key = self._verify_key(length, hidden_variant, bucket, read_plan)
             fn = self._verify_program(key, length, hidden_variant)
             state_in = self._read_state_leaves(cache)
             if state_in is None:
@@ -5461,7 +5514,11 @@ class CompiledVerifyBank:
             with compiled_dispatch((id(fn), tuple(getattr(input_ids, "shape", ())))):
                 outputs = native.outputs if native is not None and native.native else fn(*args)
             del args
-            logits, hidden, captures_flat, state_out = self._unpack_outputs(outputs)
+            logits, hidden, captures_flat, state_out = self._unpack_outputs(outputs, read_plan)
+            # What the step read of its own logits, for the round's read
+            # (``step_read_distributions``); nothing when it made none.
+            read_out = tuple(outputs[2 + len(captures_flat) + len(state_out) :])
+            self._step_read = (logits, read_out, read_plan) if read_out else None
             if donate:
                 # A2.1 commit-first ownership handoff — commit + schedule
                 # happen AFTER this fallback-safe block (see below): once the
@@ -6561,7 +6618,15 @@ class CompiledVerifyBank:
             return TAPE_CAPTURE_KEYS
         return STANDARD_CAPTURE_KEYS
 
-    def _unpack_outputs(self, outputs):
+    def _unpack_outputs(self, outputs, read_plan: tuple | None = None):
+        """``(logits, hidden, captures, state)`` of a generic step's outputs.
+
+        A step traced with a read plan returns its own support read after the
+        state leaves (``fast_sampling.step_read``: three arrays, four with
+        top-p, none when the selection kernels do not take its logits); the
+        caller takes those from the tail.
+        """
+
         spec = self._spec or []
         layout = self._capture_layout()
         n_captures = sum(
@@ -6570,14 +6635,18 @@ class CompiledVerifyBank:
         n_captures += sum(len(names) for _idx, names in self._extra_capture_layout)
         n_state = sum(n for _idx, _kind, n in spec)
         expected = 2 + n_captures + n_state
-        if len(outputs) != expected:
+        allowed = {expected}
+        if read_plan is not None:
+            allowed.add(expected + (4 if read_plan[2] else 3))
+        if len(outputs) not in allowed:
             raise ValueError(
                 f"compiled verify returned {len(outputs)} leaves, expected {expected}"
+                + ("" if read_plan is None else " plus its support read")
             )
         logits = outputs[0]
         hidden = outputs[1]
         captures_flat = list(outputs[2 : 2 + n_captures])
-        state_out = list(outputs[2 + n_captures :])
+        state_out = list(outputs[2 + n_captures : expected])
         return logits, hidden, captures_flat, state_out
 
     def _rebuild_captures(self, captures_flat: list[Any]) -> dict[int, dict[str, Any]]:

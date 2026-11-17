@@ -61,7 +61,9 @@ from . import runtime as _runtime
 from .ir import ProgramIR, inline_data
 
 REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never replay
-PROFILE_ENV = "MTPLX_NATIVE_ENGINE_PROFILE"  # "1": per-step GPU times, once per key, into the dump folder
+# "1": per-step GPU times, once per key, into the dump folder; "forms": that,
+# the parameter names of the pinned buffers, and every dispatch form timed
+PROFILE_ENV = "MTPLX_NATIVE_ENGINE_PROFILE"
 MIXED_ENV = "MTPLX_NATIVE_ENGINE_MIXED"  # QA: "<seed>" serves live rounds from either path at random
 PROGRAMS_ENV = "MTPLX_NATIVE_ENGINE_PROGRAMS"  # most programs a site keeps, whatever their size
 PROGRAM_BYTES_ENV = "MTPLX_NATIVE_ENGINE_PROGRAM_MB"  # memory all of a site's programs may own, in MiB
@@ -186,6 +188,47 @@ STRIDED_INPUTS = "strided_inputs"
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in _TRUTHY
+
+
+def _profile_mode() -> str:
+    """``""`` (off), ``"steps"`` (per-launch GPU times) or ``"forms"`` (also
+    the pinned buffers' names and every dispatch form timed: ``_time_forms``)."""
+
+    raw = os.environ.get(PROFILE_ENV, "").strip().lower()
+    if raw == "forms":
+        return "forms"
+    return "steps" if raw in _TRUTHY else ""
+
+
+# The forms a census times (``_time_forms``), as (dispatch, barriers, commit
+# every N launches). The serving default first; then the commit split, the
+# barrier placements and the dispatch orders around it; last the program with
+# no barrier at all (wrong results, dropped): the floor fusing could reach.
+# Each effect is read with the other two settings held: barriers =
+# concurrent/minimal/256 - concurrent/none/256, dispatch = hybrid/minimal/256
+# - concurrent/minimal/256, split = hybrid/minimal/256 - hybrid/minimal/0
+# (``census.effects``).
+_CENSUS_FORMS = (
+    ("hybrid", "minimal", 256),
+    ("hybrid", "minimal", 0),
+    ("hybrid", "minimal", 64),
+    ("hybrid", "minimal", 128),
+    ("hybrid", "minimal", 512),
+    ("hybrid", "recorded", 256),
+    ("hybrid", "named", 256),
+    ("hybrid", "passes", 256),
+    ("concurrent", "recorded", 0),
+    ("concurrent", "recorded", 256),
+    ("concurrent", "minimal", 0),
+    ("concurrent", "minimal", 256),
+    ("concurrent", "named", 256),
+    ("concurrent", "passes", 256),
+    ("serial", "minimal", 0),
+    ("serial", "minimal", 256),
+    ("concurrent", "none", 0),
+    ("concurrent", "none", 256),
+)
+_CENSUS_REPS = 5  # timed replays per form, after one untimed
 
 
 def load_early() -> None:
@@ -687,10 +730,17 @@ class ReplaySite:
         # live program in this process: a new geometry of one of them has
         # already shown that it is long-lived (see ``_FAMILY_WARM_CALLS``).
         self._live_families: "OrderedDict[Any, None]" = OrderedDict()
+        # Families one of whose geometries has been called past its warm calls
+        # in this process: shown long-lived, so their callers' ``quiet`` ends
+        # as soon as a live family's (``quiet_start``).
+        self._warmed_families: "OrderedDict[Any, None]" = OrderedDict()
         self._open: Ticket | None = None
         self._pins: list = []
         self._pin_sources: list[Callable[[], list]] = []
         self._pin_live: list[Callable[[], list]] = []
+        # (name, array) pairs for the pinned arrays: written beside a profiled
+        # program so a census can place each launch in its layer and block.
+        self._pin_names: Callable[[], list] | None = None
         self._pinned = False
         self._output_names = output_names
         self._log = log or (lambda line: print(line, file=sys.stderr, flush=True))
@@ -764,6 +814,14 @@ class ReplaySite:
         the first time it needs one). Pinning an array twice is harmless."""
 
         self._pin_live.append(source)
+
+    def name_pins_from(self, source: Callable[[], list]) -> None:
+        """``source()`` gives ``(name, array)`` for the arrays this site pins
+        (a model's parameters by path). Read only for a census
+        (``MTPLX_NATIVE_ENGINE_PROFILE=forms``): which pinned buffer a launch
+        reads says which layer and block it belongs to."""
+
+        self._pin_names = source
 
     def _resolve_engine(self) -> Any:
         if self._engine is not None:
@@ -914,10 +972,23 @@ class ReplaySite:
     def quiet_start(self, tokens: int, family: Any = None) -> bool:
         """``quiet_start`` for a call of this site: what the caller passes
         ``plan`` and ``begin`` as ``quiet``. A geometry whose ``family`` has
-        served a live program here waits ``_FAMILY_QUIET_TOKENS``, every
-        other one ``QUIET_TOKENS``."""
+        served a live program here, or has been called past its warm calls
+        here, waits ``_FAMILY_QUIET_TOKENS``; every other one ``QUIET_TOKENS``.
 
-        live = family is not None and family in self._live_families
+        The second case is the stream of short turns an agent sends (tool
+        calls of 50 to 200 tokens): each is shorter than ``QUIET_TOKENS``, so
+        with the long wait a geometry first met in such a stream was never
+        recorded in any of them, and every one of its rounds ran on MLX
+        (V3 night 2 baseline, bars-1117-0448: the first request of a cell 384
+        of 445 rounds native, request_start 45). A geometry past its warm
+        calls has run long in this process; the recording then falls inside
+        an answer once, after its first text, and every later round of every
+        later turn replays.
+        """
+
+        live = family is not None and (
+            family in self._live_families or family in self._warmed_families
+        )
         return quiet_start(tokens, _FAMILY_QUIET_TOKENS if live else QUIET_TOKENS)
 
     def plan(
@@ -997,6 +1068,10 @@ class ReplaySite:
             warm = min(warm, _FAMILY_WARM_CALLS)
         if known.calls <= warm:
             return decline(WARMING if first or known.calls > 1 else KEY_NEW)
+        if family is not None and family not in self._warmed_families:
+            self._warmed_families[family] = None
+            while len(self._warmed_families) > _REMEMBERED_FAMILIES:
+                self._warmed_families.popitem(last=False)
         if quiet:
             return decline(REQUEST_START)
         if not steady:
@@ -1316,9 +1391,10 @@ class ReplaySite:
                 # the check waits for a later call.
                 self._count(VERIFY_MEMORY)
                 return Ticket(self, entry, "fallback", VERIFY_MEMORY)
-            if kind == "verify" and not entry.profiled and _env_flag(PROFILE_ENV) and not kept:
+            if kind == "verify" and not entry.profiled and _profile_mode() and not kept:
                 # The profile run writes into the copies; the check gets fresh ones.
                 self._profile(engine, entry, replay_inputs)
+                self._census_extras(engine, entry, inputs, admit)
                 replay_inputs = self._replay_inputs(engine, entry, inputs, admit)
                 if replay_inputs is None:
                     self._count(VERIFY_MEMORY)
@@ -2280,7 +2356,7 @@ class ReplaySite:
     def _maybe_profile(
         self, engine: Any, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None
     ) -> None:
-        if entry.profiled or not _env_flag(PROFILE_ENV) or _runtime.dump_dir() is None:
+        if entry.profiled or not _profile_mode() or _runtime.dump_dir() is None:
             return
         try:
             mx.eval(*inputs)
@@ -2288,14 +2364,176 @@ class ReplaySite:
             if replay_inputs is None:
                 return
             self._profile(engine, entry, replay_inputs)
+            del replay_inputs
+            self._census_extras(engine, entry, inputs, admit)
         except Exception as exc:
             entry.profiled = True
             self._say("profile", f"profile of {entry.digest} failed: {exc!r}")
 
+    def _census_extras(
+        self, engine: Any, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None
+    ) -> None:
+        """With ``MTPLX_NATIVE_ENGINE_PROFILE=forms``: the pinned buffers' names
+        and the program timed in every form of ``_CENSUS_FORMS``. Diagnostic:
+        a failure is said once and never fails the round."""
+
+        if _profile_mode() != "forms":
+            return
+        try:
+            self._write_pins(engine, entry)
+        except Exception as exc:  # noqa: BLE001 - a census never fails a round
+            self._say("census", f"pin names of {entry.digest} failed: {exc!r}")
+        try:
+            self._time_forms(engine, entry, inputs, admit)
+        except Exception as exc:  # noqa: BLE001 - a census never fails a round
+            self._say("census", f"form timing of {entry.digest} failed: {exc!r}")
+
+    def _write_pins(self, engine: Any, entry: _Entry) -> None:
+        """``<key>.pins.json``: pin slot -> the parameter names held there."""
+
+        path = self._dump_path(entry, "pins.json")
+        if path is None or entry.ir is None or self._pin_names is None:
+            return
+        wanted = {buf.index for buf in entry.ir.buffers if buf.role == "pinned"}
+        slots: dict[str, list[str]] = {}
+        for name, array in self._pin_names():
+            if not hasattr(array, "nbytes"):
+                continue
+            try:
+                ref = engine.describe([array])[0]
+            except Exception:  # noqa: BLE001 - an array never evaluated was never pinned
+                continue
+            slot = engine.pin_slot(ref.ptr) if ref.ptr else -1
+            if slot in wanted:
+                slots.setdefault(str(slot), []).append(str(name))
+        path.write_text(json.dumps({
+            "site": self.name,
+            "key_digest": entry.digest,
+            "pinned_buffers": len(wanted),
+            "named": len(slots),
+            "slots": slots,
+        }))
+
+    def _time_forms(
+        self, engine: Any, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None
+    ) -> None:
+        """``<key>.forms.json``: the program's GPU and wall time in each form of
+        ``_CENSUS_FORMS``, every replay on fresh private copies, its outputs
+        dropped.
+
+        Every form runs with the working memory and fresh outputs zeroed
+        (``fill=0``): without barriers a launch can read an index buffer before
+        the launch that writes it, and a recycled buffer's bytes read as an
+        expert id or an offset would index out of bounds; zero is in range.
+        The serving form is timed once more without the fill (what serving
+        pays). The forms are interleaved, one replay of each in turn, so a GPU
+        clock that ramps or is cut over the census weighs on every form alike.
+        Before and after, the serving form replays on fresh copies and the two
+        results are compared bit for bit; a difference or a stuck engine marks
+        the file ``floor_suspect`` and says so.
+
+        Short context only: every replay copies each input the program writes,
+        the KV banks included (about 150 MB at 4K tokens on the 35B, linear in
+        context), 115 times. The census runs inside the first verify of each
+        key, so that request's times are not serving figures.
+        """
+
+        path = self._dump_path(entry, "forms.json")
+        if path is None or entry.program is None:
+            return
+        program = entry.program
+        rows: list[dict[str, Any]] = []
+        encode: dict[str, Any] = {}
+        copies = self._replay_inputs(engine, entry, inputs, admit)
+        if copies is not None:
+            try:
+                encode = engine.null_run(program, copies)
+            except Exception as exc:  # noqa: BLE001 - reported in the file
+                encode = {"error": repr(exc)[:200]}
+            del copies
+        reference = self._census_serving_outputs(engine, entry, inputs, admit)
+        forms = [(*form, 0) for form in _CENSUS_FORMS] + [(*_CENSUS_FORMS[0], None)]
+        figures: list[list[dict]] = [[] for _ in forms]
+        declined = [""] * len(forms)
+        for rep in range(1 + _CENSUS_REPS):
+            for index, (dispatch, barriers, split, fill) in enumerate(forms):
+                if declined[index]:
+                    continue
+                copies = self._replay_inputs(engine, entry, inputs, admit)
+                if copies is None:
+                    declined[index] = "no_memory_for_copies"
+                    continue
+                stats, reason = engine.time_form(
+                    program, copies, dispatch=dispatch, barriers=barriers, split=split, fill=fill
+                )
+                del copies
+                if stats is None:
+                    declined[index] = reason or "declined"
+                elif rep:
+                    figures[index].append(stats)
+        after = self._census_serving_outputs(engine, entry, inputs, admit)
+        if reference is None or after is None:
+            check: dict[str, Any] = {"compared": False}
+        else:
+            difference = compare_outputs(after, reference)
+            check = {"compared": True, "equal": difference is None}
+            if difference is not None:
+                check["first_difference"] = difference
+        check["engine_stuck"] = bool(engine.stuck())
+        suspect = check["engine_stuck"] or not check.get("equal", False)
+        for (dispatch, barriers, split, fill), reason, timed in zip(forms, declined, figures):
+            row: dict[str, Any] = {"dispatch": dispatch, "barriers": barriers, "split": split, "fill": fill}
+            if reason:
+                row["declined"] = reason
+            if timed:
+                for column in ("gpu_ns", "wall_ns", "encode_ns", "wait_ns"):
+                    values = sorted(int(f.get(column, 0) or 0) for f in timed)
+                    row[column] = {"min": values[0], "median": values[len(values) // 2], "max": values[-1]}
+                last = timed[-1]
+                row["command_buffers"] = int(last.get("command_buffers", 0) or 0)
+                row["passes"] = int(last.get("passes", 0) or 0)
+                row["barriers_encoded"] = int(last.get("barriers", 0) or 0)
+            rows.append(row)
+        path.write_text(json.dumps({
+            "site": self.name,
+            "key_digest": entry.digest,
+            "launches": program.launches,
+            "barriers_by_form": dict(getattr(program, "barriers", {}) or {}),
+            "reps": _CENSUS_REPS,
+            "order": "interleaved",
+            "fill": 0,
+            "null_encoder": encode,
+            "after_check": check,
+            "floor_suspect": suspect,
+            "forms": rows,
+        }, indent=1))
+        if suspect:
+            self._say("census", f"forms of {entry.digest}: the serving replay after the barrier-free forms "
+                      f"was not proven unchanged ({check}); the floor is suspect ({path})", limit=8)
+        else:
+            self._say("census", f"forms of {entry.digest} timed into {path}", limit=8)
+
+    def _census_serving_outputs(
+        self, engine: Any, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None
+    ) -> list | None:
+        """The program's outputs in its serving form on fresh copies (None when
+        the copies or the replay are refused): the census's before-and-after
+        proof that the barrier-free forms left nothing behind."""
+
+        copies = self._replay_inputs(engine, entry, inputs, admit)
+        if copies is None or entry.program is None:
+            return None
+        outputs, _reason = engine.try_run(entry.program, copies)
+        del copies
+        if outputs is None:
+            return None
+        mx.eval(*outputs)
+        return outputs
+
     def _profile(self, engine: Any, entry: _Entry, replay_inputs: list) -> None:
         """Per-step GPU time of the program, once per key, on private copies."""
 
-        if entry.profiled or not _env_flag(PROFILE_ENV):
+        if entry.profiled or not _profile_mode():
             return
         entry.profiled = True
         path = self._dump_path(entry, "profile.json")

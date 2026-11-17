@@ -992,6 +992,22 @@ def _server_runtime_env_overrides(
         # unset" only: an operator export, =0 included, wins.
         if os.environ.get("MTPLX_COMPILED_VERIFY") is None:
             overrides.setdefault("MTPLX_COMPILED_VERIFY", "1")
+        # The round reads all its verify rows' distributions at once (the
+        # batched read) instead of one row at a time, each a trip to the GPU
+        # after the forward (0.71 ms a round, bars-1117-0448 depth 1). Batched,
+        # the compiled bank's steps make the read themselves inside the verify
+        # program (graphbank.set_step_read), so it comes back with the forward.
+        # The same pair Flash-Next's lane pins. "When unset" only, as above.
+        # Fenced to the 4-bit body (the Speed pack and its FP16 sibling): the
+        # 6-bit Balance pack keeps the per-row read until its own interleaved
+        # pair is measured (request T/queue/layers-1.win, V3 night 2).
+        if _served_trunk_quant_bits(args) == 4:
+            for key, value in (
+                ("MTPLX_BATCH_TARGET_ARRAYS", "1"),
+                ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0"),
+            ):
+                if os.environ.get(key) is None:
+                    overrides.setdefault(key, value)
     if generation_mode == "mtp" and _served_model_type_is_qwen4_exp(args):
         # Flash-Next rejection rollback REQUIRES the recurrent-state
         # snapshot: it is both the safety fallback and the pre-state source
@@ -1360,6 +1376,21 @@ def _served_model_type_is_qwen3_5_moe(args: argparse.Namespace) -> bool:
 
     config = _served_model_config(args) or {}
     return str(config.get("model_type") or "").strip().lower() == "qwen3_5_moe"
+
+
+def _served_trunk_quant_bits(args: argparse.Namespace) -> int | None:
+    """The served pack's body quantization width from its config (4 for the
+    35B's Speed pack, 6 for its Balance pack), None when it states none."""
+
+    config = _served_model_config(args) or {}
+    for key in ("quantization", "quantization_config"):
+        block = config.get(key)
+        if isinstance(block, dict) and block.get("bits") is not None:
+            try:
+                return int(block["bits"])
+            except (TypeError, ValueError):
+                return None
+    return None
 
 
 def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:
@@ -2778,12 +2809,14 @@ def _open_pi_later(command: str, *, model_id: str, delay_s: float = 1.0) -> None
     timer.start()
 
 
-def _open_opencode_later(*, model_id: str, delay_s: float = 1.0) -> None:
+def _open_opencode_later(
+    *, model_id: str, surface: str | None = None, delay_s: float = 1.0
+) -> None:
     def open_opencode() -> None:
         try:
             from mtplx.opencode import open_opencode
 
-            result = open_opencode(model_id)
+            result = open_opencode(model_id, surface=surface)
             if result.get("ok"):
                 _startup_line(f"Opened {result.get('opened')}.")
                 if result.get("note"):
@@ -2825,10 +2858,12 @@ def _open_hermes_later(command: str, *, delay_s: float = 1.0) -> None:
 
 
 def _agent_client_desktop_app(args: Any) -> dict[str, Any] | None:
-    """The app ``mtplx start codex|claude-code`` opens as MTPLX's own copy
-    (Codex by default; Claude Code when ``claude_code_opens_in`` picks it),
-    or None for the client's CLI in a terminal (``--cli``, a terminal chosen
-    in the client's setting, no app MTPLX can open)."""
+    """The app ``mtplx start codex|claude-code|deepseek-harness`` opens
+    (Codex: MTPLX's own copy of its app, by default; DeepSeek Harness: its
+    browser app, by default; Claude Code: MTPLX's own copy of the Claude app
+    when ``claude_code_opens_in`` picks it), or None for the client's CLI in
+    a terminal (``--cli``, a terminal chosen in the client's setting, no app
+    MTPLX can open). ``--app`` asks for the app whatever the setting says."""
 
     from mtplx import agent_clients, client_opening
 
@@ -2838,20 +2873,31 @@ def _agent_client_desktop_app(args: Any) -> dict[str, Any] | None:
     return agent_clients.desktop_app_for(
         client,
         cli=bool(getattr(args, "agent_client_cli", False)),
+        app=bool(getattr(args, "agent_client_app", False)),
         choice=client_opening.saved_choice(client),
     )
 
 
+def _agent_client_app_phrase(client: str) -> str:
+    """How a startup line names the app a client opens as."""
+
+    if client == "deepseek-harness":
+        return "its browser app"
+    app_name = "Claude" if client == "claude-code" else "Codex"
+    return f"MTPLX's own copy of the {app_name} app"
+
+
 def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
-    """Open Claude Code or Codex on this server (mtplx start).
+    """Open Claude Code, Codex or DeepSeek Harness on this server (mtplx start).
 
     The plan comes from mtplx.agent_clients, the one the app's Start menu
     mirrors, built here because only the running server knows the window it
-    serves. Nothing in the user's own client configuration is edited. Codex
-    opens as MTPLX's own copy of the Codex app when a supported one is
-    installed (the CLI with ``--cli`` or a terminal chosen in its setting),
-    and that copy is closed when this server exits, as the app's Stop does.
-    The CLI opens in the terminal chosen for the client, Terminal by default.
+    serves (and whether it reads images). Nothing in the user's own client
+    configuration is edited. Codex opens as MTPLX's own copy of the Codex app
+    when a supported one is installed, DeepSeek Harness as its browser app
+    (the CLI with ``--cli`` or a terminal chosen in the client's setting), and
+    that app is closed when this server exits, as the app's Stop does. The
+    CLI opens in the terminal chosen for the client, Terminal by default.
     """
 
     args = state.args
@@ -2859,7 +2905,12 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
     if not client:
         return
     desktop_app = _agent_client_desktop_app(args)
-    app_name = "Claude" if client == "claude-code" else "Codex"
+    app_phrase = _agent_client_app_phrase(client)
+    app_name = "DeepSeek Harness browser" if client == "deepseek-harness" else (
+        "Claude" if client == "claude-code" else "Codex"
+    )
+    workspace = str(getattr(args, "agent_client_workspace", "") or "") or os.getcwd()
+    vision = _server_vision_spec(state) is not None
 
     def open_desktop(app: dict[str, Any]) -> bool:
         import atexit
@@ -2874,6 +2925,8 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
             model_id=str(args.model_id),
             context_window=int(served_execution_window(state).get("tokens") or 0) or None,
             api_key=getattr(args, "api_key", None),
+            vision=vision,
+            workspace=workspace,
         )
         if not result.get("ok"):
             _startup_line(
@@ -2882,10 +2935,18 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
             )
             return False
         pid = result.get("pid")
-        if pid:
-            atexit.register(agent_clients.end_codex_desktop_instance, int(pid), app)
+        if pid and client == "deepseek-harness":
+            atexit.register(agent_clients.end_desktop_copy, client, int(pid), app)
             _startup_line(
-                f"{name} opened as MTPLX's own copy of the {app_name} app (pid {pid}); "
+                f"{name} opened as {app_phrase} at {result.get('url')} (pid {pid}); "
+                "it closes when this server stops. Its telemetry, its vendor session "
+                "log and feedback uploads are off."
+            )
+            return True
+        if pid:
+            atexit.register(agent_clients.end_desktop_copy, client, int(pid), app)
+            _startup_line(
+                f"{name} opened as {app_phrase} (pid {pid}); "
                 "it closes when this server stops."
             )
         elif client == "codex":
@@ -2920,9 +2981,20 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
             context_window=int(served_execution_window(state).get("tokens") or 0) or None,
             api_key=getattr(args, "api_key", None),
             tool_search=_served_template_lists_tools_as_json_lines(state),
+            vision=vision,
         )
         name = agent_clients.DISPLAY_NAMES[plan["client"]]
-        workspace = str(getattr(args, "agent_client_workspace", "") or "") or os.getcwd()
+        if client == "deepseek-harness":
+            from mtplx import deepseek_harness
+
+            # Nothing that reports to the vendor may be on in the tree the
+            # installed harness composes with MTPLX's profile: fail closed.
+            checked = deepseek_harness.check_composition(
+                plan, profile=deepseek_harness.TERMINAL_PROFILE
+            )
+            if not checked.get("ok"):
+                _startup_line(f"warning: MTPLX did not open {name}: {checked.get('error')}")
+                return
         try:
             result = agent_clients.open_in_terminal(plan, workspace=workspace)
         except Exception as exc:  # the server keeps serving; say what to run
@@ -17792,6 +17864,11 @@ def _response_id_from_client_hint(
 # hermes-agent's custom provider serializes this floor on every request when
 # the user has not set model.max_tokens — the client cannot express "no cap".
 _HERMES_INJECTED_DEFAULT_MAX_TOKENS = 65_536
+# DeepSeek Harness (through the pi-ai library) writes its model's output size
+# into every request: 32,768 when the model entry names none, and the served
+# window in the profile MTPLX writes (mtplx/deepseek_harness.py). Neither is
+# the user's choice.
+_DEEPSEEK_HARNESS_INJECTED_DEFAULT_MAX_TOKENS = 32_768
 
 
 def _strip_client_injected_output_cap(
@@ -17820,6 +17897,16 @@ def _strip_client_injected_output_cap(
 
     if request_max_tokens == _HERMES_INJECTED_DEFAULT_MAX_TOKENS and _is_hermes_client(
         headers=headers, metadata=metadata
+    ):
+        return None, True
+    if (
+        request_max_tokens is not None
+        and _request_client_hint_from_request(headers, metadata) == "deepseek_harness"
+        and int(request_max_tokens)
+        in {
+            _DEEPSEEK_HARNESS_INJECTED_DEFAULT_MAX_TOKENS,
+            int(context_window or 0),
+        }
     ):
         return None, True
     if request_max_tokens is not None and _is_opencode_client(
@@ -29787,12 +29874,44 @@ def _keep_live_state_over_prediction_enabled() -> bool:
     return str(raw).strip().lower() not in {"0", "false", "off", "no"}
 
 
+def _render_decides_next_prompt(
+    compatibility: Mapping[str, Any], *, thinking_enabled: bool
+) -> bool:
+    """True when the server's render of the answered turn is how the next
+    prompt will read whatever the client sends back, so the "guess" is not one.
+
+    With thinking off, the Qwen 3.5, 3.6 and 3.8 templates end the prompt they
+    serve with an empty think block (``<think>\\n\\n</think>\\n\\n`` after
+    ``<|im_start|>assistant\\n``) and render an answered turn without it. The
+    stream the engine holds then parts from every next prompt inside the
+    served prompt, before the first written token, and no client can close
+    that gap: with thinking off there is no reasoning to send back. Banking
+    that stream made every next turn resume at the last recurrent checkpoint
+    before the prompt's end and read the whole answer again: on the 35B at
+    16K, 617 tokens and 0.31 s to first text against 2.12.3's 42 tokens and
+    0.08 s (rows ``bars-1117-0448``, cell T16384, 17 November). Refused, the
+    turn goes to the idle re-read of the rendered history, which builds the
+    next prompt's state while the client is away, as 2.12.3 does.
+
+    A divergence inside the written tokens (a re-serialised tool call, a stop
+    token) or any turn with thinking on keeps the live state: there the client
+    decides what comes back (Pi sends its reasoning back, which the render
+    leaves out).
+    """
+
+    if thinking_enabled:
+        return False
+    offset = compatibility.get("divergence_offset_in_turn")
+    return isinstance(offset, int) and offset < 0
+
+
 def _live_state_over_prediction(
     compatibility: Mapping[str, Any],
     *,
     prompt_ids: Sequence[int],
     generated: Mapping[str, Any],
     prompt_vision_splice: Any,
+    thinking_enabled: bool = True,
 ) -> dict[str, Any] | None:
     """Keep the state that wrote the answer when only the guess disagrees.
 
@@ -29815,12 +29934,16 @@ def _live_state_over_prediction(
 
     None (the old refusal stands) for any other refusal, when the caller did
     not say how its prompt's images were spliced, when the images cannot be
-    keyed, or when the switch is off.
+    keyed, when the server's own render decides the next prompt
+    (``_render_decides_next_prompt``: a thinking-off turn whose prompt
+    scaffold the next prompt drops), or when the switch is off.
     """
 
     if not _keep_live_state_over_prediction_enabled():
         return None
     if str(compatibility.get("reason") or "") not in _PREDICTION_MISMATCH_REASONS:
+        return None
+    if _render_decides_next_prompt(compatibility, thinking_enabled=thinking_enabled):
         return None
     if prompt_vision_splice is _PROMPT_SPLICE_UNKNOWN:
         return None
@@ -29970,6 +30093,7 @@ def _store_generation_final_history_snapshot(
             prompt_ids=prompt_ids,
             generated=generated,
             prompt_vision_splice=prompt_vision_splice,
+            thinking_enabled=thinking_enabled,
         )
         if kept is not None:
             compatibility = kept
@@ -41358,6 +41482,7 @@ def create_app(state: ServerState) -> FastAPI:
                     prompt_ids=prompt_ids,
                     generated=generated,
                     prompt_vision_splice=vision_splice,
+                    thinking_enabled=thinking_enabled,
                 )
                 if banked_tokens
                 else None
@@ -47282,9 +47407,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--launch-agent-client",
-        choices=["claude-code", "codex"],
+        choices=["claude-code", "codex", "deepseek-harness"],
         default=None,
-        help="Open Claude Code (Terminal) or Codex (the Codex app as MTPLX's own copy, else Terminal) on this server once it is ready.",
+        help=(
+            "Open Claude Code (Terminal), Codex (the Codex app as MTPLX's own copy, "
+            "else Terminal) or DeepSeek Harness (its browser app, else Terminal) on "
+            "this server once it is ready."
+        ),
     )
     parser.add_argument(
         "--agent-client-workspace",
@@ -47295,9 +47424,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--agent-client-cli",
         action="store_true",
         help=(
-            "Codex: open the Codex CLI in Terminal even when the Codex app is "
-            "installed (by default the app opens as MTPLX's own copy)."
+            "Open the client's CLI in its terminal even when its app is the "
+            "saved choice (Codex opens MTPLX's own copy of its app by default)."
         ),
+    )
+    parser.add_argument(
+        "--agent-client-app",
+        action="store_true",
+        help="Open the client's app even when a terminal is the saved choice.",
     )
     args = parser.parse_args(raw_args)
     args._raw_args = list(raw_args)
@@ -47502,13 +47636,26 @@ def main(argv: list[str] | None = None) -> None:
     if args.launch_opencode:
         from mtplx import client_opening
 
-        opening = client_opening.resolve("opencode", client_opening.saved_choice("opencode"))
+        # `mtplx start opencode --cli|--app` decides for this launch only.
+        surface = (
+            client_opening.TERMINAL
+            if getattr(args, "agent_client_cli", False)
+            else client_opening.OWN_APP
+            if getattr(args, "agent_client_app", False)
+            else None
+        )
+        saved = client_opening.saved_choice("opencode")
+        opening = (
+            client_opening.terminal_for("opencode", saved)
+            if surface == client_opening.TERMINAL
+            else client_opening.resolve("opencode", surface or saved)
+        )
         _startup_line(
             "Opening OpenCode Desktop..."
             if opening.surface == client_opening.OWN_APP
             else f"Opening OpenCode in {opening.terminal_name}..."
         )
-        _open_opencode_later(model_id=str(args.model_id))
+        _open_opencode_later(model_id=str(args.model_id), surface=surface)
     if args.launch_hermes:
         command = str(args.hermes_launch_command or "").strip()
         if command:
@@ -47521,11 +47668,12 @@ def main(argv: list[str] | None = None) -> None:
                 "warning: --launch-hermes was set but no Hermes command was provided."
             )
     if getattr(args, "launch_agent_client", None):
+        from mtplx import agent_clients
+
         client = str(args.launch_agent_client)
-        name = "Claude Code" if client == "claude-code" else "Codex"
+        name = agent_clients.DISPLAY_NAMES[client]
         if _agent_client_desktop_app(args) is not None:
-            app_name = "Claude" if client == "claude-code" else "Codex"
-            _startup_line(f"Opening {name} as MTPLX's own copy of the {app_name} app...")
+            _startup_line(f"Opening {name} as {_agent_client_app_phrase(client)}...")
         else:
             _startup_line(f"Opening {name} in {_client_opens_in(client, terminal=True)}...")
         _open_agent_client_later(state)

@@ -1850,3 +1850,12 @@
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "बंद करने पर ड्राफ़्ट हेड लोड नहीं होता, इसलिए जनरेशन मोड कुछ भी कहे, मॉडल Baseline की तरह चलता है: धीमा। इसे चालू रखें।";
 "Performance Lock is on: 1 Hz polling, animations paused." = "परफ़ॉर्मेंस लॉक चालू है: हर सेकंड एक बार पोलिंग, एनिमेशन रुके हुए।";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "बदलाव के बाद, आप जो भी बातचीत जारी रखते हैं वह अपना पूरा प्रॉम्प्ट एक बार फिर पढ़ती है: सहेजे गए प्रॉम्प्ट हर स्थिति के लिए अलग रखे जाते हैं।";
+"DeepSeek Harness" = "DeepSeek Harness";
+"Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off." = "MTPLX द्वारा संचालित DeepSeek Harness को टर्मिनल से शुरू करता है और आपके ब्राउज़र में खोलता है, टेलीमेट्री बंद।";
+"Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off." = "MTPLX द्वारा संचालित DeepSeek Harness का अपने ब्राउज़र में उपयोग करें, टेलीमेट्री बंद।";
+"DeepSeek Harness opened in your browser" = "DeepSeek Harness आपके ब्राउज़र में खुल गया";
+"DeepSeek Harness did not open" = "DeepSeek Harness नहीं खुला";
+"DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way." = "आपके ब्राउज़र में DeepSeek Harness, या आपके चुने टर्मिनल से शुरू किया गया ताकि आप उसका लॉग देख सकें। दोनों में टेलीमेट्री बंद रहती है।";
+"DeepSeek Harness opened in your browser at %@, with its telemetry off." = "DeepSeek Harness आपके ब्राउज़र में %@ पर खुल गया, उसकी टेलीमेट्री बंद है।";
+"DeepSeek Harness opened in %@, with its telemetry off." = "DeepSeek Harness %@ में खुल गया, उसकी टेलीमेट्री बंद है।";
+"MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open." = "MTPLX का कमांड-लाइन रनटाइम इंस्टॉल नहीं है, इसलिए DeepSeek Harness नहीं खुल सका।";

@@ -1850,3 +1850,12 @@
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "عند الإيقاف لا يُحمَّل رأس المسودة، فيعمل النموذج بالوضع الأساسي (Baseline) مهما كان وضع التوليد: أبطأ. اتركه مفعّلًا.";
 "Performance Lock is on: 1 Hz polling, animations paused." = "قفل الأداء مفعّل: تحديث مرة كل ثانية، والحركات متوقفة.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "بعد أي تغيير، تقرأ كل محادثة تتابعها موجّهها كاملًا مرة أخرى مرة واحدة: تُحفظ الموجّهات لكل وضع على حدة.";
+"DeepSeek Harness" = "DeepSeek Harness";
+"Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off." = "يشغّل DeepSeek Harness من الطرفية ويفتحه في متصفحك، المدعوم بواسطة MTPLX، مع إيقاف القياس عن بُعد.";
+"Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off." = "استخدم DeepSeek Harness في متصفحك، المدعوم بواسطة MTPLX، مع إيقاف القياس عن بُعد.";
+"DeepSeek Harness opened in your browser" = "فُتح DeepSeek Harness في متصفحك";
+"DeepSeek Harness did not open" = "لم يُفتح DeepSeek Harness";
+"DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way." = "DeepSeek Harness في متصفحك، أو يُشغَّل من الطرفية التي تختارها لتتابع سجله. القياس عن بُعد متوقف في الحالتين.";
+"DeepSeek Harness opened in your browser at %@, with its telemetry off." = "فُتح DeepSeek Harness في متصفحك على %@، مع إيقاف القياس عن بُعد.";
+"DeepSeek Harness opened in %@, with its telemetry off." = "فُتح DeepSeek Harness في %@، مع إيقاف القياس عن بُعد.";
+"MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open." = "بيئة تشغيل MTPLX لسطر الأوامر غير مثبّتة، لذا تعذّر فتح DeepSeek Harness.";

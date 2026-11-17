@@ -1850,3 +1850,12 @@
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Désactivé, la tête de brouillon n'est pas chargée : le modèle tourne en Baseline quel que soit le mode de génération, plus lentement. Laissez-le activé.";
 "Performance Lock is on: 1 Hz polling, animations paused." = "Le verrou de performance est activé : interrogation à 1 Hz, animations en pause.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Après un changement, chaque conversation que vous poursuivez relit une fois tout son prompt : les prompts enregistrés sont gardés par position.";
+"DeepSeek Harness" = "DeepSeek Harness";
+"Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off." = "Lance DeepSeek Harness depuis le terminal et l'ouvre dans votre navigateur, propulsé par MTPLX, télémétrie désactivée.";
+"Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off." = "Utilisez DeepSeek Harness dans votre navigateur, propulsé par MTPLX, télémétrie désactivée.";
+"DeepSeek Harness opened in your browser" = "DeepSeek Harness s'est ouvert dans votre navigateur";
+"DeepSeek Harness did not open" = "DeepSeek Harness ne s'est pas ouvert";
+"DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way." = "DeepSeek Harness dans votre navigateur, ou lancé depuis le terminal de votre choix pour suivre son journal. La télémétrie est désactivée dans les deux cas.";
+"DeepSeek Harness opened in your browser at %@, with its telemetry off." = "DeepSeek Harness s'est ouvert dans votre navigateur à l'adresse %@, avec sa télémétrie désactivée.";
+"DeepSeek Harness opened in %@, with its telemetry off." = "DeepSeek Harness s'est ouvert dans %@, avec sa télémétrie désactivée.";
+"MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open." = "L'environnement en ligne de commande de MTPLX n'est pas installé, DeepSeek Harness n'a donc pas pu s'ouvrir.";

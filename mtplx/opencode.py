@@ -322,16 +322,25 @@ def launch_opencode_app() -> dict[str, Any]:
     }
 
 
-def open_opencode(model_id: str, *, workspace: str | None = None) -> dict[str, Any]:
+def open_opencode(
+    model_id: str, *, workspace: str | None = None, surface: str | None = None
+) -> dict[str, Any]:
     """Open OpenCode where the user chose (``opencode_opens_in``): the
     OpenCode app by default, or OpenCode's terminal UI on the MTPLX model in
-    the terminal they picked. Both read the config MTPLX wrote.
-    ``opened`` in the result names what opened, for the caller's line
-    ("OpenCode Desktop", "OpenCode in Ghostty")."""
+    the terminal they picked. Both read the config MTPLX wrote. ``surface``
+    ("app" or "terminal", from ``mtplx start opencode --app|--cli``) decides
+    for this launch only. ``opened`` in the result names what opened, for the
+    caller's line ("OpenCode Desktop", "OpenCode in Ghostty")."""
 
     from mtplx import client_opening
 
-    opening = client_opening.resolve("opencode", client_opening.saved_choice("opencode"))
+    saved = client_opening.saved_choice("opencode")
+    if surface == client_opening.OWN_APP:
+        opening = client_opening.resolve("opencode", client_opening.OWN_APP, [])
+    elif surface == client_opening.TERMINAL:
+        opening = client_opening.terminal_for("opencode", saved)
+    else:
+        opening = client_opening.resolve("opencode", saved)
     if opening.surface == client_opening.OWN_APP:
         return {**launch_opencode_app(), "opened": "OpenCode Desktop"}
     command = (

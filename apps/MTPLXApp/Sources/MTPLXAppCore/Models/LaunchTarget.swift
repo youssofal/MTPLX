@@ -21,6 +21,9 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
                      // file and per-launch env, the user's setup untouched
     case codex       // Codex app as MTPLX's own instance when installed,
                      // else the Codex CLI in Terminal (-c overrides)
+    case deepseekHarness // DeepSeek Harness: its browser app by default, or
+                     // its terminal app; MTPLX's own harness home with its
+                     // telemetry off (mtplx connect deepseek-harness)
     case benchmark   // AIME 2026 native benchmark overlay. The overlay
                      // starts a benchmark-tuned daemon if none is
                      // reachable, then runs against that daemon.
@@ -37,6 +40,7 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
         case .hermes: return tr("Hermes")
         case .claudeCode: return tr("Claude Code")
         case .codex: return tr("Codex")
+        case .deepseekHarness: return tr("DeepSeek Harness")
         case .benchmark: return tr("Benchmark")
         case .other: return tr("Other")
         }
@@ -75,6 +79,14 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
                 && CodexDesktopIntegration.findApp()?.supported == true
                 ? tr("Opens a separate copy of the Codex app with its own history, powered by MTPLX.")
                 : tr("Use Codex in the terminal, powered by MTPLX.")
+        case .deepseekHarness:
+            // Its browser app by default (`dsh web`, which MTPLX starts and
+            // stops). With a terminal picked, the same browser app is started
+            // from that terminal so its log shows there: 0.1.2 has no
+            // terminal interface of its own.
+            return ClientOpenings.currentSurface(.deepseekHarness) == ClientOpenings.terminalChoice
+                ? tr("Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off.")
+                : tr("Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off.")
         case .benchmark:
             return tr("Run AIME 2026.")
         case .other:
@@ -82,10 +94,10 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
         }
     }
 
-    /// SF Symbol identifier, shown where the target has no installed app
-    /// to take an icon from (the launch picker shows OpenCode, Hermes,
-    /// Codex and Claude with the installed app's own icon). Picked so
-    /// every glyph reads at the same visual weight as a single-stroke
+    /// SF Symbol identifier, shown where the target has no drawn mark (the
+    /// app draws Claude Code, Codex, OpenCode and Hermes as one-colour
+    /// outline marks in its own style, `ClientMark`). Picked so every
+    /// glyph reads at the same visual weight as a single-stroke
     /// monochrome shape:
     ///   - chat → single message bubble (`text.bubble`) — the dual
     ///     bubbles SF Symbol was visually heavier than its siblings.
@@ -107,6 +119,7 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
         case .hermes: return "sparkles"
         case .claudeCode: return "asterisk"
         case .codex: return "terminal"
+        case .deepseekHarness: return "fish"
         case .benchmark: return "function"
         case .other: return "ellipsis.curlybraces"
         }

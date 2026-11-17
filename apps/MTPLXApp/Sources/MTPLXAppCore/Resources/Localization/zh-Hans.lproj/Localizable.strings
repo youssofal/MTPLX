@@ -1850,3 +1850,12 @@
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "关闭后不加载草稿头，无论生成模式如何设置，模型都以 Baseline 运行：更慢。请保持开启。";
 "Performance Lock is on: 1 Hz polling, animations paused." = "性能锁已开启：每秒轮询一次，动画已暂停。";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "更改后，你继续的每个对话都会重新读取一次完整提示：已保存的提示按档位分别保存。";
+"DeepSeek Harness" = "DeepSeek Harness";
+"Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off." = "从终端启动由 MTPLX 提供支持的 DeepSeek Harness，并在浏览器中打开，遥测已关闭。";
+"Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off." = "在浏览器中使用由 MTPLX 提供支持的 DeepSeek Harness，遥测已关闭。";
+"DeepSeek Harness opened in your browser" = "DeepSeek Harness 已在浏览器中打开";
+"DeepSeek Harness did not open" = "DeepSeek Harness 未能打开";
+"DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way." = "在浏览器中使用 DeepSeek Harness，或从你选择的终端启动以便查看其日志。两种方式下遥测都已关闭。";
+"DeepSeek Harness opened in your browser at %@, with its telemetry off." = "DeepSeek Harness 已在浏览器中打开，地址 %@，遥测已关闭。";
+"DeepSeek Harness opened in %@, with its telemetry off." = "DeepSeek Harness 已在 %@ 中打开，遥测已关闭。";
+"MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open." = "MTPLX 的命令行运行时未安装，因此 DeepSeek Harness 无法打开。";
