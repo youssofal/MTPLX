@@ -28762,6 +28762,18 @@ def _store_retokenized_history_snapshot(
             pending_record.update_token_count(history_tokens)
         except BaseException:
             pass
+    if pending_record is not None and hasattr(pending_record, "note_target"):
+        # What this job builds, so a same-session request whose prompt starts
+        # with it waits for the job instead of redoing its work
+        # (EngineSession.resolve_pending_postcommit_for_request).
+        pending_record.note_target(
+            history_ids,
+            image_pad_token_id=(
+                None
+                if history_vision_splice is None
+                else getattr(history_vision_splice, "image_pad_token_id", None)
+            ),
+        )
     best_prefix_len = 0
     best_prefix_nbytes = 0
     try:
@@ -30462,6 +30474,22 @@ def _merge_response_tail_into_metrics(
             return
 
 
+def _resolve_pending_postcommit(session: Any, prompt_ids: Sequence[int] | None) -> Any:
+    """The session's policy for the previous turn's running end-of-turn job,
+    given this request's prompt where the session takes it: a job building
+    that prompt's own prefix is waited for instead of aborted
+    (``EngineSession.resolve_pending_postcommit_for_request``)."""
+
+    resolve = session.resolve_pending_postcommit_for_request
+    try:
+        takes_prompt = "prompt_ids" in inspect.signature(resolve).parameters
+    except (TypeError, ValueError):
+        takes_prompt = False
+    if takes_prompt:
+        return resolve(prompt_ids=prompt_ids)
+    return resolve()
+
+
 def _idle_postcommit_foreground_grace_s() -> float:
     """Bounded window during which a running postcommit finishes despite a
     queued foreground request.
@@ -30610,6 +30638,11 @@ def _schedule_idle_postcommit_snapshot(
 
     def _foreground_pressure_past_grace() -> bool:
         if not _foreground_model_work_pending(state):
+            return False
+        record = pending_record_holder.get("record")
+        if record is not None and getattr(record, "adopted", False):
+            # The request waiting for this job is the foreground pressure,
+            # and the job's remaining work is that request's own prefix.
             return False
         started_at = job_started_holder.get("t")
         if started_at is None:
@@ -40651,7 +40684,7 @@ def create_app(state: ServerState) -> FastAPI:
                     )
                     ttft_clock.mark("response_tail_wait")
                     early_postcommit_wait = await asyncio.to_thread(
-                        _pending_session.resolve_pending_postcommit_for_request
+                        _resolve_pending_postcommit, _pending_session, prompt_ids
                     )
                 ttft_clock.mark("postcommit_wait")
             # Defect B (2.8 headline): if this conversation's session holds a
@@ -41591,7 +41624,7 @@ def create_app(state: ServerState) -> FastAPI:
                 if response_tail_wait is not None:
                     request_observability["response_tail_wait"] = response_tail_wait
             postcommit_wait_outcome = await asyncio.to_thread(
-                session.resolve_pending_postcommit_for_request
+                _resolve_pending_postcommit, session, prompt_ids
             )
             ttft_clock.mark("postcommit_wait")
             request_observability["postcommit_wait"] = postcommit_wait_outcome
