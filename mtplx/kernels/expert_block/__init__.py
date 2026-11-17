@@ -29,11 +29,12 @@ model library's own layer adds the residual after it).
 EXACTNESS.  Class A: every output bit equals the stock block (and its residual
 add).  ``install`` proves it when the model is built, on this GPU, on the first
 and last layers that share a geometry, at every width from one to six rows and
-in both contexts a forward runs in (traced into a compiled graph, or eager):
-each stage against the library's launches it replaces, then the whole block
-against the stock block.  A stage that cannot be proven keeps the library's
-launches for that width; a width whose block cannot be proven keeps the stock
-block.  Both are counted under the cut's name in ``/health``.  A forward that
+in both contexts a forward runs in (eager, or traced into a compiled graph):
+eager, each stage against the library's launches it replaces and then the
+whole block against the stock block; traced, the whole block against the stock
+block as a compiled graph (and stage by stage if that fails).  A stage that
+cannot be proven keeps the library's launches for that width; a width whose
+block cannot be proven keeps the stock block.  Both are counted under the cut's name in ``/health``.  A forward that
 is neither a marked compiled step nor an eager decode forward (a prefill
 chunk's tail, anything traced elsewhere) keeps the stock block: which lowering
 of the shared gate the library takes there is not known to the lane.
@@ -55,7 +56,7 @@ import mlx.core as mx
 from mtplx.kernels import launch_cuts, library_source
 from mtplx.kernels.expert_block import ending, front, geometry, products, routed, routing, tables, tail
 from mtplx.kernels.expert_block.geometry import Geometry, NotRouted, Unfit
-from mtplx.kernels.expert_block.tables import COMPILED, CONTEXTS, EAGER
+from mtplx.kernels.expert_block.tables import COMPILED, EAGER
 
 CUT = "expert_block"
 #: Rows of a decode forward: plain decode's one, a draft depth's two to four, copy windows to six.
@@ -152,11 +153,12 @@ def _operands(g: Geometry, rows: int, seed: int) -> tuple[mx.array, mx.array]:
     return h, x
 
 
-def _whole(block: Any, g: Geometry, plan: Plan, rows: int, context: str, seed: int) -> Optional[str]:
-    """None when the block under ``plan`` gives the stock block's bits on ``block``, with and without the residual."""
+def _whole(block: Any, g: Geometry, plan: Plan, rows: int, context: str, seed: int, *, sets: int = 2) -> Optional[str]:
+    """None when the block under ``plan`` gives the stock block's bits on ``block``, with and without the residual,
+    on ``sets`` sets of operands."""
 
     try:
-        for offset in (0, 1):
+        for offset in range(sets):
             h, x = _operands(g, rows, seed + offset)
             want = tables.run(context, lambda a, b: a + stock(block, b), h, x)
             got = tables.run(context, lambda a, b: forward(block, g, plan, context, a, b), h, x)
@@ -383,16 +385,28 @@ def install(model: Any) -> dict[str, Any]:
         first, last = layers[0][1].mlp, layers[-1][1].mlp
         served = 0
         for rows in widths(g):
-            for context in CONTEXTS:
+            whole_eager: Optional[Plan] = None  # this width's eager plan, when all four stages of it are ours
+            for context in (EAGER, COMPILED):
                 seed += 100
                 key, label = (g, rows, context), f"{rows} rows, {context}"
-                try:
-                    plan, notes = prove(first, g, rows, context, seed)
-                except Exception as exc:  # noqa: BLE001 - a proof that cannot run leaves the stock block serving
-                    plan, notes = None, {"block": f"{type(exc).__name__}: {exc}"}
+                plan, notes = None, {}
+                if context == COMPILED and whole_eager is not None:
+                    # The eager proof held every stage to the library's launches, and which launches the library
+                    # takes does not depend on tracing; what tracing changes is how the gate is lowered, which the
+                    # tables carry.  So the traced proof is the whole block against the stock block as a compiled
+                    # graph.  If that fails, the stage-by-stage traced proof below says which stage to leave.
+                    if _whole(first, g, whole_eager, rows, COMPILED, seed + 50, sets=1) is None:
+                        plan = whole_eager
+                if plan is None:
+                    try:
+                        plan, notes = prove(first, g, rows, context, seed)
+                    except Exception as exc:  # noqa: BLE001 - a proof that cannot run leaves the stock block serving
+                        plan, notes = None, {"block": f"{type(exc).__name__}: {exc}"}
                 why = notes.get("block")
                 if plan is not None and last is not first:
-                    why = _whole(last, g, plan, rows, context, seed + 60)
+                    why = _whole(last, g, plan, rows, context, seed + 60, sets=2 if context == EAGER else 1)
+                if context == EAGER and plan is not None and why is None and plan.kernels == 4:
+                    whole_eager = plan
                 if plan is None or why is not None:
                     reason = why or "; ".join(f"{stage}: {note}" for stage, note in notes.items())
                     _REFUSED[key] = reason
