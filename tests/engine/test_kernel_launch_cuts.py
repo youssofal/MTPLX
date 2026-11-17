@@ -129,6 +129,12 @@ def test_every_module_that_registers_a_cut_is_a_home():
         for source in kernels.glob("*.py")
         if source.stem != "launch_cuts" and "launch_cuts.register(" in source.read_text()
     }
+    # A cut whose kernels are a package registers in the package's own module.
+    registering |= {
+        f"mtplx.kernels.{source.parent.name}"
+        for source in kernels.glob("*/__init__.py")
+        if "launch_cuts.register(" in source.read_text()
+    }
     assert registering == set(launch_cuts.HOMES)
     assert len(launch_cuts.HOMES) == len(set(launch_cuts.HOMES))
     launch_cuts.load_all()
