@@ -115,7 +115,7 @@ mtplx-tune = "mtplx.cli:main_tune"
 include = ["mtplx*", "vllm_metal*"]
 
 [tool.setuptools.package-data]
-mtplx = ["templates/**/*.jinja", "data/*.npy"]
+mtplx = ["templates/**/*.jinja", "data/*.npy", "data/deepseek-harness-lock.json"]
 "mtplx.benchmarks" = ["prompts/*.jsonl", "prompts/quality/*.toml"]
 "mtplx.dashboard" = ["_static/**/*"]
 "vllm_metal.metal" = [

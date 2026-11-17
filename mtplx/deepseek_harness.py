@@ -146,6 +146,8 @@ def resolve_executable() -> str | None:
     found = shutil.which(EXECUTABLE)
     if found:
         return found
+    from mtplx import deepseek_install
+
     home = Path.home()
     for candidate in (
         home / ".local" / "bin" / EXECUTABLE,
@@ -155,10 +157,20 @@ def resolve_executable() -> str | None:
     ):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
-    return None
+    root = root_dir()
+    return str(deepseek_install.executable(root)) if deepseek_install.installed(root) else None
 
 
 # --- the profile MTPLX writes ---------------------------------------------------
+
+
+def ensure_executable() -> str:
+    found = resolve_executable()
+    if found:
+        return found
+    from mtplx import deepseek_install
+
+    return str(deepseek_install.install(root_dir(), TELEMETRY_ENV))
 
 
 def provider_profile(
@@ -275,6 +287,12 @@ def launch_env(*, api_key: str | None, home: str | Path | None = None) -> dict[s
         "DSH_HOME": str(home or home_dir()),
         API_KEY_ENV: api_key or LOCAL_API_KEY,
     }
+    from mtplx import deepseek_install
+
+    root = root_dir()
+    if resolve_executable() == str(deepseek_install.executable(root)):
+        node_bin = deepseek_install.runtime_directory(root) / "node" / "bin"
+        env["PATH"] = os.pathsep.join((str(node_bin), os.environ.get("PATH", os.defpath)))
     env.update(TELEMETRY_ENV)
     return env
 

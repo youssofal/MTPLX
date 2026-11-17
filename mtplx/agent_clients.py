@@ -284,6 +284,8 @@ def resolve_executable(client: str) -> str | None:
     """The copy the user's own terminal would run, else a known install path."""
 
     client = normalize_client(client)
+    if client == deepseek_harness.CLIENT_ID:
+        return deepseek_harness.resolve_executable()
     name = EXECUTABLES[client]
     found = shutil.which(name)
     if found:

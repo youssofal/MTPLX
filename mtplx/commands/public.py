@@ -14535,6 +14535,14 @@ def _quickstart_require_agent_cli(args: Any, client: str) -> bool:
         return True
     if agent_clients.resolve_executable(client):
         return True
+    if client == agent_clients.deepseek_harness.CLIENT_ID:
+        _quickstart_line("Setting up DeepSeek Harness for its first launch…")
+        try:
+            agent_clients.deepseek_harness.ensure_executable()
+        except (OSError, subprocess.SubprocessError) as exc:
+            _quickstart_line(str(exc))
+            return False
+        return True
     name = agent_clients.DISPLAY_NAMES[client]
     _quickstart_line()
     _quickstart_line(f"[2/3] {name} is not installed")
@@ -16316,6 +16324,12 @@ def _connect_deepseek_harness(
     )
     workspace = str(getattr(args, "workspace", None) or os.getcwd())
     executable = deepseek_harness.resolve_executable()
+    setup_error = None
+    if not executable and getattr(args, "open", False):
+        try:
+            executable = deepseek_harness.ensure_executable()
+        except (OSError, subprocess.SubprocessError) as exc:
+            setup_error = f"Could not install DeepSeek Harness: {exc}"
     choice = client_opening.saved_choice(deepseek_harness.CLIENT_ID)
     wants_app = bool(getattr(args, "desktop", False))
     wants_cli = bool(getattr(args, "cli", False))
@@ -16353,7 +16367,7 @@ def _connect_deepseek_harness(
         "server_command": f"mtplx start deepseek-harness --host {args.host} --port {args.port}",
     }
     if not executable:
-        payload["error"] = deepseek_harness.INSTALL_HINT
+        payload["error"] = setup_error or deepseek_harness.INSTALL_HINT
         payload["opened"] = False
     elif getattr(args, "open", False) and surface == "web":
         # Checks the composed tree itself before it starts anything.

@@ -363,3 +363,38 @@ def test_the_installed_harness_composes_nothing_unreviewed(tmp_path):
         "tests/fixtures/deepseek_harness_reviewed_rows.json (or switch it off in OFF_ROWS)"
     )
     assert not (tmp_path / "home" / ".anonymous-user-id").exists()
+
+
+def test_first_open_installs_privately_and_reuses_it(monkeypatch, tmp_path):
+    from mtplx import deepseek_install as installer
+
+    monkeypatch.setattr(dh, "root_dir", lambda: tmp_path)
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    attempts = []
+
+    def install(root, env):
+        attempts.append((root, env))
+        binary = installer.executable(root)
+        node = installer.runtime_directory(root) / "node/bin/node"
+        for path in (binary, node):
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.touch(mode=0o700)
+        return binary
+
+    monkeypatch.setattr(installer, "install", install)
+    assert dh.resolve_executable() is None
+    assert dh.ensure_executable() == str(installer.executable(tmp_path))
+    assert dh.ensure_executable() == str(installer.executable(tmp_path))
+    assert attempts == [(tmp_path, dh.TELEMETRY_ENV)]
+    node_bin = installer.runtime_directory(tmp_path) / "node/bin"
+    assert dh.launch_env(api_key=None)["PATH"].split(os.pathsep)[0] == str(node_bin)
+
+
+def test_existing_harness_keeps_its_own_node(monkeypatch, tmp_path):
+    from mtplx import deepseek_install as installer
+
+    monkeypatch.setattr(dh, "root_dir", lambda: tmp_path)
+    (installer.runtime_directory(tmp_path) / "node/bin").mkdir(parents=True)
+    monkeypatch.setattr(shutil, "which", lambda _: "/custom/bin/dsh")
+    assert dh.ensure_executable() == "/custom/bin/dsh"
+    assert "PATH" not in dh.launch_env(api_key=None)

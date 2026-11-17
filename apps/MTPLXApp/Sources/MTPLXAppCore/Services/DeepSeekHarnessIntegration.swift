@@ -208,10 +208,10 @@ public struct DeepSeekHarnessIntegration: Sendable {
                 }
                 let stdoutDrain = SubprocessPipeDrain(outPipe)
                 let stderrDrain = SubprocessPipeDrain(errPipe)
-                // The harness composes its tree before it starts: a minute
-                // covers a cold node start on a slow Mac.
-                guard watchdog.wait(for: process, timeout: 90) else {
-                    continuation.resume(returning: (-2, Data(), Data("timed out after 90 s".utf8)))
+                // First open may also download and install the private runtime.
+                // Later launches return as soon as the browser server is ready.
+                guard watchdog.wait(for: process, timeout: 420) else {
+                    continuation.resume(returning: (-2, Data(), Data("DeepSeek Harness setup or launch timed out.".utf8)))
                     return
                 }
                 stdoutDrain.join()
