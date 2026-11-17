@@ -549,6 +549,7 @@ def test_claude_desktop_plan_writes_only_mtplx_owned_files(tmp_path):
         "inferenceGatewayBaseUrl": BASE,
         "inferenceGatewayApiKey": "sk-secret",
         "inferenceModels": [{"name": ac.CLAUDE_DESKTOP_MODEL_ALIAS}],
+        "toolSearchEnabled": True,
     }
     for path in [*plan["files"], *plan["folders"]]:
         assert Path(path).is_relative_to(ac.clients_dir())
@@ -558,6 +559,35 @@ def test_claude_desktop_plan_writes_only_mtplx_owned_files(tmp_path):
     )
     entry = json.loads(open_server["files"][str(library / f"{ac.CLAUDE_DESKTOP_CONFIG_ID}.json")])
     assert entry["inferenceGatewayApiKey"] == ac.LOCAL_API_KEY
+
+
+def test_claude_desktop_asks_the_app_for_tool_search_unless_the_server_cannot_load_tools():
+    """At a gateway the Claude app sends every MCP tool up front unless its own
+    toolSearchEnabled is on: on 17 Nov, with the founder's config, 901 tools
+    and 307,363 prompt tokens on Flash-Next, past the window. The server's
+    anthropic_tool_search decides it, as for Claude Code in a terminal."""
+
+    def entry(**kwargs):
+        plan = ac.build_claude_desktop_plan(
+            app_path="/Applications/Claude.app", base_url=BASE, api_key=None, **kwargs
+        )
+        library = Path(str(ac.claude_desktop_user_data()) + "-3p") / "configLibrary"
+        return json.loads(plan["files"][str(library / f"{ac.CLAUDE_DESKTOP_CONFIG_ID}.json")])
+
+    assert entry()["toolSearchEnabled"] is True
+    assert entry(tool_search=False)["toolSearchEnabled"] is False
+
+
+def test_open_desktop_copy_hands_the_servers_tool_search_to_the_claude_app(monkeypatch):
+    seen = []
+    monkeypatch.setattr(ac, "open_claude_desktop", lambda **kw: seen.append(kw) or {"ok": True})
+    app = {"path": "/Applications/Claude.app", "version": "5.11492.5"}
+    for tool_search in (True, False):
+        ac.open_desktop_copy(
+            "claude-code", app, base_url=BASE, model_id="m", context_window=None,
+            api_key=None, tool_search=tool_search,
+        )
+    assert [kw["tool_search"] for kw in seen] == [True, False]
 
 
 def test_connect_claude_desktop_needs_the_app_and_is_labelled_experimental(monkeypatch, capsys):
