@@ -1431,6 +1431,16 @@ class ReplaySite:
                 # the check waits for a later call.
                 self._count(VERIFY_MEMORY)
                 return Ticket(self, entry, "fallback", VERIFY_MEMORY)
+            if kind == "verify" and not entry.profiled and _profile_mode() and kept:
+                # The profile writes into its inputs, and these are live banks
+                # the check runs on in place: no census for this program, and
+                # it says why instead of returning nothing.
+                self._say(
+                    f"profile_skipped:{entry.digest}",
+                    f"census profile skipped for program {entry.digest}: the check keeps "
+                    f"{len(kept)} live banks in place; boot with {REPLAY_ENV}=0",
+                    limit=1,
+                )
             if kind == "verify" and not entry.profiled and _profile_mode() and not kept:
                 # The profile run writes into the copies; the check gets fresh ones.
                 self._profile(engine, entry, replay_inputs)

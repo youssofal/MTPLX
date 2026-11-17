@@ -50,6 +50,10 @@ def test_a_census_times_every_form_and_leaves_the_program_as_it_was(runtime, mon
     dump = tmp_path / "dump"
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_DUMP", str(dump))
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_PROFILE", "forms")
+    # As the census windows boot: record, build and dump, never replay. With
+    # replay on, the first-use check runs on the live state banks in place,
+    # and the profile (which writes into its inputs) is skipped and said so.
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_REPLAY", "0")
     _fresh_site(runtime, monkeypatch, "native")
     answer = _answer(runtime)
     assert answer.tokens == reference.tokens
