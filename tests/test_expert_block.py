@@ -249,6 +249,22 @@ def test_a_block_another_lane_reclassed_after_the_proof_is_left_to_it():
     assert counted["declined"] == {"2 rows: the block's class changed after the proof (Owned)": 1}
 
 
+def test_a_block_class_of_another_model_family_is_left_to_its_own_lanes():
+    """The cut binds the model library's block classes: elsewhere it has no real-pack row."""
+
+    block = make_block(**SHAPES["speed"], seed=6)
+    block.__class__ = type("FamilyBlock", (type(block),), {"__module__": "mtplx.models.some_family"})
+    model = make_model([block])
+    report = expert_block.install(model)
+    assert report["layers"] == 0 and report["served"] == {} and report["declined"] == {}
+    assert report["fenced"] == {
+        "1 layer(s)": "the block's class is mtplx.models.some_family.FamilyBlock: that family's own lanes serve it"
+    }
+    assert type(block).__name__ == "FamilyBlock"
+    assert getattr(model.language_model.model.layers[0], "_mtplx_expert_block", None) is None
+    assert launch_cuts.report()[expert_block.CUT]["declined"] == {}
+
+
 def test_other_callers_reach_the_lane_through_the_block():
     """Plain decode runs the model library's own layer, which calls the block and adds the residual itself."""
 

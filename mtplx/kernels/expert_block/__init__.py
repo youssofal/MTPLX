@@ -64,6 +64,10 @@ WIDTHS = (1, 2, 3, 4, 5, 6)
 #: From this many (row, expert) pairs the model library sorts its gathers: another path.
 _SORTED_PAIRS = 64
 _ATTR = "_mtplx_expert_block"
+#: Where the model library defines its block classes.  The cut binds blocks of those classes.  A trunk whose
+#: block class is defined elsewhere belongs to a model family with lanes of its own for the block, and the cut
+#: has no real-pack row there: ``install`` leaves it alone and says so in its report (``fenced``).
+_LIBRARY = "mlx_lm."
 #: On a block class made by ``_served``: the class it stands in for.
 _BASE = "_mtplx_expert_block_base"
 
@@ -347,18 +351,28 @@ def install(model: Any) -> dict[str, Any]:
         "served": {},
         "library": {},
         "declined": {},
+        "fenced": {},
         "proof_seconds": 0.0,
     }
     by_geometry: dict[Geometry, list[tuple[int, Any]]] = {}
     unfit: dict[str, int] = {}
+    fenced: dict[str, int] = {}
     for index, layer in enumerate(_trunk_layers(model)):
         _unbind(layer)
+        block = getattr(layer, "mlp", None)
         try:
-            by_geometry.setdefault(geometry.of_block(getattr(layer, "mlp", None)), []).append((index, layer))
+            g = geometry.of_block(block)
         except NotRouted:
             continue
         except Unfit as why:
             unfit[str(why)] = unfit.get(str(why), 0) + 1
+            continue
+        if not type(block).__module__.startswith(_LIBRARY):
+            where = f"the block's class is {type(block).__module__}.{type(block).__name__}: that family's own lanes serve it"
+            fenced[where] = fenced.get(where, 0) + 1
+            continue
+        by_geometry.setdefault(g, []).append((index, layer))
+    report["fenced"] = {f"{count} layer(s)": where for where, count in fenced.items()}
     if not by_geometry and not unfit:
         return report
     _REPORT.clear()
@@ -438,7 +452,8 @@ def install(model: Any) -> dict[str, Any]:
         f"[mtplx] expert block: {report['layers']} layer(s) bound ({'; '.join(report['geometries']) or 'none'}) "
         f"after {report['proof_seconds']} s of proofs; "
         f"stages on kernels of ours by width: {report['served']}; "
-        f"library launches kept: {report['library'] or 'none'}; stock block kept: {report['declined'] or 'none'}",
+        f"library launches kept: {report['library'] or 'none'}; stock block kept: {report['declined'] or 'none'}"
+        + (f"; left to their own lanes: {report['fenced']}" if report["fenced"] else ""),
         flush=True,
     )
     return report

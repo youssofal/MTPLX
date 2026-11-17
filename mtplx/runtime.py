@@ -999,7 +999,7 @@ def load(
         from .kernels import expert_block
 
         expert_block_report = expert_block.install(model)
-        if expert_block_report["layers"] or expert_block_report["declined"]:
+        if expert_block_report["layers"] or expert_block_report["declined"] or expert_block_report["fenced"]:
             logger.info("[expert-block] %s", expert_block_report)
         compiled_target_factory = prepare_a3b_compiled_target_prefix(
             model,
