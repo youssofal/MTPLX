@@ -10,15 +10,15 @@ table.  These products are where a verified row's own bytes are read (a row
 uses ``k`` experts nobody else needs), so the kernel adds nothing to them: one
 pass over each expert's two matrices.
 
-READ ONCE (``once``).  Rows of one verify window are neighbouring tokens and
-often route to some of the same experts.  In the plain form each pair reads
-its expert from memory, so a shared expert is read once a row.  In the
-``once`` form the first pair that uses an expert owns it: its threadgroups run
-the same template for every row that routes to that expert, one after the
-other, and the later pairs' threadgroups do nothing.  The expert's rows then
-come from memory once and from the cache after that.  Nothing in the
-arithmetic moves (the same template, the same operands, per row), so the form
-is the same class A; whether it is faster is a measurement.
+TRIED AND REMOVED: reading a shared expert once.  Rows of one verify window
+often route to some of the same experts, and each pair reads its expert from
+memory.  A form in which the first pair that uses an expert ran the same
+template for every row that routes to it (the later pairs' threadgroups doing
+nothing) gave the same bits and was slower on the 35B-A3B Speed pack: 0.22,
+0.42 and 0.65 ms more GPU time a verify at two, three and four rows (17 Nov
+2026, one boot an arm).  These products are bound by their arithmetic, not by
+memory traffic, and the owning threadgroup ran the sharing rows one after the
+other.
 
 Outputs: the activated values ``[rows, k, inter]``, and the two raw
 projections (read by the proof, unused by the block).
@@ -26,7 +26,6 @@ projections (read by the proof, unused by the block).
 
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -36,12 +35,6 @@ from mtplx.kernels.expert_block import products, tables
 from mtplx.kernels.expert_block.geometry import Geometry, pack
 
 NAMES = ("routed_in", "routed_up")
-#: Measuring switch for the ``once`` form: ``1`` or ``0`` overrides ``READ_ONCE``.
-ENV_ONCE = "MTPLX_EXPERT_BLOCK_READ_ONCE"
-#: Whether windows of two rows and more take the ``once`` form when the switch is unset.
-READ_ONCE = False
-#: Geometries whose ``once`` form did not give the plain form's bits here: they keep the plain form.
-_ONCE_REFUSED: dict[Geometry, str] = {}
 
 _MOVED_IN = ("in_w + expert * size_t(EB_IN_WORDS)", "in_s + expert * size_t(EB_IN_GROUPS)", "in_b + expert * size_t(EB_IN_GROUPS)")
 _MOVED_UP = ("up_w + expert * size_t(EB_UP_WORDS)", "up_s + expert * size_t(EB_UP_GROUPS)", "up_b + expert * size_t(EB_UP_GROUPS)")
@@ -59,15 +52,6 @@ _ACTIVATE = """
 """
 
 
-def read_once(rows: int, g: Optional[Geometry] = None) -> bool:
-    """Whether a window of ``rows`` rows (of geometry ``g``) takes the ``once`` form."""
-
-    if rows < 2 or g in _ONCE_REFUSED:
-        return False
-    raw = (os.environ.get(ENV_ONCE) or "").strip().lower()
-    return READ_ONCE if raw == "" else raw in ("1", "true", "yes", "on")
-
-
 def _products(g: Geometry, forms: tuple[str, ...]) -> str:
     """The two products of the pair named ``pair`` (its row is ``pair / k``)."""
 
@@ -80,14 +64,13 @@ def _products(g: Geometry, forms: tuple[str, ...]) -> str:
     )
 
 
-def _source(g: Geometry, forms: tuple[str, ...], once: bool) -> str:
+def _source(g: Geometry, forms: tuple[str, ...]) -> str:
     head = """
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint block = threadgroup_position_in_grid.x;  // eight of a pair's values
 """
-    if not once:
-        return f"""{head}
+    return f"""{head}
     const uint pair = threadgroup_position_in_grid.y;   // (row, slot)
     const size_t expert = size_t(expert_ids[pair]);
     {{
@@ -97,36 +80,10 @@ def _source(g: Geometry, forms: tuple[str, ...], once: bool) -> str:
     if (lane == 0u) {{{_ACTIVATE}
     }}
 """
-    return f"""{head}
-    const uint owner = threadgroup_position_in_grid.y;  // (row, slot)
-    const uint pairs = uint(expert_ids_shape[0] * expert_ids_shape[1]);
-    const uint mine = expert_ids[owner];
-    // The first pair that uses an expert reads it, for every row that routes to it.
-    for (uint earlier = 0; earlier < owner; ++earlier) {{
-        if (expert_ids[earlier] == mine) {{
-            return;
-        }}
-    }}
-    const size_t expert = size_t(mine);
-    for (uint pair = owner; pair < pairs; ++pair) {{
-        if (expert_ids[pair] != mine) {{
-            continue;
-        }}
-        {_products(g, forms)}
-    }}
-    threadgroup_barrier(mem_flags::mem_device);
-    if (lane == 0u) {{
-        for (uint pair = owner; pair < pairs; ++pair) {{
-            if (expert_ids[pair] != mine) {{
-                continue;
-            }}{_ACTIVATE}
-        }}
-    }}
-"""
 
 
 @lru_cache(maxsize=None)
-def _kernel(g: Geometry, forms: tuple[str, ...], once: bool):
+def _kernel(g: Geometry, forms: tuple[str, ...]):
     header = products.header(
         {
             "TOP_K": g.top_k,
@@ -138,9 +95,9 @@ def _kernel(g: Geometry, forms: tuple[str, ...], once: bool):
         },
         {"RIN": g.routed_in, "RUP": g.routed_up},
     )
-    source = _source(g, forms, once)
+    source = _source(g, forms)
     return mx.fast.metal_kernel(
-        name=products.named("routed_once" if once else "routed", header, source),
+        name=products.named("routed", header, source),
         input_names=["x", "in_w", "in_s", "in_b", "up_w", "up_s", "up_b", "expert_ids", "activation"],
         output_names=["routed_h", "in_raw", "up_raw"],
         header=header,
@@ -148,19 +105,13 @@ def _kernel(g: Geometry, forms: tuple[str, ...], once: bool):
     )
 
 
-def launch(
-    block: Any, g: Geometry, forms: dict[str, str], x: mx.array, expert_ids: mx.array, *, once: Optional[bool] = None
-):
-    """``(routed_h, in_raw, up_raw)`` for ``x`` ``[rows, hidden]`` and ``expert_ids`` ``[rows, k]``.
-
-    ``once`` picks the form (see the module's note); None lets ``read_once`` decide.
-    """
+def launch(block: Any, g: Geometry, forms: dict[str, str], x: mx.array, expert_ids: mx.array):
+    """``(routed_h, in_raw, up_raw)`` for ``x`` ``[rows, hidden]`` and ``expert_ids`` ``[rows, k]``."""
 
     rows = int(x.shape[0])
     pairs = rows * g.top_k
     routed = block.switch_mlp
-    once = read_once(rows, g) if once is None else bool(once)
-    routed_h, in_raw, up_raw = _kernel(g, tuple(forms[name] for name in NAMES), once)(
+    routed_h, in_raw, up_raw = _kernel(g, tuple(forms[name] for name in NAMES))(
         inputs=[x, *pack(routed.gate_proj), *pack(routed.up_proj), expert_ids, tables.activation(g.dtype)],
         template=[("T", g.dtype)],
         grid=(products.THREADS * products.blocks(g.inter), pairs, 1),
@@ -206,12 +157,7 @@ def _cases(g: Geometry, rows: int, seed: int) -> list[tuple[mx.array, mx.array]]
 def prove(
     block: Any, g: Geometry, rows: int, context: str, seed: int
 ) -> tuple[Optional[dict[str, str]], Optional[str]]:
-    """The forms under which this kernel gives the library's bits on ``block``, or why not.
-
-    The read-once form is held to the same bits; where it fails them the
-    geometry keeps the plain form (``_ONCE_REFUSED``) and the plain form's
-    verdict stands.
-    """
+    """The forms under which this kernel gives the library's bits on ``block``, or why not."""
 
     cases = _cases(g, rows, seed)
     wants = [tables.run(context, lambda a, b: library(block, g, a, b), *case) for case in cases]
@@ -219,7 +165,7 @@ def prove(
     def attempt(forms: dict[str, str]) -> list[str]:
         wrong: set[str] = set()
         for case, want in zip(cases, wants):
-            got = tables.run(context, lambda a, b: launch(block, g, forms, a, b, once=False), *case)
+            got = tables.run(context, lambda a, b: launch(block, g, forms, a, b), *case)
             wrong.update(name for name, at in (("routed_in", 1), ("routed_up", 2)) if not products.same(want[at], got[at]))
         return sorted(wrong)
 
@@ -227,30 +173,14 @@ def prove(
     forms, why = products.settle({"routed_in": (g.routed_in, 1), "routed_up": (g.routed_up, 1)}, attempt)
     if forms is None:
         return None, why
-    def differs(once: bool) -> Optional[str]:
-        try:
-            for case, want in zip(cases, wants):
-                got = tables.run(context, lambda a, b: launch(block, g, forms, a, b, once=once), *case)
-                if not all(products.same(left, right) for left, right in zip(want, got)):
-                    return "the routed experts' activated values differ from the library's"
-        except Exception as exc:  # noqa: BLE001 - a kernel that does not build here is not served
-            return f"{type(exc).__name__}: {exc}"
-        return None
-
-    why = differs(False)
-    if why is not None:
-        return None, why
-    if rows > 1 and g not in _ONCE_REFUSED:
-        why = differs(True)
-        if why is not None:
-            _ONCE_REFUSED[g] = why
+    try:
+        for case, want in zip(cases, wants):
+            got = tables.run(context, lambda a, b: launch(block, g, forms, a, b), *case)
+            if not all(products.same(left, right) for left, right in zip(want, got)):
+                return None, "the routed experts' activated values differ from the library's"
+    except Exception as exc:  # noqa: BLE001 - a kernel that does not build here is not served
+        return None, f"{type(exc).__name__}: {exc}"
     return forms, None
 
 
-def once_refused(g: Geometry) -> Optional[str]:
-    """Why this geometry keeps the plain form whatever the switch says, or None."""
-
-    return _ONCE_REFUSED.get(g)
-
-
-__all__ = ["ENV_ONCE", "NAMES", "READ_ONCE", "launch", "library", "once_refused", "prove", "read_once"]
+__all__ = ["NAMES", "launch", "library", "prove"]
