@@ -318,6 +318,35 @@ def _quantize_mtp_module(mtp: Any, contract: MTPContract) -> None:
     nn.quantize(mtp, class_predicate=predicate)
 
 
+def compact_dense_draft_weights(model: Any) -> tuple[str, ...]:
+    """Pack the 35B draft's floating-point products. Target weights are never visited."""
+    text = getattr(model, "language_model", model)
+    draft = getattr(text, "mtp", None)
+    if draft is None or len(draft.layers) != 1 or tuple(draft.fc.weight.shape) != (2048, 4096):
+        return ()
+    layer = draft.layers[0]
+    if not hasattr(layer.mlp, "switch_mlp") or not hasattr(layer.mlp, "shared_expert"):
+        return ()
+    from mlx import nn
+    import mlx.core as mx
+
+    targets = [(draft, "fc", "fc")]
+    for owner, prefix, names in (
+        (layer.self_attn, "attention", ("q_proj", "k_proj", "v_proj", "o_proj")),
+        (layer.mlp.shared_expert, "shared_expert", ("gate_proj", "up_proj", "down_proj")),
+    ):
+        targets.extend((owner, name, f"{prefix}.{name}") for name in names)
+    changed = []
+    for owner, name, label in targets:
+        original = getattr(owner, name)
+        if isinstance(original, nn.Linear) and original.weight.dtype in (mx.bfloat16, mx.float16):
+            packed = nn.QuantizedLinear.from_linear(original, group_size=64, bits=4)
+            mx.eval(packed.parameters())
+            setattr(owner, name, packed)
+            changed.append(label)
+    return tuple(changed)
+
+
 def _stack_mtp_moe_experts(
     weights: dict[str, Any],
     config: dict[str, Any],

@@ -932,6 +932,11 @@ def load(
         # packed matmul each. Must run after MTP injection so the draft block's
         # MoE layer is packed too, and after load-coverage validation so the
         # packed parameter tree is never compared against checkpoint keys.
+        if os.environ.get("MTPLX_COMPACT_DRAFT_WEIGHTS") == "1":
+            from .mtp_patch import compact_dense_draft_weights
+
+            compacted = compact_dense_draft_weights(model)
+            logger.info("[draft] compact dense products: %s", compacted)
         if moe_pack_gate_up_enabled():
             pack_report = configure_moe_packed_projections(model)
             logger.info("[moe-pack] %s", pack_report)
