@@ -1,4 +1,4 @@
-"""The stock convolution capture hands each verify row its state in one gather of the tape."""
+"""The stock convolution capture hands each verify row its state as overlapping views of the tape."""
 
 from __future__ import annotations
 
@@ -63,8 +63,9 @@ def test_the_windows_are_the_same_inside_a_traced_call() -> None:
         assert mx.array_equal(got, expected).item()
 
 
-def test_the_window_index_is_built_once_for_a_width() -> None:
-    first = gdn_capture._prefix_window_index(4, 3)
-    assert gdn_capture._prefix_window_index(4, 3) is first
-    assert first.tolist() == [[1, 2, 3], [2, 3, 4], [3, 4, 5], [4, 5, 6]]
-    assert first.dtype == mx.int32
+def test_noncontiguous_input_has_the_same_windows() -> None:
+    channels, rows, keep = 64, 5, 3
+    inputs = mx.random.normal((2, rows + keep, channels * 2))[:, :, ::2]
+    state, qkv = inputs[:, :keep], inputs[:, keep:]
+    _, got = gdn_capture._stock_conv1d_capture(qkv, state, _gdn(channels, keep + 1))
+    assert mx.array_equal(got, _stacked(inputs, rows, keep)).item()

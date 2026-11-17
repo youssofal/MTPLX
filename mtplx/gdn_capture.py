@@ -6,7 +6,7 @@ import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import partial
 from typing import Any
 
 import mlx.core as mx
@@ -1720,23 +1720,20 @@ def _gdn_input_projections(
     )
 
 
-@lru_cache(maxsize=64)
-def _prefix_window_index(rows: int, keep: int) -> mx.array:
-    """Where each row's convolution state sits on the tape: row ``r`` keeps tape rows ``r + 1 .. r + keep``."""
-    return mx.array(
-        [[row + 1 + lag for lag in range(keep)] for row in range(rows)], dtype=mx.int32
-    )
-
-
 def _stock_conv1d_capture(qkv: mx.array, base_conv_state: mx.array, gdn: Any):
-    """Run the exact MLX Conv1d path and capture each linear-prefix state."""
-    B, T, _ = qkv.shape
-    keep = int(base_conv_state.shape[1])
-    conv_input = mx.concatenate([base_conv_state, qkv], axis=1)
-    conv_out = nn.silu(gdn.conv1d(conv_input))
-    # Every row's state is a window of the tape. One gather reads them all; stacking a slice a row
-    # launched a copy a row, in every recurrent layer of every verify. The same elements, so the same bits.
-    conv_states = mx.take(conv_input, _prefix_window_index(T, keep), axis=1)
+    """Convolve the tape and expose the state after every verified row."""
+    batch, rows, channels = qkv.shape
+    keep = base_conv_state.shape[1]
+    tape = mx.concatenate([base_conv_state, qkv], axis=1)
+    conv_out = nn.silu(gdn.conv1d(tape))
+    # Row r retains tape rows r+1 through r+keep. Adjacent windows share
+    # all but one row, so both the row and the lag advance by one tape stride.
+    conv_states = mx.as_strided(
+        tape,
+        shape=(batch, rows, keep, channels),
+        strides=((rows + keep) * channels, channels, channels, 1),
+        offset=channels if rows and keep else 0,
+    )
     return conv_out, conv_states
 
 
