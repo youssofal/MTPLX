@@ -489,26 +489,30 @@ def _teacher_forced(
                     score(1, start, logits[0, start - lo])
     if one_row:
         # Every step as a live round runs it: one row at a time on a copy of
-        # the history with room (``ONE_ROW_ENV``).
-        for start in starts:
-            if start not in first_hidden or start + 2 >= len(sequence):
-                continue
-            view = _room_view(cache, start, depth + 1)
-            previous = base[:, start : start + 1]
-            for step in range(1, depth + 1):
-                if start + step + 1 > len(sequence) - 1:
-                    break
-                if keep_fed and step > 1:
-                    chain.fed[(start, step)] = np.array(previous[0, -1].astype(mx.float32))
-                logits, previous = rt.draft_mtp(
-                    previous,
-                    mx.array([[sequence[start + step]]]),
-                    mtp_cache=view,
-                    return_hidden=True,
-                    mtp_hidden_variant=contract.recursion,
-                    position_offset=start if contract.positions == "round" else None,
-                )
-                score(step, start, logits[0, -1])
+        # the history with room (``ONE_ROW_ENV``), the program's way when the
+        # draft program is on (its capacity view), as an admitted request's.
+        from . import draft_program
+
+        with draft_program.capacity_view_scope(draft_program.enabled()):
+            for start in starts:
+                if start not in first_hidden or start + 2 >= len(sequence):
+                    continue
+                view = _room_view(cache, start, depth + 1)
+                previous = base[:, start : start + 1]
+                for step in range(1, depth + 1):
+                    if start + step + 1 > len(sequence) - 1:
+                        break
+                    if keep_fed and step > 1:
+                        chain.fed[(start, step)] = np.array(previous[0, -1].astype(mx.float32))
+                    logits, previous = rt.draft_mtp(
+                        previous,
+                        mx.array([[sequence[start + step]]]),
+                        mtp_cache=view,
+                        return_hidden=True,
+                        mtp_hidden_variant=contract.recursion,
+                        position_offset=start if contract.positions == "round" else None,
+                    )
+                    score(step, start, logits[0, -1])
         return chain
     for start in starts:
         if start not in first_hidden:

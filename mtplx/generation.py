@@ -15482,15 +15482,19 @@ def generate_mtpk(
                 if program_step is not None:
                     draft_logits, draft_hidden_next = program_step.logits, program_step.hidden
                 else:
-                    draft_result = rt.draft_mtp(
-                        draft_hidden,
-                        mx.array([[next_token]]),
-                        mtp_cache=step_mtp_cache,
-                        return_hidden=True,
-                        mtp_hidden_variant=mtp_hidden_variant,
-                        mtp_depth=cache_depth,
-                        position_offset=draft_position_offset,
-                    )
+                    # A request the program admitted takes its eager steps the
+                    # program's way (the capacity view, class B on the draft
+                    # side); every other request keeps the stock step.
+                    with _draft_program.capacity_view_scope(draft_program is not None):
+                        draft_result = rt.draft_mtp(
+                            draft_hidden,
+                            mx.array([[next_token]]),
+                            mtp_cache=step_mtp_cache,
+                            return_hidden=True,
+                            mtp_hidden_variant=mtp_hidden_variant,
+                            mtp_depth=cache_depth,
+                            position_offset=draft_position_offset,
+                        )
                     draft_logits, draft_hidden_next = draft_result
             prepared_greedy_draft: tuple[int, SparseDistribution | None] | None = None
             # The depth choice's top values when they ride the draft's own

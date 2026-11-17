@@ -1042,11 +1042,16 @@ def inject_mtp_support(
                     )
                 layer_caches = mtp_cache
                 if int(x.shape[1]) == 1:
-                    # With the draft program on, a one-row eager draft step
-                    # attends over its history's whole buffer under a mask, as
-                    # the program (and the compiled verify bank) does, so the
-                    # two give the same bits (draft side only: the target's
-                    # distribution never depends on the draft's arithmetic).
+                    # Inside the draft program's scope (an admitted request's
+                    # eager steps, the program's check reference, a program
+                    # arm's one-row replay), a one-row draft step attends over
+                    # its history's whole buffer under a mask, as the program
+                    # (and the compiled verify bank) does, so the two give the
+                    # same bits (draft side only: the target's distribution
+                    # never depends on the draft's arithmetic). Every other
+                    # call, a history update included, keeps the stock step
+                    # (a history update's written rows are projections taken
+                    # before the attention, so they could not change anyway).
                     from .draft_program import capacity_views
 
                     layer_caches = capacity_views(layer_caches)

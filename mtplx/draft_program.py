@@ -61,6 +61,8 @@ the copy lane.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 from typing import Any
 
@@ -141,12 +143,32 @@ class CapacityView:
         return self.entry.keys, self.entry.values
 
 
+#: True inside ``capacity_view_scope(True)``: the one-row draft steps of a
+#: request the program admitted (its eager steps where the program declines),
+#: the program's check reference, the one-row replay of a program arm.
+_VIEW_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar("mtplx_draft_capacity_view", default=False)
+
+
+@contextlib.contextmanager
+def capacity_view_scope(active: bool):
+    """One-row draft steps inside see their history through ``CapacityView``
+    when ``active`` and the program is on. Every other draft step (a request
+    the program did not admit, a history update, another generation path)
+    keeps the stock arithmetic and pays no masked rows."""
+
+    token = _VIEW_SCOPE.set(bool(active))
+    try:
+        yield
+    finally:
+        _VIEW_SCOPE.reset(token)
+
+
 def capacity_views(caches: list) -> list:
     """``caches`` with each stock history that has room for one more row seen
-    through ``CapacityView`` while the draft program is on; as they are
-    otherwise."""
+    through ``CapacityView`` inside an active ``capacity_view_scope`` while the
+    draft program is on; as they are otherwise."""
 
-    if not enabled():
+    if not _VIEW_SCOPE.get() or not enabled():
         return caches
     out = []
     for entry in caches:
@@ -472,15 +494,16 @@ class DraftProgram:
         twin.keys = mx.array(entry.keys)
         twin.values = mx.array(entry.values)
         twin.offset = int(entry.offset)
-        logits, hidden_next = self.rt.draft_mtp(
-            hidden,
-            mx.array([[int(token)]]),
-            mtp_cache=[twin],
-            return_hidden=True,
-            mtp_hidden_variant=self.hidden_variant,
-            mtp_depth=depth,
-            position_offset=None,
-        )
+        with capacity_view_scope(True):
+            logits, hidden_next = self.rt.draft_mtp(
+                hidden,
+                mx.array([[int(token)]]),
+                mtp_cache=[twin],
+                return_hidden=True,
+                mtp_hidden_variant=self.hidden_variant,
+                mtp_depth=depth,
+                position_offset=None,
+            )
         mx.eval(logits, hidden_next, twin.keys, twin.values)
         return logits, hidden_next, twin.keys, twin.values
 
