@@ -165,15 +165,23 @@ def test_every_installed_head_is_repaired_only_where_a_gain_missed_its_shift():
 
     from mtplx import compressed_tensors as ct
 
+    from mtplx.hf_loader import MTP_SIDECAR_FALLBACKS
+
     models = Path.home() / ".mtplx" / "models"
-    heads = sorted(models.glob("*/mtp.safetensors")) if models.is_dir() else []
+    # Every head layout the loader reads (mtp.safetensors, mtp/weights.safetensors,
+    # model-mtp.safetensors): the Qwen 3.5 and 3.6 dense packs keep theirs in mtp/.
+    heads = (
+        sorted({path for rel in MTP_SIDECAR_FALLBACKS for path in models.glob(f"*/{rel}")})
+        if models.is_dir()
+        else []
+    )
     extra = [Path(p) for p in os.environ.get("MTPLX_NORMSCAN_EXTRA", "").split(":") if p]
     if not heads and not extra:
         pytest.skip("no installed MTP heads on this machine")
     for path in heads + extra:
         weights = mx.load(str(path))
         flagged = ct.unshifted_mtp_norms(weights) if not mtp_sidecar_norms_are_delta(weights) else []
-        name = path.parent.name
+        name = path.relative_to(models).parts[0] if path in heads else path.parent.name
         expected = (
             ["mtp.layers.0.post_attention_layernorm.weight"]
             if path in heads and "Qwen3.6-35B-A3B-MTPLX-Optimized-" in name
