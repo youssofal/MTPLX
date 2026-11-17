@@ -130,6 +130,34 @@ def test_a_single_unshifted_gain_alone_gets_its_plus_one(monkeypatch):
     assert float(stripped["layers.0.post_attention_layernorm.weight"].mean().item()) > 1.8
 
 
+def test_the_fp16_siblings_head_is_repaired_as_loaded(monkeypatch, tmp_path):
+    """M1 and M2 users run the FP16 siblings, whose head ships the same gain in
+    float16: the repair fires on float16 gains through the 35B loader's own read
+    of the file, adds exactly 1.0 and keeps float16."""
+    from mtplx import compressed_tensors as ct
+    from mtplx.mtp_patch import _load_mtp_weights
+
+    monkeypatch.delenv(ct.MTP_NORM_REPAIR_ENV, raising=False)
+    path = tmp_path / "mtp.safetensors"
+    mx.save_safetensors(
+        str(path), {k: v.astype(mx.float16) for k, v in _unshifted_post_attention_sidecar().items()}
+    )
+    stored = mx.load(str(path))
+    loaded = _load_mtp_weights(path, {}, prequantized=True)
+    key = "layers.0.post_attention_layernorm.weight"  # the loader strips the mtp. namespace
+    assert stored[f"mtp.{key}"].dtype == mx.float16
+    assert loaded[key].dtype == mx.float16
+    assert bool(mx.array_equal(loaded[key], stored[f"mtp.{key}"] + 1.0))
+    assert [r["tensor"] for r in ct.LAST_MTP_NORM_REPAIRS] == [key]
+    for other in (
+        "layers.0.input_layernorm.weight",
+        "layers.0.self_attn.q_norm.weight",
+        "layers.0.self_attn.k_norm.weight",
+        "norm.weight",
+    ):
+        assert bool(mx.array_equal(loaded[other], stored[f"mtp.{other}"])), other
+
+
 def test_the_repair_switch_loads_every_gain_as_stored(monkeypatch):
     from mtplx import compressed_tensors as ct
 
