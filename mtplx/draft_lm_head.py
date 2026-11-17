@@ -522,10 +522,13 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
     text._mtplx_draft_lm_head = draft_head
     from .frspec_draft import frspec_enabled, install_frspec_draft_head
 
-    if frspec_enabled():
+    explicit = frspec_enabled()
+    vocabulary = getattr(rt, "draft_vocabulary", None)
+    automatic = vocabulary is not None and "MTPLX_FRSPEC_DRAFT" not in os.environ
+    if automatic or explicit:
         report = dict(report)
-        report["frspec"] = install_frspec_draft_head(text)
-        if not report["frspec"].get("installed"):
+        report["frspec"] = install_frspec_draft_head(text, default_vocab=vocabulary)
+        if explicit and not report["frspec"].get("installed"):
             raise RuntimeError(
                 "FR-Spec draft head installation failed: "
                 f"{report['frspec'].get('reason', 'unknown reason')}"

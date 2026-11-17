@@ -136,8 +136,7 @@ def frspec_enabled() -> bool:
             in {"1", "true", "yes", "on"})
 
 
-def _vocab_path() -> Path | None:
-    raw = (os.environ.get("MTPLX_FRSPEC_VOCAB") or "").strip()
+def _vocab_path(raw: str) -> Path | None:
     if not raw:
         return None
     if raw.startswith("builtin:"):
@@ -146,8 +145,9 @@ def _vocab_path() -> Path | None:
     return path if path.exists() else None
 
 
-def load_frspec_ids() -> list[int] | None:
-    path = _vocab_path()
+def load_frspec_ids(default_vocab: str | None = None) -> list[int] | None:
+    vocabulary = os.environ.get("MTPLX_FRSPEC_VOCAB", default_vocab or "").strip()
+    path = _vocab_path(vocabulary)
     if path is None:
         logger.warning("[frspec] MTPLX_FRSPEC_DRAFT set but MTPLX_FRSPEC_VOCAB missing/not found")
         return None
@@ -175,8 +175,7 @@ def load_frspec_ids() -> list[int] | None:
         if n <= 0 or n > len(ids):
             logger.warning("[frspec] MTPLX_FRSPEC_N must be in [1, %d]", len(ids))
             return None
-        raw_vocab = (os.environ.get("MTPLX_FRSPEC_VOCAB") or "").strip()
-        if raw_vocab.startswith("builtin:") and n != len(ids):
+        if vocabulary.startswith("builtin:") and n != len(ids):
             logger.warning("[frspec] built-in vocabularies do not support truncation")
             return None
         ids = ids[:n]
@@ -187,7 +186,7 @@ def load_frspec_ids() -> list[int] | None:
     return resolved
 
 
-def install_frspec_draft_head(text: Any) -> dict[str, Any]:
+def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None) -> dict[str, Any]:
     """Install a row-pruned proposal head at the model construction boundary.
 
     Call after the normal draft-head install. A contract miss returns an
@@ -222,7 +221,7 @@ def install_frspec_draft_head(text: Any) -> dict[str, Any]:
             "mode": mode,
         }
 
-    ids = load_frspec_ids()
+    ids = load_frspec_ids(default_vocab) if default_vocab is not None else load_frspec_ids()
     if not ids:
         return {"installed": False, "reason": "no_ids"}
 
@@ -261,7 +260,7 @@ def install_frspec_draft_head(text: Any) -> dict[str, Any]:
     text._mtplx_frspec_draft_head = full_head
     text._mtplx_frspec_full_vocab = vocab_rows
     text._mtplx_frspec_ids = ids_arr
-    legacy = frspec_legacy_enabled()
+    legacy = frspec_legacy_enabled() or (default_vocab is not None and "MTPLX_FRSPEC_LEGACY" not in os.environ)
     bind_draft_head = getattr(text, "_mtplx_bind_draft_lm_head", None)
     if bind_draft_head is not None:
         bind_draft_head(full_head)

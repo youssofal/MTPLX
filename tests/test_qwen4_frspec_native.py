@@ -176,6 +176,18 @@ def test_builtin_qwen38_code_vocab_is_packaged(monkeypatch) -> None:
     assert len(set(ids)) == len(ids)
 
 
+def test_model_default_vocabulary_obeys_explicit_selection(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("MTPLX_FRSPEC_VOCAB", raising=False)
+    monkeypatch.delenv("MTPLX_FRSPEC_N", raising=False)
+    default = "builtin:qwen38-code-64k"
+    assert len(load_frspec_ids(default)) == 65_536
+
+    selected = tmp_path / "vocabulary.json"
+    selected.write_text('{"ids": [2, 3, 8]}')
+    monkeypatch.setenv("MTPLX_FRSPEC_VOCAB", str(selected))
+    assert load_frspec_ids(default) == [2, 3, 8]
+
+
 @pytest.mark.parametrize("value", ["invalid", "0", "-1", "65535", "65537"])
 def test_builtin_qwen38_code_vocab_rejects_invalid_or_truncated_n(
     monkeypatch, value

@@ -11277,17 +11277,13 @@ def generate_mtpk(
     # unswapped graph degrades to exact full-vocab drafting, never a mismap.
     _frspec_legacy_ids: np.ndarray | None = None
     _frspec_legacy_full = 0
-    if os.environ.get("MTPLX_FRSPEC_LEGACY", "").strip().lower() in {"1", "true", "yes", "on"}:
-        _frspec_text_model = getattr(rt.model, "language_model", rt.model)
-        _frspec_stamp = getattr(_frspec_text_model, "_mtplx_frspec_ids", None)
-        _frspec_head_live = getattr(_frspec_text_model, "_mtplx_draft_lm_head", None) is getattr(
-            _frspec_text_model, "_mtplx_frspec_draft_head", object()
-        )
-        if _frspec_stamp is not None and _frspec_head_live:
-            _frspec_legacy_ids = np.asarray(_frspec_stamp)
-            _frspec_legacy_full = int(
-                getattr(_frspec_text_model, "_mtplx_frspec_full_vocab", 0)
-            )
+    text_model = getattr(rt.model, "language_model", rt.model)
+    proposal_head = getattr(text_model, "_mtplx_frspec_draft_head", None)
+    if proposal_head is not None and getattr(text_model, "_mtplx_draft_lm_head", None) is proposal_head:
+        ids = getattr(text_model, "_mtplx_frspec_ids", None)
+        if ids is not None:
+            _frspec_legacy_ids = np.asarray(ids)
+            _frspec_legacy_full = int(text_model._mtplx_frspec_full_vocab)
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
         from .backends.gemma4_assistant import generate_gemma4_assistant
 

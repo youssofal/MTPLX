@@ -131,6 +131,7 @@ class MTPLXRuntime:
     mtp_enabled: bool
     contract: MTPContract
     sampled_draft_chain_default: bool = field(default=False, kw_only=True)
+    draft_vocabulary: str | None = field(default=None, kw_only=True)
     mtp_adapter_path: Path | None = None
     mtp_adapter_metadata: dict[str, Any] | None = None
     mtp_adapter_merge_report: dict[str, Any] | None = None
@@ -932,7 +933,7 @@ def load(
         # packed matmul each. Must run after MTP injection so the draft block's
         # MoE layer is packed too, and after load-coverage validation so the
         # packed parameter tree is never compared against checkpoint keys.
-        if (runtime_metadata or {}).get("public_model_id") == "mtplx-qwen36-35b-a3b-optimized-speed":
+        if measured_35b_speed:
             from .mtp_patch import compact_dense_draft_weights
 
             compacted = compact_dense_draft_weights(model)
@@ -1132,6 +1133,7 @@ def load(
         mtp_enabled,
         contract,
         sampled_draft_chain_default=measured_35b_speed,
+        draft_vocabulary="builtin:qwen38-code-64k" if measured_35b_speed else None,
         mtp_adapter_path=adapter_path,
         mtp_adapter_metadata=adapter_metadata,
         mtp_adapter_merge_report=adapter_merge_report,
