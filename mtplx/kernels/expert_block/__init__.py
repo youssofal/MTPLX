@@ -245,7 +245,7 @@ class _Binding:
         if self.counts:
             launch_cuts.declined(CUT, why)
 
-    def __call__(self, h: Optional[mx.array], x: mx.array) -> Optional[mx.array]:
+    def __call__(self, h: Optional[mx.array], x: mx.array, *, draft: bool = False) -> Optional[mx.array]:
         """``h + block(x)`` (``block(x)`` when ``h`` is None) on the lane, or None: the stock block serves."""
 
         g = self.geometry
@@ -262,6 +262,8 @@ class _Binding:
             self._declined(f"{rows} rows: operands are not the packs' element type and shape")
             return None
         context = _context()
+        if context is None and draft:
+            context = EAGER
         if context is None:
             from mtplx.attention_context import current_attention_phase
 
@@ -287,7 +289,7 @@ class _Binding:
         return forward(self.block, g, plan, context, h, x, layer=self.layer)
 
 
-def layer_output(layer: Any, h: mx.array, x: mx.array) -> mx.array:
+def layer_output(layer: Any, h: mx.array, x: mx.array, *, draft: bool = False) -> mx.array:
     """``h + layer.mlp(x)``, the end of a decoder layer.
 
     In the block's four launches where the layer is bound and this width is
@@ -297,7 +299,7 @@ def layer_output(layer: Any, h: mx.array, x: mx.array) -> mx.array:
     bound = getattr(layer, _ATTR, None)
     if bound is None:
         return h + layer.mlp(x)
-    out = bound(h, x)
+    out = bound(h, x, draft=draft)
     return h + stock(bound.block, x) if out is None else out
 
 
@@ -369,7 +371,13 @@ def install(model: Any) -> dict[str, Any]:
     by_geometry: dict[Geometry, list[tuple[int, Any]]] = {}
     unfit: dict[str, int] = {}
     fenced: dict[str, int] = {}
-    for index, layer in enumerate(_trunk_layers(model)):
+    layers = _trunk_layers(model)
+    trunk_count = len(layers)
+    text = getattr(model, "language_model", model)
+    if getattr(text, "_mtp_full_attention_layer", None) is not None:
+        layers.extend(getattr(getattr(text, "mtp", None), "layers", ()))
+    report["draft_layers"] = 0
+    for index, layer in enumerate(layers):
         _unbind(layer)
         block = getattr(layer, "mlp", None)
         try:
@@ -449,6 +457,8 @@ def install(model: Any) -> dict[str, Any]:
             for index, layer in layers:
                 served_class = _served(type(layer.mlp))
                 bound = _Binding(layer.mlp, g, index, served_class, counts=report["layers"] == 0 and index == layers[0][0])
+                if index >= trunk_count:
+                    report["draft_layers"] += 1
                 setattr(layer, _ATTR, bound)
                 layer.mlp.__class__ = served_class
                 setattr(layer.mlp, _ATTR, bound)

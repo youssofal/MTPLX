@@ -1004,7 +1004,9 @@ def inject_mtp_support(
                 )
             output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
             h = x + attn.o_proj(output * mx.sigmoid(gate))
-            return h + layer.mlp(layer.post_attention_layernorm(h))
+            from .kernels.expert_block import layer_output
+
+            return layer_output(layer, h, layer.post_attention_layernorm(h), draft=True)
 
         def _mtp_core(
             self,
