@@ -17611,6 +17611,9 @@ def generate_mtpk(
             "checks_bit_identical": _draft_program_now["checks_bit_identical"]
             - _draft_program_before["checks_bit_identical"],
             "check_max_relative_process": _draft_program_now["check_max_relative"],
+            # The most a check saw the kept share able to move, in the
+            # sampler's terms (total variation between the two drafts).
+            "check_max_total_variation_process": _draft_program_now["check_max_total_variation"],
             "eager_steps": {
                 reason: count - int(_draft_program_before["declined"].get(reason, 0))
                 for reason, count in _draft_program_now["declined"].items()

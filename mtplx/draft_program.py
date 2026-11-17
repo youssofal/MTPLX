@@ -216,6 +216,7 @@ _REPORT: dict[str, Any] = {
     "capacities_refused": [],
     "checks_bit_identical": 0,
     "check_max_relative": 0.0,
+    "check_max_total_variation": 0.0,
 }
 
 
@@ -231,6 +232,7 @@ def report() -> dict[str, Any]:
         "capacities_refused": list(_REPORT["capacities_refused"]),
         "checks_bit_identical": int(_REPORT["checks_bit_identical"]),
         "check_max_relative": float(_REPORT["check_max_relative"]),
+        "check_max_total_variation": float(_REPORT["check_max_total_variation"]),
     }
 
 
@@ -508,8 +510,38 @@ class DraftProgram:
         distribution = row_distribution_from_step_read(
             tuple(read), self.read_plan, self.sampler, int(logits.shape[-1]), logits.dtype
         )
+        if reference is not None and distribution is not None:
+            # In the sampler's terms (the review of 28d48b70): with the
+            # program's distribution used for the draw and the test, how often
+            # a draft is kept can move by at most the total variation distance
+            # between it and the eager step's distribution of the same logits.
+            self._record_total_variation(reference[0], distribution)
         _REPORT["steps"] += 1
         return DraftStep(logits, hidden_next, _confidence_metrics_from_top_values(top), distribution)
+
+    def _record_total_variation(self, ref_logits, distribution) -> None:
+        """The eager step's draft distribution of its logits (the same read
+        and sampler) against the program's: half the summed difference."""
+
+        from .fast_sampling import row_distribution_from_step_read, step_read
+
+        row = ref_logits[:, -1, :]
+        ref_read = step_read(row, self.read_plan)
+        if not ref_read:
+            return
+        mx.eval(*ref_read)
+        eager = row_distribution_from_step_read(
+            tuple(ref_read), self.read_plan, self.sampler, int(ref_logits.shape[-1]), ref_logits.dtype
+        )
+        if eager is None:
+            return
+        mass: dict[int, float] = {}
+        for token, prob in zip(np.asarray(distribution.token_ids).tolist(), np.asarray(distribution.probs).tolist()):
+            mass[int(token)] = mass.get(int(token), 0.0) + float(prob)
+        for token, prob in zip(np.asarray(eager.token_ids).tolist(), np.asarray(eager.probs).tolist()):
+            mass[int(token)] = mass.get(int(token), 0.0) - float(prob)
+        tv = 0.5 * sum(abs(v) for v in mass.values())
+        _REPORT["check_max_total_variation"] = max(float(_REPORT["check_max_total_variation"]), tv)
 
     def _native_begin(self, inputs: list, committed: int | None, geometry: tuple):
         """The draft site's ticket when it takes this step (``begin``), or None."""
