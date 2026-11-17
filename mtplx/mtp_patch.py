@@ -330,6 +330,8 @@ def compact_dense_draft_weights(model: Any) -> tuple[str, ...]:
     from mlx import nn
     import mlx.core as mx
 
+    if not hasattr(mx, "device_info") or mx.device_info().get("device_name") != "Apple M5 Max":
+        return ()
     targets = [(draft, "fc", "fc", 4), (layer.mlp, "gate", "router", 8),
                (layer.mlp, "shared_expert_gate", "shared_router", 8)]
     for owner, prefix, names in (
