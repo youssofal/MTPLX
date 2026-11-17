@@ -2655,6 +2655,34 @@ def gdn_forward_with_capture(
             dtype=inputs.dtype,
         )
 
+    # A layer bound to the launch cut recurrent_rows runs everything between its
+    # projections in one launch, where this width is proven: the gated rows the
+    # output projection takes, and what the tape lane captures of them.
+    if resolve_gdn_capture_backend(capture_backend) == "linear_gdn_from_conv_tape":
+        from .kernels import recurrent_rows
+
+        rows_state = cache[1] if cache and cache[1] is not None else None
+        if rows_state is None:
+            rows_state = mx.zeros(
+                (B, gdn.num_v_heads, gdn.head_v_dim, gdn.head_k_dim), dtype=mx.float32
+            )
+        fused_rows = recurrent_rows.rows(gdn, qkv, z, a, b, conv_state, rows_state, mask)
+        if fused_rows is not None:
+            out, conv_out, conv_states, g, final_state, tape = fused_rows
+            if cache is not None:
+                cache[0] = mx.contiguous(conv_states[:, -1, :, :])
+                cache[1] = _maybe_contiguous_authoritative_gdn_leaf(final_state)
+                cache.advance(S)
+            out = gdn.out_proj(out.reshape(B, S, -1))
+            return out, {
+                "conv_states": conv_states,
+                "conv_out": conv_out,
+                "g": g,
+                "state_in": rows_state,
+                "tape": tape,
+                "gdn_meta": _gdn_tape_meta(gdn),
+            }
+
     conv_capture = None
     if _env_enabled("MTPLX_LINEAR_CONV1D_CAPTURE"):
         conv_capture = _linear_conv1d_capture(qkv, conv_state, gdn.conv1d.weight)

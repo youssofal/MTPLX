@@ -1001,6 +1001,14 @@ def load(
         expert_block_report = expert_block.install(model)
         if expert_block_report["layers"] or expert_block_report["declined"] or expert_block_report["fenced"]:
             logger.info("[expert-block] %s", expert_block_report)
+        # A trunk's recurrent layers run their verify rows between the
+        # projections in one launch where this GPU proves it bit for bit
+        # (launch cut recurrent_rows); every other model is left alone.
+        from .kernels import recurrent_rows
+
+        recurrent_rows_report = recurrent_rows.install(model)
+        if recurrent_rows_report["layers"] or recurrent_rows_report["declined"] or recurrent_rows_report["fenced"]:
+            logger.info("[recurrent-rows] %s", recurrent_rows_report)
         compiled_target_factory = prepare_a3b_compiled_target_prefix(
             model,
             config=config,
