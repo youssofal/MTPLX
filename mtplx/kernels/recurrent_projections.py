@@ -91,12 +91,8 @@ def _prove(layers, shapes, rows, context):
     return (tuple(chosen[name] for name in NAMES) if chosen else None), reason
 
 
-def install(model, runtime_metadata):
-    model_id = (runtime_metadata or {}).get("public_model_id")
-    if model_id != "mtplx-qwen36-35b-a3b-optimized-speed" or not launch_cuts.serves(CUT):
-        return {}
-    device_info = getattr(mx, "device_info", None)
-    if device_info is None or device_info().get("device_name") != "Apple M5 Max":
+def install(model):
+    if not launch_cuts.serves(CUT):
         return {}
     text = getattr(model, "language_model", model)
     trunk = getattr(text, "model", text)

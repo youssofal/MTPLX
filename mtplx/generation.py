@@ -13640,7 +13640,7 @@ def generate_mtpk(
     _sampled_chain_gate = None
     _sampled_chain_gate_table = None
     _round_reads_before = _round_reads_totals()
-    if _qwen4_sampled_chain.is_enabled():
+    if _qwen4_sampled_chain.is_enabled(default=getattr(rt, "sampled_draft_chain_default", False)):
         _sampled_chain_blockers = [
             _sc_name
             for _sc_name, _sc_blocked in (

@@ -76,9 +76,10 @@ from .sampling import SamplerConfig, SparseDistribution
 _ENV_VAR = "MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN"
 
 
-def is_enabled(env: Any | None = None) -> bool:
+def is_enabled(env: Any | None = None, *, default: bool = False) -> bool:
     source = os.environ if env is None else env
-    return str(source.get(_ENV_VAR, "")).strip().lower() in {"1", "true", "yes", "on"}
+    value = source.get(_ENV_VAR)
+    return default if value is None else str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
 _PIPELINE_ENV_VAR = "MTPLX_QWEN4_DRAFT_CHAIN_PIPELINE"
