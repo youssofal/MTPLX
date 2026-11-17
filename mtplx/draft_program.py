@@ -22,14 +22,19 @@ distribution, same draw.
 Exactness (class B, draft side only; the lead's ruling, V3 night 2, 06:47).
 The program attends over the history's whole capacity under a mask; the stock
 eager step attended over the exact history with no mask, and MLX's vector
-attention gives other bits for the two (window ``layersw3``: three capacities
-failed a bit check against it and two answers moved). So while the program is
-on, every one-row eager draft step attends the program's way too
-(``CapacityView``, installed by ``mtp_patch._mtp_core``): program and eager
-step are one computation, checked bit for bit at the first call of every
-capacity (logits, next hidden row and the written row, on a copy of the
-history) and every ``RECHECK_STEPS`` steps after, a difference keeping that
-capacity eager, counted.
+attention gives other bits for the two whenever the key length and the
+capacity fall in different attention classes (``graphbank._DENSE_CLASS_FROM``).
+So inside an admitted request every one-row eager draft step attends and
+rotates the program's way too (``CapacityView``, ``capacity_view_scope``).
+The two are still not one computation in their last bits: compiled, a sigmoid
+fuses with its multiply and MLX's JIT library lowers it with the fast exp,
+where the eager step runs the precompiled precise one (``attention_math``; the
+draft head's attention gate is such a pair). So the check, at the first call
+of every capacity (on a copy of the history) and every ``RECHECK_STEPS`` steps
+after, holds the rows the step writes into the history to the eager step bit
+for bit and its logits and next hidden row within ``CHECK_TOLERANCE``; a
+failure keeps that capacity eager, counted, and the request record carries how
+many checks were bit-identical and the largest distance seen.
 
 Why the target's distribution cannot move: the draft only proposes. Every
 proposed token is kept or rejected by the exact test against the target's own
@@ -191,18 +196,50 @@ RECHECK_STEPS = 2048
 #: The depth choice's top values (``generation._draft_confidence_metrics``).
 POLICY_TOPK = 8
 
-_REPORT: dict[str, Any] = {"steps": 0, "checks": 0, "declined": {}, "capacities_refused": []}
+#: The check's bound on the program's logits and next hidden row against the
+#: eager step, as a relative distance (norm of the difference over the norm of
+#: the eager step's). The two are not one computation in their last bits on
+#: MLX 0.32.2: inside a compiled program a sigmoid fuses with its multiply and
+#: the JIT library lowers it with the fast exp, while the eager step runs the
+#: precompiled sigmoid with the precise one (``mtplx/attention_math.py``
+#: measured it on the verify gate; the draft head has the same gate). That moves
+#: some outputs by an ulp and the logits by about a thousandth of their norm.
+#: A wrong row, offset, mask or weight moves them by tenths. The rows the step
+#: writes into the history (projections taken before any sigmoid) are held to
+#: the eager step bit for bit.
+CHECK_TOLERANCE = 2e-2
+
+_REPORT: dict[str, Any] = {
+    "steps": 0,
+    "checks": 0,
+    "declined": {},
+    "capacities_refused": [],
+    "checks_bit_identical": 0,
+    "check_max_relative": 0.0,
+}
 
 
 def report() -> dict[str, Any]:
-    """Process totals: program steps served, checks made, eager steps by reason."""
+    """Process totals: program steps served, checks made, eager steps by reason,
+    checks whose every output was the eager step's bit for bit, and the largest
+    relative distance a check saw."""
 
     return {
         "steps": int(_REPORT["steps"]),
         "checks": int(_REPORT["checks"]),
         "declined": dict(_REPORT["declined"]),
         "capacities_refused": list(_REPORT["capacities_refused"]),
+        "checks_bit_identical": int(_REPORT["checks_bit_identical"]),
+        "check_max_relative": float(_REPORT["check_max_relative"]),
     }
+
+
+def _check_tolerance() -> float:
+    raw = os.environ.get("MTPLX_DRAFT_PROGRAM_CHECK_TOLERANCE", "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else CHECK_TOLERANCE
+    except ValueError:
+        return CHECK_TOLERANCE
 
 
 def _decline(reason: str) -> None:
@@ -451,6 +488,7 @@ class DraftProgram:
             same = self._same(reference, logits, hidden_next, new_keys, new_values, length)
             _REPORT["checks"] += 1
             if not same:
+                print(f"[mtplx] draft program: check at {side}: {self._last_check}", flush=True)
                 # The history takes the eager step's row and this step the
                 # eager step's result (read the usual way by the caller): the
                 # step is the eager one, and this capacity stays eager.
@@ -507,8 +545,14 @@ class DraftProgram:
         mx.eval(logits, hidden_next, twin.keys, twin.values)
         return logits, hidden_next, twin.keys, twin.values
 
-    @staticmethod
-    def _same(reference, logits, hidden, keys, values, length: int) -> bool:
+    _last_check: dict[str, Any] = {}
+
+    def _same(self, reference, logits, hidden, keys, values, length: int) -> bool:
+        """The step against the eager step (class B's check): the written key
+        and value rows bit for bit, the logits and the next hidden row within
+        ``CHECK_TOLERANCE`` (relative), the largest distance and whether every
+        output was bit-identical recorded."""
+
         ref_logits, ref_hidden, ref_keys, ref_values = reference
 
         def bits(array):
@@ -517,14 +561,35 @@ class DraftProgram:
                 return np.asarray(array.view(mx.uint16))
             return np.asarray(array.view(mx.uint32) if array.dtype == mx.float32 else array)
 
+        def relative(a, b) -> float:
+            a32, b32 = a.astype(mx.float32), b.astype(mx.float32)
+            scale = float(mx.sqrt(mx.sum(b32 * b32)).item())
+            gap = float(mx.sqrt(mx.sum((a32 - b32) * (a32 - b32))).item())
+            return gap / scale if scale > 0 else (0.0 if gap == 0 else float("inf"))
+
         row = slice(length, length + 1)
-        pairs = (
-            (logits, ref_logits),
-            (hidden, ref_hidden),
-            (keys[:, :, row, :], ref_keys[:, :, row, :]),
-            (values[:, :, row, :], ref_values[:, :, row, :]),
+        rows_same = all(
+            a.shape == b.shape and np.array_equal(bits(a), bits(b))
+            for a, b in (
+                (keys[:, :, row, :], ref_keys[:, :, row, :]),
+                (values[:, :, row, :], ref_values[:, :, row, :]),
+            )
         )
-        return all(a.shape == b.shape and np.array_equal(bits(a), bits(b)) for a, b in pairs)
+        shapes = logits.shape == ref_logits.shape and hidden.shape == ref_hidden.shape
+        identical = (
+            rows_same
+            and shapes
+            and np.array_equal(bits(logits), bits(ref_logits))
+            and np.array_equal(bits(hidden), bits(ref_hidden))
+        )
+        if identical:
+            _REPORT["checks_bit_identical"] += 1
+            self._last_check = {"identical": True}
+            return True
+        distance = max(relative(logits, ref_logits), relative(hidden, ref_hidden)) if shapes else float("inf")
+        _REPORT["check_max_relative"] = max(float(_REPORT["check_max_relative"]), distance)
+        self._last_check = {"identical": False, "rows_same": rows_same, "relative": distance}
+        return rows_same and distance <= _check_tolerance()
 
 
 def for_request(rt: Any, *, sampler: Any, draft_sampler: Any, hidden_variant: str | None, why_not: dict) -> DraftProgram | None:

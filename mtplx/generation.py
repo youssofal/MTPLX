@@ -17605,6 +17605,12 @@ def generate_mtpk(
             "admission": _draft_program_admission.get("reason"),
             "steps": _draft_program_now["steps"] - _draft_program_before["steps"],
             "checks": _draft_program_now["checks"] - _draft_program_before["checks"],
+            # Checks whose outputs were the eager step's bit for bit, and the
+            # largest relative distance any check of this process has seen
+            # (class B: logits and next hidden within the check's tolerance).
+            "checks_bit_identical": _draft_program_now["checks_bit_identical"]
+            - _draft_program_before["checks_bit_identical"],
+            "check_max_relative_process": _draft_program_now["check_max_relative"],
             "eager_steps": {
                 reason: count - int(_draft_program_before["declined"].get(reason, 0))
                 for reason, count in _draft_program_now["declined"].items()
