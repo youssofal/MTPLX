@@ -31,7 +31,7 @@ SWITCH_ON = f"a,+{recurrent_rows.CUT}"
 @pytest.fixture(autouse=True)
 def _switch(monkeypatch):
     monkeypatch.setenv(launch_cuts.ENV, SWITCH_ON)
-    for name in recurrent_rows._OTHER_LANES:
+    for name in (*recurrent_rows._OTHER_LANES, recurrent_rows.LAYOUT_ENV):
         monkeypatch.delenv(name, raising=False)
     launch_cuts.reset_for_tests()
     recurrent_rows.reset_state()
@@ -69,20 +69,33 @@ def test_the_decay_is_the_compiled_chain_at_every_input(model):
         assert recurrent_rows.decay_check(gdn) is None
 
 
+@pytest.mark.parametrize("kind", ["rows", "head"])
 @pytest.mark.parametrize("context", recurrent_rows.CONTEXTS)
-def test_every_width_gives_the_layers_own_bits(model, context):
+def test_every_width_gives_the_layers_own_bits(model, context, kind, monkeypatch):
+    """Both partitions, each alone: eight state rows a threadgroup (two launches), a head a threadgroup (one)."""
+
+    monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, kind)
     gdn = _layers(model)[1]
     sizes = recurrent_rows.of_module(gdn)
     for rows in recurrent_rows.WIDTHS:
         plan, why = recurrent_rows.prove(gdn, sizes, rows, context, 40 + rows)
         assert plan is not None, (rows, context, why)
-        threads, form = plan
+        layout, form = plan
+        assert layout.startswith(kind) and recurrent_rows.launches(layout) == (2 if kind == "rows" else 1)
         for seed in (1, 2, 3):
             ops = recurrent_rows._operands(sizes, rows, seed, 3.0)
             want = recurrent_rows._run(context, lambda *a: recurrent_rows.chain(gdn, sizes, *a), *ops)
-            got = recurrent_rows._run(context, lambda *a: recurrent_rows.launch(gdn, sizes, context, threads, form, *a), *ops)
+            got = recurrent_rows._run(context, lambda *a: recurrent_rows.launch(gdn, sizes, context, layout, form, *a), *ops)
             for name, left, right in zip(recurrent_rows._NAMES, want, got):
                 assert _same(left, right), (rows, context, seed, name)
+
+
+def test_the_partition_of_the_layers_own_recurrence_is_tried_first(monkeypatch):
+    assert recurrent_rows.layouts() == recurrent_rows.LAYOUTS and recurrent_rows.LAYOUTS[0] == "rows8"
+    monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "head")
+    assert recurrent_rows.layouts() == ("head512", "head256")
+    monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "nothing of that name")
+    assert recurrent_rows.layouts() == recurrent_rows.LAYOUTS
 
 
 class _Cache(list):
