@@ -146,6 +146,9 @@ class Geometry:
     selected_rows: SelectedRows | None = None
     ngram: NgramRows | None = None
     draft_head: DraftHead = DraftHead()
+    #: The pack's 16-bit float type, as its config names it: ``bfloat16`` for every published trunk, ``float16``
+    #: for an FP16 sibling (M1 and M2, which have no native bfloat16).
+    float_type: str = "bfloat16"
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> "Geometry":
@@ -157,6 +160,7 @@ class Geometry:
         """
 
         text = text_section(config)
+        float_type = _float_type(config, text)
         found = signature.read(config)
         if found is not None and found.family == signature.QWEN4:
             text = _with_hyper_trunk_defaults(text)
@@ -182,6 +186,7 @@ class Geometry:
             selected_rows=_selected_rows(text),
             ngram=_ngram(text),
             draft_head=_draft_head(text),
+            float_type=float_type,
         )
 
     @property
@@ -239,6 +244,7 @@ class Geometry:
             "selected_blocks": selected.blocks if selected else None,
             "selected_budget": selected.budget if selected else None,
             "selected_ratio": selected.ratio if selected else None,
+            "float_type": self.float_type,
         }
 
     def describe(self) -> str:
@@ -256,7 +262,21 @@ class Geometry:
         parts.append("selected-row attention" if self.selected_rows else "ordinary attention")
         parts.append(f"n-gram rows at layer {', '.join(map(str, self.ngram.layers))}" if self.ngram else "no n-gram rows")
         parts.append(f"draft head of {self.draft_head.layers} layer{'s' if self.draft_head.layers != 1 else ''}")
+        if self.float_type != "bfloat16":
+            parts.append(f"in {self.float_type}")
         return ", ".join(parts)
+
+
+def _float_type(config: Mapping[str, Any], text: Mapping[str, Any]) -> str:
+    """The float type a config names (``dtype`` or ``torch_dtype``, in its text section or the model's);
+    bfloat16 when it names none."""
+
+    for section in (text, config):
+        for key in ("dtype", "torch_dtype"):
+            value = section.get(key) if isinstance(section, Mapping) else None
+            if isinstance(value, str) and value:
+                return value
+    return "bfloat16"
 
 
 def _with_hyper_trunk_defaults(text: Mapping[str, Any]) -> dict[str, Any]:

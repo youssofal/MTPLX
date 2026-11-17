@@ -25,6 +25,27 @@ def test_flash_next_is_inside_every_fence():
     assert plan.report()["serves"] == [fence.name for fence in fences.FENCES]
 
 
+def test_an_fp16_sibling_is_told_which_bfloat16_kernels_it_does_not_get():
+    """M1 and M2 run FP16 siblings. The kernels built for bfloat16 decline them call by call, so the plan says
+    so at startup; and the selected-row gather, whose bank promotion raises on another float type, is outside
+    its fence, so the server never stamps it on such a pack."""
+
+    config = candidate_shapes.FLASH_NEXT.config()
+    config["text_config"]["dtype"] = "float16"  # what forge_fp16 writes into a sibling's config
+    plan = fences.plan(config)
+
+    assert plan.geometry.float_type == "float16" and plan.geometry.describe().endswith(", in float16")
+    assert {verdict.fence.name: verdict.why_not for verdict in plan.declined} == {
+        "selected_row_gather": "float type is float16, built for bfloat16",
+        "bfloat16_kernels": "float type is float16, built for bfloat16",
+    }
+    assert plan.serves(fences.FIXED_VERIFY)  # the compiled step and the engine take either type
+    assert any(line.startswith("[mtplx] bfloat16_kernels off for this pack: float type is float16") for line in plan.lines())
+    # A published pack names bfloat16 (or nothing): inside every fence, as before.
+    assert fences.plan(candidate_shapes.FLASH_NEXT.config()).declined == ()
+    assert fences.survey(FLASH_NEXT).geometry.float_type == "bfloat16"
+
+
 def test_a_fence_names_the_first_size_that_differs():
     midsize = candidate_shapes.MIDSIZE_EXPERTS.geometry()
     assert fences.EXPERT_LANE.why_not(midsize) == "width is 2048, built for 2560"

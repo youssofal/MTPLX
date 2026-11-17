@@ -170,7 +170,22 @@ RECURRENT_OUTPUT_KERNEL = Fence(
 SELECTED_ROW_GATHER = Fence(
     name="selected_row_gather",
     without="each attention layer of the verify step gathers its selected key rows and value rows with MLX's own gathers",
-    built_for={"kv_heads": 2, "head_dim": 256, "selected_budget": 2048, "selected_ratio": 4},
+    # The bank's promotion refuses (raises) on a cache that is not bfloat16, so an FP16 sibling is outside too.
+    built_for={"kv_heads": 2, "head_dim": 256, "selected_budget": 2048, "selected_ratio": 4, "float_type": "bfloat16"},
+)
+
+#: Kernels built for bfloat16 alone, each checking its inputs' type at the call and keeping the stock chain on
+#: another: the hyper-connection read at prefill width (``mtplx.kernels.hc_prefill``, ``prefill_hc_read``), the
+#: recurrent layer's prefill prework and gated norm (``gdn_prefill_prework``, ``gdn_gated_norm``), the dense-band
+#: prefill attention (``qsa_dense_band_sdpa``), the experts' prefill combine (``qwen4_moe_prefill_combine``), the
+#: draft step's attention rows (``qsa_draft_rows``) and the routed experts' verify route (``qwen4_m4_route``). An FP16
+#: sibling (M1 and M2) is outside all of them; this fence says so at startup instead of each call declining unseen.
+BF16_KERNELS = Fence(
+    name="bfloat16_kernels",
+    without="prompts run the stock chains of the hyper-connection read, the recurrent layer's prework and gated norm, "
+    "the dense-band attention and the experts' combine, and the draft step's attention and the experts' verify route "
+    "are MLX's own",
+    built_for={"float_type": "bfloat16"},
 )
 
 #: The draft head pruned to a ranked list of this tokenizer's ids.
@@ -197,6 +212,7 @@ FENCES: tuple[Fence, ...] = (
     SELECTED_ROW_GATHER,
     DRAFT_VOCABULARY,
     ROUNDED_BANK,
+    BF16_KERNELS,
 )
 
 #: Fences around a block: a pack without the block has nothing to lose.
@@ -297,6 +313,7 @@ def reset_declines() -> None:
 
 
 __all__ = [
+    "BF16_KERNELS",
     "DRAFT_VOCABULARY",
     "EXPERT_LANE",
     "FENCES",
