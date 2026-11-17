@@ -4186,14 +4186,29 @@ class CompiledVerifyBank:
         site = self._generic_native_site()
         if site is None:
             return None
-        from .engine.site import quiet_start
         from .engine.sites_qwen35 import windows
 
         geometry = self._traced_graph_identity(key)
+        # The step at every verify width is one family (the site adds the
+        # bank's capacity to the key itself): once one width has replayed in
+        # this process, another width or a capacity the session grows into is
+        # recorded after a live family's short wait, not an answer's first 96
+        # tokens and 24 warm calls (``ReplaySite.plan``, ``quiet_start``). A
+        # copy-block window wider than the bank's verify length keeps a
+        # family of its own length.
+        family = (
+            self._traced_graph_identity((0, *key[1:]))
+            if int(key[0]) <= int(self.max_verify_len)
+            else geometry
+        )
         # An unknown answer length is treated as an answer's start: nothing
         # is recorded or checked on such a call.
-        quiet = quiet_start(0 if committed_count is None else committed_count)
-        if not site.plan(geometry, quiet=quiet):
+        quiet = (
+            True
+            if committed_count is None
+            else site.quiet_start(int(committed_count), family)
+        )
+        if not site.plan(geometry, quiet=quiet, family=family):
             return None
         return site.begin(
             geometry,

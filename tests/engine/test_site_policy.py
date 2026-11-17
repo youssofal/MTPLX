@@ -937,14 +937,35 @@ def test_a_short_turn_at_a_new_capacity_of_a_live_step_gets_its_program(monkeypa
         lane.call(("step", 1024), _inputs(step), quiet=quiet, family="step")
         written += 3  # tokens a round commits
     assert lane.kinds[6:] == ["mlx"] * 3 + ["record", "record", "fallback", "verify"] + ["native"] * 13
-    # The same turn in a family that never was live stays on MLX throughout.
+    # The same turn in a family that never was live: once its geometry is past
+    # its warm calls (one here) it has run long in this process, so it waits a
+    # live family's few tokens and gets its program in the same short turn. An
+    # agent's stream of 50 to 200-token tool turns otherwise never records a
+    # geometry it first meets there (V3 night 2 baseline: request_start rounds).
     written = 0
     before = len(lane.kinds)
     for step in range(20):
         quiet = site.quiet_start(written, "copy")
         lane.call(("copy", 1024), _inputs(step, width=6), quiet=quiet, family="copy")
         written += 3
-    assert lane.kinds[before:] == ["mlx"] * 20
+    assert lane.kinds[before:] == ["mlx"] * 3 + ["record", "record", "fallback", "verify"] + ["native"] * 13
+
+
+def test_a_short_turn_before_the_warm_calls_stays_on_mlx(monkeypatch):
+    """A family neither live nor past its warm calls keeps the long wait: a
+    geometry seen for the first time in a short answer is not recorded in it."""
+
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", raising=False)
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "24")
+    lane = _Lane(_site(FakeEngine(_fn)))
+    site = lane.site
+    written = 0
+    for step in range(20):
+        quiet = site.quiet_start(written, "copy")
+        lane.call(("copy", 1024), _inputs(step, width=6), quiet=quiet, family="copy")
+        written += 3
+    assert lane.kinds == ["mlx"] * 20
+    assert set(lane.site.report()["fallback"]) <= {"warming", "key_new"}
 
 
 def test_the_plan_leaves_an_answers_first_tokens_alone_unless_a_program_is_live():

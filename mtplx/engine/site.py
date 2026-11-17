@@ -726,6 +726,10 @@ class ReplaySite:
         # live program in this process: a new geometry of one of them has
         # already shown that it is long-lived (see ``_FAMILY_WARM_CALLS``).
         self._live_families: "OrderedDict[Any, None]" = OrderedDict()
+        # Families one of whose geometries has been called past its warm calls
+        # in this process: shown long-lived, so their callers' ``quiet`` ends
+        # as soon as a live family's (``quiet_start``).
+        self._warmed_families: "OrderedDict[Any, None]" = OrderedDict()
         self._open: Ticket | None = None
         self._pins: list = []
         self._pin_sources: list[Callable[[], list]] = []
@@ -964,10 +968,23 @@ class ReplaySite:
     def quiet_start(self, tokens: int, family: Any = None) -> bool:
         """``quiet_start`` for a call of this site: what the caller passes
         ``plan`` and ``begin`` as ``quiet``. A geometry whose ``family`` has
-        served a live program here waits ``_FAMILY_QUIET_TOKENS``, every
-        other one ``QUIET_TOKENS``."""
+        served a live program here, or has been called past its warm calls
+        here, waits ``_FAMILY_QUIET_TOKENS``; every other one ``QUIET_TOKENS``.
 
-        live = family is not None and family in self._live_families
+        The second case is the stream of short turns an agent sends (tool
+        calls of 50 to 200 tokens): each is shorter than ``QUIET_TOKENS``, so
+        with the long wait a geometry first met in such a stream was never
+        recorded in any of them, and every one of its rounds ran on MLX
+        (V3 night 2 baseline, bars-1117-0448: the first request of a cell 384
+        of 445 rounds native, request_start 45). A geometry past its warm
+        calls has run long in this process; the recording then falls inside
+        an answer once, after its first text, and every later round of every
+        later turn replays.
+        """
+
+        live = family is not None and (
+            family in self._live_families or family in self._warmed_families
+        )
         return quiet_start(tokens, _FAMILY_QUIET_TOKENS if live else QUIET_TOKENS)
 
     def plan(
@@ -1047,6 +1064,10 @@ class ReplaySite:
             warm = min(warm, _FAMILY_WARM_CALLS)
         if known.calls <= warm:
             return decline(WARMING if first or known.calls > 1 else KEY_NEW)
+        if family is not None and family not in self._warmed_families:
+            self._warmed_families[family] = None
+            while len(self._warmed_families) > _REMEMBERED_FAMILIES:
+                self._warmed_families.popitem(last=False)
         if quiet:
             return decline(REQUEST_START)
         if not steady:
