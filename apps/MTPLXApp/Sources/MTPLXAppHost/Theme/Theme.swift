@@ -50,12 +50,15 @@ public final class ThemeStore: ObservableObject {
 
     @AppStorage("mtplx.app.soundEnabled") public var soundEnabled: Bool = false
     @AppStorage("mtplx.app.reduceMotion") public var reduceMotionPreference: Bool = false
-    /// MTPLX's status and live decode speed in the menu bar (#692), with the
-    /// quick controls one click away. Off for a new user: each new reading
-    /// redraws the menu bar, which measurably cost the window server CPU
-    /// during a decode (the commit that set this has the rows), and the item
-    /// goes on by default once it costs nothing during a decode.
-    @AppStorage("mtplx.app.menuBarItem") public var showMenuBarItem: Bool = false
+    /// MTPLX in the menu bar (#692): its M, how much of a prompt is read,
+    /// the live decode speed, and the speed panel one click away
+    /// (MenuBarController). Its default is `menuBarItemDefault`.
+    @AppStorage("mtplx.app.menuBarItem") public var showMenuBarItem: Bool = ThemeStore.menuBarItemDefault
+
+    /// Off for a new user until the AppKit item's rows show no cost during a
+    /// decode (16 Nov: the SwiftUI item cost the window server about 43 ms of
+    /// CPU a second, `2f9d7cce`); the commit that flips it carries the rows.
+    public static let menuBarItemDefault = false
 
     /// Appearance preference. Defaults to `dark` so a first launch renders
     /// exactly the Jet Chrome identity it always has.
