@@ -71,7 +71,9 @@ def candidates(product: Product, rows: int) -> tuple[str, ...]:
 
     templates, _why = library_source.products()
     one = [PLAIN]
-    if product.inputs % _FAST_BLOCK[product.packing.bits] == 0 and product.inputs % 512 == 0 and product.outputs % BLOCK == 0:
+    # The fast form reads whole blocks of this bit width (256 inputs at 6 and 8 bits, 512 below).  Which of the
+    # two one-vector forms the library takes for a size is not assumed: both are tried and the proof decides.
+    if product.inputs % _FAST_BLOCK[product.packing.bits] == 0 and product.outputs % BLOCK == 0:
         one.insert(0, FAST)
     forms = list(one)
     if templates is not None and templates.wide and product.packing.group % 8 == 0:
