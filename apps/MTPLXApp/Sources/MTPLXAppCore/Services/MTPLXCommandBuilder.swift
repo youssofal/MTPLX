@@ -1276,6 +1276,10 @@ private enum ModelLaunchFamily {
             || normalized.contains("qwen3.6-35b-a3b-mtplx-flat4-cyankiwimtp")
             || normalized.contains("qwen36-35b-a3b-optimized-speed")
             || normalized.contains("mtplx-qwen36-35b-a3b-optimized-speed")
+            // The Balance pack (6-bit body) takes the same lane: the engine's
+            // twin lists both packs.
+            || normalized.contains("qwen3.6-35b-a3b-mtplx-optimized-balance")
+            || normalized.contains("qwen36-35b-a3b-optimized-balance")
         {
             return .qwen36_35BOptimizedSpeed
         }
