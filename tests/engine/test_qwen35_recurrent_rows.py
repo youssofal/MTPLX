@@ -42,7 +42,7 @@ from test_qwen35_verify_site import (  # noqa: E402
 )
 
 import mtplx.graphbank as graphbank  # noqa: E402
-from mtplx import demotions  # noqa: E402
+from mtplx import demotions, generation  # noqa: E402
 from mtplx.kernels import launch_cuts, recurrent_rows  # noqa: E402
 from mtplx.mtp_patch import MTPContract  # noqa: E402
 from mtplx.runtime import MTPLXRuntime  # noqa: E402
@@ -57,6 +57,8 @@ MID = dict(
     linear_value_head_dim=128,
 )
 SWITCH_ON = f"a,+{recurrent_rows.CUT}"
+#: The verify core the server and the CLI start with: the lane serves that core's forward.
+VERIFY_CORE = "linear-gdn-from-conv-tape"
 
 
 def _runtime(tmp_path_factory, name: str) -> MTPLXRuntime:
@@ -98,6 +100,10 @@ def _lane(monkeypatch):
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
     monkeypatch.setenv(launch_cuts.ENV, SWITCH_ON)
     monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
+    # The site suite's requests name no verify core, which is the stock forward; every request here runs the
+    # server's default core instead.
+    generate = generation.generate_mtpk
+    monkeypatch.setattr(generation, "generate_mtpk", lambda *args, **kwargs: generate(*args, **{"verify_core": VERIFY_CORE, **kwargs}))
     demotions.reset()
     yield
     demotions.reset()

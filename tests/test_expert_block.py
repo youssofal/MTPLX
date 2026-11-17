@@ -38,8 +38,11 @@ SHAPES = {
 #: Stages a shape may leave to the library on some GPUs.  The library can run an 8-bit gathered product on a
 #: tiled matrix kernel, which is none of its three one-vector forms (seen on the M5 Max: the routed down product
 #: of the 8-bit shape).  That stage then keeps the library's launches, counted, and the block still has to give
-#: the stock bits.
-LIBRARY_MAY_KEEP = {"unnormalised": {"ending"}}
+#: the stock bits.  The sharp rows found a second case: the one-row 8-bit router of 1,280 inputs in groups of 32
+#: (the top-10 shape) gives the library's bits in none of the three forms, so that shape's front stays the
+#: library's at one row; which kernel the library runs there is not known yet.  Neither case is a shape of a
+#: pack MTPLX ships: the 35B's sizes settle on four kernels at every width (the lane's real-size proof).
+LIBRARY_MAY_KEEP = {"unnormalised": {"ending"}, "ten": {"front"}}
 
 
 @pytest.fixture(autouse=True)
