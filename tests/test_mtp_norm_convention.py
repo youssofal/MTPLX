@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import mlx.core as mx
 import numpy as np
+import pytest
 
 from mtplx.compressed_tensors import (
     mtp_sidecar_norms_are_delta,
