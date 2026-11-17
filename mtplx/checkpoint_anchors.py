@@ -177,7 +177,12 @@ def user_turn_start(tokens: Sequence[int] | None, *, limit: int | None = None) -
     end = len(tokens) if limit is None else max(0, min(len(tokens), int(limit)))
     if end <= 0:
         return None
-    ids = np.fromiter((int(token) for token in tokens[:end]), dtype=np.int64, count=end)
+    try:
+        ids = np.asarray(tokens[:end], dtype=np.int64)
+    except (TypeError, ValueError):
+        ids = np.fromiter((int(token) for token in tokens[:end]), dtype=np.int64, count=end)
+    if ids.ndim != 1:
+        return None
     starts = np.flatnonzero(ids == start_id)
     user = np.asarray(user_ids, dtype=np.int64)
     assistant = np.asarray(assistant_ids, dtype=np.int64)
