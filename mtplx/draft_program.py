@@ -100,12 +100,20 @@ class CapacityView:
 
     __slots__ = ("entry",)
 
+    #: Read by ``mtp_patch._mtp_full_attention_layer``: an explicit host
+    #: position rotates at an array offset too.
+    array_offsets = True
+
     def __init__(self, entry: Any) -> None:
         self.entry = entry
 
     @property
-    def offset(self) -> int:
-        return self.entry.offset
+    def offset(self):
+        # The rotation reads this: an int32 array, as the program's
+        # (``TensorOffsetKVCache.offset``), so the eager step rotates the way
+        # the program does whatever MLX does with a host offset. The mask and
+        # the write read the stock history's own int offset.
+        return mx.array(int(self.entry.offset), dtype=mx.int32)
 
     @property
     def keys(self):

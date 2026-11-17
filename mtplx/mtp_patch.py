@@ -952,7 +952,14 @@ def inject_mtp_support(
             # An array offset is a compiled route's rotary origin (the draft
             # program's history offset plus an image request's delta): it
             # stays an array, so the trace reads it at call time.
-            rope_at = position_offset if isinstance(position_offset, mx.array) else int(position_offset)
+            if isinstance(position_offset, mx.array):
+                rope_at = position_offset
+            elif getattr(cache, "array_offsets", False):
+                # A one-row step through the draft program's capacity view
+                # rotates at an array offset, as the program does.
+                rope_at = mx.array(int(position_offset), dtype=mx.int32)
+            else:
+                rope_at = int(position_offset)
             queries = attn.rope(queries, offset=rope_at)
             keys = attn.rope(keys, offset=rope_at)
             paged_mtp_enabled = (
