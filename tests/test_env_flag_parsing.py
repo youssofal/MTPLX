@@ -670,14 +670,24 @@ def test_flash_next_speed_lane_is_default_on_and_pack_gated(
     assert overrides["MTPLX_COMPILED_VERIFY"] == "1"
     assert "MTPLX_QWEN4_M4_STAGE3" not in overrides
 
-    # Four key-and-value heads: the lane, without the one-launch gather of the
-    # selected rows, whose kernel is built for two (the attention bank refuses
-    # that switch on any other bank, which would end the first request).
+    # Four key-and-value heads (a dense 27B on Flash-Next's blocks): the lane
+    # and the one-launch gather of the selected rows, which reads its sizes
+    # from the bank it is bound to and checks itself there
+    # (mtplx/kernels/qwen4_qsa_m4_fused_kv_gather.py). The first run at
+    # release sizes ended its first request when the kernel knew two heads.
     assert overrides["MTPLX_QSA_M4_FUSED_KV_GATHER"] == "1"
     wider = _flash_next_fixed_m4_config()
     wider["text_config"]["num_key_value_heads"] = 4
     wider["quantization"] = _flash_next_quantization(lm_head_bits=8, stage3=True)
     write(wider)
+    overrides = _server_runtime_env_overrides(args, {})
+    assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
+    assert overrides["MTPLX_QSA_M4_FUSED_KV_GATHER"] == "1"
+    # A head dim a four-wide copy cannot read keeps MLX's two gathers.
+    odd = _flash_next_fixed_m4_config()
+    odd["text_config"]["head_dim"] = 130
+    odd["quantization"] = _flash_next_quantization(lm_head_bits=8, stage3=True)
+    write(odd)
     overrides = _server_runtime_env_overrides(args, {})
     assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
     assert "MTPLX_QSA_M4_FUSED_KV_GATHER" not in overrides

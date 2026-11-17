@@ -65,9 +65,15 @@ class Fence:
         why = _first_mismatch({name: self.built_for[name] for name in sizes}, sizes)
         if not why:
             return True
-        bucket = _DECLINES.setdefault(self.name, {})
-        bucket[why] = bucket.get(why, 0) + 1
+        count_decline(self.name, why)
         return False
+
+
+def count_decline(fence: str, why: str) -> None:
+    """Count one call ``fence``'s fast path turned away, by reason (``/health`` shows them)."""
+
+    bucket = _DECLINES.setdefault(fence, {})
+    bucket[why] = bucket.get(why, 0) + 1
 
 
 def _first_mismatch(built_for: Mapping[str, Any], sizes: Mapping[str, Any]) -> str:
@@ -163,15 +169,29 @@ RECURRENT_OUTPUT_KERNEL = Fence(
     built_for={"value_heads": 48, "value_head_dim": 128, "width": 2560},
 )
 
+def _selected_row_gather_limits(geometry: Geometry) -> str:
+    """The gather copies a bank's rows at any head count and head dim and checks itself on the bank at bind;
+    these are the limits of the lane it serves and of a four-wide copy."""
+
+    selected = geometry.selected_rows
+    if selected is not None and selected.ratio != 4:
+        return f"selected ratio is {selected.ratio}, built for 4 (the rows-gather lane's)"
+    if geometry.head_dim % 4:
+        return f"head dim is {geometry.head_dim}: the gather copies four values a thread"
+    if geometry.float_type not in ("bfloat16", "float16"):
+        return f"float type is {geometry.float_type}: the gather copies 16-bit values"
+    return ""
+
+
 #: The verify step's one-launch gather of an attention layer's selected key
-#: and value rows (``mtplx.kernels.qwen4_qsa_m4_fused_kv_gather``).  The
-#: attention bank refuses the switch on a bank of any other shape, so the
-#: server stamps it only inside this fence.
+#: and value rows (``mtplx.kernels.qwen4_qsa_m4_fused_kv_gather``), stamped by
+#: the server inside this fence.  It reads its sizes from the bank it is bound
+#: to and checks one gather against the two stock ones there, so a bank it
+#: cannot serve keeps them, counted here (``calls_declined``).
 SELECTED_ROW_GATHER = Fence(
     name="selected_row_gather",
     without="each attention layer of the verify step gathers its selected key rows and value rows with MLX's own gathers",
-    # The bank's promotion refuses (raises) on a cache that is not bfloat16, so an FP16 sibling is outside too.
-    built_for={"kv_heads": 2, "head_dim": 256, "selected_budget": 2048, "selected_ratio": 4, "float_type": "bfloat16"},
+    check=_selected_row_gather_limits,
 )
 
 #: Kernels built for bfloat16 alone, each checking its inputs' type at the call and keeping the stock chain on
@@ -326,6 +346,7 @@ __all__ = [
     "SELECTED_ROW_GATHER",
     "STREAM_KERNELS",
     "Verdict",
+    "count_decline",
     "declines",
     "plan",
     "reset_declines",

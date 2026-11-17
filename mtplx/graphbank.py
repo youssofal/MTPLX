@@ -1157,7 +1157,6 @@ class TensorOffsetQSACache:
         rows_gather_kv_m4 = entry.rows_gather_kv_m4
         fused_rows_gather_kv_m4 = _env_enabled("MTPLX_QSA_M4_FUSED_KV_GATHER")
         if fused_rows_gather_kv_m4:
-            expected_shape = (1, 2, raw_capacity, 256)
             if not _env_enabled("MTPLX_QWEN4_FIXED_M4_VERIFY"):
                 raise RuntimeError(
                     "QSA fused K/V gather requires the fixed-M4 verifier"
@@ -1166,15 +1165,21 @@ class TensorOffsetQSACache:
                 raise RuntimeError(
                     "QSA fused K/V gather requires the fixed rows-gather ratio-4 lane"
                 )
+            # The gather copies the bank's rows at any head count and head
+            # dim (it reads its sizes from the bank and checks itself on it
+            # at bind); the bank must be one [1, heads, capacity, head dim]
+            # array per side in one 16-bit float type.
             if (
-                tuple(kv.keys.shape) != expected_shape
-                or tuple(kv.values.shape) != expected_shape
-                or kv.keys.dtype != mx.bfloat16
-                or kv.values.dtype != mx.bfloat16
+                kv.keys.ndim != 4
+                or tuple(kv.keys.shape) != tuple(kv.values.shape)
+                or int(kv.keys.shape[0]) != 1
+                or int(kv.keys.shape[2]) != raw_capacity
+                or kv.keys.dtype != kv.values.dtype
+                or kv.keys.dtype not in (mx.bfloat16, mx.float16)
             ):
                 raise RuntimeError(
-                    "QSA fused K/V gather requires BF16 "
-                    "[1,2,capacity,256] cache ownership"
+                    "QSA fused K/V gather requires [1,heads,capacity,head_dim] "
+                    "key and value banks of one 16-bit float type"
                 )
             if rows_gather:
                 from .kernels.qwen4_qsa_m4_fused_kv_gather import (
@@ -1182,7 +1187,7 @@ class TensorOffsetQSACache:
                 )
 
                 rows_gather_kv_m4 = bind_qwen4_qsa_m4_fused_kv_gather(
-                    capacity=raw_capacity
+                    capacity=raw_capacity, keys=kv.keys, values=kv.values
                 )
 
         bank = cls(
@@ -1390,7 +1395,7 @@ class TensorOffsetQSACache:
             )
 
             self.rows_gather_kv_m4 = bind_qwen4_qsa_m4_fused_kv_gather(
-                capacity=raw_capacity
+                capacity=raw_capacity, keys=self.kv.keys, values=self.kv.values
             )
         return True
 
@@ -1410,7 +1415,7 @@ class TensorOffsetQSACache:
             )
 
             self.rows_gather_kv_m4 = bind_qwen4_qsa_m4_fused_kv_gather(
-                capacity=self.capacity
+                capacity=self.capacity, keys=self.kv.keys, values=self.kv.values
             )
         return True
 

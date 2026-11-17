@@ -27,8 +27,7 @@ def test_flash_next_is_inside_every_fence():
 
 def test_an_fp16_sibling_is_told_which_bfloat16_kernels_it_does_not_get():
     """M1 and M2 run FP16 siblings. The kernels built for bfloat16 decline them call by call, so the plan says
-    so at startup; and the selected-row gather, whose bank promotion raises on another float type, is outside
-    its fence, so the server never stamps it on such a pack."""
+    so at startup. The selected-row gather copies 16-bit values of either type, so it serves them."""
 
     config = candidate_shapes.FLASH_NEXT.config()
     config["text_config"]["dtype"] = "float16"  # what forge_fp16 writes into a sibling's config
@@ -36,10 +35,9 @@ def test_an_fp16_sibling_is_told_which_bfloat16_kernels_it_does_not_get():
 
     assert plan.geometry.float_type == "float16" and plan.geometry.describe().endswith(", in float16")
     assert {verdict.fence.name: verdict.why_not for verdict in plan.declined} == {
-        "selected_row_gather": "float type is float16, built for bfloat16",
         "bfloat16_kernels": "float type is float16, built for bfloat16",
     }
-    assert plan.serves(fences.FIXED_VERIFY)  # the compiled step and the engine take either type
+    assert plan.serves(fences.FIXED_VERIFY) and plan.serves(fences.SELECTED_ROW_GATHER)
     assert any(line.startswith("[mtplx] bfloat16_kernels off for this pack: float type is float16") for line in plan.lines())
     # A published pack names bfloat16 (or nothing): inside every fence, as before.
     assert fences.plan(candidate_shapes.FLASH_NEXT.config()).declined == ()
@@ -107,15 +105,26 @@ def test_a_trunk_of_ordinary_attention_is_outside_the_fixed_verify_step():
     assert served == ["flash-next", "dense-ngram", "dense-narrow-ngram", "midsize-experts", "dense-no-ngram", "two-layer-head"]
 
 
-def test_the_one_launch_row_gather_is_fenced_to_the_bank_it_is_built_for():
+def test_the_one_launch_row_gather_serves_every_bank_a_four_wide_copy_can_read():
     """Found by the first run at release sizes: a dense 27B with four key and
     value heads was stamped the switch and its first request ended at the
-    attention bank's own check."""
+    attention bank's own check, which knew two heads of 256. The gather now
+    reads its sizes from the bank and checks itself there, so the fence
+    keeps only the lane's ratio and what a four-wide copy of 16-bit values
+    can read."""
 
     assert fences.survey(FLASH_NEXT).serves(fences.SELECTED_ROW_GATHER)
-    dense = fences.plan(candidate_shapes.DENSE_NGRAM.config())
-    assert dense.serves(fences.FIXED_VERIFY) and not dense.serves(fences.SELECTED_ROW_GATHER)
-    assert dense.verdict(fences.SELECTED_ROW_GATHER).why_not == "kv heads is 4, built for 2"
+    for shape in (candidate_shapes.DENSE_NGRAM, candidate_shapes.DENSE_NARROW_NGRAM, candidate_shapes.MIDSIZE_EXPERTS):
+        plan = fences.plan(shape.config())
+        assert plan.serves(fences.FIXED_VERIFY) and plan.serves(fences.SELECTED_ROW_GATHER), shape.name
+    assert fences.SELECTED_ROW_GATHER.why_not(dataclasses.replace(FLASH_NEXT, head_dim=130)) == (
+        "head dim is 130: the gather copies four values a thread"
+    )
+    odd_ratio = dataclasses.replace(FLASH_NEXT, selected_rows=dataclasses.replace(FLASH_NEXT.selected_rows, ratio=8))
+    assert fences.SELECTED_ROW_GATHER.why_not(odd_ratio) == "selected ratio is 8, built for 4 (the rows-gather lane's)"
+    assert fences.SELECTED_ROW_GATHER.why_not(dataclasses.replace(FLASH_NEXT, float_type="float32")) == (
+        "float type is float32: the gather copies 16-bit values"
+    )
     # A trunk without an indexer selects no rows: nothing to gather, nothing to say.
     assert fences.plan(candidate_shapes.DENSE_ORDINARY_ATTENTION.config()).verdict(fences.SELECTED_ROW_GATHER).absent
 
