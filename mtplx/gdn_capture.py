@@ -1682,6 +1682,13 @@ def _fused_quantized_many(
 def _gdn_input_projections(
     gdn: Any, inputs: mx.array
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    binding = getattr(gdn, "_mtplx_recurrent_inputs", None)
+    if binding is not None:
+        from .kernels.recurrent_projections import project
+
+        joined = project(binding, inputs)
+        if joined is not None:
+            return joined
     fuse_mode = os.environ.get("MTPLX_FUSE_GDN_PROJECTIONS", "").lower()
     if fuse_mode in {"all", "4to1", "one"}:
         fused = _fused_quantized_many(

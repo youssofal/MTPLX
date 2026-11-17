@@ -1036,7 +1036,11 @@ def load(
         # A trunk's recurrent layers run their verify rows between the
         # projections in one or two launches where this GPU proves it bit for
         # bit (launch cut recurrent_rows); every other model is left alone.
-        from .kernels import recurrent_rows
+        from .kernels import recurrent_projections, recurrent_rows
+
+        projection_report = recurrent_projections.install(model)
+        if projection_report:
+            logger.info("[recurrent-projections] %s", projection_report)
 
         recurrent_rows_report = recurrent_rows.install(model)
         if recurrent_rows_report["declined"].get("all") != "switch off" and (

@@ -106,6 +106,11 @@ class Geometry:
         )
 
 
+def dense_product(module: Any, name: str) -> Product:
+    """Describe an affine quantized matrix with one set of output rows."""
+    return _product(module, name, experts=None)
+
+
 def _product(module: Any, what: str, *, experts: int | None) -> Product:
     """The pack of a quantized linear layer (``experts`` of them for a routed one)."""
 
