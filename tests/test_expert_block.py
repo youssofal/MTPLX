@@ -220,6 +220,33 @@ def test_install_binds_layers_and_the_hook_serves_them():
     assert products.same(_stock_end(blocks[0], h, x, False), _layer_end(layer, h, x, False))
     assert launch_cuts.report()[expert_block.CUT]["engaged"] == 16
     assert launch_cuts.report()[expert_block.CUT]["declined"] == {}
+    # A prompt's last rows (the prefill phase) are not a decode forward: the stock block, nothing counted.
+    h, x = expert_block._operands(g, 3, 6)
+    pairs = list(zip(model.language_model.model.layers, blocks))
+    for layer, block in pairs:
+        assert products.same(_stock_end(block, h, x, False), _layer_end(layer, h, x, False, phase="prefill"))
+    assert launch_cuts.report()[expert_block.CUT]["declined"] == {}
+    # Any other phase: the stock block, counted once a forward and not once a layer.
+    for layer, block in pairs:
+        assert products.same(_stock_end(block, h, x, False), _layer_end(layer, h, x, False, phase="postcommit"))
+    counted = launch_cuts.report()[expert_block.CUT]
+    assert counted["declined"] == {"3 rows: a forward outside the decode phases (postcommit)": 1}
+    assert counted["engaged"] == 16
+    assert report["proof_seconds"] > 0
+
+
+def test_a_block_another_lane_reclassed_after_the_proof_is_left_to_it():
+    block = make_block(**SHAPES["speed"], seed=5)
+    model = make_model([block])
+    assert expert_block.install(model)["layers"] == 1
+    block.__class__ = type("Owned", (type(block),), {})
+    g = geometry.of_block(block)
+    h, x = expert_block._operands(g, 2, 12)
+    layer = model.language_model.model.layers[0]
+    assert products.same(_stock_end(block, h, x, False), _layer_end(layer, h, x, False))
+    counted = launch_cuts.report()[expert_block.CUT]
+    assert counted["engaged"] == 0
+    assert counted["declined"] == {"2 rows: the block's class changed after the proof (Owned)": 1}
 
 
 def test_other_callers_reach_the_lane_through_the_block():

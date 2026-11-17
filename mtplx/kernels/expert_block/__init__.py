@@ -37,10 +37,16 @@ block.  Both are counted under the cut's name in ``/health``.  A forward that
 is neither a marked compiled step nor an eager decode forward (a prefill
 chunk's tail, anything traced elsewhere) keeps the stock block: which lowering
 of the shared gate the library takes there is not known to the lane.
+
+One exception, for a forward that is already lost: a row whose router logits
+hold a NaN.  The library's sort puts NaNs last; the tail's count does not
+reproduce that, so the experts it names can differ.  Every score of such a row
+is NaN either way, and so is the row the block writes.
 """
 
 from __future__ import annotations
 
+import time
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -212,12 +218,22 @@ def _context() -> Optional[str]:
 
 
 class _Binding:
-    """A layer's expert block bound to the lane."""
+    """A layer's expert block bound to the lane.
 
-    __slots__ = ("block", "geometry", "widths", "layer")
+    ``counts`` is True on one bound layer of a model: a reason that holds for
+    a whole forward (its phase, its operands' type) is counted there, once a
+    forward, and not once a layer.
+    """
 
-    def __init__(self, block: Any, g: Geometry, layer: int):
+    __slots__ = ("block", "geometry", "widths", "layer", "served", "counts")
+
+    def __init__(self, block: Any, g: Geometry, layer: int, served: type, counts: bool):
         self.block, self.geometry, self.widths, self.layer = block, g, widths(g), layer
+        self.served, self.counts = served, counts
+
+    def _declined(self, why: str) -> None:
+        if self.counts:
+            launch_cuts.declined(CUT, why)
 
     def __call__(self, h: Optional[mx.array], x: mx.array) -> Optional[mx.array]:
         """``h + block(x)`` (``block(x)`` when ``h`` is None) on the lane, or None: the stock block serves."""
@@ -228,14 +244,20 @@ class _Binding:
         if not launch_cuts.requested(CUT):
             return None
         rows = int(x.shape[1])
+        if type(self.block) is not self.served:
+            # Another lane gave the block a class of its own after the proof: that lane serves it.
+            self._declined(f"{rows} rows: the block's class changed after the proof ({type(self.block).__name__})")
+            return None
         if x.dtype != g.dtype or (h is not None and (h.dtype != g.dtype or tuple(h.shape) != tuple(x.shape))):
-            launch_cuts.declined(CUT, f"{rows} rows: operands are not the packs' element type and shape")
+            self._declined(f"{rows} rows: operands are not the packs' element type and shape")
             return None
         context = _context()
         if context is None:
             from mtplx.attention_context import current_attention_phase
 
-            launch_cuts.declined(CUT, f"{rows} rows: a forward outside the decode phases ({current_attention_phase()})")
+            phase = current_attention_phase()
+            if phase != "prefill":  # a prompt's last rows are not a decode forward: nothing to count
+                self._declined(f"{rows} rows: a forward outside the decode phases ({phase})")
             return None
         plan = _PLANS.get((g, rows, context))
         if plan is None:
@@ -315,7 +337,16 @@ def install(model: Any) -> dict[str, Any]:
     counted for it.
     """
 
-    report: dict[str, Any] = {"cut": CUT, "layers": 0, "geometries": [], "served": {}, "library": {}, "declined": {}}
+    started = time.perf_counter()
+    report: dict[str, Any] = {
+        "cut": CUT,
+        "layers": 0,
+        "geometries": [],
+        "served": {},
+        "library": {},
+        "declined": {},
+        "proof_seconds": 0.0,
+    }
     by_geometry: dict[Geometry, list[tuple[int, Any]]] = {}
     unfit: dict[str, int] = {}
     for index, layer in enumerate(_trunk_layers(model)):
@@ -380,15 +411,18 @@ def install(model: Any) -> dict[str, Any]:
             launch_cuts.declined(CUT, f"install: the routed kernel keeps its plain form: {why}")
         if served:
             for index, layer in layers:
-                bound = _Binding(layer.mlp, g, index)
+                served_class = _served(type(layer.mlp))
+                bound = _Binding(layer.mlp, g, index, served_class, counts=report["layers"] == 0 and index == layers[0][0])
                 setattr(layer, _ATTR, bound)
-                layer.mlp.__class__ = _served(type(layer.mlp))
+                layer.mlp.__class__ = served_class
                 setattr(layer.mlp, _ATTR, bound)
             report["layers"] += len(layers)
             report["geometries"].append(g.describe())
+    report["proof_seconds"] = round(time.perf_counter() - started, 3)
     _REPORT.update(report)
     print(
-        f"[mtplx] expert block: {report['layers']} layer(s) bound ({'; '.join(report['geometries']) or 'none'}); "
+        f"[mtplx] expert block: {report['layers']} layer(s) bound ({'; '.join(report['geometries']) or 'none'}) "
+        f"after {report['proof_seconds']} s of proofs; "
         f"stages on kernels of ours by width: {report['served']}; "
         f"library launches kept: {report['library'] or 'none'}; stock block kept: {report['declined'] or 'none'}",
         flush=True,
@@ -419,7 +453,8 @@ launch_cuts.register(
     CUT,
     "A",
     "a routed expert block at 1 to 6 rows in four launches built on the library's own quantized products "
-    "(about 16 launches fewer a layer)",
+    "(about 16 launches fewer a layer; a row whose router logits hold a NaN may name other experts, "
+    "and is NaN either way)",
     _probe,
 )
 

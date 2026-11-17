@@ -23,7 +23,10 @@ owns:
   ``residual``  ``h + output``, the end of an ordinary decoder layer;
   ``streams``   ``streams + output * inject``: a trunk that carries several
                 residual streams side by side adds the output to each, scaled
-                by that row's weight for the stream.
+                by that row's weight for the stream.  No model bound by
+                ``install`` asks for it yet: it is the ending of a trunk with
+                hyper-connections (four streams), kept proven by the unit
+                tests until that trunk's layers are bound.
 
 Outputs: the written rows, and the raw down products (read by the proof,
 unused by the block).
