@@ -35,6 +35,11 @@ SHAPES = {
     "ten": dict(hidden=1280, experts=48, top_k=10, inter=640, bits=4, group=32),
     "unnormalised": dict(hidden=512, experts=32, top_k=4, inter=256, shared_inter=128, bits=8, norm_topk=False),
 }
+#: Stages a shape may leave to the library on some GPUs.  The library can run an 8-bit gathered product on a
+#: tiled matrix kernel, which is none of its three one-vector forms (seen on the M5 Max: the routed down product
+#: of the 8-bit shape).  That stage then keeps the library's launches, counted, and the block still has to give
+#: the stock bits.
+LIBRARY_MAY_KEEP = {"unnormalised": {"ending"}}
 
 
 @pytest.fixture(autouse=True)
@@ -72,8 +77,8 @@ def test_every_width_is_four_kernels_and_the_stock_bits(shaped, context):
     name, block, g = shaped
     for rows in expert_block.widths(g):
         plan, notes = expert_block.prove(block, g, rows, context, 500 + rows)
-        assert plan is not None and notes == {}, (name, rows, context, notes)
-        assert plan.kernels == 4 and plan.library_stages() == []
+        assert plan is not None and set(notes) <= LIBRARY_MAY_KEEP.get(name, set()), (name, rows, context, notes)
+        assert sorted(plan.library_stages()) == sorted(notes) and plan.kernels == 4 - len(notes)
         for seed in (1, 2, 3):
             h, x = expert_block._operands(g, rows, seed)
             want = tables.run(context, lambda a, b: a + block(b), h, x)
@@ -88,23 +93,29 @@ def test_widths_stop_where_the_model_library_sorts_its_gathers():
     assert expert_block.widths(wide_k) == (1, 2, 3)
 
 
-def test_a_product_in_the_wrong_library_form_is_caught():
-    """The proof has teeth: the same kernels with one product's form swapped differ from the library."""
+def test_the_search_moves_a_product_whose_rows_differ_to_its_next_form(monkeypatch):
+    """A product reported wrong moves to its next library form; one with no form left ends the search."""
 
-    block = make_block(**SHAPES["speed"], seed=5)
-    g = geometry.of_block(block)
-    x = (mx.random.normal((1, g.hidden), key=mx.random.key(1)) * 2.0).astype(g.dtype)
-    forms, why = front.prove(block, g, 1, tables.EAGER, 11)
-    assert why is None and forms["router"] == products.FAST
-    want = front.library(block, g, x)
-    assert products.same(want[0], front.launch(block, g, forms, x)[0])
-    swapped = dict(forms, router=products.PLAIN)
-    assert not products.same(want[0], front.launch(block, g, swapped, x)[0])
-    rows4 = (mx.random.normal((4, g.hidden), key=mx.random.key(2)) * 2.0).astype(g.dtype)
-    forms4, why = front.prove(block, g, 4, tables.EAGER, 12)
-    assert why is None and forms4["router"] == products.WIDE
-    per_row = dict(forms4, router=products.FAST)
-    assert not products.same(front.library(block, g, rows4)[0], front.launch(block, g, per_row, rows4)[0])
+    monkeypatch.setattr(products, "_SETTLED", {})
+    product = geometry.Product(4096, 192, geometry.Packing(64, 8))
+    tried = []
+
+    def attempt(forms):
+        tried.append(forms["made_up"])
+        return [] if forms["made_up"] == products.PLAIN else ["made_up"]
+
+    forms, why = products.settle({"made_up": (product, 4)}, attempt)
+    assert forms == {"made_up": products.PLAIN} and why is None
+    assert tried == [products.WIDE, products.FAST, products.PLAIN]
+    # What it settled on is tried first the next time.
+    assert products.candidates(product, 4)[0] == products.PLAIN
+    forms, why = products.settle({"made_up": (product, 1)}, lambda forms: ["made_up"])
+    assert forms is None and why == "no library form gives the bits of made_up"
+
+    def broken(forms):
+        raise RuntimeError("does not build")
+
+    assert products.settle({"made_up": (product, 1)}, broken) == (None, "RuntimeError: does not build")
 
 
 def test_ties_in_the_router_go_to_the_higher_index():
