@@ -2704,6 +2704,16 @@ def _compiled_verify_bits_gate_ok(runtime: Any) -> bool:
     # float16 checks: parity2 and speed receipts in the Bonsai night report.
     if bits == 2 and _prism_ternary_fp16_loaded(runtime):
         return True
+    if bits == 6:
+        # The Qwen 3.6 35B-A3B's 6-bit body (its Optimized Balance pack), the
+        # trunk the native verify site serves. The site replays the library's
+        # own quantized kernels, which take 6 bits as they take 4 and 8; the
+        # bank's eager-authoritative parity gate and the site's first-use
+        # check held bit for bit on it (V3 night 2, window packw1). The 6-bit
+        # 9B and every other 6-bit trunk stay eager until measured.
+        from .engine import sites_qwen35
+
+        return sites_qwen35.serves(runtime)
     return bits is None or bits in (4, 8)
 
 
