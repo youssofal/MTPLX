@@ -61,9 +61,17 @@ _ANNOUNCED: set[str] = set()
 #: same text as the tree without them on Flash-Next Optimized Speed at fixed
 #: seeds (a cold 130K prompt, its follow-up turn, six turns of file rewrites
 #: at 16K to 24K with a screenshot), each one seen in the recorded programs.
+#: ``expert_block`` joined on 17 Nov 2026: the same text as the tree without
+#: it on the 35B-A3B Optimized Speed and Optimized Balance packs at a fixed
+#: seed (the founder prompt at depths 1 to 3, a 4K rewrite with copy windows,
+#: an image turn, plain decode), its four launches seen in the recorded
+#: programs of both packs.  It binds blocks of the model library's own class
+#: only, so Flash-Next and the other families with a block class of ours load
+#: as before.
 DEFAULT_ON = frozenset(
     {
         "decode_widths",
+        "expert_block",
         "gdn_commit",
         "gdn_qkv_view",
         "gdn_rows",

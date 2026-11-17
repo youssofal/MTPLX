@@ -350,7 +350,8 @@ def test_switch_off_and_unbound_layers_run_the_stock_block(monkeypatch):
     want = _stock_end(block, h, x, False)
     assert products.same(want, _layer_end(Layer(block), h, x, False))  # never installed
     model = make_model([block])
-    monkeypatch.setenv(launch_cuts.ENV, "a")  # the cut is not in the default set until its real-pack proof
+    assert expert_block.CUT in launch_cuts.DEFAULT_ON
+    monkeypatch.setenv(launch_cuts.ENV, f"a,-{expert_block.CUT}")  # the default set without this cut
     assert expert_block.install(model)["declined"] == {"all": "switch off"}
     assert getattr(model.language_model.model.layers[0], "_mtplx_expert_block", None) is None
     monkeypatch.setenv(launch_cuts.ENV, f"a,+{expert_block.CUT}")
