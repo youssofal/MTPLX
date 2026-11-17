@@ -1060,9 +1060,13 @@ public final class MTPLXBackendStore: ObservableObject {
                 return
             }
             clearLiveMetricsState(target: target)
-            ownServerRanSinceFanRestore = true
+            // A server of this copy's own that sets the fans (an unknown mode
+            // counts as one); Default leaves them to macOS.
+            let adoptedFanMode = verifiedFanMode(from: adoptedHealth)
+            ownServerRanSinceFanRestore = ownServerRanSinceFanRestore
+                || adoptedFanMode.map { MTPLXFanMode.normalized($0) != .default } ?? true
             health = adoptedHealth
-            currentFanMode = verifiedFanMode(from: adoptedHealth)
+            currentFanMode = adoptedFanMode
             fanRestoreRequiredOnStop = fanRestoreRequiredOnStop
                 || modeRequiresFanRestore(currentFanMode)
             daemonState = .running
@@ -1371,8 +1375,13 @@ public final class MTPLXBackendStore: ObservableObject {
             } else {
                 pendingAttach = nil
                 attachedToOutsideServer = false
-                // From here this copy's own server may set the fans.
-                ownServerRanSinceFanRestore = true
+                // From here this copy's own server may set the fans: Max pins
+                // them, Smart raises them under load. Default leaves them to
+                // macOS, so Stop and Quit leave them too: resetting them would
+                // override whatever holds them (17 Nov: a run's keeper held
+                // them at max while a QA copy quit).
+                ownServerRanSinceFanRestore = ownServerRanSinceFanRestore
+                    || fanMode(for: configuration) != .default
                 startupHealth = try await supervisor.start(
                     command: command,
                     healthBaseURL: configuredBaseURL,
@@ -2031,7 +2040,8 @@ public final class MTPLXBackendStore: ObservableObject {
             activeLaunchID = nil
         }
         // Only fans this copy's own server may have set are restored; a copy
-        // that ran no server leaves them alone (ownServerRanSinceFanRestore).
+        // that ran no server, or ran it with Default fans, leaves them alone
+        // (ownServerRanSinceFanRestore).
         let shouldRestoreFans = shouldRestoreFanModeOnStop()
         let shouldWarnIfFanRestoreFails = shouldRestoreFans
         let startupPID = heldDaemonStartupPID()
