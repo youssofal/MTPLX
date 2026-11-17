@@ -906,12 +906,20 @@ def _unnamed_family(inspection: Any) -> str | None:
     """The family an inspection's config signs as, when its name says nothing.
 
     A ``model_type`` that mlx-lm has a module for is that module's business,
-    whatever keys its config shares with ours.
+    whatever keys its config shares with ours, with one exception: a
+    hyper-connection trunk. The loader builds every config of that family
+    with our class by its contents (``runtime._model_classes_for_config``
+    asks the signature before any mlx-lm module), so the catalog names the
+    same family; otherwise an mlx-lm upgrade that adds, say, a ``qwen4``
+    module (it added ``qwen4_exp`` on 16 November 2026) would leave our model
+    planned as another family's, off its lanes and its engine, without a word.
     """
 
     signed = getattr(inspection, "family_signature", None)
     if signed is None:
         return None
+    if signed == signature.QWEN4:
+        return signed
     model_type = _text(getattr(inspection, "model_type", None))
     return None if _mlx_lm_module_exists(model_type) else signed
 

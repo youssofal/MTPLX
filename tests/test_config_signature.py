@@ -204,6 +204,53 @@ def test_inspection_serves_every_candidate_under_a_name_it_never_saw(tmp_path, s
     assert result.to_dict()["family_signature"] == result.family_signature
 
 
+def _shipped_module(monkeypatch, name: str) -> None:
+    """mlx-lm as an upgrade could ship it: a module of that name importable."""
+
+    import importlib.machinery
+    import types
+
+    module = types.ModuleType(f"mlx_lm.models.{name}")
+    module.__spec__ = importlib.machinery.ModuleSpec(module.__name__, loader=None)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+
+def _text_only(config: dict) -> dict:
+    """A text-only release of the same trunk: the text config at the top."""
+
+    flat = dict(config["text_config"])
+    flat.update(model_type=config["model_type"], architectures=["Qwen4ForCausalLM"])
+    return flat
+
+
+@pytest.mark.parametrize("layout", ["with_vision", "text_only"])
+def test_a_qwen4_module_in_an_upgraded_mlx_lm_leaves_the_family_ours(tmp_path, monkeypatch, layout):
+    """mlx-lm added ``qwen4_exp`` on 16 November 2026; a ``qwen4`` module may
+    follow. Our loader builds a hyper-connection trunk with our class whatever
+    mlx-lm ships, so the catalog must name our family for it too: before this,
+    a text-only config under such a name was planned as ``generic-mtp`` around
+    our model, off the family's lanes and engine."""
+
+    from mtplx import runtime
+    from mtplx.artifacts import inspect_model
+    from mtplx.backends import registry
+    from mtplx.models import qwen4_exp
+
+    config = candidate_shapes.DENSE_NGRAM.config()
+    assert config["model_type"] == candidate_shapes.UNSEEN_MODEL_TYPE == "qwen4"
+    if layout == "text_only":
+        config = _text_only(config)
+    _shipped_module(monkeypatch, "qwen4")
+    assert registry._mlx_lm_module_exists("qwen4")
+
+    result = inspect_model(_pack_stub(tmp_path, config))
+
+    assert result.family_signature == signature.QWEN4
+    assert result.compatibility["arch_id"] == "qwen4-next"
+    assert result.compatibility["can_run"] is True
+    assert runtime._model_classes_for_config(config) == (qwen4_exp.Model, qwen4_exp.ModelArgs)
+
+
 def test_inspection_refuses_a_candidate_with_a_key_nothing_reads(tmp_path):
     from mtplx.artifacts import inspect_model
 
