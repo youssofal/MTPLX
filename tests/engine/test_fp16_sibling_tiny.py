@@ -5,7 +5,8 @@ the forge's lane with its 4-bit table, the grafted tower, the stamp), and its FP
 (``mtplx/commands/forge_fp16.py``). The sibling is then served by the tree's own server, each process with its
 own HOME and request log, all on one SSD folder, each running the cache proof cell: with the engine off, with it
 on, and with every compiled verify call checked against the eager forward bit for bit
-(``MTPLX_COMPILED_VERIFY=parity``). The same again with M2 routing: MLX choosing the kernels of GPU generation
+(``MTPLX_COMPILED_VERIFY=parity2``, the fixed-width lane's own parity instrument: its admission refuses
+``parity``, whose eager double run it does not have). The same again with M2 routing: MLX choosing the kernels of GPU generation
 14 and every MTPLX lane the paths of the Macs without tensor units (the M1-M4 rehearsal switch). Every round must
 take the compiled verify step with the n-gram rows staged from the sibling's float16 table.
 
@@ -31,7 +32,7 @@ pytestmark = [
 ]
 
 M2_ROUTING = {"MLX_METAL_GPU_ARCH": "applegpu_g14s", "MTPLX_FORCE_GPU_FAMILY_FALLBACK": "1"}
-PARITY = {"MTPLX_COMPILED_VERIFY": "parity"}
+PARITY = {"MTPLX_COMPILED_VERIFY": "parity2"}
 #: (boot, engine, environment), in order, on one SSD folder per routing.
 BOOTS = {
     "this-mac": (("01-engine-off", "0", {}), ("02-engine-on", "auto", {}), ("03-parity", "0", PARITY)),
@@ -119,8 +120,8 @@ def test_every_round_takes_the_compiled_step_with_rows_staged_from_the_float16_t
             assert bank.get("fallback_calls", 0) == 0, (routing, boot, bank.get("fallback_reasons"))
             assert (bank.get("fixed_m4") or {}).get("aux_route") == "staged_sidecar", (routing, boot, bank.get("fixed_m4"))
         if "parity" in boot:
-            assert sum(bank.get("parity_checks", 0) for bank in verified) > 0, (routing, boot)
-            assert sum(bank.get("parity_failures", 0) for bank in verified) == 0, (routing, boot)
+            assert sum(bank.get("parity2_calls", 0) for bank in verified) > 0, (routing, boot)
+            assert sum(bank.get("parity2_divergent_calls", 0) for bank in verified) == 0, (routing, boot, [bank.get("parity2_first_divergence") for bank in verified])
             checked += 1
     assert checked == 1
 

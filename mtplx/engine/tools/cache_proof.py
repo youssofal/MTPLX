@@ -88,6 +88,12 @@ OWED = frozenset(
 #: ``mtplx/server/openai.py``); the compiled bank's own eager rounds are read
 #: from its ``fallback_reasons`` and ``uncompiled_rounds``.
 NO_LANE = frozenset({"no_compiled_lane", "copy_round"})
+#: A verify window narrower than the fixed-width step (the bank's ``fixed_m4_short_window``): the bank runs it on
+#: the family's own capture route by design, as an answer's last rounds do when fewer rows remain than the step
+#: verifies (two a request on every tiny shape, 17 Nov). Counted and shown; more than ``END_SHORT_WINDOWS`` in one
+#: request is a fault, since those are then not the answer's end.
+SHORT_WINDOW = "fixed_m4_short_window"
+END_SHORT_WINDOWS = 2
 SHORT_TURN_TOKENS = 100
 SSD_WAIT_S = 90.0
 ROW_WAIT_S = 20.0
@@ -245,7 +251,9 @@ def rounds_of(row: dict) -> dict:
     ``lane``: rounds on the compiled verify lane (every round but those that
     ran no compiled forward, ``off_lane`` by reason); ``engine``: rounds the
     engine replayed; ``owed``: rounds MLX served by design (``OWED``);
-    ``other``: every remaining reason, by name.
+    ``other``: every remaining reason, by name; ``short_windows``: rounds whose
+    window was narrower than the fixed-width step (``SHORT_WINDOW``), which the
+    bank runs on the family's own capture route by design.
     """
 
     native = row.get("native_rounds")
@@ -259,15 +267,17 @@ def rounds_of(row: dict) -> dict:
         for reason, count in (bank.get(source) or {}).items():
             if int(count or 0):
                 off_lane[str(reason)] = off_lane.get(str(reason), 0) + int(count)
+    short_windows = off_lane.pop(SHORT_WINDOW, 0)
     owed = sum(v for k, v in reasons.items() if k in OWED)
-    other = {k: v for k, v in reasons.items() if k not in OWED and k not in off_lane}
+    other = {k: v for k, v in reasons.items() if k not in OWED and k not in off_lane and k != SHORT_WINDOW}
     return {
         "reported": True,
         "rounds": total,
-        "lane": total - sum(off_lane.values()),
+        "lane": total - sum(off_lane.values()) - short_windows,
         "engine": int(native.get("native") or 0),
         "owed": owed,
         "off_lane": off_lane,
+        "short_windows": short_windows,
         "other": other,
         "engine_state": str(native.get("engine") or ""),
     }
@@ -314,6 +324,11 @@ def judge(step: dict, expect: str, *, reuse_at_least: int = 0) -> dict:
     if rounds.get("reported") and rounds["rounds"]:
         if rounds["off_lane"]:
             faults.append(f"rounds off the compiled lane: {rounds['off_lane']}")
+        if rounds.get("short_windows", 0) > END_SHORT_WINDOWS:
+            faults.append(
+                f"{rounds['short_windows']} rounds narrower than the fixed-width step "
+                f"(an answer's end makes at most {END_SHORT_WINDOWS})"
+            )
         if rounds["engine_state"] == "on":
             if rounds["other"]:
                 faults.append(f"rounds the engine did not replay: {rounds['other']}")
@@ -713,7 +728,8 @@ def render_arm(result: dict) -> str:
     for step in result["steps"]:
         cache, rounds = step["cache"], step["rounds"]
         if rounds.get("reported"):
-            cells = (rounds["lane"], rounds["engine"], rounds["owed"], {**rounds["off_lane"], **rounds["other"]} or "")
+            short = {SHORT_WINDOW: rounds["short_windows"]} if rounds.get("short_windows") else {}
+            cells = (rounds["lane"], rounds["engine"], rounds["owed"], {**rounds["off_lane"], **rounds["other"], **short} or "")
         else:
             cells = ("?", "?", "?", "not reported")
         lines.append(f"| {step['label']} | {cache['source']} | {cache['cached_tokens']} / {cache['prompt_tokens']} | "

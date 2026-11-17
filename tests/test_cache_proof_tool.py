@@ -246,3 +246,23 @@ def test_rounds_off_the_lane_and_off_the_engine_are_named():
     # A row from a release without the counters is judged on its cache alone.
     plain = {"row_found": True, "cache": step["cache"], "rounds": cache_proof.rounds_of({"verify_calls": 7})}
     assert cache_proof.judge(plain, "ram", reuse_at_least=40)["ok"]
+
+
+def test_an_answers_last_short_windows_are_shown_and_more_are_a_fault():
+    """The fixed-width step runs a window narrower than itself on the family's
+    capture route by design: an answer's end makes two of them. They are
+    counted and shown, not called off the lane; more than two is a fault."""
+
+    def row(short: int) -> dict:
+        return {
+            "native_rounds": {"rounds": 14, "native": 0, "engine": "off", "mlx_reasons": {}},
+            "compiled_verify": {"fallback_reasons": {}, "uncompiled_rounds": {cache_proof.SHORT_WINDOW: short}},
+        }
+
+    cache = cache_proof.cache_of({"cache_source": "ram", "cached_tokens": 50, "prompt_tokens": 60})
+    end = cache_proof.rounds_of(row(2))
+    assert end["short_windows"] == 2 and end["off_lane"] == {} and end["lane"] == 12
+    assert cache_proof.judge({"row_found": True, "cache": cache, "rounds": end}, "ram", reuse_at_least=40)["ok"]
+    many = cache_proof.rounds_of(row(5))
+    verdict = cache_proof.judge({"row_found": True, "cache": cache, "rounds": many}, "ram", reuse_at_least=40)
+    assert not verdict["ok"] and any("narrower than the fixed-width step" in f for f in verdict["faults"])

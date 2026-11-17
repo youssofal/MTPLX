@@ -158,9 +158,11 @@ def test_the_step_is_the_eager_forward_on_rows_staged_from_the_table_on_disk(sha
     """A real pack's n-gram rows are read from its table on disk, gathered on
     the host and staged into the step (route ``staged_sidecar``). Every
     compiled verify call is checked against the eager forward on the same
-    rows, bit for bit (``MTPLX_COMPILED_VERIFY=parity`` stops at the first
-    difference), and the staged rows give the tokens the in-graph gather of
-    the same table gives: at the trunk's width and narrower than the trunk."""
+    rows, bit for bit (``MTPLX_COMPILED_VERIFY=parity2``, the fixed-width
+    lane's own instrument: every round's compiled output compared with the
+    eager verifier's; the lane's admission refuses ``parity``), and the staged
+    rows give the tokens the in-graph gather of the same table gives: at the
+    trunk's width and narrower than the trunk."""
 
     tokens = {}
     for where in ("device", "host"):
@@ -168,12 +170,12 @@ def test_the_step_is_the_eager_forward_on_rows_staged_from_the_table_on_disk(sha
         try:
             monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
             rt, _site = bind_runtime(pack, monkeypatch, executor="stand_in")
-            result = generate(pack, rt, monkeypatch, sampler=NATIVE, max_tokens=48, compiled="parity")
+            result = generate(pack, rt, monkeypatch, sampler=NATIVE, max_tokens=48, compiled="parity2")
         finally:
             pack[3]()
         bank = bank_report(result)
         assert len(result.tokens) == 48
-        assert bank["parity_checks"] > 0 and bank["parity_failures"] == 0, bank
+        assert bank["parity2_calls"] > 0 and bank["parity2_divergent_calls"] == 0, bank.get("parity2_first_divergence")
         assert bank["fixed_m4"]["aux_route"] == ("staged_sidecar" if where == "host" else "materialized")
         tokens[where] = result.tokens
     assert tokens["host"] == tokens["device"]

@@ -111,8 +111,15 @@ def run(args) -> int:
     return 0
 
 
+#: A turn's answer length. Above 48: the server takes a request of at most 48 tokens with a system prompt
+#: other than the conversation's, and no history, for a title job (``engine_session.is_background_request``)
+#: and keeps no session for it, so at 48 every case's first turn was banked as a title and its follow-up
+#: missed (17 Nov, every tiny shape: ``background_bypass`` then ``prefix_divergence_at_token``).
+ANSWER_TOKENS = 64
+
+
 def run_isolated(*, pack: Path, window: Path, boot: str, engine: str, executor: str = "auto",
-                 env: dict[str, str] | None = None, long: str = "4096", max_tokens: int = 48,
+                 env: dict[str, str] | None = None, long: str = "4096", max_tokens: int = ANSWER_TOKENS,
                  timeout: float = 900.0) -> dict:
     """Run this script in its own process with a user's clean environment
     (a HOME of its own under the boot's folder)."""
@@ -151,7 +158,7 @@ def main() -> int:
     parser.add_argument("--executor", default="auto", choices=("auto", "native", "stand_in"))
     parser.add_argument("--env", action="append")
     parser.add_argument("--long", default="4096")
-    parser.add_argument("--max-tokens", type=int, default=48)
+    parser.add_argument("--max-tokens", type=int, default=ANSWER_TOKENS)
     parser.add_argument("--out", required=True)
     return run(parser.parse_args())
 
