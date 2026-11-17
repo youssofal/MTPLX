@@ -83,6 +83,7 @@ from .fast_sampling import (
     BatchedSparseDistributions,
     apply_penalties_mlx,
     batched_sparse_distributions_from_mlx_logits,
+    device_sample_key,
     sample_token_ids_from_mlx_logits,
     selected_read_report,
     step_read_report,
@@ -15378,6 +15379,7 @@ def generate_mtpk(
                 device_draft_token = sample_token_ids_from_mlx_logits(
                     draft_logits[:, -1, :],
                     draft_sampler,
+                    key=device_sample_key(rng, draft_sampler),
                 )
                 draft_token = None
                 draft_q = None
@@ -15989,9 +15991,15 @@ def generate_mtpk(
                 target_distribution_logits = mx.stack(_guarded_rows, axis=0)[
                     None, ...
                 ]
+            # Every token this lane commits is one of these samples (a kept
+            # draft equals it, a correction and the bonus are it), so they
+            # take their key from the request's seeded generator, as the
+            # other lanes' host draws do: the seed then fixes the answer in
+            # any process (MLX seeds its own generator from the clock).
             sampled_target_ids = sample_token_ids_from_mlx_logits(
                 target_distribution_logits,
                 sampler,
+                key=device_sample_key(rng, sampler),
             )
             if a3b_target_prefix_route is not None and not a3b_k2:
                 _eval(sampled_target_ids, device_draft_token)
