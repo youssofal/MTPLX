@@ -9,44 +9,34 @@ import XCTest
 /// MTPLX's style, inside its frame, and the menu copies are templates (so
 /// macOS gives them the menu's own text colour, never a colour of theirs).
 final class ClientMarkTests: XCTestCase {
-    /// The clients the app draws a mark for; the rest keep an SF Symbol.
-    func testEveryThirdPartyClientHasADrawnMark() {
-        let drawn = LaunchTarget.allCases.filter { ClientMarkShape(target: $0) != nil }
-        XCTAssertEqual(Set(drawn), [.claudeCode, .codex, .openCode, .hermes, .deepseekHarness])
-        for target in LaunchTarget.allCases where ClientMarkShape(target: target) == nil {
-            XCTAssertNotNil(
-                NSImage(systemSymbolName: target.systemImage, accessibilityDescription: nil),
-                "\(target) has neither a drawn mark nor an SF Symbol"
-            )
+    @MainActor
+    func testClientMarksUseTheBundledArtworkAtEveryMenuSize() throws {
+        let artwork: [LaunchTarget: String] = [
+            .claudeCode: "ClaudeMark", .codex: "ChatGPTMark",
+            .openCode: "OpenCodeMark", .hermes: "HermesLogo",
+        ]
+        for (target, name) in artwork {
+            let url = try XCTUnwrap(ClientMarkImages.artworkURL(for: target))
+            XCTAssertEqual(url.deletingPathExtension().lastPathComponent, name)
+            XCTAssertNotNil(NSImage(contentsOf: url))
         }
-    }
-
-    /// Each mark fills its frame without spilling out of it once stroked,
-    /// at the sizes the rows use.
-    func testMarksStayInsideTheirFrame() {
         for target in LaunchTarget.allCases {
-            guard let shape = ClientMarkShape(target: target) else { continue }
             for size: CGFloat in [14, 16, 18, 22] {
-                let frame = CGRect(x: 0, y: 0, width: size, height: size)
-                let bounds = shape.path(in: frame).boundingRect
-                let half = ClientMarkShape.lineWidth(for: size) / 2
-                XCTAssertFalse(bounds.isEmpty, "\(target) draws nothing")
-                XCTAssertGreaterThanOrEqual(bounds.minX - half, -0.01, "\(target) at \(size)")
-                XCTAssertGreaterThanOrEqual(bounds.minY - half, -0.01, "\(target) at \(size)")
-                XCTAssertLessThanOrEqual(bounds.maxX + half, size + 0.01, "\(target) at \(size)")
-                XCTAssertLessThanOrEqual(bounds.maxY + half, size + 0.01, "\(target) at \(size)")
-                // Big enough to read beside an SF Symbol of the same size.
-                XCTAssertGreaterThan(max(bounds.width, bounds.height), size * 0.6, "\(target) at \(size)")
+                let image = ClientMarkImages.templateImage(for: target, size: size)
+                XCTAssertTrue(image.isTemplate)
+                if artwork[target] != nil || target == .deepseekHarness {
+                    XCTAssertEqual(image.size, NSSize(width: size, height: size))
+                } else {
+                    XCTAssertNotNil(NSImage(systemSymbolName: target.systemImage, accessibilityDescription: nil))
+                }
             }
         }
     }
 
-    /// Menus draw images only: the copies there are templates, tinted by
-    /// macOS like the menu's text, for every target.
     @MainActor
     func testMenuImagesAreTemplates() {
         for target in LaunchTarget.allCases {
-            let image = ClientMarkShape.templateImage(for: target)
+            let image = ClientMarkImages.templateImage(for: target)
             XCTAssertTrue(image.isTemplate, "\(target)")
             XCTAssertGreaterThan(image.size.width, 0, "\(target)")
         }

@@ -466,10 +466,7 @@ private struct DownNotch: Shape {
 
 // MARK: - TargetIcon
 //
-// The launch-target glyph: each client's mark redrawn as a one-colour
-// outline in MTPLX's style (ClientMark), MTPLX's own targets as their SF
-// Symbol, all in the tint of the row's text. The last-used row is lifted
-// to the headline tone; its LAST pill says the rest.
+// ClientMark supplies the monochrome artwork shared with the Settings rows.
 
 private struct TargetIcon: View {
     let target: LaunchTarget

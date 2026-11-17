@@ -96,7 +96,7 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
 
     /// SF Symbol identifier, shown where the target has no drawn mark (the
     /// app draws Claude Code, Codex, OpenCode and Hermes as one-colour
-    /// outline marks in its own style, `ClientMark`). Picked so every
+    /// monochrome artwork, `ClientMark`). Picked so every
     /// glyph reads at the same visual weight as a single-stroke
     /// monochrome shape:
     ///   - chat → single message bubble (`text.bubble`) — the dual

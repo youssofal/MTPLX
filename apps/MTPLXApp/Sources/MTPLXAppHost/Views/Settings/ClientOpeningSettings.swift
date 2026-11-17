@@ -71,7 +71,7 @@ struct ClientOpeningRows: View {
                     Text(option.title)
                 } icon: {
                     if let mark = option.mark {
-                        Image(nsImage: ClientMarkShape.templateImage(for: mark))
+                        Image(nsImage: ClientMarkImages.templateImage(for: mark))
                     } else {
                         Image(systemName: option.symbol)
                     }
