@@ -82,6 +82,7 @@ DEFAULT_ON = frozenset(
         "moe_draft_row",
         "moe_one_row",
         "moe_shared",
+        "recurrent_projections",
         "qsa_block_topk",
         "qsa_epilogue",
         "qsa_epilogue_row",

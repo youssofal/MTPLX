@@ -1038,7 +1038,7 @@ def load(
         # bit (launch cut recurrent_rows); every other model is left alone.
         from .kernels import recurrent_projections, recurrent_rows
 
-        projection_report = recurrent_projections.install(model)
+        projection_report = recurrent_projections.install(model, runtime_metadata)
         if projection_report:
             logger.info("[recurrent-projections] %s", projection_report)
 

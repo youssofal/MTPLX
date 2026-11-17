@@ -4,19 +4,30 @@ Each threadgroup reads one original weight pack and writes directly into one
 contiguous result. The model keeps its original weights for every other call.
 """
 
+from dataclasses import dataclass
 from functools import lru_cache
 from itertools import accumulate
-import os
 
 import mlx.core as mx
 
 from . import launch_cuts
 from .expert_block import products, tables
+from . import library_source
 from .expert_block.geometry import Product, Unfit, dense_product, pack
 
 
 NAMES = ("qkv", "z", "b", "a")
 WIDTHS = range(1, 8)
+CUT = "recurrent_projections"
+
+
+@dataclass(frozen=True)
+class Binding:
+    matrices: tuple
+    shapes: tuple[Product, ...]
+    dtype: mx.Dtype
+    plans: dict
+    counts: bool
 
 
 def modules(layer):
@@ -80,14 +91,18 @@ def _prove(layers, shapes, rows, context):
     return (tuple(chosen[name] for name in NAMES) if chosen else None), reason
 
 
-def install(model):
-    if os.environ.get("MTPLX_RECURRENT_PROJECTIONS") != "1":
+def install(model, runtime_metadata):
+    model_id = (runtime_metadata or {}).get("public_model_id")
+    if model_id != "mtplx-qwen36-35b-a3b-optimized-speed" or not launch_cuts.serves(CUT):
+        return {}
+    device_info = getattr(mx, "device_info", None)
+    if device_info is None or device_info().get("device_name") != "Apple M5 Max":
         return {}
     text = getattr(model, "language_model", model)
     trunk = getattr(text, "model", text)
     recurrent = [layer.linear_attn for layer in getattr(trunk, "layers", ()) if getattr(layer, "is_linear", False)]
     if len(recurrent) != 30:
-        return {}
+        return {"declined": "the model has a different recurrent layer count"}
     by_shape = {}
     for layer in recurrent:
         matrices = modules(layer)
@@ -117,18 +132,29 @@ def install(model):
                     plans[rows, context] = first
                     report["served"].append(label)
         if plans:
-            for layer in layers:
-                layer._mtplx_recurrent_inputs = (modules(layer), shapes, dtype, plans)
+            for index, layer in enumerate(layers):
+                layer._mtplx_recurrent_inputs = Binding(modules(layer), shapes, dtype, plans, counts=index == 0)
             report["layers"] += len(layers)
     return report
 
 
 def project(binding, x):
-    matrices, shapes, dtype, plans = binding
-    if len(x.shape) != 3 or x.shape[0] != 1 or x.dtype != dtype:
+    if len(x.shape) != 3 or x.shape[0] != 1 or x.dtype != binding.dtype:
+        if binding.counts:
+            launch_cuts.declined(CUT, "input shape or dtype")
         return None
     context = launch_cuts.call_context()
     if context is None:
         return None
-    forms = plans.get((int(x.shape[1]), "compiled" if context == launch_cuts.COMPILED else "eager"))
-    return _launch(matrices, shapes, forms, x) if forms else None
+    forms = binding.plans.get((int(x.shape[1]), "compiled" if context == launch_cuts.COMPILED else "eager"))
+    if forms is None:
+        if binding.counts:
+            launch_cuts.declined(CUT, f"unserved verify width {x.shape[1]}")
+        return None
+    if binding.counts:
+        launch_cuts.engaged(CUT)
+    return _launch(binding.matrices, binding.shapes, forms, x)
+
+
+launch_cuts.register(CUT, "A", "four recurrent input projections in one verify launch",
+                     lambda: library_source.products()[1])
