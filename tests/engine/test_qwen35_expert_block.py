@@ -108,6 +108,14 @@ def _engaged() -> int:
     return launch_cuts.report()[expert_block.CUT]["engaged"]
 
 
+def _refused() -> dict:
+    """Declines of a decode forward.  A short forward outside the decode phases (a prompt's last rows) keeps
+    the stock block by rule and is counted under its own reason: not a refusal of the lane."""
+
+    counted = launch_cuts.report()[expert_block.CUT]["declined"]
+    return {why: count for why, count in counted.items() if "outside the decode phases" not in why}
+
+
 @pytest.mark.parametrize("sampler", [FAMILY, GREEDY], ids=["family_sampler", "greedy"])
 def test_the_compiled_bank_gives_the_stock_tokens_and_rounds(pair, monkeypatch, sampler):
     stock, bound = pair
@@ -121,7 +129,7 @@ def test_the_compiled_bank_gives_the_stock_tokens_and_rounds(pair, monkeypatch, 
     # The traced verify steps were built with the four launches (a step is traced once a width).
     assert _engaged() > 0
     assert any(label.endswith("compiled") for label in expert_block.engagement()["engaged"])
-    assert launch_cuts.report()[expert_block.CUT]["declined"] == {}
+    assert _refused() == {}
 
 
 @pytest.mark.parametrize("executor", EXECUTORS)
@@ -147,7 +155,7 @@ def test_prompt_lookup_windows_take_the_wider_widths(pair, monkeypatch):
     off, off_rounds = _reference(stock, monkeypatch, tap, seed=SEED + 1)
     on, on_rounds = _reference(bound, monkeypatch, tap, seed=SEED + 1)
     assert on.tokens == off.tokens and on_rounds == off_rounds
-    assert launch_cuts.report()[expert_block.CUT]["declined"] == {}
+    assert _refused() == {}
 
 
 def test_the_eager_verify_forward_gives_the_stock_tokens(pair, monkeypatch):
