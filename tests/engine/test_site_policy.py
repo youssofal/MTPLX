@@ -72,9 +72,10 @@ def _switch(monkeypatch):
 
 
 # A key's life with these settings, call by call: the MLX path alone; recorded;
-# recorded again (the two agree); sealed (MLX serves); checked; then native.
-WALK = ["fallback", "record", "record", "fallback", "verify"]
-WALK_REASONS = {"warming": 1, "recording": 2, "sealing": 1, "verifying": 1}
+# recorded again (the two agree, and the program is sealed at the end of that
+# call); checked; then native.
+WALK = ["fallback", "record", "record", "verify"]
+WALK_REASONS = {"warming": 1, "recording": 2, "verifying": 1}
 
 
 def _site(engine, **kwargs):
@@ -89,18 +90,20 @@ def test_a_key_is_warmed_recorded_checked_and_then_replayed():
     driver = _Driver(_site(engine))
     for step in range(10):
         driver.call("k", _inputs(step))
-    assert driver.kinds == WALK + ["native"] * 5
-    # The MLX function ran for the first five calls only.
-    assert driver.mlx_calls == 5
+    assert driver.kinds == WALK + ["native"] * 6
+    # The MLX function ran for the first four calls only.
+    assert driver.mlx_calls == 4
     # Two recordings that agree; the check records nothing.
     assert engine.recordings == 2 and engine.builds == 2
-    # The check replayed once, then five native rounds.
-    assert engine.runs == 6
+    # The check replayed once, then six native rounds.
+    assert engine.runs == 7
     report = driver.site.report()
-    assert report["calls"] == 10 and report["native"] == 5
+    assert report["calls"] == 10 and report["native"] == 6
     assert report["fallback"] == WALK_REASONS
     assert report["programs_built"] == 1 and report["programs_live"] == 1
-    assert report["native_share"] == 0.5
+    assert report["native_share"] == 0.6
+    # The seal is no call of its own: it is timed on the call that settled the program.
+    assert report["seal_s"] > 0 and "sealing" not in report["fallback"]
     assert report["launches_per_run"] == 3 and report["command_buffers_per_run"] == 1
     assert report["gpu_ms_per_run"] == 0.005
 
@@ -120,11 +123,9 @@ def test_a_new_geometry_records_its_own_program_and_the_old_one_keeps_serving():
     for step in range(6):
         driver.call("b", _inputs(step, width=6))
     driver.call("a", _inputs(9))
-    assert driver.kinds == (WALK + ["native"]) * 2 + ["native"]
+    assert driver.kinds == (WALK + ["native"] * 2) * 2 + ["native"]
     report = driver.site.report()
-    assert report["fallback"] == {
-        "warming": 1, "key_new": 1, "recording": 4, "sealing": 2, "verifying": 2,
-    }
+    assert report["fallback"] == {"warming": 1, "key_new": 1, "recording": 4, "verifying": 2}
     assert report["programs_live"] == 2 and report["keys"] == 2
 
 
@@ -134,12 +135,12 @@ def test_a_replay_that_differs_in_one_bit_is_refused_and_mlx_keeps_serving():
     driver = _Driver(_site(engine))
     for step in range(8):
         driver.call("k", _inputs(step))
-    assert driver.kinds == WALK + ["fallback", "fallback", "fallback"]
+    assert driver.kinds == WALK + ["fallback"] * 4
     assert driver.mlx_calls == 8
     report = driver.site.report()
     assert report["native"] == 0
     assert report["programs_refused"] == {"bit_mismatch": 1}
-    assert report["fallback"]["refused:bit_mismatch"] == 3
+    assert report["fallback"]["refused:bit_mismatch"] == 4
     refusal = json.loads(report["last_refusal"]["detail"])
     assert refusal["output"] == 0 and refusal["elements_differing"] == 1
     assert any("REFUSED (bit_mismatch)" in line for line in driver.site.lines)
@@ -165,9 +166,9 @@ def test_a_first_recording_with_extra_launches_is_replaced_by_the_shorter_one():
     for step in range(8):
         driver.call("k", _inputs(step))
     # first call; recorded (5 launches); recorded again: shorter, it replaces
-    # the first; a third recording agrees with it; sealed, checked, native.
-    assert driver.kinds == ["fallback", "record", "record", "record", "fallback", "verify", "native", "native"]
-    assert engine.runs == 3  # one check, whatever the recordings did
+    # the first; a third recording agrees with it and is sealed; checked, native.
+    assert driver.kinds == ["fallback", "record", "record", "record", "verify", "native", "native", "native"]
+    assert engine.runs == 4  # one check, whatever the recordings did, and three native rounds
     report = driver.site.report()
     assert report["programs_built"] == 1 and report["programs_rerecorded"] == 1
     assert report["programs_live"] == 1 and report["programs_refused"] == {}
@@ -180,7 +181,7 @@ def test_a_longer_second_recording_keeps_the_first_and_records_again():
     driver = _Driver(_site(engine))
     for step in range(8):
         driver.call("k", _inputs(step))
-    assert driver.kinds == ["fallback", "record", "record", "record", "fallback", "verify", "native", "native"]
+    assert driver.kinds == ["fallback", "record", "record", "record", "verify", "native", "native", "native"]
     report = driver.site.report()
     assert report["rechecks"] == 1 and report.get("programs_rerecorded") is None
     assert report["programs_live"] == 1
@@ -337,7 +338,7 @@ def test_the_watched_wait_is_used_when_the_executor_has_one():
     engine.run_patient = run_patient
     site = _site(engine)
     driver = _Driver(site)
-    for step in range(6):
+    for step in range(5):
         driver.call("k", _inputs(step))
     assert driver.kinds[-1] == "native" and asked == [(2000, 30_000, None)]
     stop = lambda: False  # noqa: E731 - the request's cancel flag
@@ -379,12 +380,12 @@ def test_shadow_mode_runs_both_every_round_and_reports_a_mismatch(monkeypatch):
         if step == 7:
             engine.wrong_on_run = engine.runs + 1
         driver.call("k", _inputs(step))
-    assert driver.kinds == WALK + ["shadow"] * 4
+    assert driver.kinds == WALK + ["shadow"] * 5
     assert driver.mlx_calls == 9  # MLX serves every round
     report = driver.site.report()
     assert report["native"] == 0
-    assert report["shadow_checks"] == 4 and report["shadow_mismatches"] == 1
-    assert report["fallback"]["shadow"] == 4
+    assert report["shadow_checks"] == 5 and report["shadow_mismatches"] == 1
+    assert report["fallback"]["shadow"] == 5
     assert report["last_refusal"]["code"] == "shadow_mismatch"
     assert any("SHADOW MISMATCH" in line for line in driver.site.lines)
 
@@ -392,7 +393,7 @@ def test_shadow_mode_runs_both_every_round_and_reports_a_mismatch(monkeypatch):
 def test_the_check_replays_on_private_copies_of_inputs_the_program_writes_into():
     engine = FakeEngine(_fn, clobbered=(1,))
     driver = _Driver(_site(engine))
-    for step in range(5):
+    for step in range(4):
         inputs = _inputs(step)
         driver.call("k", inputs)
     assert driver.kinds[-1] == "verify"
@@ -417,7 +418,7 @@ def test_a_check_that_does_not_fit_in_memory_waits(monkeypatch):
         asked.append(nbytes)
         return False
 
-    for step in range(4):
+    for step in range(3):
         driver.call("k", _inputs(step))
     driver.call("k", _inputs(4), admit=refuse)
     driver.call("k", _inputs(5), admit=refuse)
@@ -476,7 +477,7 @@ def test_profile_with_replay_on_is_written_at_the_check(monkeypatch, tmp_path):
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_PROFILE", "1")
     engine = FakeEngine(_fn, clobbered=(1,))
     driver = _Driver(_site(engine))
-    for step in range(7):
+    for step in range(6):
         driver.call("k", _inputs(step))
     assert driver.kinds == WALK + ["native", "native"]
     assert engine.profiles == 1 and len(list(tmp_path.glob("*.profile.json"))) == 1
@@ -517,10 +518,13 @@ def test_only_the_most_recent_programs_are_kept(monkeypatch):
     report = driver.site.report()
     assert report["programs_evicted"] == 1 and report["programs_held"] == 1
     assert report["programs_live"] == 1
-    # The evicted key starts over; nothing wrong is ever served.
+    # The evicted key starts over; nothing wrong is ever served. Its first
+    # recording launches what its program launched while it was live, so it
+    # is the steady program at once: one recording, the check, native.
     for step in range(6):
         driver.call("a", _inputs(step))
-    assert driver.kinds[-6:] == WALK + ["native"]
+    assert driver.kinds[-6:] == ["fallback", "record", "verify"] + ["native"] * 3
+    assert driver.site.report()["steady_by_kin"] == 1
 
 
 def test_mixed_mode_serves_live_rounds_from_either_path(monkeypatch):
@@ -529,7 +533,7 @@ def test_mixed_mode_serves_live_rounds_from_either_path(monkeypatch):
     driver = _Driver(_site(engine))
     for step in range(40):
         driver.call("k", _inputs(step))
-    live = driver.kinds[5:]
+    live = driver.kinds[len(WALK):]
     assert 5 < live.count("native") < 30 and 5 < live.count("fallback") < 30
     assert driver.site.report()["fallback"]["mixed"] == live.count("fallback")
 
@@ -607,41 +611,42 @@ def test_the_same_shapes_at_another_layout_are_another_program():
     driver = _Driver(_site(engine))
     for step in range(6):
         driver.call("k", _inputs(step))
-    assert driver.kinds == WALK + ["native"]
+    assert driver.kinds == WALK + ["native"] * 2
     layouts["form"] = "view"
     for step in range(6, 12):
         driver.call("k", _inputs(step))
-    assert driver.kinds[6:] == WALK + ["native"]
+    # The other layout is its own program, checked bit for bit like the first.
+    # Its first recording launches what the live one launches, so it is the
+    # steady program without a second recording.
+    assert driver.kinds[6:] == ["fallback", "record", "verify"] + ["native"] * 3
     layouts["form"] = "contiguous"
     driver.call("k", _inputs(12))
     assert driver.kinds[-1] == "native"
     report = driver.site.report()
     assert report["programs_built"] == 2 and report["programs_live"] == 2
-    assert report["programs_refused"] == {}
-    assert report["fallback"] == {
-        "warming": 1, "key_new": 1, "recording": 4, "sealing": 2, "verifying": 2,
-    }
+    assert report["programs_refused"] == {} and report["steady_by_kin"] == 1
+    assert report["fallback"] == {"warming": 1, "key_new": 1, "recording": 3, "verifying": 2}
 
 
 def test_a_check_the_executor_cannot_run_now_is_tried_again_then_refused():
     engine = FakeEngine(_fn)
     driver = _Driver(_site(engine))
-    for step in range(4):
+    for step in range(3):
         driver.call("k", _inputs(step))
     engine.can_run_reason = "state_shared"
-    driver.call("k", _inputs(4))
+    driver.call("k", _inputs(3))
     engine.can_run_reason = ""
-    for step in range(5, 7):
+    for step in range(4, 6):
         driver.call("k", _inputs(step))
-    assert driver.kinds == WALK[:4] + ["fallback", "verify", "native"]
+    assert driver.kinds == WALK[:3] + ["fallback", "verify", "native"]
     assert driver.site.report()["fallback"]["check_blocked:state_shared"] == 1
 
     stuck = FakeEngine(_fn)
     driver = _Driver(_site(stuck))
-    for step in range(4):
+    for step in range(3):
         driver.call("k", _inputs(step))
     stuck.can_run_reason = "input_alias"
-    for step in range(4, 8):
+    for step in range(3, 7):
         driver.call("k", _inputs(step))
     report = driver.site.report()
     assert report["programs_refused"] == {"check_illegal": 1}
@@ -664,7 +669,7 @@ def test_two_recordings_at_different_input_layouts_are_not_held_to_one_signature
 
     engine.build = build
     driver = _Driver(_site(engine))
-    for step in range(6):
+    for step in range(5):
         driver.call("k", _inputs(step))
     assert driver.kinds == WALK + ["native"]
     report = driver.site.report()
@@ -674,10 +679,10 @@ def test_two_recordings_at_different_input_layouts_are_not_held_to_one_signature
 def test_the_report_times_native_calls():
     engine = FakeEngine(_fn)
     driver = _Driver(_site(engine))
-    for step in range(5):
+    for step in range(4):
         driver.call("k", _inputs(step))
     base = driver.site.snapshot()
-    for step in range(5, 25):
+    for step in range(4, 24):
         driver.call("k", _inputs(step))
     timing = driver.site.report(since=base)["timing_ms"]
     assert timing["samples"] == 20
@@ -699,22 +704,26 @@ def test_shadow_rounds_report_the_replays_times(monkeypatch):
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "shadow")
     engine = FakeEngine(_fn)
     driver = _Driver(_site(engine))
-    for step in range(10):
+    for step in range(9):
         driver.call("k", _inputs(step))
     report = driver.site.report()
     assert report["native"] == 0 and "timing_ms" not in report
     assert report["check_timing_ms"]["samples"] == report["shadow_checks"] + 1 == 6
 
 
-def test_by_default_a_key_is_recorded_only_once_it_has_shown_it_is_long_lived(monkeypatch):
+def test_by_default_a_key_is_recorded_from_its_third_call(monkeypatch):
+    """The call that traces the graph and compiles its kernels, one settled
+    call, then the recordings: a new step is not left on MLX for dozens of
+    rounds to show that it is long-lived."""
+
     monkeypatch.delenv("MTPLX_NATIVE_ENGINE_WARM_CALLS")
     engine = FakeEngine(_fn)
     driver = _Driver(_site(engine))
     warm = site_module.WARM_CALLS
-    assert warm >= 8
+    assert warm == 2
     for step in range(warm + 5):
         driver.call("k", _inputs(step))
-    assert driver.kinds == ["fallback"] * warm + WALK[1:] + ["native"]
+    assert driver.kinds == ["fallback"] * warm + WALK[1:] + ["native"] * 2
     assert engine.recordings == 2 and driver.site.report()["fallback"]["warming"] == warm
 
 
@@ -724,7 +733,7 @@ def test_more_warm_calls_put_off_the_recording(monkeypatch):
     driver = _Driver(_site(engine))
     for step in range(8):
         driver.call("k", _inputs(step))
-    assert driver.kinds == ["fallback", "fallback"] + WALK + ["native"]
+    assert driver.kinds == ["fallback", "fallback"] + WALK + ["native"] * 2
 
 
 def test_a_requests_first_rounds_are_never_recorded_or_checked():
@@ -741,8 +750,8 @@ def test_a_requests_first_rounds_are_never_recorded_or_checked():
     driver.call("k", _inputs(5))
     assert driver.kinds[-1] == "record" and engine.recordings == 1
     # ...and no later step of its life falls in a request's first rounds either:
-    # not the confirming recording, not the sealing, not the check.
-    for step, kind in ((6, "record"), (8, "fallback"), (10, "verify")):
+    # not the confirming recording (with its seal), not the check.
+    for step, kind in ((6, "record"), (8, "verify")):
         driver.call("k", _inputs(step), quiet=True)
         assert driver.kinds[-1] == "fallback" and engine.runs == 0
         driver.call("k", _inputs(step + 1))
@@ -755,7 +764,7 @@ def test_a_requests_first_rounds_are_never_recorded_or_checked():
     for step in range(13, 16):
         driver.call("k", _inputs(step), quiet=True)
     assert driver.kinds[-3:] == ["native"] * 3 and driver.mlx_calls == mlx_before
-    assert driver.site.report()["fallback"]["request_start"] == 7
+    assert driver.site.report()["fallback"]["request_start"] == 6
 
 
 def test_programs_are_kept_by_the_memory_they_own(monkeypatch):
@@ -803,7 +812,7 @@ class _Lane(_Driver):
     is dispatched, ``begin`` only for a call the site takes. A call it leaves
     is the MLX path's alone ("mlx")."""
 
-    def call(self, key, inputs, admit=None, quiet=False, family=None):
+    def call(self, key, inputs, admit=None, quiet=False, family=None, kin=None):
         if not self.site.plan(key, quiet=quiet, family=family):
             self.mlx_calls += 1
             outputs = list(self.fn(list(inputs)))
@@ -812,7 +821,7 @@ class _Lane(_Driver):
             return None
         expected = list(self.fn(list(inputs)))
         mx.eval(*expected)
-        ticket = self.site.begin(key, list(inputs), admit=admit, quiet=quiet, planned=True)
+        ticket = self.site.begin(key, list(inputs), admit=admit, quiet=quiet, planned=True, kin=kin)
         if ticket.native:
             outputs = ticket.outputs
         else:
@@ -838,11 +847,11 @@ def test_the_site_says_before_the_dispatch_which_calls_it_takes(monkeypatch):
     site.begin = lambda *args, **kwargs: (begun.append(1), real_begin(*args, **kwargs))[1]
     for step in range(12):
         lane.call("g", _inputs(step))
-    assert lane.kinds == ["mlx"] * 3 + ["record", "record", "fallback", "verify"] + ["native"] * 5
+    assert lane.kinds == ["mlx"] * 3 + ["record", "record", "verify"] + ["native"] * 6
     assert len(begun) == 9 and engine.settles == 2  # nothing of the executor in the warm calls
     report = site.report()
-    assert report["calls"] == 12 and report["native"] == 5
-    assert report["fallback"] == {"warming": 3, "recording": 2, "sealing": 1, "verifying": 1}
+    assert report["calls"] == 12 and report["native"] == 6
+    assert report["fallback"] == {"warming": 3, "recording": 2, "verifying": 1}
     # A second geometry's first call is counted as a new key.
     lane.call("h", _inputs(0, width=6))
     assert lane.kinds[-1] == "mlx" and site.report()["fallback"]["key_new"] == 1
@@ -851,24 +860,24 @@ def test_the_site_says_before_the_dispatch_which_calls_it_takes(monkeypatch):
 def test_a_new_capacity_of_a_step_that_served_live_waits_one_call_not_its_warm_calls(monkeypatch):
     """A growing session crosses a bank capacity edge: the same step at a new
     capacity is a new geometry. Once a geometry of its family has served a live
-    program, the new one waits only the call that grew the bank; recording,
-    sealing and the first-use check are unchanged, and so is any geometry of a
-    family that never was live, or that names no family."""
+    program, the new one waits only the call that grew the bank; recording
+    and the first-use check are unchanged (this caller names no kin), and so
+    is any geometry of a family that never was live, or that names no family."""
 
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "6")
     engine = FakeEngine(_fn)
     lane = _Lane(_site(engine))
-    life = ["record", "record", "fallback", "verify"]
+    life = ["record", "record", "verify"]
     for step in range(12):
         lane.call(("step", 512), _inputs(step), family="step")
-    assert lane.kinds == ["mlx"] * 6 + life + ["native"] * 2
+    assert lane.kinds == ["mlx"] * 6 + life + ["native"] * 3
     # The session grows into the next capacity.
     for step in range(12, 20):
         lane.call(("step", 1024), _inputs(step), family="step")
-    assert lane.kinds[12:] == ["mlx"] + life + ["native"] * 3
+    assert lane.kinds[12:] == ["mlx"] + life + ["native"] * 4
     report = lane.site.report()
-    assert report["fallback"] == {"warming": 6, "key_new": 1, "recording": 4, "sealing": 2, "verifying": 2}
-    assert report["native"] == 5 and report["programs_live"] == 2
+    assert report["fallback"] == {"warming": 6, "key_new": 1, "recording": 4, "verifying": 2}
+    assert report["native"] == 7 and report["programs_live"] == 2
     # Another family, and a call that names none, still wait their warm calls.
     for family, key in (("copy", ("copy", 1024)), (None, ("plain", 1024))):
         before = len(lane.kinds)
@@ -923,8 +932,9 @@ def test_how_long_an_answers_start_is_depends_on_whether_the_step_has_run_long(m
 
 def test_a_short_turn_at_a_new_capacity_of_a_live_step_gets_its_program(monkeypatch):
     """A 64-token answer, about twenty rounds, in a capacity the session just
-    grew into: the round that grew the bank and the answer's first tokens are
-    MLX's, then the program is recorded, sealed, checked and serves the rest."""
+    grew into: the request's first round (the one that grew the bank) is
+    MLX's, then the program is recorded, sealed, checked and serves the rest:
+    four rounds on MLX, sixteen replayed."""
 
     monkeypatch.delenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", raising=False)
     lane = _Lane(_site(FakeEngine(_fn)))
@@ -936,10 +946,10 @@ def test_a_short_turn_at_a_new_capacity_of_a_live_step_gets_its_program(monkeypa
         quiet = site.quiet_start(written, "step")
         lane.call(("step", 1024), _inputs(step), quiet=quiet, family="step")
         written += 3  # tokens a round commits
-    assert lane.kinds[6:] == ["mlx"] * 3 + ["record", "record", "fallback", "verify"] + ["native"] * 13
-    # The same turn in a family that never was live: once its geometry is past
-    # its warm calls (one here) it has run long in this process, so it waits a
-    # live family's few tokens and gets its program in the same short turn. An
+    assert lane.kinds[6:] == ["mlx"] + ["record", "record", "verify"] + ["native"] * 16
+    # The same turn in a family that never was live: once its geometry has had
+    # its warm calls (one here) it has run in this process, so it waits a live
+    # family's one round and gets its program in the same short turn. An
     # agent's stream of 50 to 200-token tool turns otherwise never records a
     # geometry it first meets there (V3 night 2 baseline: request_start rounds).
     written = 0
@@ -948,7 +958,7 @@ def test_a_short_turn_at_a_new_capacity_of_a_live_step_gets_its_program(monkeypa
         quiet = site.quiet_start(written, "copy")
         lane.call(("copy", 1024), _inputs(step, width=6), quiet=quiet, family="copy")
         written += 3
-    assert lane.kinds[before:] == ["mlx"] * 3 + ["record", "record", "fallback", "verify"] + ["native"] * 13
+    assert lane.kinds[before:] == ["mlx"] + ["record", "record", "verify"] + ["native"] * 16
 
 
 def test_a_short_turn_before_the_warm_calls_stays_on_mlx(monkeypatch):
@@ -976,7 +986,7 @@ def test_the_plan_leaves_an_answers_first_tokens_alone_unless_a_program_is_live(
     assert lane.kinds == ["mlx"] * 4 and engine.recordings == 0
     assert lane.site.report()["fallback"] == {"warming": 1, "request_start": 3}
     # Every later step of the geometry's life waits out a quiet call too.
-    for step, kind in ((4, "record"), (6, "record"), (8, "fallback"), (10, "verify")):
+    for step, kind in ((4, "record"), (6, "record"), (8, "verify")):
         lane.call("g", _inputs(step))
         assert lane.kinds[-1] == kind
         lane.call("g", _inputs(step + 1), quiet=True)
@@ -985,7 +995,7 @@ def test_the_plan_leaves_an_answers_first_tokens_alone_unless_a_program_is_live(
     for step in range(12, 15):
         lane.call("g", _inputs(step), quiet=True)
     assert lane.kinds[-3:] == ["native"] * 3
-    assert lane.site.report()["fallback"]["request_start"] == 6
+    assert lane.site.report()["fallback"]["request_start"] == 5
 
 
 def test_a_refused_geometry_is_left_to_the_callers_own_sequence():
@@ -994,10 +1004,10 @@ def test_a_refused_geometry_is_left_to_the_callers_own_sequence():
     lane = _Lane(_site(engine))
     for step in range(9):
         lane.call("g", _inputs(step))
-    assert lane.kinds == ["mlx", "record", "record", "fallback", "verify"] + ["mlx"] * 4
+    assert lane.kinds == ["mlx", "record", "record", "verify"] + ["mlx"] * 5
     report = lane.site.report()
     assert report["programs_refused"] == {"bit_mismatch": 1} and report["native"] == 0
-    assert report["fallback"]["refused:bit_mismatch"] == 4 and report["calls"] == 9
+    assert report["fallback"]["refused:bit_mismatch"] == 5 and report["calls"] == 9
 
 
 def test_the_plan_with_the_switch_off_or_no_module(monkeypatch):
@@ -1030,10 +1040,11 @@ def test_an_evicted_program_makes_its_geometry_start_recording_again(monkeypatch
         lane.call("b", _inputs(step, width=6))
     assert lane.kinds[-1] == "native" and lane.site.report()["programs_evicted"] == 1
     # "a" lost its program when "b" was sealed. Its warm calls are long past:
-    # it is recorded at once, and nothing wrong is served meanwhile.
+    # it is recorded at once (once: the recording launches what its program
+    # launched while it was live), and nothing wrong is served meanwhile.
     for step in range(6, 11):
         lane.call("a", _inputs(step))
-    assert lane.kinds[-5:] == ["record", "record", "fallback", "verify", "native"]
+    assert lane.kinds[-5:] == ["record", "verify", "native", "native", "native"]
 
 
 def test_a_recording_left_open_is_closed_before_a_call_the_site_leaves():
@@ -1086,7 +1097,7 @@ def test_a_call_with_strided_inputs_is_left_to_mlx_and_counted():
     views["on"] = False
     for step in range(5, 11):
         driver.call("k", _inputs(step))
-    assert driver.kinds[5:] == WALK + ["native"]
+    assert driver.kinds[5:] == WALK + ["native"] * 2
     assert driver.site.report()["programs_refused"] == {}
 
 
@@ -1118,7 +1129,7 @@ def test_a_fenced_first_round_does_not_close_its_geometry_to_the_plan():
     views["on"] = False
     for step in range(2, 7):
         lane.call("g", _inputs(step))
-    assert lane.kinds[2:] == ["record", "record", "fallback", "verify", "native"]
+    assert lane.kinds[2:] == ["record", "record", "verify", "native", "native"]
     # A later request's first round: the live program's geometry is taken,
     # the fenced layout is MLX's, and the round after is native again.
     views["on"] = True
@@ -1207,7 +1218,7 @@ def test_a_steady_program_seen_again_after_several_longer_recordings_is_sealed()
     driver = _Driver(_site(engine))
     for step in range(9):
         driver.call("k", _inputs(step))
-    assert driver.kinds == ["fallback"] + ["record"] * 5 + ["fallback", "verify", "native"]
+    assert driver.kinds == ["fallback"] + ["record"] * 5 + ["verify", "native", "native"]
     report = driver.site.report()
     assert report["rechecks"] == 3 and report["programs_refused"] == {}
     assert report["programs_live"] == 1
@@ -1225,7 +1236,7 @@ def test_a_key_that_spent_its_rechecks_rests_and_is_sealed_when_the_steady_progr
     for step in range(1 + 10 + 64 + 4):
         driver.call("k", _inputs(step))
     assert driver.kinds == (
-        ["fallback"] + ["record"] * 10 + ["fallback"] * 64 + ["record", "fallback", "verify", "native"]
+        ["fallback"] + ["record"] * 10 + ["fallback"] * 64 + ["record", "verify", "native", "native"]
     )
     report = driver.site.report()
     assert report["rests"] == 1 and report["rechecks"] == 8
@@ -1255,7 +1266,7 @@ def test_recordings_of_one_length_with_a_copy_in_another_place_are_recorded_agai
     driver = _Driver(_site(engine))
     for step in range(9):
         driver.call("k", _inputs(step))
-    assert driver.kinds == ["fallback"] + ["record"] * 4 + ["fallback", "verify", "native", "native"]
+    assert driver.kinds == ["fallback"] + ["record"] * 4 + ["verify", "native", "native", "native"]
     report = driver.site.report()
     assert report["programs_refused"] == {} and report["programs_live"] == 1
     # One recheck for the moved copy, one for the shorter steady recording,
@@ -1263,6 +1274,72 @@ def test_recordings_of_one_length_with_a_copy_in_another_place_are_recorded_agai
     assert report["rechecks"] == 2 and report["programs_rerecorded"] == 1
     entry = driver.site._entries[next(iter(driver.site._entries))]
     assert [step.kernel_name for step in entry.ir.steps] == steady
+
+
+def test_a_new_capacity_of_a_live_step_is_recorded_once_when_it_launches_the_same_kernels():
+    """A caller whose key carries the bank's capacity names the step without
+    it as the key's kin. The second recording of a key only asks whether the
+    first carries a copy the steady path does not make; a live program of the
+    same step answers that, so the new capacity costs the round that grew the
+    bank, one recording and the bit check."""
+
+    engine = FakeEngine(_fn)
+    lane = _Lane(_site(engine))
+    for step in range(6):
+        lane.call(("step", 512), _inputs(step), family="step", kin="step")
+    assert lane.kinds == ["mlx", "record", "record", "verify", "native", "native"]
+    for step in range(6, 12):
+        lane.call(("step", 1024), _inputs(step), family="step", kin="step")
+    assert lane.kinds[6:] == ["mlx", "record", "verify", "native", "native", "native"]
+    report = lane.site.report()
+    assert report["steady_by_kin"] == 1 and report["programs_live"] == 2
+    assert report["fallback"] == {"warming": 1, "key_new": 1, "recording": 3, "verifying": 2}
+    # Another step is not vouched for by this one.
+    for step in range(5):
+        lane.call(("other", 512), _inputs(step, width=6), kin="other")
+    assert lane.kinds[-5:] == ["mlx", "record", "record", "verify", "native"]
+
+
+def test_a_recording_with_a_copy_the_live_step_does_not_make_is_recorded_again():
+    """The round after a bank grew can copy it whole. That recording is one
+    launch longer than the live program of the step: it is held, not sealed,
+    and the next recording, which launches what the live one launches, is."""
+
+    steady = ["fake_kernel_0", _GDN, "fake_kernel_1"]
+    engine = FakeEngine(_fn)
+    engine.kernels_by_build = [steady, steady, ["fake_kernel_0", _COPY, _GDN, "fake_kernel_1"], steady]
+    lane = _Lane(_site(engine))
+    for step in range(5):
+        lane.call(("step", 512), _inputs(step), family="step", kin="step")
+    assert lane.kinds == ["mlx", "record", "record", "verify", "native"]
+    for step in range(5, 11):
+        lane.call(("step", 1024), _inputs(step), family="step", kin="step")
+    assert lane.kinds[5:] == ["mlx", "record", "record", "verify", "native", "native"]
+    report = lane.site.report()
+    assert report["steady_by_kin"] == 1 and report["programs_rerecorded"] == 1
+    assert report["programs_refused"] == {} and report["programs_live"] == 2
+    newest = list(lane.site._entries.values())[-1]
+    assert [step.kernel_name for step in newest.ir.steps] == steady
+
+
+def test_a_program_its_kin_vouches_for_is_still_checked_bit_for_bit():
+    """What a live program of the step settles is that a recording is the
+    steady one. Whether it computes the right bits is the checked call's, and
+    a replay that differs refuses the key as it always did."""
+
+    engine = FakeEngine(_fn)
+    lane = _Lane(_site(engine))
+    for step in range(5):
+        lane.call(("step", 512), _inputs(step), family="step", kin="step")
+    engine.wrong_on_run = engine.runs + 1  # the next replay: the new capacity's check
+    for step in range(5, 10):
+        lane.call(("step", 1024), _inputs(step), family="step", kin="step")
+    assert lane.kinds[5:] == ["mlx", "record", "verify", "mlx", "mlx"]
+    report = lane.site.report()
+    assert report["programs_refused"] == {"bit_mismatch": 1} and report["programs_live"] == 1
+    # The capacity that was live still serves.
+    lane.call(("step", 512), _inputs(10), family="step", kin="step")
+    assert lane.kinds[-1] == "native"
 
 
 def test_recordings_of_one_length_that_keep_moving_a_copy_rest_before_any_refusal():

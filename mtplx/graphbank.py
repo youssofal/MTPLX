@@ -4180,6 +4180,9 @@ class CompiledVerifyBank:
             quiet=quiet,
             planned=True,
             windows=self._native_windows(dispatch, _decode_length(input_ids)),
+            # The step at any capacity: a capacity the session grows into is
+            # recorded once when it launches what a live one launches.
+            kin=self._native_family(geometry),
         )
 
     def _generic_native_begin(self, key, args, state_leaves: int, committed_count: int | None):

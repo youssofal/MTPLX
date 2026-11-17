@@ -5,27 +5,33 @@ graph and be replayed by the native executor.
 The MLX path stays the reference and the fallback. For each geometry key the
 site walks one way:
 
-    first calls         the MLX path serves; nothing is recorded (first calls
-                        compile kernels and allocate, and a geometry must show
-                        it is long-lived before anything is spent on it)
+    first calls         the MLX path serves; nothing is recorded (the first
+                        call traces the graph and compiles its kernels, the
+                        next runs it once settled: ``WARM_CALLS``)
     a later call        the MLX path serves and is recorded
-    the call after      the same, until two recordings are one program (MLX
-                        copies a state bank whole when something still holds
-                        it, so one recording can carry launches the steady
-                        path does not make; compared when both were made at
-                        one input layout, see ``_one_program``)
-    the next call       the MLX path serves; the program is sealed (its
-                        working memory and constants; dumped when a dump
-                        folder is set)
+    the call after      the same, until the recording is known to be the
+                        steady program: seen twice (MLX copies a state bank
+                        whole when something still holds it, so one recording
+                        can carry launches the steady path does not make;
+                        compared when both were made at one input layout, see
+                        ``_one_program``), or launching exactly what a
+                        program of the same step that is already live
+                        launches (``_steady_elsewhere``: the step at another
+                        bank capacity).  The call that settles it also seals
+                        the program (its working memory and constants; dumped
+                        when a dump folder is set), after its own outputs are
+                        out.
     the next call       the program is replayed on private copies of every
                         input it writes into, the MLX path serves, and every
                         output of the replay is compared bit for bit with the
                         MLX path's
     from then on        the program serves; the MLX function is not called.
 
-Each of those calls carries one cost and no more (a recording, the sealing, a
-second forward with its comparison), so no round of an answer stalls for the
-sum of them, and none of them falls inside an answer's first tokens
+Every one of those calls is a round the MLX path serves, at about twice a
+replayed round's time on the 35B-A3B (19.5 ms against 10.6 ms a verify
+forward, N/rows/kernelw5-1117-0739, the image cell), so there are as few of
+them as the bit check allows: for a step that is live at another capacity,
+one recording and the checked call.  None of them is a request's first round
 (``quiet_start``).
 
 A key is the caller's geometry plus the layout of the inputs (type, shape and
@@ -72,14 +78,22 @@ DUMP_DATA_ENV = "MTPLX_NATIVE_ENGINE_DUMP_DATA"  # "1": keep constant bytes in t
 WARM_ENV = "MTPLX_NATIVE_ENGINE_WARM_CALLS"  # measurement: calls of a key MLX serves before one is recorded
 DIAGNOSE_ENV = "MTPLX_NATIVE_ENGINE_DIAGNOSE"  # "1" with a dump folder: on a mismatch, name the launch (slow; one run)
 
-# Calls of a key the MLX path serves before one is recorded. A new geometry
-# costs a few rounds' time on the real pack (two recorded calls, the
-# program's working memory, the checked call with its second forward), and a
-# native round saves a millisecond or two. So a key is recorded only once it has shown it is
-# long-lived: a short answer or a tool call never pays, and a turn's first
-# token is out before the first recording (measured 10 Nov, real pack,
-# recording on the second call: first delta 0.26 s later on a cold turn).
-WARM_CALLS = 24
+# Calls of a key the MLX path serves before one is recorded: the call that
+# traces the graph and compiles its kernels, and one settled call after it.
+# It was 24, so that a key showed it was long-lived before anything was spent
+# on it, from the days a replayed round saved a millisecond or two.  On the
+# 35B-A3B a round the MLX path serves now costs 9 ms more than a replayed one
+# (19.5 ms against 10.6 ms a verify forward), and the first request of a boot
+# and the first image turn each ran 24 to 30 of their rounds on MLX for it
+# (N/rows/kernelw5-1117-0739: the first request 24 of 230 rounds, first 256
+# tokens at 106 tok/s and the last 256 at 166; the image turn 30 of 106).
+# What a new program costs on top of rounds MLX would serve anyway is small
+# beside that: in the same rows a recorded call took 20.7 ms with its forward
+# (``record_s`` over two) and the checked call 29.1 ms with both of its
+# forwards (``verify_s``), so it is paid back within a handful of rounds, and
+# the program then serves every later turn at that capacity.  A turn's first
+# round still comes before any of it (``quiet``).
+WARM_CALLS = 2
 # Tokens of an answer before a site may record a program or make a first-use
 # check on one of its calls. Either costs a few rounds' time once per geometry,
 # so neither ever falls before a request's first text or inside a short answer
@@ -155,9 +169,16 @@ _FAMILY_WARM_CALLS = 1
 # long, and with that wait a conversation of short tool turns never got a
 # program for the capacity it was in: in the founder's OpenCode session of 12
 # November 468 rounds waited out their answers' first tokens on MLX, at about
-# twice a native round's time past 100K tokens. The request's first rounds,
-# and so its first text, still come before the recording.
-_FAMILY_QUIET_TOKENS = 8
+# twice a native round's time past 100K tokens. It was 8 tokens, three rounds
+# of every request that met a new capacity (N/rows/kernelw5-1117-0739, the 4K
+# cell: ``request_start`` 3 of the 12 rounds that were not copy windows). A
+# request's first token is out before its first verify round ends (that row:
+# first text at 0.747 s, 0.730 s of it the prompt), and a round that is
+# recorded is a round MLX serves either way, so the wait bought nothing but
+# those rounds. What is left is the request's first round, whose inputs
+# arrive as the prefill left them (see ``STRIDED_INPUTS``): the answer has no
+# token of a verify round yet, and from its second round it has one.
+_FAMILY_QUIET_TOKENS = 1
 _REMEMBERED_FAMILIES = 64
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -172,8 +193,7 @@ RECORD_ONLY = "record_only"
 SHADOW = "shadow"
 MIXED = "mixed"
 VERIFY_MEMORY = "verify_memory"
-REQUEST_START = "request_start"  # a recording or a check put off: the request's first rounds
-SEALING = "sealing"  # the call on which a confirmed recording became a program (MLX served it)
+REQUEST_START = "request_start"  # a recording or a check put off: the request's first round
 RESTING = "resting"  # between two rounds of recordings that differed in length (see _REST_CALLS)
 # A FENCE (10 Nov, 06:25), not a design: a program recorded on a call whose
 # inputs are strided views (a request's first verify round: the K and V banks
@@ -598,13 +618,13 @@ class _Entry:
     __slots__ = (
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
-        "owned_bytes", "rests", "rest_until",
+        "owned_bytes", "rests", "rest_until", "kin",
     )
 
     def __init__(self, digest: str) -> None:
         self.calls = 0
-        # warming | candidate (one recording held) | confirmed (seen twice) |
-        # recorded (sealed, not yet bit-checked) | live | refused | record_only | fenced
+        # warming | candidate (one recording held) | recorded (known steady and
+        # sealed, not yet bit-checked) | live | refused | record_only | fenced
         self.state = "warming"
         self.program: Any = None
         self.ir: ProgramIR | None = None
@@ -620,6 +640,7 @@ class _Entry:
         self.owned_bytes = 0
         self.rests = 0  # times the recheck budget was spent and started over
         self.rest_until = 0  # the call count at which the key is recorded again
+        self.kin: Any = None  # the step this key is one layout of (``begin``'s ``kin``)
 
 
 # An output over a bank checked in place that is not the bank itself (a view
@@ -734,6 +755,10 @@ class ReplaySite:
         # in this process: shown long-lived, so their callers' ``quiet`` ends
         # as soon as a live family's (``quiet_start``).
         self._warmed_families: "OrderedDict[Any, None]" = OrderedDict()
+        # Per step (``begin``'s ``kin``): what each program of it that passed
+        # its bit check launches, as a digest of its kernels in order
+        # (``_steady_elsewhere``).
+        self._steady: "OrderedDict[Any, set[bytes]]" = OrderedDict()
         self._open: Ticket | None = None
         self._pins: list = []
         self._pin_sources: list[Callable[[], list]] = []
@@ -759,12 +784,16 @@ class ReplaySite:
             "shadow_mismatches": 0,
             "stability_checked": 0,
             "stability_not_comparable": 0,
+            # Recordings taken as the steady program because a live program of
+            # the same step launches the same kernels in the same order.
+            "steady_by_kin": 0,
             "programs_rerecorded": 0,
             "rechecks": 0,
             "rests": 0,
             "timed": 0,
             "check_timed": 0,
             "record_s": 0.0,
+            "seal_s": 0.0,
             "verify_s": 0.0,
             "native_wall_s": 0.0,
             "launches": 0,
@@ -920,11 +949,12 @@ class ReplaySite:
         timing = self._timing(self._check_samples, delta("check_timed"), _CHECK_COLUMNS)
         if timing:
             report["check_timing_ms"] = timing
-        for name in ("stability_checked", "stability_not_comparable", "programs_rerecorded", "rechecks", "rests"):
+        for name in ("stability_checked", "stability_not_comparable", "steady_by_kin",
+                     "programs_rerecorded", "rechecks", "rests"):
             value = delta(name)
             if value:
                 report[name] = value
-        for name in ("record_s", "verify_s"):
+        for name in ("record_s", "seal_s", "verify_s"):
             value = delta(name)
             if value:
                 report[name] = round(value, 6)
@@ -1066,12 +1096,15 @@ class ReplaySite:
         warm = self._warm_calls()
         if family is not None and family in self._live_families:
             warm = min(warm, _FAMILY_WARM_CALLS)
-        if known.calls <= warm:
-            return decline(WARMING if first or known.calls > 1 else KEY_NEW)
-        if family is not None and family not in self._warmed_families:
+        if family is not None and known.calls >= warm and family not in self._warmed_families:
+            # From its last warm call on: the caller works out ``quiet`` before
+            # it asks, so the call after the warm calls already sees the
+            # family as one that has run here.
             self._warmed_families[family] = None
             while len(self._warmed_families) > _REMEMBERED_FAMILIES:
                 self._warmed_families.popitem(last=False)
+        if known.calls <= warm:
+            return decline(WARMING if first or known.calls > 1 else KEY_NEW)
         if quiet:
             return decline(REQUEST_START)
         if not steady:
@@ -1081,7 +1114,7 @@ class ReplaySite:
             if known.fenced_run < _FENCED_RUN or known.calls % _FENCED_RETRY == 0:
                 return True
             return decline(STRIDED_INPUTS)
-        if any(entry.state in ("warming", "candidate", "confirmed", "recorded") for entry in steady):
+        if any(entry.state in ("warming", "candidate", "recorded") for entry in steady):
             return True
         # Every steady layout this geometry has shown is closed: say why the last one is.
         last = steady[-1]
@@ -1107,6 +1140,7 @@ class ReplaySite:
         planned: bool = False,
         should_stop: Callable[[], bool] | None = None,
         windows: list[tuple[int, int, int, int]] | None = None,
+        kin: Any = None,
     ) -> Ticket:
         """Decide which path serves this call.
 
@@ -1135,6 +1169,12 @@ class ReplaySite:
         read only after those rows are written. The first-use check runs the
         program on those banks themselves instead of copies of them (its
         memory then does not grow with the context; see ``_begin_check``).
+        ``kin`` names the step this key is one layout of, when ``key`` says
+        more than that (a caller whose key carries the bank's capacity passes
+        the key without it); None: ``key`` itself, which the site completes
+        with the layout of the inputs. A first recording that launches what a
+        live program of the same kin launches needs no second one
+        (``_steady_elsewhere``).
 
         Raises ``runtime.ReplayLost`` when a live replay was committed, writes
         into its inputs and gave no outputs: those inputs are of unknown
@@ -1178,6 +1218,7 @@ class ReplaySite:
         if entry is None:
             first_key = not self._entries
             entry = _Entry(key_digest(key))
+            entry.kin = geometry if kin is None else kin
             self._entries[key] = entry
             self._trim_entries()
             entry.calls = 1
@@ -1222,10 +1263,10 @@ class ReplaySite:
             self._count(WARMING)
             return Ticket(self, entry, "fallback", WARMING)
         if state in ("warming", "candidate"):
-            # A geometry is recorded on consecutive calls until two recordings
-            # agree: MLX copies a state bank whole when something still holds
-            # it, so one recording can carry launches the steady path does
-            # not make, and only the program seen twice is the steady one.
+            # A geometry is recorded on consecutive calls until a recording is
+            # known to be the steady program: MLX copies a state bank whole
+            # when something still holds it, so one recording can carry
+            # launches the steady path does not make (``_take_recording``).
             if quiet:
                 self._count(REQUEST_START)
                 return Ticket(self, entry, "fallback", REQUEST_START)
@@ -1233,11 +1274,6 @@ class ReplaySite:
                 self._count(RESTING)
                 return Ticket(self, entry, "fallback", RESTING)
             return self._begin_record(engine, key, entry, inputs)
-        if state == "confirmed":
-            if quiet:
-                self._count(REQUEST_START)
-                return Ticket(self, entry, "fallback", REQUEST_START)
-            return self._seal(engine, key, entry)
         if state == "recorded":
             if quiet:
                 self._count(REQUEST_START)
@@ -1379,9 +1415,13 @@ class ReplaySite:
                 from . import diagnose as _diagnose
 
                 ticket._pristine = _diagnose.Pristine(inputs)
+            # A measuring run that asks for this key's profile checks on
+            # private copies of every written input, banks included, as every
+            # check did before the in-place plan: the profile runs on copies.
+            profiling = bool(_profile_mode()) and not entry.profiled and _runtime.dump_dir() is not None
             in_place = (
                 self._in_place_plan(engine, entry, inputs, windows)
-                if kind == "verify" and ticket._pristine is None
+                if kind == "verify" and ticket._pristine is None and not profiling
                 else None
             )
             kept = tuple(in_place.banks) if in_place is not None else ()
@@ -1886,6 +1926,7 @@ class ReplaySite:
             return
         entry.state = "live"
         self.counters["programs_live"] += 1
+        self._note_steady(entry)
         self._say(
             "live",
             f"program {entry.digest} live: {entry.ir.launches()} launches, "
@@ -2036,16 +2077,19 @@ class ReplaySite:
     def _take_recording(
         self, engine: Any, ticket: Ticket, entry: _Entry, ir: ProgramIR | None
     ) -> None:
-        """A recorded call ended: hold its program, or confirm the one held.
+        """A recorded call ended: hold its program, or seal the one held.
 
-        The first recording of a geometry is held unsealed (``candidate``).
-        Every later one is compared with it: the same program makes it
-        ``confirmed`` (sealed on the next call, bit-checked on the one after,
-        so no single round carries more than one of the three costs); a
-        shorter one replaces it; a longer one is this call's own extra
-        launches and changes nothing. Recordings that keep disagreeing refuse
-        the key. Dump-only (replay switched off) takes the first recording as
-        it is: the dump is what that run is for.
+        The first recording of a geometry is held unsealed (``candidate``),
+        unless a live program of the same step already launches exactly what
+        it launches (``_steady_elsewhere``): then it is the steady program
+        and is sealed here. Every later recording is compared with the one
+        held: the same program seals it; a shorter one replaces it (and is
+        sealed at once when a live program of the step vouches for it); a
+        longer one is this call's own extra launches and changes nothing.
+        Recordings that keep disagreeing refuse the key. The seal falls at the
+        end of the recorded call, after its outputs are out, so the call
+        after it is the bit check. Dump-only (replay switched off) takes the
+        first recording as it is: the dump is what that run is for.
         """
 
         if entry.state == "candidate" and replay_allowed():
@@ -2054,15 +2098,62 @@ class ReplaySite:
                 return
             verdict = self._one_program(entry, ir)
             if verdict == "same":
-                entry.state = "confirmed"
+                self._seal(engine, ticket._key, entry)
             elif verdict == "shorter":
                 self.counters["programs_rerecorded"] += 1
-                self._hold_recording(entry, ir)
+                if self._hold_recording(entry, ir) and self._steady_elsewhere(entry, ir):
+                    self._seal(engine, ticket._key, entry)
             return
         if not self._hold_recording(entry, ir):
             return
-        if not replay_allowed():
-            self._seal(engine, ticket._key, entry, count=False)
+        if not replay_allowed() or self._steady_elsewhere(entry, ir):
+            self._seal(engine, ticket._key, entry)
+
+    @staticmethod
+    def _launched(ir: ProgramIR) -> bytes:
+        """What a program launches, in order: a digest of its kernels' names."""
+
+        names = "\n".join(step.kernel_name or "" for step in ir.steps)
+        return hashlib.blake2b(names.encode("utf-8"), digest_size=16).digest()
+
+    def _steady_elsewhere(self, entry: _Entry, ir: ProgramIR) -> bool:
+        """True (and counted) when a program of this key's step that passed
+        its bit check launches the kernels of ``ir`` in the same order.
+
+        The second recording of a key exists for one question: does the first
+        one carry launches the steady path does not make (the copy MLX makes
+        of a state bank something still holds)? Such a recording is longer
+        than the steady program by that copy, or has it where the steady one
+        has another kernel. A program of the same step at another bank
+        capacity that went live was itself seen twice and replayed bit for
+        bit, so it is the steady program of the step, and a recording with
+        its kernels in its order carries no such copy. Whether the program
+        computes the right bits is not decided here: that stays the checked
+        call's, as for every program. Sizes, strides and grids are not
+        compared (they are what a capacity changes); a step that launches
+        other kernels at another capacity simply is not vouched for and is
+        recorded twice, as before.
+        """
+
+        known = self._steady.get(entry.kin)
+        if not known or self._launched(ir) not in known:
+            return False
+        self.counters["steady_by_kin"] += 1
+        return True
+
+    def _note_steady(self, entry: _Entry) -> None:
+        """A program went live: remember what it launches, for its step."""
+
+        if entry.ir is None:
+            return
+        known = self._steady.get(entry.kin)
+        if known is None:
+            known = self._steady[entry.kin] = set()
+            while len(self._steady) > _REMEMBERED_FAMILIES:
+                self._steady.popitem(last=False)
+        else:
+            self._steady.move_to_end(entry.kin)
+        known.add(self._launched(entry.ir))
 
     def _hold_recording(self, entry: _Entry, ir: ProgramIR | None) -> bool:
         if ir is None:
@@ -2107,14 +2198,16 @@ class ReplaySite:
         held = sum(len(buf.data) for buf in ir.buffers if buf.data)
         return int(const) + held + _LAUNCH_HOST_BYTES * len(ir.steps)
 
-    def _seal(self, engine: Any, key: Any, entry: _Entry, *, count: bool = True) -> Ticket:
+    def _seal(self, engine: Any, key: Any, entry: _Entry) -> None:
         """The held recording becomes a program (working memory, constants).
 
-        Its own call, served by MLX: sealing costs about a round and a half
-        of host time on the Flash-Next step, and the bit check that follows
-        costs another replay, so they do not share a round.
+        At the end of the recorded call that settled it, after that call's
+        outputs are out: host time on one round (``seal_s`` in the report;
+        about a round and a half on the Flash-Next step), where it used to be
+        a call of its own that MLX served. The bit check is the next call's.
         """
 
+        started = time.perf_counter()
         try:
             self._dump(entry, key)
             entry.program = engine.seal(entry.ir)
@@ -2129,9 +2222,7 @@ class ReplaySite:
             entry.owned_bytes = self._owned_bytes(entry.ir, entry.program)
             self.counters["programs_built"] += 1
             self._evict_programs()
-        if count:
-            self._count(SEALING)
-        return Ticket(self, entry, "fallback", SEALING)
+        self.counters["seal_s"] += time.perf_counter() - started
 
     def _note_difference(self, entry: _Entry, difference: dict[str, Any], *, shadow: bool) -> None:
         index = int(difference.get("output", -1))
