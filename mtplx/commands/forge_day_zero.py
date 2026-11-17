@@ -243,6 +243,11 @@ def steps(day: Day) -> list[Step]:
             ),
             Step(f"vision/{pack.slug}", "the pack's vision tower against upstream's, key by key", run=_bind(_vision, pack)),
             Step(
+                f"heads/{pack.slug}",
+                "every draft-head norm against upstream's stored value plus one, tensor by tensor",
+                run=_bind(_head_norms, pack),
+            ),
+            Step(
                 f"gate/{pack.slug}",
                 "same answers with the engine on and off (text, image)" + (", and against its parent" if parent else ""),
                 handoff=_bind(_gate_line, pack),
@@ -453,6 +458,31 @@ def _vision(day: Day, pack: Pack) -> dict[str, Any]:
     if problems:
         raise Stop("; ".join(problems))
     return {"tower": True, "upstream_tensors": len(upstream), "pack_tensors": len(packed), "dtypes": dtypes}
+
+
+def _head_norms(day: Day, pack: Pack) -> dict[str, Any]:
+    """Every draft-head norm the loader hands the model equals upstream's stored value plus one, channel for
+    channel (``forge_head_norms``); one tensor off stops the day. A pack built without a head has none to check;
+    a synthetic headers-only source has no values, and the receipt says it was not checked."""
+
+    from mtplx.commands import forge_head_norms
+
+    census = day.result("census")
+    if not (census.get("draft_head") or {}).get("present"):
+        return {"draft_head": False}
+    if forge_head_norms.headers_only(day.local_source):
+        return {"draft_head": True, "checked": False, "why": "the source is a synthetic headers-only checkpoint"}
+    try:
+        result = forge_head_norms.check(day.pack_path(pack), day.local_source, family=census["family"])
+    except forge_head_norms.HeadNormMismatch as error:
+        raise Stop(f"{pack.kind}: {error}") from error
+    return {
+        "draft_head": True,
+        "checked": True,
+        "tensors": result["tensors"],
+        "sidecar_read_as": result["sidecar_read_as"],
+        "largest_error": max((row["largest_error"] for row in result["rows"]), default=0.0),
+    }
 
 
 def _tower(source: forge_census.Source) -> dict[str, forge_census.Tensor]:

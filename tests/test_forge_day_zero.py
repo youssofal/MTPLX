@@ -68,8 +68,10 @@ def test_the_plan_lists_every_step_in_order(tmp_path):
 
     assert names == [
         "census", "download",
-        "build/optimized-speed", "vision/optimized-speed", "gate/optimized-speed", "rows/optimized-speed",
-        "build/optimized-quality", "vision/optimized-quality", "gate/optimized-quality", "rows/optimized-quality",
+        "build/optimized-speed", "vision/optimized-speed", "heads/optimized-speed", "gate/optimized-speed",
+        "rows/optimized-speed",
+        "build/optimized-quality", "vision/optimized-quality", "heads/optimized-quality", "gate/optimized-quality",
+        "rows/optimized-quality",
         "texts", "publish",
     ]  # fmt: skip
     assert code == 0 and not (day.out / "receipts").exists()
@@ -177,9 +179,11 @@ def test_an_fp16_sibling_is_derived_from_its_parent_and_described_only_after_it_
     real_build = day_zero._build
     monkeypatch.setattr(day_zero, "_build", lambda day, pack: real_build(day, pack) if pack.half_floats else _fake_build_with_bytes(day, pack))
     day = _day(tmp_path, _source(tmp_path), packs=(SPEED, SPEED_FP16))
-    assert [step.name for step in day_zero.steps(day)][2:10] == [
-        "build/optimized-speed", "vision/optimized-speed", "gate/optimized-speed", "rows/optimized-speed",
-        "build/optimized-speed-fp16", "vision/optimized-speed-fp16", "gate/optimized-speed-fp16", "rows/optimized-speed-fp16",
+    assert [step.name for step in day_zero.steps(day)][2:12] == [
+        "build/optimized-speed", "vision/optimized-speed", "heads/optimized-speed", "gate/optimized-speed",
+        "rows/optimized-speed",
+        "build/optimized-speed-fp16", "vision/optimized-speed-fp16", "heads/optimized-speed-fp16",
+        "gate/optimized-speed-fp16", "rows/optimized-speed-fp16",
     ]  # fmt: skip
     rows = {"peak_memory_gib": 24.5, "measured_on": "16 November 2026", "rows": [{"run": "Coding task", "value": "70.1 tok/s", "source": "rows/x#flappy-cold"}]}
     for kind, payload in (("gate", {"same": True}), ("rows", rows)):
@@ -240,6 +244,40 @@ def test_through_stops_after_the_named_step(tmp_path):
 
     assert code == 0 and "build/" not in text
     assert json.loads(day.receipt("download").read_text())["result"]["fetched"] is False
+
+
+def test_a_draft_head_norm_that_missed_its_plus_one_stops_the_day(tmp_path, monkeypatch):
+    """The 35B-A3B's defect on release day: one head gain stored zero-centred beside six shifted ones. The day
+    stops at its own step, before the gate, with the tensor's name (forge_head_norms reads the real files; its
+    own tests cover the values; here the wiring)."""
+
+    from mtplx.commands import forge_head_norms
+
+    upstream = {key: (np.full(8, mean, dtype=np.float32), "BF16") for key, mean in (
+        ("mtp.layers.0.input_layernorm.weight", -0.095), ("mtp.layers.0.post_attention_layernorm.weight", -0.13),
+        ("mtp.layers.0.self_attn.q_norm.weight", 0.767), ("mtp.layers.0.self_attn.k_norm.weight", 0.742),
+        ("mtp.norm.weight", 1.925), ("mtp.pre_fc_norm_hidden.weight", -0.506), ("mtp.pre_fc_norm_embedding.weight", -0.727))}
+    shipped = {key: (values + (0.0 if "post_attention" in key else 1.0), dtype) for key, (values, dtype) in upstream.items()}
+    monkeypatch.setattr(day_zero, "_build", lambda day, pack: _fake_build(day, pack))
+    monkeypatch.setattr(forge_head_norms, "headers_only", lambda folder: False)
+    monkeypatch.setattr(forge_head_norms, "head_norms", lambda folder: upstream if Path(folder).name == "source" else shipped)
+
+    code, text = _run(_day(tmp_path, _source(tmp_path)))
+
+    assert code == 1
+    assert "done     vision/optimized-speed" in text and "STOP     heads/optimized-speed" in text
+    assert "mtp.layers.0.post_attention_layernorm.weight" in text and "the +1 is missing" in text
+    assert "done     gate/optimized-speed" not in text
+
+
+def test_a_synthetic_source_has_no_head_values_and_its_receipt_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(day_zero, "_build", lambda day, pack: _fake_build(day, pack))
+    day = _day(tmp_path, _source(tmp_path))
+
+    _run(day)
+
+    assert json.loads(day.receipt("heads/optimized-speed").read_text())["result"] == {
+        "draft_head": True, "checked": False, "why": "the source is a synthetic headers-only checkpoint"}
 
 
 def test_a_pack_that_lost_a_tower_tensor_stops_the_day(tmp_path, monkeypatch):
