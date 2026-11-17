@@ -247,17 +247,22 @@ def test_through_stops_after_the_named_step(tmp_path):
 
 
 def test_a_draft_head_norm_that_missed_its_plus_one_stops_the_day(tmp_path, monkeypatch):
-    """The 35B-A3B's defect on release day: one head gain stored zero-centred beside six shifted ones. The day
-    stops at its own step, before the gate, with the tensor's name (forge_head_norms reads the real files; its
-    own tests cover the values; here the wiring)."""
+    """The 35B-A3B's kind of defect on a Qwen 4 day: one zero-centred head gain stored without its +1 beside
+    the others done right. The day stops at its own step, before the gate, with the tensor's name
+    (forge_head_norms reads the real files; its own tests cover the values and conventions; here the wiring)."""
 
     from mtplx.commands import forge_head_norms
 
     upstream = {key: (np.full(8, mean, dtype=np.float32), "BF16") for key, mean in (
-        ("mtp.layers.0.input_layernorm.weight", -0.095), ("mtp.layers.0.post_attention_layernorm.weight", -0.13),
+        ("mtp.layers.0.input_layernorm.weight", 0.905), ("mtp.layers.0.post_attention_layernorm.weight", 0.87),
         ("mtp.layers.0.self_attn.q_norm.weight", 0.767), ("mtp.layers.0.self_attn.k_norm.weight", 0.742),
-        ("mtp.norm.weight", 1.925), ("mtp.pre_fc_norm_hidden.weight", -0.506), ("mtp.pre_fc_norm_embedding.weight", -0.727))}
-    shipped = {key: (values + (0.0 if "post_attention" in key else 1.0), dtype) for key, (values, dtype) in upstream.items()}
+        ("mtp.norm.weight", 2.925), ("mtp.pre_fc_norm_hidden.weight", -0.506), ("mtp.pre_fc_norm_embedding.weight", -0.727))}
+    by_the_converter = forge_head_norms.qwen4_zero_centred()
+    shipped = {
+        key: (values + (1.0 if key.endswith(by_the_converter) and not key.endswith(forge_head_norms.QWEN4_LOAD_SHIFTED)
+                        and "k_norm" not in key else 0.0), dtype)
+        for key, (values, dtype) in upstream.items()
+    }
     monkeypatch.setattr(day_zero, "_build", lambda day, pack: _fake_build(day, pack))
     monkeypatch.setattr(forge_head_norms, "headers_only", lambda folder: False)
     monkeypatch.setattr(forge_head_norms, "head_norms", lambda folder: upstream if Path(folder).name == "source" else shipped)
@@ -266,7 +271,8 @@ def test_a_draft_head_norm_that_missed_its_plus_one_stops_the_day(tmp_path, monk
 
     assert code == 1
     assert "done     vision/optimized-speed" in text and "STOP     heads/optimized-speed" in text
-    assert "mtp.layers.0.post_attention_layernorm.weight" in text and "the +1 is missing" in text
+    assert "mtp.layers.0.self_attn.k_norm.weight" in text and "the +1 is missing" in text
+    assert "input_layernorm" not in text.split("STOP     heads/optimized-speed", 1)[1]
     assert "done     gate/optimized-speed" not in text
 
 

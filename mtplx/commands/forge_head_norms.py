@@ -1,26 +1,33 @@
-"""Every draft-head norm of a built pack against upstream's stored value plus one, tensor by tensor.
+"""Every draft-head norm of a built pack against upstream's stored value (plus one where the model is
+trained on ``1 + w``), tensor by tensor.
 
-The Qwen 3.x and Qwen 4 draft heads are trained with zero-centred RMSNorm gains: the model multiplies by
-``1 + w`` where ``w`` is what the checkpoint stores.  A pack stores each gain so that, after the product's
-loader has done what it does to a draft head, the model multiplies by exactly ``1 + w``.  One tensor that missed
-its shift is invisible to a whole-file check: the 35B-A3B Speed and Balance packs shipped their head's
+A Qwen draft head multiplies by ``1 + w`` for each gain its upstream stores zero-centred, and by ``w`` for each it
+stores absolute. A pack stores each gain so that, after the product's loader has done what it does to a head of
+that family, the model multiplies by exactly what upstream's model does. One tensor that missed its shift is
+invisible to a whole-file check: the 35B-A3B Speed and Balance packs shipped their head's
 ``post_attention_layernorm`` zero-centred beside six shifted gains for five months, and every draft step ran the
 head's experts on an input scaled by ``w`` instead of ``1 + w`` (a third of the pack's speed, repaired at load by
 ``compressed_tensors._repair_unshifted_mtp_norms`` since ``01d074b6``).
 
 So day zero checks the pack it built, before anything else is said about it: for every draft-head norm upstream
-has, the gain the loader hands the model must equal upstream's stored value plus one, channel for channel, at
-the stored type's resolution.  The loader's own conventions are applied, and the load-time repair is not: a pack
-that needs the repair is a pack built wrong, and the step stops (fails closed) with the tensor's name.
+has, the gain the loader hands the model must equal upstream's stored value, plus one where the family is
+zero-centred, channel for channel, at the coarsest stored type's resolution. The load-time repair is not applied:
+a pack that needs it is a pack built wrong, and the step stops (fails closed) with the tensor's name.
 
     python -m mtplx.commands.forge_head_norms <pack folder> <upstream folder> [--family qwen4_exp] [--json]
 
-The loader rules, per family (what ``loaded_gain`` reproduces):
-- ``qwen4_exp`` (``models/qwen4_exp.py``, ``attach_mtp``): the sidecar is read as stored, except the two pre-fc
-  gains, which ship zero-centred and get their +1 at load (``QWEN4_LOAD_SHIFTED``).
-- every other family (``mtp_patch._load_mtp_weights`` -> ``compressed_tensors.shift_delta_mtp_norms``): the
-  sidecar's convention is decided once from its q/k and low-set means; a delta sidecar gets +1 on all seven
-  gains, an absolute one is read as stored.
+The conventions, per family, are the model code's own, read from it (``zero_centred``, ``loaded_gain``):
+- ``qwen4_exp`` (``models/qwen4_exp.py``): upstream stores zero-centred exactly the gains ``Model``'s sanitize
+  shifts (``_HF_NORM_SHIFT_SUFFIXES``: q and k, the stream and indexer norms) and the two pre-fc gains, which
+  ``attach_mtp`` shifts at load (``QWEN4_LOAD_SHIFTED``); the head's input, post-attention and final norms are
+  absolute. The sidecar is read as stored, plus the pre-fc +1.
+- every other family (Qwen 3.5 and 3.6: ``mtp_patch._load_mtp_weights`` ->
+  ``compressed_tensors.shift_delta_mtp_norms``): all seven gains are zero-centred upstream; the sidecar's
+  convention is decided once from its q/k and low-set means, a delta sidecar gets +1 on all seven at load, an
+  absolute one is read as stored.
+
+What this cannot see: a new generation that changes the convention itself. Then our model's code is wrong as
+well, the pack agrees with it, and the sign is a low draft keep rate in the rows (step 5), not this step.
 """
 
 from __future__ import annotations
@@ -45,8 +52,8 @@ HEAD_NORM_SUFFIXES = (
     "pre_fc_norm_embedding.weight",
 )
 FINAL_NORM = "mtp.norm.weight"
-#: The gains the Qwen 4 head's loader shifts itself (``Qwen4ExpForConditional.attach_mtp``): they ship raw
-#: zero-centred. Kept equal to the loader by ``tests/test_forge_head_norms.py``.
+#: The gains the Qwen 4 head's loader shifts itself (``Model.attach_mtp``): they ship raw zero-centred. Kept equal
+#: to the loader by ``tests/test_forge_head_norms.py``.
 QWEN4_LOAD_SHIFTED = ("pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight")
 QWEN4 = "qwen4_exp"
 
@@ -129,6 +136,22 @@ def sidecar_is_delta(norms: dict[str, tuple[np.ndarray, str]]) -> bool:
     return bool(mtp_sidecar_norms_are_delta({key: values for key, (values, _dtype) in norms.items()}))
 
 
+def qwen4_zero_centred() -> tuple[str, ...]:
+    """The Qwen 4 head's gains its upstream stores zero-centred, from the model's own code."""
+
+    from mtplx.models.qwen4_exp import Model
+
+    return tuple(Model._HF_NORM_SHIFT_SUFFIXES) + QWEN4_LOAD_SHIFTED
+
+
+def zero_centred(family: str, key: str) -> bool:
+    """Whether upstream's model multiplies by ``1 + w`` for this stored gain (else by ``w``)."""
+
+    if family == QWEN4:
+        return any(key.endswith(suffix) for suffix in qwen4_zero_centred())
+    return True
+
+
 def loaded_gain(family: str, key: str, stored: np.ndarray, *, delta: bool) -> np.ndarray:
     """The gain the product's loader hands the model for one stored draft-head norm (no load-time repair)."""
 
@@ -172,7 +195,8 @@ def audit(pack: Path, upstream: Path, *, family: str) -> dict[str, Any]:
             problems.append(f"{key}: {list(stored.shape)} in the pack, {list(upstream_values.shape)} upstream")
             continue
         loaded = loaded_gain(family, key, stored, delta=delta)
-        expected = upstream_values + 1.0
+        shifted = zero_centred(family, key)
+        expected = upstream_values + 1.0 if shifted else upstream_values
         error = np.abs(loaded - expected)
         off = int(np.count_nonzero(error > tolerance(expected, upstream_values, dtype, upstream_dtype)))
         row = {
@@ -182,6 +206,7 @@ def audit(pack: Path, upstream: Path, *, family: str) -> dict[str, Any]:
             "stored_mean": round(float(stored.mean()), 4),
             "loaded_mean": round(float(loaded.mean()), 4),
             "expected_mean": round(float(expected.mean()), 4),
+            "upstream_convention": "zero-centred (1 + w)" if shifted else "absolute (w)",
             "largest_error": round(float(error.max()), 6),
             "channels_off": off,
             "ok": off == 0,
@@ -212,7 +237,7 @@ def check(pack: Path, upstream: Path, *, family: str) -> dict[str, Any]:
 
     result = audit(pack, upstream, family=family)
     if not result["ok"]:
-        raise HeadNormMismatch("draft-head norms against upstream plus one: " + "; ".join(result["problems"]))
+        raise HeadNormMismatch("draft-head norms against upstream: " + "; ".join(result["problems"]))
     return result
 
 
@@ -229,9 +254,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         for row in result["rows"]:
             mark = "ok " if row["ok"] else "OFF"
-            print(f"{mark} {row['tensor']}: loaded {row['loaded_mean']}, upstream + 1 {row['expected_mean']}, "
-                  f"largest error {row['largest_error']}")
-        print("GO: every draft-head norm is upstream's plus one" if result["ok"] else "STOP: " + "; ".join(result["problems"]))
+            print(f"{mark} {row['tensor']}: loaded {row['loaded_mean']}, expected {row['expected_mean']} "
+                  f"(upstream {row['upstream_convention']}), largest error {row['largest_error']}")
+        print("GO: every draft-head norm is what upstream's model multiplies by" if result["ok"]
+              else "STOP: " + "; ".join(result["problems"]))
     return 0 if result["ok"] else 1
 
 

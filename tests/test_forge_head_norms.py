@@ -103,16 +103,27 @@ def test_a_zero_centred_sidecar_is_read_with_the_loaders_shift(tmp_path):
     assert result["ok"] and result["sidecar_read_as"] == "zero-centred (+1 at load)"
 
 
-def test_the_qwen4_head_keeps_its_pre_fc_gains_raw_and_a_second_shift_stops(tmp_path):
+def test_the_qwen4_head_follows_its_own_convention_and_a_wrong_shift_stops(tmp_path):
+    """Qwen 4's upstream stores only q, k and the stream norms (shifted by the converter) and the pre-fc gains
+    (shifted at load) zero-centred; the head's input, post-attention and final norms are absolute."""
+
     upstream, values = _upstream(tmp_path)
-    raw_pre_fc = lambda key: not key.endswith(audit.QWEN4_LOAD_SHIFTED)  # noqa: E731
+    zero = audit.qwen4_zero_centred()
+    by_the_converter = lambda key: key.endswith(zero) and not key.endswith(audit.QWEN4_LOAD_SHIFTED)  # noqa: E731
 
-    assert audit.check(_pack(tmp_path, values, raw_pre_fc), upstream, family=audit.QWEN4)["ok"]
+    right = audit.check(_pack(tmp_path, values, by_the_converter), upstream, family=audit.QWEN4)
+    assert right["ok"]
+    conventions = {row["tensor"]: row["upstream_convention"] for row in right["rows"]}
+    assert conventions["mtp.layers.0.input_layernorm.weight"] == "absolute (w)"
+    assert conventions["mtp.layers.0.self_attn.q_norm.weight"] == "zero-centred (1 + w)"
 
-    twice = audit.audit(_pack(tmp_path, values, lambda key: True, name="twice"), upstream, family=audit.QWEN4)
-    off = sorted(row["tensor"] for row in twice["rows"] if not row["ok"])
-    assert off == ["mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight"]
-    assert all("one +1 too many" in problem for problem in twice["problems"])
+    # Stored the other families' way (every gain shifted): five gains are then one +1 too many.
+    wrong = audit.audit(_pack(tmp_path, values, lambda key: True, name="all"), upstream, family=audit.QWEN4)
+    assert sorted(row["tensor"] for row in wrong["rows"] if not row["ok"]) == [
+        "mtp.layers.0.input_layernorm.weight", "mtp.layers.0.post_attention_layernorm.weight", "mtp.norm.weight",
+        "mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight",
+    ]
+    assert all("one +1 too many" in problem for problem in wrong["problems"])
 
 
 def test_a_missing_or_reshaped_gain_stops(tmp_path):
@@ -143,14 +154,18 @@ def test_a_headers_only_source_is_named_as_such():
     assert audit.SYNTHETIC_MARKER == synth_source.MARKER
 
 
-def test_the_qwen4_rule_is_the_loaders():
-    """``QWEN4_LOAD_SHIFTED`` is what ``attach_mtp`` shifts at load, and nothing else."""
+def test_the_qwen4_rule_is_the_model_codes():
+    """``QWEN4_LOAD_SHIFTED`` is what ``attach_mtp`` shifts at load, and the converter's head shifts are the
+    model's own sanitize list: the audit reads the convention the product runs on."""
 
+    from mtplx.commands import forge_qwen4_exp
     from mtplx.models import qwen4_exp
 
     source = inspect.getsource(qwen4_exp.Model.attach_mtp)
     assert all(f'"{name}"' in source for name in audit.QWEN4_LOAD_SHIFTED)
     assert "+ 1.0" in source
+    assert set(forge_qwen4_exp.MTP_NORM_SHIFT_SUFFIXES) == set(qwen4_exp.Model._HF_NORM_SHIFT_SUFFIXES)
+    assert not any(name.endswith(audit.QWEN4_LOAD_SHIFTED) for name in qwen4_exp.Model._HF_NORM_SHIFT_SUFFIXES)
 
 
 @pytest.mark.skipif(not ((SHIPPED / "mtp.safetensors").is_file() and (SOURCE / "model.safetensors.index.json").is_file()),
