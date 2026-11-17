@@ -23,6 +23,7 @@ from .artifacts import (
     mtp_weights_present_on_disk,
     text_config,
 )
+from .backends import signature as _signature
 from .backends.registry import (
     ARCHITECTURE_DECLARED_MODULES,
     ModelCompatibilityError,
@@ -609,6 +610,23 @@ def _install_architectures_declared_module_alias(config: dict[str, Any]) -> bool
             target,
         )
         return True
+    # Neither its model_type nor its architectures name a class of ours. Its
+    # contents can: a hybrid trunk whose every key the module reads.
+    signed = _signature.family(config)
+    if signed in (_signature.QWEN3_5, _signature.QWEN3_5_MOE):
+        try:
+            module = importlib.import_module(f"mlx_lm.models.{signed}")
+        except ImportError:
+            return False
+        sys.modules[alias_name] = module
+        logger.warning(
+            "[model-signature] model_type %r is not one this build knows; its "
+            "config has the blocks of mlx_lm.models.%s and every key in it is "
+            "read, so it loads through that module",
+            model_type,
+            signed,
+        )
+        return True
     return False
 
 
@@ -1112,10 +1130,12 @@ def load(
         a3b_whole_moe_installed=False,
         qwen_row_owned_router_report=router_report,
     )
-    if str((config or {}).get("model_type") or "").lower() in {
-        "qwen4_exp",
-        "qwen4_exp_text",
-    }:
+    if _signature.is_qwen4(config):
+        from .backends import fences as _fences
+
+        runtime.qwen4_lane_plan = _fences.plan(config)
+        for line in runtime.qwen4_lane_plan.lines():
+            logger.info(line)
         relaxed_draft_ties = (
             os.environ.get("MTPLX_QWEN4_RELAXED_DRAFT_TIES", "").strip().lower()
             in {"1", "true", "yes", "on"}
@@ -1189,7 +1209,7 @@ def load(
         # prefill keeps the rule (mtplx/engine/buffer_limits.py).
         from .engine import buffer_limits as _buffer_limits
 
-        runtime.qwen4_buffer_rule_report = _buffer_limits.enable("qwen4_exp")
+        runtime.qwen4_buffer_rule_report = _buffer_limits.enable(_signature.QWEN4)
         logger.info("[qwen4-buffer-rule] %s", runtime.qwen4_buffer_rule_report)
     if whole_moe_plan is not None:
         if compiled_target_factory is None:
@@ -1289,6 +1309,16 @@ def _model_classes_for_config(config: dict[str, Any]) -> tuple[type, type] | Non
     )
     if loader is not None:
         return loader()
+    if _signature.is_qwen4(config):
+        # A hyper-connection trunk under a model_type this table has not
+        # seen: its config's contents say which class builds it.
+        logger.warning(
+            "[model-signature] model_type %r is not one this build knows; its "
+            "config has the blocks of the hyper-connection trunk and every "
+            "key in it is read, so it loads through mtplx.models.qwen4_exp",
+            config.get("model_type"),
+        )
+        return _qwen4_exp_model_classes()
     if not _is_laguna_s_2_1_mlx_4bit_config(config):
         return None
     from .models.laguna import Model, ModelArgs
@@ -1352,7 +1382,9 @@ def _refuse_double_shifted_trunk_norms(model: Any, config: dict[str, Any]) -> No
     tensor mean decides it. Refusal with the cause beats silently serving a
     corrupted trunk — the hide-nothing law.
     """
-    family = str(config.get("model_type") or "").lower()
+    # By contents too: a plain trunk published under a new name is loaded by
+    # the same sanitize and can be double-shifted the same way.
+    family = _signature.family(config) or str(config.get("model_type") or "").lower()
     if family not in {"qwen3_5", "qwen3_next", "qwen3next"}:
         return
     weight = None

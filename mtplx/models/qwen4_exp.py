@@ -59,10 +59,12 @@ from mtplx.attention_context import vision_rope_state
 from mtplx.demotions import note as _note_demotion
 from mlx_lm.models.qwen3_5 import GatedDeltaNet as _Qwen3_5GatedDeltaNet
 from mlx_lm.models.qwen3_next import (
+    Qwen3NextMLP as _DenseMLP,
     Qwen3NextSparseMoeBlock as _Qwen3NextSparseMoeBlock,
 )
 
 from mtplx import moe_sorted_gather, nax_detect
+from mtplx.backends import fences as _fences
 from mtplx.attention_context import current_attention_phase
 from mtplx.compile_state import in_compiled_step_body
 from mtplx.kernels import hc_verify_read
@@ -103,6 +105,8 @@ class TextArgs(BaseModelArgs):
     shared_expert_intermediate_size: int = 640
     norm_topk_prob: bool = True
     decoder_sparse_step: int = 1
+    # Dense MLP width, for a trunk without routed experts (num_experts 0).
+    intermediate_size: Optional[int] = None
 
     # Gated Residual / hyper-connections
     hc_count: int = 4
@@ -140,6 +144,20 @@ class TextArgs(BaseModelArgs):
     mrope_section: Optional[list] = None
     mrope_interleaved: bool = False
 
+    # The draft head as the upstream config declares it: ``mtp`` is its own
+    # sub-config (num_hidden_layers, layer_types), the count is repeated flat.
+    mtp: Optional[Dict[str, Any]] = None
+    mtp_num_hidden_layers: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, params):
+        # The defaults above are Flash-Next's. A config under another name
+        # that leaves a block out (no experts, no indexer) means a model
+        # without that block, not Flash-Next's (mtplx/backends/signature.py).
+        from mtplx.backends import signature
+
+        return super().from_dict(signature.explicit_blocks(params))
+
     def __post_init__(self):
         if self.rope_parameters:
             self.partial_rotary_factor = self.rope_parameters.get(
@@ -168,6 +186,13 @@ class TextArgs(BaseModelArgs):
     @property
     def rotary_dim(self) -> int:
         return int(self.head_dim * self.partial_rotary_factor)
+
+    @property
+    def draft_head_layers(self) -> int:
+        """Decoder layers of the MTP head (one unless the config says more)."""
+
+        declared = (self.mtp or {}).get("num_hidden_layers") or self.mtp_num_hidden_layers
+        return max(1, int(declared or 1))
 
     @property
     def eos_id(self) -> int:
@@ -768,6 +793,25 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         super().__init__(args)
         if getattr(args, "output_gate_type", "sigmoid") == "sigmoid":
             self.norm = SigmoidRMSNormGated(self.head_v_dim, eps=self.layer_norm_epsilon)
+        # The fused kernels have this layer's sizes compiled in. Each is asked
+        # once, here, for the sizes it depends on; a layer of other sizes is
+        # counted under the fence's name and keeps its staged chain.
+        self._conv_kernels_fit = _fences.RECURRENT_KERNELS.admits(
+            conv_width=self.conv_dim,
+            key_width=self.key_dim,
+            conv_kernel=self.conv_kernel_size,
+            key_head_dim=self.head_k_dim,
+        )
+        self._step_kernels_fit = self._conv_kernels_fit and _fences.RECURRENT_KERNELS.admits(
+            key_heads=self.num_k_heads,
+            value_heads=self.num_v_heads,
+            value_head_dim=self.head_v_dim,
+        )
+        self._output_kernel_fits = _fences.RECURRENT_OUTPUT_KERNEL.admits(
+            value_heads=self.num_v_heads,
+            value_head_dim=self.head_v_dim,
+            width=args.hidden_size,
+        )
 
     def __call__(
         self,
@@ -1022,9 +1066,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
-            return False
-        if self.conv_kernel_size != 4 or self.head_k_dim != 128:
+        if not self._conv_kernels_fit:
             return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
@@ -1048,11 +1090,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if cache is not None and getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048 or self.conv_kernel_size != 4:
-            return False
-        if self.head_k_dim != 128 or self.head_v_dim != 128:
-            return False
-        if self.num_k_heads != 16 or self.num_v_heads != 48:
+        if not self._step_kernels_fit:
             return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
@@ -1073,9 +1111,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
-            return False
-        if self.conv_kernel_size != 4 or self.head_k_dim != 128:
+        if not self._conv_kernels_fit:
             return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
@@ -1101,11 +1137,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if cache[1] is None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
-            return False
-        if self.conv_kernel_size != 4 or self.head_k_dim != 128:
-            return False
-        if self.num_v_heads != 48 or self.head_v_dim != 128 or self.num_k_heads != 16:
+        if not self._step_kernels_fit:
             return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
@@ -1122,7 +1154,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         # output path is invisible to replay.
         if B * S != 1 or not _fused_gdn_out_enabled():
             return False
-        if self.num_v_heads != 48 or self.head_v_dim != 128:
+        if not self._output_kernel_fits:
             return False
         if not isinstance(self.norm, SigmoidRMSNormGated):
             return False
@@ -1159,6 +1191,12 @@ class GatedResidual(nn.Module):
         self.input_mix_weight_up = nn.Linear(args.hc_lowrank, hc_hidden, bias=False)
         if use_combine:
             self.block_inject_weight = nn.Linear(hc_hidden, self.hc_count, bias=False)
+        # The one-row read kernels have these three sizes compiled in (the
+        # prefill reads check an owner themselves and are asked every time);
+        # asked once, here: a module of other sizes is counted and keeps its chain.
+        self._stream_kernels_fit = _fences.STREAM_KERNELS.admits(
+            width=args.hidden_size, streams=args.hc_count, stream_rank=args.hc_lowrank
+        )
 
     def _fused_read_applies(self, hyper_input: mx.array) -> bool:
         # The fused kernel hardcodes the family geometry and reads bf16
@@ -1166,10 +1204,10 @@ class GatedResidual(nn.Module):
         # dims, prefill widths) stays on the eager chain.
         if not _fused_hc_enabled():
             return False
-        if self.hc_count != 4 or self.hidden_size != 2560:
+        if not self._stream_kernels_fit:
             return False
         down = self.input_mix_weight_down
-        if hasattr(down, "scales") or down.weight.shape[0] != 320:
+        if hasattr(down, "scales"):
             return False
         if down.weight.dtype != hyper_input.dtype:
             return False
@@ -1184,7 +1222,7 @@ class GatedResidual(nn.Module):
         # widths (rows 2..8) and prefill stay on the eager chain.
         if not _fused_hc_v3_enabled():
             return False
-        if self.hc_count != 4 or self.hidden_size != 2560:
+        if not self._stream_kernels_fit:
             return False
         if "block_inject_weight" not in self:
             return False
@@ -1257,8 +1295,10 @@ class GatedResidual(nn.Module):
             rows *= s
         if not hc_verify_read.MIN_ROWS <= rows <= hc_verify_read.MAX_ROWS:
             return None
-        if rows == 1 and (_fused_hc_enabled() or _fused_hc_v3_enabled()):
-            # The pack's own one-row read keeps one row: it is what ships there.
+        if rows == 1 and self._stream_kernels_fit and (_fused_hc_enabled() or _fused_hc_v3_enabled()):
+            # The pack's own one-row read keeps one row: it is what ships
+            # there.  (A pack its kernels do not fit has none, and takes this
+            # read at one row where the probes proved it.)
             return None
         if context != hc_verify_read.COMPILED and _fused_hc_enabled():
             # An operator's eager read (1 to 8 rows) keeps its eager calls.
@@ -1414,6 +1454,13 @@ def _named_gated_residuals(owner: Any):
 
 
 class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
+    def __init__(self, args):
+        super().__init__(args)
+        # The fused decode and verify kernels below have the trunk's width
+        # compiled in and no check of their own. Asked once, here: a block of
+        # another width is counted and keeps the stock chain.
+        self._expert_kernels_fit = _fences.EXPERT_LANE.admits(width=args.hidden_size)
+
     def __call__(self, x: mx.array) -> mx.array:
         # Fused decode path (MTPLX_FUSED_MOE_DECODE=1 + sanitize-fused gu
         # weights): collapses gate_up -> GLU -> down -> weighted-sum into two
@@ -1425,6 +1472,7 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             x.shape[-2] == 1
             and x.size == x.shape[-1]  # B*S == 1
             and _fused_moe_decode_enabled()
+            and self._expert_kernels_fit
             and isinstance(sw, _FusedGateUpSwitchGLU)
             and sw.bits == 4
             and sw.group_size in (32, 64)
@@ -1468,6 +1516,7 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             and 2 <= x.shape[-2] <= 4
             and x.size == x.shape[-2] * x.shape[-1]  # B == 1
             and _fused_moe_verify_enabled()
+            and self._expert_kernels_fit
             and isinstance(sw, _FusedGateUpSwitchGLU)
             and sw.bits == 4
             and sw.group_size in (32, 64)
@@ -1827,6 +1876,18 @@ class _FusedGDNInProj(nn.Module):
         return mx.split(y, self._splits, axis=-1)
 
 
+def _trunk_width(model) -> int:
+    """The hidden size every input projection of ``model``'s trunk reads.
+
+    The sanitize-time fusions below recover a pack's bits and group size
+    from its packed shapes, which takes the input width: Flash-Next's 2,560
+    written here as a number would unpack any other trunk at the wrong bits
+    without an error.
+    """
+
+    return int(model.language_model.args.hidden_size)
+
+
 _LAYER_GDN_RE = re.compile(
     r"^(.*\.layers\.(\d+)\.linear_attn)\.in_proj_qkv\.weight$"
 )
@@ -1866,7 +1927,7 @@ def _fuse_gdn_in_proj_sanitize(model, out: dict) -> dict:
         if any(w.shape[-1] != k_words or s.shape[-1] != n_groups for w, s, _ in parts):
             continue  # mixed packing: stay stock
         gdn = model.layers[idx].linear_attn
-        k_in = 2560  # in_proj input dim = hidden (same contract as gate_up)
+        k_in = _trunk_width(model)  # in_proj input dim = hidden (same contract as gate_up)
         group_size = k_in // n_groups
         bits = (k_words * 32) // k_in
         if bits not in (4, 8):
@@ -1953,10 +2014,13 @@ def _fuse_qsa_qkv_sanitize(model, out: dict) -> dict:
         ):
             parts = parts[:3]
             fused_subs = fused_subs[:3]
+        # An attention layer without an indexer keeps its three products: the
+        # fused form is proven on layers that have one, and a trunk of
+        # ordinary attention is outside the verify lane that asks for it.
         attn = model.layers[idx].self_attn
         if getattr(attn, "indexer", None) is None:
             continue
-        k_in = 2560  # attention input dim = hidden (same contract as gate_up)
+        k_in = _trunk_width(model)  # attention input dim = hidden (same contract as gate_up)
         group_size = k_in // n_groups
         bits = (k_words * 32) // k_in
         if bits not in (4, 8):
@@ -2997,7 +3061,7 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
                 continue  # bf16/tiny checkpoints: stock path
             if (gb is None) != (ub is None):
                 continue
-            k_in = 2560  # gate/up input dim = hidden for both blocks
+            k_in = _trunk_width(model)  # gate/up input dim = hidden for both blocks
             group_size = k_in // gs.shape[-1]
             bits = (gw.shape[-1] * 32) // k_in
             if gb is None:
@@ -3075,7 +3139,7 @@ def _fuse_mtp_gate_up(mtp, out: dict) -> int:
                 continue  # unquantized or non-affine packs: the stock chain
             if gw.dtype != mx.uint32 or tuple(gw.shape) != tuple(uw.shape) or tuple(gs.shape) != tuple(us.shape):
                 continue
-            k_in = 2560  # gate/up input dim = hidden for both blocks
+            k_in = int(mtp.hyper_connection_mixer.hidden_size)  # gate/up input dim = hidden for both blocks
             group_size = k_in // gs.shape[-1]
             bits = (gw.shape[-1] * 32) // k_in
             mod = getattr(block, sub)
@@ -7145,7 +7209,10 @@ class DecoderLayer(nn.Module):
             self.linear_attn = GatedDeltaNet(args)
         else:
             self.self_attn = Attention(args)
-        self.mlp = SparseMoeBlock(args)
+        if args.num_experts:
+            self.mlp = SparseMoeBlock(args)
+        else:
+            self.mlp = _DenseMLP(args.hidden_size, args.intermediate_size)
         self.attn_hyper_connection = GatedResidual(args)
         self.mlp_hyper_connection = GatedResidual(args)
         if (layer_idx + 1) in args.ple_layer_ids:
@@ -7842,7 +7909,10 @@ class TextModel(nn.Module):
         return self.mtp.fuse_and_run_history(hidden_states, emb, mtp_cache)
 
     def make_mtp_cache(self):
-        return [QSACache(self.model.args.indexer_compress_ratio or 4)]
+        ratio = self.model.args.indexer_compress_ratio or 4
+        head = getattr(self, "mtp", None)
+        layers = len(head.layers) if head is not None else self.model.args.draft_head_layers
+        return [QSACache(ratio) for _ in range(layers)]
 
     def make_cache(self):
         ratio = self.model.args.indexer_compress_ratio or 4
@@ -7866,16 +7936,18 @@ class Qwen4ExpMTP(nn.Module):
     (pre_fc_norm_hidden is [hc*d]); each 2560-wide substream goes through the
     SHARED fc_hidden [d,d]; the normed+projected token embedding
     (pre_fc_norm_embedding -> fc_embedding, both [d]-sized) is broadcast-added
-    into every substream; the fused widened stream runs ONE full-attention
-    DecoderLayer (QSA + MoE + hyper-connections, its own tensors) and this
-    head's own mixer collapses back to d for the SHARED trunk lm_head.
+    into every substream; the fused widened stream runs the head's
+    full-attention DecoderLayers (attention, MLP and hyper-connections, their
+    own tensors; one layer in Flash-Next, as many as ``TextArgs.mtp`` says
+    elsewhere) and this head's own mixer collapses back to d for the SHARED
+    trunk lm_head.
 
     Correctness is graded by measured acceptance — the probability-ratio
     verify contract keeps outputs exact for ANY draft head, so a mis-wiring
     can only cost speed, never quality.
     """
 
-    def __init__(self, args: TextArgs):
+    def __init__(self, args: TextArgs, layers: Optional[int] = None):
         super().__init__()
         d = args.hidden_size
         self.pre_fc_norm_embedding = nn.RMSNorm(d, eps=args.rms_norm_eps)
@@ -7886,7 +7958,7 @@ class Qwen4ExpMTP(nn.Module):
             i for i, t in enumerate(args.layer_types)
             if t != "linear_attention" and (i + 1) not in args.ple_layer_ids
         )
-        self.layers = [DecoderLayer(args, fa_idx)]
+        self.layers = [DecoderLayer(args, fa_idx) for _ in range(layers or args.draft_head_layers)]
         self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
         self._hc = args.hc_count
         object.__setattr__(self, "_mtp_prepare_inputs_impl", self._prepare_inputs_eager)
@@ -7931,13 +8003,15 @@ class Qwen4ExpMTP(nn.Module):
         }
 
     def fuse_and_run(self, widened: mx.array, tok_emb: mx.array, cache) -> mx.array:
-        """Fuse (widened, token embedding) and run the head's layer; returns
+        """Fuse (widened, token embedding) and run the head's layers; returns
         the PRE-mixer widened output — the recursion state for deeper drafts."""
         h = self._mtp_prepare_inputs_impl(widened, tok_emb)
-        # cache is the make_mtp_cache() list (runtime convention); the single
-        # layer consumes its own QSACache entry
-        layer_cache = cache[0] if cache is not None else None
-        return self.layers[0](h, input_ids=None, ssm_mask=None, cache=layer_cache)
+        # cache is the make_mtp_cache() list (runtime convention): one
+        # QSACache entry for each of the head's layers.
+        for index, layer in enumerate(self.layers):
+            layer_cache = cache[index] if cache is not None else None
+            h = layer(h, input_ids=None, ssm_mask=None, cache=layer_cache)
+        return h
 
     def fuse_and_run_history(
         self,
@@ -7954,8 +8028,12 @@ class Qwen4ExpMTP(nn.Module):
         """
 
         h = self._prepare_inputs_eager(widened, tok_emb)
-        layer_cache = cache[0] if cache is not None else None
-        layer = self.layers[0]
+        # Every layer but the last feeds the next, so it runs whole; only the
+        # last one's output is the thing a prefill loop throws away.
+        for index, layer in enumerate(self.layers[:-1]):
+            h = layer(h, input_ids=None, ssm_mask=None, cache=cache[index] if cache is not None else None)
+        layer = self.layers[-1]
+        layer_cache = cache[len(self.layers) - 1] if cache is not None else None
         if (
             isinstance(layer_cache, QSACache)
             and not getattr(layer_cache, "fixed_capacity", False)
@@ -7970,7 +8048,7 @@ class Qwen4ExpMTP(nn.Module):
                 layer.self_attn(mixed, layer_cache)
             finally:
                 _QSA_HISTORY_ONLY.reset(token)
-            return _qsa_cache_arrays(layer_cache)
+            return [leaf for entry in cache for leaf in _qsa_cache_arrays(entry)]
         return layer(h, input_ids=None, ssm_mask=None, cache=layer_cache)
 
     def __call__(self, widened: mx.array, tok_emb: mx.array, cache) -> mx.array:
@@ -8052,7 +8130,10 @@ class Model(nn.Module):
             return False
         raw = mx.load(str(path))
         args = self.language_model.args
-        mtp = Qwen4ExpMTP(args)
+        # The sidecar is the head: its tensor names say how many layers it
+        # has, whatever the config declares (shipped configs have left the
+        # declaration null before).
+        mtp = Qwen4ExpMTP(args, layers=_sidecar_head_layers(raw))
 
         flat = dict(raw)
         stripped = {}
@@ -8335,6 +8416,17 @@ class Model(nn.Module):
         return predicate
 
 
+def _sidecar_head_layers(tensors) -> Optional[int]:
+    """How many decoder layers an MTP sidecar's tensor names describe."""
+
+    indices = {
+        int(match.group(1))
+        for match in (re.match(r"mtp\.layers\.(\d+)\.", name) for name in tensors)
+        if match
+    }
+    return max(indices) + 1 if indices else None
+
+
 def _tree_keys(module: nn.Module):
     from mlx.utils import tree_flatten
 
@@ -8359,11 +8451,9 @@ def is_qwen4_exp_mtp_config(config: dict) -> bool:
     decided by :meth:`Model.attach_mtp` at inject time — mirroring the
     DeepSeek-V4 "weight presence is decided later" convention.
     """
-    cfg = config or {}
-    mt = str(cfg.get("model_type") or "").lower()
-    tc = cfg.get("text_config") or {}
-    tmt = str(tc.get("model_type") or "").lower()
-    return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+    from mtplx.backends import signature
+
+    return signature.is_qwen4(config)
 
 
 def inject_qwen4_exp_mtp_support(

@@ -1264,6 +1264,12 @@ def model_family_from_inspection(
         # sampler/draft/reasoning policy never rides the dense-27B qwen3_8
         # contract (#268 kept them apart by exclusion; this is the positive
         # identity).
+        if _inspection_states_backend(inspection, QWEN3_NEXT_DESCRIPTOR.backend_id):
+            # The name is of the Qwen 4 generation and the checkpoint is a
+            # plain trunk: draft, KV and reasoning policy follow the trunk
+            # that will run, so it takes the newest dense contract, not the
+            # hyper-connection one.
+            return "qwen3_8"
         return "qwen4_exp"
     if backend_id == GEMMA4_ASSISTANT_DESCRIPTOR.backend_id or "gemma4" in text or "gemma-4" in text:
         return "gemma4"
@@ -1623,6 +1629,19 @@ def descriptor_for_backend_id(value: str | None) -> BackendDescriptor:
     if not backend_id:
         return QWEN3_NEXT_DESCRIPTOR
     return DESCRIPTORS_BY_BACKEND_ID.get(backend_id, NATIVE_CONTRACT_DESCRIPTOR)
+
+
+def _inspection_states_backend(inspection: dict[str, Any] | None, backend_id: str) -> bool:
+    """The inspection itself names this backend or its architecture; a silent
+    inspection (which ``backend_id_from_inspection`` defaults) states nothing."""
+
+    data = inspection or {}
+    compatibility = data.get("compatibility") if isinstance(data.get("compatibility"), dict) else {}
+    stated = data.get("recommended_backend") or compatibility.get("recommended_backend")
+    if stated:
+        return str(stated) == backend_id
+    descriptor = descriptor_for_architecture_id(data.get("mtp_arch") or compatibility.get("arch_id"))
+    return descriptor is not None and descriptor.backend_id == backend_id
 
 
 def backend_id_from_inspection(inspection: dict[str, Any] | None) -> str:

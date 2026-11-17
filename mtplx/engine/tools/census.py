@@ -855,14 +855,16 @@ def _cmd_blocks(args: argparse.Namespace) -> int:
 
 def _cmd_synth(args: argparse.Namespace) -> int:
     refuse_if_held()
+    from mtplx.backends import candidate_shapes
     from mtplx.engine.tools import synth_flash_next as synth
 
+    shape = candidate_shapes.BY_NAME[args.shape] if args.shape else None
     result, report = synth.census_round(
         rounds=args.rounds, backend=args.backend, layers=args.layers, vocab=args.vocab,
-        prompt_tokens=args.prompt_tokens, seed=args.seed, recipe=args.recipe,
+        prompt_tokens=args.prompt_tokens, seed=args.seed, recipe=args.recipe, shape=shape,
     )
     result.notes = report + result.notes
-    text = render(result, title="Launch census, synthetic Flash-Next at the real geometry")
+    text = render(result, title=f"Launch census, synthetic {args.shape or 'Flash-Next'} at the real geometry")
     if args.out:
         Path(args.out).write_text(text)
         Path(args.out).with_suffix(".tape.txt").write_text(render_tape(result))
@@ -892,6 +894,7 @@ def main(argv: list[str] | None = None) -> int:
     synth.add_argument("--backend", choices=("auto", "engine", "dtrace"), default="auto")
     synth.add_argument("--recipe", choices=("optimized-speed", "bare-speed"), default="optimized-speed",
                        help="whose packing the synthetic model carries")
+    synth.add_argument("--shape", help="a candidate shape at its release sizes (mtplx.backends.candidate_shapes) instead of Flash-Next")
     synth.add_argument("--out")
     synth.set_defaults(fn=_cmd_synth)
     args = parser.parse_args(argv)

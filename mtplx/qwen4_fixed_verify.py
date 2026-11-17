@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from functools import partial
 from types import MethodType
@@ -21,57 +22,18 @@ _PLE_ROW_NAMES = ("ple_hidden", "ple_ids")
 
 
 def is_qwen4_fixed_verify_config(config: dict[str, Any]) -> bool:
-    """Identify the one measured Flash-Next fixed-M4 model geometry."""
+    """Whether a pack's config is one the fixed verify step serves.
 
-    text = config.get("text_config")
-    if not isinstance(text, dict):
-        return False
-    observed = (
-        config.get("model_type"),
-        text.get("model_type"),
-        text.get("hidden_size"),
-        text.get("num_hidden_layers"),
-        text.get("hc_count"),
-        text.get("hc_lowrank"),
-        text.get("indexer_compress_ratio"),
-        text.get("linear_num_key_heads"),
-        text.get("linear_num_value_heads"),
-        text.get("linear_key_head_dim"),
-        text.get("linear_value_head_dim"),
-        text.get("ple_layer_ids"),
-        text.get("ngram_size"),
-        text.get("ngram_vocab_size_base"),
-        text.get("heads_per_ngram"),
-        text.get("ple_embed_dim"),
-        text.get("ngram_sidecar"),
-        text.get("num_experts"),
-        text.get("num_experts_per_tok"),
-        text.get("moe_intermediate_size"),
-        text.get("vocab_size"),
-    )
-    return observed == (
-        "qwen4_exp",
-        "qwen4_exp_text",
-        2560,
-        48,
-        4,
-        320,
-        4,
-        16,
-        48,
-        128,
-        128,
-        [2],
-        3,
-        20_000_000,
-        8,
-        2560,
-        True,
-        512,
-        10,
-        640,
-        248_320,
-    )
+    The step is generic in every size (its kernels prove themselves on the
+    loaded weights, the engine checks each program bit for bit on first use),
+    so the answer is the lane plan's: a hyper-connection trunk inside the
+    step's few shape limits (``mtplx.backends.fences.FIXED_VERIFY``).
+    """
+
+    from .backends import fences
+
+    plan = fences.plan(config)
+    return plan is not None and plan.serves(fences.FIXED_VERIFY)
 
 
 def qwen4_fixed_verify_enabled() -> bool:
@@ -85,6 +47,23 @@ def _text_model(runtime: Any):
 
 def _inner(runtime: Any):
     return _text_model(runtime).model
+
+
+def _no_ngram_aux(self: Any, input_ids, cache) -> mx.array:
+    """The step's auxiliary input for a model without n-gram rows.
+
+    The step is called as ``(ids, auxiliary, ...state)`` whatever the model:
+    with no n-gram layer nothing reads the auxiliary, and one evaluated
+    scalar keeps the call's shape without a second form of the step.
+    """
+
+    del input_ids, cache
+    aux = getattr(self, "_mtplx_no_ngram_aux", None)
+    if aux is None:
+        aux = mx.zeros((1,), dtype=mx.int32)
+        mx.eval(aux)
+        self._mtplx_no_ngram_aux = aux
+    return aux
 
 
 def _prepare_compiled_verify_aux(self: Any, input_ids, cache) -> mx.array:
@@ -213,16 +192,18 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         previous.dtype,
         int(inner.args.ple_embed_dim),
     )
-    production = int(inner.args.hidden_size) == 2560
-    exact = observed == (2, 3, 8, (1, 2), mx.int64, 2560)
-    internally_consistent = (
+    # The gathered rows enter the step at the table's own width (one row of
+    # every hash head per token); the layer projects them to the trunk, so a
+    # table narrower or wider than the trunk is served like Flash-Next's.
+    consistent = (
         observed[0:2] == (2, 3)
         and observed[2] > 0
         and observed[3] == (1, 2)
         and observed[4] == mx.int64
-        and observed[5] == int(inner.args.hidden_size)
+        and observed[5] > 0
+        and observed[5] % (observed[0] * observed[2]) == 0
     )
-    if sidecar is None or (not exact if production else not internally_consistent):
+    if sidecar is None or not consistent:
         raise ValueError(
             f"qwen4 fixed-M4 sidecar auxiliary geometry mismatch: {observed}"
         )
@@ -232,28 +213,9 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         raise ValueError(
             f"qwen4 fixed-M4 sidecar auxiliary constants mismatch: {const_shapes}"
         )
-    if production:
-        storage = (
-            int(sidecar.bits),
-            int(sidecar.group_size),
-            tuple(
-                (name, tuple(sidecar._maps[name][0].shape[1:]), sidecar._maps[name][1])
-                for name in ("weight", "scales", "biases")
-            ),
-        )
-        expected_storage = (
-            4,
-            32,
-            (
-                ("weight", (20,), "U32"),
-                ("scales", (5,), "BF16"),
-                ("biases", (5,), "BF16"),
-            ),
-        )
-        if storage != expected_storage:
-            raise ValueError(
-                f"qwen4 fixed-M4 sidecar auxiliary storage mismatch: {storage}"
-            )
+    storage = _sidecar_storage_problem(sidecar)
+    if storage:
+        raise ValueError(f"qwen4 fixed-M4 sidecar auxiliary storage mismatch: {storage}")
     prompt_tail = tuple(
         [int(embedding.eos_id), int(embedding.eos_id)]
         + [int(token) for token in prompt_ids[-2:]]
@@ -285,6 +247,38 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         prefetch=getattr(sidecar, "prefetch_rows_np", None),
         count_cache=cache if expert_count.enabled() else None,
     )
+
+
+def _sidecar_storage_problem(sidecar: Any) -> str:
+    """Why the staged gather does not serve a quantized n-gram sidecar; "" when it does.
+
+    The gather is validated at one packing (``fences.STAGED_NGRAM_LAYOUT``,
+    the one the forge writes), at whatever row width the table has: a row of
+    ``d`` values at ``b`` bits in groups of ``g`` is ``d * b / 32`` words with
+    ``d / g`` scales and as many biases (Flash-Next: 160 values, 20 words, 5
+    and 5).  A raw table (0 bits), or a gather that is not a packed table at
+    all (the suites bind their own), has no packing to agree with.
+    """
+
+    from .backends.fences import STAGED_NGRAM_LAYOUT
+
+    bits = int(getattr(sidecar, "bits", 0) or 0)
+    if bits <= 0:
+        return ""
+    group = int(sidecar.group_size)
+    if (bits, group) != STAGED_NGRAM_LAYOUT:
+        return f"{bits} bits in groups of {group}; the staged gather is validated at {STAGED_NGRAM_LAYOUT}"
+    columns = {name: (int(sidecar._maps[name][0].shape[1]), sidecar._maps[name][1]) for name in sidecar._maps}
+    if set(columns) != {"weight", "scales", "biases"}:
+        return f"arrays {sorted(columns)}"
+    (words, word_type), (scales, scale_type), (biases, bias_type) = (columns[name] for name in ("weight", "scales", "biases"))
+    # The forge writes bfloat16 scales and biases; an FP16 sibling (forge_fp16) float16 ones. Either way the
+    # gather dequantizes to that type, as the in-graph table of the same file does.
+    if word_type != "U32" or scale_type != bias_type or scale_type not in ("BF16", "F16"):
+        return f"stored as {word_type} words with {scale_type} scales and {bias_type} biases"
+    if scales != biases or words * 32 != scales * group * bits:
+        return f"{bits} bits in groups of {group}: {words} words, {scales} scales, {biases} biases a row"
+    return ""
 
 
 def _forward_ar_capture(
@@ -377,20 +371,13 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     ple = tuple(
         index for index, layer in enumerate(layers) if getattr(layer, "ple", None)
     )
-    if not linear or not qsa or len(ple) != 1 or not layers[ple[0]].is_linear:
-        raise ValueError("qwen4 fixed-M4 verifier requires mixed QSA/GDN and one PLE")
+    from .backends import fences
+    from .backends.geometry import Geometry
 
-    args = inner.args
-    if int(args.hidden_size) == 2560:
-        observed = (
-            len(layers),
-            len(linear),
-            len(qsa),
-            int(args.hc_count),
-            int(args.indexer_compress_ratio),
-        )
-        if observed != (48, 36, 12, 4, 4):
-            raise ValueError(f"qwen4 fixed-M4 production geometry mismatch: {observed}")
+    outside = fences.FIXED_VERIFY.why_not(Geometry.from_config(dataclasses.asdict(inner.args)))
+    if outside:
+        raise ValueError(f"qwen4 fixed-M4 verifier does not serve this model: {outside}")
+    ngram_layer = ple[0] if ple else None
 
     from .kernels import expert_count
 
@@ -398,7 +385,7 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     if expert_count.enabled():
         # MTPLX_QWEN4_EXPERT_COUNT: one more capture, on the first GDN layer
         # that carries no n-gram rows (its extra slot is otherwise unused).
-        count_layer = next(index for index in linear if index != ple[0])
+        count_layer = next(index for index in linear if index != ngram_layer)
         expert_count.set_capture_layer(count_layer)
         print(
             f"[mtplx] expert count on: each 4-row verify forward writes a line to {expert_count.path()}",
@@ -406,20 +393,23 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
         )
     extra = []
     for index in linear:
-        names = _GDN_ROW_NAMES + (_PLE_ROW_NAMES if index == ple[0] else ())
+        names = _GDN_ROW_NAMES + (_PLE_ROW_NAMES if index == ngram_layer else ())
         if index == count_layer:
             names = names + (expert_count.CAPTURE_NAME,)
         extra.append((index, names))
 
     runtime.forward_ar_capture = MethodType(_forward_ar_capture, runtime)
-    runtime.prepare_compiled_verify_aux = MethodType(
-        _prepare_compiled_verify_aux, runtime
-    )
-    ple_embedding = layers[ple[0]].ple.ple_embedding
-    if ple_embedding.ngram_embedding._sidecar is not None:
-        runtime.build_fixed_m4_compiled_verify_aux = MethodType(
-            _build_fixed_m4_compiled_verify_aux, runtime
+    if ngram_layer is None:
+        runtime.prepare_compiled_verify_aux = MethodType(_no_ngram_aux, runtime)
+    else:
+        runtime.prepare_compiled_verify_aux = MethodType(
+            _prepare_compiled_verify_aux, runtime
         )
+        ple_embedding = layers[ngram_layer].ple.ple_embedding
+        if ple_embedding.ngram_embedding._sidecar is not None:
+            runtime.build_fixed_m4_compiled_verify_aux = MethodType(
+                _build_fixed_m4_compiled_verify_aux, runtime
+            )
     runtime.commit_compiled_verify_captures = MethodType(
         _commit_compiled_verify_captures, runtime
     )

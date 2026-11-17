@@ -33,12 +33,11 @@ on when a row shows it flat or better; until then the lazy graph serves.
 
 from __future__ import annotations
 
-import weakref
+import os
 from typing import Any, Callable
 
-import os
-
-from .site import ReplaySite, quiet_start
+from . import sites
+from .site import ReplaySite
 
 COMMIT = "qwen4.commit"
 SWITCH_ENV = "MTPLX_NATIVE_ENGINE_COMMIT"
@@ -58,26 +57,20 @@ def _output_name(index: int) -> str:
 def commit_site(model: Any) -> ReplaySite:
     """The site of ``model``'s recurrent commit (one per loaded model)."""
 
-    site = getattr(model, _ATTRIBUTE, None)
-    if site is None:
-        from .sites_qwen4 import _SITES
-
-        # The captured rows arrive as views of the buffers the verify step
-        # wrote them into; the replays only read them.
-        # The layers' replays do not depend on one another: the form MLX
-        # itself encodes (one concurrent pass, its barriers) lets them overlap
-        # on the GPU, where the verify step's serial passes would queue them.
-        site = ReplaySite(
-            COMMIT,
-            output_names=_output_name,
-            fence_strided=False,
-            dispatch=("concurrent", "recorded"),
-        )
-        ref = weakref.ref(model)
-        site.pin_from(lambda: _parameters(ref()))
-        object.__setattr__(model, _ATTRIBUTE, site)
-        _SITES.add(site)
-    return site
+    # The captured rows arrive as views of the buffers the verify step wrote
+    # them into; the replays only read them, so the strided-input fence is
+    # off. The layers' replays do not depend on one another: the form MLX
+    # itself encodes (one concurrent pass, its barriers) lets them overlap on
+    # the GPU, where the verify step's serial passes would queue them.
+    return sites.site_for(
+        model,
+        _ATTRIBUTE,
+        COMMIT,
+        weights=sites.module_weights,
+        output_names=_output_name,
+        fence_strided=False,
+        dispatch=("concurrent", "recorded"),
+    )
 
 
 def site_of_runtime(runtime: Any) -> ReplaySite | None:
@@ -94,22 +87,6 @@ def site_of_runtime(runtime: Any) -> ReplaySite | None:
     return commit_site(text)
 
 
-def _parameters(model: Any) -> list:
-    """The model's weights: the replays read each layer's decay parameters."""
-
-    if model is None:
-        return []
-    from mlx.utils import tree_flatten
-
-    arrays = []
-    seen: set[int] = set()
-    for _name, value in tree_flatten(model.parameters()):
-        if hasattr(value, "nbytes") and id(value) not in seen:
-            seen.add(id(value))
-            arrays.append(value)
-    return arrays
-
-
 def commit_recurrent(
     model: Any,
     items: list[tuple[Any, tuple, Any]],
@@ -119,45 +96,17 @@ def commit_recurrent(
     verified_tokens: int,
     committed_tokens: int | None = None,
 ) -> list[tuple]:
-    """``(conv tail, state)`` after the kept rows for every item, in order.
+    """``sites.commit_recurrent`` on ``model``'s commit site when the switch
+    asks for it, and the model's own lazy replays when it does not."""
 
-    ``items`` are ``(layer, rows, pre)``: a recurrent layer, the six arrays
-    its verify forward captured and its state before the verify.
-    ``replay(layer, rows, pre)`` is the model's own lazy replay of one layer.
-    ``committed_tokens`` is the length of the answer so far (None: unknown):
-    nothing is recorded or checked inside an answer's first tokens.
-
-    When the site serves, the results are evaluated arrays and ``replay`` is
-    not called. Otherwise they are ``replay``'s lazy results, and on a call
-    the site records or checks they are evaluated here before it returns.
-    """
-
-    ticket = None
-    inputs: list = []
-    site = commit_site(model) if enabled() else None
-    if site is not None and not site.declined():
-        for _layer, rows, pre in items:
-            inputs.extend(rows)
-            inputs.extend(pre[:2])
-        if all(hasattr(value, "nbytes") for value in inputs):
-            key = (int(keep_tokens), int(verified_tokens), len(items))
-            ticket = site.begin(
-                key,
-                inputs,
-                quiet=False if committed_tokens is None else quiet_start(committed_tokens),
-            )
-    if ticket is not None and ticket.native:
-        flat = ticket.outputs
-    else:
-        flat = []
-        for layer, rows, pre in items:
-            flat.extend(replay(layer, rows, pre))
-    if ticket is not None:
-        # A recorded or checked call evaluates the model's graph here and
-        # closes; a native call closes its times; any other does nothing.
-        ticket.finish(flat)
-    del inputs
-    return [(flat[2 * index], flat[2 * index + 1]) for index in range(len(items))]
+    return sites.commit_recurrent(
+        commit_site(model) if enabled() else None,
+        items,
+        replay,
+        keep_tokens=keep_tokens,
+        verified_tokens=verified_tokens,
+        committed_tokens=committed_tokens,
+    )
 
 
 __all__ = ["COMMIT", "commit_recurrent", "commit_site", "site_of_runtime"]

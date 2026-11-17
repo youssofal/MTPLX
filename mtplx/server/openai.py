@@ -1191,10 +1191,16 @@ def _server_runtime_env_overrides(
             # on (graphbank.from_qsa_cache; the first port's 249,670-token
             # refusal was exactly the fused flag armed with rows-gather off),
             # so it is derived from the resolved pair, never stamped alone.
+            # Its kernel has the attention bank's shape compiled in and the
+            # promotion refuses any other, so a pack outside that fence boots
+            # on the lane without it (and is told so at startup).
+            from mtplx.backends import fences as _fences
+
             if (
                 _qwen4_port_opt_in(overrides, "MTPLX_QWEN4_FIXED_M4_VERIFY")
                 and _qwen4_port_opt_in(overrides, "MTPLX_QSA_GATHER")
                 and os.environ.get("MTPLX_QSA_M4_FUSED_KV_GATHER") is None
+                and not _served_fence_decline(args, _fences.SELECTED_ROW_GATHER)
             ):
                 overrides.setdefault("MTPLX_QSA_M4_FUSED_KV_GATHER", "1")
             # Rows-gather width 32 (2026-09-02 overnight window: ~3 ms/round
@@ -1394,14 +1400,12 @@ def _served_trunk_quant_bits(args: argparse.Namespace) -> int | None:
 
 
 def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:
-    try:
-        with open(Path(str(args.model)) / "config.json", "rb") as fh:
-            cfg = json.load(fh)
-    except Exception:
-        return False
-    mt = str(cfg.get("model_type") or "").lower()
-    tmt = str((cfg.get("text_config") or {}).get("model_type") or "").lower()
-    return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+    """Whether the served pack is a hyper-connection trunk, by its config's
+    contents (mtplx/backends/signature.py): a new model_type string is still
+    this family."""
+    from mtplx.backends import signature
+
+    return signature.is_qwen4(_served_model_config(args))
 
 
 _QWEN4_PORT_TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -1500,6 +1504,18 @@ def _served_model_config(args: argparse.Namespace) -> dict[str, Any] | None:
     return config if isinstance(config, dict) else None
 
 
+def _served_fence_decline(args: argparse.Namespace, fence: Any) -> str:
+    """Why the served pack's sizes are outside ``fence`` (mtplx/backends/fences.py);
+    "" when they are inside, or when the pack is no hyper-connection trunk."""
+    from mtplx.backends import fences
+
+    plan = fences.plan(_served_model_config(args))
+    if plan is None:
+        return ""
+    verdict = plan.verdict(fence)
+    return "the pack has no such block" if verdict.absent else verdict.why_not
+
+
 def _served_module_quantization(
     config: Mapping[str, Any], module: str
 ) -> tuple[int, int, str] | None:
@@ -1536,9 +1552,14 @@ def _frspec_head_decline(args: argparse.Namespace) -> str:
     """Why the FR-Spec draft head cannot be built from this pack's head; "" when it can."""
     from mtplx.frspec_draft import NATIVE_HEAD_LAYOUTS, native_head_layout_supported
 
+    from mtplx.backends import fences
+
     config = _served_model_config(args)
     if config is None:
         return "the pack's config.json is not readable"
+    outside = _served_fence_decline(args, fences.DRAFT_VOCABULARY)
+    if outside:
+        return f"{outside} (the ranked list is this tokenizer's)"
     text = config.get("text_config")
     if isinstance(text, Mapping) and text.get("tie_word_embeddings"):
         return "the pack ties its head to the embedding"
@@ -1599,11 +1620,15 @@ def _qwen4_stage3_decline(args: argparse.Namespace) -> str:
     Speed's (routed Q4/g32, shared Q8/g64) or Bare Speed's (routed Q4/g64,
     shared Q4/g64), the same in every layer.
     """
+    from mtplx.backends import fences
     from mtplx.kernels.expert_packing import ExpertPacking, supported
 
     config = _served_model_config(args)
     if config is None:
         return "the pack's config.json is not readable"
+    outside = _served_fence_decline(args, fences.EXPERT_LANE)
+    if outside:
+        return f"{outside} (the expert kernels have their sizes compiled in)"
     text = config.get("text_config")
     layers = text.get("num_hidden_layers") if isinstance(text, Mapping) else None
     if not isinstance(layers, int) or layers <= 0:
@@ -1650,15 +1675,26 @@ def _qwen4_pack_lane_notes(
     stamped per pack from config.json; a pack outside their contracts boots
     without them, and before these lines the log said nothing (the launch cuts
     still announced themselves on). Nothing is printed for a lane the operator
-    set, for a pack that gets both, or outside the fixed-M4 Flash-Next lane.
+    set, for a pack that gets every lane, or outside the hyper-connection
+    family.
+
+    The pack's sizes come first (mtplx/backends/fences.py): every fast path
+    whose kernels are built for other sizes is named with what the pack runs
+    instead, so a pack of a new geometry never boots slow in silence.
     """
-    if not _served_model_type_is_qwen4_exp(args) or not _served_model_is_qwen4_fixed_m4(args):
+    from mtplx.backends import fences
+
+    plan = fences.plan(_served_model_config(args))
+    if plan is None:
         return []
-    notes = []
+    notes = plan.lines(besides=(fences.EXPERT_LANE, fences.DRAFT_VOCABULARY))
+    if not plan.serves(fences.FIXED_VERIFY):
+        return notes
     if (
         os.environ.get("MTPLX_QWEN4_M4_STAGE3") is None
         and "MTPLX_QWEN4_M4_STAGE3" not in overrides
         and _qwen4_port_opt_in(overrides, "MTPLX_FUSED_GATE_UP")
+        and not plan.verdict(fences.EXPERT_LANE).absent
     ):
         reason = _qwen4_stage3_decline(args)
         if reason:
@@ -26639,6 +26675,11 @@ def _qwen4_install_reports(state: Any) -> dict[str, Any]:
     if runtime is None:
         return {}
     out: dict[str, Any] = {}
+    lane_plan = getattr(runtime, "qwen4_lane_plan", None)
+    if lane_plan is not None:
+        # Which fenced fast paths this pack's sizes get, which they do not and
+        # why, and the calls each fence has turned away since load.
+        out["lane_plan"] = lane_plan.report()
     stage3 = getattr(runtime, "qwen4_m4_stage3_report", None)
     if isinstance(stage3, dict):
         out["m4_stage3"] = stage3
@@ -46562,7 +46603,6 @@ def _model_declared_sampler_defaults(
         path = resolve_model_path(ref)
         config = json.loads((path / "config.json").read_text(encoding="utf-8"))
         mt = str(config.get("model_type", "")).lower()
-        tmt = str((config.get("text_config") or {}).get("model_type") or "").lower()
         if mt == "hy_v3":
             gen = json.loads(
                 (path / "generation_config.json").read_text(encoding="utf-8")
@@ -46577,7 +46617,9 @@ def _model_declared_sampler_defaults(
                 # HF convention: top_k -1/0 = disabled; project sampler treats <=0 as off.
                 out["top_k"] = max(0, top_k)
             return out or None
-        if "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt):
+        from mtplx.backends import signature as _signature
+
+        if _signature.is_qwen4(config):
             inspection = {"model_type": "qwen4_exp"}
     except Exception:
         # No readable metadata here (an uncached HF id, a partial folder):
