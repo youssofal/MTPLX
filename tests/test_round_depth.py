@@ -20,7 +20,7 @@ import random
 
 import pytest
 
-from mtplx.round_depth import PROBE_EVERY, RoundDepth
+from mtplx.round_depth import FIRST_MEASURES, PROBE_EVERY, RoundDepth
 
 
 def _decode(policy, rounds, *, cost, kept_chance, confidence, seed=0):
@@ -156,8 +156,9 @@ def test_every_depth_is_measured_first_and_then_again_now_and_then():
     policy = RoundDepth(max_depth=3)
     _t, _ms, depths = _decode(policy, 3 * PROBE_EVERY + 3, cost=lambda d: 10 + 8.0 * d,
                               kept_chance=_steady(0.4), confidence=_steady(0.4))
-    assert depths[:3] == [3, 2, 1]
-    assert 3 in depths[PROBE_EVERY:]  # the deep round is measured again although it does not pay
+    first = FIRST_MEASURES
+    assert depths[: 3 * first] == [3] * first + [2] * first + [1] * first
+    assert 3 in depths[3 * first + 1 :]  # the deep round is measured again although it does not pay
 
 
 def test_the_loop_asks_after_its_last_step_too():
@@ -219,3 +220,151 @@ def test_both_policy_names_run_the_per_round_policy(name):
     args = argparse.Namespace(adaptive_policy=name, adaptive_min_depth=1, depth=3)
     policy = _make_adaptive_policy(args, max_depth=3)
     assert isinstance(policy, RoundDepth) and policy.max_depth == 3
+
+
+
+# --- a cold start on tonight's repaired 35B head (V3 night 2) ------------------------------------------------------
+#
+# The lead's simulation (``T/research/round_depth_sim.py``) of window ``leadw4``: each verify width's first rounds
+# cost more (MLX serves them while the native engine records and checks the width's program: ``slow_calls`` rounds
+# at ``slow`` times the real cost, then one recording round), with tonight's prices (``T/tables/leadw3.md``) and the
+# repaired head's keep rates by step (``T/tables/packh1.md``). Before the fix the policy priced depths 2 and 3 from
+# those first rounds for the whole answer and ended 97% of rounds after one draft (live: 526 / 14 / 6 drafted,
+# 178.5 tok/s, against 223.3 at a pinned depth 3).
+
+REPAIRED = (0.946, 0.903, 0.866)
+PRICES = (10.4, 13.4, 16.1)
+
+
+def _cold(policy_or_depth, *, rounds=526, keep=REPAIRED, real=PRICES, slow_calls=3, slow=1.6, record_ms=70.0,
+          warm=False, seed=1):
+    """(tok/s, rounds by depth) of a policy, or of a pinned depth when given an int."""
+
+    import collections
+
+    rng = random.Random(seed)
+    calls = collections.Counter()
+    drafted_by = collections.Counter()
+    if warm:
+        for depth in range(1, len(real) + 1):
+            calls[depth] = 10
+    pinned = policy_or_depth if isinstance(policy_or_depth, int) else None
+    policy = None if pinned else policy_or_depth
+    tokens = ms = 0.0
+    for _ in range(rounds):
+        depth = 0
+        while True:
+            depth += 1
+            sure = min(0.99, max(0.3, rng.gauss(keep[depth - 1], 0.08)))
+            if pinned:
+                if depth >= pinned:
+                    break
+                continue
+            out = policy.should_continue_after_draft(
+                drafted_depth=depth, max_depth=policy.max_depth, draft_metrics={"top1_prob_topk": sure}
+            )
+            if depth >= policy.max_depth or not out["continue"]:
+                break
+        accepted = 0
+        for step in range(depth):
+            if rng.random() < keep[step]:
+                accepted += 1
+            else:
+                break
+        calls[depth] += 1
+        cost = real[depth - 1] * (slow if calls[depth] <= slow_calls else 1.0)
+        cost += record_ms if calls[depth] == slow_calls + 1 else 0.0
+        cost *= rng.uniform(0.95, 1.05)
+        if policy is not None:
+            policy.observe(attempted_depth=depth, accepted_depths=accepted, cycle_ms=cost)
+        drafted_by[depth] += 1
+        tokens += accepted + 1
+        ms += cost
+    return 1000.0 * tokens / ms, dict(drafted_by)
+
+
+def _best_pinned(**kw) -> float:
+    return max(_cold(depth, warm=True, **kw)[0] for depth in range(1, len(kw.get("real", PRICES)) + 1))
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_a_cold_start_on_the_repaired_head_reaches_the_best_pinned_depth(seed):
+    tok_s, drafted = _cold(RoundDepth(max_depth=3), seed=seed)
+    assert tok_s >= 0.95 * _best_pinned(seed=seed)
+    assert drafted.get(3, 0) > 0.8 * sum(drafted.values())
+
+
+def test_a_cold_start_settles_within_a_hundred_rounds():
+    """The rounds after the first hundred run within 5% of the best pinned depth's rate."""
+
+    early, _ = _cold(RoundDepth(max_depth=3), rounds=100)
+    whole_policy = RoundDepth(max_depth=3)
+    _cold(whole_policy, rounds=100)
+    late, _ = _cold(whole_policy, rounds=426, seed=2, slow_calls=0, record_ms=0.0)
+    assert late >= 0.95 * _best_pinned(seed=2)
+    assert early > 0.0
+
+
+def test_six_slow_rounds_a_width_still_settle():
+    """Six slow rounds a width, as many as the first measures: within 8% (the rounds the policy cannot tell
+    are one-time costs are the limit of a policy that only sees wall times)."""
+
+    tok_s, drafted = _cold(RoundDepth(max_depth=3), slow_calls=6)
+    assert tok_s >= 0.92 * _best_pinned()
+
+
+def test_a_warm_start_stays_at_the_best_pinned_depth():
+    tok_s, _ = _cold(RoundDepth(max_depth=3), warm=True)
+    assert tok_s >= 0.95 * _best_pinned()
+
+
+@pytest.mark.parametrize("warm", [True, False])
+def test_the_old_head_stays_shallow(warm):
+    """The head as shipped before the norm repair (keep 0.78 / 0.63 / 0.60): depth 3 loses, so the policy
+    must not go there, and it must not lose to the best pinned depth."""
+
+    old = dict(keep=(0.78, 0.63, 0.60), real=(10.4, 13.4, 16.8))
+    tok_s, drafted = _cold(RoundDepth(max_depth=3), warm=warm, **old)
+    assert drafted.get(3, 0) < 0.15 * sum(drafted.values())
+    # Cold, the first rounds measure the dear depths six times each: within 10% over a 526-round answer.
+    assert tok_s >= (0.95 if warm else 0.90) * _best_pinned(**old)
+
+
+def test_a_head_weak_at_depth_is_not_pushed_deep():
+    weak = dict(keep=(0.9, 0.5, 0.3))
+    tok_s, drafted = _cold(RoundDepth(max_depth=3), warm=True, **weak)
+    assert drafted.get(3, 0) < 0.15 * sum(drafted.values())
+    assert tok_s >= 0.95 * _best_pinned(**weak)
+
+
+def test_a_depth_bound_of_five_settles_cold():
+    """Five depths to measure cold: within 15% of the best pinned depth over a 526-round answer, the limit of
+    this policy (the choice's ceiling stays 3 on the 35B lane until a deeper one is measured)."""
+
+    five = dict(keep=(0.89, 0.886, 0.863, 0.837, 0.831), real=(10.4, 13.4, 16.1, 19.2, 22.3))
+    tok_s, _ = _cold(RoundDepth(max_depth=5), **five)
+    assert tok_s >= 0.85 * _best_pinned(**five)
+
+
+def test_a_short_answer_gains_too():
+    """A 120-round answer (about 400 tokens): cold, it must still beat the pinned depth 1 it fell to before."""
+
+    tok_s, _ = _cold(RoundDepth(max_depth=3), rounds=120)
+    assert tok_s >= _cold(1, rounds=120)[0]
+
+
+def test_an_estimate_falls_fast_and_rises_slowly():
+    policy = RoundDepth(max_depth=3)
+    policy.observe(attempted_depth=3, accepted_depths=3, cycle_ms=30.0)
+    policy.observe(attempted_depth=3, accepted_depths=3, cycle_ms=20.0)
+    assert policy.round_ms(3) == pytest.approx(25.0)  # half the gap at once
+    policy.observe(attempted_depth=3, accepted_depths=3, cycle_ms=30.0)
+    assert policy.round_ms(3) == pytest.approx(25.25)  # COST_ALPHA of the gap
+
+
+def test_a_falling_estimate_is_measured_again_at_once():
+    policy = RoundDepth(max_depth=3)
+    policy._probes = []
+    policy.observe(attempted_depth=2, accepted_depths=2, cycle_ms=30.0)
+    policy.observe(attempted_depth=2, accepted_depths=2, cycle_ms=20.0)
+    assert policy._probes[:1] == [2]
