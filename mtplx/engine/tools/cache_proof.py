@@ -28,6 +28,8 @@ for each request (``cache_source``, ``cached_tokens``, ``ssd_cache_hit``,
   send their next turn at the same moment, and both are memory hits;
 * ``tools``: a turn offered a tool, then the tool's result as the next turn: a
   memory hit;
+* ``image``: a turn with a screenshot, then a follow-up: a memory hit that
+  covers the image (a pack without a vision tower is reported as such);
 * ``thinking``: a turn with reasoning on, then its follow-up: at least the first
   turn's prompt is reused;
 * ``restart``: every conversation an earlier arm of the window saved. This
@@ -40,7 +42,7 @@ for each request (``cache_source``, ``cached_tokens``, ``ssd_cache_hit``,
 
 For every request its verify rounds are counted by where they ran: on the
 compiled lane, and replayed by the engine, with every other round's reason by
-name (a first-use reason such as ``recording`` is owed once per shape and is
+name (a reason such as ``recording``, owed once per shape, is counted and is
 not a fault). Results go to ``<out-dir>/cache-proof.json`` and
 ``cache-proof.md``; the conversation saved for later arms to ``saved.json``.
 Only the standard library is used.
@@ -49,20 +51,26 @@ Only the standard library is used.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
+import struct
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any
 
-#: Why the engine let MLX serve a round while it made a program for that
-#: round's shape (``mtplx/engine/site.py``): owed once per shape, not a fault.
-FIRST_USE = frozenset(
+#: Why the engine let MLX serve a round by design (``mtplx/engine/site.py``):
+#: while it made a program for a new shape (owed once per shape), a request's
+#: first round whose state arrives as strided views of the prefill's buffers,
+#: a state bank still held by the turn before (MLX copies it), and the first
+#: dispatch of a process, which proves the lane. None is a fault.
+OWED = frozenset(
     {
         "warming",
         "key_new",
@@ -72,6 +80,7 @@ FIRST_USE = frozenset(
         "request_start",
         "resting",
         "strided_inputs",
+        "state_shared",
         "not_offered",
     }
 )
@@ -235,8 +244,8 @@ def rounds_of(row: dict) -> dict:
 
     ``lane``: rounds on the compiled verify lane (every round but those that
     ran no compiled forward, ``off_lane`` by reason); ``engine``: rounds the
-    engine replayed; ``first_use``: rounds MLX served while a program was made
-    for a new shape; ``other``: every remaining reason, by name.
+    engine replayed; ``owed``: rounds MLX served by design (``OWED``);
+    ``other``: every remaining reason, by name.
     """
 
     native = row.get("native_rounds")
@@ -250,14 +259,14 @@ def rounds_of(row: dict) -> dict:
         for reason, count in (bank.get(source) or {}).items():
             if int(count or 0):
                 off_lane[str(reason)] = off_lane.get(str(reason), 0) + int(count)
-    first_use = sum(v for k, v in reasons.items() if k in FIRST_USE)
-    other = {k: v for k, v in reasons.items() if k not in FIRST_USE and k not in off_lane}
+    owed = sum(v for k, v in reasons.items() if k in OWED)
+    other = {k: v for k, v in reasons.items() if k not in OWED and k not in off_lane}
     return {
         "reported": True,
         "rounds": total,
         "lane": total - sum(off_lane.values()),
         "engine": int(native.get("native") or 0),
-        "first_use": first_use,
+        "owed": owed,
         "off_lane": off_lane,
         "other": other,
         "engine_state": str(native.get("engine") or ""),
@@ -308,7 +317,7 @@ def judge(step: dict, expect: str, *, reuse_at_least: int = 0) -> dict:
         if rounds["engine_state"] == "on":
             if rounds["other"]:
                 faults.append(f"rounds the engine did not replay: {rounds['other']}")
-            if rounds["engine"] == 0 and rounds["rounds"] > rounds["first_use"]:
+            if rounds["engine"] == 0 and rounds["rounds"] > rounds["owed"]:
                 faults.append("no round replayed by the engine")
     return {"expect": expect, "ok": not faults, "faults": faults}
 
@@ -370,6 +379,36 @@ def title_messages(kind: str, first_user: str) -> list[dict]:
     return [{"role": "system", "content": system}, {"role": "user", "content": first_user[:2000]}]
 
 
+def screenshot_png(width: int = 160, height: int = 96) -> bytes:
+    """A small screenshot-like picture (stripes, one red block), as a PNG."""
+
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            if 24 < x < 80 and 16 < y < 48:
+                raw += bytes((220, 60, 40))
+            else:
+                raw += bytes((30, 90, 200)) if (x // 16 + y // 16) % 2 else bytes((240, 240, 235))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+
+
+def image_messages(session: str) -> list[dict]:
+    url = "data:image/png;base64," + base64.b64encode(screenshot_png()).decode("ascii")
+    return [
+        {"role": "system", "content": f"You are a careful assistant. Session {session}."},
+        {"role": "user", "content": [
+            {"type": "text", "text": "Describe this screenshot, then say which part of it looks like a button."},
+            {"type": "image_url", "image_url": {"url": url}},
+        ]},
+    ]
+
+
 # -- the cases ----------------------------------------------------------------
 
 
@@ -407,6 +446,7 @@ class Proof:
             detail = f"{type(error).__name__}: {error}"
             if isinstance(error, urllib.error.HTTPError):
                 detail += f" {error.read()[:300]!r}"
+                step["http_status"] = error.code
             step.update(error=detail, answer=None, cache=cache_of({}), rounds={"reported": False}, row_found=False)
         step["wall_s"] = round(time.time() - started, 3)
         step["verdict"] = judge(step, expect, reuse_at_least=reuse_at_least)
@@ -524,6 +564,18 @@ class Proof:
                            "ram", reuse_at_least=first["cache"]["prompt_tokens"])
         self.conclude("tools", [first, second], tool_call_made=bool(calls))
 
+    def case_image(self) -> None:
+        messages = image_messages(f"{self.salt}/image")
+        first = self.send("image", "image-1", body(messages, seed=701, max_tokens=self.max_tokens), "miss")
+        if first.get("http_status") in (400, 415, 422):
+            # A pack without a vision tower refuses the image: say so (Law 1
+            # is the forge's to keep), never count it as a cache pass.
+            self.cases["image"] = {"ok": None, "faults": [], "requests": 1,
+                                   "note": f"the server refused the image: {first['error'][:200]}"}
+            return
+        messages, second = self.turn_after("image", "image-2", messages, first, "And what colour is the block?", 702, "ram")
+        self.conclude("image", [first, second], reuse_share=_share(second))
+
     def case_thinking(self) -> None:
         _, steps = self.conversation("thinking", "thinking", 1500, 501, thinking=True)
         self.conclude("thinking", steps, reuse_share=_share(steps[1]))
@@ -591,6 +643,7 @@ def run_arm(server: Server, out: Path, *, label: str, window: Path | None, long_
     proof.case_long(long_sizes)
     proof.case_alternate()
     proof.case_tools()
+    proof.case_image()
     proof.case_thinking()
     saved = proof.save_for_later_arms()
     (out / "saved.json").write_text(json.dumps({"arm": label, "ssd_dir": ssd_dir, "note": note, **saved}, indent=1))
@@ -637,7 +690,7 @@ def _saved_by_earlier_boots(window: Path, out: Path) -> list[dict]:
 
 # -- tables ------------------------------------------------------------------
 
-CASE_ORDER = ("restart", "ram", "ssd", "short", "long", "alternate", "tools", "thinking", "save")
+CASE_ORDER = ("restart", "ram", "ssd", "short", "long", "alternate", "tools", "image", "thinking", "save")
 
 
 def _mark(case: dict | None) -> str:
@@ -655,12 +708,12 @@ def render_arm(result: dict) -> str:
         case = result["cases"].get(name)
         if case is not None:
             lines.append(f"| {name} | {_mark(case)} | {case['requests']} | {'; '.join(case['faults'][:4]) or case.get('note', '')} |")
-    lines += ["", "| request | cache | reused / prompt | new | rounds | compiled lane | engine | first use | other | answer |",
+    lines += ["", "| request | cache | reused / prompt | new | rounds | compiled lane | engine | owed | other | answer |",
               "|---|---|---:|---:|---:|---:|---:|---:|---|---|"]
     for step in result["steps"]:
         cache, rounds = step["cache"], step["rounds"]
         if rounds.get("reported"):
-            cells = (rounds["lane"], rounds["engine"], rounds["first_use"], {**rounds["off_lane"], **rounds["other"]} or "")
+            cells = (rounds["lane"], rounds["engine"], rounds["owed"], {**rounds["off_lane"], **rounds["other"]} or "")
         else:
             cells = ("?", "?", "?", "not reported")
         lines.append(f"| {step['label']} | {cache['source']} | {cache['cached_tokens']} / {cache['prompt_tokens']} | "

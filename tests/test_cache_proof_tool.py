@@ -234,7 +234,7 @@ def test_rounds_off_the_lane_and_off_the_engine_are_named():
         "compiled_verify": {"fallback_reasons": {"growth_budget": 1}, "uncompiled_rounds": {}},
     }
     rounds = cache_proof.rounds_of(row)
-    assert rounds["lane"] == 16 and rounds["engine"] == 10 and rounds["first_use"] == 2
+    assert rounds["lane"] == 16 and rounds["engine"] == 10 and rounds["owed"] == 2
     assert rounds["off_lane"] == {"copy_round": 3, "growth_budget": 1}
     assert rounds["other"] == {"verify_memory": 5}
     step = {"row_found": True, "cache": cache_proof.cache_of({"cache_source": "ram", "cached_tokens": 50, "prompt_tokens": 60}),
