@@ -203,9 +203,10 @@ def qsa_aux_bytes_per_token_from_config(config: dict | None) -> int:
 
     Per QSA layer: raw indexer keys (idx_dim x bf16) + pooled block keys
     (idx_dim x bf16 / ratio) + the fp32-transposed pooled mirror
-    (idx_dim x fp32 / ratio). One extra QSA cache serves the MTP head, whose
-    full-length KV (2 x kv_heads x head_dim x bf16) the layer_types-derived
-    KV term also misses. Zero for non-QSA families.
+    (idx_dim x fp32 / ratio). One more QSA cache serves each layer of the MTP
+    head (one layer in Flash-Next), whose full-length KV (2 x kv_heads x
+    head_dim x bf16) the layer_types-derived KV term also misses. Zero for
+    non-QSA families.
     """
     geo = _qsa_geometry(config)
     if geo is None:
@@ -213,7 +214,19 @@ def qsa_aux_bytes_per_token_from_config(config: dict | None) -> int:
     n_qsa, idx_dim, ratio, kv_heads, head_dim = geo
     per_layer = idx_dim * 2 + (idx_dim * 2) // ratio + (idx_dim * 4) // ratio
     mtp_head_kv = 2 * kv_heads * head_dim * 2
-    return (n_qsa + 1) * per_layer + mtp_head_kv
+    head_layers = _draft_head_layers(config)
+    return (n_qsa + head_layers) * per_layer + head_layers * mtp_head_kv
+
+
+def _draft_head_layers(config: dict) -> int:
+    """Decoder layers of the MTP head a config declares (one unless it says more)."""
+
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    head = text.get("mtp") if isinstance(text.get("mtp"), dict) else {}
+    try:
+        return max(1, int(head.get("num_hidden_layers") or text.get("mtp_num_hidden_layers") or 1))
+    except (TypeError, ValueError):
+        return 1
 
 
 def mtp_history_bytes_per_token_from_config(config: dict | None) -> int:

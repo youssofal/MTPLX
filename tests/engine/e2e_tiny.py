@@ -68,8 +68,13 @@ def build_pack(
     *,
     ngram: str = "zero",
     sidecar_dir: Path | None = None,
+    config: dict | None = None,
 ):
     """(smoke module, model, image rows the tower would emit, restore callable).
+
+    ``config`` builds the model a pack's whole ``config.json`` describes (a
+    candidate shape at suite size) instead of the fixture's own; the model
+    class, the draft head and the image rows all take their sizes from it.
 
     ``layer_types`` replaces the fixture's two layers (one recurrent layer,
     which carries the n-gram embedding, and one attention layer): a test of
@@ -113,7 +118,11 @@ def build_pack(
         args = dataclasses.replace(
             args, layer_types=list(layer_types), num_hidden_layers=len(layer_types)
         )
-    model = Model(ModelArgs(model_type="qwen4_exp", text_config=dataclasses.asdict(args)))
+    if config is None:
+        model = Model(ModelArgs(model_type="qwen4_exp", text_config=dataclasses.asdict(args)))
+    else:
+        model = Model(ModelArgs.from_dict(config))
+        args = model.language_model.args
     model.language_model.mtp = Qwen4ExpMTP(model.language_model.args)
     model.update(
         mlx.utils.tree_map(
@@ -124,7 +133,7 @@ def build_pack(
     model.eval()
     mx.eval(model.parameters())
     assert validate_mtp_support(model)
-    if ngram != "zero":
+    if ngram != "zero" and model.language_model.model._ple_stage_idx is not None:
         table = ngram_table(model)
         mx.random.seed(NGRAM_SEED)
         weight = (0.5 * mx.random.normal(table.weight.shape)).astype(mx.bfloat16)

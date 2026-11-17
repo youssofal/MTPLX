@@ -26,6 +26,12 @@ This module builds the real geometry without the real weights:
   sanitize-time fusion, the fixed verify route, the routing kernels and the
   draft head are installed by the product's own code.
 
+``shape`` (wherever a model is built here) swaps Flash-Next's sizes for a
+candidate shape's release sizes (``mtplx.backends.candidate_shapes``): the same
+builder, with the width, the depth, routed experts or a dense MLP, n-gram
+rows or none, and the head's depth all read from the shape's config.  That is
+how a shape nobody has published yet gets its launch counts and kernel times.
+
 Nothing here reads a model pack.  Outputs are meaningless as text; they are
 real as arithmetic, which is what bit tests and launch counts need.
 """
@@ -138,17 +144,23 @@ def draft_head_rule(recipe: str, weight_key: str):
     return None
 
 
-def serve_argv(recipe: str) -> list[str]:
-    """``SERVE_ARGV`` with the recipe's catalog id."""
+def model_id(recipe: str, shape=None) -> str:
+    """The catalog id of the pack the synthetic model stands for."""
+
+    return f"mtplx-{shape.name if shape is not None else 'flash-next'}-{_check_recipe(recipe)}"
+
+
+def serve_argv(recipe: str, shape=None) -> list[str]:
+    """``SERVE_ARGV`` with the pack's catalog id."""
 
     argv = list(SERVE_ARGV)
-    argv[argv.index("--model-id") + 1] = f"mtplx-flash-next-{_check_recipe(recipe)}"
+    argv[argv.index("--model-id") + 1] = model_id(recipe, shape)
     return argv
 
 
-def runtime_json(recipe: str) -> dict[str, Any]:
+def runtime_json(recipe: str, shape=None) -> dict[str, Any]:
     out = json.loads(json.dumps(RUNTIME_JSON))
-    out["public_model_id"] = f"mtplx-flash-next-{_check_recipe(recipe)}"
+    out["public_model_id"] = model_id(recipe, shape)
     return out
 
 
@@ -170,37 +182,51 @@ RUNTIME_JSON = {
 }
 
 
-def text_config(*, layers: int = 48, vocab: int = 248_320, ngram_base: int = 1024) -> dict[str, Any]:
-    """The family's text config (``TextArgs`` defaults are the real geometry)."""
+def text_config(*, layers: int = 48, vocab: int = 248_320, ngram_base: int = 1024, shape=None) -> dict[str, Any]:
+    """The text config of a pack at real geometry.
+
+    Flash-Next's by default (``TextArgs`` defaults are its sizes); with
+    ``shape`` (a ``candidate_shapes.Shape``), that candidate's release sizes
+    under its own ``model_type``, which fixes the depth itself.
+    """
 
     from mtplx.models.qwen4_exp import TextArgs
 
-    args = TextArgs(
-        num_hidden_layers=layers,
-        vocab_size=vocab,
-        ple_layer_ids=[2],
-        ple_embed_dim=2560,
-        ngram_vocab_size_base=ngram_base,
-        ngram_sidecar=True,
-        eos_token_id=248_044,
-        rope_parameters=dict(ROPE),
-    )
+    if shape is None:
+        args = TextArgs(
+            num_hidden_layers=layers,
+            vocab_size=vocab,
+            ple_layer_ids=[2],
+            ple_embed_dim=2560,
+            ngram_vocab_size_base=ngram_base,
+            ngram_sidecar=True,
+            eos_token_id=248_044,
+            rope_parameters=dict(ROPE),
+        )
+    else:
+        published = dict(shape.text_config(), vocab_size=vocab, eos_token_id=248_044, rope_parameters=dict(ROPE))
+        if published.get("ple_layer_ids"):
+            published.update(ngram_vocab_size_base=ngram_base, ngram_sidecar=True)
+        args = TextArgs.from_dict(published)
     cfg = asdict(args)
     cfg["dtype"] = "bfloat16"
     return cfg
 
 
-def pack_config(text: dict[str, Any], quantization: dict[str, Any]) -> dict[str, Any]:
+def pack_config(text: dict[str, Any], quantization: dict[str, Any], shape=None) -> dict[str, Any]:
+    sidecars = {"mtp_file": "mtp.safetensors"}
+    if text.get("ple_layer_ids"):
+        sidecars["ngram_file"] = "ngram-table.safetensors"
     return {
-        "architectures": ["Qwen4ExpForConditionalGeneration"],
-        "model_type": "qwen4_exp",
+        "architectures": [shape.architecture if shape is not None else "Qwen4ExpForConditionalGeneration"],
+        "model_type": shape.model_type if shape is not None else "qwen4_exp",
         "image_token_id": 248_056,
         "video_token_id": 248_057,
         "vision_start_token_id": 248_053,
         "vision_end_token_id": 248_054,
         "language_model_only": False,
         "tie_word_embeddings": False,
-        "mlx_lm_extra_tensors": {"mtp_file": "mtp.safetensors", "ngram_file": "ngram-table.safetensors"},
+        "mlx_lm_extra_tensors": sidecars,
         "text_config": text,
         "quantization": quantization,
         "quantization_config": quantization,
@@ -261,6 +287,19 @@ class _Source:
 
 
 _EXPERT = ".mlp.switch_mlp."
+
+
+def _check_aliasing(args) -> None:
+    """The aliasing below assumes Flash-Next's rhythm: three recurrent layers
+    and an attention layer, repeated, with n-gram rows at the second layer or
+    nowhere.  A model of another rhythm would alias the wrong arrays."""
+
+    layer_types = list(args.layer_types)
+    rhythm = ["linear_attention"] * 3 + ["full_attention"]
+    if any(kind != rhythm[index % 4] for index, kind in enumerate(layer_types)) or len(layer_types) < 4:
+        raise ValueError("the synthetic model aliases four layers: it needs three recurrent layers then an attention layer, repeated")
+    if list(args.ple_layer_ids) not in ([], [2]):
+        raise ValueError(f"the synthetic model keeps n-gram rows at the second layer or nowhere, not {list(args.ple_layer_ids)}")
 
 
 def _layer_base(index: int, layer_types: list[str]) -> int:
@@ -430,6 +469,7 @@ def build_model(
     # so two processes build the same model bit for bit.
     mx.random.seed(seed)
     model = Model(ModelArgs.from_dict(config))
+    _check_aliasing(model.language_model.args)
     weights, quantization = synth_trunk_weights(model, seed=seed, shared=shared, recipe=recipe)
     weights = model.sanitize(weights)
     _alias_after_sanitize(weights, list(model.language_model.args.layer_types))
@@ -445,7 +485,7 @@ def build_model(
     model.load_weights(list(weights.items()), strict=True)
     model.eval()
     mx.eval(model.parameters())
-    if workdir is not None:
+    if workdir is not None and model.language_model.args.ple_layer_ids:
         write_ngram_sidecar(model, Path(workdir), seed=seed)
         model.post_weight_load(Path(workdir))
     object.__setattr__(model, "_mtplx_synth_shared", shared)
@@ -538,30 +578,30 @@ class _Tokenizer:
         return [int(part) for part in str(text).split() if part.isdigit()]
 
 
-def lane_environment(pack: Path, *, recipe: str = OPTIMIZED_SPEED) -> dict[str, str]:
+def lane_environment(pack: Path, *, recipe: str = OPTIMIZED_SPEED, shape=None) -> dict[str, str]:
     """What the server stamps into the environment for this pack, by its own code."""
 
     from mtplx.backends.registry import load_runtime_contract
     from mtplx.server import openai as server
 
-    args = server.parse_args(["--model", str(pack), "--host", "127.0.0.1", "--port", "18499", *serve_argv(recipe)])
+    args = server.parse_args(["--model", str(pack), "--host", "127.0.0.1", "--port", "18499", *serve_argv(recipe, shape)])
     contract, _error = load_runtime_contract(pack)
     model_overrides = dict(contract.runtime_env_overrides or {}) if contract is not None else {}
     return dict(server._server_runtime_env_overrides(args, model_overrides))
 
 
 def write_pack_stub(
-    folder: Path, *, layers: int = 48, vocab: int = 248_320, recipe: str = OPTIMIZED_SPEED
+    folder: Path, *, layers: int = 48, vocab: int = 248_320, recipe: str = OPTIMIZED_SPEED, shape=None
 ) -> dict[str, Any]:
     """The pack's small files: the config the product's predicates read."""
 
     from mtplx.models.qwen4_exp import Model, ModelArgs
 
     folder.mkdir(parents=True, exist_ok=True)
-    real = text_config(layers=layers, vocab=vocab, ngram_base=REAL_NGRAM_BASE)
+    real = text_config(layers=layers, vocab=vocab, ngram_base=REAL_NGRAM_BASE, shape=shape)
     # The quantization map is the recipe applied to the module tree; no tensor
     # is evaluated to compute it.
-    skeleton = Model(ModelArgs.from_dict({"model_type": "qwen4_exp", "text_config": text_config(layers=layers, vocab=vocab)}))
+    skeleton = Model(ModelArgs.from_dict(pack_config(text_config(layers=layers, vocab=vocab, shape=shape), {}, shape)))
     quantization: dict[str, Any] = {"group_size": base_group_size(recipe), "bits": 4, "mode": "affine"}
     predicate = trunk_rule(recipe, skeleton)
     for path, module in skeleton.named_modules():
@@ -569,9 +609,9 @@ def write_pack_stub(
             decision = predicate(path, module)
             if isinstance(decision, dict):
                 quantization[path] = {"bits": int(decision["bits"]), "group_size": int(decision["group_size"])}
-    config = pack_config(real, quantization)
+    config = pack_config(real, quantization, shape)
     (folder / "config.json").write_text(json.dumps(config, indent=1))
-    (folder / "mtplx_runtime.json").write_text(json.dumps(runtime_json(recipe), indent=1))
+    (folder / "mtplx_runtime.json").write_text(json.dumps(runtime_json(recipe, shape), indent=1))
     return config
 
 
@@ -605,21 +645,23 @@ def load_runtime(
     env: dict[str, str] | None = None,
     draft_head: bool = True,
     recipe: str = OPTIMIZED_SPEED,
+    shape=None,
 ):
     """``mtplx.runtime.load`` on the synthetic model, as the server loads the pack.
 
     ``env`` is applied after the server's own stamps (use it to flip a switch
     under test).  ``recipe`` picks the pack whose packing it carries
-    (``RECIPES``).  Returns ``(runtime, report)``.
+    (``RECIPES``); ``shape`` a candidate shape at its release sizes instead
+    of Flash-Next.  Returns ``(runtime, report)``.
     """
 
     _install_arrays_cache_fix()
     workdir = Path(workdir) if workdir is not None else Path(tempfile.mkdtemp(prefix="mtplx-synth-"))
-    config = write_pack_stub(workdir, layers=layers, vocab=vocab, recipe=recipe)
+    config = write_pack_stub(workdir, layers=layers, vocab=vocab, recipe=recipe, shape=shape)
 
     from mtplx.profiles import apply_profile_env
 
-    stamps = lane_environment(workdir, recipe=recipe)
+    stamps = lane_environment(workdir, recipe=recipe, shape=shape)
     apply_profile_env("turbo", runtime_env_overrides=stamps)
     os.environ.setdefault("MTPLX_SSD_SESSION_CACHE", "off")
     for key, value in (env or {}).items():
@@ -632,7 +674,8 @@ def load_runtime(
 
     def load_base(path: Path, loaded_config: dict[str, Any]):
         local = dict(loaded_config)
-        local["text_config"] = dict(local["text_config"], ngram_vocab_size_base=1024)
+        if local["text_config"].get("ple_layer_ids"):
+            local["text_config"] = dict(local["text_config"], ngram_vocab_size_base=1024)
         model = build_model(local, seed=seed, workdir=Path(path), shared=shared, recipe=recipe)
         # The sidecar read is the only part of attach_mtp replaced: the head is
         # built, quantized and published the same way.
@@ -651,6 +694,9 @@ def load_runtime(
         runtime_module._load_base_model = original
 
     report = {"stamps": stamps, "workdir": str(workdir), "config": config, "recipe": recipe}
+    lane_plan = getattr(rt, "qwen4_lane_plan", None)
+    if lane_plan is not None:
+        report["lane_plan"] = lane_plan.report()
     if mtp and draft_head and getattr(rt, "mtp_enabled", False):
         from mtplx.draft_lm_head import _install_draft_lm_head
 
@@ -722,7 +768,8 @@ def generate(
     rng = np.random.default_rng(seed)
     prompt = [int(v) for v in rng.integers(1000, 200_000, size=prompt_tokens)]
     if image:
-        prompt, splice = image_prompt(seed=seed, tail=max(8, prompt_tokens - 6 - IMAGE_TOKENS))
+        width = int(rt.model.language_model.args.hidden_size)
+        prompt, splice = image_prompt(seed=seed, tail=max(8, prompt_tokens - 6 - IMAGE_TOKENS), width=width)
         overrides = dict(overrides, vision_splice=splice)
     kwargs: dict[str, Any] = dict(
         max_tokens=max_tokens,
@@ -751,19 +798,24 @@ def census_round(
     prompt_tokens: int = 48,
     seed: int = 7,
     recipe: str = OPTIMIZED_SPEED,
+    shape=None,
 ):
     """A census of steady rounds on the synthetic model, marked by phase."""
 
     import mlx.core as mx
 
     import mtplx.graphbank as graphbank
+    from mtplx.backends.geometry import Geometry
     from mtplx.engine.tools import census
 
-    rt, report = load_runtime(layers=layers, vocab=vocab, seed=seed, recipe=recipe)
+    rt, report = load_runtime(layers=layers, vocab=vocab, seed=seed, recipe=recipe, shape=shape)
     notes = [
-        f"synthetic Flash-Next ({recipe} packing): {layers} layers aliasing 4, 512 experts aliasing one set, vocab {vocab:,}",
+        f"synthetic {shape.name if shape is not None else 'Flash-Next'} ({recipe} packing), layers aliasing 4: "
+        + Geometry.from_config(report["config"]).describe(),
         "lane stamps: " + ", ".join(f"{k}={v}" for k, v in sorted(report["stamps"].items())),
     ]
+    declined = (report.get("lane_plan") or {}).get("declined") or {}
+    notes += [f"fast path this pack does not get: {name} ({verdict['why']})" for name, verdict in declined.items()]
     # Warm every kernel and trace outside the tape.
     generate(rt, prompt_tokens=prompt_tokens, max_tokens=3 * 4, seed=seed)
 
@@ -856,6 +908,7 @@ def fingerprint(
     prompt_tokens: int = 48,
     image: bool = False,
     recipe: str = OPTIMIZED_SPEED,
+    shape=None,
 ) -> dict[str, Any]:
     """Checksums of everything a verify forward returns, round by round.
 
@@ -871,7 +924,7 @@ def fingerprint(
 
     import mtplx.graphbank as graphbank
 
-    rt, report = load_runtime(layers=layers, vocab=vocab, seed=seed, recipe=recipe)
+    rt, report = load_runtime(layers=layers, vocab=vocab, seed=seed, recipe=recipe, shape=shape)
     records: list[dict[str, Any]] = []
     bank_cls = graphbank.CompiledVerifyBank
     real_forward = bank_cls._forward_installed_fixed_m4
@@ -982,13 +1035,15 @@ def main(argv: list[str] | None = None) -> int:
             help="context length; 16,384 or more puts the fixed bank on the rows-gather attention lane",
         )
         parser.add_argument("--recipe", choices=RECIPES, default=OPTIMIZED_SPEED, help="whose packing the model carries")
+        parser.add_argument("--shape", help=_SHAPE_HELP)
         args = parser.parse_args(argv[1:])
         from mtplx.engine.tools import census
 
         census.refuse_if_held()
         widths = tuple(int(v) for v in args.widths.split(",") if v.strip())
         result = fingerprint(
-            rounds=args.rounds, widths=widths, image=args.image, prompt_tokens=args.prompt_tokens, recipe=args.recipe
+            rounds=args.rounds, widths=widths, image=args.image, prompt_tokens=args.prompt_tokens, recipe=args.recipe,
+            shape=_shape(args.shape),
         )
         Path(args.out).write_text(json.dumps(result))
         print(json.dumps({"records": len(result["records"]), "tokens": len(result["tokens"]),
@@ -1008,13 +1063,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-tokens", type=int, default=16)
     parser.add_argument("--prompt-tokens", type=int, default=48)
     parser.add_argument("--recipe", choices=RECIPES, default=OPTIMIZED_SPEED, help="whose packing the model carries")
+    parser.add_argument("--shape", help=_SHAPE_HELP)
     args = parser.parse_args(argv)
     from mtplx.engine.tools import census
 
     census.refuse_if_held()
     import mlx.core as mx
 
-    rt, report = load_runtime(layers=args.layers, vocab=args.vocab, recipe=args.recipe)
+    from mtplx.engine import sites
+
+    rt, report = load_runtime(layers=args.layers, vocab=args.vocab, recipe=args.recipe, shape=_shape(args.shape))
     out = generate(rt, max_tokens=args.max_tokens, prompt_tokens=args.prompt_tokens)
     stats = out.stats
     bank = (getattr(stats, "graphbank", None) or {}).get("compiled_verify") or {}
@@ -1023,10 +1081,22 @@ def main(argv: list[str] | None = None) -> int:
         "active_gb": round(mx.get_active_memory() / 1e9, 2),
         "peak_gb": round(mx.get_peak_memory() / 1e9, 2),
         "stamps": report["stamps"],
+        "lane_plan": report.get("lane_plan"),
         "compiled_verify": {k: bank.get(k) for k in ("calls", "compiled_calls", "fallback_calls", "traces")},
         "fixed_m4": bank.get("fixed_m4"),
+        # What /health says of the engine: how many calls each site replayed, and why the others were not.
+        "engine": sites.process_report(),
     }, indent=1, default=str))
     return 0
+
+
+_SHAPE_HELP = "a candidate shape at its release sizes (mtplx.backends.candidate_shapes) instead of Flash-Next"
+
+
+def _shape(name: str | None):
+    from mtplx.backends import candidate_shapes
+
+    return candidate_shapes.BY_NAME[name] if name else None
 
 
 if __name__ == "__main__":

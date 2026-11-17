@@ -658,11 +658,36 @@ def test_flash_next_speed_lane_is_default_on_and_pack_gated(
     assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
     monkeypatch.delenv("MTPLX_COMPILED_VERIFY")
 
-    # Any other qwen4_exp layout arms nothing, even with the Q8 head.
+    # A pack of other sizes takes the lane too: the verify step is generic in
+    # every size (mtplx/backends/fences.py). What its sizes do not get is the
+    # expert lane, whose kernels have Flash-Next's width compiled in.
     other = _flash_next_fixed_m4_config()
-    other["text_config"]["hidden_size"] = 2048
+    other["text_config"].update(hidden_size=2048, ple_embed_dim=2048)
     other["quantization"] = _flash_next_quantization(lm_head_bits=8, stage3=True)
     write(other)
+    overrides = _server_runtime_env_overrides(args, {})
+    assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
+    assert overrides["MTPLX_COMPILED_VERIFY"] == "1"
+    assert "MTPLX_QWEN4_M4_STAGE3" not in overrides
+
+    # Four key-and-value heads: the lane, without the one-launch gather of the
+    # selected rows, whose kernel is built for two (the attention bank refuses
+    # that switch on any other bank, which would end the first request).
+    assert overrides["MTPLX_QSA_M4_FUSED_KV_GATHER"] == "1"
+    wider = _flash_next_fixed_m4_config()
+    wider["text_config"]["num_key_value_heads"] = 4
+    wider["quantization"] = _flash_next_quantization(lm_head_bits=8, stage3=True)
+    write(wider)
+    overrides = _server_runtime_env_overrides(args, {})
+    assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
+    assert "MTPLX_QSA_M4_FUSED_KV_GATHER" not in overrides
+
+    # A layout the step cannot serve (n-gram rows at two layers) arms nothing,
+    # even with the Q8 head.
+    outside = _flash_next_fixed_m4_config()
+    outside["text_config"]["ple_layer_ids"] = [2, 6]
+    outside["quantization"] = _flash_next_quantization(lm_head_bits=8, stage3=True)
+    write(outside)
     overrides = _server_runtime_env_overrides(args, {})
     for key in _FLASH_NEXT_LANE_KEYS:
         assert key not in overrides, key

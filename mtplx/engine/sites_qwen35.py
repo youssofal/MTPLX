@@ -22,13 +22,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from . import sites
 from .site import ReplaySite
-
-# The family-free site constructor (the weights pinned, the persistent
-# operands pinned before each recording, the site registered) still lives
-# with Flash-Next's sites; it moves to a shared module with the size-generic
-# sites, and this import with it.
-from .sites_qwen4 import _site
 
 VERIFY = "qwen35.verify"
 #: The model type of the trunks ``serves`` takes, the key under which the
@@ -60,7 +55,16 @@ def serves(runtime: Any) -> bool:
 def verify_site(runtime: Any) -> ReplaySite:
     """The runtime's site (one per loaded model; its programs serve every request)."""
 
-    return _site(runtime, _ATTRIBUTE, VERIFY, _output_name)
+    # The model's weights pinned, and the process's persistent operands
+    # before each recording: a verify trace reads both, as Flash-Next's does.
+    return sites.site_for(
+        runtime,
+        _ATTRIBUTE,
+        VERIFY,
+        weights=sites.model_arrays,
+        pin_operands=True,
+        output_names=_output_name,
+    )
 
 
 def _output_name(index: int) -> str:

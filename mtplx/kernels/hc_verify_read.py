@@ -21,7 +21,8 @@ EXACTNESS. Every output bit equals the compiled stock chain's, because each
 kernel repeats MLX 0.32.2's own arithmetic in the same order:
 
 * the norm reduces each stream the way MLX's single-row RMS norm does for a
-  row of up to 4,096 values: virtual lanes of four consecutive values summed
+  row of up to 4,096 values (and, for a wider stream, the way its looped norm
+  does: ``_NORM_LOOPED_SOURCE``): virtual lanes of four consecutive values summed
   in order, a ``simd_sum`` per 32 virtual lanes, one ``simd_sum`` over the 32
   partial slots, IEEE division by the width, precise ``rsqrt``, a cast to the
   element type before the weight multiply;
@@ -102,8 +103,12 @@ _SIMDGROUPS = _THREADS // 32
 #: gives each stream its own lane.
 _HC_COUNTS = (2, 4, 8)
 
-#: Stream widths the single-row RMS norm reduces with one threadgroup.
-_MAX_STREAM_WIDTH = 4096
+#: Stream widths MLX's single-row RMS norm reduces: one virtual lane for
+#: every four values.  A wider row takes the library's looped norm, whose
+#: 1,024 lanes each go round the row again (``_NORM_LOOPED_SOURCE``).
+_SINGLE_ROW_NORM_WIDTH = 4096
+#: The widest stream served: two rounds of the looped norm.
+_MAX_STREAM_WIDTH = 2 * _SINGLE_ROW_NORM_WIDTH
 
 _SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
 
@@ -412,6 +417,83 @@ _NORM_SOURCE = r"""
     }
 """
 
+# Kernel 1 for a stream wider than 4,096 values: MLX's looped RMS norm.  The
+# library gives it the largest threadgroup the device allows, 1,024 threads
+# here, and each thread adds its four values of the first 4,096, then its four
+# of the next 4,096, and so on, into one sum before the simdgroup sums: the
+# same two-level reduce as the single-row norm, over lanes that each hold
+# several rounds of the row.  The 256 threads play those 1,024 lanes four at a
+# time, as above.  Should a device give the library another threadgroup, the
+# order differs and the install probes keep the stock chain.
+_NORM_LOOPED_SOURCE = r"""
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint slot = threadgroup_position_in_grid.x;
+    const uint row = slot / HC;
+    const uint stream = slot % HC;
+    const size_t base = (size_t)row * HCD + (size_t)stream * D;
+    threadgroup float partial[32];
+    threadgroup float scale[1];
+
+    T values[ROUNDS][PASSES][4];
+    float sums[ROUNDS];
+    for (uint k = 0; k < ROUNDS; ++k) {
+        const uint v = tid + 256u * k;
+        float total = 0.0f;
+        for (uint p = 0; p < PASSES; ++p) {
+            for (uint i = 0; i < 4u; ++i) {
+                const uint e = p * PASS_VALUES + v * 4u + i;
+                if (e < (uint)D) {
+                    T value = x[base + e];
+#if HC_NORM_PENDING
+                    const T product =
+                        block_out[(size_t)row * D + e] * inject[(size_t)row * HC + stream];
+                    value = value + product;
+                    written[base + e] = value;
+#endif
+                    values[k][p][i] = value;
+                    const float f = float(value);
+                    total += f * f;
+                }
+            }
+        }
+        sums[k] = total;
+    }
+    if (sg == 0) {
+        partial[lane] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 0; k < ROUNDS; ++k) {
+        const float s = simd_sum(sums[k]);
+        if (lane == 0) {
+            partial[sg + 8u * k] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float total = simd_sum(partial[lane]);
+        if (lane == 0) {
+            scale[0] = metal::precise::rsqrt(
+                metal::precise::divide(total, float(D)) + NORM_EPS);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = scale[0];
+    for (uint k = 0; k < ROUNDS; ++k) {
+        const uint v = tid + 256u * k;
+        for (uint p = 0; p < PASSES; ++p) {
+            for (uint i = 0; i < 4u; ++i) {
+                const uint e = p * PASS_VALUES + v * 4u + i;
+                if (e < (uint)D) {
+                    const T unit = static_cast<T>(float(values[k][p][i]) * inv);
+                    normed[base + e] = unit * gamma[(size_t)stream * D + e];
+                }
+            }
+        }
+    }
+"""
+
 # Kernel 2: the down rows, then (in the last threadgroups) the inject rows.
 # GemvWide writes each row's projection for every vector as the element type;
 # the lane that stored it then reads it back and applies the row's gate.
@@ -590,22 +672,39 @@ def _header(hc: int, width: int, lowrank: int, eps: float) -> str:
     )
 
 
+def _norm_program(hc: int, width: int, lowrank: int, eps: float, pending: bool) -> tuple[str, str]:
+    """``(header, source)`` of the norm kernel for one geometry."""
+
+    header = _header(hc, width, lowrank, eps)
+    if width <= _SINGLE_ROW_NORM_WIDTH:
+        lanes = width // 4
+        header += (
+            f"constant constexpr uint VL = {lanes}u;\n"
+            f"constant constexpr uint VS = {(lanes + 31) // 32}u;\n"
+            f"constant constexpr uint ROUNDS = {(lanes + _THREADS - 1) // _THREADS}u;\n"
+        )
+        source = _NORM_SOURCE
+    else:
+        lanes = _SINGLE_ROW_NORM_WIDTH // 4
+        header += (
+            f"constant constexpr uint ROUNDS = {lanes // _THREADS}u;\n"
+            f"constant constexpr uint PASSES = {-(-width // _SINGLE_ROW_NORM_WIDTH)}u;\n"
+            f"constant constexpr uint PASS_VALUES = {_SINGLE_ROW_NORM_WIDTH}u;\n"
+        )
+        source = _NORM_LOOPED_SOURCE
+    return header + f"#define HC_NORM_PENDING {1 if pending else 0}\n", source
+
+
 @lru_cache(maxsize=None)
 def _norm_kernel(hc: int, width: int, lowrank: int, eps: float, pending: bool):
-    lanes = width // 4
-    header = _header(hc, width, lowrank, eps) + (
-        f"constant constexpr uint VL = {lanes}u;\n"
-        f"constant constexpr uint VS = {(lanes + 31) // 32}u;\n"
-        f"constant constexpr uint ROUNDS = {(lanes + _THREADS - 1) // _THREADS}u;\n"
-        f"#define HC_NORM_PENDING {1 if pending else 0}\n"
-    )
+    header, source = _norm_program(hc, width, lowrank, eps, pending)
     outputs = ["written", "normed"] if pending else ["normed"]
     return mx.fast.metal_kernel(
         name=f"mtplx_hc_verify_norm_h{hc}_d{width}_p{int(pending)}",
         input_names=["x", "block_out", "inject", "gamma"],
         output_names=outputs,
         header=header,
-        source=_NORM_SOURCE,
+        source=source,
     )
 
 
@@ -1408,7 +1507,10 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
         if width == 1:
             from mtplx.models.qwen4_exp import _fused_hc_enabled, _fused_hc_v3_enabled
 
-            if _fused_hc_enabled() or _fused_hc_v3_enabled():
+            # The pack's own one-row kernels have Flash-Next's sizes compiled
+            # in (mtplx.backends.fences.STREAM_KERNELS); a pack they do not
+            # fit has no read of its own at one row, so this one is tried.
+            if (_fused_hc_enabled() or _fused_hc_v3_enabled()) and getattr(reader, "_stream_kernels_fit", True):
                 reason = "the pack's own one-row read (MTPLX_FUSED_HC_V3 or MTPLX_FUSED_HC) serves one row"
             elif not one_row_supported(hc, _width, lowrank):
                 reason = f"the one-row kernels do not serve hc {hc}, low rank {lowrank}"

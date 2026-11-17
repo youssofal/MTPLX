@@ -125,6 +125,48 @@ def test_every_width_matches_the_compiled_stock_chain_bit_for_bit(dtype, rows):
     _assert_same(mixer, x, None)
 
 
+#: A dense 27B's streams: wider than the 4,096 values MLX's single-row norm takes.
+WIDE = SimpleNamespace(hc_count=4, hidden_size=5120, hc_lowrank=640, rms_norm_eps=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("rows", [2, 4, 8])
+def test_a_stream_wider_than_one_norm_row_matches_the_compiled_stock_chain_bit_for_bit(dtype, rows):
+    """Above 4,096 values the library normalises a row with its looped kernel,
+    whose lanes each go round the row more than once; the read's norm follows
+    that order, and every other stage takes its sizes from the module."""
+
+    assert hc_verify_read.geometry_supported(WIDE.hc_count, WIDE.hidden_size, WIDE.hc_lowrank)
+    reader = _residual(WIDE, dtype=dtype, seed=rows)
+    mixer = _residual(WIDE, dtype=dtype, combine=False, seed=100 + rows)
+    x, block, gates = _stream(WIDE, rows, dtype=dtype, seed=200 + rows)
+    _assert_same(reader, x, None)
+    _assert_same(reader, x, (block, gates))
+    _assert_same(mixer, x, None)
+
+
+def test_the_wide_norm_is_a_second_kernel_and_flash_next_compiles_the_one_it_always_did():
+    """Widening must not move a byte of what Flash-Next runs: its norm kernel
+    is the single-row source, under the header it had, and only a stream wider
+    than 4,096 values gets the looped one."""
+
+    import hashlib
+
+    header, source = hc_verify_read._norm_program(4, 2560, 320, 1e-6, True)
+    assert source is hc_verify_read._NORM_SOURCE
+    assert hashlib.sha256(source.encode()).hexdigest()[:16] == "dc3f6d0539842b48"
+    assert header.endswith(
+        "constant constexpr uint VL = 640u;\n"
+        "constant constexpr uint VS = 20u;\n"
+        "constant constexpr uint ROUNDS = 3u;\n"
+        "#define HC_NORM_PENDING 1\n"
+    )
+    wide_header, wide_source = hc_verify_read._norm_program(4, 5120, 640, 1e-6, False)
+    assert wide_source is hc_verify_read._NORM_LOOPED_SOURCE
+    assert "constant constexpr uint ROUNDS = 4u;\nconstant constexpr uint PASSES = 2u;\n" in wide_header
+    assert not hc_verify_read.geometry_supported(4, 8196, 640)  # three rounds of the looped norm: not served
+
+
 def test_signed_zero_products_leave_the_stream_sum_as_the_stock_reduce_does():
     # A column whose normed value is -0 in every stream makes every product
     # -0; the stock column reduce starts each stream from +0, so the mean is
