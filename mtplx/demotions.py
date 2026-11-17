@@ -71,6 +71,12 @@ KINDS: dict[str, str] = {
         "prefill writes the three full-width expert tensors again for the life "
         "of the process."
     ),
+    "moe_prefill_combine_blocks_owned_elsewhere": (
+        "Some Qwen 3.5/3.6 MoE blocks already belonged to another lane's class "
+        "when the one-kernel prefill combine was installed, so the combine does "
+        "not serve their prefill: they run that class's prefill tail (the stock "
+        "three-tensor tail unless that class has its own)."
+    ),
     "qwen4_wide_prefill_chunk_refused": (
         "A Flash-Next prompt prefilled in 2,048-row chunks because the wider "
         "chunk did not fit under the memory line for that request."

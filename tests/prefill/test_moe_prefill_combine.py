@@ -73,6 +73,7 @@ def _fresh(monkeypatch):
     monkeypatch.delenv(combine.ENV, raising=False)
     monkeypatch.setattr(combine, "_CHECKED", {})
     monkeypatch.setattr(combine, "_STATS", dict.fromkeys(combine._STATS, 0))
+    monkeypatch.setattr(combine, "_INSTALL", dict.fromkeys(combine._INSTALL, 0))
 
 
 @pytest.mark.parametrize("rows", [8, 64, 300, 600])
@@ -159,6 +160,67 @@ def test_the_switch_off_leaves_the_stock_class(monkeypatch):
     model = _model()
     assert combine.install(model) == {"installed": 0, "reason": "switched_off"}
     assert type(model.mlp) is Qwen3NextSparseMoeBlock
+
+
+def test_an_object_without_a_module_tree_has_nothing_to_swap():
+    """The loader runs the install on every model; another family's test
+    double (the DeepSeek-V4 runtime tests) has no module tree."""
+
+    assert combine.install(SimpleNamespace(layers=[])) == {"installed": 0, "reason": "no_module_tree"}
+    assert combine.stats()["blocks"] == 0
+
+
+class _OtherLane(Qwen3NextSparseMoeBlock):
+    """A lane installed before the combine that swaps the block's class (the
+    expert block lane did, before d202199f: every trunk block skipped)."""
+
+
+def test_a_block_another_lane_owns_first_is_counted_and_visible(capfd):
+    from mtplx import demotions
+
+    model = _model()
+    model.other = _model(seed=4).mlp  # a second block, as a trunk has forty
+    model.other.__class__ = _OtherLane
+    before = demotions.counts().get("moe_prefill_combine_blocks_owned_elsewhere", 0)
+    report = combine.install(model)
+    where = f"{_OtherLane.__module__}.{_OtherLane.__qualname__}"
+    assert report == {"installed": 1, "already": 0, "owned_elsewhere": {where: 1}}
+    assert type(model.other) is _OtherLane  # the other lane keeps its block
+    stats = combine.stats()
+    assert stats["blocks"] == 1 and stats["owned_elsewhere"] == 1  # on every request row
+    assert "[moe-prefill-combine] not on for 1 MoE blocks" in capfd.readouterr().err
+    assert demotions.counts().get("moe_prefill_combine_blocks_owned_elsewhere", 0) == before + 1
+    assert "moe_prefill_combine_blocks_owned_elsewhere" in demotions.KINDS
+
+
+def test_a_lane_bound_on_the_combined_block_keeps_the_combined_prefill_tail():
+    """The order the loader uses since d202199f: the combine first, then a
+    lane that binds the block's class (decode rows its own, every other call
+    the class it was given). Prefill still takes the combine, and installing
+    again counts the block as already served."""
+
+    model = _model()
+    x = _x(64)
+    reference = _stock(model.mlp, x)
+    assert combine.install(model)["installed"] == 1
+    base = type(model.mlp)
+
+    class _LaterLane(base):
+        calls = 0
+
+        def __call__(self, x):
+            type(self).calls += 1
+            return base.__call__(self, x)
+
+    model.mlp.__class__ = _LaterLane
+    with attention_phase("prefill"):
+        got = model.mlp(x)
+    mx.eval(reference, got)
+    assert mx.array_equal(_bits(got), _bits(reference)).item()
+    assert _LaterLane.calls == 1
+    assert combine.stats()["combined_forwards"] == 1
+    assert combine.install(model) == {"installed": 0, "already": 1}
+    assert combine.stats()["blocks"] == 1 and combine.stats()["owned_elsewhere"] == 0
 
 
 def test_switch_glu_sorted_is_the_stock_call_without_its_unsort():

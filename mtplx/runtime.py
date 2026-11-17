@@ -1002,6 +1002,29 @@ def load(
         combine_report = _install_moe_prefill_combine(model)
         if combine_report.get("installed"):
             logger.info("[moe-prefill-combine] %s", combine_report)
+        # A trunk of routed expert blocks runs each block's decode rows in
+        # four launches where this GPU proves them bit for bit (launch cut
+        # expert_block); every other model is left alone.  After every lane
+        # above that rewrites a block or its router, so the proof is made on
+        # the block that will serve; and after the prefill combine, whose
+        # block it binds: decode rows take the four launches, a prefill chunk
+        # stays the combine's (installed the other way round, the combine
+        # would skip every block this lane had taken).
+        from .kernels import expert_block
+
+        expert_block_report = expert_block.install(model)
+        if expert_block_report["layers"] or expert_block_report["declined"] or expert_block_report["fenced"]:
+            logger.info("[expert-block] %s", expert_block_report)
+        # A trunk's recurrent layers run their verify rows between the
+        # projections in one or two launches where this GPU proves it bit for
+        # bit (launch cut recurrent_rows); every other model is left alone.
+        from .kernels import recurrent_rows
+
+        recurrent_rows_report = recurrent_rows.install(model)
+        if recurrent_rows_report["declined"].get("all") != "switch off" and (
+            recurrent_rows_report["layers"] or recurrent_rows_report["declined"] or recurrent_rows_report["fenced"]
+        ):
+            logger.info("[recurrent-rows] %s", recurrent_rows_report)
     adapter_path = Path(mtp_adapter) if mtp_adapter is not None else None
     adapter_metadata = None
     adapter_merge_report = None

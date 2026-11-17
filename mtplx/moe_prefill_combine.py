@@ -45,6 +45,9 @@ _STATS: dict[str, int] = {
     "stock_forwards": 0,
 }
 _CHECKED: dict[tuple[int, int], bool] = {}
+#: Set by :func:`install`: the MoE blocks on the combined tail, and those
+#: another lane's class already owned.
+_INSTALL: dict[str, int] = {"blocks": 0, "owned_elsewhere": 0}
 
 
 def switched_on() -> bool:
@@ -53,10 +56,12 @@ def switched_on() -> bool:
 
 
 def stats() -> dict[str, int]:
-    """Prefill MoE blocks combined in one kernel, first-use checks, failures, and
-    prefill-phase blocks the stock tail served (narrow widths, a failed check)."""
+    """Prefill MoE blocks combined in one kernel, first-use checks, failures,
+    prefill-phase blocks the stock tail served (narrow widths, a failed check),
+    and, from the install, the blocks on the combined tail and the blocks
+    another lane's class owns."""
 
-    return dict(_STATS)
+    return {**_STATS, **_INSTALL}
 
 
 def _prefill_phase() -> bool:
@@ -194,8 +199,16 @@ def _combined_class() -> type:
 def install(model: Any) -> dict[str, Any]:
     """Give every stock ``Qwen3NextSparseMoeBlock`` of ``model`` (trunk and
     draft head) the combined prefill tail. A class swap only: the parameter
-    tree stays as loaded, and blocks another route already owns (a subclass)
-    are left alone. Idempotent."""
+    tree stays as loaded. Idempotent: a block already on the combined tail, or
+    on a later lane's class built on it, counts as ``already``.
+
+    A block another lane already owns (a subclass of the stock block without
+    this tail) keeps that lane's class, and never silently: the report names
+    the classes (``owned_elsewhere``), :func:`stats` counts them on every
+    request row, a line goes to stderr, and the demotion ledger records it.
+    (A lane installed before this one once took all 40 trunk blocks, and
+    every prefill chunk would have run the stock tail with nothing showing it.)
+    An object without a module tree has nothing to swap."""
 
     try:
         from mlx_lm.models.qwen3_next import Qwen3NextSparseMoeBlock
@@ -203,15 +216,38 @@ def install(model: Any) -> dict[str, Any]:
         return {"installed": 0, "reason": "mlx_lm_without_qwen3_next"}
     if not switched_on():
         return {"installed": 0, "reason": "switched_off"}
+    walk = getattr(model, "named_modules", None)
+    if not callable(walk):
+        return {"installed": 0, "reason": "no_module_tree"}
     combined = _combined_class()
     swapped = already = 0
-    for _name, module in model.named_modules():
-        if type(module) is combined:
-            already += 1
-        elif type(module) is Qwen3NextSparseMoeBlock:
+    elsewhere: dict[str, int] = {}
+    for _name, module in walk():
+        cls = type(module)
+        if cls is Qwen3NextSparseMoeBlock:
             module.__class__ = combined
             swapped += 1
-    return {"installed": swapped, "already": already}
+        elif isinstance(module, CombinedPrefillSparseMoeBlock):
+            already += 1
+        elif isinstance(module, Qwen3NextSparseMoeBlock):
+            where = f"{cls.__module__}.{cls.__qualname__}"
+            elsewhere[where] = elsewhere.get(where, 0) + 1
+    _INSTALL["blocks"] = swapped + already
+    _INSTALL["owned_elsewhere"] = sum(elsewhere.values())
+    report: dict[str, Any] = {"installed": swapped, "already": already}
+    if elsewhere:
+        report["owned_elsewhere"] = dict(elsewhere)
+        detail = ", ".join(f"{count} by {where}" for where, count in sorted(elsewhere.items()))
+        print(
+            f"[moe-prefill-combine] not on for {_INSTALL['owned_elsewhere']} MoE blocks another lane's "
+            f"class already owns ({detail}): their prefill runs that class's tail",
+            file=sys.stderr,
+            flush=True,
+        )
+        from mtplx import demotions
+
+        demotions.note("moe_prefill_combine_blocks_owned_elsewhere", detail, count=_INSTALL["owned_elsewhere"])
+    return report
 
 
 __all__ = ["ENV", "CombinedPrefillSparseMoeBlock", "install", "stats", "switched_on"]
