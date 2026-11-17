@@ -44,10 +44,10 @@ class _Holder(nn.Module):
         self.mlp = Qwen3NextSparseMoeBlock(args)
 
 
-def _model(seed: int = 3) -> _Holder:
+def _model(seed: int = 3, bits: int = 4) -> _Holder:
     mx.random.seed(seed)
     model = _Holder()
-    nn.quantize(model, group_size=64, bits=4)
+    nn.quantize(model, group_size=64, bits=bits)
     model.set_dtype(mx.bfloat16)
     model.eval()  # as mlx-lm loads every model
     mx.eval(model.parameters())
@@ -91,6 +91,23 @@ def test_the_combined_prefill_tail_is_the_stock_block_bit_for_bit(rows):
     stats = combine.stats()
     assert stats["checks"] == 1 and stats["check_failures"] == 0
     assert stats["combined_forwards"] == 2
+
+
+@pytest.mark.parametrize("bits", [6, 8])
+def test_the_balance_packs_six_bit_experts_take_the_combined_tail(bits):
+    """The Optimized Balance packs quantize experts to 6 bits: the routed
+    products stay on MLX's sorted kernel there, and the tail still combines."""
+
+    model = _model(bits=bits)
+    x = _x(300)
+    reference = _stock(model.mlp, x)
+    combine.install(model)
+    with attention_phase("prefill"):
+        got = model.mlp(x)
+    mx.eval(reference, got)
+    assert mx.array_equal(_bits(got), _bits(reference)).item()
+    stats = combine.stats()
+    assert stats["check_failures"] == 0 and stats["combined_forwards"] == 1
 
 
 def test_outside_prefill_and_below_the_sorted_threshold_the_stock_block_runs():
