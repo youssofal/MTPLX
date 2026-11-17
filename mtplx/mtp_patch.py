@@ -330,17 +330,18 @@ def compact_dense_draft_weights(model: Any) -> tuple[str, ...]:
     from mlx import nn
     import mlx.core as mx
 
-    targets = [(draft, "fc", "fc")]
+    targets = [(draft, "fc", "fc", 4), (layer.mlp, "gate", "router", 8),
+               (layer.mlp, "shared_expert_gate", "shared_router", 8)]
     for owner, prefix, names in (
         (layer.self_attn, "attention", ("q_proj", "k_proj", "v_proj", "o_proj")),
         (layer.mlp.shared_expert, "shared_expert", ("gate_proj", "up_proj", "down_proj")),
     ):
-        targets.extend((owner, name, f"{prefix}.{name}") for name in names)
+        targets.extend((owner, name, f"{prefix}.{name}", 4) for name in names)
     changed = []
-    for owner, name, label in targets:
+    for owner, name, label, bits in targets:
         original = getattr(owner, name)
         if isinstance(original, nn.Linear) and original.weight.dtype in (mx.bfloat16, mx.float16):
-            packed = nn.QuantizedLinear.from_linear(original, group_size=64, bits=4)
+            packed = nn.QuantizedLinear.from_linear(original, group_size=64, bits=bits)
             mx.eval(packed.parameters())
             setattr(owner, name, packed)
             changed.append(label)
