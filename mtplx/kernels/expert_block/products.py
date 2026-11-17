@@ -74,8 +74,13 @@ def candidates(product: Product, rows: int) -> tuple[str, ...]:
     if product.inputs % _FAST_BLOCK[product.packing.bits] == 0 and product.inputs % 512 == 0 and product.outputs % BLOCK == 0:
         one.insert(0, FAST)
     forms = list(one)
-    if rows > 1 and templates is not None and templates.wide and product.packing.group % 8 == 0:
-        forms.insert(0, WIDE)
+    if templates is not None and templates.wide and product.packing.group % 8 == 0:
+        if rows > 1:
+            forms.insert(0, WIDE)  # several rows: the library streams them over one decode of the weights
+        else:
+            # One row: last.  Sharp rows showed a one-row product that is neither one-vector form (an
+            # 8-bit router of 1,280 inputs in groups of 32).
+            forms.append(WIDE)
     known = _SETTLED.get((product, rows > 1))
     if known in forms:
         forms.remove(known)
