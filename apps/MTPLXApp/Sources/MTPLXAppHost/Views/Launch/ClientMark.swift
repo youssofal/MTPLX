@@ -9,7 +9,7 @@ import SwiftUI
 // own style: a single-colour outline at one stroke weight, tinted like the
 // text beside it (near-white on jet, ink on cream). No other company's
 // artwork and no brand colour is drawn: each client's mark is redrawn here
-// as a few strokes, so Claude Code reads as its spark, Codex as its knot,
+// as a few strokes, so Claude Code reads as its spark, Codex as its blossom,
 // OpenCode as its framed square, Hermes as its bobbed head, DeepSeek
 // Harness as its whale, and the targets that are MTPLX's own (Chat, Web UI,
 // Benchmark, Other) and Pi keep their SF Symbol, drawn in the same tint and
@@ -138,39 +138,59 @@ enum ClientMarkShape: Shape {
         return path
     }
 
-    /// Rays of uneven length from one centre, like the Claude spark.
+    /// The Claude spark as an outline: one closed line around eight rays of
+    /// uneven length, open in the middle. (Eleven stroked rays meeting at the
+    /// centre read as a solid burst, heavier than the line marks beside it.)
     private static func spark(_ u: UnitCanvas) -> Path {
-        let lengths: [CGFloat] = [0.46, 0.37, 0.44, 0.34, 0.46, 0.39, 0.43, 0.35, 0.45, 0.38, 0.42]
-        let jitter: [CGFloat] = [0, 4, -3, 2, -4, 3, -2, 4, -3, 2, -1]
-        var path = Path()
-        for (index, length) in lengths.enumerated() {
-            let degrees = -90 + CGFloat(index) * 360 / CGFloat(lengths.count) + jitter[index]
-            let angle = degrees * .pi / 180
-            let direction = CGPoint(x: cos(angle), y: sin(angle))
-            path.move(to: u.point(0.5 + direction.x * 0.07, 0.5 + direction.y * 0.07))
-            path.addLine(to: u.point(0.5 + direction.x * length, 0.5 + direction.y * length))
+        let tips: [CGFloat] = [0.45, 0.40, 0.44, 0.39, 0.45, 0.41, 0.43, 0.39]
+        let jitter: [CGFloat] = [0, 5, -4, 3, -5, 4, -3, 2]  // degrees off the even spacing
+        let valley: CGFloat = 0.18
+        let count = tips.count
+        func angle(_ index: Int) -> CGFloat {
+            (-90 + CGFloat(index) * 360 / CGFloat(count) + jitter[index % count]) * .pi / 180
         }
+        var path = Path()
+        for index in 0..<count {
+            let tip = angle(index)
+            let between = (tip + angle(index + 1)) / 2
+            let tipPoint = u.point(0.5 + cos(tip) * tips[index], 0.5 + sin(tip) * tips[index])
+            if index == 0 {
+                path.move(to: tipPoint)
+            } else {
+                path.addLine(to: tipPoint)
+            }
+            path.addLine(to: u.point(0.5 + cos(between) * valley, 0.5 + sin(between) * valley))
+        }
+        path.closeSubpath()
         return path
     }
 
-    /// Six rounded links turning around a hexagonal centre, like the Codex
-    /// knot.
+    /// The Codex blossom as an outline: one line around six round petals
+    /// overlapping in a ring. (Six stroked links filled in at menu sizes and
+    /// read as a solid shape.)
     private static func knot(_ u: UnitCanvas) -> Path {
+        let ring: CGFloat = 0.25   // petal centres' distance from the middle
+        let petal: CGFloat = 0.15  // petal radius
+        // Where neighbouring petals cross on the outside, as an angle from a
+        // petal's own centre: the outline runs from one crossing to the next.
+        let crossing = ring * cos(.pi / 6) + sqrt(petal * petal - pow(ring * sin(.pi / 6), 2))
+        let span = atan2(crossing * sin(.pi / 6), crossing * cos(.pi / 6) - ring)
+        let steps = 18
         var path = Path()
-        let offset: CGFloat = 0.165  // each link's axis passes this far from the centre
-        let halfWidth: CGFloat = 0.085
-        let inner: CGFloat = -0.07    // where a link starts along its axis
-        let outer: CGFloat = 0.29     // where it ends
         for index in 0..<6 {
-            let angle = (CGFloat(index) * 60 - 90) * .pi / 180
-            let along = CGPoint(x: cos(angle), y: sin(angle))
-            let across = CGPoint(x: -along.y, y: along.x)
-            let start = CGPoint(x: 0.5 + across.x * offset + along.x * inner,
-                                y: 0.5 + across.y * offset + along.y * inner)
-            let end = CGPoint(x: 0.5 + across.x * offset + along.x * outer,
-                              y: 0.5 + across.y * offset + along.y * outer)
-            path.addPath(u.capsule(from: start, to: end, radius: halfWidth))
+            let direction = (CGFloat(index) * 60 - 90) * .pi / 180
+            let centre = CGPoint(x: 0.5 + cos(direction) * ring, y: 0.5 + sin(direction) * ring)
+            for step in 0...steps {
+                let a = direction - span + 2 * span * CGFloat(step) / CGFloat(steps)
+                let point = u.point(centre.x + cos(a) * petal, centre.y + sin(a) * petal)
+                if index == 0 && step == 0 {
+                    path.move(to: point)
+                } else {
+                    path.addLine(to: point)
+                }
+            }
         }
+        path.closeSubpath()
         return path
     }
 
@@ -277,21 +297,5 @@ private struct UnitCanvas {
             width: unit.width * side,
             height: unit.height * side
         )
-    }
-
-    /// A capsule whose axis runs from `start` to `end` (unit coordinates).
-    func capsule(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> Path {
-        let dx = end.x - start.x
-        let dy = end.y - start.y
-        let length = (dx * dx + dy * dy).squareRoot()
-        let angle = atan2(dy, dx)
-        let shape = Path(
-            roundedRect: CGRect(x: -radius, y: -radius, width: length + 2 * radius, height: 2 * radius),
-            cornerRadius: radius
-        )
-        let transform = CGAffineTransform(translationX: origin.x + start.x * side, y: origin.y + start.y * side)
-            .rotated(by: angle)
-            .scaledBy(x: side, y: side)
-        return shape.applying(transform)
     }
 }

@@ -631,7 +631,9 @@
     "argv": [
      "claude",
      "--settings",
-     "<settings>"
+     "<settings>",
+     "--append-system-prompt",
+     "Your replies are shown in a terminal that draws Markdown but not LaTeX: write math as plain text with Unicode symbols (x\u00b2, \u221a2, \u2211, \u2264, \u2192, \u2202f/\u2202x), never with $...$, \\(...\\) or other LaTeX commands. When the user asks you not to search or not to use a tool, keep to that for the rest of the topic unless they say otherwise."
     ],
     "client": "claude-code",
     "env": {
@@ -713,7 +715,9 @@
     "argv": [
      "claude",
      "--settings",
-     "<settings>"
+     "<settings>",
+     "--append-system-prompt",
+     "Your replies are shown in a terminal that draws Markdown but not LaTeX: write math as plain text with Unicode symbols (x\u00b2, \u221a2, \u2211, \u2264, \u2192, \u2202f/\u2202x), never with $...$, \\(...\\) or other LaTeX commands. When the user asks you not to search or not to use a tool, keep to that for the rest of the topic unless they say otherwise."
     ],
     "client": "claude-code",
     "env": {
@@ -795,7 +799,9 @@
     "argv": [
      "claude",
      "--settings",
-     "<settings>"
+     "<settings>",
+     "--append-system-prompt",
+     "Your replies are shown in a terminal that draws Markdown but not LaTeX: write math as plain text with Unicode symbols (x\u00b2, \u221a2, \u2211, \u2264, \u2192, \u2202f/\u2202x), never with $...$, \\(...\\) or other LaTeX commands. When the user asks you not to search or not to use a tool, keep to that for the rest of the topic unless they say otherwise."
     ],
     "client": "claude-code",
     "env": {
