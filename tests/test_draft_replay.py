@@ -140,6 +140,51 @@ def test_a_fixed_sequence_is_replayed_the_same_on_every_request(runtime, tmp_pat
     assert not list(folder.glob("replay-*.json"))
 
 
+
+@pytest.mark.parametrize("program", ["0", "1"], ids=["stock_step", "capacity_view"])
+def test_the_one_row_mode_scores_every_step_as_a_live_step(runtime, tmp_path, monkeypatch, program):
+    """``MTPLX_DRAFT_REPLAY_ONE_ROW=1``: every step of every round start is a
+    one-row draft step on a copy of the history with room, as a live round
+    runs it (with the draft program on, through its capacity view), each step
+    scored once; the same sequence scores identically twice; a request that is
+    not a fixed sequence is not replayed."""
+
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM", program)
+    sequence = prompt(96) + list(_answer(runtime, seed=5).tokens)
+    fixed = tmp_path / "fixed.jsonl"
+    fixed.write_text(json.dumps({"id": "seq1", "kind": "prose", "token_ids": sequence, "answer_start": 96}) + "\n")
+    folder = tmp_path / "replays"
+    monkeypatch.setenv(draft_replay.ENV, str(folder))
+    monkeypatch.setenv(draft_replay.FIXED_ENV, str(fixed))
+    monkeypatch.setenv(draft_replay.ONE_ROW_ENV, "1")
+    reports = []
+    for seed in (6, 7):
+        generation.generate_mtpk(
+            runtime, sequence, max_tokens=2, sampler=SAMPLED, draft_sampler=SAMPLED, speculative_depth=3,
+            seed=seed, mtp_cache_policy="persistent", mtp_history_policy="committed", verify_strategy="batched",
+            stop_token_ids=set(),
+        )
+        (path,) = folder.glob("fixed-seq1-*.json")
+        reports.append(json.loads(path.read_text()))
+        path.unlink()
+    first, second = reports
+    assert "error" not in first, first.get("traceback")
+    chain = first["teacher_forced"]["runtime"]
+    assert chain["rounds"] > 0 and len(chain["overlap"]) == 3
+    assert all(value is not None for value in chain["overlap"])
+    starts = chain["per_start"]["starts"]
+    # Step 1 scored once per round start (not by the batched pass as well).
+    assert len(starts[0]) == len(set(starts[0]))
+    assert chain["per_start"] == second["teacher_forced"]["runtime"]["per_start"]
+    # A request that is not a fixed sequence is not replayed in this mode.
+    generation.generate_mtpk(
+        runtime, prompt(48), max_tokens=8, sampler=SAMPLED, draft_sampler=SAMPLED, speculative_depth=3, seed=3,
+        mtp_cache_policy="persistent", mtp_history_policy="committed", verify_strategy="batched",
+        stop_token_ids=set(),
+    )
+    assert not list(folder.glob("replay-*.json"))
+
 def test_only_a_listed_sequence_is_fixed(tmp_path, monkeypatch):
     fixed = tmp_path / "fixed.jsonl"
     fixed.write_text(json.dumps({"id": "a", "token_ids": [1, 2, 3], "answer_start": 1}) + "\n")

@@ -13723,7 +13723,7 @@ def generate_mtpk(
             ("mtp_cache_policy", mtp_cache_policy != "persistent"),
             ("mtp_history_policy", not _mtp_history_uses_committed_cache(mtp_history_policy)),
             ("mtp_position_mode", mtp_position_mode != "cache"),
-            ("draft_replay", draft_replay.recording()),
+            ("draft_replay", draft_replay.recording() and not draft_replay.one_row()),
         )
         if _dp_blocked
     ]

@@ -56,6 +56,18 @@ ENV = "MTPLX_DRAFT_REPLAY_DIR"
 FIXED_ENV = "MTPLX_DRAFT_REPLAY_FIXED"
 #: Round starts replayed per answer, spread evenly over it.
 MAX_ROUNDS = 600
+#: "1": every teacher-forced step is a one-row draft step on a copy of the
+#: history with room for the round's rows, as a live round runs it (step 1
+#: included, which the batched pass otherwise scores), so a change to the
+#: one-row step's arithmetic (the draft program's capacity view, K12) is what
+#: gets scored. Round starts are then spread over at most ``ONE_ROW_ROUNDS``,
+#: and only fixed sequences are replayed (an arm's other requests run as they
+#: would, with no replay after them).
+ONE_ROW_ENV = "MTPLX_DRAFT_REPLAY_ONE_ROW"
+ONE_ROW_ROUNDS = 240
+#: Rows a one-row replay's history copy is rounded up to (the draft program's
+#: growth step, so the replayed step meets the capacity a live one does).
+ONE_ROW_CAPACITY_STEP = 4096
 #: Rows the trunk and the head read at once.
 CHUNK_ROWS = 256
 #: The relative distance (norm of the difference over the norm) of a fed
@@ -177,6 +189,10 @@ def finish(rt: Any, prompt_ids: list[int], tokens: list[int], events: list[dict]
     entry = None
     try:
         entry = _fixed_entry(list(prompt_ids))
+        if entry is None and _one_row():
+            # The one-row mode scores fixed sequences only: the arm's other
+            # requests are measured as they run, not replayed after.
+            return
         if entry is not None:
             # The request carried a fixed sequence: replay it, not the token
             # or two the request itself generated.
@@ -344,6 +360,41 @@ def _prefix_view(mtp_cache: list[Any], length: int) -> list[Any]:
     return views
 
 
+def _one_row() -> bool:
+    return os.environ.get(ONE_ROW_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def one_row() -> bool:
+    """The one-row mode (``ONE_ROW_ENV``): only fixed sequences are replayed,
+    so a live step need not go through ``MTPLXRuntime.draft_mtp`` to be
+    recorded (the draft program may serve it)."""
+
+    return _one_row()
+
+
+def _room_view(mtp_cache: list[Any], length: int, rows: int) -> list[Any]:
+    """The head's history before a round starting at ``length``: its first
+    ``length`` rows copied into buffers with room for the round's ``rows``,
+    rounded up to ``ONE_ROW_CAPACITY_STEP`` rows (a live history's shape)."""
+
+    from mlx_lm.models.cache import KVCache
+
+    step = ONE_ROW_CAPACITY_STEP
+    capacity = ((length + rows + step - 1) // step) * step
+    views = []
+    for entry in mtp_cache:
+        keys, values = entry.keys, entry.values
+        pad_k = mx.zeros((*keys.shape[:2], capacity - length, keys.shape[3]), dtype=keys.dtype)
+        pad_v = mx.zeros((*values.shape[:2], capacity - length, values.shape[3]), dtype=values.dtype)
+        view = KVCache()
+        view.keys = mx.concatenate([keys[..., :length, :], pad_k], axis=2)
+        view.values = mx.concatenate([values[..., :length, :], pad_v], axis=2)
+        view.offset = int(length)
+        view.step = step
+        views.append(view)
+    return views
+
+
 def _overlap(p: Any, q: Any) -> float:
     shared, p_at, q_at = np.intersect1d(p.token_ids, q.token_ids, return_indices=True)
     return float(np.minimum(p.probs[p_at], q.probs[q_at]).sum()) if shared.size else 0.0
@@ -413,9 +464,11 @@ def _teacher_forced(
         chain.match[step - 1].append(_match(target, draft))
         chain.greedy[step - 1].append(target.probability(int(mx.argmax(logits_row).item())))
 
+    one_row = _one_row()
     # Step 1 at every position at once: the head reads the sequence causally,
     # pair j = (trunk hidden j, token j + 1), so position j sees exactly the
-    # history a live round starting at j finds, plus its own first step.
+    # history a live round starting at j finds, plus its own first step (in
+    # the one-row mode this pass only builds the history).
     cache = rt.make_mtp_cache()
     first_hidden: dict[int, mx.array] = {}
     pairs = len(sequence) - 1
@@ -432,7 +485,31 @@ def _teacher_forced(
         for start in range(lo, hi):
             if start in wanted:
                 first_hidden[start] = hidden[:, start - lo : start - lo + 1]
-                score(1, start, logits[0, start - lo])
+                if not one_row:
+                    score(1, start, logits[0, start - lo])
+    if one_row:
+        # Every step as a live round runs it: one row at a time on a copy of
+        # the history with room (``ONE_ROW_ENV``).
+        for start in starts:
+            if start not in first_hidden or start + 2 >= len(sequence):
+                continue
+            view = _room_view(cache, start, depth + 1)
+            previous = base[:, start : start + 1]
+            for step in range(1, depth + 1):
+                if start + step + 1 > len(sequence) - 1:
+                    break
+                if keep_fed and step > 1:
+                    chain.fed[(start, step)] = np.array(previous[0, -1].astype(mx.float32))
+                logits, previous = rt.draft_mtp(
+                    previous,
+                    mx.array([[sequence[start + step]]]),
+                    mtp_cache=view,
+                    return_hidden=True,
+                    mtp_hidden_variant=contract.recursion,
+                    position_offset=start if contract.positions == "round" else None,
+                )
+                score(step, start, logits[0, -1])
+        return chain
     for start in starts:
         if start not in first_hidden:
             continue
@@ -559,7 +636,9 @@ def _replay(
     first_start = len(prompt_ids) - 1
     rounds, alignment = _live_rounds(answer, events, sequence)
     candidates = [r.start for r in rounds] or list(range(first_start, len(sequence) - 2))
-    starts = _spread(sorted({c for c in candidates if c + 2 < len(sequence)}), MAX_ROUNDS)
+    starts = _spread(
+        sorted({c for c in candidates if c + 2 < len(sequence)}), ONE_ROW_ROUNDS if _one_row() else MAX_ROUNDS
+    )
     rows: Iterable[int] = range(first_start + 1, len(sequence) - 1)
     trunk = _read_trunk(rt, sequence, rows, answer.sampler)
     every = _contracts(rt)
@@ -598,4 +677,5 @@ def _replay(
     return report
 
 
-__all__ = ["ENV", "FIXED_ENV", "armed", "begin", "cache_length", "finish", "record", "recording"]
+__all__ = ["ENV", "FIXED_ENV", "ONE_ROW_ENV", "armed", "begin", "cache_length", "finish", "one_row", "record",
+           "recording"]
