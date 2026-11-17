@@ -195,6 +195,13 @@ def _kernel(sizes: Sizes):
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=None)
+def _count(kept: int) -> mx.array:
+    """The kept rows as the kernel's scalar: every layer of a round has the same count, so one array serves them."""
+
+    return mx.array(kept, dtype=mx.int32)
+
+
 def launch(sizes: Sizes, tape, conv_out, g, state_in, conv_states, kept: int):
     """``(state, conv_state)`` after ``kept`` rows of a round, in one launch.
 
@@ -205,7 +212,7 @@ def launch(sizes: Sizes, tape, conv_out, g, state_in, conv_states, kept: int):
 
     hv = sizes.heads_v
     return _kernel(sizes)(
-        inputs=[tape, conv_out, g, state_in, conv_states, mx.array(int(kept), dtype=mx.int32)],
+        inputs=[tape, conv_out, g, state_in, conv_states, _count(int(kept))],
         template=[("T", sizes.dtype), ("StT", sizes.state)],
         grid=(32, HEAD, hv),
         threadgroup=(32, ROWS_A_GROUP, 1),
