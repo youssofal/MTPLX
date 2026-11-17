@@ -34,6 +34,7 @@ from .mtp_adapters import (
     mtp_adapter_depth,
 )
 from .mtp_patch import MTPContract, inject_mtp_support, validate_mtp_support
+from .prefill_profile import forward_scope as _prefill_profile_scope
 
 logger = logging.getLogger(__name__)
 
@@ -256,13 +257,18 @@ class MTPLXRuntime:
                 self._count("compiled_forward_calls")
                 return compiled(input_ids, cache)
             if not kwargs:
-                return self.model(input_ids, cache=cache)
-        return self.model(
-            input_ids,
-            cache=cache,
-            return_hidden=return_hidden,
-            **kwargs,
-        )
+                with _prefill_profile_scope(self, sequence_len, cache):
+                    return self.model(input_ids, cache=cache)
+        # A nullcontext unless MTPLX_PREFILL_PROFILE names a folder
+        # (mtplx.prefill_profile): then one wide and one narrow prefill
+        # forward per process are profiled module by module.
+        with _prefill_profile_scope(self, sequence_len, cache):
+            return self.model(
+                input_ids,
+                cache=cache,
+                return_hidden=return_hidden,
+                **kwargs,
+            )
 
     def _compiled_ar_forward(self, cache):
         """Compiled target forward (MTPLX_COMPILE_AR_FORWARD).
