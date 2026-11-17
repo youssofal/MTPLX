@@ -17659,6 +17659,26 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
         )
     except Exception:
         pass
+    try:
+        # Prefill kernel routes, same cumulative-since-boot reading: forwards
+        # each fast path served, its first-use checks, and the forwards it
+        # handed back to the stock path (a silent slowdown otherwise).
+        from ..kernels.gdn_recurrence_wide import stats as _wide_recurrence_stats
+        from ..moe_prefill_combine import stats as _moe_combine_stats
+
+        wide = _wide_recurrence_stats()
+        record.setdefault(
+            "prefill_routes",
+            {
+                "gdn_wide_recurrence": {
+                    key: wide.get(key, 0)
+                    for key in ("calls", "checks", "check_failures", "fallbacks", "unchecked_calls")
+                },
+                "moe_prefill_combine": _moe_combine_stats(),
+            },
+        )
+    except Exception:
+        pass
     # Wall clock for the row. Every completion path (normal, cancelled,
     # disconnected, the OpenCode title fast path) funnels through this sink,
     # so stamping it here is what lets the dashboard's request log say when a

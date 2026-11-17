@@ -65,6 +65,12 @@ KINDS: dict[str, str] = {
         "this GPU, so prefill runs the stock recurrence (about twice the time "
         "of that step) for the life of the process."
     ),
+    "moe_prefill_combine_check_failed": (
+        "The one-kernel MoE combine of the Qwen 3.5/3.6 MoE prefill differed "
+        "from the stock block on its first forward (or did not build), so "
+        "prefill writes the three full-width expert tensors again for the life "
+        "of the process."
+    ),
     "qwen4_wide_prefill_chunk_refused": (
         "A Flash-Next prompt prefilled in 2,048-row chunks because the wider "
         "chunk did not fit under the memory line for that request."

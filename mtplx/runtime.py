@@ -994,6 +994,14 @@ def load(
             config=config,
             gdn_postconv_factory=postconv_factory,
         )
+        # Last, so routes that take a MoE block for themselves (the row-owned
+        # router, the whole-MoE fusion) keep theirs: every stock Qwen 3.5/3.6
+        # MoE block left gets the one-kernel prefill tail (class A, from #558).
+        from .moe_prefill_combine import install as _install_moe_prefill_combine
+
+        combine_report = _install_moe_prefill_combine(model)
+        if combine_report.get("installed"):
+            logger.info("[moe-prefill-combine] %s", combine_report)
     adapter_path = Path(mtp_adapter) if mtp_adapter is not None else None
     adapter_metadata = None
     adapter_merge_report = None
