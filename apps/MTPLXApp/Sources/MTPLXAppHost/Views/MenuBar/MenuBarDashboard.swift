@@ -294,8 +294,12 @@ struct MenuBarSpeedometer: View {
                                style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
                 let hub = MenuBarMark.image(height: 12, dimmed: false, badge: .none)
                 let hubSize = hub.size
+                // A template image in a Canvas takes no colour of its own: it
+                // drew white in light mode too. The primary colour, as the needle.
+                var hubImage = context.resolve(Image(nsImage: hub).renderingMode(.template))
+                hubImage.shading = .style(.primary)
                 context.draw(
-                    Image(nsImage: hub).renderingMode(.template),
+                    hubImage,
                     in: CGRect(x: center.x - hubSize.width / 2, y: center.y - hubSize.height / 2,
                                width: hubSize.width, height: hubSize.height)
                 )
