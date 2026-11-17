@@ -1038,7 +1038,7 @@ def load(
         # would skip every block this lane had taken).
         from .kernels import expert_block
 
-        expert_block_report = expert_block.install(model)
+        expert_block_report = expert_block.install(model, include_draft=measured_35b_speed)
         if expert_block_report["layers"] or expert_block_report["declined"] or expert_block_report["fenced"]:
             logger.info("[expert-block] %s", expert_block_report)
         # A trunk's recurrent layers run their verify rows between the

@@ -349,7 +349,7 @@ def reset_state() -> None:
     _REPORT.clear()
 
 
-def install(model: Any) -> dict[str, Any]:
+def install(model: Any, *, include_draft: bool = False) -> dict[str, Any]:
     """Prove the lane on this model's routed expert blocks and bind the layers it serves.
 
     Called once the model is built, outside any trace.  A model without routed
@@ -374,7 +374,7 @@ def install(model: Any) -> dict[str, Any]:
     layers = _trunk_layers(model)
     trunk_count = len(layers)
     text = getattr(model, "language_model", model)
-    if getattr(text, "_mtp_full_attention_layer", None) is not None:
+    if include_draft and getattr(text, "_mtp_full_attention_layer", None) is not None:
         layers.extend(getattr(getattr(text, "mtp", None), "layers", ()))
     report["draft_layers"] = 0
     for index, layer in enumerate(layers):

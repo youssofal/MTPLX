@@ -364,12 +364,17 @@ class DraftProgram:
         self.concat_order = concat_order
         self.read_plan = tuple(read_plan)
         self._text = _text_model(rt.model)
-        from .kernels.launch_cuts import traced_body
+        step = self._step_fn
+        image_step = self._step_fn_delta
+        draft_layers = getattr(getattr(self._text, "mtp", None), "layers", ())
+        if any(getattr(layer, "_mtplx_expert_block", None) is not None for layer in draft_layers):
+            from .kernels.launch_cuts import traced_body
 
-        self._fn = mx.compile(traced_body()(self._step_fn))
-        # An image request's step rotates at the history offset plus the
-        # request's delta (a sixth input), so one trace serves every delta.
-        self._fn_delta = mx.compile(traced_body()(self._step_fn_delta))
+            step = traced_body()(step)
+            image_step = traced_body()(image_step)
+        self._fn = mx.compile(step)
+        # An image step includes the history offset and position delta.
+        self._fn_delta = mx.compile(image_step)
         # (capacity, image delta) -> steps since its last check; the refused.
         self._proven: dict[tuple[int, bool], int] = {}
         self._refused: set[tuple[int, bool]] = set()
