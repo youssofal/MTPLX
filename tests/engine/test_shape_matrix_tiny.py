@@ -148,6 +148,37 @@ def test_an_image_turn_takes_the_same_lane(shaped, monkeypatch, executor):
     assert report["programs_refused"] == {} and report["native"] > 0, report
 
 
+#: The shapes on the lane that carry n-gram rows, at their own widths (the
+#: trunk's, and half of it in dense-narrow-ngram).
+WITH_NGRAM_ROWS = [shape for shape in ON_THE_LANE if shape.geometry(tiny=True).ngram is not None]
+
+
+@pytest.mark.parametrize("shape", WITH_NGRAM_ROWS, ids=lambda shape: shape.name)
+def test_the_step_is_the_eager_forward_on_rows_staged_from_the_table_on_disk(shape, tmp_path, monkeypatch):
+    """A real pack's n-gram rows are read from its table on disk, gathered on
+    the host and staged into the step (route ``staged_sidecar``). Every
+    compiled verify call is checked against the eager forward on the same
+    rows, bit for bit (``MTPLX_COMPILED_VERIFY=parity`` stops at the first
+    difference), and the staged rows give the tokens the in-graph gather of
+    the same table gives: at the trunk's width and narrower than the trunk."""
+
+    tokens = {}
+    for where in ("device", "host"):
+        pack = build_pack(config=shape.config(tiny=True), ngram=where, sidecar_dir=tmp_path)
+        try:
+            monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+            rt, _site = bind_runtime(pack, monkeypatch, executor="stand_in")
+            result = generate(pack, rt, monkeypatch, sampler=NATIVE, max_tokens=48, compiled="parity")
+        finally:
+            pack[3]()
+        bank = bank_report(result)
+        assert len(result.tokens) == 48
+        assert bank["parity_checks"] > 0 and bank["parity_failures"] == 0, bank
+        assert bank["fixed_m4"]["aux_route"] == ("staged_sidecar" if where == "host" else "materialized")
+        tokens[where] = result.tokens
+    assert tokens["host"] == tokens["device"]
+
+
 def test_a_shape_outside_the_verify_step_still_decodes_with_its_draft_head(off_the_lane, monkeypatch):
     """No compiled step, so nothing for the engine to replay: every round is
     MLX's own. The shape is served all the same, drafted, and its plan says

@@ -297,6 +297,16 @@ DENSE_NGRAM = Shape(
     without=(signature.ROUTED_EXPERTS,),
 )
 
+DENSE_NARROW_NGRAM = Shape(
+    name="dense-narrow-ngram",
+    what="dense 27B on Flash-Next's blocks with n-gram rows half the trunk's width (Flash-Next's own 2,560)",
+    release={**_DENSE_27B, "ple_embed_dim": 2560, "ngram_vocab_size_base": 2_000_000},
+    # Twice the suite's usual width, so a row split into the release recipe's
+    # hash heads is still one packing group of 32 (test_day_zero_tiny).
+    tiny={**_TINY_TRUNK, **_TINY_STREAMS, **_TINY_SELECTED_ROWS, **_TINY_NGRAM, **_TINY_DENSE, "hidden_size": 128},
+    without=(signature.ROUTED_EXPERTS,),
+)
+
 MIDSIZE_EXPERTS = Shape(
     name="midsize-experts",
     what="27B of routed experts with about 3B active: Flash-Next's blocks, narrower, fewer experts",
@@ -377,6 +387,7 @@ DENSE_PLAIN = Shape(
 SHAPES: tuple[Shape, ...] = (
     FLASH_NEXT,
     DENSE_NGRAM,
+    DENSE_NARROW_NGRAM,
     MIDSIZE_EXPERTS,
     DENSE_NO_NGRAM,
     DENSE_ORDINARY_ATTENTION,

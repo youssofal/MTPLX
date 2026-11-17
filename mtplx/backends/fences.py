@@ -99,8 +99,11 @@ def _fixed_verify_limits(geometry: Geometry) -> str:
         return "the n-gram layer is an attention layer; the step stages rows into a recurrent layer's state"
     if ngram.size != 3:
         return f"n-grams of {ngram.size} tokens; the staged gather hashes a token with the two before it"
-    if ngram.dim != geometry.width:
-        return f"n-gram rows {ngram.dim} wide in a trunk {geometry.width} wide; the step stages rows of the trunk's width"
+    if ngram.dim % (2 * ngram.heads):
+        return f"n-gram rows {ngram.dim} wide do not split into {2 * ngram.heads} hash heads"
+    # Rows of any other width are served: the step takes the gathered rows as
+    # an input of their own width, and the layer's key and value projections
+    # (ple_embed_dim -> trunk) are in the traced forward like every weight.
     return ""
 
 

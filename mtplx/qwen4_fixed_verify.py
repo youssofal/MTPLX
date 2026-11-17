@@ -192,12 +192,16 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         previous.dtype,
         int(inner.args.ple_embed_dim),
     )
+    # The gathered rows enter the step at the table's own width (one row of
+    # every hash head per token); the layer projects them to the trunk, so a
+    # table narrower or wider than the trunk is served like Flash-Next's.
     consistent = (
         observed[0:2] == (2, 3)
         and observed[2] > 0
         and observed[3] == (1, 2)
         and observed[4] == mx.int64
-        and observed[5] == int(inner.args.hidden_size)
+        and observed[5] > 0
+        and observed[5] % (observed[0] * observed[2]) == 0
     )
     if sidecar is None or not consistent:
         raise ValueError(

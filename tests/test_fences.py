@@ -83,7 +83,7 @@ def test_a_trunk_of_ordinary_attention_is_outside_the_fixed_verify_step():
     assert "attention without an indexer" in plan.verdict(fences.FIXED_VERIFY).why_not
     assert any("fixed_verify off for this pack" in line and "native engine has nothing to replay" in line for line in plan.lines())
     served = [shape.name for shape in candidate_shapes.SHAPES if (found := fences.plan(shape.config())) and found.serves(fences.FIXED_VERIFY)]
-    assert served == ["flash-next", "dense-ngram", "midsize-experts", "dense-no-ngram", "two-layer-head"]
+    assert served == ["flash-next", "dense-ngram", "dense-narrow-ngram", "midsize-experts", "dense-no-ngram", "two-layer-head"]
 
 
 def test_the_one_launch_row_gather_is_fenced_to_the_bank_it_is_built_for():
@@ -108,8 +108,15 @@ def test_the_fixed_verify_step_serves_with_and_without_ngram_rows():
     assert "attention layer" in fences.FIXED_VERIFY.why_not(on_attention)
     four = dataclasses.replace(FLASH_NEXT, ngram=dataclasses.replace(FLASH_NEXT.ngram, size=4))
     assert "n-grams of 4 tokens" in fences.FIXED_VERIFY.why_not(four)
+    # Rows narrower (or wider) than the trunk are served: the step takes them at
+    # their own width and the layer projects them (tests/engine/test_shape_matrix_tiny.py
+    # runs dense-narrow-ngram against the eager forward, bit for bit).
     narrow = dataclasses.replace(FLASH_NEXT, ngram=dataclasses.replace(FLASH_NEXT.ngram, dim=1280))
-    assert "n-gram rows 1280 wide in a trunk 2560 wide" in fences.FIXED_VERIFY.why_not(narrow)
+    assert fences.FIXED_VERIFY.why_not(narrow) == ""
+    assert fences.plan(candidate_shapes.DENSE_NARROW_NGRAM.config()).serves(fences.FIXED_VERIFY)
+    # A width that does not split into the hash heads has no row layout at all.
+    uneven = dataclasses.replace(FLASH_NEXT, ngram=dataclasses.replace(FLASH_NEXT.ngram, dim=1284))
+    assert f"do not split into {2 * FLASH_NEXT.ngram.heads} hash heads" in fences.FIXED_VERIFY.why_not(uneven)
 
 
 def test_a_refused_call_is_counted_under_the_fence_and_its_reason():
