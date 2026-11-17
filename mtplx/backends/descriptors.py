@@ -1735,10 +1735,13 @@ def with_lane_depth_ceiling(descriptor: BackendDescriptor, args: Any | None) -> 
     """
 
     lane_ceiling = getattr(args, "_lane_depth_ceiling", None) if args is not None else None
+    if lane_ceiling is None:
+        # No lane ceiling: nothing to raise, and nothing of the descriptor is read
+        # (a codec-only stand-in has no draft semantics).
+        return descriptor
     semantics = descriptor.draft_semantics
     if (
-        lane_ceiling is None
-        or semantics.request_field != "depth"
+        semantics.request_field != "depth"
         or int(lane_ceiling) <= int(semantics.maximum)
     ):
         return descriptor
