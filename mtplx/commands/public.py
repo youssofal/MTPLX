@@ -6499,8 +6499,9 @@ def cmd_clients_public(args: Any) -> int:
             _print({"action": "list", "clients": rows, "openings": openings})
             return 0
         print("Where each client opens (the app's Settings shares these):")
+        name_width = max((len(row["name"]) for row in openings["clients"]), default=0) + 1
         for row in openings["clients"]:
-            print(f"  {row['name']:<12} {row['opens_in']}")
+            print(f"  {row['name']:<{name_width}} {row['opens_in']}")
         example = openings["terminals"][-1]["name"] if openings["terminals"] else "terminal"
         print(f"  change one: mtplx config set pi_opens_in {shlex.quote(example)}")
         print(

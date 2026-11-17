@@ -149,7 +149,16 @@ def test_mtplx_clients_shows_where_each_client_opens(monkeypatch, capsys, tmp_pa
     assert codex_row["opens_in"] == "Terminal (no Codex app MTPLX can open)"
     assert main(["clients"]) == 0
     out = capsys.readouterr().out
-    assert "Hermes       Warp" in out and "terminals found: Terminal, Ghostty, Warp" in out
+    assert "terminals found: Terminal, Ghostty, Warp" in out
+    # One column for every client's choice, the longest name included.
+    lines = out.splitlines()
+    start = lines.index("Where each client opens (the app's Settings shares these):") + 1
+    names = [row["name"] for row in rows]
+    listed = lines[start : start + len(names)]
+    assert [line.split("  ")[1].strip() for line in listed] == names
+    columns = {len(line) - len(line[2:].split("  ", 1)[1].lstrip()) for line in listed}
+    assert len(columns) == 1
+    assert listed[names.index("Hermes")].endswith(" Warp")
 
 
 def test_a_client_command_opens_in_the_chosen_terminal(monkeypatch, tmp_path):
