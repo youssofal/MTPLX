@@ -104,6 +104,63 @@ def test_the_batch_service_keeps_its_own_contract():
     assert (args.depth, args.verify_strategy, args.adaptive_policy) == (1, "target_prefix", "none")
 
 
+@pytest.mark.parametrize(("serves", "admitted"), [(True, True), (False, False)], ids=["35b", "other"])
+def test_a_six_bit_body_engages_only_on_the_35b(monkeypatch, serves, admitted):
+    """The Balance pack's 6-bit body joins the bank's list (parity window
+    packw1, V3 night 2); the 6-bit 9B and every other 6-bit trunk stay eager."""
+    from types import SimpleNamespace
+
+    from mtplx import graphbank
+    from mtplx.engine import sites_qwen35
+
+    monkeypatch.delenv("MTPLX_COMPILED_VERIFY_FORCE", raising=False)
+    monkeypatch.setattr(graphbank, "_runtime_trunk_quant_bits", lambda _rt: 6)
+    monkeypatch.setattr(sites_qwen35, "serves", lambda _rt: serves)
+    assert graphbank._compiled_verify_bits_gate_ok(SimpleNamespace(model=None)) is admitted
+
+
+@pytest.mark.parametrize("bits", [4, 8, None])
+def test_the_measured_widths_still_engage_without_the_site(monkeypatch, bits):
+    """Four- and eight-bit trunks (and unquantized rigs) engage on any family,
+    as before the six-bit entry: it adds a width, it removes none."""
+    from types import SimpleNamespace
+
+    from mtplx import graphbank
+    from mtplx.engine import sites_qwen35
+
+    monkeypatch.delenv("MTPLX_COMPILED_VERIFY_FORCE", raising=False)
+    monkeypatch.setattr(graphbank, "_runtime_trunk_quant_bits", lambda _rt: bits)
+    monkeypatch.setattr(sites_qwen35, "serves", lambda _rt: False)
+    assert graphbank._compiled_verify_bits_gate_ok(SimpleNamespace(model=None)) is True
+
+
+@pytest.mark.parametrize("model_id", ["balance", "balance_fp16"])
+def test_the_balance_pack_takes_the_speed_packs_lane(model_id):
+    """The Balance pack (6-bit body) and its FP16 sibling launch on the Speed
+    pack's lane: capture-commit up to depth 3 with the per-round policy, the
+    family's draft sampler and template."""
+    from types import SimpleNamespace
+
+    from mtplx.commands import public
+
+    ids = {
+        "balance": public.QWEN36_35B_OPTIMIZED_BALANCE_PUBLIC_MODEL_ID,
+        "balance_fp16": public.QWEN36_35B_OPTIMIZED_BALANCE_FP16_PUBLIC_MODEL_ID,
+    }
+    args = SimpleNamespace(
+        _cli_flags=set(),
+        scheduler_mode="serial",
+        adaptive_policy="none",
+        depth=2,
+        verify_strategy="target_prefix",
+        chat_template_profile=None,
+    )
+    public._apply_qwen36_35b_optimized_speed_defaults(args, ids[model_id])
+    assert (args.depth, args.verify_strategy, args.adaptive_policy) == (3, "capture_commit", "rounds")
+    assert (args.draft_temperature, args.draft_top_p, args.draft_top_k) == (0.6, 0.95, 20)
+    assert args.chat_template_profile == "local_qwen36"
+
+
 def test_plain_decoding_and_other_families_are_untouched(tmp_path):
     moe = _pack(tmp_path, "qwen3_5_moe")
     assert "MTPLX_COMPILED_VERIFY" not in _server_runtime_env_overrides(_args(moe, mode="ar"), {})

@@ -7609,7 +7609,12 @@ def test_public_model_ids_resolve_to_hf_model_defaults(public_model_id, expected
     assert args.model == expected_model
 
 
-def test_serve_uses_measured_qwen36_35b_speed_defaults(monkeypatch):
+@pytest.mark.parametrize(
+    "hf_model_id",
+    [QWEN36_35B_OPTIMIZED_SPEED_HF_MODEL_ID, QWEN36_35B_OPTIMIZED_BALANCE_HF_MODEL_ID],
+    ids=["speed", "balance"],
+)
+def test_serve_uses_measured_qwen36_35b_speed_defaults(monkeypatch, hf_model_id):
     calls = {}
 
     monkeypatch.setattr(
@@ -7643,7 +7648,7 @@ def test_serve_uses_measured_qwen36_35b_speed_defaults(monkeypatch):
         [
             "serve",
             "--model",
-            QWEN36_35B_OPTIMIZED_SPEED_HF_MODEL_ID,
+            hf_model_id,
             "--yes",
         ]
     )

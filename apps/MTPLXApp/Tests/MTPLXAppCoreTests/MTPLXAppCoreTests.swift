@@ -1184,6 +1184,24 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--chat-template-profile", "local_qwen36"]))
     }
 
+    func testCommandBuilderGivesTheQwen35BBalancePackTheSpeedPacksLane() throws {
+        let fake = try makeExecutable(named: "mtplx")
+        let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
+        let command = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(
+                executablePath: fake.path,
+                model: "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Balance",
+                profile: "sustained"
+            )
+        )
+
+        XCTAssertTrue(command.arguments.containsInOrder(["--depth", "3"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--verify-strategy", "capture_commit"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--adaptive-policy", "rounds"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--draft-temperature", "0.6"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--chat-template-profile", "local_qwen36"]))
+    }
+
     func testCommandBuilderAutoProfileEmitsNoFlagForQwen27BOptimizedSpeed() throws {
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
