@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Lock
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, Sequence
 
 from .session_bank import (
     CacheMissReason,
@@ -752,6 +752,41 @@ _DEFAULT_POSTCOMMIT_WAIT_STALL_S = 15.0
 _DEFAULT_POSTCOMMIT_WAIT_CEILING_S = 600.0
 
 
+def _collapse_pad_runs(token_ids: Sequence[int], pad_id: int | None) -> tuple[int, ...]:
+    """``token_ids`` with every run of ``pad_id`` reduced to one token: an
+    image prompt in the text view, whether or not its images were expanded."""
+
+    if pad_id is None:
+        return tuple(int(token) for token in token_ids)
+    out: list[int] = []
+    previous_pad = False
+    for token in token_ids:
+        token = int(token)
+        is_pad = token == pad_id
+        if not (is_pad and previous_pad):
+            out.append(token)
+        previous_pad = is_pad
+    return tuple(out)
+
+
+def _postcommit_adoption_enabled() -> bool:
+    """``MTPLX_POSTCOMMIT_ADOPTION`` (on by default; 0 restores the bounded
+    arrival window for every running job).
+
+    A same-session request whose prompt starts with the running end-of-turn
+    job's target waits for the job while it keeps reaching chunk boundaries
+    instead of aborting it after the arrival window: the job's remaining work
+    is a subset of what the request would read itself. At a thinking-on user
+    turn boundary the template drops the previous turn's thinking and the job
+    is re-reading exactly the next prompt's history (17 Nov, founder's Pi task
+    on the 35B: both turn boundaries aborted such a job 2.5 s in and re-read
+    12,245 and 19,832 tokens, first text 4.85 s and 8.08 s).
+    """
+
+    raw = str(os.environ.get("MTPLX_POSTCOMMIT_ADOPTION", "1")).strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
 def _postcommit_wait_stall_s() -> float:
     """MTPLX_POSTCOMMIT_WAIT_STALL_S: heartbeat gap that means "wedged".
 
@@ -929,6 +964,37 @@ class PendingPostcommit:
     #: still prefilling from one that is wedged.
     last_progress_mono_s: float | None = None
     progress_ticks: int = 0
+    #: The prompt prefix the job builds a state for, in the text view (one pad
+    #: token per image, as a request is encoded before its images expand), and
+    #: the image pad token that view collapses. Set once the job has rendered
+    #: the history (``note_target``).
+    target_ids: tuple[int, ...] | None = None
+    target_pad_id: int | None = None
+    #: True while a same-session request waits for this job because its prompt
+    #: starts with the job's target: the job's remaining work is that
+    #: request's own, so the job does not yield to it.
+    adopted: bool = False
+
+    def note_target(self, token_ids: Sequence[int], *, image_pad_token_id: int | None = None) -> None:
+        self.target_pad_id = None if image_pad_token_id is None else int(image_pad_token_id)
+        self.target_ids = _collapse_pad_runs(token_ids, self.target_pad_id)
+
+    def builds_prefix_of(self, prompt_ids: Sequence[int] | None) -> bool:
+        """Whether ``prompt_ids`` starts with the state this job is building
+        (compared in the text view, so a request's images may be expanded or
+        not). A different image at the same place compares equal here; the
+        restore that follows is keyed by image content and simply does not
+        use the job's entry then."""
+
+        target = self.target_ids
+        if not target or prompt_ids is None:
+            return False
+        if self.target_pad_id is None:
+            if len(prompt_ids) < len(target):
+                return False
+            return tuple(int(token) for token in prompt_ids[: len(target)]) == target
+        prompt = _collapse_pad_runs(prompt_ids, self.target_pad_id)
+        return len(prompt) >= len(target) and prompt[: len(target)] == target
 
     def mark_started(self) -> None:
         if self.started_at_s is None:
@@ -1437,7 +1503,9 @@ class EngineSession:
             "tail": dict(self.last_response_tail or {}) if finished else None,
         }
 
-    def resolve_pending_postcommit_for_request(self) -> dict[str, Any]:
+    def resolve_pending_postcommit_for_request(
+        self, prompt_ids: Sequence[int] | None = None
+    ) -> dict[str, Any]:
         """Foreground-request policy for a prior turn's pending postcommit.
 
         Default (POSTCOMMIT_STALL_DESIGN step 2, 2026-07-17): a live user
@@ -1466,6 +1534,14 @@ class EngineSession:
 
         Operators restore the old blocking behavior by setting
         MTPLX_POSTCOMMIT_WAIT_TIMEOUT_S explicitly.
+
+        Adoption (17 Nov 2026): a RUNNING job whose target the request's
+        ``prompt_ids`` start with is the request's own work, already under
+        way, so the request waits for it while it keeps reaching chunk
+        boundaries (``_wait_while_progressing``) and marks it ``adopted`` so
+        the job does not yield to that same request. Only a job that stops
+        making progress is aborted. ``MTPLX_POSTCOMMIT_ADOPTION=0`` turns this
+        off. See ``_postcommit_adoption_enabled``.
         """
         raw = os.environ.get("MTPLX_POSTCOMMIT_WAIT_TIMEOUT_S")
         if raw is not None and raw.strip():
@@ -1504,7 +1580,39 @@ class EngineSession:
                 marathon_protected = True
             waited_s = 0.0
             finished_within_window = False
-            if (
+            adopted = (
+                record.started_at_s is not None
+                and hasattr(future, "result")
+                and _postcommit_adoption_enabled()
+                and record.builds_prefix_of(prompt_ids)
+            )
+            adoption_ended: str | None = None
+            if adopted:
+                # The job is building this request's own prefix: wait while
+                # it keeps reaching chunk boundaries. The first window covers
+                # a job still restoring or rendering before its first chunk.
+                record.adopted = True
+                wait_started = time.monotonic()
+                try:
+                    _wait_while_progressing(
+                        future,
+                        record,
+                        timeout_s=max(arrival_wait_s, _postcommit_wait_stall_s()),
+                    )
+                    finished_within_window = True
+                except TimeoutError:
+                    adoption_ended = "job_stopped_progressing"
+                except BaseException as exc:
+                    adoption_ended = f"job_failed:{type(exc).__name__}"
+                if not finished_within_window:
+                    finished_within_window = bool(
+                        getattr(future, "done", lambda: False)()
+                        and not getattr(future, "cancelled", lambda: False)()
+                    )
+                    if not finished_within_window:
+                        record.adopted = False
+                waited_s = time.monotonic() - wait_started
+            elif (
                 arrival_wait_s > 0.0
                 and record.started_at_s is not None
                 and hasattr(future, "result")
@@ -1546,6 +1654,11 @@ class EngineSession:
                 }
                 if marathon_protected:
                     outcome["marathon_protected"] = True
+            if adopted:
+                outcome["adopted"] = True
+                outcome["adopted_target_tokens"] = len(record.target_ids or ())
+                if adoption_ended is not None:
+                    outcome["adoption_ended"] = adoption_ended
         with self._postcommit_lock:
             if self._pending_postcommit is record:
                 self._pending_postcommit = None

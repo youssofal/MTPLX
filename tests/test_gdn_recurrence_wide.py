@@ -49,7 +49,6 @@ def _relative_rms(ours, reference):
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     monkeypatch.setenv(wide.ENV, "1")
-    monkeypatch.delenv("MTPLX_GDN_BLOCKED_PREFILL", raising=False)
     monkeypatch.setattr(wide, "_CHECKED", {})
     monkeypatch.setattr(wide, "_LAST_CHECK", {})
     monkeypatch.setattr(wide, "_STATS", dict.fromkeys(wide._STATS, 0))
@@ -198,13 +197,53 @@ def test_what_is_on_with_the_switch_unset(monkeypatch):
 
     monkeypatch.delenv(wide.ENV)
     assert wide.enabled() == bool(nax_detect.nax_available())
-    # An operator who armed the other prefill recurrence gets that one.
-    monkeypatch.setenv("MTPLX_GDN_BLOCKED_PREFILL", "1")
-    assert not wide.enabled()
     monkeypatch.setenv(wide.ENV, "1")
     assert wide.enabled()
     monkeypatch.setenv(wide.ENV, "0")
     assert not wide.enabled()
+
+
+def test_the_35b_geometry_is_the_stock_recurrence_to_float32_rounding():
+    # 16 key heads, 32 value heads, 128 x 128: the Qwen 3.6 35B-A3B's layers.
+    q, k, v, a, b, A_log, dt_bias, state = _case(256, key_heads=16, value_heads=32)
+    g, beta = _gates(a, b, A_log, dt_bias)
+    assert wide._applies(q, k, v, g, beta, state, None)
+    ours_y, ours_state = wide._launch(q, k, v, g, beta, state)
+    stock_y, stock_state = stock.gated_delta_kernel(q, k, v, g, beta, state)
+    mx.eval(ours_y, ours_state, stock_y, stock_state)
+    assert _relative_rms(ours_state, stock_state) <= 1e-6
+    assert _relative_rms(ours_y, stock_y) <= 2e-4
+
+
+def _hybrid(*, experts: bool):
+    from types import SimpleNamespace
+
+    from mlx_lm.models import qwen3_5
+
+    gdn = qwen3_5.GatedDeltaNet.__new__(qwen3_5.GatedDeltaNet)  # the class, no weights
+    mlp = SimpleNamespace(switch_mlp=object()) if experts else SimpleNamespace()
+    layers = [
+        SimpleNamespace(is_linear=True, linear_attn=gdn, mlp=mlp),
+        SimpleNamespace(is_linear=False, self_attn=object(), mlp=mlp),
+    ]
+    return SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=layers)))
+
+
+def test_the_35b_trunk_is_served_and_the_dense_27b_left_alone(monkeypatch):
+    from mlx_lm.models import qwen3_5
+
+    monkeypatch.setattr(qwen3_5, "gated_delta_update", stock.gated_delta_update)
+    dense = wide.serve_stock_hybrid_experts(_hybrid(experts=False))
+    assert dense == {"served": False, "reason": "dense_mlp_left_on_stock"}
+    assert qwen3_5.gated_delta_update is stock.gated_delta_update
+    report = wide.serve_stock_hybrid_experts(_hybrid(experts=True))
+    assert report["served"] is True and report["layers"] == 1
+    assert qwen3_5.gated_delta_update is wide.gated_delta_update
+    again = wide.serve_stock_hybrid_experts(_hybrid(experts=True))
+    assert again["already"] is True
+    # A name somebody else serves is left to them.
+    monkeypatch.setattr(qwen3_5, "gated_delta_update", lambda *a, **k: None)
+    assert wide.serve_stock_hybrid_experts(_hybrid(experts=True))["reason"] == "name_bound_elsewhere"
 
 
 def test_a_short_prompt_keeps_the_stock_bits(monkeypatch):

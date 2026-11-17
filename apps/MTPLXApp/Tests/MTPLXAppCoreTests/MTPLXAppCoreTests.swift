@@ -6828,6 +6828,8 @@ final class MTPLXAppCoreTests: XCTestCase {
                 await probe.restore()
             }
         )
+        // This copy's own server ran (the store launches or adopts one).
+        await MainActor.run { backend.ownServerRanSinceFanRestore = true }
 
         await backend.stopDaemon()
         // Fan restore + process reap now run in a detached teardown task so
@@ -6856,6 +6858,7 @@ final class MTPLXAppCoreTests: XCTestCase {
                 await probe.restore()
             }
         )
+        await MainActor.run { backend.ownServerRanSinceFanRestore = true }
 
         await backend.stopDaemon()
         await backend.awaitDaemonTeardown()
@@ -6866,7 +6869,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(currentFanMode, "default")
     }
 
-    func testStopDaemonRestoresFansEvenWhenStateLooksDefault() async throws {
+    func testStopDaemonRestoresFansEvenWhenStateLooksDefaultOnceItsOwnServerRan() async throws {
         let root = temporaryDirectory()
         let probe = FanFallbackProbe()
         let backend = await MTPLXBackendStore(
@@ -6879,6 +6882,7 @@ final class MTPLXAppCoreTests: XCTestCase {
                 await probe.restore()
             }
         )
+        await MainActor.run { backend.ownServerRanSinceFanRestore = true }
 
         await backend.stopDaemon()
         await backend.awaitDaemonTeardown()
@@ -6887,6 +6891,61 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(fallbackCalls, 1)
         let currentFanMode = await backend.currentFanMode
         XCTAssertEqual(currentFanMode, "default")
+    }
+
+    /// 17 Nov: a QA copy of the app that never started a server reset the
+    /// Mac's fans to auto when it quit (Quit runs Stop), during another
+    /// tool's run that had pinned them at max. A copy that ran no server
+    /// set nothing, so it leaves the fans alone, whatever its saved Smart or
+    /// Max preference says.
+    func testStopAndQuitLeaveTheFansAloneWhenThisCopyRanNoServer() async throws {
+        for fanMode in [MTPLXFanMode.smart, .max, .default] {
+            let root = temporaryDirectory()
+            let probe = FanFallbackProbe()
+            let backend = await MTPLXBackendStore(
+                configuration: MTPLXAppConfiguration(
+                    port: try freeTCPPort(),
+                    fanMode: fanMode.rawValue,
+                    pinFansAtMaxOnStart: fanMode == .max
+                ),
+                settingsStore: MTPLXSettingsStore(settingsURL: root.appendingPathComponent("settings.json")),
+                localFanRestorer: {
+                    await probe.restore()
+                }
+            )
+
+            await backend.stopDaemon()
+            await backend.awaitDaemonTeardown()
+
+            let calls = await probe.count()
+            XCTAssertEqual(calls, 0, "a copy that ran no server touched the fans (preference \(fanMode))")
+        }
+    }
+
+    /// After its own server's fans are restored, a later Stop (or the Quit
+    /// after a Stop) does not reset them again: by then another copy or
+    /// tool may have set them.
+    func testAFanRestoreIsNotRepeatedByALaterStop() async throws {
+        let root = temporaryDirectory()
+        let probe = FanFallbackProbe()
+        let backend = await MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(port: try freeTCPPort()),
+            settingsStore: MTPLXSettingsStore(settingsURL: root.appendingPathComponent("settings.json")),
+            localFanRestorer: {
+                await probe.restore()
+            }
+        )
+        await MainActor.run { backend.ownServerRanSinceFanRestore = true }
+
+        await backend.stopDaemon()
+        await backend.awaitDaemonTeardown()
+        let afterFirstStop = await probe.count()
+        XCTAssertGreaterThanOrEqual(afterFirstStop, 1)
+
+        await backend.stopDaemon()
+        await backend.awaitDaemonTeardown()
+        let afterSecondStop = await probe.count()
+        XCTAssertEqual(afterSecondStop, afterFirstStop)
     }
 
     @MainActor

@@ -34,6 +34,7 @@ from .mtp_adapters import (
     mtp_adapter_depth,
 )
 from .mtp_patch import MTPContract, inject_mtp_support, validate_mtp_support
+from .prefill_profile import forward_scope as _prefill_profile_scope
 
 logger = logging.getLogger(__name__)
 
@@ -256,13 +257,18 @@ class MTPLXRuntime:
                 self._count("compiled_forward_calls")
                 return compiled(input_ids, cache)
             if not kwargs:
-                return self.model(input_ids, cache=cache)
-        return self.model(
-            input_ids,
-            cache=cache,
-            return_hidden=return_hidden,
-            **kwargs,
-        )
+                with _prefill_profile_scope(self, sequence_len, cache):
+                    return self.model(input_ids, cache=cache)
+        # A nullcontext unless MTPLX_PREFILL_PROFILE names a folder
+        # (mtplx.prefill_profile): then one wide and one narrow prefill
+        # forward per process are profiled module by module.
+        with _prefill_profile_scope(self, sequence_len, cache):
+            return self.model(
+                input_ids,
+                cache=cache,
+                return_hidden=return_hidden,
+                **kwargs,
+            )
 
     def _compiled_ar_forward(self, cache):
         """Compiled target forward (MTPLX_COMPILE_AR_FORWARD).
@@ -923,22 +929,14 @@ def load(
         if nax_env_enabled():
             nax_report = install_nax_qlinear_patch()
             logger.info("[nax-verify] %s", nax_report)
-        from .kernels.gdn_blocked_prefill import (
-            blocked_prefill_env_enabled,
-            install_gdn_blocked_prefill_patch,
-        )
+        from .kernels.gdn_recurrence_wide import serve_stock_hybrid_experts
 
-        if blocked_prefill_env_enabled():
-            gdn_prefill_report = install_gdn_blocked_prefill_patch()
-            logger.info("[gdn-blocked-prefill] %s", gdn_prefill_report)
-            if not gdn_prefill_report.get("installed"):
-                from .demotions import note as _note_demotion
-
-                _note_demotion(
-                    "gdn_blocked_prefill_not_engaged",
-                    "MTPLX_GDN_BLOCKED_PREFILL is on but the patch did not "
-                    f"install: {gdn_prefill_report.get('error') or 'unknown error'}",
-                )
+        # The 35B-A3B's prefill recurrence on the wide kernel (class C, checked
+        # against the stock kernel at first use; tensor-unit Macs, where it
+        # was timed). Other trunks keep their own routes.
+        wide_recurrence_report = serve_stock_hybrid_experts(model)
+        if wide_recurrence_report.get("served"):
+            logger.info("[gdn-wide-recurrence] %s", wide_recurrence_report)
         from .qwen_row_owned_router import (
             install_qwen_row_owned_routers,
             prepare_qwen_row_owned_routers,
@@ -1014,6 +1012,14 @@ def load(
             config=config,
             gdn_postconv_factory=postconv_factory,
         )
+        # Last, so routes that take a MoE block for themselves (the row-owned
+        # router, the whole-MoE fusion) keep theirs: every stock Qwen 3.5/3.6
+        # MoE block left gets the one-kernel prefill tail (class A, from #558).
+        from .moe_prefill_combine import install as _install_moe_prefill_combine
+
+        combine_report = _install_moe_prefill_combine(model)
+        if combine_report.get("installed"):
+            logger.info("[moe-prefill-combine] %s", combine_report)
     adapter_path = Path(mtp_adapter) if mtp_adapter is not None else None
     adapter_metadata = None
     adapter_merge_report = None

@@ -437,6 +437,8 @@ final class AgentCLIIntegrationTests: XCTestCase {
         XCTAssertEqual(
             lines.last,
             "exec \"$_mtplx_bin\" --settings /Users/someone/.mtplx/clients/claude-code/settings.json"
+                + " --append-system-prompt "
+                + AgentCLIIntegration.shellQuote(AgentCLIIntegration.claudeCodeTerminalNote)
         )
         // Exports are sorted, so two launches of one plan write one script.
         let exports = lines.filter { $0.hasPrefix("export ") && !$0.contains("MTPLX_APP_HANDOFF_ID") }

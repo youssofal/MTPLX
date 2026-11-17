@@ -91,6 +91,15 @@ public struct AgentCLIIntegration: Sendable {
     /// not Anthropic's unless tool search is on (820 tools made a 254,636-token
     /// first prompt); the server keeps deferred tools out of the prompt.
     static let claudeCodeToolSearch = "true"
+    /// Appended to Claude Code's system prompt (`--append-system-prompt`), the
+    /// same text as `mtplx/agent_clients.py`: its own prompt says only that
+    /// replies are markdown in a terminal, and a local model wrote raw LaTeX
+    /// there (16 Nov), then searched the web after "without searching".
+    static let claudeCodeTerminalNote =
+        "Your replies are shown in a terminal that draws Markdown but not LaTeX: write math "
+        + "as plain text with Unicode symbols (x², √2, ∑, ≤, →, ∂f/∂x), never with $...$, "
+        + "\\(...\\) or other LaTeX commands. When the user asks you not to search or not to "
+        + "use a tool, keep to that for the rest of the topic unless they say otherwise."
     static let claudeCodeUnsetEnv = [
         "ANTHROPIC_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
@@ -173,7 +182,11 @@ public struct AgentCLIIntegration: Sendable {
             }
             return AgentCLIPlan(
                 client: client,
-                argv: [executable ?? client.executableName, "--settings", settingsPath],
+                argv: [
+                    executable ?? client.executableName,
+                    "--settings", settingsPath,
+                    "--append-system-prompt", claudeCodeTerminalNote,
+                ],
                 env: env,
                 unsetEnv: claudeCodeUnsetEnv,
                 files: [settingsPath: settingsJSON(env: env)]

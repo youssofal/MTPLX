@@ -74,6 +74,18 @@ CLAUDE_CODE_MAX_OUTPUT_TOKENS_CAP = 128_000
 # The server keeps deferred tools out of the prompt and writes a tool's
 # definition where Claude Code loads it.
 CLAUDE_CODE_TOOL_SEARCH = "true"
+# Appended to Claude Code's system prompt (`--append-system-prompt`). Its own
+# prompt says only that replies are "Github-flavored markdown in a terminal";
+# a local model writes math in LaTeX, which the terminal prints raw (16 Nov,
+# the Jacobian conjecture answer). And a user's "without searching" held for
+# one answer only: the follow-up ran two web searches. Two sentences, the same
+# on every request, so the cached prefix holds.
+CLAUDE_CODE_TERMINAL_NOTE = (
+    "Your replies are shown in a terminal that draws Markdown but not LaTeX: write math "
+    "as plain text with Unicode symbols (x², √2, ∑, ≤, →, ∂f/∂x), never with $...$, "
+    "\\(...\\) or other LaTeX commands. When the user asks you not to search or not to "
+    "use a tool, keep to that for the rest of the topic unless they say otherwise."
+)
 # Variables in the user's shell that would take this session somewhere else
 # or send their real credential to the local server.
 CLAUDE_CODE_UNSET_ENV: tuple[str, ...] = (
@@ -226,7 +238,13 @@ def build_plan(
         settings = str(settings_path or default_claude_code_settings_path())
         return {
             "client": client,
-            "argv": [executable or CLAUDE_CODE_EXECUTABLE, "--settings", settings],
+            "argv": [
+                executable or CLAUDE_CODE_EXECUTABLE,
+                "--settings",
+                settings,
+                "--append-system-prompt",
+                CLAUDE_CODE_TERMINAL_NOTE,
+            ],
             "env": env,
             "unset_env": list(CLAUDE_CODE_UNSET_ENV),
             "files": {settings: json.dumps({"env": env}, indent=2, sort_keys=True) + "\n"},
