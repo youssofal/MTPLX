@@ -395,6 +395,82 @@ def test_refusals_about_the_engine_state_come_before_any_shortcut(monkeypatch):
     assert mismatch["reason"] == "generated_token_mismatch"
 
 
+# -- a thinking-off turn: the server's render is the next prompt ---------------
+#
+# With thinking off the template serves ``<|im_start|>assistant\n<think>\n\n
+# </think>\n\n`` and renders the answered turn without the empty think block, so
+# the written stream parts from every next prompt four tokens before the
+# answer (rows bars-1117-0448, cell T16384: divergence offset -4). Banking it
+# made the next turn re-read the whole answer (617 tokens, 0.31 s against
+# 2.12.3's 42 tokens and 0.08 s).
+
+
+def _scaffold_mismatch(reason="retokenized_history_mismatch"):
+    mismatch = _mismatch(reason)
+    mismatch["divergence_token"] = len(PROMPT) - 4
+    mismatch["divergence_offset_in_turn"] = -4
+    return mismatch
+
+
+@pytest.mark.parametrize(
+    "reason", ["retokenized_history_mismatch", "stop_token_boundary_mismatch"]
+)
+def test_a_thinking_off_turn_whose_prompt_scaffold_differs_goes_to_the_reread(reason):
+    assert (
+        openai._live_state_over_prediction(
+            _scaffold_mismatch(reason),
+            prompt_ids=PROMPT,
+            generated=_generated(),
+            prompt_vision_splice=None,
+            thinking_enabled=False,
+        )
+        is None
+    )
+
+
+def test_thinking_on_or_a_difference_inside_the_answer_keeps_the_live_state():
+    # Thinking on: the client decides whether its reasoning comes back (Pi does).
+    kept = openai._live_state_over_prediction(
+        _scaffold_mismatch(), prompt_ids=PROMPT, generated=_generated(),
+        prompt_vision_splice=None, thinking_enabled=True,
+    )
+    assert kept is not None and kept["mode"] == "generation_final_live"
+    # Thinking off, but the difference is in what the model wrote (a tool call
+    # re-serialised, a stop token): the client's echo decides.
+    kept = openai._live_state_over_prediction(
+        _mismatch(), prompt_ids=PROMPT, generated=_generated(),
+        prompt_vision_splice=None, thinking_enabled=False,
+    )
+    assert kept is not None and kept["mode"] == "generation_final_live"
+    # No divergence recorded: nothing says the render decides.
+    unknown = _mismatch()
+    unknown["divergence_offset_in_turn"] = None
+    kept = openai._live_state_over_prediction(
+        unknown, prompt_ids=PROMPT, generated=_generated(),
+        prompt_vision_splice=None, thinking_enabled=False,
+    )
+    assert kept is not None
+
+
+def test_the_streamed_thinking_off_commit_refuses_and_banks_nothing(monkeypatch):
+    bank = _Bank()
+    state, flight = _state(bank)
+    monkeypatch.setattr(
+        openai, "_generation_final_postcommit_compatibility", lambda *_a, **_k: _scaffold_mismatch()
+    )
+    monkeypatch.setattr(openai, "_flight", lambda s: s.flight)
+    outcome = openai._store_generation_final_history_snapshot(
+        state, session_id="s1", prompt_ids=list(PROMPT), generated=_generated(), messages=[],
+        assistant_content="answer", thinking_enabled=False, policy_fingerprint="p",
+        prompt_vision_splice=None,
+    )
+    # Refused: the caller routes the turn to the idle re-read of the render.
+    assert outcome["stored"] is False
+    assert outcome["reason"] == "retokenized_history_mismatch"
+    assert bank.puts == []
+    assert flight.events[-1][1]["action"] == "generation_final"
+
+
 def test_the_streamed_commit_passes_its_splice_to_the_check(monkeypatch):
     seen = {}
 
