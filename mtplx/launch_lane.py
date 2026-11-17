@@ -40,6 +40,7 @@ CLIENTS: tuple[str, ...] = (
     "hermes",
     "claude-code",
     "codex",
+    "deepseek-harness",
     "other",
     "benchmark",
 )
@@ -91,7 +92,9 @@ DECLARED_ENTRY_POINT_DIFFERENCES: dict[tuple[str, str], str] = {
     ("pi", "ssd_session_cache"): "app Pi ships it off, `mtplx start pi` on: unmeasured, cell P5.0",
 }
 
-_AGENT_CLIENTS = frozenset({"opencode", "pi", "hermes", "claude-code", "codex"})
+_AGENT_CLIENTS = frozenset(
+    {"opencode", "pi", "hermes", "claude-code", "codex", "deepseek-harness"}
+)
 
 # Per-client base lane. Sampler values apply only to families that do not
 # own their sampler; None means "the family or the pack decides".
@@ -148,6 +151,14 @@ _CLIENT_LANES: dict[str, dict[str, Any]] = {
         "ssd_session_cache": "on",
     },
     "codex": {
+        "scheduler_mode": "serial",
+        "batching_preset": "latency",
+        "ssd_session_cache": "on",
+    },
+    # DeepSeek Harness: the same single-stream coding-agent shape (its title
+    # side request is switched off in MTPLX's profile, so nothing shares the
+    # lane with the turn).
+    "deepseek-harness": {
         "scheduler_mode": "serial",
         "batching_preset": "latency",
         "ssd_session_cache": "on",

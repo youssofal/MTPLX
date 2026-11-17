@@ -825,6 +825,65 @@ class Engine:
     def last_run(self) -> dict:
         return dict(self._native.last_run())
 
+    def time_form(
+        self,
+        program: Program,
+        inputs: list,
+        *,
+        dispatch: str,
+        barriers: str,
+        split: int,
+        fill: int | None = None,
+        extra_refs: int = 1,
+    ) -> tuple[dict | None, str]:
+        """One replay in a named form, for a census: ``(last_run figures, "")``
+        or ``(None, reason)``.
+
+        ``dispatch`` and ``barriers`` name the forms of ``DISPATCH`` and
+        ``BARRIERS``; ``barriers="none"`` encodes no barrier at all, so the
+        launches overlap as far as the GPU lets them and the results are wrong.
+        Its time is the floor that fusing dependent launches could reach. The
+        outputs are dropped, and the inputs the program writes into are
+        consumed as by any run: hand in private copies.
+
+        ``fill`` (0 to 255) starts the program's working memory and its fresh
+        outputs as that byte. A barrier-free replay needs it: a launch can read
+        an index buffer (expert ids, offsets) before the launch that writes it,
+        and a recycled buffer's bytes there would index out of bounds; zero is
+        always in range.
+        """
+
+        # The executor's kNone (native/engine/executor.h): timing only, never a
+        # serving form, so it is not in BARRIERS where a switch could pick it.
+        codes = dict(BARRIERS, none=3)
+        reason, outputs = self._native.run(
+            program.native,
+            inputs,
+            False,
+            False,
+            False,
+            max(0, int(split)),
+            extra_refs,
+            DISPATCH[dispatch],
+            codes[barriers],
+            self.min_run,
+            self.copy_inline,
+            False,
+            -1 if fill is None else int(fill) & 0xFF,
+        )
+        del outputs
+        if reason:
+            decline, lost = _failure(reason, program)
+            if lost is not None:
+                raise lost
+            return None, decline
+        return dict(self._native.last_run()), ""
+
+    def pin_slot(self, pointer: int) -> int:
+        """The pin-table slot of the Metal buffer at ``pointer`` (``ArrayRef.ptr``), -1 when unpinned."""
+
+        return int(self._native.pin_slot(int(pointer)))
+
     def step_run(
         self,
         program: Program,

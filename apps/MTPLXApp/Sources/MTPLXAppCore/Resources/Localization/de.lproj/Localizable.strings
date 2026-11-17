@@ -1850,3 +1850,12 @@
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Aus lädt den Entwurfskopf nicht, das Modell läuft dann als Baseline, egal was der Generierungsmodus sagt: langsamer. Lass es an.";
 "Performance Lock is on: 1 Hz polling, animations paused." = "Leistungssperre ist an: Abfrage einmal pro Sekunde, Animationen pausiert.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Nach einer Änderung liest jede Unterhaltung, die du fortsetzt, ihren ganzen Prompt einmal neu: Gespeicherte Prompts gelten je Stufe.";
+"DeepSeek Harness" = "DeepSeek Harness";
+"Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off." = "Startet DeepSeek Harness im Terminal und öffnet es in deinem Browser, powered by MTPLX, Telemetrie aus.";
+"Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off." = "Verwende DeepSeek Harness in deinem Browser, powered by MTPLX, Telemetrie aus.";
+"DeepSeek Harness opened in your browser" = "DeepSeek Harness wurde in deinem Browser geöffnet";
+"DeepSeek Harness did not open" = "DeepSeek Harness wurde nicht geöffnet";
+"DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way." = "DeepSeek Harness in deinem Browser oder aus dem Terminal deiner Wahl gestartet, damit du sein Protokoll siehst. Die Telemetrie ist in beiden Fällen aus.";
+"DeepSeek Harness opened in your browser at %@, with its telemetry off." = "DeepSeek Harness wurde in deinem Browser unter %@ geöffnet, mit ausgeschalteter Telemetrie.";
+"DeepSeek Harness opened in %@, with its telemetry off." = "DeepSeek Harness wurde in %@ geöffnet, mit ausgeschalteter Telemetrie.";
+"MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open." = "Die Befehlszeilen-Laufzeit von MTPLX ist nicht installiert, daher konnte DeepSeek Harness nicht geöffnet werden.";

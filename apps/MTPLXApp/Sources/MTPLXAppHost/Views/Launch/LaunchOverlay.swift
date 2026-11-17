@@ -466,20 +466,16 @@ private struct DownNotch: Shape {
 
 // MARK: - TargetIcon
 //
-// The launch-target icon: the client's own installed app icon, read from
-// disk (InstalledAppIcons), or its SF Symbol when the app is not installed
-// or the target has no app. MTPLX ships no other company's artwork.
+// The launch-target glyph: each client's mark redrawn as a one-colour
+// outline in MTPLX's style (ClientMark), MTPLX's own targets as their SF
+// Symbol, all in the tint of the row's text. The last-used row is lifted
+// to the headline tone; its LAST pill says the rest.
 
 private struct TargetIcon: View {
     let target: LaunchTarget
     let isLast: Bool
 
     var body: some View {
-        AppIconImage(
-            path: InstalledAppIcons.appPath(for: target),
-            symbol: target.systemImage,
-            size: 18,
-            symbolTint: isLast ? Brand.accent : Brand.typeSecondary
-        )
+        ClientMark(target: target, size: 18, tint: isLast ? Brand.typeHi : Brand.typeBody)
     }
 }

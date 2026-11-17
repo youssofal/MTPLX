@@ -1850,3 +1850,12 @@
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Desligado, a cabeça de rascunho não é carregada e o modelo roda como Baseline, seja qual for o modo de geração: mais lento. Deixe ligado.";
 "Performance Lock is on: 1 Hz polling, animations paused." = "O bloqueio de desempenho está ligado: consulta a 1 Hz, animações pausadas.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Depois de uma mudança, cada conversa que você continuar lê o prompt inteiro de novo uma vez: os prompts salvos ficam guardados por posição.";
+"DeepSeek Harness" = "DeepSeek Harness";
+"Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off." = "Inicia o DeepSeek Harness pelo terminal e o abre no seu navegador, impulsionado pelo MTPLX, com a telemetria desligada.";
+"Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off." = "Use o DeepSeek Harness no seu navegador, impulsionado pelo MTPLX, com a telemetria desligada.";
+"DeepSeek Harness opened in your browser" = "O DeepSeek Harness abriu no seu navegador";
+"DeepSeek Harness did not open" = "O DeepSeek Harness não abriu";
+"DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way." = "O DeepSeek Harness no seu navegador, ou iniciado pelo terminal que você escolher para acompanhar o log. A telemetria fica desligada nos dois casos.";
+"DeepSeek Harness opened in your browser at %@, with its telemetry off." = "O DeepSeek Harness abriu no seu navegador em %@, com a telemetria desligada.";
+"DeepSeek Harness opened in %@, with its telemetry off." = "O DeepSeek Harness abriu no %@, com a telemetria desligada.";
+"MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open." = "O runtime de linha de comando do MTPLX não está instalado, então o DeepSeek Harness não pôde abrir.";

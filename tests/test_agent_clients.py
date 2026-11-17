@@ -591,7 +591,7 @@ def test_the_server_opens_the_codex_copy_and_closes_it_when_it_exits(monkeypatch
     )
     server._open_agent_client_later(SimpleNamespace(args=args))
     assert opened and opened[0]["context_window"] == 65536 and opened[0]["app"] == app
-    assert registered == [(ac.end_codex_desktop_instance, (4242, app))]
+    assert registered == [(ac.end_desktop_copy, ("codex", 4242, app))]
     assert "closes when this server stops" in capsys.readouterr().out
 
 
@@ -609,6 +609,7 @@ APP_CLIENT_ON_THE_CLI = {
     "hermes": "start hermes",
     "claude-code": "start claude-code",
     "codex": "start codex",
+    "deepseek-harness": "start deepseek-harness",
     "other": "serve",             # any OpenAI/Anthropic client: a bare server
     "benchmark": "bench",          # the app's AIME overlay; `mtplx bench` on the CLI
 }
@@ -620,6 +621,7 @@ CLI_TARGET_IN_THE_APP = {
     "hermes": "hermes",
     "claude-code": "claude-code",
     "codex": "codex",
+    "deepseek-harness": "deepseek-harness",
     # Declared CLI-only: Swival is left out of the app at the founder's
     # request; the app shows its own live dashboard.
     "swival": None,

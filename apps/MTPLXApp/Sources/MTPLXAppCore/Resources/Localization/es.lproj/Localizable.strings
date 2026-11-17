@@ -1850,3 +1850,12 @@
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Desactivado no carga el cabezal de borrador, así que el modelo funciona como Baseline diga lo que diga el modo de generación: más lento. Déjalo activado.";
 "Performance Lock is on: 1 Hz polling, animations paused." = "El bloqueo de rendimiento está activado: sondeo a 1 Hz, animaciones en pausa.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Tras un cambio, cada conversación que continúes vuelve a leer todo su prompt una vez: los prompts guardados se conservan por posición.";
+"DeepSeek Harness" = "DeepSeek Harness";
+"Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off." = "Inicia DeepSeek Harness desde el terminal y lo abre en tu navegador, con tecnología de MTPLX y la telemetría desactivada.";
+"Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off." = "Usa DeepSeek Harness en tu navegador, con tecnología de MTPLX y la telemetría desactivada.";
+"DeepSeek Harness opened in your browser" = "DeepSeek Harness se abrió en tu navegador";
+"DeepSeek Harness did not open" = "DeepSeek Harness no se abrió";
+"DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way." = "DeepSeek Harness en tu navegador, o iniciado desde el terminal que elijas para que veas su registro. La telemetría está desactivada en ambos casos.";
+"DeepSeek Harness opened in your browser at %@, with its telemetry off." = "DeepSeek Harness se abrió en tu navegador en %@, con su telemetría desactivada.";
+"DeepSeek Harness opened in %@, with its telemetry off." = "DeepSeek Harness se abrió en %@, con su telemetría desactivada.";
+"MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open." = "El entorno de línea de comandos de MTPLX no está instalado, así que DeepSeek Harness no pudo abrirse.";

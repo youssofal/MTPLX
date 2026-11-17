@@ -38,6 +38,18 @@ def model_arrays(runtime: Any) -> list:
     return arrays
 
 
+def named_model_arrays(runtime: Any) -> list[tuple[str, Any]]:
+    """``(parameter path, array)`` for every weight: a census reads which layer
+    and block a launch belongs to from the weights it binds."""
+
+    from mlx.utils import tree_flatten
+
+    model = getattr(runtime, "model", None)
+    if model is None:
+        return []
+    return [(name, value) for name, value in tree_flatten(model.parameters()) if hasattr(value, "nbytes")]
+
+
 def persistent_operands() -> list:
     """The small arrays a trace reads from memory and the process keeps for
     good (``mtplx/float32_operand.py``: the block-score divisor and its like).
@@ -59,6 +71,7 @@ def _site(runtime: Any, attribute: str, name: str, output_names=None) -> ReplayS
         site = ReplaySite(name, output_names=output_names)
         ref = weakref.ref(runtime)
         site.pin_from(lambda: model_arrays(ref()))
+        site.name_pins_from(lambda: named_model_arrays(ref()))
         site.pin_before_each_recording(persistent_operands)
         setattr(runtime, attribute, site)
         _SITES.add(site)
