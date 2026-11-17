@@ -60,11 +60,12 @@ def test_another_strategy_keeps_its_own_verify(tmp_path, strategy):
     assert "MTPLX_COMPILED_VERIFY" not in overrides
 
 
-@pytest.mark.parametrize(("typed", "expected"), [(False, "rounds"), (True, "expected_value")])
+@pytest.mark.parametrize(("typed", "expected"), [(False, "none"), (True, "expected_value")])
 def test_a_client_tables_policy_gives_way_but_a_typed_one_stays(typed, expected):
     """`mtplx start pi` and `hermes` set the expected-value policy from their
-    client table; on the 35B the pack's lane replaces it, as the app's 35B
-    preset replaces its targets' policy. A policy the user typed stays."""
+    client table; on the 35B the pack's lane replaces it with its own default
+    (pinned depth 3, no policy), as the app's 35B preset does. A policy the
+    user typed stays."""
     from types import SimpleNamespace
 
     from mtplx.commands import public
@@ -156,7 +157,7 @@ def test_the_balance_pack_takes_the_speed_packs_lane(model_id):
         chat_template_profile=None,
     )
     public._apply_qwen36_35b_optimized_speed_defaults(args, ids[model_id])
-    assert (args.depth, args.verify_strategy, args.adaptive_policy) == (3, "capture_commit", "rounds")
+    assert (args.depth, args.verify_strategy, args.adaptive_policy) == (3, "capture_commit", "none")
     assert (args.draft_temperature, args.draft_top_p, args.draft_top_k) == (0.6, 0.95, 20)
     assert args.chat_template_profile == "local_qwen36"
 

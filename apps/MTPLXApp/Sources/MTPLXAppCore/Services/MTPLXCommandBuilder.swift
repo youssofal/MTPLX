@@ -1004,9 +1004,16 @@ struct ResolvedDaemonArgs {
         // 19k tokens of context (ABBA pairs, the stopped third draft buys
         // nothing on that family), while the 27B pair is a tie. So an unset
         // switch launches Flash-Next at the chosen depth for every target,
-        // and the switch still turns the policy on explicitly.
+        // and the switch still turns the policy on explicitly. The 35B-A3B
+        // lane likewise: its preset names its own per-round choice (rounds),
+        // what the switch turns on, but on the repaired draft head a pinned
+        // depth 3 beat it (V3 night 2, window leadw5: 230.3 against 202.1
+        // tok/s on the founder prompt, 165.0 against 158.1 at cold 16K), so
+        // an unset switch launches it at depth 3 with the policy off, as
+        // `mtplx serve` and `mtplx start` do.
         let familyKeepsPresetPolicy =
             MTPLXModelOption.modelFamily(for: configuration.model) != "qwen4_exp"
+            && ModelLaunchFamily.detect(configuration.model) != .qwen36_35BOptimizedSpeed
         switch configuration.adaptiveDepth {
         case .some(false):
             adaptivePolicy = "none"
@@ -1628,9 +1635,10 @@ private struct TargetPreset {
     private func applyingQwen36_35BOptimizedSpeedDefaults() -> TargetPreset {
         var preset = self
         // The engine's twin (_apply_qwen36_35b_optimized_speed_defaults):
-        // capture-commit verification on the compiled bank, up to three
-        // drafted tokens with the depth chosen each round. The adaptive
-        // depth switch, turned off, still launches a fixed depth.
+        // capture-commit verification on the compiled bank, three drafted
+        // tokens every round by default. The preset's policy is what the
+        // adaptive depth switch turns on (the lane's per-round choice); an
+        // unset switch leaves it off (familyKeepsPresetPolicy).
         preset.depth = 3
         preset.verifyStrategy = "capture_commit"
         preset.adaptivePolicy = "rounds"

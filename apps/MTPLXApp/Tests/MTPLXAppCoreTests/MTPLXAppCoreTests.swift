@@ -1172,9 +1172,11 @@ final class MTPLXAppCoreTests: XCTestCase {
             )
         )
 
+        // Pinned depth 3 with the policy off (V3 night 2, window leadw5): an
+        // unset adaptive-depth switch names no policy, as `mtplx serve` does.
         XCTAssertTrue(command.arguments.containsInOrder(["--depth", "3"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--verify-strategy", "capture_commit"]))
-        XCTAssertTrue(command.arguments.containsInOrder(["--adaptive-policy", "rounds"]))
+        XCTAssertFalse(command.arguments.contains("--adaptive-policy"))
         XCTAssertTrue(command.arguments.containsInOrder(["--temperature", "0.6"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--top-p", "0.95"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--top-k", "20"]))
@@ -1197,9 +1199,35 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         XCTAssertTrue(command.arguments.containsInOrder(["--depth", "3"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--verify-strategy", "capture_commit"]))
-        XCTAssertTrue(command.arguments.containsInOrder(["--adaptive-policy", "rounds"]))
+        XCTAssertFalse(command.arguments.contains("--adaptive-policy"))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-temperature", "0.6"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--chat-template-profile", "local_qwen36"]))
+    }
+
+    func testTheAdaptiveDepthSwitchTurnsTheQwen35BLanesOwnChoiceOnAndOff() throws {
+        let fake = try makeExecutable(named: "mtplx")
+        let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
+        let on = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(
+                executablePath: fake.path,
+                model: "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
+                profile: "sustained",
+                adaptiveDepth: true
+            )
+        )
+        XCTAssertTrue(on.arguments.containsInOrder(["--depth", "3"]))
+        XCTAssertTrue(on.arguments.containsInOrder(["--adaptive-policy", "rounds"]))
+        let off = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(
+                executablePath: fake.path,
+                model: "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
+                profile: "sustained",
+                adaptiveDepth: false
+            )
+        )
+        XCTAssertTrue(off.arguments.containsInOrder(["--depth", "3"]))
+        XCTAssertTrue(off.arguments.containsInOrder(["--adaptive-policy", "none"]))
+        XCTAssertFalse(off.arguments.contains("rounds"))
     }
 
     func testCommandBuilderAutoProfileEmitsNoFlagForQwen27BOptimizedSpeed() throws {

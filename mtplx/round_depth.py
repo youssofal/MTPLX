@@ -23,8 +23,21 @@ one is) is worth more than the time one more step costs, at the rate the
 decode already runs. Easy text goes deep, a hard passage stops at the first
 draft, and depth 1 is what is left when nothing deeper pays: a deeper setting
 never loses to depth 1 by more than the rounds it spends measuring. Those are
-probes: the first rounds of an answer draft each depth once, and then one
-round in ``PROBE_EVERY`` re-measures the depth measured longest ago.
+probes: the first rounds draft each depth ``FIRST_MEASURES`` times in a row,
+deepest first, a depth whose estimate just fell by more than ``SETTLED`` is
+drafted again at once, and one round in ``PROBE_EVERY`` re-measures the depth
+measured longest ago.
+
+A width's first rounds cost more than it will from then on (MLX serves them
+while the native engine records and checks the width's program), and one-time
+costs only add. So an estimate falls half the way to a cheaper round at once
+(``FALL_ALPHA``) and rises toward a dearer one slowly (``COST_ALPHA``). Before
+this (V3 night 2, window ``leadw4``) a depth's estimate started from its first,
+slow round and was re-measured one round in 96, so on the repaired 35B head
+the policy priced depths 2 and 3 at about 20 and 25 ms where they cost 13.4 and
+16.1, and ended 97% of rounds after one draft (178.5 tok/s against 223.3 at a
+pinned depth 3; the lead's simulation, ``T/research/round_depth_sim.py``,
+reproduces it).
 
 The output distribution does not depend on how many tokens a round drafts:
 each draft is verified exactly, and when to stop is decided from the draft
@@ -49,6 +62,13 @@ PRIOR_WEIGHT = 2.0
 COST_ALPHA = 0.05
 #: One round in this many re-measures the depth measured longest ago.
 PROBE_EVERY = 48
+#: Rounds each depth is drafted in a row when the policy starts, deepest first:
+#: enough to get past a width's one-time rounds and settle its estimate.
+FIRST_MEASURES = 6
+#: Share of the gap a cheaper round closes at once (a dearer one: COST_ALPHA).
+FALL_ALPHA = 0.5
+#: An estimate that just fell by more than this share is measured again at once.
+SETTLED = 0.10
 #: Wall times above this are not a round (a queue wait, a tool round trip).
 MAX_ROUND_MS = 5000.0
 #: A round this many times faster than a depth's estimate means the estimate
@@ -92,8 +112,11 @@ class RoundDepth:
         self._ms_per_round = 0.0
         self._confidence: list[float] = []
         self._rounds = 0
-        # The first rounds measure every depth, deepest first.
-        self._probes = list(range(self.max_depth, self.min_depth - 1, -1))
+        # The first rounds measure every depth FIRST_MEASURES times in a row,
+        # deepest first.
+        self._probes = [
+            depth for depth in range(self.max_depth, self.min_depth - 1, -1) for _ in range(FIRST_MEASURES)
+        ]
 
     # --- the estimates -------------------------------------------------------
 
@@ -166,6 +189,7 @@ class RoundDepth:
 
         attempted = max(1, min(int(attempted_depth), self.max_depth))
         accepted = max(0, min(int(accepted_depths), attempted))
+        before = self._round_ms.get(attempted)
         # Steps after the first rejected one were never verified: no outcome.
         for step in range(1, min(attempted, accepted + 1) + 1):
             kept = step <= accepted
@@ -175,6 +199,16 @@ class RoundDepth:
         if cycle_ms is not None and 0.0 < cycle_ms < MAX_ROUND_MS:
             self._learn_cost(attempted, accepted, float(cycle_ms))
         probed = self._probes.pop(0) if self._probes and attempted == self._probes[0] else None
+        after = self._round_ms.get(attempted)
+        if (
+            before is not None
+            and after is not None
+            and after < before * (1.0 - SETTLED)
+            and (not self._probes or self._probes[0] != attempted)
+        ):
+            # Still falling (a width past its one-time rounds): measure it
+            # again next round instead of PROBE_EVERY rounds from now.
+            self._probes.insert(0, attempted)
         self._confidence = []
         self._rounds += 1
         # A shallower round never costs more than a deeper one: an estimate
@@ -204,6 +238,11 @@ class RoundDepth:
             # A depth's first round, or one that shows the estimate held a
             # one-time cost (the first rounds of a width trace its graph).
             sample = self._round_ms[attempted] = cycle_ms
+        elif cycle_ms < previous:
+            # Cheaper: one-time costs only add, so the lower sample is the
+            # truer one; fall half the way at once.
+            sample = cycle_ms
+            self._round_ms[attempted] = previous + FALL_ALPHA * (sample - previous)
         else:
             sample = min(cycle_ms, previous * ONE_TIME_FACTOR)
             self._round_ms[attempted] = previous + COST_ALPHA * (sample - previous)
