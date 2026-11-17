@@ -118,10 +118,6 @@ KINDS: dict[str, str] = {
         "and did not bank one, so a later turn of that session restores from "
         "an earlier boundary and re-prefills more."
     ),
-    "gdn_blocked_prefill_not_engaged": (
-        "The blocked GDN prefill kernel was requested but a prefill-sized call "
-        "ran the stock path."
-    ),
     "vision_request_eager_verify": (
         "An image request ran on the eager verifier. Image requests take the "
         "compiled verifier on Flash-Next and on the dense Qwen3.5 / Qwen3.8 "

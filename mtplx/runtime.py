@@ -929,22 +929,14 @@ def load(
         if nax_env_enabled():
             nax_report = install_nax_qlinear_patch()
             logger.info("[nax-verify] %s", nax_report)
-        from .kernels.gdn_blocked_prefill import (
-            blocked_prefill_env_enabled,
-            install_gdn_blocked_prefill_patch,
-        )
+        from .kernels.gdn_recurrence_wide import serve_stock_hybrid_experts
 
-        if blocked_prefill_env_enabled():
-            gdn_prefill_report = install_gdn_blocked_prefill_patch()
-            logger.info("[gdn-blocked-prefill] %s", gdn_prefill_report)
-            if not gdn_prefill_report.get("installed"):
-                from .demotions import note as _note_demotion
-
-                _note_demotion(
-                    "gdn_blocked_prefill_not_engaged",
-                    "MTPLX_GDN_BLOCKED_PREFILL is on but the patch did not "
-                    f"install: {gdn_prefill_report.get('error') or 'unknown error'}",
-                )
+        # The 35B-A3B's prefill recurrence on the wide kernel (class C, checked
+        # against the stock kernel at first use; tensor-unit Macs, where it
+        # was timed). Other trunks keep their own routes.
+        wide_recurrence_report = serve_stock_hybrid_experts(model)
+        if wide_recurrence_report.get("served"):
+            logger.info("[gdn-wide-recurrence] %s", wide_recurrence_report)
         from .qwen_row_owned_router import (
             install_qwen_row_owned_routers,
             prepare_qwen_row_owned_routers,
