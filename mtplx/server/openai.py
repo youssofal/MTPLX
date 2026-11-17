@@ -1009,6 +1009,28 @@ def _server_runtime_env_overrides(
             ):
                 if os.environ.get(key) is None:
                     overrides.setdefault(key, value)
+        # The long-context verify attention the 27B packs ship with (turbo
+        # profile): from a dense KV capacity of 8,192 the verify window reads
+        # each KV head once for all of its rows, up to the offset (the
+        # tensor-unit head-dim split to 32 rows a KV head, the key-split
+        # tensor-unit kernel past that, the scalar packed kernel where both
+        # decline). MLX's kernel walks the whole capacity step, masked rows
+        # included, once per query head and row: 32 walks a layer at depth 3
+        # on this model's 8 heads a KV head, which is why its decode fell with
+        # context. Receipt: V3 night 2 window prefillw4-1117-1035 (WORK, pinned
+        # depth 3): decode 172.6 to 174.6 tok/s at 4K, 144.8 to 186.3 at 16K,
+        # 81.7 to 120.1 at 64K, peak flat. Class C, as on the 27B.
+        # Every body (the attention reads the same keys and values whatever
+        # the expert bits); tensor-unit Macs only, where it was measured (the
+        # same detector the Flash-Next lane reads). "When unset" only, as above.
+        if _qwen4_tensor_unit_gpu():
+            for key, value in (
+                ("MTPLX_GQA_PACKED_SDPA", "1"),
+                ("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192"),
+                ("MTPLX_NAX_FLASH_ROUTE", "1"),
+            ):
+                if os.environ.get(key) is None:
+                    overrides.setdefault(key, value)
     if generation_mode == "mtp" and _served_model_type_is_qwen4_exp(args):
         # Flash-Next rejection rollback REQUIRES the recurrent-state
         # snapshot: it is both the safety fallback and the pre-state source

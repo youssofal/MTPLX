@@ -443,6 +443,12 @@ MODEL_RUNTIME_ENV_OVERRIDE_KEYS = frozenset(
         "MTPLX_COMPILED_VERIFY",
         "MTPLX_COMPILED_VERIFY_MAX_LEN",
         "MTPLX_COMPILED_TARGET_PREFIX",
+        # The long-context verify attention (packed GQA with the tensor-unit
+        # flash route), stamped by the Qwen 3.6 35B-A3B lane's server defaults
+        # (V3 night 2); the turbo profile sets the same three for the 27B.
+        "MTPLX_GQA_PACKED_SDPA",
+        "MTPLX_GQA_PACKED_SDPA_THRESHOLD",
+        "MTPLX_NAX_FLASH_ROUTE",
         # PR #391 Flash-Next ports (davidtai): each key is the gate for one
         # ported step, default ON for the measured fixed-M4 geometry since
         # 2026-09-02 (server family block) and registered so operator A/B
