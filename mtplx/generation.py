@@ -38,9 +38,12 @@ from .checkpoint_anchors import (
     AnchorPlan,
     CheckpointSink,
     checkpoint_coverage,
+    configure_turn_markers,
     default_tail_backoff,
     retain_checkpoints,
     system_segment_end,
+    turn_markers,
+    user_turn_start,
 )
 from . import draft_replay
 from .demotions import mark as _demotion_mark, note as _note_demotion, since as _demotions_since
@@ -5804,6 +5807,7 @@ def _restore_near_prefix_prompt_state(
                     stable_prefix_len=stable_prefix_len,
                     image_spans=checkpoint_image_spans,
                     system_end=_system_prompt_end(rt, prompt_ids),
+                    turn_start=_user_turn_start(rt, prompt_ids),
                 )
                 if _gdn_boundary_capture_enabled()
                 else None
@@ -6004,6 +6008,47 @@ def _system_prompt_end(rt: Any, prompt_ids: Sequence[int]) -> int | None:
     return system_segment_end(prompt_ids)
 
 
+def _user_turn_start(rt: Any, prompt_ids: Sequence[int]) -> int | None:
+    """``user_turn_start`` of this prompt, with the chat markers read once from
+    this runtime's tokenizer and registered for the session bank (which has
+    no tokenizer). None for a tokenizer without ChatML user and tool-result
+    markers: the capability is absent, nothing failed."""
+
+    markers = getattr(rt, "_mtplx_chatml_turn_markers", _NO_MARKERS_YET)
+    if markers is _NO_MARKERS_YET:
+        markers = None
+        tokenizer = getattr(rt, "tokenizer", None)
+        try:
+            start = tokenizer.convert_tokens_to_ids("<|im_start|>")
+            tool = tokenizer.convert_tokens_to_ids("<tool_response>")
+            user = tuple(int(t) for t in tokenizer.encode("user\n", add_special_tokens=False))
+            assistant = tuple(
+                int(t) for t in tokenizer.encode("assistant\n", add_special_tokens=False)
+            )
+            if (
+                isinstance(start, int)
+                and isinstance(tool, int)
+                and start >= 0
+                and tool >= 0
+                and user
+                and assistant
+                and tokenizer.convert_ids_to_tokens(start) == "<|im_start|>"
+                and tokenizer.convert_ids_to_tokens(tool) == "<tool_response>"
+            ):
+                markers = (int(start), user, assistant, int(tool))
+        except (AttributeError, TypeError, KeyError, ValueError):
+            markers = None
+        try:
+            setattr(rt, "_mtplx_chatml_turn_markers", markers)
+        except AttributeError:
+            pass
+    if markers is None:
+        return None
+    if turn_markers() != markers:
+        configure_turn_markers(markers)
+    return user_turn_start(prompt_ids)
+
+
 def _mandatory_prefill_edges(
     stable_prefix_len: int | None,
     sink: Any,
@@ -6040,6 +6085,7 @@ def _checkpoint_sink(
     image_spans: Sequence[tuple[int, int]] = (),
     cuts_forwards: bool = True,
     system_end: int | None = None,
+    turn_start: int | None = None,
 ) -> CheckpointSink:
     """The checkpoint list one prefill fills, with everything its retention
     needs known up front: the prompt end, the restore point, the stable edge,
@@ -6061,6 +6107,7 @@ def _checkpoint_sink(
                 (int(start), int(end)) for start, end in (image_spans or ())
             ),
             system_end=None if system_end is None else int(system_end),
+            turn_start=None if turn_start is None else int(turn_start),
         ),
         cuts_forwards=cuts_forwards,
     )
@@ -6553,6 +6600,9 @@ def _inherited_gdn_boundaries(
             tail_backoff=0,
             restore_point=int(restore_point),
             system_end=system_segment_end(token_ids) if token_ids else None,
+            turn_start=(
+                user_turn_start(token_ids, limit=int(restore_point)) if token_ids else None
+            ),
         ),
     )
 
@@ -7522,6 +7572,7 @@ def restore_or_prefill_prompt_state(
                         image_spans=checkpoint_image_spans,
                         cuts_forwards=vision_splice is None,
                         system_end=_system_prompt_end(rt, prompt_ids),
+                        turn_start=_user_turn_start(rt, prompt_ids),
                     )
                     if keep_checkpoints
                     else None
@@ -7643,6 +7694,7 @@ def restore_or_prefill_prompt_state(
             image_spans=checkpoint_image_spans,
             cuts_forwards=vision_splice is None,
             system_end=_system_prompt_end(rt, prompt_ids),
+            turn_start=_user_turn_start(rt, prompt_ids),
         )
         if keep_checkpoints
         else None
@@ -12017,6 +12069,25 @@ def generate_mtpk(
                 else {}
             ),
         }
+    if compiled_verify_bank is not None and not qwen4_fixed_m4_compiled_verify:
+        # A request whose rounds read the support of all their verify rows
+        # after the forward (the batched read, on the model's raw logits): the
+        # generic bank's compiled steps make that read themselves, inside the
+        # verify program, as the fixed-M4 lane's install below does for its
+        # step. None keeps every step as it was. A request with Loop Guard or
+        # Thinking Guard configured is left out too: while a guard steers, the
+        # round reads its overlaid rows the usual way, so a read made in the
+        # step would be made and never used.
+        compiled_verify_bank.set_step_read(
+            sampler
+            if sampler.temperature > 0
+            and constraint is None
+            and _batch_target_arrays_enabled()
+            and not _lazy_target_distributions_enabled()
+            and not _loop_guard_config.enabled
+            and not (thinking_guard is not None and thinking_guard.enabled)
+            else None
+        )
     if (
         qwen4_fixed_m4_compiled_verify
         and compiled_verify_bank is not None

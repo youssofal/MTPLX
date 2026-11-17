@@ -139,15 +139,26 @@ def test_mtplx_clients_shows_where_each_client_opens(monkeypatch, capsys, tmp_pa
         "hermes": "Warp",
         "claude-code": "Terminal",
         "codex": "MTPLX's own Codex app",
+        "deepseek-harness": "the DeepSeek Harness web app",
     }
     # With no Codex app MTPLX can open, `mtplx start codex` opens the CLI.
     monkeypatch.setattr(ac, "find_codex_desktop_app", lambda: None)
     assert main(["clients", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)["openings"]["clients"]
-    assert rows[-1]["opens_in"] == "Terminal (no Codex app MTPLX can open)"
+    codex_row = next(row for row in rows if row["client"] == "codex")
+    assert codex_row["opens_in"] == "Terminal (no Codex app MTPLX can open)"
     assert main(["clients"]) == 0
     out = capsys.readouterr().out
-    assert "Hermes       Warp" in out and "terminals found: Terminal, Ghostty, Warp" in out
+    assert "terminals found: Terminal, Ghostty, Warp" in out
+    # One column for every client's choice, the longest name included.
+    lines = out.splitlines()
+    start = lines.index("Where each client opens (the app's Settings shares these):") + 1
+    names = [row["name"] for row in rows]
+    listed = lines[start : start + len(names)]
+    assert [line.split("  ")[1].strip() for line in listed] == names
+    columns = {len(line) - len(line[2:].split("  ", 1)[1].lstrip()) for line in listed}
+    assert len(columns) == 1
+    assert listed[names.index("Hermes")].endswith(" Warp")
 
 
 def test_a_client_command_opens_in_the_chosen_terminal(monkeypatch, tmp_path):
@@ -224,15 +235,23 @@ def test_claude_code_opens_mtplxs_claude_app_copy_only_when_picked(monkeypatch, 
 
     monkeypatch.setattr(server, "Timer", Now)
     monkeypatch.setattr(server, "served_execution_window", lambda state: {"tokens": 65536})
+    lists_tools = [True]
+    monkeypatch.setattr(server, "_served_template_lists_tools_as_json_lines", lambda state: lists_tools[0])
     args = SimpleNamespace(
         launch_agent_client="claude-code", agent_client_cli=False, model_id="m",
         host="127.0.0.1", port=8123, api_key=None, agent_client_workspace="",
     )
     server._open_agent_client_later(SimpleNamespace(args=args))
-    assert opened == [{"base_url": "http://127.0.0.1:8123", "api_key": None, "app": app}]
+    assert opened == [
+        {"base_url": "http://127.0.0.1:8123", "api_key": None, "app": app, "tool_search": True}
+    ]
     out = capsys.readouterr().out
     assert "MTPLX's own copy of the Claude app (experimental)" in out
     assert str(ac.clients_dir() / "claude-desktop") in out
+    # A served template that cannot load a deferred tool: the app is not asked for tool search.
+    lists_tools[0] = False
+    server._open_agent_client_later(SimpleNamespace(args=args))
+    assert opened[-1]["tool_search"] is False
 
 
 def test_the_swift_fixture_is_current():

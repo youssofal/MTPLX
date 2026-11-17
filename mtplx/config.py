@@ -73,6 +73,7 @@ CONFIG_VALUE_KEYS = (
     "hermes_opens_in",
     "claude_code_opens_in",
     "codex_opens_in",
+    "deepseek_harness_opens_in",
 )
 
 
@@ -120,6 +121,7 @@ class UserConfig:
     hermes_opens_in: str | None = None
     claude_code_opens_in: str | None = None
     codex_opens_in: str | None = None
+    deepseek_harness_opens_in: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -243,6 +245,7 @@ def load_user_config(path: str | Path | None = None) -> UserConfig:
         hermes_opens_in=read("hermes_opens_in", _str_or_none),
         claude_code_opens_in=read("claude_code_opens_in", _str_or_none),
         codex_opens_in=read("codex_opens_in", _str_or_none),
+        deepseek_harness_opens_in=read("deepseek_harness_opens_in", _str_or_none),
     )
 
 

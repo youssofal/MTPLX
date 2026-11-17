@@ -367,3 +367,54 @@ def test_prompt_lookup_windows_keep_the_tokens(runtime, monkeypatch, executor):
     on = _answer(runtime, seed=SEED + 1)
     assert on.tokens == off.tokens and tap.take() == off_rounds
     assert native_report(on)["programs_refused"] == {}
+
+
+def _batched_read(monkeypatch) -> None:
+    """The 35B lane's server default (``_server_runtime_env_overrides``): the
+    round reads all its verify rows at once, so the compiled steps make that
+    read themselves (``CompiledVerifyBank.set_step_read``)."""
+
+    monkeypatch.setenv("MTPLX_BATCH_TARGET_ARRAYS", "1")
+    monkeypatch.setenv("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0")
+
+
+@gpu
+@pytest.mark.parametrize("executor", EXECUTORS)
+@pytest.mark.parametrize("image", [False, True], ids=["text", "image"])
+def test_the_verify_program_makes_the_rounds_read(runtime, image_runtime, monkeypatch, executor, image):
+    """Every sampled round's distribution read is made inside the verify
+    step (and so inside the replayed program), and the answer is the one the
+    per-row reads after the forward give: the same tokens, every round's
+    logits and hidden rows bit for bit."""
+
+    rt = image_runtime if image else runtime
+    tap = _RoundTap(monkeypatch)
+    off, off_rounds = _reference(rt, monkeypatch, tap, image=image)
+    _batched_read(monkeypatch)
+    _fresh_site(rt, monkeypatch, executor)
+    on = _answer(rt, image=image)
+    assert on.tokens == off.tokens and len(on.tokens) == MAX_TOKENS
+    assert tap.take() == off_rounds
+    bank, report = _bank(on), native_report(on)
+    reads = bank["round_reads"]
+    print(f"\n[qwen35-site] in-step read, {executor}, image={image}: {reads}, {report}")
+    assert bank["fallback_calls"] == 0 and report["native"] > 0
+    assert report["programs_refused"] == {}
+    # Every compiled round's read came back with its forward.
+    assert reads["target_reads_in_verify_step"] == bank["compiled_calls"]
+    assert reads["verify_step_reads_given_back"] == {} and reads["verify_step_read_off_reason"] is None
+
+
+@gpu
+@pytest.mark.parametrize("executor", EXECUTORS)
+def test_a_greedy_round_makes_no_read_in_its_step(runtime, monkeypatch, executor):
+    """Greedy has no distribution to read: its steps keep the graph they
+    always had (and their programs), whatever the read setting."""
+
+    tap = _RoundTap(monkeypatch)
+    off, off_rounds = _reference(runtime, monkeypatch, tap, sampler=GREEDY)
+    _batched_read(monkeypatch)
+    _fresh_site(runtime, monkeypatch, executor)
+    on = _answer(runtime, sampler=GREEDY)
+    assert on.tokens == off.tokens and tap.take() == off_rounds
+    assert _bank(on)["round_reads"]["target_reads_in_verify_step"] == 0

@@ -57,12 +57,14 @@ def verify_site(runtime: Any) -> ReplaySite:
 
     # The model's weights pinned, and the process's persistent operands
     # before each recording: a verify trace reads both, as Flash-Next's does.
+    # The weights' paths are for a census only.
     return sites.site_for(
         runtime,
         _ATTRIBUTE,
         VERIFY,
         weights=sites.model_arrays,
         pin_operands=True,
+        names=sites.named_model_arrays,
         output_names=_output_name,
     )
 

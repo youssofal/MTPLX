@@ -43,6 +43,9 @@ public enum ClientOpenings {
                appSurfaces: [mtplxApp], defaultChoice: terminalChoice, appName: "Claude"),
         Client(id: "codex", name: "Codex", configKey: "codex_opens_in",
                appSurfaces: [mtplxApp], defaultChoice: mtplxApp, appName: "Codex"),
+        // Its app is its browser app (`dsh web`), which MTPLX starts and stops.
+        Client(id: "deepseek-harness", name: "DeepSeek Harness", configKey: "deepseek_harness_opens_in",
+               appSurfaces: [ownApp], defaultChoice: ownApp, appName: "DeepSeek Harness web"),
     ]
 
     public static func client(_ id: String) -> Client? {
@@ -56,6 +59,7 @@ public enum ClientOpenings {
         case .hermes: return client("hermes")
         case .claudeCode: return client("claude-code")
         case .codex: return client("codex")
+        case .deepseekHarness: return client("deepseek-harness")
         default: return nil
         }
     }

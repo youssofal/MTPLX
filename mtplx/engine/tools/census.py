@@ -482,6 +482,288 @@ def from_dump(folder: Path) -> Result:
     return result
 
 
+# -------------------------------------------------------------------- blocks
+#
+# A profiled program dumped with MTPLX_NATIVE_ENGINE_PROFILE=forms comes with
+# ``<key>.pins.json``: the parameter names held in each pinned buffer. A launch
+# that binds a weight belongs to that weight's layer and block, exactly; a
+# launch that binds none (a fused elementwise chain, a copy) belongs to the
+# block of the launch before it. Launches after the output head that bind no
+# weight are the state writes the program returns last ("tail").
+
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+BLOCK_ORDER = ("prelude", "embedding", "recurrent", "attention", "experts", "head", "draft", "tail", "other")
+
+
+def _param_block(name: str, recurrent_layers: set[int]) -> tuple[int | None, str]:
+    """(layer or None, block) of one parameter path."""
+
+    parts = name.split(".")
+    if "mtp" in parts:
+        return None, "draft"
+    match = _LAYER_RE.search(name)
+    if match is None:
+        if "embed_tokens" in parts:
+            return None, "embedding"
+        if "lm_head" in parts or parts[-2:] == ["norm", "weight"]:
+            return None, "head"
+        return None, "other"
+    layer = int(match.group(1))
+    rest = name[match.end():].split(".")
+    if rest[0] in ("mlp", "post_attention_layernorm"):
+        return layer, "experts"
+    if rest[0] == "linear_attn":
+        return layer, "recurrent"
+    if rest[0] == "self_attn":
+        return layer, "attention"
+    if rest[0] == "input_layernorm":
+        return layer, "recurrent" if layer in recurrent_layers else "attention"
+    return layer, "other"
+
+
+def _recurrent_layers(names: Iterable[str]) -> set[int]:
+    found: set[int] = set()
+    for name in names:
+        match = _LAYER_RE.search(name)
+        if match is not None and ".linear_attn." in name and "mtp" not in name.split("."):
+            found.add(int(match.group(1)))
+    return found
+
+
+def attribute(program: Any, pins: dict[str, list[str]]) -> list[tuple[int | None, str, bool]]:
+    """Per step of ``program`` (a ProgramIR): (layer, block, binds a named weight)."""
+
+    all_names = [name for names in pins.values() for name in names]
+    recurrent = _recurrent_layers(all_names)
+    slot_block: dict[int, tuple[int | None, str]] = {}
+    for slot, names in pins.items():
+        places = {_param_block(name, recurrent) for name in names}
+        # A buffer shared by several parameters: the last one in model order.
+        slot_block[int(slot)] = max(places, key=lambda p: (-1 if p[0] is None else p[0], BLOCK_ORDER.index(p[1])))
+    pinned = {buf.id: buf.index for buf in program.buffers if buf.role == "pinned"}
+    out: list[tuple[int | None, str, bool]] = []
+    current: tuple[int | None, str] = (None, "prelude")
+    seen_head = False
+    for step in program.steps:
+        places = [slot_block[pinned[b[1]]] for b in step.bindings if b[1] in pinned and pinned[b[1]] in slot_block]
+        if places:
+            current = max(places, key=lambda p: (-1 if p[0] is None else p[0], BLOCK_ORDER.index(p[1])))
+            seen_head = seen_head or current[1] == "head"
+            out.append((current[0], current[1], True))
+        elif seen_head:
+            out.append((None, "tail", False))
+        else:
+            out.append((current[0], current[1], False))
+    return out
+
+
+def _width(program: Any) -> int | None:
+    """Rows of the call: the token input ``[1, W]`` (int32) the verify step takes first."""
+
+    for arr in program.inputs[:2]:
+        if arr.dtype in ("int32", "uint32") and len(arr.shape) == 2 and arr.shape[0] == 1:
+            return int(arr.shape[1])
+    return None
+
+
+def blocks_report(folder: Path) -> dict[str, Any]:
+    """Every program under ``folder`` with its profile, pins and forms, by block and layer."""
+
+    from mtplx.engine.ir import ProgramIR
+
+    programs: list[dict[str, Any]] = []
+    for ir_path in sorted(Path(folder).rglob("*.ir.json")):
+        if ir_path.name.endswith(".second.ir.json"):
+            continue
+        stem = ir_path.name[: -len(".ir.json")]
+
+        def sibling(suffix: str) -> dict[str, Any] | None:
+            path = ir_path.with_name(f"{stem}.{suffix}")
+            try:
+                return json.loads(path.read_text())
+            except (OSError, ValueError):
+                return None
+
+        try:
+            program = ProgramIR.from_obj(json.loads(ir_path.read_text()))
+        except (OSError, ValueError, KeyError):
+            continue
+        profile = sibling("profile.json") or {}
+        pins = (sibling("pins.json") or {}).get("slots") or {}
+        forms = sibling("forms.json") or {}
+        summary = sibling("summary.json") or {}
+        gpu = [0] * len(program.steps)
+        for row in profile.get("steps") or []:
+            index = int(row.get("step", -1))
+            if 0 <= index < len(gpu):
+                gpu[index] = int(row.get("gpu_ns", 0) or 0)
+        places = attribute(program, pins) if pins else [(None, "other", False)] * len(program.steps)
+        by_block: dict[str, dict[str, int]] = {}
+        per_layer: dict[int, dict[str, Any]] = {}
+        by_kernel: dict[tuple[str, str], dict[str, int]] = {}
+        for step, (layer, block, weighted), ns in zip(program.steps, places, gpu):
+            slot = by_block.setdefault(block, {"launches": 0, "gpu_ns": 0, "launches_binding_a_weight": 0})
+            slot["launches"] += 1
+            slot["gpu_ns"] += ns
+            slot["launches_binding_a_weight"] += int(weighted)
+            if layer is not None:
+                row = per_layer.setdefault(layer, {"layer": layer, "kind": "", "mixer_launches": 0, "mixer_gpu_ns": 0,
+                                                   "expert_launches": 0, "expert_gpu_ns": 0})
+                if block == "experts":
+                    row["expert_launches"] += 1
+                    row["expert_gpu_ns"] += ns
+                elif block in ("recurrent", "attention"):
+                    row["kind"] = block
+                    row["mixer_launches"] += 1
+                    row["mixer_gpu_ns"] += ns
+            kslot = by_kernel.setdefault((step.kernel_name, block), {"launches": 0, "gpu_ns": 0})
+            kslot["launches"] += 1
+            kslot["gpu_ns"] += ns
+        layers = [per_layer[k] for k in sorted(per_layer)]
+
+        def mean(kind: str, column: str) -> float | None:
+            values = [row[column] for row in layers if row["kind"] == kind] if kind != "experts" else [
+                row[column] for row in layers if row["expert_launches"]]
+            return round(sum(values) / len(values), 2) if values else None
+
+        form_rows = list(forms.get("forms") or [])
+        default = next((r for r in form_rows if "gpu_ns" in r), None)
+        floor = next((r for r in form_rows if r.get("barriers") == "none" and "gpu_ns" in r), None)
+        effects = form_effects(form_rows)
+        programs.append({
+            "program": stem,
+            "site": summary.get("site") or profile.get("site"),
+            "width": _width(program),
+            "launches": len(program.steps),
+            "barriers_recorded_in_ir": sum(1 for s in program.steps if s.barrier_before),
+            "profile_gpu_ns": sum(gpu),
+            "profiled": bool(profile),
+            "pins_named": len(pins),
+            "by_block": {k: by_block[k] for k in BLOCK_ORDER if k in by_block},
+            "per_layer_mean": {
+                "recurrent_mixer_launches": mean("recurrent", "mixer_launches"),
+                "recurrent_mixer_gpu_ns": mean("recurrent", "mixer_gpu_ns"),
+                "attention_mixer_launches": mean("attention", "mixer_launches"),
+                "attention_mixer_gpu_ns": mean("attention", "mixer_gpu_ns"),
+                "expert_block_launches": mean("experts", "expert_launches"),
+                "expert_block_gpu_ns": mean("experts", "expert_gpu_ns"),
+            },
+            "per_layer": layers,
+            "by_kernel": [
+                {"kernel": kernel, "family": family_of(kernel), "block": block, **value}
+                for (kernel, block), value in sorted(by_kernel.items(), key=lambda item: -item[1]["gpu_ns"])
+            ],
+            "forms": form_rows,
+            "forms_order": forms.get("order", "form by form"),
+            "forms_fill": forms.get("fill"),
+            "after_check": forms.get("after_check"),
+            "floor_suspect": forms.get("floor_suspect"),
+            "effects": effects,
+            "null_encoder": forms.get("null_encoder"),
+            "barriers_by_form": forms.get("barriers_by_form"),
+            "barrier_free_floor": None if not (default and floor) else {
+                "serving_form": [default["dispatch"], default["barriers"], default["split"]],
+                "serving_gpu_ns_median": default["gpu_ns"]["median"],
+                "no_barrier_gpu_ns_median": floor["gpu_ns"]["median"],
+                "most_fusion_could_save_ns": default["gpu_ns"]["median"] - floor["gpu_ns"]["median"],
+                "serving_wall_ns_median": default["wall_ns"]["median"],
+                "no_barrier_wall_ns_median": floor["wall_ns"]["median"],
+            },
+        })
+    return {"folder": str(folder), "programs": programs}
+
+
+def form_effects(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Each setting's own share of a replay's GPU time, the other two held:
+    ``barriers`` = concurrent/minimal/256 - concurrent/none/256 (the most that
+    fusing dependent launches could save), ``barriers_one_buffer`` the same in
+    one command buffer, ``dispatch`` = hybrid/minimal/256 - concurrent/minimal/
+    256, ``split`` = hybrid/minimal/256 - hybrid/minimal/0, ``fill`` = the
+    serving form without the zero fill minus with it. Medians, in ns; a
+    positive figure is time the first form spends over the second. Rows of a
+    census with the fill (``fill`` 0) are compared with each other; a file
+    from before the fill compares its plain rows."""
+
+    timed = [r for r in rows if "gpu_ns" in r]
+    filled = any(r.get("fill") == 0 for r in timed)
+
+    def median(dispatch: str, barriers: str, split: int, fill: Any = 0) -> int | None:
+        want = fill if filled else None
+        for row in timed:
+            if (row.get("dispatch"), row.get("barriers"), row.get("split")) == (dispatch, barriers, split) \
+                    and row.get("fill") == want:
+                return int(row["gpu_ns"]["median"])
+        return None
+
+    def delta(first: int | None, second: int | None) -> int | None:
+        return None if first is None or second is None else first - second
+
+    serving = median("hybrid", "minimal", 256)
+    concurrent = median("concurrent", "minimal", 256)
+    out = {
+        "barriers": delta(concurrent, median("concurrent", "none", 256)),
+        "barriers_one_buffer": delta(median("concurrent", "minimal", 0), median("concurrent", "none", 0)),
+        "dispatch": delta(serving, concurrent),
+        "split": delta(serving, median("hybrid", "minimal", 0)),
+        "fill": None,
+        "serving_gpu_ns": serving,
+        "rows_filled": filled,
+    }
+    if filled:
+        plain = next((int(r["gpu_ns"]["median"]) for r in timed if r.get("fill") is None
+                      and (r.get("dispatch"), r.get("barriers"), r.get("split")) == ("hybrid", "minimal", 256)), None)
+        out["fill"] = delta(serving, plain)
+        out["serving_gpu_ns_without_fill"] = plain
+    return out
+
+
+def render_blocks(report: dict[str, Any]) -> str:
+    lines = ["# Census by block", "", f"Source: {report['folder']}. GPU times are the per-launch profile "
+             "(one command buffer a launch); the forms table times whole replays.", ""]
+    for prog in report["programs"]:
+        lines += [f"## {prog['program']}: width {prog['width']}, {prog['launches']} launches, "
+                  f"profile {prog['profile_gpu_ns'] / 1e6:.2f} ms", "",
+                  "| block | launches | binding a weight | GPU ms (profile) |", "|---|---:|---:|---:|"]
+        for block, value in prog["by_block"].items():
+            lines.append(f"| {block} | {value['launches']} | {value['launches_binding_a_weight']} | "
+                         f"{value['gpu_ns'] / 1e6:.3f} |")
+        means = prog["per_layer_mean"]
+        lines += ["", "Per layer (mean): " + ", ".join(f"{k} {v}" for k, v in means.items() if v is not None), ""]
+        if prog["forms"]:
+            lines += [f"Forms timed {prog.get('forms_order')}, fill {prog.get('forms_fill')}; serving replay "
+                      f"after the barrier-free forms: {prog.get('after_check')}"
+                      + (" **FLOOR SUSPECT**" if prog.get("floor_suspect") else ""), "",
+                      "| dispatch | barriers | split | fill | GPU ms median | wall ms median | command buffers |",
+                      "|---|---|---:|---:|---:|---:|---:|"]
+            for row in prog["forms"]:
+                if "gpu_ns" not in row:
+                    lines.append(f"| {row['dispatch']} | {row['barriers']} | {row['split']} | {row.get('fill')} | "
+                                 f"declined: {row.get('declined')} | | |")
+                    continue
+                lines.append(f"| {row['dispatch']} | {row['barriers']} | {row['split']} | {row.get('fill')} | "
+                             f"{row['gpu_ns']['median'] / 1e6:.3f} | {row['wall_ns']['median'] / 1e6:.3f} | "
+                             f"{row.get('command_buffers')} |")
+            effects = prog.get("effects") or {}
+            ms = lambda ns: "n/a" if ns is None else f"{ns / 1e6:.3f} ms"  # noqa: E731
+            lines += ["", "Each setting's own share of a replay's GPU time (the other two held): "
+                          f"barriers {ms(effects.get('barriers'))} (concurrent, minimal against none, split 256; "
+                          f"in one command buffer {ms(effects.get('barriers_one_buffer'))}), "
+                          f"dispatch form {ms(effects.get('dispatch'))} (hybrid against concurrent), "
+                          f"commit split {ms(effects.get('split'))} (every 256 launches against one buffer), "
+                          f"zero fill {ms(effects.get('fill'))}."]
+            if prog["barrier_free_floor"]:
+                floor = prog["barrier_free_floor"]
+                lines += ["", f"Most that fusing dependent launches could save: "
+                              f"{floor['most_fusion_could_save_ns'] / 1e6:.3f} ms of GPU time a replay "
+                              "(serving form against concurrent with no barrier in one buffer: all three "
+                              "settings at once)."]
+        lines += ["", "| launches | GPU ms | block | kernel |", "|---:|---:|---|---|"]
+        for row in prog["by_kernel"][:30]:
+            lines.append(f"| {row['launches']} | {row['gpu_ns'] / 1e6:.3f} | {row['block']} | `{short(row['kernel'])}` |")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
 # ------------------------------------------------------------------- rendering
 
 
@@ -561,6 +843,16 @@ def _cmd_dump(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_blocks(args: argparse.Namespace) -> int:
+    report = blocks_report(Path(args.dir))
+    text = render_blocks(report)
+    if args.out:
+        Path(args.out).with_suffix(".md").write_text(text)
+        Path(args.out).with_suffix(".json").write_text(json.dumps(report, indent=1))
+    print(text)
+    return 0
+
+
 def _cmd_synth(args: argparse.Namespace) -> int:
     refuse_if_held()
     from mtplx.backends import candidate_shapes
@@ -589,6 +881,10 @@ def main(argv: list[str] | None = None) -> int:
     dump.add_argument("--out")
     dump.add_argument("--tape", action="store_true", help="also write the ordered launch tape")
     dump.set_defaults(fn=_cmd_dump)
+    blocks = sub.add_parser("blocks", help="a profiled dump (MTPLX_NATIVE_ENGINE_PROFILE=forms) by block, layer and form")
+    blocks.add_argument("dir")
+    blocks.add_argument("--out", help="writes OUT.md and OUT.json")
+    blocks.set_defaults(fn=_cmd_blocks)
     synth = sub.add_parser("synth", help="census of a round on the synthetic real-geometry model")
     synth.add_argument("--rounds", type=int, default=6)
     synth.add_argument("--layers", type=int, default=48)

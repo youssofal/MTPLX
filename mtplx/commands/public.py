@@ -182,10 +182,11 @@ QUICKSTART_TARGETS = {
     "hermes",
     "claude-code",
     "codex",
+    "deepseek-harness",
     "dashboard",
 }
-# Start targets that open a terminal coding agent from mtplx.agent_clients.
-AGENT_CLIENT_TARGETS = ("claude-code", "codex")
+# Start targets that open a coding agent from mtplx.agent_clients.
+AGENT_CLIENT_TARGETS = ("claude-code", "codex", "deepseek-harness")
 HERMES_PROFILE_NAME = "mtplx"
 HERMES_LOCAL_API_KEY = "mtplx-local"
 HERMES_CODING_TOOLSETS = ("terminal", "file", "web", "browser", "messaging")
@@ -293,7 +294,7 @@ OPENCODE_FAIR_BATCHING_DEFAULTS: dict[str, Any] = _cli_start_defaults("opencode"
 HERMES_LATENCY_DEFAULTS: dict[str, Any] = _cli_start_defaults("hermes")
 PI_LANE_DEFAULTS: dict[str, Any] = _cli_start_defaults("pi")
 AGENT_CLIENT_LANE_DEFAULTS: dict[str, dict[str, Any]] = {
-    client: _cli_start_defaults(client) for client in ("claude-code", "codex")
+    client: _cli_start_defaults(client) for client in AGENT_CLIENT_TARGETS
 }
 _OPENCODE_HIGH_MEMORY_THRESHOLD_BYTES = 96 * 1024**3
 _OPENCODE_HIGH_MEMORY_MAX_BYTES = "24G"
@@ -6505,8 +6506,9 @@ def cmd_clients_public(args: Any) -> int:
             _print({"action": "list", "clients": rows, "openings": openings})
             return 0
         print("Where each client opens (the app's Settings shares these):")
+        name_width = max((len(row["name"]) for row in openings["clients"]), default=0) + 1
         for row in openings["clients"]:
-            print(f"  {row['name']:<12} {row['opens_in']}")
+            print(f"  {row['name']:<{name_width}} {row['opens_in']}")
         example = openings["terminals"][-1]["name"] if openings["terminals"] else "terminal"
         print(f"  change one: mtplx config set pi_opens_in {shlex.quote(example)}")
         print(
@@ -10497,6 +10499,11 @@ def cmd_serve_public(args: Any) -> int:
         )
     if bool(getattr(args, "quickstart_opencode", False)):
         cmd.extend(["--launch-opencode", "--server-console"])
+        # Where OpenCode opens this once (`mtplx start opencode --cli|--app`).
+        if bool(getattr(args, "agent_client_cli", False)):
+            cmd.append("--agent-client-cli")
+        elif bool(getattr(args, "agent_client_app", False)):
+            cmd.append("--agent-client-app")
     if bool(getattr(args, "quickstart_swival", False)):
         cmd.append("--server-console")
     if bool(getattr(args, "quickstart_hermes", False)):
@@ -10514,6 +10521,8 @@ def cmd_serve_public(args: Any) -> int:
             cmd.extend(["--agent-client-workspace", agent_workspace])
         if bool(getattr(args, "agent_client_cli", False)):
             cmd.append("--agent-client-cli")
+        elif bool(getattr(args, "agent_client_app", False)):
+            cmd.append("--agent-client-app")
     if bool(getattr(args, "stock_ar", False)):
         cmd.append("--stock-ar")
     elif getattr(args, "load_mtp", True) is False:
@@ -14213,6 +14222,8 @@ def _quickstart_run_opencode(
         quickstart_openwebui=False,
         quickstart_pi=False,
         quickstart_opencode=True,
+        agent_client_cli=bool(getattr(args, "agent_client_cli", False)),
+        agent_client_app=bool(getattr(args, "agent_client_app", False)),
         open_browser=False,
         open_dashboard=bool(getattr(args, "open_dashboard", False)),
         enable_thermal_poll=bool(getattr(args, "enable_thermal_poll", False)),
@@ -14385,21 +14396,31 @@ def _quickstart_agent_client_payload(
     desktop_app = _agent_client_desktop_app_for_start(args, client)
     desktop = None
     if desktop_app is not None:
-        desktop_plan = (
-            agent_clients.build_codex_desktop_plan(
+        if client == "deepseek-harness":
+            from mtplx import deepseek_harness
+
+            desktop_plan = deepseek_harness.build_web_plan(
+                base_url=server_url,
+                model_id=model_id,
+                port=0,  # a free port is taken when it opens
+                context_window=window,
+                api_key=getattr(args, "api_key", None),
+                vision=_model_vision_enabled(str(getattr(args, "model", "") or model_id)),
+            )
+        elif client == "codex":
+            desktop_plan = agent_clients.build_codex_desktop_plan(
                 app_path=desktop_app["path"],
                 base_url=server_url,
                 model_id=model_id,
                 context_window=window,
                 api_key=getattr(args, "api_key", None),
             )
-            if client == "codex"
-            else agent_clients.build_claude_desktop_plan(
+        else:
+            desktop_plan = agent_clients.build_claude_desktop_plan(
                 app_path=desktop_app["path"],
                 base_url=server_url,
                 api_key=getattr(args, "api_key", None),
             )
-        )
         desktop = {
             "app": desktop_app,
             "argv": desktop_plan["argv"],
@@ -14463,6 +14484,7 @@ def _agent_client_desktop_app_for_start(args: Any, client: str) -> dict[str, Any
     return agent_clients.desktop_app_for(
         client,
         cli=bool(getattr(args, "agent_client_cli", False)),
+        app=bool(getattr(args, "agent_client_app", False)),
         choice=client_opening.saved_choice(client),
     )
 
@@ -14490,7 +14512,26 @@ def _quickstart_run_agent_client(
 ) -> int:
     model_id = _quickstart_served_model_id(args, runtime_model)
     payload = _quickstart_agent_client_payload(args, client=client, inspection=inspection)
-    if payload["surface"] == "desktop" and client == "claude-code":
+    if client == "deepseek-harness":
+        where = (
+            "its browser app"
+            if payload["surface"] == "desktop"
+            else payload["terminal"]
+        )
+        _quickstart_line(
+            f"[3/4] DeepSeek Harness opens in {where} once the model is ready, "
+            f"talking to {payload['server_url']} as {model_id}."
+        )
+        _quickstart_line(
+            "      It runs on MTPLX's own harness home with its telemetry, vendor session "
+            "log and feedback uploads off; your own ~/.dsh is not touched. "
+            + (
+                "It closes when this server stops. `--cli` opens it in the terminal instead."
+                if payload["surface"] == "desktop"
+                else "`--app` opens its browser app instead."
+            )
+        )
+    elif payload["surface"] == "desktop" and client == "claude-code":
         _quickstart_line(
             "[3/4] Claude Code opens as MTPLX's own copy of the Claude app (experimental) "
             f"once the model is ready, talking to {payload['server_url']}."
@@ -14554,6 +14595,7 @@ def _quickstart_run_agent_client(
         quickstart_agent_client=client,
         agent_client_workspace=payload["workspace"],
         agent_client_cli=bool(getattr(args, "agent_client_cli", False)),
+        agent_client_app=bool(getattr(args, "agent_client_app", False)),
         open_browser=False,
         open_dashboard=bool(getattr(args, "open_dashboard", False)),
         enable_thermal_poll=bool(getattr(args, "enable_thermal_poll", False)),
@@ -14581,6 +14623,8 @@ def _open_agent_client_on_running_server(
     window = (
         int(served.get("tokens") or 0) if isinstance(served, dict) else 0
     ) or None
+    vision_block = health.get("vision")
+    vision = bool(vision_block.get("enabled")) if isinstance(vision_block, dict) else False
     plan = agent_clients.build_plan(
         client,
         base_url=base,
@@ -14589,6 +14633,7 @@ def _open_agent_client_on_running_server(
         api_key=api_key,
         # An older server says nothing: it deferred on every template.
         tool_search=health.get("anthropic_tool_search") is not False,
+        vision=vision,
     )
     workspace = str(getattr(args, "agent_client_workspace", "") or os.getcwd())
     name = agent_clients.DISPLAY_NAMES[client]
@@ -14596,7 +14641,7 @@ def _open_agent_client_on_running_server(
     _print_serve_start_line(f"{name} model: {model_id}")
     desktop_app = _agent_client_desktop_app_for_start(args, client)
     if desktop_app is not None:
-        app_name = "Claude" if client == "claude-code" else "Codex"
+        app_name = {"claude-code": "Claude", "codex": "Codex"}.get(client, f"{name} browser")
         opened = agent_clients.open_desktop_copy(
             client,
             desktop_app,
@@ -14604,7 +14649,17 @@ def _open_agent_client_on_running_server(
             model_id=model_id,
             context_window=window,
             api_key=api_key,
+            vision=vision,
+            workspace=workspace,
+            tool_search=health.get("anthropic_tool_search") is not False,
         )
+        if opened.get("ok") and client == "deepseek-harness":
+            _print_serve_start_line(
+                f"Opened {name}'s browser app at {opened.get('url')} (pid {opened.get('pid')}), "
+                "with its telemetry, vendor session log and feedback uploads off. "
+                f"Stop it with: kill {opened.get('pid')}"
+            )
+            return
         if opened.get("ok"):
             _print_serve_start_line(
                 f"Opened {name} as MTPLX's own copy of the {app_name} app "
@@ -14614,6 +14669,13 @@ def _open_agent_client_on_running_server(
         _print_serve_start_line(
             f"Could not open the {app_name} app: {opened.get('error')}; opening the {name} CLI."
         )
+    if client == "deepseek-harness":
+        from mtplx import deepseek_harness
+
+        checked = deepseek_harness.check_composition(plan, profile=deepseek_harness.TERMINAL_PROFILE)
+        if not checked.get("ok"):
+            _print_serve_start_line(f"MTPLX did not open {name}: {checked.get('error')}")
+            return
     result = agent_clients.open_in_terminal(plan, workspace=workspace)
     if result.get("ok"):
         _print_serve_start_line(f"Opening {name} in {result.get('terminal') or 'Terminal'}...")
@@ -14698,7 +14760,7 @@ _QUICKSTART_SPAWNING_TARGETS = frozenset(
 # daemon sits on 8000 or the port it persisted, so `mtplx start opencode`
 # beside the running app loaded a second copy of the model.
 _CLIENT_SERVER_TARGETS = frozenset(
-    {"pi", "opencode", "swival", "hermes", "openwebui", "claude-code", "codex"}
+    {"pi", "opencode", "swival", "hermes", "openwebui", "claude-code", "codex", "deepseek-harness"}
 )
 
 
@@ -15520,6 +15582,8 @@ def cmd_quickstart_public(args: Any) -> int:
         target = "claude-code"
     elif raw_target in {"codex", "codex-cli"}:
         target = "codex"
+    elif raw_target in {"deepseek-harness", "deepseek", "dsh"}:
+        target = "deepseek-harness"
     elif raw_target in {"dashboard", "live-dashboard", "live"}:
         target = "dashboard"
     else:
@@ -16122,8 +16186,10 @@ def _connect_codex_desktop(
     return 0 if result.get("ok") else 1
 
 
-def _connect_claude_desktop(args: Any, *, server_url: str) -> int:
-    """``mtplx connect claude-code --desktop``: experimental, not live-tested.
+def _connect_claude_desktop(args: Any, *, server_url: str, tool_search: bool = True) -> int:
+    """``mtplx connect claude-code --desktop``: experimental, not yet run on a model.
+    ``tool_search``: the server's ``anthropic_tool_search`` (see
+    ``agent_clients.build_claude_desktop_plan``).
 
     Writes only MTPLX-owned files (~/.mtplx/clients/claude-desktop) and opens
     a separate Claude instance on them; the user's Claude app, its data folder
@@ -16153,6 +16219,7 @@ def _connect_claude_desktop(args: Any, *, server_url: str) -> int:
         app_path=app["path"],
         base_url=server_url,
         api_key=os.environ.get(args.api_key_env) or None,
+        tool_search=tool_search,
     )
     for folder in plan["folders"]:
         Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -16187,11 +16254,142 @@ def _connect_claude_desktop(args: Any, *, server_url: str) -> int:
     return 0 if payload.get("opened") else 1
 
 
+def _connect_deepseek_harness(
+    args: Any, *, server_url: str, model_id: str, context_window: int | None, live: dict[str, Any]
+) -> int:
+    """``mtplx connect deepseek-harness``: DeepSeek Harness on this server.
+
+    Writes MTPLX's own harness profile (``~/.mtplx/clients/deepseek-harness``;
+    the user's own ``~/.dsh`` is never read or written), checks the tree the
+    installed harness composes with it (nothing that reports to the vendor
+    may be on), and with ``--open`` opens it: its browser app (``--desktop``)
+    or the same browser app started from the chosen terminal so its log shows
+    there (``--cli``; 0.1.2 has no terminal interface), else where
+    ``deepseek_harness_opens_in`` says. The MTPLX app's Start menu opens it
+    through this command.
+    """
+
+    from mtplx import agent_clients, client_opening, deepseek_harness
+
+    api_key = os.environ.get(args.api_key_env) or None
+    vision = (
+        bool(live["vision"])
+        if "vision" in live
+        else _model_vision_enabled(str(getattr(args, "model", "") or model_id))
+    )
+    workspace = str(getattr(args, "workspace", None) or os.getcwd())
+    executable = deepseek_harness.resolve_executable()
+    choice = client_opening.saved_choice(deepseek_harness.CLIENT_ID)
+    wants_app = bool(getattr(args, "desktop", False))
+    wants_cli = bool(getattr(args, "cli", False))
+    if wants_app:
+        surface = "web"
+    elif wants_cli:
+        surface = "terminal"
+    else:
+        opening = client_opening.resolve(deepseek_harness.CLIENT_ID, choice, [])
+        surface = "web" if opening.surface == client_opening.OWN_APP else "terminal"
+    terminal_plan = agent_clients.build_plan(
+        deepseek_harness.CLIENT_ID,
+        base_url=server_url,
+        model_id=model_id,
+        context_window=context_window,
+        api_key=api_key,
+        vision=vision,
+    )
+    payload: dict[str, Any] = {
+        "integration": deepseek_harness.CLIENT_ID,
+        "base_url": server_url,
+        "model_id": model_id,
+        "context_window": context_window,
+        "vision": vision,
+        "live_server": live or None,
+        "surface": surface,
+        "detected": {"installed": executable is not None, "path": executable},
+        "install_hint": deepseek_harness.INSTALL_HINT,
+        "home": str(deepseek_harness.home_dir()),
+        "profile_overlay": str(deepseek_harness.overlay_path()),
+        "telemetry_env": dict(deepseek_harness.TELEMETRY_ENV),
+        "rows_switched_off": dict(deepseek_harness.OFF_ROWS),
+        "edits_user_config": False,
+        "shell": agent_clients.display_command(terminal_plan),
+        "server_command": f"mtplx start deepseek-harness --host {args.host} --port {args.port}",
+    }
+    if not executable:
+        payload["error"] = deepseek_harness.INSTALL_HINT
+        payload["opened"] = False
+    elif getattr(args, "open", False) and surface == "web":
+        # Checks the composed tree itself before it starts anything.
+        result = agent_clients.open_desktop_copy(
+            deepseek_harness.CLIENT_ID,
+            {"kind": "web", "path": executable},
+            base_url=server_url,
+            model_id=model_id,
+            context_window=context_window,
+            api_key=api_key,
+            vision=vision,
+            workspace=workspace,
+        )
+        payload["audit"] = result.get("audit")
+        payload["opened"] = bool(result.get("ok"))
+        for key in ("pid", "url", "port", "log", "error"):
+            if result.get(key) is not None:
+                payload[key] = result[key]
+    else:
+        profile = deepseek_harness.WEB_PROFILE if surface == "web" else deepseek_harness.TERMINAL_PROFILE
+        audit = deepseek_harness.check_composition(terminal_plan, profile=profile, executable=executable)
+        payload["audit"] = audit
+        if not audit.get("ok"):
+            payload["error"] = audit.get("error")
+            payload["opened"] = False
+        elif getattr(args, "open", False):
+            result = agent_clients.open_in_terminal(terminal_plan, workspace=workspace)
+            payload["opened"] = bool(result.get("ok"))
+            for key in ("terminal", "note", "error"):
+                if result.get(key) is not None:
+                    payload[key] = result[key]
+    if getattr(args, "json", False):
+        _print(payload)
+    elif payload.get("error"):
+        print(f"mtplx connect deepseek-harness: {payload['error']}", file=sys.stderr)
+    else:
+        print(f"DeepSeek Harness on {server_url} as {model_id}")
+        print(f"  its MTPLX home: {payload['home']} (your own ~/.dsh is not touched)")
+        print("  telemetry, the vendor session log and feedback uploads are off")
+        if payload.get("opened") and surface == "web":
+            print(f"  opened its browser app at {payload.get('url')} (pid {payload.get('pid')})")
+        elif payload.get("opened"):
+            print(f"  opened it in {payload.get('terminal') or 'Terminal'}")
+        else:
+            print(f"  run it yourself: {payload['shell']}")
+            print(f"  or let MTPLX open it: {payload['server_command']}")
+    return 0 if not payload.get("error") else 1
+
+
 def cmd_integrate_public(args: Any) -> int:
     action = args.integration
     server_url = f"http://{args.host}:{args.port}"
     api_base_url = server_url.rstrip("/") + "/v1"
     model_id = getattr(args, "model_id", None) or DEFAULT_PUBLIC_MODEL_ID
+    if action in {"deepseek-harness", "dsh"}:
+        cli_flags = getattr(args, "_cli_flags", set()) or set()
+        live = _live_server_capabilities(
+            str(args.host), int(args.port), api_key=os.environ.get(args.api_key_env)
+        )
+        if live.get("model_id") and "model-id" not in cli_flags:
+            model_id = str(live["model_id"])
+        context_window = (
+            int(args.context_window)
+            if "context-window" in cli_flags
+            else live.get("context_window")
+        )
+        return _connect_deepseek_harness(
+            args,
+            server_url=server_url,
+            model_id=model_id,
+            context_window=context_window,
+            live=live,
+        )
     if action == "openwebui":
         docker_command = _openwebui_docker_command(
             mtplx_port=int(args.port),
@@ -16260,7 +16458,11 @@ def cmd_integrate_public(args: Any) -> int:
                 live=live,
             )
         if action == "claude-code" and getattr(args, "desktop", False):
-            return _connect_claude_desktop(args, server_url=server_url)
+            return _connect_claude_desktop(
+                args,
+                server_url=server_url,
+                tool_search=live.get("anthropic_tool_search", True),
+            )
         # The credential is the server's key from the named variable, else
         # MTPLX's local placeholder: Claude Code must always carry a gateway
         # credential or it sends the user's claude.ai login to this server.

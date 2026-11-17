@@ -1850,3 +1850,12 @@
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on.";
 "Performance Lock is on: 1 Hz polling, animations paused." = "Performance Lock is on: 1 Hz polling, animations paused.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position.";
+"DeepSeek Harness" = "DeepSeek Harness";
+"Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off." = "Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off.";
+"Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off." = "Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off.";
+"DeepSeek Harness opened in your browser" = "DeepSeek Harness opened in your browser";
+"DeepSeek Harness did not open" = "DeepSeek Harness did not open";
+"DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way." = "DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way.";
+"DeepSeek Harness opened in your browser at %@, with its telemetry off." = "DeepSeek Harness opened in your browser at %@, with its telemetry off.";
+"DeepSeek Harness opened in %@, with its telemetry off." = "DeepSeek Harness opened in %@, with its telemetry off.";
+"MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open." = "MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open.";

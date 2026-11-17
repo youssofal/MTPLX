@@ -61,6 +61,15 @@ CLIENTS: tuple[Client, ...] = (
     # proven, so Claude Code opens in a terminal unless the user picks it.
     Client("claude-code", "Claude Code", "claude_code_opens_in", (MTPLX_APP,), TERMINAL, "Claude"),
     Client("codex", "Codex", "codex_opens_in", (MTPLX_APP,), MTPLX_APP, "Codex"),
+    # Its app is its browser app (`dsh web`), which MTPLX starts and stops.
+    Client(
+        "deepseek-harness",
+        "DeepSeek Harness",
+        "deepseek_harness_opens_in",
+        (OWN_APP,),
+        OWN_APP,
+        "DeepSeek Harness web",
+    ),
 )
 CLIENTS_BY_ID: dict[str, Client] = {client.id: client for client in CLIENTS}
 CONFIG_KEYS: dict[str, str] = {client.config_key: client.id for client in CLIENTS}

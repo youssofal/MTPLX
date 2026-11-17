@@ -79,7 +79,7 @@ _STATS: dict[str, int] = {
 _CHECKED: dict[tuple, bool] = {}
 _LAST_CHECK: dict[str, float] = {}
 
-__all__ = ["COLUMNS", "ENV", "MIN_ROWS", "enabled", "recurrence", "stats"]
+__all__ = ["COLUMNS", "ENV", "MIN_ROWS", "enabled", "recurrence", "serve_stock_hybrid_experts", "stats"]
 
 
 def stats() -> dict:
@@ -178,9 +178,6 @@ def enabled() -> bool:
         return False
     if raw in {"1", "true", "yes", "on"}:
         return True
-    if (os.environ.get("MTPLX_GDN_BLOCKED_PREFILL") or "").strip().lower() in {"1", "true", "yes", "on"}:
-        # An operator who armed the other prefill recurrence gets that one.
-        return False
     from mtplx.nax_detect import nax_available
 
     return bool(nax_available())
@@ -367,6 +364,46 @@ def recurrence(q, k, v, g, beta, state, mask=None):
     _STATS["calls"] += 1
     y, new_state = _launch(q, k, v, g, beta, state)
     return y, new_state
+
+
+def serve_stock_hybrid_experts(model) -> dict:
+    """Serve the prefill recurrence of mlx-lm's Qwen 3.5 and 3.6 hybrid layers
+    here, for a trunk that routes every MLP through experts (the 35B-A3B).
+
+    Those layers call the name ``gated_delta_update`` bound in mlx-lm's
+    ``qwen3_5`` module; binding it to this module's function routes every
+    prefill-phase forward of at least ``MIN_ROWS`` rows through the wide kernel
+    (with its first-use check), and every other call to mlx-lm's own function
+    unchanged.  At the 35B's sizes (32 value heads, 2,048 rows) the stock kernel's
+    measured cost scales to about 2.3 ms a layer and this kernel's to about 1.0
+    (Flash-Next's 6.78 against 3.07 ms at 48 heads and 4,096 rows); 30 such
+    layers a chunk.  The dense 27B shares the layer class and is left on the
+    stock kernel until it is measured (its answers would change, class C).
+    """
+
+    try:
+        from mlx_lm.models import gated_delta as stock
+        from mlx_lm.models import qwen3_5 as layers_module
+    except ImportError:
+        return {"served": False, "reason": "mlx_lm_without_qwen3_5"}
+    text = getattr(getattr(model, "language_model", model), "model", None)
+    layers = list(getattr(text, "layers", None) or ())
+    recurrent = [layer for layer in layers if getattr(layer, "is_linear", False)]
+    if not recurrent or len(recurrent) == len(layers):
+        return {"served": False, "reason": "not_a_hybrid_trunk"}
+    if not all(hasattr(getattr(layer, "mlp", None), "switch_mlp") for layer in layers):
+        return {"served": False, "reason": "dense_mlp_left_on_stock"}
+    if not all(isinstance(getattr(layer, "linear_attn", None), layers_module.GatedDeltaNet) for layer in recurrent):
+        return {"served": False, "reason": "recurrent_layers_not_stock"}
+    bound = getattr(layers_module, "gated_delta_update", None)
+    if bound is gated_delta_update:
+        return {"served": True, "already": True, "layers": len(recurrent)}
+    if bound is not stock.gated_delta_update:
+        # Someone else serves this name (an operator's switch, a test double):
+        # theirs stands, and the report says so.
+        return {"served": False, "reason": "name_bound_elsewhere"}
+    layers_module.gated_delta_update = gated_delta_update
+    return {"served": True, "already": False, "layers": len(recurrent), "enabled": enabled()}
 
 
 def gated_delta_update(q, k, v, a, b, A_log, dt_bias, state=None, mask=None, use_kernel=True):

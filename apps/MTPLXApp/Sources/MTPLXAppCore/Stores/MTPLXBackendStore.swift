@@ -450,6 +450,10 @@ public final class MTPLXBackendStore: ObservableObject {
     /// end exactly these, never the user's own Codex app.
     private var launchedCodexDesktopInstances: [Int32: CodexDesktopInstance] = [:]
     private let agentCLIIntegration: AgentCLIIntegration
+    /// The DeepSeek Harness browser-app servers (`dsh web`) MTPLX started:
+    /// Stop and a daemon exit end exactly these, never the user's own.
+    private var launchedDeepSeekHarnessServers: Set<Int32> = []
+    private let deepSeekHarnessIntegration = DeepSeekHarnessIntegration()
     private var activeClientHandoffID: UUID?
     private var streamTask: Task<Void, Never>?
     private var healthWatchTask: Task<Void, Never>?
@@ -472,6 +476,15 @@ public final class MTPLXBackendStore: ObservableObject {
     private var liveSettingsModel: String?
     private var lastProgressPublishS: TimeInterval = 0
     private var fanRestoreRequiredOnStop: Bool = false
+    /// Whether a server this app copy launched or adopted ran since the fans
+    /// were last restored. Only such a server can have set the fans for this
+    /// copy, so Stop and Quit restore them only then (or when a fan mode is
+    /// known to be set). A copy that never ran a server leaves the fans as
+    /// it found them: on 17 Nov a QA copy that never started anything reset
+    /// the Mac's fans to auto when it quit, during another tool's run, and
+    /// for a user the same quit undid another copy's cooling. Internal so
+    /// the tests can stand for a server that ran.
+    var ownServerRanSinceFanRestore = false
     private var activeLaunchID: String?
     private var cancelledLaunchIDs: Set<String> = []
     private var lastDaemonTarget: LaunchTarget?
@@ -1047,6 +1060,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 return
             }
             clearLiveMetricsState(target: target)
+            ownServerRanSinceFanRestore = true
             health = adoptedHealth
             currentFanMode = verifiedFanMode(from: adoptedHealth)
             fanRestoreRequiredOnStop = fanRestoreRequiredOnStop
@@ -1357,6 +1371,8 @@ public final class MTPLXBackendStore: ObservableObject {
             } else {
                 pendingAttach = nil
                 attachedToOutsideServer = false
+                // From here this copy's own server may set the fans.
+                ownServerRanSinceFanRestore = true
                 startupHealth = try await supervisor.start(
                     command: command,
                     healthBaseURL: configuredBaseURL,
@@ -2014,7 +2030,10 @@ public final class MTPLXBackendStore: ObservableObject {
             cancelledLaunchIDs.insert(launchID)
             activeLaunchID = nil
         }
-        let shouldWarnIfFanRestoreFails = shouldRestoreFanModeOnStop()
+        // Only fans this copy's own server may have set are restored; a copy
+        // that ran no server leaves them alone (ownServerRanSinceFanRestore).
+        let shouldRestoreFans = shouldRestoreFanModeOnStop()
+        let shouldWarnIfFanRestoreFails = shouldRestoreFans
         let startupPID = heldDaemonStartupPID()
         let attachedPort = attachedToOutsideServer ? configuration.port : nil
         portLoss = nil
@@ -2022,6 +2041,8 @@ public final class MTPLXBackendStore: ObservableObject {
         let hermesHandoffsToStop = Array(launchedHermesHandoffLeases.values)
         let agentCLIHandoffsToStop = Array(launchedAgentCLIHandoffLeases.values)
         let codexDesktopInstancesToStop = Array(launchedCodexDesktopInstances.values)
+        let deepSeekHarnessServersToStop = Array(launchedDeepSeekHarnessServers)
+        launchedDeepSeekHarnessServers.removeAll()
         modelDownloadTask?.cancel()
         modelDownloadTask = nil
         isModelDownloading = false
@@ -2053,9 +2074,9 @@ public final class MTPLXBackendStore: ObservableObject {
         // disabled until the server is really gone.
         let previousTeardown = daemonTeardownTask
         daemonTeardownTask = Task { @MainActor [self] in
-            var fanRestoreSucceeded = await restoreFansLocally(
-                successLog: "fan profile restored locally on stop"
-            )
+            var fanRestoreSucceeded = shouldRestoreFans
+                ? await restoreFansLocally(successLog: "fan profile restored locally on stop")
+                : true
             if !fanRestoreSucceeded, shouldWarnIfFanRestoreFails {
                 await supervisor.logs.append(
                     "local fan restore failed before daemon stop; will retry after process teardown",
@@ -2083,11 +2104,14 @@ public final class MTPLXBackendStore: ObservableObject {
             }
             await stopAgentCLIHandoffs(agentCLIHandoffsToStop, after: "")
             await stopCodexDesktopInstances(codexDesktopInstancesToStop, after: "")
+            await stopDeepSeekHarnessServers(deepSeekHarnessServersToStop, after: "")
             let additionalPIDs = startupPID.map { [$0] } ?? []
             await supervisor.stop(graceSeconds: 1.5, additionalProcessIDs: additionalPIDs)
-            let localFanRestoreSucceeded = await restoreFansLocally(
-                successLog: "fan profile restored with local ThermalForge after daemon stop"
-            )
+            let localFanRestoreSucceeded = shouldRestoreFans
+                ? await restoreFansLocally(
+                    successLog: "fan profile restored with local ThermalForge after daemon stop"
+                )
+                : true
             if localFanRestoreSucceeded {
                 fanRestoreSucceeded = true
             } else if !fanRestoreSucceeded, shouldWarnIfFanRestoreFails {
@@ -3285,6 +3309,7 @@ public final class MTPLXBackendStore: ObservableObject {
         let hermesHandoffsToStop = Array(launchedHermesHandoffLeases.values)
         let agentCLIHandoffsToStop = Array(launchedAgentCLIHandoffLeases.values)
         let codexDesktopInstancesToStop = Array(launchedCodexDesktopInstances.values)
+        let deepSeekHarnessServersToStop = Array(launchedDeepSeekHarnessServers)
         healthWatchTask?.cancel()
         healthWatchTask = nil
         streamTask?.cancel()
@@ -3361,6 +3386,9 @@ public final class MTPLXBackendStore: ObservableObject {
             for instance in codexDesktopInstancesToStop {
                 launchedCodexDesktopInstances.removeValue(forKey: instance.processID)
             }
+            for pid in deepSeekHarnessServersToStop {
+                launchedDeepSeekHarnessServers.remove(pid)
+            }
             let stoppedHermes = hermesHandoffsToStop.reduce(into: 0) { count, lease in
                 if hermesIntegration.cancelTerminalHandoff(lease) { count += 1 }
             }
@@ -3381,6 +3409,7 @@ public final class MTPLXBackendStore: ObservableObject {
             }
             await stopAgentCLIHandoffs(agentCLIHandoffsToStop, after: " after daemon exit")
             await stopCodexDesktopInstances(codexDesktopInstancesToStop, after: " after daemon exit")
+            await stopDeepSeekHarnessServers(deepSeekHarnessServersToStop, after: " after daemon exit")
             await refreshLogs()
         }
     }
@@ -4534,11 +4563,23 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
+    /// Whether Stop (and Quit, which runs Stop) restores the fans. A server
+    /// of this copy's own ran, or a fan mode is known to be set: yes, even
+    /// when the state looks default. Nothing of the kind: no, whatever the
+    /// saved preference says, because nothing here set the fans and someone
+    /// else may have (another MTPLX copy, the fan tool itself).
     private func shouldRestoreFanModeOnStop() -> Bool {
-        if fanRestoreRequiredOnStop {
+        // A server started outside the app keeps the fans its owner set.
+        if attachedToOutsideServer {
+            return false
+        }
+        if ownServerRanSinceFanRestore || fanRestoreRequiredOnStop {
             return true
         }
-        if modeRequiresFanRestore(currentFanMode) {
+        // A mode this copy knows is set. (An unknown mode is not one:
+        // `MTPLXFanMode.normalized(nil)` reads as Smart, which made every
+        // Stop restore.)
+        if let mode = currentFanMode, modeRequiresFanRestore(mode) {
             return true
         }
         if health?.thermal?.actualRampVerified == true {
@@ -4548,7 +4589,7 @@ public final class MTPLXBackendStore: ObservableObject {
            mode == "max" || mode == "performance" {
             return true
         }
-        return modeRequiresFanRestore(configuration.fanMode)
+        return false
     }
 
     private func shouldRestoreFansAfterFailedStartup(phase: DaemonStartupPhase) -> Bool {
@@ -4601,6 +4642,7 @@ public final class MTPLXBackendStore: ObservableObject {
         guard isCurrent?() ?? true else { return false }
         if restored {
             fanRestoreRequiredOnStop = false
+            ownServerRanSinceFanRestore = false
             currentFanMode = MTPLXFanMode.default.rawValue
             await supervisor.logs.append(successLog, stream: .system)
         }
@@ -4863,9 +4905,89 @@ public final class MTPLXBackendStore: ObservableObject {
                 handoffID: handoffID
             ) else { return false }
         }
+        if target == .deepseekHarness {
+            guard await launchDeepSeekHarnessHandoff(
+                configuration: configuration,
+                replaceExisting: replaceExisting,
+                isCurrent: isCurrent
+            ) else { return false }
+        }
         guard isCurrent() else { return false }
         onDaemonReady?(target)
         return isCurrent()
+    }
+
+    /// DeepSeek Harness on the daemon that just came up, through `mtplx
+    /// connect deepseek-harness --open` (its browser app by default, its
+    /// terminal app when a terminal is picked for it). A browser-app server
+    /// from an earlier Start is ended first, so the new one serves this
+    /// daemon's model and window.
+    private func launchDeepSeekHarnessHandoff(
+        configuration: MTPLXAppConfiguration,
+        replaceExisting: Bool,
+        isCurrent: @escaping () -> Bool
+    ) async -> Bool {
+        guard isCurrent() else { return false }
+        let previous = Array(launchedDeepSeekHarnessServers)
+        if replaceExisting, !previous.isEmpty {
+            launchedDeepSeekHarnessServers.removeAll()
+            await stopDeepSeekHarnessServers(previous, after: " before reopening it")
+            guard isCurrent() else { return false }
+        } else if !previous.isEmpty {
+            return isCurrent()
+        }
+        await beforeClientHandoffLaunch(.deepseekHarness)
+        guard isCurrent() else { return false }
+        let handoffID = UUID()
+        let launch = await deepSeekHarnessIntegration.launch(
+            port: configuration.port,
+            apiKey: activeAPIKey,
+            workspace: PiIntegration.resolvedWorkspacePath(configuration: configuration)
+        )
+        if let pid = launch.processID {
+            launchedDeepSeekHarnessServers.insert(pid)
+        }
+        guard isCurrent() else {
+            if let pid = launch.processID {
+                launchedDeepSeekHarnessServers.remove(pid)
+                await stopDeepSeekHarnessServers([pid], after: " (launch superseded)")
+            }
+            return false
+        }
+        await supervisor.logs.append(
+            "DeepSeek Harness handoff \(launch.opened ? "launched" : "unavailable"): \(launch.detail); command: \(launch.command)",
+            stream: .system
+        )
+        guard isCurrent() else { return false }
+        clientHandoffNotice = ClientHandoffNotice(
+            target: .deepseekHarness,
+            status: launch.opened
+                ? (launch.surface == "web"
+                    ? tr("DeepSeek Harness opened in your browser")
+                    : tr("%@ opened in %@", "DeepSeek Harness", launch.terminal ?? "Terminal"))
+                : tr("DeepSeek Harness did not open"),
+            detail: launch.detail,
+            isWarning: !launch.opened
+        )
+        activeClientHandoffID = handoffID
+        return isCurrent()
+    }
+
+    /// Ends the DeepSeek Harness browser-app servers MTPLX started (off the
+    /// main actor: each gets a few seconds to close its sessions).
+    private func stopDeepSeekHarnessServers(_ pids: [Int32], after context: String) async {
+        guard !pids.isEmpty else { return }
+        let stopped = await Task.detached(priority: .userInitiated) {
+            pids.reduce(into: 0) { count, pid in
+                if DeepSeekHarnessIntegration.end(processID: pid) { count += 1 }
+            }
+        }.value
+        if stopped > 0 {
+            await supervisor.logs.append(
+                "stopped \(stopped) DeepSeek Harness browser app server(s)\(context)",
+                stream: .system
+            )
+        }
     }
 
     /// Brings Pi's or OpenCode's window to the one the running daemon

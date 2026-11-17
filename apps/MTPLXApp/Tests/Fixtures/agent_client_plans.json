@@ -17,7 +17,7 @@
     "client": "claude-code",
     "env": {},
     "files": {
-     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\",\n  \"toolSearchEnabled\": true\n}\n",
      "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
     },
     "folders": [
@@ -45,7 +45,7 @@
     "client": "claude-code",
     "env": {},
     "files": {
-     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-local-test\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8123\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-local-test\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8123\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\",\n  \"toolSearchEnabled\": true\n}\n",
      "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
     },
     "folders": [
@@ -73,7 +73,7 @@
     "client": "claude-code",
     "env": {},
     "files": {
-     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\",\n  \"toolSearchEnabled\": true\n}\n",
      "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
     },
     "folders": [
@@ -101,7 +101,7 @@
     "client": "claude-code",
     "env": {},
     "files": {
-     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-\\\"quoted\\\"\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-\\\"quoted\\\"\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\",\n  \"toolSearchEnabled\": true\n}\n",
      "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
     },
     "folders": [
@@ -631,7 +631,9 @@
     "argv": [
      "claude",
      "--settings",
-     "<settings>"
+     "<settings>",
+     "--append-system-prompt",
+     "Your replies are shown in a terminal that draws Markdown but not LaTeX: write math as plain text with Unicode symbols (x\u00b2, \u221a2, \u2211, \u2264, \u2192, \u2202f/\u2202x), never with $...$, \\(...\\) or other LaTeX commands. When the user asks you not to search or not to use a tool, keep to that for the rest of the topic unless they say otherwise."
     ],
     "client": "claude-code",
     "env": {
@@ -713,7 +715,9 @@
     "argv": [
      "claude",
      "--settings",
-     "<settings>"
+     "<settings>",
+     "--append-system-prompt",
+     "Your replies are shown in a terminal that draws Markdown but not LaTeX: write math as plain text with Unicode symbols (x\u00b2, \u221a2, \u2211, \u2264, \u2192, \u2202f/\u2202x), never with $...$, \\(...\\) or other LaTeX commands. When the user asks you not to search or not to use a tool, keep to that for the rest of the topic unless they say otherwise."
     ],
     "client": "claude-code",
     "env": {
@@ -795,7 +799,9 @@
     "argv": [
      "claude",
      "--settings",
-     "<settings>"
+     "<settings>",
+     "--append-system-prompt",
+     "Your replies are shown in a terminal that draws Markdown but not LaTeX: write math as plain text with Unicode symbols (x\u00b2, \u221a2, \u2211, \u2264, \u2192, \u2202f/\u2202x), never with $...$, \\(...\\) or other LaTeX commands. When the user asks you not to search or not to use a tool, keep to that for the rest of the topic unless they say otherwise."
     ],
     "client": "claude-code",
     "env": {

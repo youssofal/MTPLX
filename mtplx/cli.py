@@ -1420,6 +1420,11 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                     "command": "mtplx connect swival",
                     "purpose": "Use MTPLX through Swival's generic OpenAI-compatible provider.",
                 },
+                {
+                    "name": "deepseek-harness",
+                    "command": "mtplx connect deepseek-harness --open",
+                    "purpose": "Open DeepSeek Harness on MTPLX with its telemetry off, in its own MTPLX home; ~/.dsh stays as it is.",
+                },
             ],
             "server": server_command,
         }
@@ -1435,6 +1440,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             print("   mtplx connect codex --desktop")
             print("   mtplx connect opencode")
             print("   mtplx connect swival")
+            print("   mtplx connect deepseek-harness --open")
         return 0
     return cmd_integrate_public(args)
 
@@ -2369,9 +2375,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     start_flow_p = sub.add_parser(
         "start",
-        help="Interactive setup → chat (model · mode · web/CLI/Pi/OpenCode/Hermes/Claude Code/Codex/Swival/Dashboard)",
-        usage="mtplx start [cli|web|pi|opencode|hermes|claude-code|codex|swival|dashboard] [--fresh] [--max] [--profile NAME] [--model PATH_OR_REPO] [--prompt TEXT]",
-        description="Walk through model / mode / surface in three quick steps, then chat. Returning users get a 'same as last time?' prompt. Use --fresh to redo the onboarding, or pass any of --model / --profile / --max / cli|web|pi|opencode|hermes|claude-code|codex|swival|dashboard to skip it entirely.",
+        help="Interactive setup → chat (model · mode · web/CLI/Pi/OpenCode/Hermes/Claude Code/Codex/DeepSeek Harness/Swival/Dashboard)",
+        usage="mtplx start [cli|web|pi|opencode|hermes|claude-code|codex|deepseek-harness|swival|dashboard] [--cli|--app] [--fresh] [--max] [--profile NAME] [--model PATH_OR_REPO] [--prompt TEXT]",
+        description="Walk through model / mode / surface in three quick steps, then chat. Returning users get a 'same as last time?' prompt. Use --fresh to redo the onboarding, or pass any of --model / --profile / --max / cli|web|pi|opencode|hermes|claude-code|codex|deepseek-harness|swival|dashboard to skip it entirely.",
     )
     start_flow_p.add_argument(
         "target",
@@ -2395,25 +2401,40 @@ def build_parser() -> argparse.ArgumentParser:
             "claude-code",
             "claude",
             "codex",
+            "deepseek-harness",
+            "deepseek",
+            "dsh",
             "dashboard",
             "live-dashboard",
             "live",
         ],
         default=None,
-        help="Web chat, terminal chat, Pi, OpenCode Desktop, Swival, Hermes Agent, Claude Code, Codex, or the live MTPLX Dashboard. Without this argument, MTPLX runs an interactive onboarding (or the 'same as last time?' prompt) on first run.",
+        help="Web chat, terminal chat, Pi, OpenCode Desktop, Swival, Hermes Agent, Claude Code, Codex, DeepSeek Harness, or the live MTPLX Dashboard. Without this argument, MTPLX runs an interactive onboarding (or the 'same as last time?' prompt) on first run.",
     )
     start_flow_p.add_argument(
         "--fresh",
         action="store_true",
         help="Skip the 'same as last time?' prompt and walk through the full onboarding again",
     )
-    start_flow_p.add_argument(
+    client_surface = start_flow_p.add_mutually_exclusive_group()
+    client_surface.add_argument(
         "--cli",
         dest="agent_client_cli",
         action="store_true",
         help=(
-            "Codex: open the Codex CLI in Terminal. By default `mtplx start codex` "
-            "opens the Codex app as MTPLX's own copy when it is installed."
+            "Open the client's CLI in the terminal chosen for it, this once "
+            "(Codex and DeepSeek Harness open their app by default; OpenCode and "
+            "Hermes too). `mtplx config set <client>_opens_in` keeps a choice."
+        ),
+    )
+    client_surface.add_argument(
+        "--app",
+        dest="agent_client_app",
+        action="store_true",
+        help=(
+            "Open the client's app, this once: the OpenCode and Hermes apps, "
+            "MTPLX's own copy of the Codex or Claude app, DeepSeek Harness's "
+            "browser app."
         ),
     )
     start_flow_p.add_argument(
@@ -2965,12 +2986,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     connect_p = sub.add_parser(
         "connect",
-        help="Show client setup for Open WebUI, Claude Code, Codex, OpenCode, or Swival",
+        help=(
+            "Show client setup for Open WebUI, Claude Code, Codex, OpenCode, Swival, "
+            "or DeepSeek Harness"
+        ),
     )
     connect_p.add_argument(
         "integration",
         nargs="?",
-        choices=["openwebui", "claude-code", "codex", "opencode", "swival"],
+        choices=[
+            "openwebui",
+            "claude-code",
+            "codex",
+            "opencode",
+            "swival",
+            "deepseek-harness",
+            "dsh",
+        ],
     )
     connect_p.add_argument("--host", default="127.0.0.1")
     connect_p.add_argument("--port", type=int, default=8000)
@@ -3002,8 +3034,27 @@ def build_parser() -> argparse.ArgumentParser:
             "codex: open the Codex desktop app as MTPLX's own instance "
             "(its own folders under ~/.mtplx/clients; ~/.codex is not touched). "
             "claude-code: experimental, not yet verified: a separate Claude "
-            "desktop window on MTPLX (your Claude app and ~/.claude are not touched)"
+            "desktop window on MTPLX (your Claude app and ~/.claude are not touched). "
+            "deepseek-harness: its browser app"
         ),
+    )
+    connect_p.add_argument(
+        "--cli",
+        action="store_true",
+        help="deepseek-harness: its terminal app, in the terminal chosen for it",
+    )
+    connect_p.add_argument(
+        "--open",
+        action="store_true",
+        help=(
+            "deepseek-harness: open it now (its browser app or terminal app, as "
+            "deepseek_harness_opens_in or --desktop / --cli say)"
+        ),
+    )
+    connect_p.add_argument(
+        "--workspace",
+        default=None,
+        help="deepseek-harness: the folder its session works in (default: this one)",
     )
     connect_p.add_argument("--json", action="store_true")
     connect_p.set_defaults(func=_cmd_connect)

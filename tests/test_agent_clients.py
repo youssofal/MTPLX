@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shlex
 import stat
 import tomllib
 from pathlib import Path
@@ -84,11 +85,31 @@ def test_claude_code_learns_the_served_window_and_a_proportional_answer_budget()
 def test_claude_code_settings_file_is_mtplx_owned_and_carries_the_same_env():
     plan = _plan("claude-code")
     (path, text), = plan["files"].items()
-    assert plan["argv"] == ["claude", "--settings", path]
+    assert plan["argv"] == [
+        "claude",
+        "--settings",
+        path,
+        "--append-system-prompt",
+        ac.CLAUDE_CODE_TERMINAL_NOTE,
+    ]
     assert Path(path) == ac.clients_dir() / "claude-code" / "settings.json"
     assert json.loads(text) == {"env": plan["env"]}
     # Never the user's own Claude Code files.
     assert ".claude" not in Path(path).parts
+
+
+def test_claude_code_is_told_its_terminal_draws_no_latex_and_to_keep_a_no_search_request():
+    """16 Nov: Flash-Next answered a maths question in Claude Code with raw
+    LaTeX, and searched the web on the follow-up to "without searching". The
+    note rides on Claude Code's own flag, the same text on every request."""
+
+    plan = _plan("claude-code")
+    note = plan["argv"][plan["argv"].index("--append-system-prompt") + 1]
+    assert note == ac.CLAUDE_CODE_TERMINAL_NOTE
+    assert "not LaTeX" in note and "$...$" in note
+    assert "not to search" in note
+    assert "\n" not in note  # one line in the Terminal script MTPLX writes
+    assert _plan("codex")["argv"].count("--append-system-prompt") == 0
 
 
 def test_plan_files_are_written_owner_only(tmp_path):
@@ -154,7 +175,10 @@ def test_terminal_script_sets_env_runs_the_users_copy_and_explains_a_missing_cli
     assert f"export ANTHROPIC_MODEL={MODEL}" in script
     assert 'command -v claude' in script and "/opt/x/claude" in script
     assert "exit 127" in script and "code.claude.com" in script
-    assert script.rstrip().endswith(f"--settings {tmp_path / 's.json'}")
+    assert script.rstrip().endswith(
+        f"--settings {tmp_path / 's.json'} --append-system-prompt "
+        + shlex.quote(ac.CLAUDE_CODE_TERMINAL_NOTE)
+    )
 
 
 def test_open_in_terminal_writes_into_mtplx_owned_folders_only(tmp_path, monkeypatch):
@@ -525,6 +549,7 @@ def test_claude_desktop_plan_writes_only_mtplx_owned_files(tmp_path):
         "inferenceGatewayBaseUrl": BASE,
         "inferenceGatewayApiKey": "sk-secret",
         "inferenceModels": [{"name": ac.CLAUDE_DESKTOP_MODEL_ALIAS}],
+        "toolSearchEnabled": True,
     }
     for path in [*plan["files"], *plan["folders"]]:
         assert Path(path).is_relative_to(ac.clients_dir())
@@ -534,6 +559,35 @@ def test_claude_desktop_plan_writes_only_mtplx_owned_files(tmp_path):
     )
     entry = json.loads(open_server["files"][str(library / f"{ac.CLAUDE_DESKTOP_CONFIG_ID}.json")])
     assert entry["inferenceGatewayApiKey"] == ac.LOCAL_API_KEY
+
+
+def test_claude_desktop_asks_the_app_for_tool_search_unless_the_server_cannot_load_tools():
+    """At a gateway the Claude app sends every MCP tool up front unless its own
+    toolSearchEnabled is on: on 17 Nov, with the founder's config, 901 tools
+    and 307,363 prompt tokens on Flash-Next, past the window. The server's
+    anthropic_tool_search decides it, as for Claude Code in a terminal."""
+
+    def entry(**kwargs):
+        plan = ac.build_claude_desktop_plan(
+            app_path="/Applications/Claude.app", base_url=BASE, api_key=None, **kwargs
+        )
+        library = Path(str(ac.claude_desktop_user_data()) + "-3p") / "configLibrary"
+        return json.loads(plan["files"][str(library / f"{ac.CLAUDE_DESKTOP_CONFIG_ID}.json")])
+
+    assert entry()["toolSearchEnabled"] is True
+    assert entry(tool_search=False)["toolSearchEnabled"] is False
+
+
+def test_open_desktop_copy_hands_the_servers_tool_search_to_the_claude_app(monkeypatch):
+    seen = []
+    monkeypatch.setattr(ac, "open_claude_desktop", lambda **kw: seen.append(kw) or {"ok": True})
+    app = {"path": "/Applications/Claude.app", "version": "5.11492.5"}
+    for tool_search in (True, False):
+        ac.open_desktop_copy(
+            "claude-code", app, base_url=BASE, model_id="m", context_window=None,
+            api_key=None, tool_search=tool_search,
+        )
+    assert [kw["tool_search"] for kw in seen] == [True, False]
 
 
 def test_connect_claude_desktop_needs_the_app_and_is_labelled_experimental(monkeypatch, capsys):
@@ -591,7 +645,7 @@ def test_the_server_opens_the_codex_copy_and_closes_it_when_it_exits(monkeypatch
     )
     server._open_agent_client_later(SimpleNamespace(args=args))
     assert opened and opened[0]["context_window"] == 65536 and opened[0]["app"] == app
-    assert registered == [(ac.end_codex_desktop_instance, (4242, app))]
+    assert registered == [(ac.end_desktop_copy, ("codex", 4242, app))]
     assert "closes when this server stops" in capsys.readouterr().out
 
 
@@ -609,6 +663,7 @@ APP_CLIENT_ON_THE_CLI = {
     "hermes": "start hermes",
     "claude-code": "start claude-code",
     "codex": "start codex",
+    "deepseek-harness": "start deepseek-harness",
     "other": "serve",             # any OpenAI/Anthropic client: a bare server
     "benchmark": "bench",          # the app's AIME overlay; `mtplx bench` on the CLI
 }
@@ -620,6 +675,7 @@ CLI_TARGET_IN_THE_APP = {
     "hermes": "hermes",
     "claude-code": "claude-code",
     "codex": "codex",
+    "deepseek-harness": "deepseek-harness",
     # Declared CLI-only: Swival is left out of the app at the founder's
     # request; the app shows its own live dashboard.
     "swival": None,

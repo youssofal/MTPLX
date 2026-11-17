@@ -51,6 +51,18 @@ def model_arrays(runtime: Any) -> list:
     return module_weights(getattr(runtime, "model", None))
 
 
+def named_model_arrays(runtime: Any) -> list[tuple[str, Any]]:
+    """``(parameter path, array)`` for every weight: a census reads which layer
+    and block a launch belongs to from the weights it binds."""
+
+    model = getattr(runtime, "model", None)
+    if model is None:
+        return []
+    from mlx.utils import tree_flatten
+
+    return [(name, value) for name, value in tree_flatten(model.parameters()) if hasattr(value, "nbytes")]
+
+
 def persistent_operands() -> list:
     """The small arrays a trace reads from memory and the process keeps for
     good (``mtplx/float32_operand.py``: the block-score divisor and its like).
@@ -73,6 +85,7 @@ def site_for(
     *,
     weights: Callable[[Any], list],
     pin_operands: bool = False,
+    names: Callable[[Any], list] | None = None,
     **site_options: Any,
 ) -> ReplaySite:
     """The site ``owner`` keeps under ``attribute``, made on first use.
@@ -81,8 +94,10 @@ def site_for(
     module whose function is replayed.  ``weights(owner)`` are pinned (looked
     up through a weak reference, so the site never keeps its owner alive);
     ``pin_operands`` also pins the process's persistent operands before each
-    recording, for a function whose trace reads them.  ``site_options`` go to
-    ``ReplaySite`` (``output_names``, ``fence_strided``, ``dispatch``).
+    recording, for a function whose trace reads them.  ``names(owner)`` gives
+    ``(path, array)`` for the pinned weights, read only by a census
+    (``ReplaySite.name_pins_from``).  ``site_options`` go to ``ReplaySite``
+    (``output_names``, ``fence_strided``, ``dispatch``).
     """
 
     site = getattr(owner, attribute, None)
@@ -90,6 +105,8 @@ def site_for(
         site = ReplaySite(name, **site_options)
         ref = weakref.ref(owner)
         site.pin_from(lambda: weights(ref()))
+        if names is not None:
+            site.name_pins_from(lambda: names(ref()))
         if pin_operands:
             site.pin_before_each_recording(persistent_operands)
         # A module files what is assigned to it as a child; a site is neither
@@ -189,6 +206,7 @@ __all__ = [
     "commit_recurrent",
     "model_arrays",
     "module_weights",
+    "named_model_arrays",
     "persistent_operands",
     "process_report",
     "site_for",

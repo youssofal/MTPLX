@@ -11,7 +11,7 @@ from typing import Any
 
 from . import sites
 from .site import ReplaySite
-from .sites import model_arrays, persistent_operands, process_report
+from .sites import model_arrays, named_model_arrays, persistent_operands, process_report
 
 VERIFY = "qwen4.verify"
 
@@ -28,6 +28,7 @@ def verify_site(runtime: Any) -> ReplaySite:
         VERIFY,
         weights=model_arrays,
         pin_operands=True,
+        names=named_model_arrays,
         output_names=_verify_output_name,
     )
 
@@ -67,4 +68,12 @@ def verify_key(
     )
 
 
-__all__ = ["VERIFY", "model_arrays", "persistent_operands", "process_report", "verify_key", "verify_site"]
+__all__ = [
+    "VERIFY",
+    "model_arrays",
+    "named_model_arrays",
+    "persistent_operands",
+    "process_report",
+    "verify_key",
+    "verify_site",
+]

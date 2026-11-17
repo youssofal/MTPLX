@@ -65,6 +65,18 @@ KINDS: dict[str, str] = {
         "this GPU, so prefill runs the stock recurrence (about twice the time "
         "of that step) for the life of the process."
     ),
+    "moe_prefill_combine_check_failed": (
+        "The one-kernel MoE combine of the Qwen 3.5/3.6 MoE prefill differed "
+        "from the stock block on its first forward (or did not build), so "
+        "prefill writes the three full-width expert tensors again for the life "
+        "of the process."
+    ),
+    "moe_prefill_combine_blocks_owned_elsewhere": (
+        "Some Qwen 3.5/3.6 MoE blocks already belonged to another lane's class "
+        "when the one-kernel prefill combine was installed, so the combine does "
+        "not serve their prefill: they run that class's prefill tail (the stock "
+        "three-tensor tail unless that class has its own)."
+    ),
     "qwen4_wide_prefill_chunk_refused": (
         "A Flash-Next prompt prefilled in 2,048-row chunks because the wider "
         "chunk did not fit under the memory line for that request."
@@ -117,10 +129,6 @@ KINDS: dict[str, str] = {
         "A prefill forward was asked to record a restore boundary inside it "
         "and did not bank one, so a later turn of that session restores from "
         "an earlier boundary and re-prefills more."
-    ),
-    "gdn_blocked_prefill_not_engaged": (
-        "The blocked GDN prefill kernel was requested but a prefill-sized call "
-        "ran the stock path."
     ),
     "vision_request_eager_verify": (
         "An image request ran on the eager verifier. Image requests take the "

@@ -1,10 +1,13 @@
-"""Claude Code and Codex on the local MTPLX server: one launch plan.
+"""Claude Code, Codex and DeepSeek Harness on the local MTPLX server: one
+launch plan.
 
-The app's Start menu, ``mtplx start claude-code|codex`` and
-``mtplx connect claude-code|codex`` all open these two clients from the plan
+The app's Start menu, ``mtplx start claude-code|codex|deepseek-harness`` and
+``mtplx connect claude-code|codex`` all open these clients from the plan
 built here (the app's Swift twin is tested against
 ``apps/MTPLXApp/Tests/Fixtures/agent_client_plans.json``, which
-``scripts/write_agent_client_plans.py`` writes from this module).
+``scripts/write_agent_client_plans.py`` writes from this module). DeepSeek
+Harness's own profile, its telemetry switches and its browser app live in
+``mtplx.deepseek_harness``.
 
 Nothing in the user's own Claude Code or Codex setup is edited. Their usual
 cloud sessions keep working exactly as before; only the session MTPLX opens
@@ -46,9 +49,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from mtplx import toml_lines
+from mtplx import deepseek_harness, toml_lines
 
-AGENT_CLIENTS: tuple[str, ...] = ("claude-code", "codex")
+AGENT_CLIENTS: tuple[str, ...] = ("claude-code", "codex", deepseek_harness.CLIENT_ID)
 LOCAL_API_KEY = "mtplx-local"
 
 # Claude Code ---------------------------------------------------------------
@@ -71,6 +74,18 @@ CLAUDE_CODE_MAX_OUTPUT_TOKENS_CAP = 128_000
 # The server keeps deferred tools out of the prompt and writes a tool's
 # definition where Claude Code loads it.
 CLAUDE_CODE_TOOL_SEARCH = "true"
+# Appended to Claude Code's system prompt (`--append-system-prompt`). Its own
+# prompt says only that replies are "Github-flavored markdown in a terminal";
+# a local model writes math in LaTeX, which the terminal prints raw (16 Nov,
+# the Jacobian conjecture answer). And a user's "without searching" held for
+# one answer only: the follow-up ran two web searches. Two sentences, the same
+# on every request, so the cached prefix holds.
+CLAUDE_CODE_TERMINAL_NOTE = (
+    "Your replies are shown in a terminal that draws Markdown but not LaTeX: write math "
+    "as plain text with Unicode symbols (x², √2, ∑, ≤, →, ∂f/∂x), never with $...$, "
+    "\\(...\\) or other LaTeX commands. When the user asks you not to search or not to "
+    "use a tool, keep to that for the rest of the topic unless they say otherwise."
+)
 # Variables in the user's shell that would take this session somewhere else
 # or send their real credential to the local server.
 CLAUDE_CODE_UNSET_ENV: tuple[str, ...] = (
@@ -94,8 +109,18 @@ CODEX_WEB_SEARCH = "disabled"
 INSTALL_HINTS: dict[str, str] = {
     "claude-code": "Install Claude Code from https://code.claude.com/docs/en/setup",
     "codex": "Install the Codex CLI from https://developers.openai.com/codex/cli",
+    deepseek_harness.CLIENT_ID: deepseek_harness.INSTALL_HINT,
 }
-DISPLAY_NAMES: dict[str, str] = {"claude-code": "Claude Code", "codex": "Codex"}
+DISPLAY_NAMES: dict[str, str] = {
+    "claude-code": "Claude Code",
+    "codex": "Codex",
+    deepseek_harness.CLIENT_ID: deepseek_harness.DISPLAY_NAME,
+}
+EXECUTABLES: dict[str, str] = {
+    "claude-code": "claude",
+    "codex": "codex",
+    deepseek_harness.CLIENT_ID: deepseek_harness.EXECUTABLE,
+}
 
 
 def normalize_client(name: str) -> str:
@@ -104,7 +129,11 @@ def normalize_client(name: str) -> str:
         return "claude-code"
     if value in {"codex", "codex-cli"}:
         return "codex"
-    raise ValueError(f"unknown agent client {name!r}; choose claude-code or codex")
+    if value in {"deepseek-harness", "deepseekharness", "deepseek", "dsh"}:
+        return deepseek_harness.CLIENT_ID
+    raise ValueError(
+        f"unknown agent client {name!r}; choose claude-code, codex or deepseek-harness"
+    )
 
 
 def claude_code_output_tokens(context_window: int | None) -> int | None:
@@ -177,15 +206,27 @@ def build_plan(
     settings_path: str | None = None,
     executable: str | None = None,
     tool_search: bool = True,
+    vision: bool = False,
 ) -> dict[str, Any]:
     """The launch plan: argv, env to set, env to remove, files to write.
 
     ``api_key`` is the key the server requires (None for an open localhost
     server). It travels in the environment or in an MTPLX-owned 0600 file,
-    never on the command line.
+    never on the command line. ``vision``: the served model reads images
+    (DeepSeek Harness offers image input only then; the other two clients
+    learn it from the server).
     """
 
     client = normalize_client(client)
+    if client == deepseek_harness.CLIENT_ID:
+        return deepseek_harness.build_terminal_plan(
+            base_url=base_url,
+            model_id=model_id,
+            context_window=context_window,
+            api_key=api_key,
+            vision=vision,
+            executable=executable,
+        )
     if client == "claude-code":
         env = claude_code_env(
             base_url=base_url,
@@ -197,7 +238,13 @@ def build_plan(
         settings = str(settings_path or default_claude_code_settings_path())
         return {
             "client": client,
-            "argv": [executable or CLAUDE_CODE_EXECUTABLE, "--settings", settings],
+            "argv": [
+                executable or CLAUDE_CODE_EXECUTABLE,
+                "--settings",
+                settings,
+                "--append-system-prompt",
+                CLAUDE_CODE_TERMINAL_NOTE,
+            ],
             "env": env,
             "unset_env": list(CLAUDE_CODE_UNSET_ENV),
             "files": {settings: json.dumps({"env": env}, indent=2, sort_keys=True) + "\n"},
@@ -237,7 +284,7 @@ def resolve_executable(client: str) -> str | None:
     """The copy the user's own terminal would run, else a known install path."""
 
     client = normalize_client(client)
-    name = CLAUDE_CODE_EXECUTABLE if client == "claude-code" else CODEX_EXECUTABLE
+    name = EXECUTABLES[client]
     found = shutil.which(name)
     if found:
         return found
@@ -332,6 +379,10 @@ def open_in_terminal(
         return {"ok": False, "error": "opening a terminal client needs macOS"}
     executable = resolve_executable(plan["client"]) or plan["argv"][0]
     opening = client_opening.terminal_for(plan["client"], client_opening.saved_choice(plan["client"]))
+    for folder in plan.get("folders") or ():
+        Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+    if plan["client"] == deepseek_harness.CLIENT_ID:
+        deepseek_harness.prepare_home(plan["env"]["DSH_HOME"])
     write_plan_files(plan)
     directory = handoff_dir_override or handoff_dir()
     directory.mkdir(parents=True, exist_ok=True)
@@ -793,6 +844,18 @@ def client_copies() -> list[dict[str, Any]]:
             "running_pids": codex_desktop_instances(app) if app else [],
         }
     )
+    harness = deepseek_harness.root_dir()
+    if harness.is_dir():
+        rows.append(
+            {
+                "name": "deepseek-harness",
+                "description": "DeepSeek Harness's MTPLX home: its sessions, settings and the profile MTPLX writes",
+                "path": str(harness),
+                "exists": True,
+                "bytes": folder_size_bytes(harness),
+                "running_pids": [],
+            }
+        )
     claude = clients_dir() / "claude-desktop"
     if claude.is_dir():
         rows.append(
@@ -822,6 +885,17 @@ def client_copies() -> list[dict[str, Any]]:
 # Anthropic model ids in inferenceModels, so MTPLX's model is listed under an
 # Anthropic name (MTPLX answers any chat model id with the served model), and
 # whether a signed build honours --user-data-dir needs the founder's click.
+#
+# Proven on 17 Nov with Claude 5.11492.5 against a recording stand-in (no
+# model yet): the signed build honours --user-data-dir (it keeps its data in
+# <userData>-3p), opens on "Claude is set up to run through a custom inference
+# gateway", and its Code mode runs the bundled Claude Code 2.1.325 against the
+# gateway; that Claude Code takes CLAUDE_CONFIG_DIR and other variables from
+# the app's own launch environment. Without toolSearchEnabled it sends every
+# MCP tool up front: see build_claude_desktop_plan. What the app shares with
+# the user's own copy by bundle id is macOS's, not MTPLX's: StoreKit stamps
+# the app's preferences file at every launch, and the folder panel records
+# its last folder there.
 
 CLAUDE_DESKTOP_BUNDLE_ID = "com.anthropic.claudefordesktop"
 CLAUDE_DESKTOP_MODEL_ALIAS = "claude-sonnet-4-5"
@@ -854,8 +928,17 @@ def build_claude_desktop_plan(
     base_url: str,
     api_key: str | None,
     user_data: str | Path | None = None,
+    tool_search: bool = True,
 ) -> dict[str, Any]:
-    """Claude desktop on MTPLX in its own instance. Not live-tested."""
+    """Claude desktop on MTPLX in its own instance. Not yet run on a model.
+
+    ``tool_search`` (the server's health ``anthropic_tool_search``, as for the
+    terminal plan) turns on the app's own ``toolSearchEnabled``: without it
+    the app sends every MCP tool up front at a gateway. With the founder's
+    config (14 MCP servers, 3 plugins) the first request then carried 901
+    tools, 307,363 prompt tokens on Flash-Next, past the 262,144 window, so no
+    session could start; with it, 34 tools and 41,582 tokens (17 Nov,
+    Claude 5.11492.5, bundled Claude Code 2.1.325)."""
 
     data_dir = str(user_data or claude_desktop_user_data())
     library = Path(data_dir + "-3p") / "configLibrary"
@@ -865,6 +948,7 @@ def build_claude_desktop_plan(
         "inferenceGatewayBaseUrl": base_url.rstrip("/"),
         "inferenceGatewayApiKey": api_key or LOCAL_API_KEY,
         "inferenceModels": [{"name": CLAUDE_DESKTOP_MODEL_ALIAS}],
+        "toolSearchEnabled": bool(tool_search),
     }
     return {
         "client": "claude-code",
@@ -888,18 +972,24 @@ def build_claude_desktop_plan(
 
 
 def open_claude_desktop(
-    *, base_url: str, api_key: str | None, app: dict[str, Any] | None = None
+    *,
+    base_url: str,
+    api_key: str | None,
+    app: dict[str, Any] | None = None,
+    tool_search: bool = True,
 ) -> dict[str, Any]:
     """Open the Claude app as MTPLX's own instance. Never the user's own
-    Claude app, its data folder or ~/.claude. Experimental, not live-tested;
-    ``pid`` is always None (the copy is not tracked yet)."""
+    Claude app, its data folder or ~/.claude. Experimental, not yet run on a
+    model; ``pid`` is always None (the copy is not tracked yet)."""
 
     if sys.platform != "darwin":
         return {"ok": False, "error": "the Claude desktop app needs macOS"}
     app = app or find_claude_desktop_app()
     if not app:
         return {"ok": False, "error": "the Claude desktop app is not installed"}
-    plan = build_claude_desktop_plan(app_path=app["path"], base_url=base_url, api_key=api_key)
+    plan = build_claude_desktop_plan(
+        app_path=app["path"], base_url=base_url, api_key=api_key, tool_search=tool_search
+    )
     for folder in plan["folders"]:
         Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
     write_plan_files(plan)
@@ -915,23 +1005,32 @@ def open_claude_desktop(
     return {"ok": True, "plan": plan, "app": app, "pid": None, "closed_previous": []}
 
 
-def desktop_app_for(client: str, *, cli: bool = False, choice: str | None = None) -> dict[str, Any] | None:
-    """The desktop app ``mtplx start <client>`` opens as MTPLX's own copy, or
-    None for the client's CLI in a terminal: ``--cli``, a terminal chosen in
-    ``<client>_opens_in``, or no app MTPLX can open. ``choice`` is the saved
-    setting (``client_opening.saved_choice``); Codex's default is its copy,
-    Claude Code's the terminal (its copy is experimental)."""
+def desktop_app_for(
+    client: str, *, cli: bool = False, choice: str | None = None, app: bool = False
+) -> dict[str, Any] | None:
+    """The app ``mtplx start <client>`` opens, or None for the client's CLI
+    in a terminal: ``--cli``, a terminal chosen in ``<client>_opens_in``, or
+    no app MTPLX can open. ``app`` (``--app``) asks for the app whatever the
+    setting says. ``choice`` is the saved setting
+    (``client_opening.saved_choice``). Codex's default is MTPLX's own copy of
+    its app, DeepSeek Harness's its browser app, Claude Code's the terminal
+    (its app copy is experimental)."""
 
     from mtplx import client_opening
 
     if cli or client not in AGENT_CLIENTS:
         return None
     # Only the surface matters here, so no terminal scan.
-    if client_opening.resolve(client, choice, []).surface != client_opening.MTPLX_APP:
+    surface = client_opening.resolve(client, choice, []).surface
+    wanted = client_opening.CLIENTS_BY_ID[client].app_surfaces
+    if not app and surface not in wanted:
         return None
+    if client == deepseek_harness.CLIENT_ID:
+        executable = deepseek_harness.resolve_executable()
+        return {"kind": "web", "path": executable} if executable else None
     if client == "codex":
-        app = find_codex_desktop_app()
-        return app if app and app.get("supported") else None
+        found = find_codex_desktop_app()
+        return found if found and found.get("supported") else None
     return find_claude_desktop_app()
 
 
@@ -943,11 +1042,27 @@ def open_desktop_copy(
     model_id: str,
     context_window: int | None,
     api_key: str | None,
+    vision: bool = False,
+    workspace: str | None = None,
+    tool_search: bool = True,
 ) -> dict[str, Any]:
-    """Open the copy ``desktop_app_for(client)`` found, on this server."""
+    """Open the app ``desktop_app_for(client)`` found, on this server.
+    ``tool_search``: the server's health ``anthropic_tool_search`` (Claude's
+    app only)."""
 
+    if client == deepseek_harness.CLIENT_ID:
+        return open_deepseek_harness_web(
+            base_url=base_url,
+            model_id=model_id,
+            context_window=context_window,
+            api_key=api_key,
+            vision=vision,
+            workspace=workspace or os.getcwd(),
+        )
     if client == "claude-code":
-        return open_claude_desktop(base_url=base_url, api_key=api_key, app=app)
+        return open_claude_desktop(
+            base_url=base_url, api_key=api_key, app=app, tool_search=tool_search
+        )
     return open_codex_desktop(
         base_url=base_url,
         model_id=model_id,
@@ -957,7 +1072,47 @@ def open_desktop_copy(
     )
 
 
+def end_desktop_copy(client: str, pid: int, app: dict[str, Any]) -> bool:
+    """Close the app copy MTPLX opened for ``client`` (when its server stops)."""
+
+    if client == deepseek_harness.CLIENT_ID:
+        return deepseek_harness.end_web(int(pid))
+    if client == "codex":
+        return end_codex_desktop_instance(int(pid), app)
+    return False
+
+
+def open_deepseek_harness_web(
+    *,
+    base_url: str,
+    model_id: str,
+    context_window: int | None,
+    api_key: str | None,
+    vision: bool,
+    workspace: str,
+) -> dict[str, Any]:
+    """DeepSeek Harness's browser app on this server: its composed tree is
+    checked first (nothing that reports to the vendor may be on), then
+    ``dsh web`` starts in the background and opens the browser itself."""
+
+    plan = deepseek_harness.build_web_plan(
+        base_url=base_url,
+        model_id=model_id,
+        port=deepseek_harness.free_local_port(),
+        context_window=context_window,
+        api_key=api_key,
+        vision=vision,
+    )
+    checked = deepseek_harness.check_composition(plan, profile=deepseek_harness.WEB_PROFILE)
+    if not checked.get("ok"):
+        return {"ok": False, "error": checked.get("error"), "audit": checked, "plan": plan}
+    started = deepseek_harness.start_web(plan, workspace=workspace)
+    return {**started, "plan": plan, "audit": checked}
+
+
 def desktop_copy_root(client: str) -> Path:
+    if client == deepseek_harness.CLIENT_ID:
+        return deepseek_harness.root_dir()
     return clients_dir() / "claude-desktop" if client == "claude-code" else codex_desktop_root()
 
 
@@ -998,7 +1153,10 @@ FIXTURE_CODEX_DESKTOP_CONFIGS: tuple[str | None, ...] = (
 def app_parity_fixture() -> dict[str, Any]:
     rows = []
     for case in FIXTURE_CASES:
-        for client in AGENT_CLIENTS:
+        # The clients the app builds plans for itself; it opens DeepSeek
+        # Harness through `mtplx connect deepseek-harness`, so its profile and
+        # audit have one owner.
+        for client in ("claude-code", "codex"):
             plan = build_plan(client, settings_path=FIXTURE_SETTINGS_PATH, **case)
             rows.append({"inputs": {"client": client, **case}, "plan": plan})
     desktop_rows = []
