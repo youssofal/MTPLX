@@ -12016,6 +12016,20 @@ def generate_mtpk(
                 else {}
             ),
         }
+    if compiled_verify_bank is not None and not qwen4_fixed_m4_compiled_verify:
+        # A request whose rounds read the support of all their verify rows
+        # after the forward (the batched read, on the model's raw logits): the
+        # generic bank's compiled steps make that read themselves, inside the
+        # verify program, as the fixed-M4 lane's install below does for its
+        # step. None keeps every step as it was.
+        compiled_verify_bank.set_step_read(
+            sampler
+            if sampler.temperature > 0
+            and constraint is None
+            and _batch_target_arrays_enabled()
+            and not _lazy_target_distributions_enabled()
+            else None
+        )
     if (
         qwen4_fixed_m4_compiled_verify
         and compiled_verify_bank is not None

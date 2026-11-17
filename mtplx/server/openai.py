@@ -992,6 +992,18 @@ def _server_runtime_env_overrides(
         # unset" only: an operator export, =0 included, wins.
         if os.environ.get("MTPLX_COMPILED_VERIFY") is None:
             overrides.setdefault("MTPLX_COMPILED_VERIFY", "1")
+        # The round reads all its verify rows' distributions at once (the
+        # batched read) instead of one row at a time, each a trip to the GPU
+        # after the forward (0.71 ms a round, bars-1117-0448 depth 1). Batched,
+        # the compiled bank's steps make the read themselves inside the verify
+        # program (graphbank.set_step_read), so it comes back with the forward.
+        # The same pair Flash-Next's lane pins. "When unset" only, as above.
+        for key, value in (
+            ("MTPLX_BATCH_TARGET_ARRAYS", "1"),
+            ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0"),
+        ):
+            if os.environ.get(key) is None:
+                overrides.setdefault(key, value)
     if generation_mode == "mtp" and _served_model_type_is_qwen4_exp(args):
         # Flash-Next rejection rollback REQUIRES the recurrent-state
         # snapshot: it is both the safety fallback and the pre-state source
