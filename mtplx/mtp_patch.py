@@ -949,8 +949,15 @@ def inject_mtp_support(
                 3,
             )
 
-            queries = attn.rope(queries, offset=int(position_offset))
-            keys = attn.rope(keys, offset=int(position_offset))
+            # An array offset is a compiled route's rotary origin (the draft
+            # program's history offset plus an image request's delta): it
+            # stays an array, so the trace reads it at call time.
+            if isinstance(position_offset, mx.array):
+                rope_at = position_offset
+            else:
+                rope_at = int(position_offset)
+            queries = attn.rope(queries, offset=rope_at)
+            keys = attn.rope(keys, offset=rope_at)
             paged_mtp_enabled = (
                 os.environ.get("MTPLX_VLLM_METAL_PAGED_MTP_ATTN", "")
                 .strip()
@@ -1030,6 +1037,20 @@ def inject_mtp_support(
                         "layers; rebuild it with make_mtp_cache()"
                     )
                 layer_caches = mtp_cache
+                if int(x.shape[1]) == 1:
+                    # Inside the draft program's scope (an admitted request's
+                    # eager steps, the program's check reference, a program
+                    # arm's one-row replay), a one-row draft step attends over
+                    # its history's whole buffer under a mask, as the program
+                    # (and the compiled verify bank) does, so the two give the
+                    # same bits (draft side only: the target's distribution
+                    # never depends on the draft's arithmetic). Every other
+                    # call, a history update included, keeps the stock step
+                    # (a history update's written rows are projections taken
+                    # before the attention, so they could not change anyway).
+                    from .draft_program import capacity_views
+
+                    layer_caches = capacity_views(layer_caches)
             else:
                 layer_caches = [None] * num_draft_layers
             # All draft-layer caches advance in lockstep, so the mask derived

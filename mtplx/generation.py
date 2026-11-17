@@ -75,6 +75,7 @@ from .qwen4_draft_k20_prescatter import (
     release_draft_route as _qwen4_draft_k20_prescatter_release,
 )
 from . import draft_shortlist as _draft_shortlist
+from . import draft_program as _draft_program
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
 from .qwen4_block_verify import (
     build_verifier as _qwen4_build_block_verifier,
@@ -6817,6 +6818,21 @@ def _dense_vision_compiled_verify_admission(
     return verdict
 
 
+def _compiled_verify_width_for_depth(depth: int) -> int | None:
+    """The compiled bank's widest verify for a request drafting up to ``depth``.
+
+    None keeps the bank's own width (``MTPLX_COMPILED_VERIFY_MAX_LEN``, 6 by
+    default), which serves every depth up to 5. A request drafting deeper
+    (the 35B-A3B lane takes up to 6, ``profiles.QWEN36_35B_LANE_MAX_DEPTH``)
+    verifies one row per draft plus the bonus row, so its bank is that wide
+    and its deepest rounds are not sent to the eager verify by their width.
+    """
+
+    raw = os.environ.get("MTPLX_COMPILED_VERIFY_MAX_LEN", "").strip()
+    width = int(raw) if raw else 6
+    return None if int(depth) + 1 <= width else int(depth) + 1
+
+
 def _dense_draft_rope_delta(state: Any | None) -> int | None:
     """The delta a compiled draft core's promoted history cache owns.
 
@@ -8904,6 +8920,24 @@ def _draft_confidence_metrics(logits: mx.array, *, topk: int = 8) -> dict[str, f
     top_values = mx.topk(logits.astype(mx.float32), k)
     _eval(top_values)
     return _confidence_metrics_from_top_values(top_values)
+
+
+def _draft_confidence_top_values(logits: mx.array, *, topk: int = 8) -> mx.array:
+    """The device half of ``_draft_confidence_metrics``, handed to the GPU now
+    and read after the draft's own read of the same logits.
+
+    A draft step read its logits twice, each a trip to the GPU: the depth
+    choice's top values, then the sampler's support. Scheduled here with the
+    draft forward, the top values are done by the time the sampler's read
+    returns (one queue, in order), so ``_confidence_metrics_from_top_values``
+    on them waits for nothing. The same statements on the same logits: the
+    same metrics, and the sampler's draws are untouched (class A).
+    """
+
+    k = max(2, min(int(topk), int(logits.shape[-1])))
+    top_values = mx.topk(logits.astype(mx.float32), k)
+    mx.async_eval(top_values)
+    return top_values
 
 
 def _top2_margin(logits: mx.array) -> float:
@@ -11988,7 +12022,11 @@ def generate_mtpk(
     compiled_verify_bank = (
         CompiledVerifyBank(
             rt,
-            max_verify_len=4 if qwen4_fixed_m4_compiled_verify else None,
+            max_verify_len=(
+                4
+                if qwen4_fixed_m4_compiled_verify
+                else _compiled_verify_width_for_depth(speculative_depth)
+            ),
             request_max_tokens=max_tokens,
             capacity_plan=fixed_m4_capacity_plan if qwen4_fixed_m4_compiled_verify else None,
             capture_backend=verify_core_backend,
@@ -13662,6 +13700,64 @@ def generate_mtpk(
     # propose from the request's shortlist of the vocabulary once it holds
     # enough ids (mtplx/draft_shortlist.py). None unless the switch is set.
     _draft_shortlist_state = _draft_shortlist.open_for(rt, _sampled_chain_plan, prompt_ids)
+    # The draft step as one compiled program with its own read
+    # (mtplx/draft_program.py): the stock serial draft of a sampled request,
+    # nothing that reads or changes the draft another way. None leaves every
+    # draft step on the eager path; the reason is in the request record.
+    _draft_program_admission: dict[str, object] = {}
+    _draft_program_before = _draft_program.report()
+    _draft_site_base = (
+        _draft_program.draft_site(rt).snapshot()
+        if _draft_program.enabled() and _draft_program.native_enabled()
+        else None
+    )
+    _draft_program_blockers = [
+        _dp_name
+        for _dp_name, _dp_blocked in (
+            ("greedy", sampler.temperature <= 0 or draft_sampler.temperature <= 0),
+            ("draft_core", draft_core != "stock"),
+            ("target_prefix", a3b_target_prefix_route is not None or target_prefix_verify),
+            # An image request is served when the dense position route took
+            # it (its draft rotates at the history offset plus the request's
+            # delta, an input of the program); any other image request keeps
+            # the eager step.
+            (
+                "image_request_not_dense",
+                vision_splice is not None
+                and not (_dense_mrope_request is not None and _dense_admitted),
+            ),
+            ("draft_margin_threshold", draft_margin_threshold is not None),
+            ("draft_confidence", _draft_conf_needed or _draft_conf_width_threshold is not None),
+            ("adaptive_width_policy", adaptive_width_policy is not None),
+            ("adaptive_dtemp", _dtemp_controller is not None),
+            ("mtp_corrector", mtp_corrector is not None),
+            ("topk_reranker", mtp_topk_reranker is not None),
+            ("adapter_ensemble", bool(adapter_ensemble_q)),
+            ("mtp_adapters", getattr(rt, "mtp_adapter_path", None) is not None),
+            ("online_hidden", bool(online_hidden_enabled)),
+            ("correction_cache", bool(online_correction_cache or prompt_correction_cache)),
+            ("frspec_legacy", _frspec_legacy_ids is not None),
+            ("relaxed_draft_ties", bool(getattr(rt, "qwen4_relaxed_draft_ties", False))),
+            ("k20_prescatter", _draft_k20_prescatter_plan is not None),
+            ("sampled_chain", _sampled_chain_plan is not None),
+            ("mtp_cache_policy", mtp_cache_policy != "persistent"),
+            ("mtp_history_policy", not _mtp_history_uses_committed_cache(mtp_history_policy)),
+            ("mtp_position_mode", mtp_position_mode != "cache"),
+            ("draft_replay", draft_replay.recording() and not draft_replay.one_row()),
+        )
+        if _dp_blocked
+    ]
+    if _draft_program_blockers:
+        _draft_program_admission["reason"] = "declined:" + ",".join(_draft_program_blockers)
+        draft_program = None
+    else:
+        draft_program = _draft_program.for_request(
+            rt,
+            sampler=sampler,
+            draft_sampler=draft_sampler,
+            hidden_variant=mtp_hidden_variant,
+            why_not=_draft_program_admission,
+        )
     while len(tokens) < max_tokens:
         if first_round_snapshot is None and step >= 1:
             # Top of iteration 2: the cumulative timers now hold exactly
@@ -15342,6 +15438,8 @@ def generate_mtpk(
             ensemble_adapter_logits = None
             ensemble_base_hidden = None
             ensemble_adapter_hidden = None
+            # The draft program's step (mtplx/draft_program.py), when it served.
+            program_step = None
             ensemble_eligible = (
                 adapter_ensemble_q
                 and rt.mtp_adapter_path is not None
@@ -15381,17 +15479,47 @@ def generate_mtpk(
             else:
                 if adapter_ensemble_q and cache_depth >= adapter_ensemble_min_depth:
                     adapter_ensemble_fallbacks += 1
-                draft_result = rt.draft_mtp(
-                    draft_hidden,
-                    mx.array([[next_token]]),
-                    mtp_cache=step_mtp_cache,
-                    return_hidden=True,
-                    mtp_hidden_variant=mtp_hidden_variant,
-                    mtp_depth=cache_depth,
-                    position_offset=draft_position_offset,
+                program_step = (
+                    draft_program.step(
+                        draft_hidden,
+                        int(next_token),
+                        step_mtp_cache,
+                        depth=cache_depth,
+                        committed=len(tokens),
+                        rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
+                    )
+                    if draft_program is not None
+                    and step_mtp_cache is mtp_cache
+                    and draft_position_offset is None
+                    else None
                 )
-                draft_logits, draft_hidden_next = draft_result
+                if draft_program is not None and (
+                    step_mtp_cache is not mtp_cache or draft_position_offset is not None
+                ):
+                    # Never on the admitted lane (persistent history, cache
+                    # positions); counted should that change.
+                    _draft_program.count_eager("explicit_position")
+                if program_step is not None:
+                    draft_logits, draft_hidden_next = program_step.logits, program_step.hidden
+                else:
+                    # A request the program admitted takes its eager steps the
+                    # program's way (the capacity view, class B on the draft
+                    # side); every other request keeps the stock step.
+                    with _draft_program.capacity_view_scope(draft_program is not None):
+                        draft_result = rt.draft_mtp(
+                            draft_hidden,
+                            mx.array([[next_token]]),
+                            mtp_cache=step_mtp_cache,
+                            return_hidden=True,
+                            mtp_hidden_variant=mtp_hidden_variant,
+                            mtp_depth=cache_depth,
+                            position_offset=draft_position_offset,
+                        )
+                    draft_logits, draft_hidden_next = draft_result
             prepared_greedy_draft: tuple[int, SparseDistribution | None] | None = None
+            # The depth choice's top values when they ride the draft's own
+            # read (``_draft_confidence_top_values``); read after it.
+            pending_policy_top_values: mx.array | None = None
             if combine_greedy_draft_read:
                 draft_token, draft_q, draft_metrics = _greedy_draft_token_and_metrics(
                     draft_logits,
@@ -15401,12 +15529,19 @@ def generate_mtpk(
                 )
                 greedy_confidence_sync_calls += 1
                 prepared_greedy_draft = (draft_token, draft_q)
+            elif draft_margin_threshold is not None:
+                # The margin gate reads the metrics before the step's draw.
+                draft_metrics = _draft_confidence_metrics(draft_logits[:, -1, :][0])
             else:
-                draft_metrics = (
-                    _draft_confidence_metrics(draft_logits[:, -1, :][0])
-                    if draft_margin_threshold is not None or wants_policy_metrics
-                    else {}
-                )
+                draft_metrics = {}
+                if wants_policy_metrics:
+                    if program_step is not None and program_step.metrics is not None:
+                        # The program read them with its step.
+                        draft_metrics = dict(program_step.metrics)
+                    else:
+                        pending_policy_top_values = _draft_confidence_top_values(
+                            draft_logits[:, -1, :][0]
+                        )
             margin = draft_metrics.get("top2_margin")
             if (
                 draft_margin_threshold is not None
@@ -15530,6 +15665,11 @@ def generate_mtpk(
                     if prepared_greedy_draft is not None:
                         draft_token, draft_q = prepared_greedy_draft
                         greedy_confidence_token_reuses += 1
+                    elif program_step is not None and program_step.distribution is not None:
+                        # The program's own support read of these logits: the
+                        # distribution the separate read gives, the same draw.
+                        draft_q = program_step.distribution
+                        draft_token = sample_from_distribution(draft_q, rng)
                     elif _draft_k20_prescatter_plan is not None:
                         # MTPLX_QWEN4_DRAFT_K20_PRESCATTER: the same read the
                         # fixed-width reader does, on the FR-Spec head's
@@ -15549,6 +15689,8 @@ def generate_mtpk(
                             need_distribution=need_draft_distribution,
                             decision_margins=adaptive_width_decision_margins,
                         )
+            if pending_policy_top_values is not None:
+                draft_metrics = _confidence_metrics_from_top_values(pending_policy_top_values)
             elapsed_draft = time.perf_counter() - started
             draft_time += elapsed_draft
             if trace.enabled:
@@ -17483,6 +17625,33 @@ def generate_mtpk(
         # What this request's accept reads and draft reads launched (exact on
         # the serial scheduler; the totals are the process's).
         compiled_verify_report["round_reads"] = _round_reads_since(_round_reads_before)
+        # Draft steps the compiled draft program served this request, its
+        # checks, and the eager steps by reason (mtplx/draft_program.py).
+        _draft_program_now = _draft_program.report()
+        compiled_verify_report["draft_program"] = {
+            "admission": _draft_program_admission.get("reason"),
+            "steps": _draft_program_now["steps"] - _draft_program_before["steps"],
+            "checks": _draft_program_now["checks"] - _draft_program_before["checks"],
+            # Checks whose outputs were the eager step's bit for bit, and the
+            # largest relative distance any check of this process has seen
+            # (class B: logits and next hidden within the check's tolerance).
+            "checks_bit_identical": _draft_program_now["checks_bit_identical"]
+            - _draft_program_before["checks_bit_identical"],
+            "check_max_relative_process": _draft_program_now["check_max_relative"],
+            # The most a check saw the kept share able to move, in the
+            # sampler's terms (total variation between the two drafts).
+            "check_max_total_variation_process": _draft_program_now["check_max_total_variation"],
+            "eager_steps": {
+                reason: count - int(_draft_program_before["declined"].get(reason, 0))
+                for reason, count in _draft_program_now["declined"].items()
+                if count - int(_draft_program_before["declined"].get(reason, 0))
+            },
+        }
+        if _draft_site_base is not None:
+            # The draft step's replay site: steps replayed, recorded, checked.
+            compiled_verify_report["draft_program"]["native_engine"] = _draft_program.draft_site(
+                rt
+            ).report(since=_draft_site_base)
         if _draft_shortlist_state is not None:
             compiled_verify_report["draft_shortlist"] = _draft_shortlist_state.report()
         if _env_truthy("MTPLX_COMPILED_VERIFY_STATS"):

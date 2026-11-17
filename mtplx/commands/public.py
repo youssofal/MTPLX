@@ -132,6 +132,8 @@ from mtplx.profiles import (
     QWEN38_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
     QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID,
     QWEN38_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
+    QWEN36_35B_LANE_MAX_DEPTH,
+    QWEN36_35B_LANE_POLICY_DEPTH,
     QWEN36_35B_OPTIMIZED_BALANCE_FP16_HF_MODEL_ID,
     QWEN36_35B_OPTIMIZED_BALANCE_FP16_PUBLIC_MODEL_ID,
     QWEN36_35B_OPTIMIZED_BALANCE_HF_MODEL_ID,
@@ -663,12 +665,28 @@ def _looks_like_gemma4_model_ref(value: Any) -> bool:
     return (path / "mtplx_pair.json").exists()
 
 
+#: The models the 35B-A3B lane serves (``_apply_qwen36_35b_optimized_speed_defaults``).
+QWEN36_35B_LANE_MODEL_IDS = frozenset(
+    {
+        QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
+        QWEN36_35B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
+        QWEN36_35B_OPTIMIZED_BALANCE_PUBLIC_MODEL_ID,
+        QWEN36_35B_OPTIMIZED_BALANCE_FP16_PUBLIC_MODEL_ID,
+    }
+)
+
+
 def _public_depth_ceiling(args: Any) -> int:
     # Measurement-only override (acceptance at draft positions above the
     # family ceiling is read from an eager run; no product lane sets this).
     raw_ceiling = os.environ.get("MTPLX_EXPERIMENT_DEPTH_CEILING", "").strip()
     if raw_ceiling.isdigit() and 1 <= int(raw_ceiling) <= 8:
         return int(raw_ceiling)
+    # The 35B-A3B lane's own ceiling (its head used recursively), from the
+    # same public id the lane's defaults key on, so `--depth` is checked here
+    # against what the lane will hand the server (``--lane-depth-ceiling``).
+    if _public_model_id_for_args(args, getattr(args, "model", None)) in QWEN36_35B_LANE_MODEL_IDS:
+        return QWEN36_35B_LANE_MAX_DEPTH
     refs = (getattr(args, "model", None), getattr(args, "model_id", None))
     if any(_looks_like_gemma4_model_ref(ref) for ref in refs):
         return MAX_GEMMA4_SPECULATIVE_DEPTH
@@ -1310,14 +1328,14 @@ def _apply_qwen36_35b_optimized_speed_defaults(args: Any, model_id: str) -> None
     # V3 night 2): the lane the Speed pack measured on that bank (window
     # moe-1), in place of the fixed depth 2 it ran on the eager verify. Its
     # draft sampler and template are these values by its own contract already.
-    if model_id not in {
-        QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
-        QWEN36_35B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
-        QWEN36_35B_OPTIMIZED_BALANCE_PUBLIC_MODEL_ID,
-        QWEN36_35B_OPTIMIZED_BALANCE_FP16_PUBLIC_MODEL_ID,
-    }:
+    if model_id not in QWEN36_35B_LANE_MODEL_IDS:
         return
     cli_flags = getattr(args, "_cli_flags", set()) or set()
+    # The lane drafts with its head used recursively, so it may go deeper
+    # than the family's contract of 3: requests, the live settings and
+    # `--depth` take up to this (``--lane-depth-ceiling``); the default
+    # below stays the measured one.
+    args._lane_depth_ceiling = QWEN36_35B_LANE_MAX_DEPTH
     injected = set(getattr(args, "_injected_default_flags", set()) or set())
     # Capture-commit verification, which the server runs on the compiled bank
     # for this family (_server_runtime_env_overrides), drafting up to three
@@ -1328,13 +1346,17 @@ def _apply_qwen36_35b_optimized_speed_defaults(args: Any, model_id: str) -> None
     # text (each verify row reads eight more experts in every layer), so the
     # per-round policy drafts one token most rounds and more only where the
     # drafts it sees pay. Receipt: V3 night 1 window moe-1 (round split by
-    # depth on both lanes). The batch service (`--scheduler-mode mtp_batch`)
+    # depth on both lanes). That was the draft head as shipped; with its norm
+    # repaired (V3 night 2) its drafts keep far more and depth 3 is the faster
+    # fixed depth. The batch service (`--scheduler-mode mtp_batch`)
     # is its own contract, target_prefix at depth 1 (_validate_mtp_batch_
     # settings), and keeps it.
     scheduler = getattr(args, "scheduler_mode", "serial")
     batch_service = str(getattr(scheduler, "value", scheduler)) == "mtp_batch"
     if "depth" not in cli_flags:
-        args.depth = 1 if batch_service else 3
+        # With or without the per-round choice the lane drafts up to
+        # ``QWEN36_35B_LANE_POLICY_DEPTH`` (3) by default.
+        args.depth = 1 if batch_service else QWEN36_35B_LANE_POLICY_DEPTH
     if "verify-strategy" not in cli_flags:
         args.verify_strategy = "target_prefix" if batch_service else "capture_commit"
     # Over a client table's policy too (`mtplx start pi` and `hermes` set the
@@ -10396,6 +10418,10 @@ def cmd_serve_public(args: Any) -> int:
     ssd_min_prefix = getattr(args, "ssd_session_cache_min_prefix_tokens", None)
     if ssd_min_prefix is not None:
         cmd.extend(["--ssd-session-cache-min-prefix-tokens", str(ssd_min_prefix)])
+    lane_depth_ceiling = getattr(args, "_lane_depth_ceiling", None)
+    if lane_depth_ceiling is not None:
+        # The lane's own depth ceiling (``descriptors.descriptor_from_runtime``).
+        cmd.extend(["--lane-depth-ceiling", str(int(lane_depth_ceiling))])
     adaptive_policy = str(getattr(args, "adaptive_policy", "none") or "none")
     if adaptive_policy != "none":
         cmd.extend(["--adaptive-policy", adaptive_policy])

@@ -154,6 +154,19 @@ QWEN36_35B_OPTIMIZED_BALANCE_PUBLIC_MODEL_ID = (
 QWEN36_35B_OPTIMIZED_BALANCE_FP16_PUBLIC_MODEL_ID = (
     "mtplx-qwen36-35b-a3b-optimized-balance-fp16"
 )
+#: The 35B-A3B lane's draft depths (``commands.public._apply_qwen36_35b_
+#: optimized_speed_defaults``). The draft head is one layer used recursively,
+#: so nothing in it stops at 3: a request, the live settings and ``--depth``
+#: may ask this lane for up to ``..._MAX_DEPTH`` (the server takes it as the
+#: lane's ceiling, ``--lane-depth-ceiling``). Rounds draft up to
+#: ``..._POLICY_DEPTH`` by default, with the per-round choice on or off: with
+#: the draft head's norm repaired (V3 night 2) fixed depth 3 drafts faster
+#: than 1 on this MoE, founder prompt, 2,048 tokens, 200.1 and 206.4 against
+#: 180.2 and 181.7 tok/s (window layersw5, both depths in each of two arms, a
+#: draft replay recording in all four, UNSCORED). The default stays 3 until a
+#: measured deeper one wins on this pack.
+QWEN36_35B_LANE_MAX_DEPTH = 6
+QWEN36_35B_LANE_POLICY_DEPTH = 3
 QWEN38_BARE_SPEED_HF_MODEL_ID = "Youssofal/Qwen3.8-27B-MTPLX-Bare-Speed"
 QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID = (
     "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"

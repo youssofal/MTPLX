@@ -5414,6 +5414,9 @@ class CompiledVerifyBank:
         self.last_fallback_reason = None
         self.last_fallback_transition = False
         self.stats["calls"] += 1
+        # Host time of each stage of a compiled call, for the request record
+        # (``dispatch_ms``): what the round spends around the step's GPU work.
+        t_enter = time.perf_counter()
         # A call that falls back returns other logits than any step read.
         self._step_read = None
         reason = self._fallback_reason(
@@ -5462,6 +5465,7 @@ class CompiledVerifyBank:
                         hidden_variant=hidden_variant,
                         reason=ineligible,
                     )
+            t_route = time.perf_counter()
             self._ensure_shadow(cache)
             self._apply_bucket(cache, bucket)
             # Boundary policy (experiment knob, 2026-07-02 sprint):
@@ -5496,6 +5500,7 @@ class CompiledVerifyBank:
             # A step that reads the support of its own logits is another
             # trace and another native program (the plan is in the key).
             read_plan = self._generic_read_plan
+            t_shadow = time.perf_counter()
             key = self._verify_key(length, hidden_variant, bucket, read_plan)
             fn = self._verify_program(key, length, hidden_variant)
             state_in = self._read_state_leaves(cache)
@@ -5524,15 +5529,18 @@ class CompiledVerifyBank:
             # The native executor's ticket when its site takes this call
             # (it then evaluates the inputs itself); None leaves the call
             # exactly as it was.
+            t_args = time.perf_counter()
             native = self._generic_native_begin(key, args, len(state_in), committed_count)
             if native is None and boundary in ("both", "pre"):
                 mx.async_eval(
                     *((compiled_aux,) if compiled_aux is not None else ()),
                     *state_in,
                 )
+            t_begin = time.perf_counter()
             with compiled_dispatch((id(fn), tuple(getattr(input_ids, "shape", ())))):
                 outputs = native.outputs if native is not None and native.native else fn(*args)
             del args
+            t_call = time.perf_counter()
             logits, hidden, captures_flat, state_out = self._unpack_outputs(outputs, read_plan)
             # What the step read of its own logits, for the round's read
             # (``step_read_distributions``); nothing when it made none.
@@ -5583,6 +5591,7 @@ class CompiledVerifyBank:
                 reason=f"exception:{type(exc).__name__}",
             )
         self._exception_failures = 0
+        t_unpack = time.perf_counter()
         self.stats["compiled_calls"] += 1
         if extended_window and length > self.max_verify_len:
             self.stats["extended_calls"] += 1
@@ -5636,11 +5645,40 @@ class CompiledVerifyBank:
             self._held_state_refs.clear()
             if native is None or not native.native:
                 mx.async_eval(*outputs)  # a native call's outputs are computed
+        t_commit = time.perf_counter()
         if native is not None:
             # A recorded or checked call closes here, after MLX was free to
             # write its state in place; a native call closes its times.
             native.finish(outputs)
+        t_finish = time.perf_counter()
+        self._note_dispatch_stages(
+            native is not None and native.native,
+            (
+                ("route", t_route - t_enter),
+                ("shadow", t_shadow - t_route),
+                ("args", t_args - t_shadow),
+                ("begin", t_begin - t_args),
+                ("call", t_call - t_begin),
+                ("unpack", t_unpack - t_call),
+                ("commit", t_commit - t_unpack),
+                ("finish", t_finish - t_commit),
+            ),
+        )
         return logits, hidden, captures
+
+    def _note_dispatch_stages(self, native: bool, stages) -> None:
+        """Add one compiled call's host stages (seconds) to the request
+        record's ``dispatch_ms``: milliseconds summed by stage, with the
+        number of calls, for the calls the native executor replayed and for
+        the ones MLX ran (divide by ``calls`` for a call's cost)."""
+
+        record = self.stats.get("dispatch_ms")
+        if record is None:
+            record = self.stats["dispatch_ms"] = {"native": {"calls": 0}, "mlx": {"calls": 0}}
+        part = record["native" if native else "mlx"]
+        part["calls"] = int(part.get("calls", 0)) + 1
+        for name, seconds in stages:
+            part[name] = float(part.get(name, 0.0)) + 1000.0 * float(seconds)
 
     def prewarm_ladder(
         self,
@@ -6014,6 +6052,11 @@ class CompiledVerifyBank:
         data["fallback_reasons"] = dict(self.stats["fallback_reasons"])
         data["uncompiled_rounds"] = dict(self.stats.get("uncompiled_rounds") or {})
         data["buckets"] = dict(self.stats["buckets"])
+        if isinstance(self.stats.get("dispatch_ms"), dict):
+            data["dispatch_ms"] = {
+                part: {name: round(value, 4) if isinstance(value, float) else value for name, value in stages.items()}
+                for part, stages in self.stats["dispatch_ms"].items()
+            }
         first_divergence = self.stats.get("parity2_first_divergence")
         data["parity2_first_divergence"] = (
             dict(first_divergence) if isinstance(first_divergence, dict) else None

@@ -418,3 +418,109 @@ def test_a_greedy_round_makes_no_read_in_its_step(runtime, monkeypatch, executor
     on = _answer(runtime, sampler=GREEDY)
     assert on.tokens == off.tokens and tap.take() == off_rounds
     assert _bank(on)["round_reads"]["target_reads_in_verify_step"] == 0
+
+
+class _EveryStep:
+    """A depth policy that drafts every step and keeps the metrics it is handed."""
+
+    def __init__(self, depth: int, *, wants: bool = True):
+        self.current_depth = depth
+        self.wants_draft_metrics = wants
+        self.seen: list[tuple] = []
+
+    def should_continue_after_draft(self, *, drafted_depth, max_depth, draft_metrics):
+        self.seen.append(
+            (drafted_depth, draft_metrics.get("top2_margin"), draft_metrics.get("top1_prob_topk"))
+        )
+        return {"continue": True}
+
+    def observe(self, *, attempted_depth, accepted_depths, cycle_ms=None):
+        return {}
+
+
+def _policy_answer(rt, policy):
+    return generation.generate_mtpk(
+        rt,
+        prompt(48),
+        max_tokens=MAX_TOKENS,
+        sampler=FAMILY,
+        draft_sampler=FAMILY,
+        speculative_depth=3,
+        seed=SEED,
+        mtp_cache_policy="persistent",
+        mtp_history_policy="committed",
+        verify_strategy="capture_commit",
+        stop_token_ids=set(),
+        adaptive_policy=policy,
+    )
+
+
+@gpu
+def test_the_depth_choice_reads_its_metrics_with_the_drafts_own_read(runtime, monkeypatch):
+    """A draft step read its logits twice, the depth choice's top values and
+    then the sampler's support. The top values now go to the GPU with the
+    draft forward and are read after the sampler's read: the metrics are the
+    ones the separate read gives, and the tokens are those of a policy that
+    asks for no metrics at all (the sampler's draws are untouched)."""
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    reference = _policy_answer(runtime, _EveryStep(3, wants=False))
+    real = generation._draft_confidence_top_values
+    pairs: list[tuple] = []
+
+    def alongside(logits, **kwargs):
+        values = real(logits, **kwargs)
+        pairs.append((values, generation._draft_confidence_metrics(logits, **kwargs)))
+        return values
+
+    monkeypatch.setattr(generation, "_draft_confidence_top_values", alongside)
+    policy = _EveryStep(3)
+    answer = _policy_answer(runtime, policy)
+    assert answer.tokens == reference.tokens
+    assert pairs and len(policy.seen) == len(pairs)
+    for (values, separate), seen in zip(pairs, policy.seen):
+        merged = generation._confidence_metrics_from_top_values(values)
+        assert merged == separate
+        assert seen[1:] == (merged["top2_margin"], merged["top1_prob_topk"])
+
+
+@gpu
+def test_the_draft_program_gives_the_eager_draft_steps(runtime, monkeypatch):
+    """K12: every draft step as one compiled program over the draft history's
+    buffers at their capacity, with the depth choice's top values and the
+    sampler's support read made inside it. Its reference is the eager draft
+    step as it runs inside an admitted request (attention over the history's
+    buffer under a mask: ``draft_program.CapacityView``). Class B on the draft
+    side: the program served steps, checked its capacity against the eager step
+    first, and no check failed (written rows bit for bit, logits and hidden
+    within the tolerance). Per-seed tokens may differ from the eager step's
+    (the compiled sigmoid's fast exp moves last bits), so the agreement is
+    printed, not asserted; the answer runs to its length."""
+
+    from mtplx import draft_program
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM", "1")
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM_HISTORY_STEP", "256")
+    monkeypatch.setattr(draft_program, "RECHECK_STEPS", 16)
+    # The program on but declining every step: each draft step is the eager
+    # one, through the capacity view.
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM_MIN_HISTORY", "1000000")
+    eager_policy = _EveryStep(3)
+    eager = _policy_answer(runtime, eager_policy)
+    eager_report = _bank(eager)["draft_program"]
+    assert eager_report["steps"] == 0 and eager_report["eager_steps"].get("history_short", 0) > 0
+    monkeypatch.delenv("MTPLX_DRAFT_PROGRAM_MIN_HISTORY")
+    policy = _EveryStep(3)
+    answer = _policy_answer(runtime, policy)
+    report = _bank(answer)["draft_program"]
+    same = sum(1 for a, b in zip(answer.tokens, eager.tokens) if a == b)
+    print(f"\n[qwen35-site] draft program: {report}; tokens equal to the eager step's: {same} of {len(eager.tokens)}")
+    assert report["admission"] == "admitted"
+    assert report["steps"] > 0 and report["checks"] >= 1
+    assert "check_differs" not in report["eager_steps"]
+    assert report["check_max_relative_process"] <= draft_program.CHECK_TOLERANCE
+    assert len(answer.tokens) == len(eager.tokens)
+    assert len(policy.seen) > 0  # the depth choice read the program's metrics
+
+
