@@ -9,8 +9,11 @@ file pins, on the tiny random pack on the rows-gather lane (512-row buckets):
 
 * every round gives the bits of the same session with the executor off;
 * at the first capacity the step goes native after its warm calls and its
-  ramp (two recordings, the seal, the first-use check); past the edge after
-  the one round that grew the bank and the same ramp.
+  ramp (two recordings, the second of which seals the program, and the
+  first-use check); past the edge after the one round that grew the bank, one
+  recording when the first capacity's live program launches the same kernels
+  in the same order (``steady_by_kin``; two recordings when it does not), and
+  the check.
 """
 
 from __future__ import annotations
@@ -97,9 +100,12 @@ def test_the_next_capacity_of_a_live_step_skips_its_warm_calls(lane):
     capacities = sorted({r["capacity"] for r in rounds})
     assert len(capacities) == 2, capacities
     first, second = ([p for r, p in zip(rounds, paths) if r["capacity"] == c] for c in capacities)
-    # The first capacity: warm calls, the ramp, then native to the edge.
-    assert first.index("native") >= WARM + 4 and set(first[first.index("native"):]) == {"native"}
-    # Past the edge: the round that grew the bank, the ramp, then native.
-    assert second.index("native") == 1 + 4 and set(second[second.index("native"):]) == {"native"}
+    # The first capacity: warm calls, two recordings, the check, then native to the edge.
+    assert first.index("native") >= WARM + 3 and set(first[first.index("native"):]) == {"native"}
+    # Past the edge: the round that grew the bank, one recording the first capacity's live program vouches
+    # for (two when it launches other kernels there), the check, then native.
+    assert second.index("native") in (1 + 2, 1 + 3) and set(second[second.index("native"):]) == {"native"}
+    if second.index("native") == 1 + 2:
+        assert report["steady_by_kin"] == 1
     assert report["fallback"].get("key_new") == 1
     assert report["programs_live"] == 2
