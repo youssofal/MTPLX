@@ -40,11 +40,13 @@ final class MenuBarItemTests: XCTestCase {
         XCTAssertGreaterThan(announcements, 0)
     }
 
-    /// Off until it costs nothing during a decode (Theme.swift says why).
+    /// On for a new user: it costs nothing measurable during a decode
+    /// (Theme.swift has the rows).
     @MainActor
-    func testTheItemIsOffForANewUser() {
+    func testTheItemIsOnForANewUser() {
         UserDefaults.standard.removeObject(forKey: Self.key)
-        XCTAssertFalse(ThemeStore().showMenuBarItem)
+        XCTAssertTrue(ThemeStore().showMenuBarItem)
+        XCTAssertTrue(MenuBarController.isEnabled(UserDefaults(suiteName: "MenuBarItemTests-\(UUID().uuidString)")!))
     }
 
     /// The number beside the glyph means "decoding now": a running engine
@@ -156,8 +158,8 @@ final class MenuBarItemTests: XCTestCase {
         XCTAssertGreaterThan(controller.wideLength, controller.narrowLength)
     }
 
-    /// The switch: off for a new user until the rows say otherwise, and the
-    /// stored value wins once the user sets it.
+    /// The switch: the default for a new user, and the stored value wins
+    /// once the user sets it.
     @MainActor
     func testTheSettingDecidesWhetherTheItemIsInstalled() {
         let defaults = UserDefaults(suiteName: "MenuBarItemTests-\(UUID().uuidString)")!

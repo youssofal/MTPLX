@@ -55,10 +55,13 @@ public final class ThemeStore: ObservableObject {
     /// (MenuBarController). Its default is `menuBarItemDefault`.
     @AppStorage("mtplx.app.menuBarItem") public var showMenuBarItem: Bool = ThemeStore.menuBarItemDefault
 
-    /// Off for a new user until the AppKit item's rows show no cost during a
-    /// decode (16 Nov: the SwiftUI item cost the window server about 43 ms of
-    /// CPU a second, `2f9d7cce`); the commit that flips it carries the rows.
-    public static let menuBarItemDefault = false
+    /// On for a new user: the AppKit item shows no measurable cost during a
+    /// decode. Five interleaved pairs, item on against off, main window
+    /// minimized, a decode swinging 30 to 95 tok/s (17 November): on minus off
+    /// was -4.0 ms/s of window-server CPU and -5.4 ms/s of the app's, within
+    /// the pairs' spread of 10.7 and 13.7; the SwiftUI item it replaces cost
+    /// the window server about 43 ms/s (16 November, `2f9d7cce`).
+    public static let menuBarItemDefault = true
 
     /// Appearance preference. Defaults to `dark` so a first launch renders
     /// exactly the Jet Chrome identity it always has.
