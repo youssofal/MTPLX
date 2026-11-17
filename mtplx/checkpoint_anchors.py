@@ -20,6 +20,10 @@ frontier advances, in this order:
   reply after it is re-rendered);
 * for an image prompt, the pre-image anchor: the newest checkpoint at or
   before its first image, where a turn that changes that image resumes;
+* the turn-start anchor: the newest checkpoint at or before the first token
+  of the answer to the last real user message (``user_turn_start``), where
+  the next user turn's history changes when the chat template drops this
+  turn's thinking (Qwen 3.5 and 3.6), kept through the turn's whole tool loop;
 * the restore point this prefill resumed from (the previous prompt's end);
 * the stable prompt-prefix edge (the turn the tool-continuation hint rides);
 * the end of the prompt's system segment (``system_segment_end``), where a
@@ -131,6 +135,74 @@ def system_segment_end(tokens: Sequence[int]) -> int | None:
     return end if end >= SYSTEM_SEGMENT_MIN_TOKENS else None
 
 
+#: ``(<|im_start|> id, ids of "user\n", ids of "assistant\n", <tool_response> id)``
+#: of the served model's chat template, registered once by the runtime that
+#: owns the tokenizer (``configure_turn_markers``); None leaves the turn-start
+#: anchor off (the session bank itself has no tokenizer).
+_TURN_MARKERS: tuple[int, tuple[int, ...], tuple[int, ...], int] | None = None
+
+
+def configure_turn_markers(
+    markers: tuple[int, tuple[int, ...], tuple[int, ...], int] | None,
+) -> None:
+    global _TURN_MARKERS
+    _TURN_MARKERS = markers
+
+
+def turn_markers() -> tuple[int, tuple[int, ...], tuple[int, ...], int] | None:
+    return _TURN_MARKERS
+
+
+def user_turn_start(tokens: Sequence[int] | None, *, limit: int | None = None) -> int | None:
+    """The position of the first token of the answer to the last real user
+    message in ``tokens[:limit]`` (a ChatML user turn that is not a tool
+    result), or None.
+
+    With thinking on, the Qwen 3.5 and 3.6 templates drop the thinking of
+    every assistant message before the last user message, so when the next
+    user message arrives the history changes right here: everything the turn
+    wrote after it (its tool calls, the tool results, its answer) is read
+    again. A checkpoint at or before this position is what that read resumes
+    from (17 Nov 2026, founder's Pi task on the 35B: the turn's checkpoint at
+    22,164 was evicted by tool-result checkpoints and the next turn resumed at
+    18,176, 4,051 tokens earlier).
+    """
+
+    markers = _TURN_MARKERS
+    if markers is None or not tokens:
+        return None
+    start_id, user_ids, assistant_ids, tool_id = markers
+    import numpy as np
+
+    end = len(tokens) if limit is None else max(0, min(len(tokens), int(limit)))
+    if end <= 0:
+        return None
+    try:
+        ids = np.asarray(tokens[:end], dtype=np.int64)
+    except (TypeError, ValueError):
+        ids = np.fromiter((int(token) for token in tokens[:end]), dtype=np.int64, count=end)
+    if ids.ndim != 1:
+        return None
+    starts = np.flatnonzero(ids == start_id)
+    user = np.asarray(user_ids, dtype=np.int64)
+    assistant = np.asarray(assistant_ids, dtype=np.int64)
+    for index in range(len(starts) - 1, -1, -1):
+        start = int(starts[index])
+        role_end = start + 1 + len(user)
+        if role_end >= end or not np.array_equal(ids[start + 1 : role_end], user):
+            continue
+        if int(ids[role_end]) == tool_id:
+            continue
+        if index + 1 >= len(starts):
+            return None
+        answer = int(starts[index + 1])
+        answer_end = answer + 1 + len(assistant)
+        if answer_end > end or not np.array_equal(ids[answer + 1 : answer_end], assistant):
+            return None
+        return answer_end
+    return None
+
+
 @dataclass(frozen=True)
 class AnchorPlan:
     """What one prefill knows about its checkpoints before capturing any.
@@ -150,6 +222,8 @@ class AnchorPlan:
     (``system_segment_end``), protected: the checkpoint there shares the
     grid's first cell with the chunk-grid checkpoint below it, which the
     grid keeps first, so it was the first one dropped.
+    ``turn_start``: ``user_turn_start`` of the prompt, protected: the newest
+    checkpoint at or before it is where the next user turn resumes.
     """
 
     budget_bytes: int | None = None
@@ -162,6 +236,7 @@ class AnchorPlan:
     image_spans: tuple[tuple[int, int], ...] = ()
     grid_tokens: int = GRID_TOKENS
     system_end: int | None = None
+    turn_start: int | None = None
 
     def admits(self, position: int) -> bool:
         position = int(position)
@@ -257,10 +332,16 @@ def retain_checkpoints(records: Iterable[Any], plan: AnchorPlan) -> list:
         if first_image is not None
         else []
     )
+    turn = (
+        [position for position in positions if position <= int(plan.turn_start)]
+        if plan.turn_start is not None
+        else []
+    )
     protected: list[int] = []
     for position in (
         below_limit[-1] if below_limit else None,
         pre_image[-1] if pre_image else None,
+        turn[-1] if turn else None,
         plan.restore_point,
         plan.stable_prefix,
         plan.system_end,

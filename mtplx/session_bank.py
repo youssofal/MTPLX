@@ -37,6 +37,7 @@ from .checkpoint_anchors import (
     default_tail_backoff,
     retain_checkpoints,
     system_segment_end,
+    user_turn_start,
 )
 from .runtime import MTPLXRuntime
 from .token_ids import TokenTuple, as_token_tuple, token_id_bytes
@@ -1602,6 +1603,7 @@ class SessionBank:
                     tail_backoff=default_tail_backoff(),
                     restore_point=resumed_at or None,
                     system_end=system_segment_end(tokens),
+                    turn_start=user_turn_start(tokens),
                 ),
             )
         def live_ref_entry(reason: str, nbytes: int) -> SessionBankEntry | None:
