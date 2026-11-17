@@ -272,7 +272,9 @@ def _sidecar_storage_problem(sidecar: Any) -> str:
     if set(columns) != {"weight", "scales", "biases"}:
         return f"arrays {sorted(columns)}"
     (words, word_type), (scales, scale_type), (biases, bias_type) = (columns[name] for name in ("weight", "scales", "biases"))
-    if (word_type, scale_type, bias_type) != ("U32", "BF16", "BF16"):
+    # The forge writes bfloat16 scales and biases; an FP16 sibling (forge_fp16) float16 ones. Either way the
+    # gather dequantizes to that type, as the in-graph table of the same file does.
+    if word_type != "U32" or scale_type != bias_type or scale_type not in ("BF16", "F16"):
         return f"stored as {word_type} words with {scale_type} scales and {bias_type} biases"
     if scales != biases or words * 32 != scales * group * bits:
         return f"{bits} bits in groups of {group}: {words} words, {scales} scales, {biases} biases a row"

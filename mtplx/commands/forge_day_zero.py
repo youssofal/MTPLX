@@ -11,7 +11,9 @@ first stopped and the timings of a rehearsal are files, not memories.
     census          the small files only; stops on anything dropped or guessed
     download        the whole repository, after a disk check
     build/<pack>    convert, graft the vision tower, the draft head and its
-                    depth, verification rows, the runtime stamp
+                    depth, verification rows, the runtime stamp; an FP16
+                    sibling for M1 and M2 is derived from its parent's pack
+                    (its packed weights byte for byte, its bfloat16 cast)
     vision/<pack>   Law 1, key by key: the pack's tower against upstream's
     gate/<pack>     same answers with the engine on and off
     rows/<pack>     speed, memory and first text through ``mtplx serve``
@@ -46,6 +48,11 @@ DISK_RESERVE_BYTES = 24 * 2**30
 #: small tensors in their float type.  (The published Flash-Next packs are
 #: 0.29 to 0.32 of their source at 4 bits.)
 PACK_OVERHEAD_SHARE = 0.1
+#: The new bytes of an FP16 sibling, as a share of its parent's: the bfloat16 tensors it rewrites (the packing's
+#: scales and biases are 1 bit a weight beside 4 in a 4-bit pack in groups of 32, plus the norms and the tower);
+#: every packed integer weight is a clone of the parent's blocks.
+FP16_SIBLING_SHARE_OF_PARENT = 0.35
+FP16 = " FP16"
 
 OPTIMIZED_SPEED = "Optimized Speed"
 BARE_SPEED = "Bare Speed"
@@ -138,11 +145,20 @@ class Pack:
         return str(self.recipe.get("body_dtype") or "").lower() in ("fp16", "float16", "f16")
 
     @property
+    def parent_kind(self) -> str:
+        """The pack an FP16 sibling is derived from (``Optimized Speed`` for ``Optimized Speed FP16``)."""
+
+        return self.kind.removesuffix(" FP16")
+
+    @property
     def share_of_source(self) -> float:
         """At most this much of a bfloat16 source's bytes, for the disk check."""
 
         bits = self.recipe.get("body_bits")
-        return min(1.0, (4 if bits is None else int(bits)) / 16 + PACK_OVERHEAD_SHARE)
+        share = min(1.0, (4 if bits is None else int(bits)) / 16 + PACK_OVERHEAD_SHARE)
+        # A sibling is a clone of its parent with the bfloat16 tensors rewritten (forge_fp16): the packing's
+        # scales and biases, the norms, the tower. That is about a quarter of a 4-bit pack's bytes.
+        return share * FP16_SIBLING_SHARE_OF_PARENT if self.half_floats else share
 
     @property
     def detail(self) -> str:
@@ -216,16 +232,29 @@ def steps(day: Day) -> list[Step]:
         Step("download", "fetch the whole repository, after a disk check", run=_download),
     ]
     for pack in day.packs:
+        parent = _parent_of(day, pack)
         out += [
-            Step(f"build/{pack.slug}", f"build {pack.kind}: convert, vision tower, draft head, verify, stamp", run=_bind(_build, pack)),
+            Step(
+                f"build/{pack.slug}",
+                f"derive {pack.kind} from {parent.kind}: its packed weights byte for byte, its bfloat16 tensors cast"
+                if parent is not None
+                else f"build {pack.kind}: convert, vision tower, draft head, verify, stamp",
+                run=_bind(_build, pack),
+            ),
             Step(f"vision/{pack.slug}", "the pack's vision tower against upstream's, key by key", run=_bind(_vision, pack)),
             Step(
                 f"gate/{pack.slug}",
-                "same answers with the engine on and off (text, image)",
+                "same answers with the engine on and off (text, image)" + (", and against its parent" if parent else ""),
                 handoff=_bind(_gate_line, pack),
                 awaits=_bind(_handoff_file, "gate", pack),
             ),
             Step(
+                f"rows/{pack.slug}",
+                f"the rows of {parent.kind} (the same packed weights: not a separate speed claim)",
+                run=_bind(_rows_of_parent, pack, parent),
+            )
+            if parent is not None
+            else Step(
                 f"rows/{pack.slug}",
                 "speed, memory and first text through mtplx serve",
                 handoff=_bind(_rows_line, pack),
@@ -282,15 +311,25 @@ def _require_disk(day: Day, *, source_bytes: int, to_fetch: int) -> None:
         )
 
 
+def _parent_of(day: Day, pack: Pack) -> Pack | None:
+    """The day's pack an FP16 sibling derives from, when the day builds it."""
+
+    if not pack.half_floats:
+        return None
+    return next((other for other in day.packs if other.kind == pack.parent_kind and not other.half_floats), None)
+
+
 def _build(day: Day, pack: Pack) -> dict[str, Any]:
     census = day.result("census")
+    parent = _parent_of(day, pack)
+    if parent is not None:
+        return _derive_sibling(day, pack, parent)
     if census["family"] == signature.QWEN4 and pack.half_floats:
-        # forge_qwen4_exp.convert_body casts to the checkpoint's own float
-        # type and reads no body_dtype: the pack would be bfloat16 under a
-        # name and a picker line that promise M1 and M2 owners half floats.
+        # The hyper-connection lane converts in the checkpoint's own float type; its FP16 sibling is derived
+        # from the finished pack (forge_fp16), so the parent must be one of the day's packs.
         raise Stop(
-            f"{pack.kind}: the hyper-connection lane has no half-float option yet, so this pack would be "
-            "bfloat16 under an FP16 name. Build the sibling for M1 and M2 once the lane can write one"
+            f"{pack.kind}: an FP16 sibling is derived from its parent's pack; name {pack.parent_kind!r} "
+            "among the day's packs too"
         )
     if not census["draft_head"].get("present"):
         return _build_without_head(day, pack, family=census["family"])
@@ -366,6 +405,30 @@ def _build_without_head(day: Day, pack: Pack, *, family: str) -> dict[str, Any]:
     return {"path": str(destination), "draft_head": False, "mtp_depth_max": None, "lane": recipe}
 
 
+def _derive_sibling(day: Day, pack: Pack, parent: Pack) -> dict[str, Any]:
+    """The FP16 sibling of a pack the day built: its packed weights byte for byte, its bfloat16 tensors cast
+    (``forge_fp16``). Same draft head, depth and profile as the parent; a value float16 cannot hold stops it."""
+
+    from mtplx.commands import forge_fp16
+
+    built = day.result(f"build/{parent.slug}")
+    destination = day.out / "packs" / day.pack_name(pack)
+    if destination.exists():
+        raise Stop(f"{destination} exists: move it away or remove its receipt's pack first")
+    try:
+        manifest = forge_fp16.derive(
+            Path(built["path"]), destination, public_model_id=forge_release_kit.served_id(day.model, pack.kind)
+        )
+    except forge_fp16.Fp16SiblingError as error:
+        raise Stop(f"{pack.kind}: {error}") from error
+    return {
+        **{key: built.get(key) for key in ("draft_head", "mtp_depth_max", "mtp_depth_default", "recommended_profile", "sampler")},
+        "path": str(destination),
+        "derived_from": built["path"],
+        "fp16": manifest["summary"],
+    }
+
+
 def _vision(day: Day, pack: Pack) -> dict[str, Any]:
     """Law 1: every tower tensor upstream has is in the pack, same shape, never quantized."""
 
@@ -385,6 +448,8 @@ def _vision(day: Day, pack: Pack) -> dict[str, Any]:
     problems = [f"{len(names)} tower tensor(s) {what}, first {names[0]}" for what, names in differences.items() if names]
     if set(dtypes) - {"BF16", "F16"}:
         problems.append(f"the tower is stored as {dtypes}: it is carried in its float type, never packed")
+    elif pack.half_floats and "BF16" in dtypes:
+        problems.append("the tower of an FP16 sibling is bfloat16: M1 and M2 would read every image in emulated bfloat16")
     if problems:
         raise Stop("; ".join(problems))
     return {"tower": True, "upstream_tensors": len(upstream), "pack_tensors": len(packed), "dtypes": dtypes}
@@ -403,7 +468,7 @@ def _handoff_file(day: Day, kind: str, pack: Pack) -> Path:
 
 
 def _gate_line(day: Day, pack: Pack) -> str:
-    return (
+    line = (
         "run a correctness window on the pack with the engine on and off, then record its verdict:\n"
         f"      <launcher> dzg-{pack.slug} --order cand,candoff --cells flappy,L4096,image --fixed-salt day-zero "
         f"--arm-pack cand={day.pack_path(pack)} --arm-pack candoff={day.pack_path(pack)} "
@@ -411,6 +476,35 @@ def _gate_line(day: Day, pack: Pack) -> str:
         "--arm-env candoff=MTPLX_NATIVE_ENGINE=0 --min-cool 0 --die-max 99 --no-pulse\n"
         f"      same_answers.py <the window's rows folder> --out {_handoff_file(day, 'gate', pack)}"
     )
+    parent = _parent_of(day, pack)
+    if parent is None:
+        return line
+    return line + (
+        "\n      and the sibling against its parent, one model at a time (argmax agreement and top-20 overlap at "
+        "least 0.90 on the last prompt positions, and a greedy continuation; the casts are exact, so only the "
+        "activations' rounding differs):\n"
+        f"      polite.sh --big <python> scripts/quality_fp16_parent_logitdiff_20260707.py --parent {day.pack_path(parent)} "
+        f"--sibling {day.pack_path(pack)} --output {_parent_check_file(day, pack)}"
+    )
+
+
+def _parent_check_file(day: Day, pack: Pack) -> Path:
+    return day.out / "gate" / f"{pack.slug}-against-parent.json"
+
+
+def _rows_of_parent(day: Day, pack: Pack, parent: Pack) -> dict[str, Any]:
+    """A sibling's card states its parent's measured rows: the same packed weights, served on the same lanes
+    (its stamp says so: not a separate speed claim). They were measured on this Mac, not on an M1 or M2."""
+
+    source = _handoff_file(day, "rows", parent)
+    if not source.exists():
+        raise Stop(f"{pack.kind} states the rows of {parent.kind}, which are not recorded yet ({source})")
+    rows = json.loads(source.read_text(encoding="utf-8"))
+    rows["inherited_from"] = parent.kind
+    target = _handoff_file(day, "rows", pack)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(rows, indent=1), encoding="utf-8")
+    return {"rows": str(target), "inherited_from": str(source)}
 
 
 def _rows_line(day: Day, pack: Pack) -> str:
@@ -438,6 +532,14 @@ def _texts(day: Day) -> dict[str, Any]:
         gate = json.loads(_handoff_file(day, "gate", pack).read_text(encoding="utf-8"))
         if gate.get("same") is not True:
             raise Stop(f"{pack.kind}: the engine changed an answer ({_handoff_file(day, 'gate', pack)}); nothing is written about it")
+        if _parent_of(day, pack) is not None:
+            check = _parent_check_file(day, pack)
+            against = json.loads(check.read_text(encoding="utf-8")) if check.exists() else {}
+            if against.get("passed") is not True:
+                raise Stop(
+                    f"{pack.kind}: {'its comparison with its parent did not pass' if against else 'not compared with its parent yet'} "
+                    f"({check}); nothing is written about it"
+                )
         measured = json.loads(_handoff_file(day, "rows", pack).read_text(encoding="utf-8"))
         described.append(
             forge_release_kit.facts_from_pack(
@@ -543,7 +645,10 @@ def packs_for(family: str | None, chosen: list[str] | None) -> tuple[Pack, ...]:
     if chosen:
         return tuple(Pack(kind.strip(), _recipe(source)) for kind, _, source in (item.partition("=") for item in chosen))
     if family == signature.QWEN4:
-        return tuple(Pack(kind, recipe) for kind, recipe in HYPER_TRUNK_RECIPES.items())
+        # Each pack, then its FP16 sibling for M1 and M2 (every published 3.8 pack has one); a sibling is
+        # derived from its parent's pack, so the parents come first.
+        parents = tuple(Pack(kind, recipe) for kind, recipe in HYPER_TRUNK_RECIPES.items())
+        return parents + tuple(Pack(pack.kind + FP16, {**pack.recipe, "body_dtype": "fp16"}) for pack in parents)
     raise Stop(
         "a plain trunk has no recipe of its own: name the packs, each with the recipe of the published pack it "
         "follows, for example --pack 'Optimized Speed=~/.mtplx/models/Qwen3.8-27B-MTPLX-Optimized-Speed'"

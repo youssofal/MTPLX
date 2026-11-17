@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from mtplx.backends import candidate_shapes, signature
@@ -39,7 +40,8 @@ def _fake_build(day: day_zero.Day, pack: day_zero.Pack, *, drop: str | None = No
     folder = day.out / "packs" / day.pack_name(pack)
     folder.mkdir(parents=True)
     tower = {
-        "vision_tower." + name[len("model.visual.") :]: info
+        # An FP16 sibling carries its tower in float16 (Law 1), as forge_fp16 writes it.
+        "vision_tower." + name[len("model.visual.") :]: {**info, "dtype": "F16"} if pack.half_floats else info
         for name, info in _header(day.local_source).items()
         if name.startswith("model.visual.") and name != drop
     }
@@ -114,22 +116,102 @@ def test_the_day_runs_to_the_first_handoff_and_resumes_from_its_receipts(tmp_pat
     assert "done     build/optimized-speed" in text and "earlier" in text
 
 
-def test_a_half_float_pack_of_a_hyper_connection_trunk_stops_instead_of_being_mislabelled(tmp_path, monkeypatch):
-    """The family's lane writes the checkpoint's own float type whatever the
-    recipe says, so the pack would be bfloat16 under an FP16 name."""
+SPEED_FP16 = day_zero.Pack("Optimized Speed FP16", {**SPEED.recipe, "body_dtype": "fp16"})
+
+
+def test_an_fp16_sibling_without_its_parent_stops_instead_of_being_mislabelled(tmp_path, monkeypatch):
+    """The family's lane writes the checkpoint's own float type whatever the recipe says; the sibling is
+    derived from its parent's pack, so without the parent among the day's packs nothing is built."""
 
     from mtplx.commands import forge_qwen4_exp
 
     monkeypatch.setattr(forge_qwen4_exp, "run_lane", lambda *args, **kwargs: pytest.fail("built a mislabelled pack"))
-    sibling = day_zero.Pack("Optimized Speed FP16", {**SPEED.recipe, "body_dtype": "fp16"})
-    day = _day(tmp_path, _source(tmp_path), packs=(sibling,))
+    day = _day(tmp_path, _source(tmp_path), packs=(SPEED_FP16,))
 
     code, text = _run(day)
 
-    assert sibling.half_floats and sibling.detail.endswith("For M1 and M2 Macs.")
+    assert SPEED_FP16.half_floats and SPEED_FP16.detail.endswith("For M1 and M2 Macs.")
     assert code == 1 and "STOP     build/optimized-speed-fp16" in text
-    assert "no half-float option yet" in text
+    assert "is derived from its parent's pack; name 'Optimized Speed' among the day's packs too" in text
     assert not (day.out / "packs").exists()
+
+
+def _write_safetensors(path: Path, tensors: dict) -> None:
+    header, offset, blobs = {}, 0, []
+    for name, (dtype, array) in tensors.items():
+        blob = np.ascontiguousarray(array).tobytes()
+        header[name] = {"dtype": dtype, "shape": list(array.shape), "data_offsets": [offset, offset + len(blob)]}
+        offset += len(blob)
+        blobs.append(blob)
+    encoded = json.dumps(header).encode()
+    encoded += b" " * ((-len(encoded)) % 8)
+    path.write_bytes(len(encoded).to_bytes(8, "little") + encoded + b"".join(blobs))
+
+
+def _fake_build_with_bytes(day: day_zero.Day, pack: day_zero.Pack) -> dict:
+    """A parent pack with real bytes (an FP16 sibling reads them): a packed weight, a norm, the tower."""
+
+    folder = day.out / "packs" / day.pack_name(pack)
+    folder.mkdir(parents=True)
+    tensors = {
+        "language_model.model.layers.0.mlp.down_proj.weight": ("U32", (np.arange(8, dtype=np.uint64) * 2654435761 % 2**32).astype(np.uint32)),
+        "language_model.model.norm.weight": ("BF16", np.full(64, 0x3F80, dtype=np.uint16)),  # 1.0
+    }
+    for name, info in _header(day.local_source).items():
+        if name.startswith("model.visual."):
+            tensors["vision_tower." + name[len("model.visual.") :]] = ("BF16", np.full(info["shape"], 0x3C00, dtype=np.uint16))
+    _write_safetensors(folder / "model.safetensors", tensors)
+    (folder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {name: "model.safetensors" for name in tensors}}))
+    (folder / "config.json").write_text((day.local_source / "config.json").read_text())
+    (folder / "mtplx_runtime.json").write_text(
+        json.dumps({"recommended_profile": "turbo", "forge_provenance": {"forge_recipe": dict(pack.recipe)}})
+    )
+    return {"path": str(folder), "draft_head": True, "mtp_depth_max": 3, "recommended_profile": "turbo"}
+
+
+def test_an_fp16_sibling_is_derived_from_its_parent_and_described_only_after_it_matches_it(tmp_path, monkeypatch):
+    """M1 and M2 owners get the parent's model, its packed weights byte for byte: the sibling is derived
+    after its parent is built, carries an F16 tower (Law 1), states its parent's rows, and nothing is
+    written about it until it has been compared with its parent."""
+
+    real_build = day_zero._build
+    monkeypatch.setattr(day_zero, "_build", lambda day, pack: real_build(day, pack) if pack.half_floats else _fake_build_with_bytes(day, pack))
+    day = _day(tmp_path, _source(tmp_path), packs=(SPEED, SPEED_FP16))
+    assert [step.name for step in day_zero.steps(day)][2:10] == [
+        "build/optimized-speed", "vision/optimized-speed", "gate/optimized-speed", "rows/optimized-speed",
+        "build/optimized-speed-fp16", "vision/optimized-speed-fp16", "gate/optimized-speed-fp16", "rows/optimized-speed-fp16",
+    ]  # fmt: skip
+    rows = {"peak_memory_gib": 24.5, "measured_on": "16 November 2026", "rows": [{"run": "Coding task", "value": "70.1 tok/s", "source": "rows/x#flappy-cold"}]}
+    for kind, payload in (("gate", {"same": True}), ("rows", rows)):
+        (day.out / kind).mkdir(parents=True)
+        (day.out / kind / "optimized-speed.json").write_text(json.dumps(payload))
+
+    code, text = _run(day)
+
+    assert code == 3 and "done     build/optimized-speed-fp16" in text and "done     vision/optimized-speed-fp16" in text
+    assert "WAITING  gate/optimized-speed-fp16" in text
+    assert "quality_fp16_parent_logitdiff_20260707.py --parent" in text and "optimized-speed-fp16-against-parent.json" in text
+    assert "--arm-model-id cand=mtplx-qwen4-27b-optimized-speed-fp16" in text
+    parent, sibling = (day.out / "packs" / name for name in ("Qwen4-27B-MTPLX-Optimized-Speed", "Qwen4-27B-MTPLX-Optimized-Speed-FP16"))
+    assert json.loads(day.receipt("vision/optimized-speed-fp16").read_text())["result"]["dtypes"] == ["F16"]
+    raw = {folder: (folder / "model.safetensors").read_bytes() for folder in (parent, sibling)}
+    assert len(raw[parent]) == len(raw[sibling])
+    stamp = json.loads((sibling / "mtplx_runtime.json").read_text())
+    assert stamp["precision_variant"] == "fp16" and stamp["public_model_id"] == "mtplx-qwen4-27b-optimized-speed-fp16"
+    built = json.loads(day.receipt("build/optimized-speed-fp16").read_text())["result"]
+    assert built["derived_from"] == str(parent) and built["recommended_profile"] == "turbo" and built["fp16"]["values"]["overflow"] == 0
+
+    (day.out / "gate" / "optimized-speed-fp16.json").write_text(json.dumps({"same": True}))
+    code, text = _run(day)
+    assert code == 1 and "not compared with its parent yet" in text and not (day.out / "texts").exists()
+    assert json.loads((day.out / "rows" / "optimized-speed-fp16.json").read_text())["inherited_from"] == "Optimized Speed"
+
+    (day.out / "gate" / "optimized-speed-fp16-against-parent.json").write_text(json.dumps({"passed": True, "argmax_agreement": 1.0}))
+    code, text = _run(day)
+
+    assert code == 3 and "WAITING  publish" in text and "hf upload Youssofal/Qwen4-27B-MTPLX-Optimized-Speed-FP16" in text
+    entries = (day.out / "texts" / "catalog-entries.py.txt").read_text()
+    assert 'id="qwen4-27b-optimized-speed-fp16"' in entries and "recommended_tiers=frozenset({LEGACY_TIER})" in entries
 
 
 def test_a_disk_that_cannot_hold_the_packs_and_the_reserve_stops_the_day_before_any_build(tmp_path, monkeypatch):
@@ -267,12 +349,15 @@ def test_a_float16_sibling_is_described_for_the_macs_it_is_for(tmp_path, monkeyp
     assert "recommendedFor: [.legacyApple]" in (day.out / "texts" / "catalog-entries.swift.txt").read_text()
 
 
-def test_a_hyper_connection_trunk_gets_its_three_packs():
+def test_a_hyper_connection_trunk_gets_its_three_packs_and_their_fp16_siblings():
     packs = day_zero.packs_for(signature.QWEN4, None)
+    three = [day_zero.OPTIMIZED_SPEED, day_zero.BARE_SPEED, day_zero.OPTIMIZED_QUALITY]
 
-    assert [pack.kind for pack in packs] == [day_zero.OPTIMIZED_SPEED, day_zero.BARE_SPEED, day_zero.OPTIMIZED_QUALITY]
+    assert [pack.kind for pack in packs] == three + [kind + " FP16" for kind in three]  # parents first
+    assert [pack.half_floats for pack in packs] == [False] * 3 + [True] * 3
     assert all(pack.recipe["ngram"] == {"bits": 4, "group_size": 32} for pack in packs)
-    assert [pack.recipe["recommended_profile"] for pack in packs] == ["turbo", "turbo", "sustained"]
+    assert [pack.recipe["recommended_profile"] for pack in packs] == ["turbo", "turbo", "sustained"] * 2
+    assert packs[3].share_of_source == pytest.approx(0.35 * day_zero.FP16_SIBLING_SHARE_OF_PARENT)
 
 
 def _packing(decision, base):
