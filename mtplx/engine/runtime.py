@@ -833,6 +833,7 @@ class Engine:
         dispatch: str,
         barriers: str,
         split: int,
+        fill: int | None = None,
         extra_refs: int = 1,
     ) -> tuple[dict | None, str]:
         """One replay in a named form, for a census: ``(last_run figures, "")``
@@ -844,6 +845,12 @@ class Engine:
         Its time is the floor that fusing dependent launches could reach. The
         outputs are dropped, and the inputs the program writes into are
         consumed as by any run: hand in private copies.
+
+        ``fill`` (0 to 255) starts the program's working memory and its fresh
+        outputs as that byte. A barrier-free replay needs it: a launch can read
+        an index buffer (expert ids, offsets) before the launch that writes it,
+        and a recycled buffer's bytes there would index out of bounds; zero is
+        always in range.
         """
 
         # The executor's kNone (native/engine/executor.h): timing only, never a
@@ -861,6 +868,8 @@ class Engine:
             codes[barriers],
             self.min_run,
             self.copy_inline,
+            False,
+            -1 if fill is None else int(fill) & 0xFF,
         )
         del outputs
         if reason:

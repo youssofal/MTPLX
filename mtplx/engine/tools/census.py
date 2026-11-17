@@ -629,6 +629,7 @@ def blocks_report(folder: Path) -> dict[str, Any]:
         form_rows = list(forms.get("forms") or [])
         default = next((r for r in form_rows if "gpu_ns" in r), None)
         floor = next((r for r in form_rows if r.get("barriers") == "none" and "gpu_ns" in r), None)
+        effects = form_effects(form_rows)
         programs.append({
             "program": stem,
             "site": summary.get("site") or profile.get("site"),
@@ -653,6 +654,11 @@ def blocks_report(folder: Path) -> dict[str, Any]:
                 for (kernel, block), value in sorted(by_kernel.items(), key=lambda item: -item[1]["gpu_ns"])
             ],
             "forms": form_rows,
+            "forms_order": forms.get("order", "form by form"),
+            "forms_fill": forms.get("fill"),
+            "after_check": forms.get("after_check"),
+            "floor_suspect": forms.get("floor_suspect"),
+            "effects": effects,
             "null_encoder": forms.get("null_encoder"),
             "barriers_by_form": forms.get("barriers_by_form"),
             "barrier_free_floor": None if not (default and floor) else {
@@ -665,6 +671,50 @@ def blocks_report(folder: Path) -> dict[str, Any]:
             },
         })
     return {"folder": str(folder), "programs": programs}
+
+
+def form_effects(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Each setting's own share of a replay's GPU time, the other two held:
+    ``barriers`` = concurrent/minimal/256 - concurrent/none/256 (the most that
+    fusing dependent launches could save), ``barriers_one_buffer`` the same in
+    one command buffer, ``dispatch`` = hybrid/minimal/256 - concurrent/minimal/
+    256, ``split`` = hybrid/minimal/256 - hybrid/minimal/0, ``fill`` = the
+    serving form without the zero fill minus with it. Medians, in ns; a
+    positive figure is time the first form spends over the second. Rows of a
+    census with the fill (``fill`` 0) are compared with each other; a file
+    from before the fill compares its plain rows."""
+
+    timed = [r for r in rows if "gpu_ns" in r]
+    filled = any(r.get("fill") == 0 for r in timed)
+
+    def median(dispatch: str, barriers: str, split: int, fill: Any = 0) -> int | None:
+        want = fill if filled else None
+        for row in timed:
+            if (row.get("dispatch"), row.get("barriers"), row.get("split")) == (dispatch, barriers, split) \
+                    and row.get("fill") == want:
+                return int(row["gpu_ns"]["median"])
+        return None
+
+    def delta(first: int | None, second: int | None) -> int | None:
+        return None if first is None or second is None else first - second
+
+    serving = median("hybrid", "minimal", 256)
+    concurrent = median("concurrent", "minimal", 256)
+    out = {
+        "barriers": delta(concurrent, median("concurrent", "none", 256)),
+        "barriers_one_buffer": delta(median("concurrent", "minimal", 0), median("concurrent", "none", 0)),
+        "dispatch": delta(serving, concurrent),
+        "split": delta(serving, median("hybrid", "minimal", 0)),
+        "fill": None,
+        "serving_gpu_ns": serving,
+        "rows_filled": filled,
+    }
+    if filled:
+        plain = next((int(r["gpu_ns"]["median"]) for r in timed if r.get("fill") is None
+                      and (r.get("dispatch"), r.get("barriers"), r.get("split")) == ("hybrid", "minimal", 256)), None)
+        out["fill"] = delta(serving, plain)
+        out["serving_gpu_ns_without_fill"] = plain
+    return out
 
 
 def render_blocks(report: dict[str, Any]) -> str:
@@ -680,20 +730,33 @@ def render_blocks(report: dict[str, Any]) -> str:
         means = prog["per_layer_mean"]
         lines += ["", "Per layer (mean): " + ", ".join(f"{k} {v}" for k, v in means.items() if v is not None), ""]
         if prog["forms"]:
-            lines += ["| dispatch | barriers | split | GPU ms median | wall ms median | command buffers |",
-                      "|---|---|---:|---:|---:|---:|"]
+            lines += [f"Forms timed {prog.get('forms_order')}, fill {prog.get('forms_fill')}; serving replay "
+                      f"after the barrier-free forms: {prog.get('after_check')}"
+                      + (" **FLOOR SUSPECT**" if prog.get("floor_suspect") else ""), "",
+                      "| dispatch | barriers | split | fill | GPU ms median | wall ms median | command buffers |",
+                      "|---|---|---:|---:|---:|---:|---:|"]
             for row in prog["forms"]:
                 if "gpu_ns" not in row:
-                    lines.append(f"| {row['dispatch']} | {row['barriers']} | {row['split']} | "
+                    lines.append(f"| {row['dispatch']} | {row['barriers']} | {row['split']} | {row.get('fill')} | "
                                  f"declined: {row.get('declined')} | | |")
                     continue
-                lines.append(f"| {row['dispatch']} | {row['barriers']} | {row['split']} | "
+                lines.append(f"| {row['dispatch']} | {row['barriers']} | {row['split']} | {row.get('fill')} | "
                              f"{row['gpu_ns']['median'] / 1e6:.3f} | {row['wall_ns']['median'] / 1e6:.3f} | "
                              f"{row.get('command_buffers')} |")
+            effects = prog.get("effects") or {}
+            ms = lambda ns: "n/a" if ns is None else f"{ns / 1e6:.3f} ms"  # noqa: E731
+            lines += ["", "Each setting's own share of a replay's GPU time (the other two held): "
+                          f"barriers {ms(effects.get('barriers'))} (concurrent, minimal against none, split 256; "
+                          f"in one command buffer {ms(effects.get('barriers_one_buffer'))}), "
+                          f"dispatch form {ms(effects.get('dispatch'))} (hybrid against concurrent), "
+                          f"commit split {ms(effects.get('split'))} (every 256 launches against one buffer), "
+                          f"zero fill {ms(effects.get('fill'))}."]
             if prog["barrier_free_floor"]:
                 floor = prog["barrier_free_floor"]
                 lines += ["", f"Most that fusing dependent launches could save: "
-                              f"{floor['most_fusion_could_save_ns'] / 1e6:.3f} ms of GPU time a replay."]
+                              f"{floor['most_fusion_could_save_ns'] / 1e6:.3f} ms of GPU time a replay "
+                              "(serving form against concurrent with no barrier in one buffer: all three "
+                              "settings at once)."]
         lines += ["", "| launches | GPU ms | block | kernel |", "|---:|---:|---|---|"]
         for row in prog["by_kernel"][:30]:
             lines.append(f"| {row['launches']} | {row['gpu_ns'] / 1e6:.3f} | {row['block']} | `{short(row['kernel'])}` |")

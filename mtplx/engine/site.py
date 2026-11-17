@@ -204,6 +204,10 @@ def _profile_mode() -> str:
 # every N launches). The serving default first; then the commit split, the
 # barrier placements and the dispatch orders around it; last the program with
 # no barrier at all (wrong results, dropped): the floor fusing could reach.
+# Each effect is read with the other two settings held: barriers =
+# concurrent/minimal/256 - concurrent/none/256, dispatch = hybrid/minimal/256
+# - concurrent/minimal/256, split = hybrid/minimal/256 - hybrid/minimal/0
+# (``census.effects``).
 _CENSUS_FORMS = (
     ("hybrid", "minimal", 256),
     ("hybrid", "minimal", 0),
@@ -2415,7 +2419,24 @@ class ReplaySite:
     ) -> None:
         """``<key>.forms.json``: the program's GPU and wall time in each form of
         ``_CENSUS_FORMS``, every replay on fresh private copies, its outputs
-        dropped. The serving form is first, the barrier-free floor last."""
+        dropped.
+
+        Every form runs with the working memory and fresh outputs zeroed
+        (``fill=0``): without barriers a launch can read an index buffer before
+        the launch that writes it, and a recycled buffer's bytes read as an
+        expert id or an offset would index out of bounds; zero is in range.
+        The serving form is timed once more without the fill (what serving
+        pays). The forms are interleaved, one replay of each in turn, so a GPU
+        clock that ramps or is cut over the census weighs on every form alike.
+        Before and after, the serving form replays on fresh copies and the two
+        results are compared bit for bit; a difference or a stuck engine marks
+        the file ``floor_suspect`` and says so.
+
+        Short context only: every replay copies each input the program writes,
+        the KV banks included (about 150 MB at 4K tokens on the 35B, linear in
+        context), 115 times. The census runs inside the first verify of each
+        key, so that request's times are not serving figures.
+        """
 
         path = self._dump_path(entry, "forms.json")
         if path is None or entry.program is None:
@@ -2430,30 +2451,45 @@ class ReplaySite:
             except Exception as exc:  # noqa: BLE001 - reported in the file
                 encode = {"error": repr(exc)[:200]}
             del copies
-        for dispatch, barriers, split in _CENSUS_FORMS:
-            figures: list[dict] = []
-            reason = ""
-            for rep in range(1 + _CENSUS_REPS):
+        reference = self._census_serving_outputs(engine, entry, inputs, admit)
+        forms = [(*form, 0) for form in _CENSUS_FORMS] + [(*_CENSUS_FORMS[0], None)]
+        figures: list[list[dict]] = [[] for _ in forms]
+        declined = [""] * len(forms)
+        for rep in range(1 + _CENSUS_REPS):
+            for index, (dispatch, barriers, split, fill) in enumerate(forms):
+                if declined[index]:
+                    continue
                 copies = self._replay_inputs(engine, entry, inputs, admit)
                 if copies is None:
-                    reason = "no_memory_for_copies"
-                    break
+                    declined[index] = "no_memory_for_copies"
+                    continue
                 stats, reason = engine.time_form(
-                    program, copies, dispatch=dispatch, barriers=barriers, split=split
+                    program, copies, dispatch=dispatch, barriers=barriers, split=split, fill=fill
                 )
                 del copies
                 if stats is None:
-                    break
-                if rep:
-                    figures.append(stats)
-            row: dict[str, Any] = {"dispatch": dispatch, "barriers": barriers, "split": split}
+                    declined[index] = reason or "declined"
+                elif rep:
+                    figures[index].append(stats)
+        after = self._census_serving_outputs(engine, entry, inputs, admit)
+        if reference is None or after is None:
+            check: dict[str, Any] = {"compared": False}
+        else:
+            difference = compare_outputs(after, reference)
+            check = {"compared": True, "equal": difference is None}
+            if difference is not None:
+                check["first_difference"] = difference
+        check["engine_stuck"] = bool(engine.stuck())
+        suspect = check["engine_stuck"] or not check.get("equal", False)
+        for (dispatch, barriers, split, fill), reason, timed in zip(forms, declined, figures):
+            row: dict[str, Any] = {"dispatch": dispatch, "barriers": barriers, "split": split, "fill": fill}
             if reason:
                 row["declined"] = reason
-            if figures:
+            if timed:
                 for column in ("gpu_ns", "wall_ns", "encode_ns", "wait_ns"):
-                    values = sorted(int(f.get(column, 0) or 0) for f in figures)
+                    values = sorted(int(f.get(column, 0) or 0) for f in timed)
                     row[column] = {"min": values[0], "median": values[len(values) // 2], "max": values[-1]}
-                last = figures[-1]
+                last = timed[-1]
                 row["command_buffers"] = int(last.get("command_buffers", 0) or 0)
                 row["passes"] = int(last.get("passes", 0) or 0)
                 row["barriers_encoded"] = int(last.get("barriers", 0) or 0)
@@ -2464,10 +2500,35 @@ class ReplaySite:
             "launches": program.launches,
             "barriers_by_form": dict(getattr(program, "barriers", {}) or {}),
             "reps": _CENSUS_REPS,
+            "order": "interleaved",
+            "fill": 0,
             "null_encoder": encode,
+            "after_check": check,
+            "floor_suspect": suspect,
             "forms": rows,
         }, indent=1))
-        self._say("census", f"forms of {entry.digest} timed into {path}", limit=8)
+        if suspect:
+            self._say("census", f"forms of {entry.digest}: the serving replay after the barrier-free forms "
+                      f"was not proven unchanged ({check}); the floor is suspect ({path})", limit=8)
+        else:
+            self._say("census", f"forms of {entry.digest} timed into {path}", limit=8)
+
+    def _census_serving_outputs(
+        self, engine: Any, entry: _Entry, inputs: list, admit: Callable[[int], bool] | None
+    ) -> list | None:
+        """The program's outputs in its serving form on fresh copies (None when
+        the copies or the replay are refused): the census's before-and-after
+        proof that the barrier-free forms left nothing behind."""
+
+        copies = self._replay_inputs(engine, entry, inputs, admit)
+        if copies is None or entry.program is None:
+            return None
+        outputs, _reason = engine.try_run(entry.program, copies)
+        del copies
+        if outputs is None:
+            return None
+        mx.eval(*outputs)
+        return outputs
 
     def _profile(self, engine: Any, entry: _Entry, replay_inputs: list) -> None:
         """Per-step GPU time of the program, once per key, on private copies."""
