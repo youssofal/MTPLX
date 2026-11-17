@@ -132,8 +132,9 @@ from mtplx.profiles import (
     QWEN38_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
     QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID,
     QWEN38_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
+    QWEN36_35B_LANE_FIXED_DEPTH,
     QWEN36_35B_LANE_MAX_DEPTH,
-    QWEN36_35B_LANE_POLICY_DEPTH,
+    QWEN36_35B_LANE_POLICY,
     QWEN36_35B_OPTIMIZED_BALANCE_FP16_HF_MODEL_ID,
     QWEN36_35B_OPTIMIZED_BALANCE_FP16_PUBLIC_MODEL_ID,
     QWEN36_35B_OPTIMIZED_BALANCE_HF_MODEL_ID,
@@ -1338,32 +1339,37 @@ def _apply_qwen36_35b_optimized_speed_defaults(args: Any, model_id: str) -> None
     args._lane_depth_ceiling = QWEN36_35B_LANE_MAX_DEPTH
     injected = set(getattr(args, "_injected_default_flags", set()) or set())
     # Capture-commit verification, which the server runs on the compiled bank
-    # for this family (_server_runtime_env_overrides), drafting up to three
-    # tokens with the depth chosen each round from the rounds already done.
-    # Until V3 night 1 this pack ran target_prefix at depth 1, where every
-    # rejected round re-forwards the trunk, so each depth above 1 lost. On
-    # this MoE an extra draft step still costs more than it gains on most
-    # text (each verify row reads eight more experts in every layer), so the
-    # per-round policy drafts one token most rounds and more only where the
-    # drafts it sees pay. Receipt: V3 night 1 window moe-1 (round split by
-    # depth on both lanes). That was the draft head as shipped; with its norm
-    # repaired (V3 night 2) its drafts keep far more and depth 3 is the faster
-    # fixed depth. The batch service (`--scheduler-mode mtp_batch`)
-    # is its own contract, target_prefix at depth 1 (_validate_mtp_batch_
-    # settings), and keeps it.
+    # for this family (_server_runtime_env_overrides), every round drafting
+    # three tokens. With the draft head's norm repaired (V3 night 2, the packs
+    # shipped it without its +1) the drafts keep 0.91 / 0.90 / 0.87 by step on
+    # the founder prompt, and a fixed depth 3 beats both depth 1 (200.1 and
+    # 206.4 against 180.2 and 181.7 tok/s, window layersw5) and the per-round
+    # choice (230.3 against 202.1 on the founder prompt, 165.0 against 158.1
+    # at cold 16K, window leadw5; the choice ends a round after one draft in
+    # a third of its rounds). So the default is the fixed depth with the
+    # policy off, and the choice (``profiles.QWEN36_35B_LANE_POLICY``) is what
+    # the adaptive-depth switch turns on (``--adaptive-policy rounds``). The
+    # batch service (`--scheduler-mode mtp_batch`) is its own contract,
+    # target_prefix at depth 1 (_validate_mtp_batch_settings), and keeps it.
     scheduler = getattr(args, "scheduler_mode", "serial")
     batch_service = str(getattr(scheduler, "value", scheduler)) == "mtp_batch"
     if "depth" not in cli_flags:
-        # With or without the per-round choice the lane drafts up to
-        # ``QWEN36_35B_LANE_POLICY_DEPTH`` (3) by default.
-        args.depth = 1 if batch_service else QWEN36_35B_LANE_POLICY_DEPTH
+        # The fixed depth, also the choice's ceiling when the switch is on
+        # (both 3).
+        args.depth = 1 if batch_service else QWEN36_35B_LANE_FIXED_DEPTH
     if "verify-strategy" not in cli_flags:
         args.verify_strategy = "target_prefix" if batch_service else "capture_commit"
     # Over a client table's policy too (`mtplx start pi` and `hermes` set the
     # expected-value one, unmeasured on this MoE), as the app's 35B preset
     # replaces its targets' policy: only a policy the user typed stays.
     if "adaptive-policy" not in cli_flags and not batch_service:
-        args.adaptive_policy = "rounds"
+        args.adaptive_policy = "none"
+    if not batch_service:
+        # The lane's own per-round choice, what the app's adaptive-depth switch
+        # turns on live: the app names it expected_value when the daemon runs
+        # none, and the server gives this lane its own policy instead
+        # (``--lane-adaptive-policy``, ``_mtplx_apply_settings_payload``).
+        args._lane_adaptive_policy = QWEN36_35B_LANE_POLICY
     if "draft-temperature" not in cli_flags:
         args.draft_temperature = 0.6
         injected.add("draft-temperature")
@@ -10422,6 +10428,11 @@ def cmd_serve_public(args: Any) -> int:
     if lane_depth_ceiling is not None:
         # The lane's own depth ceiling (``descriptors.descriptor_from_runtime``).
         cmd.extend(["--lane-depth-ceiling", str(int(lane_depth_ceiling))])
+    lane_adaptive_policy = getattr(args, "_lane_adaptive_policy", None)
+    if lane_adaptive_policy:
+        # The lane's own per-round choice, what the app's adaptive-depth switch
+        # turns on live (``_mtplx_apply_settings_payload``).
+        cmd.extend(["--lane-adaptive-policy", str(lane_adaptive_policy)])
     adaptive_policy = str(getattr(args, "adaptive_policy", "none") or "none")
     if adaptive_policy != "none":
         cmd.extend(["--adaptive-policy", adaptive_policy])

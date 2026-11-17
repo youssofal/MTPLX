@@ -20670,6 +20670,7 @@ def _mtplx_apply_settings_payload(
     applied: dict[str, Any] = {}
     with state.lock:
         backend = _backend_descriptor(state)
+        previous_policy = str(getattr(state.args, "adaptive_policy", "none") or "none")
         for key, raw in payload.items():
             if raw is None:
                 continue
@@ -20737,6 +20738,18 @@ def _mtplx_apply_settings_payload(
             else:
                 setattr(state.args, key, value)
             applied[key] = value
+        lane_policy = getattr(state.args, "_lane_adaptive_policy", None)
+        if (
+            lane_policy not in (None, "none", "expected_value")
+            and previous_policy == "none"
+            and applied.get("adaptive_policy") == "expected_value"
+        ):
+            # The app turns "adaptive depth" on under its own default name
+            # when the daemon runs no policy; on a lane with its own per-round
+            # choice (the 35B-A3B's ``rounds``, ``--lane-adaptive-policy``) the
+            # switch means that choice.
+            state.args.adaptive_policy = lane_policy
+            applied["adaptive_policy"] = lane_policy
         implicit_draft_updates: dict[str, Any] = {}
         if getattr(state, "draft_sampler", None) is not None:
             for source, target in (
@@ -47228,6 +47241,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--lane-depth-ceiling",
         dest="_lane_depth_ceiling",
         type=int,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    # Set by `mtplx serve` for a lane with its own per-round choice (the
+    # 35B-A3B's ``rounds``): what the live settings give it when the app turns
+    # adaptive depth on (``_mtplx_apply_settings_payload``).
+    parser.add_argument(
+        "--lane-adaptive-policy",
+        dest="_lane_adaptive_policy",
         default=None,
         help=argparse.SUPPRESS,
     )

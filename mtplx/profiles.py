@@ -167,6 +167,15 @@ QWEN36_35B_OPTIMIZED_BALANCE_FP16_PUBLIC_MODEL_ID = (
 #: measured deeper one wins on this pack.
 QWEN36_35B_LANE_MAX_DEPTH = 6
 QWEN36_35B_LANE_POLICY_DEPTH = 3
+#: The lane's default: every round drafts this fixed depth, the per-round
+#: choice off (``QWEN36_35B_LANE_POLICY``, what the adaptive-depth switch
+#: turns on, drafts up to ``..._POLICY_DEPTH``). On the repaired draft head
+#: pinned depth 3 beat the choice: founder prompt, 1,024 tokens, 230.3 against
+#: 202.1 tok/s; cold 16K decode 165.0 against 158.1 (window leadw5, V3 night 2,
+#: UNSCORED); and it beat fixed depth 1, 200.1 / 206.4 against 180.2 / 181.7
+#: (window layersw5).
+QWEN36_35B_LANE_FIXED_DEPTH = 3
+QWEN36_35B_LANE_POLICY = "rounds"
 QWEN38_BARE_SPEED_HF_MODEL_ID = "Youssofal/Qwen3.8-27B-MTPLX-Bare-Speed"
 QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID = (
     "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"

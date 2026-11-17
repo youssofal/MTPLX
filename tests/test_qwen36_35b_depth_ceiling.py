@@ -18,7 +18,12 @@ import pytest
 
 from mtplx.backends.descriptors import QWEN3_NEXT_DESCRIPTOR, descriptor_from_runtime
 from mtplx.commands import public
-from mtplx.profiles import QWEN36_35B_LANE_MAX_DEPTH, QWEN36_35B_LANE_POLICY_DEPTH
+from mtplx.profiles import (
+    QWEN36_35B_LANE_FIXED_DEPTH,
+    QWEN36_35B_LANE_MAX_DEPTH,
+    QWEN36_35B_LANE_POLICY,
+    QWEN36_35B_LANE_POLICY_DEPTH,
+)
 from mtplx.server import openai
 
 pytest.importorskip("fastapi")
@@ -72,7 +77,11 @@ def test_every_lane_model_declares_the_ceiling_and_keeps_its_default_depth(model
     args = _lane_args()
     public._apply_qwen36_35b_optimized_speed_defaults(args, model_id)
     assert args._lane_depth_ceiling == QWEN36_35B_LANE_MAX_DEPTH
-    assert (args.depth, args.adaptive_policy) == (QWEN36_35B_LANE_POLICY_DEPTH, "rounds") == (3, "rounds")
+    # The default is the fixed depth with the policy off; the lane's own
+    # choice is what the adaptive-depth switch turns on.
+    assert (args.depth, args.adaptive_policy) == (QWEN36_35B_LANE_FIXED_DEPTH, "none") == (3, "none")
+    assert args._lane_adaptive_policy == QWEN36_35B_LANE_POLICY == "rounds"
+    assert QWEN36_35B_LANE_POLICY_DEPTH == 3
 
 
 def test_another_model_declares_no_ceiling():
@@ -142,8 +151,64 @@ def test_adaptive_depth_off_launches_the_lane_at_depth_three_too():
     # (--adaptive-policy none, no --depth) keeps the lane's depth 3.
     args = _lane_args(_typed={"adaptive-policy"})
     public._apply_qwen36_35b_optimized_speed_defaults(args, public.QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID)
-    assert (args.depth, args.adaptive_policy) == (QWEN36_35B_LANE_POLICY_DEPTH, "none") == (3, "none")
+    assert (args.depth, args.adaptive_policy) == (QWEN36_35B_LANE_FIXED_DEPTH, "none") == (3, "none")
     assert args._lane_depth_ceiling == QWEN36_35B_LANE_MAX_DEPTH
+
+
+def test_a_typed_choice_stays_and_drafts_up_to_three():
+    args = _lane_args(adaptive_policy="rounds", _typed={"adaptive-policy"})
+    public._apply_qwen36_35b_optimized_speed_defaults(args, public.QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID)
+    assert (args.depth, args.adaptive_policy) == (QWEN36_35B_LANE_POLICY_DEPTH, "rounds")
+
+
+def test_the_batch_service_keeps_its_own_contract():
+    args = _lane_args(scheduler_mode="mtp_batch")
+    public._apply_qwen36_35b_optimized_speed_defaults(args, public.QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID)
+    assert (args.depth, args.verify_strategy) == (1, "target_prefix")
+    assert not hasattr(args, "_lane_adaptive_policy")
+
+
+def test_the_server_takes_the_lanes_policy_from_serve():
+    assert openai.parse_args(["--lane-adaptive-policy", "rounds"])._lane_adaptive_policy == "rounds"
+    assert openai.parse_args([])._lane_adaptive_policy is None
+
+
+def test_the_apps_switch_turns_the_lanes_own_choice_on():
+    # The app sends expected_value when it turns "adaptive depth" on over a
+    # daemon running no policy (InferenceParamsOverlay); on the 35B lane that
+    # is the lane's own per-round choice, at the same depth.
+    state = _fake_state()
+    state.args._lane_adaptive_policy = "rounds"
+    state.args._lane_depth_ceiling = 6
+    state.args.depth = 3
+    state.args.adaptive_policy = "none"
+    client = TestClient(openai.create_app(state))
+    response = client.post("/v1/mtplx/settings", json={"depth": 3, "adaptive_policy": "expected_value"})
+    assert response.status_code == 200, response.text
+    assert (state.args.adaptive_policy, state.args.depth) == ("rounds", 3)
+    # Off again: the fixed depth, the policy off.
+    response = client.post("/v1/mtplx/settings", json={"depth": 3, "adaptive_policy": "none"})
+    assert response.status_code == 200, response.text
+    assert (state.args.adaptive_policy, state.args.depth) == ("none", 3)
+
+
+def test_another_lane_keeps_the_policy_it_was_sent():
+    state = _fake_state()
+    state.args.adaptive_policy = "none"
+    client = TestClient(openai.create_app(state))
+    response = client.post("/v1/mtplx/settings", json={"adaptive_policy": "expected_value"})
+    assert response.status_code == 200, response.text
+    assert state.args.adaptive_policy == "expected_value"
+
+
+def test_a_daemon_already_on_another_policy_keeps_what_it_was_sent():
+    state = _fake_state()
+    state.args._lane_adaptive_policy = "rounds"
+    state.args.adaptive_policy = "rounds"
+    client = TestClient(openai.create_app(state))
+    response = client.post("/v1/mtplx/settings", json={"adaptive_policy": "expected_value"})
+    assert response.status_code == 200, response.text
+    assert state.args.adaptive_policy == "expected_value"
 
 
 @pytest.mark.parametrize("depth, width", [(1, None), (3, None), (5, None), (6, 7)])
