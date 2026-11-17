@@ -567,20 +567,20 @@ def prove(gdn: Any, sizes: Sizes, rows: int, context: str, seed: int) -> tuple[O
     for threads in THREAD_LAYOUTS:
         for form in _CONV_FORMS:
             try:
-                wrong = None
+                wrong: list[str] = []
                 for case, want in zip(cases, wants):
                     got = _run(context, lambda *ops: launch(gdn, sizes, context, threads, form, *ops), *case)
-                    wrong = next((name for name, left, right in zip(_NAMES, want, got) if not _same(left, right)), None)
-                    if wrong is not None:
+                    wrong = [name for name, left, right in zip(_NAMES, want, got) if not _same(left, right)]
+                    if wrong:
                         break
             except Exception as exc:  # noqa: BLE001 - a layout this GPU refuses tries the next
                 why = f"{type(exc).__name__}: {exc}"
                 break
-            if wrong is None:
+            if not wrong:
                 return (threads, form), None
-            why = f"{wrong} differ from the layer's own launches"
-            if wrong != _NAMES[1]:
-                break  # not the convolution's form: another form of it cannot help
+            why = f"{', '.join(wrong)} differ from the layer's own launches (convolution written as {form})"
+            if _NAMES[1] not in wrong:
+                break  # the convolution's rows are right: another way of writing it cannot help
     return None, why
 
 
