@@ -103,6 +103,55 @@ def test_a_replayed_answer_feeds_the_head_what_teacher_forcing_feeds_it(runtime,
 
 
 @gpu
+def test_a_fixed_sequence_is_replayed_the_same_on_every_request(runtime, tmp_path, monkeypatch):
+    """A request whose prompt is a fixed sequence replays that sequence's answer
+    (not its own), through the runtime's contract only, keeping each round
+    start's overlap; the same sequence replayed twice scores identically, which
+    is what lets two arms be paired position by position."""
+
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    sequence = prompt(96) + list(_answer(runtime, seed=5).tokens)
+    fixed = tmp_path / "fixed.jsonl"
+    fixed.write_text(json.dumps({"id": "seq1", "kind": "code", "token_ids": sequence, "answer_start": 96}) + "\n")
+    folder = tmp_path / "replays"
+    monkeypatch.setenv(draft_replay.ENV, str(folder))
+    monkeypatch.setenv(draft_replay.FIXED_ENV, str(fixed))
+    reports = []
+    for seed in (6, 7):
+        generation.generate_mtpk(
+            runtime, sequence, max_tokens=2, sampler=SAMPLED, draft_sampler=SAMPLED, speculative_depth=3,
+            seed=seed, mtp_cache_policy="persistent", mtp_history_policy="committed", verify_strategy="batched",
+            stop_token_ids=set(),
+        )
+        (path,) = folder.glob("fixed-seq1-*.json")
+        reports.append(json.loads(path.read_text()))
+        path.unlink()
+    first, second = reports
+    assert "error" not in first, first.get("traceback")
+    assert first["fixed"] == {"id": "seq1", "kind": "code", "answer_start": 96}
+    assert first["request"]["prompt_tokens"] == 96
+    assert first["request"]["completion_tokens"] == len(sequence) - 96
+    assert set(first["teacher_forced"]) == {"runtime"}
+    chain = first["teacher_forced"]["runtime"]
+    assert chain["rounds"] > 0 and all(value is not None for value in chain["overlap"])
+    per_start = chain["per_start"]
+    assert [len(s) for s in per_start["starts"]] == [len(o) for o in per_start["overlap"]]
+    assert per_start == second["teacher_forced"]["runtime"]["per_start"]
+    assert not list(folder.glob("replay-*.json"))
+
+
+def test_only_a_listed_sequence_is_fixed(tmp_path, monkeypatch):
+    fixed = tmp_path / "fixed.jsonl"
+    fixed.write_text(json.dumps({"id": "a", "token_ids": [1, 2, 3], "answer_start": 1}) + "\n")
+    monkeypatch.delenv(draft_replay.FIXED_ENV, raising=False)
+    assert draft_replay._fixed_entry([1, 2, 3]) is None
+    monkeypatch.setenv(draft_replay.FIXED_ENV, str(fixed))
+    assert draft_replay._fixed_entry([1, 2, 3])["id"] == "a"
+    assert draft_replay._fixed_entry([1, 2]) is None
+    assert draft_replay._fixed_entry([1, 2, 3, 4]) is None
+
+
+@gpu
 def test_unarmed_nothing_is_recorded_or_written(runtime, tmp_path, monkeypatch):
     monkeypatch.delenv(draft_replay.ENV, raising=False)
     _answer(runtime, seed=4)
