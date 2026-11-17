@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shlex
 import stat
 import tomllib
 from pathlib import Path
@@ -84,11 +85,31 @@ def test_claude_code_learns_the_served_window_and_a_proportional_answer_budget()
 def test_claude_code_settings_file_is_mtplx_owned_and_carries_the_same_env():
     plan = _plan("claude-code")
     (path, text), = plan["files"].items()
-    assert plan["argv"] == ["claude", "--settings", path]
+    assert plan["argv"] == [
+        "claude",
+        "--settings",
+        path,
+        "--append-system-prompt",
+        ac.CLAUDE_CODE_TERMINAL_NOTE,
+    ]
     assert Path(path) == ac.clients_dir() / "claude-code" / "settings.json"
     assert json.loads(text) == {"env": plan["env"]}
     # Never the user's own Claude Code files.
     assert ".claude" not in Path(path).parts
+
+
+def test_claude_code_is_told_its_terminal_draws_no_latex_and_to_keep_a_no_search_request():
+    """16 Nov: Flash-Next answered a maths question in Claude Code with raw
+    LaTeX, and searched the web on the follow-up to "without searching". The
+    note rides on Claude Code's own flag, the same text on every request."""
+
+    plan = _plan("claude-code")
+    note = plan["argv"][plan["argv"].index("--append-system-prompt") + 1]
+    assert note == ac.CLAUDE_CODE_TERMINAL_NOTE
+    assert "not LaTeX" in note and "$...$" in note
+    assert "not to search" in note
+    assert "\n" not in note  # one line in the Terminal script MTPLX writes
+    assert _plan("codex")["argv"].count("--append-system-prompt") == 0
 
 
 def test_plan_files_are_written_owner_only(tmp_path):
@@ -154,7 +175,10 @@ def test_terminal_script_sets_env_runs_the_users_copy_and_explains_a_missing_cli
     assert f"export ANTHROPIC_MODEL={MODEL}" in script
     assert 'command -v claude' in script and "/opt/x/claude" in script
     assert "exit 127" in script and "code.claude.com" in script
-    assert script.rstrip().endswith(f"--settings {tmp_path / 's.json'}")
+    assert script.rstrip().endswith(
+        f"--settings {tmp_path / 's.json'} --append-system-prompt "
+        + shlex.quote(ac.CLAUDE_CODE_TERMINAL_NOTE)
+    )
 
 
 def test_open_in_terminal_writes_into_mtplx_owned_folders_only(tmp_path, monkeypatch):
