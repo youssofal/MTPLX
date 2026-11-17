@@ -4,7 +4,8 @@ On the tiny Qwen3.5-MoE with the fixtures of ``test_qwen35_verify_site.py``:
 
 * an image turn (the dense position route, the draft head aligned with the
   prompt) takes the draft program with the request's delta as an input, and
-  gives the eager draft's tokens;
+  gives the tokens of the eager draft step as it runs while the program is on
+  (the capacity view, class B on the draft side);
 * with ``MTPLX_DRAFT_PROGRAM_NATIVE=1`` the program's site records the step,
   seals it, checks it bit for bit against the compiled MLX step at first use
   and then replays it, and the answer is the eager draft's, token for token,
@@ -42,13 +43,16 @@ def test_the_draft_program_replays_on_the_native_executor(runtime, monkeypatch):
     from mtplx import draft_program
 
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
-    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM", "0")
+    # The reference: the program on but declining every step, so each draft
+    # step is the eager one through the capacity view (class B's eager form).
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM", "1")
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM_HISTORY_STEP", "256")
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM_MIN_HISTORY", "1000000")
     eager_policy = _EveryStep(3)
     eager = _policy_answer(runtime, eager_policy)
+    monkeypatch.delenv("MTPLX_DRAFT_PROGRAM_MIN_HISTORY")
     monkeypatch.delenv("MTPLX_NATIVE_ENGINE")
-    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM", "1")
     monkeypatch.setenv("MTPLX_DRAFT_PROGRAM_NATIVE", "1")
-    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM_HISTORY_STEP", "256")
     monkeypatch.setattr(draft_program, "RECHECK_STEPS", 16)
     # A program and a site of this test's own (the runtime is the module's).
     monkeypatch.setattr(runtime, "_mtplx_draft_programs", None, raising=False)
@@ -69,10 +73,11 @@ def test_the_draft_program_replays_on_the_native_executor(runtime, monkeypatch):
 @gpu
 def test_an_image_turn_takes_the_draft_program_with_its_delta(image_runtime, monkeypatch):
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
-    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM", "0")
-    eager = _answer(image_runtime, image=True)
     monkeypatch.setenv("MTPLX_DRAFT_PROGRAM", "1")
     monkeypatch.setenv("MTPLX_DRAFT_PROGRAM_HISTORY_STEP", "256")
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM_MIN_HISTORY", "1000000")
+    eager = _answer(image_runtime, image=True)
+    monkeypatch.delenv("MTPLX_DRAFT_PROGRAM_MIN_HISTORY")
     monkeypatch.setattr(image_runtime, "_mtplx_draft_programs", None, raising=False)
     answer = _answer(image_runtime, image=True)
     report = _bank(answer)["draft_program"]

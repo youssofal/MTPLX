@@ -1034,6 +1034,15 @@ def inject_mtp_support(
                         "layers; rebuild it with make_mtp_cache()"
                     )
                 layer_caches = mtp_cache
+                if int(x.shape[1]) == 1:
+                    # With the draft program on, a one-row eager draft step
+                    # attends over its history's whole buffer under a mask, as
+                    # the program (and the compiled verify bank) does, so the
+                    # two give the same bits (draft side only: the target's
+                    # distribution never depends on the draft's arithmetic).
+                    from .draft_program import capacity_views
+
+                    layer_caches = capacity_views(layer_caches)
             else:
                 layer_caches = [None] * num_draft_layers
             # All draft-layer caches advance in lockstep, so the mask derived

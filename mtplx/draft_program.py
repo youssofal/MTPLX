@@ -1,4 +1,4 @@
-"""The draft step as one compiled program with its own read (K12, first form).
+"""The draft step as one compiled program with its own read (K12).
 
 A draft step of the capture-commit lane is built by Python every step: the
 draft head's forward (embedding, two norms, the input product, one attention
@@ -19,18 +19,26 @@ host then draws the token from that support exactly as the separate read's
 caller does (``fast_sampling.row_distribution_from_step_read``): same
 distribution, same draw.
 
-Exactness. The program runs the draft head's own modules (``_mtp_core``) and
-differs from the eager step in one place: attention over the history's whole
-capacity under a mask instead of over a slice of its exact length. Rows past
-the length contribute nothing, and the attention kernel MLX picks keeps each
-row in the same lane and order as long as both calls take the same kernel
-form, which they do when the history and the capacity are on the same side of
-its one-pass/two-pass line. That is not assumed: the first call of every
-capacity on each side of the line is checked against the eager step on a copy
-of the history (logits, next hidden row and the written history row, bit for
-bit), and checked again every ``RECHECK_STEPS`` steps. A difference keeps that
-capacity on the eager step for the rest of the process, counted. The program
-is class A where it serves.
+Exactness (class B, draft side only; the lead's ruling, V3 night 2, 06:47).
+The program attends over the history's whole capacity under a mask; the stock
+eager step attended over the exact history with no mask, and MLX's vector
+attention gives other bits for the two (window ``layersw3``: three capacities
+failed a bit check against it and two answers moved). So while the program is
+on, every one-row eager draft step attends the program's way too
+(``CapacityView``, installed by ``mtp_patch._mtp_core``): program and eager
+step are one computation, checked bit for bit at the first call of every
+capacity (logits, next hidden row and the written row, on a copy of the
+history) and every ``RECHECK_STEPS`` steps after, a difference keeping that
+capacity eager, counted.
+
+Why the target's distribution cannot move: the draft only proposes. Every
+proposed token is kept or rejected by the exact test against the target's own
+distribution (keep with probability min(1, p/q), else draw from the normalised
+max(0, p - q)), and that test returns tokens distributed exactly as the
+target's p for any q. This change alters q only, in its last bits, so which
+tokens a seed gives may change and how often a draft is kept may move; the
+distribution of every answer stays the target's. Acceptance by step is
+measured against today's on fixed sequences before it goes on.
 
 The native executor (``MTPLX_DRAFT_PROGRAM_NATIVE=1``, off until measured):
 the program is a fixed-shape function of its inputs for a history capacity,
@@ -61,20 +69,93 @@ import numpy as np
 
 SWITCH = "MTPLX_DRAFT_PROGRAM"  # "1": draft steps as one program; off until its real-pack proof
 NATIVE_SWITCH = "MTPLX_DRAFT_PROGRAM_NATIVE"  # "1": the program replayed by the native executor
+#: "0": no check against the eager step (a diagnostic, for timing the program
+#: where its masked attention and the eager step's exact one round apart: the
+#: draft side only, the target's distribution untouched; never a default).
+CHECK_SWITCH = "MTPLX_DRAFT_PROGRAM_CHECK"
 #: The draft step's replay site, one per loaded model.
 DRAFT_SITE = "qwen35.draft"
 _SITE_ATTRIBUTE = "_mtplx_native_draft_site"
 #: The history banks a step writes one row of, at the offset input:
 #: (input, axis, offset input, rows) for keys and values (``ReplaySite.begin``).
 _WINDOWS = [(2, 2, 4, 1), (3, 2, 4, 1)]
-#: Rows the draft history's buffers grow by while the program serves: a new
-#: capacity is a new compiled shape and a new first-use check, so it should be
-#: rare; at most this many rows of padding (2 KiB a row on the 35B).
+#: Rows the draft history's buffers grow by while the program serves a long
+#: history: a new capacity is a new compiled shape and a new first-use check,
+#: so it should be rare; at most this many rows of padding (2 KiB a row on the
+#: 35B).
 HISTORY_STEP = 4096
-#: The history length from which MLX's vector attention takes its two-pass
-#: form on the GPUs it was measured on (a shorter history and a capacity past
-#: it would take two different forms, so the check is keyed on this side).
-TWO_PASS_FROM = 1024
+class CapacityView:
+    """A stock draft history seen by a one-row draft step as its whole buffer
+    under a mask: the attention the draft program (and the compiled verify
+    bank) runs, so the eager step and the program give the same bits.
+
+    The stock cache hands a one-row step the exact history and no mask; MLX's
+    vector attention over the exact history and over the buffer under a mask
+    round apart (window ``layersw3``: three capacities failed their bit check
+    and two answers moved). Draft side only: the target's distribution never
+    depends on how the draft is computed (``module docstring``). Used only
+    while the draft program is on and the buffer has room for the row (a
+    full history grows on the stock path, where the program declines too).
+    """
+
+    __slots__ = ("entry",)
+
+    def __init__(self, entry: Any) -> None:
+        self.entry = entry
+
+    @property
+    def offset(self) -> int:
+        return self.entry.offset
+
+    @property
+    def keys(self):
+        return self.entry.keys
+
+    @property
+    def values(self):
+        return self.entry.values
+
+    @property
+    def state(self):
+        return self.entry.state
+
+    def make_mask(self, N: int, window_size=None, return_array: bool = False):
+        # The same rows as ``graphbank.TensorOffsetKVCache.make_mask`` with a
+        # host offset: query row i sees the keys up to offset + i.
+        del window_size, return_array
+        capacity = int(self.entry.keys.shape[2])
+        rinds = mx.arange(capacity)
+        linds = int(self.entry.offset) + mx.arange(N)
+        return linds[:, None] >= rinds[None, :]
+
+    def update_and_fetch(self, keys, values):
+        self.entry.update_and_fetch(keys, values)
+        return self.entry.keys, self.entry.values
+
+
+def capacity_views(caches: list) -> list:
+    """``caches`` with each stock history that has room for one more row seen
+    through ``CapacityView`` while the draft program is on; as they are
+    otherwise."""
+
+    if not enabled():
+        return caches
+    out = []
+    for entry in caches:
+        keys = getattr(entry, "keys", None)
+        offset = getattr(entry, "offset", None)
+        if (
+            keys is not None
+            and isinstance(offset, int)
+            and not isinstance(entry, CapacityView)
+            and offset + 1 <= int(keys.shape[2])
+            and hasattr(entry, "update_and_fetch")
+            and type(entry).__name__ == "KVCache"
+        ):
+            out.append(CapacityView(entry))
+        else:
+            out.append(entry)
+    return out
 #: Steps between two checks of one capacity against the eager step.
 RECHECK_STEPS = 2048
 #: The depth choice's top values (``generation._draft_confidence_metrics``).
@@ -110,6 +191,10 @@ def enabled() -> bool:
     # Off by default until the same-answer window on the real pack and the
     # step time are in (then it turns on for every request it serves).
     return os.environ.get(SWITCH, "").strip().lower() in {"1", "on", "true", "yes"}
+
+
+def checks_enabled() -> bool:
+    return os.environ.get(CHECK_SWITCH, "").strip().lower() not in {"0", "off", "false", "no"}
 
 
 def native_enabled() -> bool:
@@ -172,12 +257,14 @@ def _min_history() -> int:
         return 0
 
 
-def _history_step() -> int:
+def _history_step(default: int = HISTORY_STEP) -> int:
+    """The growth step (``MTPLX_DRAFT_PROGRAM_HISTORY_STEP``: tests)."""
+
     raw = os.environ.get("MTPLX_DRAFT_PROGRAM_HISTORY_STEP", "").strip()
     try:
-        return max(16, int(raw)) if raw else HISTORY_STEP
+        return max(16, int(raw)) if raw else default
     except ValueError:
-        return HISTORY_STEP
+        return default
 
 
 class DraftStep:
@@ -212,10 +299,9 @@ class DraftProgram:
         # An image request's step rotates at the history offset plus the
         # request's delta (a sixth input), so one trace serves every delta.
         self._fn_delta = mx.compile(self._step_fn_delta)
-        # (capacity, two-pass side, image delta) -> steps since its last
-        # check; the refused ones.
-        self._proven: dict[tuple[int, bool, bool], int] = {}
-        self._refused: set[tuple[int, bool, bool]] = set()
+        # (capacity, image delta) -> steps since its last check; the refused.
+        self._proven: dict[tuple[int, bool], int] = {}
+        self._refused: set[tuple[int, bool]] = set()
         self._broken = ""
         # The site's geometry: the program without its history capacity (the
         # site adds the inputs' layout, so each capacity is its own program
@@ -284,18 +370,20 @@ class DraftProgram:
         capacity = int(keys.shape[2])
         if length < _min_history():
             return _decline("history_short")
+        # The eager step grows a full history by this step: a new capacity is
+        # a new compiled shape and a new check, so the steps are long.
+        wanted_step = _history_step()
+        if int(getattr(entry, "step", 0) or 0) != wanted_step:
+            entry.step = wanted_step
         if length + 1 > capacity:
-            # The eager step grows the buffers by the history's step.
-            if int(getattr(entry, "step", 0) or 0) < _history_step():
-                entry.step = _history_step()
             return _decline("history_full")
-        if int(getattr(entry, "step", 0) or 0) < _history_step():
-            entry.step = _history_step()
-        side = (capacity, length >= TWO_PASS_FROM, rope_delta is not None)
+        side = (capacity, rope_delta is not None)
         if side in self._refused:
             return _decline("capacity_refused")
         since = self._proven.get(side)
-        check = since is None or since >= RECHECK_STEPS
+        check = (since is None or since >= RECHECK_STEPS) and checks_enabled()
+        if since is None and not check:
+            since = 0
         reference = self._eager_reference(hidden, token, entry, depth) if check else None
         token_array = mx.array([[int(token)]], dtype=mx.int32)
         offset = mx.array(length, dtype=mx.int32)

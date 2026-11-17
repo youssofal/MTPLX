@@ -486,24 +486,28 @@ def test_the_depth_choice_reads_its_metrics_with_the_drafts_own_read(runtime, mo
 
 @gpu
 def test_the_draft_program_gives_the_eager_draft_steps(runtime, monkeypatch):
-    """K12, first form: every draft step as one compiled program over the
-    draft history's buffers at their capacity, with the depth choice's top
-    values and the sampler's support read made inside it. The answer is the
-    eager draft's, token for token; the program served steps, checked its
-    capacity against the eager step first, and no check differed."""
+    """K12: every draft step as one compiled program over the draft history's
+    buffers at their capacity, with the depth choice's top values and the
+    sampler's support read made inside it. Its reference is the eager draft
+    step as it runs while the program is on (attention over the history's
+    buffer under a mask: ``draft_program.CapacityView``): the program's answer
+    is that step's, token for token; it served steps, checked its capacity
+    against the eager step first, and no check differed."""
 
     from mtplx import draft_program
 
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
-    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM", "0")
-    eager_policy = _EveryStep(3)
-    eager = _policy_answer(runtime, eager_policy)
-    assert _bank(eager)["draft_program"]["admission"] == "switched_off"
     monkeypatch.setenv("MTPLX_DRAFT_PROGRAM", "1")
-    # The tiny prompt's history is short: keep its capacity on the same side
-    # of the attention kernel's one-pass/two-pass line as its length.
     monkeypatch.setenv("MTPLX_DRAFT_PROGRAM_HISTORY_STEP", "256")
     monkeypatch.setattr(draft_program, "RECHECK_STEPS", 16)
+    # The program on but declining every step: each draft step is the eager
+    # one, through the capacity view.
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM_MIN_HISTORY", "1000000")
+    eager_policy = _EveryStep(3)
+    eager = _policy_answer(runtime, eager_policy)
+    eager_report = _bank(eager)["draft_program"]
+    assert eager_report["steps"] == 0 and eager_report["eager_steps"].get("history_short", 0) > 0
+    monkeypatch.delenv("MTPLX_DRAFT_PROGRAM_MIN_HISTORY")
     policy = _EveryStep(3)
     answer = _policy_answer(runtime, policy)
     report = _bank(answer)["draft_program"]
@@ -511,6 +515,7 @@ def test_the_draft_program_gives_the_eager_draft_steps(runtime, monkeypatch):
     assert answer.tokens == eager.tokens
     assert policy.seen == eager_policy.seen  # the depth choice saw the same metrics
     assert report["admission"] == "admitted"
-    assert report["steps"] > 0 and report["checks"] >= 2
+    assert report["steps"] > 0 and report["checks"] >= 1
     assert "check_differs" not in report["eager_steps"]
+
 
