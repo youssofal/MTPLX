@@ -49,7 +49,7 @@ CHECK_MAX_BOUND = 5e-2
 _STATS = {"calls": 0, "checks": 0, "check_failures": 0, "fallbacks": 0}
 _CHECKED: dict[tuple, bool] = {}
 
-__all__ = ["ENV", "causal_attention", "prefill_attention", "stats", "supported"]
+__all__ = ["ENV", "causal_attention", "prefill_attention", "route_enabled", "stats", "supported"]
 
 
 _SOURCE = r"""
@@ -288,6 +288,15 @@ def enabled() -> bool:
     from mtplx.nax_detect import nax_available
 
     return bool(nax_available())
+
+
+def route_enabled() -> bool:
+    """Whether prefill forwards take this kernel: only with
+    ``MTPLX_PREFILL_ATTENTION_NAX=1`` until a window shows it faster on the
+    real pack (then on by default wherever :func:`enabled` holds)."""
+
+    raw = (os.environ.get(ENV) or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"} and enabled()
 
 
 def stats() -> dict[str, int]:

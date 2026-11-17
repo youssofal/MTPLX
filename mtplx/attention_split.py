@@ -22,6 +22,11 @@ from .rope_origin import (
 )
 
 
+#: A prefill forward at least this wide may take the tensor-unit attention for
+#: 256-wide heads (kernels/prefill_attention_nax.py); narrower ones keep MLX's.
+_PREFILL_ATTENTION_NAX_MIN_ROWS = 256
+
+
 def _env_enabled(name: str, *, default: bool = False) -> bool:
     raw = os.environ.get(name)
     if raw is None:
@@ -337,6 +342,26 @@ def _attention_has_gated_q_proj(attn: Any) -> bool:
     return int(weight.shape[0]) == expected
 
 
+def _prefill_attention_nax_wanted(attn: Any, x: mx.array, mask: Any) -> bool:
+    """Whether this forward takes the body below for the tensor-unit attention
+    of 256-wide heads (kernels/prefill_attention_nax.py): an eager prefill
+    forward of at least _PREFILL_ATTENTION_NAX_MIN_ROWS rows with the causal
+    mask, on a layer whose heads are 256 wide, with the route switched on.
+    The body is the stock forward row for row up to the attention call."""
+
+    if not (isinstance(mask, str) and mask == "causal"):
+        return False
+    if x.ndim != 3 or int(x.shape[1]) < _PREFILL_ATTENTION_NAX_MIN_ROWS:
+        return False
+    if int(getattr(attn, "head_dim", 0) or 0) != 256:
+        return False
+    if current_attention_phase() != "prefill" or in_compiled_step_body():
+        return False
+    from .kernels import prefill_attention_nax
+
+    return prefill_attention_nax.route_enabled()
+
+
 def _install_split_attention_hook(attn: Any) -> bool:
     cls = type(attn)
     if getattr(cls, "_mtplx_split_full_attention_installed", False):
@@ -351,7 +376,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
         cache: Any | None = None,
     ) -> mx.array:
         route_off = not getattr(self, "_mtplx_split_full_attention_enabled", False)
-        if route_off and not cache_owns_rotary_origin(cache):
+        nax_prefill = route_off and _prefill_attention_nax_wanted(self, x, mask)
+        if route_off and not nax_prefill and not cache_owns_rotary_origin(cache):
             # No MTPLX attention route asked for, and the cache has no rotary
             # origin of its own: the stock forward, untouched. A cache that
             # owns one (an image request on a compiled route) rotates at it
@@ -818,14 +844,31 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 cached_prefix_len=cached_prefix_len,
             )
         else:
-            output = scaled_dot_product_attention(
-                queries,
-                keys,
-                values,
-                cache=cache,
-                scale=self.scale,
-                mask=mask,
-            )
+            output = None
+            if (
+                isinstance(mask, str)
+                and mask == "causal"
+                and int(queries.shape[2]) >= _PREFILL_ATTENTION_NAX_MIN_ROWS
+                and current_attention_phase() == "prefill"
+                and not in_compiled_step_body()
+            ):
+                from .kernels import prefill_attention_nax
+
+                if prefill_attention_nax.route_enabled():
+                    output = prefill_attention_nax.prefill_attention(
+                        queries, keys, values, scale=self.scale
+                    )
+                    if output is not None:
+                        route = "prefill_attention_nax"
+            if output is None:
+                output = scaled_dot_product_attention(
+                    queries,
+                    keys,
+                    values,
+                    cache=cache,
+                    scale=self.scale,
+                    mask=mask,
+                )
         _note_kv_attention(self, cache, queries, output, mask, route, fallback)
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(attention_gate(output, gate))
