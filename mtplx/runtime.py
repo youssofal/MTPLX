@@ -1025,6 +1025,16 @@ def load(
             recurrent_rows_report["layers"] or recurrent_rows_report["declined"] or recurrent_rows_report["fenced"]
         ):
             logger.info("[recurrent-rows] %s", recurrent_rows_report)
+        # A recurrent layer's commit after a verify round (the convolution
+        # state's copy and the recurrence's replay) runs as one launch where
+        # this GPU proves it bit for bit (launch cut recurrent_commit).
+        from .kernels import recurrent_commit
+
+        recurrent_commit_report = recurrent_commit.install(model)
+        if recurrent_commit_report["declined"].get("all") != "switch off" and (
+            recurrent_commit_report["layers"] or recurrent_commit_report["declined"]
+        ):
+            logger.info("[recurrent-commit] %s", recurrent_commit_report)
     adapter_path = Path(mtp_adapter) if mtp_adapter is not None else None
     adapter_metadata = None
     adapter_merge_report = None

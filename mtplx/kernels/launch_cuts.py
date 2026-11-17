@@ -220,6 +220,7 @@ HOMES = (
     "mtplx.kernels.topk_select",
     "mtplx.kernels.qsa_draft_rows",
     "mtplx.kernels.expert_block",
+    "mtplx.kernels.recurrent_commit",
     "mtplx.kernels.recurrent_rows",
 )
 

@@ -3243,7 +3243,17 @@ def commit_captured_prefix(
         if capture is not None and hasattr(entry, "state"):
             capture_start = int(capture.get("capture_start", 0))
             adjusted_index = capture_index - capture_start
-            conv_state = mx.contiguous(capture["conv_states"][:, adjusted_index, :, :])
+            # A tape capture's two launches (this copy and the replay below)
+            # run as one where the launch cut recurrent_commit proved it.
+            fused_commit = None
+            if "tape" in capture:
+                from .kernels import recurrent_commit
+
+                fused_commit = recurrent_commit.commit(capture, capture_index + 1)
+            if fused_commit is not None:
+                conv_state = fused_commit[0]
+            else:
+                conv_state = mx.contiguous(capture["conv_states"][:, adjusted_index, :, :])
             if "conv" in detach_requested:
                 from .cache_state import detach_array_leaf
 
@@ -3254,14 +3264,17 @@ def commit_captured_prefix(
                         conv_state.nbytes
                     )
             if "tape" in capture:
-                replayed_state = _linear_gated_delta_from_conv_tape_replay(
-                    capture["tape"],
-                    capture["conv_out"],
-                    capture["g"],
-                    capture["state_in"],
-                    capture.get("gdn_meta", capture.get("gdn")),
-                    steps=capture_index + 1,
-                )
+                if fused_commit is not None:
+                    replayed_state = fused_commit[1]
+                else:
+                    replayed_state = _linear_gated_delta_from_conv_tape_replay(
+                        capture["tape"],
+                        capture["conv_out"],
+                        capture["g"],
+                        capture["state_in"],
+                        capture.get("gdn_meta", capture.get("gdn")),
+                        steps=capture_index + 1,
+                    )
                 if replayed_state is None:
                     return False
                 gdn_state = _maybe_contiguous_authoritative_gdn_leaf(replayed_state)
