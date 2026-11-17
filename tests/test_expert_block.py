@@ -17,9 +17,10 @@ import os
 import mlx.core as mx
 import pytest
 
+from mtplx.attention_context import attention_phase
 from mtplx.compile_state import compiled_step_body
 from mtplx.kernels import expert_block, launch_cuts, library_source
-from mtplx.kernels.expert_block import front, geometry, products, routing, tables, tail
+from mtplx.kernels.expert_block import ending, front, geometry, products, routed, routing, tables, tail
 from tests.expert_block_synth import Layer, make_block, make_model
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="the kernels are Metal kernels")
@@ -118,6 +119,27 @@ def test_ties_in_the_router_go_to_the_higher_index():
             assert tail.prove(g, rows, context, 40 + rows) is None
 
 
+def test_the_read_once_form_gives_the_same_bits(monkeypatch):
+    """Rows that route to the same experts: the first pair's threadgroups serve every such row."""
+
+    block = make_block(**SHAPES["speed"], seed=11)
+    g = geometry.of_block(block)
+    forms, why = routed.prove(block, g, 4, tables.EAGER, 5)
+    assert why is None
+    x, ids = routed._cases(g, 4, 6)[1]
+    assert len(set(ids.flatten().tolist())) < 4 * g.top_k  # the rows do share experts
+    want = routed.library(block, g, x, ids)
+    for once in (False, True):
+        got = routed.launch(block, g, forms, x, ids, once=once)
+        assert all(products.same(left, right) for left, right in zip(want, got)), once
+    monkeypatch.delenv(routed.ENV_ONCE, raising=False)
+    assert routed.read_once(1) is False and routed.read_once(4) is routed.READ_ONCE
+    monkeypatch.setenv(routed.ENV_ONCE, "1")
+    assert routed.read_once(4) and not routed.read_once(1)
+    monkeypatch.setenv(routed.ENV_ONCE, "0")
+    assert not routed.read_once(4)
+
+
 def test_stages_take_each_others_outputs():
     """A plan with some stages left to the library still gives the stock block."""
 
@@ -151,18 +173,25 @@ def test_blocks_the_kernels_cannot_read():
         geometry.of_block(biased)
 
 
-def _layer_end(layer, h, x, compiled: bool):
+def _layer_end(layer, h, x, compiled: bool, phase: str = "decode_verify"):
+    """The end of a layer as the verify forward calls it: traced in a compiled step, or eager in a decode phase."""
+
     def body(a, b):
         return expert_block.layer_output(layer, a, b)
 
-    if not compiled:
-        out = body(h, x)
-        mx.eval(out)
-        return out
-    with compiled_step_body():
-        out = mx.compile(body)(h, x)
-        mx.eval(out)
+    with attention_phase(phase):
+        if not compiled:
+            out = body(h, x)
+            mx.eval(out)
+            return out
+        with compiled_step_body():
+            out = mx.compile(body)(h, x)
+            mx.eval(out)
     return out
+
+
+def _stock_end(block, h, x, compiled: bool):
+    return tables.run(tables.COMPILED if compiled else tables.EAGER, lambda a, b: a + expert_block.stock(block, b), h, x)
 
 
 def test_install_binds_layers_and_the_hook_serves_them():
@@ -176,23 +205,69 @@ def test_install_binds_layers_and_the_hook_serves_them():
         for rows in (1, 2, 4, 6):
             for compiled in (True, False):
                 h, x = expert_block._operands(g, rows, 30 + rows)
-                want = tables.run(tables.COMPILED if compiled else tables.EAGER, lambda a, b: a + block(b), h, x)
-                assert products.same(want, _layer_end(layer, h, x, compiled))
+                assert products.same(_stock_end(block, h, x, compiled), _layer_end(layer, h, x, compiled))
     counted = launch_cuts.report()[expert_block.CUT]
     assert counted["proven"] is True and counted["engaged"] == 16 and counted["declined"] == {}
     assert len(expert_block.engagement()["engaged"]) == 8
     # A prefill chunk is not a verify width: the stock block, nothing counted.
     h, x = expert_block._operands(g, 9, 5)
     layer = model.language_model.model.layers[0]
-    assert products.same(tables.run(tables.EAGER, lambda a, b: a + blocks[0](b), h, x), _layer_end(layer, h, x, False))
+    assert products.same(_stock_end(blocks[0], h, x, False), _layer_end(layer, h, x, False))
     assert launch_cuts.report()[expert_block.CUT]["engaged"] == 16
+    assert launch_cuts.report()[expert_block.CUT]["declined"] == {}
+
+
+def test_other_callers_reach_the_lane_through_the_block():
+    """Plain decode runs the model library's own layer, which calls the block and adds the residual itself."""
+
+    block = make_block(**SHAPES["balance"], seed=9)
+    model = make_model([block])
+    assert expert_block.install(model)["layers"] == 1
+    assert type(block).__name__ == "Qwen3NextSparseMoeBlock" and type(block) is not type(make_block(**SHAPES["speed"]))
+    g = geometry.of_block(block)
+    for rows in (1, 3):
+        _h, x = expert_block._operands(g, rows, 60 + rows)
+        want = tables.run(tables.EAGER, lambda a: expert_block.stock(block, a), x)
+        with attention_phase("ar_decode"):
+            got = block(x)
+            mx.eval(got)
+        assert products.same(want, got)
+    assert launch_cuts.report()[expert_block.CUT]["engaged"] == 2
+    # Outside the decode phases the lane cannot tell how the library lowers the gate: the stock block, counted.
+    _h, x = expert_block._operands(g, 2, 7)
+    got = block(x)
+    mx.eval(got)
+    assert products.same(tables.run(tables.EAGER, lambda a: expert_block.stock(block, a), x), got)
+    counted = launch_cuts.report()[expert_block.CUT]
+    assert counted["engaged"] == 2 and counted["declined"] == {"2 rows: a forward outside the decode phases (unknown)": 1}
+    # Installing again starts from the model library's class.
+    assert expert_block.install(model)["layers"] == 1
+    assert getattr(type(block), "_mtplx_expert_block_base").__name__ == "Qwen3NextSparseMoeBlock"
+    assert not hasattr(getattr(type(block), "_mtplx_expert_block_base"), "_mtplx_expert_block_base")
+
+
+@pytest.mark.parametrize("context", tables.CONTEXTS)
+def test_the_ending_writes_several_streams(context):
+    """A trunk with several residual streams: ``streams + output * inject`` in the same launch."""
+
+    block = make_block(**SHAPES["ten"], seed=10)
+    g = geometry.of_block(block)
+    for rows in (1, 4):
+        _h, x = expert_block._operands(g, rows, 80 + rows)
+        flat = x.reshape(rows, g.hidden)
+        logits, shared_logit, shared_h = tables.run(context, lambda a: front.library(block, g, a), flat)[:3]
+        ids, scores = tables.run(context, lambda a: tail.library(g, a), logits)[:2]
+        routed_h = tables.run(context, lambda a, b: routed.library(block, g, a, b), flat, ids)[0]
+        feed = (routed_h, ids, scores, shared_h, shared_logit)
+        forms, why = ending.prove(block, g, rows, context, 90 + rows, [feed], streams=4)
+        assert why is None and forms["routed_down"] == products.PLAIN, why
 
 
 def test_switch_off_and_unbound_layers_run_the_stock_block(monkeypatch):
     block = make_block(**SHAPES["speed"], seed=4)
     g = geometry.of_block(block)
     h, x = expert_block._operands(g, 2, 8)
-    want = tables.run(tables.EAGER, lambda a, b: a + block(b), h, x)
+    want = _stock_end(block, h, x, False)
     assert products.same(want, _layer_end(Layer(block), h, x, False))  # never installed
     model = make_model([block])
     monkeypatch.setenv(launch_cuts.ENV, "a")  # the cut is not in the default set until its real-pack proof

@@ -3,7 +3,7 @@
 A decoder layer of a mixture-of-experts trunk ends with ``h + mlp(norm(h))``,
 where the block routes each row to ``k`` of its experts and adds one shared
 expert.  As the model library writes it, that is about twenty launches a
-layer at the handful of rows a verify forward carries, most of them small.
+layer at the handful of rows a decode forward carries, most of them small.
 Here it is four, each the library's own arithmetic:
 
 1. ``front``:  the router, the shared expert's gate and its gate and up
@@ -11,7 +11,8 @@ Here it is four, each the library's own arithmetic:
 2. ``tail``:   softmax, the top ``k``, the renormalised scores;
 3. ``routed``: the routed experts' gate and up projections and activation;
 4. ``ending``: the routed down products, the weighted sum, the shared
-   expert's down product and gate, and the add to the residual stream.
+   expert's down product and gate, and the write (the add to the residual
+   stream, or to several streams, or the block's output alone).
 
 Sizes are arguments (``geometry``): width, experts, top-k, intermediate sizes,
 group size, bit width of every pack on its own, element type.  Every product
@@ -19,18 +20,28 @@ is the installed library's template for that bit width (``products``), so a
 4-bit pack and a 6-bit pack run the same source, and nothing is repacked or
 concatenated at load: a launch reads the packs where the model holds them.
 
-EXACTNESS.  Class A: every output bit equals the stock block and its residual
-add.  ``install`` proves it when the model is built, on this GPU, on the first
+A bound layer is reached two ways.  The verify forward ends each layer with
+``layer_output(layer, h, x)``, which folds the residual add into the last
+launch.  Every other caller goes through the block itself, whose class
+``install`` replaces with one that tries the lane first (plain decode: the
+model library's own layer adds the residual after it).
+
+EXACTNESS.  Class A: every output bit equals the stock block (and its residual
+add).  ``install`` proves it when the model is built, on this GPU, on the first
 and last layers that share a geometry, at every width from one to six rows and
 in both contexts a forward runs in (traced into a compiled graph, or eager):
 each stage against the library's launches it replaces, then the whole block
 against the stock block.  A stage that cannot be proven keeps the library's
 launches for that width; a width whose block cannot be proven keeps the stock
-block.  Both are counted under the cut's name in ``/health``.
+block.  Both are counted under the cut's name in ``/health``.  A forward that
+is neither a marked compiled step nor an eager decode forward (a prefill
+chunk's tail, anything traced elsewhere) keeps the stock block: which lowering
+of the shared gate the library takes there is not known to the lane.
 """
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -41,11 +52,13 @@ from mtplx.kernels.expert_block.geometry import Geometry, NotRouted, Unfit
 from mtplx.kernels.expert_block.tables import COMPILED, CONTEXTS, EAGER
 
 CUT = "expert_block"
-#: Rows of a verify forward: plain decode's one, a draft depth's two to four, copy windows to six.
+#: Rows of a decode forward: plain decode's one, a draft depth's two to four, copy windows to six.
 WIDTHS = (1, 2, 3, 4, 5, 6)
 #: From this many (row, expert) pairs the model library sorts its gathers: another path.
 _SORTED_PAIRS = 64
 _ATTR = "_mtplx_expert_block"
+#: On a block class made by ``_served``: the class it stands in for.
+_BASE = "_mtplx_expert_block_base"
 
 #: (geometry, rows, context) -> the proven plan.
 _PLANS: dict[tuple[Geometry, int, str], "Plan"] = {}
@@ -84,9 +97,16 @@ def widths(g: Geometry) -> tuple[int, ...]:
 
 
 def forward(
-    block: Any, g: Geometry, plan: Plan, context: str, h: mx.array, x: mx.array, *, layer: Optional[int] = None
+    block: Any,
+    g: Geometry,
+    plan: Plan,
+    context: str,
+    h: Optional[mx.array],
+    x: mx.array,
+    *,
+    layer: Optional[int] = None,
 ) -> mx.array:
-    """``h + block(x)`` for ``h`` and ``x`` of shape ``[1, rows, hidden]``.
+    """``h + block(x)`` for ``h`` and ``x`` of shape ``[1, rows, hidden]``; ``block(x)`` when ``h`` is None.
 
     ``layer`` is the layer's index, for the routing record of a measuring run.
     """
@@ -104,16 +124,19 @@ def forward(
         routed_h = routed.launch(block, g, plan.routed, flat, expert_ids)[0]
     else:
         routed_h = routed.library(block, g, flat, expert_ids)[0]
-    operands = (routed_h, expert_ids, scores, shared_h, shared_logit, h.reshape(rows, g.hidden))
+    residual = None if h is None else h.reshape(rows, g.hidden)
+    operands = (routed_h, expert_ids, scores, shared_h, shared_logit, residual)
     if plan.ending is not None:
         out = ending.launch(block, g, plan.ending, context, *operands)[0]
     else:
         out = ending.library(block, g, *operands)[0]
-    return out.reshape(h.shape)
+    return out.reshape(x.shape)
 
 
-def _stock(block: Any, h: mx.array, x: mx.array) -> mx.array:
-    return h + block(x)
+def stock(block: Any, x: mx.array) -> mx.array:
+    """The block as the model library runs it, whatever class ``install`` gave it."""
+
+    return getattr(type(block), _BASE, type(block)).__call__(block, x)
 
 
 def _operands(g: Geometry, rows: int, seed: int) -> tuple[mx.array, mx.array]:
@@ -124,13 +147,17 @@ def _operands(g: Geometry, rows: int, seed: int) -> tuple[mx.array, mx.array]:
 
 
 def _whole(block: Any, g: Geometry, plan: Plan, rows: int, context: str, seed: int) -> Optional[str]:
-    """None when the block under ``plan`` gives the stock block's bits on ``block``."""
+    """None when the block under ``plan`` gives the stock block's bits on ``block``, with and without the residual."""
 
     try:
         for offset in (0, 1):
             h, x = _operands(g, rows, seed + offset)
-            want = tables.run(context, lambda a, b: _stock(block, a, b), h, x)
+            want = tables.run(context, lambda a, b: a + stock(block, b), h, x)
             got = tables.run(context, lambda a, b: forward(block, g, plan, context, a, b), h, x)
+            if not products.same(want, got):
+                return "the block's output and residual add differ from the stock block"
+            want = tables.run(context, lambda b: stock(block, b), x)
+            got = tables.run(context, lambda b: forward(block, g, plan, context, None, b), x)
             if not products.same(want, got):
                 return "the block's output differs from the stock block"
     except Exception as exc:  # noqa: BLE001 - a block that cannot be checked keeps the stock launches
@@ -175,24 +202,40 @@ def prove(block: Any, g: Geometry, rows: int, context: str, seed: int) -> tuple[
     return plan, notes
 
 
+def _context() -> Optional[str]:
+    """How the stock block would lower here, or None when the lane cannot tell."""
+
+    where = launch_cuts.call_context()
+    if where == launch_cuts.COMPILED:
+        return COMPILED
+    return None if where is None else EAGER  # an eager verify forward or plain decode's
+
+
 class _Binding:
-    """A layer's expert block bound to the lane: called in place of ``h + mlp(x)``."""
+    """A layer's expert block bound to the lane."""
 
     __slots__ = ("block", "geometry", "widths", "layer")
 
     def __init__(self, block: Any, g: Geometry, layer: int):
         self.block, self.geometry, self.widths, self.layer = block, g, widths(g), layer
 
-    def __call__(self, h: mx.array, x: mx.array) -> Optional[mx.array]:
+    def __call__(self, h: Optional[mx.array], x: mx.array) -> Optional[mx.array]:
+        """``h + block(x)`` (``block(x)`` when ``h`` is None) on the lane, or None: the stock block serves."""
+
         g = self.geometry
         if x.ndim != 3 or int(x.shape[0]) != 1 or int(x.shape[1]) not in self.widths:
-            return None  # a prefill chunk or a batch: not a verify row count, nothing to count
+            return None  # a prefill chunk or a batch: not a decode row count, nothing to count
         if not launch_cuts.requested(CUT):
             return None
         rows = int(x.shape[1])
-        context = COMPILED if launch_cuts.call_context() == launch_cuts.COMPILED else EAGER
-        if x.dtype != g.dtype or h.dtype != g.dtype or tuple(h.shape) != tuple(x.shape):
-            launch_cuts.declined(CUT, f"{rows} rows: operands are not the packs' element type")
+        if x.dtype != g.dtype or (h is not None and (h.dtype != g.dtype or tuple(h.shape) != tuple(x.shape))):
+            launch_cuts.declined(CUT, f"{rows} rows: operands are not the packs' element type and shape")
+            return None
+        context = _context()
+        if context is None:
+            from mtplx.attention_context import current_attention_phase
+
+            launch_cuts.declined(CUT, f"{rows} rows: a forward outside the decode phases ({current_attention_phase()})")
             return None
         plan = _PLANS.get((g, rows, context))
         if plan is None:
@@ -220,11 +263,36 @@ def layer_output(layer: Any, h: mx.array, x: mx.array) -> mx.array:
     """
 
     bound = getattr(layer, _ATTR, None)
-    if bound is not None:
-        out = bound(h, x)
-        if out is not None:
-            return out
-    return h + layer.mlp(x)
+    if bound is None:
+        return h + layer.mlp(x)
+    out = bound(h, x)
+    return h + stock(bound.block, x) if out is None else out
+
+
+@lru_cache(maxsize=None)
+def _served(base: type) -> type:
+    """``base`` with a call that tries the lane first: the class of a bound block.
+
+    Callers that never heard of the lane (the model library's own layer in
+    plain decode) reach it through the block; they add the residual
+    themselves.
+    """
+
+    def call(self, x):
+        bound = getattr(self, _ATTR, None)
+        out = None if bound is None else bound(None, x)
+        return base.__call__(self, x) if out is None else out
+
+    return type(base.__name__, (base,), {"__call__": call, _BASE: base, "__module__": base.__module__})
+
+
+def _unbind(layer: Any) -> None:
+    block = getattr(layer, "mlp", None)
+    if block is not None and hasattr(type(block), _BASE):
+        block.__class__ = getattr(type(block), _BASE)
+        setattr(block, _ATTR, None)
+    if getattr(layer, _ATTR, None) is not None:
+        setattr(layer, _ATTR, None)
 
 
 def _trunk_layers(model: Any) -> list[Any]:
@@ -251,8 +319,7 @@ def install(model: Any) -> dict[str, Any]:
     by_geometry: dict[Geometry, list[tuple[int, Any]]] = {}
     unfit: dict[str, int] = {}
     for index, layer in enumerate(_trunk_layers(model)):
-        if getattr(layer, _ATTR, None) is not None:
-            setattr(layer, _ATTR, None)
+        _unbind(layer)
         try:
             by_geometry.setdefault(geometry.of_block(getattr(layer, "mlp", None)), []).append((index, layer))
         except NotRouted:
@@ -309,7 +376,10 @@ def install(model: Any) -> dict[str, Any]:
                     launch_cuts.declined(CUT, f"install, {label}: {stage} keeps the library's launches: {notes[stage]}")
         if served:
             for index, layer in layers:
-                setattr(layer, _ATTR, _Binding(layer.mlp, g, index))
+                bound = _Binding(layer.mlp, g, index)
+                setattr(layer, _ATTR, bound)
+                layer.mlp.__class__ = _served(type(layer.mlp))
+                setattr(layer.mlp, _ATTR, bound)
             report["layers"] += len(layers)
             report["geometries"].append(g.describe())
     _REPORT.update(report)
@@ -359,5 +429,6 @@ __all__ = [
     "layer_output",
     "prove",
     "reset_state",
+    "stock",
     "widths",
 ]

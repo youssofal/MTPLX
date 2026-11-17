@@ -76,6 +76,14 @@ class Geometry:
     routed_up: Product
     routed_down: Product
 
+    def __post_init__(self) -> None:
+        # A geometry keys every kernel and plan lookup of an eager forward (forty a token in plain
+        # decode): hash it once.
+        object.__setattr__(self, "_key", hash(tuple(getattr(self, name) for name in self.__dataclass_fields__)))
+
+    def __hash__(self) -> int:
+        return self._key
+
     @property
     def inter(self) -> int:
         return self.routed_in.outputs
