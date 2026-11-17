@@ -45695,9 +45695,18 @@ def create_app(state: ServerState) -> FastAPI:
                 # only the keep-alive comments below can advance it in the
                 # pre-first-token window (#358).
                 last_sse_sent_s = time.perf_counter()
+                # This lane told neither the flight recorder nor the dashboard
+                # about its tokens: a streamed completion showed 0 tokens and
+                # no live speed until it ended. The model thread publishes the
+                # same frames a non-streaming request does; the client's bytes
+                # are unchanged.
+                stream_progress = _DashboardDecodeProgress(state, response_id)
 
                 def on_tokens(new_tokens: list[int]) -> None:
                     _raise_if_stream_cancelled(cancel_event)
+                    stream_progress.on_tokens(
+                        len(new_tokens), time.perf_counter(), session_id=None
+                    )
                     queue.put(("tokens", [int(token) for token in new_tokens]))
                     _raise_if_stream_cancelled(cancel_event)
 
@@ -46015,6 +46024,7 @@ def create_app(state: ServerState) -> FastAPI:
                             client_disconnected=completion_client_disconnected,
                         )
                     state.dashboard.in_flight.deregister(response_id)
+                    state.dashboard.progress_events.forget(response_id)
                     _flight(state).sweep(response_id)
 
                 if generated is None:
@@ -46069,6 +46079,8 @@ def create_app(state: ServerState) -> FastAPI:
             nonlocal nonstream_client_disconnected
             nonstream_client_disconnected = True
 
+        nonstream_progress = _DashboardDecodeProgress(state, response_id)
+
         def nonstream_on_tokens(new_tokens: list[int]) -> None:
             # The serial lane's only in-decode cancellation point is this
             # per-batch callback: raise before the next batch is produced,
@@ -46077,7 +46089,11 @@ def create_app(state: ServerState) -> FastAPI:
             # already answered cancelled: true.
             nonlocal nonstream_completion_tokens
             nonstream_completion_tokens += len(new_tokens)
-            _flight(state).on_tokens(response_id, len(new_tokens), time.perf_counter())
+            # The flight recorder's tokens and the dashboard's live frames,
+            # as the chat lanes publish them.
+            nonstream_progress.on_tokens(
+                len(new_tokens), time.perf_counter(), session_id=None
+            )
             _raise_if_stream_cancelled(
                 cancel_event,
                 (
@@ -46188,6 +46204,7 @@ def create_app(state: ServerState) -> FastAPI:
             with suppress(asyncio.CancelledError, TimeoutError):
                 await asyncio.wait_for(disconnect_monitor_task, timeout=0.25)
             state.dashboard.in_flight.deregister(response_id)
+            state.dashboard.progress_events.forget(response_id)
             _flight(state).sweep(response_id)
         finish_reason = str(generated.get("finish_reason") or "stop")
         if stop_sequences and not generated.get("stats", {}).get("stop_sequence_hit"):

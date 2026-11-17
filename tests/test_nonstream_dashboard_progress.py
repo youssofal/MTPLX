@@ -258,3 +258,54 @@ def test_decode_progress_marks_decode_start_once_with_the_prefill_state():
 
     assert state.flight.decode_started == [("chatcmpl-prefilled", prefill_state)]
     assert state.flight.tokens == [3, 2]
+
+
+def _completion(monkeypatch, state, *, stream: bool):
+    events: list[dict] = []
+    monkeypatch.setattr(state.dashboard.bus, "publish", events.append)
+    monkeypatch.setattr(openai, "_encode_prompt", lambda *_args, **_kwargs: [1, 2, 3])
+    monkeypatch.setattr(openai, "_run_generation", _one_token_per_step)
+    client = TestClient(create_app(state))
+    response = client.post(
+        "/v1/completions",
+        json={"prompt": "Count.", "stream": stream, "max_tokens": DECODED_TOKENS},
+    )
+    assert response.status_code == 200
+    progress = [event for event in events if event["kind"] == "progress"]
+    return response, progress
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_completions_publish_live_progress_and_forget_the_gate(monkeypatch, stream):
+    """/v1/completions published no live progress in either lane, and its
+    stream did not count tokens on the flight recorder either: a completions
+    client showed 0 tokens and no live speed until the answer ended. Both
+    lanes now publish the chat lanes' frames, the client's text is unchanged,
+    and nothing of the request stays in the gate or the in-flight registry."""
+
+    state = _fake_state()
+
+    response, progress = _completion(monkeypatch, state, stream=stream)
+
+    assert [event["progress"]["completion_tokens"] for event in progress] == MILESTONE_FRAMES
+    request_ids = {event["request_id"] for event in progress}
+    assert len(request_ids) == 1
+    request_id = request_ids.pop()
+    assert request_id.startswith("cmpl-")
+    assert progress[-1]["progress"]["decode_tok_s"] > 0
+    expected_text = "".join(chr(ord("a") + index % 26) for index in range(DECODED_TOKENS))
+    if stream:
+        text = "".join(
+            choice.get("text", "")
+            for payload in _stream_payloads(response.text)
+            for choice in payload.get("choices", [])
+        )
+    else:
+        assert response.json()["id"] == request_id
+        text = response.json()["choices"][0]["text"]
+    assert text.startswith(expected_text)
+    gate = state.dashboard.progress_events
+    assert gate._last_publish_s == {}
+    assert gate._last_publish_tokens == {}
+    assert gate._stats == {}
+    assert state.dashboard.in_flight.snapshot() == []
