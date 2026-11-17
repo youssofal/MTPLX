@@ -1304,9 +1304,16 @@ def _apply_qwen36_35b_optimized_speed_defaults(args: Any, model_id: str) -> None
     # The -FP16 sibling shares the byte-identical INT packs and the measured
     # launch defaults; the app's substring detection already applied them to
     # it while this exact-id gate skipped it (2026-08-03 parity audit).
+    # The Balance pack (6-bit body) and its sibling take the same lane since
+    # its body joined the compiled bank (graphbank._compiled_verify_bits_gate_ok,
+    # V3 night 2): the lane the Speed pack measured on that bank (window
+    # moe-1), in place of the fixed depth 2 it ran on the eager verify. Its
+    # draft sampler and template are these values by its own contract already.
     if model_id not in {
         QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
         QWEN36_35B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
+        QWEN36_35B_OPTIMIZED_BALANCE_PUBLIC_MODEL_ID,
+        QWEN36_35B_OPTIMIZED_BALANCE_FP16_PUBLIC_MODEL_ID,
     }:
         return
     cli_flags = getattr(args, "_cli_flags", set()) or set()
