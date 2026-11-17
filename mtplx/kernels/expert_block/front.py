@@ -143,6 +143,20 @@ def prove(block: Any, g: Geometry, rows: int, context: str, seed: int) -> tuple[
 
     keys = mx.random.split(mx.random.key(seed), 2)
     cases = [(mx.random.normal((rows, g.hidden), key=key) * scale).astype(g.dtype) for key, scale in zip(keys, (2.0, 30.0))]
+    # Sharp rows for each of the four products (see ``products.sharp``): random rows alone cannot tell a
+    # product run in a form that sums in another order.
+    shared = block.shared_expert
+    packs = (
+        (g.router, block.gate),
+        (g.shared_gate, block.shared_expert_gate),
+        (g.shared_in, shared.gate_proj),
+        (g.shared_up, shared.up_proj),
+    )
+    for at, (product, module) in enumerate(packs):
+        for n in range(products.sharp_cases(rows)):
+            x = products.sharp_rows(pack(module), product, g.dtype, rows, seed + 1009 * at + 17 * n)
+            if x is not None:
+                cases.append(x)
     wants = [tables.run(context, lambda a: library(block, g, a), x) for x in cases]
     sized = {
         "router": (g.router, rows),

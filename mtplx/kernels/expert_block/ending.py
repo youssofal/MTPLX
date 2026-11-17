@@ -231,6 +231,25 @@ def prove(
     of that many streams, are checked too.
     """
 
+    # Sharp operands for the two down products (see ``products.sharp``), on the first feed's ids and scores:
+    # random rows alone cannot tell a product run in a form that sums in another order.
+    feeds = list(feeds)
+    if feeds:
+        routed_h, expert_ids, scores, _shared_h, shared_logit = feeds[0]
+        chosen = expert_ids.tolist()
+        for n in range(products.sharp_cases(rows)):
+            slot = n % g.top_k
+            experts = [chosen[v][slot] for v in range(rows)]
+            down = products.sharp_rows(pack(block.switch_mlp.down_proj), g.routed_down, g.dtype, rows, seed + 17 * n, experts)
+            shared_rows = products.sharp_rows(pack(block.shared_expert.down_proj), g.shared_down, g.dtype, rows, seed + 1009 + 17 * n)
+            if down is None or shared_rows is None:
+                continue
+            parts = [routed_h[:, :slot]] if slot else []
+            parts.append(down[:, None, :])
+            if slot + 1 < g.top_k:
+                parts.append(routed_h[:, slot + 1 :])
+            sharp_h = mx.concatenate(parts, axis=1)
+            feeds.append((sharp_h, expert_ids, scores, shared_rows, shared_logit))
     keys = mx.random.split(mx.random.key(seed), 3 * len(feeds))
 
     def random(key, *shape):

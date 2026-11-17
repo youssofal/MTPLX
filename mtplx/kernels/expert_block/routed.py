@@ -160,6 +160,16 @@ def prove(
     """The forms under which this kernel gives the library's bits on ``block``, or why not."""
 
     cases = _cases(g, rows, seed)
+    # Sharp rows for the two gathered products (see ``products.sharp``), each row for one of the experts it
+    # routes to: random rows alone cannot tell a product run in a form that sums in another order.
+    ids = cases[0][1]
+    chosen = ids.tolist()
+    for at, (product, module) in enumerate(((g.routed_in, block.switch_mlp.gate_proj), (g.routed_up, block.switch_mlp.up_proj))):
+        for n in range(products.sharp_cases(rows)):
+            experts = [chosen[v][n % g.top_k] for v in range(rows)]
+            x = products.sharp_rows(pack(module), product, g.dtype, rows, seed + 1009 * at + 17 * n, experts)
+            if x is not None:
+                cases.append((x, ids))
     wants = [tables.run(context, lambda a, b: library(block, g, a, b), *case) for case in cases]
 
     def attempt(forms: dict[str, str]) -> list[str]:

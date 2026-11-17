@@ -16,6 +16,12 @@ proof compares them with the library's own launch on the same operands, and
 ``settle`` moves a product whose rows differ to the next form.  The forms a
 shape settled on are remembered for the process.
 
+The trial needs operands on which a wrong form shows.  On random rows it
+mostly does not: two orders of the same sum differ in the last bits of a
+float, which the element type rounds away.  So every proof also runs each
+product on sharp rows (``sharp``), built from the pack's own codes so that a
+different order of the sum changes bits the element type keeps.
+
 Every form here owns eight output rows a threadgroup of 64 threads, four a
 simdgroup, which is the layout all four kernels of this package are built on.
 """
@@ -23,6 +29,7 @@ simdgroup, which is the layout all four kernels of this package are built on.
 from __future__ import annotations
 
 import hashlib
+import random
 from typing import Callable, Optional
 
 import mlx.core as mx
@@ -45,6 +52,12 @@ _FAST_BLOCK = {2: 512, 3: 512, 4: 512, 5: 512, 6: 256, 8: 256}
 
 #: (product, several input rows) -> the form that gave the library's bits.
 _SETTLED: dict[tuple[Product, bool], str] = {}
+#: Element type -> (log2 of the largest value of a cancelling pair in a sharp row, the size of the row's other
+#: values).  The pairs' values span a factor of eight below the largest.  The ratio of the two is what makes a
+#: row sharp: a float's last bit at the size of a large term has to be several of the element type's last bits
+#: at the size of the product (2^22 for both types here); the large value has to fit the type with room for
+#: a product's row built from it.
+_SHARP = {mx.bfloat16: (18, 2.0**-4), mx.float16: (10, 2.0**-12)}
 
 
 def blocks(outputs: int) -> int:
@@ -100,6 +113,89 @@ def settle(
             if not later:
                 return None, f"no library form gives the bits of {name}"
             forms[name] = later[0]
+
+
+def codes(pack: tuple[mx.array, mx.array, mx.array], product: Product, row: int, expert: Optional[int] = None) -> list[int]:
+    """The quantized codes of one output row of a pack (one expert's, for a routed pack), read on the host."""
+
+    weight, scales, _biases = pack
+    words = weight[row] if expert is None else weight[expert, row]
+    one = mx.ones((1, product.inputs // product.packing.group), dtype=scales.dtype)
+    values = mx.dequantize(
+        words.reshape(1, -1), one, mx.zeros_like(one), group_size=product.packing.group, bits=product.packing.bits
+    )
+    return [int(round(value)) for value in values.astype(mx.float32).reshape(-1).tolist()]
+
+
+def sharp(row_codes: list[int], group: int, dtype: mx.Dtype, seed: int) -> Optional[mx.array]:
+    """An input row on which forms of a product that sum in different orders give different results.
+
+    Random operands do not tell such forms apart reliably: their sums differ
+    in the last bits of a float and the element type rounds those away (the
+    one-vector fast and guarded forms gave the same bfloat16 rows on every
+    random operand tried, and a product of one output row has one value to
+    differ in).  This row does.  Inputs of one group that carry the same code
+    have exactly the same weight, so a pair of them set to ``+a`` and ``-a``
+    adds nothing to the exact product.  In floating point each of the two
+    terms is large (``a`` is 2^15 to 2^18 for bfloat16), and until the two meet in a sum
+    they decide where every small term added to them is rounded.  Forms that
+    bring them together at different points round differently, in bits the
+    element type keeps.
+
+    None when no group of the row holds two equal codes.
+    """
+
+    rng = random.Random(seed)
+    pairs = []
+    for start in range(0, len(row_codes), group):
+        seen: dict[int, int] = {}
+        for at in range(start, min(start + group, len(row_codes))):
+            first = seen.pop(row_codes[at], None)
+            if first is None:
+                seen[row_codes[at]] = at
+            else:
+                pairs.append((first, at))
+    if not pairs:
+        return None
+    rng.shuffle(pairs)
+    largest, small = _SHARP[dtype]
+    values = [rng.gauss(0.0, 1.0) * small for _ in row_codes]
+    for n, (first, second) in enumerate(pairs[: max(1, len(row_codes) // 8)]):
+        size = float(2 ** (largest - n % 4)) * (1.0 if rng.random() < 0.5 else -1.0)
+        values[first], values[second] = size, -size
+    return mx.array(values, dtype=mx.float32).astype(dtype)
+
+
+def sharp_rows(
+    pack: tuple[mx.array, mx.array, mx.array],
+    product: Product,
+    dtype: mx.Dtype,
+    rows: int,
+    seed: int,
+    experts: Optional[list[int]] = None,
+) -> Optional[mx.array]:
+    """``rows`` sharp input rows ``[rows, inputs]`` for ``product``.
+
+    Row ``v`` is sharp for one output row of the pack (a different one each
+    row and each seed), of expert ``experts[v]`` for a routed pack.  None when
+    a row cannot be made.
+    """
+
+    out = []
+    for v in range(rows):
+        target = (seed + v) % product.outputs
+        expert = None if experts is None else int(experts[v])
+        row = sharp(codes(pack, product, target, expert), product.packing.group, dtype, seed * 131 + v)
+        if row is None:
+            return None
+        out.append(row)
+    return mx.stack(out)
+
+
+def sharp_cases(rows: int) -> int:
+    """How many sharp cases a proof at ``rows`` rows runs for each product: four sharp rows or more in all."""
+
+    return max(1, -(-4 // int(rows)))
 
 
 def header(constants: dict[str, int], sized: dict[str, Product]) -> str:
@@ -190,9 +286,13 @@ __all__ = [
     "blocks",
     "call",
     "candidates",
+    "codes",
     "every_row",
     "header",
     "named",
     "same",
     "settle",
+    "sharp",
+    "sharp_cases",
+    "sharp_rows",
 ]

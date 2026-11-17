@@ -118,6 +118,30 @@ def test_the_search_moves_a_product_whose_rows_differ_to_its_next_form(monkeypat
     assert products.settle({"made_up": (product, 1)}, broken) == (None, "RuntimeError: does not build")
 
 
+def test_a_product_in_a_form_that_sums_in_another_order_is_caught_on_sharp_rows():
+    """The proof has teeth.  Four rows of the router: the library streams them over one decode of the weights;
+    the one-vector form run row by row sums in another order.  On sharp rows the two part ways."""
+
+    block = make_block(**SHAPES["speed"], seed=5)
+    g = geometry.of_block(block)
+    forms, why = front.prove(block, g, 4, tables.EAGER, 12)
+    assert why is None and forms["router"] == products.WIDE
+    per_row = dict(forms, router=products.FAST)
+    caught, cases = 0, 8
+    for n in range(cases):
+        x = products.sharp_rows(geometry.pack(block.gate), g.router, g.dtype, 4, 300 + n)
+        want = front.library(block, g, x)[0]
+        assert products.same(want, front.launch(block, g, forms, x)[0]), n
+        caught += not products.same(want, front.launch(block, g, per_row, x)[0])
+    print(f"sharp rows caught the other form in {caught} of {cases} cases")
+    assert caught >= cases - 1, caught
+    # The codes a sharp row is built from are the pack's own: pairs of equal codes in one group.
+    row_codes = products.codes(geometry.pack(block.gate), g.router, 0)
+    assert len(row_codes) == g.router.inputs and 0 <= min(row_codes) and max(row_codes) < 2**g.router.packing.bits
+    assert products.sharp([0, 1, 2, 3], 4, g.dtype, 1) is None  # no two equal codes: no sharp row
+    assert products.sharp_cases(1) == 4 and products.sharp_cases(2) == 2 and products.sharp_cases(6) == 1
+
+
 def test_ties_in_the_router_go_to_the_higher_index():
     g = geometry.of_block(make_block(**SHAPES["speed"]))
     level = mx.zeros((3, g.experts), dtype=g.dtype)
