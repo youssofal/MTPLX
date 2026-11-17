@@ -949,8 +949,12 @@ def inject_mtp_support(
                 3,
             )
 
-            queries = attn.rope(queries, offset=int(position_offset))
-            keys = attn.rope(keys, offset=int(position_offset))
+            # An array offset is a compiled route's rotary origin (the draft
+            # program's history offset plus an image request's delta): it
+            # stays an array, so the trace reads it at call time.
+            rope_at = position_offset if isinstance(position_offset, mx.array) else int(position_offset)
+            queries = attn.rope(queries, offset=rope_at)
+            keys = attn.rope(keys, offset=rope_at)
             paged_mtp_enabled = (
                 os.environ.get("MTPLX_VLLM_METAL_PAGED_MTP_ATTN", "")
                 .strip()

@@ -955,6 +955,56 @@ def batched_distributions_from_step_read(
     return batch
 
 
+def row_distribution_from_step_read(
+    arrays: tuple[mx.array, ...],
+    plan: tuple[int, float, bool],
+    config: SamplerConfig,
+    vocab_size: int,
+    logits_dtype: Any,
+) -> SparseDistribution | None:
+    """``sparse_distribution_from_mlx_logits`` of one row, from ``step_read``
+    arrays a program made on that row (the draft step's own read).
+
+    The selected read's host half on the selected read's device statements,
+    so the distribution is the one the separate read gives, bit for bit. None
+    when the row has to be read the usual way: the plan is not this sampler's,
+    the read is off, this read's geometry has not had its first-use proof yet
+    (the usual read of the same geometry makes it), or the row is one the
+    selected read gives back (non-finite values, a tie at the cut-off).
+    """
+
+    if _STEP_READ["verdict"] or _SELECTED["verdict"] or step_read_plan(config) != tuple(plan):
+        return None
+    k, _temperature, top_p_active = plan
+    if len(arrays) != (4 if top_p_active else 3) or int(arrays[0].shape[0]) != 1:
+        return None
+    # The usual one-row read of these logits proves its geometry on its first
+    # read (``_selected_serial_support_arrays``); this read serves only after.
+    if (int(vocab_size), int(k), 1, str(logits_dtype), top_p_active) not in _SELECTED["checked"]:
+        return None
+    m = min(max(4 * k, k), int(vocab_size))
+    prob_rows = np.asarray(arrays[2], dtype=np.float64) if top_p_active else None
+    value_rows = np.asarray(arrays[1], dtype=np.float32)
+    if not np.isfinite(value_rows).all() or (prob_rows is not None and not np.isfinite(prob_rows).all()):
+        return _selected_decline("non_finite")
+    if (np.asarray(arrays[-1]) >= m).any():
+        return _selected_decline("cutoff_ties")
+    candidates = _SerialCandidates(
+        scaled=None,  # (read only for a tie at the cut-off, given back above)
+        ids=np.asarray(arrays[0], dtype=np.int64),
+        vals=value_rows,
+        probs=prob_rows,
+        vocab_size=int(vocab_size),
+        k=int(k),
+        m=int(k),
+    )
+    token_rows, prob_rows = _serial_support_from_candidates(candidates, config)
+    distribution = _serial_row_distribution(token_rows[0], prob_rows[0], int(vocab_size))
+    if distribution is not None:
+        _SELECTED["served"] += 1
+    return distribution
+
+
 def _device_serial_support_arrays_relaxed_ties(
     logits: mx.array,
     config: SamplerConfig,

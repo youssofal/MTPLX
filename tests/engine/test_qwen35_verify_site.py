@@ -418,3 +418,99 @@ def test_a_greedy_round_makes_no_read_in_its_step(runtime, monkeypatch, executor
     on = _answer(runtime, sampler=GREEDY)
     assert on.tokens == off.tokens and tap.take() == off_rounds
     assert _bank(on)["round_reads"]["target_reads_in_verify_step"] == 0
+
+
+class _EveryStep:
+    """A depth policy that drafts every step and keeps the metrics it is handed."""
+
+    def __init__(self, depth: int, *, wants: bool = True):
+        self.current_depth = depth
+        self.wants_draft_metrics = wants
+        self.seen: list[tuple] = []
+
+    def should_continue_after_draft(self, *, drafted_depth, max_depth, draft_metrics):
+        self.seen.append(
+            (drafted_depth, draft_metrics.get("top2_margin"), draft_metrics.get("top1_prob_topk"))
+        )
+        return {"continue": True}
+
+    def observe(self, *, attempted_depth, accepted_depths, cycle_ms=None):
+        return {}
+
+
+def _policy_answer(rt, policy):
+    return generation.generate_mtpk(
+        rt,
+        prompt(48),
+        max_tokens=MAX_TOKENS,
+        sampler=FAMILY,
+        draft_sampler=FAMILY,
+        speculative_depth=3,
+        seed=SEED,
+        mtp_cache_policy="persistent",
+        mtp_history_policy="committed",
+        verify_strategy="capture_commit",
+        stop_token_ids=set(),
+        adaptive_policy=policy,
+    )
+
+
+@gpu
+def test_the_depth_choice_reads_its_metrics_with_the_drafts_own_read(runtime, monkeypatch):
+    """A draft step read its logits twice, the depth choice's top values and
+    then the sampler's support. The top values now go to the GPU with the
+    draft forward and are read after the sampler's read: the metrics are the
+    ones the separate read gives, and the tokens are those of a policy that
+    asks for no metrics at all (the sampler's draws are untouched)."""
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    reference = _policy_answer(runtime, _EveryStep(3, wants=False))
+    real = generation._draft_confidence_top_values
+    pairs: list[tuple] = []
+
+    def alongside(logits, **kwargs):
+        values = real(logits, **kwargs)
+        pairs.append((values, generation._draft_confidence_metrics(logits, **kwargs)))
+        return values
+
+    monkeypatch.setattr(generation, "_draft_confidence_top_values", alongside)
+    policy = _EveryStep(3)
+    answer = _policy_answer(runtime, policy)
+    assert answer.tokens == reference.tokens
+    assert pairs and len(policy.seen) == len(pairs)
+    for (values, separate), seen in zip(pairs, policy.seen):
+        merged = generation._confidence_metrics_from_top_values(values)
+        assert merged == separate
+        assert seen[1:] == (merged["top2_margin"], merged["top1_prob_topk"])
+
+
+@gpu
+def test_the_draft_program_gives_the_eager_draft_steps(runtime, monkeypatch):
+    """K12, first form: every draft step as one compiled program over the
+    draft history's buffers at their capacity, with the depth choice's top
+    values and the sampler's support read made inside it. The answer is the
+    eager draft's, token for token; the program served steps, checked its
+    capacity against the eager step first, and no check differed."""
+
+    from mtplx import draft_program
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM", "0")
+    eager_policy = _EveryStep(3)
+    eager = _policy_answer(runtime, eager_policy)
+    assert _bank(eager)["draft_program"]["admission"] == "switched_off"
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM", "1")
+    # The tiny prompt's history is short: keep its capacity on the same side
+    # of the attention kernel's one-pass/two-pass line as its length.
+    monkeypatch.setenv("MTPLX_DRAFT_PROGRAM_HISTORY_STEP", "256")
+    monkeypatch.setattr(draft_program, "RECHECK_STEPS", 16)
+    policy = _EveryStep(3)
+    answer = _policy_answer(runtime, policy)
+    report = _bank(answer)["draft_program"]
+    print(f"\n[qwen35-site] draft program: {report}")
+    assert answer.tokens == eager.tokens
+    assert policy.seen == eager_policy.seen  # the depth choice saw the same metrics
+    assert report["admission"] == "admitted"
+    assert report["steps"] > 0 and report["checks"] >= 2
+    assert "check_differs" not in report["eager_steps"]
+
