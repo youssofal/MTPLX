@@ -97,11 +97,11 @@ struct MTPLXApp: App {
     /// unreadable store, or fell back to memory). Lives at the app root so
     /// the sidebar's banner survives until the user dismisses it.
     @StateObject private var chatStoreRecovery: ChatStoreRecoveryState
-    /// The menu bar's glyph and live speed, fed from the backend at most
-    /// once a second (MenuBarLabel.swift). Held like the backend, not as a
-    /// StateObject: only the status item's label observes it, so a new
-    /// reading redraws that label and never re-evaluates this Scene.
-    @State private var menuBarReadout: MenuBarReadout
+    /// MTPLX in the menu bar (#692): an AppKit status item fed from the
+    /// backend at most once a second (MenuBarController.swift). Held like the
+    /// backend, not as a StateObject: nothing in this Scene observes it, so
+    /// a new reading writes the item's title and never re-evaluates the Scene.
+    @State private var menuBarController: MenuBarController
     private let chatContainer: ModelContainer
     private let memoryPressureMonitor = AppMemoryPressureMonitor()
 
@@ -166,7 +166,23 @@ struct MTPLXApp: App {
         _chatStoreRecovery = StateObject(wrappedValue: chatStoreRecovery)
         let menuBarReadout = MenuBarReadout()
         menuBarReadout.attach(to: backend)
-        _menuBarReadout = State(initialValue: menuBarReadout)
+        let menuBarController = MenuBarController(readout: menuBarReadout) {
+            [backend, stopCoordinator, languageStore] in
+            // Built when the panel opens, released when it closes. Its own
+            // ThemeStore reads the same stored look as the window's.
+            AnyView(
+                MenuBarDashboard()
+                    .environmentObject(backend)
+                    .environmentObject(stopCoordinator)
+                    .environmentObject(ThemeStore())
+                    .environmentObject(languageStore)
+                    .environment(\.locale, languageStore.language.locale)
+                    .environment(\.layoutDirection, languageStore.language.isRightToLeft ? .rightToLeft : .leftToRight)
+            )
+        }
+        _menuBarController = State(initialValue: menuBarController)
+        // After launch: the status bar takes items once the app has finished launching.
+        DispatchQueue.main.async { menuBarController.start() }
         self.chatContainer = container
         memoryPressureMonitor.start()
         stopCoordinator.stopAllHandler = { [backend, viewModel, hermesAgentStore, benchmarkOrchestrator] reason in
@@ -200,26 +216,10 @@ struct MTPLXApp: App {
         }
     }
 
-    /// Settings > General's menu bar switch as the binding the status item
-    /// is inserted by, written only when the value changes. ThemeStore
-    /// announces every write, even of the value it holds, and each
-    /// announcement re-evaluates this Scene: bound directly, the first #692
-    /// build crashed at launch with SwiftUI's scene update recursing until
-    /// the stack ran out (crash reports of 16 November, 08:07 to 08:16).
-    private var menuBarItemInserted: Binding<Bool> {
-        let store = themeStore
-        return Binding(
-            get: { store.showMenuBarItem },
-            set: { inserted in
-                guard store.showMenuBarItem != inserted else { return }
-                store.showMenuBarItem = inserted
-            }
-        )
-    }
-
     var body: some Scene {
         WindowGroup("MTPLX", id: "main") {
             ContentView(backend: backend)
+                .background(MenuBarOpenWindowBridge())
                 .environmentObject(backend)
                 .environmentObject(themeStore)
                 .environmentObject(languageStore)
@@ -466,22 +466,5 @@ struct MTPLXApp: App {
                 .disabled(!chatViewModel.isStreaming)
             }
         }
-
-        // MTPLX in the menu bar (#692): the engine's state and, while a
-        // request decodes, its speed; a click opens the quick controls.
-        // Settings > General turns it on (off by default: ThemeStore says why).
-        MenuBarExtra(isInserted: menuBarItemInserted) {
-            MenuBarContent()
-                .environmentObject(backend)
-                .environmentObject(themeStore)
-                .environmentObject(languageStore)
-                .environment(\.locale, languageStore.language.locale)
-                .environment(\.layoutDirection, languageStore.language.isRightToLeft ? .rightToLeft : .leftToRight)
-                .environmentObject(router)
-                .environmentObject(stopCoordinator)
-        } label: {
-            MenuBarLabel(readout: menuBarReadout)
-        }
-        .menuBarExtraStyle(.window)
     }
 }
