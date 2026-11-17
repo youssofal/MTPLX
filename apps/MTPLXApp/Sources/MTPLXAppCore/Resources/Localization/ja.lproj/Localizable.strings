@@ -1850,3 +1850,12 @@
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "オフにするとドラフトヘッドを読み込まず、生成モードの設定に関係なく Baseline で動きます。より遅くなります。オンのままにしてください。";
 "Performance Lock is on: 1 Hz polling, animations paused." = "パフォーマンスロックがオンです：ポーリングは 1 Hz、アニメーションは一時停止中。";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "変更すると、続ける会話はそれぞれプロンプト全体を一度だけ読み直します。保存されたプロンプトは設定位置ごとに分けて保持されます。";
+"DeepSeek Harness" = "DeepSeek Harness";
+"Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off." = "MTPLX搭載のDeepSeek Harnessをターミナルから起動してブラウザで開きます。テレメトリーはオフ。";
+"Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off." = "MTPLX搭載のDeepSeek Harnessをブラウザで使用。テレメトリーはオフ。";
+"DeepSeek Harness opened in your browser" = "DeepSeek Harness をブラウザで開きました";
+"DeepSeek Harness did not open" = "DeepSeek Harness を開けませんでした";
+"DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way." = "ブラウザで DeepSeek Harness、またはログを見られるよう選んだターミナルから起動。どちらでもテレメトリーはオフです。";
+"DeepSeek Harness opened in your browser at %@, with its telemetry off." = "DeepSeek Harness をブラウザの %@ で開きました。テレメトリーはオフです。";
+"DeepSeek Harness opened in %@, with its telemetry off." = "DeepSeek Harness を %@ で開きました。テレメトリーはオフです。";
+"MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open." = "MTPLX のコマンドライン実行環境がインストールされていないため、DeepSeek Harness を開けませんでした。";

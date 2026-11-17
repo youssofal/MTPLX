@@ -1850,3 +1850,12 @@
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Jika mati, draft head tidak dimuat, jadi model berjalan sebagai Baseline apa pun mode generasinya: lebih lambat. Biarkan menyala.";
 "Performance Lock is on: 1 Hz polling, animations paused." = "Kunci Performa aktif: polling 1 Hz, animasi dijeda.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Setelah perubahan, setiap percakapan yang Anda lanjutkan membaca ulang seluruh prompt-nya sekali: prompt tersimpan dipisahkan per posisi.";
+"DeepSeek Harness" = "DeepSeek Harness";
+"Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off." = "Memulai DeepSeek Harness dari terminal dan membukanya di browser Anda, didukung oleh MTPLX, telemetri mati.";
+"Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off." = "Gunakan DeepSeek Harness di browser Anda, didukung oleh MTPLX, telemetri mati.";
+"DeepSeek Harness opened in your browser" = "DeepSeek Harness terbuka di browser Anda";
+"DeepSeek Harness did not open" = "DeepSeek Harness tidak terbuka";
+"DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way." = "DeepSeek Harness di browser Anda, atau dimulai dari terminal pilihan Anda agar Anda bisa melihat log-nya. Telemetri mati di keduanya.";
+"DeepSeek Harness opened in your browser at %@, with its telemetry off." = "DeepSeek Harness terbuka di browser Anda di %@, dengan telemetri dimatikan.";
+"DeepSeek Harness opened in %@, with its telemetry off." = "DeepSeek Harness terbuka di %@, dengan telemetri dimatikan.";
+"MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open." = "Runtime baris perintah MTPLX belum terpasang, jadi DeepSeek Harness tidak dapat dibuka.";

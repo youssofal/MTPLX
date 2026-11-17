@@ -2,7 +2,9 @@ import MTPLXAppCore
 import SwiftUI
 
 /// Settings > Clients > Where clients open: one picker per client listing
-/// the terminals this Mac has (with their own icons) and the client's app.
+/// the client's app and the terminals this Mac has. Every choice carries a
+/// one-colour glyph in MTPLX's style (the client's mark for its app, a
+/// terminal symbol for each terminal), never another app's own icon.
 /// A pick is saved at once to the config file `mtplx start` reads
 /// (`pi_opens_in`, ...) and applies to the next launch from either.
 struct ClientOpeningRows: View {
@@ -18,17 +20,18 @@ struct ClientOpeningRows: View {
         Row(item: .hermesOpensIn, target: .hermes),
         Row(item: .claudeCodeOpensIn, target: .claudeCode),
         Row(item: .codexOpensIn, target: .codex),
+        Row(item: .deepseekHarnessOpensIn, target: .deepseekHarness),
     ]
 
     @State private var terminals: [ClientOpenings.TerminalApp] = []
-    @State private var appPaths: [LaunchTarget: String] = [:]
     @State private var choices: [String: String] = [:]
     @State private var saveError: String?
 
     private struct Option: Identifiable {
         let value: String
         let title: String
-        let iconPath: String?
+        /// The client whose mark this choice shows; nil for a terminal.
+        let mark: LaunchTarget?
         let symbol: String
         var id: String { value }
     }
@@ -56,12 +59,7 @@ struct ClientOpeningRows: View {
         let found = await Task.detached(priority: .utility) {
             ClientOpenings.installedTerminals()
         }.value
-        var paths: [LaunchTarget: String] = [:]
-        for row in Self.rows {
-            paths[row.target] = InstalledAppIcons.appPath(for: row.target)
-        }
         terminals = found
-        appPaths = paths
         choices = ClientOpenings.savedChoices()
     }
 
@@ -72,7 +70,11 @@ struct ClientOpeningRows: View {
                 Label {
                     Text(option.title)
                 } icon: {
-                    AppIconImage(path: option.iconPath, symbol: option.symbol)
+                    if let mark = option.mark {
+                        Image(nsImage: ClientMarkShape.templateImage(for: mark))
+                    } else {
+                        Image(systemName: option.symbol)
+                    }
                 }
                 .tag(option.value)
             }
@@ -92,17 +94,17 @@ struct ClientOpeningRows: View {
                     ? tr("MTPLX's own %@ app (experimental)", appName)
                     : tr("MTPLX's own %@ app", appName))
                 : tr("%@ app", appName)
-            return Option(value: surface, title: title, iconPath: appPaths[target], symbol: target.systemImage)
+            return Option(value: surface, title: title, mark: target, symbol: target.systemImage)
         }
         options += terminals.map {
-            Option(value: $0.name, title: $0.name, iconPath: $0.path, symbol: "terminal")
+            Option(value: $0.name, title: $0.name, mark: nil, symbol: "terminal")
         }
         let current = selectedValue(for: client)
         if !options.contains(where: { $0.value == current }) {
             options.append(Option(
                 value: current,
                 title: tr("%@ (not installed)", current),
-                iconPath: nil,
+                mark: nil,
                 symbol: "questionmark.app"
             ))
         }

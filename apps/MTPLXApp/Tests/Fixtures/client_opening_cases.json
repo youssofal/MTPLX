@@ -47,6 +47,16 @@
    "default": "mtplx-app",
    "id": "codex",
    "name": "Codex"
+  },
+  {
+   "app_name": "DeepSeek Harness web",
+   "app_surfaces": [
+    "app"
+   ],
+   "config_key": "deepseek_harness_opens_in",
+   "default": "app",
+   "id": "deepseek-harness",
+   "name": "DeepSeek Harness"
   }
  ],
  "generated_by": "scripts/write_client_opening_cases.py",
@@ -1270,6 +1280,234 @@
    },
    "terminal_for": {
     "client": "codex",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "dev.warp.Warp-Stable",
+     "name": "Warp",
+     "path": "/Applications/Warp.app"
+    }
+   }
+  },
+  {
+   "choice": null,
+   "client": "deepseek-harness",
+   "opening": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "app",
+    "terminal": null
+   },
+   "terminal_for": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.apple.Terminal",
+     "name": "Terminal",
+     "path": "/System/Applications/Utilities/Terminal.app"
+    }
+   }
+  },
+  {
+   "choice": "",
+   "client": "deepseek-harness",
+   "opening": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "app",
+    "terminal": null
+   },
+   "terminal_for": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.apple.Terminal",
+     "name": "Terminal",
+     "path": "/System/Applications/Utilities/Terminal.app"
+    }
+   }
+  },
+  {
+   "choice": "terminal",
+   "client": "deepseek-harness",
+   "opening": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.apple.Terminal",
+     "name": "Terminal",
+     "path": "/System/Applications/Utilities/Terminal.app"
+    }
+   },
+   "terminal_for": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.apple.Terminal",
+     "name": "Terminal",
+     "path": "/System/Applications/Utilities/Terminal.app"
+    }
+   }
+  },
+  {
+   "choice": "app",
+   "client": "deepseek-harness",
+   "opening": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "app",
+    "terminal": null
+   },
+   "terminal_for": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.apple.Terminal",
+     "name": "Terminal",
+     "path": "/System/Applications/Utilities/Terminal.app"
+    }
+   }
+  },
+  {
+   "choice": "mtplx-app",
+   "client": "deepseek-harness",
+   "opening": {
+    "client": "deepseek-harness",
+    "note": "DeepSeek Harness has no app to open; opening Terminal",
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.apple.Terminal",
+     "name": "Terminal",
+     "path": "/System/Applications/Utilities/Terminal.app"
+    }
+   },
+   "terminal_for": {
+    "client": "deepseek-harness",
+    "note": "DeepSeek Harness has no app to open; opening Terminal",
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.apple.Terminal",
+     "name": "Terminal",
+     "path": "/System/Applications/Utilities/Terminal.app"
+    }
+   }
+  },
+  {
+   "choice": "Ghostty",
+   "client": "deepseek-harness",
+   "opening": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.mitchellh.ghostty",
+     "name": "Ghostty",
+     "path": "/Applications/Ghostty.app"
+    }
+   },
+   "terminal_for": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.mitchellh.ghostty",
+     "name": "Ghostty",
+     "path": "/Applications/Ghostty.app"
+    }
+   }
+  },
+  {
+   "choice": " ghostty ",
+   "client": "deepseek-harness",
+   "opening": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.mitchellh.ghostty",
+     "name": "Ghostty",
+     "path": "/Applications/Ghostty.app"
+    }
+   },
+   "terminal_for": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.mitchellh.ghostty",
+     "name": "Ghostty",
+     "path": "/Applications/Ghostty.app"
+    }
+   }
+  },
+  {
+   "choice": "com.mitchellh.ghostty",
+   "client": "deepseek-harness",
+   "opening": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.mitchellh.ghostty",
+     "name": "Ghostty",
+     "path": "/Applications/Ghostty.app"
+    }
+   },
+   "terminal_for": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.mitchellh.ghostty",
+     "name": "Ghostty",
+     "path": "/Applications/Ghostty.app"
+    }
+   }
+  },
+  {
+   "choice": "iTerm",
+   "client": "deepseek-harness",
+   "opening": {
+    "client": "deepseek-harness",
+    "note": "iTerm is not installed; opening Terminal",
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.apple.Terminal",
+     "name": "Terminal",
+     "path": "/System/Applications/Utilities/Terminal.app"
+    }
+   },
+   "terminal_for": {
+    "client": "deepseek-harness",
+    "note": "iTerm is not installed; opening Terminal",
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "com.apple.Terminal",
+     "name": "Terminal",
+     "path": "/System/Applications/Utilities/Terminal.app"
+    }
+   }
+  },
+  {
+   "choice": "Warp",
+   "client": "deepseek-harness",
+   "opening": {
+    "client": "deepseek-harness",
+    "note": null,
+    "surface": "terminal",
+    "terminal": {
+     "bundle_id": "dev.warp.Warp-Stable",
+     "name": "Warp",
+     "path": "/Applications/Warp.app"
+    }
+   },
+   "terminal_for": {
+    "client": "deepseek-harness",
     "note": null,
     "surface": "terminal",
     "terminal": {

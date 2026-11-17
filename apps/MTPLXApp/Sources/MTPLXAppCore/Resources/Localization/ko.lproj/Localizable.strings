@@ -1850,3 +1850,12 @@
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "끄면 드래프트 헤드를 불러오지 않아 생성 모드와 상관없이 Baseline으로 실행됩니다. 더 느립니다. 켜 두세요.";
 "Performance Lock is on: 1 Hz polling, animations paused." = "성능 잠금이 켜져 있습니다: 1Hz 폴링, 애니메이션 일시 중지.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "변경한 뒤에는 이어 가는 대화마다 전체 프롬프트를 한 번 다시 읽습니다. 저장된 프롬프트는 단계별로 따로 보관됩니다.";
+"DeepSeek Harness" = "DeepSeek Harness";
+"Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off." = "MTPLX 기반의 DeepSeek Harness를 터미널에서 시작해 브라우저에서 엽니다. 텔레메트리는 꺼져 있습니다.";
+"Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off." = "MTPLX 기반의 DeepSeek Harness를 브라우저에서 사용하세요. 텔레메트리는 꺼져 있습니다.";
+"DeepSeek Harness opened in your browser" = "DeepSeek Harness가 브라우저에서 열렸습니다";
+"DeepSeek Harness did not open" = "DeepSeek Harness를 열지 못했습니다";
+"DeepSeek Harness in your browser, or started from the terminal you pick so you can watch its log. Telemetry is off either way." = "브라우저의 DeepSeek Harness 또는 로그를 볼 수 있도록 선택한 터미널에서 시작합니다. 어느 쪽이든 텔레메트리는 꺼져 있습니다.";
+"DeepSeek Harness opened in your browser at %@, with its telemetry off." = "DeepSeek Harness가 브라우저의 %@에서 열렸습니다. 텔레메트리는 꺼져 있습니다.";
+"DeepSeek Harness opened in %@, with its telemetry off." = "DeepSeek Harness가 %@에서 열렸습니다. 텔레메트리는 꺼져 있습니다.";
+"MTPLX's command-line runtime is not installed, so DeepSeek Harness could not open." = "MTPLX 명령줄 런타임이 설치되어 있지 않아 DeepSeek Harness를 열 수 없습니다.";
