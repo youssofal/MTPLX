@@ -48,10 +48,10 @@ class VisionSpec:
     # its own attention, the dense qwen3_5 packs through mtplx.dense_mrope
     # (which reads the section layout from the config at load). None when the
     # family doesn't declare sections; serving then keeps plain sequential
-    # rope, which is what pre-mrope families expect. ``model_type`` is the
-    # family the config's contents sign as (mtplx/backends/signature.py) when
-    # they sign as one, so a hyper-connection trunk under a new name keeps
-    # its own rope; otherwise it is the config's string.
+    # rope, which is what pre-mrope families expect. ``model_type`` is
+    # ``qwen4_exp`` for any hyper-connection trunk by its config's contents
+    # (mtplx/backends/signature.py), so one under a new name keeps its own
+    # rope; for every other pack it is the config's own string.
     model_type: str = ""
     mrope_section: tuple[int, ...] | None = None
     mrope_interleaved: bool = False
@@ -105,7 +105,9 @@ def vision_spec_for_model_dir(path: str | Path) -> VisionSpec | None:
         patch_size=int(vision_config.get("patch_size", 16)),
         temporal_patch_size=int(vision_config.get("temporal_patch_size", 2)),
         out_hidden_size=int(vision_config.get("out_hidden_size", 5120)),
-        model_type=signature.family(config) or str(config.get("model_type", "")),
+        # Only a hyper-connection trunk takes its family's name (its rope is chosen by it); every other pack
+        # keeps its config's own string (a Prism pack is "prism_hadamard_qwen35", not the family it signs as).
+        model_type=signature.QWEN4 if signature.is_qwen4(config) else str(config.get("model_type", "")),
         mrope_section=mrope_section,
         mrope_interleaved=mrope_interleaved,
     )

@@ -115,7 +115,8 @@ def _a_checkpoint_becomes_a_pack_that_runs(tmp_path, shape, recipe: day_zero.Pac
     assert model.attach_mtp(pack) is True
     assert len(model.language_model.mtp.layers) == shape.draft_layers
 
-    logits = model(mx.array([[1, 2, 3, 4, 5, 6]]))
+    # The trunk's attention keeps its rows in the cache the product always passes; there is no cacheless forward.
+    logits = model(mx.array([[1, 2, 3, 4, 5, 6]]), cache=model.make_cache())
     mx.eval(logits)
     assert logits.shape == (1, 6, geometry.vocab)
     assert bool(mx.all(mx.isfinite(logits.astype(mx.float32))).item())
@@ -138,7 +139,7 @@ def test_a_size_without_mtp_heads_becomes_a_pack_that_decodes_plainly(tmp_path):
     assert "mtp_file" not in json.loads((pack / "config.json").read_text())["mlx_lm_extra_tensors"]
     model = _load(pack)
     assert model.attach_mtp(pack) is False
-    logits = model(mx.array([[1, 2, 3]]))
+    logits = model(mx.array([[1, 2, 3]]), cache=model.make_cache())
     mx.eval(logits)
     assert logits.shape == (1, 3, Geometry.from_config(config).vocab)
     Qwen3VLVisionTower.from_model_dir(str(pack))

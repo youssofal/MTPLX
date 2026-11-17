@@ -896,8 +896,13 @@ def test_qwen4_exp_family_defaults_octet_and_nax_neutralize(tmp_path, monkeypatc
     explicit operator export must win over both defaults.
     """
 
+    from mtplx.backends import candidate_shapes
+
+    # A hyper-connection layout the compiled verify step does not serve
+    # (attention without an indexer: mtplx/backends/fences.py). The lane is
+    # gated by the step's fence, not by one exact tuple of Flash-Next's sizes.
     (tmp_path / "config.json").write_text(
-        json.dumps({"model_type": "qwen4_exp"}), encoding="utf-8"
+        json.dumps(candidate_shapes.DENSE_ORDINARY_ATTENTION.config()), encoding="utf-8"
     )
     args = SimpleNamespace(
         generation_mode="mtp",
@@ -916,12 +921,21 @@ def test_qwen4_exp_family_defaults_octet_and_nax_neutralize(tmp_path, monkeypatc
     overrides = openai._server_runtime_env_overrides(args, {})
     for key in _QWEN4_EXP_FAMILY_ENV_DEFAULTS:
         assert overrides.get(key) == "1", key
-    # The PR #391 lane (davidtai) is geometry-gated: a bare qwen4_exp config
-    # keeps turbo's lazy target-distribution defaults untouched, the one
-    # measured fixed-M4 geometry pins the batched pair by default (below).
+    # The PR #391 lane (davidtai) is geometry-gated: a layout outside the
+    # compiled verify step keeps turbo's lazy target-distribution defaults
+    # untouched; a pack the step serves pins the batched pair by default.
     assert "MTPLX_BATCH_TARGET_ARRAYS" not in overrides
     assert "MTPLX_LAZY_TARGET_DISTRIBUTIONS" not in overrides
     assert overrides.get("MTPLX_NAX_VERIFY") == "0"
+    # A bare qwen4_exp config is the loader's defaults, Flash-Next's own sizes: the measured lane.
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}), encoding="utf-8")
+    on_lane = openai._server_runtime_env_overrides(
+        SimpleNamespace(generation_mode="mtp", verify_strategy="capture_commit", model=str(bare)), {}
+    )
+    assert on_lane.get("MTPLX_BATCH_TARGET_ARRAYS") == "1"
+    assert on_lane.get("MTPLX_LAZY_TARGET_DISTRIBUTIONS") == "0"
 
     # Every emitted key must survive the boot-time validator — the 08-27
     # turbo QA boot died on an unregistered MTPLX_FUSED_GDN_STEP while this
