@@ -14651,6 +14651,7 @@ def _open_agent_client_on_running_server(
             api_key=api_key,
             vision=vision,
             workspace=workspace,
+            tool_search=health.get("anthropic_tool_search") is not False,
         )
         if opened.get("ok") and client == "deepseek-harness":
             _print_serve_start_line(
@@ -16185,8 +16186,10 @@ def _connect_codex_desktop(
     return 0 if result.get("ok") else 1
 
 
-def _connect_claude_desktop(args: Any, *, server_url: str) -> int:
-    """``mtplx connect claude-code --desktop``: experimental, not live-tested.
+def _connect_claude_desktop(args: Any, *, server_url: str, tool_search: bool = True) -> int:
+    """``mtplx connect claude-code --desktop``: experimental, not yet run on a model.
+    ``tool_search``: the server's ``anthropic_tool_search`` (see
+    ``agent_clients.build_claude_desktop_plan``).
 
     Writes only MTPLX-owned files (~/.mtplx/clients/claude-desktop) and opens
     a separate Claude instance on them; the user's Claude app, its data folder
@@ -16216,6 +16219,7 @@ def _connect_claude_desktop(args: Any, *, server_url: str) -> int:
         app_path=app["path"],
         base_url=server_url,
         api_key=os.environ.get(args.api_key_env) or None,
+        tool_search=tool_search,
     )
     for folder in plan["folders"]:
         Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -16454,7 +16458,11 @@ def cmd_integrate_public(args: Any) -> int:
                 live=live,
             )
         if action == "claude-code" and getattr(args, "desktop", False):
-            return _connect_claude_desktop(args, server_url=server_url)
+            return _connect_claude_desktop(
+                args,
+                server_url=server_url,
+                tool_search=live.get("anthropic_tool_search", True),
+            )
         # The credential is the server's key from the named variable, else
         # MTPLX's local placeholder: Claude Code must always carry a gateway
         # credential or it sends the user's claude.ai login to this server.

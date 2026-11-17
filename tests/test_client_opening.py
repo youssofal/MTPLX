@@ -235,15 +235,23 @@ def test_claude_code_opens_mtplxs_claude_app_copy_only_when_picked(monkeypatch, 
 
     monkeypatch.setattr(server, "Timer", Now)
     monkeypatch.setattr(server, "served_execution_window", lambda state: {"tokens": 65536})
+    lists_tools = [True]
+    monkeypatch.setattr(server, "_served_template_lists_tools_as_json_lines", lambda state: lists_tools[0])
     args = SimpleNamespace(
         launch_agent_client="claude-code", agent_client_cli=False, model_id="m",
         host="127.0.0.1", port=8123, api_key=None, agent_client_workspace="",
     )
     server._open_agent_client_later(SimpleNamespace(args=args))
-    assert opened == [{"base_url": "http://127.0.0.1:8123", "api_key": None, "app": app}]
+    assert opened == [
+        {"base_url": "http://127.0.0.1:8123", "api_key": None, "app": app, "tool_search": True}
+    ]
     out = capsys.readouterr().out
     assert "MTPLX's own copy of the Claude app (experimental)" in out
     assert str(ac.clients_dir() / "claude-desktop") in out
+    # A served template that cannot load a deferred tool: the app is not asked for tool search.
+    lists_tools[0] = False
+    server._open_agent_client_later(SimpleNamespace(args=args))
+    assert opened[-1]["tool_search"] is False
 
 
 def test_the_swift_fixture_is_current():
