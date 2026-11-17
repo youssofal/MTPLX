@@ -998,12 +998,16 @@ def _server_runtime_env_overrides(
         # the compiled bank's steps make the read themselves inside the verify
         # program (graphbank.set_step_read), so it comes back with the forward.
         # The same pair Flash-Next's lane pins. "When unset" only, as above.
-        for key, value in (
-            ("MTPLX_BATCH_TARGET_ARRAYS", "1"),
-            ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0"),
-        ):
-            if os.environ.get(key) is None:
-                overrides.setdefault(key, value)
+        # Fenced to the 4-bit body (the Speed pack and its FP16 sibling): the
+        # 6-bit Balance pack keeps the per-row read until its own interleaved
+        # pair is measured (request T/queue/layers-1.win, V3 night 2).
+        if _served_trunk_quant_bits(args) == 4:
+            for key, value in (
+                ("MTPLX_BATCH_TARGET_ARRAYS", "1"),
+                ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0"),
+            ):
+                if os.environ.get(key) is None:
+                    overrides.setdefault(key, value)
     if generation_mode == "mtp" and _served_model_type_is_qwen4_exp(args):
         # Flash-Next rejection rollback REQUIRES the recurrent-state
         # snapshot: it is both the safety fallback and the pre-state source
@@ -1372,6 +1376,21 @@ def _served_model_type_is_qwen3_5_moe(args: argparse.Namespace) -> bool:
 
     config = _served_model_config(args) or {}
     return str(config.get("model_type") or "").strip().lower() == "qwen3_5_moe"
+
+
+def _served_trunk_quant_bits(args: argparse.Namespace) -> int | None:
+    """The served pack's body quantization width from its config (4 for the
+    35B's Speed pack, 6 for its Balance pack), None when it states none."""
+
+    config = _served_model_config(args) or {}
+    for key in ("quantization", "quantization_config"):
+        block = config.get(key)
+        if isinstance(block, dict) and block.get("bits") is not None:
+            try:
+                return int(block["bits"])
+            except (TypeError, ValueError):
+                return None
+    return None
 
 
 def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:

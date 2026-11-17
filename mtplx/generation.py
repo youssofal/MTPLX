@@ -12021,13 +12021,18 @@ def generate_mtpk(
         # after the forward (the batched read, on the model's raw logits): the
         # generic bank's compiled steps make that read themselves, inside the
         # verify program, as the fixed-M4 lane's install below does for its
-        # step. None keeps every step as it was.
+        # step. None keeps every step as it was. A request with Loop Guard or
+        # Thinking Guard configured is left out too: while a guard steers, the
+        # round reads its overlaid rows the usual way, so a read made in the
+        # step would be made and never used.
         compiled_verify_bank.set_step_read(
             sampler
             if sampler.temperature > 0
             and constraint is None
             and _batch_target_arrays_enabled()
             and not _lazy_target_distributions_enabled()
+            and not _loop_guard_config.enabled
+            and not (thinking_guard is not None and thinking_guard.enabled)
             else None
         )
     if (
