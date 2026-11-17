@@ -1,0 +1,252 @@
+"""The routed expert block in four launches (launch cut ``expert_block``, class A).
+
+On random blocks of the model library's own class: every stage gives the bits
+of the library launches it replaces, the whole block gives the stock block's
+bits at one to six rows, eager and traced into a compiled graph, for 4-bit and
+6-bit experts, both element types, and shapes where the library picks each of
+its product forms.  A product run through the wrong library form is caught, a
+tie in the router is broken the library's way, and a layer that is not bound,
+or a width that is not proven, runs the stock block.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+import mlx.core as mx
+import pytest
+
+from mtplx.compile_state import compiled_step_body
+from mtplx.kernels import expert_block, launch_cuts, library_source
+from mtplx.kernels.expert_block import front, geometry, products, routing, tables, tail
+from tests.expert_block_synth import Layer, make_block, make_model
+
+pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="the kernels are Metal kernels")
+
+#: (name, block arguments): the 35B's packings at a reduced size, then shapes
+#: that take the library's other forms.
+SHAPES = {
+    "speed": dict(hidden=1024, experts=64, top_k=8, inter=512, bits=4),
+    "balance": dict(hidden=1024, experts=64, top_k=8, inter=512, bits=6),
+    "float16": dict(hidden=1024, experts=32, top_k=8, inter=512, bits=4, dtype=mx.float16),
+    # 640 inputs are not whole blocks: the guarded one-vector form, and ten experts a row.
+    "ten": dict(hidden=1280, experts=48, top_k=10, inter=640, bits=4, group=32),
+    "unnormalised": dict(hidden=512, experts=32, top_k=4, inter=256, shared_inter=128, bits=8, norm_topk=False),
+}
+
+
+@pytest.fixture(autouse=True)
+def _switch(monkeypatch):
+    monkeypatch.setenv(launch_cuts.ENV, f"a,+{expert_block.CUT}")
+    launch_cuts.reset_for_tests()
+    expert_block.reset_state()
+    yield
+    launch_cuts.reset_for_tests()
+    expert_block.reset_state()
+
+
+@pytest.fixture(scope="module", params=sorted(SHAPES))
+def shaped(request):
+    block = make_block(**SHAPES[request.param], seed=3)
+    return request.param, block, geometry.of_block(block)
+
+
+def test_the_installed_library_text_is_readable():
+    templates, why = library_source.products()
+    assert why is None and templates.wide
+    for needle in ("qmv_fast_impl", "qmv_impl", "qmv_wide_impl"):
+        assert needle in templates.text
+    softmax, why = library_source.softmax_row()
+    assert why is None and softmax.reads >= 1 and "simd_sum" in softmax.body
+
+
+def test_tables_are_the_stock_activations(shaped):
+    _name, _block, g = shaped
+    assert tables.check(g.dtype) is None
+
+
+@pytest.mark.parametrize("context", tables.CONTEXTS)
+def test_every_width_is_four_kernels_and_the_stock_bits(shaped, context):
+    name, block, g = shaped
+    for rows in expert_block.widths(g):
+        plan, notes = expert_block.prove(block, g, rows, context, 500 + rows)
+        assert plan is not None and notes == {}, (name, rows, context, notes)
+        assert plan.kernels == 4 and plan.library_stages() == []
+        for seed in (1, 2, 3):
+            h, x = expert_block._operands(g, rows, seed)
+            want = tables.run(context, lambda a, b: a + block(b), h, x)
+            got = tables.run(context, lambda a, b: expert_block.forward(block, g, plan, context, a, b), h, x)
+            assert products.same(want, got), (name, rows, context, seed)
+
+
+def test_widths_stop_where_the_model_library_sorts_its_gathers():
+    g = geometry.of_block(make_block(**SHAPES["ten"]))
+    assert expert_block.widths(g) == (1, 2, 3, 4, 5, 6)
+    wide_k = geometry.of_block(make_block(hidden=512, experts=32, top_k=16, inter=256, bits=4))
+    assert expert_block.widths(wide_k) == (1, 2, 3)
+
+
+def test_a_product_in_the_wrong_library_form_is_caught():
+    """The proof has teeth: the same kernels with one product's form swapped differ from the library."""
+
+    block = make_block(**SHAPES["speed"], seed=5)
+    g = geometry.of_block(block)
+    x = (mx.random.normal((1, g.hidden), key=mx.random.key(1)) * 2.0).astype(g.dtype)
+    forms, why = front.prove(block, g, 1, tables.EAGER, 11)
+    assert why is None and forms["router"] == products.FAST
+    want = front.library(block, g, x)
+    assert products.same(want[0], front.launch(block, g, forms, x)[0])
+    swapped = dict(forms, router=products.PLAIN)
+    assert not products.same(want[0], front.launch(block, g, swapped, x)[0])
+    rows4 = (mx.random.normal((4, g.hidden), key=mx.random.key(2)) * 2.0).astype(g.dtype)
+    forms4, why = front.prove(block, g, 4, tables.EAGER, 12)
+    assert why is None and forms4["router"] == products.WIDE
+    per_row = dict(forms4, router=products.FAST)
+    assert not products.same(front.library(block, g, rows4)[0], front.launch(block, g, per_row, rows4)[0])
+
+
+def test_ties_in_the_router_go_to_the_higher_index():
+    g = geometry.of_block(make_block(**SHAPES["speed"]))
+    level = mx.zeros((3, g.experts), dtype=g.dtype)
+    ids, scores, _gates = tail.launch(g, level)
+    want_ids, want_scores, _ = tail.library(g, level)
+    assert products.same(ids, want_ids) and products.same(scores, want_scores)
+    assert ids[0].tolist() == list(range(g.experts - g.top_k, g.experts))
+    for context in tables.CONTEXTS:
+        for rows in (1, 4):
+            assert tail.prove(g, rows, context, 40 + rows) is None
+
+
+def test_stages_take_each_others_outputs():
+    """A plan with some stages left to the library still gives the stock block."""
+
+    block = make_block(**SHAPES["balance"], seed=7)
+    g = geometry.of_block(block)
+    full, notes = expert_block.prove(block, g, 3, tables.COMPILED, 70)
+    assert full is not None and notes == {}
+    h, x = expert_block._operands(g, 3, 9)
+    want = tables.run(tables.COMPILED, lambda a, b: a + block(b), h, x)
+    for kept in ("front", "tail", "routed", "ending"):
+        mixed = expert_block.Plan(full.front, full.tail, full.routed, full.ending)
+        setattr(mixed, kept, False if kept == "tail" else None)
+        got = tables.run(tables.COMPILED, lambda a, b: expert_block.forward(block, g, mixed, tables.COMPILED, a, b), h, x)
+        assert products.same(want, got), kept
+
+
+def test_blocks_the_kernels_cannot_read():
+    block = make_block(**SHAPES["speed"])
+    assert geometry.of_block(block).describe().startswith("1024 wide, 64 experts, top 8")
+    with pytest.raises(geometry.NotRouted):
+        geometry.of_block(block.shared_expert)  # a dense MLP
+    plain_router = make_block(**SHAPES["speed"])
+    from mlx import nn
+
+    plain_router.gate = nn.Linear(1024, 64, bias=False)
+    with pytest.raises(geometry.Unfit, match="router is not a quantized pack"):
+        geometry.of_block(plain_router)
+    biased = make_block(**SHAPES["speed"])
+    biased.shared_expert.down_proj.bias = mx.zeros((1024,), dtype=mx.bfloat16)
+    with pytest.raises(geometry.Unfit, match="has a bias"):
+        geometry.of_block(biased)
+
+
+def _layer_end(layer, h, x, compiled: bool):
+    def body(a, b):
+        return expert_block.layer_output(layer, a, b)
+
+    if not compiled:
+        out = body(h, x)
+        mx.eval(out)
+        return out
+    with compiled_step_body():
+        out = mx.compile(body)(h, x)
+        mx.eval(out)
+    return out
+
+
+def test_install_binds_layers_and_the_hook_serves_them():
+    blocks = [make_block(**SHAPES["speed"], seed=s) for s in (1, 2)]
+    model = make_model(blocks)
+    report = expert_block.install(model)
+    assert report["layers"] == 2 and report["declined"] == {} and report["library"] == {}
+    assert set(report["served"].values()) == {4} and len(report["served"]) == 12
+    g = geometry.of_block(blocks[0])
+    for layer, block in zip(model.language_model.model.layers, blocks):
+        for rows in (1, 2, 4, 6):
+            for compiled in (True, False):
+                h, x = expert_block._operands(g, rows, 30 + rows)
+                want = tables.run(tables.COMPILED if compiled else tables.EAGER, lambda a, b: a + block(b), h, x)
+                assert products.same(want, _layer_end(layer, h, x, compiled))
+    counted = launch_cuts.report()[expert_block.CUT]
+    assert counted["proven"] is True and counted["engaged"] == 16 and counted["declined"] == {}
+    assert len(expert_block.engagement()["engaged"]) == 8
+    # A prefill chunk is not a verify width: the stock block, nothing counted.
+    h, x = expert_block._operands(g, 9, 5)
+    layer = model.language_model.model.layers[0]
+    assert products.same(tables.run(tables.EAGER, lambda a, b: a + blocks[0](b), h, x), _layer_end(layer, h, x, False))
+    assert launch_cuts.report()[expert_block.CUT]["engaged"] == 16
+
+
+def test_switch_off_and_unbound_layers_run_the_stock_block(monkeypatch):
+    block = make_block(**SHAPES["speed"], seed=4)
+    g = geometry.of_block(block)
+    h, x = expert_block._operands(g, 2, 8)
+    want = tables.run(tables.EAGER, lambda a, b: a + block(b), h, x)
+    assert products.same(want, _layer_end(Layer(block), h, x, False))  # never installed
+    model = make_model([block])
+    monkeypatch.setenv(launch_cuts.ENV, "a")  # the cut is not in the default set until its real-pack proof
+    assert expert_block.install(model)["declined"] == {"all": "switch off"}
+    assert getattr(model.language_model.model.layers[0], "_mtplx_expert_block", None) is None
+    monkeypatch.setenv(launch_cuts.ENV, f"a,+{expert_block.CUT}")
+    assert expert_block.install(model)["layers"] == 1
+    layer = model.language_model.model.layers[0]
+    monkeypatch.setenv(launch_cuts.ENV, "0")
+    assert products.same(want, _layer_end(layer, h, x, False))
+    assert launch_cuts.report()[expert_block.CUT]["engaged"] == 0
+
+
+def test_the_routing_record_of_a_measuring_run(tmp_path, monkeypatch):
+    block = make_block(**SHAPES["speed"], seed=8)
+    model = make_model([block])
+    assert expert_block.install(model)["layers"] == 1
+    g = geometry.of_block(block)
+    h, x = expert_block._operands(g, 4, 3)
+    layer = model.language_model.model.layers[0]
+    monkeypatch.setattr(routing, "_FILE", None)
+    _layer_end(layer, h, x, False)
+    assert routing._FILE is None  # unset: nothing is read or written
+    monkeypatch.setenv(routing.ENV, str(tmp_path))
+    _layer_end(layer, h, x, True)  # a traced forward has no values to read
+    assert routing._FILE is None
+    _layer_end(layer, h, x, False)
+    routing._FILE.close()
+    lines = (tmp_path / f"routing-{os.getpid()}.jsonl").read_text().splitlines()
+    assert len(lines) == 1
+    entry = json.loads(lines[0])
+    want = tail.library(g, front.library(block, g, x.reshape(4, g.hidden))[0])[0]
+    assert entry == {"layer": 0, "ids": want.tolist()}
+    shared = routing.sharing([{"layer": 0, "ids": [[0, 1, 2, 3], [2, 3, 4, 5], [0, 1, 6, 7]]}, lines[0]])
+    assert shared["3"] == {
+        "block_calls": 1,
+        "share_already_read_by_row": [0.5, 0.5],
+        "share_already_read": 0.5,
+        "share_with_previous_row": 0.25,
+    }
+    assert shared["4"]["block_calls"] == 1
+
+
+def test_a_model_without_routed_blocks_is_left_alone():
+    dense = make_model([make_block(**SHAPES["speed"]).shared_expert])
+    report = expert_block.install(dense)
+    assert report["layers"] == 0 and report["declined"] == {}
+    assert launch_cuts.report()[expert_block.CUT]["declined"] == {}
+
+
+def test_a_block_with_another_packing_is_counted_and_keeps_the_stock_block():
+    block = make_block(**SHAPES["speed"], seed=6)
+    block.shared_expert.down_proj.bias = mx.zeros((1024,), dtype=mx.bfloat16)
+    report = expert_block.install(make_model([block]))
+    assert report["layers"] == 0
+    assert report["declined"] == {"1 layer(s)": "the shared expert's down projection has a bias"}
+    assert sum(launch_cuts.report()[expert_block.CUT]["declined"].values()) == 1

@@ -12,6 +12,8 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from .kernels.expert_block import layer_output
+
 logger = logging.getLogger(__name__)
 
 # One-time warning latch for an explicitly requested but unavailable
@@ -3146,7 +3148,9 @@ def forward_with_gdn_capture(
         else:
             h = hidden_states + r
             mlp_input = layer.post_attention_layernorm(h)
-        hidden_states = h + layer.mlp(mlp_input)
+        # h + layer.mlp(mlp_input): a routed expert block the lane is bound to
+        # runs in its four launches, any other MLP as it always did.
+        hidden_states = layer_output(layer, h, mlp_input)
         if taps is not None and layer_idx in taps:
             taps[layer_idx] = hidden_states
         if layer_eval_enabled and (layer_idx + 1) % layer_eval_every == 0:

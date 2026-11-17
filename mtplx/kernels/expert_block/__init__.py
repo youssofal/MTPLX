@@ -1,0 +1,363 @@
+"""A routed expert block in four launches (launch cut ``expert_block``, class A).
+
+A decoder layer of a mixture-of-experts trunk ends with ``h + mlp(norm(h))``,
+where the block routes each row to ``k`` of its experts and adds one shared
+expert.  As the model library writes it, that is about twenty launches a
+layer at the handful of rows a verify forward carries, most of them small.
+Here it is four, each the library's own arithmetic:
+
+1. ``front``:  the router, the shared expert's gate and its gate and up
+   projections with their activation: everything that reads only the input;
+2. ``tail``:   softmax, the top ``k``, the renormalised scores;
+3. ``routed``: the routed experts' gate and up projections and activation;
+4. ``ending``: the routed down products, the weighted sum, the shared
+   expert's down product and gate, and the add to the residual stream.
+
+Sizes are arguments (``geometry``): width, experts, top-k, intermediate sizes,
+group size, bit width of every pack on its own, element type.  Every product
+is the installed library's template for that bit width (``products``), so a
+4-bit pack and a 6-bit pack run the same source, and nothing is repacked or
+concatenated at load: a launch reads the packs where the model holds them.
+
+EXACTNESS.  Class A: every output bit equals the stock block and its residual
+add.  ``install`` proves it when the model is built, on this GPU, on the first
+and last layers that share a geometry, at every width from one to six rows and
+in both contexts a forward runs in (traced into a compiled graph, or eager):
+each stage against the library's launches it replaces, then the whole block
+against the stock block.  A stage that cannot be proven keeps the library's
+launches for that width; a width whose block cannot be proven keeps the stock
+block.  Both are counted under the cut's name in ``/health``.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+import mlx.core as mx
+
+from mtplx.kernels import launch_cuts, library_source
+from mtplx.kernels.expert_block import ending, front, geometry, products, routed, routing, tables, tail
+from mtplx.kernels.expert_block.geometry import Geometry, NotRouted, Unfit
+from mtplx.kernels.expert_block.tables import COMPILED, CONTEXTS, EAGER
+
+CUT = "expert_block"
+#: Rows of a verify forward: plain decode's one, a draft depth's two to four, copy windows to six.
+WIDTHS = (1, 2, 3, 4, 5, 6)
+#: From this many (row, expert) pairs the model library sorts its gathers: another path.
+_SORTED_PAIRS = 64
+_ATTR = "_mtplx_expert_block"
+
+#: (geometry, rows, context) -> the proven plan.
+_PLANS: dict[tuple[Geometry, int, str], "Plan"] = {}
+#: (geometry, rows, context) -> why that width keeps the stock block.
+_REFUSED: dict[tuple[Geometry, int, str], str] = {}
+_ENGAGED: set[tuple[int, str]] = set()
+_REPORT: dict[str, Any] = {}
+
+
+class Plan:
+    """How one width of a block runs: each stage as our kernel (with the
+    library forms its products settled on) or as the library's own launches
+    (``None``, ``False`` for the tail)."""
+
+    __slots__ = ("front", "tail", "routed", "ending")
+
+    def __init__(self, front_, tail_, routed_, ending_):
+        self.front: Optional[dict[str, str]] = front_
+        self.tail: bool = bool(tail_)
+        self.routed: Optional[dict[str, str]] = routed_
+        self.ending: Optional[dict[str, str]] = ending_
+
+    @property
+    def kernels(self) -> int:
+        return sum(stage is not None for stage in (self.front, self.routed, self.ending)) + int(self.tail)
+
+    def library_stages(self) -> list[str]:
+        named = (("front", self.front), ("tail", self.tail or None), ("routed", self.routed), ("ending", self.ending))
+        return [name for name, stage in named if stage is None]
+
+
+def widths(g: Geometry) -> tuple[int, ...]:
+    """The widths the lane can serve for this geometry."""
+
+    return tuple(rows for rows in WIDTHS if rows * g.top_k < _SORTED_PAIRS)
+
+
+def forward(
+    block: Any, g: Geometry, plan: Plan, context: str, h: mx.array, x: mx.array, *, layer: Optional[int] = None
+) -> mx.array:
+    """``h + block(x)`` for ``h`` and ``x`` of shape ``[1, rows, hidden]``.
+
+    ``layer`` is the layer's index, for the routing record of a measuring run.
+    """
+
+    rows = int(x.shape[1])
+    flat = x.reshape(rows, g.hidden)
+    if plan.front is not None:
+        logits, shared_logit, shared_h = front.launch(block, g, plan.front, flat)[:3]
+    else:
+        logits, shared_logit, shared_h = front.library(block, g, flat)[:3]
+    expert_ids, scores = (tail.launch(g, logits) if plan.tail else tail.library(g, logits))[:2]
+    if layer is not None and context == EAGER and routing.folder() is not None:
+        routing.record(layer, expert_ids)
+    if plan.routed is not None:
+        routed_h = routed.launch(block, g, plan.routed, flat, expert_ids)[0]
+    else:
+        routed_h = routed.library(block, g, flat, expert_ids)[0]
+    operands = (routed_h, expert_ids, scores, shared_h, shared_logit, h.reshape(rows, g.hidden))
+    if plan.ending is not None:
+        out = ending.launch(block, g, plan.ending, context, *operands)[0]
+    else:
+        out = ending.library(block, g, *operands)[0]
+    return out.reshape(h.shape)
+
+
+def _stock(block: Any, h: mx.array, x: mx.array) -> mx.array:
+    return h + block(x)
+
+
+def _operands(g: Geometry, rows: int, seed: int) -> tuple[mx.array, mx.array]:
+    keys = mx.random.split(mx.random.key(seed), 2)
+    h = (mx.random.normal((1, rows, g.hidden), key=keys[0]) * 4.0).astype(g.dtype)
+    x = (mx.random.normal((1, rows, g.hidden), key=keys[1]) * 2.0).astype(g.dtype)
+    return h, x
+
+
+def _whole(block: Any, g: Geometry, plan: Plan, rows: int, context: str, seed: int) -> Optional[str]:
+    """None when the block under ``plan`` gives the stock block's bits on ``block``."""
+
+    try:
+        for offset in (0, 1):
+            h, x = _operands(g, rows, seed + offset)
+            want = tables.run(context, lambda a, b: _stock(block, a, b), h, x)
+            got = tables.run(context, lambda a, b: forward(block, g, plan, context, a, b), h, x)
+            if not products.same(want, got):
+                return "the block's output differs from the stock block"
+    except Exception as exc:  # noqa: BLE001 - a block that cannot be checked keeps the stock launches
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def prove(block: Any, g: Geometry, rows: int, context: str, seed: int) -> tuple[Optional[Plan], dict[str, str]]:
+    """The plan this block is proven under at ``rows`` in ``context``, and why any stage is not ours.
+
+    Each stage is proven against the library launches it replaces, on the
+    operands the block's own earlier stages produce, then the whole block
+    against the stock block.  ``(None, {...})`` when nothing of ours serves.
+    """
+
+    notes: dict[str, str] = {}
+    _h, x = _operands(g, rows, seed)
+    flat = x.reshape(rows, g.hidden)
+    front_forms, why = front.prove(block, g, rows, context, seed + 10)
+    if why is not None:
+        notes["front"] = why
+    logits, shared_logit, shared_h = tables.run(context, lambda a: front.library(block, g, a), flat)[:3]
+    why = tail.prove(g, rows, context, seed + 20, real=logits)
+    if why is not None:
+        notes["tail"] = why
+    expert_ids, scores = tables.run(context, lambda a: tail.library(g, a), logits)[:2]
+    routed_forms, why = routed.prove(block, g, rows, context, seed + 30)
+    if why is not None:
+        notes["routed"] = why
+    routed_h = tables.run(context, lambda a, b: routed.library(block, g, a, b), flat, expert_ids)[0]
+    feed = (routed_h, expert_ids, scores, shared_h, shared_logit)
+    ending_forms, why = ending.prove(block, g, rows, context, seed + 40, [feed])
+    if why is not None:
+        notes["ending"] = why
+    plan = Plan(front_forms, "tail" not in notes, routed_forms, ending_forms)
+    if plan.kernels == 0:
+        return None, notes
+    why = _whole(block, g, plan, rows, context, seed + 50)
+    if why is not None:
+        notes["block"] = why
+        return None, notes
+    return plan, notes
+
+
+class _Binding:
+    """A layer's expert block bound to the lane: called in place of ``h + mlp(x)``."""
+
+    __slots__ = ("block", "geometry", "widths", "layer")
+
+    def __init__(self, block: Any, g: Geometry, layer: int):
+        self.block, self.geometry, self.widths, self.layer = block, g, widths(g), layer
+
+    def __call__(self, h: mx.array, x: mx.array) -> Optional[mx.array]:
+        g = self.geometry
+        if x.ndim != 3 or int(x.shape[0]) != 1 or int(x.shape[1]) not in self.widths:
+            return None  # a prefill chunk or a batch: not a verify row count, nothing to count
+        if not launch_cuts.requested(CUT):
+            return None
+        rows = int(x.shape[1])
+        context = COMPILED if launch_cuts.call_context() == launch_cuts.COMPILED else EAGER
+        if x.dtype != g.dtype or h.dtype != g.dtype or tuple(h.shape) != tuple(x.shape):
+            launch_cuts.declined(CUT, f"{rows} rows: operands are not the packs' element type")
+            return None
+        plan = _PLANS.get((g, rows, context))
+        if plan is None:
+            why = _REFUSED.get((g, rows, context), "not proven at model build")
+            launch_cuts.declined(CUT, f"{rows} rows, {context}: {why}")
+            return None
+        launch_cuts.engaged(CUT)
+        if (rows, context) not in _ENGAGED:
+            _ENGAGED.add((rows, context))
+            kept = plan.library_stages()
+            print(
+                f"[mtplx] expert block engaged at {rows} row{'s' if rows != 1 else ''} ({context}): "
+                f"{plan.kernels} of 4 stages on kernels of ours"
+                + (f", the library's launches for {', '.join(kept)}" if kept else ""),
+                flush=True,
+            )
+        return forward(self.block, g, plan, context, h, x, layer=self.layer)
+
+
+def layer_output(layer: Any, h: mx.array, x: mx.array) -> mx.array:
+    """``h + layer.mlp(x)``, the end of a decoder layer.
+
+    In the block's four launches where the layer is bound and this width is
+    proven; the stock block everywhere else.
+    """
+
+    bound = getattr(layer, _ATTR, None)
+    if bound is not None:
+        out = bound(h, x)
+        if out is not None:
+            return out
+    return h + layer.mlp(x)
+
+
+def _trunk_layers(model: Any) -> list[Any]:
+    text = getattr(model, "language_model", model)
+    return list(getattr(getattr(text, "model", text), "layers", None) or ())
+
+
+def reset_state() -> None:
+    _PLANS.clear()
+    _REFUSED.clear()
+    _ENGAGED.clear()
+    _REPORT.clear()
+
+
+def install(model: Any) -> dict[str, Any]:
+    """Prove the lane on this model's routed expert blocks and bind the layers it serves.
+
+    Called once the model is built, outside any trace.  A model without routed
+    expert blocks of the shape ``geometry`` reads is left alone and nothing is
+    counted for it.
+    """
+
+    report: dict[str, Any] = {"cut": CUT, "layers": 0, "geometries": [], "served": {}, "library": {}, "declined": {}}
+    by_geometry: dict[Geometry, list[tuple[int, Any]]] = {}
+    unfit: dict[str, int] = {}
+    for index, layer in enumerate(_trunk_layers(model)):
+        if getattr(layer, _ATTR, None) is not None:
+            setattr(layer, _ATTR, None)
+        try:
+            by_geometry.setdefault(geometry.of_block(getattr(layer, "mlp", None)), []).append((index, layer))
+        except NotRouted:
+            continue
+        except Unfit as why:
+            unfit[str(why)] = unfit.get(str(why), 0) + 1
+    if not by_geometry and not unfit:
+        return report
+    _REPORT.clear()
+    _REPORT.update(report)
+    if not launch_cuts.requested(CUT):
+        report["declined"]["all"] = "switch off"
+        return report
+    for why, count in unfit.items():
+        report["declined"][f"{count} layer(s)"] = why
+        launch_cuts.declined(CUT, f"install: {why}")
+    if by_geometry and not launch_cuts.serves(CUT):
+        report["declined"]["all"] = launch_cuts.report()[CUT]["off_reason"] or "not served on this device"
+        return report
+    seed = 9300
+    for g, layers in by_geometry.items():
+        try:
+            why = tables.check(g.dtype)
+        except Exception as exc:  # noqa: BLE001 - tables that cannot be made leave the stock block serving
+            why = f"{type(exc).__name__}: {exc}"
+        if why is not None:
+            report["declined"][g.describe()] = why
+            launch_cuts.declined(CUT, f"install: {why}")
+            continue
+        first, last = layers[0][1].mlp, layers[-1][1].mlp
+        served = 0
+        for rows in widths(g):
+            for context in CONTEXTS:
+                seed += 100
+                key, label = (g, rows, context), f"{rows} rows, {context}"
+                try:
+                    plan, notes = prove(first, g, rows, context, seed)
+                except Exception as exc:  # noqa: BLE001 - a proof that cannot run leaves the stock block serving
+                    plan, notes = None, {"block": f"{type(exc).__name__}: {exc}"}
+                why = notes.get("block")
+                if plan is not None and last is not first:
+                    why = _whole(last, g, plan, rows, context, seed + 60)
+                if plan is None or why is not None:
+                    reason = why or "; ".join(f"{stage}: {note}" for stage, note in notes.items())
+                    _REFUSED[key] = reason
+                    report["declined"][label] = reason
+                    launch_cuts.declined(CUT, f"install, {label}: {reason}")
+                    continue
+                _PLANS[key] = plan
+                served += 1
+                report["served"][label] = plan.kernels
+                for stage in plan.library_stages():
+                    report["library"][f"{label}, {stage}"] = notes[stage]
+                    launch_cuts.declined(CUT, f"install, {label}: {stage} keeps the library's launches: {notes[stage]}")
+        if served:
+            for index, layer in layers:
+                setattr(layer, _ATTR, _Binding(layer.mlp, g, index))
+            report["layers"] += len(layers)
+            report["geometries"].append(g.describe())
+    _REPORT.update(report)
+    print(
+        f"[mtplx] expert block: {report['layers']} layer(s) bound ({'; '.join(report['geometries']) or 'none'}); "
+        f"stages on kernels of ours by width: {report['served']}; "
+        f"library launches kept: {report['library'] or 'none'}; stock block kept: {report['declined'] or 'none'}",
+        flush=True,
+    )
+    return report
+
+
+def engagement() -> dict[str, Any]:
+    """What ``install`` proved and which widths have run."""
+
+    return {
+        "layers": _REPORT.get("layers", 0),
+        "served": dict(_REPORT.get("served", {})),
+        "library": dict(_REPORT.get("library", {})),
+        "declined": dict(_REPORT.get("declined", {})),
+        "engaged": sorted(f"{rows} rows, {context}" for rows, context in _ENGAGED),
+    }
+
+
+def _probe() -> Optional[str]:
+    """None when the installed library's product templates can be read here."""
+
+    _templates, why = library_source.products()
+    return why
+
+
+launch_cuts.register(
+    CUT,
+    "A",
+    "a routed expert block at 1 to 6 rows in four launches built on the library's own quantized products "
+    "(about 16 launches fewer a layer)",
+    _probe,
+)
+
+__all__ = [
+    "CUT",
+    "Plan",
+    "WIDTHS",
+    "engagement",
+    "forward",
+    "install",
+    "layer_output",
+    "prove",
+    "reset_state",
+    "widths",
+]

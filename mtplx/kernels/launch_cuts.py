@@ -211,6 +211,7 @@ HOMES = (
     "mtplx.kernels.qsa_verify_select",
     "mtplx.kernels.topk_select",
     "mtplx.kernels.qsa_draft_rows",
+    "mtplx.kernels.expert_block",
 )
 
 

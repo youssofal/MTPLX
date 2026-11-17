@@ -970,6 +970,14 @@ def load(
         from .fast_sampling import prove_selected_read
 
         prove_selected_read()
+        # A trunk of routed expert blocks runs each block's verify rows in
+        # four launches where this GPU proves them bit for bit (launch cut
+        # expert_block); every other model is left alone.
+        from .kernels import expert_block
+
+        expert_block_report = expert_block.install(model)
+        if expert_block_report["layers"] or expert_block_report["declined"]:
+            logger.info("[expert-block] %s", expert_block_report)
         if whole_moe_plan is not None and router_plan is None:
             from .a3b_whole_moe import A3BWholeMoeConfigError
 
