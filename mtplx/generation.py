@@ -6817,6 +6817,21 @@ def _dense_vision_compiled_verify_admission(
     return verdict
 
 
+def _compiled_verify_width_for_depth(depth: int) -> int | None:
+    """The compiled bank's widest verify for a request drafting up to ``depth``.
+
+    None keeps the bank's own width (``MTPLX_COMPILED_VERIFY_MAX_LEN``, 6 by
+    default), which serves every depth up to 5. A request drafting deeper
+    (the 35B-A3B lane takes up to 6, ``profiles.QWEN36_35B_LANE_MAX_DEPTH``)
+    verifies one row per draft plus the bonus row, so its bank is that wide
+    and its deepest rounds are not sent to the eager verify by their width.
+    """
+
+    raw = os.environ.get("MTPLX_COMPILED_VERIFY_MAX_LEN", "").strip()
+    width = int(raw) if raw else 6
+    return None if int(depth) + 1 <= width else int(depth) + 1
+
+
 def _dense_draft_rope_delta(state: Any | None) -> int | None:
     """The delta a compiled draft core's promoted history cache owns.
 
@@ -12006,7 +12021,11 @@ def generate_mtpk(
     compiled_verify_bank = (
         CompiledVerifyBank(
             rt,
-            max_verify_len=4 if qwen4_fixed_m4_compiled_verify else None,
+            max_verify_len=(
+                4
+                if qwen4_fixed_m4_compiled_verify
+                else _compiled_verify_width_for_depth(speculative_depth)
+            ),
             request_max_tokens=max_tokens,
             capacity_plan=fixed_m4_capacity_plan if qwen4_fixed_m4_compiled_verify else None,
             capture_backend=verify_core_backend,

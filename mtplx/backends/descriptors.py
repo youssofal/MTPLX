@@ -1701,7 +1701,29 @@ def descriptor_from_runtime(runtime: Any, args: Any | None = None) -> BackendDes
             sampler_defaults=family_sampler,
             reasoning_codec=family_reasoning,
         )
-    return descriptor
+    return with_lane_depth_ceiling(descriptor, args)
+
+
+def with_lane_depth_ceiling(descriptor: BackendDescriptor, args: Any | None) -> BackendDescriptor:
+    """``descriptor`` with its draft depth maximum raised to the lane's own.
+
+    A lane may draft deeper than its family's contract (the 35B-A3B lane: its
+    head used recursively, ``profiles.QWEN36_35B_LANE_MAX_DEPTH``). `mtplx
+    serve` hands the server that ceiling (``--lane-depth-ceiling``), and it
+    bounds every depth the server takes: a request's, the live settings', the
+    launch default's clamp, and what /health and the settings page report.
+    It only ever raises the family's maximum, and only for a depth control.
+    """
+
+    lane_ceiling = getattr(args, "_lane_depth_ceiling", None) if args is not None else None
+    semantics = descriptor.draft_semantics
+    if (
+        lane_ceiling is None
+        or semantics.request_field != "depth"
+        or int(lane_ceiling) <= int(semantics.maximum)
+    ):
+        return descriptor
+    return replace(descriptor, draft_semantics=replace(semantics, maximum=int(lane_ceiling)))
 
 
 def _arg_value(args: Any, names: tuple[str, ...], default: Any = None) -> Any:

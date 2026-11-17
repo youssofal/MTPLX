@@ -110,6 +110,7 @@ from mtplx.backends.descriptors import (
     set_draft_control_arg,
     sync_backend_arg_aliases,
     target_distribution_mode_from_args,
+    with_lane_depth_ceiling,
 )
 from mtplx.backends.registry import load_runtime_contract
 from mtplx.batching import BatchSchedulerConfig, SchedulerMode, SchedulerPreset
@@ -2656,14 +2657,19 @@ def _backend_descriptor(state: "ServerState") -> BackendDescriptor:
         or ""
     )
     model_context_window_max = getattr(state, "model_context_window_max", None)
-    return descriptor_for_model(
-        descriptor,
-        model_ref=model_ref,
-        inspection=(
-            {"model_context_window": int(model_context_window_max)}
-            if model_context_window_max
-            else None
+    # The family's contract for the model, then the lane's own depth ceiling
+    # on top of it (the 35B-A3B lane drafts deeper than its family's 3).
+    return with_lane_depth_ceiling(
+        descriptor_for_model(
+            descriptor,
+            model_ref=model_ref,
+            inspection=(
+                {"model_context_window": int(model_context_window_max)}
+                if model_context_window_max
+                else None
+            ),
         ),
+        getattr(state, "args", None),
     )
 
 
@@ -47171,6 +47177,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["none", "streak", "expected_value", "cost", "rounds"],
         default="none",
         help="Optional per-request native-MTP depth policy. Exact sampler semantics remain unchanged.",
+    )
+    # Set by `mtplx serve` for a lane that drafts deeper than its family's
+    # contract (the 35B-A3B: ``profiles.QWEN36_35B_LANE_MAX_DEPTH``): the
+    # deepest depth a request, the live settings or the launch may take
+    # (``descriptors.descriptor_from_runtime``).
+    parser.add_argument(
+        "--lane-depth-ceiling",
+        dest="_lane_depth_ceiling",
+        type=int,
+        default=None,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--adaptive-min-depth", type=int, default=1)
     parser.add_argument("--adaptive-start-depth", type=int, default=1)
