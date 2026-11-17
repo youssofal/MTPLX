@@ -187,7 +187,7 @@ def _stock_end(block, h, x, compiled: bool):
     return tables.run(tables.COMPILED if compiled else tables.EAGER, lambda a, b: a + expert_block.stock(block, b), h, x)
 
 
-def test_install_binds_layers_and_the_hook_serves_them():
+def test_install_binds_layers_and_the_hook_serves_them(monkeypatch):
     blocks = [make_block(**SHAPES["speed"], seed=s) for s in (1, 2)]
     model = make_model(blocks)
     report = expert_block.install(model)
@@ -221,6 +221,12 @@ def test_install_binds_layers_and_the_hook_serves_them():
     assert counted["declined"] == {"3 rows: a forward outside the decode phases (postcommit)": 1}
     assert counted["engaged"] == 16
     assert report["proof_seconds"] > 0
+    # A width that kept the stock block at model build: counted once a forward as well.
+    monkeypatch.delitem(expert_block._PLANS, (g, 5, tables.EAGER))
+    h, x = expert_block._operands(g, 5, 4)
+    for layer, block in pairs:
+        assert products.same(_stock_end(block, h, x, False), _layer_end(layer, h, x, False))
+    assert launch_cuts.report()[expert_block.CUT]["declined"]["5 rows, eager: not proven at model build"] == 1
 
 
 def test_a_block_another_lane_reclassed_after_the_proof_is_left_to_it():

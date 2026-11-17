@@ -268,7 +268,7 @@ class _Binding:
         plan = _PLANS.get((g, rows, context))
         if plan is None:
             why = _REFUSED.get((g, rows, context), "not proven at model build")
-            launch_cuts.declined(CUT, f"{rows} rows, {context}: {why}")
+            self._declined(f"{rows} rows, {context}: {why}")
             return None
         launch_cuts.engaged(CUT)
         if (rows, context) not in _ENGAGED:
