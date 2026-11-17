@@ -4056,14 +4056,6 @@ class ServerState:
             load_heartbeat.set()
         self.load_time_s = time.perf_counter() - started
         _startup_line(f"[5/6] Model loaded in {self.load_time_s:.1f}s")
-        if self.precision.precision.operand_bits == 8:
-            # The dial's Speed position on a tensor-unit Mac: the prompt-width
-            # products of the selected projections take 8-bit activation
-            # operands (mtplx.operand8_prefill). Quality never gets here.
-            from mtplx.operand8_prefill import install as _install_operand8
-
-            self.operand8_report = _install_operand8(self.runtime.model)
-            _startup_line(f"[5/6] 8-bit operands for prompt reading: {self.operand8_report}")
         # The fixed-M4 lane's per-request memory gate measures against the
         # same allocator ceiling the prefill admission shed uses
         # (generation._metal_memory_limit_bytes).
