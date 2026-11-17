@@ -120,3 +120,36 @@ def test_when_the_per_session_cap_is_tighter_nothing_changes():
     assert bank.eviction_log[-1]["reason"] == "skipped_oversized_snapshot"
     assert bank.eviction_log[-1]["budget"] == BANK
     assert jobs == []
+
+
+# The report's own byte sizes: Qwen 3.6 27B, 69,632 B a token plus 153,944,064 B
+# for the tail state and for each of eight GDN boundary records, a 2 GiB bank
+# beside the 8 GiB per-session default, one entry per session. The next request
+# arrives within a second, before the queued SSD write could run, and asks what
+# the admission path asks: what would the restore read from RAM (restore_plan).
+REPORT_PER_TOKEN = 69_632
+REPORT_RECORD = 153_944_064
+
+
+@pytest.mark.parametrize(
+    "stored, following", [(11_012, 11_040), (12_990, 13_020)], ids=["2.15GB", "2.29GB"]
+)
+def test_the_next_request_restores_the_reported_entries_from_ram(monkeypatch, stored, following):
+    monkeypatch.setenv("MTPLX_SESSION_BANK_PER_SESSION_MAX_ENTRIES", "1")
+    bank, jobs = _bank(max_bytes=2 << 30, per_session=8 << 30)
+    records = [
+        (1_200 * (i + 1),
+         CacheSnapshot(states=(mx.zeros((REPORT_RECORD,), mx.uint8),), meta_states=(None,)), None)
+        for i in range(8)
+    ]
+    base = REPORT_PER_TOKEN * stored + REPORT_RECORD
+    assert base + 8 * REPORT_RECORD > 2 << 30  # the reported entry is over the bank alone
+    _put(bank, boundaries=records, base=base, tokens=range(stored))
+
+    plan = bank.restore_plan(
+        list(range(following)), model_path=str(RUNTIME.model_path), mtp_enabled=True
+    )
+    assert plan["mode"] != "none", "the next request would read the whole context again"
+    assert plan["reuse_tokens"] == stored
+    assert bank.total_nbytes <= bank.max_bytes
+    assert len(jobs) == 1
