@@ -107,20 +107,20 @@ class CapacityView:
 
     __slots__ = ("entry",)
 
-    #: Read by ``mtp_patch._mtp_full_attention_layer``: an explicit host
-    #: position rotates at an array offset too.
-    array_offsets = True
-
     def __init__(self, entry: Any) -> None:
         self.entry = entry
 
     @property
     def offset(self):
-        # The rotation reads this: an int32 array, as the program's
-        # (``TensorOffsetKVCache.offset``), so the eager step rotates the way
-        # the program does whatever MLX does with a host offset. The mask and
-        # the write read the stock history's own int offset.
-        return mx.array(int(self.entry.offset), dtype=mx.int32)
+        # The rotation reads this, as a host integer: an image request's
+        # position adapter (``dense_mrope.DenseMRopeAdapter``) shifts a host
+        # offset by the request's delta and takes an array offset as a
+        # compiled route's own origin, so an array here rotated an image
+        # turn's draft rows without the delta (the tiny-pack image test,
+        # 08:44). The program rotates at an array offset (plus the delta);
+        # MLX's rope gives the same bits at an int and an array offset, eager
+        # and compiled (``census/sdpa-probe.json``, 10 of 10 offsets).
+        return self.entry.offset
 
     @property
     def keys(self):
