@@ -18953,7 +18953,7 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
 
     * the site's own reasons for a call it was offered (mtplx/engine/site.py):
       ``unavailable`` (no usable compiled module), ``disabled`` (the switch),
-      ``warming``, ``key_new``, ``request_start``, ``recording``, ``sealing``,
+      ``warming``, ``key_new``, ``request_start``, ``recording``,
       ``verifying`` (what a new geometry owes once), a refused program, ...;
     * ``copy_round``: a context-copy block round that ran the eager forward;
     * the compiled lane's reasons for a round it ran eager

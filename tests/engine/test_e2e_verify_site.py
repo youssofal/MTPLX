@@ -99,8 +99,8 @@ class _LogitTap:
 
 # What a new geometry owes before it is native, with these tests' settings
 # (one warm call, no quiet start): the MLX path alone once, two recordings
-# that agree, the sealing, the bit check. Five calls.
-OWED = {"warming": 1, "recording": 2, "sealing": 1, "verifying": 1}
+# that agree (the second seals the program), the bit check. Four calls.
+OWED = {"warming": 1, "recording": 2, "verifying": 1}
 OWED_CALLS = sum(OWED.values())
 
 
@@ -161,8 +161,8 @@ def test_engine_on_gives_the_tokens_and_logits_of_engine_off(
     assert tap.take() == off_rounds  # every round's logits and hidden, bit for bit
     bank, report = bank_report(on), native_report(on)
     # Every compiled verify call was counted by the site; the ones MLX
-    # served were the geometry's first call, two recorded calls, the sealing
-    # and the checked call.
+    # served were the geometry's first call, two recorded calls and the
+    # checked call.
     assert report["calls"] == bank["compiled_calls"] >= 8
     assert report["fallback"] == OWED
     assert report["native"] == report["calls"] - OWED_CALLS
@@ -253,7 +253,7 @@ def test_a_short_answer_never_pays_and_then_rides_a_long_ones_program(pack, monk
     report = native_report(long)
     assert report["programs_built"] == 1 and report["programs_refused"] == {}
     assert report["fallback"]["request_start"] >= 8 and report["native"] >= 5
-    assert set(report["fallback"]) == {"request_start", "recording", "sealing", "verifying"}
+    assert set(report["fallback"]) == {"request_start", "recording", "verifying"}
     # Two recordings make a program. When the first carries a launch the
     # second does not (seen on the real pack: 1,182 launches, then 1,181), the
     # site keeps the shorter and records once more; native_report counts that
@@ -308,7 +308,7 @@ def test_an_image_turn_replays_at_the_share_of_a_text_turn(pack, monkeypatch, ex
     # delta): it pays the same calls a text geometry pays, no more.
     first = _first_round(executor)
     assert first == {}
-    assert image_report["fallback"] == {"key_new": 1, "recording": 2, "sealing": 1, "verifying": 1}
+    assert image_report["fallback"] == {"key_new": 1, "recording": 2, "verifying": 1}
     assert sum(image_report["fallback"].values()) == sum(text_report["fallback"].values())
     assert image_report["native"] == image_report["calls"] - OWED_CALLS
     assert text_report["native"] == text_report["calls"] - OWED_CALLS

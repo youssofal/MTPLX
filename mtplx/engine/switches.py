@@ -101,7 +101,7 @@ SWITCHES: tuple[Switch, ...] = (
         "MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "diagnostic", "96",
         "tokens of an answer before a recording or a check (unset: 8 for a step that has served live)",
     ),
-    Switch("MTPLX_NATIVE_ENGINE_WARM_CALLS", "diagnostic", "24", "calls of a new geometry MLX serves before one is recorded"),
+    Switch("MTPLX_NATIVE_ENGINE_WARM_CALLS", "diagnostic", "2", "calls of a new geometry MLX serves before one is recorded"),
     Switch("MTPLX_NATIVE_ENGINE_PROGRAMS", "diagnostic", "96", "most programs a site keeps"),
     Switch("MTPLX_NATIVE_ENGINE_PROGRAM_MB", "diagnostic", "256", "memory a site's programs may own, in MiB"),
     Switch("MTPLX_NATIVE_ENGINE_MIN_RUN", "diagnostic", "4", "shortest run of dependent launches that gets a serial pass"),

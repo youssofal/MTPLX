@@ -410,7 +410,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
             2,
             axis=-1,
         )
-        gate = gate.reshape(B, L, -1)
+        # (The gate stays the split's 4-D view: see the tail.)
 
         keys = self.k_proj(x)
         values = self.v_proj(x)
@@ -870,8 +870,15 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     mask=mask,
                 )
         _note_kv_attention(self, cache, queries, output, mask, route, fallback)
-        output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(attention_gate(output, gate))
+        # The gate multiplies the output in its 4-D layout. Both operands are
+        # strided views (the split's half, the transposed output): reshaped to
+        # 3-D first, each was a copy launch of its own in every attention
+        # layer of a verify forward. The gate reads them where they are and
+        # writes a contiguous product, whose reshape is free. Same bits: an
+        # elementwise product does not depend on its operands' layout
+        # (tests/test_attention_gate_layout.py, eager and traced).
+        gated = attention_gate(output.transpose(0, 2, 1, 3), gate)
+        return self.o_proj(gated.reshape(B, L, -1))
 
     cls.__call__ = split_call
     cls._mtplx_split_full_attention_installed = True

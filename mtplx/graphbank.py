@@ -1566,6 +1566,18 @@ def promote_kv_cache_offsets(
         return promoted, failures
     if preserve_paged is None:
         preserve_paged = _env_enabled("MTPLX_GRAPHBANK_PRESERVE_PAGED_KV")
+    # One evaluation for every dense leaf's offset instead of a sync per entry
+    # inside ``size()`` below: after a rejected draft each offset is a pending
+    # ``maximum(offset - n, 0)`` (the offset-only trim), and ten of them
+    # evaluated one by one are ten trips to the GPU before the verify starts
+    # (the paged leaves' twin of this is ``materialize_paged_offsets``).
+    pending = [
+        entry.cache[2]
+        for entry in cache
+        if isinstance(entry, TensorOffsetKVCache) and isinstance(entry.cache[2], mx.array)
+    ]
+    if len(pending) > 1:
+        mx.eval(*pending)
     for idx, entry in enumerate(cache):
         if entry is None:
             continue
@@ -4168,6 +4180,9 @@ class CompiledVerifyBank:
             quiet=quiet,
             planned=True,
             windows=self._native_windows(dispatch, _decode_length(input_ids)),
+            # The step at any capacity: a capacity the session grows into is
+            # recorded once when it launches what a live one launches.
+            kin=self._native_family(geometry),
         )
 
     def _generic_native_begin(self, key, args, state_leaves: int, committed_count: int | None):
