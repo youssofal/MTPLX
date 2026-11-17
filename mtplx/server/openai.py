@@ -29787,12 +29787,44 @@ def _keep_live_state_over_prediction_enabled() -> bool:
     return str(raw).strip().lower() not in {"0", "false", "off", "no"}
 
 
+def _render_decides_next_prompt(
+    compatibility: Mapping[str, Any], *, thinking_enabled: bool
+) -> bool:
+    """True when the server's render of the answered turn is how the next
+    prompt will read whatever the client sends back, so the "guess" is not one.
+
+    With thinking off, the Qwen 3.5, 3.6 and 3.8 templates end the prompt they
+    serve with an empty think block (``<think>\\n\\n</think>\\n\\n`` after
+    ``<|im_start|>assistant\\n``) and render an answered turn without it. The
+    stream the engine holds then parts from every next prompt inside the
+    served prompt, before the first written token, and no client can close
+    that gap: with thinking off there is no reasoning to send back. Banking
+    that stream made every next turn resume at the last recurrent checkpoint
+    before the prompt's end and read the whole answer again: on the 35B at
+    16K, 617 tokens and 0.31 s to first text against 2.12.3's 42 tokens and
+    0.08 s (rows ``bars-1117-0448``, cell T16384, 17 November). Refused, the
+    turn goes to the idle re-read of the rendered history, which builds the
+    next prompt's state while the client is away, as 2.12.3 does.
+
+    A divergence inside the written tokens (a re-serialised tool call, a stop
+    token) or any turn with thinking on keeps the live state: there the client
+    decides what comes back (Pi sends its reasoning back, which the render
+    leaves out).
+    """
+
+    if thinking_enabled:
+        return False
+    offset = compatibility.get("divergence_offset_in_turn")
+    return isinstance(offset, int) and offset < 0
+
+
 def _live_state_over_prediction(
     compatibility: Mapping[str, Any],
     *,
     prompt_ids: Sequence[int],
     generated: Mapping[str, Any],
     prompt_vision_splice: Any,
+    thinking_enabled: bool = True,
 ) -> dict[str, Any] | None:
     """Keep the state that wrote the answer when only the guess disagrees.
 
@@ -29815,12 +29847,16 @@ def _live_state_over_prediction(
 
     None (the old refusal stands) for any other refusal, when the caller did
     not say how its prompt's images were spliced, when the images cannot be
-    keyed, or when the switch is off.
+    keyed, when the server's own render decides the next prompt
+    (``_render_decides_next_prompt``: a thinking-off turn whose prompt
+    scaffold the next prompt drops), or when the switch is off.
     """
 
     if not _keep_live_state_over_prediction_enabled():
         return None
     if str(compatibility.get("reason") or "") not in _PREDICTION_MISMATCH_REASONS:
+        return None
+    if _render_decides_next_prompt(compatibility, thinking_enabled=thinking_enabled):
         return None
     if prompt_vision_splice is _PROMPT_SPLICE_UNKNOWN:
         return None
@@ -29970,6 +30006,7 @@ def _store_generation_final_history_snapshot(
             prompt_ids=prompt_ids,
             generated=generated,
             prompt_vision_splice=prompt_vision_splice,
+            thinking_enabled=thinking_enabled,
         )
         if kept is not None:
             compatibility = kept
@@ -41358,6 +41395,7 @@ def create_app(state: ServerState) -> FastAPI:
                     prompt_ids=prompt_ids,
                     generated=generated,
                     prompt_vision_splice=vision_splice,
+                    thinking_enabled=thinking_enabled,
                 )
                 if banked_tokens
                 else None
