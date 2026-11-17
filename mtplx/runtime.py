@@ -932,7 +932,8 @@ def load(
         # packed matmul each. Must run after MTP injection so the draft block's
         # MoE layer is packed too, and after load-coverage validation so the
         # packed parameter tree is never compared against checkpoint keys.
-        if os.environ.get("MTPLX_COMPACT_DRAFT_WEIGHTS") == "1":
+        if ((runtime_metadata or {}).get("public_model_id") == "mtplx-qwen36-35b-a3b-optimized-speed"
+                and hasattr(mx, "device_info") and mx.device_info().get("device_name") == "Apple M5 Max"):
             from .mtp_patch import compact_dense_draft_weights
 
             compacted = compact_dense_draft_weights(model)
