@@ -4145,6 +4145,19 @@ class ServerState:
             )
         else:
             self.draft_head_identity = None
+        # Draft-head gains the load restored (compressed_tensors.unshifted_mtp_norms):
+        # in /health and in every request's log row, never silent.
+        _model_for_repairs = getattr(self.runtime, "model", None)
+        _text_for_repairs = getattr(_model_for_repairs, "language_model", _model_for_repairs)
+        self.draft_head_norm_repairs = [
+            dict(r) for r in (getattr(_text_for_repairs, "_mtplx_draft_head_norm_repairs", None) or [])
+        ]
+        for _repair in self.draft_head_norm_repairs:
+            _startup_line(
+                f"[mtp norms] draft head gain restored: {_repair.get('tensor')} mean "
+                f"{_repair.get('mean_before')} -> {_repair.get('mean_after')} "
+                "(MTPLX_DRAFT_HEAD_NORM_REPAIR=0 loads it as stored)"
+            )
         scheduler_config = _scheduler_config_from_args(args)
         self.mtp_batch_lane = None
         self.mtp_batch_lanes: dict[int, Any] = {}
@@ -33386,6 +33399,9 @@ def _resolve_draft_sampler_for_request(
             if effective is not None
             else None
         )
+        request_observability["draft_head_norm_repairs"] = [
+            str(r.get("tensor")) for r in (getattr(state, "draft_head_norm_repairs", None) or [])
+        ]
     return effective
 
 
@@ -39173,6 +39189,7 @@ def create_app(state: ServerState) -> FastAPI:
                 else None
             ),
             "draft_head_identity": state.draft_head_identity,
+            "draft_head_norm_repairs": getattr(state, "draft_head_norm_repairs", []),
             "tokenizer_template_hash": state.template_hash,
             "fast_path_env": state.fast_path_env_status,
             "qwen4_install_reports": _qwen4_install_reports(state),
