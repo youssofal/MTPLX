@@ -20,9 +20,9 @@ pytestmark = pytest.mark.skipif(not attn.enabled(), reason="needs tensor units (
 SCALE = 256 ** -0.5
 
 
-def _case(rows, total, dtype, seed=0, kv_heads=2):
+def _case(rows, total, dtype, seed=0, kv_heads=2, gqa=8):
     mx.random.seed(seed)
-    q = (mx.random.normal((1, kv_heads * 8, rows, 256)) * 0.5).astype(dtype)
+    q = (mx.random.normal((1, kv_heads * gqa, rows, 256)) * 0.5).astype(dtype)
     k = (mx.random.normal((1, kv_heads, total, 256)) * 0.5).astype(dtype)
     v = (mx.random.normal((1, kv_heads, total, 256)) * 0.5).astype(dtype)
     mx.eval(q, k, v)
@@ -43,6 +43,19 @@ def test_matches_mlx_causal_attention(dtype, rows, total):
     want = mx.fast.scaled_dot_product_attention(q, k, v, scale=SCALE, mask="causal")
     mx.eval(ours, want)
     assert ours.shape == want.shape and ours.dtype == want.dtype
+    assert _rel(ours, want) < 4e-3
+
+
+@pytest.mark.parametrize("kv_heads,gqa", [(4, 6), (2, 12), (4, 4), (1, 16)])
+@pytest.mark.parametrize("rows,total", [(70, 70), (64, 300)])
+def test_other_head_groupings(kv_heads, gqa, rows, total):
+    """The 27B packs (24 query heads on 4), 24 on 2, and the other groupings."""
+
+    q, k, v = _case(rows, total, mx.bfloat16, seed=7, kv_heads=kv_heads, gqa=gqa)
+    assert attn.supported(q, k, v)
+    ours = attn.causal_attention(q, k, v, scale=SCALE)
+    want = mx.fast.scaled_dot_product_attention(q, k, v, scale=SCALE, mask="causal")
+    mx.eval(ours, want)
     assert _rel(ours, want) < 4e-3
 
 
@@ -75,5 +88,5 @@ def test_the_checked_entry_serves_and_counts(monkeypatch):
     assert attn.stats()["checks"] == 1 and attn.stats()["calls"] == 2
     assert attn.stats()["check_failures"] == 0
     # Layouts it does not cover go to MLX's call.
-    assert attn.prefill_attention(q[:, :12], k, v, scale=SCALE) is None
+    assert attn.prefill_attention(q[:, :10], k, v, scale=SCALE) is None  # 5 heads a KV head
     assert attn.prefill_attention(q.astype(mx.float32), k, v, scale=SCALE) is None

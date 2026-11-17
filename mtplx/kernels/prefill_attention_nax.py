@@ -12,9 +12,10 @@ fp32 scores and online softmax, the head dimension split in two halves across
 two simdgroups that sum their partial scores through threadgroup memory, a
 probability entering PV as two half-precision pieces), on dense causal tiles:
 
-* an M block of 16 rows is two consecutive query rows times the eight query
-  heads that share one KV head (GQA 8), so every K and V fragment a block loads
-  serves sixteen live rows;
+* an M block of 16 rows is ``16 // GQA`` consecutive query rows times the
+  query heads that share one KV head (two rows of eight for the 35B-A3B, all
+  sixteen live; two rows of six for the 27B packs, twelve live), so every K and
+  V fragment a block loads serves all of them;
 * a threadgroup is ``TG_M`` such blocks over consecutive query rows, each block
   two simdgroups (one per head-dimension half); all of them walk the same
   32-token key tiles, from the first token to the causal limit of the
@@ -40,8 +41,11 @@ from mtplx.kernels.qsa_prefill_flash import _SPLIT_HEADER
 
 ENV = "MTPLX_PREFILL_ATTENTION_NAX"
 HEAD_DIM = 256
-GQA = 8
-ROWS_PER_BLOCK = 16 // GQA
+#: Query heads per KV head the kernel takes: 8 (Qwen 3.6 35B-A3B), 6 (the
+#: Qwen 3.5 to 3.8 27B packs), 12 (24 query heads on 2), 4 and 16. An M block
+#: of 16 rows is 16 // GQA query rows times GQA heads (12 of 16 rows live at
+#: GQA 6 and 12).
+GQAS = (4, 6, 8, 12, 16)
 TG_M = 4
 CHECK_RMS_BOUND = 1e-2
 CHECK_MAX_BOUND = 5e-2
@@ -122,14 +126,18 @@ _SOURCE = r"""
     const device T* v_lane = v + (size_t(kv_head) * size_t(v_strides[1]) +
         size_t(lane_dim) * size_t(v_strides[3]));
 
-    // Fragment row sc.y + 8 * row_part is query row block_first_row + row_part
-    // of query head kv_head * GQA + sc.y.
-    const int q_head = kv_head * GQA + int(sc.y);
+    // Fragment row m = sc.y + 8 * row_part is query row block_first_row + m / GQA
+    // of query head kv_head * GQA + m % GQA; rows past ROWS_PER_BLOCK * GQA pad.
+    int q_head_of[2];
+    int q_row_of[2];
     int limit[2];
     bool live[2];
     QSA_UNROLL for (short row_part = 0; row_part < 2; ++row_part) {
-        const int q_row = block_first_row + int(row_part);
-        live[row_part] = q_row < rows;
+        const int m = int(sc.y) + int(row_part) * QSA_ELEM_ROWS_JUMP;
+        const int q_row = block_first_row + m / GQA;
+        q_head_of[row_part] = kv_head * GQA + m % GQA;
+        q_row_of[row_part] = q_row;
+        live[row_part] = m < ROWS_PER_BLOCK * GQA && q_row < rows;
         limit[row_part] = shift + q_row;
     }
 
@@ -138,8 +146,8 @@ _SOURCE = r"""
         QSA_UNROLL for (short row_part = 0; row_part < 2; ++row_part) {
             QSASplitWide8<T> loaded;
             if (live[row_part]) {
-                const device T* q_lane = q + (size_t(q_head) * size_t(q_strides[1]) +
-                    size_t(block_first_row + int(row_part)) * size_t(q_strides[2]) +
+                const device T* q_lane = q + (size_t(q_head_of[row_part]) * size_t(q_strides[1]) +
+                    size_t(q_row_of[row_part]) * size_t(q_strides[2]) +
                     size_t(lane_dim) * size_t(q_strides[3]));
                 loaded = qsa_split_load8(q_lane, uint(step * 32) * q_step, q_step);
             } else {
@@ -269,7 +277,7 @@ _SOURCE = r"""
         if (!live[row_part]) continue;
         const float inv_sum = row_sum[row_part] > 0.0f ? 1.0f / row_sum[row_part] : 0.0f;
         const size_t out_base =
-            (size_t(q_head) * size_t(rows) + size_t(block_first_row + int(row_part))) *
+            (size_t(q_head_of[row_part]) * size_t(rows) + size_t(q_row_of[row_part])) *
                 HEAD_DIM + size_t(half_base);
         QSA_SPLIT_STORE(0, out_0)
         QSA_SPLIT_STORE(1, out_1)
@@ -306,7 +314,7 @@ def stats() -> dict[str, int]:
 @lru_cache(maxsize=2)
 def _kernel():
     return mx.fast.metal_kernel(
-        name="mtplx_prefill_attention_nax_d256_gqa8",
+        name="mtplx_prefill_attention_nax_d256",
         input_names=["q", "k", "v", "params", "scale"],
         output_names=["out"],
         header=_SPLIT_HEADER,
@@ -316,9 +324,10 @@ def _kernel():
 
 
 def supported(queries: mx.array, keys: mx.array, values: mx.array) -> bool:
-    """The layouts the kernel covers: batch 1, 256-wide heads, eight query heads
-    a KV head, bf16 or fp16, unit stride along the head dimension, and at
-    least as many keys as query rows."""
+    """The layouts the kernel covers: batch 1, 256-wide heads, 4, 6, 8, 12 or
+    16 query heads a KV head, bf16 or fp16, and at least as many keys as query
+    rows (any strides: unit stride along the head dimension takes vector
+    loads)."""
 
     if queries.ndim != 4 or keys.ndim != 4 or values.ndim != 4:
         return False
@@ -332,21 +341,23 @@ def supported(queries: mx.array, keys: mx.array, values: mx.array) -> bool:
     if int(keys.shape[0]) != 1 or tuple(keys.shape) != tuple(values.shape):
         return False
     kv_heads, total = int(keys.shape[1]), int(keys.shape[2])
-    if kv_heads <= 0 or q_heads != kv_heads * GQA or rows <= 0 or total < rows:
+    if kv_heads <= 0 or q_heads % kv_heads or q_heads // kv_heads not in GQAS:
         return False
-    return True
+    return 0 < rows <= total
 
 
 def causal_attention(queries: mx.array, keys: mx.array, values: mx.array, *, scale: float) -> mx.array:
-    """``softmax(scale * Q K^T + causal) V`` for a ``[1, 8*Hkv, S, 256]`` chunk
-    against ``[1, Hkv, T, 256]`` keys and values (T >= S, MLX's alignment).
-    No checks: callers use :func:`prefill_attention`."""
+    """``softmax(scale * Q K^T + causal) V`` for a ``[1, GQA*Hkv, S, 256]``
+    chunk against ``[1, Hkv, T, 256]`` keys and values (T >= S, MLX's
+    alignment). No checks: callers use :func:`prefill_attention`."""
 
     rows = int(queries.shape[2])
     kv_heads = int(keys.shape[1])
     total = int(keys.shape[2])
+    gqa = int(queries.shape[1]) // kv_heads
+    rows_per_block = 16 // gqa
     threads = TG_M * 2 * 32
-    groups = (rows + TG_M * ROWS_PER_BLOCK - 1) // (TG_M * ROWS_PER_BLOCK)
+    groups = (rows + TG_M * rows_per_block - 1) // (TG_M * rows_per_block)
     (out,) = _kernel()(
         inputs=[
             queries,
@@ -359,8 +370,8 @@ def causal_attention(queries: mx.array, keys: mx.array, values: mx.array, *, sca
             ("T", queries.dtype),
             ("PT", mx.float16),
             ("HEAD_DIM", HEAD_DIM),
-            ("GQA", GQA),
-            ("ROWS_PER_BLOCK", ROWS_PER_BLOCK),
+            ("GQA", gqa),
+            ("ROWS_PER_BLOCK", rows_per_block),
             ("TG_M", TG_M),
         ],
         grid=(groups * threads, kv_heads, 1),
