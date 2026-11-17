@@ -60,6 +60,11 @@ def note_served_model(model: Any) -> None:
     _SERVED = served_shapes(model)
 
 
+def served() -> ServedShapes | None:
+    """Shapes recorded when the server loaded its current model."""
+    return _SERVED
+
+
 def served_shapes(model: Any) -> ServedShapes | None:
     products: set[tuple[int, int]] = set()
     dtype = None

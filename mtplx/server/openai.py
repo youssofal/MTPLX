@@ -34794,7 +34794,7 @@ class _BackgroundWarmup:
         yielded = False
         try:
             if step["kind"] == "gqa_packed_pipelines":
-                step["state"] = "ok" if _prewarm_gqa_packed_pipelines() else "skipped"
+                step["state"] = "ok" if _prewarm_gqa_packed_pipelines(self.state.runtime) else "skipped"
             else:
                 generated = self._ladder_generation(int(step["context"]))
                 tok_s = generated.get("tok_s")
@@ -34909,32 +34909,47 @@ class _BackgroundWarmup:
             pass
 
 
-def _prewarm_gqa_packed_pipelines() -> bool:
-    """Compile the packed-GQA verify kernel pipelines (QL=2..4) off the
-    request path. Shapes are runtime args; one call per template compiles
-    the Metal pipeline for every capacity. ~0.2 s, ~70 MB transient."""
+def _prewarm_gqa_packed_pipelines(runtime: Any = None) -> bool:
+    """Warm the packed verify pipelines before the first long request.
+
+    The 35B speed pack uses a different attention grouping. Compile its
+    actual group and element type, including its active tensor-unit route.
+    """
     try:
         import mlx.core as mx
 
         from mtplx.attention_split import _env_enabled as _split_env_enabled
+        from mtplx.kernels.copy_round_warmup import served
         from mtplx.kernels.sdpa_gqa_packed import sdpa_gqa_packed_tail
+        from mtplx.kernels.sdpa_nax_flash_dsplit import sdpa_nax_flash_dsplit
 
         if not _split_env_enabled("MTPLX_GQA_PACKED_SDPA"):
             return False
+        shapes = served() if getattr(runtime, "draft_vocabulary", None) else None
+        query_heads, kv_heads, head_size = (
+            shapes.attention if shapes is not None and shapes.attention else (24, 4, 256)
+        )
+        dtype = shapes.dtype if shapes is not None else mx.bfloat16
+        flash = shapes is not None and _split_env_enabled("MTPLX_NAX_FLASH_ROUTE")
         capacity = 8192
-        keys = mx.zeros((1, 4, capacity, 256), dtype=mx.bfloat16)
-        values = mx.zeros((1, 4, capacity, 256), dtype=mx.bfloat16)
+        keys = mx.zeros((1, kv_heads, capacity, head_size), dtype=dtype)
+        values = mx.zeros((1, kv_heads, capacity, head_size), dtype=dtype)
         for q_len in (2, 3, 4):
-            queries = mx.zeros((1, 24, q_len, 256), dtype=mx.bfloat16)
-            out = sdpa_gqa_packed_tail(
-                queries=queries,
-                keys=keys,
-                values=values,
-                offset=capacity - 8,
-                scale=0.0625,
-            )
-            if out is not None:
-                mx.eval(out)
+            window = {
+                "queries": mx.zeros((1, query_heads, q_len, head_size), dtype=dtype),
+                "keys": keys,
+                "values": values,
+                "offset": capacity - 8,
+                "scale": head_size**-0.5,
+            }
+            # The scalar kernel (served wherever the tensor-unit one declines)
+            # and, with the flash route on, the kernel that serves the window.
+            outs = [sdpa_gqa_packed_tail(**window)]
+            if flash:
+                outs.append(sdpa_nax_flash_dsplit(**window))
+            built = [out for out in outs if out is not None]
+            if built:
+                mx.eval(built)
         # The wide verify lanes of a copy round, when one is switched on.
         from mtplx.kernels.copy_round_warmup import warm_copy_round_pipelines
 
@@ -35053,7 +35068,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                 ).result()
                 extended["prefill_tokens"] = len(long_ids)
                 extended["tok_s"] = gen.get("tok_s")
-                extended["gqa_packed_pipelines"] = _prewarm_gqa_packed_pipelines()
+                extended["gqa_packed_pipelines"] = _prewarm_gqa_packed_pipelines(state.runtime)
                 extended["ran"] = True
             except BaseException as exc:  # pragma: no cover - never blocks startup
                 extended["error"] = f"{type(exc).__name__}: {exc}"
