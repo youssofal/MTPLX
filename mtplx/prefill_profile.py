@@ -82,6 +82,33 @@ _PRIVATE_FUNCTIONS = {
 #: Modules searched for bindings of a wrapped function (``from x import f``).
 _BINDING_PREFIXES = ("mtplx", "mlx_lm")
 
+#: ``MTPLX_PREFILL_PROFILE_ROWS=lo-hi`` profiles instead the first prefill
+#: forward of lo to hi rows (inclusive) whose history is at least
+#: ``MTPLX_PREFILL_PROFILE_MIN_CONTEXT`` tokens (the agent-turn suffix at long
+#: history, e.g. a tool result's 64 to 128 rows after 32K tokens).
+ROWS_ENV = "MTPLX_PREFILL_PROFILE_ROWS"
+MIN_CONTEXT_ENV = "MTPLX_PREFILL_PROFILE_MIN_CONTEXT"
+#: ``MTPLX_PREFILL_PROFILE_DETAIL=coarse`` times only the blocks of a layer
+#: (``_COARSE_PARTS``) and no ops or functions: a few marks a layer, so a
+#: forward of a hundred rows is not drowned by the profiler's own syncs.
+DETAIL_ENV = "MTPLX_PREFILL_PROFILE_DETAIL"
+_COARSE_PARTS = frozenset(
+    {
+        "linear_attn",
+        "self_attn",
+        "mlp",
+        "switch_mlp",
+        "shared_expert",
+        "shared_expert_gate",
+        "gate",
+        "input_layernorm",
+        "post_attention_layernorm",
+        "embed_tokens",
+        "norm",
+        "lm_head",
+    }
+)
+
 _DONE: set[str] = set()
 _LOCK = threading.Lock()
 _PEAKS_DONE = False
@@ -102,6 +129,28 @@ def _size_class(rows: int) -> str | None:
     return None
 
 
+def _row_window() -> tuple[int, int] | None:
+    raw = (os.environ.get(ROWS_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        low, high = (int(part) for part in raw.split("-", 1))
+    except ValueError:
+        return None
+    return (low, high) if 0 < low <= high else None
+
+
+def _min_context() -> int:
+    try:
+        return max(0, int(os.environ.get(MIN_CONTEXT_ENV) or 0))
+    except ValueError:
+        return 0
+
+
+def _coarse() -> bool:
+    return (os.environ.get(DETAIL_ENV) or "").strip().lower() == "coarse"
+
+
 def forward_scope(rt: Any, rows: int, cache: Any = None) -> Any:
     """The scope a prefill forward runs in: a ``nullcontext`` unless the
     switch is set, this is a prefill-phase forward, and its size class has not
@@ -109,7 +158,17 @@ def forward_scope(rt: Any, rows: int, cache: Any = None) -> Any:
 
     if not (os.environ.get(ENV) or "").strip():
         return contextlib.nullcontext()
-    size_class = _size_class(int(rows))
+    window = _row_window()
+    if window is not None:
+        low, high = window
+        if not low <= int(rows) <= high or "window" in _DONE:
+            return contextlib.nullcontext()
+        context = _context_before(cache)
+        if context is None or context < _min_context():
+            return contextlib.nullcontext()
+        size_class = "window"
+    else:
+        size_class = _size_class(int(rows))
     if size_class is None or size_class in _DONE:
         return contextlib.nullcontext()
     try:
@@ -467,7 +526,10 @@ def _patch_classes(patches: _Patches, model: Any) -> None:
         named = model.named_modules()
     except Exception:  # noqa: BLE001
         named = []
+    coarse = _coarse()
     for path, module in named:
+        if coarse and (path or "").rsplit(".", 1)[-1] not in _COARSE_PARTS:
+            continue
         labels[id(module)] = path or type(module).__name__
         cls = type(module)
         # Only classes whose instances are callable (``getattr(cls,
@@ -641,9 +703,11 @@ def _profiled_forward(rt: Any, rows: int, size_class: str, cache: Any) -> Iterat
         mx.synchronize()
         floor = _sync_floor()
         memory_before = _memory()
-        _patch_ops(patches)
+        if not _coarse():
+            _patch_ops(patches)
         _patch_classes(patches, _model_of(rt))
-        _patch_functions(patches)
+        if not _coarse():
+            _patch_functions(patches)
         _OWNER = threading.get_ident()
         profiler.mark = started = time.perf_counter()
         _ACTIVE = profiler
@@ -668,6 +732,7 @@ def _profiled_forward(rt: Any, rows: int, size_class: str, cache: Any) -> Iterat
         report = {
             "rows": rows,
             "size_class": size_class,
+            "detail": "coarse" if _coarse() else "full",
             "context_before": context,
             "wall_s": wall,
             "sync_floor_s": floor,
@@ -696,7 +761,7 @@ def _profiled_forward(rt: Any, rows: int, size_class: str, cache: Any) -> Iterat
             ],
         }
         _write(out_dir, f"forward-{size_class}-{rows}rows-{os.getpid()}.json", report)
-        if failed is None:
+        if failed is None and not _coarse() and size_class != "window":
             _measure_peaks_once(rt, out_dir, patches.experts_inputs)
 
 
