@@ -1005,7 +1005,9 @@ def load(
         from .kernels import recurrent_rows
 
         recurrent_rows_report = recurrent_rows.install(model)
-        if recurrent_rows_report["layers"] or recurrent_rows_report["declined"] or recurrent_rows_report["fenced"]:
+        if recurrent_rows_report["declined"].get("all") != "switch off" and (
+            recurrent_rows_report["layers"] or recurrent_rows_report["declined"] or recurrent_rows_report["fenced"]
+        ):
             logger.info("[recurrent-rows] %s", recurrent_rows_report)
         compiled_target_factory = prepare_a3b_compiled_target_prefix(
             model,
