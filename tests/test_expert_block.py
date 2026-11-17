@@ -132,12 +132,17 @@ def test_the_read_once_form_gives_the_same_bits(monkeypatch):
     for once in (False, True):
         got = routed.launch(block, g, forms, x, ids, once=once)
         assert all(products.same(left, right) for left, right in zip(want, got)), once
+    assert routed.once_refused(g) is None
     monkeypatch.delenv(routed.ENV_ONCE, raising=False)
-    assert routed.read_once(1) is False and routed.read_once(4) is routed.READ_ONCE
+    assert routed.read_once(1, g) is False and routed.read_once(4, g) is routed.READ_ONCE
     monkeypatch.setenv(routed.ENV_ONCE, "1")
-    assert routed.read_once(4) and not routed.read_once(1)
+    assert routed.read_once(4, g) and not routed.read_once(1, g)
+    # A geometry whose read-once form failed its bits keeps the plain form whatever the switch says.
+    monkeypatch.setitem(routed._ONCE_REFUSED, g, "made up")
+    assert not routed.read_once(4, g)
+    monkeypatch.delitem(routed._ONCE_REFUSED, g)
     monkeypatch.setenv(routed.ENV_ONCE, "0")
-    assert not routed.read_once(4)
+    assert not routed.read_once(4, g)
 
 
 def test_stages_take_each_others_outputs():

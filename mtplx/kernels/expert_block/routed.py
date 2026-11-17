@@ -40,6 +40,8 @@ NAMES = ("routed_in", "routed_up")
 ENV_ONCE = "MTPLX_EXPERT_BLOCK_READ_ONCE"
 #: Whether windows of two rows and more take the ``once`` form when the switch is unset.
 READ_ONCE = False
+#: Geometries whose ``once`` form did not give the plain form's bits here: they keep the plain form.
+_ONCE_REFUSED: dict[Geometry, str] = {}
 
 _MOVED_IN = ("in_w + expert * size_t(EB_IN_WORDS)", "in_s + expert * size_t(EB_IN_GROUPS)", "in_b + expert * size_t(EB_IN_GROUPS)")
 _MOVED_UP = ("up_w + expert * size_t(EB_UP_WORDS)", "up_s + expert * size_t(EB_UP_GROUPS)", "up_b + expert * size_t(EB_UP_GROUPS)")
@@ -57,10 +59,10 @@ _ACTIVATE = """
 """
 
 
-def read_once(rows: int) -> bool:
-    """Whether a window of ``rows`` rows takes the ``once`` form."""
+def read_once(rows: int, g: Optional[Geometry] = None) -> bool:
+    """Whether a window of ``rows`` rows (of geometry ``g``) takes the ``once`` form."""
 
-    if rows < 2:
+    if rows < 2 or g in _ONCE_REFUSED:
         return False
     raw = (os.environ.get(ENV_ONCE) or "").strip().lower()
     return READ_ONCE if raw == "" else raw in ("1", "true", "yes", "on")
@@ -97,7 +99,7 @@ def _source(g: Geometry, forms: tuple[str, ...], once: bool) -> str:
 """
     return f"""{head}
     const uint owner = threadgroup_position_in_grid.y;  // (row, slot)
-    const uint pairs = threadgroups_per_grid.y;
+    const uint pairs = uint(expert_ids_shape[0] * expert_ids_shape[1]);
     const uint mine = expert_ids[owner];
     // The first pair that uses an expert reads it, for every row that routes to it.
     for (uint earlier = 0; earlier < owner; ++earlier) {{
@@ -157,7 +159,7 @@ def launch(
     rows = int(x.shape[0])
     pairs = rows * g.top_k
     routed = block.switch_mlp
-    once = read_once(rows) if once is None else bool(once)
+    once = read_once(rows, g) if once is None else bool(once)
     routed_h, in_raw, up_raw = _kernel(g, tuple(forms[name] for name in NAMES), once)(
         inputs=[x, *pack(routed.gate_proj), *pack(routed.up_proj), expert_ids, tables.activation(g.dtype)],
         template=[("T", g.dtype)],
@@ -206,7 +208,9 @@ def prove(
 ) -> tuple[Optional[dict[str, str]], Optional[str]]:
     """The forms under which this kernel gives the library's bits on ``block``, or why not.
 
-    Both forms of the kernel (plain and read-once) are held to the same bits.
+    The read-once form is held to the same bits; where it fails them the
+    geometry keeps the plain form (``_ONCE_REFUSED``) and the plain form's
+    verdict stands.
     """
 
     cases = _cases(g, rows, seed)
@@ -223,16 +227,30 @@ def prove(
     forms, why = products.settle({"routed_in": (g.routed_in, 1), "routed_up": (g.routed_up, 1)}, attempt)
     if forms is None:
         return None, why
-    try:
-        for once in (False, True) if rows > 1 else (False,):
+    def differs(once: bool) -> Optional[str]:
+        try:
             for case, want in zip(cases, wants):
                 got = tables.run(context, lambda a, b: launch(block, g, forms, a, b, once=once), *case)
                 if not all(products.same(left, right) for left, right in zip(want, got)):
-                    form = "read-once" if once else "plain"
-                    return None, f"the routed experts' activated values differ from the library's ({form} form)"
-    except Exception as exc:  # noqa: BLE001 - a kernel that does not build here keeps the library's launches
-        return None, f"{type(exc).__name__}: {exc}"
+                    return "the routed experts' activated values differ from the library's"
+        except Exception as exc:  # noqa: BLE001 - a kernel that does not build here is not served
+            return f"{type(exc).__name__}: {exc}"
+        return None
+
+    why = differs(False)
+    if why is not None:
+        return None, why
+    if rows > 1 and g not in _ONCE_REFUSED:
+        why = differs(True)
+        if why is not None:
+            _ONCE_REFUSED[g] = why
     return forms, None
 
 
-__all__ = ["ENV_ONCE", "NAMES", "READ_ONCE", "launch", "library", "prove", "read_once"]
+def once_refused(g: Geometry) -> Optional[str]:
+    """Why this geometry keeps the plain form whatever the switch says, or None."""
+
+    return _ONCE_REFUSED.get(g)
+
+
+__all__ = ["ENV_ONCE", "NAMES", "READ_ONCE", "launch", "library", "once_refused", "prove", "read_once"]

@@ -374,6 +374,10 @@ def install(model: Any) -> dict[str, Any]:
                 for stage in plan.library_stages():
                     report["library"][f"{label}, {stage}"] = notes[stage]
                     launch_cuts.declined(CUT, f"install, {label}: {stage} keeps the library's launches: {notes[stage]}")
+        why = routed.once_refused(g)
+        if why is not None:
+            report["library"]["routed, read-once form"] = why
+            launch_cuts.declined(CUT, f"install: the routed kernel keeps its plain form: {why}")
         if served:
             for index, layer in layers:
                 bound = _Binding(layer.mlp, g, index)
