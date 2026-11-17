@@ -27,6 +27,15 @@ the right tokens. One JSON report per answer lands in the folder:
 A round start ``c`` is the position of the trunk hidden the round's first step
 is fed. Step ``k`` of that round is fed token ``c + k`` and predicts token
 ``c + k + 1``, whose target distribution is the trunk's row ``c + k``.
+
+Fixed sequences (``MTPLX_DRAFT_REPLAY_FIXED=<file>``, beside the folder): a
+JSON-lines file of ``{"id", "token_ids", "answer_start"}``. A request whose
+prompt is exactly one of them (``/v1/completions`` with its token ids) is
+replayed as that sequence instead of its own answer: the tokens before
+``answer_start`` are the prompt, the rest the answer, teacher-forced through
+the runtime's own contract only, with each round start's overlap kept. Every
+pack and draft head then scores the same text, so acceptance by step pairs
+across them position by position, with no sampling noise between arms.
 """
 
 from __future__ import annotations
@@ -43,6 +52,8 @@ import mlx.core as mx
 import numpy as np
 
 ENV = "MTPLX_DRAFT_REPLAY_DIR"
+#: The fixed sequences' file (see the module docstring); read only when armed.
+FIXED_ENV = "MTPLX_DRAFT_REPLAY_FIXED"
 #: Round starts replayed per answer, spread evenly over it.
 MAX_ROUNDS = 600
 #: Rows the trunk and the head read at once.
@@ -92,10 +103,36 @@ class _Contract:
 
 
 _answer: _Answer | None = None
+#: The fixed sequences by the digest of their tokens, with the file they came
+#: from (read once per process and per file).
+_fixed: tuple[str, dict[str, dict]] | None = None
 
 
 def armed() -> bool:
     return bool(os.environ.get(ENV, "").strip())
+
+
+def _sequence_key(token_ids: Iterable[int]) -> str:
+    import hashlib
+
+    return hashlib.sha256(np.asarray([int(t) for t in token_ids], dtype=np.int64).tobytes()).hexdigest()
+
+
+def _fixed_entry(prompt_ids: list[int]) -> dict | None:
+    """The fixed sequence this prompt is, or None (and None when no file is set)."""
+
+    global _fixed
+    path = os.environ.get(FIXED_ENV, "").strip()
+    if not path:
+        return None
+    if _fixed is None or _fixed[0] != path:
+        entries = {}
+        for line in Path(path).read_text().splitlines():
+            if line.strip():
+                entry = json.loads(line)
+                entries[_sequence_key(entry["token_ids"])] = entry
+        _fixed = (path, entries)
+    return _fixed[1].get(_sequence_key(prompt_ids))
 
 
 def begin(prompt_ids: list[int], *, sampler: Any, draft_sampler: Any, depth: int) -> None:
@@ -137,14 +174,28 @@ def finish(rt: Any, prompt_ids: list[int], tokens: list[int], events: list[dict]
     if answer is None:
         return
     started = time.perf_counter()
+    entry = None
     try:
-        report = _replay(rt, answer, list(prompt_ids), list(tokens), events)
+        entry = _fixed_entry(list(prompt_ids))
+        if entry is not None:
+            # The request carried a fixed sequence: replay it, not the token
+            # or two the request itself generated.
+            start = int(entry["answer_start"])
+            sequence = list(prompt_ids)
+            fixed = _Answer(start, answer.sampler, answer.draft_sampler, answer.depth)
+            report = _replay(rt, fixed, sequence[:start], sequence[start:], [], contracts=("runtime",))
+            report["fixed"] = {"id": entry.get("id"), "kind": entry.get("kind"), "answer_start": start}
+        else:
+            report = _replay(rt, answer, list(prompt_ids), list(tokens), events)
     except Exception as exc:  # noqa: BLE001 - the diagnostic's failure is reported, the answer stands
         report = {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}
     report["replay_s"] = round(time.perf_counter() - started, 2)
     folder = Path(os.environ[ENV])
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"replay-{time.strftime('%H%M%S')}-{os.getpid()}-{len(tokens)}.json"
+    if entry is not None:
+        path = folder / f"fixed-{entry.get('id')}-{os.getpid()}.json"
+    else:
+        path = folder / f"replay-{time.strftime('%H%M%S')}-{os.getpid()}-{len(tokens)}.json"
     path.write_text(json.dumps(report, indent=1))
     mx.clear_cache()
     print(f"[draft-replay] {path}", flush=True)
@@ -312,17 +363,26 @@ class _Chain:
     greedy: list[list[float]]
     match: list[list[float]]
     fed: dict[tuple[int, int], np.ndarray]
+    #: The round start of each overlap value, by step (for pairing two arms
+    #: that replayed the same sequence).
+    starts: list[list[int]] = field(default_factory=list)
 
-    def summary(self) -> dict:
+    def summary(self, *, per_start: bool = False) -> dict:
         def means(rows: list[list[float]]) -> list[float | None]:
             return [round(float(np.mean(r)), 4) if r else None for r in rows]
 
-        return {
+        out = {
             "rounds": len(self.overlap[0]) if self.overlap else 0,
             "overlap": means(self.overlap),
             "greedy": means(self.greedy),
             "match": means(self.match),
         }
+        if per_start:
+            out["per_start"] = {
+                "starts": self.starts,
+                "overlap": [[round(v, 5) for v in row] for row in self.overlap],
+            }
+        return out
 
 
 def _teacher_forced(
@@ -337,7 +397,10 @@ def _teacher_forced(
     keep_fed: bool,
 ) -> _Chain:
     base = trunk.post if contract.base == "post_norm" else trunk.pre
-    chain = _Chain([[] for _ in range(depth)], [[] for _ in range(depth)], [[] for _ in range(depth)], {})
+    chain = _Chain(
+        [[] for _ in range(depth)], [[] for _ in range(depth)], [[] for _ in range(depth)], {},
+        [[] for _ in range(depth)],
+    )
     wanted = set(starts)
 
     def score(step: int, start: int, logits_row: mx.array) -> None:
@@ -345,6 +408,7 @@ def _teacher_forced(
         if target is None:
             return
         (draft,) = _distributions(logits_row, draft_sampler)
+        chain.starts[step - 1].append(int(start))
         chain.overlap[step - 1].append(_overlap(target, draft))
         chain.match[step - 1].append(_match(target, draft))
         chain.greedy[step - 1].append(target.probability(int(mx.argmax(logits_row).item())))
@@ -478,7 +542,18 @@ def _sampler_dict(config: Any) -> dict:
     return {name: getattr(config, name, None) for name in ("temperature", "top_p", "top_k")}
 
 
-def _replay(rt: Any, answer: _Answer, prompt_ids: list[int], completion: list[int], events: list[dict]) -> dict:
+def _replay(
+    rt: Any,
+    answer: _Answer,
+    prompt_ids: list[int],
+    completion: list[int],
+    events: list[dict],
+    *,
+    contracts: tuple[str, ...] | None = None,
+) -> dict:
+    """The report; ``contracts`` names the chains to run (default: every
+    contract), and a fixed-sequence replay keeps each round start's overlap."""
+
     sequence = prompt_ids + completion
     depth = max(3, answer.depth)
     first_start = len(prompt_ids) - 1
@@ -487,14 +562,16 @@ def _replay(rt: Any, answer: _Answer, prompt_ids: list[int], completion: list[in
     starts = _spread(sorted({c for c in candidates if c + 2 < len(sequence)}), MAX_ROUNDS)
     rows: Iterable[int] = range(first_start + 1, len(sequence) - 1)
     trunk = _read_trunk(rt, sequence, rows, answer.sampler)
-    contracts = _contracts(rt)
+    every = _contracts(rt)
+    chosen = {name: every[name] for name in contracts} if contracts is not None else every
+    per_start = contracts is not None
     forced = {
         name: _teacher_forced(
             rt, trunk, sequence, starts, contract, depth, answer.draft_sampler, keep_fed=name == "runtime"
         )
-        for name, contract in contracts.items()
+        for name, contract in chosen.items()
     }
-    runtime = contracts["runtime"]
+    runtime = every["runtime"]
     trunk_base = trunk.post if runtime.base == "post_norm" else trunk.pre
     report = {
         "request": {
@@ -511,11 +588,14 @@ def _replay(rt: Any, answer: _Answer, prompt_ids: list[int], completion: list[in
         "alignment": alignment,
         "live": _live_acceptance(rounds, sequence),
         "teacher_forced": {
-            name: {"contract": vars(contracts[name]), **chain.summary()} for name, chain in forced.items()
+            name: {"contract": vars(chosen[name]), **chain.summary(per_start=per_start)}
+            for name, chain in forced.items()
         },
-        "inputs": _compare_inputs(rounds, trunk_base, forced["runtime"], sequence) if rounds else None,
+        "inputs": _compare_inputs(rounds, trunk_base, forced["runtime"], sequence)
+        if rounds and "runtime" in forced
+        else None,
     }
     return report
 
 
-__all__ = ["ENV", "armed", "begin", "cache_length", "finish", "record", "recording"]
+__all__ = ["ENV", "FIXED_ENV", "armed", "begin", "cache_length", "finish", "record", "recording"]
