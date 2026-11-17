@@ -68,6 +68,10 @@ _ATTR = "_mtplx_expert_block"
 #: block class is defined elsewhere belongs to a model family with lanes of its own for the block, and the cut
 #: has no real-pack row there: ``install`` leaves it alone and says so in its report (``fenced``).
 _LIBRARY = "mlx_lm."
+#: The prefill combine's stand-in for a library block (``mtplx/moe_prefill_combine.py``, installed before this
+#: lane): its call in the prefill phase is the one-kernel prefill tail, and every other call is the library
+#: block's, bit for bit.  The lane binds it like the library's class and leaves the prefill phase to it.
+_PREFILL_COMBINE = "mtplx.moe_prefill_combine"
 #: On a block class made by ``_served``: the class it stands in for.
 _BASE = "_mtplx_expert_block_base"
 
@@ -297,6 +301,14 @@ def layer_output(layer: Any, h: mx.array, x: mx.array) -> mx.array:
     return h + stock(bound.block, x) if out is None else out
 
 
+def _bindable(cls: type) -> bool:
+    """A block class the lane binds: the model library's own, or the prefill combine's stand-in for one."""
+
+    if cls.__module__.startswith(_LIBRARY):
+        return True
+    return cls.__module__ == _PREFILL_COMBINE and any(base.__module__.startswith(_LIBRARY) for base in cls.__mro__[1:])
+
+
 @lru_cache(maxsize=None)
 def _served(base: type) -> type:
     """``base`` with a call that tries the lane first: the class of a bound block.
@@ -367,7 +379,7 @@ def install(model: Any) -> dict[str, Any]:
         except Unfit as why:
             unfit[str(why)] = unfit.get(str(why), 0) + 1
             continue
-        if not type(block).__module__.startswith(_LIBRARY):
+        if not _bindable(type(block)):
             where = f"the block's class is {type(block).__module__}.{type(block).__name__}: that family's own lanes serve it"
             fenced[where] = fenced.get(where, 0) + 1
             continue

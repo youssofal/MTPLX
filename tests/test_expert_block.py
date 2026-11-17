@@ -297,6 +297,53 @@ def test_a_block_class_of_another_model_family_is_left_to_its_own_lanes():
     assert launch_cuts.report()[expert_block.CUT]["declined"] == {}
 
 
+def _combine_calls() -> int:
+    """Prefill-phase forwards that reached the prefill combine's block, whichever tail it then ran."""
+
+    from mtplx import moe_prefill_combine
+
+    counted = moe_prefill_combine.stats()
+    return counted["combined_forwards"] + counted["stock_forwards"] + counted["check_failures"]
+
+
+def test_the_prefill_combine_keeps_the_prefill_and_the_lane_the_decode_rows(monkeypatch):
+    """Both on, in the loader's order (the combine first): the lane binds the combine's block, a prefill chunk
+    runs the combine's forward, a decode forward runs the four kernels, and both give the library block's bits.
+    Installed the other way round the combine skipped every block the lane had taken."""
+
+    from mtplx import moe_prefill_combine
+
+    monkeypatch.delenv(moe_prefill_combine.ENV, raising=False)
+    blocks = [make_block(**SHAPES["speed"], seed=s) for s in (11, 12)]
+    library = type(blocks[0])
+    for block in blocks:
+        assert moe_prefill_combine.install(block)["installed"] == 1
+        assert type(block).__module__ == "mtplx.moe_prefill_combine"
+    model = make_model(blocks)
+    report = expert_block.install(model)
+    assert report["layers"] == 2 and report["fenced"] == {} and report["declined"] == {} and report["library"] == {}
+    assert set(report["served"].values()) == {4} and len(report["served"]) == 12
+    g = geometry.of_block(blocks[0])
+    reached, engaged = _combine_calls(), launch_cuts.report()[expert_block.CUT]["engaged"]
+    for layer, block in zip(model.language_model.model.layers, blocks):
+        # a prefill chunk of 16 rows (128 routed pairs: the expert-sorted path) goes to the combine's forward
+        h, x = expert_block._operands(g, 16, 41)
+        want = tables.run(tables.EAGER, lambda a, b: a + library.__call__(block, b), h, x)
+        assert products.same(want, _layer_end(layer, h, x, False, phase="prefill"))
+        # a decode forward of two rows goes to the four kernels
+        h, x = expert_block._operands(g, 2, 42)
+        want = tables.run(tables.EAGER, lambda a, b: a + library.__call__(block, b), h, x)
+        assert products.same(want, _layer_end(layer, h, x, False))
+    print(f"prefill combine after two chunks: {moe_prefill_combine.stats()}")
+    assert _combine_calls() == reached + 2
+    assert launch_cuts.report()[expert_block.CUT]["engaged"] == engaged + 2
+    assert launch_cuts.report()[expert_block.CUT]["declined"] == {}
+    # Unbinding gives the combine's class back, not the library's.
+    for layer in model.language_model.model.layers:
+        expert_block._unbind(layer)
+    assert all(type(block).__module__ == "mtplx.moe_prefill_combine" for block in blocks)
+
+
 def test_other_callers_reach_the_lane_through_the_block():
     """Plain decode runs the model library's own layer, which calls the block and adds the residual itself."""
 

@@ -42,7 +42,7 @@ from test_qwen35_verify_site import (  # noqa: E402
 )
 
 import mtplx.graphbank as graphbank  # noqa: E402
-from mtplx import demotions  # noqa: E402
+from mtplx import demotions, moe_prefill_combine  # noqa: E402
 from mtplx.kernels import expert_block, launch_cuts  # noqa: E402
 from mtplx.mtp_patch import MTPContract  # noqa: E402
 from mtplx.runtime import MTPLXRuntime  # noqa: E402
@@ -73,14 +73,17 @@ def _runtime(tmp_path_factory, name: str) -> MTPLXRuntime:
 
 @pytest.fixture(scope="module")
 def pair(tmp_path_factory):
-    """``(stock, bound)``: the same weights, the second with the lane installed."""
+    """``(stock, bound)``: the same weights, the second as the loader leaves a model: the prefill combine
+    installed on its expert blocks, then the lane bound to them."""
 
     stock = _runtime(tmp_path_factory, "mid-a3b-stock")
     bound = _runtime(tmp_path_factory, "mid-a3b-expert-block")
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv(launch_cuts.ENV, SWITCH_ON)
+        patch.delenv(moe_prefill_combine.ENV, raising=False)
         launch_cuts.reset_for_tests()
         expert_block.reset_state()
+        assert moe_prefill_combine.install(bound.model)["installed"] >= 4
         report = expert_block.install(bound.model)
     assert report["layers"] == 4 and report["declined"] == {} and report["library"] == {}, report
     assert set(report["served"].values()) == {4}
@@ -168,6 +171,27 @@ def test_the_eager_verify_forward_gives_the_stock_tokens(pair, monkeypatch):
     assert on.tokens == off.tokens and len(on.tokens) == MAX_TOKENS
     assert _engaged() > before
     assert any(label.endswith("eager") for label in expert_block.engagement()["engaged"])
+
+
+def _combine_calls() -> int:
+    counted = moe_prefill_combine.stats()
+    return counted["combined_forwards"] + counted["stock_forwards"] + counted["check_failures"]
+
+
+def test_a_prompt_runs_the_prefill_combine_and_the_answer_the_lane(pair, monkeypatch):
+    """One request on the model as the loader leaves it: its prompt's chunk goes through the prefill combine's
+    blocks, its verify forwards through the lane, and the tokens are the stock model's."""
+
+    stock, bound = pair
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "0")
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    off = _answer(stock, seed=SEED + 3)
+    reached, engaged = _combine_calls(), _engaged()
+    on = _answer(bound, seed=SEED + 3)
+    assert on.tokens == off.tokens and len(on.tokens) == MAX_TOKENS
+    print(f"\n[expert-block] prefill combine: {moe_prefill_combine.stats()}")
+    assert _combine_calls() >= reached + 4  # every trunk block of the prompt's chunk
+    assert _engaged() > engaged
 
 
 def test_the_switch_off_leaves_a_bound_model_on_the_stock_block(pair, monkeypatch):
