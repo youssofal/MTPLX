@@ -2927,6 +2927,7 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
             api_key=getattr(args, "api_key", None),
             vision=vision,
             workspace=workspace,
+            tool_search=_served_template_lists_tools_as_json_lines(state),
         )
         if not result.get("ok"):
             _startup_line(

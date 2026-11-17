@@ -54,12 +54,19 @@ public enum ClaudeDesktopIntegration {
         return nil
     }
 
-    /// `build_claude_desktop_plan`, byte for byte.
+    /// `build_claude_desktop_plan`, byte for byte. `toolSearch` turns on the
+    /// app's own `toolSearchEnabled`: without it the app sends every MCP tool
+    /// up front at a gateway (17 Nov, the founder's config: 901 tools and
+    /// 307,363 prompt tokens on Flash-Next, past its window; with it 34 tools
+    /// and 41,582 tokens). The app does not read the server's
+    /// `anthropic_tool_search` yet, so it always asks for it, as an older
+    /// server's clients did.
     public static func plan(
         appPath: String,
         baseURL: String,
         apiKey: String?,
-        userData: String
+        userData: String,
+        toolSearch: Bool = true
     ) -> ClaudeDesktopPlan {
         let library = userData + "-3p/configLibrary"
         var base = baseURL
@@ -77,7 +84,8 @@ public enum ClaudeDesktopIntegration {
             "      \"name\": \(q(modelAlias))",
             "    }",
             "  ],",
-            "  \"inferenceProvider\": \"gateway\"",
+            "  \"inferenceProvider\": \"gateway\",",
+            "  \"toolSearchEnabled\": \(toolSearch ? "true" : "false")",
             "}",
         ].joined(separator: "\n") + "\n"
         return ClaudeDesktopPlan(

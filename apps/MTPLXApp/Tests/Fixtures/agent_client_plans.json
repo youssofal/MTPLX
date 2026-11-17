@@ -17,7 +17,7 @@
     "client": "claude-code",
     "env": {},
     "files": {
-     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\",\n  \"toolSearchEnabled\": true\n}\n",
      "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
     },
     "folders": [
@@ -45,7 +45,7 @@
     "client": "claude-code",
     "env": {},
     "files": {
-     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-local-test\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8123\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-local-test\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8123\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\",\n  \"toolSearchEnabled\": true\n}\n",
      "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
     },
     "folders": [
@@ -73,7 +73,7 @@
     "client": "claude-code",
     "env": {},
     "files": {
-     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"mtplx-local\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\",\n  \"toolSearchEnabled\": true\n}\n",
      "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
     },
     "folders": [
@@ -101,7 +101,7 @@
     "client": "claude-code",
     "env": {},
     "files": {
-     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-\\\"quoted\\\"\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\"\n}\n",
+     "<user-data>-3p/configLibrary/6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10.json": "{\n  \"deploymentMode\": \"3p\",\n  \"inferenceGatewayApiKey\": \"sk-\\\"quoted\\\"\",\n  \"inferenceGatewayBaseUrl\": \"http://127.0.0.1:8000\",\n  \"inferenceModels\": [\n    {\n      \"name\": \"claude-sonnet-4-5\"\n    }\n  ],\n  \"inferenceProvider\": \"gateway\",\n  \"toolSearchEnabled\": true\n}\n",
      "<user-data>-3p/configLibrary/_meta.json": "{\n  \"appliedId\": \"6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10\"\n}\n"
     },
     "folders": [

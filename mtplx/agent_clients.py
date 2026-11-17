@@ -885,6 +885,17 @@ def client_copies() -> list[dict[str, Any]]:
 # Anthropic model ids in inferenceModels, so MTPLX's model is listed under an
 # Anthropic name (MTPLX answers any chat model id with the served model), and
 # whether a signed build honours --user-data-dir needs the founder's click.
+#
+# Proven on 17 Nov with Claude 5.11492.5 against a recording stand-in (no
+# model yet): the signed build honours --user-data-dir (it keeps its data in
+# <userData>-3p), opens on "Claude is set up to run through a custom inference
+# gateway", and its Code mode runs the bundled Claude Code 2.1.325 against the
+# gateway; that Claude Code takes CLAUDE_CONFIG_DIR and other variables from
+# the app's own launch environment. Without toolSearchEnabled it sends every
+# MCP tool up front: see build_claude_desktop_plan. What the app shares with
+# the user's own copy by bundle id is macOS's, not MTPLX's: StoreKit stamps
+# the app's preferences file at every launch, and the folder panel records
+# its last folder there.
 
 CLAUDE_DESKTOP_BUNDLE_ID = "com.anthropic.claudefordesktop"
 CLAUDE_DESKTOP_MODEL_ALIAS = "claude-sonnet-4-5"
@@ -917,8 +928,17 @@ def build_claude_desktop_plan(
     base_url: str,
     api_key: str | None,
     user_data: str | Path | None = None,
+    tool_search: bool = True,
 ) -> dict[str, Any]:
-    """Claude desktop on MTPLX in its own instance. Not live-tested."""
+    """Claude desktop on MTPLX in its own instance. Not yet run on a model.
+
+    ``tool_search`` (the server's health ``anthropic_tool_search``, as for the
+    terminal plan) turns on the app's own ``toolSearchEnabled``: without it
+    the app sends every MCP tool up front at a gateway. With the founder's
+    config (14 MCP servers, 3 plugins) the first request then carried 901
+    tools, 307,363 prompt tokens on Flash-Next, past the 262,144 window, so no
+    session could start; with it, 34 tools and 41,582 tokens (17 Nov,
+    Claude 5.11492.5, bundled Claude Code 2.1.325)."""
 
     data_dir = str(user_data or claude_desktop_user_data())
     library = Path(data_dir + "-3p") / "configLibrary"
@@ -928,6 +948,7 @@ def build_claude_desktop_plan(
         "inferenceGatewayBaseUrl": base_url.rstrip("/"),
         "inferenceGatewayApiKey": api_key or LOCAL_API_KEY,
         "inferenceModels": [{"name": CLAUDE_DESKTOP_MODEL_ALIAS}],
+        "toolSearchEnabled": bool(tool_search),
     }
     return {
         "client": "claude-code",
@@ -951,18 +972,24 @@ def build_claude_desktop_plan(
 
 
 def open_claude_desktop(
-    *, base_url: str, api_key: str | None, app: dict[str, Any] | None = None
+    *,
+    base_url: str,
+    api_key: str | None,
+    app: dict[str, Any] | None = None,
+    tool_search: bool = True,
 ) -> dict[str, Any]:
     """Open the Claude app as MTPLX's own instance. Never the user's own
-    Claude app, its data folder or ~/.claude. Experimental, not live-tested;
-    ``pid`` is always None (the copy is not tracked yet)."""
+    Claude app, its data folder or ~/.claude. Experimental, not yet run on a
+    model; ``pid`` is always None (the copy is not tracked yet)."""
 
     if sys.platform != "darwin":
         return {"ok": False, "error": "the Claude desktop app needs macOS"}
     app = app or find_claude_desktop_app()
     if not app:
         return {"ok": False, "error": "the Claude desktop app is not installed"}
-    plan = build_claude_desktop_plan(app_path=app["path"], base_url=base_url, api_key=api_key)
+    plan = build_claude_desktop_plan(
+        app_path=app["path"], base_url=base_url, api_key=api_key, tool_search=tool_search
+    )
     for folder in plan["folders"]:
         Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
     write_plan_files(plan)
@@ -1017,8 +1044,11 @@ def open_desktop_copy(
     api_key: str | None,
     vision: bool = False,
     workspace: str | None = None,
+    tool_search: bool = True,
 ) -> dict[str, Any]:
-    """Open the app ``desktop_app_for(client)`` found, on this server."""
+    """Open the app ``desktop_app_for(client)`` found, on this server.
+    ``tool_search``: the server's health ``anthropic_tool_search`` (Claude's
+    app only)."""
 
     if client == deepseek_harness.CLIENT_ID:
         return open_deepseek_harness_web(
@@ -1030,7 +1060,9 @@ def open_desktop_copy(
             workspace=workspace or os.getcwd(),
         )
     if client == "claude-code":
-        return open_claude_desktop(base_url=base_url, api_key=api_key, app=app)
+        return open_claude_desktop(
+            base_url=base_url, api_key=api_key, app=app, tool_search=tool_search
+        )
     return open_codex_desktop(
         base_url=base_url,
         model_id=model_id,
