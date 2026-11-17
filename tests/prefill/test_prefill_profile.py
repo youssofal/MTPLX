@@ -157,3 +157,35 @@ def test_the_peaks_are_written_once(monkeypatch, tmp_path):
     assert "error" not in report, report.get("error")
     assert report["matmul_bfloat16_4096x4096x4096"]["tflops"] > 0
     assert report["model_linear_2048_rows"]["out"] == 256
+
+
+class _Cache:
+    def __init__(self, offset: int) -> None:
+        self.offset = offset
+
+
+def test_a_row_window_after_long_history_profiles_one_coarse_forward(monkeypatch, tmp_path):
+    """MTPLX_PREFILL_PROFILE_ROWS and _MIN_CONTEXT pick the agent-turn suffix
+    (a few dozen rows after a long history); the coarse detail times only the
+    blocks, without ops, functions or the peaks run."""
+
+    monkeypatch.setenv(prefill_profile.ROWS_ENV, "16-64")
+    monkeypatch.setenv(prefill_profile.MIN_CONTEXT_ENV, "1000")
+    monkeypatch.setenv(prefill_profile.DETAIL_ENV, "coarse")
+    monkeypatch.setattr(prefill_profile, "_COARSE_PARTS", frozenset({"norm", "up", "down"}))
+    rt = _Runtime(_Toy())
+    original = mx.quantized_matmul
+    for rows, history in ((48, 10), (128, 5000), (48, 5000), (40, 6000)):
+        x = _inputs(rows)
+        with attention_phase("prefill"):
+            with prefill_profile.forward_scope(rt, rows, [_Cache(history)]):
+                assert mx.quantized_matmul is original  # coarse: no op patches
+                out = rt.model(x)
+            mx.eval(out)
+    written = sorted(path.name for path in tmp_path.glob("forward-*.json"))
+    assert written == [next(iter(written))] and written[0].startswith("forward-window-48rows-")
+    report = json.loads((tmp_path / written[0]).read_text())
+    assert report["detail"] == "coarse" and report["context_before"] == 5000
+    keys = {frame["key"] for frame in report["frames"]}
+    assert "layers.0.up" in keys and "layers.1.down" in keys
+    assert not list(tmp_path.glob("peaks-*.json"))
