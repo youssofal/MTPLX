@@ -47,7 +47,10 @@ def _collect(model_path: Path, prompt: str, tail_positions: int, greedy_tokens: 
     ids = list(rt.tokenizer.encode(prompt))
     inputs = mx.array([ids])
     text_model = getattr(rt.model, "language_model", rt.model)
-    logits = text_model(inputs)
+    # A fresh cache, as every serving path passes one: a hyper-connection
+    # trunk's attention keeps its rows in it and has no cacheless forward.
+    cache = rt.model.make_cache() if hasattr(rt.model, "make_cache") else None
+    logits = text_model(inputs, cache=cache)
     logits = logits[0, -tail_positions:, :].astype(mx.float32)
     mx.eval(logits)
     tail = np.array(logits)
