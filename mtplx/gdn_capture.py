@@ -12,6 +12,8 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from .kernels.expert_block import layer_output
+
 logger = logging.getLogger(__name__)
 
 # One-time warning latch for an explicitly requested but unavailable
@@ -2653,6 +2655,34 @@ def gdn_forward_with_capture(
             dtype=inputs.dtype,
         )
 
+    # A layer bound to the launch cut recurrent_rows runs everything between its
+    # projections in one launch, where this width is proven: the gated rows the
+    # output projection takes, and what the tape lane captures of them.
+    if resolve_gdn_capture_backend(capture_backend) == "linear_gdn_from_conv_tape":
+        from .kernels import recurrent_rows
+
+        rows_state = cache[1] if cache and cache[1] is not None else None
+        if rows_state is None:
+            rows_state = mx.zeros(
+                (B, gdn.num_v_heads, gdn.head_v_dim, gdn.head_k_dim), dtype=mx.float32
+            )
+        fused_rows = recurrent_rows.rows(gdn, qkv, z, a, b, conv_state, rows_state, mask)
+        if fused_rows is not None:
+            out, conv_out, conv_states, g, final_state, tape = fused_rows
+            if cache is not None:
+                cache[0] = mx.contiguous(conv_states[:, -1, :, :])
+                cache[1] = _maybe_contiguous_authoritative_gdn_leaf(final_state)
+                cache.advance(S)
+            out = gdn.out_proj(out.reshape(B, S, -1))
+            return out, {
+                "conv_states": conv_states,
+                "conv_out": conv_out,
+                "g": g,
+                "state_in": rows_state,
+                "tape": tape,
+                "gdn_meta": _gdn_tape_meta(gdn),
+            }
+
     conv_capture = None
     if _env_enabled("MTPLX_LINEAR_CONV1D_CAPTURE"):
         conv_capture = _linear_conv1d_capture(qkv, conv_state, gdn.conv1d.weight)
@@ -3146,7 +3176,9 @@ def forward_with_gdn_capture(
         else:
             h = hidden_states + r
             mlp_input = layer.post_attention_layernorm(h)
-        hidden_states = h + layer.mlp(mlp_input)
+        # h + layer.mlp(mlp_input): a routed expert block the lane is bound to
+        # runs in its four launches, any other MLP as it always did.
+        hidden_states = layer_output(layer, h, mlp_input)
         if taps is not None and layer_idx in taps:
             taps[layer_idx] = hidden_states
         if layer_eval_enabled and (layer_idx + 1) % layer_eval_every == 0:
