@@ -108,6 +108,7 @@ struct BrandPalette: Sendable {
     // Status
     let warning: Tone
     let danger: Tone
+    let nativeEngineBadge: Tone
     let success: Tone
 
     // Hairlines, washes, shadows
@@ -164,6 +165,7 @@ struct BrandPalette: Sendable {
         chromeHalo: Tone(0xFFFFFF, alpha: 0.06),
         warning: Tone(0xE9C46A),
         danger: Tone(0xE76F51),
+        nativeEngineBadge: Tone(0xFF5050),
         success: Tone(0x88D498),
         separator: Tone(0xFFFFFF, alpha: 0.06),
         separatorStrong: Tone(0xFFFFFF, alpha: 0.14),
@@ -210,6 +212,7 @@ struct BrandPalette: Sendable {
         chromeHalo: Tone(0x3B2F1F, alpha: 0.10),
         warning: Tone(0x866000),
         danger: Tone(0xB4432E),
+        nativeEngineBadge: Tone(0xB82020),
         success: Tone(0x2A7247),
         separator: Tone(0x2B251E, alpha: 0.10),
         separatorStrong: Tone(0x2B251E, alpha: 0.18),
@@ -381,6 +384,7 @@ enum Brand {
 
     static let warning = BrandPalette.color(\.warning)
     static let danger = BrandPalette.color(\.danger)
+    static let nativeEngineBadge = BrandPalette.color(\.nativeEngineBadge)
     static let success = BrandPalette.color(\.success)
 
     // MARK: - Hairlines (tokenized, no more 1.4 / 1.5 drift)

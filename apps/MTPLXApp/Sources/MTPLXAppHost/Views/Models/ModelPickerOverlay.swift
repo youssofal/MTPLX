@@ -1089,7 +1089,7 @@ struct ModelRowView: View {
         Button(action: action) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    HStack(alignment: servedByNativeEngine ? .center : .firstTextBaseline, spacing: 9) {
                         // .middle: builds of one model differ at the end of
                         // their names (6-bit, a test suffix), which a tail
                         // cut hides. Single-line, untracked text, the same

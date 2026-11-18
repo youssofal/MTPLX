@@ -57,6 +57,7 @@ final class BrandPaletteTests: XCTestCase {
         [
             ("warning", \.warning),
             ("danger", \.danger),
+            ("nativeEngineBadge", \.nativeEngineBadge),
             ("success", \.success),
             ("accentChrome", \.accentChrome),
             ("accentWarm", \.accentWarm),
