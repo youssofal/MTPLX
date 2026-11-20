@@ -2471,6 +2471,47 @@ def test_compiled_verify_admits_only_a_checked_prism_ternary_bonsai_load(monkeyp
     assert CompiledVerifyBank(prism_runtime(dict(good), cls=_MTPInjected)).permanent_eager is False
 
 
+@pytest.mark.parametrize("first,last", [(4, 6), (6, 4)])
+def test_dense_verify_checks_mixed_layers_embedding_and_target_head(monkeypatch, first, last):
+    from types import SimpleNamespace
+
+    import mlx.nn as nn
+    from mlx_lm.models import qwen3_5
+
+    from mtplx.graphbank import CompiledVerifyBank, _compiled_verify_bits_gate_ok
+    from tests.a3b_tiny_synth import DENSE_TEXT_CONFIG
+
+    monkeypatch.delenv("MTPLX_COMPILED_VERIFY_FORCE", raising=False)
+    config = dict(DENSE_TEXT_CONFIG, tie_word_embeddings=False)
+    model = qwen3_5.Model(qwen3_5.ModelArgs(model_type="qwen3_5", text_config=config))
+    model.set_dtype(mx.float16)
+    formats = {
+        "language_model.model.layers.0.mlp.gate_proj": (first, 64),
+        "language_model.model.layers.3.mlp.down_proj": (last, 32),
+        "language_model.model.embed_tokens": (5, 64),
+        "language_model.lm_head": (8, 32),
+    }
+
+    def packing(path, layer):
+        if not hasattr(layer, "to_quantized"):
+            return False
+        bits, group = formats.get(path, (4, 64))
+        return {"bits": bits, "group_size": group}
+
+    nn.quantize(model, class_predicate=packing)
+    runtime = SimpleNamespace(model=model)
+    assert _compiled_verify_bits_gate_ok(runtime)
+    # A late unsupported width or group cannot be hidden by an admitted first matrix.
+    head = model.language_model.lm_head
+    head.bits = 3
+    assert CompiledVerifyBank(runtime).permanent_eager_reason == "quant_bits_gate:lm_head:bits=3,group=32"
+    head.bits = 8
+    model.language_model.model.layers[-1].mlp.down_proj.group_size = 128
+    assert CompiledVerifyBank(runtime).permanent_eager_reason == (
+        f"quant_bits_gate:layers.3.mlp.down_proj:bits={last},group=128"
+    )
+
+
 def test_compiled_verify_quant_bits_gate(monkeypatch):
     """Turbo promotes compiled verify default-on for the measured-win trunks
     (4-bit Speed and, after the 2026-07-04 re-measure with growth-demote +
@@ -2500,6 +2541,11 @@ def test_compiled_verify_quant_bits_gate(monkeypatch):
     assert _compiled_verify_bits_gate_ok(runtime_with_bits(8)) is True
     assert _compiled_verify_bits_gate_ok(runtime_with_bits(None)) is True
     assert _compiled_verify_bits_gate_ok(runtime_with_bits(6)) is False
+    for first, later in ((4, 6), (6, 4)):
+        mixed = runtime_with_bits(first)
+        mixed.model.model.layers.extend(runtime_with_bits(later).model.model.layers)
+        assert _runtime_trunk_quant_bits(mixed) == (4, 6)
+        assert _compiled_verify_bits_gate_ok(mixed) is False
 
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_FORCE", "1")
     assert _compiled_verify_bits_gate_ok(runtime_with_bits(6)) is True

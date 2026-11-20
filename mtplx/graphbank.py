@@ -2651,38 +2651,21 @@ def _post_restore_min_tokens() -> int:
     return 2048
 
 
-def _runtime_trunk_quant_bits(runtime: Any) -> int | None:
-    """Bits of the first quantized trunk projection, or None if unquantized.
-
-    Used by the turbo-profile per-model gate. 4-bit (Optimized-Speed) and
-    8-bit (Optimized-Quality) trunks are measured wins with the growth-demote
-    + shared-traces bank (2026-07-04 re-measure: q8 +10% bare / flat @7k /
-    +6% rules-context, parity2 zero divergences — the 07-02 sprint's q8
-    -15/-18% verdict was the per-request trace tax, since removed). Other
-    affine widths enter through their loaded model's verify site.
-    """
-
-    try:
-        model = getattr(runtime, "model", None)
-        text_model = getattr(model, "language_model", model)
-        inner = getattr(text_model, "model", text_model)
-        for layer in getattr(inner, "layers", []) or []:
-            for attr_path in (
-                ("self_attn", "q_proj"),
-                ("mlp", "gate_proj"),
-                ("linear_attn", "in_proj_qkvz"),
-            ):
-                node = layer
-                for name in attr_path:
-                    node = getattr(node, name, None)
-                    if node is None:
-                        break
-                bits = getattr(node, "bits", None)
-                if bits is not None:
-                    return int(bits)
-        return None
-    except Exception:
-        return None
+def _runtime_trunk_quant_bits(runtime: Any) -> int | tuple[int, ...] | None:
+    """Widths of the projections covered by the general compiled-bank policy."""
+    model = getattr(runtime, "model", None)
+    text = getattr(model, "language_model", model)
+    inner = getattr(text, "model", text)
+    widths = set()
+    for layer in getattr(inner, "layers", ()) or ():
+        for owner, name in (("self_attn", "q_proj"), ("mlp", "gate_proj"), ("linear_attn", "in_proj_qkvz")):
+            projection = getattr(getattr(layer, owner, None), name, None)
+            bits = getattr(projection, "bits", None)
+            if bits is not None:
+                widths.add(int(bits))
+    if len(widths) == 1:
+        return widths.pop()
+    return tuple(sorted(widths)) if widths else None
 
 
 def _prism_ternary_fp16_loaded(runtime: Any) -> bool:
@@ -2716,21 +2699,30 @@ def _prism_ternary_fp16_loaded(runtime: Any) -> bool:
 
 
 def _compiled_verify_bits_gate_ok(runtime: Any) -> bool:
-    if _env_enabled("MTPLX_COMPILED_VERIFY_FORCE"):
-        return True
-    bits = _runtime_trunk_quant_bits(runtime)
-    # The ternary trunk engages after its loader's FP16 checks.
-    if bits == 2 and _prism_ternary_fp16_loaded(runtime):
-        return True
-    if bits in (5, 6):
-        # Replay records each matrix's own kernel. A mixed affine dense
-        # trunk may start with a 5- or 6-bit projection.
-        from .engine import sites_qwen35
+    return _compiled_verify_pack_refusal(runtime) is None
 
-        return (bits == 6 and sites_qwen35.serves(runtime)) or sites_qwen35.serves_dense(
-            getattr(runtime, "model", None)
-        )
-    return bits is None or bits in (4, 8)
+
+def _compiled_verify_pack_refusal(runtime: Any) -> str | None:
+    if _env_enabled("MTPLX_COMPILED_VERIFY_FORCE"):
+        return None
+    from .engine import sites_qwen35
+
+    model = getattr(runtime, "model", None)
+    if sites_qwen35.serves_dense(model):
+        reason = sites_qwen35.dense_pack_refusal(model)
+        if reason is None or _prism_ternary_fp16_loaded(runtime):
+            return None
+        return f"quant_bits_gate:{reason}"
+
+    bits = _runtime_trunk_quant_bits(runtime)
+    widths = bits if isinstance(bits, tuple) else (() if bits is None else (bits,))
+    if all(b in (4, 8) for b in widths):
+        return None
+    if all(b in (4, 6, 8) for b in widths) and sites_qwen35.serves(runtime):
+        return None
+    if bits == 2 and _prism_ternary_fp16_loaded(runtime):
+        return None
+    return f"quant_bits_gate:bits={bits}"
 
 
 def _fused_kernel_keeps_float32(value: float) -> bool:
@@ -3020,9 +3012,7 @@ class CompiledVerifyBank:
             # compiled, 0 fallbacks, 41.3 tok/s at league parity). Other
             # widths need a matching model route.
             self.permanent_eager = True
-            self.permanent_eager_reason = (
-                f"quant_bits_gate:bits={_runtime_trunk_quant_bits(runtime)}"
-            )
+            self.permanent_eager_reason = _compiled_verify_pack_refusal(runtime) or "quant_bits_gate"
             _record_permanent_eager(self.permanent_eager_reason, once=True)
         if not parity and not parity2 and not self.permanent_eager:
             # Committed state must equal the eager verifier's. A float32

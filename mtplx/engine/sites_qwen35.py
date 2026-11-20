@@ -18,6 +18,7 @@ through experts, or use dense SwiGLU. Each trunk owns its own programs.
 
 from __future__ import annotations
 
+from itertools import chain
 from typing import Any
 
 from . import sites
@@ -69,6 +70,30 @@ def serves_dense(model: Any) -> bool:
         and all(isinstance(getattr(layer, "self_attn", None), Qwen3NextAttention)
                 for layer in layers if not getattr(layer, "is_linear", False))
     )
+
+
+def dense_pack_refusal(model: Any) -> str | None:
+    """Check every packed matrix read by the dense verifier, including its target head."""
+    from ..kernels.expert_block.geometry import DTYPES, Unfit, dense_product
+
+    text = getattr(model, "language_model", model)
+    head = getattr(text, "lm_head", None)
+    modules = chain(text.model.named_modules(), (("lm_head", head),) if head is not None else ())
+    for path, module in modules:
+        bits = getattr(module, "bits", None)
+        scales = getattr(module, "scales", None)
+        if bits is None and scales is None:
+            continue
+        group = getattr(module, "group_size", None)
+        if bits not in (4, 5, 6, 8) or group not in (32, 64):
+            return f"{path}:bits={bits},group={group}"
+        if scales is None or scales.dtype not in DTYPES:
+            return f"{path}:scale_dtype={getattr(scales, 'dtype', None)}"
+        try:
+            dense_product(module, path)
+        except Unfit as exc:
+            return str(exc)
+    return None
 
 
 def verify_site(runtime: Any, *, dense: bool = False) -> ReplaySite:
