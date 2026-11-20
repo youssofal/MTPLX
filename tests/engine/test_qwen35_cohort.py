@@ -253,11 +253,28 @@ def test_one_native_verify_replays_different_member_widths_together(tmp_path, mo
         return merge_caches([cache], geometry)
 
     joint_caches, solo_caches = ([fresh(i) for i in range(4)] for _ in range(2))
-    for turn in range(7):
+    exercise_growth = bits == 4 and precision == "bfloat16"
+    live_leaves = set()
+    copy = cohort_qwen35.private_copy
+    def copy_proof_operand(array):
+        assert id(array) not in live_leaves, "the grouping proof copied request state"
+        return copy(array)
+    monkeypatch.setattr(cohort_qwen35, "private_copy", copy_proof_operand)
+    for turn in range(14 if exercise_growth else 7):
         ids = [mx.array([[11 + i + j + turn for j in range(width)]]) for i, width in enumerate(widths)]
         for i, width in enumerate(widths):
             for cache in (joint_caches[i], solo_caches[i]):
+                if exercise_growth and turn == 7 and i == 2:
+                    for entry in cache:
+                        if isinstance(entry, CohortKV):
+                            row = entry.rows[0]
+                            row.ensure_capacity(row.keys.shape[2] + 1)
                 reserve_member_cache(cache, width)
+        live_leaves.clear()
+        for cache in joint_caches:
+            for entry in cache:
+                leaves = entry.rows[0].cache if isinstance(entry, CohortKV) else entry.state
+                live_leaves.update(map(id, leaves))
         steps = [("verify", tokens, cache, None) for tokens, cache in zip(ids, joint_caches, strict=True)]
         before = verify.site.snapshot()
         results = cohort_qwen35.run_members(verify, steps)
@@ -276,3 +293,8 @@ def test_one_native_verify_replays_different_member_widths_together(tmp_path, mo
                     assert compare_outputs(actual.state, expected.state) is None
     assert measured["native"] == 1 and measured["command_buffers_per_run"] == 1, measured
     assert verify.last_grouped and verify.last_shared_expert_layers == geometry.layers, verify.last_decline
+    assert len(verify.choices) == 1
+    if exercise_growth:
+        entries = [e for e in verify.site._entries.values() if e.native_runs and e.ir.inputs[0].shape == (1, sum(widths))]
+        assert len(entries) >= 2 and len({e.kin for e in entries}) == 1
+        assert verify.site.report()["keys_last_minute"] >= 2

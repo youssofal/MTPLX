@@ -772,6 +772,7 @@ class ReplaySite:
         self._engine = engine  # None: the process engine, resolved lazily
         self._engine_error = ""
         self._entries: "OrderedDict[Any, _Entry]" = OrderedDict()
+        self._key_times: deque[float] = deque()
         self._geometries: "OrderedDict[Any, _Geometry]" = OrderedDict()
         # Families (``plan``'s ``family``) one of whose geometries has served a
         # live program in this process: a new geometry of one of them has
@@ -800,6 +801,7 @@ class ReplaySite:
         self._logged: dict[str, int] = {}
         self.counters: dict[str, Any] = {
             "calls": 0,
+            "keys_created": 0,
             "native": 0,
             "fallback": {},
             "abandoned": {},
@@ -935,6 +937,7 @@ class ReplaySite:
         mode = _runtime.mode()
         # Off never loads the compiled module, so it cannot say more.
         off = mode == "0" and self._engine is None
+        minute_ago = time.monotonic() - 60
         report: dict[str, Any] = {
             "site": self.name,
             "mode": mode,
@@ -954,6 +957,8 @@ class ReplaySite:
             ),
             "programs_budget_mb": self._program_budget() >> 20,
             "keys": len(self._entries),
+            "keys_created": delta("keys_created"),
+            "keys_last_minute": sum(t >= minute_ago for t in tuple(self._key_times)),
         }
         unavailable = self._engine_error or (
             "" if self._engine is not None or off else _runtime.unavailable()
@@ -1172,7 +1177,8 @@ class ReplaySite:
         quiet: bool = False,
         planned: bool = False,
         should_stop: Callable[[], bool] | None = None,
-        windows: list[tuple[int, int, int, int]] | None = None,
+        windows: list[tuple[int, int | tuple[int, int], int, int]] | None = None,
+        protect_banks: bool = False,
         kin: Any = None,
     ) -> Ticket:
         """Decide which path serves this call.
@@ -1202,6 +1208,8 @@ class ReplaySite:
         read only after those rows are written. The first-use check runs the
         program on those banks themselves instead of copies of them (its
         memory then does not grow with the context; see ``_begin_check``).
+        A pair of adjacent axes addresses rows in a physical page bank.
+        With ``protect_banks``, the check declines if it would clone a named bank.
         ``kin`` names the step this key is one layout of, when ``key`` says
         more than that (a caller whose key carries the bank's capacity passes
         the key without it); None: ``key`` itself, which the site completes
@@ -1250,6 +1258,11 @@ class ReplaySite:
         entry = self._entries.get(key)
         if entry is None:
             first_key = not self._entries
+            now = time.monotonic()
+            while self._key_times and self._key_times[0] < now - 60:
+                self._key_times.popleft()
+            self._key_times.append(now)
+            counters["keys_created"] += 1
             entry = _Entry(key_digest(key))
             entry.kin = geometry if kin is None else kin
             self._entries[key] = entry
@@ -1319,11 +1332,13 @@ class ReplaySite:
                 self._count(RECORD_ONLY)
                 return Ticket(self, entry, "fallback", RECORD_ONLY)
             return self._begin_check(
-                engine, key, entry, inputs, admit, "verify", windows=windows, extra_refs=extra_refs
+                engine, key, entry, inputs, admit, "verify", windows=windows, extra_refs=extra_refs,
+                protect_banks=protect_banks,
             )
         # live
         if mode == "shadow":
-            return self._begin_check(engine, key, entry, inputs, admit, "shadow")
+            return self._begin_check(engine, key, entry, inputs, admit, "shadow",
+                                     windows=windows, protect_banks=protect_banks)
         if self._mixed_declines():
             self._count(MIXED)
             return Ticket(self, entry, "fallback", MIXED)
@@ -1409,7 +1424,8 @@ class ReplaySite:
     def _begin_check(
         self, engine: Any, key: Any, entry: _Entry, inputs: list,
         admit: Callable[[int], bool] | None, kind: str,
-        *, windows: list[tuple[int, int, int, int]] | None = None, extra_refs: int = 1,
+        *, windows: list[tuple[int, int | tuple[int, int], int, int]] | None = None, extra_refs: int = 1,
+        protect_banks: bool = False,
     ) -> Ticket:
         """The first-use check: the program replays beside the MLX path, whose
         outputs it must give bit for bit (``_finish`` compares).
@@ -1442,7 +1458,7 @@ class ReplaySite:
         ticket._started = time.perf_counter()
         in_place: _InPlace | None = None
         try:
-            if _env_flag(DIAGNOSE_ENV) and _runtime.dump_dir() is not None:
+            if not protect_banks and _env_flag(DIAGNOSE_ENV) and _runtime.dump_dir() is not None:
                 # Agent A's diagnosis: every input copied before anything runs
                 # on it, so a mismatch can be stepped launch by launch.
                 from . import diagnose as _diagnose
@@ -1451,13 +1467,16 @@ class ReplaySite:
             # A measuring run that asks for this key's profile checks on
             # private copies of every written input, banks included, as every
             # check did before the in-place plan: the profile runs on copies.
-            profiling = bool(_profile_mode()) and not entry.profiled and _runtime.dump_dir() is not None
+            profiling = not protect_banks and bool(_profile_mode()) and not entry.profiled and _runtime.dump_dir() is not None
             in_place = (
                 self._in_place_plan(engine, entry, inputs, windows)
                 if kind == "verify" and ticket._pristine is None and not profiling
                 else None
             )
             kept = tuple(in_place.banks) if in_place is not None else ()
+            if protect_banks and any(index in entry.clobbered and index not in kept for index, *_ in windows or ()):
+                self._count("uncheckable_history_window")
+                return Ticket(self, entry, "fallback", "uncheckable_history_window")
             replay_inputs = self._replay_inputs(engine, entry, inputs, admit, keep=kept)
             if replay_inputs is None:
                 # No room for the private copies now: the MLX path serves and
@@ -1547,7 +1566,7 @@ class ReplaySite:
 
     def _in_place_plan(
         self, engine: Any, entry: _Entry, inputs: list,
-        windows: list[tuple[int, int, int, int]] | None,
+        windows: list[tuple[int, int | tuple[int, int], int, int]] | None,
     ) -> "_InPlace | None":
         """Which written banks of this call the check runs on in place, and the
         chunks that hold the rows the round writes. None: every written input
@@ -1594,9 +1613,14 @@ class ReplaySite:
             if not usable or leaf is None:
                 continue
             start = int(inputs[start_index].item())
-            chunks = _digest.window_chunks(
-                tuple(array.shape), int(array.dtype.size), int(axis), start, int(rows)
-            )
+            shape = tuple(array.shape)
+            if isinstance(axis, tuple):
+                first, second = axis
+                if second != first + 1:
+                    raise ValueError("a paged write window requires adjacent axes")
+                shape = (*shape[:first], shape[first] * shape[second], *shape[second + 1:])
+                axis = first
+            chunks = _digest.window_chunks(shape, int(array.dtype.size), axis, start, int(rows))
             if not chunks:
                 continue
             plan.banks[index] = _Bank(index, leaf, small, chunks)

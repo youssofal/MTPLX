@@ -1,10 +1,11 @@
 """One recorded Qwen verify program over independently owned request caches."""
 
 from collections import Counter, OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from hashlib import sha256
 from itertools import accumulate
+from math import prod
 from typing import Callable, TYPE_CHECKING
 
 import mlx.core as mx
@@ -73,7 +74,53 @@ def _last_member_rows(array, widths):
 
 
 def _operand_layout(arrays):
-    return tuple((tuple(array.shape), str(array.dtype)) for array in arrays)
+    return tuple((tuple(array.shape), array.dtype) for array in arrays)
+
+
+@lru_cache(maxsize=128)
+def _proof_geometry(streams, widths, layouts, operands, bank_starts):
+    """Describe short independent histories of the same layout, without retaining any request arrays."""
+    count = max(widths) if isinstance(widths, tuple) else widths
+    required = streams + count
+    leaves = [(shape, dtype, None) for shape, dtype in operands]
+    leaves[0] = (*operands[0], "tokens")
+    leaves[1] = (*operands[1], "rotary")
+    short_layouts = []
+    for i, (layout, start) in enumerate(zip(layouts, bank_starts, strict=True)):
+        unit = layout.block_size or 1
+        blocks = (required + unit - 1) // unit
+        capacity = blocks * unit
+        short_layouts.append(replace(layout, static_max_offset=capacity) if layout.static_max_offset is not None else layout)
+        pages = layout.block_size and layout.quantization is None
+        for slot in range(layout.leaves):
+            shape, dtype = operands[start + slot]
+            if slot == 2:
+                leaves[start + slot] = (shape, dtype, i % streams + 1)
+            else:
+                size = list(shape)
+                size[0 if pages else 2] = blocks if pages else capacity
+                leaves[start + slot] = (tuple(size), dtype, "scale" if slot > 2 else None)
+    return streams, widths, tuple(short_layouts), tuple(leaves)
+
+
+def _proof_operands(leaves, vocab):
+    """Use reproducible, distinct inputs for each member and strictly positive quantization scales."""
+    arrays = []
+    for i, (shape, dtype, value) in enumerate(leaves):
+        if value == "tokens":
+            array = ((mx.arange(prod(shape)) * 17 + 1) % vocab).reshape(shape)
+        elif value == "rotary":
+            array = -mx.arange(prod(shape)).reshape(shape)
+        elif isinstance(value, int):
+            array = mx.full(shape, value, dtype)
+        elif mx.issubdtype(dtype, mx.floating):
+            low, high = (0.01, 0.03) if value == "scale" else (-0.125, 0.125)
+            array = mx.random.uniform(low, high, shape=shape, key=mx.random.key(i))
+        else:
+            array = mx.random.randint(0, 128, shape=shape, key=mx.random.key(i))
+        arrays.append(array.astype(dtype))
+    mx.eval(*arrays)
+    return arrays
 
 
 class CohortProgram:
@@ -282,10 +329,10 @@ class CohortProgram:
                     flat.extend(next(row) for _ in range(next(banks).leaves))
         return tuple(flat)
 
-    def _qualify_group(self, key, inputs, scalar):
+    def _qualify_group(self, key):
         from ..kernels.first_use import Mismatch, gpu_minima
 
-        streams, width = key[:2]
+        streams, width, layouts, leaves = key
         layers = getattr(self.runtime.model, "language_model", self.runtime.model).model.layers
         counts = width if isinstance(width, tuple) else None
         rows = sum(counts) if counts is not None else streams * width
@@ -311,8 +358,16 @@ class CohortProgram:
             if not launch_cuts.requested(draft_input_norms.CUT) or width not in allowed:
                 return None, "draft input pair unavailable at this member width"
             modes = ("shared_inputs",)
-        if not _admit(4 * sum(x.nbytes for x in inputs)):
+        if not _admit(4 * sum(prod(shape) * dtype.size for shape, dtype, _ in leaves)):
             return None, _PRIVATE_HISTORY_PRESSURE
+        scalar = partial(self._solo_rows, layouts, widths=counts)
+        samples = None
+
+        def fixture():
+            nonlocal samples
+            if samples is None:
+                samples = _proof_operands(leaves, self.geometry.vocab)
+            return samples
 
         def isolated_inputs(arrays):
             copies = [private_copy(array) for array in arrays]
@@ -321,9 +376,9 @@ class CohortProgram:
 
         def prove():
             with launch_cuts.capture_forward():
-                reference = scalar(*isolated_inputs(inputs))
+                reference = scalar(*isolated_inputs(fixture()))
                 mx.eval(*reference)
-                diff = compare_outputs(joint(*isolated_inputs(inputs)), reference)
+                diff = compare_outputs(joint(*isolated_inputs(fixture())), reference)
             return (None, Mismatch(f"cohort differs at output {diff['output']}")) if diff else (True, None)
 
         proofs = getattr(self.runtime, "kernel_proofs", None)
@@ -338,13 +393,14 @@ class CohortProgram:
         def race(_plan):
             operands = [*sites.model_arrays(self.runtime), *sites.persistent_operands()]
             with launch_cuts.capture_forward():
-                return gpu_minima(scalar, joint, inputs, pinned=operands,
+                return gpu_minima(scalar, joint, fixture(), pinned=operands,
                                   include_encode=True, fresh_inputs=isolated_inputs)
 
-        identity = [self.phase, streams, width, self.backend, sha256(repr(key).encode()).hexdigest()[:24]]
+        requested_cuts = sorted(name for name in launch_cuts.CUTS if launch_cuts.requested(name))
+        identity = [self.phase, streams, width, self.backend, requested_cuts, sha256(repr(key).encode()).hexdigest()[:24]]
         reasons = []
         for mode in modes:
-            joint = self._compiled(key[2], mode, counts)
+            joint = self._compiled(layouts, mode, counts)
             _, reason = prove() if proofs is None else proofs.decide(CUT, [*identity, mode], prove, race=race)
             if reason is None:
                 return mode, None
@@ -366,20 +422,20 @@ class CohortProgram:
             flat.append(hidden)
         windows = []
         bank_layouts = []
+        bank_starts = []
         for entry in cache:
             if isinstance(entry, CohortKV):
                 for row, width in zip(entry.rows, counts, strict=True):
                     start = len(flat)
                     layout = KVLayout.of(row)
                     bank_layouts.append(layout)
+                    bank_starts.append(start)
                     flat.extend(row.cache)
-                    if not layout.block_size:
-                        windows.extend(
-                            (
-                                (start, 2, start + 2, width),
-                                (start + 1, 2, start + 2, width),
-                            )
-                        )
+                    # Physical pages store adjacent block and token axes. Dense
+                    # and packed banks (including their scales) are head-major.
+                    axis = (0, 1) if layout.block_size and layout.quantization is None else 2
+                    windows.extend((start + slot, axis, start + 2, width)
+                                   for slot in range(layout.leaves) if slot != 2)
             elif isinstance(entry, tuple):
                 # The member's actual recurrent leaves enter the recorder. Packing belongs to its shared tile.
                 for row in entry:
@@ -393,21 +449,21 @@ class CohortProgram:
         # Capacities are per request. Neither another request's maximum offset
         # nor a padding row changes an attention reduction.
         layouts = tuple(bank_layouts)
-        key = (streams, width_key, layouts, _operand_layout(flat))
+        family = _proof_geometry(streams, width_key, layouts, _operand_layout(flat), tuple(bank_starts))
         scalar = partial(self._solo_rows, layouts, widths=widths)
         selected = scalar
         mode = None
         reason = None
         if self.phase in ("verify", "draft", "append") and streams > 1:
-            if key in self.choices:
-                self.choices.move_to_end(key)
-                mode, reason = self.choices[key]
+            if family in self.choices:
+                self.choices.move_to_end(family)
+                mode, reason = self.choices[family]
             else:
-                mode, reason = self._qualify_group(key, flat, scalar)
+                mode, reason = self._qualify_group(family)
                 if reason != _PRIVATE_HISTORY_PRESSURE:
                     if len(self.choices) >= 96:
                         self.choices.popitem(last=False)
-                    self.choices[key] = mode, reason
+                    self.choices[family] = mode, reason
                 if reason:
                     launch_cuts.declined(CUT, reason)
             if mode is not None:
@@ -415,8 +471,9 @@ class CohortProgram:
         plan = None
         if sampler is not None and not sampler.presence_penalty and not sampler.frequency_penalty:
             plan = "greedy" if sampler.temperature <= 0 else step_read_plan(sampler)
-        program_key = (self.phase, mode, key, plan)
-        ticket = self.site.begin(program_key, flat, admit=_admit, extra_refs=1, windows=windows)
+        program_key = (self.phase, mode, streams, width_key, layouts, plan)
+        ticket = self.site.begin(program_key, flat, admit=_admit, extra_refs=1, windows=windows,
+                                 protect_banks=True, kin=(self.phase, mode, family, plan))
         try:
             if ticket.native:
                 out = ticket.outputs
