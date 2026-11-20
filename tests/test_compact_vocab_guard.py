@@ -295,3 +295,75 @@ def test_claim_full_reads_the_full_head_directly():
     plan, why = chain.claim_full(SimpleNamespace(model=SimpleNamespace(language_model=SimpleNamespace())),
                                  SamplerConfig(temperature=1.0, top_p=0.95, top_k=8))
     assert plan is None and why == "no_full_head"
+
+
+# ---------------------------------------------------------------------------
+# Through the 35B's real install
+# ---------------------------------------------------------------------------
+
+# Every Qwen 3.6 35B-A3B pack: an untied output head of 248,320 rows in affine
+# groups of 64, and the 4-bit g64 draft head its mtplx_runtime.json recommends.
+# Speed packs keep the output head in 4 bits, Balance packs in 6.
+QWEN36_35B_ROWS = 248_320
+QWEN36_35B_RUNTIME = {
+    "recommended_profile": "sustained",
+    "recommended_draft_lm_head": {"bits": 4, "group_size": 64, "mode": "affine"},
+}
+
+
+@pytest.mark.parametrize(
+    "pack_bits, dtype",
+    [(4, mx.bfloat16), (6, mx.bfloat16), (4, mx.float16), (6, mx.float16)],
+    ids=["Speed", "Balance", "Speed-FP16", "Balance-FP16"],
+)
+def test_the_35b_install_leaves_the_guard_its_full_head(pack_bits, dtype, monkeypatch):
+    """runtime.load's draft head install for a routed 35B pack, then the guard.
+
+    The tests above stub the full head. Here the real install builds the table,
+    so a change anywhere between the install and ``open_for`` that leaves the
+    guard without its full head fails here instead of passing unseen.
+    """
+    import mlx.nn as nn
+
+    from mtplx import qwen4_draft_device_chain as chain
+    from mtplx.draft_lm_head import _install_draft_lm_head, draft_lm_head_spec_from_runtime_contract
+    from mtplx.kernels.first_use import ProofCache
+
+    for name in ("MTPLX_QWEN4_LAUNCH_CUTS", "MTPLX_FRSPEC_DRAFT", "MTPLX_FRSPEC_LEGACY", "MTPLX_FRSPEC_VOCAB"):
+        monkeypatch.delenv(name, raising=False)
+    dense = nn.Linear(64, QWEN36_35B_ROWS, bias=False)
+    dense.set_dtype(dtype)
+    target_head = nn.QuantizedLinear.from_linear(dense, group_size=64, bits=pack_bits)
+    text = SimpleNamespace(lm_head=target_head, args=SimpleNamespace(tie_word_embeddings=False),
+                           _mtplx_uses_configured_draft_head=True)
+    rt = SimpleNamespace(model=SimpleNamespace(language_model=text), kernel_proofs=ProofCache(None, None),
+                         routed_moe_lane=True, draft_vocabulary="builtin:qwen38-code-64k")
+    report = _install_draft_lm_head(rt, **draft_lm_head_spec_from_runtime_contract(QWEN36_35B_RUNTIME))
+    assert report["frspec"]["installed"], report
+
+    guard = guard_module.open_for(rt)
+    assert guard is not None, "the compact table is live without the full head the guard drafts from"
+    saved = text._mtplx_frspec_saved_head
+    # On Speed packs the full draft head is the target's own output head, so the
+    # guard keeps nothing more resident; on Balance packs it is the 4-bit copy
+    # the table was cut from.
+    assert (saved is target_head) == (pack_bits == 4)
+    assert int(saved.bits) == 4 and int(saved.weight.shape[0]) == QWEN36_35B_ROWS
+
+    # A prompt outside the table moves the request to the full head. It gives
+    # the table's rows bit for bit and fills the rows the table leaves out.
+    ids = np.asarray(text._mtplx_frspec_draft_head._host_ids)
+    outside = int(np.setdiff1d(np.arange(QWEN36_35B_ROWS), ids)[0])
+    guard.seed([outside] * guard.window.maxlen)
+    assert guard_module.full_head()
+    x = mx.random.normal((1, 1, 64), key=mx.random.key(3)).astype(dtype)
+    compact, full = text._mtplx_draft_lm_head(x), saved(x)
+    assert compact.shape[-1] == full.shape[-1] == QWEN36_35B_ROWS
+    rows = mx.array(ids.astype(np.int32))
+    assert bool(mx.array_equal(mx.take(full, rows, axis=-1).view(mx.uint16),
+                               mx.take(compact, rows, axis=-1).view(mx.uint16)))
+    assert float(compact[0, 0, outside].item()) < -1e20 < float(full[0, 0, outside].item())
+    plan, why = chain.claim_full(rt, SamplerConfig(temperature=0.6, top_p=0.95, top_k=20))
+    assert why is None and plan.rows == plan.vocab_rows == QWEN36_35B_ROWS
+    chain.release(plan)
+    guard.close()
