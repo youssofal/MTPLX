@@ -109,6 +109,11 @@ def gpu_family_fallback_forced() -> bool:
     return str(os.environ.get(FORCE_FALLBACK_ENV, "")).strip().lower() in _TRUTHY
 
 
+def dual_die_gpu() -> bool:
+    """Metal reports the dual-die GPU class independently of tensor-unit support."""
+    return re.search(r"\d{2}d$", (gpu_architecture() or "").lower()) is not None
+
+
 def nax_available() -> bool:
     """The route gate: tensor units present AND not rehearsing their absence."""
 

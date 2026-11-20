@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
@@ -48,3 +50,26 @@ def test_eighth_row_uses_its_own_race_and_respects_the_kill_switch(monkeypatch):
         assert all(products.same(a, b(x)) for a, b in zip(chosen, projections.modules(gdn), strict=True))
         monkeypatch.setenv(launch_cuts.ENV, "a,-verify_recurrent_widths")
         assert projections.project(gdn._mtplx_wide_recurrent_inputs[8], x) is None
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_only_the_dual_die_layout_prices_a_proven_combined_launch(monkeypatch, dual):
+    from mtplx import nax_detect
+    from mtplx.kernels.first_use import ProofCache
+
+    matrices = {
+        "in_proj_" + name: nn.QuantizedLinear.from_linear(nn.Linear(512, size, bias=False), bits=4)
+        for name, size in zip(projections.NAMES, (256, 128, 32, 32))
+    }
+    for matrix in matrices.values():
+        matrix.set_dtype(mx.float16)
+    layer = SimpleNamespace(is_linear=True, linear_attn=SimpleNamespace(**matrices))
+    heads = SimpleNamespace(conv_width=256, value_width=128, value_heads=32)
+    geometry = SimpleNamespace(width=512, recurrent_layers=(0,), recurrent=heads)
+    monkeypatch.setattr(nax_detect, "dual_die_gpu", lambda: dual)
+    monkeypatch.setattr(projections, "WIDTHS", (4,))
+    monkeypatch.setattr(projections, "_price_group", lambda *_: (100, 98))
+    proofs = ProofCache(None, None)
+    report = projections.install(SimpleNamespace(layers=[layer]), geometry, proofs)
+    assert report["layers"] == (0 if dual else 1), report
+    assert len(proofs.race_report(projections.CUT)) == (2 if dual else 0)

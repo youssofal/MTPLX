@@ -92,15 +92,18 @@ def test_other_families_are_left_to_their_profiles(tmp_path):
 
 
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
-def test_prewarm_reads_the_35b_group_and_dtype_without_a_proposal_head(monkeypatch, dtype_name):
+@pytest.mark.parametrize("wide", [False, True])
+def test_prewarm_reads_the_35b_group_and_dtype_without_a_proposal_head(monkeypatch, dtype_name, wide):
     import mlx.core as mx
     from mtplx.kernels import copy_round_warmup as warmup, sdpa_gqa_packed
 
     dtype = getattr(mx, dtype_name)
     monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA", "1")
+    monkeypatch.setenv("MTPLX_GQA_PACKED_WIDE", "1" if wide else "0")
     monkeypatch.setenv("MTPLX_NAX_FLASH_ROUTE", "0")
     monkeypatch.setattr(warmup, "_SERVED", warmup.ServedShapes(dtype, frozenset(), (16, 2, 256)))
     widths = []
+    grouped = []
     def capture(**window):
         q, k = window["queries"], window["keys"]
         assert q.dtype == k.dtype == dtype
@@ -108,5 +111,11 @@ def test_prewarm_reads_the_35b_group_and_dtype_without_a_proposal_head(monkeypat
         widths.append(q.shape[2])
         return q
     monkeypatch.setattr(sdpa_gqa_packed, "sdpa_gqa_packed_tail", capture)
+    def capture_group(**window):
+        grouped.append(window["queries"].shape[2])
+        return capture(**window)
+
+    monkeypatch.setattr(sdpa_gqa_packed, "sdpa_gqa_packed_tail_grouped", capture_group)
     assert server._prewarm_gqa_packed_pipelines()
-    assert widths == list(range(2, 9))
+    assert widths == list(range(2, 17 if wide else 9))
+    assert grouped == (list(range(7, 17)) if wide else [])

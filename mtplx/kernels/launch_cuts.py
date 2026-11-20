@@ -84,6 +84,7 @@ DEFAULT_ON = frozenset(
         "exact_proposal_chain",
         "expert_block",
         "gdn_commit",
+        "gdn_prefill_recurrence",
         "gdn_qkv_view",
         "gdn_rows",
         "hc_down_split",
@@ -211,6 +212,7 @@ def model_verdict(name: str, reason: str | None) -> bool:
 
 
 for _name, _klass, _what in (
+    ("gdn_prefill_recurrence", "C", "process several recurrent state rows in one SIMD group at prefill"),
     ("packed_verify_attention", "C", "use the portable packed verify kernel above its measured threshold"),
     ("draft_expert_block", "A", "run a proven expert block in the draft layer"),
     ("compact_draft_weights", "B", "pack only the proposal's floating-point products"),

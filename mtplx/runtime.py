@@ -933,7 +933,8 @@ def load(
                 from .kernels.sdpa_gqa_packed import portable_thresholds
                 floor = int(_os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192"))
                 thresholds = portable_thresholds(geometry, proofs, floor,
-                                                 int(text_section(config).get("max_position_embeddings", floor)))
+                                                 int(text_section(config).get("max_position_embeddings", floor)),
+                                                 wide=_env_enabled("MTPLX_GQA_PACKED_WIDE"))
         if proofs is None:
             configure_split_full_attention(model)
         else:
@@ -988,10 +989,8 @@ def load(
             logger.info("[nax-verify] %s", nax_report)
         from .kernels.gdn_recurrence_wide import serve_stock_hybrid_experts
 
-        # The 35B-A3B's prefill recurrence on the wide kernel (class C, checked
-        # against the stock kernel at first use; tensor-unit Macs, where it
-        # was timed). Other trunks keep their own routes.
-        wide_recurrence_report = serve_stock_hybrid_experts(model)
+        # The routed trunk prices its plain SIMD recurrence on its own GPU.
+        wide_recurrence_report = serve_stock_hybrid_experts(model, proofs=proofs)
         if wide_recurrence_report.get("served"):
             logger.info("[gdn-wide-recurrence] %s", wide_recurrence_report)
         from .qwen_row_owned_router import (

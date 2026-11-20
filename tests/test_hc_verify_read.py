@@ -291,7 +291,7 @@ def _served_here() -> bool:
 
 needs_the_read = pytest.mark.skipif(
     not _served_here(),
-    reason="this GPU's route keeps the stock chain (M1, M2, an M3 Ultra): nothing to engage",
+    reason="this GPU has no supported projection lowering",
 )
 
 
@@ -685,24 +685,24 @@ def test_quantized_mixers_keep_the_stock_chain():
 @pytest.mark.parametrize(
     "architecture, served",
     [
-        ("applegpu_g13g", False),  # M1: tiled GEMM parent
-        ("applegpu_g14s", False),  # M2 Max: tiled GEMM parent
+        ("applegpu_g13g", True),  # M1: tiled GEMM parent
+        ("applegpu_g14s", True),  # M2 Max: tiled GEMM parent
         ("applegpu_g15s", True),  # M3 Max
         ("applegpu_g16s", True),  # M4 Max, and the M1-M4 rehearsal string
         ("applegpu_g17s", True),  # M5 Max
         ("applegpu_g17g", True),  # M5, M5 Pro
         ("applegpu_g17d", True),  # M5 Ultra: measured
-        ("applegpu_g15d", False),  # M3 Ultra: not measured
+        ("applegpu_g15d", True),  # M3 Ultra: wide product, subject to the local bit check
         ("applegpu_g18p", False),  # phone class
         (None, False),
         ("mystery", False),
     ],
 )
-def test_the_device_route_follows_the_library_wide_gemv(architecture, served):
+def test_the_device_route_accepts_tiled_and_wide_mac_projections(architecture, served):
     assert hc_verify_read.device_route(architecture)[0] is served
 
 
-@pytest.mark.parametrize("architecture", ["applegpu_g15d", "applegpu_g18p", "applegpu_g14s", "mystery", None])
+@pytest.mark.parametrize("architecture", ["applegpu_g12d", "applegpu_g18p", "mystery", None])
 def test_a_refused_route_leaves_the_suffix_to_install(architecture):
     # install() prints every reason with "; the stock chain serves" appended.
     ok, why = hc_verify_read.device_route(architecture)

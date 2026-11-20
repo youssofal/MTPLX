@@ -317,7 +317,7 @@ def _packed_partials_kernel():
     )
 
 
-def portable_thresholds(geometry, proofs, threshold, max_context):
+def portable_thresholds(geometry, proofs, threshold, max_context, *, wide=False):
     """Choose the first winning KV capacity for each portable verify width, once per GPU and pack."""
     from mtplx.kernel_selfcheck import _check_gqa_packed, _SDPA_TOLERANCE
     from .first_use import gpu_minima
@@ -326,11 +326,12 @@ def portable_thresholds(geometry, proofs, threshold, max_context):
     heads, kv, d = geometry.heads, geometry.kv_heads, geometry.head_dim
     dtype = getattr(mx, geometry.float_type)
     thresholds = {}
-    for rows in range(2, 9):
-        shape = [heads, kv, d, rows, str(dtype)]
+    for rows in range(2, 17 if wide else 9):
+        kernel = sdpa_gqa_packed_tail_grouped if wide and rows >= 7 else sdpa_gqa_packed_tail
+        shape = [heads, kv, d, rows, str(dtype), kernel.__name__]
         def check():
-            error = _check_gqa_packed(mx, dtype, d=d, q_len=rows, heads=(heads, kv))
-            if error > _SDPA_TOLERANCE:
+            error = _check_gqa_packed(mx, dtype, kernel, d=d, q_len=rows, heads=(heads, kv))
+            if not error <= _SDPA_TOLERANCE:
                 return None, f"packed attention max error {error} exceeds {_SDPA_TOLERANCE}"
             return True, None
 
@@ -351,7 +352,7 @@ def portable_thresholds(geometry, proofs, threshold, max_context):
                 def stock(q, k, v, off, mask):
                     return mx.fast.scaled_dot_product_attention(q, k, v, scale=d**-0.5, mask=mask)
                 def packed(q, k, v, off, mask):
-                    return sdpa_gqa_packed_tail(queries=q, keys=k, values=v, offset=off, scale=d**-0.5)
+                    return kernel(queries=q, keys=k, values=v, offset=off, scale=d**-0.5)
                 return gpu_minima(stock, packed, [q, k, v, offset, mask])
 
             _, why = proofs.decide("packed_verify_attention", [*shape, capacity, _blocks_for_capacity(capacity)],

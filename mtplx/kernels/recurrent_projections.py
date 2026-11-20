@@ -11,7 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from . import launch_cuts, library_source, parallel_projections
-from .expert_block.geometry import Product, Unfit, dense_product
+from .expert_block.geometry import Product, Unfit, dense_product, pack
 
 
 NAMES = ("qkv", "z", "b", "a")
@@ -53,6 +53,24 @@ def _check_group(layers, shapes, rows, context):
     return list(first), None
 
 
+def _price_group(layer, shapes, rows, context, forms):
+    """Measure whether this GPU fills a combined grid faster than four separate products."""
+    from .first_use import gpu_minima
+
+    matrices = modules(layer)
+    x = mx.ones((1, rows, shapes[0].inputs), matrices[0].scales.dtype)
+
+    def stock(v):
+        return tuple(m(v) for m in matrices)
+
+    def candidate(v):
+        return _launch(matrices, shapes, tuple(forms), v)
+
+    if context == "compiled":
+        stock, candidate = mx.compile(stock), mx.compile(candidate)
+    return gpu_minima(stock, candidate, [x], pinned=[w for matrix in matrices for w in pack(matrix)])
+
+
 def _decline(reason):
     launch_cuts.declined(CUT, reason)
     return {"declined": reason}
@@ -81,13 +99,19 @@ def install(model, geometry, proofs):
             return _decline("input products have different types or input widths")
         by_shape.setdefault((shapes, matrices[0].scales.dtype), []).append(layer)
     report = {"layers": 0, "served": [], "declined": {}}
+    # On one die the same proven products replace four encodes with one.
+    # Across two dies the combined grid can change utilization at a given width.
+    from mtplx.nax_detect import dual_die_gpu
+    price = dual_die_gpu()
     for (shapes, dtype), layers in by_shape.items():
         plans = {}
         for rows in WIDTHS:
             for context in ("eager", "compiled"):
                 label = f"{rows} rows, {context}"
                 key = [str(dtype), [asdict(shape) for shape in shapes], rows, context]
-                forms, reason = proofs.decide(CUT, key, lambda: _check_group(layers, shapes, rows, context))
+                race = (lambda selected: _price_group(layers[0], shapes, rows, context, selected)) if price else None
+                forms, reason = proofs.decide(CUT, key, lambda: _check_group(layers, shapes, rows, context),
+                                              race=race)
                 if reason:
                     report["declined"][label] = reason
                     launch_cuts.declined(CUT, f"{label}: {reason}")
