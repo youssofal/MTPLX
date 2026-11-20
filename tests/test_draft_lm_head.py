@@ -70,7 +70,6 @@ def test_compact_proposals_read_the_tied_rows_without_changing_the_target(monkey
     report = _install_draft_lm_head(rt, bits=4, group_size=32, mode="affine")
     assert report["frspec"]["installed"]
     compact = rt.model._mtplx_draft_lm_head(x)
-    assert bool(mx.array_equal(rt.model._mtplx_frspec_saved_head(x), before))
     assert bool(mx.array_equal(compact[..., ids].view(mx.uint16), before[..., ids].view(mx.uint16)))
     assert bool(mx.array_equal(target.as_linear(x).view(mx.uint16), before.view(mx.uint16)))
     assert bool(mx.all(compact[..., 0] < -1e20))
@@ -113,8 +112,12 @@ def test_compact_dense_head_packs_only_ranked_rows_and_keeps_their_exact_weights
         assert bool(mx.array_equal(getattr(text._mtplx_draft_lm_head.head, name), getattr(whole, name)[ids]))
     assert text._mtplx_draft_lm_head.head.scales.dtype == dtype
     x = mx.ones((1, 128), dtype=dtype)
-    assert bool(mx.array_equal(text._mtplx_frspec_saved_head(x), whole(x)))
-    assert made == [len(ids), 256]
+    logits = text._mtplx_draft_lm_head(x)
+    assert bool(mx.array_equal(logits[..., ids], whole(x)[..., ids]))
+    probabilities = mx.softmax(logits.astype(mx.float32), axis=-1)
+    assert bool(mx.all(mx.isfinite(probabilities)).item())
+    assert float(mx.sum(probabilities[..., ids]).item()) == pytest.approx(1.0)
+    assert made == [len(ids)]
 
 
 def test_install_draft_lm_head_quantizes_dense_linear_head() -> None:

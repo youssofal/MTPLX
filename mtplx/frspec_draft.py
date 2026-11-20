@@ -13,7 +13,9 @@ corpus deliberately NOT workload-fit — see the rig's LOSSES.md S2-L9):
 0.99487 at n=65536 build-time out-of-sample, 0.99728 measured on real traces;
 acceptance-length ceiling cost <=2.2% over 8 draft positions.
 
-Env contract (all default-off):
+The vocabulary change is class B. Sampled output has the target law, while a
+fixed seed can take a different path through proposals and residual draws.
+An eligible model may supply a ranked vocabulary by default.
 - ``MTPLX_FRSPEC_DRAFT=1`` enables the pruned draft head.
 - ``MTPLX_FRSPEC_VOCAB=<path>`` JSON carrying ``{"ids": [...]}`` ranked
   most-frequent-first (the Y-PC artifact loads unchanged — same tokenizer).
@@ -212,7 +214,6 @@ def install_frspec_draft_head(
         head = getattr(text, "_mtplx_draft_lm_head", None)
     if head is None:
         return {"installed": False, "reason": "no_draft_lm_head"}
-    full_source_head = head
     tied_rows = getattr(head, "_mtplx_proposal_rows", None)
     embedding = tied_rows() if tied_rows is not None else None
     if embedding is not None:
@@ -262,8 +263,6 @@ def install_frspec_draft_head(
     if packing is not None:
         # Affine groups never cross an output row. Requantizing the selected
         # rows uses the same chunked constructor as the full draft head.
-        from functools import cache
-
         bits, group_size, mode = packing
         dtype = mx.float16 if head.scales.dtype == mx.float16 else mx.bfloat16
         try:
@@ -272,16 +271,6 @@ def install_frspec_draft_head(
             packing_failure = f"{type(exc).__name__}: {exc}"
             bits, group_size, mode = int(pruned.bits), int(pruned.group_size), str(pruned.mode)
             logger.warning("[frspec] retaining the ranked rows in their pack's precision: %s", packing_failure)
-        else:
-            @cache
-            def unpruned():
-                return _make_requantized_head(head, bits=bits, group_size=group_size, mode=mode, dtype=dtype)[0]
-
-            # Diagnostic users can still call the original full readout.
-            def saved_projection(x):
-                return unpruned()(x)
-
-            full_source_head = saved_projection
 
     full_head = _full_vocab_head(pruned, ids_arr, vocab_rows)
     mx.eval(full_head.parameters())
@@ -301,7 +290,6 @@ def install_frspec_draft_head(
         # _mtplx_draft_lm_head directly, so the swap is global here and
         # generate_mtpk remaps sampled local ids -> full ids at its single
         # draft convergence point (width-guarded).
-        text._mtplx_frspec_saved_head = full_source_head
         text._mtplx_draft_lm_head = full_head
     report = {
         "installed": True,

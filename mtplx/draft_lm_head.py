@@ -476,6 +476,9 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
                     "reused_existing_quantization": False,
                     "frspec": compact,
                 }
+            from .backends import fences
+
+            fences.count_decline(fences.DRAFT_VOCABULARY.name, str(compact["reason"]))
             print(f"[frspec] ranked construction declined: {compact}", file=sys.stderr, flush=True)
     if module is not None:
         if _is_rotated_packed_head(module):
