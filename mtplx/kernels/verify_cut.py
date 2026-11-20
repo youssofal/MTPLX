@@ -41,7 +41,7 @@ def install_hybrid(runtime, config, path, *, proofs=None):
             # can be qualified explicitly without changing the served defaults.
             admitted = {"recurrent_projections", "dense_recurrent_rows"}
             installers = {name: fn for name, fn in installers.items()
-                          if name != "recurrent_rows" and launch_cuts.requested(name, default=name in admitted)}
+                          if name != "recurrent_rows" and (name in admitted or launch_cuts.named(name))}
         else:
             reason = "dense geometry or tensor packing is outside the proven verify scope"
     else:

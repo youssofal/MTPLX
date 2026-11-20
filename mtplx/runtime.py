@@ -1185,7 +1185,7 @@ def load(
         else MTPLXRuntime
     )
     vocabulary = ("builtin:qwen38-code-64k" if mtp_enabled and compact_dense_draft
-                  and launch_cuts.requested("compact_draft_vocabulary", default=True) else None)
+                  and launch_cuts.requested("compact_draft_vocabulary") else None)
     if mtp_enabled and routed_moe_lane and launch_cuts.requested("compact_draft_vocabulary"):
         why = DRAFT_VOCABULARY.why_not(geometry)
         if why:
@@ -1203,7 +1203,7 @@ def load(
         routed_moe_lane=routed_moe_lane,
         sampled_draft_chain_default=bool(
             mtp_enabled and (routed_moe_lane or compact_dense_draft)
-            and launch_cuts.requested("sampled_draft_chain", default=compact_dense_draft or None)
+            and launch_cuts.requested("sampled_draft_chain")
         ),
         draft_vocabulary=vocabulary,
         mtp_adapter_path=adapter_path,
