@@ -517,7 +517,7 @@ def test_prequantized_nondivisor_padded_geometry_keeps_declared_contract() -> No
 
 
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
-def test_compacting_a_draft_preserves_the_dtype_and_never_visits_the_target(dtype_name, tmp_path):
+def test_compacting_a_draft_preserves_the_dtype_and_never_visits_the_target(dtype_name, tmp_path, monkeypatch):
     from types import SimpleNamespace
     import mlx.core as mx
     import mlx.nn as nn
@@ -538,8 +538,21 @@ def test_compacting_a_draft_preserves_the_dtype_and_never_visits_the_target(dtyp
     model = SimpleNamespace(mtp=draft, fc=target)
     geometry = SimpleNamespace(width=64, draft_head=SimpleNamespace(layers=1))
     proofs = ProofCache(dtype_name, tmp_path)
+    # An independently corrupted pack must refuse the entire swap and leave fc alone.
+    original_fc = draft.fc
+    conversion = nn.QuantizedLinear.from_linear
+    with monkeypatch.context() as patch:
+        def broken(product, *args, **kwargs):
+            packed = conversion(product, *args, **kwargs)
+            packed.scales = mx.full_like(packed.scales, float("inf"))
+            return packed
+        patch.setattr(nn.QuantizedLinear, "from_linear", broken)
+        assert not compact_dense_draft_weights(model, geometry, ProofCache(None, None))
+        assert draft.fc is original_fc
     changed = compact_dense_draft_weights(model, geometry, proofs)
     assert len(changed) == proofs.checks == 10
     assert (draft.fc.bits, block.gate.bits, attention.q_proj.bits) == (4, 8, 4)
     assert all(m.scales.dtype == dtype for m in (draft.fc, block.gate, shared.up_proj, attention.q_proj))
     assert model.fc is target and isinstance(model.fc, nn.Linear)
+    assert compact_dense_draft_weights(model, geometry, proofs) == ()
+    assert model._mtplx_compact_draft_weights == changed and not model._mtplx_prepacked_draft_weights
