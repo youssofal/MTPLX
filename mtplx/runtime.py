@@ -674,6 +674,32 @@ def _export_derived_model_geometry(config: dict[str, Any] | None) -> int | None:
     return None
 
 
+
+def _older_fp16_dense_refusal(text) -> str | None:
+    """The FP16 4B and 9B on a Mac without tensor units keep the shipped route.
+
+    Measured on the older-family path (20 Nov): at 64K the dense lane ran 52 to
+    54 tok/s native or eager against the shipped route's 61 to 69 (restored
+    greedy 52.10 against 69.48, sampled 53.81 against 63.84, both at thermal
+    level 2), its eager round 55.2 against 41.9 ms. The 4K gain does not pay for
+    a lane that loses on long agent turns, so these packs keep the parent's
+    route at every context until the cost is found. Naming dense_causal_attention
+    in the launch-cut switch keeps the lane for measurement."""
+
+    import mlx.core as mx
+
+    from . import nax_detect
+    from .kernels import dense_causal_attention, launch_cuts
+
+    args = getattr(text, "args", None)
+    norm = getattr(getattr(text, "model", None), "norm", None)
+    geometry = (int(getattr(args, "num_attention_heads", 0) or 0), int(getattr(args, "num_key_value_heads", 0) or 0),
+                int(getattr(args, "head_dim", 0) or 0))
+    if (getattr(getattr(norm, "weight", None), "dtype", None) == mx.float16 and geometry == (16, 4, 256)
+            and not nax_detect.nax_available() and not launch_cuts.named(dense_causal_attention.CUT)):
+        return "FP16 dense trunk without tensor units: the shipped route measured faster at 64K"
+    return None
+
 def load(
     model_path: Path | str,
     *,
@@ -1094,7 +1120,8 @@ def load(
             # defaults. Individual matrices still carry their own quantization.
             text = getattr(model, "language_model", model)
             geometry = Geometry.from_config(vars(text.args))
-            dense_refusal = fences.DENSE_VERIFY.why_not(geometry) or dense_pack_refusal(model)
+            dense_refusal = (fences.DENSE_VERIFY.why_not(geometry) or dense_pack_refusal(model)
+                             or _older_fp16_dense_refusal(text))
             dense_trunk = dense_refusal is None
             if dense_refusal:
                 fences.count_decline(fences.DENSE_VERIFY.name, dense_refusal)
