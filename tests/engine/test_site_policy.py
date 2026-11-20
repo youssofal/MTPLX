@@ -1448,3 +1448,32 @@ def test_a_site_that_does_not_opt_in_never_settles_on_kernel_names():
         driver.call("k", _inputs(step))
     report = driver.site.report()
     assert "copies_settled" not in report and report["rechecks"] == 1, report
+
+
+def test_a_constant_and_a_seed_with_the_same_bytes_are_one_operand_only_where_a_site_opts_in():
+    """The 35B round on the real pack (r5-round, boots 4 and 6): one operand of
+    the verify norm-rotary kernel was a constant in one recording and a seed
+    (the allocator handed its buffer to a later result) in the other, with the
+    same bytes, and the key was refused as unstable. A site built with
+    ``settle_copies`` compares such an operand by its bytes; every other site
+    keeps telling the two roles apart."""
+
+    from mtplx.engine.ir import BufferIR, ProgramIR, StepIR
+    from mtplx.engine.site import compare_structure
+
+    def recording(role, data, recycled):
+        buffers = [BufferIR(id=1, role=role, nbytes=8, data=data), BufferIR(id=2, role="temp", nbytes=8)]
+        grid = ("threads", (1, 1, 1), (1, 1, 1))
+        steps = [
+            StepIR(kernel=1, kernel_name="k0", bindings=[(0, 1, 0, "r"), (1, 2, 0, "w")], inline=[], dispatch=grid),
+            # Later: a result lands in the constant's buffer (a seed) or in fresh memory.
+            StepIR(kernel=2, kernel_name="k1", bindings=[(0, 1 if recycled else 2, 0, "w")], inline=[], dispatch=grid),
+        ]
+        return ProgramIR(name="p", buffers=buffers, steps=steps)
+
+    const = recording("const", b"12345678", recycled=False)
+    seed = recording("seed", b"12345678", recycled=True)
+    other = recording("seed", b"87654321", recycled=True)
+    assert compare_structure(const, seed) is not None
+    assert compare_structure(const, seed, same_bytes=True) is None
+    assert compare_structure(const, other, same_bytes=True) is not None

@@ -500,8 +500,14 @@ def copy_moved(first: ProgramIR, second: ProgramIR) -> str | None:
     return None
 
 
-def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
+def compare_structure(first: ProgramIR, second: ProgramIR, *, same_bytes: bool = False) -> str | None:
     """None when two recordings of one geometry are the same program, else why not.
+
+    ``same_bytes`` (a site that opts in, ``ReplaySite(settle_copies=True)``):
+    a constant and a seed that hold the same bytes when a run starts are one
+    operand. A buffer is a seed when the program later writes into it, which
+    is the allocator recycling it after its last read in one recording and not
+    in the other; every read before that write sees the same bytes.
 
     The same launches in the same order: kernel, grid, barrier, argument
     slots, inline bytes. A buffer that a launch READS is compared by what it
@@ -565,7 +571,7 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
             digest = digests.get(id(buf))
             if digest is None:
                 digest = digests[id(buf)] = hashlib.blake2b(buf.data or b"", digest_size=8).digest()
-            return (buf.role, digest, relative)
+            return ("bytes" if same_bytes else buf.role, digest, relative)
         return ("unwritten", relative)
 
     writer_one, writer_two = one["writer"], two["writer"]
@@ -2185,7 +2191,7 @@ class ReplaySite:
         was, now = len(first.steps), len(ir.steps)
         difference: str | None = None
         if was == now:
-            difference = compare_structure(first, ir)
+            difference = compare_structure(first, ir, same_bytes=self._settle_copies)
             if difference is None:
                 self.counters["stability_checked"] += 1
                 return "same"
