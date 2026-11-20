@@ -8299,6 +8299,27 @@ def _can_combine_greedy_draft_read(
     )
 
 
+def _installed_proposal_vocabulary(model):
+    """The input token IDs of a globally installed reduced proposal head."""
+    text = getattr(model, "language_model", model)
+    head = getattr(text, "_mtplx_frspec_draft_head", None)
+    ids = getattr(text, "_mtplx_frspec_ids", None)
+    if head is not None and getattr(text, "_mtplx_draft_lm_head", None) is head and ids is not None:
+        return np.asarray(ids), int(text._mtplx_frspec_full_vocab)
+    return None, 0
+
+
+def _restore_proposal_ids(token, distribution, logits_width, ids, vocab_size):
+    """Map the sampled token and its proposal law through the same active head."""
+    if token is None or logits_width != len(ids):
+        return token, distribution
+    if isinstance(distribution, SparseDistribution):
+        distribution = SparseDistribution(ids[distribution.token_ids], distribution.probs, vocab_size)
+    elif distribution is not None:
+        distribution = SparseDistribution(ids, np.asarray(distribution, dtype=np.float64), vocab_size)
+    return int(ids[token]), distribution
+
+
 def _sample_draft_from_logits(
     logits: mx.array,
     config: SamplerConfig,
@@ -11327,15 +11348,7 @@ def generate_mtpk(
     # the shortlist. They are remapped to full-vocab ids at the single draft
     # convergence point below, width-guarded on the logits row so an
     # unswapped graph degrades to exact full-vocab drafting, never a mismap.
-    _frspec_legacy_ids: np.ndarray | None = None
-    _frspec_legacy_full = 0
-    text_model = getattr(rt.model, "language_model", rt.model)
-    proposal_head = getattr(text_model, "_mtplx_frspec_draft_head", None)
-    if proposal_head is not None and getattr(text_model, "_mtplx_draft_lm_head", None) is proposal_head:
-        ids = getattr(text_model, "_mtplx_frspec_ids", None)
-        if ids is not None:
-            _frspec_legacy_ids = np.asarray(ids)
-            _frspec_legacy_full = int(text_model._mtplx_frspec_full_vocab)
+    _frspec_legacy_ids, _frspec_legacy_full = _installed_proposal_vocabulary(rt.model)
     if not rt.mtp_enabled:
         raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
     from .engine import sites_qwen35
@@ -15781,24 +15794,11 @@ def generate_mtpk(
                 else:
                     draft_confidences.append(None)
                 trace_accounting_time_s += time.perf_counter() - conf_started
-            if (
-                _frspec_legacy_ids is not None
-                and draft_token is not None
-                and int(draft_logits.shape[-1]) == int(_frspec_legacy_ids.shape[0])
-            ):
-                draft_token = int(_frspec_legacy_ids[int(draft_token)])
-                if isinstance(draft_q, SparseDistribution):
-                    draft_q = SparseDistribution(
-                        token_ids=_frspec_legacy_ids[draft_q.token_ids],
-                        probs=draft_q.probs,
-                        vocab_size=_frspec_legacy_full,
-                    )
-                elif draft_q is not None:
-                    draft_q = SparseDistribution(
-                        token_ids=_frspec_legacy_ids,
-                        probs=np.asarray(draft_q, dtype=np.float64),
-                        vocab_size=_frspec_legacy_full,
-                    )
+            if _frspec_legacy_ids is not None:
+                draft_token, draft_q = _restore_proposal_ids(
+                    draft_token, draft_q, draft_logits.shape[-1], _frspec_legacy_ids, _frspec_legacy_full
+                )
+
             draft_tokens.append(draft_token)
             draft_probs.append(draft_q)
             draft_cache_keys.append(cache_key)

@@ -23,11 +23,12 @@ def live_memory(monkeypatch):
 
 
 @pytest.mark.skipif(not engine.available(), reason="requires the native Metal module")
-@pytest.mark.parametrize(("depth", "core", "temperature"), [
-    (1, "stock", 0.0), (3, "linear-gdn-from-conv-tape", 0.0), (3, "linear-gdn-from-conv-tape", 0.6),
+@pytest.mark.parametrize(("depth", "core", "temperature", "ranked"), [
+    (1, "stock", 0.0, False), (3, "linear-gdn-from-conv-tape", 0.0, False), (3, "linear-gdn-from-conv-tape", 0.6, False),
+    pytest.param(3, "linear-gdn-from-conv-tape", 0.6, True, id="ranked-proposals"),
 ])
 def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, monkeypatch, live_memory,
-                                                                 depth, core, temperature):
+                                                                 depth, core, temperature, ranked):
     import mlx.core as mx
     from mtplx.dense_mrope import configure_dense_mrope
     from mtplx.engine import site
@@ -54,6 +55,15 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
         layer_types=["linear_attention"] * 3 + ["full_attention"],
     )
     assert configure_dense_mrope(model, vision.pack_config(model_type="qwen3_5_moe")).installed
+    if ranked:
+        text = model.language_model
+        full = text.model.embed_tokens.as_linear if text.args.tie_word_embeddings else text.lm_head
+        ids = mx.arange(1, text.args.vocab_size, 2)
+        def reduced(hidden):
+            return full(hidden)[..., ids]
+        text._mtplx_frspec_draft_head = text._mtplx_draft_lm_head = reduced
+        text._mtplx_frspec_ids = ids
+        text._mtplx_frspec_full_vocab = text.args.vocab_size
     tokenizer = SimpleNamespace(eos_token_id=255, decode=lambda ids: " ".join(map(str, ids)))
     rt = MTPLXRuntime(
         model=model,

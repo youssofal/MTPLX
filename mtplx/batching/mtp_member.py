@@ -17,6 +17,8 @@ from ..generation import (
     PostcommitAbort,
     _distribution_from_mlx_logits,
     _long_cycle_stop,
+    _installed_proposal_vocabulary,
+    _restore_proposal_ids,
     _repetition_stop_config,
     _sample_draft_from_logits,
     _sample_from_logits,
@@ -92,6 +94,7 @@ def member_steps(lane, request):
                          dense_capacity_step=step)
     if request.on_decode_start:
         request.on_decode_start()
+    proposal_ids, full_vocab = _installed_proposal_vocabulary(lane.native_programs[0].runtime.model)
     rng = np.random.default_rng(request.seed)
     tokens = []
     counts = Counter()
@@ -164,6 +167,8 @@ def member_steps(lane, request):
                     rng,
                     need_distribution=request.sampler.temperature > 0,
                 )
+            if proposal_ids is not None:
+                token, distribution = _restore_proposal_ids(token, distribution, draft_logits.shape[-1], proposal_ids, full_vocab)
             proposals.append((token, distribution))
         ids = mx.array([[primary, *(t for t, _ in proposals)]], mx.int32)
         reserve_member_cache(cache, round_depth + 1)
