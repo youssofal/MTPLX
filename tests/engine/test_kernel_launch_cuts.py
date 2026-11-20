@@ -84,7 +84,7 @@ DEFAULT_SET = {
 NAMED_ONLY = ("topk_select", "qsa_draft_rows")
 
 
-PRICED_PREFILL_AND_VERIFY = {"packed_verify_attention", "gdn_prefill_recurrence"}
+PRICED_PREFILL_AND_VERIFY = {"packed_verify_attention"}
 
 
 def _class_a() -> list[str]:
@@ -119,7 +119,7 @@ def test_switch_default_is_the_default_set_and_zero_is_none(monkeypatch):
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     names = _class_a()
     assert DEFAULT_SET | set(NAMED_ONLY) <= set(names)
-    defaults = DEFAULT_SET | PRICED_PREFILL_AND_VERIFY | {"compact_draft_weights", "compact_draft_vocabulary", "sampled_draft_chain"}
+    defaults = DEFAULT_SET | PRICED_PREFILL_AND_VERIFY
     assert set(launch_cuts.DEFAULT_ON) == defaults
     for value in (None, "a"):
         if value is not None:
@@ -184,6 +184,17 @@ def test_a_new_class_a_cut_is_off_until_the_switch_names_it(monkeypatch):
         assert launch_cuts.report()[name]["default"] is False
         monkeypatch.setenv(launch_cuts.ENV, f"a,+{name}")
         assert launch_cuts.requested(name), name
+
+
+@pytest.mark.parametrize("klass", ["B", "C"])
+def test_default_set_cannot_grant_a_new_sampling_or_rounding_class(monkeypatch, klass):
+    name = "test_unapproved_cut"
+    monkeypatch.setitem(launch_cuts.CUTS, name, (klass, "test"))
+    monkeypatch.setattr(launch_cuts, "DEFAULT_ON", launch_cuts.DEFAULT_ON | {name})
+    monkeypatch.delenv(launch_cuts.ENV, raising=False)
+    assert not launch_cuts.requested(name) and not launch_cuts.report()[name]["default"]
+    monkeypatch.setenv(launch_cuts.ENV, "a,+" + name)
+    assert launch_cuts.requested(name)
 
 
 def test_unadmitted_class_c_cuts_are_off_unless_named(monkeypatch):

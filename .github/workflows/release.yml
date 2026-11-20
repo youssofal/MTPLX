@@ -42,7 +42,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install -U pip build twine
-      - run: python -m build
+      - run: MTPLX_BUILD_BASE_WHEEL=1 python -m build
       - run: python -m twine check dist/*
       - run: scripts/fresh_venv_smoke.sh
       - uses: actions/upload-artifact@v7.0.2
@@ -53,8 +53,7 @@ jobs:
   # One platform wheel per Python version: the pure wheel plus the native
   # executor (mtplx._engine), built against the exact MLX the package pins.
   # pip takes it where its tags match (Apple Silicon, macOS 14 or newer, this
-  # Python); everywhere else the pure wheel installs and MTPLX runs on the MLX
-  # path.
+  # Python). Source installs compile the same executor on supported Macs.
   build-native-wheels:
     needs: build-artifacts
     runs-on: macos-15
@@ -118,6 +117,10 @@ jobs:
           pattern: dist*
           merge-multiple: true
           path: dist
+      - name: Select the source archive and native Python wheels
+        run: |
+          mkdir publish
+          cp dist/*.tar.gz dist/*-macosx_*_arm64.whl publish/
       - uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
-          packages-dir: dist/
+          packages-dir: publish/

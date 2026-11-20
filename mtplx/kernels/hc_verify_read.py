@@ -1397,7 +1397,7 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str =
                 with attention_phase(_EAGER_PHASE.get(context, "decode_verify")):
                     if context == COMPILED:
                         stock, candidate = mx.compile(stock), mx.compile(candidate)
-                    return gpu_minima(stock, candidate, [x, block, gates], pinned=pinned)
+                    return gpu_minima(stock, candidate, [x, block, gates], pinned=pinned, include_encode=True)
             finally:
                 _PROBING[0] = False
 

@@ -1018,14 +1018,15 @@ def _server_runtime_env_overrides(
         # context. Receipt: V3 night 2 window prefillw4-1117-1035 (WORK, pinned
         # depth 3): decode 172.6 to 174.6 tok/s at 4K, 144.8 to 186.3 at 16K,
         # 81.7 to 120.1 at 64K, peak flat. Class C, as on the 27B.
-        # The portable packed kernel owns the same window on earlier GPUs after
-        # its shape check and speed race. Only the flash variant needs tensor units.
-        packed = {"MTPLX_GQA_PACKED_SDPA": "1", "MTPLX_GQA_PACKED_SDPA_THRESHOLD": "8192"}
+        # The portable implementation is available for teacher-forced qualification.
         if _qwen4_tensor_unit_gpu():
-            packed["MTPLX_NAX_FLASH_ROUTE"] = "1"
-        for key, value in packed.items():
-            if os.environ.get(key) is None:
-                overrides.setdefault(key, value)
+            from mtplx.kernels.sdpa_gqa_packed import TENSOR_UNIT_FLOOR
+            for key, value in (
+                ("MTPLX_GQA_PACKED_SDPA", "1"), ("MTPLX_GQA_PACKED_SDPA_THRESHOLD", str(TENSOR_UNIT_FLOOR)),
+                ("MTPLX_NAX_FLASH_ROUTE", "1"),
+            ):
+                if os.environ.get(key) is None:
+                    overrides.setdefault(key, value)
     if generation_mode == "mtp" and _served_model_type_is_qwen4_exp(args):
         # Flash-Next rejection rollback REQUIRES the recurrent-state
         # snapshot: it is both the safety fallback and the pre-state source
@@ -34951,7 +34952,7 @@ def _prewarm_gqa_packed_pipelines() -> bool:
 
         from mtplx.attention_split import _env_enabled as _split_env_enabled
         from mtplx.kernels.copy_round_warmup import served
-        from mtplx.kernels.sdpa_gqa_packed import sdpa_gqa_packed_tail, sdpa_gqa_packed_tail_grouped
+        from mtplx.kernels.sdpa_gqa_packed import threshold_from_env, verify_widths, verify_kernel
         from mtplx.kernels.sdpa_nax_flash import sdpa_nax_flash
         from mtplx.kernels.sdpa_nax_flash_dsplit import sdpa_nax_flash_dsplit
 
@@ -34963,12 +34964,17 @@ def _prewarm_gqa_packed_pipelines() -> bool:
         query_heads, kv_heads, head_size = shapes.attention
         dtype = shapes.dtype
         flash = _split_env_enabled("MTPLX_NAX_FLASH_ROUTE")
-        capacity = max(16, int(os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192")))
-        keys = mx.zeros((1, kv_heads, capacity, head_size), dtype=dtype)
-        values = mx.zeros((1, kv_heads, capacity, head_size), dtype=dtype)
-        warmed = False
+        floors = shapes.portable_thresholds
         wide = _split_env_enabled("MTPLX_GQA_PACKED_WIDE")
-        for q_len in range(2, 17 if wide else 9):
+        if floors is None:
+            floors = dict.fromkeys(verify_widths(wide), threshold_from_env())
+        warmed = False
+        last_capacity = None
+        for q_len, capacity in sorted(floors.items(), key=lambda pair: (pair[1], pair[0])):
+            if capacity != last_capacity:
+                keys = mx.zeros((1, kv_heads, capacity, head_size), dtype=dtype)
+                values = mx.zeros_like(keys)
+                last_capacity = capacity
             window = {
                 "queries": mx.zeros((1, query_heads, q_len, head_size), dtype=dtype),
                 "keys": keys,
@@ -34978,7 +34984,7 @@ def _prewarm_gqa_packed_pipelines() -> bool:
             }
             # The scalar kernel (served wherever the tensor-unit one declines)
             # and, with the flash route on, the kernel that serves the window.
-            portable = sdpa_gqa_packed_tail_grouped if wide and q_len >= 7 else sdpa_gqa_packed_tail
+            portable = verify_kernel(q_len, wide)
             outs = [portable(**window)]
             if flash:
                 accelerated = sdpa_nax_flash_dsplit(**window)

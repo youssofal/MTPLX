@@ -129,7 +129,8 @@ def test_install_draft_lm_head_shares_a_rotated_packed_target_head() -> None:
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-def test_automatic_ranked_head_and_sampled_chain_prove_their_actual_rows(dtype, tmp_path):
+def test_automatic_ranked_head_and_sampled_chain_prove_their_actual_rows(dtype, tmp_path, monkeypatch):
+    monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "a,+compact_draft_vocabulary,+sampled_draft_chain")
     from mtplx.kernels.first_use import ProofCache
     from mtplx.qwen4_draft_device_chain import claim, release
     from mtplx.sampling import SamplerConfig
@@ -139,7 +140,7 @@ def test_automatic_ranked_head_and_sampled_chain_prove_their_actual_rows(dtype, 
     head = nn.QuantizedLinear.from_linear(dense, group_size=64, bits=8)
     text = SimpleNamespace(lm_head=head, _mtplx_uses_configured_draft_head=True)
     proofs = ProofCache(str(dtype), tmp_path)
-    rt = SimpleNamespace(model=text, kernel_proofs=proofs, draft_vocabulary="builtin:qwen38-code-64k")
+    rt = SimpleNamespace(model=text, kernel_proofs=proofs, routed_moe_lane=True, draft_vocabulary="builtin:qwen38-code-64k")
     ranked = _install_draft_lm_head(rt, bits=4, group_size=64, mode="affine")["frspec"]
     assert ranked["installed"] and ranked["n"] == 65_536, ranked
     assert text._mtplx_frspec_draft_head.head.scales.dtype == dtype
@@ -147,3 +148,19 @@ def test_automatic_ranked_head_and_sampled_chain_prove_their_actual_rows(dtype, 
     assert reason is None and plan is not None and plan.rows == ranked["n"]
     assert proofs.checks == 2
     release(plan)
+
+
+def test_head_precision_is_independent_of_the_family_proof_store(monkeypatch):
+    from mtplx.kernels.first_use import ProofCache
+    from mtplx.qwen4_draft_device_chain import claim
+    from mtplx.sampling import SamplerConfig
+
+    monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "0")
+    text = SimpleNamespace(lm_head=nn.Linear(64, 96, bias=False), _mtplx_uses_configured_draft_head=True)
+    text.lm_head.set_dtype(mx.float16)
+    proofs = ProofCache(None, None)
+    rt = SimpleNamespace(model=text, kernel_proofs=proofs, routed_moe_lane=False)
+    _install_draft_lm_head(rt, bits=4, group_size=64, mode="affine")
+    assert text._mtplx_draft_lm_head.scales.dtype == mx.float16
+    plan, why = claim(rt, SamplerConfig(temperature=0.6, top_p=0.95, top_k=20))
+    assert plan is not None and why is None and proofs.checks == 0

@@ -131,6 +131,7 @@ class MTPLXRuntime:
     mtp_enabled: bool
     contract: MTPContract
     kernel_proofs: Any = field(default=None, kw_only=True, repr=False)
+    routed_moe_lane: bool = field(default=False, kw_only=True)
     sampled_draft_chain_default: bool = field(default=False, kw_only=True)
     draft_vocabulary: str | None = field(default=None, kw_only=True)
     mtp_adapter_path: Path | None = None
@@ -835,8 +836,9 @@ def load(
     from .kernels.first_use import ProofCache, moe_geometry
 
     geometry = moe_geometry(config)
+    routed_moe_lane = geometry is not None and launch_cuts.on_gpu()
     proofs = None
-    if geometry is not None and launch_cuts.on_gpu():
+    if routed_moe_lane:
         # In-memory weight edits have no immutable pack identity.
         proofs = ProofCache(None, None) if proj_quant or proj_requant or mtp_adapter else ProofCache.for_pack(path)
     contract = (
@@ -923,18 +925,26 @@ def load(
         from .native_mlp import configure_native_mlp
 
         thresholds = None
+        attention_budget = None
         if proofs is not None:
             from .attention_split import _env_enabled
-            from .backends.signature import text_section
+            from .kernels.copy_round_warmup import served_shapes
+            from .kernels.sdpa_gqa_packed import PORTABLE_START, portable_thresholds, proof_context_budget, threshold_from_env
             from .nax_detect import nax_available
+
             if not launch_cuts.requested("packed_verify_attention"):
                 thresholds = {}
-            elif _env_enabled("MTPLX_GQA_PACKED_SDPA") and not nax_available():
-                from .kernels.sdpa_gqa_packed import portable_thresholds
-                floor = int(_os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192"))
-                thresholds = portable_thresholds(geometry, proofs, floor,
-                                                 int(text_section(config).get("max_position_embeddings", floor)),
-                                                 wide=_env_enabled("MTPLX_GQA_PACKED_WIDE"))
+            elif _env_enabled("MTPLX_GQA_PACKED_SDPA"):
+                attention_budget = proof_context_budget(path, config, geometry)
+                if not nax_available():
+                    shapes = served_shapes(getattr(model, "language_model", model))
+                    if shapes is None or shapes.attention != (geometry.heads, geometry.kv_heads, geometry.head_dim):
+                        thresholds = {}
+                        launch_cuts.model_verdict("packed_verify_attention", "loaded attention differs from config")
+                    else:
+                        thresholds = portable_thresholds(geometry, proofs, threshold_from_env(PORTABLE_START),
+                                                         attention_budget, dtype=shapes.dtype,
+                                                         wide=_env_enabled("MTPLX_GQA_PACKED_WIDE"))
         if proofs is None:
             configure_split_full_attention(model)
         else:
@@ -965,7 +975,7 @@ def load(
         # packed matmul each. Must run after MTP injection so the draft block's
         # MoE layer is packed too, and after load-coverage validation so the
         # packed parameter tree is never compared against checkpoint keys.
-        if mtp_enabled and proofs is not None and launch_cuts.requested("compact_draft_weights"):
+        if mtp_enabled and routed_moe_lane and launch_cuts.requested("compact_draft_weights"):
             from .mtp_patch import compact_dense_draft_weights
 
             compacted = compact_dense_draft_weights(model, geometry, proofs)
@@ -989,8 +999,8 @@ def load(
             logger.info("[nax-verify] %s", nax_report)
         from .kernels.gdn_recurrence_wide import serve_stock_hybrid_experts
 
-        # The routed trunk prices its plain SIMD recurrence on its own GPU.
-        wide_recurrence_report = serve_stock_hybrid_experts(model, proofs=proofs)
+        # Class C retains its existing tensor-unit default and explicit operator override.
+        wide_recurrence_report = serve_stock_hybrid_experts(model)
         if wide_recurrence_report.get("served"):
             logger.info("[gdn-wide-recurrence] %s", wide_recurrence_report)
         from .qwen_row_owned_router import (
@@ -1018,7 +1028,7 @@ def load(
         postconv_factory = None
         from .kernel_selfcheck import maybe_run_model_selfcheck
 
-        selfcheck_report = (maybe_run_model_selfcheck(model, geometry=geometry, proofs=proofs)
+        selfcheck_report = (maybe_run_model_selfcheck(model, geometry=geometry, proofs=proofs, attention_budget=attention_budget)
                             if proofs is not None else maybe_run_model_selfcheck(model))
         # The sampler's top-k read by selection proves its kernels here, once
         # a process, so no request's first sampled read carries the probe.
@@ -1070,7 +1080,7 @@ def load(
         from .kernels import expert_block
 
         expert_block_report = expert_block.install(
-            model, include_draft=bool(mtp_enabled and proofs and launch_cuts.requested("draft_expert_block")),
+            model, include_draft=bool(mtp_enabled and routed_moe_lane and launch_cuts.requested("draft_expert_block")),
             proofs=proofs,
         )
         if expert_block_report["layers"] or expert_block_report["declined"] or expert_block_report["fenced"]:
@@ -1080,7 +1090,7 @@ def load(
         # bit (launch cut recurrent_rows); every other model is left alone.
         from .kernels import recurrent_projections, recurrent_rows
 
-        projection_report = recurrent_projections.install(model, geometry, proofs) if proofs is not None else {}
+        projection_report = recurrent_projections.install(model, geometry, proofs) if routed_moe_lane else {}
         if projection_report:
             logger.info("[recurrent-projections] %s", projection_report)
 
@@ -1190,6 +1200,13 @@ def load(
         if _is_laguna_s_2_1_mlx_4bit_config(config)
         else MTPLXRuntime
     )
+    vocabulary = None
+    if mtp_enabled and routed_moe_lane and launch_cuts.requested("compact_draft_vocabulary"):
+        why = DRAFT_VOCABULARY.why_not(geometry)
+        if why:
+            launch_cuts.model_verdict("compact_draft_vocabulary", why)
+        else:
+            vocabulary = "builtin:qwen38-code-64k"
     runtime = runtime_class(
         model,
         tokenizer,
@@ -1197,12 +1214,9 @@ def load(
         mtp_enabled,
         contract,
         kernel_proofs=proofs,
-        sampled_draft_chain_default=bool(mtp_enabled and proofs and launch_cuts.requested("sampled_draft_chain")),
-        draft_vocabulary=(
-            "builtin:qwen38-code-64k"
-            if mtp_enabled and proofs and launch_cuts.requested("compact_draft_vocabulary") and not DRAFT_VOCABULARY.why_not(geometry)
-            else None
-        ),
+        routed_moe_lane=routed_moe_lane,
+        sampled_draft_chain_default=bool(mtp_enabled and routed_moe_lane and launch_cuts.requested("sampled_draft_chain")),
+        draft_vocabulary=vocabulary,
         mtp_adapter_path=adapter_path,
         mtp_adapter_metadata=adapter_metadata,
         mtp_adapter_merge_report=adapter_merge_report,

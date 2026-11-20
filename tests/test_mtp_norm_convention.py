@@ -196,7 +196,7 @@ def test_every_installed_head_is_repaired_only_where_a_gain_missed_its_shift():
 
     from mtplx.hf_loader import MTP_SIDECAR_FALLBACKS
 
-    models = Path.home() / ".mtplx" / "models"
+    models = Path(os.environ.get("MTPLX_NORMSCAN_MODEL_DIR", Path.home() / ".mtplx" / "models"))
     # Every head layout the loader reads (mtp.safetensors, mtp/weights.safetensors,
     # model-mtp.safetensors): the Qwen 3.5 and 3.6 dense packs keep theirs in mtp/.
     heads = (
@@ -217,3 +217,18 @@ def test_every_installed_head_is_repaired_only_where_a_gain_missed_its_shift():
             else []
         )
         assert flagged == expected, (str(path), flagged)
+
+
+def test_load_receipt_distinguishes_a_completed_scan_from_an_enabled_switch(monkeypatch):
+    from mtplx import compressed_tensors as ct
+
+    with ct.capture_norm_repairs() as unused:
+        pass
+    assert unused == {"checked": False, "repairs": []}
+    with ct.capture_norm_repairs() as scanned:
+        ct.shift_delta_mtp_norms(_absolute_sidecar())
+    assert scanned == {"checked": True, "repairs": []}
+    monkeypatch.setenv(ct.MTP_NORM_REPAIR_ENV, "0")
+    with ct.capture_norm_repairs() as off:
+        ct.shift_delta_mtp_norms(_unshifted_post_attention_sidecar())
+    assert off == unused

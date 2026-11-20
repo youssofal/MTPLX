@@ -1,4 +1,4 @@
-"""Launch cuts: fewer GPU launches for the same arithmetic, one switch each.
+"""Per-cut admission for model graphs, proposal reads and attention.
 
 A decode round of Flash-Next is a few thousand Metal launches, and more than
 half of them are glue between kernels: copies of a slice so the next kernel can
@@ -17,7 +17,7 @@ Each cut has a name, an exactness class and a probe:
 * class ``B``: a different proposal with the same target distribution. The
   model-bound checks run on the draft products and the sampled reader.
 * class ``C``: float32 summation order or contraction may differ. The
-  previously admitted packed verify route checks its error and GPU cost.
+  serving route requires a measured rounding bound and explicit admission.
 
 A new cut is off until it is named.  Registering a class A cut does not turn
 it on: only the names in ``DEFAULT_ON`` are on with the switch unset, and a
@@ -28,7 +28,8 @@ output as the tree without it on a real pack at a fixed seed.
 The switch is ``MTPLX_QWEN4_LAUNCH_CUTS``, a comma list:
 
     unset or ``a``       the default set (``DEFAULT_ON``)
-    ``0``                none: the graph is the shipped one
+    ``0``                turn all registered cuts off, including the routed draft
+                         pieces and long-context verify attention on every GPU
     ``name``, ``+name``  that cut too (a new class A cut, or a class C cut);
                          write ``a,+name`` to keep the default set beside it
     ``-name``            without that cut
@@ -73,18 +74,14 @@ _ANNOUNCED: set[str] = set()
 #: as before.
 DEFAULT_ON = frozenset(
     {
-        "compact_draft_vocabulary",
-        "compact_draft_weights",
         "packed_verify_attention",
         "draft_expert_block",
-        "sampled_draft_chain",
         "decode_widths",
         "draft_input_norms",
         "exact_draft_step",
         "exact_proposal_chain",
         "expert_block",
         "gdn_commit",
-        "gdn_prefill_recurrence",
         "gdn_qkv_view",
         "gdn_rows",
         "hc_down_split",
@@ -116,6 +113,24 @@ DEFAULT_ON = frozenset(
         "qsa_select_widths",
     }
 )
+
+
+# A non-bit-identical cut also needs its class-specific go. The 20 Nov go for
+# "the long context attention" retains the established tensor-unit route.
+# Default portable admission requires real 8K, 16K and 64K teacher-forced rows.
+# The 20 Nov go for "the compact vocabulary, compact draft weights ... all that"
+# includes the sampled reader. They enter DEFAULT_ON after the empirical law passes.
+ADMITTED_BEYOND_A = {
+    "packed_verify_attention": "C",
+    "compact_draft_vocabulary": "B",
+    "compact_draft_weights": "B",
+    "sampled_draft_chain": "B",
+}
+
+
+def _default(name):
+    klass = CUTS.get(name, (None,))[0]
+    return name in DEFAULT_ON and klass is not None and (klass == "A" or ADMITTED_BEYOND_A.get(name) == klass)
 
 
 def register(
@@ -155,7 +170,7 @@ def requested(name: str) -> bool:
     tokens = [token.strip() for token in raw.split(",") if token.strip()]
     if any(token in _OFF for token in tokens):
         return False
-    on = name in DEFAULT_ON and ("a" in tokens or not tokens)
+    on = _default(name) and ("a" in tokens or not tokens)
     for token in tokens:
         if token in (name, "+" + name):
             on = True
@@ -256,7 +271,7 @@ def report() -> dict[str, dict]:
         verdict = _VERDICT.get(name)
         out[name] = {
             "class": klass,
-            "default": name in DEFAULT_ON,
+            "default": _default(name),
             "what": what,
             "requested": requested(name),
             "proven": None if verdict is None else verdict == "",

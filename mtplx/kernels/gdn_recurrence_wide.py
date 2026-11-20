@@ -33,8 +33,7 @@ a difference past the bound turns this kernel off for the process and the
 stock kernel serves, counted (:func:`stats`, demotion
 ``gdn_wide_recurrence_check_failed``).  It serves a prefill-phase forward of
 at least ``MIN_ROWS`` rows with scalar gating, no mask and a float32 state, on
-the routed hybrid trunk after a speed race on its GPU. Other callers retain
-their existing device policy. The kernel uses plain Metal.
+tensor-unit GPUs (where it was measured; the kernel itself is plain Metal).
 Everything else returns ``None`` and the stock kernel runs.
 ``MTPLX_GDN_WIDE_RECURRENCE=0`` is the A/B arm.
 """
@@ -44,7 +43,6 @@ from __future__ import annotations
 import os
 import sys
 from functools import lru_cache
-from weakref import WeakValueDictionary
 
 import mlx.core as mx
 
@@ -79,12 +77,7 @@ _STATS: dict[str, int] = {
     "unchecked_calls": 0,
 }
 _CHECKED: dict[tuple, bool] = {}
-_FAILURES: dict[tuple, str] = {}
 _LAST_CHECK: dict[str, float] = {}
-# The library invokes a module-level function with the layer's exact A_log.
-# Keep the price decisions on their model, including when two models coexist.
-_OWNERS = WeakValueDictionary()
-CUT = "gdn_prefill_recurrence"
 
 __all__ = ["COLUMNS", "ENV", "MIN_ROWS", "enabled", "recurrence", "serve_stock_hybrid_experts", "stats"]
 
@@ -179,13 +172,10 @@ _SOURCE = r"""
 """
 
 
-def enabled(*, priced=False) -> bool:
+def enabled() -> bool:
     raw = (os.environ.get(ENV) or "").strip().lower()
     if raw in {"0", "false", "no", "off"}:
         return False
-    if priced:
-        from . import launch_cuts
-        return launch_cuts.requested(CUT)
     if raw in {"1", "true", "yes", "on"}:
         return True
     from mtplx.nax_detect import nax_available
@@ -277,7 +267,6 @@ def _prefill_forward() -> bool:
 
 def _fail(key: tuple, reason: str) -> None:
     _CHECKED[key] = False
-    _FAILURES[key] = reason
     _STATS["check_failures"] += 1
     print(
         f"[gdn-wide-recurrence] off for {key}: {reason}; the stock kernel serves",
@@ -338,43 +327,7 @@ def _check(key: tuple, q, k, v, g, beta, state) -> bool:
     return True
 
 
-def _priced(policy, key, operands):
-    from mlx_lm.models.gated_delta import gated_delta_kernel
-    from . import launch_cuts
-    from .first_use import gpu_minima
-
-    proofs, decisions = policy
-    batch, rows = map(int, operands[0].shape[:2])
-    # Both kernels loop over tokens in one dispatch. Measure the lower edge of
-    # each doubling in length, so a different tail doesn't need another race.
-    floor = 1 << (rows.bit_length() - 1)
-    shape = (*key, batch, floor)
-    if shape not in decisions:
-        from mtplx.compile_state import in_compiled_step_body
-        if in_compiled_step_body():
-            _STATS["unchecked_calls"] += 1
-            return False
-
-        def check():
-            return (True, None) if _check(key, *operands) else (None, _FAILURES[key])
-
-        def price(_):
-            inputs = [mx.contiguous(x[:, :floor]) for x in operands[:-1]] + [operands[-1]]
-            return gpu_minima(gated_delta_kernel, _launch, inputs)
-
-        plan, why = proofs.decide(CUT, shape, check, race=price)
-        launch_cuts.model_verdict(CUT, why)
-        # Including noise: serve stock for this load and retry at the next one.
-        decisions[shape] = (bool(plan), why)
-    served, why = decisions[shape]
-    if served:
-        launch_cuts.engaged(CUT)
-    else:
-        launch_cuts.declined(CUT, why)
-    return served
-
-
-def recurrence(q, k, v, g, beta, state, mask=None, *, policy=None):
+def recurrence(q, k, v, g, beta, state, mask=None):
     """``(y, state)`` of the gated delta recurrence, or ``None`` when the stock
     kernel must run (switch off, another phase, shape or device, a mask, a
     failed first-use check, or an unchecked call inside a compiled step).
@@ -384,7 +337,7 @@ def recurrence(q, k, v, g, beta, state, mask=None, *, policy=None):
     ``[B, Hv, Dv, Dk]`` in float32.
     """
 
-    if not _prefill_forward() or not enabled(priced=policy is not None):
+    if not enabled() or not _prefill_forward():
         return None
     if not _applies(q, k, v, g, beta, state, mask):
         return None
@@ -397,15 +350,14 @@ def recurrence(q, k, v, g, beta, state, mask=None, *, policy=None):
         int(v.shape[2]),
         int(v.shape[3]),
     )
-    operands = (q, k, v, g, beta, state)
-    passed = _priced(policy, key, operands) if policy is not None else _CHECKED.get(key)
+    passed = _CHECKED.get(key)
     if passed is None:
         from mtplx.compile_state import in_compiled_step_body
 
         if in_compiled_step_body():
             _STATS["unchecked_calls"] += 1
             return None
-        passed = _check(key, *operands)
+        passed = _check(key, q, k, v, g, beta, state)
     if not passed:
         _STATS["fallbacks"] += 1
         return None
@@ -414,7 +366,7 @@ def recurrence(q, k, v, g, beta, state, mask=None, *, policy=None):
     return y, new_state
 
 
-def serve_stock_hybrid_experts(model, *, proofs=None) -> dict:
+def serve_stock_hybrid_experts(model) -> dict:
     """Serve the prefill recurrence of mlx-lm's Qwen 3.5 and 3.6 hybrid layers
     here, for a trunk that routes every MLP through experts (the 35B-A3B).
 
@@ -444,20 +396,14 @@ def serve_stock_hybrid_experts(model, *, proofs=None) -> dict:
     if not all(isinstance(getattr(layer, "linear_attn", None), layers_module.GatedDeltaNet) for layer in recurrent):
         return {"served": False, "reason": "recurrent_layers_not_stock"}
     bound = getattr(layers_module, "gated_delta_update", None)
-    if bound not in (gated_delta_update, stock.gated_delta_update):
+    if bound is gated_delta_update:
+        return {"served": True, "already": True, "layers": len(recurrent)}
+    if bound is not stock.gated_delta_update:
         # Someone else serves this name (an operator's switch, a test double):
         # theirs stands, and the report says so.
         return {"served": False, "reason": "name_bound_elsewhere"}
-    current = getattr(recurrent[0].linear_attn, "_mtplx_gdn_prefill_policy", None)
-    if proofs is not None and (current is None or current[0] is not proofs):
-        policy = (proofs, {})
-        for layer in recurrent:
-            owner = layer.linear_attn
-            object.__setattr__(owner, "_mtplx_gdn_prefill_policy", policy)
-            _OWNERS[id(owner.A_log)] = owner
     layers_module.gated_delta_update = gated_delta_update
-    return {"served": True, "already": bound is gated_delta_update, "layers": len(recurrent),
-            "enabled": enabled(priced=proofs is not None), "per_gpu_price": proofs is not None}
+    return {"served": True, "already": False, "layers": len(recurrent), "enabled": enabled()}
 
 
 def gated_delta_update(q, k, v, a, b, A_log, dt_bias, state=None, mask=None, use_kernel=True):
@@ -467,16 +413,12 @@ def gated_delta_update(q, k, v, a, b, A_log, dt_bias, state=None, mask=None, use
 
     from mlx_lm.models import gated_delta as stock
 
-    if use_kernel and mask is None and int(q.shape[1]) >= MIN_ROWS and _prefill_forward():
-        owner = _OWNERS.get(id(A_log))
-        policy = owner._mtplx_gdn_prefill_policy if owner is not None and owner.A_log is A_log else None
-        if not enabled(priced=policy is not None):
-            return stock.gated_delta_update(q, k, v, a, b, A_log, dt_bias, state, mask, use_kernel=use_kernel)
+    if use_kernel and mask is None and enabled() and _prefill_forward():
         if state is None:
             batch, _, _, key_dim = (int(x) for x in q.shape)
             value_heads, value_dim = (int(x) for x in v.shape[-2:])
             state = mx.zeros((batch, value_heads, value_dim, key_dim), dtype=mx.float32)
-        served = recurrence(q, k, v, stock.compute_g(A_log, a, dt_bias), mx.sigmoid(b), state, None, policy=policy)
+        served = recurrence(q, k, v, stock.compute_g(A_log, a, dt_bias), mx.sigmoid(b), state, None)
         if served is not None:
             return served
     return stock.gated_delta_update(
