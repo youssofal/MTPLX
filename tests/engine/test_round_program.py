@@ -62,6 +62,9 @@ def runtime(tmp_path_factory):
                             mx.arange(0, 256, 2, dtype=mx.uint32), 256)
     text._mtplx_draft_lm_head = head
     text._mtplx_frspec_draft_head = head
+    # The configured compact head drafts directly: the sampled draft chain
+    # claims it, as on the 35B's packs.
+    text._mtplx_uses_configured_draft_head = True
     head.arm_prescatter_capture(False)
     return MTPLXRuntime(model=model, tokenizer=_Tokenizer(), model_path=Path("models/tiny-a3b-round"),
                         mtp_enabled=True, contract=MTPContract())
@@ -134,12 +137,46 @@ def test_an_undone_round_leaves_nothing_behind(runtime, monkeypatch):
     assert report["undone"] > 0 and report["rounds"] > 0, report
 
 
-def test_a_sampled_request_stays_on_the_stock_round(runtime, monkeypatch):
+def _sampled_reads(monkeypatch):
+    """The 35B lane's server defaults: the sampled draft chain, and the
+    verify step reading its own rows."""
+
+    monkeypatch.setenv("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", "1")
+    monkeypatch.setenv("MTPLX_BATCH_TARGET_ARRAYS", "1")
+    monkeypatch.setenv("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0")
+
+
+@pytest.mark.parametrize("seed", [3, 13])
+def test_sampled_rounds_as_one_program_give_the_stock_answer_for_each_seed(runtime, monkeypatch, seed):
+    _sampled_reads(monkeypatch)
+    off = _answer(runtime, sampler=FAMILY, max_tokens=96, seed=seed)
+    assert not _lane_report(off)
     monkeypatch.setenv(round_program.SWITCH, "1")
-    result = _answer(runtime, sampler=FAMILY, max_tokens=24)
-    report = _lane_report(result)
-    assert report.get("round_program", "").startswith("declined:"), report
-    assert "sampled_or_policy" in report["round_program"]
+    on = _answer(runtime, sampler=FAMILY, max_tokens=96, seed=seed)
+    report = _lane_report(on)
+    print("[round-program sampled]", seed, {k: report.get(k) for k in
+                                            ("rounds", "native", "mlx", "undone", "unconfirmed", "declined", "round_program")})
+    assert on.tokens == off.tokens and len(on.tokens) == 96
+    assert report.get("sampled") and report["rounds"] > 0 and report["native"] > 0, report
+
+
+def test_a_sampled_round_the_host_draws_otherwise_is_served_by_the_stock_round(runtime, monkeypatch):
+    _sampled_reads(monkeypatch)
+    off = _answer(runtime, sampler=FAMILY, max_tokens=64, seed=21)
+    monkeypatch.setenv(round_program.SWITCH, "1")
+    real = round_program.confirm
+    calls = {"n": 0}
+
+    def every_third_disagrees(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs) and calls["n"] % 3 != 0
+
+    monkeypatch.setattr(round_program, "confirm", every_third_disagrees)
+    on = _answer(runtime, sampler=FAMILY, max_tokens=64, seed=21)
+    report = _lane_report(on)
+    print("[round-program sampled unconfirmed]", {k: report.get(k) for k in ("rounds", "native", "unconfirmed", "declined")})
+    assert on.tokens == off.tokens
+    assert report["unconfirmed"] > 0 and report["rounds"] > 0, report
 
 
 def test_the_site_is_one_per_model(runtime):

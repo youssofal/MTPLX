@@ -5690,7 +5690,7 @@ class CompiledVerifyBank:
         )
         return logits, hidden, captures
 
-    def round_verify(self, cache: Any, length: int, hidden_variant: str | None):
+    def round_verify(self, cache: Any, length: int, hidden_variant: str | None, *, read_plan: tuple | None = None):
         """The verify step a whole-round program calls (``mtplx/round_program.py``).
 
         The same routing, promotion, bucket and traced step this bank's
@@ -5703,7 +5703,8 @@ class CompiledVerifyBank:
 
         if self._fixed_m4_dispatch is not None or self.parity or self.parity2:
             return "bank_mode"
-        if self._generic_read_plan is not None:
+        if self._generic_read_plan != read_plan:
+            # The round makes the read the bank's steps make, or none when they make none.
             return "step_read"
         if self._prepare_compiled_aux is not None or self._rope_delta is not None:
             return "auxiliary_inputs"
@@ -5726,7 +5727,7 @@ class CompiledVerifyBank:
         # twins' leaf references would only stop the banks being written in place.
         self._clear_shadow_leaf_refs()
         self._held_state_refs.clear()
-        key = self._verify_key(int(length), hidden_variant, bucket, None)
+        key = self._verify_key(int(length), hidden_variant, bucket, read_plan)
         fn = self._verify_program(key, int(length), hidden_variant)
         leaves = self._read_state_leaves(cache)
         if leaves is None:

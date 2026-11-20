@@ -131,6 +131,10 @@ def commit_recurrent(capture: dict, last_state: mx.array, keep: mx.array) -> tup
 # ---- the draft history the projections write into ---------------------------
 
 
+class _NoRead(Exception):
+    """The bank's step returned no read of its logits for this sampled round."""
+
+
 class _Projected:
     """A draft-history view for ``mtp_update_cache``: it keeps the projected
     key and value rows of the kept prefix (the authoritative rows) and hands
@@ -176,6 +180,161 @@ def _put_rows(leaf: mx.array, rows: mx.array, start: mx.array, *, paged: bool) -
     return mx.slice_update(leaf, rows, start.reshape(1), axes=(2,))
 
 
+# ---- a sampled round's verdict on the device, confirmed on the host ------------
+
+
+@lru_cache(maxsize=None)
+def _verdict_kernel(k: int, depth: int):
+    """The sampled round's law in one lane: keep each draft with probability
+    min(1, p/q), else draw the normalised residual; after all ``depth`` kept,
+    draw the bonus row. Rows are nucleus-filtered in value-descending,
+    id-ascending order and drawn in ascending token-id order, as the host's
+    serial reader and its batch are. A prediction in float32: the host
+    confirms every draw with its own float64 arithmetic (``confirm``)."""
+
+    helpers = """
+    struct Candidate { uint id; float value, mass; };
+    inline void normalize(thread Candidate *row, float top_p) {
+        for (uint i = 1; i < K; ++i) {
+            Candidate c = row[i];
+            uint j = i;
+            while (j && (row[j-1].value < c.value ||
+                   (row[j-1].value == c.value && row[j-1].id > c.id))) {
+                row[j] = row[j-1];
+                --j;
+            }
+            row[j] = c;
+        }
+        float prefix = 0, total = 0;
+        for (uint j = 0; j < K; ++j) {
+            const float mass = row[j].mass;
+            if (prefix >= top_p) row[j].mass = 0;
+            prefix += mass;
+            total += row[j].mass;
+        }
+        for (uint j = 0; j < K; ++j) row[j].mass /= total;
+    }
+    inline void by_id(thread Candidate *row) {
+        for (uint i = 1; i < K; ++i) {
+            Candidate c = row[i];
+            uint j = i;
+            while (j && row[j-1].id > c.id) { row[j] = row[j-1]; --j; }
+            row[j] = c;
+        }
+    }
+    inline float probability(thread Candidate *row, uint id) {
+        for (uint j = 0; j < K; ++j) if (row[j].id == id) return row[j].mass;
+        return 0;
+    }
+    inline uint pick(thread Candidate *row, float u) {
+        float total = 0;
+        uint last = row[0].id;
+        for (uint j = 0; j < K; ++j) total += row[j].mass;
+        float prefix = 0;
+        for (uint j = 0; j < K; ++j) {
+            if (row[j].mass > 0) last = row[j].id;
+            prefix += row[j].mass;
+            if (u < prefix / total) return row[j].id;
+        }
+        return last;
+    }
+    """
+    source = """
+        Candidate p[K], q[K];
+        for (uint i = 0; i <= D; ++i) {
+            for (uint j = 0; j < K; ++j) {
+                const uint at = i*K+j;
+                p[j] = {uint(target_ids[at]), target_vals[at], target_probs[at]};
+                if (i < D) q[j] = {uint(vocab[draft_local[at]]), draft_vals[at], draft_probs[at]};
+            }
+            normalize(p, nucleus[0]);
+            by_id(p);
+            if (i == D) {
+                accepted[0] = D;
+                next_id[0] = pick(p, uniforms[D]);
+                break;
+            }
+            normalize(q, nucleus[0]);
+            const uint token = proposals[i];
+            const float qp = probability(q, token), pp = probability(p, token);
+            const float alpha = qp > 0 ? min(1.0f, pp / qp) : float(pp > 0);
+            if (uniforms[i] <= alpha) continue;
+            float sum = 0;
+            Candidate residual[K];
+            for (uint j = 0; j < K; ++j) {
+                residual[j] = p[j];
+                residual[j].mass = max(0.0f, p[j].mass - probability(q, p[j].id));
+                sum += residual[j].mass;
+            }
+            accepted[0] = i;
+            next_id[0] = pick(sum > 0 ? residual : p, uniforms[i+1]);
+            break;
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="mtplx_round_sampled_verdict",
+        header=f"constant uint K = {k}, D = {depth};\n" + helpers, source=source,
+        input_names=["target_ids", "target_vals", "target_probs", "draft_local", "draft_vals", "draft_probs",
+                     "vocab", "proposals", "uniforms", "nucleus"],
+        output_names=["accepted", "next_id"])
+
+
+def device_verdict(target: tuple, supports: list, plan: Any, proposals: mx.array, uniforms: mx.array):
+    """(accepted, next token) of a sampled round, predicted on the device."""
+
+    rows = [mx.stack([support[i] for support in supports]) for i in range(3)]
+    outputs = _verdict_kernel(int(plan.top_k), len(supports))(
+        inputs=[*target[:3], *rows, plan.ids_mx, proposals, uniforms, mx.array([float(plan.top_p)], mx.float32)],
+        grid=(1, 1, 1), threadgroup=(1, 1, 1), output_shapes=[(1,), (1,)], output_dtypes=[mx.int32, mx.int32],
+    )
+    return tuple(a.reshape(()) for a in outputs)
+
+
+def confirm(plan: Any, sampler: Any, read_plan: tuple, logits: mx.array, supports: list, target: tuple,
+            drafts: list[int], accepted: int, anchor: int, uniforms) -> bool:
+    """The stock sampled round's own host law on the device's reads and the
+    round's float64 uniforms: True when every draw it makes is the device's.
+
+    The draft picks are the serial reader's (``host_distribution``,
+    ``host_pick``); the target rows are the verify step's own read
+    (``batched_distributions_from_step_read``); each kept draft is a uniform at
+    most ``acceptance_probability``; a rejection draws the residual and a full
+    keep the bonus row, each with the next uniform, as ``Generator.choice``
+    would (``host_pick``).
+    """
+
+    import numpy as np
+
+    from . import qwen4_draft_device_chain as chain
+    from .fast_sampling import batched_distributions_from_step_read
+    from .sampling import acceptance_probability, residual_distribution
+
+    depth = len(drafts)
+    qs = []
+    for j in range(depth):
+        q = chain.host_distribution(plan, *(np.asarray(a) for a in supports[j]))
+        if q is None or chain.host_pick(q, float(uniforms[j])) != drafts[j]:
+            return False
+        qs.append(q)
+    batch = batched_distributions_from_step_read(target, read_plan, logits, sampler, depth + 1)
+    if batch is None:
+        return False
+    for i in range(depth):
+        p = batch.to_distribution(i)
+        if float(uniforms[depth + i]) <= acceptance_probability(p, qs[i], drafts[i]):
+            continue
+        correction = chain.host_pick(residual_distribution(p, qs[i]), float(uniforms[depth + i + 1]))
+        return accepted == i and anchor == int(correction)
+    return accepted == depth and anchor == chain.host_pick(batch.to_distribution(depth), float(uniforms[2 * depth]))
+
+
+def uniforms_used(accepted: int) -> int:
+    """Draws a round takes from the generator: one a draft, one a tested
+    draft, then the residual or the bonus."""
+
+    return DEPTH + accepted + 2 if accepted < DEPTH else 2 * DEPTH + 1
+
+
 # ---- the site ------------------------------------------------------------------
 
 
@@ -205,9 +364,10 @@ def round_site(rt: Any):
 
 
 class RoundLane:
-    """One request's whole-round programs (greedy, depth three)."""
+    """One request's whole-round programs (depth three, greedy or sampled)."""
 
-    def __init__(self, rt: Any, bank: Any, *, hidden_variant: str, draft_variant: str, order: str) -> None:
+    def __init__(self, rt: Any, bank: Any, *, hidden_variant: str, draft_variant: str, order: str,
+                 plan: Any = None, sampler: Any = None, read_plan: tuple | None = None) -> None:
         from .kernels import draft_step
         from .kernels.expert_block import tables
 
@@ -220,6 +380,10 @@ class RoundLane:
         self.geometry = draft_step._geometry(self.text)
         self.table = tables.gate(self.geometry[0], tables.EAGER)
         self.hidden_variant, self.draft_variant, self.order = hidden_variant, draft_variant, order
+        # A sampled request: the claimed draft chain's plan, the target's
+        # sampler and the verify step's own read of its logits.
+        self.plan, self.sampler, self.read_plan = plan, sampler, read_plan
+        self.sampled = plan is not None
         self.site = round_site(rt)
         # This request's share of the site's counters and native timing.
         self._site_base = self.site.snapshot()
@@ -261,6 +425,16 @@ class RoundLane:
         if any(not launch_cuts.requested(name) for name in
                (draft_step.draft_input_norms.CUT, draft_step.attention_verify.CUT, draft_step.residual_norm.CUT, "expert_block")):
             return refuse("a draft component cut is switched off")
+        plan, read_plan = settings.get("plan"), settings.get("read_plan")
+        if plan is not None:
+            if read_plan is None or not read_plan[2]:
+                return refuse("the verify step makes no nucleus read of its own logits")
+            if getattr(plan, "head", None) is None:
+                # The program reads the head's compact row itself; a plan
+                # without one reads the scattered logits.
+                return refuse("the draft chain reads no compact row")
+            if int(read_plan[0]) != int(plan.top_k):
+                return refuse("draft and target candidate counts differ")
         return cls(rt, bank, **settings)
 
     # -- one round -----------------------------------------------------------
@@ -301,6 +475,7 @@ class RoundLane:
 
     def _function(self, key: tuple, spec: list, fn: Any, extent: int, paged: list[bool]):
         from .graphbank import VERIFY_SPEC_KIND_FULL_ATTN, VERIFY_SPEC_KIND_GDN
+        from . import qwen4_draft_device_chain as chain
         from .kernels import draft_step, history_rows
 
         text, head, attention = self.text, self.head, self.attention
@@ -308,23 +483,40 @@ class RoundLane:
         heads, width = self.geometry[2], self.geometry[3]
         variant, order = self.draft_variant, self.order
 
-        def round_fn(h, anchor, k, v, offset, *leaves):
+        sampled, plan, read_plan = self.sampled, self.plan, self.read_plan
+
+        def round_fn(h, anchor, k, v, offset, *rest):
+            uniforms, leaves = (rest[0], rest[1:]) if sampled else (None, rest)
             token = anchor
-            drafts = []
+            drafts, supports = [], []
             for j in range(DEPTH):
                 raw, h, k, v, post = draft_step.program(text, h, token, k, v, offset + j, offset + j, extent=extent,
                                                         order=order, variant=variant, table=self.table,
                                                         project=self.project)
-                logits = head.expand_logits(raw, post, remember=False) if self.compact else raw
-                token = mx.argmax(logits[0, -1, :]).reshape(1, 1).astype(mx.int32)
+                if sampled:
+                    # The chain's reader on the head's compact row, and its
+                    # float32 prediction of the host's pick with this uniform.
+                    support = chain.row_support(plan, raw)
+                    supports.append(support)
+                    token = chain.device_predict(plan, *support, uniforms[j]).reshape(1, 1).astype(mx.int32)
+                else:
+                    logits = head.expand_logits(raw, post, remember=False) if self.compact else raw
+                    token = mx.argmax(logits[0, -1, :]).reshape(1, 1).astype(mx.int32)
                 drafts.append(token)
             tentative = mx.concatenate(drafts, axis=1)
             verify = fn(mx.concatenate([anchor, tentative], axis=1), *leaves)
-            logits, hidden, captured, final = bank._unpack_outputs(verify)
+            logits, hidden, captured, final = bank._unpack_outputs(verify, read_plan)
             captures = bank._rebuild_captures(captured)
-            read = mx.argmax(logits, axis=-1).astype(mx.int32)
-            missed = mx.where(read[0, :DEPTH] != tentative[0], mx.arange(DEPTH, dtype=mx.int32), DEPTH)
-            accepted = mx.min(missed)
+            if sampled:
+                target = tuple(verify[2 + len(captured) + len(final):])
+                if len(target) != 4:
+                    raise _NoRead(f"{len(target)} read arrays")
+                accepted, next_token = device_verdict(target, supports, plan, tentative[0], uniforms[DEPTH:])
+            else:
+                read = mx.argmax(logits, axis=-1).astype(mx.int32)
+                missed = mx.where(read[0, :DEPTH] != tentative[0], mx.arange(DEPTH, dtype=mx.int32), DEPTH)
+                accepted = mx.min(missed)
+                next_token = mx.take(read[0], accepted)
             keep = accepted + 1
             committed = []
             position = 0
@@ -359,13 +551,17 @@ class RoundLane:
             else:
                 next_k, next_v = write(k, k_patch, begin), write(v, v_patch, begin)
             at = accepted.reshape(1)
-            return [tentative, accepted, mx.take(read[0], accepted), mx.take(hidden, at, axis=1),
-                    mx.take(logits, at, axis=1), next_k, next_v, *committed]
+            # A sampled round hands the host the verify's logits (the step
+            # read's geometry), the draft reads and the target read to confirm.
+            row = logits if sampled else mx.take(logits, at, axis=1)
+            extra = [*(a for support in supports for a in support), *target] if sampled else []
+            return [tentative, accepted, next_token, mx.take(hidden, at, axis=1), row, next_k, next_v,
+                    *committed, *extra]
 
         return round_fn
 
     def round(self, cache: Any, mtp_cache: Any, hidden: mx.array, primary: int, *,
-              committed_count: int, stop: Any, exact: bool) -> dict | None:
+              committed_count: int, stop: Any, exact: bool, rng: Any = None) -> dict | None:
         """Serve this round, or return None with nothing changed (the stock round serves it)."""
 
         from mlx_lm.models.cache import KVCache
@@ -391,7 +587,7 @@ class RoundLane:
         offset = int(entry.offset)
         live = offset + WIDTH
         with exact_verify(exact):
-            routed = self.bank.round_verify(cache, WIDTH, self.hidden_variant)
+            routed = self.bank.round_verify(cache, WIDTH, self.hidden_variant, read_plan=self.read_plan)
             if isinstance(routed, str):
                 return decline(f"bank:{routed}")
             key, fn, leaves, bucket = routed
@@ -421,8 +617,9 @@ class RoundLane:
             why = self._class_proved([hidden, anchor, entry.keys, entry.values, offset_array, offset_array], extent, 256)
             if why is not None:
                 return decline(f"draft attention class: {why}")
-            identity = (self.bank._traced_graph_identity(key), cap, extent, tuple(paged))
-            family = ("round", self.hidden_variant, self.draft_variant, self.order)
+            identity = (self.bank._traced_graph_identity(key), cap, extent, tuple(paged), self.sampled,
+                        (int(self.plan.top_k), float(self.plan.temperature), float(self.plan.top_p)) if self.sampled else None)
+            family = ("round", self.hidden_variant, self.draft_variant, self.order, self.sampled)
             site = self.site
             quiet = site.quiet_start(int(committed_count), family)
             if not site.plan(identity, quiet=quiet, family=family):
@@ -436,16 +633,31 @@ class RoundLane:
             # does not write in place (recurrent state, convolution tails and
             # offsets), held so none of them is written in place either.
             originals = {i: leaf for i, leaf in enumerate(leaves) if i not in banks}
-            inputs = [hidden, anchor, entry.keys, entry.values, offset_array, *leaves]
+            if self.sampled:
+                # The stock round's draws, taken now from the request's own
+                # generator; it is set back to exactly the draws the round used.
+                state = rng.bit_generator.state
+                drawn = rng.random(2 * DEPTH + 1)
+                uniform_inputs = [mx.array(drawn, dtype=mx.float32)]
+            else:
+                state, drawn, uniform_inputs = None, None, []
+            inputs = [hidden, anchor, entry.keys, entry.values, offset_array, *uniform_inputs, *leaves]
             del leaves
             ticket = site.begin(identity, inputs, planned=True, extra_refs=1, quiet=quiet)
             try:
                 outputs = ticket.outputs if ticket.native else program(*inputs)
+            except _NoRead as exc:
+                # Only a graph was built: nothing ran and nothing was rebound.
+                ticket.abandon("no_step_read", str(exc))
+                if state is not None:
+                    rng.bit_generator.state = state
+                return decline("the verify step made no read")
             except Exception as exc:
                 if not ticket.native:
                     ticket.abandon(f"exception:{type(exc).__name__}", repr(exc)[:200])
                 raise
-            committed = outputs[7:]
+            n_leaves = sum(n for _i, _k, n in spec)
+            committed = outputs[7:7 + n_leaves]
             # Commit first: every container holds the round's outputs before
             # anything is evaluated, so the inputs' last holder is the graph
             # and MLX writes the banks in place.
@@ -458,6 +670,20 @@ class RoundLane:
         drafts = [int(t) for t in outputs[0].reshape(-1).tolist()]
         accepted = int(outputs[1].item())
         anchor_next = int(outputs[2].item())
+        if self.sampled:
+            rest = outputs[7 + n_leaves:]
+            supports = [tuple(rest[3 * j:3 * j + 3]) for j in range(DEPTH)]
+            target = tuple(rest[3 * DEPTH:])
+            agreed = confirm(self.plan, self.sampler, self.read_plan, outputs[4], supports, target,
+                             drafts, accepted, anchor_next, drawn)
+            rng.bit_generator.state = state
+            if not agreed:
+                # A draw the host's float64 arithmetic makes otherwise: the
+                # stock round serves it from the same uniforms.
+                self._undo(cache, committed, originals)
+                self.stats["unconfirmed"] += 1
+                self.seconds += time.perf_counter() - started
+                return decline("host draw differs")
         if self._must_undo(drafts, accepted, stop):
             # The stock round ends the answer at that token with its own
             # bookkeeping: put back what this round wrote and let it serve.
@@ -465,6 +691,8 @@ class RoundLane:
             self.stats["undone"] += 1
             self.seconds += time.perf_counter() - started
             return decline("accepted stop token")
+        if self.sampled:
+            rng.random(uniforms_used(accepted))
         entry.offset = offset + 1 + accepted
         self.stats["rounds"] += 1
         self.stats["native" if native else "mlx"] += 1
@@ -472,8 +700,9 @@ class RoundLane:
             self.reasons[f"mlx:{ticket.reason or ticket.kind}"] += 1
         elapsed = time.perf_counter() - started
         self.seconds += elapsed
+        row = outputs[4][:, accepted, :] if self.sampled else outputs[4].reshape(1, -1)
         return dict(drafts=drafts, accepted=accepted, anchor=anchor_next, hidden=outputs[3],
-                    logits=outputs[4].reshape(1, -1), native=native, seconds=elapsed)
+                    logits=row, native=native, seconds=elapsed)
 
     @staticmethod
     def _must_undo(drafts: list[int], accepted: int, stop: Any) -> bool:
@@ -503,7 +732,8 @@ class RoundLane:
             native = {"error": f"{type(exc).__name__}: {exc}"}
         rounds = int(self.stats["rounds"])
         return dict(rounds=rounds, native=int(self.stats["native"]), mlx=int(self.stats["mlx"]),
-                    undone=int(self.stats["undone"]), seconds=round(self.seconds, 4),
+                    undone=int(self.stats["undone"]), unconfirmed=int(self.stats["unconfirmed"]),
+                    sampled=self.sampled, seconds=round(self.seconds, 4),
                     ms_per_round=round(1000.0 * self.seconds / rounds, 3) if rounds else None,
                     declined=dict(self.reasons), programs=len(self.programs),
                     classes={str(k): v for k, v in self.classes.items()}, native_engine=native)

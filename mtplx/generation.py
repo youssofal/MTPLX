@@ -13794,10 +13794,21 @@ def generate_mtpk(
     _round_lane = None
     _round_lane_admission: dict[str, Any] = {}
     if _round_program.enabled():
+        _round_lane_sampled = sampler.temperature > 0
         _round_lane_blockers = [
             name
             for name, blocked in (
-                ("sampled_or_policy", not _greedy_chain_eligible),
+                # Greedy: every term of the greedy chain. Sampled: the claimed
+                # sampled draft chain (its own request-wide terms), read by the
+                # verify step itself, with nothing else reading or gating it.
+                ("greedy_policy", not _round_lane_sampled and not _greedy_chain_eligible),
+                ("sampled_chain", _round_lane_sampled and _sampled_chain_plan is None),
+                ("draft_shortlist", _round_lane_sampled and _draft_shortlist_state is not None),
+                ("depth_gate", _round_lane_sampled and _sampled_chain_gate is not None),
+                ("block_verify", _round_lane_sampled and _qwen4_block_verify_enabled()),
+                ("draft_program", _round_lane_sampled and draft_program is not None),
+                ("target_reads", _round_lane_sampled and (lazy_target_distributions
+                                                         or not _batch_target_arrays_enabled())),
                 ("verify_strategy", verify_strategy != "capture_commit"),
                 ("bank", compiled_verify_bank is None or qwen4_fixed_m4_compiled_verify),
                 ("image", vision_splice is not None or _dense_rope_delta is not None),
@@ -13822,6 +13833,13 @@ def generate_mtpk(
                 hidden_variant=base_hidden_variant,
                 draft_variant=mtp_hidden_variant,
                 order=rt.contract.concat_order,
+                plan=_sampled_chain_plan if _round_lane_sampled else None,
+                sampler=sampler if _round_lane_sampled else None,
+                read_plan=(
+                    getattr(compiled_verify_bank, "_generic_read_plan", None)
+                    if _round_lane_sampled
+                    else None
+                ),
             )
     while len(tokens) < max_tokens:
         if first_round_snapshot is None and step >= 1:
@@ -14824,6 +14842,7 @@ def generate_mtpk(
                 committed_count=len(tokens) - 1,
                 stop=lambda token: _is_stop(token, stop_token_ids),
                 exact=sampler.temperature <= 0,
+                rng=rng,
             )
             if _rl is not None:
                 # The round is committed (target, draft history): the stock
