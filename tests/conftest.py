@@ -41,7 +41,14 @@ _SUITE_VARIABLES = frozenset(
         "MTPLX_UPDATE_GOLDENS_ACK",
         "MTPLX_TEST_BASELINE",
         "MTPLX_TEST_TOKENIZER_DIR",
+        # These select the executable under test and the directory that owns
+        # its proof artifacts. Neither asks a kernel to serve.
+        "MTPLX_NATIVE_ENGINE_MODULE",
+        "MTPLX_KERNEL_PROOF_DIR",
         "MTPLX_RUN_LONG_CONTEXT_QA",
+        "MTPLX_RUN_COMPACT_LAW",
+        "MTPLX_NORMSCAN_MODEL_DIR",
+        "MTPLX_NORMSCAN_EXTRA",
         "MTPLX_LONG_CONTEXT_QA_ARTIFACT",
         "MTPLX_QA_BURST_BASELINE",
         "MTPLX_RUN_32K_MEMORY_QA",
@@ -142,6 +149,7 @@ def _hermetic_mtplx_state(monkeypatch, tmp_path_factory):
         "MTPLX_APP_SETTINGS_PATH", str(isolated / "app-settings.json")
     )
     monkeypatch.setenv("MTPLX_MODEL_DIR", str(isolated / "models"))
+    monkeypatch.setenv("MTPLX_KERNEL_PROOF_DIR", str(isolated / "kernel-proofs"))
     # `mtplx start` saves its setup to ~/.mtplx/quickstart.json and offers it
     # again on the next start; a test that reaches save_state without its own
     # path must not rewrite the developer's.

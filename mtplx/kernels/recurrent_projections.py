@@ -16,6 +16,7 @@ from .expert_block.geometry import Product, Unfit, dense_product
 
 
 NAMES = ("qkv", "z", "b", "a")
+WIDTHS = launch_cuts.DECODE_WIDTHS
 CUT = "recurrent_projections"
 
 
@@ -85,7 +86,7 @@ def install(model, geometry, proofs):
         groups[shapes, dtype].append((gdn, matrices))
     for (shapes, dtype), group in groups.items():
         plans = {}
-        for rows in launch_cuts.DECODE_WIDTHS:
+        for rows in WIDTHS:
             for context in (tables.EAGER, tables.COMPILED):
                 forms, reason = _select(group, shapes, rows, context, proofs)
                 label = f"{rows} rows, {context}"
@@ -113,7 +114,7 @@ def project(binding, x, *, layer=None):
     if not launch_cuts.requested(CUT):
         return None
     if layer is not None and any(getattr(layer, "in_proj_" + n, None) is not m for n, m in zip(NAMES, binding.matrices)):
-        launch_cuts.declined(CUT, "recurrent projection replaced after its first-use check")
+        launch_cuts.declined(CUT, "a recurrent projection changed after its bit check")
         return None
     if len(x.shape) != 3 or x.shape[0] != 1 or x.shape[-1] != binding.shapes[0].inputs or x.dtype != binding.dtype:
         if binding.counts:
@@ -121,6 +122,9 @@ def project(binding, x, *, layer=None):
         return None
     context = launch_cuts.call_context()
     if context is None:
+        from mtplx.attention_context import current_attention_phase
+        if binding.counts and current_attention_phase() != "prefill":
+            launch_cuts.declined(CUT, "outside decode phases")
         return None
     forms = binding.plans.get((int(x.shape[1]), tables.COMPILED if context == launch_cuts.COMPILED else tables.EAGER))
     if forms is None:

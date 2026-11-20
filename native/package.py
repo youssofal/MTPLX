@@ -2,9 +2,8 @@
 """Put the native executor (mtplx._engine) into an MTPLX wheel.
 
 The compiled module is built once per Python version, against the exact MLX
-the package pins, and travels inside a platform wheel next to the pure one:
-pip takes the platform wheel where its tags match and the pure wheel
-everywhere else, where the product stays on the MLX path.
+the package pins, and travels inside a platform wheel. An Apple Silicon source install builds
+the matching module through setuptools. The pure wheel is a release assembly input.
 
     native/package.py pins
         The build requirements, for pip:  mlx==<pin> nanobind==<version>

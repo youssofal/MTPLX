@@ -2725,6 +2725,11 @@ def _prism_ternary_fp16_loaded(runtime: Any) -> bool:
 def _compiled_verify_bits_gate_ok(runtime: Any) -> bool:
     if _env_enabled("MTPLX_COMPILED_VERIFY_FORCE"):
         return True
+    from .engine import sites_qwen35
+    if sites_qwen35.serves(runtime):
+        # The routed site's program records the actual projections, including
+        # differently packed layers. Its first-use check compares their outputs.
+        return True
     bits = _runtime_trunk_quant_bits(runtime)
     # Measured-win allowlist: 4-bit and 8-bit affine trunks engage;
     # unquantized (None) passes for test rigs and bf16 research models.
@@ -2733,16 +2738,6 @@ def _compiled_verify_bits_gate_ok(runtime: Any) -> bool:
     # float16 checks: parity2 and speed receipts in the Bonsai night report.
     if bits == 2 and _prism_ternary_fp16_loaded(runtime):
         return True
-    if bits == 6:
-        # The Qwen 3.6 35B-A3B's 6-bit body (its Optimized Balance pack), the
-        # trunk the native verify site serves. The site replays the library's
-        # own quantized kernels, which take 6 bits as they take 4 and 8; the
-        # bank's eager-authoritative parity gate and the site's first-use
-        # check held bit for bit on it (V3 night 2, window packw1). The 6-bit
-        # 9B and every other 6-bit trunk stay eager until measured.
-        from .engine import sites_qwen35
-
-        return sites_qwen35.serves(runtime)
     return bits is None or bits in (4, 8)
 
 
@@ -3157,6 +3152,7 @@ class CompiledVerifyBank:
             "calls": 0,
             "compiled_calls": 0,
             "extended_calls": 0,
+            "compiled_copy_calls": 0,
             "fallback_calls": 0,
             "fallback_reasons": {},
             # Calls on an installed fixed-M4 bank that ran the eager forward,
@@ -5614,6 +5610,13 @@ class CompiledVerifyBank:
         self._exception_failures = 0
         t_unpack = time.perf_counter()
         self.stats["compiled_calls"] += 1
+        if getattr(self.runtime, "routed_moe_lane", False):
+            layouts = (self._program_hosts.get(key) or {}).get("cut_routes", {})
+            routes = layouts.get(self._cut_layout(cache))
+            if routes is not None:
+                routes.publish()
+        if extended_window:
+            self.stats["compiled_copy_calls"] = self.stats.get("compiled_copy_calls", 0) + 1
         if extended_window and length > self.max_verify_len:
             self.stats["extended_calls"] += 1
         bucket_key = str(int(bucket))
@@ -6463,6 +6466,12 @@ class CompiledVerifyBank:
 
     # -- compiled function ------------------------------------------------------
 
+    def _cut_layout(self, cache):
+        # Width, masks, exactness and read plan are in the program key. Dense
+        # KV capacities can change beneath the same shared MLX callable.
+        return tuple(getattr(getattr(cache[i], "keys", None), "shape", ())[2:3]
+                     for i, kind, _ in self._spec or () if kind == VERIFY_SPEC_KIND_FULL_ATTN)
+
     def _verify_program(self, key, length: int, hidden_variant: str | None):
         """This bank's compiled verify step for ``key``, bound to this bank.
 
@@ -6521,14 +6530,11 @@ class CompiledVerifyBank:
         rope_delta_input = bool(key[3])
         read_plan = key[4] if len(key) > 4 else None
         if not _env_enabled("MTPLX_COMPILED_VERIFY_SHARED_TRACES", default=True):
-            return mx.compile(
-                self._make_verify_step(
-                    length,
-                    hidden_variant,
-                    rope_delta_input=rope_delta_input,
-                    read_plan=read_plan,
-                )
-            )
+            host = {"bank_ref": weakref.ref(self), "traces": 0}
+            self._program_hosts[key] = host
+            return mx.compile(self._make_verify_step(
+                length, hidden_variant, trace_host=host, rope_delta_input=rope_delta_input, read_plan=read_plan,
+            ))
         global_key = (id(self.runtime), *self._traced_graph_identity(key))
         entry = _SHARED_VERIFY_STEPS.get(global_key)
         if entry is not None:
@@ -6655,7 +6661,10 @@ class CompiledVerifyBank:
                         entry.cache[slot] = state_in[pos + slot]
                 pos += n_leaves
             # (2) The existing runtime forward, on shadow containers only.
-            with attention_phase("decode_verify"), compiled_step_body():
+            from mtplx.kernels import launch_cuts
+            capture_routes = (launch_cuts.capture_forward() if getattr(live.runtime, "routed_moe_lane", False)
+                              else contextlib.nullcontext())
+            with attention_phase("decode_verify"), compiled_step_body(), capture_routes as routes:
                 result = live._runtime_forward(
                     input_ids,
                     cache=shadow,
@@ -6663,6 +6672,8 @@ class CompiledVerifyBank:
                     hidden_variant=hidden_variant,
                     compiled_aux=compiled_aux,
                 )
+            if routes is not None:
+                host.setdefault("cut_routes", {})[live._cut_layout(shadow)] = routes
             logits, hidden, captures = result
             # (3) Read every leaf back out and return it explicitly.
             captures_flat: list[Any] = []

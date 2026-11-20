@@ -320,6 +320,12 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
     error: this lane removes syncs, it does not own correctness.
     """
 
+    routed = getattr(rt, "routed_moe_lane", False)
+    if routed:
+        from .kernels import launch_cuts
+        if not launch_cuts.requested("sampled_draft_chain"):
+            return None, "switch off"
+
     text = getattr(getattr(rt, "model", None), "language_model", None)
     if text is None:
         text = getattr(rt, "model", None)
@@ -340,12 +346,17 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
         ids = getattr(head, "_ids", None)
         if ids is None:
             return None, "no_ranked_table"
-        ids_np = np.asarray(ids, dtype=np.int64).reshape(-1)
+        ids_np = getattr(head, "_host_ids", None)
+        if ids_np is None:
+            ids_np = np.asarray(ids, dtype=np.int64).reshape(-1)
+            ascending = bool(np.all(ids_np[1:] > ids_np[:-1]))
+        else:
+            ascending = head._ascending_ids
         rows = int(ids_np.shape[0])
-        if rows < 2 or not bool(np.all(ids_np[1:] > ids_np[:-1])):
+        if rows < 2 or not ascending:
             return None, "ranked_table_not_ascending"
         vocab_rows = int(getattr(head, "_vocab_rows", 0))
-        if vocab_rows <= rows or int(ids_np[-1]) >= vocab_rows:
+        if vocab_rows <= rows or int(ids_np[0]) < 0 or int(ids_np[-1]) >= vocab_rows:
             return None, "ranked_table_out_of_bounds"
     top_k = int(draft_sampler.top_k)
     if float(draft_sampler.temperature) <= 0.0 or top_k <= 0 or top_k > rows:
@@ -355,21 +366,43 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
         or float(draft_sampler.frequency_penalty) != 0.0
     ):
         return None, "draft_penalties"
+    plan = SampledChainPlan(
+        head=head, ids_np=ids_np, ids_mx=ids, rows=rows, vocab_rows=vocab_rows, top_k=top_k,
+        temperature=float(draft_sampler.temperature), top_p=float(draft_sampler.top_p),
+    )
+    proofs = getattr(rt, "kernel_proofs", None) if routed else None
+    if proofs is not None:
+        # Compare the queued reader's support and probabilities with the serial reader,
+        # including for the native sampler on an FP16 head. Every real pick is still confirmed.
+        import mlx.core as mx
+        from .kernels.first_use import Mismatch
+        source = configured if head is None else head.head
+        dtype = getattr(getattr(source, "scales", None), "dtype", mx.float32)
+
+        def check_distribution():
+            from .fast_sampling import sparse_distribution_from_mlx_logits_relaxed_ties
+
+            direct_plan = replace(plan, head=None)
+            row = mx.random.normal((rows,), key=mx.random.key(43)).astype(dtype)
+            local, vals, probs = device_support(direct_plan, row)
+            got = host_distribution(plan, np.asarray(local), np.asarray(vals), np.asarray(probs))
+            want = sparse_distribution_from_mlx_logits_relaxed_ties(row, draft_sampler)
+            if (got is None or want is None or not np.array_equal(got.token_ids, ids_np[want.token_ids])
+                    or not np.array_equal(got.probs, want.probs)):
+                return None, Mismatch("queued draft distribution differs from the serial reader")
+            return True, None
+
+        table_identity = getattr(head, "_ranked_digest", None)
+        if head is not None and table_identity is None:
+            from hashlib import sha256
+            table_identity = sha256(memoryview(ids_np)).hexdigest()
+        shape = [rows, vocab_rows, top_k, plan.temperature, plan.top_p, str(dtype), table_identity]
+        _, why = proofs.verdict("sampled_draft_chain", shape, check_distribution)
+        if why is not None:
+            return None, why
     if head is not None:
         head.arm_prescatter_capture(True)
-    return (
-        SampledChainPlan(
-            head=head,
-            ids_np=ids_np,
-            ids_mx=ids,
-            rows=rows,
-            vocab_rows=vocab_rows,
-            top_k=top_k,
-            temperature=float(draft_sampler.temperature),
-            top_p=float(draft_sampler.top_p),
-        ),
-        None,
-    )
+    return plan, None
 
 
 def release(plan: SampledChainPlan | None) -> None:

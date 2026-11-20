@@ -364,6 +364,7 @@ class DraftProgram:
         self.concat_order = concat_order
         self.read_plan = tuple(read_plan)
         self._text = _text_model(rt.model)
+        self._cut_routes = {}
         step = self._step_fn
         image_step = self._step_fn_delta
         draft_layers = getattr(getattr(self._text, "mtp", None), "layers", ())
@@ -397,19 +398,22 @@ class DraftProgram:
         from .graphbank import TensorOffsetKVCache
 
         history = TensorOffsetKVCache(keys, values, offset)
-        logits, hidden_next = self._text._mtp_core(
-            hidden,
-            token,
-            mtp_cache=[history],
-            concat_order=self.concat_order,
-            mtp_hidden_variant=self.hidden_variant,
-            # Text: the history's own offset (the stock layer). An image
-            # request whose draft head is aligned with the prompt: the offset
-            # plus its delta, where the eager step's position adapter shifts
-            # every row past the prompt (``dense_mrope.DenseMRopeAdapter``).
-            position_offset=None if delta is None else offset + delta,
-            emit_logits=True,
-        )
+        from .kernels import launch_cuts
+        with launch_cuts.capture_forward() as routes:
+            logits, hidden_next = self._text._mtp_core(
+                hidden,
+                token,
+                mtp_cache=[history],
+                concat_order=self.concat_order,
+                mtp_hidden_variant=self.hidden_variant,
+                # Text: the history's own offset (the stock layer). An image
+                # request whose draft head is aligned with the prompt: the offset
+                # plus its delta, where the eager step's position adapter shifts
+                # every row past the prompt (``dense_mrope.DenseMRopeAdapter``).
+                position_offset=None if delta is None else offset + delta,
+                emit_logits=True,
+            )
+        self._cut_routes[int(keys.shape[2]), delta is not None] = routes
         row = logits[:, -1, :]
         top = mx.topk(row.reshape(-1).astype(mx.float32), POLICY_TOPK)
         read = step_read(row, self.read_plan)
@@ -460,7 +464,11 @@ class DraftProgram:
         check = (since is None or since >= RECHECK_STEPS) and checks_enabled()
         if since is None and not check:
             since = 0
-        reference = self._eager_reference(hidden, token, entry, depth) if check else None
+        reference = None
+        if check:
+            from .kernels import launch_cuts
+            with launch_cuts.capture_forward() as reference_routes:
+                reference = self._eager_reference(hidden, token, entry, depth)
         token_array = mx.array([[int(token)]], dtype=mx.int32)
         offset = mx.array(length, dtype=mx.int32)
         # The history's buffers go to the program alone, so its row is written
@@ -507,6 +515,7 @@ class DraftProgram:
                 entry.keys, entry.values = ref_keys, ref_values
                 _decline("check_differs")
                 print(f"[mtplx] draft program: capacity {side} differs from the eager step; eager there", flush=True)
+                reference_routes.publish()
                 return DraftStep(ref_logits, ref_hidden, None, None)
             self._proven[side] = 0
         else:
@@ -523,6 +532,9 @@ class DraftProgram:
             # a draft is kept can move by at most the total variation distance
             # between it and the eager step's distribution of the same logits.
             self._record_total_variation(reference[0], distribution)
+        routes = self._cut_routes.get(side)
+        if routes is not None:
+            routes.publish()
         _REPORT["steps"] += 1
         return DraftStep(logits, hidden_next, _confidence_metrics_from_top_values(top), distribution)
 

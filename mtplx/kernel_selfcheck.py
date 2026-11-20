@@ -88,7 +88,7 @@ def _env_on(name: str, *, default: bool = False) -> bool:
     return raw in {"1", "true", "on", "yes"}
 
 
-def selfcheck_enabled(*, prism_ternary: bool = False, flash_next: bool = False) -> bool:
+def selfcheck_enabled(*, prism_ternary: bool = False, flash_next: bool = False, packed_verify: bool | None = None) -> bool:
     """Selfcheck runs by default whenever a turbo kernel lane is active.
 
     ``prism_ternary``: the model is a Prism (Ternary Bonsai) load, whose two
@@ -105,7 +105,7 @@ def selfcheck_enabled(*, prism_ternary: bool = False, flash_next: bool = False) 
         prism_ternary
         or flash_next
         or _env_on("MTPLX_NAX_VERIFY")
-        or _env_on("MTPLX_GQA_PACKED_SDPA")
+        or (_env_on("MTPLX_GQA_PACKED_SDPA") if packed_verify is None else packed_verify)
         or _env_on("MTPLX_QWEN_ROW_OWNED_ROUTER")
         or _env_on("MTPLX_QWEN_COMBINE_TAIL")
         or _env_on("MTPLX_FUSE_GDN_POST_CONV")
@@ -245,16 +245,16 @@ def _check_qwen_combine_tail_m1_m2(mx, dtype) -> float:
     return 0.0
 
 
-def _check_gqa_packed(mx, dtype, kernel=None, *, d=128, q_len=4) -> float:
+def _check_gqa_packed(mx, dtype, kernel=None, *, d=128, q_len=4, heads=None) -> float:
     from .kernels.sdpa_gqa_packed import sdpa_gqa_packed_tail
 
-    hq, hk = (24, 4) if d == 256 else (8, 2)
+    hq, hk = heads or ((24, 4) if d == 256 else (8, 2))
     capacity, offset = 512, 200
     scale = d**-0.5
-    mx.random.seed(11)
-    queries = (mx.random.normal((1, hq, q_len, d), dtype=mx.float32) * 0.5).astype(dtype)
-    keys = (mx.random.normal((1, hk, capacity, d), dtype=mx.float32) * 0.5).astype(dtype)
-    values = (mx.random.normal((1, hk, capacity, d), dtype=mx.float32) * 0.5).astype(dtype)
+    seeds = mx.random.split(mx.random.key(11), 3)
+    queries = (mx.random.normal((1, hq, q_len, d), key=seeds[0]) * 0.5).astype(dtype)
+    keys = (mx.random.normal((1, hk, capacity, d), key=seeds[1]) * 0.5).astype(dtype)
+    values = (mx.random.normal((1, hk, capacity, d), key=seeds[2]) * 0.5).astype(dtype)
     out = (kernel or sdpa_gqa_packed_tail)(
         queries=queries,
         keys=keys,
@@ -673,7 +673,7 @@ def _check_qwen4_gdn_prefill_prework(mx) -> float:
     return max(_bitwise_worst(mx, g, w) for g, w in zip(got, want))
 
 
-def _check_qwen4_moe_prefill_combine(mx) -> float:
+def _check_qwen4_moe_prefill_combine(mx, dtype=None) -> float:
     """Bitwise: the MoE combine against the stock unsort, weight, sum, + shared tail.
 
     32 rows of Flash-Next's top-10 of 2560 in the kernel's production
@@ -684,13 +684,14 @@ def _check_qwen4_moe_prefill_combine(mx) -> float:
 
     mx.random.seed(41)
     rows, top_k, hidden = _FLASH_NEXT_ROWS, _FLASH_NEXT_TOP_K, _FLASH_NEXT_HIDDEN
-    y_sorted = mx.random.normal((rows * top_k, hidden)).astype(mx.bfloat16)
+    dtype = mx.bfloat16 if dtype is None else dtype
+    y_sorted = mx.random.normal((rows * top_k, hidden)).astype(dtype)
     inv_order = mx.argsort(mx.random.uniform(shape=(rows * top_k,))).astype(mx.uint32)
     gates = mx.softmax(
-        (mx.random.normal((rows, top_k)) * 3.0).astype(mx.bfloat16), axis=-1, precise=True
+        (mx.random.normal((rows, top_k)) * 3.0).astype(dtype), axis=-1, precise=True
     )
     scores = gates / gates.sum(axis=-1, keepdims=True)
-    shared = mx.random.normal((rows, hidden)).astype(mx.bfloat16)
+    shared = mx.random.normal((rows, hidden)).astype(dtype)
     return _bitwise_worst(
         mx,
         mc._launch(y_sorted, inv_order, scores, shared),
@@ -706,6 +707,11 @@ def run_kernel_selfcheck(
     prism_ternary: bool = False,
     flash_next: bool = False,
     matmul_layout: str = "affine",
+    attention_geometry=None,
+    attention_budget=None,
+    attention_dtype=None,
+    packed_verify: bool | None = None,
+    proofs=None,
 ) -> dict[str, Any]:
     """Probe every turbo lane that can engage for this model configuration.
 
@@ -956,8 +962,23 @@ def run_kernel_selfcheck(
     else:
         lanes["qwen_combine_tail_m1_m2"] = _STATUS_SKIPPED
 
-    if _env_on("MTPLX_GQA_PACKED_SDPA"):
-        _record("gqa_packed_sdpa", _SDPA_TOLERANCE, lambda: _check_gqa_packed(mx, dtype))
+    def record_attention(lane, kernel=None, *, rows=4, d=128):
+        if attention_geometry is None:
+            _record(lane, _SDPA_TOLERANCE, lambda: _check_gqa_packed(mx, dtype, kernel, d=d, q_len=rows))
+            return
+        from .kernels import launch_cuts
+        from .kernels.sdpa_gqa_packed import PROOF_CAPACITIES, prove_attention, sdpa_gqa_packed_tail
+
+        results, why = prove_attention(proofs, lane, kernel or sdpa_gqa_packed_tail,
+                                       attention_geometry, attention_dtype or dtype, rows,
+                                       PROOF_CAPACITIES[-1] if attention_budget is None else attention_budget)
+        launch_cuts.model_verdict("packed_verify_attention", f"{lane}: {why}" if why else None)
+        lanes[lane] = _STATUS_FALLBACK if why else _STATUS_OK
+        dmax[lane] = float("inf") if why else max(row["packed_max_abs"] for row in results)
+
+    packed_on = _env_on("MTPLX_GQA_PACKED_SDPA") if packed_verify is None else packed_verify
+    if packed_on:
+        record_attention("gqa_packed_sdpa")
     else:
         lanes["gqa_packed_sdpa"] = _STATUS_SKIPPED
 
@@ -984,10 +1005,9 @@ def run_kernel_selfcheck(
         ("nax_flash_dsplit_wide_sdpa", "MTPLX_NAX_FLASH_WIDE", sdpa_nax_flash_dsplit_wide, 13),
         ("nax_tile_sdpa", "MTPLX_NAX_TILE_ROUTE", sdpa_nax_tile, 8),
     ):
-        if _env_on("MTPLX_GQA_PACKED_SDPA") and _env_on(env) and nax_verify.nax_available():
-            _record(lane, _SDPA_TOLERANCE,
-                    lambda kernel=kernel, rows=rows: _check_gqa_packed(
-                        mx, dtype, kernel, d=256, q_len=rows))
+        enabled = _env_on(env) or (packed_verify is True and env == "MTPLX_NAX_FLASH_ROUTE" and env not in os.environ)
+        if packed_on and enabled and nax_verify.nax_available():
+            record_attention(lane, kernel, rows=rows, d=256)
         else:
             lanes[lane] = _STATUS_SKIPPED
 
@@ -1090,7 +1110,7 @@ def run_kernel_selfcheck(
         (
             qwen4_moe_prefill_combine.LANE,
             qwen4_moe_prefill_combine.switched_on(),
-            lambda: _check_qwen4_moe_prefill_combine(mx),
+            lambda: _check_qwen4_moe_prefill_combine(mx, dtype),
         ),
     ):
         if flash_next and switched_on:
@@ -1197,22 +1217,24 @@ def _flash_next_model(model: Any) -> bool:
     return isinstance(model_class, type) and isinstance(model, model_class)
 
 
-def maybe_run_model_selfcheck(model: Any) -> dict[str, Any] | None:
+def maybe_run_model_selfcheck(model: Any, *, geometry=None, proofs=None, attention_budget=None) -> dict[str, Any] | None:
     """Run the selfcheck for a freshly loaded model if turbo lanes are active.
 
     Called once from ``runtime.load()`` before the runtime is returned; any
     failure inside the probe itself must never break model loading.
     """
+    model_shapes = None
     try:
         # The warm-up builds a copy round's pipelines for this model's widths.
         from .kernels.copy_round_warmup import note_served_model
 
-        note_served_model(model)
+        model_shapes = note_served_model(model)
     except Exception as exc:  # noqa: BLE001 - a load never fails over a warm-up's bookkeeping
         logger.warning("[mtplx] copy round warm-up could not read the model: %s", exc)
     prism_ternary = _prism_ternary_model(model)
     flash_next = _flash_next_model(model)
-    if not selfcheck_enabled(prism_ternary=prism_ternary, flash_next=flash_next):
+    packed_verify = attention_budget is not None if geometry is not None else None
+    if not selfcheck_enabled(prism_ternary=prism_ternary, flash_next=flash_next, packed_verify=packed_verify):
         return None
     try:
         signature = _model_quant_signature(model)
@@ -1233,6 +1255,10 @@ def maybe_run_model_selfcheck(model: Any) -> dict[str, Any] | None:
             prism_ternary=prism_ternary,
             flash_next=flash_next,
             matmul_layout=_model_matmul_layout(model),
+            **({"attention_geometry": (geometry.heads, geometry.kv_heads, geometry.head_dim), "proofs": proofs,
+                "attention_budget": attention_budget, "attention_dtype": getattr(model_shapes, "dtype", dtype),
+                "packed_verify": packed_verify}
+               if geometry is not None else {}),
         )
         fallbacks = sorted(
             lane for lane, status in report["lanes"].items() if status == _STATUS_FALLBACK

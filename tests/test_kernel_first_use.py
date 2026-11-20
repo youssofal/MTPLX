@@ -236,6 +236,50 @@ def test_incomplete_routed_model_geometry_counts_each_affected_cut(monkeypatch, 
         assert "geometry" in reason and launch_cuts._DECLINED[cut][reason] == 1
 
 
+def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import mlx.core as mx
+    from mtplx import mtp_patch, runtime
+    from mtplx.kernels import expert_block, recurrent_projections
+    from mtplx.qwen4_draft_device_chain import claim, release
+    from mtplx.sampling import SamplerConfig
+    from tests.a3b_tiny_synth import tiny_model, tiny_model_with_draft_head
+
+    path = tmp_path / "independent-pack-name"
+    path.mkdir()
+    tiny_model_with_draft_head(path, vocab_size=248_320)
+    monkeypatch.setattr(runtime, "_load_base_model", lambda p, config: (
+        tiny_model(vocab_size=248_320), SimpleNamespace(eos_token_id=0)))
+    actual = mx.device_info
+    monkeypatch.setattr(mx, "device_info", lambda *args: {**actual(*args), "device_name": "unrecognized GPU"})
+    monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "a,+sampled_draft_chain,+compact_draft_weights,+compact_draft_vocabulary")
+    config = json.loads((path / "config.json").read_text())
+    config["public_model_id"] = "unrecognized-serving-id"
+    (path / "config.json").write_text(json.dumps(config))
+    seen = {}
+    def projected(model, layout, store):
+        seen["projections"] = layout.width
+        return {}
+    def compacted(model, layout, store):
+        seen["weights"] = layout.width
+        return ()
+    def experts(model, *, include_draft, proofs):
+        seen["experts"] = include_draft
+        return {"layers": 0, "declined": {}, "fenced": {}}
+    monkeypatch.setattr(recurrent_projections, "install", projected)
+    monkeypatch.setattr(mtp_patch, "compact_dense_draft_weights", compacted)
+    monkeypatch.setattr(expert_block, "install", experts)
+    loaded = runtime.load(path, mtp=True)
+    assert loaded.routed_moe_lane and loaded.sampled_draft_chain_default
+    assert loaded.draft_vocabulary == "builtin:qwen38-code-64k"
+    text = getattr(loaded.model, "language_model", loaded.model)
+    assert text._mtplx_draft_lm_head is text._mtplx_frspec_draft_head
+    plan, why = claim(loaded, SamplerConfig(temperature=0.6, top_p=0.95, top_k=20))
+    assert why is None and plan.rows == 65_536
+    release(plan)
+    assert seen == {"projections": 128, "weights": 128, "experts": True}
+
+
 def test_a_launch_sensitive_price_uses_each_buffers_encode_and_gpu_time(tmp_path):
     from mtplx.kernels.first_use import GpuRace
 

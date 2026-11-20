@@ -407,7 +407,7 @@ def test_health_degradation_block_is_additive_with_defensive_defaults():
     assert nax["available"] in (True, False, "unknown")
 
 
-def test_shape_race_minima_reach_health_and_the_request_log(monkeypatch, tmp_path):
+def test_health_carries_the_static_race_and_requests_carry_forward_counts(monkeypatch, tmp_path):
     from mtplx.kernels import launch_cuts
     from mtplx.kernels.first_use import ProofCache
     from tests.test_request_log_privacy import _logged_record, _state_with_log
@@ -416,12 +416,23 @@ def test_shape_race_minima_reach_health_and_the_request_log(monkeypatch, tmp_pat
     cache = ProofCache("gpu", tmp_path / "proofs")
     cache.decide("priced", [16, 2, 256], lambda: (True, None), race=lambda _: (100, 98))
     state = _state_with_log(tmp_path)
-    state.runtime = SimpleNamespace(kernel_proofs=cache, model=SimpleNamespace())
-    openai._record_request_metrics(state, {"request_id": "race"})
+    state.runtime = SimpleNamespace(kernel_proofs=cache, model=SimpleNamespace(), routed_moe_lane=True)
+    launch_cuts.engaged("priced", 4)
+    openai._record_request_metrics(state, {"request_id": "race", "launch_cuts": {"priced": {"engaged": 1, "declined": {}}}})
     expected = [{"shape": [16, 2, 256], "stock_gpu_ns": 100, "candidate_gpu_ns": 98,
-                 "decision": "inconclusive", "from_cache": False}]
-    assert _logged_record(state)["launch_cuts"]["priced"]["races"] == expected
+                 "decision": "inconclusive", "confirmed": False, "from_cache": False}]
+    assert _logged_record(state)["launch_cuts"]["priced"] == {"engaged": 1, "declined": {}}
+    assert "kernel_proofs" not in _logged_record(state)
     assert openai._health_degradation_payload(state)["launch_cuts"]["priced"]["races"] == expected
+
+
+def test_request_vocab_label_tracks_a_real_draft_forward():
+    state = SimpleNamespace(runtime=SimpleNamespace(routed_moe_lane=True),
+                            draft_lm_head={"frspec": {"installed": True, "n": 48, "vocabulary": "ranked"}})
+    used = openai._moe_route_receipt(state, forward_counts={"compact_draft_vocabulary": {"engaged": 2}})
+    assert used["compact_vocabulary_installed"] and used["draft_vocabulary"] == "ranked"
+    idle = openai._moe_route_receipt(state, forward_counts={})
+    assert idle["compact_vocabulary_installed"] and not idle["draft_vocabulary_in_use"]
 
 
 def test_health_degradation_counts_the_launch_cuts(monkeypatch):

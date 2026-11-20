@@ -35,8 +35,10 @@ import sys
 from typing import Any
 
 import mlx.core as mx
+from mtplx.kernels import launch_cuts
 
 ENV = "MTPLX_MOE_PREFILL_COMBINE"
+CUT = "moe_prefill_combine"
 
 _STATS: dict[str, int] = {
     "combined_forwards": 0,
@@ -44,7 +46,7 @@ _STATS: dict[str, int] = {
     "check_failures": 0,
     "stock_forwards": 0,
 }
-_CHECKED: dict[tuple[int, int], bool] = {}
+_CHECKED: dict[tuple, bool] = {}
 #: Set by :func:`install`: the MoE blocks on the combined tail, and those
 #: another lane's class already owned.
 _INSTALL: dict[str, int] = {"blocks": 0, "owned_elsewhere": 0}
@@ -94,8 +96,8 @@ def _same_bits(a: mx.array, b: mx.array) -> bool:
     return bool(mx.array_equal(a, b).item())
 
 
-def _fail(key: tuple[int, int], reason: str) -> None:
-    _CHECKED[key] = False
+def _fail(key: tuple, reason: str, checked) -> None:
+    checked[key] = False
     _STATS["check_failures"] += 1
     print(
         f"[moe-prefill-combine] off for top_k={key[0]} hidden={key[1]}: {reason}; the stock tail serves",
@@ -134,49 +136,53 @@ class CombinedPrefillSparseMoeBlock:
 
     def __call__(self, x: mx.array) -> mx.array:
         stock = _base_call(self)
-        if getattr(self, "sharding_group", None) is not None or not switched_on() or not _prefill_phase():
+        if (getattr(self, "sharding_group", None) is not None or not _prefill_phase()
+                or not switched_on() or not launch_cuts.requested(CUT)):
             return stock(self, x)
         from mtplx.moe_sorted_gather import switch_glu_sorted
 
         inds, scores = _routing(self, x)
-        key = (int(self.top_k), int(x.shape[-1]))
-        sorted_out = None if _CHECKED.get(key) is False else switch_glu_sorted(self.switch_mlp, x, inds)
+        key = (int(self.top_k), int(x.shape[-1]), str(x.dtype), str(scores.dtype), int(inds.size) // self.top_k)
+        proofs, checked = getattr(self, "_mtplx_prefill_combine_policy", (None, _CHECKED))
+        sorted_out = None if checked.get(key) is False else switch_glu_sorted(self.switch_mlp, x, inds)
         if sorted_out is None:
             # The stock tail on the routing already computed: what the stock
             # block does at this width, without routing twice.
             _STATS["stock_forwards"] += 1
+            launch_cuts.declined(CUT, "first-use decline" if checked.get(key) is False else "unsorted expert rows")
             y = self.switch_mlp(x, inds)
             return (y * scores[..., None]).sum(axis=-2) + _shared(self, x)
-        if key not in _CHECKED:
-            _STATS["checks"] += 1
-            try:
-                ours = _combined_tail(self, x, inds, scores, sorted_out)
+        out = reference = None
+        if key not in checked:
+            def check():
+                nonlocal out, reference
+                _STATS["checks"] += 1
+                out = _combined_tail(self, x, inds, scores, sorted_out)
+                if out is None:
+                    return None, "the combine kernel does not cover this layout"
                 reference = stock(self, x)
-                if ours is None:
-                    _fail(key, "the combine kernel does not cover this layout")
-                    return reference
-                mx.eval(ours, reference)
-                if not _same_bits(ours, reference):
-                    _fail(key, "first combined forward differs from the stock block")
-                    return reference
-            except Exception as exc:  # noqa: BLE001 - a build or launch failure
-                _fail(key, f"{type(exc).__name__}: {exc}")
-                return stock(self, x)
-            _CHECKED[key] = True
-            _STATS["combined_forwards"] += 1
-            print(
-                f"[moe-prefill-combine] on for top_k={key[0]} hidden={key[1]}: first forward "
-                f"({int(inds.size) // key[0]} rows) bit-identical to the stock block",
-                file=sys.stderr,
-                flush=True,
-            )
-            return ours
-        out = _combined_tail(self, x, inds, scores, sorted_out)
+                mx.eval(out, reference)
+                return (True, None) if _same_bits(out, reference) else (None, "first combined forward differs from the stock block")
+
+            try:
+                _, why = proofs.decide(CUT, key, check) if proofs is not None else check()
+            except Exception as exc:  # a standalone call without a proof cache
+                why = f"{type(exc).__name__}: {exc}"
+            launch_cuts.model_verdict(CUT, why)
+            if why:
+                _fail(key, why, checked)
+                return reference if reference is not None else stock(self, x)
+            checked[key] = True
+            print(f"[moe-prefill-combine] on for {key}: stock bits verified", file=sys.stderr, flush=True)
+        if out is None:
+            out = _combined_tail(self, x, inds, scores, sorted_out)
         if out is None:
             _STATS["stock_forwards"] += 1
+            launch_cuts.declined(CUT, "sorted operand layout")
             y = self.switch_mlp(x, inds)
             return (y * scores[..., None]).sum(axis=-2) + _shared(self, x)
         _STATS["combined_forwards"] += 1
+        launch_cuts.engaged(CUT)
         return out
 
 
@@ -196,7 +202,7 @@ def _combined_class() -> type:
     return _INSTALLED_CLASS
 
 
-def install(model: Any) -> dict[str, Any]:
+def install(model: Any, *, proofs=None) -> dict[str, Any]:
     """Give every stock ``Qwen3NextSparseMoeBlock`` of ``model`` (trunk and
     draft head) the combined prefill tail. A class swap only: the parameter
     tree stays as loaded. Idempotent: a block already on the combined tail, or
@@ -214,12 +220,13 @@ def install(model: Any) -> dict[str, Any]:
         from mlx_lm.models.qwen3_next import Qwen3NextSparseMoeBlock
     except ImportError:
         return {"installed": 0, "reason": "mlx_lm_without_qwen3_next"}
-    if not switched_on():
+    if not switched_on() or not launch_cuts.requested(CUT):
         return {"installed": 0, "reason": "switched_off"}
     walk = getattr(model, "named_modules", None)
     if not callable(walk):
         return {"installed": 0, "reason": "no_module_tree"}
     combined = _combined_class()
+    policy = (proofs, {})
     swapped = already = 0
     elsewhere: dict[str, int] = {}
     for _name, module in walk():
@@ -232,6 +239,8 @@ def install(model: Any) -> dict[str, Any]:
         elif isinstance(module, Qwen3NextSparseMoeBlock):
             where = f"{cls.__module__}.{cls.__qualname__}"
             elsewhere[where] = elsewhere.get(where, 0) + 1
+        if proofs is not None and isinstance(module, CombinedPrefillSparseMoeBlock):
+            object.__setattr__(module, "_mtplx_prefill_combine_policy", policy)
     _INSTALL["blocks"] = swapped + already
     _INSTALL["owned_elsewhere"] = sum(elsewhere.values())
     report: dict[str, Any] = {"installed": swapped, "already": already}

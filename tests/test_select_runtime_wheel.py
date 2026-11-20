@@ -31,3 +31,14 @@ def test_mixed_release_artifacts_fail_instead_of_installing_wrong_version(tmp_pa
     binary.touch()
     with pytest.raises(ValueError, match="versions disagree"):
         selector.select_runtime_wheel(tmp_path / "mtplx-2.11.1-py3-none-any.whl", tmp_path)
+
+
+@pytest.mark.parametrize("os_major, selected_major", [(14, 14), (15, 15), (26, 15)])
+def test_bundled_interpreter_keeps_the_executor_when_optional_kernels_need_a_newer_os(tmp_path, os_major, selected_major):
+    native = tmp_path / "Native"
+    native.mkdir()
+    base = tmp_path / "mtplx-2.12.3-cp314-cp314-macosx_14_0_arm64.whl"
+    enhanced = native / "mtplx-2.12.3-cp314-cp314-macosx_15_0_arm64.whl"
+    enhanced.touch()
+    tags = [Tag("cp314", "cp314", f"macosx_{major}_0_arm64") for major in range(os_major, 13, -1)]
+    assert selector.select_runtime_wheel(base, native, tags) == (base if selected_major == 14 else enhanced)

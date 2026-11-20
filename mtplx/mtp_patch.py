@@ -318,19 +318,29 @@ def _quantize_mtp_module(mtp: Any, contract: MTPContract) -> None:
     nn.quantize(mtp, class_predicate=predicate)
 
 
-def compact_dense_draft_weights(model: Any) -> tuple[str, ...]:
-    """Pack the 35B draft's floating-point products. Target weights are never visited."""
-    text = getattr(model, "language_model", model)
+def compact_dense_draft_weights(model: Any, geometry, proofs) -> tuple[str, ...]:
+    """Pack the proposal's remaining dense products after checking their quantized arithmetic."""
+    from mlx import nn
+    import mlx.core as mx
+    from .a3b_whole_moe import a3b_whole_moe_enabled
+    from .kernels import launch_cuts
+    from .kernels.first_use import Mismatch
+    from .qwen_row_owned_router import qwen_row_owned_router_enabled
+
+    cut = "compact_draft_weights"
+    text = _text_model(model)
     draft = getattr(text, "mtp", None)
-    if draft is None or len(draft.layers) != 1 or tuple(draft.fc.weight.shape) != (2048, 4096):
+    if draft is None or len(draft.layers) != 1 or geometry.draft_head.layers != len(draft.layers):
+        launch_cuts.model_verdict(cut, "unsupported draft layer count")
+        return ()
+    fc = draft.fc
+    inputs = fc.scales.shape[-1] * fc.group_size if isinstance(fc, nn.QuantizedLinear) else fc.weight.shape[-1]
+    if (fc.weight.shape[0], inputs) != (geometry.width, 2 * geometry.width):
+        launch_cuts.model_verdict(cut, "the draft projection differs from the config width")
         return ()
     layer = draft.layers[0]
     if not hasattr(layer.mlp, "switch_mlp") or not hasattr(layer.mlp, "shared_expert"):
-        return ()
-    from mlx import nn
-    import mlx.core as mx
-
-    if not hasattr(mx, "device_info") or mx.device_info().get("device_name") != "Apple M5 Max":
+        launch_cuts.model_verdict(cut, "draft has no routed and shared experts")
         return ()
     targets = [(draft, "fc", "fc", 4), (layer.mlp, "gate", "router", 8),
                (layer.mlp, "shared_expert_gate", "shared_router", 8)]
@@ -339,15 +349,60 @@ def compact_dense_draft_weights(model: Any) -> tuple[str, ...]:
         (layer.mlp.shared_expert, "shared_expert", ("gate_proj", "up_proj", "down_proj")),
     ):
         targets.extend((owner, name, f"{prefix}.{name}", 4) for name in names)
-    changed = []
+    pending = []
+    previous = getattr(text, "_mtplx_compact_draft_weights", ())
+    already_packed = []
+    # Explicit expert implementations validate their dense sidecar storage at load.
+    whole_block = a3b_whole_moe_enabled()
+    dense_router = whole_block or qwen_row_owned_router_enabled()
     for owner, name, label, bits in targets:
+        expert_product = owner is layer.mlp or owner is layer.mlp.shared_expert
+        if (dense_router and label == "router") or (whole_block and expert_product):
+            launch_cuts.declined(cut, f"{label}: selected expert route requires dense storage", at_install=True)
+            continue
         original = getattr(owner, name)
-        if isinstance(original, nn.Linear) and original.weight.dtype in (mx.bfloat16, mx.float16):
+        if isinstance(original, nn.QuantizedLinear):
+            if label not in previous:
+                already_packed.append(label)
+            continue
+        if not isinstance(original, nn.Linear) or original.weight.dtype not in (mx.float16, mx.bfloat16):
+            launch_cuts.model_verdict(cut, f"{label}: unsupported draft product")
+            return ()
+        try:
             packed = nn.QuantizedLinear.from_linear(original, group_size=64, bits=bits)
             mx.eval(packed.parameters())
-            setattr(owner, name, packed)
-            changed.append(label)
-    return tuple(changed)
+        except (RuntimeError, ValueError) as exc:
+            launch_cuts.model_verdict(cut, f"{label}: {exc}")
+            return ()
+
+        def check():
+            # Compare the actual packed projection to the untouched dense sidecar.
+            # RMS across eight independent input rows catches a wrong scale or
+            # row layout without asking a low-bit proposal to reproduce dense bits.
+            x = mx.random.normal((8, original.weight.shape[-1]), key=mx.random.key(31), dtype=original.weight.dtype)
+            expected = original(x).astype(mx.float32)
+            actual = packed(x).astype(mx.float32)
+            error = mx.sqrt(mx.mean(mx.square(actual - expected)))
+            signal = mx.sqrt(mx.mean(mx.square(expected)))
+            relative = float((error / mx.maximum(signal, 1e-12)).item())
+            bound = 3.0 / ((1 << bits) - 1)
+            if not 0 <= relative <= bound:  # includes nonfinite weights and output
+                return None, Mismatch(f"packed-to-dense relative RMS {relative:g} exceeds {bound:g}")
+            return {"relative_rms": relative, "bound": bound}, None
+
+        _, why = proofs.decide(cut, [label, list(original.weight.shape), str(original.weight.dtype), bits], check)
+        if why is not None:
+            launch_cuts.model_verdict(cut, f"{label}: {why}")
+            return ()
+        pending.append((owner, name, label, packed))
+
+    for owner, name, _, packed in pending:
+        setattr(owner, name, packed)
+    launch_cuts.model_verdict(cut, None)
+    changed = tuple(label for _, _, label, _ in pending)
+    object.__setattr__(text, "_mtplx_compact_draft_weights", (*previous, *changed))
+    object.__setattr__(text, "_mtplx_prepacked_draft_weights", tuple(already_packed))
+    return changed
 
 
 def _stack_mtp_moe_experts(
@@ -795,29 +850,32 @@ def inject_mtp_support(
     mtp_file = expected_mtp_file(model_path, config)
     mtp_weights: dict[str, Any] | None = None
     mtp_source = mtp_file
-    if mtp_file.exists():
-        contract = _mtp_contract_for_weight_keys(contract, _mtp_file_keys(mtp_file), config)
-        mtp_weights = _load_mtp_weights(
-            mtp_file,
-            config,
-            prequantized=contract.mtp_prequantized,
-        )
-    else:
-        embedded_weight_map = _embedded_mtp_weight_map(model_path)
-        contract = _mtp_contract_for_weight_keys(
-            contract,
-            tuple(embedded_weight_map),
-            config,
-        )
-        mtp_weights = _load_embedded_mtp_weights(
-            model_path,
-            config,
-            prequantized=contract.mtp_prequantized,
-        )
-        mtp_source = model_path / "model*.safetensors::embedded-mtp"
-        if not mtp_weights:
-            logger.warning("[MTP inject] MTP weights not found: %s", mtp_file)
-            return False
+    from .compressed_tensors import capture_norm_repairs
+
+    with capture_norm_repairs() as norm_receipt:
+        if mtp_file.exists():
+            contract = _mtp_contract_for_weight_keys(contract, _mtp_file_keys(mtp_file), config)
+            mtp_weights = _load_mtp_weights(
+                mtp_file,
+                config,
+                prequantized=contract.mtp_prequantized,
+            )
+        else:
+            embedded_weight_map = _embedded_mtp_weight_map(model_path)
+            contract = _mtp_contract_for_weight_keys(
+                contract,
+                tuple(embedded_weight_map),
+                config,
+            )
+            mtp_weights = _load_embedded_mtp_weights(
+                model_path,
+                config,
+                prequantized=contract.mtp_prequantized,
+            )
+            mtp_source = model_path / "model*.safetensors::embedded-mtp"
+            if not mtp_weights:
+                logger.warning("[MTP inject] MTP weights not found: %s", mtp_file)
+                return False
     if contract.mtp_prequantized:
         contract = _contract_with_prequantized_tensor_geometry(contract, mtp_weights)
         contract = _contract_with_prequantized_module_specs(
@@ -857,9 +915,8 @@ def inject_mtp_support(
     text_model._mtplx_mtp_quant_policy = contract.mtp_quant_policy
     # Which draft-head gains the load restored (compressed_tensors.
     # unshifted_mtp_norms): reported in /health and every request's log row.
-    from .compressed_tensors import LAST_MTP_NORM_REPAIRS
-
-    text_model._mtplx_draft_head_norm_repairs = [dict(r) for r in LAST_MTP_NORM_REPAIRS]
+    text_model._mtplx_draft_head_norm_checked = norm_receipt["checked"]
+    text_model._mtplx_draft_head_norm_repairs = norm_receipt["repairs"]
 
     original_text_class = text_model.__class__
 
@@ -1069,6 +1126,9 @@ def inject_mtp_support(
                 h = self.mtp.pre_fc_norm_hidden(hidden_states)
                 joined = mx.concatenate([e, h] if order == "embedding_hidden" else [h, e], axis=-1)
             x = self.mtp.fc(joined)
+            if getattr(self, "_mtplx_compact_draft_weights", ()):
+                from .kernels import launch_cuts
+                launch_cuts.engaged("compact_draft_weights")
             fc_hidden = x
             num_draft_layers = len(self.mtp.layers)
             if mtp_cache:
@@ -1128,6 +1188,9 @@ def inject_mtp_support(
                     else self.lm_head(post_norm)
                 )
             )
+            if draft_lm_head is not None and draft_lm_head is getattr(self, "_mtplx_frspec_draft_head", None):
+                from .kernels import launch_cuts
+                launch_cuts.engaged("compact_draft_vocabulary")
             return logits, hidden
 
         def mtp_forward(
