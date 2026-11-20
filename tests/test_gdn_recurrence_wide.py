@@ -271,25 +271,15 @@ def test_a_short_prompt_keeps_the_stock_bits(monkeypatch):
     assert wide.stats()["calls"] == 1 and wide.stats()["checks"] == 1
 
 
-def test_a_portable_model_prices_a_prefill_rung_once_per_load(monkeypatch):
+def test_no_portable_prefill_request_prices_or_mutates_recurrent_state(monkeypatch):
     from mtplx.kernels import first_use
-    from mtplx.kernels.first_use import ProofCache
 
-    q, k, v, a, b, log, bias, state = _case(256, value_heads=4, key_heads=2)
-    g, beta = _gates(a, b, log, bias)
-    seen = []
-
-    def time_arms(stock, candidate, inputs):
-        seen.append(inputs[0].shape[1])
-        return 100, 98  # inconclusive; use stock until a new model is loaded
-
-    monkeypatch.setattr(first_use, "gpu_minima", time_arms)
+    monkeypatch.delenv(wide.ENV, raising=False)
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
-    monkeypatch.delenv(wide.ENV)
-    proofs = ProofCache(None, None)
+    monkeypatch.setattr(first_use, "gpu_minima", lambda *args: pytest.fail("race inside prefill"))
+    q, k, v, a, b, log, bias, state = _case(256, value_heads=4, key_heads=2)
+    original = np.asarray(state).copy()
+    g, beta = _gates(a, b, log, bias)
     with attention_phase("prefill"):
-        for policy in ((proofs, {}), (proofs, {})):
-            assert wide.recurrence(q, k, v, g, beta, state, policy=policy) is None
-            assert wide.recurrence(q, k, v, g, beta, state, policy=policy) is None
-    assert seen == [256, 256]
-    assert proofs.race_report(wide.CUT)[0]["decision"] == "inconclusive"
+        assert wide.recurrence(q, k, v, g, beta, state) is None
+    np.testing.assert_array_equal(np.asarray(state), original)

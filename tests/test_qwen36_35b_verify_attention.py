@@ -72,11 +72,11 @@ def test_an_export_wins_including_off(tmp_path, monkeypatch):
     assert overrides["MTPLX_NAX_FLASH_ROUTE"] == "1"
 
 
-def test_a_mac_without_tensor_units_requests_portable_packed_attention(tmp_path, monkeypatch):
+def test_portable_packed_attention_waits_for_teacher_forced_qualification(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_qwen4_tensor_unit_gpu", lambda: False)
     overrides = server._server_runtime_env_overrides(_args(_pack(tmp_path)), {})
-    assert overrides["MTPLX_GQA_PACKED_SDPA"] == "1"
-    assert overrides["MTPLX_GQA_PACKED_SDPA_THRESHOLD"] == "8192"
+    assert "MTPLX_GQA_PACKED_SDPA" not in overrides
+    assert "MTPLX_GQA_PACKED_SDPA_THRESHOLD" not in overrides
     assert "MTPLX_NAX_FLASH_ROUTE" not in overrides
     assert overrides["MTPLX_COMPILED_VERIFY"] == "1"  # the rest of the lane is unchanged
 

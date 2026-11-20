@@ -982,8 +982,8 @@ def load(
             logger.info("[nax-verify] %s", nax_report)
         from .kernels.gdn_recurrence_wide import serve_stock_hybrid_experts
 
-        # The routed trunk prices its plain SIMD recurrence on its own GPU.
-        wide_recurrence_report = serve_stock_hybrid_experts(model, proofs=proofs)
+        # Class C retains its existing tensor-unit default and explicit operator override.
+        wide_recurrence_report = serve_stock_hybrid_experts(model)
         if wide_recurrence_report.get("served"):
             logger.info("[gdn-wide-recurrence] %s", wide_recurrence_report)
         from .qwen_row_owned_router import (

@@ -1018,14 +1018,14 @@ def _server_runtime_env_overrides(
         # context. Receipt: V3 night 2 window prefillw4-1117-1035 (WORK, pinned
         # depth 3): decode 172.6 to 174.6 tok/s at 4K, 144.8 to 186.3 at 16K,
         # 81.7 to 120.1 at 64K, peak flat. Class C, as on the 27B.
-        # The portable packed kernel owns the same window on earlier GPUs after
-        # its shape check and speed race. Only the flash variant needs tensor units.
-        packed = {"MTPLX_GQA_PACKED_SDPA": "1", "MTPLX_GQA_PACKED_SDPA_THRESHOLD": "8192"}
+        # The portable implementation is available for teacher-forced qualification.
         if _qwen4_tensor_unit_gpu():
-            packed["MTPLX_NAX_FLASH_ROUTE"] = "1"
-        for key, value in packed.items():
-            if os.environ.get(key) is None:
-                overrides.setdefault(key, value)
+            for key, value in (
+                ("MTPLX_GQA_PACKED_SDPA", "1"), ("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192"),
+                ("MTPLX_NAX_FLASH_ROUTE", "1"),
+            ):
+                if os.environ.get(key) is None:
+                    overrides.setdefault(key, value)
     if generation_mode == "mtp" and _served_model_type_is_qwen4_exp(args):
         # Flash-Next rejection rollback REQUIRES the recurrent-state
         # snapshot: it is both the safety fallback and the pre-state source
