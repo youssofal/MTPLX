@@ -35010,7 +35010,7 @@ def _prewarm_gqa_packed_pipelines() -> bool:
             }
             # The scalar kernel (served wherever the tensor-unit one declines)
             # and, with the flash route on, the kernel that serves the window.
-            portable = verify_kernel(q_len, wide)
+            portable = verify_kernel(q_len, wide, portable=shapes.portable_thresholds is not None)
             outs = [portable(**window)]
             if flash:
                 accelerated = sdpa_nax_flash_dsplit(**window)

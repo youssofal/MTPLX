@@ -103,12 +103,14 @@ def test_paged_two_pass_kernels_fp16_overflow_fixture_is_finite(offset_kind, mon
 
 
 @requires_metal
-def test_packed_gqa_kernel_fp16_overflow_fixture_is_finite(monkeypatch):
+@pytest.mark.parametrize("stock_reduction", [False, True])
+def test_packed_gqa_kernel_fp16_overflow_fixture_is_finite(monkeypatch, stock_reduction):
     from mtplx.kernels.sdpa_gqa_packed import sdpa_gqa_packed_tail
 
     monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA_BLOCKS", "32")
     q, k, v, row1 = _overflow(64, 320, q_rows=2)
-    out = sdpa_gqa_packed_tail(queries=q, keys=k, values=v, offset=320, scale=1.0)
+    out = sdpa_gqa_packed_tail(queries=q, keys=k, values=v, offset=320, scale=1.0,
+                               stock_reduction=stock_reduction)
     _assert_answer(out, row1, 2)
 
 
