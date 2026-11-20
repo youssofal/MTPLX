@@ -203,6 +203,23 @@ def test_what_is_on_with_the_switch_unset(monkeypatch):
     assert not wide.enabled()
 
 
+def test_the_prefill_recurrence_stays_the_parents_route_outside_the_launch_cuts(monkeypatch):
+    """The parent ships this route on tensor-unit Macs under its own switch. A
+    launch-cut entry for it reported "not default" while it served, and the
+    launch-cut switch at 0 ("the shipped graph") must leave it as shipped."""
+
+    from mtplx import nax_detect
+    from mtplx.kernels import launch_cuts
+
+    launch_cuts.load_all()
+    assert "gdn_prefill_recurrence" not in launch_cuts.CUTS
+    assert "gdn_prefill_recurrence" not in launch_cuts.report()
+    monkeypatch.delenv(wide.ENV, raising=False)
+    for switch in ("0", "a", "a,-packed_verify_attention"):
+        monkeypatch.setenv(launch_cuts.ENV, switch)
+        assert wide.enabled() == bool(nax_detect.nax_available()), switch
+
+
 def test_the_35b_geometry_is_the_stock_recurrence_to_float32_rounding():
     # 16 key heads, 32 value heads, 128 x 128: the Qwen 3.6 35B-A3B's layers.
     q, k, v, a, b, A_log, dt_bias, state = _case(256, key_heads=16, value_heads=32)
