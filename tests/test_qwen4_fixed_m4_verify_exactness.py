@@ -249,7 +249,8 @@ def test_a_yarn_amplitude_matches_eager_every_round(monkeypatch):
 
 
 def _hc_read_served_here() -> bool:
-    """Whether this Mac has a lowering to compare with the stock hyper-connection read."""
+    """The hyper-connection read's device route on this GPU (M1, M2 and an
+    Ultra keep the stock chain; single-die generation 15 and newer take it)."""
 
     from mtplx.kernels import hc_verify_read
     from mtplx.nax_detect import gpu_architecture
