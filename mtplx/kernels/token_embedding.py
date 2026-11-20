@@ -86,7 +86,7 @@ def install(hybrid):
     passed, reason = hybrid.proofs.decide(CUT, shape, lambda: _prove(layer))
     if passed:
         setattr(layer, _ATTR, (layer.weight, layer.scales, layer.biases, layer.dims, layer.num_embeddings,
-                              layer.bits, layer.group_size))
+                              layer.bits, layer.group_size, layer.mode))
     else:
         launch_cuts.declined(CUT, reason)
 
@@ -96,8 +96,9 @@ def lookup(layer, ids):
     if (bound is None or not launch_cuts.requested(CUT) or not isinstance(ids, mx.array) or ids.ndim not in (1, 2)
             or ids.shape[-1] not in launch_cuts.DECODE_WIDTHS or not ids.size):
         return layer(ids)
+    settings = (layer.dims, layer.num_embeddings, layer.bits, layer.group_size, layer.mode)
     if (ids.dtype not in (mx.int32, mx.uint32) or layer.weight is not bound[0] or layer.scales is not bound[1]
-            or layer.biases is not bound[2] or (layer.dims, layer.num_embeddings, layer.bits, layer.group_size) != bound[3:]):
+            or layer.biases is not bound[2] or settings != bound[3:]):
         launch_cuts.declined(CUT, "token index type or embedding tables changed after the bit proof")
         return layer(ids)
     launch_cuts.engaged(CUT)

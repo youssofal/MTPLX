@@ -98,16 +98,18 @@ def proven_widths(name, shape, modules, stock, candidate, inputs, proofs, *, wid
     return frozenset(allowed)
 
 
-def applies(name, widths, x):
+def applies(name, widths, x, *, streams=1, count=True):
     if widths is None or not launch_cuts.requested(name):
         return False
     context = launch_cuts.call_context()
     if context not in (launch_cuts.COMPILED, launch_cuts.EAGER_VERIFY):
         return False
-    if x.ndim != 3 or x.shape[0] != 1:
-        launch_cuts.declined(name, "verify requires a single batch of rows")
+    if x.ndim != 3 or x.shape[0] != streams:
+        if count:
+            launch_cuts.declined(name, f"verify requires {streams} independent streams")
         return False
     if (x.shape[1], context) not in widths:
-        launch_cuts.declined(name, f"{x.shape[1]} rows, {context}: width did not pass its first-use check")
+        if count:
+            launch_cuts.declined(name, f"{x.shape[1]} rows, {context}: width did not pass its first-use check")
         return False
     return True

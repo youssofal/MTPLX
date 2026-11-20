@@ -10,7 +10,8 @@ from mtplx.kernels.first_use import ProofCache
 
 
 @pytest.mark.parametrize("dtype", (mx.float16, mx.bfloat16))
-@pytest.mark.parametrize("bits,group", ((4, 64), (5, 32), (6, 64), (8, 32)))
+@pytest.mark.parametrize("bits", (4, 5, 6, 8))
+@pytest.mark.parametrize("group", (32, 64))
 def test_short_affine_embeddings_keep_the_packed_rows_and_the_rounded_product(monkeypatch, dtype, bits, group):
     if not mx.metal.is_available():
         pytest.skip("Metal token embedding")

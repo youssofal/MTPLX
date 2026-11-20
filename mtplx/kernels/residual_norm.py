@@ -1,7 +1,7 @@
 """A verify layer's residual sum and its RMS-normalized rows in one launch."""
 
 from collections import defaultdict
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -78,16 +78,18 @@ def add_rows(norm, x, residual, *, draft=False):
     ))
 
 
-def _cases(norm, rows):
+def _cases(norm, rows, *, streams=1):
     width, dtype = norm.weight.size, norm.weight.dtype
     keys = mx.random.split(mx.random.key(5100 + rows), 3)
-    x, r, small = [mx.random.normal((1, rows, width), key=key).astype(dtype) for key in keys]
+    x, r, small = [mx.random.normal((streams, rows, width), key=key).astype(dtype) for key in keys]
     return [(x, r), (x * 60, r * 30), (x, (-x.astype(mx.float32) + small * .01).astype(dtype))]
 
 
-def install(layers, proofs):
+def install(layers, proofs, *, streams=1):
     if not launch_cuts.serves(CUT):
         return
+    if type(streams) is not int or streams < 1:
+        raise ValueError("residual normalization requires a positive stream count")
     groups = defaultdict(list)
     for layer in layers:
         norm = getattr(layer, "post_attention_layernorm", None)
@@ -96,20 +98,32 @@ def install(layers, proofs):
             launch_cuts.declined(CUT, "block norm is outside the fused RMS norm contract")
             continue
         groups[(norm.weight.size, str(norm.weight.dtype), float(norm.eps))].append(norm)
+    first = next((norms[0] for norms in groups.values()), None)
     for shape, norms in groups.items():
-        widths = verify_cut.proven_widths(CUT, shape, norms, stock, add_rows, _cases, proofs)
+        widths = verify_cut.proven_widths(CUT, (*shape, streams), norms, stock, add_rows,
+                                         partial(_cases, streams=streams), proofs)
         for norm in norms:
-            norm._mtplx_residual_norm_widths = widths
+            norm._mtplx_count_residual_rows = norm is first
+            if streams == 1:
+                norm._mtplx_residual_norm_widths = widths
+            else:
+                plans = getattr(norm, "_mtplx_residual_norm_streams", {})
+                norm._mtplx_residual_norm_streams = {**plans, streams: widths}
 
 
-def output(norm, x, residual):
-    if not verify_cut.applies(CUT, getattr(norm, "_mtplx_residual_norm_widths", None), x):
+def output(norm, x, residual, *, streams=1):
+    counts = getattr(norm, "_mtplx_count_residual_rows", True)
+    widths = (getattr(norm, "_mtplx_residual_norm_widths", None) if streams == 1
+              else getattr(norm, "_mtplx_residual_norm_streams", {}).get(streams))
+    if not verify_cut.applies(CUT, widths, x, streams=streams, count=counts):
         return None
     if (x.shape != residual.shape or x.dtype != residual.dtype or x.dtype != norm.weight.dtype
             or x.shape[-1] != norm.weight.size or norm.weight.size % 128):
-        launch_cuts.declined(CUT, "residual layout or dtype")
+        if counts:
+            launch_cuts.declined(CUT, "residual layout or dtype")
         return None
-    launch_cuts.engaged(CUT)
+    if counts:
+        launch_cuts.engaged(CUT)
     return add_rows(norm, x, residual)
 
 

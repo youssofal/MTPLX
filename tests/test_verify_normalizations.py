@@ -66,6 +66,30 @@ def test_rejected_width_is_counted_and_serves_the_parent(monkeypatch):
         assert sum(launch_cuts.report()[residual_norm.CUT]["declined"].values()) == before + 1
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_four_stream_residuals_match_each_solo_row_and_count_the_forward_once(dtype, monkeypatch):
+    from types import SimpleNamespace
+    from mtplx.compile_state import compiled_step_body
+
+    norms = [nn.RMSNorm(256) for _ in range(2)]
+    for index, norm in enumerate(norms):
+        norm.weight = mx.random.normal((256,), key=mx.random.key(index + 7)).astype(dtype)
+    layers = [SimpleNamespace(post_attention_layernorm=norm) for norm in norms]
+    monkeypatch.setenv(launch_cuts.ENV, "a,+residual_norm")
+    proofs = ProofCache(None, None)
+    residual_norm.install(layers, proofs, streams=4)
+    x, r = residual_norm._cases(norms[0], 4, streams=4)[-1]
+    with compiled_step_body():
+        count = launch_cuts.report()[residual_norm.CUT]["engaged"]
+        for norm in norms:
+            assert residual_norm.output(norm, x[:2], r[:2], streams=2) is None
+            actual = residual_norm.output(norm, x, r, streams=4)
+            assert actual is not None
+            expected = [residual_norm.stock(norm, x[i:i + 1], r[i:i + 1]) for i in range(4)]
+            assert all(launch_cuts.bits_equal(a, mx.concatenate(solo, axis=0)) for a, solo in zip(actual, zip(*expected)))
+        assert launch_cuts.report()[residual_norm.CUT]["engaged"] == count + 1
+
+
 @pytest.mark.parametrize("width", [4, 8])
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 def test_partial_image_rope_records_the_same_launches_with_a_live_norm_view(monkeypatch, width, dtype):

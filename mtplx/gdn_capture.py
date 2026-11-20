@@ -3203,7 +3203,8 @@ def forward_with_gdn_capture(
                         else (512 if hidden_states.dtype == mx.bfloat16 else None)
                     ),
                 )
-        elif (fused_sum := residual_norm.output(layer.post_attention_layernorm, hidden_states, r)) is not None:
+        elif (fused_sum := residual_norm.output(layer.post_attention_layernorm, hidden_states, r,
+                                                streams=hidden_states.shape[0])) is not None:
             h, mlp_input = fused_sum
         else:
             h, mlp_input = residual_norm.stock(layer.post_attention_layernorm, hidden_states, r)

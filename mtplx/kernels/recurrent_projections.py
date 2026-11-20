@@ -33,11 +33,18 @@ def modules(layer):
 
 
 def _launch(layers, shapes, forms, x):
-    return parallel_projections.launch(layers, shapes, forms, x, names=NAMES, kind="recurrent_inputs")
+    return parallel_projections.launch(layers, shapes, forms, x, names=NAMES[-len(shapes):], kind="recurrent_inputs")
 
 
 def _prove(layers, shapes, rows, context):
-    return parallel_projections.prove(layers, shapes, rows, context, names=NAMES, kind="recurrent_inputs")
+    return parallel_projections.prove(layers, shapes, rows, context, names=NAMES[-len(shapes):], kind="recurrent_inputs")
+
+
+def _select(group, shapes, rows, context, proofs):
+    first = group[0][1][-len(shapes):]
+    last = first if len(group) == 1 else group[-1][1][-len(shapes):]
+    return parallel_projections.select(first, last, shapes, rows, context, proofs,
+                                       cut=CUT, names=NAMES[-len(shapes):], kind="recurrent_inputs")
 
 
 def install(model, geometry, proofs):
@@ -45,7 +52,7 @@ def install(model, geometry, proofs):
     text = getattr(model, "language_model", model)
     layers = getattr(getattr(text, "model", text), "layers", ())
     recurrent = [getattr(layer, "linear_attn", None) for layer in layers if getattr(layer, "is_linear", False)]
-    report = {"layers": 0, "served": [], "declined": {}}
+    report = {"layers": 0, "served": [], "gate_pairs": [], "declined": {}}
     for gdn in recurrent:
         if gdn is not None:
             gdn._mtplx_recurrent_inputs = None
@@ -80,17 +87,21 @@ def install(model, geometry, proofs):
         plans = {}
         for rows in launch_cuts.DECODE_WIDTHS:
             for context in (tables.EAGER, tables.COMPILED):
-                forms, reason = parallel_projections.select(
-                    group[0][1], group[-1][1], shapes, rows, context, proofs,
-                    cut=CUT, names=NAMES, kind="recurrent_inputs",
-                )
+                forms, reason = _select(group, shapes, rows, context, proofs)
                 label = f"{rows} rows, {context}"
-                if forms is None:
-                    report["declined"][label] = reason
-                    launch_cuts.declined(CUT, f"{label}: {reason}")
-                else:
+                if forms is not None:
                     plans[rows, context] = tuple(forms)
                     report["served"].append(label)
+                    continue
+                report["declined"][label] = reason
+                launch_cuts.declined(CUT, f"{label}: {reason}")
+                gates, why = _select(group, shapes[2:], rows, context, proofs)
+                if gates is None:
+                    report["declined"][f"{label}, gates"] = why
+                    launch_cuts.declined(CUT, f"{label}, gates: {why}")
+                else:
+                    plans[rows, context] = tuple(gates)
+                    report["gate_pairs"].append(label)
         if plans:
             for index, (gdn, matrices) in enumerate(group):
                 gdn._mtplx_recurrent_inputs = Binding(matrices, shapes, dtype, plans, counts=index == 0)
@@ -118,7 +129,12 @@ def project(binding, x, *, layer=None):
         return None
     if binding.counts:
         launch_cuts.engaged(CUT)
-    return _launch(binding.matrices, binding.shapes, forms, x)
+    if len(forms) == len(NAMES):
+        return _launch(binding.matrices, binding.shapes, forms, x)
+    if binding.counts:
+        launch_cuts.declined(CUT, "four-product form unavailable, grouped the two gates")
+    gates = _launch(binding.matrices[2:], binding.shapes[2:], forms, x)
+    return binding.matrices[0](x), binding.matrices[1](x), *gates
 
 
 def _bind(hybrid):
@@ -131,6 +147,6 @@ def _bind(hybrid):
     install(hybrid.model, geometry, hybrid.proofs)
 
 
-launch_cuts.register(CUT, "A", "four recurrent input projections in one verify launch",
+launch_cuts.register(CUT, "A", "issue four recurrent input products together, or group their two proven gates",
                      lambda: library_source.products()[1], bind_hybrid=_bind,
                      replay_markers=("mtplx_expert_block_recurrent_inputs_",))
