@@ -278,9 +278,14 @@ def model_verdict(name: str, reason: str | None) -> bool:
     return True
 
 
+# The tensor-unit prefill recurrence (``mtplx/kernels/gdn_recurrence_wide.py``)
+# is not a cut here: it is the parent's own class C route, on for tensor-unit
+# Macs and off on M1 to M4 exactly as the parent ships it, under its own switch
+# ``MTPLX_GDN_WIDE_RECURRENCE``. Listed here it read "not default" while it
+# served, and ``0`` below would have taken a shipped route away from "the
+# shipped graph" (``mtplx/engine/switches.py``).
 for _name, _klass, _what in (
     ("moe_prefill_combine", "A", "unsort and combine the expert prefill rows in one launch"),
-    ("gdn_prefill_recurrence", "C", "process several recurrent state rows in one SIMD group at prefill"),
     ("packed_verify_attention", "C", "use the portable packed verify kernel above its measured threshold"),
     ("draft_expert_block", "A", "run a proven expert block in the draft layer"),
     ("compact_draft_weights", "B", "pack only the proposal's floating-point products"),
