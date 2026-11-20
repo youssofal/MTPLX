@@ -1,0 +1,54 @@
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+
+from mtplx.attention_context import attention_phase
+from mtplx.kernels import attention_verify, launch_cuts, residual_norm, verify_cut
+from mtplx.kernels.first_use import ProofCache
+from tests.a3b_tiny_synth import tiny_model
+
+pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal verify kernels")
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_verified_norms_keep_both_rows_and_the_image_rotary_offset(monkeypatch, dtype):
+    from mtplx.attention_split import _full_attention_layers
+
+    model = tiny_model(seed=17, head_dim=256, num_attention_heads=8, num_key_value_heads=1)
+    model.set_dtype(dtype)
+    layers = model.language_model.model.layers
+    attn = list(_full_attention_layers(model))[0]
+    norm = layers[-1].post_attention_layernorm
+    assert type(norm) is nn.RMSNorm
+    monkeypatch.setenv(launch_cuts.ENV, "a,+residual_norm,+verify_qk_norm")
+    # Deterministic admission in a correctness test. The real timer is exercised separately.
+    monkeypatch.setattr(verify_cut, "gpu_minima", lambda *args: (200, 100))
+    proofs = ProofCache(None, None)
+    residual_norm.install(layers, proofs)
+    attention_verify.install([attn], proofs)
+    with attention_phase("decode_verify"):
+        for width in (1, 4, 8):
+            x, r = residual_norm._cases(norm, width)[2]
+            q, k, _ = attention_verify._cases(attn, width)[0]
+            # A restored image turn carries a tensor offset plus a nonzero rotary delta.
+            pos = mx.array(131071, mx.int32) + mx.array(-37, mx.int32)
+            for want, got in (
+                (residual_norm._stock(norm, x, r), residual_norm.output(norm, x, r)),
+                (attention_verify._stock(attn, q, k, pos), attention_verify.output(attn, q, k, pos)),
+            ):
+                assert got is not None and all(launch_cuts.bits_equal(a, b) for a, b in zip(want, got))
+        monkeypatch.setenv(launch_cuts.ENV, "a,-residual_norm,-verify_qk_norm")
+        assert residual_norm.output(norm, x, r) is None
+        assert attention_verify.output(attn, q, k, pos) is None
+
+
+def test_rejected_width_is_counted_and_serves_the_parent(monkeypatch):
+    norm = nn.RMSNorm(128)
+    norm.set_dtype(mx.bfloat16)
+    norm._mtplx_residual_norm_widths = frozenset()
+    monkeypatch.setenv(launch_cuts.ENV, "a,+residual_norm")
+    with attention_phase("decode_verify"):
+        x = mx.ones((1, 4, 128), mx.bfloat16)
+        before = sum(launch_cuts.report()[residual_norm.CUT]["declined"].values())
+        assert residual_norm.output(norm, x, x) is None
+        assert sum(launch_cuts.report()[residual_norm.CUT]["declined"].values()) == before + 1

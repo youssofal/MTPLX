@@ -1052,17 +1052,26 @@ def load(
             logger.info("[recurrent-projections] %s", projection_report)
 
         from .backends import signature
-        from .kernels import launch_cuts
+        from .kernels import attention_verify, launch_cuts, residual_norm
         from .kernels.first_use import ProofCache
 
-        if (launch_cuts.requested(recurrent_rows.CUT) and launch_cuts.on_gpu()
-                and signature.family(config) == signature.QWEN3_5_MOE):
+        cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT)
+        if (launch_cuts.on_gpu() and signature.family(config) == signature.QWEN3_5_MOE
+                and any(launch_cuts.requested(cut) for cut in cuts)):
+            from .attention_split import _full_attention_layers
+
             kernel_proofs = ProofCache.for_pack(path)
-        recurrent_rows_report = recurrent_rows.install(model, proofs=kernel_proofs)
-        if recurrent_rows_report["declined"].get("all") != "switch off" and (
-            recurrent_rows_report["layers"] or recurrent_rows_report["declined"] or recurrent_rows_report["fenced"]
-        ):
-            logger.info("[recurrent-rows] %s", recurrent_rows_report)
+            report = recurrent_rows.install(model, proofs=kernel_proofs)
+            if report["layers"] or report["declined"] or report["fenced"]:
+                logger.info("[recurrent-rows] %s", report)
+            text = getattr(model, "language_model", model)
+            layers = getattr(getattr(text, "model", text), "layers", ())
+            residual_norm.install(layers, kernel_proofs)
+            attention_verify.install(_full_attention_layers(model), kernel_proofs)
+        elif any(token.strip().lower() in (recurrent_rows.CUT, "+" + recurrent_rows.CUT)
+                 for token in (os.environ.get(launch_cuts.ENV) or "").split(",")):
+            # Preserve the existing explicit diagnostic on other model families.
+            logger.info("[recurrent-rows] %s", recurrent_rows.install(model))
     adapter_path = Path(mtp_adapter) if mtp_adapter is not None else None
     adapter_metadata = None
     adapter_merge_report = None

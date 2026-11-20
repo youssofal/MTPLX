@@ -15,6 +15,7 @@ from .attention_context import (
 )
 from .attention_math import attention_gate
 from .compile_state import in_compiled_step_body, is_compile_trace_error
+from .kernels import attention_verify
 from .rope_origin import (
     cache_owns_rotary_origin,
     note_unowned_rotary_origin,
@@ -414,10 +415,18 @@ def _install_split_attention_hook(attn: Any) -> bool:
 
         keys = self.k_proj(x)
         values = self.v_proj(x)
-        queries = self.q_norm(queries).transpose(0, 2, 1, 3)
-        keys = self.k_norm(
-            keys.reshape(B, L, self.num_key_value_heads, -1)
-        ).transpose(0, 2, 1, 3)
+        rope_offset = _cache_rope_offset(cache)
+        rotated = attention_verify.output(self, q_proj_output, keys, rope_offset)
+        if rotated is None:
+            queries = self.q_norm(queries).transpose(0, 2, 1, 3)
+            keys = self.k_norm(keys.reshape(B, L, self.num_key_value_heads, -1)).transpose(0, 2, 1, 3)
+            if cache is None:
+                queries, keys = self.rope(queries), self.rope(keys)
+            else:
+                queries = self.rope(queries, offset=rope_offset)
+                keys = self.rope(keys, offset=rope_offset)
+        else:
+            queries, keys = rotated
         values = values.reshape(B, L, self.num_key_value_heads, -1).transpose(
             0,
             2,
@@ -453,16 +462,10 @@ def _install_split_attention_hook(attn: Any) -> bool:
             and can_slice_mask
         )
         if cache is not None:
-            rope_offset = _cache_rope_offset(cache)
-            queries = self.rope(queries, offset=rope_offset)
-            keys = self.rope(keys, offset=rope_offset)
             if blockwise_enabled or vllm_metal_paged_enabled:
                 cache.update_without_fetch(keys, values)
             else:
                 keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
 
         chunk_size = int(getattr(self, "_mtplx_split_full_attention_chunk_size", 1))
         threshold = int(getattr(self, "_mtplx_split_full_attention_threshold", 1024))

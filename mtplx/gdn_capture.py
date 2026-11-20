@@ -3127,7 +3127,9 @@ def forward_with_gdn_capture(
     if async_chunk and int(inputs.shape[1]) > max(1, layer_eval_max_q):
         async_chunk = 0
     last_layer_idx = len(inner.layers) - 1
+    from .kernels import residual_norm
 
+    diagnostic_norm = _env_enabled("MTPLX_FUSE_POST_NORM_RESIDUAL")
     for layer_idx, (layer, layer_cache) in enumerate(zip(inner.layers, cache)):
         mask = ssm_mask if layer.is_linear else fa_mask
         normed = layer.input_layernorm(hidden_states)
@@ -3154,12 +3156,7 @@ def forward_with_gdn_capture(
                         captures[layer_idx] = capture
         else:
             r = layer.self_attn(normed, mask=mask, cache=layer_cache)
-        if os.environ.get("MTPLX_FUSE_POST_NORM_RESIDUAL", "").lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
+        if diagnostic_norm:
             from .kernel_selfcheck import lane_disabled
             from .kernels.fused_norm import fused_add_rmsnorm
 
@@ -3184,6 +3181,8 @@ def forward_with_gdn_capture(
                         else (512 if hidden_states.dtype == mx.bfloat16 else None)
                     ),
                 )
+        elif (fused_sum := residual_norm.output(layer.post_attention_layernorm, hidden_states, r)) is not None:
+            h, mlp_input = fused_sum
         else:
             h = hidden_states + r
             mlp_input = layer.post_attention_layernorm(h)

@@ -241,6 +241,8 @@ HOMES = (
     "mtplx.kernels.expert_block",
     "mtplx.kernels.recurrent_projections",
     "mtplx.kernels.recurrent_rows",
+    "mtplx.kernels.residual_norm",
+    "mtplx.kernels.attention_verify",
 )
 
 
