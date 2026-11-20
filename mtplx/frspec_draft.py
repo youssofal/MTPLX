@@ -186,7 +186,7 @@ def load_frspec_ids(default_vocab: str | None = None) -> list[int] | None:
     return resolved
 
 
-def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None) -> dict[str, Any]:
+def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None, proofs=None) -> dict[str, Any]:
     """Install a row-pruned proposal head at the model construction boundary.
 
     Call after the normal draft-head install. A contract miss returns an
@@ -254,6 +254,24 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None) ->
     full_head = _full_vocab_head(pruned, ids_arr, vocab_rows)
     mx.eval(full_head.parameters())
 
+    if proofs is not None:
+        from hashlib import sha256
+        import numpy as np
+        from .kernels import launch_cuts
+
+        def check_rows():
+            x = mx.random.normal((1, 1, in_dims), key=mx.random.key(41)).astype(head.scales.dtype)
+            selected = mx.take(head(x), ids_arr, axis=-1)
+            if not launch_cuts.bits_equal(selected, pruned(x)):
+                return None, "ranked draft products differ from the same full-head rows"
+            return True, None
+
+        table_key = sha256(memoryview(np.asarray(ids_arr))).hexdigest()
+        shape = [vocab_rows, in_dims, bits, group_size, mode, str(head.scales.dtype), table_key]
+        _, why = proofs.decide("compact_draft_vocabulary", shape, check_rows)
+        if why:
+            return {"installed": False, "reason": why}
+
     # Keep the configured draft head unchanged for legacy consumers. Qwen4's
     # native MTP route binds the full-domain wrapper once below and calls it
     # directly without a per-token eligibility branch.
@@ -278,6 +296,7 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None) ->
         "bits": bits,
         "group_size": group_size,
         "mode": mode,
+        "vocabulary": os.environ.get("MTPLX_FRSPEC_VOCAB", default_vocab),
         "bytes_ratio": round(n / vocab_rows, 4),
         "source": source,
         "output_mode": "full",

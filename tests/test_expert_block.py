@@ -243,7 +243,7 @@ def test_install_binds_layers_and_the_hook_serves_them(monkeypatch):
     # A prefill chunk is not a verify width: the stock block, nothing counted.
     h, x = expert_block._operands(g, 9, 5)
     layer = model.language_model.model.layers[0]
-    assert products.same(_stock_end(blocks[0], h, x, False), _layer_end(layer, h, x, False))
+    assert products.same(_stock_end(blocks[0], h, x, False), _layer_end(layer, h, x, False, phase="prefill"))
     assert launch_cuts.report()[expert_block.CUT]["engaged"] == 16
     assert launch_cuts.report()[expert_block.CUT]["declined"] == {}
     # A prompt's last rows (the prefill phase) are not a decode forward: the stock block, nothing counted.
@@ -260,7 +260,7 @@ def test_install_binds_layers_and_the_hook_serves_them(monkeypatch):
     assert counted["engaged"] == 16
     assert report["proof_seconds"] > 0
     # A width that kept the stock block at model build: counted once a forward as well.
-    monkeypatch.delitem(expert_block._PLANS, (g, 5, tables.EAGER))
+    monkeypatch.delitem(layer._mtplx_expert_block.plans, (5, tables.EAGER))
     h, x = expert_block._operands(g, 5, 4)
     for layer, block in pairs:
         assert products.same(_stock_end(block, h, x, False), _layer_end(layer, h, x, False))
@@ -453,3 +453,36 @@ def test_a_block_with_another_packing_is_counted_and_keeps_the_stock_block():
     assert report["layers"] == 0
     assert report["declined"] == {"1 layer(s)": "the shared expert's down projection has a bias"}
     assert sum(launch_cuts.report()[expert_block.CUT]["declined"].values()) == 1
+
+
+def test_a_draft_geometry_counts_its_own_fallbacks_with_a_trunk_already_bound():
+    from types import SimpleNamespace
+    trunk = make_block(**SHAPES["speed"], seed=1)
+    draft = make_block(**SHAPES["float16"], seed=2)
+    model = make_model([trunk])
+    model.language_model.mtp = SimpleNamespace(layers=[Layer(draft)])
+    model.language_model._mtp_full_attention_layer = model.language_model.mtp.layers[0]
+    report = expert_block.install(model, include_draft=True)
+    assert report["draft_layers"] == 1
+    bound = model.language_model.mtp.layers[0]._mtplx_expert_block
+    h, x = expert_block._operands(geometry.of_block(draft), 1, 47)
+    assert products.same(bound(h, x, draft=True), h + expert_block.stock(draft, x))
+    assert bound(h, x.astype(mx.float32), draft=True) is None
+    counted = launch_cuts.report()["draft_expert_block"]
+    assert counted["engaged"] == 1 and sum(counted["declined"].values()) >= 1
+
+
+def test_cached_expert_plans_prepare_their_device_tables_before_tracing(tmp_path):
+    from mtplx.kernels.first_use import ProofCache
+
+    model = make_model([make_block(**SHAPES["float16"], seed=11)])
+    expert_block.install(model, proofs=ProofCache("synthetic weights", tmp_path))
+    tables.activation.cache_clear()
+    tables.gate.cache_clear()
+    warm = ProofCache("synthetic weights", tmp_path)
+    report = expert_block.install(model, proofs=warm)
+    assert report["layers"] == 1 and warm.hits > 0 and warm.checks == 0
+    assert tables.activation.cache_info().currsize == 1 and tables.gate.cache_info().currsize == 2
+    layer = model.language_model.model.layers[0]
+    h, x = expert_block._operands(geometry.of_block(layer.mlp), 4, 23)
+    assert products.same(_stock_end(layer.mlp, h, x, True), _layer_end(layer, h, x, True))

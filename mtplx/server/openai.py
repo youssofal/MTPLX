@@ -17831,7 +17831,12 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
         pass
     proofs = getattr(getattr(state, "runtime", None), "kernel_proofs", None)
     if proofs is not None:
+        status = record.get("sampled_draft_chain_status") or ""
+        if status.startswith("declined:"):
+            from ..kernels import launch_cuts
+            launch_cuts.declined("sampled_draft_chain", "request: " + status.removeprefix("declined:"))
         record["launch_cuts"] = _health_launch_cuts_payload(proofs)
+        record.update(_moe_route_receipt(state))
     # Wall clock for the row. Every completion path (normal, cancelled,
     # disconnected, the OpenCode title fast path) funnels through this sink,
     # so stamping it here is what lets the dashboard's request log say when a
@@ -20432,6 +20437,30 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         "demotions": demotions,
         "prefill_lanes": _health_prefill_lanes_payload(),
         "launch_cuts": _health_launch_cuts_payload(getattr(getattr(state, "runtime", None), "kernel_proofs", None)),
+        **_moe_route_receipt(state),
+    }
+
+
+def _moe_route_receipt(state):
+    runtime = getattr(state, "runtime", None)
+    proofs = getattr(runtime, "kernel_proofs", None)
+    if proofs is None:
+        return {}
+    frspec = (getattr(state, "draft_lm_head", None) or {}).get("frspec", {})
+    text = getattr(runtime.model, "language_model", runtime.model)
+    head = getattr(text, "_mtplx_frspec_draft_head", None)
+    in_use = head is not None and (
+        getattr(text, "_mtplx_draft_lm_head", None) is head
+        or getattr(getattr(text, "_mtp_draft_head_logits", None), "__self__", None) is head
+    )
+    return {
+        "kernel_proofs": {"checked": proofs.checks, "cached": proofs.hits},
+        "compact_vocabulary_installed": bool(frspec.get("installed")),
+        "draft_vocabulary_in_use": in_use,
+        "draft_vocabulary": frspec.get("vocabulary") if in_use else None,
+        "draft_vocabulary_rows": frspec.get("n", 0),
+        "draft_head_norm_checked": bool(getattr(text, "_mtplx_draft_head_norm_checked", False)),
+        "draft_head_norm_repairs": [r["tensor"] for r in getattr(state, "draft_head_norm_repairs", [])],
     }
 
 

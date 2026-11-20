@@ -50,7 +50,7 @@ def _text_model(model: Any) -> Any:
     return getattr(model, "language_model", model)
 
 
-def _make_requantized_head(module: Any, *, bits: int, group_size: int, mode: str) -> tuple[Any, dict[str, Any]]:
+def _make_requantized_head(module: Any, *, bits: int, group_size: int, mode: str, dtype=None) -> tuple[Any, dict[str, Any]]:
     started = time.perf_counter()
     if (
         int(module.bits) == int(bits)
@@ -81,6 +81,7 @@ def _make_requantized_head(module: Any, *, bits: int, group_size: int, mode: str
         bits=bits,
         group_size=group_size,
         mode=mode,
+        dtype=dtype,
     )
     report = {
         "original": {
@@ -157,6 +158,7 @@ def _requantize_in_row_chunks(
     group_size: int,
     mode: str,
     rows_per_chunk: int = _REQUANTIZE_ROWS_PER_CHUNK,
+    dtype=None,
 ) -> Any:
     """Requantize a ``QuantizedLinear`` head to ``bits``/``group_size`` in row chunks.
 
@@ -189,7 +191,7 @@ def _requantize_in_row_chunks(
             group_size=module.group_size,
             bits=module.bits,
             mode=module.mode,
-        ).astype(mx.bfloat16)
+        ).astype(dtype or mx.bfloat16)
         parts = mx.quantize(dense_chunk, group_size=group_size, bits=bits, mode=mode)
         weights.append(parts[0])
         scales.append(parts[1])
@@ -272,17 +274,17 @@ def _quantize_linear_like_head(
     raise TypeError(f"head is not Linear/QuantizedLinear: {type(module)!r}")
 
 
-def _make_quantized_dense_head(module: Any, *, bits: int, group_size: int, mode: str) -> tuple[Any, dict[str, Any]]:
+def _make_quantized_dense_head(module: Any, *, bits: int, group_size: int, mode: str, dtype=None) -> tuple[Any, dict[str, Any]]:
     import mlx.core as mx
     import mlx.nn as nn
 
     started = time.perf_counter()
-    dense = module.weight.astype(mx.bfloat16)
+    dense = module.weight.astype(dtype or mx.bfloat16)
     mx.eval(dense)
     linear = nn.Linear(int(dense.shape[1]), int(dense.shape[0]), bias=("bias" in module))
     linear.weight = dense
     if "bias" in module:
-        linear.bias = module.bias.astype(mx.bfloat16)
+        linear.bias = module.bias.astype(dtype or mx.bfloat16)
     quantized = nn.QuantizedLinear.from_linear(
         linear,
         group_size=group_size,
@@ -327,6 +329,7 @@ def _make_embedding_as_linear_head(
     bits: int,
     group_size: int,
     mode: str,
+    dtype=None,
 ) -> tuple[Any, dict[str, Any]]:
     import mlx.core as mx
     import mlx.nn as nn
@@ -361,10 +364,10 @@ def _make_embedding_as_linear_head(
             group_size=module.group_size,
             bits=module.bits,
             mode=module.mode,
-        ).astype(mx.bfloat16)
+        ).astype(dtype or mx.bfloat16)
         mx.eval(dense)
     elif isinstance(module, nn.Embedding):
-        dense = module.weight.astype(mx.bfloat16)
+        dense = module.weight.astype(dtype or mx.bfloat16)
         original = {
             "bits": "bf16",
             "group_size": None,
@@ -435,6 +438,15 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
             "elapsed_s": time.perf_counter() - started,
         }
 
+    def draft_dtype(module):
+        import mlx.core as mx
+
+        if getattr(rt, "kernel_proofs", None) is None:
+            return mx.bfloat16
+        scales = getattr(module, "scales", None)
+        source = scales if scales is not None else module.weight
+        return mx.float16 if source.dtype == mx.float16 else mx.bfloat16
+
     module = getattr(text, "lm_head", None)
     if module is not None:
         if _is_rotated_packed_head(module):
@@ -466,6 +478,7 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
                     bits=bits,
                     group_size=group_size,
                     mode=mode,
+                    dtype=draft_dtype(module),
                 )
             except (ZeroedDraftHeadError, RuntimeError) as exc:
                 # Fail closed to the head that is already resident: a
@@ -506,6 +519,7 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
                 bits=bits,
                 group_size=group_size,
                 mode=mode,
+                dtype=draft_dtype(module),
             )
         else:
             raise TypeError(f"lm_head is not Linear/QuantizedLinear: {type(module)!r}")
@@ -516,6 +530,7 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
             bits=bits,
             group_size=group_size,
             mode=mode,
+            dtype=draft_dtype(embed_tokens),
         )
     else:
         raise AttributeError("model has no lm_head and does not tie output projection to embeddings")
@@ -527,7 +542,13 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
     automatic = vocabulary is not None and "MTPLX_FRSPEC_DRAFT" not in os.environ
     if automatic or explicit:
         report = dict(report)
-        report["frspec"] = install_frspec_draft_head(text, default_vocab=vocabulary)
+        proofs = getattr(rt, "kernel_proofs", None)
+        report["frspec"] = install_frspec_draft_head(text, default_vocab=vocabulary, proofs=proofs)
+        if proofs is not None:
+            from .kernels import launch_cuts
+            result = report["frspec"]
+            if launch_cuts.model_verdict("compact_draft_vocabulary", result.get("reason")) and result["installed"]:
+                launch_cuts.engaged("compact_draft_vocabulary")
         if explicit and not report["frspec"].get("installed"):
             raise RuntimeError(
                 "FR-Spec draft head installation failed: "

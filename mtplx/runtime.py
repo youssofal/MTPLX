@@ -130,6 +130,7 @@ class MTPLXRuntime:
     model_path: Path
     mtp_enabled: bool
     contract: MTPContract
+    kernel_proofs: Any = field(default=None, kw_only=True, repr=False)
     sampled_draft_chain_default: bool = field(default=False, kw_only=True)
     draft_vocabulary: str | None = field(default=None, kw_only=True)
     mtp_adapter_path: Path | None = None
@@ -823,7 +824,15 @@ def load(
                 deepseek_v4_attn_proj_wide_m3_report,
             )
     runtime_metadata = _load_runtime_metadata(path)
-    measured_35b_speed = _measured_35b_speed_lane(runtime_metadata)
+    from .backends.fences import DRAFT_VOCABULARY
+    from .kernels import launch_cuts
+    from .kernels.first_use import ProofCache, moe_geometry
+
+    geometry = moe_geometry(config)
+    proofs = None
+    if geometry is not None and launch_cuts.on_gpu():
+        # In-memory weight edits have no immutable pack identity.
+        proofs = ProofCache(None, None) if proj_quant or proj_requant or mtp_adapter else ProofCache.for_pack(path)
     contract = (
         (contract or MTPContract())
         .with_runtime_metadata(runtime_metadata, preserve_explicit=True)
@@ -933,10 +942,10 @@ def load(
         # packed matmul each. Must run after MTP injection so the draft block's
         # MoE layer is packed too, and after load-coverage validation so the
         # packed parameter tree is never compared against checkpoint keys.
-        if measured_35b_speed:
+        if mtp_enabled and proofs is not None and launch_cuts.requested("compact_draft_weights"):
             from .mtp_patch import compact_dense_draft_weights
 
-            compacted = compact_dense_draft_weights(model)
+            compacted = compact_dense_draft_weights(model, geometry, proofs)
             logger.info("[draft] compact dense products: %s", compacted)
         if moe_pack_gate_up_enabled():
             pack_report = configure_moe_packed_projections(model)
@@ -1038,7 +1047,10 @@ def load(
         # would skip every block this lane had taken).
         from .kernels import expert_block
 
-        expert_block_report = expert_block.install(model, include_draft=measured_35b_speed)
+        expert_block_report = expert_block.install(
+            model, include_draft=bool(mtp_enabled and proofs and launch_cuts.requested("draft_expert_block")),
+            proofs=proofs,
+        )
         if expert_block_report["layers"] or expert_block_report["declined"] or expert_block_report["fenced"]:
             logger.info("[expert-block] %s", expert_block_report)
         # A trunk's recurrent layers run their verify rows between the
@@ -1046,7 +1058,7 @@ def load(
         # bit (launch cut recurrent_rows); every other model is left alone.
         from .kernels import recurrent_projections, recurrent_rows
 
-        projection_report = recurrent_projections.install(model) if measured_35b_speed else {}
+        projection_report = recurrent_projections.install(model, geometry, proofs) if proofs is not None else {}
         if projection_report:
             logger.info("[recurrent-projections] %s", projection_report)
 
@@ -1132,8 +1144,13 @@ def load(
         path,
         mtp_enabled,
         contract,
-        sampled_draft_chain_default=measured_35b_speed,
-        draft_vocabulary="builtin:qwen38-code-64k" if measured_35b_speed else None,
+        kernel_proofs=proofs,
+        sampled_draft_chain_default=bool(mtp_enabled and proofs and launch_cuts.requested("sampled_draft_chain")),
+        draft_vocabulary=(
+            "builtin:qwen38-code-64k"
+            if mtp_enabled and proofs and launch_cuts.requested("compact_draft_vocabulary") and not DRAFT_VOCABULARY.why_not(geometry)
+            else None
+        ),
         mtp_adapter_path=adapter_path,
         mtp_adapter_metadata=adapter_metadata,
         mtp_adapter_merge_report=adapter_merge_report,
@@ -1751,18 +1768,6 @@ def _mtp_alias_load_path(path: Path, config: dict[str, Any] | None) -> Path:
         # Wrapper construction is best-effort; the raw path preserves the
         # original (informative) mlx_lm error.
         return path
-
-
-def _measured_35b_speed_lane(metadata: dict[str, Any] | None) -> bool:
-    from .profiles import QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID
-
-    if (metadata or {}).get("public_model_id") != QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID:
-        return False
-    import mlx.core as mx
-    from .kernels.launch_cuts import on_gpu
-
-    device_info = getattr(mx, "device_info", None)
-    return bool(device_info and on_gpu() and device_info().get("device_name") == "Apple M5 Max")
 
 
 def _load_runtime_metadata(path: Path) -> dict[str, Any] | None:

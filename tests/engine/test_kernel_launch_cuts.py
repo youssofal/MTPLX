@@ -41,6 +41,8 @@ WINDOW_ROWS = (9, 13, 17, 25)
 
 
 DEFAULT_SET = {
+    "draft_expert_block",
+    "recurrent_projections",
     "decode_widths",
     "expert_block",
     "gdn_commit",
@@ -99,12 +101,13 @@ def test_switch_default_is_the_default_set_and_zero_is_none(monkeypatch):
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     names = _class_a()
     assert DEFAULT_SET | set(NAMED_ONLY) <= set(names)
-    assert set(launch_cuts.DEFAULT_ON) == DEFAULT_SET
+    defaults = DEFAULT_SET | {"compact_draft_weights", "compact_draft_vocabulary", "sampled_draft_chain", "packed_verify_attention"}
+    assert set(launch_cuts.DEFAULT_ON) == defaults
     for value in (None, "a"):
         if value is not None:
             monkeypatch.setenv(launch_cuts.ENV, value)
         for name in launch_cuts.CUTS:
-            assert launch_cuts.requested(name) is (name in DEFAULT_SET), (value, name)
+            assert launch_cuts.requested(name) is (name in defaults), (value, name)
     monkeypatch.setenv(launch_cuts.ENV, "0")
     for name in launch_cuts.CUTS:
         assert not launch_cuts.requested(name)
@@ -171,7 +174,7 @@ def test_a_new_class_a_cut_is_off_until_the_switch_names_it(monkeypatch):
 def test_class_c_cuts_are_off_unless_named(monkeypatch):
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     for name, (klass, _what) in launch_cuts.CUTS.items():
-        if klass == "C":
+        if klass == "C" and name != "packed_verify_attention":
             assert not launch_cuts.requested(name)
             monkeypatch.setenv(launch_cuts.ENV, f"a,{name}")
             assert launch_cuts.requested(name)
@@ -183,7 +186,10 @@ def test_every_requested_cut_is_proven_on_this_gpu(monkeypatch):
     report = launch_cuts.prove_all()
     for name in _class_a():
         assert report[name]["requested"], name
-        assert report[name]["proven"] is True, (name, report[name]["off_reason"])
+        if name == "draft_expert_block":
+            assert report[name]["proven"] is None  # the draft layer supplies its operands at install
+        else:
+            assert report[name]["proven"] is True, (name, report[name]["off_reason"])
 
 
 def test_no_cut_is_served_probed_or_remembered_off_the_gpu():
@@ -939,6 +945,9 @@ def test_cuts_are_proven_on_the_gpu_path_an_m1_to_m4_takes():
     line = next(l for l in out.stdout.splitlines() if l.startswith("REPORT "))
     report = json.loads(line[len("REPORT "):])
     for name, entry in report.items():
+        if name in {"draft_expert_block", "packed_verify_attention", "compact_draft_vocabulary", "compact_draft_weights", "sampled_draft_chain"}:
+            assert entry["proven"] is None  # no model or request in this process
+            continue
         if entry["requested"] and entry["off_reason"] != "the rows kernel itself is off on this GPU":
             assert entry["proven"] is True, (name, entry["off_reason"])
 

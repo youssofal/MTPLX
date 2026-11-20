@@ -4,7 +4,7 @@ Each threadgroup reads one original weight pack and writes directly into one
 contiguous result. The model keeps its original weights for every other call.
 """
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 from itertools import accumulate
 
@@ -91,25 +91,43 @@ def _prove(layers, shapes, rows, context):
     return (tuple(chosen[name] for name in NAMES) if chosen else None), reason
 
 
-def install(model):
+def _check_group(layers, shapes, rows, context):
+    first, why = _prove(modules(layers[0]), shapes, rows, context)
+    if why or first is None:
+        return None, why or "no proven arithmetic"
+    if len(layers) > 1:
+        last, why = _prove(modules(layers[-1]), shapes, rows, context)
+        if why or last != first:
+            return None, why or "the last recurrent layer selected different arithmetic"
+    return list(first), None
+
+
+def _decline(reason):
+    launch_cuts.declined(CUT, reason)
+    return {"declined": reason}
+
+
+def install(model, geometry, proofs):
     if not launch_cuts.serves(CUT):
-        return {}
+        return _decline(launch_cuts.report()[CUT]["off_reason"] or "switch off or GPU unavailable")
     text = getattr(model, "language_model", model)
     trunk = getattr(text, "model", text)
     recurrent = [layer.linear_attn for layer in getattr(trunk, "layers", ()) if getattr(layer, "is_linear", False)]
-    if len(recurrent) != 30:
-        return {"declined": "the model has a different recurrent layer count"}
+    if len(recurrent) != len(geometry.recurrent_layers):
+        return _decline("the recurrent layer count differs from the config")
+    heads = geometry.recurrent
+    outputs = (heads.conv_width, heads.value_width, heads.value_heads, heads.value_heads)
     by_shape = {}
     for layer in recurrent:
         matrices = modules(layer)
         try:
             shapes = tuple(dense_product(m, name) for m, name in zip(matrices, NAMES))
         except Unfit as exc:
-            return {"declined": str(exc)}
-        if shapes[0].inputs != 2048 or tuple(s.outputs for s in shapes) != (8192, 4096, 32, 32):
-            return {"declined": "unsupported recurrent input sizes"}
+            return _decline(str(exc))
+        if shapes[0].inputs != geometry.width or tuple(s.outputs for s in shapes) != outputs:
+            return _decline("recurrent input sizes differ from the config")
         if any(m.scales.dtype != matrices[0].scales.dtype or s.inputs != shapes[0].inputs for m, s in zip(matrices, shapes)):
-            return {"declined": "input products have different types or input widths"}
+            return _decline("input products have different types or input widths")
         by_shape.setdefault((shapes, matrices[0].scales.dtype), []).append(layer)
     report = {"layers": 0, "served": [], "declined": {}}
     for (shapes, dtype), layers in by_shape.items():
@@ -117,15 +135,13 @@ def install(model):
         for rows in WIDTHS:
             for context in ("eager", "compiled"):
                 label = f"{rows} rows, {context}"
-                first, reason = _prove(modules(layers[0]), shapes, rows, context)
-                if first is not None:
-                    last, reason = _prove(modules(layers[-1]), shapes, rows, context)
-                    if last != first:
-                        reason = reason or "the last recurrent layer selected different arithmetic"
+                key = [str(dtype), [asdict(shape) for shape in shapes], rows, context]
+                forms, reason = proofs.decide(CUT, key, lambda: _check_group(layers, shapes, rows, context))
                 if reason:
                     report["declined"][label] = reason
+                    launch_cuts.declined(CUT, f"{label}: {reason}")
                 else:
-                    plans[rows, context] = first
+                    plans[rows, context] = tuple(forms)
                     report["served"].append(label)
         if plans:
             for index, layer in enumerate(layers):
@@ -135,12 +151,14 @@ def install(model):
 
 
 def project(binding, x):
-    if len(x.shape) != 3 or x.shape[0] != 1 or x.dtype != binding.dtype:
+    if len(x.shape) != 3 or x.shape[0] != 1 or x.shape[-1] != binding.shapes[0].inputs or x.dtype != binding.dtype:
         if binding.counts:
             launch_cuts.declined(CUT, "input shape or dtype")
         return None
     context = launch_cuts.call_context()
     if context is None:
+        if binding.counts:
+            launch_cuts.declined(CUT, "outside decode phases")
         return None
     forms = binding.plans.get((int(x.shape[1]), "compiled" if context == launch_cuts.COMPILED else "eager"))
     if forms is None:
