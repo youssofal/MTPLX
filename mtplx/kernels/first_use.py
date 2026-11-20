@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 # Tight margins need millisecond buffers and interleaved samples. A losing
 # install must reproduce on a separate load before it can retire a shape.
 _WIN_PERCENT, _LOSS_PERCENT = 5, 2
-_RACE_ROUNDS, _BUFFER_NS, _MIN_BUFFER_NS, _MAX_REPEATS = 9, 1_500_000, 1_000_000, 1024
+_RACE_ROUNDS, _BUFFER_NS, _MIN_BUFFER_NS, _MAX_REPEATS = 9, 1_500_000, 1_000_000, 4096
 
 
 @dataclass(frozen=True)
@@ -376,18 +376,21 @@ def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False):
             steps = program.ir.steps
             between = [replace(steps[0], barrier_before=True), *steps[1:]]
             batches.append(executor.seal(replace(program.ir, steps=steps + between * (repeats - 1))))
-        fastest = min(timed(batch)[0] for batch in batches)
-        if fastest >= _BUFFER_NS or repeats == _MAX_REPEATS:
-            break
-        repeats = min(_MAX_REPEATS, max(repeats + 1, math.ceil(_BUFFER_NS * repeats / fastest)))
-    samples = [[], []]
-    encodes = [[], []]
-    for n in range(_RACE_ROUNDS):
-        for index in ((0, 1) if n % 2 == 0 else (1, 0)):
+        samples = [[], []]
+        encodes = [[], []]
+        # A busy calibration replay can become much faster as the GPU warms.
+        # Restart both arms at the longer batch length if any measured replay is short.
+        order = (0, 1, 1, 0)  # Alternate which arm goes first in a pair.
+        for trial in range(2 * _RACE_ROUNDS):
+            index = order[trial % len(order)]
             elapsed, encode = timed(batches[index])
             if elapsed < _MIN_BUFFER_NS:
-                raise RuntimeError("GPU timing batch was shorter than one millisecond")
+                break
             samples[index].append(max(1, round(elapsed / repeats)))
             if include_encode:
                 encodes[index].append(max(0, round(encode / repeats)))
-    return GpuRace(tuple(samples[0]), tuple(samples[1]), repeats, tuple(encodes[0]), tuple(encodes[1]), launches)
+        else:
+            return GpuRace(tuple(samples[0]), tuple(samples[1]), repeats, tuple(encodes[0]), tuple(encodes[1]), launches)
+        if repeats == _MAX_REPEATS:
+            raise RuntimeError("GPU timing batch was shorter than one millisecond")
+        repeats = min(_MAX_REPEATS, math.ceil(_BUFFER_NS * repeats / elapsed))
