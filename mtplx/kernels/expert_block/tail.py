@@ -166,15 +166,12 @@ def prove(g: Geometry, rows: int, context: str, seed: int, real: Optional[mx.arr
     """
 
     cases = _cases(g, rows, seed) + ([] if real is None else [real])
-    try:
-        for logits in cases:
-            want = tables.run(context, lambda a: library(g, a), logits)
-            got = tables.run(context, lambda a: launch(g, a), logits)
-            for name, left, right in zip(("the expert ids", "the scores", "the softmax"), want, got):
-                if not products.same(left, right):
-                    return f"{name} differ from the library's"
-    except Exception as exc:  # noqa: BLE001 - a kernel that does not build here keeps the library's launches
-        return f"{type(exc).__name__}: {exc}"
+    for logits in cases:
+        want = tables.run(context, lambda a: library(g, a), logits)
+        got = tables.run(context, lambda a: launch(g, a), logits)
+        for name, left, right in zip(("the expert ids", "the scores", "the softmax"), want, got):
+            if not products.same(left, right):
+                return f"{name} differ from the library's"
     return None
 
 

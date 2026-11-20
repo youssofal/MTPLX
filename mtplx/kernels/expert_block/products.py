@@ -35,6 +35,7 @@ from typing import Callable, Optional
 import mlx.core as mx
 
 from mtplx.kernels import library_source
+from mtplx.kernels.first_use import Incomplete, Mismatch
 from mtplx.kernels.expert_block.geometry import Product
 
 FAST, PLAIN, WIDE = "fast", "plain", "wide"
@@ -108,8 +109,8 @@ def settle(
     while True:
         try:
             wrong = attempt(dict(forms))
-        except Exception as exc:  # noqa: BLE001 - a kernel that does not build here keeps the library's launches
-            return None, f"{type(exc).__name__}: {exc}"
+        except Exception as exc:  # keep the direct caller's refusal and retry after this load
+            return None, Incomplete(f"{type(exc).__name__}: {exc}")
         if not wrong:
             for name, form in forms.items():
                 product, rows = products_[name]
@@ -118,7 +119,7 @@ def settle(
         for name in wrong:
             later = options[name][options[name].index(forms[name]) + 1 :]
             if not later:
-                return None, f"no library form gives the bits of {name}"
+                return None, Mismatch(f"no library form gives the bits of {name}")
             forms[name] = later[0]
 
 

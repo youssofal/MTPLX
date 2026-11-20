@@ -183,13 +183,10 @@ def prove(
     forms, why = products.settle({"routed_in": (g.routed_in, 1), "routed_up": (g.routed_up, 1)}, attempt)
     if forms is None:
         return None, why
-    try:
-        for case, want in zip(cases, wants):
-            got = tables.run(context, lambda a, b: launch(block, g, forms, a, b), *case)
-            if not all(products.same(left, right) for left, right in zip(want, got)):
-                return None, "the routed experts' activated values differ from the library's"
-    except Exception as exc:  # noqa: BLE001 - a kernel that does not build here is not served
-        return None, f"{type(exc).__name__}: {exc}"
+    for case, want in zip(cases, wants):
+        got = tables.run(context, lambda a, b: launch(block, g, forms, a, b), *case)
+        if not all(products.same(left, right) for left, right in zip(want, got)):
+            return None, "the routed experts' activated values differ from the library's"
     return forms, None
 
 
