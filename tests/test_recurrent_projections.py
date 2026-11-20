@@ -31,7 +31,7 @@ def test_one_dispatch_writes_each_projections_original_rows(rows, context, dtype
 
 
 @pytest.mark.parametrize("dual", [False, True])
-def test_only_the_dual_die_layout_prices_a_proven_combined_launch(monkeypatch, dual):
+def test_three_saved_encodes_are_structural_on_both_die_layouts(monkeypatch, dual):
     from mtplx import nax_detect
     from mtplx.kernels.first_use import ProofCache
 
@@ -46,8 +46,9 @@ def test_only_the_dual_die_layout_prices_a_proven_combined_launch(monkeypatch, d
     geometry = SimpleNamespace(width=512, recurrent_layers=(0,), recurrent=heads)
     monkeypatch.setattr(nax_detect, "dual_die_gpu", lambda: dual)
     monkeypatch.setattr(projections, "WIDTHS", (4,))
-    monkeypatch.setattr(projections, "_price_group", lambda *_: (100, 98))
+    from mtplx.kernels import first_use
+    monkeypatch.setattr(first_use, "gpu_minima", lambda *args: pytest.fail("unexpected GPU-only price"))
     proofs = ProofCache(None, None)
     report = projections.install(SimpleNamespace(layers=[layer]), geometry, proofs)
-    assert report["layers"] == (0 if dual else 1), report
-    assert len(proofs.race_report(projections.CUT)) == (2 if dual else 0)
+    assert report["layers"] == 1, report
+    assert proofs.race_report(projections.CUT) == []

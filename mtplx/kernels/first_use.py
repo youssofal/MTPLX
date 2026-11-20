@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import re
-import time
 import tempfile
+import time
+from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from threading import RLock
@@ -19,6 +21,30 @@ from mtplx.backends import signature
 from mtplx.backends.geometry import Geometry
 
 log = logging.getLogger(__name__)
+
+
+# Tight margins need millisecond buffers and interleaved samples. A losing
+# install must reproduce on a separate load before it can retire a shape.
+_WIN_PERCENT, _LOSS_PERCENT = 5, 2
+_RACE_ROUNDS, _BUFFER_NS, _MIN_BUFFER_NS, _MAX_REPEATS = 9, 1_500_000, 1_000_000, 1024
+
+
+@dataclass(frozen=True)
+class GpuRace:
+    stock: tuple[int, ...]
+    candidate: tuple[int, ...]
+    repeats: int
+
+    def __iter__(self):
+        return iter((min(self.stock), min(self.candidate)))
+
+    def receipt(self):
+        return {"rounds": len(self.stock), "dispatch_repeats": self.repeats,
+                "stock_gpu_max_ns": max(self.stock), "candidate_gpu_max_ns": max(self.candidate)}
+
+    def stable(self, margin):
+        return all((max(arm) - min(arm)) * 100 <= margin * min(arm)
+                   for arm in (self.stock, self.candidate))
 
 
 def moe_geometry(config):
@@ -115,6 +141,7 @@ class ProofCache:
         self.identity_error = identity_error
         self._memo = {}
         self._races = {}
+        self._published = set()
         self._lock = RLock()
         self._prepared = False
         self.hits = 0
@@ -169,6 +196,21 @@ class ProofCache:
         """Per-shape GPU minima and their decision, including results reused from disk."""
         return list(self._races.get(name, {}).values())
 
+    def verdict(self, name, shape, prove, *, race=None):
+        """Publish each shape's model-bound decision once per boot, including a refusal."""
+        from . import launch_cuts
+
+        with self._lock:
+            result = self._decide(name, shape, prove, race)
+            key = (name, _digest(shape), race is not None)
+            if key not in self._published:
+                launch_cuts.model_verdict(name, result[1])
+                self._published.add(key)
+            return result
+
+    def timing_for(self, name, shape):
+        return self._races.get(name, {}).get(_digest([name, shape, True]))
+
     def decide(self, name, shape, prove, *, race=None):
         """Return (plan, reason). prove() returns that pair. Optional race(plan) returns two GPU minima in ns.
 
@@ -184,17 +226,20 @@ class ProofCache:
             return self._memo[key]
         self._prepare()
         path = self.directory / f"{name}-{key}.json" if self.directory and re.fullmatch(r"[A-Za-z0-9_.-]+", name) else None
+        prior_loss = False
         if path is not None:
             try:
                 saved = json.loads(path.read_bytes())
                 result, timing = saved["result"], saved["race"]
                 if saved["checksum"] != _digest([self.identity, key, result, timing]) or len(result) != 2:
                     raise ValueError("proof checksum or result layout differs")
-                if timing is not None:
-                    self._races.setdefault(name, {})[key] = {**timing, "from_cache": True}
-                self.hits += 1
-                self._memo[key] = tuple(result)
-                return self._memo[key]
+                prior_loss = bool(timing and timing["decision"] == "loss" and not timing["confirmed"])
+                if not prior_loss:
+                    if timing is not None:
+                        self._races.setdefault(name, {})[key] = {**timing, "from_cache": True}
+                    self.hits += 1
+                    self._memo[key] = tuple(result)
+                    return self._memo[key]
             except FileNotFoundError:
                 pass
             except (OSError, KeyError, TypeError, ValueError) as exc:
@@ -208,16 +253,24 @@ class ProofCache:
                 raise ValueError("a proof must return either a plan or a decline reason")
             persist = plan is not None or isinstance(reason, Mismatch)
             if plan is not None and race is not None:
-                stock, candidate = race(plan)
+                samples = race(plan)
+                stock, candidate = samples
                 if any(type(t) is not int or t <= 0 for t in (stock, candidate)):
                     raise ValueError("missing Metal command-buffer timestamps")
-                if candidate * 100 <= stock * 95:
-                    decision = "win"
-                elif candidate * 100 >= stock * 102:
-                    decision = "loss"
+                if candidate * 100 <= stock * (100 - _WIN_PERCENT):
+                    decision, margin = "win", _WIN_PERCENT
+                elif candidate * 100 >= stock * (100 + _LOSS_PERCENT):
+                    decision, margin = "loss", _LOSS_PERCENT
                 else:
-                    decision = "inconclusive"
-                timing = {"shape": shape, "stock_gpu_ns": stock, "candidate_gpu_ns": candidate, "decision": decision}
+                    decision, margin = "inconclusive", _WIN_PERCENT
+                details = {}
+                if isinstance(samples, GpuRace):
+                    details = samples.receipt()
+                    if not samples.stable(margin):
+                        decision = "inconclusive"
+                timing = {"shape": shape, "stock_gpu_ns": stock, "candidate_gpu_ns": candidate,
+                          "decision": decision, "confirmed": decision == "win" or (decision == "loss" and prior_loss),
+                          **details}
                 self._races.setdefault(name, {})[key] = {**timing, "from_cache": False}
                 if decision != "win":
                     plan, reason = None, f"GPU minimum {candidate} ns vs stock {stock} ns ({decision})"
@@ -227,6 +280,11 @@ class ProofCache:
             persist = False
 
         self._memo[key] = (plan, reason)
+        if prior_loss and not persist and path is not None:
+            try:
+                path.unlink(missing_ok=True)  # a later loss needs a fresh confirming boot
+            except OSError as exc:
+                log.warning("Could not clear the earlier loss at %s: %s", path, exc)
         if persist and path is not None:
             result = [plan, reason]
             try:
@@ -238,24 +296,50 @@ class ProofCache:
 
 
 def gpu_minima(stock, candidate, inputs, *, pinned=()):
-    """Interleave five warmed replays per arm, timing whole Metal command buffers.
+    """Time warmed, interleaved batches on the process engine. Only private, read-only operands qualify.
 
-    Arms take private read-only inputs. Pin any model weights they close over.
+    Closed-over weights are declared as explicit replay inputs, so timing them cannot
+    pin another copy of a model for the lifetime of the process. Each arm reuses one
+    set of output/scratch buffers, with a barrier between invocations.
     """
     import mlx.core as mx
-    from mtplx.engine.runtime import Engine
+    from mtplx.engine.runtime import engine
 
-    engine = Engine(label="first-use race")
-    mx.eval(inputs, list(pinned))
-    engine.pin(list(pinned))
+    executor = engine()
+    operands = list(inputs) + list(pinned)
+    mx.eval(*operands)
+
+    def timed(program):
+        receipt, why = executor.time_form(program, operands, dispatch="concurrent", barriers="recorded", split=0)
+        if why or receipt["command_buffers"] != 1 or receipt["gpu_ns"] <= 0:
+            raise RuntimeError(why or "missing single-buffer GPU time")
+        return int(receipt["gpu_ns"])
+
     programs = []
     for name, arm in (("stock", stock), ("candidate", candidate)):
         mx.eval(arm(*inputs))
-        program, _ = engine.record_function(arm, inputs, name=name)
+        program, _ = executor.record_function(lambda *xs: arm(*xs[:len(inputs)]), operands, name=name)
+        if program.clobbered_inputs or not program.ir.steps or any(b.role == "seed" for b in program.ir.buffers):
+            raise ValueError(f"{name} timing requires an independently repeatable graph")
         programs.append(program)
+
+    fastest = min(timed(program) for program in programs)
+    repeats = min(_MAX_REPEATS, max(2, math.ceil(_BUFFER_NS / fastest)))
+    while True:
+        batches = []
+        for program in programs:
+            steps = program.ir.steps
+            between = [replace(steps[0], barrier_before=True), *steps[1:]]
+            batches.append(executor.seal(replace(program.ir, steps=steps + between * (repeats - 1))))
+        fastest = min(timed(batch) for batch in batches)
+        if fastest >= _BUFFER_NS or repeats == _MAX_REPEATS:
+            break
+        repeats = min(_MAX_REPEATS, max(repeats + 1, math.ceil(_BUFFER_NS * repeats / fastest)))
     samples = [[], []]
-    for _ in range(5):
-        for program, times in zip(programs, samples):
-            engine.run(program, inputs)
-            times.append(engine.last_run()["gpu_ns"])
-    return tuple(min(times) for times in samples)
+    for n in range(_RACE_ROUNDS):
+        for index in ((0, 1) if n % 2 == 0 else (1, 0)):
+            elapsed = timed(batches[index])
+            if elapsed < _MIN_BUFFER_NS:
+                raise RuntimeError("GPU timing batch was shorter than one millisecond")
+            samples[index].append(max(1, round(elapsed / repeats)))
+    return GpuRace(tuple(samples[0]), tuple(samples[1]), repeats)

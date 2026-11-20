@@ -35,10 +35,16 @@ def test_a_speed_race_requires_a_measured_margin_and_a_bit_proof(tmp_path):
         assert (why is None) == (decision == "win")
         receipt = cache.race_report("tile")[-1]
         assert receipt == {"shape": shape, "stock_gpu_ns": 100, "candidate_gpu_ns": candidate,
-                           "decision": decision, "from_cache": False}
+                           "decision": decision, "confirmed": decision == "win", "from_cache": False}
         next_load = ProofCache("a", tmp_path)
         if decision == "inconclusive":
             assert next_load.decide("tile", shape, lambda: (True, None), race=lambda _: (100, 90)) == (True, None)
+        elif decision == "loss":
+            assert next_load.decide("tile", shape, lambda: (True, None), race=lambda _: (100, candidate)) == (plan, why)
+            assert next_load.race_report("tile")[0]["confirmed"]
+            third = ProofCache("a", tmp_path)
+            assert third.decide("tile", shape, lambda: pytest.fail("confirmed loss rechecked"), race=failed) == (plan, why)
+            assert third.race_report("tile")[0]["from_cache"]
         else:
             assert next_load.decide("tile", shape, lambda: (None, "again"), race=failed) == (plan, why)
             assert next_load.race_report("tile") == [{**receipt, "from_cache": True}]
@@ -154,3 +160,33 @@ def test_expired_owned_identities_are_pruned_while_unknown_files_survive(tmp_pat
     ProofCache("current GPU", tmp_path).decide("input", 1, lambda: (True, None))
     assert not old.directory.exists()
     assert legacy.read_text() == "old format"
+
+
+def test_unstable_batches_do_not_admit_or_confirm_a_loss(tmp_path):
+    from mtplx.kernels.first_use import GpuRace
+
+    def measure(a, b):
+        arm = GpuRace(tuple(a), tuple(b), 16)
+        cache = ProofCache("device", tmp_path)
+        cache.decide("test", 1, lambda: (True, None), race=lambda _: arm)
+        return cache.race_report("test")[0]
+
+    assert not measure([100] * 9, [104] * 9)["confirmed"]
+    assert measure([100] * 8 + [180], [84] * 9)["decision"] == "inconclusive"
+    assert not measure([100] * 9, [104] * 9)["confirmed"]
+    assert measure([100] * 9, [104] * 9)["confirmed"]
+
+
+def test_native_race_repeats_private_arithmetic_in_one_command_buffer():
+    import mlx.core as mx
+    from mtplx.engine.runtime import available
+    from mtplx.kernels.first_use import gpu_minima, _RACE_ROUNDS
+
+    if not available():
+        pytest.skip("native Metal timing module unavailable")
+    x = mx.ones(4096)
+    weight = mx.arange(4096, dtype=mx.float32)
+    timing = gpu_minima(lambda v: v + weight, lambda v: v * weight, [x], pinned=[weight])
+    assert len(timing.stock) == len(timing.candidate) == _RACE_ROUNDS
+    assert timing.repeats > 1 and all(t > 0 for t in timing)
+    assert float(mx.sum(x).item()) == 4096
