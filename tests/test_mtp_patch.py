@@ -514,3 +514,32 @@ def test_prequantized_nondivisor_padded_geometry_keeps_declared_contract() -> No
     weights = _geometry_weights(packed_cols=641, scale_groups=64)
     corrected = _contract_with_prequantized_tensor_geometry(contract, weights)
     assert corrected.mtp_quant_group_size == 64
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+def test_compacting_a_draft_preserves_the_dtype_and_never_visits_the_target(dtype_name, tmp_path):
+    from types import SimpleNamespace
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mtplx.kernels.first_use import ProofCache
+    from mtplx.mtp_patch import compact_dense_draft_weights
+
+    dtype = getattr(mx, dtype_name)
+    def linear(inputs=64):
+        m = nn.Linear(inputs, 64, bias=False)
+        m.set_dtype(dtype)
+        return m
+
+    attention = SimpleNamespace(**{key: linear() for key in ("q_proj", "k_proj", "v_proj", "o_proj")})
+    shared = SimpleNamespace(**{key: linear() for key in ("gate_proj", "up_proj", "down_proj")})
+    block = SimpleNamespace(switch_mlp=object(), shared_expert=shared, gate=linear(), shared_expert_gate=linear())
+    draft = SimpleNamespace(fc=linear(128), layers=[SimpleNamespace(self_attn=attention, mlp=block)])
+    target = linear(128)
+    model = SimpleNamespace(mtp=draft, fc=target)
+    geometry = SimpleNamespace(width=64, draft_head=SimpleNamespace(layers=1))
+    proofs = ProofCache(dtype_name, tmp_path)
+    changed = compact_dense_draft_weights(model, geometry, proofs)
+    assert len(changed) == proofs.checks == 10
+    assert (draft.fc.bits, block.gate.bits, attention.q_proj.bits) == (4, 8, 4)
+    assert all(m.scales.dtype == dtype for m in (draft.fc, block.gate, shared.up_proj, attention.q_proj))
+    assert model.fc is target and isinstance(model.fc, nn.Linear)

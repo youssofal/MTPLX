@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
+import pytest
 
 from mtplx.draft_lm_head import _install_draft_lm_head
 from mtplx.mtp_adapters import LoRALinear
@@ -125,3 +126,24 @@ def test_install_draft_lm_head_shares_a_rotated_packed_target_head() -> None:
     mx.eval(logits)
     assert logits.shape == (1, 2, 64)
 
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_automatic_ranked_head_and_sampled_chain_prove_their_actual_rows(dtype, tmp_path):
+    from mtplx.kernels.first_use import ProofCache
+    from mtplx.qwen4_draft_device_chain import claim, release
+    from mtplx.sampling import SamplerConfig
+
+    dense = nn.Linear(64, 248_320, bias=False)
+    dense.set_dtype(dtype)
+    head = nn.QuantizedLinear.from_linear(dense, group_size=64, bits=8)
+    text = SimpleNamespace(lm_head=head, _mtplx_uses_configured_draft_head=True)
+    proofs = ProofCache(str(dtype), tmp_path)
+    rt = SimpleNamespace(model=text, kernel_proofs=proofs, draft_vocabulary="builtin:qwen38-code-64k")
+    ranked = _install_draft_lm_head(rt, bits=4, group_size=64, mode="affine")["frspec"]
+    assert ranked["installed"] and ranked["n"] == 65_536, ranked
+    assert text._mtplx_frspec_draft_head.head.scales.dtype == dtype
+    plan, reason = claim(rt, SamplerConfig(temperature=0.6, top_p=0.95, top_k=20))
+    assert reason is None and plan is not None and plan.rows == ranked["n"]
+    assert proofs.checks == 2
+    release(plan)

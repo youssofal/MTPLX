@@ -318,19 +318,26 @@ def _quantize_mtp_module(mtp: Any, contract: MTPContract) -> None:
     nn.quantize(mtp, class_predicate=predicate)
 
 
-def compact_dense_draft_weights(model: Any) -> tuple[str, ...]:
-    """Pack the 35B draft's floating-point products. Target weights are never visited."""
-    text = getattr(model, "language_model", model)
+def compact_dense_draft_weights(model: Any, geometry, proofs) -> tuple[str, ...]:
+    """Pack the proposal's remaining dense products after checking their quantized arithmetic."""
+    from mlx import nn
+    import mlx.core as mx
+    from .kernels import launch_cuts
+
+    cut = "compact_draft_weights"
+    text = _text_model(model)
     draft = getattr(text, "mtp", None)
-    if draft is None or len(draft.layers) != 1 or tuple(draft.fc.weight.shape) != (2048, 4096):
+    if draft is None or len(draft.layers) != 1 or geometry.draft_head.layers != len(draft.layers):
+        launch_cuts.model_verdict(cut, "unsupported draft layer count")
+        return ()
+    fc = draft.fc
+    inputs = fc.scales.shape[-1] * fc.group_size if isinstance(fc, nn.QuantizedLinear) else fc.weight.shape[-1]
+    if (fc.weight.shape[0], inputs) != (geometry.width, 2 * geometry.width):
+        launch_cuts.model_verdict(cut, "the draft projection differs from the config width")
         return ()
     layer = draft.layers[0]
     if not hasattr(layer.mlp, "switch_mlp") or not hasattr(layer.mlp, "shared_expert"):
-        return ()
-    from mlx import nn
-    import mlx.core as mx
-
-    if not hasattr(mx, "device_info") or mx.device_info().get("device_name") != "Apple M5 Max":
+        launch_cuts.model_verdict(cut, "draft has no routed and shared experts")
         return ()
     targets = [(draft, "fc", "fc", 4), (layer.mlp, "gate", "router", 8),
                (layer.mlp, "shared_expert_gate", "shared_router", 8)]
@@ -339,15 +346,42 @@ def compact_dense_draft_weights(model: Any) -> tuple[str, ...]:
         (layer.mlp.shared_expert, "shared_expert", ("gate_proj", "up_proj", "down_proj")),
     ):
         targets.extend((owner, name, f"{prefix}.{name}", 4) for name in names)
-    changed = []
+    pending = []
     for owner, name, label, bits in targets:
         original = getattr(owner, name)
-        if isinstance(original, nn.Linear) and original.weight.dtype in (mx.bfloat16, mx.float16):
+        if isinstance(original, nn.QuantizedLinear):
+            continue
+        if not isinstance(original, nn.Linear) or original.weight.dtype not in (mx.float16, mx.bfloat16):
+            launch_cuts.model_verdict(cut, f"{label}: unsupported draft product")
+            return ()
+        try:
             packed = nn.QuantizedLinear.from_linear(original, group_size=64, bits=bits)
             mx.eval(packed.parameters())
-            setattr(owner, name, packed)
-            changed.append(label)
-    return tuple(changed)
+        except (RuntimeError, ValueError) as exc:
+            launch_cuts.model_verdict(cut, f"{label}: {exc}")
+            return ()
+
+        def check():
+            # The proposal may change precision. Its packing and matrix product
+            # must still equal MLX's affine quantization of this draft weight.
+            weight, scales, biases = mx.quantize(original.weight, group_size=64, bits=bits)
+            x = mx.random.normal((1, original.weight.shape[-1]), key=mx.random.key(31)).astype(original.weight.dtype)
+            ref = mx.quantized_matmul(x, weight, scales, biases, transpose=True, group_size=64, bits=bits)
+            if "bias" in original:
+                ref = ref + original.bias
+            return (True, None) if launch_cuts.bits_equal(packed(x), ref) else (None, "packed product differs")
+
+        _, why = proofs.decide(cut, [label, list(original.weight.shape), str(original.weight.dtype), bits], check)
+        if why is not None:
+            launch_cuts.model_verdict(cut, f"{label}: {why}")
+            return ()
+        pending.append((owner, name, label, packed))
+
+    for owner, name, _, packed in pending:
+        setattr(owner, name, packed)
+    launch_cuts.model_verdict(cut, None)
+    launch_cuts.engaged(cut, len(targets))
+    return tuple(label for _, _, label, _ in pending)
 
 
 def _stack_mtp_moe_experts(
@@ -859,6 +893,8 @@ def inject_mtp_support(
     # unshifted_mtp_norms): reported in /health and every request's log row.
     from .compressed_tensors import LAST_MTP_NORM_REPAIRS
 
+    from .compressed_tensors import draft_head_norm_repair_enabled
+    text_model._mtplx_draft_head_norm_checked = draft_head_norm_repair_enabled()
     text_model._mtplx_draft_head_norm_repairs = [dict(r) for r in LAST_MTP_NORM_REPAIRS]
 
     original_text_class = text_model.__class__

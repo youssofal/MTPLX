@@ -317,6 +317,55 @@ def _packed_partials_kernel():
     )
 
 
+def portable_thresholds(geometry, proofs, threshold, max_context):
+    """Choose the first winning KV capacity for each portable verify width, once per GPU and pack."""
+    from mtplx.kernel_selfcheck import _check_gqa_packed, _SDPA_TOLERANCE
+    from .first_use import gpu_minima
+    from . import launch_cuts
+
+    heads, kv, d = geometry.heads, geometry.kv_heads, geometry.head_dim
+    dtype = getattr(mx, geometry.float_type)
+    thresholds = {}
+    for rows in range(2, 9):
+        shape = [heads, kv, d, rows, str(dtype)]
+        def check():
+            error = _check_gqa_packed(mx, dtype, d=d, q_len=rows, heads=(heads, kv))
+            if error > _SDPA_TOLERANCE:
+                return None, f"packed attention max error {error} exceeds {_SDPA_TOLERANCE}"
+            return True, None
+
+        passed, why = proofs.decide("packed_verify_attention", shape, check)
+        if not passed:
+            launch_cuts.model_verdict("packed_verify_attention", f"{rows} rows: {why}")
+            continue
+        capacity = max(16, threshold)
+        while capacity <= max_context:
+            def race(_):
+                # Stock consumes the full allocated cache with a tail-causal mask.
+                # The portable kernel reads the same rows up to the live offset.
+                q = mx.ones((1, heads, rows, d), dtype)
+                k = mx.zeros((1, kv, capacity, d), dtype)
+                v = mx.ones((1, kv, capacity, d), dtype)
+                offset = mx.array([capacity - rows], mx.int32)
+                mask = mx.arange(capacity) <= offset - rows + mx.arange(rows)[:, None]
+                def stock(q, k, v, off, mask):
+                    return mx.fast.scaled_dot_product_attention(q, k, v, scale=d**-0.5, mask=mask)
+                def packed(q, k, v, off, mask):
+                    return sdpa_gqa_packed_tail(queries=q, keys=k, values=v, offset=off, scale=d**-0.5)
+                return gpu_minima(stock, packed, [q, k, v, offset, mask])
+
+            _, why = proofs.decide("packed_verify_attention", [*shape, capacity, _blocks_for_capacity(capacity)],
+                                   lambda: (True, None), race=race)
+            label = f"{rows} rows at capacity {capacity}: {why}" if why else None
+            if launch_cuts.model_verdict("packed_verify_attention", label):
+                thresholds[rows] = capacity
+                break
+            if not why.startswith("GPU minimum "):
+                break  # A missing timer or compiler cannot be repaired by a larger allocation.
+            capacity *= 2
+    return thresholds
+
+
 def sdpa_gqa_packed_tail(
     *,
     queries: mx.array,

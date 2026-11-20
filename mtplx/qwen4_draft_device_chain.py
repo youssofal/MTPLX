@@ -355,21 +355,41 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
         or float(draft_sampler.frequency_penalty) != 0.0
     ):
         return None, "draft_penalties"
+    plan = SampledChainPlan(
+        head=head, ids_np=ids_np, ids_mx=ids, rows=rows, vocab_rows=vocab_rows, top_k=top_k,
+        temperature=float(draft_sampler.temperature), top_p=float(draft_sampler.top_p),
+    )
+    proofs = getattr(rt, "kernel_proofs", None)
+    if proofs is not None:
+        from .kernels import launch_cuts
+        if not launch_cuts.requested("sampled_draft_chain"):
+            return None, "switch off"
+
+        # Compare the queued reader's support and probabilities with the serial reader,
+        # including for the native sampler on an FP16 head. Every real pick is still confirmed.
+        def check_distribution():
+            import mlx.core as mx
+            from .fast_sampling import sparse_distribution_from_mlx_logits_relaxed_ties
+
+            direct_plan = replace(plan, head=None)
+            dtype = getattr(getattr(configured if head is None else head.head, "scales", None), "dtype", mx.float32)
+            row = mx.random.normal((rows,), key=mx.random.key(43)).astype(dtype)
+            local, vals, probs = device_support(direct_plan, row)
+            got = host_distribution(plan, np.asarray(local), np.asarray(vals), np.asarray(probs))
+            want = sparse_distribution_from_mlx_logits_relaxed_ties(row, draft_sampler)
+            if (got is None or want is None or not np.array_equal(got.token_ids, ids_np[want.token_ids])
+                    or not np.array_equal(got.probs, want.probs)):
+                return None, "queued draft distribution differs from the serial reader"
+            return True, None
+
+        shape = [rows, vocab_rows, top_k, plan.temperature, plan.top_p, str(ids.dtype)]
+        _, why = proofs.decide("sampled_draft_chain", shape, check_distribution)
+        if not launch_cuts.model_verdict("sampled_draft_chain", why):
+            return None, why
+        launch_cuts.engaged("sampled_draft_chain")
     if head is not None:
         head.arm_prescatter_capture(True)
-    return (
-        SampledChainPlan(
-            head=head,
-            ids_np=ids_np,
-            ids_mx=ids,
-            rows=rows,
-            vocab_rows=vocab_rows,
-            top_k=top_k,
-            temperature=float(draft_sampler.temperature),
-            top_p=float(draft_sampler.top_p),
-        ),
-        None,
-    )
+    return plan, None
 
 
 def release(plan: SampledChainPlan | None) -> None:

@@ -524,6 +524,13 @@ def _install_split_attention_hook(attn: Any) -> bool:
             and getattr(cache, "values", None) is not None
             and int(cache.keys.shape[2]) >= gqa_packed_threshold
         )
+        checked = getattr(self, "_mtplx_portable_thresholds", None)
+        price_declined = False
+        if should_use_gqa_packed and checked is not None:
+            floor = checked.get(int(queries.shape[2]))
+            if floor is None or int(cache.keys.shape[2]) < floor:
+                price_declined = True
+                should_use_gqa_packed = False
         if should_use_gqa_packed and isinstance(mask, mx.array):
             # Only the capacity-wide tail-causal bool mask our cache
             # adapters emit is equivalent to the kernel's built-in
@@ -550,6 +557,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 _count_gqa_packed_route_bail("kv_buffers_none")
             elif int(cache.keys.shape[2]) < gqa_packed_threshold:
                 _count_gqa_packed_route_bail("capacity_below_threshold")
+            elif price_declined:
+                _count_gqa_packed_route_bail("portable_shape_below_winning_capacity")
             elif not can_slice_mask:
                 _count_gqa_packed_route_bail("mask_type_unsupported")
             else:
@@ -694,6 +703,9 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     )
                 if output is not None:
                     route = "nax_flash"
+                    if getattr(self, "_mtplx_count_verify_attention", False):
+                        from .kernels import launch_cuts
+                        launch_cuts.engaged("packed_verify_attention")
                     self._mtplx_nax_flash_calls = (
                         int(getattr(self, "_mtplx_nax_flash_calls", 0)) + 1
                     )
@@ -760,6 +772,9 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     scale=self.scale,
                 )
             if output is not None:
+                if getattr(self, "_mtplx_count_verify_attention", False):
+                    from .kernels import launch_cuts
+                    launch_cuts.engaged("packed_verify_attention")
                 self._mtplx_gqa_packed_sdpa_calls = (
                     int(getattr(self, "_mtplx_gqa_packed_sdpa_calls", 0)) + 1
                 )
@@ -935,6 +950,8 @@ def configure_split_full_attention(
     enabled: bool | None = None,
     chunk_size: int | None = None,
     threshold: int | None = None,
+    portable_thresholds: dict[int, int] | None = None,
+    count_verify: bool = False,
 ) -> dict[str, int | bool]:
     """Configure query-chunked SDPA for Qwen3Next full-attention layers."""
 
@@ -1009,6 +1026,8 @@ def configure_split_full_attention(
         attn._mtplx_sdpa_2pass_enabled = bool(sdpa_2pass)
         attn._mtplx_sdpa_2pass_threshold = int(sdpa_2pass_threshold)
         attn._mtplx_sdpa_2pass_max_q = int(sdpa_2pass_max_q)
+        attn._mtplx_portable_thresholds = portable_thresholds
+        attn._mtplx_count_verify_attention = count_verify
         attn._mtplx_gqa_packed_sdpa_enabled = bool(gqa_packed)
         attn._mtplx_gqa_packed_sdpa_threshold = int(gqa_packed_threshold)
         attn._mtplx_gqa_packed_sdpa_calls = 0

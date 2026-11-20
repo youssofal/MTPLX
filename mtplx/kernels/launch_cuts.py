@@ -14,8 +14,10 @@ Each cut has a name, an exactness class and a probe:
   runs once on this GPU, on first use, and compares bits against the stock
   path; a difference or a build failure turns the cut off for the process with
   one printed line, and the stock path serves.
-* class ``C``: float32 summation order or contraction may differ.  Off unless
-  named in the switch.
+* class ``B``: a different proposal with the same target distribution. The
+  model-bound checks run on the draft products and the sampled reader.
+* class ``C``: float32 summation order or contraction may differ. The
+  previously admitted packed verify route checks its error and GPU cost.
 
 A new cut is off until it is named.  Registering a class A cut does not turn
 it on: only the names in ``DEFAULT_ON`` are on with the switch unset, and a
@@ -49,13 +51,13 @@ _OFF = {"0", "off", "none", "false", "no"}
 
 # name -> (class, what it removes)
 CUTS: dict[str, tuple[str, str]] = {}
-_PROBES: dict[str, Callable[[], str | None]] = {}
+_PROBES: dict[str, Callable[[], str | None] | None] = {}
 _REPLAY_MARKERS: dict[str, tuple[str, ...]] = {}
 _VERDICT: dict[str, str | None] = {}  # name -> "" (passed) or the reason it is off
 _ENGAGED: dict[str, int] = {}
 _DECLINED: dict[str, dict[str, int]] = {}
 _ANNOUNCED: set[str] = set()
-#: The class A cuts that are on with the switch unset.  Every other cut is
+#: The admitted cuts that are on with the switch unset.  Every other cut is
 #: served only when the switch names it.
 #: ``hc_down_split``, ``hc_read_widths``, ``qsa_block_topk``,
 #: ``qsa_rows_attend`` and ``qsa_select_widths`` joined on 12 Nov 2026: the
@@ -71,6 +73,11 @@ _ANNOUNCED: set[str] = set()
 #: as before.
 DEFAULT_ON = frozenset(
     {
+        "compact_draft_vocabulary",
+        "compact_draft_weights",
+        "packed_verify_attention",
+        "draft_expert_block",
+        "sampled_draft_chain",
         "decode_widths",
         "draft_input_norms",
         "expert_block",
@@ -105,15 +112,16 @@ DEFAULT_ON = frozenset(
 
 
 def register(
-    name: str, klass: str, what: str, probe: Callable[[], str | None], *, replay_markers: tuple[str, ...] = ()
+    name: str, klass: str, what: str, probe: Callable[[], str | None] | None, *, replay_markers: tuple[str, ...] = ()
 ) -> None:
     """Declare a cut.  ``probe`` returns None when the cut is proven here, or why not.
 
+    A missing probe means the proof needs model or request operands.
     Declaring a cut does not turn it on: see ``DEFAULT_ON``.
     """
 
-    if klass not in ("A", "C"):
-        raise ValueError(f"launch cut {name}: class must be A or C, got {klass!r}")
+    if klass not in ("A", "B", "C"):
+        raise ValueError(f"launch cut {name}: class must be A, B or C, got {klass!r}")
     CUTS[name] = (klass, what)
     _PROBES[name] = probe
     if replay_markers:
@@ -136,12 +144,11 @@ def replay_counts(steps) -> dict[str, int]:
 def requested(name: str) -> bool:
     """What the switch says about ``name`` (read per call: tests flip it)."""
 
-    klass = CUTS.get(name, ("C", ""))[0]
     raw = (os.environ.get(ENV) or "a").strip().lower()
     tokens = [token.strip() for token in raw.split(",") if token.strip()]
     if any(token in _OFF for token in tokens):
         return False
-    on = klass == "A" and name in DEFAULT_ON and ("a" in tokens or not tokens)
+    on = name in DEFAULT_ON and ("a" in tokens or not tokens)
     for token in tokens:
         if token in (name, "+" + name):
             on = True
@@ -176,6 +183,8 @@ def serves(name: str) -> bool:
         return False
     if not on_gpu():
         return False
+    if _PROBES[name] is None:  # A proof on a bound model or request supplies the verdict.
+        return _VERDICT.get(name) == ""
     if name not in _VERDICT:
         try:
             why = _PROBES[name]()
@@ -184,6 +193,27 @@ def serves(name: str) -> bool:
         _VERDICT[name] = "" if why is None else str(why)
         _announce(name)
     return _VERDICT[name] == ""
+
+
+def model_verdict(name: str, reason: str | None) -> bool:
+    """Publish a model-bound proof. A partially served cut keeps each rejected shape's reason."""
+    if reason:
+        declined(name, reason)
+        if _VERDICT.get(name) != "":
+            _VERDICT[name] = reason
+        return False
+    _VERDICT[name] = ""
+    return True
+
+
+for _name, _klass, _what in (
+    ("packed_verify_attention", "C", "use the portable packed verify kernel above its measured threshold"),
+    ("draft_expert_block", "A", "run a proven expert block in the draft layer"),
+    ("compact_draft_weights", "B", "pack only the proposal's floating-point products"),
+    ("compact_draft_vocabulary", "B", "read only the ranked proposal rows"),
+    ("sampled_draft_chain", "B", "queue sampled proposals and confirm them against the host distribution"),
+):
+    register(_name, _klass, _what, None)
 
 
 def _announce(name: str) -> None:
@@ -217,7 +247,7 @@ def report() -> dict[str, dict]:
         verdict = _VERDICT.get(name)
         out[name] = {
             "class": klass,
-            "default": klass == "A" and name in DEFAULT_ON,
+            "default": name in DEFAULT_ON,
             "what": what,
             "requested": requested(name),
             "proven": None if verdict is None else verdict == "",

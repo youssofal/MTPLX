@@ -72,10 +72,12 @@ def test_an_export_wins_including_off(tmp_path, monkeypatch):
     assert overrides["MTPLX_NAX_FLASH_ROUTE"] == "1"
 
 
-def test_a_mac_without_tensor_units_keeps_mlx_attention(tmp_path, monkeypatch):
+def test_a_mac_without_tensor_units_requests_portable_packed_attention(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_qwen4_tensor_unit_gpu", lambda: False)
     overrides = server._server_runtime_env_overrides(_args(_pack(tmp_path)), {})
-    assert not set(ROUTE) & set(overrides)
+    assert overrides["MTPLX_GQA_PACKED_SDPA"] == "1"
+    assert overrides["MTPLX_GQA_PACKED_SDPA_THRESHOLD"] == "8192"
+    assert "MTPLX_NAX_FLASH_ROUTE" not in overrides
     assert overrides["MTPLX_COMPILED_VERIFY"] == "1"  # the rest of the lane is unchanged
 
 
@@ -87,3 +89,24 @@ def test_the_batch_service_keeps_its_own_contract(tmp_path):
 def test_other_families_are_left_to_their_profiles(tmp_path):
     overrides = server._server_runtime_env_overrides(_args(_pack(tmp_path, model_type="qwen3_5")), {})
     assert not set(ROUTE) & set(overrides)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+def test_prewarm_reads_the_35b_group_and_dtype_without_a_proposal_head(monkeypatch, dtype_name):
+    import mlx.core as mx
+    from mtplx.kernels import copy_round_warmup as warmup, sdpa_gqa_packed
+
+    dtype = getattr(mx, dtype_name)
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA", "1")
+    monkeypatch.setenv("MTPLX_NAX_FLASH_ROUTE", "0")
+    monkeypatch.setattr(warmup, "_SERVED", warmup.ServedShapes(dtype, frozenset(), (16, 2, 256)))
+    widths = []
+    def capture(**window):
+        q, k = window["queries"], window["keys"]
+        assert q.dtype == k.dtype == dtype
+        assert q.shape[1] == 16 and k.shape == (1, 2, 8192, 256)
+        widths.append(q.shape[2])
+        return q
+    monkeypatch.setattr(sdpa_gqa_packed, "sdpa_gqa_packed_tail", capture)
+    assert server._prewarm_gqa_packed_pipelines()
+    assert widths == list(range(2, 9))

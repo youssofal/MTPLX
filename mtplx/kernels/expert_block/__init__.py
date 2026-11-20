@@ -54,6 +54,7 @@ from typing import Any, Optional
 import mlx.core as mx
 
 from mtplx.kernels import launch_cuts, library_source
+from mtplx.kernels.first_use import ProofCache
 from mtplx.kernels.expert_block import ending, front, geometry, products, routed, routing, tables, tail
 from mtplx.kernels.expert_block.geometry import Geometry, NotRouted, Unfit
 from mtplx.kernels.expert_block.tables import COMPILED, EAGER
@@ -75,10 +76,6 @@ _PREFILL_COMBINE = "mtplx.moe_prefill_combine"
 #: On a block class made by ``_served``: the class it stands in for.
 _BASE = "_mtplx_expert_block_base"
 
-#: (geometry, rows, context) -> the proven plan.
-_PLANS: dict[tuple[Geometry, int, str], "Plan"] = {}
-#: (geometry, rows, context) -> why that width keeps the stock block.
-_REFUSED: dict[tuple[Geometry, int, str], str] = {}
 _ENGAGED: set[tuple[int, str]] = set()
 _REPORT: dict[str, Any] = {}
 
@@ -235,24 +232,28 @@ class _Binding:
     forward, and not once a layer.
     """
 
-    __slots__ = ("block", "geometry", "widths", "layer", "served", "counts", "wide")
+    __slots__ = ("block", "geometry", "widths", "layer", "served", "counts", "draft", "plans", "refused", "wide")
 
-    def __init__(self, block: Any, g: Geometry, layer: int, served: type, counts: bool):
+    def __init__(self, block: Any, g: Geometry, layer: int, served: type, counts: bool, draft: bool, plans, refused):
         self.block, self.geometry, self.widths, self.layer = block, g, widths(g), layer
-        self.served, self.counts = served, counts
+        self.served, self.counts, self.draft = served, counts, draft
+        self.plans, self.refused = plans, refused
         self.wide = {}
 
     def _declined(self, why: str) -> None:
         if self.counts:
-            launch_cuts.declined(CUT, why)
+            launch_cuts.declined("draft_expert_block" if self.draft else CUT, why)
 
     def __call__(self, h: Optional[mx.array], x: mx.array, *, draft: bool = False) -> Optional[mx.array]:
         """``h + block(x)`` (``block(x)`` when ``h`` is None) on the lane, or None: the stock block serves."""
 
         g = self.geometry
         if x.ndim != 3 or int(x.shape[0]) != 1 or int(x.shape[1]) not in self.widths:
-            return None  # a prefill chunk or a batch: not a decode row count, nothing to count
-        if not launch_cuts.requested(CUT):
+            if draft or launch_cuts.call_context() is not None:
+                self._declined("decode input outside the proven row or batch sizes")
+            return None
+        if not launch_cuts.requested(CUT) or (self.draft and not launch_cuts.requested("draft_expert_block")):
+            self._declined("switch off")
             return None
         rows = int(x.shape[1])
         if type(self.block) is not self.served:
@@ -263,7 +264,9 @@ class _Binding:
             self._declined(f"{rows} rows: operands are not the packs' element type and shape")
             return None
         context = _context()
-        if context is None and draft:
+        if context is None and (draft or self.draft):
+            # With no explicit position offset the MTP head calls the library
+            # decoder layer directly. Its bound block is still a draft forward.
             context = EAGER
         if context is None:
             from mtplx.attention_context import current_attention_phase
@@ -284,12 +287,12 @@ class _Binding:
                 return None
             launch_cuts.engaged(wide_cut)
         else:
-            plan = _PLANS.get((g, rows, context))
+            plan = self.plans.get((rows, context))
         if plan is None:
-            why = _REFUSED.get((g, rows, context), "not proven at model build")
+            why = self.refused.get((rows, context), "not proven at model build")
             self._declined(f"{rows} rows, {context}: {why}")
             return None
-        launch_cuts.engaged(CUT)
+        launch_cuts.engaged("draft_expert_block" if self.draft else CUT)
         if (rows, context) not in _ENGAGED:
             _ENGAGED.add((rows, context))
             kept = plan.library_stages()
@@ -356,13 +359,27 @@ def _trunk_layers(model: Any) -> list[Any]:
 
 
 def reset_state() -> None:
-    _PLANS.clear()
-    _REFUSED.clear()
     _ENGAGED.clear()
     _REPORT.clear()
 
 
-def install(model: Any, *, include_draft: bool = False) -> dict[str, Any]:
+def _width_plan(first, last, g, rows, context, seed, whole_eager):
+    # Eager and compiled use the same product forms, but the fused gate differs.
+    plan, notes = None, {}
+    if context == COMPILED and whole_eager is not None:
+        if _whole(first, g, whole_eager, rows, context, seed + 50, sets=1) is None:
+            plan = whole_eager
+    if plan is None:
+        plan, notes = prove(first, g, rows, context, seed)
+    why = notes.get("block")
+    if plan is not None and last is not first:
+        why = _whole(last, g, plan, rows, context, seed + 60, sets=2 if context == EAGER else 1)
+    if plan is None or why:
+        return None, why or "; ".join(f"{stage}: {note}" for stage, note in notes.items())
+    return [[plan.front, plan.tail, plan.routed, plan.ending], notes], None
+
+
+def install(model: Any, *, include_draft: bool = False, proofs=None) -> dict[str, Any]:
     """Prove the lane on this model's routed expert blocks and bind the layers it serves.
 
     Called once the model is built, outside any trace.  A model without routed
@@ -381,14 +398,18 @@ def install(model: Any, *, include_draft: bool = False) -> dict[str, Any]:
         "fenced": {},
         "proof_seconds": 0.0,
     }
-    by_geometry: dict[Geometry, list[tuple[int, Any]]] = {}
+    proofs = proofs or ProofCache(None, None)
+    by_geometry: dict[tuple[Geometry, bool], list[tuple[int, Any]]] = {}
     unfit: dict[str, int] = {}
     fenced: dict[str, int] = {}
     layers = _trunk_layers(model)
     trunk_count = len(layers)
     text = getattr(model, "language_model", model)
-    if include_draft and getattr(text, "_mtp_full_attention_layer", None) is not None:
-        layers.extend(getattr(getattr(text, "mtp", None), "layers", ()))
+    if include_draft:
+        if getattr(text, "_mtp_full_attention_layer", None) is not None:
+            layers.extend(getattr(getattr(text, "mtp", None), "layers", ()))
+        if len(layers) == trunk_count:
+            launch_cuts.model_verdict("draft_expert_block", "no bound full-attention draft layer")
     report["draft_layers"] = 0
     for index, layer in enumerate(layers):
         _unbind(layer)
@@ -398,13 +419,17 @@ def install(model: Any, *, include_draft: bool = False) -> dict[str, Any]:
         except NotRouted:
             continue
         except Unfit as why:
+            if index >= trunk_count:
+                launch_cuts.model_verdict("draft_expert_block", str(why))
             unfit[str(why)] = unfit.get(str(why), 0) + 1
             continue
         if not _bindable(type(block)):
             where = f"the block's class is {type(block).__module__}.{type(block).__name__}: that family's own lanes serve it"
             fenced[where] = fenced.get(where, 0) + 1
+            if index >= trunk_count:
+                launch_cuts.model_verdict("draft_expert_block", where)
             continue
-        by_geometry.setdefault(g, []).append((index, layer))
+        by_geometry.setdefault((g, index >= trunk_count), []).append((index, layer))
     report["fenced"] = {f"{count} layer(s)": where for where, count in fenced.items()}
     if not by_geometry and not unfit:
         return report
@@ -420,14 +445,27 @@ def install(model: Any, *, include_draft: bool = False) -> dict[str, Any]:
         report["declined"]["all"] = launch_cuts.report()[CUT]["off_reason"] or "not served on this device"
         return report
     seed = 9300
-    for g, layers in by_geometry.items():
-        try:
-            why = tables.check(g.dtype)
-        except Exception as exc:  # noqa: BLE001 - tables that cannot be made leave the stock block serving
-            why = f"{type(exc).__name__}: {exc}"
+    for (g, is_draft), layers in by_geometry.items():
+        cut = "draft_expert_block" if is_draft else CUT
+        plans, refused = {}, {}
+        def check_tables():
+            reason = tables.check(g.dtype)
+            return (None, reason) if reason else (True, None)
+        _, why = proofs.decide(CUT, ["tables", str(g.dtype)], check_tables)
         if why is not None:
             report["declined"][g.describe()] = why
-            launch_cuts.declined(CUT, f"install: {why}")
+            launch_cuts.model_verdict(cut, f"install: {why}")
+            continue
+        # Proof records contain arithmetic choices, not device arrays. A warm
+        # boot must rebuild the activation tables before a compiled forward.
+        try:
+            tables.activation(g.dtype)
+            for context in (EAGER, COMPILED):
+                tables.gate(g.dtype, context)
+        except (RuntimeError, ValueError) as exc:
+            reason = f"activation table preparation: {exc}"
+            report["declined"][g.describe()] = reason
+            launch_cuts.model_verdict(cut, reason)
             continue
         first, last = layers[0][1].mlp, layers[-1][1].mlp
         served = 0
@@ -435,41 +473,32 @@ def install(model: Any, *, include_draft: bool = False) -> dict[str, Any]:
             whole_eager: Optional[Plan] = None  # this width's eager plan, when all four stages of it are ours
             for context in (EAGER, COMPILED):
                 seed += 100
-                key, label = (g, rows, context), f"{rows} rows, {context}"
-                plan, notes = None, {}
-                if context == COMPILED and whole_eager is not None:
-                    # The eager proof held every stage to the library's launches, and which launches the library
-                    # takes does not depend on tracing; what tracing changes is how the gate is lowered, which the
-                    # tables carry.  So the traced proof is the whole block against the stock block as a compiled
-                    # graph.  If that fails, the stage-by-stage traced proof below says which stage to leave.
-                    if _whole(first, g, whole_eager, rows, COMPILED, seed + 50, sets=1) is None:
-                        plan = whole_eager
-                if plan is None:
-                    try:
-                        plan, notes = prove(first, g, rows, context, seed)
-                    except Exception as exc:  # noqa: BLE001 - a proof that cannot run leaves the stock block serving
-                        plan, notes = None, {"block": f"{type(exc).__name__}: {exc}"}
-                why = notes.get("block")
-                if plan is not None and last is not first:
-                    why = _whole(last, g, plan, rows, context, seed + 60, sets=2 if context == EAGER else 1)
-                if context == EAGER and plan is not None and why is None and plan.kernels == 4:
-                    whole_eager = plan
-                if plan is None or why is not None:
-                    reason = why or "; ".join(f"{stage}: {note}" for stage, note in notes.items())
-                    _REFUSED[key] = reason
+                key = (rows, context)
+                label = f"{'draft, ' if is_draft else ''}{rows} rows, {context}"
+                selected, reason = proofs.decide(
+                    cut, [repr(g), rows, context, [layers[0][0], layers[-1][0]]],
+                    lambda: _width_plan(first, last, g, rows, context, seed, whole_eager),
+                )
+                if reason:
+                    refused[key] = reason
                     report["declined"][label] = reason
-                    launch_cuts.declined(CUT, f"install, {label}: {reason}")
+                    launch_cuts.model_verdict(cut, f"install, {label}: {reason}")
                     continue
-                _PLANS[key] = plan
+                fields, notes = selected
+                plan = Plan(*fields)
+                if context == EAGER and plan.kernels == 4:
+                    whole_eager = plan
+                plans[key] = plan
+                launch_cuts.model_verdict(cut, None)
                 served += 1
                 report["served"][label] = plan.kernels
                 for stage in plan.library_stages():
                     report["library"][f"{label}, {stage}"] = notes[stage]
-                    launch_cuts.declined(CUT, f"install, {label}: {stage} keeps the library's launches: {notes[stage]}")
+                    launch_cuts.declined(cut, f"install, {label}: {stage} keeps the library's launches: {notes[stage]}")
         if served:
             for index, layer in layers:
                 served_class = _served(type(layer.mlp))
-                bound = _Binding(layer.mlp, g, index, served_class, counts=report["layers"] == 0 and index == layers[0][0])
+                bound = _Binding(layer.mlp, g, index, served_class, index == layers[0][0], is_draft, plans, refused)
                 if index >= trunk_count:
                     report["draft_layers"] += 1
                 setattr(layer, _ATTR, bound)

@@ -245,16 +245,16 @@ def _check_qwen_combine_tail_m1_m2(mx, dtype) -> float:
     return 0.0
 
 
-def _check_gqa_packed(mx, dtype, kernel=None, *, d=128, q_len=4) -> float:
+def _check_gqa_packed(mx, dtype, kernel=None, *, d=128, q_len=4, heads=None) -> float:
     from .kernels.sdpa_gqa_packed import sdpa_gqa_packed_tail
 
-    hq, hk = (24, 4) if d == 256 else (8, 2)
+    hq, hk = heads or ((24, 4) if d == 256 else (8, 2))
     capacity, offset = 512, 200
     scale = d**-0.5
-    mx.random.seed(11)
-    queries = (mx.random.normal((1, hq, q_len, d), dtype=mx.float32) * 0.5).astype(dtype)
-    keys = (mx.random.normal((1, hk, capacity, d), dtype=mx.float32) * 0.5).astype(dtype)
-    values = (mx.random.normal((1, hk, capacity, d), dtype=mx.float32) * 0.5).astype(dtype)
+    seeds = mx.random.split(mx.random.key(11), 3)
+    queries = (mx.random.normal((1, hq, q_len, d), key=seeds[0]) * 0.5).astype(dtype)
+    keys = (mx.random.normal((1, hk, capacity, d), key=seeds[1]) * 0.5).astype(dtype)
+    values = (mx.random.normal((1, hk, capacity, d), key=seeds[2]) * 0.5).astype(dtype)
     out = (kernel or sdpa_gqa_packed_tail)(
         queries=queries,
         keys=keys,
@@ -706,6 +706,8 @@ def run_kernel_selfcheck(
     prism_ternary: bool = False,
     flash_next: bool = False,
     matmul_layout: str = "affine",
+    attention_geometry=None,
+    proofs=None,
 ) -> dict[str, Any]:
     """Probe every turbo lane that can engage for this model configuration.
 
@@ -956,8 +958,21 @@ def run_kernel_selfcheck(
     else:
         lanes["qwen_combine_tail_m1_m2"] = _STATUS_SKIPPED
 
+    def record_attention(lane, kernel=None, *, rows=4, d=128):
+        if attention_geometry is None:
+            _record(lane, _SDPA_TOLERANCE, lambda: _check_gqa_packed(mx, dtype, kernel, d=d, q_len=rows))
+            return
+        heads, kv, width = attention_geometry
+        def probe():
+            error = _check_gqa_packed(mx, dtype, kernel, d=width, q_len=rows, heads=(heads, kv))
+            return (error, None) if error <= _SDPA_TOLERANCE else (None, f"max error {error}")
+        error, why = proofs.decide(lane, [heads, kv, width, rows, str(dtype)], probe)
+        from .kernels import launch_cuts
+        launch_cuts.model_verdict("packed_verify_attention", f"{lane}: {why}" if why else None)
+        _record(lane, _SDPA_TOLERANCE, lambda: float("inf") if why else error)
+
     if _env_on("MTPLX_GQA_PACKED_SDPA"):
-        _record("gqa_packed_sdpa", _SDPA_TOLERANCE, lambda: _check_gqa_packed(mx, dtype))
+        record_attention("gqa_packed_sdpa")
     else:
         lanes["gqa_packed_sdpa"] = _STATUS_SKIPPED
 
@@ -985,9 +1000,7 @@ def run_kernel_selfcheck(
         ("nax_tile_sdpa", "MTPLX_NAX_TILE_ROUTE", sdpa_nax_tile, 8),
     ):
         if _env_on("MTPLX_GQA_PACKED_SDPA") and _env_on(env) and nax_verify.nax_available():
-            _record(lane, _SDPA_TOLERANCE,
-                    lambda kernel=kernel, rows=rows: _check_gqa_packed(
-                        mx, dtype, kernel, d=256, q_len=rows))
+            record_attention(lane, kernel, rows=rows, d=256)
         else:
             lanes[lane] = _STATUS_SKIPPED
 
@@ -1197,7 +1210,7 @@ def _flash_next_model(model: Any) -> bool:
     return isinstance(model_class, type) and isinstance(model, model_class)
 
 
-def maybe_run_model_selfcheck(model: Any) -> dict[str, Any] | None:
+def maybe_run_model_selfcheck(model: Any, *, geometry=None, proofs=None) -> dict[str, Any] | None:
     """Run the selfcheck for a freshly loaded model if turbo lanes are active.
 
     Called once from ``runtime.load()`` before the runtime is returned; any
@@ -1233,6 +1246,8 @@ def maybe_run_model_selfcheck(model: Any) -> dict[str, Any] | None:
             prism_ternary=prism_ternary,
             flash_next=flash_next,
             matmul_layout=_model_matmul_layout(model),
+            **({"attention_geometry": (geometry.heads, geometry.kv_heads, geometry.head_dim), "proofs": proofs}
+               if geometry is not None else {}),
         )
         fallbacks = sorted(
             lane for lane, status in report["lanes"].items() if status == _STATUS_FALLBACK

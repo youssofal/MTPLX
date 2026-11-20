@@ -149,7 +149,7 @@ def test_claim_declines_without_a_live_frspec_head():
 # ---------------------------------------------------------------------------
 
 
-def _runtime():
+def _runtime(*, disjoint=False):
     from mtplx.mtp_patch import MTPContract
     from mtplx.runtime import MTPLXRuntime
 
@@ -157,6 +157,9 @@ def _runtime():
     draft_table = (
         table + np.random.default_rng(202).normal(0, 0.7, size=(VOCAB, VOCAB))
     ).astype(np.float32)
+    if disjoint:
+        table[:, :VOCAB // 2] = -np.inf
+        draft_table[:, VOCAB // 2:] = -np.inf
     target = mx.array(table)
     draft = mx.array(draft_table)
 
@@ -228,11 +231,11 @@ def _events_are_recorded(monkeypatch):
     monkeypatch.delenv("MTPLX_DROP_EVENTS", raising=False)
 
 
-def _generate(seed: int, max_tokens: int = 48):
+def _generate(seed: int, max_tokens: int = 48, *, disjoint=False):
     from mtplx.generation import generate_mtpk
 
     return generate_mtpk(
-        _runtime(),
+        _runtime(disjoint=disjoint),
         [3],
         max_tokens=max_tokens,
         sampler=SamplerConfig(temperature=1.0, top_p=0.95, top_k=TOP_K),
@@ -425,3 +428,31 @@ def test_sampled_chain_reads_the_configured_full_vocabulary_in_id_order():
     token, distribution = chain.serial_read(plan, row, 0.5)
     assert token in distribution.token_ids
     chain.release(plan)
+
+
+def test_a_target_rejection_discards_the_queued_suffix_and_emits_only_target_tokens(monkeypatch):
+    monkeypatch.setenv("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", "0")
+    serial = _generate(17, disjoint=True)
+    _install(monkeypatch)
+    queued = _generate(17, disjoint=True)
+    assert queued.stats.sampled_draft_chain_rounds > 0
+    assert queued.stats.rejected_drafts > 0 and sum(queued.stats.accepted_by_depth) == 0
+    assert all(token >= VOCAB // 2 for token in queued.tokens)
+    assert _fingerprint(queued) == _fingerprint(serial)
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_native_sampled_compact_proposals_recover_the_full_target_distribution(dtype):
+    from mtplx.sampling import speculative_output_marginal
+
+    ids = np.arange(0, 96, 2)
+    plan = chain.SampledChainPlan(_StubHead(ids, 96), ids, mx.array(ids), 48, 96, 20, 0.6, 0.95)
+    row = mx.random.normal((1, 1, 48), key=mx.random.key(61)).astype(dtype)
+    local, values, probs = chain.device_support(plan, row)
+    proposal = chain.host_distribution(plan, np.asarray(local), np.asarray(values), np.asarray(probs))
+    target_row = mx.random.normal((96,), key=mx.random.key(67)).astype(dtype)
+    target = sparse_distribution_from_mlx_logits_relaxed_ties(
+        target_row, SamplerConfig(temperature=0.6, top_p=0.95, top_k=20))
+    p, q = target.to_dense(), proposal.to_dense()
+    assert p[q == 0].sum() > 0 and np.minimum(p, q).sum() > 0
+    np.testing.assert_allclose(speculative_output_marginal(p, q), p, rtol=0, atol=2e-15)
