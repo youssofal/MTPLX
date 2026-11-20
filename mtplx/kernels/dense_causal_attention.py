@@ -158,7 +158,7 @@ def prepare(bank, entries, rows):
     # 0.34–0.90 seconds per width on the M4. The stock masked reduction won.
     if (
         bound >= 65536 and cache.keys.dtype == mx.float16 and (heads, kv_heads, dim) == (16, 4, 256)
-        and not nax_detect.nax_available() and not launch_cuts.requested(CUT, default=False)
+        and not nax_detect.nax_available() and not launch_cuts.named(CUT)
     ):
         launch_cuts.declined(CUT, f"{rows} rows at 64K or above: stock FP16 attention won")
         return None

@@ -131,6 +131,27 @@ def test_with_nothing_set_the_proven_set_is_what_runs(unset):
     assert Splitter._thinking_emit_len("The user wants", 32) == 0
 
 
+def test_one_switch_reader_serves_the_dense_trunk_and_the_35b(unset):
+    import inspect
+
+    # One signature for every caller: the cut's name, nothing else.
+    assert list(inspect.signature(launch_cuts.requested).parameters) == ["name"]
+    # The dense trunk's compact vocabulary and sampled chain ride the same
+    # default set and class B admission as the 35B's, so the switch moves both.
+    for name in ("compact_draft_vocabulary", "sampled_draft_chain"):
+        assert launch_cuts.ADMITTED_BEYOND_A[name] == "B" and launch_cuts.requested(name)
+        unset.setenv(launch_cuts.ENV, "a,-" + name)
+        assert not launch_cuts.requested(name)
+        unset.delenv(launch_cuts.ENV)
+    # A cell a measurement kept off serves only when the switch names the cut.
+    unset.setenv(launch_cuts.ENV, "a")
+    assert launch_cuts.requested("dense_causal_attention") and not launch_cuts.named("dense_causal_attention")
+    unset.setenv(launch_cuts.ENV, "a,+dense_causal_attention")
+    assert launch_cuts.named("dense_causal_attention")
+    unset.setenv(launch_cuts.ENV, "off,dense_causal_attention")
+    assert not launch_cuts.named("dense_causal_attention")
+
+
 def test_the_engine_handle_takes_the_defaults(unset):
     if not engine_runtime.available():
         pytest.skip(f"no compiled module here: {engine_runtime.unavailable()}")

@@ -208,14 +208,23 @@ def _switch(raw: str | None) -> tuple[bool, bool, dict[str, bool]]:
     return parsed
 
 
-def requested(name: str, *, default: bool | None = None) -> bool:
-    """What the switch says about ``name``: an explicit naming wins, else ``default`` (the cut's own default
-    when None) under the default set. The switch is read per call (tests flip it); each value is parsed once."""
+def requested(name: str) -> bool:
+    """What the switch says about ``name``. The switch is read per call (tests flip it); each value is parsed once."""
 
     off, keep_default, named = _switch(os.environ.get(ENV))
     if off:
         return False
-    return named.get(name, (_default(name) if default is None else default) and keep_default)
+    return named.get(name, _default(name) and keep_default)
+
+
+def named(name: str) -> bool:
+    """True only when the switch names ``name`` itself (``name`` or ``+name``); the default set does not count.
+
+    For a cell narrower than the cut's own default (one precision, one model, one
+    context range) that a measurement kept off: the cut serves there only when asked for."""
+
+    off, _, names = _switch(os.environ.get(ENV))
+    return not off and names.get(name, False)
 
 
 def on_gpu() -> bool:
