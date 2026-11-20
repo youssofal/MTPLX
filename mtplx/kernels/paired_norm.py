@@ -39,7 +39,7 @@ _ROTARY_WRITE = """
 def _kernel(name, rotate):
     return mx.fast.metal_kernel(
         name=name,
-        input_names=["q_gate", "k", "q_weight", "k_weight", "eps"] +
+        input_names=["first", "second", "first_weight", "second_weight", "eps"] +
                     (["offset", "log_base", "scale"] if rotate else []),
         output_names=["joined"],
         source=r"""
@@ -48,9 +48,9 @@ def _kernel(name, rotate):
             const uint row = threadgroup_position_in_grid.y;
             const uint group = threadgroup_position_in_grid.z;
             const bool query = group < HQ;
-            const device T *src = query ? q_gate + (row * HQ + group) * FIRST_STRIDE
-                                        : k + (row * HK + group - HQ) * D;
-            const device T *weight = query ? q_weight : k_weight;
+            const device T *src = query ? first + (row * HQ + group) * FIRST_STRIDE
+                                        : second + (row * HK + group - HQ) * D;
+            const device T *weight = query ? first_weight : second_weight;
             const uint output_head = HEAD_MAJOR ? group * ROWS + row : row * (HQ + HK) + group;
             device T *dst = joined + output_head * D;
             threadgroup float partials[32];
@@ -76,6 +76,8 @@ def _kernel(name, rotate):
 
 def join(name, first, second, first_weight, second_weight, eps, hq, hk, *, first_stride, head_major, rotary=None):
     rows, width = first.shape[1], first_weight.size
+    if width % 128 or not 128 <= width <= 4096:
+        raise ValueError("paired normalization requires 128 to 4096 features in complete SIMD groups")
     output = (1, hq + hk, rows, width) if head_major else (1, rows, (hq + hk) * width)
     extra_inputs = []
     extra_template = []

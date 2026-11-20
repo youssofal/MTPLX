@@ -1683,9 +1683,6 @@ def _gdn_input_projections(
     gdn: Any, inputs: mx.array
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
     binding = getattr(gdn, "_mtplx_recurrent_inputs", None)
-    wide = getattr(gdn, "_mtplx_wide_recurrent_inputs", None)
-    if wide is not None:
-        binding = wide.get(inputs.shape[1], binding)
     if binding is not None:
         from .kernels.recurrent_projections import project
 
@@ -2643,6 +2640,21 @@ def _count_gdn_capture_fallback(reason: str) -> None:
     gdn_capture_fallback_counts[reason] = gdn_capture_fallback_counts.get(reason, 0) + 1
 
 
+def _stock_tape_rows(gdn, qkv, z, a, b, conv_state, state):
+    """The ordinary convolution, gate, recurrent tape, normalization and convolution commit."""
+    from mlx_lm.models.gated_delta import compute_g
+
+    conv_out, conv_states = _stock_conv1d_capture(qkv, conv_state, gdn)
+    beta = mx.sigmoid(b)
+    decay = compute_g(gdn.A_log, a, gdn.dt_bias)
+    result = _linear_gated_delta_from_conv_tape_capture(conv_out, decay, beta, state, gdn)
+    if result is None:
+        return None
+    out, final_state, tape = result
+    last_conv = mx.contiguous(conv_states[:, -1, :, :])
+    return gdn.norm(out, z), conv_out, conv_states, decay, final_state, tape, last_conv
+
+
 def gdn_forward_with_capture(
     gdn: Any,
     inputs: mx.array,
@@ -2680,9 +2692,14 @@ def gdn_forward_with_capture(
             rows_state = mx.zeros(
                 (B, gdn.num_v_heads, gdn.head_v_dim, gdn.head_k_dim), dtype=mx.float32
             )
-        fused_rows = recurrent_rows.rows(gdn, qkv, z, a, b, conv_state, rows_state, mask)
-        if fused_rows is not None:
-            out, conv_out, conv_states, g, final_state, tape, last_conv = fused_rows
+        rows = recurrent_rows.rows(gdn, qkv, z, a, b, conv_state, rows_state, mask)
+        if rows is None and not recurrent_rows.other_lane_requested():
+            rows = _stock_tape_rows(gdn, qkv, z, a, b, conv_state, rows_state)
+            if rows is None:
+                _count_gdn_capture_fallback("delta_none:linear_gdn_from_conv_tape")
+                return gdn(inputs, mask=mask, cache=cache), None
+        if rows is not None:
+            out, conv_out, conv_states, g, final_state, tape, last_conv = rows
             if cache is not None:
                 cache[0] = last_conv
                 cache[1] = _maybe_contiguous_authoritative_gdn_leaf(final_state)
@@ -3103,15 +3120,16 @@ def forward_with_gdn_capture(
     outputs, so a block drafter's inputs come out of the verify itself.
     """
 
+    from .kernels import token_embedding, verify_head
+
     text_model = getattr(model, "language_model", model)
     inner = text_model.model
-    hidden_states = inner.embed_tokens(inputs)
+    hidden_states = token_embedding.lookup(inner.embed_tokens, inputs)
     if cache is None:
         cache = [None] * len(inner.layers)
 
     from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 
-    from .kernels import verify_head
     head_offsets = verify_head.origins(text_model, cache, int(inputs.shape[1]))
     fa_mask = create_attention_mask(hidden_states, cache[inner.fa_idx])
     ssm_mask = create_ssm_mask(hidden_states, cache[inner.ssm_idx])
@@ -3166,8 +3184,7 @@ def forward_with_gdn_capture(
             from .kernels.fused_norm import fused_add_rmsnorm
 
             if lane_disabled("fused_add_rmsnorm"):
-                h = hidden_states + r
-                mlp_input = layer.post_attention_layernorm(h)
+                h, mlp_input = residual_norm.stock(layer.post_attention_layernorm, hidden_states, r)
             else:
                 # 512-lane dispatch diverges from the unfused reference at
                 # fp16 above 64 rows (2^15 grid boundary; probed 2026-08-24,
@@ -3189,8 +3206,7 @@ def forward_with_gdn_capture(
         elif (fused_sum := residual_norm.output(layer.post_attention_layernorm, hidden_states, r)) is not None:
             h, mlp_input = fused_sum
         else:
-            h = hidden_states + r
-            mlp_input = layer.post_attention_layernorm(h)
+            h, mlp_input = residual_norm.stock(layer.post_attention_layernorm, hidden_states, r)
         # h + layer.mlp(mlp_input): a routed expert block the lane is bound to
         # runs in its four launches, any other MLP as it always did.
         hidden_states = layer_output(layer, h, mlp_input)

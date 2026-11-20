@@ -8,6 +8,7 @@ import mlx.core as mx
 from mtplx.engine import builder, runtime
 from mtplx.engine.site import compare_outputs
 from mtplx.kernels import launch_cuts, library_source
+from mtplx.kernels.first_use import Mismatch, gpu_minima
 from mtplx.kernels.expert_block import products, routed, tables, tail
 from mtplx.kernels.expert_block.geometry import pack
 
@@ -131,7 +132,7 @@ def _router(rows, experts, top_k, tile, blocks, normalize):
 
 
 @lru_cache(maxsize=None)
-def _routed(g, rows, forms, tile):
+def _routed(g, rows, forms, tile, indirect=True):
     sizes = dict(TOP_K=g.top_k, IN_WORDS=g.routed_in.words, IN_GROUPS=g.routed_in.groups,
                  UP_WORDS=g.routed_up.words, UP_GROUPS=g.routed_up.groups, PAIRS=rows * g.top_k, TILE=tile)
     header = products.header(sizes, {"RIN": g.routed_in, "RUP": g.routed_up})
@@ -152,8 +153,9 @@ def _routed(g, rows, forms, tile):
         threadgroup_barrier(mem_flags::mem_device);
         if (pair < uint(EB_PAIRS) && lane == 0u) {{ {routed._ACTIVATE} }}
     """
-    name = products.named("live_routed", header, source)
-    builder.register_indirect_grid(name, _GRID_SLOT, (products.THREADS * tile, 1, 1))
+    name = products.named("live_routed" if indirect else "live_routed_per_pair", header, source)
+    if indirect:
+        builder.register_indirect_grid(name, _GRID_SLOT, (products.THREADS * tile, 1, 1))
     return mx.fast.metal_kernel(
         name=name, header=header, source=source,
         input_names=["x", "in_w", "in_s", "in_b", "up_w", "up_s", "up_b", "expert_ids", "activation", "slots", "dims"],
@@ -161,7 +163,7 @@ def _routed(g, rows, forms, tile):
     )
 
 
-def launch(block, g, forms, x, logits, tile):
+def launch(block, g, forms, x, logits, tile, *, indirect=True):
     rows = x.shape[0]
     pairs, blocks = rows * g.top_k, products.blocks(g.inter)
     router, threads = _router(rows, g.experts, g.top_k, tile, blocks, g.norm_topk)
@@ -172,7 +174,7 @@ def launch(block, g, forms, x, logits, tile):
     )
     experts = block.switch_mlp
     threads = products.THREADS
-    samples = _routed(g, rows, tuple(forms[name] for name in routed.NAMES), tile)(
+    samples = _routed(g, rows, tuple(forms[name] for name in routed.NAMES), tile, indirect)(
         inputs=[x, *pack(experts.gate_proj), *pack(experts.up_proj), ids, tables.activation(g.dtype), slots, dims],
         template=[("T", g.dtype)], grid=(threads * blocks, pairs, 1), threadgroup=(threads, 1, 1),
         output_shapes=[(rows, g.top_k, g.inter)] * 3, output_dtypes=[g.dtype] * 3,
@@ -182,80 +184,59 @@ def launch(block, g, forms, x, logits, tile):
 
 def _choice(g, bindings, rows, context, plan, proofs):
     """Price MLX's exact per-pair grid and the native grouped grid against the current block."""
-    from dataclasses import replace
     from mlx.utils import tree_flatten
 
     x = mx.random.normal((rows, g.hidden), key=mx.random.key(7128 + rows)).astype(g.dtype)
     logits = tail._cases(g, rows, 4517 + rows)
-    endpoints = [bindings[0].block] if len(bindings) == 1 else [bindings[0].block, bindings[-1].block]
+    endpoints = (bindings[0].block, bindings[-1].block) if len(bindings) > 1 else (bindings[0].block,)
 
-    def functions(block, tile):
+    def functions(block, tile, indirect=True):
         def current(x, scores):
             ids, kept, gates = tail.launch(g, scores)
             return [ids, kept, gates, *routed.launch(block, g, plan.routed, x, ids)]
 
         def candidate(x, scores):
-            return launch(block, g, plan.routed, x, scores, tile)
+            return launch(block, g, plan.routed, x, scores, tile, indirect=indirect)
 
         return (mx.compile(current), mx.compile(candidate)) if context == tables.COMPILED else (current, candidate)
 
     for tile in (2, 4):
-        bench = []
-
+        key = [g.proof_shape(), rows, context, sorted(plan.routed.items()), tile]
         def prove():
             engine = runtime.Engine(label="expert grid first use")
             mx.eval(x, logits)
             for block in endpoints:
-                functions_ = functions(block, tile)
+                parent, candidate = functions(block, tile)
                 weights = [a for _, a in tree_flatten(block.parameters())] + [tables.activation(g.dtype)]
                 mx.eval(weights)
                 engine.pin(weights)
-                inputs = [x, logits[0]]
-                recorded = []
-                for fn in functions_:
-                    mx.eval(fn(*inputs))
-                    program, _ = engine.record_function(fn, inputs, name=CUT)
-                    recorded.append(program)
-                ir = recorded[-1].ir
-                indirect = [s for s in ir.steps if s.indirect_grid is not None]
-                if len(indirect) != 1:
+                mx.eval(candidate(x, logits[0]))
+                program, _ = engine.record_function(candidate, [x, logits[0]], name=CUT)
+                if sum(s.indirect_grid is not None for s in program.ir.steps) != 1:
                     return None, "the expert product has no unique live dispatch grid"
-                step = indirect[0]
-                direct = replace(step, indirect_grid=None, dispatch=(
-                    "threads", (products.THREADS * products.blocks(g.inter), rows * g.top_k, 1), (products.THREADS, 1, 1),
-                ))
-                recorded.append(engine.seal(replace(ir, steps=[direct if s is step else s for s in ir.steps])))
-                parent, candidate = functions_
                 for scores in logits:
                     expected = parent(x, scores)
-                    actual = candidate(x, scores)
-                    for found in (actual, engine.run(recorded[1], [x, scores])):
+                    for found in (candidate(x, scores), engine.run(program, [x, scores])):
                         failure = compare_outputs(found, expected)
                         if failure is not None:
-                            return None, f"expert IDs, scores, gates or projected row differs: {failure}"
-                if block is endpoints[0]:
-                    bench.extend((engine, recorded))
+                            return None, Mismatch(f"expert IDs, scores, gates or projected row differs: {failure}")
             return tile, None
 
-        def race(_):
-            engine, programs = bench
-            pairs = []
-            for scores in (logits[0], logits[-1]):
-                inputs = [x, scores]
-                times = [[] for _ in programs]
-                for i in range(6):
-                    order = range(3) if i % 2 == 0 else reversed(range(3))
-                    for j in order:
-                        engine.run(programs[j], inputs)
-                        if i:
-                            times[j].append(engine.last_run()["gpu_ns"])
-                pairs.append((min(times[0]), max(min(times[1]), min(times[2]))))
-            return max(pairs, key=lambda pair: pair[1] / pair[0])
-
-        key = [g.proof_shape(), rows, context, sorted(plan.routed.items()), tile]
-        result, reason = proofs.decide(CUT, key, prove, race=race)
+        result, reason = proofs.decide(CUT, key, prove)
         if result is not None:
-            return result
+            first = endpoints[0]
+            pinned = [a for _, a in tree_flatten(first.parameters())] + [tables.activation(g.dtype)]
+            for indirect, pattern in ((True, 0), (False, 0), (True, -1), (False, -1)):
+                current, candidate = functions(first, tile, indirect)
+                result, reason = proofs.decide(
+                    CUT, [*key, "live" if indirect else "per_pair", "spread" if pattern == 0 else "shared"],
+                    lambda: (tile, None),
+                    race=lambda _: gpu_minima(current, candidate, [x, logits[pattern]], pinned=pinned),
+                )
+                if result is None:
+                    break
+            if result is not None:
+                return tile
         launch_cuts.declined(CUT, f"{rows} rows, {context}, {tile}-row tiles: {reason}")
     return None
 
@@ -294,5 +275,8 @@ def _probe():
     return library_source.softmax_row()[1]
 
 
+from mtplx.kernels.expert_block import bind_experts
+
+
 launch_cuts.register(CUT, "A", "form only the selected expert tiles and replay their GPU-sized product",
-                     _probe, replay_markers=("mtplx_expert_block_live_routed_",))
+                     _probe, bind_hybrid=bind_experts, replay_markers=("mtplx_expert_block_live_routed_",))

@@ -371,9 +371,14 @@ class DenseMRopeAdapter:
             return "shift", offset
         if not isinstance(offset, (int, np.integer)):
             if _HOST_PLAN.get():
+                # The instrument's reference leg resolves a concrete offset
+                # through the host table. A tracer has no value and raises.
                 offset = int(offset.item())
             else:
-                # The compiled cache includes its image delta in this tensor.
+                # The caller owns this rotary origin. A compiled cache
+                # hands us offset + image delta via rope_offset_of. Past the
+                # prompt this is the eager shift plan, and a tensor offset
+                # never indexes the host position table.
                 return "shift", offset
         return state.plan(int(offset), rows)
 

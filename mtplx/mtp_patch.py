@@ -882,8 +882,9 @@ def inject_mtp_support(
             """``taps`` maps layer indices to slots this forward fills with
             those layers' outputs (a block drafter reads them)."""
 
+            from .kernels import token_embedding
             inner = self.model
-            hidden_states = input_embeddings if input_embeddings is not None else inner.embed_tokens(inputs)
+            hidden_states = input_embeddings if input_embeddings is not None else token_embedding.lookup(inner.embed_tokens, inputs)
             if cache is None:
                 cache = [None] * len(inner.layers)
 
@@ -1054,12 +1055,12 @@ def inject_mtp_support(
             # Vision prompts: the caller passes the same spliced embedding
             # rows the trunk prefill consumed, so the MTP history sees the
             # image content instead of raw image-pad embeddings (#103).
+            from .kernels import draft_input_norms, token_embedding
             input_embeds = (
                 input_embeddings
                 if input_embeddings is not None
-                else self.model.embed_tokens(next_token_ids)
+                else token_embedding.lookup(self.model.embed_tokens, next_token_ids)
             )
-            from .kernels import draft_input_norms
 
             order = concat_order or getattr(self, "_mtplx_concat_order", "embedding_hidden")
             joined = draft_input_norms.output(self.mtp, input_embeds, hidden_states, order)

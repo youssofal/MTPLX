@@ -15,7 +15,7 @@ import sys
 import time
 import weakref
 from dataclasses import asdict, dataclass, field
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, Callable
 
 import mlx.core as mx
@@ -617,6 +617,11 @@ class TensorOffsetKVCache(RotaryOrigin):
     ``rope_offset`` is where the attention routes rotate the next row. The
     delta shifts rotary positions only; ``offset`` keeps driving the mask,
     the rollback window and every slice write.
+
+    A verified vocabulary projection may produce the integer offset advance
+    alongside the logits. It uses the saved pre-write offset and the count
+    of rows written in this cache. The rollback snapshot and rotary delta
+    remain owned by the cache.
     """
 
     def __init__(
@@ -743,7 +748,7 @@ class TensorOffsetKVCache(RotaryOrigin):
         except Exception:
             return None
 
-    def update_and_fetch(self, keys, values):
+    def update_and_fetch(self, keys, values, *, write_rows=None):
         steps = int(keys.shape[2])
         off_i = self._concrete_offset()
         if off_i is not None:
@@ -796,18 +801,12 @@ class TensorOffsetKVCache(RotaryOrigin):
             axes=(2,),
             slice_size=values.shape,
         )
-        self.cache[0] = mx.slice_update(
-            self.cache[0],
-            keys,
-            self.cache[2],
-            axes=(2,),
-        )
-        self.cache[1] = mx.slice_update(
-            self.cache[1],
-            values,
-            self.cache[2],
-            axes=(2,),
-        )
+        if write_rows is None:
+            self.cache[0] = mx.slice_update(self.cache[0], keys, self.cache[2], axes=(2,))
+            self.cache[1] = mx.slice_update(self.cache[1], values, self.cache[2], axes=(2,))
+        else:
+            self.cache[0] = write_rows(self.cache[0], keys, self.cache[2])
+            self.cache[1] = write_rows(self.cache[1], values, self.cache[2])
         self.cache[2] = self.cache[2] + steps
         return self.cache[0], self.cache[1]
 
@@ -2365,6 +2364,22 @@ _DENSE_CLASS_FROM = (1024, 4096, 16384, 65536)
 _DENSE_CLASS_UP_TO = (1024, 8192, 32768, 65536)
 
 
+@lru_cache(maxsize=16)
+def _dense_class_ends(quantum: int) -> tuple[int, ...]:
+    starts = (((start - 1) // quantum) * quantum for start in _DENSE_CLASS_FROM)
+    return tuple(sorted(set((*starts, *_DENSE_CLASS_UP_TO))))
+
+
+def dense_attention_class(rows: int, quantum: int = 1) -> tuple[int, int | None]:
+    """Inclusive range of key lengths with the same small-query reduction."""
+    lower = 1
+    for upper in _dense_class_ends(max(1, quantum)):
+        if rows <= upper:
+            return lower, upper
+        lower = upper + 1
+    return lower, None
+
+
 def _early_commit_enabled() -> bool:
     """On unless ``MTPLX_NATIVE_ENGINE_EARLY_COMMIT=0`` (see ``dispatch_committed_state``)."""
 
@@ -2439,12 +2454,9 @@ def _dense_lane_rows(rows: int, quantum: int, bucket: int) -> int:
         return rows
     bucket = quantum * ((bucket + quantum - 1) // quantum)
     top = ((rows + bucket - 1) // bucket) * bucket
-    last_rows = [((start - 1) // quantum) * quantum for start in _DENSE_CLASS_FROM]
-    last_rows += list(_DENSE_CLASS_UP_TO)
-    for last in sorted(last_rows):
-        if rows <= last < top:
-            top = last
-            break
+    _, last = dense_attention_class(rows, quantum)
+    if last is not None:
+        top = min(top, last)
     return max(rows, top)
 
 

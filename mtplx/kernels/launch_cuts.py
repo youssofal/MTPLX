@@ -51,6 +51,7 @@ _OFF = {"0", "off", "none", "false", "no"}
 CUTS: dict[str, tuple[str, str]] = {}
 _PROBES: dict[str, Callable[[], str | None]] = {}
 _REPLAY_MARKERS: dict[str, tuple[str, ...]] = {}
+_HYBRID_INSTALLERS: dict[str, Callable] = {}
 _VERDICT: dict[str, str | None] = {}  # name -> "" (passed) or the reason it is off
 _ENGAGED: dict[str, int] = {}
 _DECLINED: dict[str, dict[str, int]] = {}
@@ -87,7 +88,6 @@ DEFAULT_ON = frozenset(
         "moe_draft_row",
         "moe_one_row",
         "moe_shared",
-        "recurrent_projections",
         "qsa_block_topk",
         "qsa_epilogue",
         "qsa_epilogue_row",
@@ -101,7 +101,8 @@ DEFAULT_ON = frozenset(
 
 
 def register(
-    name: str, klass: str, what: str, probe: Callable[[], str | None], *, replay_markers: tuple[str, ...] = ()
+    name: str, klass: str, what: str, probe: Callable[[], str | None], *,
+    replay_markers: tuple[str, ...] = (), bind_hybrid: Callable | None = None,
 ) -> None:
     """Declare a cut.  ``probe`` returns None when the cut is proven here, or why not.
 
@@ -116,6 +117,16 @@ def register(
         _REPLAY_MARKERS[name] = tuple("custom_kernel_" + marker for marker in replay_markers)
     else:
         _REPLAY_MARKERS.pop(name, None)
+    if bind_hybrid is not None:
+        _HYBRID_INSTALLERS[name] = bind_hybrid
+    else:
+        _HYBRID_INSTALLERS.pop(name, None)
+
+
+def hybrid_installers() -> dict[str, Callable]:
+    """Model-bound first-use checks requested in this process."""
+    load_all()
+    return {name: install for name, install in _HYBRID_INSTALLERS.items() if requested(name)}
 
 
 def replay_counts(steps) -> dict[str, int]:
@@ -255,7 +266,6 @@ HOMES = (
     "mtplx.kernels.qsa_draft_rows",
     "mtplx.kernels.expert_block",
     "mtplx.kernels.expert_block.live_tiles",
-    "mtplx.kernels.expert_block_wide",
     "mtplx.kernels.recurrent_projections",
     "mtplx.kernels.recurrent_rows",
     "mtplx.kernels.residual_norm",
@@ -265,6 +275,8 @@ HOMES = (
     "mtplx.kernels.proposal_chain",
     "mtplx.kernels.wide_attention",
     "mtplx.kernels.verify_head",
+    "mtplx.kernels.history_rows",
+    "mtplx.kernels.token_embedding",
 )
 
 

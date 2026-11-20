@@ -901,7 +901,6 @@ def load(
     compiled_target_factory = None
     whole_moe_plan = None
     selfcheck_report = None
-    kernel_proofs = None
     router_report: dict[str, Any] = {}
     # Laguna skips the qwen3-next kernel stack entirely; its own env-gated
     # fused lanes install right before runtime construction below.
@@ -1048,50 +1047,6 @@ def load(
         expert_block_report = expert_block.install(model, include_draft=measured_35b_speed)
         if expert_block_report["layers"] or expert_block_report["declined"] or expert_block_report["fenced"]:
             logger.info("[expert-block] %s", expert_block_report)
-        # A trunk's recurrent layers run their verify rows between the
-        # projections in one or two launches where this GPU proves it bit for
-        # bit (launch cut recurrent_rows); every other model is left alone.
-        from .kernels import recurrent_projections, recurrent_rows
-
-        projection_report = recurrent_projections.install(model) if measured_35b_speed else {}
-        if projection_report:
-            logger.info("[recurrent-projections] %s", projection_report)
-
-        from .backends import signature
-        from .kernels import (
-            attention_verify, draft_input_norms, draft_step, expert_block_wide, launch_cuts, proposal_chain, residual_norm,
-            verify_head, wide_attention,
-        )
-        from .kernels.first_use import ProofCache
-        from .kernels.expert_block import live_tiles
-
-        cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT,
-                attention_verify.PROJECTIONS, attention_verify.ROTARY, expert_block_wide.CUT, live_tiles.CUT, draft_input_norms.CUT,
-                wide_attention.CUT, draft_step.CUT, proposal_chain.CUT, recurrent_projections.WIDE, verify_head.CUT)
-        if (launch_cuts.on_gpu() and signature.family(config) == signature.QWEN3_5_MOE
-                and any(launch_cuts.requested(cut) for cut in cuts)):
-            from .attention_split import _full_attention_layers
-
-            kernel_proofs = ProofCache.for_pack(path)
-            report = recurrent_rows.install(model, proofs=kernel_proofs)
-            if report["layers"] or report["declined"] or report["fenced"]:
-                logger.info("[recurrent-rows] %s", report)
-            text = getattr(model, "language_model", model)
-            layers = getattr(getattr(text, "model", text), "layers", ())
-            residual_norm.install(layers, kernel_proofs)
-            attentions = list(_full_attention_layers(model))
-            attention_verify.install(attentions, kernel_proofs)
-            attention_verify.install_projections(attentions, kernel_proofs)
-            wide_attention.install(attentions, kernel_proofs)
-            verify_head.install(text, attentions, kernel_proofs)
-            expert_block_wide.install(layers, kernel_proofs)
-            live_tiles.install(layers, kernel_proofs)
-            recurrent_projections.install_wide(layers, kernel_proofs)
-            draft_input_norms.install(getattr(text, "mtp", None), kernel_proofs)
-        elif any(token.strip().lower() in (recurrent_rows.CUT, "+" + recurrent_rows.CUT)
-                 for token in (os.environ.get(launch_cuts.ENV) or "").split(",")):
-            # Preserve the existing explicit diagnostic on other model families.
-            logger.info("[recurrent-rows] %s", recurrent_rows.install(model))
     adapter_path = Path(mtp_adapter) if mtp_adapter is not None else None
     adapter_metadata = None
     adapter_merge_report = None
@@ -1181,10 +1136,8 @@ def load(
         a3b_whole_moe_installed=False,
         qwen_row_owned_router_report=router_report,
     )
-    runtime.kernel_proofs = kernel_proofs
-    if kernel_proofs is not None and runtime.mtp_enabled:
-        from .kernels import draft_step
-        draft_step.install(runtime, kernel_proofs)
+    from .kernels import verify_cut
+    runtime.kernel_proofs = verify_cut.install_hybrid(runtime, config, path)
     if _signature.is_qwen4(config):
         from .backends import fences as _fences
 

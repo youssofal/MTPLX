@@ -1,19 +1,76 @@
 """Width- and context-specific first-use checks for independent verify operations."""
 
+from collections import Counter
+from dataclasses import dataclass
 from functools import partial
+import logging
+import time
 
 import mlx.core as mx
 
 from . import launch_cuts
 from .expert_block.products import same
-from .first_use import gpu_minima
+from .first_use import Mismatch
 
 
-def proven_widths(name, shape, modules, stock, candidate, inputs, proofs, *, weights):
-    """Check the actual norm weights at both ends of this geometry and race the proven operation."""
+@dataclass
+class HybridModel:
+    runtime: object
+    model: object
+    config: dict
+    text: object
+    layers: tuple
+    attentions: tuple
+    proofs: object
+
+
+def install_hybrid(runtime, config, path, *, proofs=None):
+    """Run the registered model-bound checks once on a loaded hybrid trunk."""
+    from mtplx.backends import signature
+    from mtplx.attention_split import _full_attention_layers
+    from .first_use import ProofCache
+
+    installers = launch_cuts.hybrid_installers()
+    if not installers:
+        return None
+    family = signature.family(config)
+    reason = None
+    if not launch_cuts.on_gpu():
+        reason = "the hybrid Metal kernels require a GPU"
+    elif family not in (signature.QWEN3_5, signature.QWEN3_5_MOE):
+        reason = "the loaded trunk has a different attention and recurrence contract"
+    log = logging.getLogger(__name__)
+    if reason:
+        for name in installers:
+            launch_cuts.declined(name, reason)
+        log.info("Hybrid cuts %s declined for %s (%s)", ", ".join(installers), family, reason)
+        return None
+    started = time.perf_counter()
+    proofs = proofs if proofs is not None else ProofCache.for_pack(path)
+    model = runtime.model
+    text = getattr(model, "language_model", model)
+    layers = tuple(getattr(getattr(text, "model", text), "layers", ()))
+    target = HybridModel(runtime, model, config, text, layers, tuple(_full_attention_layers(model)), proofs)
+    before = launch_cuts.report()
+    for install in dict.fromkeys(installers.values()):
+        install(target)
+    after = launch_cuts.report()
+    declines = {name: count for name in installers if (
+        count := sum(after[name]["declined"].values()) - sum(before[name]["declined"].values()))}
+    races = {name: dict(Counter(r["decision"] for r in records)) for name in installers
+             if (records := proofs.race_report(name))}
+    log.info(
+        "Hybrid kernel proof %.3f s, %d checked, %d cached, cuts %s, declined %s, GPU races %s",
+        time.perf_counter() - started, proofs.checks, proofs.hits, ", ".join(installers), declines, races,
+    )
+    return proofs
+
+
+def proven_widths(name, shape, modules, stock, candidate, inputs, proofs, *, widths=launch_cuts.DECODE_WIDTHS):
+    """Admit structurally fewer norm launches after comparing both endpoint layers."""
     allowed = set()
     endpoints = [modules[0]] if len(modules) == 1 else [modules[0], modules[-1]]
-    for rows in launch_cuts.DECODE_WIDTHS:
+    for rows in widths:
         for context in (launch_cuts.COMPILED, launch_cuts.EAGER_VERIFY):
             def arm(fn, module):
                 bound = partial(fn, module)
@@ -21,21 +78,19 @@ def proven_widths(name, shape, modules, stock, candidate, inputs, proofs, *, wei
 
             def prove():
                 cases = inputs(modules[0], rows)
-                for module in endpoints:
+                for endpoint, module in enumerate(endpoints):
                     before, after = arm(stock, module), arm(candidate, module)
-                    for values in cases:
+                    for case, values in enumerate(cases):
                         expected, actual = before(*values), after(*values)
+                        if actual is None or len(expected) != len(actual):
+                            return None, "the normalization did not return the stock output layout"
                         mx.eval(expected, actual)
-                        if len(expected) != len(actual) or not all(same(a, b) for a, b in zip(expected, actual)):
-                            return None, "output bits differ"
+                        for index, (a, b) in enumerate(zip(expected, actual)):
+                            if not same(a, b):
+                                return None, Mismatch(f"endpoint {endpoint}, case {case}, output {index} differs")
                 return True, None
 
-            def race(_):
-                module = endpoints[0]
-                return gpu_minima(arm(stock, module), arm(candidate, module), list(inputs(module, rows)[0]),
-                                  pinned=weights(module))
-
-            plan, reason = proofs.decide(name, [1, *shape, rows, context], prove, race=race)
+            plan, reason = proofs.decide(name, [1, *shape, rows, context], prove)
             if plan:
                 allowed.add((rows, context))
             else:

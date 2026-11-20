@@ -1,13 +1,14 @@
 """Replay the dependent sampled draft rows together, with the original host draws and checks."""
 
 from dataclasses import replace
+from functools import lru_cache
 
 import mlx.core as mx
 
 from mtplx import draft_program, draft_replay, qwen4_draft_device_chain as sampling
-from mtplx.graphbank import _dense_lane_rows
+from mtplx.graphbank import _dense_lane_rows, dense_attention_class
 from . import draft_step, launch_cuts
-from .first_use import gpu_minima
+from .first_use import Incomplete, gpu_minima
 
 CUT = "exact_proposal_chain"
 
@@ -29,7 +30,7 @@ def _body(step, plan, project, extents, order, variant):
     return forward
 
 
-def _qualify(step, rt, entry, head, plan, positions, inputs, extents, order, variant, candidate):
+def _qualify(step, rt, entry, head, plan, positions, inputs, extents, order, variant, candidate, checks, classes):
     from mlx_lm.models.cache import KVCache
     from mtplx.engine.site import compare_outputs, private_copy
     from mtplx.engine.sites_qwen4 import persistent_operands
@@ -51,30 +52,40 @@ def _qualify(step, rt, entry, head, plan, positions, inputs, extents, order, var
             outputs.extend((*support, token, hidden))
         return [*outputs, cache.keys, cache.values]
 
-    safe = list(inputs)
-    safe[2:4] = [private_copy(a) for a in inputs[2:4]]
-    mx.eval(safe)
-    previous = getattr(head, "_prescatter_last", None)
-    try:
+    @lru_cache(maxsize=1)
+    def operands():
+        safe = list(inputs)
+        safe[2:4] = [private_copy(a) for a in inputs[2:4]]
+        mx.eval(safe)
+        return safe
+    def live_binding():
+        safe = operands()
         for token, draws in ((safe[1], safe[6]), (mx.zeros_like(safe[1]), 1.0 - safe[6])):
             args = [safe[0], token, *safe[2:6], draws, safe[7]]
             stock, other = reference(*args), candidate(*args)
             diff = compare_outputs(other, stock)
             if diff is not None:
                 return None, f"proposal row, pick, hidden or history differs: {diff}"
+        return True, None
+
+    previous = getattr(head, "_prescatter_last", None)
+    try:
+        match, why = draft_step.check_once(checks, "binding", live_binding)
+        if not match:
+            return None, why
         def attention_classes():
-            for extent in set(extents):
-                result, reason = step._attention_class(safe[:6], entry.step, extent)
+            for extent in dict(zip(classes, extents)).values():
+                result, reason = step._attention_class(inputs[:6], entry.step, extent)
                 if result is None:
                     return None, reason
             return True, None
 
-        shape = [str(safe[0].dtype), list(safe[2].shape), list(extents), order, variant,
+        shape = [str(inputs[0].dtype), list(step.geometry[1:]), classes, order, variant, step.component_settings(),
                  plan.rows, plan.top_k, plan.temperature, plan.top_p, plan.ascending,
                  [position is None for position in positions]]
         return step.proofs.decide(
             CUT, shape, attention_classes,
-            race=lambda _: gpu_minima(reference, candidate, safe, pinned=[
+            race=lambda _: gpu_minima(reference, candidate, operands(), pinned=[
                 *draft_program._pins(rt), *persistent_operands(), step.table]),
         )
     finally:
@@ -121,18 +132,20 @@ def run(rt, plan, hidden, token, cache, uniforms, positions, variant):
     if variant in (None, "auto", "contract"):
         variant = rt.contract.hidden_variant
     extents = tuple(min(cap, _dense_lane_rows(start + j + 1, 1, entry.step)) for j in range(depth))
-    key = (id(head), id(project.weight), order, variant, cap, extents, positions[0] is None,
-           plan.top_k, plan.temperature, plan.top_p, plan.ascending, str(plan.ids_mx.dtype))
+    contract = (order, variant, positions[0] is None, depth, plan.rows, plan.vocab_rows,
+                plan.top_k, plan.temperature, plan.top_p, plan.ascending, str(plan.ids_mx.dtype))
+    binding, checks = step.qualification(CUT, head, project, contract)
+    key = (binding, cap, extents)
     inputs = [hidden, token, entry.keys, entry.values, mx.array(start, mx.int32), mx.array(origin, mx.int32),
               mx.array(uniforms, mx.float32), plan.ids_mx]
     if key not in step.chains:
-        if not draft_step._room_for(6 * (entry.keys.nbytes + entry.values.nbytes) + 4 * depth * plan.rows):
-            return decline("memory admission for proving the proposal chain")
         body = _body(step, plan, project, extents, order, variant)
-        try:
-            allowed, reason = _qualify(step, rt, entry, head, plan, positions, inputs, extents, order, variant, body)
-        except (ValueError, TypeError, RuntimeError) as exc:
-            allowed, reason = None, f"first use: {type(exc).__name__}: {exc}"
+        classes = tuple(dense_attention_class(extent) for extent in extents)
+        def qualify_classes():
+            if not draft_step._room_for(6 * (entry.keys.nbytes + entry.values.nbytes) + 4 * depth * plan.rows):
+                return None, Incomplete("memory admission for proving the proposal chain")
+            return _qualify(step, rt, entry, head, plan, positions, inputs, extents, order, variant, body, checks, classes)
+        allowed, reason = draft_step.check_once(checks, classes, qualify_classes)
         step.chains[key] = body if allowed else None, reason
         if len(step.chains) > 16:
             step.chains.popitem(last=False)
@@ -158,4 +171,4 @@ def run(rt, plan, hidden, token, cache, uniforms, positions, variant):
 
 
 launch_cuts.register(CUT, "A", "issue dependent sampled MTP proposals together and confirm each original draw",
-                     lambda: None if mx.metal.is_available() else "no Metal device")
+                     lambda: None if mx.metal.is_available() else "no Metal device", bind_hybrid=draft_step.bind)
