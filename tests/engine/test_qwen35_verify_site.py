@@ -258,6 +258,32 @@ def test_the_windows_are_the_keys_and_values_of_full_attention_layers():
 
 
 @gpu
+@pytest.mark.skipif(not real_engine_available(), reason="the compiled executor is not built")
+@pytest.mark.parametrize("image,sampler", [(False, GREEDY), (True, FAMILY)], ids=["text_greedy", "image_sampled"])
+def test_dense_verify_replays_the_entire_step(tmp_path, monkeypatch, image, sampler):
+    from mtplx.attention_split import configure_split_full_attention
+    from mtplx.dense_mrope import configure_dense_mrope
+
+    model = tiny_model_with_draft_head(tmp_path, dense=True)
+    configure_split_full_attention(model)
+    if image:
+        assert configure_dense_mrope(model, dsynth.pack_config()).installed
+    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract())
+    assert sites_qwen35.serves_dense(model)
+    tap = _RoundTap(monkeypatch)
+    request = dict(image=image, sampler=sampler)
+    off, reference = _reference(rt, monkeypatch, tap, **request)
+    sites_qwen35.verify_site(rt, dense=True)
+    on = _answer(rt, **request)
+    assert on.tokens == off.tokens and tap.take() == reference
+    report = native_report(on)
+    assert report["native"] > 0 and report["programs_refused"] == {}
+    assert report["calls"] == _bank(on)["compiled_calls"]
+    assert sum(report["fallback"].values()) + report["native"] == report["calls"]
+    assert _bank(on)["rope_delta_input"] == image
+
+
+@gpu
 @pytest.mark.parametrize("executor", EXECUTORS)
 @pytest.mark.parametrize("sampler", [FAMILY, GREEDY], ids=["family_sampler", "greedy"])
 def test_engine_on_gives_the_tokens_and_logits_of_engine_off(runtime, monkeypatch, executor, sampler):

@@ -11957,7 +11957,7 @@ def generate_mtpk(
         and not _context_roped_request
         else None
     )
-    _compiled_verify_mode = compiled_verify_mode()
+    _compiled_verify_mode = compiled_verify_mode(rt if adaptive_width_policy is None else None)
     generic_compiled_target_prefix = (
         target_prefix_verify
         and not exact_a3b_target_prefix

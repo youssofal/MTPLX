@@ -130,6 +130,7 @@ class MTPLXRuntime:
     model_path: Path
     mtp_enabled: bool
     contract: MTPContract
+    dense_verify_default: bool = field(default=False, kw_only=True)
     sampled_draft_chain_default: bool = field(default=False, kw_only=True)
     draft_vocabulary: str | None = field(default=None, kw_only=True)
     mtp_adapter_path: Path | None = None
@@ -824,6 +825,8 @@ def load(
             )
     runtime_metadata = _load_runtime_metadata(path)
     measured_35b_speed = _measured_35b_speed_lane(runtime_metadata)
+    dense_trunk = False
+    compact_draft = measured_35b_speed
     contract = (
         (contract or MTPContract())
         .with_runtime_metadata(runtime_metadata, preserve_explicit=True)
@@ -1046,11 +1049,31 @@ def load(
         # bit (launch cut recurrent_rows); every other model is left alone.
         from .kernels import recurrent_projections, recurrent_rows
 
-        projection_report = recurrent_projections.install(model) if measured_35b_speed else {}
+        from .backends import signature
+        from .engine.sites_qwen35 import serves_dense
+
+        dense_trunk = signature.family(config) == signature.QWEN3_5 and serves_dense(model)
+        if dense_trunk:
+            from .backends import fences
+            from .backends.geometry import Geometry
+
+            # The loaded argument object has resolved any omitted config
+            # defaults. Individual matrices still carry their own quantization.
+            text = getattr(model, "language_model", model)
+            geometry = Geometry.from_config(vars(text.args))
+            for index in geometry.recurrent_layers:
+                object.__setattr__(text.model.layers[index].linear_attn, "_mtplx_dense_commit", True)
+            compact_draft = (
+                len(getattr(getattr(text, "mtp", None), "layers", ())) == 1
+                and fences.DRAFT_VOCABULARY.admits(vocab=geometry.vocab)
+            )
+            projection_report = recurrent_projections.install(model, dense_geometry=geometry)
+        else:
+            projection_report = recurrent_projections.install(model) if measured_35b_speed else {}
         if projection_report:
             logger.info("[recurrent-projections] %s", projection_report)
 
-        recurrent_rows_report = recurrent_rows.install(model)
+        recurrent_rows_report = recurrent_rows.install(model, dense=True) if dense_trunk else recurrent_rows.install(model)
         if recurrent_rows_report["declined"].get("all") != "switch off" and (
             recurrent_rows_report["layers"] or recurrent_rows_report["declined"] or recurrent_rows_report["fenced"]
         ):
@@ -1066,6 +1089,12 @@ def load(
             adapter_merge_report = merge_installed_mtp_lora_adapters(model)
     elif merge_mtp_adapter:
         raise RuntimeError("merge_mtp_adapter requires mtp_adapter")
+    if dense_trunk:
+        from .kernels import dense_mlp
+
+        # Prove the final matrices, including any attached or merged draft
+        # adapter. A wrapped projection must execute its own forward.
+        logger.info("[dense-mlp] %d layers bound", dense_mlp.install(model))
     deepseek_v4_o_lora_report = None
     deepseek_v4_attention_island_report = None
     if str(config.get("model_type") or "").lower() == "deepseek_v4":
@@ -1132,8 +1161,9 @@ def load(
         path,
         mtp_enabled,
         contract,
-        sampled_draft_chain_default=measured_35b_speed,
-        draft_vocabulary="builtin:qwen38-code-64k" if measured_35b_speed else None,
+        sampled_draft_chain_default=compact_draft,
+        dense_verify_default=dense_trunk,
+        draft_vocabulary="builtin:qwen38-code-64k" if compact_draft else None,
         mtp_adapter_path=adapter_path,
         mtp_adapter_metadata=adapter_metadata,
         mtp_adapter_merge_report=adapter_merge_report,

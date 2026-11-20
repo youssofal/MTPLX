@@ -1914,7 +1914,7 @@ def _prewarm_enabled() -> bool:
     return raw not in {"0", "false", "off", ""}
 
 
-def compiled_verify_mode() -> str:
+def compiled_verify_mode(runtime: Any = None) -> str:
     """Resolve MTPLX_COMPILED_VERIFY into 'off' | 'on' | 'parity' | 'parity2'.
 
     ``parity``  — double-run with the eager leg authoritative; abort on the
@@ -1923,7 +1923,12 @@ def compiled_verify_mode() -> str:
                   clone tracking it; log mismatches, never abort (Gate B:
                   does compiled-committed state evolution diverge?).
     """
-    raw = (os.environ.get("MTPLX_COMPILED_VERIFY") or "").strip().lower()
+    configured = os.environ.get("MTPLX_COMPILED_VERIFY")
+    if configured is None and getattr(runtime, "dense_verify_default", False):
+        from .engine import runtime as engine_runtime
+
+        return "on" if engine_runtime.enabled() else "off"
+    raw = (configured or "").strip().lower()
     if raw in {"", "0", "false", "no", "off"}:
         return "off"
     if raw in {"parity", "parity2"}:
@@ -2654,7 +2659,7 @@ def _runtime_trunk_quant_bits(runtime: Any) -> int | None:
     + shared-traces bank (2026-07-04 re-measure: q8 +10% bare / flat @7k /
     +6% rules-context, parity2 zero divergences — the 07-02 sprint's q8
     -15/-18% verdict was the per-request trace tax, since removed). Other
-    quantizations (6-bit 9B) stay eager until measured.
+    affine widths enter through their loaded model's verify site.
     """
 
     try:
@@ -2714,23 +2719,17 @@ def _compiled_verify_bits_gate_ok(runtime: Any) -> bool:
     if _env_enabled("MTPLX_COMPILED_VERIFY_FORCE"):
         return True
     bits = _runtime_trunk_quant_bits(runtime)
-    # Measured-win allowlist: 4-bit and 8-bit affine trunks engage;
-    # unquantized (None) passes for test rigs and bf16 research models.
-    # Unmeasured quantizations (e.g. the 6-bit 9B) stay eager. The Prism
-    # ternary 2-bit trunk (Ternary Bonsai 2) engages after its loader's
-    # float16 checks: parity2 and speed receipts in the Bonsai night report.
+    # The ternary trunk engages after its loader's FP16 checks.
     if bits == 2 and _prism_ternary_fp16_loaded(runtime):
         return True
-    if bits == 6:
-        # The Qwen 3.6 35B-A3B's 6-bit body (its Optimized Balance pack), the
-        # trunk the native verify site serves. The site replays the library's
-        # own quantized kernels, which take 6 bits as they take 4 and 8; the
-        # bank's eager-authoritative parity gate and the site's first-use
-        # check held bit for bit on it (V3 night 2, window packw1). The 6-bit
-        # 9B and every other 6-bit trunk stay eager until measured.
+    if bits in (5, 6):
+        # Replay records each matrix's own kernel. A mixed affine dense
+        # trunk may start with a 5- or 6-bit projection.
         from .engine import sites_qwen35
 
-        return sites_qwen35.serves(runtime)
+        return (bits == 6 and sites_qwen35.serves(runtime)) or sites_qwen35.serves_dense(
+            getattr(runtime, "model", None)
+        )
     return bits is None or bits in (4, 8)
 
 
@@ -2998,6 +2997,9 @@ class CompiledVerifyBank:
             if not self.strict_no_fallback and _grows_in_steps(runtime)
             else 0
         )
+        # Dense replay can record a new capacity while keeping the KV
+        # cache's native growth quantum, including on memory-limited Macs.
+        self._replay_dense_growth = bool(getattr(runtime, "dense_verify_default", False))
         self.capture_backend = resolve_gdn_capture_backend(capture_backend)
         self.parity = bool(parity)
         self.parity2 = bool(parity2)
@@ -3015,8 +3017,8 @@ class CompiledVerifyBank:
             # Per-model promotion gate: 4-bit and 8-bit affine trunks engage
             # (both parity2-validated; q8's early -15/-18% reading predated
             # the 2.4.0 compiled stack — measured 2026-07-31: q8 304/304
-            # compiled, 0 fallbacks, 41.3 tok/s at league parity). Unmeasured
-            # quantizations (e.g. the 6-bit 9B) stay eager.
+            # compiled, 0 fallbacks, 41.3 tok/s at league parity). Other
+            # widths need a matching model route.
             self.permanent_eager = True
             self.permanent_eager_reason = (
                 f"quant_bits_gate:bits={_runtime_trunk_quant_bits(runtime)}"
@@ -4205,7 +4207,7 @@ class CompiledVerifyBank:
         site = self._generic_native_site()
         if site is None:
             return None
-        from .engine.sites_qwen35 import windows
+        from .engine.sites_qwen35 import DENSE_VERIFY, admits_dense_check, windows
 
         geometry = self._traced_graph_identity(key)
         # The step at every verify width is one family (the site adds the
@@ -4232,6 +4234,7 @@ class CompiledVerifyBank:
         return site.begin(
             geometry,
             args,
+            admit=admits_dense_check if site.name == DENSE_VERIFY else None,
             # Besides ``args``, a state leaf is held by its cache entry and by
             # the caller's ``state_in`` list.
             extra_refs=2,
@@ -4250,6 +4253,9 @@ class CompiledVerifyBank:
             self._generic_site_checked = True
             if sites_qwen35.serves(self.runtime):
                 self._native_site = sites_qwen35.verify_site(self.runtime)
+            elif sites_qwen35.serves_dense(getattr(self.runtime, "model", None)):
+                self._native_site = sites_qwen35.verify_site(self.runtime, dense=True)
+            if self._native_site is not None:
                 self._native_base = self._native_site.snapshot()
         return self._native_site
 
@@ -6244,7 +6250,7 @@ class CompiledVerifyBank:
         )
         self.stats["promoted"] += promoted
         self._stamp_rope_delta(cache)
-        if self.dense_capacity_step:
+        if self.dense_capacity_step or getattr(self, "_replay_dense_growth", False):
             self._take_capacity_step(cache)
         for entry in cache:
             if isinstance(entry, TensorOffsetKVCache) and entry.growth_after_grant:
