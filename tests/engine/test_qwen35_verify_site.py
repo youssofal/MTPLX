@@ -304,6 +304,37 @@ def test_a_second_request_replays_the_first_ones_program(runtime, monkeypatch, e
 
 
 @gpu
+@pytest.mark.skipif(not real_engine_available(), reason="this proof needs the native executor")
+@pytest.mark.parametrize("packings", [(5,), (6,), (8,), (4, 5, 6, 8)])
+def test_the_routed_bank_replays_each_actual_projection_packing(tmp_path, monkeypatch, packings):
+    model = tiny_model_with_draft_head(tmp_path)
+    used = []
+    for _, module in model.named_modules():
+        if getattr(module, "mode", None) != "affine" or not hasattr(module, "scales"):
+            continue
+        bits = packings[len(used) % len(packings)]
+        weight = mx.dequantize(module.weight, module.scales, module.biases,
+                               group_size=module.group_size, bits=module.bits)
+        module.weight, module.scales, module.biases = mx.quantize(weight, group_size=module.group_size, bits=bits)
+        module.bits = bits
+        used.append(bits)
+    assert set(used) == set(packings)
+    mx.eval(model.parameters())
+    rt = MTPLXRuntime(model=model, tokenizer=_Tokenizer(), model_path=tmp_path,
+                      mtp_enabled=True, contract=MTPContract())
+    assert graphbank._compiled_verify_bits_gate_ok(rt)
+    tap = _RoundTap(monkeypatch)
+    off, hashes = _reference(rt, monkeypatch, tap, sampler=GREEDY)
+    _fresh_site(rt, monkeypatch, "native")
+    on = _answer(rt, sampler=GREEDY)
+    assert on.tokens == off.tokens and tap.take() == hashes
+    report = native_report(on)
+    assert report["native"] > 0 and not report["programs_refused"] and _bank(on)["fallback_calls"] == 0
+    print(f"[qwen35-site] packing {packings}: {report['native']} native, "
+          f"{_bank(on)['compiled_calls']} compiled, {_bank(on)['fallback_calls']} eager")
+
+
+@gpu
 @pytest.mark.parametrize("executor", EXECUTORS)
 def test_a_long_answer_grows_the_bank_in_steps_and_stays_compiled(runtime, monkeypatch, executor):
     """A small first grant and a step of 32 rows: the answer crosses the edge
@@ -367,6 +398,35 @@ def test_prompt_lookup_windows_keep_the_tokens(runtime, monkeypatch, executor):
     on = _answer(runtime, seed=SEED + 1)
     assert on.tokens == off.tokens and tap.take() == off_rounds
     assert native_report(on)["programs_refused"] == {}
+
+
+@gpu
+def test_routed_copy_windows_take_the_compiled_bank_by_default(runtime, monkeypatch):
+    from mtplx.context_copy import NgramIndex
+
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
+    monkeypatch.delenv("MTPLX_CONTEXT_COPY_GATE", raising=False)
+    monkeypatch.setattr(NgramIndex, "find", lambda self, history, **kw: (3, 16))
+    monkeypatch.setenv("MTPLX_CCOPY_BANK_ROUTE", "0")
+    reference = _answer(runtime, sampler=GREEDY)
+    monkeypatch.delenv("MTPLX_CCOPY_BANK_ROUTE")
+    result = _answer(runtime, sampler=GREEDY)
+    assert result.tokens == reference.tokens
+    assert result.stats.context_copy_rounds > 0
+    assert _bank(result)["compiled_copy_calls"] == result.stats.context_copy_rounds
+    assert _bank(result)["fallback_calls"] == 0
+    print(f"[qwen35-site] copy windows: {result.stats.context_copy_rounds} compiled, 0 eager")
+
+
+@gpu
+@pytest.mark.skipif(not real_engine_available(), reason="this proof needs the native executor")
+def test_direct_routed_generation_uses_the_native_bank_without_server_flags(runtime, monkeypatch):
+    monkeypatch.delenv("MTPLX_COMPILED_VERIFY", raising=False)
+    result = generation.generate_mtpk(runtime, prompt(48), max_tokens=48, sampler=GREEDY,
+                                      speculative_depth=3, seed=SEED, stop_token_ids=set())
+    assert native_report(result)["native"] > 0
+    assert _bank(result)["compiled_calls"] == result.stats.verify_calls
+    assert not _bank(result)["fallback_reasons"]
 
 
 def _batched_read(monkeypatch) -> None:

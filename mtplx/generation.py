@@ -11217,7 +11217,7 @@ def generate_mtpk(
     draft_sampler: SamplerConfig | None = None,
     draft_margin_threshold: float | None = None,
     min_speculative_depth: int = 1,
-    verify_strategy: VerifyStrategy = "batched",
+    verify_strategy: VerifyStrategy | None = None,
     verify_core: str = "stock",
     draft_core: str = "stock",
     mtp_corrector: Any | None = None,
@@ -11320,6 +11320,13 @@ def generate_mtpk(
         )
     if not rt.mtp_enabled:
         raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
+    from .engine import sites_qwen35
+    routed_verify = sites_qwen35.serves(rt)
+    if verify_strategy is None:
+        verify_strategy = "capture_commit" if routed_verify else "batched"
+    _compiled_verify_mode = compiled_verify_mode()
+    if routed_verify and "MTPLX_COMPILED_VERIFY" not in os.environ:
+        _compiled_verify_mode = "on"
     base_hidden_variant = _resolve_runtime_base_hidden_variant(rt, base_hidden_variant)
     mtp_hidden_variant = _resolve_runtime_mtp_hidden_variant(rt, mtp_hidden_variant)
     requested_speculative_depth = int(speculative_depth)
@@ -11496,7 +11503,7 @@ def generate_mtpk(
             "constraint": constraint is not None,
             "loop_guard": _loop_guard_config.enabled,
             "thinking_guard": thinking_guard is not None,
-            "compiled_verify": compiled_verify_mode() != "off",
+            "compiled_verify": _compiled_verify_mode != "off",
         }
         selected_features = [
             name for name, selected in incompatible_features.items() if selected
@@ -11957,7 +11964,6 @@ def generate_mtpk(
         and not _context_roped_request
         else None
     )
-    _compiled_verify_mode = compiled_verify_mode()
     generic_compiled_target_prefix = (
         target_prefix_verify
         and not exact_a3b_target_prefix
@@ -13391,6 +13397,9 @@ def generate_mtpk(
         )
     )
     ccopy_rounds = ccopy_drafted = ccopy_accepted = 0
+    copy_bank_enabled = _env_truthy("MTPLX_CCOPY_BANK_ROUTE")
+    if ccopy_active and _ccopy_capture_lane and "MTPLX_CCOPY_BANK_ROUTE" not in os.environ:
+        copy_bank_enabled = routed_verify
     ccopy_probes = ccopy_blocks_accepted = ccopy_suspensions = 0
     ccopy_capacity_growths = 0
     ccopy_disabled_reason = None
@@ -14141,7 +14150,7 @@ def generate_mtpk(
             _cc_bank_route = (
                 _cc_block
                 and compiled_verify_bank is not None
-                and _env_truthy("MTPLX_CCOPY_BANK_ROUTE")
+                and copy_bank_enabled
             )
             # Bank-routed copy blocks v2 (2026-08-26, HYPER-PLAN 0.2): dispatch
             # the block at its NATIVE ladder length through the compiled bank's
