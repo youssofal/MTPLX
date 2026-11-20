@@ -674,8 +674,14 @@ class RoundLane:
             rest = outputs[7 + n_leaves:]
             supports = [tuple(rest[3 * j:3 * j + 3]) for j in range(DEPTH)]
             target = tuple(rest[3 * DEPTH:])
-            agreed = confirm(self.plan, self.sampler, self.read_plan, outputs[4], supports, target,
-                             drafts, accepted, anchor_next, drawn)
+            try:
+                agreed = confirm(self.plan, self.sampler, self.read_plan, outputs[4], supports, target,
+                                 drafts, accepted, anchor_next, drawn)
+            except (ValueError, ArithmeticError, IndexError) as exc:
+                # The host law could not run on these reads (the stock round
+                # will meet the same and answer the way it always has).
+                self.reasons[f"confirm:{type(exc).__name__}"] += 1
+                agreed = False
             rng.bit_generator.state = state
             if not agreed:
                 # A draw the host's float64 arithmetic makes otherwise: the
