@@ -519,3 +519,26 @@ def test_compact_two_token_continuations_follow_the_native_target(monkeypatch, q
     draws = 100_000 if os.environ.get("MTPLX_RUN_COMPACT_LAW") == "1" else 512
     row = check_draws(lambda seed: continuation(rt, seed), expected, draws, queued=queued)
     print("COMPACT_LAW " + json.dumps(row))
+
+
+def test_numpy_candidate_probabilities_reconstruct_the_exact_full_id_nucleus():
+    from compact_proposal_law import IDS, NATIVE, reference, runtime
+
+    # Multiples of 3/8 give exactly representable scaled scores at T=0.6.
+    # Enumerate the full row independently; pass the host a deliberately
+    # shuffled top-k. This isolates the id remap, tie order and nucleus from
+    # the device's float32 exp rounding, which the device test bounds.
+    draft = (np.random.default_rng(98).permutation(96) - 95) * 0.375
+    rt = runtime(np.zeros(96), draft)
+    plan, reason = chain.claim(rt, NATIVE)
+    assert plan is not None, reason
+    scaled = draft[IDS] / NATIVE.temperature
+    raw = np.exp(scaled - scaled.max())
+    raw /= raw.sum()
+    ordered = np.argsort(-scaled, kind="stable")[:NATIVE.top_k]
+    local = np.random.default_rng(49).permutation(ordered)
+    actual = chain.host_distribution(plan, local, scaled[local], raw[local]).to_dense()
+    expected = reference(draft, IDS, NATIVE)
+    assert 1 < np.count_nonzero(expected) < NATIVE.top_k
+    np.testing.assert_array_equal(actual, expected)
+    chain.release(plan)

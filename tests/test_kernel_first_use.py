@@ -135,6 +135,10 @@ def test_identity_tracks_content_versions_and_gpu_overrides(tmp_path, monkeypatc
     assert prior["files"][0] == ("model.safetensors", "a" * 64)
     os.utime(blob)
     assert ProofCache.for_pack(pack).identity == prior
+    import mlx.core as mx
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "__version__", mx.__version__ + ".changed")
+        assert ProofCache.for_pack(pack).identity != prior
     monkeypatch.setattr(first_use, "version", lambda _: "second")
     assert ProofCache.for_pack(pack).identity != prior
     monkeypatch.setattr(first_use, "version", lambda _: "first")
@@ -144,6 +148,11 @@ def test_identity_tracks_content_versions_and_gpu_overrides(tmp_path, monkeypatc
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "0" if prior["rehearsal"] else "1")
     assert ProofCache.for_pack(pack).identity != prior
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1" if prior["rehearsal"] else "0")
+    sidecar = pack / "mtp"
+    sidecar.mkdir()
+    (sidecar / "weights.safetensors").write_bytes(b"new sidecar")
+    assert ProofCache.for_pack(pack).identity != prior
+    prior = ProofCache.for_pack(pack).identity
     (pack / "config.json").write_text('{"updated":true}')
     assert ProofCache.for_pack(pack).identity != prior
 
@@ -190,6 +199,54 @@ def test_native_race_repeats_private_arithmetic_in_one_command_buffer():
     assert len(timing.stock) == len(timing.candidate) == _RACE_ROUNDS
     assert timing.repeats > 1 and all(t > 0 for t in timing)
     assert float(mx.sum(x).item()) == 4096
+
+
+def test_incomplete_routed_model_geometry_counts_each_affected_cut(monkeypatch):
+    from mtplx.kernels import first_use, launch_cuts
+
+    monkeypatch.setattr(launch_cuts, "_DECLINED", {})
+    assert first_use.moe_geometry({"model_type": "qwen3_5_moe", "text_config": {"hidden_size": 32}}) is None
+    for cut in ("recurrent_projections", "draft_expert_block", "compact_draft_weights",
+                "compact_draft_vocabulary", "sampled_draft_chain", "packed_verify_attention"):
+        reason, = launch_cuts._DECLINED[cut]
+        assert "geometry" in reason and launch_cuts._DECLINED[cut][reason] == 1
+
+
+def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import mlx.core as mx
+    from mtplx import mtp_patch, runtime
+    from mtplx.kernels import expert_block, recurrent_projections
+    from tests.a3b_tiny_synth import tiny_model, tiny_model_with_draft_head
+
+    path = tmp_path / "independent-pack-name"
+    path.mkdir()
+    tiny_model_with_draft_head(path, vocab_size=248_320)
+    monkeypatch.setattr(runtime, "_load_base_model", lambda p, config: (
+        tiny_model(vocab_size=248_320), SimpleNamespace(eos_token_id=0)))
+    actual = mx.device_info
+    monkeypatch.setattr(mx, "device_info", lambda *args: {**actual(*args), "device_name": "unrecognized GPU"})
+    monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "a,+sampled_draft_chain,+compact_draft_weights,+compact_draft_vocabulary")
+    config = json.loads((path / "config.json").read_text())
+    config["public_model_id"] = "unrecognized-serving-id"
+    (path / "config.json").write_text(json.dumps(config))
+    seen = {}
+    def projected(model, layout, store):
+        seen["projections"] = layout.width
+        return {}
+    def compacted(model, layout, store):
+        seen["weights"] = layout.width
+        return ()
+    def experts(model, *, include_draft, proofs):
+        seen["experts"] = include_draft
+        return {"layers": 0, "declined": {}, "fenced": {}}
+    monkeypatch.setattr(recurrent_projections, "install", projected)
+    monkeypatch.setattr(mtp_patch, "compact_dense_draft_weights", compacted)
+    monkeypatch.setattr(expert_block, "install", experts)
+    loaded = runtime.load(path, mtp=True)
+    assert loaded.routed_moe_lane and loaded.sampled_draft_chain_default
+    assert loaded.draft_vocabulary == "builtin:qwen38-code-64k"
+    assert seen == {"projections": 128, "weights": 128, "experts": True}
 
 
 def test_a_launch_sensitive_price_uses_each_buffers_encode_and_gpu_time(tmp_path):

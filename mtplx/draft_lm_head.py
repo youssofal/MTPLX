@@ -441,8 +441,6 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
     def draft_dtype(module):
         import mlx.core as mx
 
-        if getattr(rt, "kernel_proofs", None) is None:
-            return mx.bfloat16
         scales = getattr(module, "scales", None)
         source = scales if scales is not None else module.weight
         return mx.float16 if source.dtype == mx.float16 else mx.bfloat16
@@ -542,13 +540,12 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
     automatic = vocabulary is not None and "MTPLX_FRSPEC_DRAFT" not in os.environ
     if automatic or explicit:
         report = dict(report)
-        proofs = getattr(rt, "kernel_proofs", None)
+        proofs = getattr(rt, "kernel_proofs", None) if getattr(rt, "routed_moe_lane", False) else None
         report["frspec"] = install_frspec_draft_head(text, default_vocab=vocabulary, proofs=proofs)
         if proofs is not None:
             from .kernels import launch_cuts
             result = report["frspec"]
-            if launch_cuts.model_verdict("compact_draft_vocabulary", result.get("reason")) and result["installed"]:
-                launch_cuts.engaged("compact_draft_vocabulary")
+            launch_cuts.model_verdict("compact_draft_vocabulary", result.get("reason"))
         if explicit and not report["frspec"].get("installed"):
             raise RuntimeError(
                 "FR-Spec draft head installation failed: "

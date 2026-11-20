@@ -60,12 +60,19 @@ def _full_vocab_head(head: Any, ids: Any, vocab_rows: int) -> Any:
 
     import mlx.core as mx
     import mlx.nn as nn
+    import numpy as np
+    from hashlib import sha256
 
     class _FullVocabDraftHead(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.head = head
             object.__setattr__(self, "_ids", ids)
+            host_ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+            host_ids.setflags(write=False)
+            object.__setattr__(self, "_host_ids", host_ids)
+            object.__setattr__(self, "_ranked_digest", sha256(memoryview(host_ids)).hexdigest())
+            object.__setattr__(self, "_ascending_ids", bool(np.all(host_ids[1:] > host_ids[:-1])))
             object.__setattr__(self, "_vocab_rows", int(vocab_rows))
             # MTPLX_QWEN4_DRAFT_K20_PRESCATTER (default off).  Disarmed, the
             # branch below is one attribute read per draft step and the call
@@ -255,18 +262,17 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None, pr
     mx.eval(full_head.parameters())
 
     if proofs is not None:
-        from hashlib import sha256
-        import numpy as np
         from .kernels import launch_cuts
+        from .kernels.first_use import Mismatch
 
         def check_rows():
             x = mx.random.normal((1, 1, in_dims), key=mx.random.key(41)).astype(head.scales.dtype)
             selected = mx.take(head(x), ids_arr, axis=-1)
             if not launch_cuts.bits_equal(selected, pruned(x)):
-                return None, "ranked draft products differ from the same full-head rows"
+                return None, Mismatch("ranked draft products differ from the same full-head rows")
             return True, None
 
-        table_key = sha256(memoryview(np.asarray(ids_arr))).hexdigest()
+        table_key = full_head._ranked_digest
         shape = [vocab_rows, in_dims, bits, group_size, mode, str(head.scales.dtype), table_key]
         _, why = proofs.decide("compact_draft_vocabulary", shape, check_rows)
         if why:
