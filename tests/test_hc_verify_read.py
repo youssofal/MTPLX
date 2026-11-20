@@ -685,14 +685,14 @@ def test_quantized_mixers_keep_the_stock_chain():
 @pytest.mark.parametrize(
     "architecture, served",
     [
-        ("applegpu_g13g", True),  # M1: tiled GEMM parent
-        ("applegpu_g14s", True),  # M2 Max: tiled GEMM parent
+        ("applegpu_g13g", False),  # tiled qualification pending
+        ("applegpu_g14s", False),
         ("applegpu_g15s", True),  # M3 Max
         ("applegpu_g16s", True),  # M4 Max, and the M1-M4 rehearsal string
         ("applegpu_g17s", True),  # M5 Max
         ("applegpu_g17g", True),  # M5, M5 Pro
         ("applegpu_g17d", True),  # M5 Ultra: measured
-        ("applegpu_g15d", True),  # M3 Ultra: wide product, subject to the local bit check
+        ("applegpu_g15d", False),  # pre-generation-17 dual-die regression
         ("applegpu_g18p", False),  # phone class
         (None, False),
         ("mystery", False),
@@ -700,6 +700,15 @@ def test_quantized_mixers_keep_the_stock_chain():
 )
 def test_the_device_route_accepts_tiled_and_wide_mac_projections(architecture, served):
     assert hc_verify_read.device_route(architecture)[0] is served
+
+
+def test_explicit_tiled_qualification_preserves_the_older_dual_die_fence(monkeypatch):
+    monkeypatch.setenv(hc_verify_read.ENV, "1")
+    assert hc_verify_read.device_route("applegpu_g13g")[0]
+    assert hc_verify_read.device_route("applegpu_g14s")[0]
+    for architecture in ("applegpu_g13d", "applegpu_g14d", "applegpu_g15d", "applegpu_g16d"):
+        served, why = hc_verify_read.device_route(architecture)
+        assert not served and "dual-die" in why
 
 
 @pytest.mark.parametrize("architecture", ["applegpu_g12d", "applegpu_g18p", "mystery", None])

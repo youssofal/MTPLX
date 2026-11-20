@@ -1,6 +1,9 @@
 import json
+import os
 
-from mtplx.kernels.first_use import ProofCache
+import pytest
+
+from mtplx.kernels.first_use import Mismatch, ProofCache
 
 
 def test_only_a_matching_gpu_pack_and_shape_reuses_a_proof(tmp_path):
@@ -12,7 +15,7 @@ def test_only_a_matching_gpu_pack_and_shape_reuses_a_proof(tmp_path):
     for gpu, shape in (("a", 4), ("a", 4), ("b", 4), ("a", 3)):
         assert ProofCache(gpu, tmp_path).decide("projection", shape, prove) == (["packed"], None)
     assert len(calls) == 3
-    for path in tmp_path.iterdir():
+    for path in tmp_path.glob("*/projection-*.json"):
         data = json.loads(path.read_bytes())
         data["result"][0] = ["different arithmetic"]
         path.write_text(json.dumps(data))
@@ -40,7 +43,7 @@ def test_a_speed_race_requires_a_measured_margin_and_a_bit_proof(tmp_path):
             assert next_load.decide("tile", shape, lambda: (None, "again"), race=failed) == (plan, why)
             assert next_load.race_report("tile") == [{**receipt, "from_cache": True}]
     assert cache.decide("tile", 4, lambda: (True, None), race=lambda _: (100, 0))[0] is None
-    assert cache.decide("tile", 4, lambda: (True, None), race=lambda _: (100, 80)) == (True, None)
+    assert ProofCache("a", tmp_path).decide("tile", 4, lambda: (True, None), race=lambda _: (100, 80)) == (True, None)
 
 def test_editing_metal_source_invalidates_a_cached_pass_in_the_same_package_version(tmp_path, monkeypatch):
     from mtplx.kernels import first_use
@@ -64,3 +67,90 @@ def test_editing_metal_source_invalidates_a_cached_pass_in_the_same_package_vers
         kernel.write_text(contents)
         assert ProofCache.for_pack(pack).decide("verify", [4], prove) == (True, None)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("directory", [True, False])
+def test_transient_gpu_failures_retry_on_next_load_only(tmp_path, directory):
+    root = tmp_path if directory else None
+    calls = []
+    def once():
+        calls.append(True)
+        if len(calls) == 1:
+            raise RuntimeError("[metal::malloc] resource limit")
+        return True, None
+
+    first = ProofCache("gpu", root)
+    why = first.decide("projection", [4], once)[1]
+    assert "metal::malloc" in why
+    assert first.decide("projection", [4], once) == (None, why)
+    assert not list(tmp_path.glob("*/projection-*.json"))
+    assert ProofCache("gpu", root).decide("projection", [4], once) == (True, None)
+    assert len(calls) == 2
+
+
+def test_only_completed_comparisons_persist_a_decline(tmp_path):
+    for shape, reason in enumerate(("a timer refused", Mismatch("stock bits differ"))):
+        first = ProofCache("gpu", tmp_path)
+        assert first.decide("input", shape, lambda: (None, reason)) == (None, reason)
+        second = ProofCache("gpu", tmp_path)
+        assert second.decide("input", shape, lambda: (True, None)) == (
+            (None, reason) if isinstance(reason, Mismatch) else (True, None)
+        )
+
+
+def test_unreadable_build_metadata_keeps_live_checks_and_reports_the_reason(tmp_path, monkeypatch):
+    from mtplx.kernels import first_use
+
+    (tmp_path / "config.json").touch()
+    (tmp_path / "weights.safetensors").touch()
+    def missing(*_):
+        raise OSError("source disappeared")
+    monkeypatch.setattr(first_use, "_source_digest", missing)
+    proofs = ProofCache.for_pack(tmp_path)
+    assert proofs.directory is None and "source disappeared" in proofs.identity_error
+    assert proofs.decide("input", 4, lambda: (True, None)) == (True, None)
+    assert proofs.decide("input", 4, lambda: pytest.fail("memory memo missed")) == (True, None)
+
+
+def test_identity_tracks_content_versions_and_gpu_overrides(tmp_path, monkeypatch):
+    from mtplx.kernels import first_use
+
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    (pack / "config.json").write_text("{}")
+    blobs = tmp_path / "hub" / "blobs"
+    blobs.mkdir(parents=True)
+    blob = blobs / ("a" * 64)
+    blob.write_bytes(b"shard")
+    (pack / "model.safetensors").symlink_to(blob)
+    monkeypatch.setattr(first_use, "_source_digest", lambda *roots: "build")
+    monkeypatch.setattr(first_use, "version", lambda _: "first")
+    prior = ProofCache.for_pack(pack).identity
+    assert prior["files"][0] == ("model.safetensors", "a" * 64)
+    os.utime(blob)
+    assert ProofCache.for_pack(pack).identity == prior
+    monkeypatch.setattr(first_use, "version", lambda _: "second")
+    assert ProofCache.for_pack(pack).identity != prior
+    monkeypatch.setattr(first_use, "version", lambda _: "first")
+    monkeypatch.setenv("MLX_METAL_GPU_ARCH", "test-architecture")
+    assert ProofCache.for_pack(pack).identity != prior
+    monkeypatch.delenv("MLX_METAL_GPU_ARCH")
+    monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "0" if prior["rehearsal"] else "1")
+    assert ProofCache.for_pack(pack).identity != prior
+    monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1" if prior["rehearsal"] else "0")
+    (pack / "config.json").write_text('{"updated":true}')
+    assert ProofCache.for_pack(pack).identity != prior
+
+
+def test_expired_owned_identities_are_pruned_while_unknown_files_survive(tmp_path):
+    old = ProofCache("old GPU", tmp_path)
+    old.decide("input", [1], lambda: (True, None))
+    record, = old.directory.glob("input-*.json")
+    data = json.loads(record.read_bytes())
+    assert (data["cut"], data["shape"]) == ("input", [1])
+    os.utime(old.directory / "identity.json", (0, 0))
+    legacy = tmp_path / ("f" * 64 + ".json")
+    legacy.write_text("old format")
+    ProofCache("current GPU", tmp_path).decide("input", 1, lambda: (True, None))
+    assert not old.directory.exists()
+    assert legacy.read_text() == "old format"

@@ -437,14 +437,13 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     # first verify trace. A failed probe leaves the stock chain serving.
     from mtplx.kernels import hc_verify_read
 
-    if hc_verify_read.tiled_projections():
-        from mtplx.kernels.first_use import ProofCache
+    from mtplx.nax_detect import gpu_architecture
 
-        if getattr(runtime, "kernel_proofs", None) is None:
-            runtime.kernel_proofs = ProofCache.for_pack(runtime.model_path)
-        runtime._mtplx_hc_verify_read = hc_verify_read.install(inner, rows=(4,), proofs=runtime.kernel_proofs)
-    else:
-        runtime._mtplx_hc_verify_read = hc_verify_read.install(inner, rows=(4,))
+    hc_proofs = None
+    if hc_verify_read.tiled_projections() and hc_verify_read.device_route(gpu_architecture())[0]:
+        from mtplx.kernels.first_use import ProofCache
+        hc_proofs = ProofCache.for_pack(runtime.model_path)
+    runtime._mtplx_hc_verify_read = hc_verify_read.install(inner, rows=(4,), proofs=hc_proofs)
 
     # The fixed bank's QSA selection around the score GEMM and argpartition:
     # two kernels proved against the compiled stock selector the same way.
