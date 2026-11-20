@@ -38,7 +38,8 @@ def install(layers, proofs):
             continue
         groups[(norm.weight.size, str(norm.weight.dtype), float(norm.eps))].append(norm)
     for shape, norms in groups.items():
-        widths = verify_cut.proven_widths(CUT, shape, norms, _stock, _launch, _cases, proofs)
+        widths = verify_cut.proven_widths(CUT, shape, norms, _stock, _launch, _cases, proofs,
+                                          weights=lambda norm: (norm.weight,))
         for norm in norms:
             norm._mtplx_residual_norm_widths = widths
 

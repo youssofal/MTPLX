@@ -22,7 +22,7 @@ def test_verified_norms_keep_both_rows_and_the_image_rotary_offset(monkeypatch, 
     assert type(norm) is nn.RMSNorm
     monkeypatch.setenv(launch_cuts.ENV, "a,+residual_norm,+verify_qk_norm")
     # Deterministic admission in a correctness test. The real timer is exercised separately.
-    monkeypatch.setattr(verify_cut, "gpu_minima", lambda *args: (200, 100))
+    monkeypatch.setattr(verify_cut, "gpu_minima", lambda *args, **kwargs: (200, 100))
     proofs = ProofCache(None, None)
     residual_norm.install(layers, proofs)
     attention_verify.install([attn], proofs)
@@ -52,3 +52,19 @@ def test_rejected_width_is_counted_and_serves_the_parent(monkeypatch):
         before = sum(launch_cuts.report()[residual_norm.CUT]["declined"].values())
         assert residual_norm.output(norm, x, x) is None
         assert sum(launch_cuts.report()[residual_norm.CUT]["declined"].values()) == before + 1
+
+
+def test_joined_attention_products_preserve_each_quantized_matrix(monkeypatch):
+    from mtplx.attention_split import _full_attention_layers
+
+    model = tiny_model(seed=13, hidden_size=512, head_dim=128, num_attention_heads=4, num_key_value_heads=1)
+    attn = next(_full_attention_layers(model))
+    monkeypatch.setenv(launch_cuts.ENV, "a,+verify_attention_projections")
+    monkeypatch.setattr(attention_verify, "gpu_minima", lambda *args, **kwargs: (200, 100))
+    attention_verify.install_projections([attn], ProofCache(None, None))
+    with attention_phase("decode_verify"):
+        for rows in (4, 8):
+            x = mx.random.normal((1, rows, 512), key=mx.random.key(rows)).astype(mx.bfloat16)
+            actual = attention_verify.project(attn, x)
+            expected = (attn.q_proj(x), attn.k_proj(x), attn.v_proj(x))
+            assert actual is not None and all(launch_cuts.bits_equal(a, b) for a, b in zip(actual, expected))

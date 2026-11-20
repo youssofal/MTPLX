@@ -9,7 +9,7 @@ from .expert_block.products import same
 from .first_use import gpu_minima
 
 
-def proven_widths(name, shape, modules, stock, candidate, inputs, proofs):
+def proven_widths(name, shape, modules, stock, candidate, inputs, proofs, *, weights):
     """Check the actual norm weights at both ends of this geometry and race the proven operation."""
     allowed = set()
     endpoints = [modules[0]] if len(modules) == 1 else [modules[0], modules[-1]]
@@ -32,7 +32,8 @@ def proven_widths(name, shape, modules, stock, candidate, inputs, proofs):
 
             def race(_):
                 module = endpoints[0]
-                return gpu_minima(arm(stock, module), arm(candidate, module), list(inputs(module, rows)[0]))
+                return gpu_minima(arm(stock, module), arm(candidate, module), list(inputs(module, rows)[0]),
+                                  pinned=weights(module))
 
             plan, reason = proofs.decide(name, [1, *shape, rows, context], prove, race=race)
             if plan:

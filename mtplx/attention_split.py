@@ -405,7 +405,11 @@ def _install_split_attention_hook(attn: Any) -> bool:
         from mlx_lm.models.base import scaled_dot_product_attention
 
         B, L, _ = x.shape
-        q_proj_output = self.q_proj(x)
+        projections = attention_verify.project(self, x)
+        if projections is None:
+            q_proj_output, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        else:
+            q_proj_output, keys, values = projections
         queries, gate = mx.split(
             q_proj_output.reshape(B, L, self.num_attention_heads, -1),
             2,
@@ -413,8 +417,6 @@ def _install_split_attention_hook(attn: Any) -> bool:
         )
         # (The gate stays the split's 4-D view: see the tail.)
 
-        keys = self.k_proj(x)
-        values = self.v_proj(x)
         rope_offset = _cache_rope_offset(cache)
         rotated = attention_verify.output(self, q_proj_output, keys, rope_offset)
         if rotated is None:

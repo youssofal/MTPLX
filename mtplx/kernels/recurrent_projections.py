@@ -5,15 +5,11 @@ contiguous result. The model keeps its original weights for every other call.
 """
 
 from dataclasses import dataclass
-from functools import lru_cache
-from itertools import accumulate
 
 import mlx.core as mx
 
-from . import launch_cuts
-from .expert_block import products, tables
-from . import library_source
-from .expert_block.geometry import Product, Unfit, dense_product, pack
+from . import launch_cuts, library_source, parallel_projections
+from .expert_block.geometry import Product, Unfit, dense_product
 
 
 NAMES = ("qkv", "z", "b", "a")
@@ -34,61 +30,12 @@ def modules(layer):
     return tuple(getattr(layer, "in_proj_" + name) for name in NAMES)
 
 
-@lru_cache(maxsize=None)
-def _kernel(shapes: tuple[Product, ...], rows: int, forms: tuple[str, ...]):
-    ends = tuple(accumulate(products.blocks(shape.outputs) for shape in shapes))
-    body = [
-        "const uint sg = simdgroup_index_in_threadgroup;",
-        "const uint lane = thread_index_in_simdgroup;",
-        "const uint block = threadgroup_position_in_grid.y;",
-    ]
-    inputs = ["x"]
-    for name, product, end, begin, form in zip(NAMES, shapes, ends, (0, *ends), forms):
-        buffers = tuple(name + suffix for suffix in ("_w", "_s", "_b"))
-        inputs.extend(buffers)
-        statement = products.every_row(form, product, name.upper(), buffers, "x", name, f"(block - {begin}u)", rows)
-        body.append(f"if (block < {end}u) {{ {statement} return; }}")
-    source = "\n".join(body)
-    header = products.header({"ROWS": rows}, dict(zip((n.upper() for n in NAMES), shapes)))
-    return mx.fast.metal_kernel(
-        name=products.named("recurrent_inputs", header, source), input_names=inputs,
-        output_names=list(NAMES), header=header, source=source,
-    )
-
-
 def _launch(layers, shapes, forms, x):
-    rows = int(x.shape[1])
-    groups = sum(products.blocks(shape.outputs) for shape in shapes)
-    return tuple(_kernel(shapes, rows, forms)(
-        inputs=[x, *(leaf for layer in layers for leaf in pack(layer))],
-        template=[("T", x.dtype)], grid=(products.THREADS, groups, 1),
-        threadgroup=(products.THREADS, 1, 1),
-        output_shapes=[(1, rows, shape.outputs) for shape in shapes],
-        output_dtypes=[x.dtype] * len(shapes),
-    ))
+    return parallel_projections.launch(layers, shapes, forms, x, names=NAMES, kind="recurrent_inputs")
 
 
 def _prove(layers, shapes, rows, context):
-    dtype = layers[0].scales.dtype
-    width = shapes[0].inputs
-    cases = [mx.random.normal((1, rows, width), key=mx.random.key(71 * rows)).astype(dtype)]
-    for index, (layer, shape) in enumerate(zip(layers, shapes)):
-        for sample in range(products.sharp_cases(rows)):
-            sharp = products.sharp_rows(pack(layer), shape, dtype, rows, seed=163 * index + sample)
-            if sharp is not None:
-                cases.append(sharp.reshape(1, rows, width))
-    expected = [tables.run(context, lambda x: tuple(layer(x) for layer in layers), x) for x in cases]
-
-    def disagree(forms):
-        ordered = tuple(forms[name] for name in NAMES)
-        failed = set()
-        for x, want in zip(cases, expected):
-            got = tables.run(context, lambda v: _launch(layers, shapes, ordered, v), x)
-            failed.update(name for name, old, new in zip(NAMES, want, got) if not products.same(old, new))
-        return sorted(failed)
-
-    chosen, reason = products.settle(dict(zip(NAMES, ((shape, rows) for shape in shapes))), disagree)
-    return (tuple(chosen[name] for name in NAMES) if chosen else None), reason
+    return parallel_projections.prove(layers, shapes, rows, context, names=NAMES, kind="recurrent_inputs")
 
 
 def install(model):

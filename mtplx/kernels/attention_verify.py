@@ -1,66 +1,25 @@
 """Normalize the gated query and key projections into the head layout used by rotary attention."""
 
 from collections import defaultdict
-from functools import lru_cache
+from dataclasses import astuple
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from . import launch_cuts, verify_cut
+from . import launch_cuts, library_source, paired_norm, parallel_projections, verify_cut
+from .expert_block.geometry import Unfit, dense_product, pack
+from .first_use import gpu_minima
 
 CUT = "verify_qk_norm"
-
-
-@lru_cache(maxsize=1)
-def _join_kernel():
-    return mx.fast.metal_kernel(
-        name="mtplx_verify_qk_norm",
-        input_names=["q_gate", "k", "q_weight", "k_weight", "eps"],
-        output_names=["joined"],
-        source=r"""
-            const uint lane = thread_position_in_threadgroup.x;
-            const uint simd = simdgroup_index_in_threadgroup;
-            const uint row = threadgroup_position_in_grid.y;
-            const uint group = threadgroup_position_in_grid.z;
-            const bool query = group < HQ;
-            const device T *src = query ? q_gate + (row * HQ + group) * (2 * D)
-                                        : k + (row * HK + group - HQ) * D;
-            const device T *weight = query ? q_weight : k_weight;
-            device T *dst = joined + (group * ROWS + row) * D;
-            threadgroup float partials[32];
-            const uint base = lane * 4;
-            T x[4];
-            float acc = 0;
-            for (uint i = 0; i < 4; ++i) {
-                x[i] = src[base + i];
-                const float value = float(x[i]);
-                acc += value * value;
-            }
-            acc = simd_sum(acc);
-            if (thread_index_in_simdgroup == 0) partials[simd] = acc;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd == 0) {
-                const float sum = simd_sum(lane < D / 128 ? partials[lane] : 0.0f);
-                if (lane == 0) partials[0] = metal::precise::rsqrt(sum / float(D) + eps);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = 0; i < 4; ++i) {
-                dst[base + i] = weight[base + i] * T(float(x[i]) * partials[0]);
-            }
-        """,
-    )
+PROJECTIONS = "verify_attention_projections"
+NAMES = ("query", "key", "value")
 
 
 def rotate(attn, q_gate, keys, offset):
-    rows = q_gate.shape[1]
     width = attn.q_norm.weight.size
     hq, hk = attn.num_attention_heads, attn.num_key_value_heads
-    (joined,) = _join_kernel()(
-        inputs=[q_gate, keys, attn.q_norm.weight, attn.k_norm.weight, float(attn.q_norm.eps)],
-        template=[("T", q_gate.dtype), ("D", width), ("HQ", hq), ("HK", hk), ("ROWS", rows)],
-        grid=(width // 4, rows, hq + hk), threadgroup=(width // 4, 1, 1),
-        output_shapes=[(1, hq + hk, rows, width)], output_dtypes=[q_gate.dtype],
-    )
+    joined = paired_norm.join("mtplx_verify_qk_norm", q_gate, keys, attn.q_norm.weight, attn.k_norm.weight,
+                              attn.q_norm.eps, hq, hk, first_stride=2 * width, head_major=True)
     rotated = attn.rope(joined, offset=offset)
     return rotated[:, :hq], rotated[:, hq:]
 
@@ -105,7 +64,8 @@ def install(attentions, proofs):
                  q.eps, rope.dims, rope.traditional, rope.base, rope.scale, type(attn.rope).__name__)
         groups[shape].append(attn)
     for shape, modules in groups.items():
-        widths = verify_cut.proven_widths(CUT, shape, modules, _stock, rotate, _cases, proofs)
+        widths = verify_cut.proven_widths(CUT, shape, modules, _stock, rotate, _cases, proofs,
+                                          weights=lambda m: (m.q_norm.weight, m.k_norm.weight))
         for attn in modules:
             attn._mtplx_verify_qk_widths = widths
 
@@ -126,3 +86,82 @@ def output(attn, q_gate, keys, offset):
 launch_cuts.register(CUT, "A", "normalize the gated queries and keys together before one rotary call",
                      lambda: None if mx.metal.is_available() else "no Metal device",
                      replay_markers=("mtplx_verify_qk_norm_",))
+
+
+def _projection_plan(first, last, shapes, rows, context, proofs):
+    options = {"names": NAMES, "kind": "attention_inputs"}
+    shape_key = [str(first[0].scales.dtype), *(astuple(s) for s in shapes), rows, context]
+
+    def check():
+        forms, why = parallel_projections.prove(first, shapes, rows, context, **options)
+        if forms is not None and last is not first:
+            other, why = parallel_projections.prove(last, shapes, rows, context, **options)
+            if other != forms:
+                return None, why or "the first and last layers select different projection arithmetic"
+        return forms, why
+
+    def race(forms):
+        def stock(x):
+            return tuple(m(x) for m in first)
+
+        def grouped(x):
+            return parallel_projections.launch(first, shapes, tuple(forms), x, **options)
+
+        if context == launch_cuts.COMPILED:
+            stock, grouped = mx.compile(stock), mx.compile(grouped)
+        x = mx.random.normal((1, rows, shapes[0].inputs), key=mx.random.key(141 + rows)).astype(first[0].scales.dtype)
+        return gpu_minima(stock, grouped, [x], pinned=[leaf for m in first for leaf in pack(m)])
+
+    return proofs.decide(PROJECTIONS, shape_key, check, race=race)
+
+
+def install_projections(attentions, proofs):
+    if not launch_cuts.serves(PROJECTIONS):
+        return
+    groups = defaultdict(list)
+    for attn in attentions:
+        matrices = tuple(getattr(attn, name + "_proj", None) for name in ("q", "k", "v"))
+        if any(not hasattr(m, "get") for m in matrices):
+            launch_cuts.declined(PROJECTIONS, "attention projections are not affine matrix modules")
+            continue
+        try:
+            shapes = tuple(dense_product(m, n) for m, n in zip(matrices, NAMES))
+        except Unfit as exc:
+            launch_cuts.declined(PROJECTIONS, str(exc))
+            continue
+        dtype = matrices[0].scales.dtype
+        if dtype not in (mx.bfloat16, mx.float16) or any(
+            m.scales.dtype != dtype or s.inputs != shapes[0].inputs for m, s in zip(matrices, shapes)
+        ):
+            launch_cuts.declined(PROJECTIONS, "attention projections have incompatible types or input widths")
+            continue
+        groups[(shapes, dtype)].append((attn, matrices))
+    for (shapes, dtype), group in groups.items():
+        plans = {}
+        for rows in launch_cuts.DECODE_WIDTHS:
+            for context in (launch_cuts.COMPILED, launch_cuts.EAGER_VERIFY):
+                forms, why = _projection_plan(group[0][1], group[-1][1], shapes, rows, context, proofs)
+                if forms is None:
+                    launch_cuts.declined(PROJECTIONS, f"install, {rows} rows, {context}: {why}")
+                else:
+                    plans[rows, context] = tuple(forms)
+        for attn, matrices in group:
+            attn._mtplx_verify_qkv = (matrices, shapes, dtype, plans)
+
+
+def project(attn, x):
+    bound = getattr(attn, "_mtplx_verify_qkv", None)
+    if bound is None or not verify_cut.applies(PROJECTIONS, bound[3], x):
+        return None
+    matrices, shapes, dtype, plans = bound
+    if x.dtype != dtype or x.shape[-1] != shapes[0].inputs:
+        launch_cuts.declined(PROJECTIONS, "attention projection input width or dtype")
+        return None
+    launch_cuts.engaged(PROJECTIONS)
+    forms = plans[x.shape[1], launch_cuts.call_context()]
+    return parallel_projections.launch(matrices, shapes, forms, x, names=NAMES, kind="attention_inputs")
+
+
+launch_cuts.register(PROJECTIONS, "A", "independent query, key and value projections packed into one launch",
+                     lambda: library_source.products()[1],
+                     replay_markers=("mtplx_expert_block_attention_inputs_",))

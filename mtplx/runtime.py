@@ -1055,7 +1055,7 @@ def load(
         from .kernels import attention_verify, launch_cuts, residual_norm
         from .kernels.first_use import ProofCache
 
-        cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT)
+        cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT, attention_verify.PROJECTIONS)
         if (launch_cuts.on_gpu() and signature.family(config) == signature.QWEN3_5_MOE
                 and any(launch_cuts.requested(cut) for cut in cuts)):
             from .attention_split import _full_attention_layers
@@ -1067,7 +1067,9 @@ def load(
             text = getattr(model, "language_model", model)
             layers = getattr(getattr(text, "model", text), "layers", ())
             residual_norm.install(layers, kernel_proofs)
-            attention_verify.install(_full_attention_layers(model), kernel_proofs)
+            attentions = list(_full_attention_layers(model))
+            attention_verify.install(attentions, kernel_proofs)
+            attention_verify.install_projections(attentions, kernel_proofs)
         elif any(token.strip().lower() in (recurrent_rows.CUT, "+" + recurrent_rows.CUT)
                  for token in (os.environ.get(launch_cuts.ENV) or "").split(",")):
             # Preserve the existing explicit diagnostic on other model families.
