@@ -1096,6 +1096,46 @@ def test_a_constant_that_changed_during_the_recording_is_refused():
         assert refused.code == "const_changed", refused.code
 
 
+def test_a_constant_whose_memory_an_output_reuses_keeps_its_own_bytes():
+    """MLX frees a one-use scalar after its launch and may give the same buffer
+    to an output computed later in the same evaluation. The reads before the
+    output's first write see the constant; the output keeps its own buffer."""
+
+    from mtplx.engine import builder
+
+    def exported(read_while_writing: bool) -> dict:
+        add = (0, "k_add", True, "", [(0, 0, 0, "r"), (1, 1, 0, "r"), (2, 2, 0, "w")], [], [],
+               True, (1, 1, 1), (1, 1, 1), False, "", [])
+        pick = [(0, 2, 0, "r"), (1, 1, 0, "w")] + ([(2, 1, 0, "r")] if read_while_writing else [])
+        return {
+            "unsupported": "",
+            "steps": [add, (1, "k_pick", True, "", pick, [], [], True, (1, 1, 1), (1, 1, 1), True, "", [])],
+            "buffers": [
+                (0, 1000, 4, None, False),                # the declared input
+                (1, 2000, 4, b"\x02\x00\x00\x00", True),  # a scalar constant, then the output
+                (2, 3000, 4, None, False),                # working memory
+            ],
+        }
+
+    def ref(ptr):
+        return builder.ArrayRef(ptr=ptr, offset=0, shape=(1, 1), dtype="int32", strides=(1, 1),
+                                data_size=1, flags=7, nbytes=4, itemsize=4, buffer_length=4)
+
+    kwargs = dict(read_buffer=lambda _i, _n: None, pin_slot=lambda _p: -1,
+                  inputs=[ref(1000)], outputs=[ref(2000)])
+    ir = builder.build_ir(exported(False), **kwargs)
+    assert [buf.role for buf in ir.buffers] == ["input", "const", "output", "temp"]
+    assert ir.buffers[1].data == b"\x02\x00\x00\x00"
+    assert ir.steps[0].bindings[1] == (1, 1, 0, "r")  # the add reads the constant's copy
+    assert ir.steps[1].bindings[1] == (1, 2, 0, "w")  # the pick writes the output
+    assert ir.outputs[0].buffer == 2
+    try:
+        builder.build_ir(exported(True), **kwargs)
+        raise AssertionError("built a write that may depend on the constant's bytes")
+    except builder.Refused as refused:
+        assert refused.code == "undeclared_state", refused.code
+
+
 def test_an_input_buffer_used_as_working_memory_must_be_as_long_as_recorded():
     """A program recorded on a view of a longer buffer may write that whole
     buffer (MLX recycles a dead input's buffer as working memory inside the
