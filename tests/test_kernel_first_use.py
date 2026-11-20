@@ -190,3 +190,15 @@ def test_native_race_repeats_private_arithmetic_in_one_command_buffer():
     assert len(timing.stock) == len(timing.candidate) == _RACE_ROUNDS
     assert timing.repeats > 1 and all(t > 0 for t in timing)
     assert float(mx.sum(x).item()) == 4096
+
+
+def test_a_launch_sensitive_price_uses_each_buffers_encode_and_gpu_time(tmp_path):
+    from mtplx.kernels.first_use import GpuRace
+
+    times = GpuRace((100,) * 9, (103,) * 9, 8, (30,) * 9, (4,) * 9)
+    cache = ProofCache("gpu", tmp_path)
+    assert cache.decide("tiled", [4], lambda: (True, None), race=lambda _: times) == (True, None)
+    receipt = cache.race_report("tiled")[0]
+    assert (receipt["stock_gpu_ns"], receipt["candidate_gpu_ns"]) == (100, 103)
+    assert (receipt["stock_encode_gpu_ns"], receipt["candidate_encode_gpu_ns"]) == (130, 107)
+    assert receipt["price_metric"] == "encode_plus_gpu"
