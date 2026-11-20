@@ -13,7 +13,8 @@ final class NativeEngineBadgeTests: XCTestCase {
         DetectedHardware(
             chipName: "Apple M5 Max",
             unifiedMemoryBytes: Int64(128) << 30,
-            nativeEngineArchitectures: architectures
+            nativeEngineArchitectures: architectures,
+            nativeEngineDenseShapes: [[2560, 9216], [4096, 12288]]
         )
     }
 
@@ -44,9 +45,12 @@ final class NativeEngineBadgeTests: XCTestCase {
 
     func testDenseVerifyCardsFollowTheAvailableDenseSite() throws {
         let dense = mac(serving: ["qwen3_5"])
-        for id in ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality", "qwen35-9b-optimized-speed"] {
+        for id in ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality", "qwen35-9b-optimized-speed",
+                   "qwen35-9b-optimized-speed-fp16", "mimo-v26-qwen-9b-optimized-speed"] {
             XCTAssertTrue(dense.nativeEngineServes(try card(id)), id)
         }
         XCTAssertFalse(dense.nativeEngineServes(try card("qwen36-35b-a3b-optimized-speed")))
+        XCTAssertFalse(dense.nativeEngineServes(try card("qwen38-27b-optimized-speed")))
+        XCTAssertFalse(dense.nativeEngineServes(try card("bonsai-2-27b-optimized-speed")))
     }
 }

@@ -23,7 +23,7 @@ SERVED_BACKENDS: dict[str, str] = {
     "qwen4_exp": "Qwen 3.8 Flash-Next",
     # sites_qwen35.MODEL_TYPE (not imported here: this module loads no MLX).
     "qwen3_5_moe": "Qwen 3.6 35B-A3B",
-    "qwen3_5": "Qwen 3.5 dense",
+    "qwen3_5": "Dense Qwen hybrid",
 }
 
 
@@ -36,10 +36,13 @@ def status() -> dict[str, Any]:
         reason = "switched off (MTPLX_NATIVE_ENGINE=0)" if mode == "0" else "shadow mode compares, never serves"
         return {"mode": mode, "available": None if mode == "0" else _runtime.available(), "serves": [], "reason": reason}
     available = _runtime.available()
+    from ..backends.fences import DENSE_VERIFY_SHAPES
+
     return {
         "mode": mode,
         "available": available,
         "serves": list(SERVED_BACKENDS) if available else [],
         "reason": "" if available else _runtime.unavailable(),
         "module_version": _runtime.module_version(),
+        "dense_shapes": [list(shape) for shape in DENSE_VERIFY_SHAPES] if available else [],
     }

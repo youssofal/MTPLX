@@ -93,7 +93,8 @@ public struct HardwareInspector: Sendable {
                 : Int64(ProcessInfo.processInfo.physicalMemory),
             gpuCoreCount: gpuCoreCount,
             cpuCoreCount: cpuCoreCount,
-            nativeEngineArchitectures: nativeEngine?["serves"] as? [String] ?? []
+            nativeEngineArchitectures: nativeEngine?["serves"] as? [String] ?? [],
+            nativeEngineDenseShapes: nativeEngine?["dense_shapes"] as? [[Int]] ?? []
         )
     }
 

@@ -63,6 +63,7 @@ public struct DetectedHardware: Equatable, Sendable {
     /// the engine makes before it serves); empty when it serves none or the
     /// CLI was not reached.
     public var nativeEngineArchitectures: [String]
+    public var nativeEngineDenseShapes: [[Int]]
 
     public init(
         chipName: String,
@@ -71,7 +72,8 @@ public struct DetectedHardware: Equatable, Sendable {
         unifiedMemoryBytes: Int64,
         gpuCoreCount: Int? = nil,
         cpuCoreCount: Int? = nil,
-        nativeEngineArchitectures: [String] = []
+        nativeEngineArchitectures: [String] = [],
+        nativeEngineDenseShapes: [[Int]] = []
     ) {
         self.chipName = chipName
         self.appleSiliconGeneration = appleSiliconGeneration
@@ -80,6 +82,7 @@ public struct DetectedHardware: Equatable, Sendable {
         self.gpuCoreCount = gpuCoreCount
         self.cpuCoreCount = cpuCoreCount
         self.nativeEngineArchitectures = nativeEngineArchitectures
+        self.nativeEngineDenseShapes = nativeEngineDenseShapes
     }
 
     /// Whether the Metal engine serves `option` on this Mac: the V3 badge.
@@ -88,6 +91,10 @@ public struct DetectedHardware: Equatable, Sendable {
     /// shared by dense and mixture-of-experts packs alike.
     public func nativeEngineServes(_ option: MTPLXModelOption) -> Bool {
         guard let architecture = option.checkpointArchitecture else { return false }
+        if architecture == "qwen3_5" {
+            guard let shape = option.denseVerifyShape else { return false }
+            return nativeEngineArchitectures.contains(architecture) && nativeEngineDenseShapes.contains(shape)
+        }
         return nativeEngineArchitectures.contains(architecture)
     }
 

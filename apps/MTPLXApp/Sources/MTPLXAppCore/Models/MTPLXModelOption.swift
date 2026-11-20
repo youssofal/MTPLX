@@ -263,7 +263,44 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// architecture an engine site adds its marker here with the value read
     /// from its packs.
     public var checkpointArchitecture: String? {
-        Self.checkpointArchitecture(for: hfModelID)
+        if let config = localCheckpointConfig {
+            let type = config["model_type"] as? String
+            if type == "qwen3_5_text" { return "qwen3_5" }
+            return type
+        }
+        return denseVerifyShape == nil ? Self.checkpointArchitecture(for: hfModelID) : "qwen3_5"
+    }
+
+    private var localCheckpointConfig: [String: Any]? {
+        let path = anyLocalCandidatePath ?? hfModelID
+        guard path.hasPrefix("/") || path.hasPrefix("~") else { return nil }
+        let file = URL(fileURLWithPath: Self.expand(path)).appendingPathComponent("config.json")
+        return Self.readJSONObject(at: file.path)
+    }
+
+    /// Installed packs supply their own dimensions. Catalog rows supply the
+    /// published dimensions for the picker before a download is available.
+    var denseVerifyShape: [Int]? {
+        if let config = localCheckpointConfig {
+            let text = config["text_config"] as? [String: Any] ?? config
+            guard let width = text["hidden_size"] as? Int, let mlp = text["intermediate_size"] as? Int,
+                  text["num_hidden_layers"] as? Int == 32, text["head_dim"] as? Int == 256,
+                  text["num_attention_heads"] as? Int == 16, text["num_key_value_heads"] as? Int == 4,
+                  text["linear_num_key_heads"] as? Int == 16, text["linear_num_value_heads"] as? Int == 32,
+                  text["linear_key_head_dim"] as? Int == 128, text["linear_value_head_dim"] as? Int == 128,
+                  (text["linear_conv_kernel_dim"] as? Int ?? 4) == 4 else { return nil }
+            if let layers = text["layer_types"] as? [String] {
+                guard layers.count == 32, layers.enumerated().allSatisfy({ index, kind in
+                    kind == (index % 4 == 3 ? "full_attention" : "linear_attention")
+                }) else { return nil }
+            } else if (text["full_attention_interval"] as? Int ?? 4) != 4 { return nil }
+            return [width, mlp]
+        }
+        switch id {
+        case "qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality": return [2560, 9216]
+        case "qwen35-9b-optimized-speed", "qwen35-9b-optimized-speed-fp16", "mimo-v26-qwen-9b-optimized-speed": return [4096, 12288]
+        default: return nil
+        }
     }
 
     static func checkpointArchitecture(for model: String) -> String? {
@@ -273,9 +310,6 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         }
         if name.contains("35b-a3b") {
             return "qwen3_5_moe"
-        }
-        if name.contains("qwen3.5-4b-") || name.contains("qwen3.5-9b-") {
-            return "qwen3_5"
         }
         return nil
     }
