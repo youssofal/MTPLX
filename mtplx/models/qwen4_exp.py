@@ -1318,7 +1318,7 @@ class GatedResidual(nn.Module):
                 return False
             if tuple(inject.shape) != lead + (self.hc_count,):
                 return False
-        return hc_verify_read.serves(self, hyper_input.dtype, rows, context)
+        return hc_verify_read.serves(self, hyper_input.dtype, rows, context, pending=pending is not None)
 
     def _verify_rows_read(self, hyper_input: mx.array, pending, context: str = hc_verify_read.COMPILED):
         lead = hyper_input.shape[:-1]

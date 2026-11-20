@@ -178,18 +178,21 @@ def _normalize(x, weight, eps, *, hc=_HC, hidden=_HIDDEN):
     )[0]
 
 
-def _mix(up, normed, *, hc=_HC, hidden=_HIDDEN):
-    import mlx.core as mx
-
+def mix_streams(up, normed, sigmoid, *, hc, hidden):
+    """Apply the library's 16-bit sigmoid and reduce the streams in one launch."""
     rows = up.size // (hc * hidden)
     return _kernels()[1](
-        inputs=[up, normed, _sigmoid_table(), rows],
-        template=[("T", mx.bfloat16), ("HC", hc), ("H", hidden)],
+        inputs=[up, normed, sigmoid, rows],
+        template=[("T", up.dtype), ("HC", hc), ("H", hidden)],
         grid=(rows * hidden, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(*up.shape[:-1], hidden)],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[up.dtype],
     )[0]
+
+
+def _mix(up, normed, *, hc=_HC, hidden=_HIDDEN):
+    return mix_streams(up, normed, _sigmoid_table(), hc=hc, hidden=hidden)
 
 
 def hc_prefill_read(owner, hyper_input):
