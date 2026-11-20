@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 # Tight margins need millisecond buffers and interleaved samples. A losing
 # install must reproduce on a separate load before it can retire a shape.
 _WIN_PERCENT, _LOSS_PERCENT = 5, 2
-_RACE_ROUNDS, _BUFFER_NS, _MIN_BUFFER_NS, _MAX_REPEATS = 9, 1_500_000, 1_000_000, 1024
+_RACE_ROUNDS, _BUFFER_NS, _MIN_BUFFER_NS, _MAX_REPEATS = 9, 1_500_000, 1_000_000, 4096
 
 
 @dataclass(frozen=True)
@@ -376,31 +376,29 @@ def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False, fre
 
     launches = (len(programs[0].ir.steps), len(programs[1].ir.steps))
     include_encode = include_encode or launches[0] != launches[1]
-    if fresh_inputs:
-        # A second invocation of the same IR would advance the same logical offset again.
-        # Full verify arms are already long enough to price as one command buffer.
-        batches, repeats = programs, 1
-    else:
-        fastest = min(timed(program)[0] for program in programs)
-        repeats = min(_MAX_REPEATS, max(2, math.ceil(_BUFFER_NS / fastest)))
-        while True:
+    # Repeating a mutable graph would advance its KV offset inside the same buffer.
+    repeats = 1 if fresh_inputs else min(_MAX_REPEATS, max(2, math.ceil(_BUFFER_NS / min(timed(p)[0] for p in programs))))
+    while True:
+        batches = programs
+        if repeats > 1:
             batches = []
             for program in programs:
                 steps = program.ir.steps
                 between = [replace(steps[0], barrier_before=True), *steps[1:]]
                 batches.append(executor.seal(replace(program.ir, steps=steps + between * (repeats - 1))))
-            fastest = min(timed(batch)[0] for batch in batches)
-            if fastest >= _BUFFER_NS or repeats == _MAX_REPEATS:
-                break
-            repeats = min(_MAX_REPEATS, max(repeats + 1, math.ceil(_BUFFER_NS * repeats / fastest)))
-    samples = [[], []]
-    encodes = [[], []]
-    for n in range(_RACE_ROUNDS):
-        for index in ((0, 1) if n % 2 == 0 else (1, 0)):
+        samples = [[], []]
+        encodes = [[], []]
+        order = (0, 1, 1, 0)
+        for trial in range(2 * _RACE_ROUNDS):
+            index = order[trial % len(order)]
             elapsed, encode = timed(batches[index])
             if elapsed < _MIN_BUFFER_NS:
-                raise RuntimeError("GPU timing batch was shorter than one millisecond")
+                break
             samples[index].append(max(1, round(elapsed / repeats)))
             if include_encode:
                 encodes[index].append(max(0, round(encode / repeats)))
-    return GpuRace(tuple(samples[0]), tuple(samples[1]), repeats, tuple(encodes[0]), tuple(encodes[1]), launches)
+        else:
+            return GpuRace(tuple(samples[0]), tuple(samples[1]), repeats, tuple(encodes[0]), tuple(encodes[1]), launches)
+        if fresh_inputs or repeats == _MAX_REPEATS:
+            raise RuntimeError("GPU timing batch was shorter than one millisecond")
+        repeats = min(_MAX_REPEATS, math.ceil(_BUFFER_NS * repeats / elapsed))

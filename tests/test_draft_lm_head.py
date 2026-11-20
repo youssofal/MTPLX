@@ -170,12 +170,16 @@ def test_head_precision_is_independent_of_the_family_proof_store(monkeypatch):
 
 
 def test_routed_kill_switch_wins_over_an_explicit_compact_head(monkeypatch):
+    from mtplx.qwen4_draft_device_chain import claim
+    from mtplx.sampling import SamplerConfig
+
     monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "0")
     monkeypatch.setenv("MTPLX_FRSPEC_DRAFT", "1")
     text = SimpleNamespace(lm_head=nn.Linear(64, 96, bias=False))
     rt = SimpleNamespace(model=text, routed_moe_lane=True, draft_vocabulary="builtin:qwen38-code-64k")
     assert "frspec" not in _install_draft_lm_head(rt, bits=4, group_size=64, mode="affine")
     assert not hasattr(text, "_mtplx_frspec_draft_head")
+    assert claim(rt, SamplerConfig(temperature=0.6, top_p=0.95, top_k=20)) == (None, "switch off")
 
 
 def test_failed_automatic_ranked_head_keeps_a_working_full_proposal(monkeypatch):
