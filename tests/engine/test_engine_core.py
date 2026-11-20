@@ -421,6 +421,10 @@ def test_streaming_commit_gives_the_same_bits():
             assert check(engine, program, fn, make, seeds=(3,)) == "", split
             expected = -(-program.launches // split)
             assert engine.last_run()["command_buffers"] == expected, (split, engine.last_run())
+        engine.split = 1
+        program.split = 0
+        assert check(engine, program, fn, make, seeds=(4,)) == ""
+        assert engine.last_run()["command_buffers"] == 1
     finally:
         engine.split = saved
 

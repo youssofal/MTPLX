@@ -703,6 +703,11 @@ class Ticket:
         self._pristine: Any = None  # the call's inputs as they arrived (diagnosis runs only)
         self._in_place: "_InPlace | None" = None  # a check run on the live banks (see _begin_check)
 
+    def abort(self) -> None:
+        """End this call's recording if its graph raised before it produced outputs."""
+        if self.site._open is self:
+            self.site._abandon_open(self.site._engine)
+
     def finish(self, outputs: Any) -> None:
         """After the outputs are installed (and, on the MLX path, handed to MLX).
 
@@ -731,12 +736,14 @@ class ReplaySite:
         log: Callable[[str], None] | None = None,
         fence_strided: bool = True,
         dispatch: tuple[str, str] | None = None,
+        split: int | None = None,
     ) -> None:
         self.name = str(name)
         # How this site's programs order their launches on the GPU, as
         # (dispatch, barriers) of ``runtime.DISPATCH`` and ``runtime.BARRIERS``;
         # None is the executor's own setting. Every form computes the same bits.
         self._dispatch = dispatch
+        self._split = split
         # The fence of STRIDED_INPUTS. A site whose function only reads its
         # inputs turns it off: what went wrong behind that fence was a write
         # past the end of an input's buffer (the executor now refuses or
@@ -2228,6 +2235,8 @@ class ReplaySite:
         try:
             self._dump(entry, key)
             entry.program = engine.seal(entry.ir)
+            if self._split is not None:
+                entry.program.split = self._split
             if self._dispatch is not None:
                 entry.program.dispatch, entry.program.barriers_form = self._dispatch
         except _runtime.BuildRefused as exc:
@@ -2239,6 +2248,9 @@ class ReplaySite:
             from mtplx.kernels.launch_cuts import replay_counts
 
             entry.cut_dispatches = replay_counts(entry.ir.steps)
+            indirect = sum(step.indirect_grid is not None for step in entry.ir.steps)
+            if indirect:
+                entry.cut_dispatches["indirect_dispatches"] = indirect
             entry.owned_bytes = self._owned_bytes(entry.ir, entry.program)
             self.counters["programs_built"] += 1
             self._evict_programs()

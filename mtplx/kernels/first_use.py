@@ -164,10 +164,10 @@ class ProofCache:
         return plan, reason
 
 
-def gpu_minima(stock, candidate, inputs, *, pinned=()):
+def gpu_minima(stock, candidate, inputs, *, pinned=(), fresh_inputs=None, split=None):
     """Interleave five warmed replays per arm, timing whole Metal command buffers.
 
-    Arms take private read-only inputs. Pin any model weights they close over.
+    Pin any model weights the arms close over. Supply fresh_inputs for a program that writes its histories.
     """
     import mlx.core as mx
     from mtplx.engine.runtime import Engine
@@ -175,14 +175,24 @@ def gpu_minima(stock, candidate, inputs, *, pinned=()):
     engine = Engine(label="first-use race")
     mx.eval(inputs, list(pinned))
     engine.pin(list(pinned))
+
+    def operands():
+        if fresh_inputs is None:
+            return inputs
+        private = fresh_inputs(inputs)
+        mx.eval(private)
+        return private
+
     programs = []
     for name, arm in (("stock", stock), ("candidate", candidate)):
-        mx.eval(arm(*inputs))
-        program, _ = engine.record_function(arm, inputs, name=name)
+        mx.eval(arm(*operands()))
+        program, _ = engine.record_function(arm, operands(), name=name)
+        if split is not None:
+            program.split = split
         programs.append(program)
     samples = [[], []]
     for _ in range(5):
         for program, times in zip(programs, samples):
-            engine.run(program, inputs)
+            engine.run(program, operands())
             times.append(engine.last_run()["gpu_ns"])
     return tuple(min(times) for times in samples)

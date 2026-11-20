@@ -352,6 +352,7 @@ class Program:
         # None: the executor's.
         self.dispatch: str | None = None
         self.barriers_form: str | None = None
+        self.split: int | None = None
 
     def __repr__(self) -> str:
         return f"<Program {self.name!r} launches={self.launches} sig={self.signature[:8]}>"
@@ -623,7 +624,7 @@ class Engine:
             False,
             profile,
             False,
-            self.split,
+            self.split if program.split is None else program.split,
             extra_refs,
             dispatch,
             barriers,
@@ -701,7 +702,7 @@ class Engine:
         options = [
             program.native,
             inputs,
-            self.split,
+            self.split if program.split is None else program.split,
             extra_refs,
             dispatch,
             barriers,
