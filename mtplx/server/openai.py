@@ -19245,6 +19245,9 @@ def _metrics_envelope(
         ),
         "sampled_draft_chain_cuts": int(stats.get("sampled_draft_chain_cuts") or 0),
         "sampled_draft_chain_status": stats.get("sampled_draft_chain_status"),
+        # The compact-table guard: the head the request ended on and its switches.
+        **({"compact_vocabulary_guard": stats["compact_vocabulary_guard"]}
+           if stats.get("compact_vocabulary_guard") else {}),
         **({"launch_cuts": stats["launch_cuts"]} if stats.get("launch_cuts") else {}),
         # The round's own depth choice (off by default): emitted when it ran.
         **({"sampled_draft_chain_gate": stats["sampled_draft_chain_gate"]}
@@ -20483,7 +20486,15 @@ def _moe_route_receipt(state, *, forward_counts=None):
         "draft_vocabulary_in_use": in_use,
         "draft_vocabulary": frspec.get("vocabulary") if in_use else None,
         "draft_head_norm_checked": bool(getattr(text, "_mtplx_draft_head_norm_checked", False)),
+        # Requests the compact-table guard moved to the full head, and its switches, since boot.
+        "compact_vocabulary_guard_totals": _compact_vocab_guard_totals(),
     }
+
+
+def _compact_vocab_guard_totals() -> dict[str, Any]:
+    from mtplx import compact_vocab_guard
+
+    return {"enabled": compact_vocab_guard.enabled(), **compact_vocab_guard.totals()}
 
 
 def _health_launch_cuts_payload(proofs=None) -> dict[str, Any]:
