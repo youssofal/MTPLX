@@ -497,9 +497,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
         # to the query-group kernel instead of the second-bank path the QL
         # sweep measured as the depth cliff. Off = shipping behavior.
         gqa_packed_wide = _env_enabled("MTPLX_GQA_PACKED_WIDE")
-        nax_flash_wide = _env_enabled("MTPLX_NAX_FLASH_WIDE") and _env_enabled(
-            "MTPLX_NAX_FLASH_ROUTE"
-        )
+        nax_flash = _env_enabled("MTPLX_NAX_FLASH_ROUTE", default=getattr(self, "_mtplx_default_nax_flash", False))
+        nax_flash_wide = _env_enabled("MTPLX_NAX_FLASH_WIDE") and nax_flash
         should_use_gqa_packed = (
             gqa_packed_enabled
             and cache is not None
@@ -656,7 +655,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
             # for every packed-eligible window. Walk bench 72.7k QL4:
             # 1.08 ms/layer vs packed 1.42 (-24%) at half the power. Bails
             # fall through to the scalar routes unchanged.
-            if _env_enabled("MTPLX_NAX_FLASH_ROUTE") and int(queries.shape[2]) >= 2:
+            if nax_flash and int(queries.shape[2]) >= 2:
                 from .kernels.sdpa_nax_flash import sdpa_nax_flash
                 from .kernels.sdpa_nax_flash_dsplit import (
                     sdpa_nax_flash_dsplit,
@@ -943,6 +942,7 @@ def configure_split_full_attention(
     threshold: int | None = None,
     portable_thresholds: dict[int, int] | None = None,
     count_verify: bool = False,
+    packed_verify: bool | None = None,
 ) -> dict[str, int | bool]:
     """Configure query-chunked SDPA for Qwen3Next full-attention layers."""
 
@@ -950,7 +950,8 @@ def configure_split_full_attention(
     blockwise = _env_enabled("MTPLX_BLOCKWISE_ATTN", default=False)
     sdpa_2pass = _env_enabled("MTPLX_SDPA_2PASS", default=False)
     vllm_metal_paged = _env_enabled("MTPLX_VLLM_METAL_PAGED_ATTN", default=False)
-    gqa_packed = _env_enabled("MTPLX_GQA_PACKED_SDPA", default=False)
+    gqa_packed = _env_enabled("MTPLX_GQA_PACKED_SDPA") if packed_verify is None else packed_verify
+    default_flash = packed_verify is True and portable_thresholds is None
     blockwise_threshold = int(os.environ.get("MTPLX_BLOCKWISE_ATTN_THRESHOLD", "1024"))
     sdpa_2pass_threshold = int(os.environ.get("MTPLX_SDPA_2PASS_THRESHOLD", "1024"))
     sdpa_2pass_max_q = int(os.environ.get("MTPLX_SDPA_2PASS_MAX_Q", "16"))
@@ -1018,6 +1019,7 @@ def configure_split_full_attention(
         attn._mtplx_sdpa_2pass_max_q = int(sdpa_2pass_max_q)
         attn._mtplx_portable_thresholds = portable_thresholds
         attn._mtplx_count_verify_attention = count_verify
+        attn._mtplx_default_nax_flash = default_flash
         attn._mtplx_gqa_packed_sdpa_enabled = bool(gqa_packed)
         attn._mtplx_gqa_packed_sdpa_threshold = int(gqa_packed_threshold)
         attn._mtplx_gqa_packed_sdpa_calls = 0

@@ -86,6 +86,24 @@ def test_the_batch_service_keeps_its_own_contract(tmp_path):
     assert not set(ROUTE) & set(overrides)
 
 
+def test_direct_loader_binds_attention_to_its_model_without_exporting_a_switch(monkeypatch):
+    from mtplx.attention_split import configure_split_full_attention, _full_attention_layers
+    from mtplx.kernel_selfcheck import selfcheck_enabled
+    from tests.a3b_tiny_synth import tiny_model
+
+    for key in (*ROUTE, "MTPLX_KERNEL_SELFCHECK"):
+        monkeypatch.delenv(key, raising=False)
+    routed, ordinary = tiny_model(), tiny_model()
+    configure_split_full_attention(routed, packed_verify=True, count_verify=True)
+    configure_split_full_attention(ordinary)
+    assert next(_full_attention_layers(routed))._mtplx_default_nax_flash
+    assert next(_full_attention_layers(routed))._mtplx_gqa_packed_sdpa_enabled
+    assert not next(_full_attention_layers(ordinary))._mtplx_gqa_packed_sdpa_enabled
+    assert selfcheck_enabled(packed_verify=True)
+    configure_split_full_attention(routed, packed_verify=True, portable_thresholds={4: 2048}, count_verify=True)
+    assert not next(_full_attention_layers(routed))._mtplx_default_nax_flash
+
+
 def test_other_families_are_left_to_their_profiles(tmp_path):
     overrides = server._server_runtime_env_overrides(_args(_pack(tmp_path, model_type="qwen3_5")), {})
     assert not set(ROUTE) & set(overrides)
@@ -218,3 +236,17 @@ def test_pricing_never_spends_the_machine_shed_reserve(tmp_path, monkeypatch):
     assert packed.proof_context_budget(tmp_path, config, layout) == 32768
     monkeypatch.setattr(system_memory, "read_system_memory", lambda: SimpleNamespace(available_bytes=2 << 30))
     assert packed.proof_context_budget(tmp_path, config, layout) == 0
+
+
+def test_unreadable_memory_envelope_refuses_attention_for_only_this_install(tmp_path, monkeypatch):
+    from mtplx.kernels import launch_cuts, sdpa_gqa_packed as packed
+
+    def unavailable(*args):
+        raise OSError("memory reading unavailable")
+
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA", "1")
+    monkeypatch.setattr(launch_cuts, "_DECLINED", {})
+    monkeypatch.setattr(packed, "proof_context_budget", unavailable)
+    assert packed.model_thresholds(None, tmp_path, {}, None, None) == ({}, None)
+    reason, = launch_cuts.report()["packed_verify_attention"]["declined"]
+    assert "memory reading unavailable" in reason

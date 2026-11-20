@@ -927,29 +927,14 @@ def load(
 
         thresholds = None
         attention_budget = None
-        if proofs is not None:
-            from .attention_split import _env_enabled
-            from .kernels.copy_round_warmup import served_shapes
-            from .kernels.sdpa_gqa_packed import PORTABLE_START, portable_thresholds, proof_context_budget, threshold_from_env
-            from .nax_detect import nax_available
+        if routed_moe_lane:
+            from .kernels.sdpa_gqa_packed import model_thresholds
 
-            if not launch_cuts.requested("packed_verify_attention"):
-                thresholds = {}
-            elif _env_enabled("MTPLX_GQA_PACKED_SDPA"):
-                attention_budget = proof_context_budget(path, config, geometry)
-                if not nax_available():
-                    shapes = served_shapes(getattr(model, "language_model", model))
-                    if shapes is None or shapes.attention != (geometry.heads, geometry.kv_heads, geometry.head_dim):
-                        thresholds = {}
-                        launch_cuts.model_verdict("packed_verify_attention", "loaded attention differs from config")
-                    else:
-                        thresholds = portable_thresholds(geometry, proofs, threshold_from_env(PORTABLE_START),
-                                                         attention_budget, dtype=shapes.dtype,
-                                                         wide=_env_enabled("MTPLX_GQA_PACKED_WIDE"))
-        if proofs is None:
-            configure_split_full_attention(model)
+            thresholds, attention_budget = model_thresholds(model, path, config, geometry, proofs)
+            configure_split_full_attention(model, portable_thresholds=thresholds, count_verify=True,
+                                           packed_verify=attention_budget is not None)
         else:
-            configure_split_full_attention(model, portable_thresholds=thresholds, count_verify=True)
+            configure_split_full_attention(model)
         configure_native_mlp(model)
         from .dense_mrope import configure_dense_mrope
 
@@ -1030,7 +1015,10 @@ def load(
         from .kernel_selfcheck import maybe_run_model_selfcheck
 
         selfcheck_report = (maybe_run_model_selfcheck(model, geometry=geometry, proofs=proofs, attention_budget=attention_budget)
-                            if proofs is not None else maybe_run_model_selfcheck(model))
+                            if routed_moe_lane else maybe_run_model_selfcheck(model))
+        if attention_budget is not None and thresholds is None and selfcheck_report is None:
+            launch_cuts.model_verdict("packed_verify_attention", "tensor-unit attention selfcheck unavailable")
+            configure_split_full_attention(model, portable_thresholds={}, count_verify=True, packed_verify=False)
         # The sampler's top-k read by selection proves its kernels here, once
         # a process, so no request's first sampled read carries the probe.
         from .fast_sampling import prove_selected_read
