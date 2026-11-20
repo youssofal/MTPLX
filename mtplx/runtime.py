@@ -826,6 +826,7 @@ def load(
     runtime_metadata = _load_runtime_metadata(path)
     measured_35b_speed = _measured_35b_speed_lane(runtime_metadata)
     dense_trunk = False
+    dense_refusal = None
     compact_draft = measured_35b_speed
     contract = (
         (contract or MTPContract())
@@ -1050,10 +1051,9 @@ def load(
         from .kernels import recurrent_projections, recurrent_rows
 
         from .backends import signature
-        from .engine.sites_qwen35 import serves_dense
+        from .engine.sites_qwen35 import dense_pack_refusal, serves_dense
 
-        dense_trunk = signature.family(config) == signature.QWEN3_5 and serves_dense(model)
-        if dense_trunk:
+        if signature.family(config) == signature.QWEN3_5 and serves_dense(model):
             from .backends import fences
             from .backends.geometry import Geometry
 
@@ -1061,6 +1061,12 @@ def load(
             # defaults. Individual matrices still carry their own quantization.
             text = getattr(model, "language_model", model)
             geometry = Geometry.from_config(vars(text.args))
+            dense_refusal = fences.DENSE_VERIFY.why_not(geometry) or dense_pack_refusal(model)
+            dense_trunk = dense_refusal is None
+            if dense_refusal:
+                fences.count_decline(fences.DENSE_VERIFY.name, dense_refusal)
+                logger.info("[dense-verify] %s", dense_refusal)
+        if dense_trunk:
             for index in geometry.recurrent_layers:
                 object.__setattr__(text.model.layers[index].linear_attn, "_mtplx_dense_commit", True)
             compact_draft = (
@@ -1174,6 +1180,7 @@ def load(
         a3b_whole_moe_installed=False,
         qwen_row_owned_router_report=router_report,
     )
+    runtime.dense_verify_refusal = dense_refusal
     if _signature.is_qwen4(config):
         from .backends import fences as _fences
 

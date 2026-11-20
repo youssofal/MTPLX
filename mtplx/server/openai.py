@@ -19055,7 +19055,8 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(windows, dict)
         else 0
     )
-    add("copy_round", int(stats.get("context_copy_rounds") or 0) - compiled_windows)
+    bank_copy_calls = compiled_windows + int(bank.get("copy_rounds_offered") or 0)
+    add("copy_round", int(stats.get("context_copy_rounds") or 0) - bank_copy_calls)
     for reason, count in (bank.get("uncompiled_rounds") or {}).items():
         add(reason, count)
     for reason, count in (bank.get("fallback_reasons") or {}).items():
@@ -20262,12 +20263,14 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         "permanent_eager": "unknown",
         "reason": "unknown",
     }
+    loaded = getattr(state, "runtime", None)
     try:
         from mtplx.graphbank import compiled_verify_mode
 
-        compiled_verify["mode"] = str(compiled_verify_mode())
+        compiled_verify["mode"] = str(compiled_verify_mode(loaded))
     except BaseException:
         pass
+    runtime_mode = compiled_verify["mode"]
     snapshot_data: Any = None
     module_status: Any = None
     try:
@@ -20294,6 +20297,11 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
                 value = source.get(key)
                 if value is not None:
                     compiled_verify[key] = value
+
+    if getattr(loaded, "dense_verify_default", False):
+        compiled_verify["mode"] = runtime_mode
+        compiled_verify["dense_verify"] = True
+        compiled_verify["max_context_tokens"] = 0  # The context limit prices paged entries only.
 
     profile_env_overridden: list[str] = []
     try:
@@ -26716,6 +26724,16 @@ def _qwen4_install_reports(state: Any) -> dict[str, Any]:
     if runtime is None:
         return {}
     out: dict[str, Any] = {}
+    dense_refusal = getattr(runtime, "dense_verify_refusal", None)
+    if dense_refusal or getattr(runtime, "dense_verify_default", False):
+        from mtplx.backends import fences
+
+        out["dense_verify"] = {
+            "enabled": bool(getattr(runtime, "dense_verify_default", False)),
+            "refusal": dense_refusal,
+            "counts": fences.declines().get(fences.DENSE_VERIFY.name, {}),
+            "first_use": getattr(runtime, "dense_proof_report", None),
+        }
     lane_plan = getattr(runtime, "qwen4_lane_plan", None)
     if lane_plan is not None:
         # Which fenced fast paths this pack's sizes get, which they do not and

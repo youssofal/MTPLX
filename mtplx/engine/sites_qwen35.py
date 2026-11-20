@@ -7,7 +7,7 @@ rotary delta of an image request, and every state leaf of the trunk's cache
 convolution tail and state). That function is fixed-shape for a width and a
 bank capacity, so it is a replay site exactly like Flash-Next's fixed-width
 step: recorded from what MLX launches, checked bit for bit at first use, and
-from then on replayed as one command buffer while the MLX function is not
+from then on replayed by the native executor while the MLX function is not
 called. The bank's own routing, promotion and fallbacks stay what they are.
 
 Which models it serves is decided from what the loaded model is, not from a
@@ -74,6 +74,7 @@ def serves_dense(model: Any) -> bool:
 
 def dense_pack_refusal(model: Any) -> str | None:
     """Check every packed matrix read by the dense verifier, including its target head."""
+    from mlx import nn
     from ..kernels.expert_block.geometry import DTYPES, Unfit, dense_product
 
     text = getattr(model, "language_model", model)
@@ -83,7 +84,12 @@ def dense_pack_refusal(model: Any) -> str | None:
         bits = getattr(module, "bits", None)
         scales = getattr(module, "scales", None)
         if bits is None and scales is None:
+            if isinstance(module, (nn.Linear, nn.Embedding)):
+                if type(module) not in (nn.Linear, nn.Embedding) or module.weight.dtype not in DTYPES:
+                    return f"{path}:unproved {type(module).__name__} with {module.weight.dtype} weights"
             continue
+        if type(module) not in (nn.QuantizedLinear, nn.QuantizedEmbedding):
+            return f"{path}:unproved packed module {type(module).__name__}"
         group = getattr(module, "group_size", None)
         if bits not in (4, 5, 6, 8) or group not in (32, 64):
             return f"{path}:bits={bits},group={group}"
@@ -110,16 +116,7 @@ def verify_site(runtime: Any, *, dense: bool = False) -> ReplaySite:
         pin_operands=True,
         names=sites.named_model_arrays,
         output_names=_output_name,
-        split=0 if dense else None,
     )
-
-
-def admits_dense_check(nbytes: int) -> bool:
-    """Charge the native first-use check's private copies to current headroom."""
-    from ..system_memory import admission_shortfall_bytes, read_system_memory
-
-    reading = read_system_memory()
-    return reading is not None and admission_shortfall_bytes(reading, growth_bytes=nbytes, floor="shed") == 0
 
 
 def _output_name(index: int) -> str:

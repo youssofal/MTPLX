@@ -215,6 +215,30 @@ DRAFT_VOCABULARY = Fence(
     built_for={"vocab": 248_320},
 )
 
+# Shapes with a product-path comparison against the parent. The kernels take
+# their dimensions from the loaded layer; this table bounds default admission.
+DENSE_VERIFY_SHAPES = ((2560, 9216), (4096, 12288))
+
+
+def _dense_verify_limits(geometry: Geometry) -> str:
+    if (geometry.width, geometry.mlp_width) not in DENSE_VERIFY_SHAPES:
+        return f"unproved dense MLP {geometry.width}x{geometry.mlp_width}"
+    if (geometry.layers != 32 or geometry.heads != 16 or geometry.kv_heads != 4
+            or geometry.head_dim != 256 or geometry.attention_layers != tuple(range(3, geometry.layers, 4))
+            or geometry.streams != 1 or geometry.experts is not None):
+        return "unproved hybrid attention geometry"
+    r = geometry.recurrent
+    if (r.key_heads, r.value_heads, r.key_dim, r.value_dim, r.conv_kernel) != (16, 32, 128, 128, 4):
+        return "unproved recurrent geometry"
+    return ""
+
+
+DENSE_VERIFY = Fence(
+    name="dense_verify",
+    without="the pack keeps its established verify route",
+    check=_dense_verify_limits,
+)
+
 #: The attention bank rounded up so its capacity recurs across requests.
 ROUNDED_BANK = Fence(
     name="rounded_attention_bank",

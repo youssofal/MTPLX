@@ -25,6 +25,24 @@ def test_flash_next_is_inside_every_fence():
     assert plan.report()["serves"] == [fence.name for fence in fences.FENCES]
 
 
+@pytest.mark.parametrize("width,mlp,layers,eligible", [
+    (2560, 9216, 32, True), (4096, 12288, 32, True), (5120, 17408, 64, False),
+])
+def test_dense_verify_admits_only_measured_hybrid_geometries(width, mlp, layers, eligible):
+    from dataclasses import replace
+    from mtplx.backends.geometry import Geometry
+
+    geometry = Geometry.from_config(dict(
+        model_type="qwen3_5_text", hidden_size=width, intermediate_size=mlp,
+        num_hidden_layers=layers, full_attention_interval=4, num_attention_heads=16,
+        num_key_value_heads=4, head_dim=256, vocab_size=248320, linear_num_key_heads=16,
+        linear_num_value_heads=32, linear_key_head_dim=128, linear_value_head_dim=128,
+    ))
+    assert (not fences.DENSE_VERIFY.why_not(geometry)) is eligible
+    shifted = replace(geometry, layer_kinds=geometry.layer_kinds[1:] + geometry.layer_kinds[:1])
+    assert fences.DENSE_VERIFY.why_not(shifted)
+
+
 def test_an_fp16_sibling_is_told_which_bfloat16_kernels_it_does_not_get():
     """M1 and M2 run FP16 siblings. The kernels built for bfloat16 decline them call by call, so the plan says
     so at startup. The selected-row gather copies 16-bit values of either type, so it serves them."""

@@ -270,6 +270,7 @@ def test_dense_verify_replays_the_entire_step(tmp_path, monkeypatch, image, samp
         assert configure_dense_mrope(model, dsynth.pack_config()).installed
     rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract())
     assert sites_qwen35.serves_dense(model)
+    rt.dense_verify_default = True
     tap = _RoundTap(monkeypatch)
     request = dict(image=image, sampler=sampler)
     off, reference = _reference(rt, monkeypatch, tap, **request)
@@ -289,7 +290,7 @@ def test_a_failed_dense_recording_closes_before_eager_retry_and_counts_once(tmp_
     from mtplx.server.openai import _native_rounds
 
     model = tiny_model_with_draft_head(tmp_path, dense=True)
-    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract())
+    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
     site = sites_qwen35.verify_site(rt, dense=True)
     original = graphbank.CompiledVerifyBank._verify_program
     fallback = graphbank.CompiledVerifyBank._fallback
@@ -393,6 +394,29 @@ def test_a_long_answer_grows_the_bank_in_steps_and_stays_compiled(runtime, monke
     assert bank.get("dense_capacity_steps", 0) >= 2
     assert not bank.get("growth_demotions") and bank["fallback_calls"] == 0
     assert report["programs_refused"] == {} and report["programs_built"] >= 2
+
+
+@gpu
+def test_dense_copy_window_crosses_a_4096_row_grant_without_demoting(tmp_path):
+    model = tiny_model_with_draft_head(tmp_path, dense=True)
+    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
+    bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=8256)
+    cache = model.make_cache()
+    prefill = mx.array([[2, 3, 4]], dtype=mx.int32)
+    mx.eval(model(prefill, cache=cache), [entry.state for entry in cache])
+    assert bank._fallback_reason(prefill, cache, True) is None
+    for entry in cache:
+        if isinstance(entry, graphbank.TensorOffsetKVCache):
+            assert entry.keys.shape[2] == 4096
+            entry.offset = 4090
+    ids = mx.zeros((1, 17), dtype=mx.int32)
+    logits, hidden, _ = bank.forward_ar_capture(ids, cache=cache, extended_window=True)
+    mx.eval(logits, hidden, [entry.state for entry in cache])
+    for entry in cache:
+        if isinstance(entry, graphbank.TensorOffsetKVCache):
+            assert entry.size() == 4107 and entry.keys.shape[2] == 8192
+    assert bank.stats["dense_capacity_steps"] == 1
+    assert bank.stats["compiled_calls"] == 1 and bank.stats["fallback_calls"] == 0
 
 
 @gpu

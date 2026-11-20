@@ -2499,7 +2499,7 @@ def test_dense_verify_checks_mixed_layers_embedding_and_target_head(monkeypatch,
         return {"bits": bits, "group_size": group}
 
     nn.quantize(model, class_predicate=packing)
-    runtime = SimpleNamespace(model=model)
+    runtime = SimpleNamespace(model=model, dense_verify_default=True)
     assert _compiled_verify_bits_gate_ok(runtime)
     # A late unsupported width or group cannot be hidden by an admitted first matrix.
     head = model.language_model.lm_head

@@ -650,6 +650,10 @@ class TensorOffsetKVCache(RotaryOrigin):
         # of a long answer meet the same few capacities. ``step`` stays the
         # stock cache's own: ``demote`` hands it back unchanged.
         self.capacity_step = 0
+        # A large physical reserve must preserve the short attention kernel's
+        # arithmetic. Traces bake in the read length for that reduction class.
+        self.class_bound = False
+        self.attention_rows = 0
 
     @classmethod
     def from_kv_cache(
@@ -743,6 +747,17 @@ class TensorOffsetKVCache(RotaryOrigin):
         except Exception:
             return None
 
+    def _read_capacity(self, end: int | None) -> int:
+        capacity = int(self.keys.shape[2])
+        if self.class_bound and end is not None:
+            return _dense_lane_rows(end, 1, capacity)
+        return self.attention_rows or capacity
+
+    def _attention_view(self, rows: int):
+        if rows == int(self.keys.shape[2]):
+            return self.keys, self.values
+        return self.keys[:, :, :rows], self.values[:, :, :rows]
+
     def update_and_fetch(self, keys, values):
         steps = int(keys.shape[2])
         off_i = self._concrete_offset()
@@ -779,7 +794,7 @@ class TensorOffsetKVCache(RotaryOrigin):
             self.cache[0][:, :, off_i:end, :] = keys
             self.cache[1][:, :, off_i:end, :] = values
             self.cache[2] = self.cache[2] + steps
-            return self.cache[0], self.cache[1]
+            return self._attention_view(self._read_capacity(end))
         # Compiled trace: keep the compile-visible functional path so
         # mx.compile(inputs=..., outputs=...) can donate the buffers in the
         # replayed graph.
@@ -809,13 +824,14 @@ class TensorOffsetKVCache(RotaryOrigin):
             axes=(2,),
         )
         self.cache[2] = self.cache[2] + steps
-        return self.cache[0], self.cache[1]
+        return self._attention_view(self._read_capacity(None))
 
     def make_mask(self, N: int, window_size=None, return_array: bool = False):
         del return_array
         if self.keys is None:
             return None
-        capacity = int(self.keys.shape[2])
+        offset = self._concrete_offset() if self.class_bound else None
+        capacity = self._read_capacity(offset + N if offset is not None else None)
         rinds = mx.arange(capacity)
         linds = self.cache[2] + mx.arange(N)
         mask = linds[:, None] >= rinds[None, :]
@@ -1546,6 +1562,7 @@ def promote_kv_cache_offsets(
     qsa_capacity_bucket: int = 0,
     qsa_capacity_plan: FixedM4CapacityPlan | None = None,
     dense_capacity_step: int = 0,
+    class_bound: bool = False,
 ) -> tuple[int, dict[str, int]]:
     """Replace stock full-attention KV caches with tensor-offset adapters.
 
@@ -1589,7 +1606,13 @@ def promote_kv_cache_offsets(
         if isinstance(entry, TensorOffsetQSACache):
             continue
         if isinstance(entry, TensorOffsetKVCache):
-            entry.ensure_capacity(entry.size() + reserve_tokens)
+            end = entry.size() + reserve_tokens
+            if dense_capacity_step:
+                entry.capacity_step = dense_capacity_step
+            entry.ensure_capacity(end)
+            if class_bound:
+                entry.class_bound = True
+                entry.attention_rows = entry._read_capacity(end)
             continue
         try:
             from .models.qwen4_exp import QSACache
@@ -1700,6 +1723,10 @@ def promote_kv_cache_offsets(
             ),
             capacity_step=dense_capacity_step,
         )
+        if class_bound:
+            added = cache[idx]
+            added.class_bound = True
+            added.attention_rows = added._read_capacity(int(entry.offset) + reserve_tokens)
         promoted += 1
     from .cache_state import link_paged_window_group
 
@@ -2297,7 +2324,7 @@ def _grows_in_steps(runtime: Any) -> bool:
 
     from .engine import sites_qwen35
 
-    return sites_qwen35.serves(runtime)
+    return bool(getattr(runtime, "dense_verify_default", False)) or sites_qwen35.serves(runtime)
 
 
 def _fixed_m4_initial_growth_reserve() -> int:
@@ -2708,7 +2735,7 @@ def _compiled_verify_pack_refusal(runtime: Any) -> str | None:
     from .engine import sites_qwen35
 
     model = getattr(runtime, "model", None)
-    if sites_qwen35.serves_dense(model):
+    if getattr(runtime, "dense_verify_default", False):
         reason = sites_qwen35.dense_pack_refusal(model)
         if reason is None or _prism_ternary_fp16_loaded(runtime):
             return None
@@ -2911,8 +2938,10 @@ class CompiledVerifyBank:
         restored_tokens: int = 0,
         rope_delta: mx.array | int | None = None,
         capacity_plan: FixedM4CapacityPlan | None = None,
+        abort_check: Callable[[], bool] | None = None,
     ) -> None:
         self.runtime = runtime
+        self.abort_check = abort_check
         # The request's rotary delta (an image request on the QSA family) or
         # None (every text request). The bank is built per request, so this is
         # request state: every fixed QSA bank it promotes carries the delta
@@ -2989,9 +3018,7 @@ class CompiledVerifyBank:
             if not self.strict_no_fallback and _grows_in_steps(runtime)
             else 0
         )
-        # Dense replay can record a new capacity while keeping the KV
-        # cache's native growth quantum, including on memory-limited Macs.
-        self._replay_dense_growth = bool(getattr(runtime, "dense_verify_default", False))
+        self._dense_view_rows: tuple[int, ...] = ()
         self.capture_backend = resolve_gdn_capture_backend(capture_backend)
         self.parity = bool(parity)
         self.parity2 = bool(parity2)
@@ -3228,6 +3255,8 @@ class CompiledVerifyBank:
             int(bucket),
             int(self._rope_delta is not None),
         )
+        if self._dense_view_rows:
+            return (*key, read_plan, self._dense_view_rows)
         return key if read_plan is None else (*key, read_plan)
 
     def _traced_graph_identity(self, key: tuple) -> tuple:
@@ -3265,6 +3294,7 @@ class CompiledVerifyBank:
             # The support read a step makes itself bakes the sampler's k and
             # temperature into the graph.
             key[4] if len(key) > 4 else None,
+            *key[5:],
         )
 
     def _rope_args(self) -> tuple[mx.array, ...]:
@@ -4197,7 +4227,7 @@ class CompiledVerifyBank:
         site = self._generic_native_site()
         if site is None:
             return None
-        from .engine.sites_qwen35 import DENSE_VERIFY, admits_dense_check, windows
+        from .engine.sites_qwen35 import windows
 
         geometry = self._traced_graph_identity(key)
         # The step at every verify width is one family (the site adds the
@@ -4224,7 +4254,7 @@ class CompiledVerifyBank:
         return site.begin(
             geometry,
             args,
-            admit=admits_dense_check if site.name == DENSE_VERIFY else None,
+            should_stop=self.abort_check,
             # Besides ``args``, a state leaf is held by its cache entry and by
             # the caller's ``state_in`` list.
             extra_refs=2,
@@ -4243,7 +4273,7 @@ class CompiledVerifyBank:
             self._generic_site_checked = True
             if sites_qwen35.serves(self.runtime):
                 self._native_site = sites_qwen35.verify_site(self.runtime)
-            elif sites_qwen35.serves_dense(getattr(self.runtime, "model", None)):
+            elif getattr(self.runtime, "dense_verify_default", False):
                 self._native_site = sites_qwen35.verify_site(self.runtime, dense=True)
             if self._native_site is not None:
                 self._native_base = self._native_site.snapshot()
@@ -6080,7 +6110,8 @@ class CompiledVerifyBank:
             f"m{length}:{variant or 'default'}:b{bucket}"
             + (":rope_delta" if rope_delta_input else "")
             # (A step that reads its own support: k, temperature, top-p on.)
-            + (":read" + "/".join(str(part) for part in read[0]) if read else "")
+            + (":read" + "/".join(str(part) for part in read[0]) if read and read[0] is not None else "")
+            + (":attention" + "/".join(map(str, dict.fromkeys(read[1]))) if len(read) > 1 else "")
             for length, variant, bucket, rope_delta_input, *read in sorted(
                 self._compiled, key=repr
             )
@@ -6242,10 +6273,13 @@ class CompiledVerifyBank:
             qsa_capacity_bucket=self.fixed_m4_capacity_bucket,
             qsa_capacity_plan=self.capacity_plan,
             dense_capacity_step=self.dense_capacity_step,
+            class_bound=bool(getattr(self.runtime, "dense_verify_default", False)),
         )
+        if getattr(self.runtime, "dense_verify_default", False):
+            self._dense_view_rows = tuple(entry.attention_rows for entry in cache if isinstance(entry, TensorOffsetKVCache))
         self.stats["promoted"] += promoted
         self._stamp_rope_delta(cache)
-        if self.dense_capacity_step or getattr(self, "_replay_dense_growth", False):
+        if self.dense_capacity_step:
             self._take_capacity_step(cache)
         for entry in cache:
             if isinstance(entry, TensorOffsetKVCache) and entry.growth_after_grant:
@@ -6500,6 +6534,7 @@ class CompiledVerifyBank:
 
         rope_delta_input = bool(key[3])
         read_plan = key[4] if len(key) > 4 else None
+        view_rows = key[5] if len(key) > 5 else ()
         if not _env_enabled("MTPLX_COMPILED_VERIFY_SHARED_TRACES", default=True):
             return mx.compile(
                 self._make_verify_step(
@@ -6507,6 +6542,7 @@ class CompiledVerifyBank:
                     hidden_variant,
                     rope_delta_input=rope_delta_input,
                     read_plan=read_plan,
+                    view_rows=view_rows,
                 )
             )
         global_key = (id(self.runtime), *self._traced_graph_identity(key))
@@ -6535,6 +6571,7 @@ class CompiledVerifyBank:
                 trace_host=host,
                 rope_delta_input=rope_delta_input,
                 read_plan=read_plan,
+                view_rows=view_rows,
             )
         )
         def release_program(reference, *, key=global_key):
@@ -6557,6 +6594,7 @@ class CompiledVerifyBank:
         trace_host: dict[str, Any] | None = None,
         rope_delta_input: bool = False,
         read_plan: tuple | None = None,
+        view_rows: tuple[int, ...] = (),
     ):
         """The pure verify step: ``(input_ids, [aux], [rope_delta], *state)``.
 
@@ -6607,6 +6645,7 @@ class CompiledVerifyBank:
             # explicit inputs BEFORE any read, so nothing stale and no tracer
             # from a previous trace can leak into this graph.
             pos = 0
+            attention_views = iter(view_rows)
             for idx, kind, n_leaves in spec:
                 entry = shadow[idx]
                 if kind == VERIFY_SPEC_KIND_QSA:
@@ -6622,6 +6661,7 @@ class CompiledVerifyBank:
                     # trace, never whatever the twin held before.
                     entry.rope_delta = rope_delta
                 elif kind == VERIFY_SPEC_KIND_FULL_ATTN:
+                    entry.attention_rows = next(attention_views, 0)
                     for slot in range(n_leaves):
                         entry.cache[slot] = state_in[pos + slot]
                     for slot in range(len(entry.rollback_state)):
