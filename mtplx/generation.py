@@ -11287,20 +11287,6 @@ def generate_mtpk(
     target cache snapshot and re-forwards only the committed prefix. This keeps
     the hybrid GDN/attention cache contract exact while we measure depth.
     """
-    # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
-    # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
-    # the shortlist. They are remapped to full-vocab ids at the single draft
-    # convergence point below, width-guarded on the logits row so an
-    # unswapped graph degrades to exact full-vocab drafting, never a mismap.
-    _frspec_legacy_ids: np.ndarray | None = None
-    _frspec_legacy_full = 0
-    text_model = getattr(rt.model, "language_model", rt.model)
-    proposal_head = getattr(text_model, "_mtplx_frspec_draft_head", None)
-    if proposal_head is not None and getattr(text_model, "_mtplx_draft_lm_head", None) is proposal_head:
-        ids = getattr(text_model, "_mtplx_frspec_ids", None)
-        if ids is not None:
-            _frspec_legacy_ids = np.asarray(ids)
-            _frspec_legacy_full = int(text_model._mtplx_frspec_full_vocab)
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
         from .backends.gemma4_assistant import generate_gemma4_assistant
 
@@ -11337,6 +11323,20 @@ def generate_mtpk(
         )
     if not rt.mtp_enabled:
         raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
+    # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
+    # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
+    # the shortlist. They are remapped to full-vocab ids at the single draft
+    # convergence point below, width-guarded on the logits row so an
+    # unswapped graph degrades to exact full-vocab drafting, never a mismap.
+    _frspec_legacy_ids: np.ndarray | None = None
+    _frspec_legacy_full = 0
+    text_model = getattr(rt.model, "language_model", rt.model)
+    proposal_head = getattr(text_model, "_mtplx_frspec_draft_head", None)
+    if proposal_head is not None and getattr(text_model, "_mtplx_draft_lm_head", None) is proposal_head:
+        ids = getattr(text_model, "_mtplx_frspec_ids", None)
+        if ids is not None:
+            _frspec_legacy_ids = np.asarray(ids)
+            _frspec_legacy_full = int(text_model._mtplx_frspec_full_vocab)
     from .engine import sites_qwen35
     routed_verify = sites_qwen35.serves(rt)
     if verify_strategy is None:
