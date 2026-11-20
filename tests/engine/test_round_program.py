@@ -240,3 +240,29 @@ def test_the_commit_at_a_device_kept_count_is_the_stock_commit_bit_for_bit(runti
         assert why is not None and "differs from the stock commit" in why, why
     finally:
         object.__setattr__(runtime, round_program._COMMIT_PROOF_ATTRIBUTE, None)
+
+
+def test_a_request_the_compact_table_guard_puts_on_the_full_head_is_served_by_the_stock_round(runtime, monkeypatch):
+    """The program drafts from the compact table it was admitted with. While
+    Builder 1's guard (``mtplx/compact_vocab_guard.py``) has a request on the
+    full head, the stock round drafts from that head, so it serves every such
+    round; the answer is the stock answer."""
+
+    import numpy as np
+
+    from mtplx import compact_vocab_guard
+
+    def everything_outside(rt):
+        # A table that holds none of the vocabulary: the prompt seeds the
+        # request onto the full head and it never comes back.
+        return compact_vocab_guard.Guard(np.zeros(1 << 12, dtype=bool), window=8, enter=0.1, exit=0.0,
+                                         min_observed=1)
+
+    monkeypatch.setattr(compact_vocab_guard, "open_for", everything_outside)
+    off = _answer(runtime, max_tokens=48, seed=7)
+    monkeypatch.setenv(round_program.SWITCH, "1")
+    on = _answer(runtime, max_tokens=48, seed=7)
+    report = _lane_report(on)
+    print("[round-program guard]", {k: report.get(k) for k in ("rounds", "native", "declined")})
+    assert on.tokens == off.tokens
+    assert report and report["rounds"] == 0, report

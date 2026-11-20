@@ -408,6 +408,63 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
     return plan, None
 
 
+def claim_full(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | None, str | None]:
+    """The chain on the full draft head, for a request the compact-table guard
+    moved off the table (``mtplx/compact_vocab_guard.py``); ``(None, reason)``
+    leaves those rounds on the stock serial reader.
+
+    The draft forward then reads ``_mtplx_frspec_saved_head``, the head the
+    table was cut from: a full-domain row the chain reads directly, as it does
+    for a configured head without a table. Its queued reader is checked against
+    the serial one once per Mac, on its own shape.
+    """
+
+    if getattr(rt, "routed_moe_lane", False):
+        from .kernels import launch_cuts
+        if not launch_cuts.requested("sampled_draft_chain"):
+            return None, "switch off"
+    text = getattr(getattr(rt, "model", None), "language_model", None)
+    if text is None:
+        text = getattr(rt, "model", None)
+    full = getattr(text, "_mtplx_frspec_saved_head", None)
+    if full is None or not hasattr(full, "weight"):
+        return None, "no_full_head"
+    rows = vocab_rows = int(full.weight.shape[0])
+    ids, ids_np = _vocabulary_ids(rows)
+    top_k = int(draft_sampler.top_k)
+    if float(draft_sampler.temperature) <= 0.0 or top_k <= 0 or top_k > rows:
+        return None, "not_a_sampled_top_k_draft"
+    if float(draft_sampler.presence_penalty) != 0.0 or float(draft_sampler.frequency_penalty) != 0.0:
+        return None, "draft_penalties"
+    plan = SampledChainPlan(
+        head=None, ids_np=ids_np, ids_mx=ids, rows=rows, vocab_rows=vocab_rows, top_k=top_k,
+        temperature=float(draft_sampler.temperature), top_p=float(draft_sampler.top_p),
+    )
+    proofs = getattr(rt, "kernel_proofs", None) if getattr(rt, "routed_moe_lane", False) else None
+    if proofs is not None:
+        import mlx.core as mx
+        from .kernels.first_use import Mismatch
+        dtype = getattr(getattr(full, "scales", None), "dtype", mx.float32)
+
+        def check_distribution():
+            from .fast_sampling import sparse_distribution_from_mlx_logits_relaxed_ties
+
+            row = mx.random.normal((rows,), key=mx.random.key(43)).astype(dtype)
+            local, vals, probs = device_support(plan, row)
+            got = host_distribution(plan, np.asarray(local), np.asarray(vals), np.asarray(probs))
+            want = sparse_distribution_from_mlx_logits_relaxed_ties(row, draft_sampler)
+            if (got is None or want is None or not np.array_equal(got.token_ids, ids_np[want.token_ids])
+                    or not np.array_equal(got.probs, want.probs)):
+                return None, Mismatch("queued draft distribution differs from the serial reader")
+            return True, None
+
+        shape = [rows, vocab_rows, top_k, plan.temperature, plan.top_p, str(dtype), "full-head"]
+        _, why = proofs.verdict("sampled_draft_chain", shape, check_distribution)
+        if why is not None:
+            return None, why
+    return plan, None
+
+
 def release(plan: SampledChainPlan | None) -> None:
     if plan is not None and plan.head is not None:
         plan.head.arm_prescatter_capture(False)
