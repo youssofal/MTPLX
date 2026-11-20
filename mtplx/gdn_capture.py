@@ -3200,6 +3200,7 @@ def forward_with_gdn_capture(
                         captures[layer_idx] = capture
         else:
             r = layer.self_attn(normed, mask=mask, cache=layer_cache)
+        dense = getattr(layer, "_mtplx_dense_mlp", None)
         if os.environ.get("MTPLX_FUSE_POST_NORM_RESIDUAL", "").lower() in {
             "1",
             "true",
@@ -3230,12 +3231,14 @@ def forward_with_gdn_capture(
                         else (512 if hidden_states.dtype == mx.bfloat16 else None)
                     ),
                 )
+        elif dense is not None:
+            h, mlp_input = dense.post_norm(layer.post_attention_layernorm, hidden_states, r)
         else:
             h = hidden_states + r
             mlp_input = layer.post_attention_layernorm(h)
         # h + layer.mlp(mlp_input): a routed expert block the lane is bound to
         # runs in its four launches, any other MLP as it always did.
-        hidden_states = layer_output(layer, h, mlp_input)
+        hidden_states = dense.output(layer.mlp, h, mlp_input) if dense is not None else layer_output(layer, h, mlp_input)
         if taps is not None and layer_idx in taps:
             taps[layer_idx] = hidden_states
         if layer_eval_enabled and (layer_idx + 1) % layer_eval_every == 0:

@@ -1,0 +1,59 @@
+from types import SimpleNamespace
+
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+from mlx_lm.models.activations import swiglu
+
+from mtplx.kernels import dense_mlp
+from mtplx.kernels.expert_block import products, tables
+from mtplx.kernels.expert_block.geometry import dense_product
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("bits,groups", [((4, 5, 8), (32, 64, 32)), ((6, 8, 5), (64, 32, 64))])
+def test_mixed_affine_stages_preserve_every_output_bit(dtype, bits, groups):
+    def linear(in_width, out_width, n):
+        base = nn.Linear(in_width, out_width, bias=False)
+        base.weight = (mx.random.normal(base.weight.shape, key=mx.random.key(70 + n)) * 0.02).astype(dtype)
+        return nn.QuantizedLinear.from_linear(base, bits=bits[n], group_size=groups[n])
+
+    gate, up, down = linear(512, 1024, 0), linear(512, 1024, 1), linear(1024, 512, 2)
+    x = mx.random.normal((1, 4, 512), key=mx.random.key(1)).astype(dtype)
+    residual = mx.random.normal(x.shape, key=mx.random.key(2)).astype(dtype)
+    pair = (gate, up)
+    pair_shapes = tuple(dense_product(layer, "projection") for layer in pair)
+    down_shape = (dense_product(down, "down"),)
+    for context in tables.CONTEXTS:
+        in_forms, why = dense_mlp.prove(pair, pair_shapes, 4, context)
+        assert in_forms is not None, why
+        out_forms, why = dense_mlp.prove((down,), down_shape, 4, context)
+        assert out_forms is not None, why
+        want = tables.run(context, lambda a, h: h + down(swiglu(gate(a), up(a))), x, residual)
+
+        def forward(a, h):
+            hidden = dense_mlp._launch(pair, pair_shapes, in_forms, a)[0]
+            return dense_mlp._launch((down,), down_shape, out_forms, hidden, h)[0]
+
+        assert products.same(want, tables.run(context, forward, x, residual))
+
+
+def test_dense_installer_leaves_other_models_unbound():
+    assert dense_mlp.install(SimpleNamespace()) == 0
+
+
+@pytest.mark.parametrize("position", [None, 5])
+def test_one_row_draft_keeps_the_full_attention_and_mlp_bits(tmp_path, position):
+    from tests.a3b_tiny_synth import tiny_model_with_draft_head
+
+    model = tiny_model_with_draft_head(tmp_path, dense=True, hidden_size=512, intermediate_size=1024)
+    text = model.language_model
+    layer = text.mtp.layers[0]
+    nn.quantize(layer.mlp, group_size=32, bits=4)
+    x = mx.random.normal((1, 1, 512), key=mx.random.key(117)).astype(mx.bfloat16)
+    want = text._mtp_full_attention_layer(layer, x, position_offset=position)
+    mx.eval(want)
+    dense_mlp.install(model)
+    assert layer._mtplx_dense_mlp is not None
+    got = text._mtp_full_attention_layer(layer, x, position_offset=position)
+    assert products.same(want, got)

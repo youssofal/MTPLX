@@ -952,7 +952,12 @@ def inject_mtp_support(
             )
 
         def _mtp_full_attention_layer(self, layer, x, *, mask=None, cache=None, position_offset: int | None = None):
+            dense = getattr(layer, "_mtplx_dense_mlp", None) if x.shape[1] == 1 else None
             if position_offset is None:
+                if dense is not None:
+                    attention = layer.self_attn(layer.input_layernorm(x), mask=mask, cache=cache)
+                    h, normed = dense.post_norm(layer.post_attention_layernorm, x, attention, draft=True)
+                    return dense.output(layer.mlp, h, normed, draft=True)
                 return layer(x, mask=mask, cache=cache)
             if layer.is_linear:
                 raise ValueError("explicit MTP position offsets require a full-attention MTP layer")
@@ -1035,7 +1040,11 @@ def inject_mtp_support(
                     mask=mask,
                 )
             output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-            h = x + attn.o_proj(output * mx.sigmoid(gate))
+            attention = attn.o_proj(output * mx.sigmoid(gate))
+            if dense is not None:
+                h, normed = dense.post_norm(layer.post_attention_layernorm, x, attention, draft=True)
+                return dense.output(layer.mlp, h, normed, draft=True)
+            h = x + attention
             from .kernels.expert_block import layer_output
 
             return layer_output(layer, h, layer.post_attention_layernorm(h), draft=True)

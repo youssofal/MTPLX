@@ -42,7 +42,10 @@ WINDOW_ROWS = (9, 13, 17, 25)
 
 DEFAULT_SET = {
     "decode_widths",
+    "dense_down_residual",
+    "dense_gate_up",
     "dense_recurrent_rows",
+    "dense_residual_norm",
     "dense_tape_commit",
     "expert_block",
     "gdn_commit",
