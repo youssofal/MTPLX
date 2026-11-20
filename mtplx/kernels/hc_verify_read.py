@@ -1141,6 +1141,8 @@ def device_route(architecture: Optional[str]) -> tuple[bool, str]:
             "GEMM before GPU generation 15, so the stock chain is the parent"
         )
     if klass == "d" and generation < 17:
+        # The M3 Ultra produced intermittent wrong tokens (#455). A single
+        # boot-time comparison cannot qualify the dual-die read.
         return False, (
             f"{architecture}: of the Ultra-class GPUs only generation 17 "
             "(the M5 Ultra) has measured this read"

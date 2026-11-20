@@ -182,6 +182,12 @@ def test_a_request_with_no_compiled_lane_is_counted_too():
     assert _native_rounds({"verify_calls": 0}) is None
 
 
+def test_generic_compiled_copy_rounds_are_counted_on_the_site_that_served_them():
+    bank = {"compiled_copy_calls": 2, "native_engine": {"native": 3, "fallback": {"warming": 1}}}
+    rounds = _native_rounds({"verify_calls": 4, "context_copy_rounds": 2, "graphbank": {"compiled_verify": bank}})
+    assert rounds["native"] == 3 and rounds["mlx_reasons"] == {"warming": 1}
+
+
 def test_a_round_given_back_under_load_is_not_a_difference_these_tests_see():
     """The executor gives a round back when a state bank is still held at the
     moment it looks (MLX's completed-buffer handler, late on a busy machine).

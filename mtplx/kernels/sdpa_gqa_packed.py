@@ -59,6 +59,7 @@ Contract:
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 import os
 
 import mlx.core as mx
@@ -315,6 +316,206 @@ def _packed_partials_kernel():
         output_names=["partials", "sums", "maxs"],
         source=source,
     )
+
+
+# Distinct reduction grids begin at 16K and 64K. The first probe exercises a
+# populated 256-lane grid; a 512-key fixture never tested its running rescale.
+PROOF_CAPACITIES = (8192, 16384, 65536)
+TENSOR_UNIT_FLOOR = PROOF_CAPACITIES[0]
+PORTABLE_START = 2048
+
+
+def verify_widths(wide=False):
+    return range(2, 17 if wide else 9)
+
+
+def verify_kernel(rows, wide):
+    return sdpa_gqa_packed_tail_grouped if wide and rows >= 7 else sdpa_gqa_packed_tail
+
+
+def threshold_from_env(default=TENSOR_UNIT_FLOOR):
+    raw = os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "")
+    try:
+        return max(16, int(raw)) if raw else default
+    except ValueError:
+        return default
+
+
+def proof_context_budget(path, config, geometry):
+    """Price only contexts the loaded model's RAM envelope and served dense layout admit."""
+    from mtplx.backends.signature import text_section
+    from mtplx.engine_session import model_weights_bytes
+    from mtplx.generation import _dense_decode_max_context, _memory_budget_env_bytes, _env_int
+    from mtplx.memory_plan import detect_total_ram_bytes, mtp_history_bytes_per_token_from_config, plan_memory
+    from mtplx.system_memory import read_system_memory, reading_floors
+
+    maximum = min(int(text_section(config).get("max_position_embeddings") or PROOF_CAPACITIES[-1]),
+                  _dense_decode_max_context())
+    requested = _env_int("MTPLX_CONTEXT_WINDOW_TOKENS", 0)
+    if requested > 0:
+        maximum = min(maximum, requested)
+    plan = plan_memory(total_ram_bytes=detect_total_ram_bytes(), model_weights_bytes=model_weights_bytes(path),
+                       kv_bytes_per_token=geometry.attention_state_bytes_per_token, model_max_context=maximum,
+                       mtp_history_bytes_per_token=mtp_history_bytes_per_token_from_config(config),
+                       memory_budget_bytes=_memory_budget_env_bytes(),
+                       usable_bytes_override=_env_int("MTPLX_MEMORY_LIMIT_BYTES", 0) or None)
+    if not plan.available or not plan.model_fits:
+        return 0
+    limit = min(maximum, plan.context_window_fit)
+    reading = read_system_memory()
+    if reading is not None:
+        shed, _ = reading_floors(reading)
+        # Two half KV buffers, the float32 reference for one KV head, and
+        # temporary operands: never spend the guard's shed reserve on a proof.
+        bytes_per_key = (8 * geometry.kv_heads + 16) * geometry.head_dim
+        limit = min(limit, max(0, reading.available_bytes - shed) // bytes_per_key)
+    return limit
+
+
+def model_thresholds(model, path, config, geometry, proofs):
+    """Return the per-width floors and admitted context budget. A missing budget disables this model's route."""
+    from . import launch_cuts
+    from .copy_round_warmup import served_shapes
+    from mtplx.attention_split import _env_enabled
+    from mtplx.nax_detect import nax_available
+
+    cut = "packed_verify_attention"
+    if not launch_cuts.requested(cut):
+        return {}, None
+    try:
+        tensor_units = nax_available()
+        if not _env_enabled("MTPLX_GQA_PACKED_SDPA", default=tensor_units):
+            return {}, None
+        budget = proof_context_budget(path, config, geometry)
+        shapes = served_shapes(getattr(model, "language_model", model))
+        if shapes is None or shapes.attention != (geometry.heads, geometry.kv_heads, geometry.head_dim):
+            reason = "loaded attention differs from config"
+        elif budget < PORTABLE_START:
+            reason = "context memory budget is below the packed verify range"
+        elif tensor_units:
+            return None, budget
+        else:
+            floors = portable_thresholds(geometry, proofs, threshold_from_env(PORTABLE_START), budget,
+                                         dtype=shapes.dtype, wide=_env_enabled("MTPLX_GQA_PACKED_WIDE"))
+            return floors, budget
+    except (MemoryError, OSError, RuntimeError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+        reason = f"could not qualify attention on this load: {type(exc).__name__}: {exc}"
+    launch_cuts.model_verdict(cut, reason)
+    return {}, None
+
+
+def check_attention(kernel, heads, dtype, rows, capacity):
+    """Compare with MLX's own rounding against float32 on the same dtype-rounded inputs."""
+    from .first_use import Mismatch
+
+    hq, hk, d = heads
+    scale = d**-0.5
+    offset = capacity - 19
+    seeds = mx.random.split(mx.random.key(51 + rows + capacity), 3)
+    q = mx.random.normal((1, hq, rows, d), dtype=dtype, key=seeds[0])
+    k = mx.random.normal((1, hk, capacity, d), dtype=dtype, key=seeds[1])
+    v = mx.random.normal((1, hk, capacity, d), dtype=dtype, key=seeds[2])
+    direction = q.reshape(hk, hq // hk, rows, d).astype(mx.float32).mean(axis=(1, 2))
+    # Late dominant keys on the same reduction lanes force a running-max rescale.
+    for pos, strength in ((3, 3), (3 + _blocks_for_capacity(capacity) * 5, 6),
+                          (offset - 4, 8), (offset + 2, 14)):
+        k[:, :, pos, :] = (direction * strength).astype(dtype)
+    mask = mx.arange(capacity) <= offset - rows + mx.arange(rows)[:, None]
+    got = kernel(queries=q, keys=k, values=v, offset=offset, scale=scale)
+    if got is None:
+        return None, "the packed kernel did not cover the probed layout"
+    stock = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+    if got.shape != stock.shape or got.dtype != stock.dtype:
+        return None, Mismatch("packed attention returned a different shape or dtype")
+    mx.eval(got, stock)
+    packed_error = stock_error = peak = 0.0
+    for head in range(hk):
+        group = slice(head * (hq // hk), (head + 1) * (hq // hk))
+        ref = mx.fast.scaled_dot_product_attention(q[:, group].astype(mx.float32),
+                                                   k[:, head:head+1].astype(mx.float32),
+                                                   v[:, head:head+1].astype(mx.float32), scale=scale, mask=mask)
+        errors = mx.stack((mx.max(mx.abs(got[:, group].astype(mx.float32) - ref)),
+                           mx.max(mx.abs(stock[:, group].astype(mx.float32) - ref)), mx.max(mx.abs(ref)))).tolist()
+        if not all(math.isfinite(x) for x in errors):
+            return None, Mismatch("nonfinite packed or reference attention")
+        packed_error, stock_error, peak = map(max, (packed_error, stock_error, peak), errors)
+    precision = 11 if dtype == mx.float16 else 8
+    ulp = math.ldexp(1.0, math.frexp(peak)[1] - precision) if peak else 0.0
+    limit = 2 * stock_error + ulp
+    if packed_error > limit:
+        return None, Mismatch(f"packed error {packed_error:g} exceeds MLX bound {limit:g} at {capacity}")
+    return {"capacity": capacity, "packed_max_abs": packed_error, "stock_max_abs": stock_error,
+            "ulp": ulp, "bound": limit}, None
+
+
+def prove_attention(proofs, lane, kernel, heads, dtype, rows, max_context):
+    """Check each reduction regime the model can reach; the selfcheck and portable race share these records."""
+    capacities = [c for c in PROOF_CAPACITIES if c <= max_context]
+    if not capacities:
+        if max_context < PORTABLE_START:
+            return None, "context memory budget is below the packed verify range"
+        capacities = [max_context]
+    results = []
+    for capacity in capacities:
+        key = [*heads, str(dtype), rows, capacity, _blocks_for_capacity(capacity)]
+        result, why = proofs.decide(lane, key, lambda: check_attention(kernel, heads, dtype, rows, capacity))
+        if why:
+            return None, why
+        results.append(result)
+    return results, None
+
+
+def _price_capacity(kernel, heads, dtype, rows, capacity):
+    from .first_use import gpu_minima
+
+    hq, hk, d = heads
+    q = mx.ones((1, hq, rows, d), dtype)
+    k = mx.zeros((1, hk, capacity, d), dtype)
+    v = mx.ones((1, hk, capacity, d), dtype)
+    offset = mx.array([capacity - rows], mx.int32)
+    mask = mx.arange(capacity) <= offset - rows + mx.arange(rows)[:, None]
+
+    def stock(q, k, v, off, mask):
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=d**-0.5, mask=mask)
+
+    def packed(q, k, v, off, mask):
+        return kernel(queries=q, keys=k, values=v, offset=off, scale=d**-0.5)
+
+    return gpu_minima(stock, packed, [q, k, v, offset, mask])
+
+
+def portable_thresholds(geometry, proofs, threshold, max_context, *, dtype, wide=False):
+    """Choose a proved crossover independently for every verify width; stop after worsening losses."""
+    from . import launch_cuts
+
+    heads = (geometry.heads, geometry.kv_heads, geometry.head_dim)
+    thresholds = {}
+    cut = "packed_verify_attention"
+    for rows in verify_widths(wide):
+        kernel = verify_kernel(rows, wide)
+        lane = "gqa_packed_sdpa_grouped" if wide and rows >= 7 else "gqa_packed_sdpa"
+        _, why = prove_attention(proofs, lane, kernel, heads, dtype, rows, max_context)
+        if not launch_cuts.model_verdict(cut, why):
+            continue
+        capacity = threshold
+        previous_loss = None
+        while capacity <= max_context:
+            shape = [*heads, rows, str(dtype), lane, capacity, _blocks_for_capacity(capacity)]
+            _, why = proofs.decide(cut, shape, lambda: (True, None),
+                                   race=lambda _: _price_capacity(kernel, heads, dtype, rows, capacity))
+            if launch_cuts.model_verdict(cut, f"{rows} rows at {capacity}: {why}" if why else None):
+                thresholds[rows] = capacity
+                break
+            receipt = proofs.timing_for(cut, shape)
+            if receipt is None:
+                break
+            ratio = receipt["candidate_gpu_ns"] / receipt["stock_gpu_ns"]
+            loss = ratio if receipt["decision"] == "loss" else None
+            if loss is not None and previous_loss is not None and loss >= previous_loss:
+                break
+            previous_loss = loss
+            capacity *= 2
+    return thresholds
 
 
 def sdpa_gqa_packed_tail(

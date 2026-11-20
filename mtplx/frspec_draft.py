@@ -62,12 +62,19 @@ def _full_vocab_head(head: Any, ids: Any, vocab_rows: int) -> Any:
 
     import mlx.core as mx
     import mlx.nn as nn
+    import numpy as np
+    from hashlib import sha256
 
     class _FullVocabDraftHead(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.head = head
             object.__setattr__(self, "_ids", ids)
+            host_ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+            host_ids.setflags(write=False)
+            object.__setattr__(self, "_host_ids", host_ids)
+            object.__setattr__(self, "_ranked_digest", sha256(memoryview(host_ids)).hexdigest())
+            object.__setattr__(self, "_ascending_ids", bool(np.all(host_ids[1:] > host_ids[:-1])))
             object.__setattr__(self, "_vocab_rows", int(vocab_rows))
             # MTPLX_QWEN4_DRAFT_K20_PRESCATTER (default off).  Disarmed, the
             # branch below is one attribute read per draft step and the call
@@ -76,7 +83,10 @@ def _full_vocab_head(head: Any, ids: Any, vocab_rows: int) -> Any:
             object.__setattr__(self, "_prescatter_last", None)
 
         def __call__(self, x: Any) -> Any:
-            subset = self.head(x)
+            return self.expand_logits(self.head(x), x)
+
+        def expand_logits(self, subset: Any, x: Any, *, remember: bool = True) -> Any:
+            """Publish a computed compact row using this head's normal dense domain and capture identity."""
             output = mx.full(
                 (*subset.shape[:-1], self._vocab_rows),
                 -1.0e30,
@@ -89,7 +99,7 @@ def _full_vocab_head(head: Any, ids: Any, vocab_rows: int) -> Any:
                 subset.shape,
             )
             dense = mx.put_along_axis(output, index, subset, axis=-1)
-            if self._prescatter_capture:
+            if remember and self._prescatter_capture:
                 # MLX is lazy: `dense` is a graph node, not a buffer.  Stashing
                 # the compact row lets the draft reader build its K20 support
                 # from `subset` and never evaluate `dense`, so the scatter is
@@ -190,7 +200,7 @@ def load_frspec_ids(default_vocab: str | None = None) -> list[int] | None:
 
 def install_frspec_draft_head(
     text: Any, *, default_vocab: str | None = None, source_head: Any = None,
-    packing: tuple[int, int, str] | None = None, indexed: bool = False,
+    packing: tuple[int, int, str] | None = None, indexed: bool = False, proofs=None,
 ) -> dict[str, Any]:
     """Install a row-pruned proposal head at the model construction boundary.
 
@@ -251,6 +261,10 @@ def install_frspec_draft_head(
 
     from .draft_lm_head import ZeroedDraftHeadError, _make_requantized_head, _quantized_linear_from_parts
 
+    def selected(name):
+        value = getattr(head, name, None)
+        return mx.take(value, ids_arr, axis=0) if value is not None else None
+
     pruned = None
     if indexed and packing is None:
         from .kernels.ranked_draft_read import bind
@@ -259,10 +273,10 @@ def install_frspec_draft_head(
     storage = "indexed_source" if pruned is not None else "packed_ranked_rows"
     if pruned is None:
         pruned = _quantized_linear_from_parts(
-            weight=mx.take(head.weight, ids_arr, axis=0),
-            scales=mx.take(head.scales, ids_arr, axis=0),
-            biases=mx.take(head.biases, ids_arr, axis=0) if head.get("biases") is not None else None,
-            bias=mx.take(head.bias, ids_arr, axis=0) if head.get("bias") is not None else None,
+            weight=selected("weight"),
+            scales=selected("scales"),
+            biases=selected("biases"),
+            bias=selected("bias"),
             input_dims=in_dims, output_dims=n, bits=bits, group_size=group_size, mode=mode,
         )
         mx.eval(pruned.parameters())
@@ -281,6 +295,23 @@ def install_frspec_draft_head(
 
     full_head = _full_vocab_head(pruned, ids_arr, vocab_rows)
     mx.eval(full_head.parameters())
+
+    if proofs is not None:
+        from .kernels import launch_cuts
+        from .kernels.first_use import Mismatch
+
+        def check_rows():
+            x = mx.random.normal((1, 1, in_dims), key=mx.random.key(41)).astype(head.scales.dtype)
+            selected = mx.take(head(x), ids_arr, axis=-1)
+            if not launch_cuts.bits_equal(selected, pruned(x)):
+                return None, Mismatch("ranked draft products differ from the same full-head rows")
+            return True, None
+
+        table_key = full_head._ranked_digest
+        shape = [vocab_rows, in_dims, bits, group_size, mode, str(head.scales.dtype), table_key]
+        _, why = proofs.decide("compact_draft_vocabulary", shape, check_rows)
+        if why:
+            return {"installed": False, "reason": why}
 
     # Keep the configured draft head unchanged for legacy consumers. Qwen4's
     # native MTP route binds the full-domain wrapper once below and calls it
@@ -305,6 +336,7 @@ def install_frspec_draft_head(
         "bits": bits,
         "group_size": group_size,
         "mode": mode,
+        "vocabulary": os.environ.get("MTPLX_FRSPEC_VOCAB", default_vocab),
         "bytes_ratio": round(n / vocab_rows, 4),
         "storage": storage,
         "source": source,

@@ -12,7 +12,7 @@ import subprocess
 import sys
 import weakref
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +36,7 @@ from .mtp_adapters import (
 )
 from .mtp_patch import MTPContract, inject_mtp_support, validate_mtp_support
 from .prefill_profile import forward_scope as _prefill_profile_scope
+from .kernels.launch_cuts import counted_forward
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +132,8 @@ class MTPLXRuntime:
     mtp_enabled: bool
     contract: MTPContract
     dense_verify_default: bool = field(default=False, kw_only=True)
+    kernel_proofs: Any = field(default=None, kw_only=True, repr=False)
+    routed_moe_lane: bool = field(default=False, kw_only=True)
     sampled_draft_chain_default: bool = field(default=False, kw_only=True)
     draft_vocabulary: str | None = field(default=None, kw_only=True)
     mtp_adapter_path: Path | None = None
@@ -198,6 +201,7 @@ class MTPLXRuntime:
         text_model = getattr(self.model, "language_model", self.model)
         return text_model.model.embed_tokens(input_ids)
 
+    @counted_forward
     def forward_ar(
         self,
         input_ids,
@@ -322,6 +326,7 @@ class MTPLXRuntime:
             self._compiled_ar_key = cache_key
         return self._compiled_ar
 
+    @counted_forward
     def forward_ar_capture(
         self,
         input_ids,
@@ -381,6 +386,7 @@ class MTPLXRuntime:
             postconv_implementations=postconv_implementations,
         )
 
+    @counted_forward
     def draft_mtp(
         self,
         hidden_states,
@@ -416,13 +422,20 @@ class MTPLXRuntime:
                 kwargs["mtp_depth"] = mtp_depth
             recording = draft_replay.recording()
             offset = draft_replay.cache_length(mtp_cache) if recording else 0
-            result = self.model.mtp_forward(hidden_states, next_token_ids, **kwargs)
+            exact = getattr(self, "_mtplx_exact_draft", None)
+            step = None if exact is None else exact.run(self, hidden_states, next_token_ids, mtp_cache,
+                                                         resolved_concat_order, resolved_hidden_variant, position_offset)
+            if step is None:
+                result = self.model.mtp_forward(hidden_states, next_token_ids, **kwargs)
+            else:
+                result = step if return_hidden else step[0]
         if recording:
             draft_replay.record(
                 hidden_states, next_token_ids, offset=offset, position=position_offset, depth=mtp_depth
             )
         return result
 
+    @counted_forward
     def update_mtp_cache(
         self,
         hidden_states,
@@ -672,6 +685,7 @@ def load(
     gemma4_target_distribution_mode: str | None = None,
     proj_quant: str | None = None,
     proj_requant: str | None = None,
+    defer_draft_lm_head: bool = False,
 ) -> MTPLXRuntime:
     """Load an MLX model and optionally inject native MTP support.
 
@@ -679,7 +693,9 @@ def load(
     ``MTPLX_PROJ_REQUANT`` environment variables) quantize the trunk
     ``*_proj`` Linears at load time — see :mod:`mtplx.proj_quant`. Applied
     to the trunk only, before MTP injection, so a draft head's precision is
-    never reduced.
+    never reduced. The loader also prepares a routed pack's recommended
+    compact output head. Launchers that install their own spec can defer
+    that step to their existing startup stage.
     """
     path = Path(model_path)
     # The native executor (mtplx/engine) learns each Metal kernel at the
@@ -824,11 +840,18 @@ def load(
                 deepseek_v4_attn_proj_wide_m3_report,
             )
     runtime_metadata = _load_runtime_metadata(path)
-    measured_35b_speed = _measured_35b_speed_lane(runtime_metadata)
-    dense_trunk = False
+    from .backends.fences import DRAFT_VOCABULARY
+    from .kernels import launch_cuts
+    from .kernels.first_use import ProofCache, moe_geometry
+
+    geometry = moe_geometry(config)
+    routed_moe_lane = geometry is not None and launch_cuts.on_gpu()
+    proofs = None
+    if routed_moe_lane:
+        # In-memory weight edits have no immutable pack identity.
+        proofs = ProofCache(None, None) if proj_quant or proj_requant or mtp_adapter else ProofCache.for_pack(path)
+    dense_trunk = compact_dense_draft = False
     dense_refusal = None
-    dense_proofs = None
-    compact_draft = measured_35b_speed
     contract = (
         (contract or MTPContract())
         .with_runtime_metadata(runtime_metadata, preserve_explicit=True)
@@ -911,7 +934,16 @@ def load(
         )
         from .native_mlp import configure_native_mlp
 
-        configure_split_full_attention(model)
+        thresholds = None
+        attention_budget = None
+        if routed_moe_lane:
+            from .kernels.sdpa_gqa_packed import model_thresholds
+
+            thresholds, attention_budget = model_thresholds(model, path, config, geometry, proofs)
+            configure_split_full_attention(model, portable_thresholds=thresholds, count_verify=True,
+                                           packed_verify=attention_budget is not None)
+        else:
+            configure_split_full_attention(model)
         configure_native_mlp(model)
         from .dense_mrope import configure_dense_mrope
 
@@ -938,10 +970,10 @@ def load(
         # packed matmul each. Must run after MTP injection so the draft block's
         # MoE layer is packed too, and after load-coverage validation so the
         # packed parameter tree is never compared against checkpoint keys.
-        if measured_35b_speed:
+        if mtp_enabled and routed_moe_lane and launch_cuts.requested("compact_draft_weights"):
             from .mtp_patch import compact_dense_draft_weights
 
-            compacted = compact_dense_draft_weights(model)
+            compacted = compact_dense_draft_weights(model, geometry, proofs)
             logger.info("[draft] compact dense products: %s", compacted)
         if moe_pack_gate_up_enabled():
             pack_report = configure_moe_packed_projections(model)
@@ -962,9 +994,7 @@ def load(
             logger.info("[nax-verify] %s", nax_report)
         from .kernels.gdn_recurrence_wide import serve_stock_hybrid_experts
 
-        # The 35B-A3B's prefill recurrence on the wide kernel (class C, checked
-        # against the stock kernel at first use; tensor-unit Macs, where it
-        # was timed). Other trunks keep their own routes.
+        # Class C retains its existing tensor-unit default and explicit operator override.
         wide_recurrence_report = serve_stock_hybrid_experts(model)
         if wide_recurrence_report.get("served"):
             logger.info("[gdn-wide-recurrence] %s", wide_recurrence_report)
@@ -993,7 +1023,11 @@ def load(
         postconv_factory = None
         from .kernel_selfcheck import maybe_run_model_selfcheck
 
-        selfcheck_report = maybe_run_model_selfcheck(model)
+        selfcheck_report = (maybe_run_model_selfcheck(model, geometry=geometry, proofs=proofs, attention_budget=attention_budget)
+                            if routed_moe_lane else maybe_run_model_selfcheck(model))
+        if attention_budget is not None and thresholds is None and selfcheck_report is None:
+            launch_cuts.model_verdict("packed_verify_attention", "tensor-unit attention selfcheck unavailable")
+            configure_split_full_attention(model, portable_thresholds={}, count_verify=True, packed_verify=False)
         # The sampler's top-k read by selection proves its kernels here, once
         # a process, so no request's first sampled read carries the probe.
         from .fast_sampling import prove_selected_read
@@ -1030,7 +1064,7 @@ def load(
         # MoE block left gets the one-kernel prefill tail (class A, from #558).
         from .moe_prefill_combine import install as _install_moe_prefill_combine
 
-        combine_report = _install_moe_prefill_combine(model)
+        combine_report = _install_moe_prefill_combine(model, proofs=proofs)
         if combine_report.get("installed"):
             logger.info("[moe-prefill-combine] %s", combine_report)
         # A trunk of routed expert blocks runs each block's decode rows in
@@ -1043,14 +1077,12 @@ def load(
         # would skip every block this lane had taken).
         from .kernels import expert_block
 
-        expert_block_report = expert_block.install(model, include_draft=measured_35b_speed)
+        expert_block_report = expert_block.install(
+            model, include_draft=bool(mtp_enabled and routed_moe_lane and launch_cuts.requested("draft_expert_block")),
+            proofs=proofs,
+        )
         if expert_block_report["layers"] or expert_block_report["declined"] or expert_block_report["fenced"]:
             logger.info("[expert-block] %s", expert_block_report)
-        # A trunk's recurrent layers run their verify rows between the
-        # projections in one or two launches where this GPU proves it bit for
-        # bit (launch cut recurrent_rows); every other model is left alone.
-        from .kernels import recurrent_projections, recurrent_rows
-
         from .backends import signature
         from .engine.sites_qwen35 import dense_pack_refusal, serves_dense
 
@@ -1068,29 +1100,13 @@ def load(
                 fences.count_decline(fences.DENSE_VERIFY.name, dense_refusal)
                 logger.info("[dense-verify] %s", dense_refusal)
         if dense_trunk:
-            from .kernels.first_use import ProofCache
-
-            dense_proofs = ProofCache.for_pack(path) if mtp_adapter is None else None
+            proofs = ProofCache(None, None) if proj_quant or proj_requant or mtp_adapter else ProofCache.for_pack(path)
             for index in geometry.recurrent_layers:
                 object.__setattr__(text.model.layers[index].linear_attn, "_mtplx_dense_commit", True)
-            compact_draft = (
+            compact_dense_draft = (
                 len(getattr(getattr(text, "mtp", None), "layers", ())) == 1
                 and fences.DRAFT_VOCABULARY.admits(vocab=geometry.vocab)
             )
-            projection_report = recurrent_projections.install(model, dense_geometry=geometry, proof_cache=dense_proofs)
-        else:
-            projection_report = recurrent_projections.install(model) if measured_35b_speed else {}
-        if projection_report:
-            logger.info("[recurrent-projections] %s", projection_report)
-
-        recurrent_rows_report = (
-            recurrent_rows.install(model, dense=True, proof_cache=dense_proofs)
-            if dense_trunk else recurrent_rows.install(model)
-        )
-        if recurrent_rows_report["declined"].get("all") != "switch off" and (
-            recurrent_rows_report["layers"] or recurrent_rows_report["declined"] or recurrent_rows_report["fenced"]
-        ):
-            logger.info("[recurrent-rows] %s", recurrent_rows_report)
     adapter_path = Path(mtp_adapter) if mtp_adapter is not None else None
     adapter_metadata = None
     adapter_merge_report = None
@@ -1107,7 +1123,7 @@ def load(
 
         # Prove the final matrices, including any attached or merged draft
         # adapter. A wrapped projection must execute its own forward.
-        logger.info("[dense-mlp] %d layers bound", dense_mlp.install(model, proof_cache=dense_proofs))
+        logger.info("[dense-mlp] %d layers bound", dense_mlp.install(model, proof_cache=proofs))
     deepseek_v4_o_lora_report = None
     deepseek_v4_attention_island_report = None
     if str(config.get("model_type") or "").lower() == "deepseek_v4":
@@ -1168,15 +1184,28 @@ def load(
         if _is_laguna_s_2_1_mlx_4bit_config(config)
         else MTPLXRuntime
     )
+    vocabulary = ("builtin:qwen38-code-64k" if mtp_enabled and compact_dense_draft
+                  and launch_cuts.requested("compact_draft_vocabulary", default=True) else None)
+    if mtp_enabled and routed_moe_lane and launch_cuts.requested("compact_draft_vocabulary"):
+        why = DRAFT_VOCABULARY.why_not(geometry)
+        if why:
+            launch_cuts.model_verdict("compact_draft_vocabulary", why)
+        else:
+            vocabulary = "builtin:qwen38-code-64k"
     runtime = runtime_class(
         model,
         tokenizer,
         path,
         mtp_enabled,
         contract,
-        sampled_draft_chain_default=compact_draft,
         dense_verify_default=dense_trunk,
-        draft_vocabulary="builtin:qwen38-code-64k" if compact_draft else None,
+        kernel_proofs=proofs,
+        routed_moe_lane=routed_moe_lane,
+        sampled_draft_chain_default=bool(
+            mtp_enabled and (routed_moe_lane or compact_dense_draft)
+            and launch_cuts.requested("sampled_draft_chain", default=compact_dense_draft or None)
+        ),
+        draft_vocabulary=vocabulary,
         mtp_adapter_path=adapter_path,
         mtp_adapter_metadata=adapter_metadata,
         mtp_adapter_merge_report=adapter_merge_report,
@@ -1188,10 +1217,34 @@ def load(
         qwen_row_owned_router_report=router_report,
     )
     runtime.dense_verify_refusal = dense_refusal
-    if dense_proofs is not None:
+    if routed_moe_lane and vocabulary and not defer_draft_lm_head:
+        from .draft_lm_head import _install_draft_lm_head, draft_lm_head_spec_from_runtime_contract
+        from .profiles import get_profile
+
+        spec = None
+        try:
+            spec = draft_lm_head_spec_from_runtime_contract(runtime_metadata)
+            if spec is None:
+                requirement = get_profile((runtime_metadata or {}).get("recommended_profile")).draft_lm_head
+                spec = asdict(requirement) if requirement is not None else None
+        except (AttributeError, TypeError, ValueError) as exc:
+            launch_cuts.model_verdict("compact_draft_vocabulary", f"unusable draft head recommendation: {exc}")
+        if spec is not None:
+            _install_draft_lm_head(runtime, **spec)
+    from .kernels import verify_cut
+    # Use the routed model's existing proof store. A modified dense trunk
+    # also needs live proofs for the weights its forward will actually read.
+    hybrid_proofs = proofs
+    if hybrid_proofs is None and (proj_quant or proj_requant or mtp_adapter):
+        hybrid_proofs = ProofCache(None, None)
+    installed = verify_cut.install_hybrid(runtime, config, path, proofs=hybrid_proofs)
+    if installed is not None:
+        runtime.kernel_proofs = installed
+    if dense_trunk and installed is not None:
         runtime.dense_proof_report = {
-            "checks": dense_proofs.checks, "cache_hits": dense_proofs.hits,
-            "recurrent_layout_gpu_ns": recurrent_rows_report.get("layout_gpu_ns", {}),
+            "checks": installed.checks, "cache_hits": installed.hits,
+            "recurrent_layout_gpu_ns": installed.race_report("dense_recurrent_rows"),
+            "dense_mlp_races": {cut: installed.race_report(cut) for cut in ("dense_gate_up", "dense_down_residual")},
         }
     if _signature.is_qwen4(config):
         from .backends import fences as _fences
@@ -1800,18 +1853,6 @@ def _mtp_alias_load_path(path: Path, config: dict[str, Any] | None) -> Path:
         # Wrapper construction is best-effort; the raw path preserves the
         # original (informative) mlx_lm error.
         return path
-
-
-def _measured_35b_speed_lane(metadata: dict[str, Any] | None) -> bool:
-    from .profiles import QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID
-
-    if (metadata or {}).get("public_model_id") != QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID:
-        return False
-    import mlx.core as mx
-    from .kernels.launch_cuts import on_gpu
-
-    device_info = getattr(mx, "device_info", None)
-    return bool(device_info and on_gpu() and device_info().get("device_name") == "Apple M5 Max")
 
 
 def _load_runtime_metadata(path: Path) -> dict[str, Any] | None:

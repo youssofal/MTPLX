@@ -15,7 +15,7 @@ import sys
 import time
 import weakref
 from dataclasses import asdict, dataclass, field
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, Callable
 
 import mlx.core as mx
@@ -617,6 +617,11 @@ class TensorOffsetKVCache(RotaryOrigin):
     ``rope_offset`` is where the attention routes rotate the next row. The
     delta shifts rotary positions only; ``offset`` keeps driving the mask,
     the rollback window and every slice write.
+
+    A verified vocabulary projection may produce the integer offset advance
+    alongside the logits. It uses the saved pre-write offset and the count
+    of rows written in this cache. The rollback snapshot and rotary delta
+    remain owned by the cache.
     """
 
     def __init__(
@@ -774,7 +779,7 @@ class TensorOffsetKVCache(RotaryOrigin):
             return self.keys, self.values
         return self.keys[:, :, :rows], self.values[:, :, :rows]
 
-    def update_and_fetch(self, keys, values):
+    def update_and_fetch(self, keys, values, *, write_rows=None):
         steps = int(keys.shape[2])
         off_i = self._concrete_offset()
         if off_i is not None:
@@ -827,18 +832,12 @@ class TensorOffsetKVCache(RotaryOrigin):
             axes=(2,),
             slice_size=values.shape,
         )
-        self.cache[0] = mx.slice_update(
-            self.cache[0],
-            keys,
-            self.cache[2],
-            axes=(2,),
-        )
-        self.cache[1] = mx.slice_update(
-            self.cache[1],
-            values,
-            self.cache[2],
-            axes=(2,),
-        )
+        if write_rows is None:
+            self.cache[0] = mx.slice_update(self.cache[0], keys, self.cache[2], axes=(2,))
+            self.cache[1] = mx.slice_update(self.cache[1], values, self.cache[2], axes=(2,))
+        else:
+            self.cache[0] = write_rows(self.cache[0], keys, self.cache[2])
+            self.cache[1] = write_rows(self.cache[1], values, self.cache[2])
         self.cache[2] = self.cache[2] + steps
         return self._attention_view(self._read_capacity(None))
 
@@ -2423,6 +2422,22 @@ _DENSE_CLASS_FROM = (1024, 4096, 16384, 65536)
 _DENSE_CLASS_UP_TO = (1024, 8192, 32768, 65536)
 
 
+@lru_cache(maxsize=16)
+def _dense_class_ends(quantum: int) -> tuple[int, ...]:
+    starts = (((start - 1) // quantum) * quantum for start in _DENSE_CLASS_FROM)
+    return tuple(sorted(set((*starts, *_DENSE_CLASS_UP_TO))))
+
+
+def dense_attention_class(rows: int, quantum: int = 1) -> tuple[int, int | None]:
+    """Inclusive range of key lengths with the same small-query reduction."""
+    lower = 1
+    for upper in _dense_class_ends(max(1, quantum)):
+        if rows <= upper:
+            return lower, upper
+        lower = upper + 1
+    return lower, None
+
+
 def _early_commit_enabled() -> bool:
     """On unless ``MTPLX_NATIVE_ENGINE_EARLY_COMMIT=0`` (see ``dispatch_committed_state``)."""
 
@@ -2497,12 +2512,9 @@ def _dense_lane_rows(rows: int, quantum: int, bucket: int) -> int:
         return rows
     bucket = quantum * ((bucket + quantum - 1) // quantum)
     top = ((rows + bucket - 1) // bucket) * bucket
-    last_rows = [((start - 1) // quantum) * quantum for start in _DENSE_CLASS_FROM]
-    last_rows += list(_DENSE_CLASS_UP_TO)
-    for last in sorted(last_rows):
-        if rows <= last < top:
-            top = last
-            break
+    _, last = dense_attention_class(rows, quantum)
+    if last is not None:
+        top = min(top, last)
     return max(rows, top)
 
 
@@ -2771,7 +2783,7 @@ def _compiled_verify_pack_refusal(runtime: Any) -> str | None:
     widths = bits if isinstance(bits, tuple) else (() if bits is None else (bits,))
     if all(b in (4, 8) for b in widths):
         return None
-    if all(b in (4, 6, 8) for b in widths) and sites_qwen35.serves(runtime):
+    if sites_qwen35.serves(runtime):
         return None
     if bits == 2 and _prism_ternary_fp16_loaded(runtime):
         return None
@@ -3192,6 +3204,7 @@ class CompiledVerifyBank:
             "calls": 0,
             "compiled_calls": 0,
             "extended_calls": 0,
+            "compiled_copy_calls": 0,
             "fallback_calls": 0,
             "fallback_reasons": {},
             # Calls on an installed fixed-M4 bank that ran the eager forward,
@@ -5558,6 +5571,10 @@ class CompiledVerifyBank:
             read_plan = self._generic_read_plan
             t_shadow = time.perf_counter()
             key = self._verify_key(length, hidden_variant, bucket, read_plan)
+            if length > 4 and key not in self._compiled:
+                from .kernels import wide_attention
+
+                wide_attention.prepare(self.runtime, cache, length)
             fn = self._verify_program(key, length, hidden_variant)
             state_in = self._read_state_leaves(cache)
             if state_in is None:
@@ -5653,6 +5670,14 @@ class CompiledVerifyBank:
         self._exception_failures = 0
         t_unpack = time.perf_counter()
         self.stats["compiled_calls"] += 1
+        from .kernels import launch_cuts
+        if launch_cuts.counts_hybrid(self.runtime):
+            layouts = (self._program_hosts.get(key) or {}).get("cut_routes", {})
+            routes = layouts.get(self._cut_layout(cache))
+            if routes is not None:
+                routes.publish()
+        if extended_window:
+            self.stats["compiled_copy_calls"] = self.stats.get("compiled_copy_calls", 0) + 1
         if extended_window and length > self.max_verify_len:
             self.stats["extended_calls"] += 1
         bucket_key = str(int(bucket))
@@ -6521,6 +6546,12 @@ class CompiledVerifyBank:
 
     # -- compiled function ------------------------------------------------------
 
+    def _cut_layout(self, cache):
+        # Width, masks, exactness and read plan are in the program key. Dense
+        # KV capacities can change beneath the same shared MLX callable.
+        return tuple(getattr(getattr(cache[i], "keys", None), "shape", ())[2:3]
+                     for i, kind, _ in self._spec or () if kind == VERIFY_SPEC_KIND_FULL_ATTN)
+
     def _verify_program(self, key, length: int, hidden_variant: str | None):
         """This bank's compiled verify step for ``key``, bound to this bank.
 
@@ -6581,16 +6612,12 @@ class CompiledVerifyBank:
         view_rows = key[5] if len(key) > 5 else ()
         causal_plan = key[6] if len(key) > 6 else None
         if not _env_enabled("MTPLX_COMPILED_VERIFY_SHARED_TRACES", default=True):
-            return mx.compile(
-                self._make_verify_step(
-                    length,
-                    hidden_variant,
-                    rope_delta_input=rope_delta_input,
-                    read_plan=read_plan,
-                    view_rows=view_rows,
-                    causal_plan=causal_plan,
-                )
-            )
+            host = {"bank_ref": weakref.ref(self), "traces": 0}
+            self._program_hosts[key] = host
+            return mx.compile(self._make_verify_step(
+                length, hidden_variant, trace_host=host, rope_delta_input=rope_delta_input, read_plan=read_plan,
+                view_rows=view_rows, causal_plan=causal_plan,
+            ))
         global_key = (id(self.runtime), *self._traced_graph_identity(key))
         entry = _SHARED_VERIFY_STEPS.get(global_key)
         if entry is not None:
@@ -6728,7 +6755,10 @@ class CompiledVerifyBank:
                 from .kernels import dense_causal_attention
 
                 causal = dense_causal_attention.trace(causal_plan)
-            with attention_phase("decode_verify"), compiled_step_body(), causal:
+            from mtplx.kernels import launch_cuts
+            capture_routes = (launch_cuts.capture_forward() if launch_cuts.counts_hybrid(live.runtime)
+                              else contextlib.nullcontext())
+            with attention_phase("decode_verify"), compiled_step_body(), causal, capture_routes as routes:
                 result = live._runtime_forward(
                     input_ids,
                     cache=shadow,
@@ -6736,6 +6766,8 @@ class CompiledVerifyBank:
                     hidden_variant=hidden_variant,
                     compiled_aux=compiled_aux,
                 )
+            if routes is not None:
+                host.setdefault("cut_routes", {})[live._cut_layout(shadow)] = routes
             logits, hidden, captures = result
             # (3) Read every leaf back out and return it explicitly.
             captures_flat: list[Any] = []

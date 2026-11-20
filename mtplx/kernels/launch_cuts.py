@@ -1,4 +1,4 @@
-"""Launch cuts: fewer GPU launches for the same arithmetic, one switch each.
+"""Per-cut admission for model graphs, proposal reads and attention.
 
 A decode round of Flash-Next is a few thousand Metal launches, and more than
 half of them are glue between kernels: copies of a slice so the next kernel can
@@ -14,8 +14,10 @@ Each cut has a name, an exactness class and a probe:
   runs once on this GPU, on first use, and compares bits against the stock
   path; a difference or a build failure turns the cut off for the process with
   one printed line, and the stock path serves.
-* class ``C``: float32 summation order or contraction may differ.  Off unless
-  named in the switch.
+* class ``B``: a different proposal with the same target distribution. The
+  model-bound checks run on the draft products and the sampled reader.
+* class ``C``: float32 summation order or contraction may differ. The
+  serving route requires a measured rounding bound and explicit admission.
 
 A new cut is off until it is named.  Registering a class A cut does not turn
 it on: only the names in ``DEFAULT_ON`` are on with the switch unset, and a
@@ -26,14 +28,14 @@ output as the tree without it on a real pack at a fixed seed.
 The switch is ``MTPLX_QWEN4_LAUNCH_CUTS``, a comma list:
 
     unset or ``a``       the default set (``DEFAULT_ON``)
-    ``0``                none: the graph is the shipped one
+    ``0``                turn all registered cuts off, including the routed draft
+                         pieces and long-context verify attention on every GPU
     ``name``, ``+name``  that cut too (a new class A cut, or a class C cut);
                          write ``a,+name`` to keep the default set beside it
     ``-name``            without that cut
 
-``report()`` is the receipt: per cut its class, whether it was asked for, the
-probe's verdict, how many times it was built into a graph and how many times
-it declined, by reason.
+``report()`` returns each cut's class, admission, completed forwards and
+declines by reason. A routed request receives its own forward counts.
 """
 
 from __future__ import annotations
@@ -41,6 +43,8 @@ from __future__ import annotations
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
+from functools import wraps
 from typing import Callable
 
 ENV = "MTPLX_QWEN4_LAUNCH_CUTS"
@@ -49,12 +53,14 @@ _OFF = {"0", "off", "none", "false", "no"}
 
 # name -> (class, what it removes)
 CUTS: dict[str, tuple[str, str]] = {}
-_PROBES: dict[str, Callable[[], str | None]] = {}
+_PROBES: dict[str, Callable[[], str | None] | None] = {}
+_REPLAY_MARKERS: dict[str, tuple[str, ...]] = {}
+_HYBRID_INSTALLERS: dict[str, Callable] = {}
 _VERDICT: dict[str, str | None] = {}  # name -> "" (passed) or the reason it is off
 _ENGAGED: dict[str, int] = {}
 _DECLINED: dict[str, dict[str, int]] = {}
-_ANNOUNCED: set[str] = set()
-#: The class A cuts that are on with the switch unset.  Every other cut is
+_ANNOUNCED: set[tuple[str, bool]] = set()
+#: The admitted cuts that are on with the switch unset.  Every other cut is
 #: served only when the switch names it.
 #: ``hc_down_split``, ``hc_read_widths``, ``qsa_block_topk``,
 #: ``qsa_rows_attend`` and ``qsa_select_widths`` joined on 12 Nov 2026: the
@@ -68,8 +74,14 @@ _ANNOUNCED: set[str] = set()
 #: programs of both packs.  It binds blocks of the model library's own class
 #: only, so Flash-Next and the other families with a block class of ours load
 #: as before.
+#: The 20 November hybrid candidates are qualified with their named switches.
+#: A 512-token Speed census matched all token IDs but its timing and image turns
+#: lost native verify coverage. Restore the defaults only with matching product
+#: tokens and stable native programs on Speed, Balance and FP16.
 DEFAULT_ON = frozenset(
     {
+        "packed_verify_attention",
+        "draft_expert_block",
         "decode_widths",
         "dense_causal_attention",
         "dense_down_residual",
@@ -88,6 +100,7 @@ DEFAULT_ON = frozenset(
         "hc_read_widths",
         "hc_v3_pending",
         "moe_draft_row",
+        "moe_prefill_combine",
         "moe_one_row",
         "moe_shared",
         "recurrent_projections",
@@ -103,27 +116,73 @@ DEFAULT_ON = frozenset(
 )
 
 
-def register(name: str, klass: str, what: str, probe: Callable[[], str | None]) -> None:
+# A non-bit-identical cut also needs its class-specific go. The 20 Nov go for
+# "the long context attention" retains the established tensor-unit route.
+# Default portable admission requires real 8K, 16K and 64K teacher-forced rows.
+# The 20 Nov go for "the compact vocabulary, compact draft weights ... all that"
+# includes the sampled reader. They enter DEFAULT_ON after the empirical law passes.
+ADMITTED_BEYOND_A = {
+    "packed_verify_attention": "C",
+    "compact_draft_vocabulary": "B",
+    "compact_draft_weights": "B",
+    "sampled_draft_chain": "B",
+}
+
+
+def _default(name):
+    klass = CUTS.get(name, (None,))[0]
+    return name in DEFAULT_ON and klass is not None and (klass == "A" or ADMITTED_BEYOND_A.get(name) == klass)
+
+
+def register(
+    name: str, klass: str, what: str, probe: Callable[[], str | None] | None, *,
+    replay_markers: tuple[str, ...] = (), bind_hybrid: Callable | None = None,
+) -> None:
     """Declare a cut.  ``probe`` returns None when the cut is proven here, or why not.
 
+    A missing probe means the proof needs model or request operands.
     Declaring a cut does not turn it on: see ``DEFAULT_ON``.
     """
 
-    if klass not in ("A", "C"):
-        raise ValueError(f"launch cut {name}: class must be A or C, got {klass!r}")
+    if klass not in ("A", "B", "C"):
+        raise ValueError(f"launch cut {name}: class must be A, B or C, got {klass!r}")
     CUTS[name] = (klass, what)
     _PROBES[name] = probe
+    if replay_markers:
+        _REPLAY_MARKERS[name] = tuple("custom_kernel_" + marker for marker in replay_markers)
+    else:
+        _REPLAY_MARKERS.pop(name, None)
+    if bind_hybrid is not None:
+        _HYBRID_INSTALLERS[name] = bind_hybrid
+    else:
+        _HYBRID_INSTALLERS.pop(name, None)
 
 
-def requested(name: str) -> bool:
+def hybrid_installers() -> dict[str, Callable]:
+    """Model-bound first-use checks requested in this process."""
+    load_all()
+    return {name: install for name, install in _HYBRID_INSTALLERS.items() if requested(name)}
+
+
+def replay_counts(steps) -> dict[str, int]:
+    """Count each cut's identifying dispatches once when sealing a native program."""
+    names = tuple(step.kernel_name for step in steps)
+    counts = {}
+    for cut, prefixes in _REPLAY_MARKERS.items():
+        count = sum(name.startswith(prefixes) for name in names)
+        if count:
+            counts[cut] = count
+    return counts
+
+
+def requested(name: str, *, default: bool | None = None) -> bool:
     """What the switch says about ``name`` (read per call: tests flip it)."""
 
-    klass = CUTS.get(name, ("C", ""))[0]
     raw = (os.environ.get(ENV) or "a").strip().lower()
     tokens = [token.strip() for token in raw.split(",") if token.strip()]
     if any(token in _OFF for token in tokens):
         return False
-    on = klass == "A" and name in DEFAULT_ON and ("a" in tokens or not tokens)
+    on = (_default(name) if default is None else default) and ("a" in tokens or not tokens)
     for token in tokens:
         if token in (name, "+" + name):
             on = True
@@ -158,6 +217,8 @@ def serves(name: str) -> bool:
         return False
     if not on_gpu():
         return False
+    if _PROBES[name] is None:  # A proof on a bound model or request supplies the verdict.
+        return _VERDICT.get(name) == ""
     if name not in _VERDICT:
         try:
             why = _PROBES[name]()
@@ -168,10 +229,36 @@ def serves(name: str) -> bool:
     return _VERDICT[name] == ""
 
 
+def model_verdict(name: str, reason: str | None) -> bool:
+    """Publish a model-bound proof. A partially served cut keeps each rejected shape's reason."""
+    if reason:
+        declined(name, reason, at_install=True)
+        if _VERDICT.get(name) != "":
+            _VERDICT[name] = reason
+            _announce(name)
+        return False
+    _VERDICT[name] = ""
+    _announce(name)
+    return True
+
+
+for _name, _klass, _what in (
+    ("moe_prefill_combine", "A", "unsort and combine the expert prefill rows in one launch"),
+    ("gdn_prefill_recurrence", "C", "process several recurrent state rows in one SIMD group at prefill"),
+    ("packed_verify_attention", "C", "use the portable packed verify kernel above its measured threshold"),
+    ("draft_expert_block", "A", "run a proven expert block in the draft layer"),
+    ("compact_draft_weights", "B", "pack only the proposal's floating-point products"),
+    ("compact_draft_vocabulary", "B", "read only the ranked proposal rows"),
+    ("sampled_draft_chain", "B", "queue sampled proposals and confirm them against the host distribution"),
+):
+    register(_name, _klass, _what, None)
+
+
 def _announce(name: str) -> None:
-    if name in _ANNOUNCED:
+    decision = (name, _VERDICT.get(name) == "")
+    if decision in _ANNOUNCED or name not in CUTS:
         return
-    _ANNOUNCED.add(name)
+    _ANNOUNCED.add(decision)
     klass, what = CUTS[name]
     why = _VERDICT.get(name)
     if why == "":
@@ -180,17 +267,113 @@ def _announce(name: str) -> None:
         print(f"[mtplx] launch cut {name} off, stock path serves: {why}", flush=True)
 
 
+_FORWARD_CUTS = ContextVar("mtplx_forward_cuts", default=None)
+_REQUEST_CUTS = ContextVar("mtplx_request_cuts", default=None)
+_TRACED_FORWARDS = ContextVar("mtplx_traced_forwards", default=None)
+
+
+def counts_hybrid(runtime) -> bool:
+    return bool(getattr(runtime, "routed_moe_lane", False) or getattr(runtime, "dense_verify_default", False))
+
+
+def counted_request(fn):
+    """Carry just this generation's serving counters through its stats, including overlapping requests."""
+    @wraps(fn)
+    def run(rt, *args, **kwargs):
+        if not counts_hybrid(rt) or _REQUEST_CUTS.get() is not None:
+            return fn(rt, *args, **kwargs)
+        counts = {}
+        token = _REQUEST_CUTS.set(counts)
+        try:
+            result = fn(rt, *args, **kwargs)
+            result.stats.launch_cuts = counts
+            return result
+        finally:
+            _REQUEST_CUTS.reset(token)
+    return run
+
+
+def _request_entry(name):
+    counts = _REQUEST_CUTS.get()
+    return counts.setdefault(name, {"engaged": 0, "declined": {}}) if counts is not None else None
+
+
+@dataclass
+class ForwardRoutes:
+    used: set[str] = field(default_factory=set)
+    refused: set[tuple[str, str]] = field(default_factory=set)
+
+    def publish(self):
+        for name in self.used:
+            engaged(name)
+        for name, reason in self.refused:
+            declined(name, reason)
+
+
+@contextmanager
+def capture_forward():
+    """Collect the cuts and refusals of one graph, to count when it actually serves."""
+    routes = ForwardRoutes()
+    token = _FORWARD_CUTS.set(routes)
+    try:
+        yield routes
+    finally:
+        _FORWARD_CUTS.reset(token)
+
+
 def engaged(name: str, count: int = 1) -> None:
-    """Count a graph that was built with the cut (trace time or eager call)."""
+    """Count completed forwards served, once per cut even if many layers use it."""
+    pending = _FORWARD_CUTS.get()
+    if pending is not None:
+        pending.used.add(name)
+    else:
+        _ENGAGED[name] = _ENGAGED.get(name, 0) + int(count)
+        entry = _request_entry(name)
+        if entry is not None:
+            entry["engaged"] += int(count)
 
-    _ENGAGED[name] = _ENGAGED.get(name, 0) + int(count)
+
+@contextmanager
+def trace_forwards(sequence):
+    """Remember each dependent draft forward in a fixed-shape compiled chain."""
+    sequence.clear()
+    token = _TRACED_FORWARDS.set(sequence)
+    try:
+        yield
+    finally:
+        _TRACED_FORWARDS.reset(token)
 
 
-def declined(name: str, reason: str) -> None:
+def counted_forward(fn):
+    """Account for an ordinary routed-trunk forward. An enclosing trace owns its receipt."""
+    @wraps(fn)
+    def run(rt, *args, **kwargs):
+        trace = _TRACED_FORWARDS.get()
+        if not counts_hybrid(rt) or (trace is None and _FORWARD_CUTS.get() is not None):
+            return fn(rt, *args, **kwargs)
+        with capture_forward() as routes:
+            result = fn(rt, *args, **kwargs)
+        if trace is None:
+            routes.publish()
+        else:
+            trace.append(routes)
+        return result
+    return run
+
+
+def declined(name: str, reason: str, *, at_install=False) -> None:
     """Count a call the cut could have served and did not, with the reason."""
 
+    pending = _FORWARD_CUTS.get()
+    if pending is not None and not at_install:
+        pending.refused.add((name, reason))
+        return
     bucket = _DECLINED.setdefault(name, {})
     bucket[reason] = bucket.get(reason, 0) + 1
+    entry = None if at_install else _request_entry(name)
+    if entry is not None:
+        reasons = entry["declined"]
+        reasons[reason] = reasons.get(reason, 0) + 1
 
 
 def report() -> dict[str, dict]:
@@ -199,7 +382,7 @@ def report() -> dict[str, dict]:
         verdict = _VERDICT.get(name)
         out[name] = {
             "class": klass,
-            "default": klass == "A" and name in DEFAULT_ON,
+            "default": _default(name),
             "what": what,
             "requested": requested(name),
             "proven": None if verdict is None else verdict == "",
@@ -229,6 +412,7 @@ HOMES = (
     "mtplx.kernels.topk_select",
     "mtplx.kernels.qsa_draft_rows",
     "mtplx.kernels.expert_block",
+    "mtplx.kernels.expert_block.live_tiles",
     "mtplx.kernels.recurrent_projections",
     "mtplx.kernels.recurrent_rows",
     "mtplx.kernels.dense_causal_attention",
@@ -236,6 +420,15 @@ HOMES = (
     "mtplx.kernels.ranked_draft_read",
     "mtplx.kernels.dense_kv_trim",
     "mtplx.kernels.dense_tape_commit",
+    "mtplx.kernels.residual_norm",
+    "mtplx.kernels.attention_verify",
+    "mtplx.kernels.draft_input_norms",
+    "mtplx.kernels.draft_step",
+    "mtplx.kernels.proposal_chain",
+    "mtplx.kernels.wide_attention",
+    "mtplx.kernels.verify_head",
+    "mtplx.kernels.history_rows",
+    "mtplx.kernels.token_embedding",
 )
 
 

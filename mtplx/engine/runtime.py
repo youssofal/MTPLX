@@ -297,7 +297,10 @@ class Trace:
 
     def exported(self) -> dict:
         if self._exported is None:
-            self._exported = self.native.export()
+            if getattr(_NATIVE, "SUPPORTS_INDIRECT_DISPATCH", False):
+                self._exported = self.native.export(include_indirect=True)
+            else:
+                self._exported = self.native.export()
         return self._exported
 
     @property
@@ -576,6 +579,10 @@ class Engine:
         if problems:
             raise BuildRefused("malformed_program", "; ".join(problems[:4]))
         try:
+            if not getattr(_NATIVE, "SUPPORTS_INDIRECT_DISPATCH", False) and any(
+                step.indirect_grid is not None for step in ir.steps
+            ):
+                raise RuntimeError("seal: indirect_dispatch_unsupported")
             native = self._native.seal(builder.to_spec(ir))
         except RuntimeError as exc:
             code = str(exc).removeprefix("seal: ").split(":")[0].strip() or "seal_failed"

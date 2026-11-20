@@ -11,7 +11,7 @@ lane's, or a dense MLP).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import Any
 
 import mlx.core as mx
@@ -91,6 +91,15 @@ class Geometry:
     @property
     def shared_inter(self) -> int:
         return self.shared_in.outputs
+
+    def proof_shape(self) -> dict:
+        """Identify every independently packed projection in a reusable first-use proof."""
+        shape = {}
+        for field in fields(self):
+            value = getattr(self, field.name)
+            shape[field.name] = asdict(value) if isinstance(value, Product) else value
+        shape["dtype"] = str(self.dtype)
+        return shape
 
     def describe(self) -> str:
         packs = {

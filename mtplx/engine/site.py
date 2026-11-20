@@ -618,7 +618,7 @@ class _Entry:
     __slots__ = (
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
-        "owned_bytes", "rests", "rest_until", "kin",
+        "owned_bytes", "rests", "rest_until", "kin", "cut_dispatches",
     )
 
     def __init__(self, digest: str) -> None:
@@ -632,6 +632,7 @@ class _Entry:
         self.refused = ""
         self.detail = ""
         self.native_runs = 0
+        self.cut_dispatches: dict[str, int] = {}
         self.clobbered: tuple[int, ...] = ()
         self.profiled = False
         self.digest = digest
@@ -821,6 +822,7 @@ class ReplaySite:
             "verify_s": 0.0,
             "native_wall_s": 0.0,
             "launches": 0,
+            "cut_dispatches": {},
             "command_buffers": 0,
             "encode_ns": 0,
             "gpu_ns": 0,
@@ -967,6 +969,8 @@ class ReplaySite:
             if value:
                 report[name] = value
         if native:
+            if cut_dispatches := delta("cut_dispatches"):
+                report["cut_dispatches"] = cut_dispatches
             for name in ("launches", "command_buffers"):
                 report[f"{name}_per_run"] = round(delta(name) / native, 2)
             for name in ("encode_ns", "gpu_ns", "cpu_ns"):
@@ -1828,6 +1832,9 @@ class ReplaySite:
         counters = self.counters
         counters["native"] += 1
         entry.native_runs += 1
+        dispatched = counters["cut_dispatches"]
+        for cut, count in entry.cut_dispatches.items():
+            dispatched[cut] = dispatched.get(cut, 0) + count
         try:
             last = engine.last_run()
         except Exception:  # noqa: BLE001 - times are a report, never a reason to fail a call
@@ -2263,6 +2270,9 @@ class ReplaySite:
             self._refuse(entry, "seal_error", repr(exc))
         else:
             entry.state = "recorded"
+            from mtplx.kernels.launch_cuts import replay_counts
+
+            entry.cut_dispatches = replay_counts(entry.ir.steps)
             entry.owned_bytes = self._owned_bytes(entry.ir, entry.program)
             self.counters["programs_built"] += 1
             self._evict_programs()

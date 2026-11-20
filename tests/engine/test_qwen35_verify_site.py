@@ -120,7 +120,6 @@ def _lane(monkeypatch):
     # Prompt-lookup drafting adds windows of other widths; the case that keeps
     # it on says so.
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
     demotions.reset()
     yield
     demotions.reset()
@@ -286,12 +285,16 @@ def test_dense_verify_replays_the_entire_step(tmp_path, monkeypatch, image, samp
 
 @gpu
 @pytest.mark.skipif(not real_engine_available(), reason="the compiled executor is not built")
-def test_a_failed_dense_recording_closes_before_eager_retry_and_counts_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dense", [False, True], ids=["routed", "dense"])
+def test_a_failed_recording_closes_before_retry_and_counts_once(runtime, tmp_path, monkeypatch, dense):
     from mtplx.server.openai import _native_rounds
 
-    model = tiny_model_with_draft_head(tmp_path, dense=True)
-    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
-    site = sites_qwen35.verify_site(rt, dense=True)
+    if dense:
+        model = tiny_model_with_draft_head(tmp_path, dense=True)
+        runtime = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
+        site = sites_qwen35.verify_site(runtime, dense=True)
+    else:
+        site = _fresh_site(runtime, monkeypatch, "native")
     original = graphbank.CompiledVerifyBank._verify_program
     fallback = graphbank.CompiledVerifyBank._fallback
     failed = False
@@ -315,7 +318,7 @@ def test_a_failed_dense_recording_closes_before_eager_retry_and_counts_once(tmp_
 
     monkeypatch.setattr(graphbank.CompiledVerifyBank, "_verify_program", verify)
     monkeypatch.setattr(graphbank.CompiledVerifyBank, "_fallback", retry)
-    result = _answer(rt, sampler=GREEDY)
+    result = _answer(runtime, sampler=GREEDY)
     rounds = _native_rounds(result.stats.to_dict())
     assert failed and rounds["native"] > 0
     assert rounds["mlx_reasons"]["exception:KeyError"] == 1
@@ -367,6 +370,42 @@ def test_a_second_request_replays_the_first_ones_program(runtime, monkeypatch, e
     # narrower geometries are still on their way to a program).
     assert set(report["fallback"]) <= LIFECYCLE | {"strided_inputs"}
     assert report["native"] >= report["calls"] - 4
+
+
+@gpu
+@pytest.mark.skipif(not real_engine_available(), reason="this proof needs the native executor")
+@pytest.mark.parametrize("packings", [(5,), (6,), (8,), (4, 5, 6, 8)])
+@pytest.mark.parametrize("sampler", [GREEDY, FAMILY], ids=["greedy", "native-temperature"])
+def test_the_routed_bank_replays_each_actual_projection_packing(tmp_path, monkeypatch, packings, sampler):
+    model = tiny_model_with_draft_head(tmp_path)
+    used = []
+    for _, module in model.named_modules():
+        if getattr(module, "mode", None) != "affine" or not hasattr(module, "scales"):
+            continue
+        bits = packings[len(used) % len(packings)]
+        weight = mx.dequantize(module.weight, module.scales, module.biases,
+                               group_size=module.group_size, bits=module.bits)
+        group = 32 if len(packings) > 1 and len(used) % 2 else 64
+        module.weight, module.scales, module.biases = mx.quantize(weight, group_size=group, bits=bits)
+        module.bits, module.group_size = bits, group
+        used.append(bits)
+    assert set(used) == set(packings)
+    mx.eval(model.parameters())
+    rt = MTPLXRuntime(model=model, tokenizer=_Tokenizer(), model_path=tmp_path,
+                      mtp_enabled=True, contract=MTPContract())
+    assert graphbank._compiled_verify_bits_gate_ok(rt)
+    tap = _RoundTap(monkeypatch)
+    off, hashes = _reference(rt, monkeypatch, tap, sampler=sampler)
+    _batched_read(monkeypatch)
+    _fresh_site(rt, monkeypatch, "native")
+    on = _answer(rt, sampler=sampler)
+    assert on.tokens == off.tokens and tap.take() == hashes
+    report = native_report(on)
+    assert report["native"] > 0 and not report["programs_refused"] and _bank(on)["fallback_calls"] == 0
+    if sampler.temperature > 0:
+        assert _bank(on)["round_reads"]["target_reads_in_verify_step"] == _bank(on)["compiled_calls"]
+    print(f"[qwen35-site] packing {packings}: {report['native']} native, "
+          f"{_bank(on)['compiled_calls']} compiled, {_bank(on)['fallback_calls']} eager")
 
 
 @gpu
@@ -487,6 +526,35 @@ def test_prompt_lookup_windows_keep_the_tokens(runtime, monkeypatch, executor):
     on = _answer(runtime, seed=SEED + 1)
     assert on.tokens == off.tokens and tap.take() == off_rounds
     assert native_report(on)["programs_refused"] == {}
+
+
+@gpu
+def test_routed_copy_windows_take_the_compiled_bank_by_default(runtime, monkeypatch):
+    from mtplx.context_copy import NgramIndex
+
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
+    monkeypatch.delenv("MTPLX_CONTEXT_COPY_GATE", raising=False)
+    monkeypatch.setattr(NgramIndex, "find", lambda self, history, **kw: (3, 16))
+    monkeypatch.setenv("MTPLX_CCOPY_BANK_ROUTE", "0")
+    reference = _answer(runtime, sampler=GREEDY)
+    monkeypatch.delenv("MTPLX_CCOPY_BANK_ROUTE")
+    result = _answer(runtime, sampler=GREEDY)
+    assert result.tokens == reference.tokens
+    assert result.stats.context_copy_rounds > 0
+    assert _bank(result)["compiled_copy_calls"] == result.stats.context_copy_rounds
+    assert _bank(result)["fallback_calls"] == 0
+    print(f"[qwen35-site] copy windows: {result.stats.context_copy_rounds} compiled, 0 eager")
+
+
+@gpu
+@pytest.mark.skipif(not real_engine_available(), reason="this proof needs the native executor")
+def test_direct_routed_generation_uses_the_native_bank_without_server_flags(runtime, monkeypatch):
+    monkeypatch.delenv("MTPLX_COMPILED_VERIFY", raising=False)
+    result = generation.generate_mtpk(runtime, prompt(48), max_tokens=48, sampler=GREEDY,
+                                      speculative_depth=3, seed=SEED, stop_token_ids=set())
+    assert native_report(result)["native"] > 0
+    assert _bank(result)["compiled_calls"] == result.stats.verify_calls
+    assert not _bank(result)["fallback_reasons"]
 
 
 def _batched_read(monkeypatch) -> None:
@@ -643,4 +711,34 @@ def test_the_draft_program_gives_the_eager_draft_steps(runtime, monkeypatch):
     assert len(answer.tokens) == len(eager.tokens)
     assert len(policy.seen) > 0  # the depth choice read the program's metrics
 
+@gpu
+@pytest.mark.skipif(not real_engine_available(), reason="this check observes native command buffer replays")
+def test_route_counts_one_forward_per_compiled_or_native_replay(runtime, monkeypatch):
+    from mtplx.compile_state import in_compiled_step_body
+    from mtplx.kernels import launch_cuts
 
+    monkeypatch.setattr(runtime, "routed_moe_lane", True)
+    # Earlier cases used this module-scoped runtime without the instrumented layer.
+    monkeypatch.setattr(graphbank, "_SHARED_VERIFY_STEPS", {})
+    monkeypatch.setitem(launch_cuts.CUTS, "test_verify_rows", ("A", "two layers on this compiled path"))
+    monkeypatch.setattr(launch_cuts, "_ENGAGED", {})
+    original = graphbank.CompiledVerifyBank._runtime_forward
+
+    def layers(bank, *args, **kwargs):
+        if in_compiled_step_body():
+            launch_cuts.engaged("test_verify_rows")
+            launch_cuts.engaged("test_verify_rows")
+            launch_cuts.declined("test_verify_rows", "a layer kept stock")
+        return original(bank, *args, **kwargs)
+
+    monkeypatch.setattr(graphbank.CompiledVerifyBank, "_runtime_forward", layers)
+    _fresh_site(runtime, monkeypatch, "native")
+    expected = 0
+    for n in (48, 80):
+        answer = _answer(runtime, sampler=GREEDY, max_tokens=n)
+        expected += _bank(answer)["compiled_calls"]
+        assert answer.stats.launch_cuts["test_verify_rows"] == {
+            "engaged": _bank(answer)["compiled_calls"], "declined": {"a layer kept stock": _bank(answer)["compiled_calls"]},
+        }
+        assert native_report(answer)["native"] > 0
+        assert launch_cuts.report()["test_verify_rows"]["engaged"] == expected

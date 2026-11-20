@@ -702,6 +702,13 @@ def test_the_device_route_follows_the_library_wide_gemv(architecture, served):
     assert hc_verify_read.device_route(architecture)[0] is served
 
 
+@pytest.mark.parametrize("architecture", ["applegpu_g13g", "applegpu_g14s", "applegpu_g13d",
+                                           "applegpu_g14d", "applegpu_g15d", "applegpu_g16d"])
+def test_explicit_read_keeps_unqualified_compiler_and_dual_die_fences(architecture, monkeypatch):
+    monkeypatch.setenv(hc_verify_read.ENV, "1")
+    assert not hc_verify_read.device_route(architecture)[0]
+
+
 @pytest.mark.parametrize("architecture", ["applegpu_g15d", "applegpu_g18p", "applegpu_g14s", "mystery", None])
 def test_a_refused_route_leaves_the_suffix_to_install(architecture):
     # install() prints every reason with "; the stock chain serves" appended.

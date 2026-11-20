@@ -76,6 +76,31 @@ def _launch(layers, shapes, forms, x, residual=None):
     )
 
 
+def _price_fp16(layers, shapes, rows, context, forms):
+    """Compare the whole epilogue with the stock FP16 graph at this packing and width."""
+    from mlx_lm.models.activations import swiglu
+    from .first_use import gpu_minima
+
+    x = mx.random.normal((1, rows, shapes[0].inputs), key=mx.random.key(rows)).astype(mx.float16)
+    inputs = [x]
+    pins = [leaf for matrix in layers for leaf in pack(matrix)]
+    if len(layers) == 2:
+        def stock(x):
+            return swiglu(layers[0](x), layers[1](x))
+        pins.append(tables.activation(x.dtype))
+    else:
+        def stock(x, residual):
+            return residual + layers[0](x)
+        inputs.append(mx.random.normal((1, rows, shapes[0].outputs), key=mx.random.key(23)).astype(x.dtype))
+
+    def candidate(*args):
+        return _launch(layers, shapes, forms, *args)[0]
+
+    if context == tables.COMPILED:
+        stock, candidate = mx.compile(stock), mx.compile(candidate)
+    return gpu_minima(stock, candidate, inputs, pinned=pins)
+
+
 def prove(layers, shapes, rows, context):
     """Choose each matrix's summation order, then check the rounded epilogue."""
     from mlx_lm.models.activations import swiglu
@@ -323,9 +348,14 @@ def _stage(cut, matrices, cache, enabled, widths, proof_cache=None):
                         forms, why = prove(matrices, shapes, rows, context)
                     else:
                         formats = [[p.inputs, p.outputs, p.packing.bits, p.packing.group] for p in shapes]
+                        race = None
+                        if dtype == mx.float16:
+                            def race(forms):
+                                return _price_fp16(matrices, shapes, rows, context, forms)
                         forms, why = proof_cache.decide(
                             cut, [formats, str(dtype), rows, context],
                             lambda: prove(matrices, shapes, rows, context),
+                            race=race,
                         )
                 except (ValueError, RuntimeError) as exc:
                     forms, why = None, f"{type(exc).__name__}: {exc}"

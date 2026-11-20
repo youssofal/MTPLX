@@ -42,6 +42,24 @@ def test_dense_installer_leaves_other_models_unbound():
     assert dense_mlp.install(SimpleNamespace()) == 0
 
 
+def test_slow_fp16_projection_keeps_the_stock_operations_in_compiled_verify(monkeypatch):
+    from mtplx.kernels import launch_cuts
+    from mtplx.kernels.first_use import ProofCache
+
+    weight = nn.Linear(512, 256, bias=False)
+    weight.set_dtype(mx.float16)
+    matrix = nn.QuantizedLinear.from_linear(weight, bits=6, group_size=64)
+    proofs = ProofCache(None, None)
+    monkeypatch.setattr(dense_mlp, "_price_fp16", lambda *args: (100, 120))
+    stage = dense_mlp._stage(dense_mlp.DOWN, (matrix,), {}, True, (4,), proofs)
+    assert stage is None
+    decisions = proofs.race_report(dense_mlp.DOWN)
+    assert len(decisions) == 2
+    assert all(row["decision"] == "loss" for row in decisions)
+    assert any("compiled" in reason and "loss" in reason
+               for reason in launch_cuts.report()[dense_mlp.DOWN]["declined"])
+
+
 @pytest.mark.parametrize("position", [None, 5])
 def test_one_row_draft_keeps_the_full_attention_and_mlp_bits(tmp_path, position):
     from tests.a3b_tiny_synth import tiny_model_with_draft_head

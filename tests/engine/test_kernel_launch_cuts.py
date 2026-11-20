@@ -41,6 +41,8 @@ WINDOW_ROWS = (9, 13, 17, 25)
 
 
 DEFAULT_SET = {
+    "draft_expert_block",
+    "recurrent_projections",
     "decode_widths",
     "dense_causal_attention",
     "dense_down_residual",
@@ -59,6 +61,7 @@ DEFAULT_SET = {
     "hc_read_widths",
     "hc_v3_pending",
     "moe_draft_row",
+    "moe_prefill_combine",
     "moe_one_row",
     "moe_shared",
     "qsa_block_topk",
@@ -74,6 +77,9 @@ DEFAULT_SET = {
 
 #: Class A cuts that are built and proven here but have no real-pack row yet: named only.
 NAMED_ONLY = ("topk_select", "qsa_draft_rows")
+
+
+PRICED_PREFILL_AND_VERIFY = {"packed_verify_attention"}
 
 
 def _class_a() -> list[str]:
@@ -108,12 +114,13 @@ def test_switch_default_is_the_default_set_and_zero_is_none(monkeypatch):
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     names = _class_a()
     assert DEFAULT_SET | set(NAMED_ONLY) <= set(names)
-    assert set(launch_cuts.DEFAULT_ON) == DEFAULT_SET
+    defaults = DEFAULT_SET | PRICED_PREFILL_AND_VERIFY
+    assert set(launch_cuts.DEFAULT_ON) == defaults
     for value in (None, "a"):
         if value is not None:
             monkeypatch.setenv(launch_cuts.ENV, value)
         for name in launch_cuts.CUTS:
-            assert launch_cuts.requested(name) is (name in DEFAULT_SET), (value, name)
+            assert launch_cuts.requested(name) is (name in defaults), (value, name)
     monkeypatch.setenv(launch_cuts.ENV, "0")
     for name in launch_cuts.CUTS:
         assert not launch_cuts.requested(name)
@@ -134,17 +141,14 @@ def test_every_module_that_registers_a_cut_is_a_home():
     import pathlib
 
     kernels = pathlib.Path(launch_cuts.__file__).parent
-    registering = {
-        f"mtplx.kernels.{source.stem}"
-        for source in kernels.glob("*.py")
-        if source.stem != "launch_cuts" and "launch_cuts.register(" in source.read_text()
-    }
-    # A cut whose kernels are a package registers in the package's own module.
-    registering |= {
-        f"mtplx.kernels.{source.parent.name}"
-        for source in kernels.glob("*/__init__.py")
-        if "launch_cuts.register(" in source.read_text()
-    }
+    registering = set()
+    for source in kernels.rglob("*.py"):
+        if source.stem == "launch_cuts" or "launch_cuts.register(" not in source.read_text():
+            continue
+        module = source.relative_to(kernels).with_suffix("")
+        if source.name == "__init__.py":
+            module = module.parent
+        registering.add(".".join(("mtplx", "kernels", *module.parts)))
     assert registering == set(launch_cuts.HOMES)
     assert len(launch_cuts.HOMES) == len(set(launch_cuts.HOMES))
     launch_cuts.load_all()
@@ -177,10 +181,21 @@ def test_a_new_class_a_cut_is_off_until_the_switch_names_it(monkeypatch):
         assert launch_cuts.requested(name), name
 
 
-def test_class_c_cuts_are_off_unless_named(monkeypatch):
+@pytest.mark.parametrize("klass", ["B", "C"])
+def test_default_set_cannot_grant_a_new_sampling_or_rounding_class(monkeypatch, klass):
+    name = "test_unapproved_cut"
+    monkeypatch.setitem(launch_cuts.CUTS, name, (klass, "test"))
+    monkeypatch.setattr(launch_cuts, "DEFAULT_ON", launch_cuts.DEFAULT_ON | {name})
+    monkeypatch.delenv(launch_cuts.ENV, raising=False)
+    assert not launch_cuts.requested(name) and not launch_cuts.report()[name]["default"]
+    monkeypatch.setenv(launch_cuts.ENV, "a,+" + name)
+    assert launch_cuts.requested(name)
+
+
+def test_unadmitted_class_c_cuts_are_off_unless_named(monkeypatch):
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     for name, (klass, _what) in launch_cuts.CUTS.items():
-        if klass == "C":
+        if klass == "C" and name not in PRICED_PREFILL_AND_VERIFY:
             assert not launch_cuts.requested(name)
             monkeypatch.setenv(launch_cuts.ENV, f"a,{name}")
             assert launch_cuts.requested(name)
@@ -192,7 +207,10 @@ def test_every_requested_cut_is_proven_on_this_gpu(monkeypatch):
     report = launch_cuts.prove_all()
     for name in _class_a():
         assert report[name]["requested"], name
-        assert report[name]["proven"] is True, (name, report[name]["off_reason"])
+        if name in {"draft_expert_block", "moe_prefill_combine"}:
+            assert report[name]["proven"] is None  # the draft layer supplies its operands at install
+        else:
+            assert report[name]["proven"] is True, (name, report[name]["off_reason"])
 
 
 def test_no_cut_is_served_probed_or_remembered_off_the_gpu():
@@ -948,6 +966,9 @@ def test_cuts_are_proven_on_the_gpu_path_an_m1_to_m4_takes():
     line = next(l for l in out.stdout.splitlines() if l.startswith("REPORT "))
     report = json.loads(line[len("REPORT "):])
     for name, entry in report.items():
+        if name in PRICED_PREFILL_AND_VERIFY | {"draft_expert_block", "moe_prefill_combine", "compact_draft_vocabulary", "compact_draft_weights", "sampled_draft_chain"}:
+            assert entry["proven"] is None  # no model or request in this process
+            continue
         if entry["requested"] and entry["off_reason"] != "the rows kernel itself is off on this GPU":
             assert entry["proven"] is True, (name, entry["off_reason"])
 

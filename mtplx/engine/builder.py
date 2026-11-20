@@ -26,6 +26,18 @@ ROLE_CODE = {"input": 0, "output": 1, "pinned": 2, "const": 3, "seed": 4, "temp"
 _CPU_BRIDGE_KERNELS = {"fence_wait", "fence_update", "input_coherent"}
 
 
+# A kernel that implements both a per-item grid and a grouped grid declares
+# where the GPU writes its live group counts and how many threads a tile uses.
+_INDIRECT_GRIDS: dict[str, tuple[int, tuple[int, int, int]]] = {}
+
+
+def register_indirect_grid(kernel_name: str, slot: int, threadgroup: tuple[int, int, int]) -> None:
+    layout = (slot, threadgroup)
+    previous = _INDIRECT_GRIDS.setdefault("custom_kernel_" + kernel_name, layout)
+    if previous != layout:
+        raise ValueError(f"{kernel_name} already declares a different indirect grid")
+
+
 class Refused(Exception):
     """Raised inside the builder; ``runtime.build`` turns it into BuildRefused."""
 
@@ -137,6 +149,8 @@ def build_ir(
                 seen_here[buffer] = "r" if access == "r" else seen_here.get(buffer, "w")
             if access != "r":
                 written.setdefault(buffer, position)
+        if len(step) > 13 and step[13] is not None:
+            seen_here[int(step[13][0])] = "r"
         for buffer, access in seen_here.items():
             if buffer not in first_use:
                 first_use[buffer] = access
@@ -268,6 +282,16 @@ def build_ir(
     # ---- steps
     steps: list[StepIR] = []
     for step in raw_steps:
+        grid = step[13] if len(step) > 13 else None
+        threadgroup = tuple(int(v) for v in step[9])
+        if grid is None and _INDIRECT_GRIDS:
+            layout = _INDIRECT_GRIDS.get(str(step[1]).partition("__")[0])
+            if layout is not None:
+                slot, threadgroup = layout
+                grid = next(((buf, offset) for idx, buf, offset, access in step[4]
+                             if idx == slot and access == "r"), None)
+                if grid is None:
+                    raise Refused("indirect_grid_unbound", str(step[1]))
         steps.append(
             StepIR(
                 kernel=int(step[0]),
@@ -278,10 +302,11 @@ def build_ir(
                 ],
                 inline=[(int(slot), bytes(data)) for slot, data in step[5]],
                 dispatch=(
-                    "threads" if step[7] else "groups",
-                    tuple(int(v) for v in step[8]),
-                    tuple(int(v) for v in step[9]),
+                    "indirect" if grid is not None else ("threads" if step[7] else "groups"),
+                    (0, 0, 0) if grid is not None else tuple(int(v) for v in step[8]),
+                    threadgroup,
                 ),
+                indirect_grid=(id_of[int(grid[0])], int(grid[1])) if grid is not None else None,
                 barrier_before=bool(step[10]),
                 mark=str(step[11]),
                 tg_memory=[(int(slot), int(length)) for slot, length in step[6]],
@@ -323,6 +348,7 @@ def to_spec(ir: ProgramIR) -> tuple:
             tuple(step.dispatch[1]),
             tuple(step.dispatch[2]),
             bool(step.barrier_before),
+            (position[step.indirect_grid[0]], step.indirect_grid[1]) if step.indirect_grid is not None else None,
         )
         for step in ir.steps
     ]

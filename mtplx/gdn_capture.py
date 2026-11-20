@@ -1721,7 +1721,7 @@ def _gdn_input_projections(
     if binding is not None:
         from .kernels.recurrent_projections import project
 
-        joined = project(binding, inputs)
+        joined = project(binding, inputs, layer=gdn)
         if joined is not None:
             return joined
     fuse_mode = os.environ.get("MTPLX_FUSE_GDN_PROJECTIONS", "").lower()
@@ -2686,6 +2686,21 @@ def _count_gdn_capture_fallback(reason: str) -> None:
     gdn_capture_fallback_counts[reason] = gdn_capture_fallback_counts.get(reason, 0) + 1
 
 
+def _stock_tape_rows(gdn, qkv, z, a, b, conv_state, state):
+    """The ordinary convolution, gate, recurrent tape, normalization and convolution commit."""
+    from mlx_lm.models.gated_delta import compute_g
+
+    conv_out, conv_states = _stock_conv1d_capture(qkv, conv_state, gdn)
+    beta = mx.sigmoid(b)
+    decay = compute_g(gdn.A_log, a, gdn.dt_bias)
+    result = _linear_gated_delta_from_conv_tape_capture(conv_out, decay, beta, state, gdn)
+    if result is None:
+        return None
+    out, final_state, tape = result
+    last_conv = mx.contiguous(conv_states[:, -1, :, :])
+    return gdn.norm(out, z), conv_out, conv_states, decay, final_state, tape, last_conv
+
+
 def gdn_forward_with_capture(
     gdn: Any,
     inputs: mx.array,
@@ -2723,11 +2738,16 @@ def gdn_forward_with_capture(
             rows_state = mx.zeros(
                 (B, gdn.num_v_heads, gdn.head_v_dim, gdn.head_k_dim), dtype=mx.float32
             )
-        fused_rows = recurrent_rows.rows(gdn, qkv, z, a, b, conv_state, rows_state, mask)
-        if fused_rows is not None:
-            out, conv_out, conv_states, g, final_state, tape = fused_rows
+        rows = recurrent_rows.rows(gdn, qkv, z, a, b, conv_state, rows_state, mask)
+        if rows is None and not recurrent_rows.other_lane_requested():
+            rows = _stock_tape_rows(gdn, qkv, z, a, b, conv_state, rows_state)
+            if rows is None:
+                _count_gdn_capture_fallback("delta_none:linear_gdn_from_conv_tape")
+                return gdn(inputs, mask=mask, cache=cache), None
+        if rows is not None:
+            out, conv_out, conv_states, g, final_state, tape, last_conv = rows
             if cache is not None:
-                cache[0] = mx.contiguous(conv_states[:, -1, :, :])
+                cache[0] = last_conv
                 cache[1] = _maybe_contiguous_authoritative_gdn_leaf(final_state)
                 cache.advance(S)
             out = gdn.out_proj(out.reshape(B, S, -1))
@@ -3146,14 +3166,17 @@ def forward_with_gdn_capture(
     outputs, so a block drafter's inputs come out of the verify itself.
     """
 
+    from .kernels import token_embedding, verify_head
+
     text_model = getattr(model, "language_model", model)
     inner = text_model.model
-    hidden_states = inner.embed_tokens(inputs)
+    hidden_states = token_embedding.lookup(inner.embed_tokens, inputs)
     if cache is None:
         cache = [None] * len(inner.layers)
 
     from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 
+    head_offsets = verify_head.origins(text_model, cache, int(inputs.shape[1]))
     fa_mask = create_attention_mask(hidden_states, cache[inner.fa_idx])
     ssm_mask = create_ssm_mask(hidden_states, cache[inner.ssm_idx])
     captures: dict[int, dict[str, mx.array]] = {}
@@ -3173,7 +3196,9 @@ def forward_with_gdn_capture(
     if async_chunk and int(inputs.shape[1]) > max(1, layer_eval_max_q):
         async_chunk = 0
     last_layer_idx = len(inner.layers) - 1
+    from .kernels import residual_norm
 
+    diagnostic_norm = _env_enabled("MTPLX_FUSE_POST_NORM_RESIDUAL")
     for layer_idx, (layer, layer_cache) in enumerate(zip(inner.layers, cache)):
         mask = ssm_mask if layer.is_linear else fa_mask
         normed = layer.input_layernorm(hidden_states)
@@ -3201,18 +3226,12 @@ def forward_with_gdn_capture(
         else:
             r = layer.self_attn(normed, mask=mask, cache=layer_cache)
         dense = getattr(layer, "_mtplx_dense_mlp", None)
-        if os.environ.get("MTPLX_FUSE_POST_NORM_RESIDUAL", "").lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
+        if diagnostic_norm:
             from .kernel_selfcheck import lane_disabled
             from .kernels.fused_norm import fused_add_rmsnorm
 
             if lane_disabled("fused_add_rmsnorm"):
-                h = hidden_states + r
-                mlp_input = layer.post_attention_layernorm(h)
+                h, mlp_input = residual_norm.stock(layer.post_attention_layernorm, hidden_states, r)
             else:
                 # 512-lane dispatch diverges from the unfused reference at
                 # fp16 above 64 rows (2^15 grid boundary; probed 2026-08-24,
@@ -3231,11 +3250,13 @@ def forward_with_gdn_capture(
                         else (512 if hidden_states.dtype == mx.bfloat16 else None)
                     ),
                 )
+        elif (fused_sum := residual_norm.output(layer.post_attention_layernorm, hidden_states, r,
+                                                streams=hidden_states.shape[0])) is not None:
+            h, mlp_input = fused_sum
         elif dense is not None:
             h, mlp_input = dense.post_norm(layer.post_attention_layernorm, hidden_states, r)
         else:
-            h = hidden_states + r
-            mlp_input = layer.post_attention_layernorm(h)
+            h, mlp_input = residual_norm.stock(layer.post_attention_layernorm, hidden_states, r)
         # h + layer.mlp(mlp_input): a routed expert block the lane is bound to
         # runs in its four launches, any other MLP as it always did.
         hidden_states = dense.output(layer.mlp, h, mlp_input) if dense is not None else layer_output(layer, h, mlp_input)
@@ -3254,11 +3275,10 @@ def forward_with_gdn_capture(
 
     pre_norm = hidden_states
     post_norm = inner.norm(hidden_states)
-    logits = (
-        inner.embed_tokens.as_linear(post_norm)
-        if text_model.args.tie_word_embeddings
-        else text_model.lm_head(post_norm)
-    )
+    logits = verify_head.output(head_offsets, post_norm)
+    if logits is None:
+        logits = (inner.embed_tokens.as_linear(post_norm) if text_model.args.tie_word_embeddings
+                  else text_model.lm_head(post_norm))
     if return_hidden:
         hidden = pre_norm if hidden_variant == "pre_norm" else post_norm
         return logits, hidden, captures

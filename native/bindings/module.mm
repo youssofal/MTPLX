@@ -9,6 +9,7 @@
 #include <nanobind/stl/string.h>
 
 #import "../engine/executor.h"
+#include "../engine/history_rows.h"
 
 #include <mach-o/dyld.h>
 #include <cstring>
@@ -136,7 +137,7 @@ nb::dict stats_dict(const RunStats& stats) {
   return out;
 }
 
-nb::dict export_trace(const Trace& trace) {
+nb::dict export_trace(const Trace& trace, bool include_indirect) {
   nb::list steps;
   for (const TraceStep& step : trace.steps) {
     KernelInfo* kernel = kernel_for_pipeline(step.pso);
@@ -178,6 +179,10 @@ nb::dict export_trace(const Trace& trace) {
       }
     }
     std::string name = kernel->name.empty() ? "pipeline_" + std::to_string(kernel->handle) : kernel->name;
+    nb::object indirect = nb::none();
+    if (step.indirect_buffer >= 0) {
+      indirect = nb::make_tuple(step.indirect_buffer, step.indirect_offset);
+    }
     steps.append(nb::make_tuple(
         kernel->handle,
         name,
@@ -191,7 +196,7 @@ nb::dict export_trace(const Trace& trace) {
         nb::make_tuple(step.group[0], step.group[1], step.group[2]),
         step.barrier_before,
         step.mark >= 0 ? trace.marks[(size_t)step.mark] : std::string(),
-        missing));
+        missing, indirect));
   }
   nb::list buffers;
   for (size_t b = 0; b < trace.buffers.size(); ++b) {
@@ -213,9 +218,11 @@ nb::dict export_trace(const Trace& trace) {
   out["buffers"] = buffers;
   out["mlx_encoders"] = trace.mlx_encoders;
   out["mlx_command_buffers"] = trace.mlx_command_buffers;
-  out["unsupported"] = trace.unsupported;
+  // An older reader understands only direct grids. Make it decline this recording.
+  out["unsupported"] = !include_indirect && trace.unsupported.empty() && trace.calls[kDispatchIndirect]
+      ? std::string("indirect_dispatch_unsupported") : trace.unsupported;
   nb::dict calls;
-  for (int k = 0; k < 12; ++k) {
+  for (int k = 0; k < kCallCount; ++k) {
     calls[kCallNames[k]] = trace.calls[k];
   }
   out["calls"] = calls;
@@ -275,6 +282,14 @@ ProgramSpec parse_spec(nb::tuple spec) {
       step.group[k] = nb::cast<uint64_t>(group[k]);
     }
     step.barrier_before = nb::cast<bool>(t[7]);
+    if (nb::len(t) > 8 && !t[8].is_none()) {
+      nb::tuple address = nb::cast<nb::tuple>(t[8]);
+      step.indirect_buffer = nb::cast<int>(address[0]);
+      step.indirect_offset = nb::cast<uint64_t>(address[1]);
+      if (step.indirect_buffer < 0) {
+        throw nb::value_error("seal: invalid_indirect_grid");
+      }
+    }
     out.steps.push_back(std::move(step));
   }
   auto parse_array = [](nb::tuple t, bool is_output) {
@@ -357,6 +372,7 @@ int count_loaded_mlx_images() {
 NB_MODULE(_engine, m) {
   m.doc() = "MTPLX native executor: records MLX's Metal launches and replays them";
   m.attr("NATIVE_API") = kNativeApi;
+  m.attr("SUPPORTS_INDIRECT_DISPATCH") = true;
   m.attr("__version__") = MTPLX_ENGINE_VERSION;
   m.attr("BUILT_AGAINST_MLX") = MTPLX_ENGINE_MLX_VERSION;
   m.attr("BUILT_AGAINST_NANOBIND") = MTPLX_ENGINE_NANOBIND_VERSION;
@@ -384,6 +400,7 @@ NB_MODULE(_engine, m) {
       "mb"_a = 0);
   // Fails with a TypeError when this module and mlx.core do not share types.
   m.def("abi_probe", [](const mx::array& a) { return (int64_t)a.size(); }, "a"_a);
+  m.def("write_history_rows", &write_history_rows, "history"_a, "rows"_a, "offset"_a);
   // Makes `target` (an existing array object) be `source`, in place.
   m.def(
       "overwrite_descriptor",
@@ -435,7 +452,9 @@ NB_MODULE(_engine, m) {
   nb::class_<PyHeld>(m, "Held");
 
   nb::class_<PyTrace>(m, "Trace")
-      .def("export", [](PyTrace& self) { return export_trace(*self.trace); })
+      .def("export", [](PyTrace& self, bool include_indirect) {
+        return export_trace(*self.trace, include_indirect);
+      }, "include_indirect"_a = false)
       .def("launches", [](PyTrace& self) { return self.trace->steps.size(); })
       .def(
           "read_buffer",
@@ -444,7 +463,8 @@ NB_MODULE(_engine, m) {
               throw nb::index_error("read_buffer: unknown buffer");
             }
             const TraceBuffer& buffer = self.trace->buffers[(size_t)buffer_id];
-            if (buffer.length > limit || buffer.buffer.contents == nullptr) {
+            if (buffer.length > limit || !host_readable(buffer.buffer) ||
+                buffer.buffer.contents == nullptr) {
               return nb::none();
             }
             return nb::bytes((const char*)buffer.buffer.contents, buffer.length);

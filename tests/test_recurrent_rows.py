@@ -2,7 +2,7 @@
 
 Layers of the model library's own class at a reduced size (four value heads
 on two key heads of 128, 1,024 convolution channels), with random weights:
-every width from one to six rows, eager and traced, every output and every
+every width from one to eight rows, eager and traced, every output and every
 capture row bit for bit; the install, the hook in the verify forward, the
 counters, the switch, the fallbacks.
 """
@@ -31,7 +31,7 @@ SWITCH_ON = f"a,+{recurrent_rows.CUT}"
 @pytest.fixture(autouse=True)
 def _switch(monkeypatch):
     monkeypatch.setenv(launch_cuts.ENV, SWITCH_ON)
-    for name in (*recurrent_rows._OTHER_LANES, recurrent_rows.LAYOUT_ENV):
+    for name in recurrent_rows._OTHER_LANES:
         monkeypatch.delenv(name, raising=False)
     launch_cuts.reset_for_tests()
     recurrent_rows.reset_state()
@@ -71,7 +71,8 @@ def test_wide_dense_rows_keep_the_convolution_norm_state_and_tape_bits(model, dt
     sizes = recurrent_rows.of_module(gdn)
     for width in (7, 8):
         for context in recurrent_rows.CONTEXTS:
-            plan, why = recurrent_rows.prove(gdn, sizes, width, context, 127, dense=True)
+            plan, why = recurrent_rows.prove(gdn, sizes, width, context, 127,
+                                             candidates=recurrent_rows.layouts(width, dense=True))
             assert plan is not None, why
             assert plan[0] == "wide512" and recurrent_rows.launches(plan[0]) == 1
 
@@ -81,36 +82,57 @@ def test_the_decay_is_the_compiled_chain_at_every_input(model):
         assert recurrent_rows.decay_check(gdn) is None
 
 
-@pytest.mark.parametrize("kind", ["rows", "head"])
-@pytest.mark.parametrize("context", recurrent_rows.CONTEXTS)
-def test_every_width_gives_the_layers_own_bits(model, context, kind, monkeypatch):
-    """Both partitions, each alone: eight state rows a threadgroup (two launches), a head a threadgroup (one)."""
+@pytest.fixture(scope="module", params=(mx.bfloat16, mx.float16))
+def arithmetic_model(request):
+    value = tiny_model(seed=3, **HEADS)
+    value.set_dtype(request.param)
+    return value
 
-    monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, kind)
-    gdn = _layers(model)[1]
+
+@pytest.mark.parametrize("kind", ["rows", "head", "prepare"])
+@pytest.mark.parametrize("context", recurrent_rows.CONTEXTS)
+def test_every_width_gives_the_layers_own_bits(arithmetic_model, context, kind):
+    gdn = _layers(arithmetic_model)[1]
     sizes = recurrent_rows.of_module(gdn)
     for rows in recurrent_rows.WIDTHS:
-        plan, why = recurrent_rows.prove(gdn, sizes, rows, context, 40 + rows)
+        candidates = [layout for layout in recurrent_rows.layouts(rows) if layout.startswith(kind)]
+        plan, why = recurrent_rows.prove(gdn, sizes, rows, context, 40 + rows, candidates=candidates)
         assert plan is not None, (rows, context, why)
         layout, form = plan
-        assert layout.startswith(kind) and recurrent_rows.launches(layout) == (2 if kind == "rows" else 1)
+        assert layout.startswith(kind) and recurrent_rows.launches(layout) == {"head": 1, "rows": 2, "prepare": 3}[kind]
         for seed in (1, 2, 3):
             ops = recurrent_rows._operands(sizes, rows, seed, 3.0)
-            want = recurrent_rows._run(context, lambda *a: recurrent_rows.chain(gdn, sizes, *a), *ops)
-            got = recurrent_rows._run(context, lambda *a: recurrent_rows.launch(gdn, sizes, context, layout, form, *a), *ops)
-            for name, left, right in zip(recurrent_rows._NAMES, want, got):
+            want = recurrent_rows._run(context, lambda *a: recurrent_rows.chain(gdn, sizes, *a, final_conv=True), *ops)
+            got = recurrent_rows._run(context, lambda *a: recurrent_rows.launch(gdn, sizes, context, layout, form, *a, final_conv=True), *ops)
+            for name, left, right in zip(recurrent_rows._NAMES, want, got, strict=True):
                 assert _same(left, right), (rows, context, seed, name)
 
 
-def test_the_partition_of_the_layers_own_recurrence_is_tried_first(monkeypatch):
-    stock = ("rows8", "head512", "head256")
-    assert recurrent_rows.layouts() == stock
-    assert recurrent_rows.layouts(8) == ("wide512", "head512")
+def test_dense_widths_offer_only_their_qualified_partitions(monkeypatch):
+    assert recurrent_rows.layouts(8, dense=True) == ("wide512", "head512")
     monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "head")
-    assert recurrent_rows.layouts() == ("head512", "head256")
-    assert recurrent_rows.layouts(4) == ("head512", "head256", "head1024")
+    assert recurrent_rows.layouts(8, dense=True) == ("head512",)
+    assert recurrent_rows.layouts(4, dense=True) == ("head512", "head256", "head1024")
     monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "nothing of that name")
-    assert recurrent_rows.layouts() == stock
+    assert recurrent_rows.layouts(8, dense=True) == ("wide512", "head512")
+
+
+def test_the_fastest_proven_layout_can_win_even_when_checked_last(model, monkeypatch):
+    from mtplx.kernels.first_use import GpuRace, ProofCache
+
+    assert recurrent_rows.layouts(4)[0] == "head768"
+    gdn = _layers(model)[0]
+    proofs = ProofCache(None, None)
+    decide = proofs.decide
+    def priced(name, shape, prove, **kwargs):
+        last = shape[-1] == "head256"
+        sample = GpuRace((1000,) * 9, ((220 if last else 185),) * 9, 2,
+                         (100,) * 9, ((5 if last else 150),) * 9)
+        return decide(name, shape, prove, race=lambda _: sample)
+    monkeypatch.setattr(proofs, "decide", priced)
+    candidate, why = recurrent_rows._select_layout(gdn, gdn, recurrent_rows.of_module(gdn), 4,
+                                                    "compiled", 41, proofs)
+    assert candidate is not None and candidate[0] == "head256", why
 
 
 class _Cache(list):
@@ -122,10 +144,11 @@ def _forward(gdn, x, conv_state, state, compiled: bool):
     """The layer's verify forward as the generation loop calls it: the output and what the tape lane captures."""
 
     def body(inputs, conv_in, state_in):
+        cache = _Cache([conv_in, state_in])
         out, capture = gdn_capture.gdn_forward_with_capture(
-            gdn, inputs, cache=_Cache([conv_in, state_in]), capture_backend="linear_gdn_from_conv_tape"
+            gdn, inputs, cache=cache, capture_backend="linear_gdn_from_conv_tape"
         )
-        return out, capture["conv_states"], capture["conv_out"], capture["g"], capture["tape"]
+        return out, capture["conv_states"], capture["conv_out"], capture["g"], capture["tape"], cache[0], cache[1]
 
     with attention_phase("decode_verify"):
         if not compiled:
@@ -149,7 +172,7 @@ def _inputs(gdn, sizes, rows: int, seed: int):
 def test_install_binds_the_layers_and_the_verify_forward_serves_them(model, monkeypatch):
     report = recurrent_rows.install(model)
     assert report["layers"] == 3 and report["declined"] == {} and report["fenced"] == {}
-    assert len(report["served"]) == 12 and report["proof_seconds"] > 0
+    assert len(report["served"]) == len(recurrent_rows.WIDTHS) * 2 and report["proof_seconds"] > 0
     gdn = _layers(model)[2]
     sizes = recurrent_rows.of_module(gdn)
     for rows in (1, 2, 4, 6):
@@ -181,12 +204,12 @@ def test_the_switch_off_and_unfit_layers_keep_the_layers_own_launches(monkeypatc
     assert report["layers"] == 0 and list(report["declined"]) == ["3 layer(s)"]
     assert "heads of 64 keys" in report["declined"]["3 layer(s)"]
     fits = tiny_model(seed=4, **HEADS)
-    monkeypatch.setenv(launch_cuts.ENV, "a")  # the cut is not in the default set
+    monkeypatch.setenv(launch_cuts.ENV, f"a,-{recurrent_rows.CUT}")
     assert recurrent_rows.install(fits)["declined"] == {"all": "switch off"}
     assert all(getattr(gdn, "_mtplx_recurrent_rows", None) is None for gdn in _layers(fits))
 
 
-def test_the_registered_cut_is_class_a_and_off_by_default():
+def test_the_registered_cut_is_class_a_and_named_during_product_qualification():
     launch_cuts.load_all()
     assert launch_cuts.CUTS[recurrent_rows.CUT][0] == "A"
     assert recurrent_rows.CUT not in launch_cuts.DEFAULT_ON

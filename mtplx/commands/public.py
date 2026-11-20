@@ -11181,7 +11181,7 @@ def _generate_one_shot_public(
     )
 
     try:
-        rt = load(runtime_model, mtp=getattr(args, "load_mtp", True) is not False)
+        rt = load(runtime_model, mtp=getattr(args, "load_mtp", True) is not False, defer_draft_lm_head=True)
         draft_report = None
         if (
             draft_lm_head is not None
@@ -15220,7 +15220,7 @@ def _quickstart_run_terminal_chat_body(
     quiet_progress = not sys.stdout.isatty()
     with ModelLoadProgress("Loading model", quiet=quiet_progress) as progress:
         progress.set_subtitle(f"profile {profile.name}")
-        rt = load(runtime_model, mtp=getattr(args, "load_mtp", True) is not False)
+        rt = load(runtime_model, mtp=getattr(args, "load_mtp", True) is not False, defer_draft_lm_head=True)
         progress.set_subtitle("ready")
     _quickstart_line(f"Model ready in {time.perf_counter() - started:.1f}s")
     _quickstart_line(f"Generation mode: {_generation_mode_label(generation_mode)}")

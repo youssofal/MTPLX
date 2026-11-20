@@ -84,7 +84,7 @@ def pair(tmp_path_factory):
         recurrent_rows.reset_state()
         report = recurrent_rows.install(bound.model)
     assert report["layers"] == 3 and report["declined"] == {}, report
-    assert len(report["served"]) == 12
+    assert len(report["served"]) == len(recurrent_rows.WIDTHS) * 2
     yield stock, bound
     recurrent_rows.reset_state()
 
@@ -151,6 +151,9 @@ def test_the_native_engine_replays_the_four_launches(pair, monkeypatch, executor
     assert site.report()["programs_live"] >= 1
     second = _answer(bound)  # the first request's programs serve the second
     assert second.tokens == off.tokens and tap.take() == off_rounds
+    if executor == "native":
+        warm = native_report(second)
+        assert warm["cut_dispatches"][recurrent_rows.CUT] == 3 * warm["native"]
 
 
 def test_prompt_lookup_windows_take_the_wider_widths(pair, monkeypatch):
@@ -179,7 +182,7 @@ def test_the_switch_off_leaves_a_bound_model_on_the_stock_block(pair, monkeypatc
     stock, bound = pair
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "0")
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
-    monkeypatch.setenv(launch_cuts.ENV, "a")
+    monkeypatch.setenv(launch_cuts.ENV, "a,-recurrent_rows")
     off = _answer(stock, seed=SEED + 2)
     before = _engaged()
     on = _answer(bound, seed=SEED + 2)

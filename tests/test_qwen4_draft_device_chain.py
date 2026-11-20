@@ -8,6 +8,8 @@ does not confirm the device's prediction.
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -149,7 +151,7 @@ def test_claim_declines_without_a_live_frspec_head():
 # ---------------------------------------------------------------------------
 
 
-def _runtime():
+def _runtime(*, disjoint=False):
     from mtplx.mtp_patch import MTPContract
     from mtplx.runtime import MTPLXRuntime
 
@@ -157,6 +159,9 @@ def _runtime():
     draft_table = (
         table + np.random.default_rng(202).normal(0, 0.7, size=(VOCAB, VOCAB))
     ).astype(np.float32)
+    if disjoint:
+        table[:, :VOCAB // 2] = -np.inf
+        draft_table[:, VOCAB // 2:] = -np.inf
     target = mx.array(table)
     draft = mx.array(draft_table)
 
@@ -228,11 +233,11 @@ def _events_are_recorded(monkeypatch):
     monkeypatch.delenv("MTPLX_DROP_EVENTS", raising=False)
 
 
-def _generate(seed: int, max_tokens: int = 48):
+def _generate(seed: int, max_tokens: int = 48, *, disjoint=False):
     from mtplx.generation import generate_mtpk
 
     return generate_mtpk(
-        _runtime(),
+        _runtime(disjoint=disjoint),
         [3],
         max_tokens=max_tokens,
         sampler=SamplerConfig(temperature=1.0, top_p=0.95, top_k=TOP_K),
@@ -424,4 +429,119 @@ def test_sampled_chain_reads_the_configured_full_vocabulary_in_id_order():
     np.testing.assert_array_equal(plan.ids_np, np.arange(256))
     token, distribution = chain.serial_read(plan, row, 0.5)
     assert token in distribution.token_ids
+    chain.release(plan)
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_compact_rejection_removes_every_uncommitted_target_and_draft_cache_row(monkeypatch, queued, dtype):
+    from compact_proposal_law import IDS, PROMPT, continuation, logits, runtime
+
+    monkeypatch.setenv("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", str(int(queued)))
+    result = continuation(runtime(*logits(disjoint=True), dtype=dtype, track_cache=True), 17, length=18, final_state=True)
+    assert result.stats.rejected_drafts > 0 and sum(result.stats.accepted_by_depth) == 0
+    assert (result.stats.sampled_draft_chain_rounds > 0) == queued
+    assert set(result.tokens).isdisjoint(IDS.tolist())
+    state = result.final_state
+    assert state.safe_to_commit
+    for caches, expected in ((state.final_trunk_cache, PROMPT + list(result.tokens)),
+                             (state.final_committed_mtp_cache, list(result.tokens))):
+        cache, = caches
+        assert max(cache.trimmed) >= 2  # the verify and draft both wrote speculative successors
+        assert cache.offset == len(expected)
+        assert cache.state[0].reshape(-1).tolist() == expected
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_compact_device_distribution_matches_independently_ranked_full_logits(dtype):
+    from compact_proposal_law import IDS, NATIVE, logits, reference, runtime
+
+    target, draft = logits()
+    rt = runtime(target, draft, dtype=dtype)
+    plan, why = chain.claim(rt, NATIVE)
+    assert plan is not None, why
+    row = rt.model._mtplx_draft_lm_head(mx.array([[3]]))
+    local, values, probs = chain.device_support(plan, row)
+    q = chain.host_distribution(plan, np.asarray(local), np.asarray(values), np.asarray(probs)).to_dense()
+    rounded = np.asarray(mx.array(draft).astype(dtype).astype(mx.float32))
+    expected = reference(rounded, IDS)
+    np.testing.assert_array_equal(np.flatnonzero(q), np.flatnonzero(expected))
+    np.testing.assert_allclose(q, expected, rtol=4e-7, atol=2e-8)
+    assert not np.allclose(q[:len(IDS)], expected[IDS])  # a local-id scatter would fail
+    chain.release(plan)
+
+
+def test_million_cpu_proposals_keep_the_native_target_law():
+    from compact_proposal_law import IDS, assess, logits, reference
+    from mtplx.sampling import acceptance_probability, residual_distribution
+
+    target, draft = logits()
+    p = reference(target.astype(np.float16), np.arange(len(target)))
+    q = reference(draft.astype(np.float16), IDS)
+    p_sparse = SparseDistribution(np.flatnonzero(p), p[p > 0], len(p))
+    q_sparse = SparseDistribution(np.flatnonzero(q), q[q > 0], len(q))
+    rng = np.random.default_rng(78)
+    tokens = rng.choice(len(q), size=1_000_000, p=q)
+    ratio = np.array([acceptance_probability(p_sparse, q_sparse, i) for i in range(len(q))])
+    dropped = rng.random(len(tokens)) >= ratio[tokens]
+    residual = residual_distribution(p_sparse, q_sparse)
+    tokens[dropped] = rng.choice(residual.token_ids, size=int(dropped.sum()), p=residual.probs)
+    row = assess(np.bincount(tokens, minlength=len(p)), p, len(tokens), int((~dropped).sum()),
+                 int(dropped.sum()), 0, 78)
+    print("CPU_COMPACT_LAW " + json.dumps(row))
+
+
+def test_target_only_mass_and_equal_compact_logits_at_a_nucleus_boundary():
+    from compact_proposal_law import IDS, NATIVE, reference, runtime
+
+    scores = np.full(96, -np.inf, np.float32)
+    scores[IDS[:16]] = 1
+    rt = runtime(np.zeros(96), scores)
+    plan, why = chain.claim(rt, NATIVE)
+    assert plan is not None, why
+    row = rt.model._mtplx_draft_lm_head(mx.array([[3]]))
+    local, values, probs = chain.device_support(plan, row)
+    law = chain.host_distribution(plan, np.asarray(local), np.asarray(values), np.asarray(probs))
+    np.testing.assert_array_equal(law.to_dense(), reference(scores, IDS))
+    chain.release(plan)
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["serial", "queued"])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_compact_two_token_continuations_follow_the_native_target(monkeypatch, queued, dtype):
+    from compact_proposal_law import NATIVE, IDS, check_draws, continuation, logits, reference, runtime
+
+    monkeypatch.setenv("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", str(int(queued)))
+    target, draft = logits()
+    rt = runtime(target, draft, dtype=dtype)
+    input_logits = np.asarray(mx.array(target, dtype=dtype).astype(mx.float32))
+    expected = reference(input_logits, np.arange(len(target)), NATIVE)
+    assert 0.05 < expected[IDS].sum() < 0.95
+    # Quick deterministic integration gate in the suite; release qualification
+    # runs the same entry point and laws with 100,000 independent seeds per reader.
+    draws = 100_000 if os.environ.get("MTPLX_RUN_COMPACT_LAW") == "1" else 512
+    row = check_draws(lambda seed: continuation(rt, seed), expected, draws, queued=queued)
+    print("COMPACT_LAW " + json.dumps({"dtype": str(dtype), **row}))
+
+
+def test_numpy_candidate_probabilities_reconstruct_the_exact_full_id_nucleus():
+    from compact_proposal_law import IDS, NATIVE, reference, runtime
+
+    # Multiples of 3/8 give exactly representable scaled scores at T=0.6.
+    # Enumerate the full row independently; pass the host a deliberately
+    # shuffled top-k. This isolates the id remap, tie order and nucleus from
+    # the device's float32 exp rounding, which the device test bounds.
+    draft = (np.random.default_rng(98).permutation(96) - 95) * 0.375
+    rt = runtime(np.zeros(96), draft)
+    plan, reason = chain.claim(rt, NATIVE)
+    assert plan is not None, reason
+    scaled = draft[IDS] / NATIVE.temperature
+    raw = np.exp(scaled - scaled.max())
+    raw /= raw.sum()
+    ordered = np.argsort(-scaled, kind="stable")[:NATIVE.top_k]
+    local = np.random.default_rng(49).permutation(ordered)
+    actual = chain.host_distribution(plan, local, scaled[local], raw[local]).to_dense()
+    expected = reference(draft, IDS, NATIVE)
+    assert 1 < np.count_nonzero(expected) < NATIVE.top_k
+    np.testing.assert_array_equal(actual, expected)
     chain.release(plan)

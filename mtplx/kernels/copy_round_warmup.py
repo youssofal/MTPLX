@@ -48,16 +48,19 @@ class ServedShapes:
     products: frozenset[tuple[int, int]]
     # (query heads, key-value heads, head size) of its attention, when it has one.
     attention: tuple[int, int, int] | None
+    portable_thresholds: dict[int, int] | None = None
 
 
 _SERVED: ServedShapes | None = None
 
 
-def note_served_model(model: Any) -> None:
+def note_served_model(model: Any) -> ServedShapes | None:
     """Remember the served model's shapes (called once, when a model is loaded)."""
 
     global _SERVED
-    _SERVED = served_shapes(model)
+    _SERVED = None  # A failed read must not warm the previous model's shapes.
+    _SERVED = served_shapes(getattr(model, "language_model", model))
+    return _SERVED
 
 
 def served() -> ServedShapes | None:
@@ -69,19 +72,30 @@ def served_shapes(model: Any) -> ServedShapes | None:
     products: set[tuple[int, int]] = set()
     dtype = None
     attention = None
+    attention_dtype = None
+    thresholds = None
     for _, module in model.named_modules():
         if isinstance(module, nn.QuantizedLinear):
             # The wide product tiles take 4-bit affine weights (floating scales) only.
+            if mx.issubdtype(module.scales.dtype, mx.floating):
+                dtype = dtype or module.scales.dtype
             if int(module.bits) == 4 and mx.issubdtype(module.scales.dtype, mx.floating):
                 group_size = int(module.group_size)
                 products.add((int(module.scales.shape[-1]) * group_size, group_size))
-                dtype = dtype or module.scales.dtype
         elif attention is None and hasattr(module, "num_key_value_heads") and hasattr(module, "scale"):
             head_size = round(float(module.scale) ** -2)
             attention = (int(module.num_attention_heads), int(module.num_key_value_heads), head_size)
+            thresholds = getattr(module, "_mtplx_portable_thresholds", None)
+            projection = getattr(module, "q_proj", None)
+            element = getattr(projection, "scales", None)
+            if element is None:
+                element = getattr(projection, "weight", None)
+            if element is not None and mx.issubdtype(element.dtype, mx.floating):
+                attention_dtype = element.dtype
+    dtype = attention_dtype or dtype
     if dtype is None:
         return None
-    return ServedShapes(dtype=dtype, products=frozenset(products), attention=attention)
+    return ServedShapes(dtype=dtype, products=frozenset(products), attention=attention, portable_thresholds=thresholds)
 
 
 def wide_lane_on() -> bool:

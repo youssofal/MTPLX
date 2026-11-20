@@ -74,6 +74,7 @@ from .qwen4_draft_k20_prescatter import (
     read_draft as _qwen4_draft_k20_prescatter_read,
     release_draft_route as _qwen4_draft_k20_prescatter_release,
 )
+from .kernels.launch_cuts import capture_forward, counted_request, trace_forwards, traced_body
 from . import draft_shortlist as _draft_shortlist
 from . import draft_program as _draft_program
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
@@ -4038,6 +4039,7 @@ class GenerationStats:
     sampled_draft_chain_rounds: int = 0
     sampled_draft_chain_cuts: int = 0
     sampled_draft_chain_status: str = "off"
+    launch_cuts: dict[str, dict] = field(default_factory=dict)
     # MTPLX_QWEN4_DRAFT_DEPTH_GATE (off by default): the threshold, the rounds
     # it stopped early and its table by how sure the first draft's
     # distribution was.
@@ -4079,7 +4081,10 @@ class GenerationStats:
     events: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        result = asdict(self)
+        if not self.launch_cuts:
+            result.pop("launch_cuts")
+        return result
 
 
 @dataclass(frozen=True)
@@ -8516,6 +8521,7 @@ def _reset_tensor_offset_cache(cache: Any) -> None:
             entry.rollback_state = [None, None, None]
 
 
+@capture_forward()
 def _make_device_d2_draft_core(
     rt: MTPLXRuntime,
     hidden: mx.array,
@@ -8569,8 +8575,9 @@ def _make_device_d2_draft_core(
         token2 = mx.argmax(logits2[:, -1, :], axis=-1).reshape(1, 1)
         return token1, token2
 
+    routes = []
     compiled = mx.compile(
-        draft2_fn,
+        traced_body()(trace_forwards(routes)(draft2_fn)),
         inputs=cache_array_tree(mtp_cache),
         outputs=cache_array_tree(mtp_cache),
     )
@@ -8579,6 +8586,7 @@ def _make_device_d2_draft_core(
     _reset_tensor_offset_cache(mtp_cache)
     return {
         "fn": compiled,
+        "served_forwards": routes,
         "cache": mtp_cache,
         "promoted": promoted,
         "promotion_failures": failures,
@@ -8593,6 +8601,8 @@ def _run_device_d2_draft_core(
     _reset_tensor_offset_cache(core["cache"])
     result = core["fn"](hidden, mx.array([[primary]]))
     _eval(result)
+    for routes in core.get("served_forwards", ()):
+        routes.publish()
     token1, token2 = result
     return [
         int(token1.reshape(-1)[0].item()),
@@ -8759,6 +8769,7 @@ def _make_device_draft_core(
         frspec_text._mtplx_draft_lm_head = saved_head
 
 
+@capture_forward()
 def _make_device_draft_core_inner(
     rt: MTPLXRuntime,
     hidden: mx.array,
@@ -8855,8 +8866,9 @@ def _make_device_draft_core_inner(
             tok = next_tok
         return tuple(tokens + q_ids + q_probs)
 
+    routes = []
     compiled = mx.compile(
-        chain_fn,
+        traced_body()(trace_forwards(routes)(chain_fn)),
         inputs=_device_core_state_tree(mtp_cache),
         outputs=_device_core_state_tree(mtp_cache),
     )
@@ -8866,6 +8878,7 @@ def _make_device_draft_core_inner(
     _rollback_mtp_cache(mtp_cache, base_offset)
     return {
         "fn": compiled,
+        "served_forwards": routes,
         "depth": depth,
         "greedy": greedy,
         # Distribution DOMAIN, not logits width: with the FR-Spec pruned head
@@ -8894,6 +8907,8 @@ def _run_device_draft_core(
     level_keys = mx.random.split(mx.random.key(int(seed) & 0x7FFFFFFF), depth)
     result = core["fn"](hidden, mx.array([[primary]]), level_keys)
     _eval(result)
+    for routes in core.get("served_forwards", ()):
+        routes.publish()
     tokens = [int(t.reshape(-1)[0].item()) for t in result[:depth]]
     if core["greedy"]:
         return tokens, [
@@ -9929,6 +9944,7 @@ def _commit_ar_prompt_state(
         }
 
 
+@counted_request
 def generate_ar(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -11200,6 +11216,7 @@ def generate_mtp1(
 
 
 @_with_dense_mrope_request
+@counted_request
 def generate_mtpk(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -11217,7 +11234,7 @@ def generate_mtpk(
     draft_sampler: SamplerConfig | None = None,
     draft_margin_threshold: float | None = None,
     min_speculative_depth: int = 1,
-    verify_strategy: VerifyStrategy = "batched",
+    verify_strategy: VerifyStrategy | None = None,
     verify_core: str = "stock",
     draft_core: str = "stock",
     mtp_corrector: Any | None = None,
@@ -11320,6 +11337,13 @@ def generate_mtpk(
         )
     if not rt.mtp_enabled:
         raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
+    from .engine import sites_qwen35
+    routed_verify = sites_qwen35.serves(rt)
+    if verify_strategy is None:
+        verify_strategy = "capture_commit" if routed_verify else "batched"
+    _compiled_verify_mode = compiled_verify_mode(rt if adaptive_width_policy is None else None)
+    if routed_verify and "MTPLX_COMPILED_VERIFY" not in os.environ:
+        _compiled_verify_mode = "on"
     base_hidden_variant = _resolve_runtime_base_hidden_variant(rt, base_hidden_variant)
     mtp_hidden_variant = _resolve_runtime_mtp_hidden_variant(rt, mtp_hidden_variant)
     requested_speculative_depth = int(speculative_depth)
@@ -11496,7 +11520,7 @@ def generate_mtpk(
             "constraint": constraint is not None,
             "loop_guard": _loop_guard_config.enabled,
             "thinking_guard": thinking_guard is not None,
-            "compiled_verify": compiled_verify_mode() != "off",
+            "compiled_verify": _compiled_verify_mode != "off",
         }
         selected_features = [
             name for name, selected in incompatible_features.items() if selected
@@ -11957,7 +11981,6 @@ def generate_mtpk(
         and not _context_roped_request
         else None
     )
-    _compiled_verify_mode = compiled_verify_mode(rt if adaptive_width_policy is None else None)
     generic_compiled_target_prefix = (
         target_prefix_verify
         and not exact_a3b_target_prefix
@@ -12343,12 +12366,12 @@ def generate_mtpk(
         base=mtp_position_base,
     )
 
-    def mtp_position_offset_for_cache(mtp_cache) -> int | None:
+    def mtp_position_offset_for_cache(mtp_cache, ahead: int = 0) -> int | None:
         position_base = mtp_position_base
         if mtp_cache is mtp_history_cache and _mtp_history_uses_committed_cache(mtp_history_policy):
             position_base = mtp_history_position_base
         return _mtp_position_offset(
-            _mtp_cache_offset(mtp_cache),
+            _mtp_cache_offset(mtp_cache) + ahead,
             mode=mtp_position_mode,
             cap=mtp_position_cap,
             period=mtp_position_period,
@@ -13369,11 +13392,6 @@ def generate_mtpk(
     # forwards are not AR-exact).  With whole-MoE installed the compiled
     # route is kept and the flag is inert, recorded via disabled_reason.
     _ccopy_capture_lane = verify_strategy in {"capture_commit", "graphbank_capture_commit"}
-    ccopy_bank_route = (
-        _env_truthy("MTPLX_CCOPY_BANK_ROUTE")
-        if "MTPLX_CCOPY_BANK_ROUTE" in os.environ
-        else bool(getattr(rt, "dense_verify_default", False))
-    )
     _ccopy_tp_requested = (
         context_copy_target_prefix_enabled() and verify_strategy == "target_prefix"
     )
@@ -13401,6 +13419,9 @@ def generate_mtpk(
         )
     )
     ccopy_rounds = ccopy_drafted = ccopy_accepted = 0
+    copy_bank_enabled = _env_truthy("MTPLX_CCOPY_BANK_ROUTE")
+    if ccopy_active and _ccopy_capture_lane and "MTPLX_CCOPY_BANK_ROUTE" not in os.environ:
+        copy_bank_enabled = routed_verify or bool(getattr(rt, "dense_verify_default", False))
     ccopy_probes = ccopy_blocks_accepted = ccopy_suspensions = 0
     ccopy_capacity_growths = 0
     ccopy_disabled_reason = None
@@ -13688,6 +13709,10 @@ def generate_mtpk(
         ]
         if _sampled_chain_blockers:
             _sampled_chain_status = "declined:" + ",".join(_sampled_chain_blockers)
+            if (getattr(rt, "routed_moe_lane", False) and sampler.temperature > 0
+                    and draft_sampler.temperature > 0):
+                from .kernels import launch_cuts
+                launch_cuts.declined("sampled_draft_chain", "request: " + ",".join(_sampled_chain_blockers))
         else:
             _sampled_chain_plan, _sc_reason = _qwen4_sampled_chain.claim(
                 rt, draft_sampler
@@ -13695,6 +13720,9 @@ def generate_mtpk(
             _sampled_chain_status = (
                 "installed" if _sampled_chain_plan is not None else f"declined:{_sc_reason}"
             )
+            if _sampled_chain_plan is None and getattr(rt, "routed_moe_lane", False):
+                from .kernels import launch_cuts
+                launch_cuts.declined("sampled_draft_chain", "request: " + str(_sc_reason))
             if _sampled_chain_plan is not None:
                 _sampled_chain_gate = _qwen4_sampled_chain.depth_gate()
                 if _sampled_chain_gate is not None:
@@ -14151,7 +14179,7 @@ def generate_mtpk(
             _cc_bank_route = (
                 _cc_block
                 and compiled_verify_bank is not None
-                and ccopy_bank_route
+                and copy_bank_enabled
             )
             # Bank-routed copy blocks v2 (2026-08-26, HYPER-PLAN 0.2): dispatch
             # the block at its NATIVE ladder length through the compiled bank's
@@ -15105,6 +15133,20 @@ def generate_mtpk(
             _sc_source = int(next_token)
             _sc_cut = False
             _sc_depth = 0
+            if _sc_issue_to == cycle_depth and cycle_depth > 1 and not _sc_wait_in_place:
+                from .kernels import proposal_chain
+                positions = [mtp_position_offset_for_cache(mtp_cache, j) for j in range(cycle_depth)]
+                start = _mtp_cache_offset(mtp_cache)
+                proposals = proposal_chain.run(rt, _sc_plan, _sc_hidden, _sc_tok, mtp_cache,
+                                               _sc_uniforms, positions, mtp_hidden_variant)
+                if proposals is not None:
+                    _sc_supports = [tuple(row[:3]) for row in proposals]
+                    _sc_predicted = [row[3] for row in proposals]
+                    _sc_hiddens = [row[4] for row in proposals]
+                    _sc_offsets = positions
+                    _sc_cache_offsets = list(range(start, start + cycle_depth))
+                    _sc_hidden = _sc_hiddens[-1]
+                    _sc_issued = cycle_depth
             while True:
                 while _sc_issued < _sc_issue_to:
                     _sc_cache_offsets.append(_mtp_cache_offset(mtp_cache))
@@ -15302,6 +15344,9 @@ def generate_mtpk(
             draft_time += _sc_elapsed
             if event["drafts"]:
                 event["drafts"][-1]["timing_s"]["draft"] = _sc_elapsed
+            if getattr(rt, "routed_moe_lane", False):
+                from .kernels import launch_cuts
+                launch_cuts.engaged("sampled_draft_chain", _sampled_chain_next_depth)
             _sampled_chain_rounds += 1
             if _sampled_chain_gate_table is not None and _sc_first_top is not None:
                 _sampled_chain_gate_table.note_round(

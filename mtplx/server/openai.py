@@ -987,10 +987,8 @@ def _server_runtime_env_overrides(
         # The Qwen 3.6 35B-A3B verifies on the compiled bank, where the native
         # verify site serves it and its dense KV grows in steps
         # (graphbank.DENSE_CAPACITY_STEP); its sustained profile leaves the
-        # bank off. Capture-commit only, the lane measured (V3 night 1 window
-        # moe-1). The bank's bits gate keeps a body it has no measured row for
-        # (the 6-bit Balance pack) on the eager verify, counted per round. "When
-        # unset" only: an operator export, =0 included, wins.
+        # bank off. Capture-commit records the actual routed trunk, including
+        # mixed projection precisions. An explicit operator export wins.
         if os.environ.get("MTPLX_COMPILED_VERIFY") is None:
             overrides.setdefault("MTPLX_COMPILED_VERIFY", "1")
         # The round reads all its verify rows' distributions at once (the
@@ -999,16 +997,14 @@ def _server_runtime_env_overrides(
         # the compiled bank's steps make the read themselves inside the verify
         # program (graphbank.set_step_read), so it comes back with the forward.
         # The same pair Flash-Next's lane pins. "When unset" only, as above.
-        # Fenced to the 4-bit body (the Speed pack and its FP16 sibling): the
-        # 6-bit Balance pack keeps the per-row read until its own interleaved
-        # pair is measured (request T/queue/layers-1.win, V3 night 2).
-        if _served_trunk_quant_bits(args) == 4:
-            for key, value in (
-                ("MTPLX_BATCH_TARGET_ARRAYS", "1"),
-                ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0"),
-            ):
-                if os.environ.get(key) is None:
-                    overrides.setdefault(key, value)
+        # All weights have already produced their full-vocabulary target logits.
+        # Batching that read has the same support and saves the per-row GPU fences.
+        for key, value in (
+            ("MTPLX_BATCH_TARGET_ARRAYS", "1"),
+            ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0"),
+        ):
+            if os.environ.get(key) is None:
+                overrides.setdefault(key, value)
         # The long-context verify attention the 27B packs ship with (turbo
         # profile): from a dense KV capacity of 8,192 the verify window reads
         # each KV head once for all of its rows, up to the offset (the
@@ -1020,13 +1016,11 @@ def _server_runtime_env_overrides(
         # context. Receipt: V3 night 2 window prefillw4-1117-1035 (WORK, pinned
         # depth 3): decode 172.6 to 174.6 tok/s at 4K, 144.8 to 186.3 at 16K,
         # 81.7 to 120.1 at 64K, peak flat. Class C, as on the 27B.
-        # Every body (the attention reads the same keys and values whatever
-        # the expert bits); tensor-unit Macs only, where it was measured (the
-        # same detector the Flash-Next lane reads). "When unset" only, as above.
+        # The portable implementation is available for teacher-forced qualification.
         if _qwen4_tensor_unit_gpu():
+            from mtplx.kernels.sdpa_gqa_packed import TENSOR_UNIT_FLOOR
             for key, value in (
-                ("MTPLX_GQA_PACKED_SDPA", "1"),
-                ("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192"),
+                ("MTPLX_GQA_PACKED_SDPA", "1"), ("MTPLX_GQA_PACKED_SDPA_THRESHOLD", str(TENSOR_UNIT_FLOOR)),
                 ("MTPLX_NAX_FLASH_ROUTE", "1"),
             ):
                 if os.environ.get(key) is None:
@@ -1403,23 +1397,8 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
 def _served_model_type_is_qwen3_5_moe(args: argparse.Namespace) -> bool:
     """The Qwen 3.6 35B-A3B family: its packs and their FP16 siblings."""
 
-    config = _served_model_config(args) or {}
-    return str(config.get("model_type") or "").strip().lower() == "qwen3_5_moe"
-
-
-def _served_trunk_quant_bits(args: argparse.Namespace) -> int | None:
-    """The served pack's body quantization width from its config (4 for the
-    35B's Speed pack, 6 for its Balance pack), None when it states none."""
-
-    config = _served_model_config(args) or {}
-    for key in ("quantization", "quantization_config"):
-        block = config.get(key)
-        if isinstance(block, dict) and block.get("bits") is not None:
-            try:
-                return int(block["bits"])
-            except (TypeError, ValueError):
-                return None
-    return None
+    from mtplx.backends import signature
+    return signature.family(_served_model_config(args)) == signature.QWEN3_5_MOE
 
 
 def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:
@@ -4095,6 +4074,7 @@ class ServerState:
             self.runtime = self.model_scheduler.submit_foreground(
                 load,
                 args.model,
+                defer_draft_lm_head=True,
                 mtp=bool(args.load_mtp),
                 contract=MTPContract(
                     mtp_quant_bits=getattr(args, "mtp_quant_bits", None),
@@ -17838,6 +17818,13 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
         )
     except Exception:
         pass
+    try:
+        runtime = getattr(state, "runtime", None)
+        if getattr(runtime, "routed_moe_lane", False):
+            record.update(_moe_route_receipt(state, forward_counts=record.get("launch_cuts") or {}))
+    except Exception as exc:  # diagnostic metadata cannot fail a completed request
+        record["kernel_observability_error"] = type(exc).__name__
+        LOGGER.debug("Routed request counters unavailable: %s", exc)
     # Wall clock for the row. Every completion path (normal, cancelled,
     # disconnected, the OpenCode title fast path) funnels through this sink,
     # so stamping it here is what lets the dashboard's request log say when a
@@ -19064,8 +19051,8 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(windows, dict)
         else 0
     )
-    bank_copy_calls = compiled_windows + int(bank.get("copy_rounds_offered") or 0)
-    add("copy_round", int(stats.get("context_copy_rounds") or 0) - bank_copy_calls)
+    generic_windows = int(bank.get("copy_rounds_offered", bank.get("compiled_copy_calls")) or 0)
+    add("copy_round", int(stats.get("context_copy_rounds") or 0) - compiled_windows - generic_windows)
     for reason, count in (bank.get("uncompiled_rounds") or {}).items():
         add(reason, count)
     for reason, count in (bank.get("fallback_reasons") or {}).items():
@@ -19248,6 +19235,7 @@ def _metrics_envelope(
         ),
         "sampled_draft_chain_cuts": int(stats.get("sampled_draft_chain_cuts") or 0),
         "sampled_draft_chain_status": stats.get("sampled_draft_chain_status"),
+        **({"launch_cuts": stats["launch_cuts"]} if stats.get("launch_cuts") else {}),
         # The round's own depth choice (off by default): emitted when it ran.
         **({"sampled_draft_chain_gate": stats["sampled_draft_chain_gate"]}
            if stats.get("sampled_draft_chain_gate") else {}),
@@ -20439,20 +20427,59 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
     except Exception:
         demotions = "unknown"
 
+    try:
+        routed = _moe_route_receipt(state)
+    except Exception as exc:
+        LOGGER.debug("Routed health counters unavailable: %s", exc)
+        routed = {"kernel_observability_error": type(exc).__name__}
     return {
         "compiled_verify": compiled_verify,
         "profile_env_overridden": profile_env_overridden,
         "nax": nax,
         "demotions": demotions,
         "prefill_lanes": _health_prefill_lanes_payload(),
-        "launch_cuts": _health_launch_cuts_payload(),
+        "launch_cuts": _health_launch_cuts_payload(getattr(getattr(state, "runtime", None), "kernel_proofs", None)),
+        **routed,
     }
 
 
-def _health_launch_cuts_payload() -> dict[str, Any]:
+def _moe_route_receipt(state, *, forward_counts=None):
+    runtime = getattr(state, "runtime", None)
+    if not getattr(runtime, "routed_moe_lane", False):
+        return {}
+    proofs = getattr(runtime, "kernel_proofs", None)
+    head_report = getattr(state, "draft_lm_head", None)
+    frspec = head_report.get("frspec") if isinstance(head_report, dict) else None
+    frspec = frspec if isinstance(frspec, dict) else {}
+    ranked = {"compact_vocabulary_installed": bool(frspec.get("installed")),
+              "draft_vocabulary_rows": frspec.get("n", 0)}
+    if forward_counts is not None:
+        used = bool(forward_counts.get("compact_draft_vocabulary", {}).get("engaged"))
+        return {**ranked, "draft_vocabulary_in_use": used,
+                "draft_vocabulary": frspec.get("vocabulary") if used else None}
+    model = getattr(runtime, "model", None)
+    text = getattr(model, "language_model", model)
+    head = getattr(text, "_mtplx_frspec_draft_head", None)
+    in_use = head is not None and (
+        getattr(text, "_mtplx_draft_lm_head", None) is head
+        or getattr(getattr(text, "_mtp_draft_head_logits", None), "__self__", None) is head
+    )
+    return {
+        **ranked,
+        "kernel_proofs": {"checked": getattr(proofs, "checks", 0), "cached": getattr(proofs, "hits", 0),
+                          "identity_error": getattr(proofs, "identity_error", None)},
+        "compact_draft_weight_products": len(getattr(text, "_mtplx_compact_draft_weights", ()) or ()),
+        "prepacked_draft_weight_products": len(getattr(text, "_mtplx_prepacked_draft_weights", ()) or ()),
+        "draft_vocabulary_in_use": in_use,
+        "draft_vocabulary": frspec.get("vocabulary") if in_use else None,
+        "draft_head_norm_checked": bool(getattr(text, "_mtplx_draft_head_norm_checked", False)),
+    }
+
+
+def _health_launch_cuts_payload(proofs=None) -> dict[str, Any]:
     """Every launch cut this process was asked for or has counted: whether it
     proved itself on this GPU (True, False, or None before its first eligible
-    call), why not when it did not, how many graphs were built with it, and
+    call), why not when it did not, how many forwards it served, and
     how many calls it could have served and handed to the stock path, by
     reason. A cut whose proof fails prints one line and the stock path serves;
     until this block that line was the only place it showed, and a decline
@@ -20463,7 +20490,9 @@ def _health_launch_cuts_payload() -> dict[str, Any]:
         from mtplx.kernels import launch_cuts as _cuts
 
         for name, entry in _cuts.report().items():
+            races = proofs.race_report(name) if proofs is not None else []
             if not (
+                races or
                 entry.get("requested")
                 or entry.get("engaged")
                 or entry.get("declined")
@@ -20474,6 +20503,8 @@ def _health_launch_cuts_payload() -> dict[str, Any]:
                 key: entry.get(key)
                 for key in ("requested", "default", "proven", "off_reason", "engaged", "declined")
             }
+            if races:
+                cuts[name]["races"] = races
     except Exception:
         return {}
     return cuts
@@ -27519,6 +27550,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "sampled_draft_chain_rounds",
     "sampled_draft_chain_cuts",
     "sampled_draft_chain_status",
+    "launch_cuts",
     # Grammar-constrained decoding (response_format) counters.
     "constraint_active",
     "constraint_completed",
@@ -34821,7 +34853,7 @@ class _BackgroundWarmup:
         yielded = False
         try:
             if step["kind"] == "gqa_packed_pipelines":
-                step["state"] = "ok" if _prewarm_gqa_packed_pipelines(self.state.runtime) else "skipped"
+                step["state"] = "ok" if _prewarm_gqa_packed_pipelines() else "skipped"
             else:
                 generated = self._ladder_generation(int(step["context"]))
                 tok_s = generated.get("tok_s")
@@ -34936,32 +34968,39 @@ class _BackgroundWarmup:
             pass
 
 
-def _prewarm_gqa_packed_pipelines(runtime: Any = None) -> bool:
+def _prewarm_gqa_packed_pipelines() -> bool:
     """Warm the packed verify pipelines before the first long request.
 
-    The 35B speed pack uses a different attention grouping. Compile its
-    actual group and element type, including its active tensor-unit route.
+    Compile the loaded text trunk's grouping and element type for its verify widths.
     """
     try:
         import mlx.core as mx
 
         from mtplx.attention_split import _env_enabled as _split_env_enabled
         from mtplx.kernels.copy_round_warmup import served
-        from mtplx.kernels.sdpa_gqa_packed import sdpa_gqa_packed_tail
+        from mtplx.kernels.sdpa_gqa_packed import threshold_from_env, verify_widths, verify_kernel
+        from mtplx.kernels.sdpa_nax_flash import sdpa_nax_flash
         from mtplx.kernels.sdpa_nax_flash_dsplit import sdpa_nax_flash_dsplit
 
         if not _split_env_enabled("MTPLX_GQA_PACKED_SDPA"):
             return False
-        shapes = served() if getattr(runtime, "draft_vocabulary", None) else None
-        query_heads, kv_heads, head_size = (
-            shapes.attention if shapes is not None and shapes.attention else (24, 4, 256)
-        )
-        dtype = shapes.dtype if shapes is not None else mx.bfloat16
-        flash = shapes is not None and _split_env_enabled("MTPLX_NAX_FLASH_ROUTE")
-        capacity = 8192
-        keys = mx.zeros((1, kv_heads, capacity, head_size), dtype=dtype)
-        values = mx.zeros((1, kv_heads, capacity, head_size), dtype=dtype)
-        for q_len in (2, 3, 4):
+        shapes = served()
+        if shapes is None or shapes.attention is None:
+            return False
+        query_heads, kv_heads, head_size = shapes.attention
+        dtype = shapes.dtype
+        flash = _split_env_enabled("MTPLX_NAX_FLASH_ROUTE")
+        floors = shapes.portable_thresholds
+        wide = _split_env_enabled("MTPLX_GQA_PACKED_WIDE")
+        if floors is None:
+            floors = dict.fromkeys(verify_widths(wide), threshold_from_env())
+        warmed = False
+        last_capacity = None
+        for q_len, capacity in sorted(floors.items(), key=lambda pair: (pair[1], pair[0])):
+            if capacity != last_capacity:
+                keys = mx.zeros((1, kv_heads, capacity, head_size), dtype=dtype)
+                values = mx.zeros_like(keys)
+                last_capacity = capacity
             window = {
                 "queries": mx.zeros((1, query_heads, q_len, head_size), dtype=dtype),
                 "keys": keys,
@@ -34971,18 +35010,24 @@ def _prewarm_gqa_packed_pipelines(runtime: Any = None) -> bool:
             }
             # The scalar kernel (served wherever the tensor-unit one declines)
             # and, with the flash route on, the kernel that serves the window.
-            outs = [sdpa_gqa_packed_tail(**window)]
+            portable = verify_kernel(q_len, wide)
+            outs = [portable(**window)]
             if flash:
-                outs.append(sdpa_nax_flash_dsplit(**window))
+                accelerated = sdpa_nax_flash_dsplit(**window)
+                outs.append(sdpa_nax_flash(**window) if accelerated is None else accelerated)
             built = [out for out in outs if out is not None]
             if built:
                 mx.eval(built)
+                warmed = True
         # The wide verify lanes of a copy round, when one is switched on.
         from mtplx.kernels.copy_round_warmup import warm_copy_round_pipelines
 
         warm_copy_round_pipelines()
-        return True
-    except Exception:
+        return warmed
+    except (RuntimeError, TypeError, ValueError, OSError) as exc:
+        from mtplx.attention_split import _count_gqa_packed_route_bail
+        _count_gqa_packed_route_bail("prewarm_failed")
+        LOGGER.warning("Packed attention prewarm failed: %s", exc)
         return False
 
 
@@ -35095,7 +35140,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                 ).result()
                 extended["prefill_tokens"] = len(long_ids)
                 extended["tok_s"] = gen.get("tok_s")
-                extended["gqa_packed_pipelines"] = _prewarm_gqa_packed_pipelines(state.runtime)
+                extended["gqa_packed_pipelines"] = _prewarm_gqa_packed_pipelines()
                 extended["ran"] = True
             except BaseException as exc:  # pragma: no cover - never blocks startup
                 extended["error"] = f"{type(exc).__name__}: {exc}"

@@ -4,20 +4,19 @@ Each threadgroup reads one original weight pack and writes directly into one
 contiguous result. The model keeps its original weights for every other call.
 """
 
-from dataclasses import asdict, dataclass
-from functools import lru_cache
-from itertools import accumulate
+from collections import defaultdict
+from dataclasses import dataclass
 
 import mlx.core as mx
+import mlx.nn as nn
 
-from . import launch_cuts
-from .expert_block import products, tables
-from . import library_source
-from .expert_block.geometry import Product, Unfit, dense_product, pack
+from . import launch_cuts, library_source, parallel_projections
+from .expert_block import tables
+from .expert_block.geometry import Product, Unfit, dense_product
 
 
 NAMES = ("qkv", "z", "b", "a")
-WIDTHS = range(1, 8)
+WIDTHS = launch_cuts.DECODE_WIDTHS
 CUT = "recurrent_projections"
 
 
@@ -34,152 +33,128 @@ def modules(layer):
     return tuple(getattr(layer, "in_proj_" + name) for name in NAMES)
 
 
-@lru_cache(maxsize=None)
-def _kernel(shapes: tuple[Product, ...], rows: int, forms: tuple[str, ...]):
-    ends = tuple(accumulate(products.blocks(shape.outputs) for shape in shapes))
-    body = [
-        "const uint sg = simdgroup_index_in_threadgroup;",
-        "const uint lane = thread_index_in_simdgroup;",
-        "const uint block = threadgroup_position_in_grid.y;",
-    ]
-    inputs = ["x"]
-    for name, product, end, begin, form in zip(NAMES, shapes, ends, (0, *ends), forms):
-        buffers = tuple(name + suffix for suffix in ("_w", "_s", "_b"))
-        inputs.extend(buffers)
-        statement = products.every_row(form, product, name.upper(), buffers, "x", name, f"(block - {begin}u)", rows)
-        body.append(f"if (block < {end}u) {{ {statement} return; }}")
-    source = "\n".join(body)
-    header = products.header({"ROWS": rows}, dict(zip((n.upper() for n in NAMES), shapes)))
-    return mx.fast.metal_kernel(
-        name=products.named("recurrent_inputs", header, source), input_names=inputs,
-        output_names=list(NAMES), header=header, source=source,
-    )
-
-
 def _launch(layers, shapes, forms, x):
-    rows = int(x.shape[1])
-    groups = sum(products.blocks(shape.outputs) for shape in shapes)
-    return tuple(_kernel(shapes, rows, forms)(
-        inputs=[x, *(leaf for layer in layers for leaf in pack(layer))],
-        template=[("T", x.dtype)], grid=(products.THREADS, groups, 1),
-        threadgroup=(products.THREADS, 1, 1),
-        output_shapes=[(1, rows, shape.outputs) for shape in shapes],
-        output_dtypes=[x.dtype] * len(shapes),
-    ))
+    return parallel_projections.launch(layers, shapes, forms, x, names=NAMES[-len(shapes):], kind="recurrent_inputs")
 
 
 def _prove(layers, shapes, rows, context):
-    dtype = layers[0].scales.dtype
-    width = shapes[0].inputs
-    cases = [mx.random.normal((1, rows, width), key=mx.random.key(71 * rows)).astype(dtype)]
-    for index, (layer, shape) in enumerate(zip(layers, shapes)):
-        for sample in range(products.sharp_cases(rows)):
-            sharp = products.sharp_rows(pack(layer), shape, dtype, rows, seed=163 * index + sample)
-            if sharp is not None:
-                cases.append(sharp.reshape(1, rows, width))
-    expected = [tables.run(context, lambda x: tuple(layer(x) for layer in layers), x) for x in cases]
-
-    def disagree(forms):
-        ordered = tuple(forms[name] for name in NAMES)
-        failed = set()
-        for x, want in zip(cases, expected):
-            got = tables.run(context, lambda v: _launch(layers, shapes, ordered, v), x)
-            failed.update(name for name, old, new in zip(NAMES, want, got) if not products.same(old, new))
-        return sorted(failed)
-
-    chosen, reason = products.settle(dict(zip(NAMES, ((shape, rows) for shape in shapes))), disagree)
-    return (tuple(chosen[name] for name in NAMES) if chosen else None), reason
+    return parallel_projections.prove(layers, shapes, rows, context, names=NAMES[-len(shapes):], kind="recurrent_inputs")
 
 
-def _check_group(layers, shapes, rows, context):
-    first, reason = _prove(modules(layers[0]), shapes, rows, context)
-    if reason or first is None:
-        return None, reason or "no proven arithmetic"
-    if len(layers) > 1:
-        last, reason = _prove(modules(layers[-1]), shapes, rows, context)
-        if reason or last != first:
-            return None, reason or "the last recurrent layer selected different arithmetic"
-    return first, None
+def _select(group, shapes, rows, context, proofs):
+    first = group[0][1][-len(shapes):]
+    last = first if len(group) == 1 else group[-1][1][-len(shapes):]
+    return parallel_projections.select(first, last, shapes, rows, context, proofs,
+                                       cut=CUT, names=NAMES[-len(shapes):], kind="recurrent_inputs")
 
 
-def install(model, *, dense_geometry=None, proof_cache=None):
-    from mlx import nn
-
-    if not launch_cuts.serves(CUT):
-        return {}
+def install(model, geometry, proofs):
+    """Bind the same four products at each verify width supported by the configuration."""
     text = getattr(model, "language_model", model)
-    trunk = getattr(text, "model", text)
-    recurrent = [layer.linear_attn for layer in getattr(trunk, "layers", ()) if getattr(layer, "is_linear", False)]
-    count = 30 if dense_geometry is None else len(dense_geometry.recurrent_layers)
-    if len(recurrent) != count:
-        launch_cuts.declined(CUT, "recurrent layer count differs from the expected layout")
-        return {"declined": "the model has a different recurrent layer count"}
-    width, outputs = 2048, (8192, 4096, 32, 32)
-    if dense_geometry is not None:
-        rec = dense_geometry.recurrent
-        width, outputs = dense_geometry.width, (rec.conv_width, rec.value_width, rec.value_heads, rec.value_heads)
-    by_shape = {}
-    report = {"layers": 0, "served": [], "declined": {}}
-    widths = launch_cuts.dense_widths() if dense_geometry is not None else WIDTHS
-    for index, layer in enumerate(recurrent):
-        if dense_geometry is not None:
-            object.__setattr__(layer, "_mtplx_recurrent_inputs", None)
-        matrices = modules(layer)
+    dense = getattr(geometry, "mlp_width", None) is not None
+    layers = getattr(getattr(text, "model", text), "layers", ())
+    recurrent = [getattr(layer, "linear_attn", None) for layer in layers if getattr(layer, "is_linear", False)]
+    report = {"layers": 0, "served": [], "gate_pairs": [], "declined": {}}
+    for gdn in recurrent:
+        if gdn is not None:
+            gdn._mtplx_recurrent_inputs = None
+    if not launch_cuts.serves(CUT):
+        return report
+    if len(recurrent) != len(geometry.recurrent_layers):
+        reason = "the recurrent layer count differs from the configuration"
+        launch_cuts.declined(CUT, reason)
+        report["declined"]["trunk"] = reason
+        return report
+    heads = geometry.recurrent
+    expected = (heads.conv_width, heads.value_width, heads.value_heads, heads.value_heads)
+    groups = defaultdict(list)
+    for index, gdn in zip(geometry.recurrent_layers, recurrent):
         try:
-            if dense_geometry is not None and any(type(m) is not nn.QuantizedLinear for m in matrices):
-                raise Unfit("recurrent input is not a plain affine linear")
-            shapes = tuple(dense_product(m, name) for m, name in zip(matrices, NAMES))
-            if shapes[0].inputs != width or tuple(s.outputs for s in shapes) != outputs:
-                raise Unfit("unsupported recurrent input sizes")
-            if any(m.scales.dtype != matrices[0].scales.dtype or s.inputs != width for m, s in zip(matrices, shapes)):
-                raise Unfit("input products have different types or input widths")
-        except Unfit as exc:
-            launch_cuts.declined(CUT, str(exc))
-            if dense_geometry is None:
-                return {"declined": str(exc)}
-            report["declined"][f"recurrent layer {index}"] = str(exc)
+            matrices = modules(gdn)
+            if any(type(matrix) is not nn.QuantizedLinear for matrix in matrices):
+                raise Unfit("a recurrent projection has a custom forward or packing")
+            shapes = tuple(dense_product(matrix, name) for matrix, name in zip(matrices, NAMES))
+            dtype = matrices[0].scales.dtype
+            if tuple(s.outputs for s in shapes) != expected or any(s.inputs != geometry.width for s in shapes):
+                raise Unfit("recurrent widths differ from the configuration")
+            if dtype not in (mx.bfloat16, mx.float16) or any(m.scales.dtype != dtype for m in matrices):
+                raise Unfit("recurrent projections do not share a supported activation type")
+        except (AttributeError, Unfit) as exc:
+            label = f"recurrent layer {index}"
+            report["declined"][label] = str(exc)
+            launch_cuts.declined(CUT, f"{label}: {exc}")
             continue
-        by_shape.setdefault((shapes, matrices[0].scales.dtype), []).append(layer)
-    for (shapes, dtype), layers in by_shape.items():
+        groups[shapes, dtype].append((gdn, matrices))
+    for (shapes, dtype), group in groups.items():
         plans = {}
-        for rows in widths:
-            for context in ("eager", "compiled"):
+        for rows in (launch_cuts.dense_widths() if dense else WIDTHS):
+            for context in (tables.EAGER, tables.COMPILED):
+                forms, reason = _select(group, shapes, rows, context, proofs)
                 label = f"{rows} rows, {context}"
-                if proof_cache is None:
-                    first, reason = _check_group(layers, shapes, rows, context)
-                else:
-                    key = [str(dtype), [asdict(shape) for shape in shapes], rows, context]
-                    first, reason = proof_cache.decide(CUT, key, lambda: _check_group(layers, shapes, rows, context))
-                if reason:
-                    report["declined"][label] = reason
-                    launch_cuts.declined(CUT, f"{label}: {reason}")
-                else:
-                    plans[rows, context] = tuple(first)
+                if forms is not None:
+                    plans[rows, context] = tuple(forms)
                     report["served"].append(label)
+                    continue
+                report["declined"][label] = reason
+                launch_cuts.declined(CUT, f"{label}: {reason}")
+                if dense:
+                    continue  # The dense product rows qualified the four-product form.
+                gates, why = _select(group, shapes[2:], rows, context, proofs)
+                if gates is None:
+                    report["declined"][f"{label}, gates"] = why
+                    launch_cuts.declined(CUT, f"{label}, gates: {why}")
+                else:
+                    plans[rows, context] = tuple(gates)
+                    report["gate_pairs"].append(label)
         if plans:
-            for index, layer in enumerate(layers):
-                layer._mtplx_recurrent_inputs = Binding(modules(layer), shapes, dtype, plans, counts=index == 0)
-            report["layers"] += len(layers)
+            for index, (gdn, matrices) in enumerate(group):
+                gdn._mtplx_recurrent_inputs = Binding(matrices, shapes, dtype, plans, counts=index == 0)
+            report["layers"] += len(group)
     return report
 
 
-def project(binding, x):
-    if len(x.shape) != 3 or x.shape[0] != 1 or x.dtype != binding.dtype:
+def project(binding, x, *, layer=None):
+    if not launch_cuts.requested(CUT):
+        return None
+    if layer is not None and any(getattr(layer, "in_proj_" + n, None) is not m for n, m in zip(NAMES, binding.matrices)):
+        launch_cuts.declined(CUT, "a recurrent projection changed after its bit check")
+        return None
+    if len(x.shape) != 3 or x.shape[0] != 1 or x.shape[-1] != binding.shapes[0].inputs or x.dtype != binding.dtype:
         if binding.counts:
             launch_cuts.declined(CUT, "input shape or dtype")
         return None
     context = launch_cuts.call_context()
     if context is None:
+        from mtplx.attention_context import current_attention_phase
+        if binding.counts and current_attention_phase() != "prefill":
+            launch_cuts.declined(CUT, "outside decode phases")
         return None
-    forms = binding.plans.get((int(x.shape[1]), "compiled" if context == launch_cuts.COMPILED else "eager"))
+    forms = binding.plans.get((int(x.shape[1]), tables.COMPILED if context == launch_cuts.COMPILED else tables.EAGER))
     if forms is None:
         if binding.counts:
             launch_cuts.declined(CUT, f"unserved verify width {x.shape[1]}")
         return None
     if binding.counts:
         launch_cuts.engaged(CUT)
-    return _launch(binding.matrices, binding.shapes, forms, x)
+    if len(forms) == len(NAMES):
+        return _launch(binding.matrices, binding.shapes, forms, x)
+    if binding.counts:
+        launch_cuts.declined(CUT, "four-product form unavailable, grouped the two gates")
+    gates = _launch(binding.matrices[2:], binding.shapes[2:], forms, x)
+    return binding.matrices[0](x), binding.matrices[1](x), *gates
 
 
-launch_cuts.register(CUT, "A", "four recurrent input projections in one verify launch",
-                     lambda: library_source.products()[1])
+def _bind(hybrid):
+    from mtplx.backends.geometry import Geometry
+    dense = getattr(hybrid.runtime, "dense_verify_default", False)
+    try:
+        geometry = Geometry.from_config(vars(hybrid.text.args) if dense else hybrid.config)
+    except (KeyError, TypeError, ValueError) as exc:
+        launch_cuts.declined(CUT, f"unreadable recurrent geometry: {exc}")
+        return
+    install(hybrid.model, geometry, hybrid.proofs)
+
+
+launch_cuts.register(CUT, "A", "issue four recurrent input products together, or group their two proven gates",
+                     lambda: library_source.products()[1], bind_hybrid=_bind,
+                     replay_markers=("mtplx_expert_block_recurrent_inputs_",))
