@@ -916,18 +916,26 @@ def load(
         from .native_mlp import configure_native_mlp
 
         thresholds = None
+        attention_budget = None
         if proofs is not None:
             from .attention_split import _env_enabled
-            from .backends.signature import text_section
+            from .kernels.copy_round_warmup import served_shapes
+            from .kernels.sdpa_gqa_packed import PORTABLE_START, portable_thresholds, proof_context_budget, threshold_from_env
             from .nax_detect import nax_available
+
             if not launch_cuts.requested("packed_verify_attention"):
                 thresholds = {}
-            elif _env_enabled("MTPLX_GQA_PACKED_SDPA") and not nax_available():
-                from .kernels.sdpa_gqa_packed import portable_thresholds
-                floor = int(_os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192"))
-                thresholds = portable_thresholds(geometry, proofs, floor,
-                                                 int(text_section(config).get("max_position_embeddings", floor)),
-                                                 wide=_env_enabled("MTPLX_GQA_PACKED_WIDE"))
+            elif _env_enabled("MTPLX_GQA_PACKED_SDPA"):
+                attention_budget = proof_context_budget(path, config, geometry)
+                if not nax_available():
+                    shapes = served_shapes(getattr(model, "language_model", model))
+                    if shapes is None or shapes.attention != (geometry.heads, geometry.kv_heads, geometry.head_dim):
+                        thresholds = {}
+                        launch_cuts.model_verdict("packed_verify_attention", "loaded attention differs from config")
+                    else:
+                        thresholds = portable_thresholds(geometry, proofs, threshold_from_env(PORTABLE_START),
+                                                         attention_budget, dtype=shapes.dtype,
+                                                         wide=_env_enabled("MTPLX_GQA_PACKED_WIDE"))
         if proofs is None:
             configure_split_full_attention(model)
         else:
@@ -1011,7 +1019,7 @@ def load(
         postconv_factory = None
         from .kernel_selfcheck import maybe_run_model_selfcheck
 
-        selfcheck_report = (maybe_run_model_selfcheck(model, geometry=geometry, proofs=proofs)
+        selfcheck_report = (maybe_run_model_selfcheck(model, geometry=geometry, proofs=proofs, attention_budget=attention_budget)
                             if proofs is not None else maybe_run_model_selfcheck(model))
         # The sampler's top-k read by selection proves its kernels here, once
         # a process, so no request's first sampled read carries the probe.

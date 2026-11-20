@@ -554,6 +554,9 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 _count_gqa_packed_route_bail("capacity_below_threshold")
             elif price_declined:
                 _count_gqa_packed_route_bail("portable_shape_below_winning_capacity")
+                if getattr(self, "_mtplx_count_verify_attention", False):
+                    from .kernels import launch_cuts
+                    launch_cuts.declined("packed_verify_attention", "width or capacity not admitted by its race")
             elif not can_slice_mask:
                 _count_gqa_packed_route_bail("mask_type_unsupported")
             else:
@@ -951,9 +954,8 @@ def configure_split_full_attention(
     blockwise_threshold = int(os.environ.get("MTPLX_BLOCKWISE_ATTN_THRESHOLD", "1024"))
     sdpa_2pass_threshold = int(os.environ.get("MTPLX_SDPA_2PASS_THRESHOLD", "1024"))
     sdpa_2pass_max_q = int(os.environ.get("MTPLX_SDPA_2PASS_MAX_Q", "16"))
-    gqa_packed_threshold = int(
-        os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192")
-    )
+    from .kernels.sdpa_gqa_packed import threshold_from_env, PORTABLE_START, TENSOR_UNIT_FLOOR
+    gqa_packed_threshold = threshold_from_env(PORTABLE_START if portable_thresholds is not None else TENSOR_UNIT_FLOOR)
     exact_gather_last_n = int(
         os.environ.get("MTPLX_VLLM_METAL_PAGED_ATTN_EXACT_GATHER_LAST_N", "0")
         or "0"

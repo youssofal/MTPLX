@@ -708,6 +708,8 @@ def run_kernel_selfcheck(
     flash_next: bool = False,
     matmul_layout: str = "affine",
     attention_geometry=None,
+    attention_budget=None,
+    attention_dtype=None,
     proofs=None,
 ) -> dict[str, Any]:
     """Probe every turbo lane that can engage for this model configuration.
@@ -963,14 +965,15 @@ def run_kernel_selfcheck(
         if attention_geometry is None:
             _record(lane, _SDPA_TOLERANCE, lambda: _check_gqa_packed(mx, dtype, kernel, d=d, q_len=rows))
             return
-        heads, kv, width = attention_geometry
-        def probe():
-            error = _check_gqa_packed(mx, dtype, kernel, d=width, q_len=rows, heads=(heads, kv))
-            return (error, None) if error <= _SDPA_TOLERANCE else (None, f"max error {error}")
-        error, why = proofs.decide(lane, [heads, kv, width, rows, str(dtype)], probe)
         from .kernels import launch_cuts
+        from .kernels.sdpa_gqa_packed import PROOF_CAPACITIES, prove_attention, sdpa_gqa_packed_tail
+
+        results, why = prove_attention(proofs, lane, kernel or sdpa_gqa_packed_tail,
+                                       attention_geometry, attention_dtype or dtype, rows,
+                                       PROOF_CAPACITIES[-1] if attention_budget is None else attention_budget)
         launch_cuts.model_verdict("packed_verify_attention", f"{lane}: {why}" if why else None)
-        _record(lane, _SDPA_TOLERANCE, lambda: float("inf") if why else error)
+        lanes[lane] = _STATUS_FALLBACK if why else _STATUS_OK
+        dmax[lane] = float("inf") if why else max(row["packed_max_abs"] for row in results)
 
     if _env_on("MTPLX_GQA_PACKED_SDPA"):
         record_attention("gqa_packed_sdpa")
@@ -1211,17 +1214,18 @@ def _flash_next_model(model: Any) -> bool:
     return isinstance(model_class, type) and isinstance(model, model_class)
 
 
-def maybe_run_model_selfcheck(model: Any, *, geometry=None, proofs=None) -> dict[str, Any] | None:
+def maybe_run_model_selfcheck(model: Any, *, geometry=None, proofs=None, attention_budget=None) -> dict[str, Any] | None:
     """Run the selfcheck for a freshly loaded model if turbo lanes are active.
 
     Called once from ``runtime.load()`` before the runtime is returned; any
     failure inside the probe itself must never break model loading.
     """
+    model_shapes = None
     try:
         # The warm-up builds a copy round's pipelines for this model's widths.
         from .kernels.copy_round_warmup import note_served_model
 
-        note_served_model(model)
+        model_shapes = note_served_model(model)
     except Exception as exc:  # noqa: BLE001 - a load never fails over a warm-up's bookkeeping
         logger.warning("[mtplx] copy round warm-up could not read the model: %s", exc)
     prism_ternary = _prism_ternary_model(model)
@@ -1247,7 +1251,8 @@ def maybe_run_model_selfcheck(model: Any, *, geometry=None, proofs=None) -> dict
             prism_ternary=prism_ternary,
             flash_next=flash_next,
             matmul_layout=_model_matmul_layout(model),
-            **({"attention_geometry": (geometry.heads, geometry.kv_heads, geometry.head_dim), "proofs": proofs}
+            **({"attention_geometry": (geometry.heads, geometry.kv_heads, geometry.head_dim), "proofs": proofs,
+                "attention_budget": attention_budget, "attention_dtype": getattr(model_shapes, "dtype", dtype)}
                if geometry is not None else {}),
         )
         fallbacks = sorted(
