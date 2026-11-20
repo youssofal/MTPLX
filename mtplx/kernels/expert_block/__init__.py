@@ -263,7 +263,9 @@ class _Binding:
             self._declined(f"{rows} rows: operands are not the packs' element type and shape")
             return None
         context = _context()
-        if context is None and draft:
+        if context is None and (draft or self.draft):
+            # With no explicit position offset the MTP head calls the library
+            # decoder layer directly. Its bound block is still a draft forward.
             context = EAGER
         if context is None:
             from mtplx.attention_context import current_attention_phase

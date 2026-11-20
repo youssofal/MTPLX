@@ -467,9 +467,11 @@ def test_a_draft_geometry_counts_its_own_fallbacks_with_a_trunk_already_bound():
     bound = model.language_model.mtp.layers[0]._mtplx_expert_block
     h, x = expert_block._operands(geometry.of_block(draft), 1, 47)
     assert products.same(bound(h, x, draft=True), h + expert_block.stock(draft, x))
+    # The library decoder calls its block without the explicit-offset hook.
+    assert products.same(draft(x), expert_block.stock(draft, x))
     assert bound(h, x.astype(mx.float32), draft=True) is None
     counted = launch_cuts.report()["draft_expert_block"]
-    assert counted["engaged"] == 1 and sum(counted["declined"].values()) >= 1
+    assert counted["engaged"] == 2 and sum(counted["declined"].values()) >= 1
 
 
 def test_cached_expert_plans_prepare_their_device_tables_before_tracing(tmp_path):
