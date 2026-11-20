@@ -34952,7 +34952,7 @@ def _prewarm_gqa_packed_pipelines() -> bool:
 
         from mtplx.attention_split import _env_enabled as _split_env_enabled
         from mtplx.kernels.copy_round_warmup import served
-        from mtplx.kernels.sdpa_gqa_packed import sdpa_gqa_packed_tail
+        from mtplx.kernels.sdpa_gqa_packed import sdpa_gqa_packed_tail, sdpa_gqa_packed_tail_grouped
         from mtplx.kernels.sdpa_nax_flash import sdpa_nax_flash
         from mtplx.kernels.sdpa_nax_flash_dsplit import sdpa_nax_flash_dsplit
 
@@ -34968,7 +34968,8 @@ def _prewarm_gqa_packed_pipelines() -> bool:
         keys = mx.zeros((1, kv_heads, capacity, head_size), dtype=dtype)
         values = mx.zeros((1, kv_heads, capacity, head_size), dtype=dtype)
         warmed = False
-        for q_len in range(2, 9):
+        wide = _split_env_enabled("MTPLX_GQA_PACKED_WIDE")
+        for q_len in range(2, 17 if wide else 9):
             window = {
                 "queries": mx.zeros((1, query_heads, q_len, head_size), dtype=dtype),
                 "keys": keys,
@@ -34978,7 +34979,8 @@ def _prewarm_gqa_packed_pipelines() -> bool:
             }
             # The scalar kernel (served wherever the tensor-unit one declines)
             # and, with the flash route on, the kernel that serves the window.
-            outs = [sdpa_gqa_packed_tail(**window)]
+            portable = sdpa_gqa_packed_tail_grouped if wide and q_len >= 7 else sdpa_gqa_packed_tail
+            outs = [portable(**window)]
             if flash:
                 accelerated = sdpa_nax_flash_dsplit(**window)
                 outs.append(sdpa_nax_flash(**window) if accelerated is None else accelerated)

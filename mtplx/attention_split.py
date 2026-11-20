@@ -698,9 +698,6 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     )
                 if output is not None:
                     route = "nax_flash"
-                    if getattr(self, "_mtplx_count_verify_attention", False):
-                        from .kernels import launch_cuts
-                        launch_cuts.engaged("packed_verify_attention")
                     self._mtplx_nax_flash_calls = (
                         int(getattr(self, "_mtplx_nax_flash_calls", 0)) + 1
                     )

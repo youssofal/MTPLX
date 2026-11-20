@@ -926,7 +926,8 @@ def load(
                 from .kernels.sdpa_gqa_packed import portable_thresholds
                 floor = int(_os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192"))
                 thresholds = portable_thresholds(geometry, proofs, floor,
-                                                 int(text_section(config).get("max_position_embeddings", floor)))
+                                                 int(text_section(config).get("max_position_embeddings", floor)),
+                                                 wide=_env_enabled("MTPLX_GQA_PACKED_WIDE"))
         if proofs is None:
             configure_split_full_attention(model)
         else:
