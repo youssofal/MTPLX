@@ -578,6 +578,24 @@ def test_native_install_failure_keeps_the_loaded_model_available_serially():
         openai._install_mtp_lane_on_owner(state, object(), {}, native=False)
 
 
+def test_native_preflight_failure_keeps_startup_on_the_serial_path(monkeypatch):
+    from mtplx.kernels import launch_cuts
+
+    args = parse_args(["--scheduler-mode", "mtp_batch", "--mtp-batch-numerics", "b1-exact"])
+    monkeypatch.setenv(launch_cuts.ENV, "a,+cohort_verify")
+    def refused(_args):
+        raise openai.A3BMTPBatchInstallError("native cache check failed")
+    def next_startup_step(_args):
+        raise StopIteration("past scheduler validation")
+    monkeypatch.setattr(openai, "_validate_mtp_batch_settings", refused)
+    monkeypatch.setattr(openai, "_resolve_precision", next_startup_step)
+    state = openai.ServerState.__new__(openai.ServerState)
+    with pytest.raises(StopIteration, match="past scheduler validation"):
+        state.__init__(args)
+    assert args.scheduler_mode == "serial"
+    assert state.native_cohort_install_fallback.endswith("native cache check failed")
+
+
 def test_mtp_batch_scheduler_health_reports_real_width_and_acceptance():
     state = _mtp_batch_dispatch_state()
     state.mtp_batch_lane.numerics_profile = "balanced"

@@ -10610,6 +10610,8 @@ def cmd_serve_public(args: Any) -> int:
     if getattr(args, "strict_warmup", False):
         cmd.append("--strict-warmup")
     child_env_base = os.environ.copy()
+    # The app's provenance applies to this public serve invocation only.
+    child_env_base.pop("MTPLX_APP_PRESET_FLAGS", None)
     child_env_base.update(
         paged_kv_quantization_env(
             getattr(args, "paged_kv_quantization", "off") or "off"

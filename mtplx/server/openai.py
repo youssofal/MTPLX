@@ -3878,6 +3878,18 @@ def _precision_receipt(resolved: Any, kv_quantization: str) -> dict[str, Any]:
     return fields
 
 
+def _serve_serial_after_native_failure(state, exc):
+    from mtplx.kernels import launch_cuts
+    from mtplx.kernels.expert_block import cohort
+
+    reason = f"{type(exc).__name__}: {exc}"
+    state.native_cohort_install_fallback = reason
+    state.args.scheduler_mode = SchedulerMode.SERIAL.value
+    state.args.mtp_batch_numerics = MTPBatchNumerics.THROUGHPUT.value
+    launch_cuts.declined(cohort.CUT, f"install: {reason}", at_install=True)
+    _startup_line(f"[4/6] Native cohort install failed ({reason}). Serving requests serially.")
+
+
 def _install_mtp_lane_on_owner(state, installer, settings, *, native):
     try:
         lane = state.model_scheduler.submit_foreground(
@@ -3889,24 +3901,22 @@ def _install_mtp_lane_on_owner(state, installer, settings, *, native):
     except Exception as exc:
         if not native:
             raise
-        from mtplx.kernels import launch_cuts
-        from mtplx.kernels.expert_block import cohort
-
-        reason = f"{type(exc).__name__}: {exc}"
-        state.native_cohort_install_fallback = reason
-        state.args.scheduler_mode = SchedulerMode.SERIAL.value
-        state.args.mtp_batch_numerics = MTPBatchNumerics.THROUGHPUT.value
-        launch_cuts.declined(cohort.CUT, f"install: {reason}", at_install=True)
-        _startup_line(f"[4/6] Native cohort install failed ({reason}). Serving requests serially.")
+        _serve_serial_after_native_failure(state, exc)
         return None
 
 
 class ServerState:
     def __init__(self, args: argparse.Namespace) -> None:
-        _coerce_family_verify_strategy(args)
-        _validate_mtp_batch_settings(args)
-        _validate_hyper_settings(args)
         self.args = args
+        _coerce_family_verify_strategy(args)
+        try:
+            _validate_mtp_batch_settings(args)
+        except A3BMTPBatchInstallError as exc:
+            from mtplx.mtp_batch_numerics import native_exact_requested
+            if args.scheduler_mode != SchedulerMode.MTP_BATCH or not native_exact_requested(args.mtp_batch_numerics):
+                raise
+            _serve_serial_after_native_failure(self, exc)
+        _validate_hyper_settings(args)
         # The dial sets the attention-history width (the KV switch below)
         # for this model and Mac before that switch is checked and applied.
         self.precision, self.precision_capability = _resolve_precision(args)
