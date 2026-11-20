@@ -236,6 +236,8 @@ class MTPBatchGenerationService:
         self._late_admissions = 0
         self._native_declines: Counter[str] = Counter()
         self._native_phase_routes: dict[str, Counter] = {}
+        self._native_phase_features: dict[str, Counter] = {}
+        self._native_group_refusals: dict[str, Counter] = {}
         self._native_verify_cut_rounds: Counter[str] = Counter()
         self._native_verify_cut_launches: Counter[str] = Counter()
         self._native_verify_cut_refusals: dict[str, Counter] = {}
@@ -292,6 +294,8 @@ class MTPBatchGenerationService:
                     "native_verify_share": (self._native_phase_routes.get("verify", {}).get("native", 0)
                                             / self._target_verify_cycles if self._target_verify_cycles else None),
                     "native_phase_routes": {phase: dict(routes) for phase, routes in self._native_phase_routes.items()},
+                    "native_phase_features": {phase: dict(counts) for phase, counts in self._native_phase_features.items()},
+                    "native_group_refusals": {phase: dict(counts) for phase, counts in self._native_group_refusals.items()},
                     "admissions_during_decode": self._late_admissions, "native_serial_fallbacks": dict(self._native_declines)} if self._native_cohort else {}),
                 "last_owner_finalize": dict(self._last_owner_finalize),
             }
@@ -567,6 +571,9 @@ class MTPBatchGenerationService:
             for cut, reason in refusals:
                 destination.setdefault(cut, Counter())[reason] += 1
 
+        def member_features(job, phase):
+            return reports[job].setdefault("features", {}).setdefault(phase, Counter())
+
         def release_member(job, stream=None):
             live.pop(job, None)
             measured = finish_report(job) if job in widths else {}
@@ -656,6 +663,7 @@ class MTPBatchGenerationService:
                     with self._condition:
                         routes = self._native_phase_routes.setdefault(phase, Counter())
                         routes[program.last_route] += 1
+                        features = self._native_phase_features.setdefault(phase, Counter())
                         if phase == "verify":
                             self._native_verify_cut_rounds.update(program.last_verify_cuts.keys())
                             self._native_verify_cut_launches.update(program.last_verify_cuts)
@@ -665,14 +673,14 @@ class MTPBatchGenerationService:
                             self._last_real_width = len(group)
                             self._last_route_id = self.lane.route_id
                         if program.last_grouped:
-                            routes["grouped_expert_programs"] += 1
+                            features["grouped_expert_programs"] += 1
                         if program.last_shared_inputs:
-                            routes["native_shared_input_norm_rounds"] += 1
+                            features["native_shared_input_norm_rounds"] += 1
                         if phase == "verify" and len(group) > 1:
-                            routes["shared_expert_layers"] += program.last_shared_expert_layers
-                            routes["independent_expert_layers"] += program.geometry.layers - program.last_shared_expert_layers
+                            features["shared_expert_layers"] += program.last_shared_expert_layers
+                            features["independent_expert_layers"] += program.geometry.layers - program.last_shared_expert_layers
                         if program.last_decline:
-                            routes[program.last_decline] += 1
+                            self._native_group_refusals.setdefault(phase, Counter())[program.last_decline] += 1
                     integrated = program.last_support is not None
                     reads = dict(enumerate(program.last_support)) if integrated else {}
                     if by_sampler and not integrated:
@@ -684,11 +692,13 @@ class MTPBatchGenerationService:
                             if support is not None:
                                 reads.update(zip(indices, support, strict=True))
                     for i, ((job, _), value) in enumerate(zip(group, values, strict=True)):
+                        counters = member_features(job, phase)
                         if program.last_shared_inputs:
-                            reports[job].setdefault(phase, Counter())["native_shared_input_norm_rounds"] += 1
+                            counters["native_shared_input_norm_rounds"] += 1
+                        if program.last_decline:
+                            reports[job].setdefault("group_refusals", {}).setdefault(phase, Counter())[program.last_decline] += 1
                         if phase in ("draft", "verify"):
                             value = (value, reads.get(i))
-                            counters = reports[job].setdefault(phase, Counter())
                             if phase == "verify":
                                 reports[job].setdefault("verify_cut_rounds", Counter()).update(program.last_verify_cuts.keys())
                                 reports[job].setdefault("verify_cut_launches", Counter()).update(program.last_verify_cuts)
@@ -697,8 +707,6 @@ class MTPBatchGenerationService:
                             counters["shared_support_reads" if i in reads else "member_support_reads"] += 1
                             if integrated:
                                 counters["support_reads_in_program"] += 1
-                            if program.last_decline:
-                                counters[program.last_decline] += 1
                             if phase == "verify" and len(group) > 1:
                                 counters["shared_expert_layers"] += program.last_shared_expert_layers
                                 counters["independent_expert_layers"] += program.geometry.layers - program.last_shared_expert_layers
@@ -712,9 +720,9 @@ class MTPBatchGenerationService:
                     if phase == "verify":
                         widths[job][width] += 1
                         if route == "native" and grouped:
-                            counters["native_grouped_rounds"] += 1
+                            member_features(job, phase)["native_grouped_rounds"] += 1
                         if indirect:
-                            counters["indirect_expert_dispatches"] += indirect
+                            member_features(job, phase)["indirect_expert_dispatches"] += indirect
                     advance(job, generator, output)
 
         def interleaved_round():

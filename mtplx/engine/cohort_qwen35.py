@@ -425,7 +425,6 @@ class CohortProgram:
             if reason is None:
                 return mode, None
             reasons.append(f"{mode}: {reason}")
-            launch_cuts.declined(CUT, reasons[-1])
         return None, ", ".join(reasons)
 
     def bind_output_width(self, width, proofs):

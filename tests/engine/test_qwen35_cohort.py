@@ -180,8 +180,8 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
             for key in ("accepted_drafts", "rejected_drafts", "drafted_tokens"):
                 assert result["stats"][key] == getattr(solo[i].stats, key)
             route = result["stats"]["native_cohort"]
-            assert route["verify"]["support_reads_in_program"] > 0
-            assert bool(route["verify"].get("native_grouped_rounds")) == group_experts
+            assert route["features"]["verify"]["support_reads_in_program"] > 0
+            assert bool(route["features"]["verify"].get("native_grouped_rounds")) == group_experts
             assert route["verify_share"] == route["verify"]["native"] / sum(result["stats"]["native_verify_widths"].values())
             shared_cut = "cohort_verify" if group_experts else residual_norm.CUT
             assert 0 < route["verify_cut_rounds"][shared_cut] <= route["verify"]["native"]
@@ -197,7 +197,7 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
         assert invalid.request_observability["native_cohort_error_after_tokens"] == 0
     stats = service.snapshot()
     if shared_cuts:
-        assert stats["native_phase_routes"]["draft"]["native_shared_input_norm_rounds"] > 0
+        assert stats["native_phase_features"]["draft"]["native_shared_input_norm_rounds"] > 0
         entries = [e for e in lane.native_programs[0].site._entries.values() if e.native_runs and e.ir.inputs[0].shape == (4, depth+1)]
         assert any(e.cut_dispatches.get(token_embedding.CUT) == 1
                    and e.cut_dispatches.get(residual_norm.CUT) == len(model.language_model.model.layers) for e in entries)
@@ -212,6 +212,7 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
                    for e in entries)
         assert stats["native_verify_cut_launches"]["cohort_recurrent_output"] > 0
     assert stats["native_verify_share"] == stats["native_phase_routes"]["verify"]["native"] / stats["target_verify_cycles"]
+    assert sum(stats["native_phase_routes"]["verify"].values()) == stats["target_verify_cycles"]
     assert stats["native_verify_widths"][4] > 0 and stats["admissions_during_decode"] == 1 + (invalid is not None)
     assert stats["pending"] == stats["active"] == 0
     # A real replay must issue one command buffer for all the verified rows.
@@ -310,16 +311,20 @@ def test_one_native_verify_replays_different_member_widths_together(tmp_path, mo
             return {"group_size": 64, "bits": 8}
         return True
 
+    exercise_growth = bits == 4 and precision == "bfloat16"
+    core = "linear-gdn-from-conv-tape" if exercise_growth else "stock"
     model = tiny_model_with_draft_head(tmp_path, hidden_size=512, num_hidden_layers=2, full_attention_interval=2,
                                       weight_quantization={"bits": bits, "group_size":64, "class_predicate":packing},
                                       moe_intermediate_size=512,
                                       shared_expert_intermediate_size=512,
+                                      linear_num_key_heads=2, linear_num_value_heads=4,
+                                      linear_key_head_dim=128, linear_value_head_dim=128,
                                       layer_types=["linear_attention", "full_attention"])
     model.set_dtype(getattr(mx, precision))
     rt = MTPLXRuntime(model=model, tokenizer=None, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
     expert_block.install(model)
-    geometry, verify, _, _ = cohort_qwen35.bind(rt, capture_backend="stock")
-    solo = cohort_qwen35.CohortProgram(rt, geometry, "verify", capture_backend="stock")
+    geometry, verify, _, _ = cohort_qwen35.bind(rt, capture_backend=core)
+    solo = cohort_qwen35.CohortProgram(rt, geometry, "verify", capture_backend=core)
     widths, keeps = (2, 4, 3, 2), (1, 3, 2, 2)
 
     def fresh(i):
@@ -329,18 +334,20 @@ def test_one_native_verify_replays_different_member_widths_together(tmp_path, mo
         return merge_caches([cache], geometry)
 
     joint_caches, solo_caches = ([fresh(i) for i in range(4)] for _ in range(2))
-    exercise_growth = bits == 4 and precision == "bfloat16"
     live_leaves = set()
     copy = cohort_qwen35.private_copy
     def copy_proof_operand(array):
         assert id(array) not in live_leaves, "the grouping proof copied request state"
         return copy(array)
     monkeypatch.setattr(cohort_qwen35, "private_copy", copy_proof_operand)
-    for turn in range(14 if exercise_growth else 7):
+    for turn in range(20 if exercise_growth else 7):
+        # Seal while every request accepts all drafts, then split their
+        # recurrent ownership by rolling back different prefixes.
+        accepted_widths = widths if exercise_growth and turn < 8 else keeps
         ids = [mx.array([[11 + i + j + turn for j in range(width)]]) for i, width in enumerate(widths)]
         for i, width in enumerate(widths):
             for cache in (joint_caches[i], solo_caches[i]):
-                if exercise_growth and turn == 7 and i == 2:
+                if exercise_growth and turn == 12 and i == 2:
                     for entry in cache:
                         if isinstance(entry, CohortKV):
                             row = entry.rows[0]
@@ -355,11 +362,16 @@ def test_one_native_verify_replays_different_member_widths_together(tmp_path, mo
         before = verify.site.snapshot()
         results = cohort_qwen35.run_members(verify, steps)
         measured = verify.site.report(since=before)
-        for i, ((actual_logits, actual_hidden, actual_capture), width, keep) in enumerate(zip(results, widths, keeps, strict=True)):
+        if exercise_growth and 8 <= turn < 12:
+            assert measured["native"] == 1, measured
+        for i, ((actual_logits, actual_hidden, actual_capture), width, keep) in enumerate(zip(results, widths, accepted_widths, strict=True)):
             expect_logits, expect_hidden, expect_capture = solo(ids[i], solo_caches[i])
             assert compare_outputs([actual_logits, actual_hidden], [expect_logits, expect_hidden]) is None
-            for cache, capture in ((joint_caches[i], actual_capture), (solo_caches[i], expect_capture)):
+            for cache, capture, program in ((joint_caches[i], actual_capture, verify), (solo_caches[i], expect_capture, solo)):
                 if keep != width:
+                    if program.tape:
+                        for index, fields in capture.items():
+                            fields["gdn_meta"] = program.recurrent_metadata[index]
                     assert commit_captured_prefix(cache, capture, keep, width)
                 _advance(cache, keep, rewind=keep != width)
             for actual, expected in zip(joint_caches[i], solo_caches[i], strict=True):
@@ -374,8 +386,8 @@ def test_one_native_verify_replays_different_member_widths_together(tmp_path, mo
         entries = [e for e in verify.site._entries.values() if e.native_runs and e.ir.inputs[0].shape == (1, sum(widths))]
         assert len(entries) >= 2 and len({e.kin for e in entries}) == 1
         for entry in entries:
-            recurrent = entry.ir.outputs[2:2 + len(widths) * len(verify.capture_fields)]
-            assert [leaf.shape[:2] for leaf in recurrent] == [
-                (1, width) for width in widths for _ in verify.capture_fields
-            ]
+            fields = len(verify.capture_fields)
+            for i, width in enumerate(widths):
+                start = 2 + i * (fields + int(verify.tape))
+                assert all(leaf.shape[:2] == (1, width) for leaf in entry.ir.outputs[start:start+fields])
         assert verify.site.report()["keys_last_minute"] >= 2
