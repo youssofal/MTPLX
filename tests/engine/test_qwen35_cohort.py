@@ -310,4 +310,9 @@ def test_one_native_verify_replays_different_member_widths_together(tmp_path, mo
     if exercise_growth:
         entries = [e for e in verify.site._entries.values() if e.native_runs and e.ir.inputs[0].shape == (1, sum(widths))]
         assert len(entries) >= 2 and len({e.kin for e in entries}) == 1
+        for entry in entries:
+            recurrent = entry.ir.outputs[2:2 + len(widths) * len(verify.capture_fields)]
+            assert [leaf.shape[:2] for leaf in recurrent] == [
+                (1, width) for width in widths for _ in verify.capture_fields
+            ]
         assert verify.site.report()["keys_last_minute"] >= 2

@@ -67,10 +67,8 @@ def _member_rows(array, widths):
     return mx.split(array, list(accumulate(widths[:-1])), axis=1)
 
 
-def _last_member_rows(array, widths):
-    if widths is None:
-        return array[:, -1]
-    return mx.concatenate([row[:, -1] for row in _member_rows(array, widths)])
+def _joined(parts, axis=0):
+    return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=axis)
 
 
 def _operand_layout(arrays):
@@ -275,14 +273,16 @@ class CohortProgram:
                     outputs = [mx.concatenate(values)]
         for i, kind in enumerate(kinds):
             if kind == "linear_attention":
-                if self.phase == "commit":
-                    outputs.extend(mx.concatenate([cache[i][slot] for cache in row_caches]) for slot in (0, 1))
-                    continue
-                captures = [result[2][i] for result in results]
-                for name in self.capture_fields:
-                    outputs.append(mx.concatenate([c[name] for c in captures], axis=row_axis))
-                if self.tape:
-                    outputs.append(mx.concatenate([cache[i][1] for cache in row_caches]))
+                # A request owns its recurrent state and rollback tape. Returning
+                # the leaves directly avoids copying them into a shared buffer
+                # whose alias layout changes when only one member rolls back.
+                for cache, result in zip(row_caches, results, strict=True):
+                    if self.phase == "commit":
+                        outputs.extend((cache[i][0], cache[i][1]))
+                    else:
+                        outputs.extend(result[2][i][name] for name in self.capture_fields)
+                        if self.tape:
+                            outputs.append(cache[i][1])
             else:
                 for cache in row_caches:
                     outputs.extend(cache[i].cache)
@@ -315,18 +315,14 @@ class CohortProgram:
         banks = iter(layouts)
         row_axis = 1 if widths is not None else 0
 
-        def collect(*, per_token=True):
-            return mx.concatenate([next(row) for row in outputs], axis=row_axis if per_token else 0)
+        def collect():
+            return _joined([next(row) for row in outputs], row_axis)
 
         flat = [collect()] if self.phase == "append" else [collect(), collect()]
         for kind in kinds:
-            if kind == "linear_attention":
-                flat.extend(collect() for _ in self.capture_fields)
-                if self.tape:
-                    flat.append(collect(per_token=False))
-            else:
-                for row in outputs:
-                    flat.extend(next(row) for _ in range(next(banks).leaves))
+            for row in outputs:
+                n = len(self.capture_fields) + int(self.tape) if kind == "linear_attention" else next(banks).leaves
+                flat.extend(next(row) for _ in range(n))
         return tuple(flat)
 
     def _qualify_group(self, key):
@@ -511,36 +507,17 @@ class CohortProgram:
         if ticket.native and self.last_grouped:
             launch_cuts.model_verdict(CUT, None)
             launch_cuts.engaged(CUT)
-        pos = 1 if self.phase == "append" else 2
+        leaves = iter(out[1 if self.phase == "append" else 2:])
         captures = {}
         for i, entry in enumerate(cache):
             if isinstance(entry, CohortKV):
                 for row in entry.rows:
-                    count = len(row.cache)
-                    row.cache[:] = out[pos : pos + count]
-                    pos += count
+                    row.cache[:] = [next(leaves) for _ in row.cache]
             else:
-                if self.phase == "commit":
-                    conv, final = out[pos : pos + 2]
-                    pos += 2
-                else:
-                    fields = self.capture_fields
-                    capture = dict(zip(fields, out[pos : pos + len(fields)], strict=True))
-                    pos += len(fields)
-                    conv = _last_member_rows(capture["conv_states"], widths)
-                    if self.tape:
-                        capture["state_in"] = tuple(row[1] for row in entry) if isinstance(entry, tuple) else entry[1]
-                        final = out[pos]
-                        pos += 1
-                    else:
-                        final = _last_member_rows(capture["states"], widths)
+                capture = self._restore_recurrent(entry, leaves, streams, widths)
+                if capture is not None:
                     captures[i] = capture
-                if isinstance(entry, tuple):
-                    for row, c, state in zip(entry, _member_rows(conv, None), _member_rows(final, None), strict=True):
-                        row[0], row[1] = c, state
-                else:
-                    entry[0], entry[1] = conv, final
-        arrays = out[pos:]
+        arrays = tuple(leaves)
         if arrays and plan is not None:
             if plan == "greedy":
                 ids, invalid = arrays
@@ -553,6 +530,38 @@ class CohortProgram:
         if self.phase == "verify":
             return out[0], out[1], captures
         return (out[0], out[1]) if self.phase in ("draft", "commit") else out[0]
+
+    def _restore_recurrent(self, entry, leaves, streams, widths):
+        individual = isinstance(entry, tuple)
+        captures, convs, states = [], [], []
+        for i in range(streams):
+            if self.phase == "commit":
+                conv, final = next(leaves), next(leaves)
+            else:
+                capture = {name: next(leaves) for name in self.capture_fields}
+                conv = capture["conv_states"][:, -1]
+                if self.tape:
+                    previous = entry[i][1] if individual else entry[1]
+                    capture["state_in"] = previous if individual or streams == 1 else previous[i:i+1]
+                    final = next(leaves)
+                else:
+                    final = capture["states"][:, -1]
+                captures.append(capture)
+            if individual:
+                entry[i][0], entry[i][1] = conv, final
+            else:
+                convs.append(conv)
+                states.append(final)
+        if not individual:
+            entry[0], entry[1] = _joined(convs), _joined(states)
+        if not captures:
+            return None
+        if streams == 1:
+            return captures[0]
+        if individual:
+            return {name: tuple(member[name] for member in captures) for name in captures[0]}
+        return {name: _joined([member[name] for member in captures], int(widths is not None and name != "state_in"))
+                for name in captures[0]}
 
 
 def bind(runtime, *, capture_backend=None):
