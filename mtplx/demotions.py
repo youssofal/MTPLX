@@ -130,6 +130,12 @@ KINDS: dict[str, str] = {
         "and did not bank one, so a later turn of that session restores from "
         "an earlier boundary and re-prefills more."
     ),
+    "dense_older_fp16_long_eager": (
+        "A Qwen 3.5 dense verify at 64K tokens of context or more, with an FP16 "
+        "pack on a Mac without tensor units (M1 to M4), ran on the shipped eager "
+        "route, where the compiled verifier measured slower: counted once for a "
+        "request that starts there, and once per round for one that grows past it."
+    ),
     "vision_request_eager_verify": (
         "An image request ran on the eager verifier. Image requests take the "
         "compiled verifier on Flash-Next and on the dense Qwen3.5 / Qwen3.8 "
@@ -194,6 +200,7 @@ _BANK_REASON_KINDS: dict[str, str] = {
     "growth_budget_exhausted": "compiled_verify_growth_demotion",
     "block_window_capacity": "compiled_verify_growth_demotion",
     "context_above_threshold": "compiled_verify_context_fence",
+    "older_fp16_long": "dense_older_fp16_long_eager",
 }
 
 

@@ -32,6 +32,19 @@ def secondary_long_width(bound: int, rows: int, primary: int | None) -> bool:
     return bound >= LONG_ROWS and primary is not None and rows != primary
 
 
+# The route a verify takes in that cell: the compiled bank's eager fallback reason, the
+# dense admission record's reason, and the ledger's ``dense_older_fp16_long_eager``.
+OLDER_FP16_LONG = "older_fp16_long"
+
+
+def older_fp16_long(heads: int, kv_heads: int, dim: int, dtype, rows: int) -> bool:
+    """The measured older-family FP16 cell: 16 query heads over 4 KV heads of 256 dims, FP16,
+    no tensor units, a view of ``LONG_ROWS`` or more. Naming this cut in the switch measures it
+    again on the native path."""
+    return (rows >= LONG_ROWS and dtype == mx.float16 and (heads, kv_heads, dim) == (16, 4, 256)
+            and not nax_detect.nax_available())
+
+
 @contextmanager
 def trace(plan):
     """Only the canonical mask built inside this verify may be elided."""
@@ -156,10 +169,7 @@ def prepare(bank, entries, rows):
     _, kv_heads, _, dim = cache.keys.shape
     # At 64K on the older FP16 path, even a declined first-use race cost
     # 0.34–0.90 seconds per width on the M4. The stock masked reduction won.
-    if (
-        bound >= 65536 and cache.keys.dtype == mx.float16 and (heads, kv_heads, dim) == (16, 4, 256)
-        and not nax_detect.nax_available() and not launch_cuts.named(CUT)
-    ):
+    if older_fp16_long(heads, kv_heads, dim, cache.keys.dtype, bound) and not launch_cuts.named(CUT):
         launch_cuts.declined(CUT, f"{rows} rows at 64K or above: stock FP16 attention won")
         return None
     if not launch_cuts.serves(CUT):
