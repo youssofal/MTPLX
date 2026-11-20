@@ -649,8 +649,8 @@ class TensorOffsetKVCache(RotaryOrigin):
         # adds extra offset evals.
         self._granted = False
         self.growth_after_grant = False
-        # Rows the capacity is a multiple of; 0 rounds to ``step`` like the
-        # stock cache. A bank that grows in steps (CompiledVerifyBank.
+        # Rows per full slab. With zero, the stock cache's ``step`` determines
+        # the capacity. A bank that grows in steps (CompiledVerifyBank.
         # dense_capacity_step) sets it, so consecutive requests and the rows
         # of a long answer meet the same few capacities. ``step`` stays the
         # stock cache's own: ``demote`` hands it back unchanged.
@@ -735,8 +735,7 @@ class TensorOffsetKVCache(RotaryOrigin):
             # The final slab only needs to span the remaining answer and its
             # speculative lookahead. An extended copy window may still ask
             # for additional rows and must remain on the same compiled lane.
-            minimum = ((needed + self.step - 1) // self.step) * self.step
-            new_capacity = max(minimum, self.answer_capacity)
+            new_capacity = max(needed, self.answer_capacity)
         extra = new_capacity - capacity
         k_shape = (*self.keys.shape[:2], extra, self.keys.shape[3])
         v_shape = (*self.values.shape[:2], extra, self.values.shape[3])
@@ -751,11 +750,8 @@ class TensorOffsetKVCache(RotaryOrigin):
         self._granted = True
 
     def limit_answer(self, offset: int, additional_rows: int | None) -> None:
-        """Round this request's final grant to the stock cache step."""
-        self.answer_capacity = (
-            None if additional_rows is None
-            else -(-(offset + additional_rows) // self.step) * self.step
-        )
+        """Reserve the exact final answer and lookahead rows from this prompt's offset."""
+        self.answer_capacity = None if additional_rows is None else offset + additional_rows
 
     def _concrete_offset(self):
         """The host-int offset when it is a materialized value, else None.

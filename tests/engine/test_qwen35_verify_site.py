@@ -473,18 +473,19 @@ def test_dense_short_answer_reserves_its_last_slab_to_the_request_budget(tmp_pat
             entry.offset = 4095
     assert bank._fallback_reason(seed, cache, True) is None
     banks = [e for e in cache if isinstance(e, graphbank.TensorOffsetKVCache)]
-    assert banks and all(e.capacity_step == 4096 and e.keys.shape[2] == 4608 for e in banks)
+    final_rows = 4095 + 256 + bank.max_verify_len
+    assert banks and all(e.capacity_step == 4096 and e.keys.shape[2] == final_rows for e in banks)
     for entry in banks:
-        entry.offset = 4600
+        entry.offset = final_rows - 3
     copy = mx.zeros((1, 17), dtype=mx.int32)
     assert bank._fallback_reason(copy, cache, True, extended_window=True) is None
-    assert all(e.keys.shape[2] == 4864 for e in banks)
+    assert all(e.keys.shape[2] == final_rows + 14 for e in banks)
 
     # A second caller can hand the bank already promoted leaves.
     # Its long answer gets full middle slabs again.
     next_bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=8192)
     for entry in banks:
-        entry.offset = 4863
+        entry.offset = final_rows + 13
     assert next_bank._fallback_reason(seed, cache, True) is None
     assert all(e.keys.shape[2] == 8192 for e in banks)
 
