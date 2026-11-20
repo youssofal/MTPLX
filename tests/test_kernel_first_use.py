@@ -107,7 +107,7 @@ def test_only_completed_comparisons_persist_a_decline(tmp_path):
 def test_unreadable_build_metadata_keeps_live_checks_and_reports_the_reason(tmp_path, monkeypatch):
     from mtplx.kernels import first_use
 
-    (tmp_path / "config.json").touch()
+    (tmp_path / "config.json").write_text("{}")
     (tmp_path / "weights.safetensors").touch()
     def missing(*_):
         raise OSError("source disappeared")
@@ -148,9 +148,13 @@ def test_identity_tracks_content_versions_and_gpu_overrides(tmp_path, monkeypatc
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "0" if prior["rehearsal"] else "1")
     assert ProofCache.for_pack(pack).identity != prior
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1" if prior["rehearsal"] else "0")
-    sidecar = pack / "mtp"
+    sidecar = tmp_path / "linked-sidecar"
     sidecar.mkdir()
+    (pack / "mtp").symlink_to(sidecar, target_is_directory=True)
     (sidecar / "weights.safetensors").write_bytes(b"new sidecar")
+    assert ProofCache.for_pack(pack).identity != prior
+    prior = ProofCache.for_pack(pack).identity
+    (sidecar / "weights.safetensors").write_bytes(b"replaced sidecar")
     assert ProofCache.for_pack(pack).identity != prior
     prior = ProofCache.for_pack(pack).identity
     (pack / "config.json").write_text('{"updated":true}')
@@ -199,13 +203,20 @@ def test_native_race_repeats_private_arithmetic_in_one_command_buffer():
     assert len(timing.stock) == len(timing.candidate) == _RACE_ROUNDS
     assert timing.repeats > 1 and all(t > 0 for t in timing)
     assert float(mx.sum(x).item()) == 4096
+    different = gpu_minima(lambda v: v * weight, lambda v: (v * weight, mx.sum(v)), [x], pinned=[weight])
+    receipt = different.receipt()
+    assert receipt["stock_launches"] < receipt["candidate_launches"]
+    assert receipt["price_metric"] == "encode_plus_gpu" and len(different.stock_encode) == _RACE_ROUNDS
 
 
-def test_incomplete_routed_model_geometry_counts_each_affected_cut(monkeypatch):
+@pytest.mark.parametrize("settings", [None, {"num_experts": 0}, {"hc_count": 4}])
+def test_incomplete_routed_model_geometry_counts_each_affected_cut(monkeypatch, settings):
     from mtplx.kernels import first_use, launch_cuts
+    from tests.a3b_tiny_synth import TEXT_CONFIG
 
     monkeypatch.setattr(launch_cuts, "_DECLINED", {})
-    assert first_use.moe_geometry({"model_type": "qwen3_5_moe", "text_config": {"hidden_size": 32}}) is None
+    text = {"hidden_size": 32} if settings is None else {**TEXT_CONFIG, **settings}
+    assert first_use.moe_geometry({"model_type": "qwen3_5_moe", "text_config": text}) is None
     for cut in ("recurrent_projections", "draft_expert_block", "compact_draft_weights",
                 "compact_draft_vocabulary", "sampled_draft_chain", "packed_verify_attention"):
         reason, = launch_cuts._DECLINED[cut]
