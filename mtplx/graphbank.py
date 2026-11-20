@@ -5690,6 +5690,64 @@ class CompiledVerifyBank:
         )
         return logits, hidden, captures
 
+    def round_verify(self, cache: Any, length: int, hidden_variant: str | None):
+        """The verify step a whole-round program calls (``mtplx/round_program.py``).
+
+        The same routing, promotion, bucket and traced step this bank's
+        ``forward_ar_capture`` dispatch takes for a ``length``-row window, up to
+        the call and no further: ``(key, fn, leaves, bucket)``, the leaves in
+        the step's positional order. A string instead says why this round
+        stays on the ordinary dispatch; nothing has been dispatched then, and
+        a restored request's eager rounds are left for that dispatch to count.
+        """
+
+        if self._fixed_m4_dispatch is not None or self.parity or self.parity2:
+            return "bank_mode"
+        if self._generic_read_plan is not None:
+            return "step_read"
+        if self._prepare_compiled_aux is not None or self._rope_delta is not None:
+            return "auxiliary_inputs"
+        probe = mx.zeros((1, int(length)), dtype=mx.int32)
+        reason = self._fallback_reason(probe, cache, True, consume_post_restore=False)
+        if reason is not None:
+            return reason
+        bucket = self._resolve_bucket(cache, int(length))
+        if bucket is None:
+            return "capacity_overflow"
+        max_ctx = _compiled_verify_max_context()
+        if max_ctx and getattr(self, "_last_context_estimate", 0) > max_ctx:
+            return "context_above_threshold"
+        ineligible = self._paged_ineligibility(cache, int(length), bucket)
+        if ineligible is not None:
+            return ineligible
+        self._ensure_shadow(cache)
+        self._apply_bucket(cache, bucket)
+        # The traced body re-seeds every shadow slot from its inputs: the
+        # twins' leaf references would only stop the banks being written in place.
+        self._clear_shadow_leaf_refs()
+        self._held_state_refs.clear()
+        key = self._verify_key(int(length), hidden_variant, bucket, None)
+        fn = self._verify_program(key, int(length), hidden_variant)
+        leaves = self._read_state_leaves(cache)
+        if leaves is None:
+            return "empty_state_leaf"
+        return key, fn, leaves, bucket
+
+    def round_commit(self, cache: Any, leaves: list[Any], bucket: int) -> None:
+        """Install a whole round's committed leaves and count it as a compiled call."""
+
+        self._mirror_commit(cache, leaves)
+        self.stats["calls"] += 1
+        self.stats["compiled_calls"] += 1
+        bucket_key = str(int(bucket))
+        self.stats["buckets"][bucket_key] = self.stats["buckets"].get(bucket_key, 0) + 1
+        self.stats["round_program_calls"] = int(self.stats.get("round_program_calls", 0)) + 1
+
+    def round_restore(self, cache: Any, leaves: list[Any]) -> None:
+        """Put back the leaves an undone round started from (no call is counted)."""
+
+        self._mirror_commit(cache, leaves)
+
     def _note_dispatch_stages(self, native: bool, stages) -> None:
         """Add one compiled call's host stages (seconds) to the request
         record's ``dispatch_ms``: milliseconds summed by stage, with the

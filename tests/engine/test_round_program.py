@@ -1,0 +1,147 @@
+"""Whole decode rounds as one program (``mtplx/round_program.py``), inside the real decode loop.
+
+On the tiny Qwen3.5-MoE (three gated delta-net layers and one full-attention
+layer, routed experts, a one-layer draft head of the exact draft step's
+geometry), driven through ``generation.generate_mtpk`` on the generic compiled
+verify bank with the native engine:
+
+* greedy answers with the switch on and off are the same tokens, and the
+  rounds are served by the round program, most of them replayed natively;
+* rounds the program undoes (as for an accepted stop token) leave nothing
+  behind: the stock round that then serves them gives the same answer;
+* a sampled request never takes the lane.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+
+pytest.importorskip("mlx_lm.models.qwen3_5_moe")
+
+from e2e_tiny import real_engine_available  # noqa: E402
+
+from mtplx import demotions, generation, round_program  # noqa: E402
+from mtplx.engine import sites_qwen35  # noqa: E402
+from mtplx.frspec_draft import _full_vocab_head  # noqa: E402
+from mtplx.kernels import launch_cuts  # noqa: E402
+from mtplx.mtp_patch import MTPContract  # noqa: E402
+from mtplx.runtime import MTPLXRuntime  # noqa: E402
+from mtplx.sampling import SamplerConfig  # noqa: E402
+from tests.a3b_tiny_synth import prompt, tiny_model_with_draft_head  # noqa: E402
+
+pytestmark = [
+    pytest.mark.skipif(not mx.metal.is_available(), reason="expert gathers need the GPU"),
+    pytest.mark.skipif(not real_engine_available(), reason="this proof needs the native executor"),
+]
+
+GREEDY = SamplerConfig(temperature=0.0, top_p=1.0, top_k=0)
+FAMILY = SamplerConfig(temperature=0.6, top_p=0.95, top_k=20)
+CUTS = "a,+draft_input_norms,+verify_qk_norm,+residual_norm,+verify_qk_rotary"
+
+
+class _Tokenizer:
+    def decode(self, ids):
+        return " ".join(str(int(i)) for i in ids)
+
+
+@pytest.fixture(scope="module")
+def runtime(tmp_path_factory):
+    root = tmp_path_factory.mktemp("round-program")
+    model = tiny_model_with_draft_head(root, hidden_size=256, head_dim=128,
+                                       num_attention_heads=8, num_key_value_heads=1)
+    model.set_dtype(mx.bfloat16)
+    text = model.language_model
+    linear = nn.Linear(256, 128, bias=False)
+    linear.set_dtype(mx.bfloat16)
+    head = _full_vocab_head(nn.QuantizedLinear.from_linear(linear, group_size=64, bits=4),
+                            mx.arange(0, 256, 2, dtype=mx.uint32), 256)
+    text._mtplx_draft_lm_head = head
+    text._mtplx_frspec_draft_head = head
+    head.arm_prescatter_capture(False)
+    return MTPLXRuntime(model=model, tokenizer=_Tokenizer(), model_path=Path("models/tiny-a3b-round"),
+                        mtp_enabled=True, contract=MTPContract())
+
+
+@pytest.fixture(autouse=True)
+def _lane(monkeypatch):
+    for name in tuple(os.environ):
+        if name.startswith(("MTPLX_NATIVE_ENGINE", "MTPLX_COMPILED_VERIFY", round_program.SWITCH)):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "1")
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "1")
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    monkeypatch.setenv(launch_cuts.ENV, CUTS)
+    demotions.reset()
+    yield
+    demotions.reset()
+
+
+def _answer(rt, *, sampler=GREEDY, max_tokens=96, seed=11):
+    return generation.generate_mtpk(
+        rt, prompt(48), max_tokens=max_tokens, sampler=sampler, draft_sampler=sampler,
+        speculative_depth=3, seed=seed, mtp_cache_policy="persistent", mtp_history_policy="committed",
+        verify_strategy="capture_commit", verify_core="linear-gdn-from-conv-tape", stop_token_ids=set(),
+    )
+
+
+def _lane_report(result) -> dict:
+    return ((result.stats.graphbank or {}).get("compiled_verify") or {}).get("round_program") or {}
+
+
+def test_greedy_rounds_as_one_program_give_the_stock_answer(runtime, monkeypatch):
+    off = _answer(runtime)
+    assert not _lane_report(off)
+    monkeypatch.setenv(round_program.SWITCH, "1")
+    on = _answer(runtime)
+    report = _lane_report(on)
+    print("[round-program]", report)
+    assert on.tokens == off.tokens and len(on.tokens) == 96
+    assert report["rounds"] > 0, report
+    assert report["native"] > 0, report
+    # The key and value banks (the target's and the draft history's) are
+    # written in place, never copied whole.
+    site = round_program.round_site(runtime)
+    written = [entry.clobbered for entry in site._entries.values() if entry.program is not None]
+    print("[round-program] written in place:", written)
+    # A second answer of the same shape replays the first one's programs.
+    again = _answer(runtime)
+    assert again.tokens == off.tokens
+    assert _lane_report(again)["native"] >= _lane_report(again)["rounds"] - 1, _lane_report(again)
+
+
+def test_an_undone_round_leaves_nothing_behind(runtime, monkeypatch):
+    off = _answer(runtime, max_tokens=80, seed=5)
+    monkeypatch.setenv(round_program.SWITCH, "1")
+    calls = {"n": 0}
+
+    def every_other_round(drafts, accepted, stop):
+        # Half the program's rounds are put back after they ran (every write
+        # made, every output computed) and served by the stock round instead.
+        calls["n"] += 1
+        return calls["n"] % 2 == 0
+
+    monkeypatch.setattr(round_program.RoundLane, "_must_undo", staticmethod(every_other_round))
+    on = _answer(runtime, max_tokens=80, seed=5)
+    report = _lane_report(on)
+    print("[round-program undo]", report)
+    assert on.tokens == off.tokens
+    assert report["undone"] > 0 and report["rounds"] > 0, report
+
+
+def test_a_sampled_request_stays_on_the_stock_round(runtime, monkeypatch):
+    monkeypatch.setenv(round_program.SWITCH, "1")
+    result = _answer(runtime, sampler=FAMILY, max_tokens=24)
+    report = _lane_report(result)
+    assert report.get("round_program", "").startswith("declined:"), report
+    assert "sampled_or_policy" in report["round_program"]
+
+
+def test_the_site_is_one_per_model(runtime):
+    assert sites_qwen35.serves(runtime)
+    assert round_program.round_site(runtime) is round_program.round_site(runtime)

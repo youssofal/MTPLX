@@ -34,6 +34,7 @@ from .a3b_whole_moe import validate_a3b_whole_moe_request
 from .adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from .adaptive_dtemp import build_adaptive_dtemp_controller
 from .attention_context import attention_phase, exact_verify, model_forward_kind
+from . import round_program as _round_program
 from .checkpoint_anchors import (
     AnchorPlan,
     CheckpointSink,
@@ -13786,6 +13787,42 @@ def generate_mtpk(
             hidden_variant=mtp_hidden_variant,
             why_not=_draft_program_admission,
         )
+    # Whole rounds as one program (MTPLX_ROUND_PROGRAM=1, off by default;
+    # mtplx/round_program.py): greedy capture-commit rounds of depth three on
+    # the 35B-A3B's verify family. Every request-wide condition is decided
+    # here; the per-round ones (depth, room, guards) at the round.
+    _round_lane = None
+    _round_lane_admission: dict[str, Any] = {}
+    if _round_program.enabled():
+        _round_lane_blockers = [
+            name
+            for name, blocked in (
+                ("sampled_or_policy", not _greedy_chain_eligible),
+                ("verify_strategy", verify_strategy != "capture_commit"),
+                ("bank", compiled_verify_bank is None or qwen4_fixed_m4_compiled_verify),
+                ("image", vision_splice is not None or _dense_rope_delta is not None),
+                ("depth", int(speculative_depth) != _round_program.DEPTH),
+                ("mtp_position_mode", _mtp_position_offset(0, mode=mtp_position_mode, cap=mtp_position_cap,
+                                                           period=mtp_position_period) is not None),
+                ("qsa_mtp_precompute", qsa_mtp_precompute_active),
+                ("family_capture_commit", family_capture_commit_active),
+                ("lazy_bonus_verify", _lazy_bonus_verify_enabled()),
+                ("omit_speculative_bonus", _omit_speculative_bonus_enabled()),
+                ("draft_core", draft_core == "device-d2"),
+            )
+            if blocked
+        ]
+        if _round_lane_blockers:
+            _round_lane_admission["round_program"] = "declined:" + ",".join(_round_lane_blockers)
+        else:
+            _round_lane = _round_program.RoundLane.for_request(
+                rt,
+                compiled_verify_bank,
+                why_not=_round_lane_admission,
+                hidden_variant=base_hidden_variant,
+                draft_variant=mtp_hidden_variant,
+                order=rt.contract.concat_order,
+            )
     while len(tokens) < max_tokens:
         if first_round_snapshot is None and step >= 1:
             # Top of iteration 2: the cumulative timers now hold exactly
@@ -14768,6 +14805,80 @@ def generate_mtpk(
                 emit_round(event)
                 emit_new_tokens()
                 if _cb_finished:
+                    break
+                continue
+        if (
+            _round_lane is not None
+            and cycle_depth == _round_program.DEPTH
+            and len(tokens) + _round_program.WIDTH <= max_tokens
+            and not _steer_active
+            and _cc_src_idx is None
+            and mtp_cache is not None
+            and _mtp_history_uses_committed_cache(mtp_history_policy)
+        ):
+            _rl = _round_lane.round(
+                cache,
+                mtp_cache,
+                hidden,
+                int(primary),
+                committed_count=len(tokens) - 1,
+                stop=lambda token: _is_stop(token, stop_token_ids),
+                exact=sampler.temperature <= 0,
+            )
+            if _rl is not None:
+                # The round is committed (target, draft history): the stock
+                # accept loop's bookkeeping for the same outcome.
+                _rl_drafts, _rl_accepted = _rl["drafts"], _rl["accepted"]
+                verify_calls += 1
+                verify_time += _rl["seconds"]
+                verify_forward_time += _rl["seconds"]
+                _add_timing(event, "round_program", _rl["seconds"])
+                event["verify_route"] = "round_program"
+                event["round_program"] = {"native": bool(_rl["native"])}
+                for _rl_index, _rl_token in enumerate(_rl_drafts):
+                    drafted += 1
+                    drafted_by_depth[_rl_index] += 1
+                    event["drafts"].append(
+                        {
+                            "depth": _rl_index + 1,
+                            "token": int(_rl_token),
+                            "draft_core": "round-program",
+                            "accepted": _rl_index < _rl_accepted,
+                        }
+                    )
+                for _rl_index in range(_rl_accepted):
+                    accepted += 1
+                    accepted_by_depth[_rl_index] += 1
+                event["accepted_depths"] = _rl_accepted
+                _rl_committed = [int(primary), *_rl_drafts[:_rl_accepted]]
+                tokens.extend(_rl_drafts[:_rl_accepted])
+                _rl_correction = _rl_accepted < len(_rl_drafts)
+                if _rl_correction:
+                    rejected += 1
+                    correction_tokens += 1
+                    event["rejected_at_depth"] = _rl_accepted + 1
+                else:
+                    bonus_tokens += 1
+                mtp_history_live_appended += _rl_accepted
+                mtp_history_tokens_since_materialize += _rl_accepted
+                logits, hidden = _rl["logits"], _rl["hidden"]
+                detach_capture_committed_state(len(tokens))
+                maybe_detach_dirty_state(len(tokens))
+                maybe_rebase_decode_state(len(tokens))
+                _rl_anchor = int(_rl["anchor"])
+                tokens.append(_rl_anchor)
+                pending_primary = _rl_anchor
+                event["bonus_token" if not _rl_correction else "pending_primary"] = _rl_anchor
+                emit_new_tokens()
+                maybe_eval_state_roots(event, len(tokens))
+                emit_round(event)
+                emit_trace()
+                if _is_stop(_rl_anchor, stop_token_ids):
+                    stop_origin = _stop_origin_for_committed(
+                        [*_rl_committed, _rl_anchor],
+                        stop_token_ids,
+                        has_correction=_rl_correction,
+                    ) if _rl_correction else "bonus"
                     break
                 continue
         draft_hidden = hidden
@@ -17654,6 +17765,10 @@ def generate_mtpk(
         )
         a3b_target_prefix_route.demote()
     elif compiled_verify_bank is not None:
+        if _round_lane is not None or _round_lane_admission:
+            compiled_verify_bank.stats["round_program"] = (
+                _round_lane.report() if _round_lane is not None else dict(_round_lane_admission)
+            )
         compiled_verify_report = compiled_verify_bank.to_dict()
         # Demotion is after the decode timing window. Report its complete
         # cost, including evaluated publication copies, in the request stats.
