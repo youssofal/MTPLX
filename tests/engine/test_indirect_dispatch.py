@@ -60,7 +60,7 @@ def test_live_indirect_grid(fixture, external):
         value = mx.array([0] * pad + [99, live, 1, 1], mx.uint32)[pad:] if external else mx.array([live], mx.uint32)
         mx.eval(value)
         for barriers in ("recorded", "minimal", "named"):
-            program.dispatch_form = "concurrent"
+            program.dispatch = "concurrent"
             program.barriers_form = barriers
             got, why = engine.try_run(program, [value])
             assert why == ""
