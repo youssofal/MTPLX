@@ -217,8 +217,9 @@ DRAFT_VOCABULARY = Fence(
 
 # Shapes with a product-path comparison against the parent. The kernels take
 # their dimensions from the loaded layer; this table bounds default admission.
+DENSE_4B_SHAPE = (2560, 9216)
 DENSE_9B_SHAPE = (4096, 12288)
-DENSE_VERIFY_SHAPES = ((2560, 9216), DENSE_9B_SHAPE)
+DENSE_VERIFY_SHAPES = (DENSE_4B_SHAPE, DENSE_9B_SHAPE)
 
 
 def _dense_verify_limits(geometry: Geometry) -> str:

@@ -3178,6 +3178,9 @@ def forward_with_gdn_capture(
 
     head_offsets = verify_head.origins(text_model, cache, int(inputs.shape[1]))
     fa_mask = create_attention_mask(hidden_states, cache[inner.fa_idx])
+    # The dense compiled key includes this attention view. It is a Python
+    # extent even while tracing, so a long-context choice needs no GPU read.
+    dense_attention_rows = getattr(cache[inner.fa_idx], "attention_rows", 0)
     ssm_mask = create_ssm_mask(hidden_states, cache[inner.ssm_idx])
     captures: dict[int, dict[str, mx.array]] = {}
     backend = resolve_gdn_capture_backend(capture_backend)
@@ -3259,7 +3262,8 @@ def forward_with_gdn_capture(
             h, mlp_input = residual_norm.stock(layer.post_attention_layernorm, hidden_states, r)
         # h + layer.mlp(mlp_input): a routed expert block the lane is bound to
         # runs in its four launches, any other MLP as it always did.
-        hidden_states = dense.output(layer.mlp, h, mlp_input) if dense is not None else layer_output(layer, h, mlp_input)
+        hidden_states = (dense.output(layer.mlp, h, mlp_input, attention_rows=dense_attention_rows)
+                         if dense is not None else layer_output(layer, h, mlp_input))
         if taps is not None and layer_idx in taps:
             taps[layer_idx] = hidden_states
         if layer_eval_enabled and (layer_idx + 1) % layer_eval_every == 0:

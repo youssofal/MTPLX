@@ -42,6 +42,28 @@ def test_dense_installer_leaves_other_models_unbound():
     assert dense_mlp.install(SimpleNamespace()) == 0
 
 
+def test_long_four_row_verify_uses_stock_only_for_the_profiled_packing(monkeypatch):
+    from mtplx.kernels import launch_cuts
+
+    # Exercise the packing and geometry filter at a small fixture size.
+    monkeypatch.setattr(dense_mlp, "DENSE_4B_SHAPE", (256, 512))
+    weight = nn.Linear(512, 256, bias=False)
+    weight.set_dtype(mx.bfloat16)
+    x = mx.ones((1, 4, 512), dtype=mx.bfloat16)
+    h = mx.zeros((1, 4, 256), dtype=mx.bfloat16)
+    with launch_cuts.traced_body(), launch_cuts.capture_forward() as routes:
+        for bits in (4, 5):
+            matrix = nn.QuantizedLinear.from_linear(weight, bits=bits, group_size=64)
+            stage = dense_mlp._stage(dense_mlp.DOWN, (matrix,), {}, True, (4,))
+            assert products.same(stage.dispatch(x, h, attention_rows=65535), h + matrix(x))
+            long = stage.dispatch(x, h, attention_rows=65536)
+            if bits == 4:
+                assert long is None
+                assert any(cut == dense_mlp.DOWN and "64K" in why for cut, why in routes.refused)
+            else:
+                assert products.same(long, h + matrix(x))
+
+
 def test_slow_fp16_projection_keeps_the_stock_operations_in_compiled_verify(monkeypatch):
     from mtplx.kernels import launch_cuts
     from mtplx.kernels.first_use import ProofCache

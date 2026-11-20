@@ -5,6 +5,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from ..backends.fences import DENSE_4B_SHAPE
 from . import dense_mlp_wide, launch_cuts, library_source
 from .expert_block import products, tables
 from .expert_block.geometry import DTYPES, Product, Unfit, dense_product, pack
@@ -239,8 +240,9 @@ class _Stage:
     shapes: tuple[Product, ...]
     plans: dict
     counts: bool = True
+    stock_at_64k: bool = False
 
-    def dispatch(self, x, residual=None, *, draft=False):
+    def dispatch(self, x, residual=None, *, draft=False, attention_rows=0):
         context = launch_cuts.call_context()
         shape = self.shapes[0]
         if (
@@ -255,6 +257,10 @@ class _Stage:
         ):
             if self.counts:
                 launch_cuts.declined(self.cut, f"{x.shape} in {context}: input or residual layout")
+            return None
+        if self.stock_at_64k and attention_rows >= 65536 and x.shape[1] == 4:
+            if self.counts:
+                launch_cuts.declined(self.cut, "4 rows at 64K or above: stock MLP won the long verify")
             return None
         forms = self.plans.get(
             (int(x.shape[1]), tables.COMPILED if context == launch_cuts.COMPILED else tables.EAGER)
@@ -296,15 +302,15 @@ class Binding:
         h = x + r
         return h, norm(h)
 
-    def output(self, mlp, h, x, *, draft=False):
+    def output(self, mlp, h, x, *, draft=False, attention_rows=0):
         from mlx_lm.models.activations import swiglu
 
         if self.gate is None and self.down is None:
             return h + mlp(x)
-        gate = self.gate.dispatch(x, draft=draft) if self.gate is not None else None
+        gate = self.gate.dispatch(x, draft=draft, attention_rows=attention_rows) if self.gate is not None else None
         if gate is None:
             gate = swiglu(mlp.gate_proj(x), mlp.up_proj(x))
-        out = self.down.dispatch(gate, h, draft=draft) if self.down is not None else None
+        out = self.down.dispatch(gate, h, draft=draft, attention_rows=attention_rows) if self.down is not None else None
         return h + mlp.down_proj(gate) if out is None else out
 
 
@@ -364,7 +370,16 @@ def _stage(cut, matrices, cache, enabled, widths, proof_cache=None):
                 else:
                     launch_cuts.declined(cut, f"{rows} rows, {context}: {why}")
         cache[key] = plans
-    return _Stage(cut, matrices, shapes, cache[key]) if cache[key] else None
+    if not cache[key]:
+        return None
+    # At 64K the four-row BF16 trunk spent 6.54 ms in the joined MLP
+    # stages versus 4.02 ms in the stock projections. The remaining verify
+    # graph still records and replays, including the residual/norm cut.
+    shape = shapes[0]
+    geometry = (shape.inputs, shape.outputs) if cut == GATE_UP else (shape.outputs, shape.inputs)
+    stock_at_64k = (geometry == DENSE_4B_SHAPE and dtype == mx.bfloat16
+                    and all(p.packing.bits == 4 and p.packing.group == 64 for p in shapes))
+    return _Stage(cut, matrices, shapes, cache[key], stock_at_64k=stock_at_64k)
 
 
 def install(model, *, proof_cache=None):
