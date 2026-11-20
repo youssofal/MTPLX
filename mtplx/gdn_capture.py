@@ -1054,11 +1054,24 @@ def _make_linear_gated_delta_from_conv_tape_kernel():
     )
 
 
-@lru_cache(maxsize=2)
-def _make_linear_gated_delta_from_conv_tape_replay_kernel(copy_window: bool = False):
-    if not mx.metal.is_available():
-        return None
+def _tape_replay_source(copy_window: bool = False, *, device_keep: bool = False) -> str:
+    """The tape replay kernel's source: ``Steps`` rows of the recurrence from
+    ``state_in``, as the capture recorded them.
 
+    ``copy_window`` stages every kept key first and also copies the selected
+    convolution window (the dense commit). ``device_keep`` is the round
+    program's commit: the kept row count ``keep`` is an input read on the
+    device. Every row kept (``keep >= T``) starts from the verify's own final
+    state and replays none; otherwise ``keep`` rows replay from ``state_in``.
+    It also copies the convolution tail of row ``keep - 1`` (``all_conv`` into
+    ``next_conv``), as ``commit_captured_prefix`` does. The stock kernel's
+    text is the same either way, so one source serves both.
+    """
+
+    if device_keep and copy_window:
+        raise ValueError("the device-kept commit has no window copy")
+    state_source = "(keep >= T ? final_state : state_in)" if device_keep else "state_in"
+    steps = "(keep >= T ? 0 : keep)" if device_keep else "Steps"
     source = """
         auto n = thread_position_in_grid.z;
         auto b_idx = n / Hv;
@@ -1074,7 +1087,7 @@ def _make_linear_gated_delta_from_conv_tape_replay_kernel(copy_window: bool = Fa
     """
     read_state = """
 
-        const device StT* state_ptr = state_in + (n * Dv + dv_idx) * Dk;
+        const device StT* state_ptr = """ + state_source + """ + (n * Dv + dv_idx) * Dk;
         float state[n_per_t];
         for (int i = 0; i < n_per_t; ++i) {
           auto s_idx = n_per_t * dk_idx + i;
@@ -1116,7 +1129,7 @@ def _make_linear_gated_delta_from_conv_tape_replay_kernel(copy_window: bool = Fa
             state[i] = static_cast<float>(static_cast<StT>(state[i]));
           }
     """
-    loop = "for (int t = 0; t < Steps; ++t) {\n"
+    loop = "for (int t = 0; t < " + steps + "; ++t) {\n"
     barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     if copy_window:
         # Stage every kept key before updating state. A length-three commit
@@ -1134,16 +1147,10 @@ def _make_linear_gated_delta_from_conv_tape_replay_kernel(copy_window: bool = Fa
         }
         #undef KEY
     """
-    inputs = ["tape", "conv_out", "g", "state_in", "T"]
-    outputs = ["state_out"]
-    name = "mtplx_linear_gated_delta_from_conv_tape_replay_v1"
     if copy_window:
         # The same recurrence on its ordinary contiguous operands. Bind the
         # selected convolution window as a view and write an owned tail.
         # Strides are in elements and include a non-contiguous channel axis.
-        inputs.append("window")
-        outputs.append("window_out")
-        name = "mtplx_dense_tape_commit"
         source += """
             const size_t elements = size_t(WindowRows) * ConvDim;
             const size_t worker = (size_t(dv_idx) * Hv + hv_idx) * 32 + dk_idx;
@@ -1154,9 +1161,50 @@ def _make_linear_gated_delta_from_conv_tape_replay_kernel(copy_window: bool = Fa
                 window_out[b_idx * elements + at] = window[src];
             }
         """
+    if device_keep:
+        source += """
+        const size_t index = (size_t(n)*Dv+dv_idx)*32+dk_idx;
+        const size_t span = size_t(Hv)*Dv*32*B;
+        for (size_t j=index; j<size_t(B)*ConvKeep*ConvDim; j+=span) {
+            const size_t per_batch = size_t(ConvKeep)*ConvDim;
+            const size_t ix = (j/per_batch*T+(keep-1))*per_batch+j%per_batch;
+            next_conv[j] = all_conv[ix];
+        }
+    """
+    return source
+
+
+@lru_cache(maxsize=2)
+def _make_linear_gated_delta_from_conv_tape_replay_kernel(copy_window: bool = False):
+    if not mx.metal.is_available():
+        return None
+    inputs = ["tape", "conv_out", "g", "state_in", "T"]
+    outputs = ["state_out"]
+    name = "mtplx_linear_gated_delta_from_conv_tape_replay_v1"
+    if copy_window:
+        inputs.append("window")
+        outputs.append("window_out")
+        name = "mtplx_dense_tape_commit"
     return mx.fast.metal_kernel(
-        name=name, input_names=inputs, output_names=outputs, source=source,
+        name=name, input_names=inputs, output_names=outputs, source=_tape_replay_source(copy_window),
         ensure_row_contiguous=not copy_window,
+    )
+
+
+@lru_cache(maxsize=1)
+def make_tape_commit_kernel():
+    """The round program's commit (``_tape_replay_source(device_keep=True)``):
+    inputs ``tape, conv_out, g, state_in, T, keep, final_state, all_conv``,
+    outputs ``state_out, next_conv``. Templates as the replay's, plus
+    ``ConvKeep`` (convolution rows kept) and ``B`` (batch)."""
+
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="mtplx_round_tape_commit",
+        input_names=["tape", "conv_out", "g", "state_in", "T", "keep", "final_state", "all_conv"],
+        output_names=["state_out", "next_conv"],
+        source=_tape_replay_source(device_keep=True),
     )
 
 

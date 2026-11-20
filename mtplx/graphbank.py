@@ -5825,10 +5825,24 @@ class CompiledVerifyBank:
         self.stats["buckets"][bucket_key] = self.stats["buckets"].get(bucket_key, 0) + 1
         self.stats["round_program_calls"] = int(self.stats.get("round_program_calls", 0)) + 1
 
-    def round_restore(self, cache: Any, leaves: list[Any]) -> None:
-        """Put back the leaves an undone round started from (no call is counted)."""
+    def round_restore(self, cache: Any, leaves: list[Any], bucket: int | None = None) -> None:
+        """Put back the leaves an undone round started from. ``bucket``: the
+        round ``round_commit`` counted, taken back off (the stock round that
+        serves it counts its own call); it is counted as undone instead."""
 
         self._mirror_commit(cache, leaves)
+        if bucket is None:
+            return
+        self.stats["calls"] -= 1
+        self.stats["compiled_calls"] -= 1
+        bucket_key = str(int(bucket))
+        left = self.stats["buckets"].get(bucket_key, 0) - 1
+        if left > 0:
+            self.stats["buckets"][bucket_key] = left
+        else:
+            self.stats["buckets"].pop(bucket_key, None)
+        self.stats["round_program_calls"] = int(self.stats.get("round_program_calls", 0)) - 1
+        self.stats["round_program_undone"] = int(self.stats.get("round_program_undone", 0)) + 1
 
     def _note_dispatch_stages(self, native: bool, stages) -> None:
         """Add one compiled call's host stages (seconds) to the request

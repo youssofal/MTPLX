@@ -5,14 +5,14 @@ wait: the draft chain (three eager draft steps and their read), the verify
 replay, the host's acceptance read, then the target commit and the draft
 history append. Here the whole round is one function of arrays: the draft
 hidden row, the anchor token, the draft history banks and their offset, and
-every state leaf of the target's verify bank. It returns the three drafts, the
-accepted count, the next anchor, its hidden and logits rows, the next history
-banks and the committed target leaves, plus the bank rows it overwrites in
-place (so a round can be undone). The native engine records it like the
-verify step (``ROUND_SITE``) and replays it as one command buffer; the host
-reads the drafts, the count and the anchor once a round.
+every state leaf of the target's verify bank (and, for a sampled round, its
+seven uniforms). It returns the three drafts, the accepted count, the next
+anchor, its hidden and logits rows, the next history banks and the committed
+target leaves (and a sampled round's reads). The native engine records it
+like the verify step (``ROUND_SITE``) and replays it as one command buffer;
+the host reads the drafts, the count and the anchor once a round.
 
-Exactness (class A; greedy rounds). Every piece is the stock round's own
+Exactness (class A, greedy and sampled). Every piece is the stock round's own
 arithmetic, in the stock order:
 
 * the draft steps are the exact draft step (``kernels.draft_step.program``):
@@ -23,29 +23,38 @@ arithmetic, in the stock order:
 * the verify is the bank's own step for this bucket, routed and promoted by
   the bank exactly as its dispatch would (``CompiledVerifyBank.round_verify``)
   and traced under the request's exactness scope;
-* acceptance and the next anchor are argmaxes of the same logits rows;
+* greedy acceptance and the next anchor are argmaxes of the same logits
+  rows; a sampled round draws from the request's own generator first, the
+  device predicts every draw in float32 and the host confirms each one with
+  the stock law in float64 (``confirm``): a round it draws otherwise is
+  undone and the stock round serves it from the same uniforms;
 * the target commit keeps the verified prefix with the tape replay's own
-  arithmetic, the kept row count read on the device (``_commit_kernel``);
+  source, the kept row count read on the device
+  (``gdn_capture.make_tape_commit_kernel``), held to the stock commit's bits
+  at every kept count on this GPU before a request takes the lane
+  (``prove_commit``);
 * the history projects every possible kept prefix with its own row count (a
   one-row product and a three-row one are different kernels) and writes the
   one the count selects, as the stock append writes exactly the kept rows.
 
 The engine's first-use check holds each recorded program to the MLX round bit
-for bit, and the request's answer to the stock lane's
-(``tests/engine/test_round_program.py``: same tokens, same final caches).
+for bit, on the key and value banks in place (the rows the round writes,
+``_windows``), any private copy admitted against the memory guard; and the
+request's answer to the stock lane's (``tests/engine/test_round_program.py``:
+same tokens).
 
 A round the program does not serve is left untouched for the stock round: a
-sampled request (for now), a round of another depth, one near ``max_tokens``,
-a steering guard, every bank condition ``round_verify`` names. A round whose
-accepted drafts hold a stop token is undone from the rows the program saved
-(the stock round ends a response at that token with its own bookkeeping) and
-served by the stock round.
+round of another depth, one near ``max_tokens``, a steering guard, a request
+with an image in its history (the rotary delta is an auxiliary input the round
+does not take yet), every bank condition ``round_verify`` names. A round whose
+accepted drafts hold a stop token is undone (every row it wrote lies past the
+committed length; the offsets, convolution tails and recurrent states it
+started from were held) and served by the stock round, which ends the answer
+with its own bookkeeping.
 """
 
 from __future__ import annotations
 
-import ast
-import inspect
 import os
 import time
 from collections import Counter
@@ -68,42 +77,22 @@ def enabled() -> bool:
 # ---- the target commit at a device-chosen prefix -----------------------------
 
 
-@lru_cache(maxsize=1)
 def _commit_kernel():
-    """``gdn_capture``'s tape replay with the kept row count read on the device.
-
-    The source is the verified replay kernel's own, with two edits: the state
-    starts from the verify's final state when every row is kept (no replay),
-    and the replay runs ``keep`` steps instead of a host constant. It also
-    copies the convolution tail of row ``keep - 1``, as the stock commit does.
+    """``gdn_capture``'s tape replay with the kept row count read on the device
+    (``gdn_capture.make_tape_commit_kernel``: one source with the stock
+    replay). The state starts from the verify's final state when every row is
+    kept (no replay); otherwise ``keep`` rows replay from the verify's input
+    state. It also copies the convolution tail of row ``keep - 1``, as the
+    stock commit does. ``prove_commit`` holds it to the stock commit's bits on
+    this GPU before a request takes the lane.
     """
 
     from . import gdn_capture as gc
 
-    definition = ast.parse(inspect.getsource(gc._make_linear_gated_delta_from_conv_tape_replay_kernel)).body[0]
-    source = next(node.value.value for node in definition.body
-                  if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant))
-    start = "const device StT* state_ptr = state_in +"
-    steps = "t < Steps"
-    if source.count(start) != 1 or source.count(steps) != 1:
-        raise RuntimeError("the tape replay kernel changed shape; the round commit needs its review")
-    source = source.replace(start, "const device StT* state_ptr = (keep >= T ? final_state : state_in) +")
-    source = source.replace(steps, "t < (keep >= T ? 0 : keep)")
-    source += """
-        const size_t index = (size_t(n)*Dv+dv_idx)*32+dk_idx;
-        const size_t span = size_t(Hv)*Dv*32*B;
-        for (size_t j=index; j<size_t(B)*ConvKeep*ConvDim; j+=span) {
-            const size_t per_batch = size_t(ConvKeep)*ConvDim;
-            const size_t ix = (j/per_batch*T+(keep-1))*per_batch+j%per_batch;
-            next_conv[j] = all_conv[ix];
-        }
-    """
-    return mx.fast.metal_kernel(
-        name="mtplx_round_tape_commit",
-        input_names=["tape", "conv_out", "g", "state_in", "T", "keep", "final_state", "all_conv"],
-        output_names=["state_out", "next_conv"],
-        source=source,
-    )
+    kernel = gc.make_tape_commit_kernel()
+    if kernel is None:
+        raise RuntimeError("the round commit needs the Metal GPU")
+    return kernel
 
 
 def commit_recurrent(capture: dict, last_state: mx.array, keep: mx.array) -> tuple[mx.array, mx.array]:
@@ -126,6 +115,115 @@ def commit_recurrent(capture: dict, last_state: mx.array, keep: mx.array) -> tup
         output_dtypes=[old.dtype, history.dtype],
     )
     return next_conv, state
+
+
+_COMMIT_PROOF_ATTRIBUTE = "_mtplx_round_commit_proof"
+_PROOF_ATTEMPTS = 3
+
+
+def prove_commit(rt: Any) -> str | None:
+    """First use on this GPU: the round's commit gives the stock commit's bits
+    (``gdn_capture.commit_captured_prefix``: the tape replay of ``keep`` rows
+    from the verify's input state, and that row's convolution tail) at every
+    kept count, 1 to ``WIDTH``, on a capture of the loaded model's own first
+    recurrent layer. Every row kept compares the verify's final state with
+    the stock replay of all of them. None when it holds, else why not.
+
+    A completed verdict is kept for the process; a failure to run it (memory,
+    say) is retried on later requests, and kept after ``_PROOF_ATTEMPTS``.
+    """
+
+    record = getattr(rt, _COMMIT_PROOF_ATTRIBUTE, None)
+    if isinstance(record, dict) and "verdict" in record:
+        return record["verdict"]
+    if not isinstance(record, dict):
+        record = {"attempts": 0}
+        object.__setattr__(rt, _COMMIT_PROOF_ATTRIBUTE, record)
+    try:
+        verdict = _commit_differs(rt)
+    except Exception as exc:  # a proof that cannot run declines this request only
+        record["attempts"] += 1
+        why = f"commit proof did not run: {type(exc).__name__}: {exc}"
+        if record["attempts"] >= _PROOF_ATTEMPTS:
+            record["verdict"] = why
+        return why
+    record["verdict"] = verdict
+    return verdict
+
+
+def _commit_differs(rt: Any) -> str | None:
+    from . import gdn_capture as gc
+    from .kernels.launch_cuts import bits_equal
+
+    text = getattr(rt.model, "language_model", rt.model)
+    inner = text.model
+    index = next((i for i, layer in enumerate(inner.layers) if getattr(layer, "is_linear", False)), None)
+    if index is None:
+        return "no recurrent layer to commit"
+    layer = inner.layers[index]
+    make_cache = getattr(text, "make_cache", None) or rt.model.make_cache
+    cache = make_cache()[index]
+    weight = layer.input_layernorm.weight
+    rows = [mx.random.normal((1, WIDTH, int(weight.shape[-1])), key=mx.random.key(seed)).astype(weight.dtype)
+            for seed in (2711, 2713)]
+    capture = None
+    for x in rows:
+        # The first forward leaves a live state; the second is the verify whose
+        # capture the commit keeps a prefix of.
+        _out, capture = gc.gdn_forward_with_capture(layer.linear_attn, layer.input_layernorm(x), mask=None,
+                                                    cache=cache, capture_backend="linear_gdn_from_conv_tape")
+    if not isinstance(capture, dict) or "tape" not in capture:
+        return "the stock capture made no tape"
+    final = cache[1]
+    mx.eval(final, *(value for value in capture.values() if isinstance(value, mx.array)))
+    meta = capture.get("gdn_meta", capture.get("gdn"))
+    for keep in range(1, WIDTH + 1):
+        conv, state = commit_recurrent(capture, final, mx.array(keep, dtype=mx.int32))
+        stock_state = gc._linear_gated_delta_from_conv_tape_replay(
+            capture["tape"], capture["conv_out"], capture["g"], capture["state_in"], meta, steps=keep)
+        stock_conv = mx.contiguous(capture["conv_states"][:, keep - 1 - int(capture.get("capture_start", 0))])
+        if stock_state is None:
+            return "the stock tape replay is unavailable"
+        if not bits_equal(conv, stock_conv):
+            return f"convolution tail differs from the stock commit at {keep} kept rows"
+        if not bits_equal(state, stock_state):
+            return f"recurrent state differs from the stock commit at {keep} kept rows"
+    return None
+
+
+def _room(need: int) -> bool:
+    """Law 5: a private copy for a first-use check only when the memory guard
+    leaves room for it beside the request (over the abort floor, as a
+    request's own growth is charged). A Mac the guard cannot read, or a guard
+    the operator switched off, reports no shortfall, as for every request."""
+
+    from .system_memory import admission_shortfall_bytes, read_system_memory
+
+    return admission_shortfall_bytes(read_system_memory(), growth_bytes=int(need), floor="abort") == 0
+
+
+def _windows(spec: list, paged: list[bool], *, first_leaf: int) -> list[tuple]:
+    """The banks a round writes only its own rows of (``ReplaySite.begin``),
+    as ``(input, axis, offset input, rows, output)``: the draft history's keys
+    and values (inputs 2 and 3, outputs 5 and 6) from the history offset
+    (input 4), the three draft rows and the kept prefix's rows after the
+    anchor's; each attention layer's verify keys and values from that layer's
+    own offset leaf. A paged bank's rows run along its first two axes. The
+    committed leaves are outputs from 7 on, in the leaves' order."""
+
+    from .graphbank import VERIFY_SPEC_KIND_FULL_ATTN
+
+    found = [(2, 2, 4, WIDTH, 5), (3, 2, 4, WIDTH, 6)]
+    layouts = iter(paged)
+    position = 0
+    for _idx, kind, n in spec:
+        if kind == VERIFY_SPEC_KIND_FULL_ATTN:
+            axis = (0, 1) if next(layouts) else 2
+            if n == 3:
+                for bank in (position, position + 1):
+                    found.append((first_leaf + bank, axis, first_leaf + position + 2, WIDTH, 7 + bank))
+        position += int(n)
+    return found
 
 
 # ---- the draft history the projections write into ---------------------------
@@ -160,24 +258,6 @@ def _choose(options: list, which: mx.array):
     for index in reversed(range(len(options) - 1)):
         value = mx.where(which == index, options[index], value)
     return value
-
-
-def _rows(leaf: mx.array, start: mx.array, count: int, *, paged: bool) -> mx.array:
-    """``count`` token rows of a key or value bank from ``start``: axis 2 of a
-    dense bank ``[1, heads, capacity, dim]``; the flattened first two axes of a
-    paged one ``[blocks, block_size, heads, dim]`` (rows are contiguous)."""
-
-    if paged:
-        flat = leaf.reshape(-1, *leaf.shape[2:])
-        return mx.slice(flat, start.reshape(1), axes=(0,), slice_size=(count, *leaf.shape[2:]))
-    return mx.slice(leaf, start.reshape(1), axes=(2,), slice_size=(*leaf.shape[:2], count, leaf.shape[3]))
-
-
-def _put_rows(leaf: mx.array, rows: mx.array, start: mx.array, *, paged: bool) -> mx.array:
-    if paged:
-        flat = leaf.reshape(-1, *leaf.shape[2:])
-        return mx.slice_update(flat, rows, start.reshape(1), axes=(0,)).reshape(leaf.shape)
-    return mx.slice_update(leaf, rows, start.reshape(1), axes=(2,))
 
 
 # ---- a sampled round's verdict on the device, confirmed on the host ------------
@@ -297,17 +377,13 @@ def confirm(plan: Any, sampler: Any, read_plan: tuple, logits: mx.array, support
 
     The draft picks are the serial reader's (``host_distribution``,
     ``host_pick``); the target rows are the verify step's own read
-    (``batched_distributions_from_step_read``); each kept draft is a uniform at
-    most ``acceptance_probability``; a rejection draws the residual and a full
-    keep the bonus row, each with the next uniform, as ``Generator.choice``
-    would (``host_pick``).
+    (``batched_distributions_from_step_read``); the rest is ``host_round``.
     """
 
     import numpy as np
 
     from . import qwen4_draft_device_chain as chain
     from .fast_sampling import batched_distributions_from_step_read
-    from .sampling import acceptance_probability, residual_distribution
 
     depth = len(drafts)
     qs = []
@@ -319,13 +395,50 @@ def confirm(plan: Any, sampler: Any, read_plan: tuple, logits: mx.array, support
     batch = batched_distributions_from_step_read(target, read_plan, logits, sampler, depth + 1)
     if batch is None:
         return False
+    return host_round(batch, qs, drafts, uniforms) == (accepted, anchor)
+
+
+def host_round(batch: Any, qs: list, drafts: list[int], uniforms) -> tuple[int, int]:
+    """(accepted, next anchor) of the stock batched accept loop
+    (``generate_mtpk``, its ``target_distribution_batch`` branch) on these
+    distributions, with the round's uniforms in the order that loop draws
+    them: after the ``depth`` draft draws, one a tested draft, then one for
+    the residual or the bonus.
+
+    The same doubles as the stock loop, not merely the same law: each test is
+    ``min(1, p/q)`` on ``batch.probability`` and the draft's own probability
+    (1 when q is 0 and p is not, 0 when both are), not on a renormalized copy
+    of the row; a rejection draws ``residual_distribution`` of the row's
+    distribution as ``sample_from_distribution`` would; the bonus draws from
+    the row's own ids and probabilities, as ``batch.sample`` hands them to
+    ``Generator.choice`` (``host_pick``).
+    """
+
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from . import qwen4_draft_device_chain as chain
+    from .sampling import SparseDistribution, residual_distribution
+
+    depth = len(drafts)
     for i in range(depth):
-        p = batch.to_distribution(i)
-        if float(uniforms[depth + i]) <= acceptance_probability(p, qs[i], drafts[i]):
+        token, draft_q = int(drafts[i]), qs[i]
+        p = batch.probability(i, token)
+        q = draft_q.probability(token) if isinstance(draft_q, SparseDistribution) else float(draft_q[token])
+        accept = 1.0 if q <= 0 and p > 0 else (0.0 if q <= 0 else min(1.0, p / q))
+        if float(uniforms[depth + i]) <= accept:
             continue
-        correction = chain.host_pick(residual_distribution(p, qs[i]), float(uniforms[depth + i + 1]))
-        return accepted == i and anchor == int(correction)
-    return accepted == depth and anchor == chain.host_pick(batch.to_distribution(depth), float(uniforms[2 * depth]))
+        residual = residual_distribution(batch.to_distribution(i), draft_q)
+        if not isinstance(residual, SparseDistribution):
+            # A dense residual, as ``sample_from_distribution`` draws one.
+            dense = np.asarray(residual, dtype=np.float64)
+            dense = dense / dense.sum()
+            residual = SimpleNamespace(token_ids=np.arange(dense.shape[0]), probs=dense)
+        return i, int(chain.host_pick(residual, float(uniforms[depth + i + 1])))
+    keep = batch.probs[depth] > 0
+    row = SimpleNamespace(token_ids=batch.token_ids[depth, keep], probs=batch.probs[depth, keep])
+    return depth, int(chain.host_pick(row, float(uniforms[2 * depth])))
 
 
 def uniforms_used(accepted: int) -> int:
@@ -340,7 +453,7 @@ def uniforms_used(accepted: int) -> int:
 
 def _output_name(index: int) -> str:
     names = ("drafts", "accepted", "next anchor", "next hidden", "next logits", "history keys", "history values")
-    return names[index] if index < len(names) else f"output[{index}] (committed leaves, then saved rows)"
+    return names[index] if index < len(names) else f"output[{index}] (committed leaves, then a sampled round's reads)"
 
 
 def round_site(rt: Any):
@@ -355,7 +468,10 @@ def round_site(rt: Any):
     site = getattr(rt, _SITE_ATTRIBUTE, None)
     if site is None:
         ref = weakref.ref(rt)
-        site = ReplaySite(ROUND_SITE, output_names=_output_name)
+        # Two recordings of a round can differ only by the copies MLX makes of
+        # a bank a running command buffer still holds; this site settles such
+        # a pair on the shorter (``site.copies_only``), with two bit checks.
+        site = ReplaySite(ROUND_SITE, output_names=_output_name, settle_copies=True)
         site.pin_from(lambda: _pins(ref()))
         site.pin_before_each_recording(sites_qwen4.persistent_operands)
         object.__setattr__(rt, _SITE_ATTRIBUTE, site)
@@ -435,6 +551,9 @@ class RoundLane:
                 return refuse("the draft chain reads no compact row")
             if int(read_plan[0]) != int(plan.top_k):
                 return refuse("draft and target candidate counts differ")
+        why = prove_commit(rt)
+        if why is not None:
+            return refuse(f"commit proof: {why}")
         return cls(rt, bank, **settings)
 
     # -- one round -----------------------------------------------------------
@@ -469,7 +588,19 @@ class RoundLane:
             try:
                 passed, why = step_owner._attention_class(inputs, step, extent)
             except Exception as exc:  # the class proof is a precondition, never fatal
-                passed, why = None, f"{type(exc).__name__}: {exc}"
+                # A proof that could not run (no memory for its banks, say)
+                # declines this round only; a later round tries again, and
+                # after a few failures the class keeps the reason.
+                failures = getattr(self.rt, "_mtplx_round_class_failures", None)
+                if failures is None:
+                    failures = Counter()
+                    object.__setattr__(self.rt, "_mtplx_round_class_failures", failures)
+                failures[category] += 1
+                why = f"{type(exc).__name__}: {exc}"
+                if failures[category] < _PROOF_ATTEMPTS:
+                    return why
+                why += f" ({failures[category]} attempts)"
+                passed = None
             self.classes[category] = None if passed else (why or "padding proof failed")
         return self.classes[category]
 
@@ -593,6 +724,7 @@ class RoundLane:
             key, fn, leaves, bucket = routed
             del routed  # the leaves' only holders must be their cache entries and the inputs
             spec = list(self.bank._spec or [])
+            n_leaves = sum(n for _i, _k, n in spec)
             paged = [hasattr(cache[idx], "num_blocks") for idx, kind, _n in spec if kind == VERIFY_SPEC_KIND_FULL_ATTN]
             # (The paged layout keys the program: its leaves have another shape.)
             banks: set[int] = set()
@@ -643,7 +775,13 @@ class RoundLane:
                 state, drawn, uniform_inputs = None, None, []
             inputs = [hidden, anchor, entry.keys, entry.values, offset_array, *uniform_inputs, *leaves]
             del leaves
-            ticket = site.begin(identity, inputs, planned=True, extra_refs=1, quiet=quiet)
+            # Law 5: the first-use check runs on the key and value banks in
+            # place (the rows this round writes, as the verify site and the
+            # draft step do), and any private copy it still needs is admitted
+            # against the memory guard; without room the MLX round serves.
+            windows = _windows(spec, paged, first_leaf=len(inputs) - n_leaves)
+            ticket = site.begin(identity, inputs, planned=True, extra_refs=1, quiet=quiet,
+                                admit=_room, windows=windows)
             try:
                 outputs = ticket.outputs if ticket.native else program(*inputs)
             except _NoRead as exc:
@@ -653,10 +791,16 @@ class RoundLane:
                     rng.bit_generator.state = state
                 return decline("the verify step made no read")
             except Exception as exc:
-                if not ticket.native:
-                    ticket.abandon(f"exception:{type(exc).__name__}", repr(exc)[:200])
-                raise
-            n_leaves = sum(n for _i, _k, n in spec)
+                if ticket.native:
+                    raise
+                # Building the MLX graph failed: nothing was evaluated and no
+                # container was rebound (a check's replay wrote only rows past
+                # the committed length, as an undone round leaves them), so
+                # the stock round serves it.
+                ticket.abandon(f"exception:{type(exc).__name__}", repr(exc)[:200])
+                if state is not None:
+                    rng.bit_generator.state = state
+                return decline(f"build:{type(exc).__name__}")
             committed = outputs[7:7 + n_leaves]
             # Commit first: every container holds the round's outputs before
             # anything is evaluated, so the inputs' last holder is the graph
@@ -686,14 +830,14 @@ class RoundLane:
             if not agreed:
                 # A draw the host's float64 arithmetic makes otherwise: the
                 # stock round serves it from the same uniforms.
-                self._undo(cache, committed, originals)
+                self._undo(cache, committed, originals, bucket)
                 self.stats["unconfirmed"] += 1
                 self.seconds += time.perf_counter() - started
                 return decline("host draw differs")
         if self._must_undo(drafts, accepted, stop):
             # The stock round ends the answer at that token with its own
             # bookkeeping: put back what this round wrote and let it serve.
-            self._undo(cache, committed, originals)
+            self._undo(cache, committed, originals, bucket)
             self.stats["undone"] += 1
             self.seconds += time.perf_counter() - started
             return decline("accepted stop token")
@@ -716,7 +860,7 @@ class RoundLane:
 
         return any(stop(t) for t in drafts[:accepted])
 
-    def _undo(self, cache, committed, originals) -> None:
+    def _undo(self, cache, committed, originals, bucket) -> None:
         """Back to the state the round started from.
 
         Every row the round wrote into a key or value bank (the verify's four
@@ -729,7 +873,7 @@ class RoundLane:
         """
 
         restored = [originals.get(i, leaf) for i, leaf in enumerate(committed)]
-        self.bank.round_restore(cache, restored)
+        self.bank.round_restore(cache, restored, bucket)
 
     def report(self) -> dict:
         try:

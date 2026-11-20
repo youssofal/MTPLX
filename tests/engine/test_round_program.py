@@ -6,10 +6,16 @@ geometry), driven through ``generation.generate_mtpk`` on the generic compiled
 verify bank with the native engine:
 
 * greedy answers with the switch on and off are the same tokens, and the
-  rounds are served by the round program, most of them replayed natively;
+  rounds are served by the round program, most of them replayed natively,
+  their first-use checks run on the key and value banks in place;
 * rounds the program undoes (as for an accepted stop token) leave nothing
   behind: the stock round that then serves them gives the same answer;
-* a sampled request never takes the lane.
+* sampled answers are the same tokens for each seed: the device predicts each
+  draw in float32, the host confirms it in float64 from the same uniforms,
+  and a round it draws otherwise is undone and served by the stock round;
+* the commit at a device-chosen kept count gives the stock commit's bits at
+  every count on this GPU (``prove_commit``), and a wrong one is caught;
+* a long answer crosses the draft extent's edge and the banks grow, exactly.
 """
 
 from __future__ import annotations
@@ -112,6 +118,8 @@ def test_greedy_rounds_as_one_program_give_the_stock_answer(runtime, monkeypatch
     site = round_program.round_site(runtime)
     written = [entry.clobbered for entry in site._entries.values() if entry.program is not None]
     print("[round-program] written in place:", written)
+    # Law 5: the first-use checks ran on the banks themselves, not on copies.
+    assert report["native_engine"].get("checks_in_place", 0) > 0, report["native_engine"]
     # A second answer of the same shape replays the first one's programs.
     again = _answer(runtime)
     assert again.tokens == off.tokens
@@ -210,3 +218,25 @@ def test_a_long_answer_crosses_the_draft_extent_and_grows_the_banks_exactly(runt
     assert on.tokens == off.tokens and len(on.tokens) == 80
     assert report["rounds"] > 0 and report["native"] > 0, report
     assert report["programs"] >= 2, report  # one extent below 1,024 rows, one above
+
+
+def test_the_commit_at_a_device_kept_count_is_the_stock_commit_bit_for_bit(runtime, monkeypatch):
+    """``prove_commit`` (the lane's admission) holds the round's commit to the
+    stock commit (``commit_captured_prefix``'s tape replay and convolution
+    tail) at every kept count, on a capture of the model's own recurrent
+    layer; a commit that keeps one row too few is caught."""
+
+    object.__setattr__(runtime, round_program._COMMIT_PROOF_ATTRIBUTE, None)
+    assert round_program.prove_commit(runtime) is None
+    real = round_program.commit_recurrent
+
+    def one_short(capture, last_state, keep):
+        return real(capture, last_state, mx.maximum(keep - 1, 1))
+
+    object.__setattr__(runtime, round_program._COMMIT_PROOF_ATTRIBUTE, None)
+    monkeypatch.setattr(round_program, "commit_recurrent", one_short)
+    try:
+        why = round_program.prove_commit(runtime)
+        assert why is not None and "differs from the stock commit" in why, why
+    finally:
+        object.__setattr__(runtime, round_program._COMMIT_PROOF_ATTRIBUTE, None)
