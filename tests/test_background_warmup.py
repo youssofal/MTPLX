@@ -84,6 +84,10 @@ def make_state(scheduler: FakeScheduler | None = None, **args_overrides):
     return state
 
 
+def _plan_must_not_prewarm():
+    raise AssertionError("the background plan must not compile the packed verify pipelines")
+
+
 def test_background_warmup_enabled_env(monkeypatch):
     monkeypatch.delenv("MTPLX_WARMUP_BACKGROUND", raising=False)
     assert server._background_warmup_enabled() is True
@@ -124,7 +128,7 @@ def test_background_warmup_runs_all_steps_and_publishes_done(monkeypatch):
     scheduler = FakeScheduler()
     state = make_state(scheduler)
     monkeypatch.setenv("MTPLX_WARMUP_LADDER", "16,32")
-    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: True)
+    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", _plan_must_not_prewarm)
     seen_lengths: list[int] = []
 
     def fake_run_generation(_state, prompt_ids, **kwargs):
@@ -144,8 +148,9 @@ def test_background_warmup_runs_all_steps_and_publishes_done(monkeypatch):
     json.dumps(snapshot)
     assert snapshot["state"] == "done"
     assert seen_lengths == [16, 32]
-    assert [step["state"] for step in snapshot["steps"]] == ["ok", "ok", "ok"]
-    assert snapshot["steps"][1]["tok_s"] == 42.0
+    assert [step["kind"] for step in snapshot["steps"]] == ["ladder", "ladder"]
+    assert [step["state"] for step in snapshot["steps"]] == ["ok", "ok"]
+    assert snapshot["steps"][0]["tok_s"] == 42.0
     assert snapshot["resubmits"] == 0
 
 
@@ -154,7 +159,7 @@ def _deferral_probe(monkeypatch, state, scheduler, grace: str = "90"):
     actually generated and what the first step's published state is."""
     monkeypatch.setenv("MTPLX_WARMUP_LADDER", "16")
     monkeypatch.setenv("MTPLX_WARMUP_IDLE_GRACE_S", grace)
-    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: True)
+    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", _plan_must_not_prewarm)
     generations: list[int] = []
     monkeypatch.setattr(
         server,
@@ -209,7 +214,7 @@ def test_background_warmup_yield_resubmits_then_completes(monkeypatch):
     scheduler = FakeScheduler()
     state = make_state(scheduler)
     monkeypatch.setenv("MTPLX_WARMUP_LADDER", "16")
-    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: True)
+    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", _plan_must_not_prewarm)
     cancels = {"remaining": 2}
 
     def flaky_run_generation(_state, prompt_ids, **kwargs):
@@ -225,7 +230,7 @@ def test_background_warmup_yield_resubmits_then_completes(monkeypatch):
     scheduler.drain()
     snapshot = status_host["background"]
     assert snapshot["state"] == "done"
-    ladder_step = snapshot["steps"][1]
+    ladder_step = snapshot["steps"][0]
     assert ladder_step["state"] == "ok"
     assert ladder_step["yields"] == 2
     assert snapshot["resubmits"] == 2
@@ -235,7 +240,7 @@ def test_background_warmup_abandons_under_sustained_load(monkeypatch):
     scheduler = FakeScheduler()
     state = make_state(scheduler)
     monkeypatch.setenv("MTPLX_WARMUP_LADDER", "16,32")
-    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: True)
+    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", _plan_must_not_prewarm)
 
     def always_cancelled(_state, prompt_ids, **kwargs):
         raise server._StreamCancelled("foreground preempted warming")
@@ -249,8 +254,8 @@ def test_background_warmup_abandons_under_sustained_load(monkeypatch):
     json.dumps(snapshot)
     assert snapshot["state"] == "abandoned_busy"
     assert snapshot["resubmits"] == server._BackgroundWarmup.MAX_RESUBMITS + 1
+    assert snapshot["steps"][0]["state"] == "abandoned"
     assert snapshot["steps"][1]["state"] == "abandoned"
-    assert snapshot["steps"][2]["state"] == "abandoned"
     # The plan stopped: nothing left in the idle queue.
     assert not scheduler.idle
 
@@ -259,7 +264,7 @@ def test_background_warmup_step_failure_does_not_stop_the_plan(monkeypatch):
     scheduler = FakeScheduler()
     state = make_state(scheduler)
     monkeypatch.setenv("MTPLX_WARMUP_LADDER", "16,32")
-    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: True)
+    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", _plan_must_not_prewarm)
     calls = {"n": 0}
 
     def first_ladder_fails(_state, prompt_ids, **kwargs):
@@ -275,9 +280,9 @@ def test_background_warmup_step_failure_does_not_stop_the_plan(monkeypatch):
     scheduler.drain()
     snapshot = status_host["background"]
     assert snapshot["state"] == "done"
-    assert snapshot["steps"][1]["state"] == "failed"
-    assert "RuntimeError" in snapshot["steps"][1]["error"]
-    assert snapshot["steps"][2]["state"] == "ok"
+    assert snapshot["steps"][0]["state"] == "failed"
+    assert "RuntimeError" in snapshot["steps"][0]["error"]
+    assert snapshot["steps"][1]["state"] == "ok"
 
 
 def test_run_startup_warmup_background_mode_returns_without_extended_block(
@@ -288,23 +293,29 @@ def test_run_startup_warmup_background_mode_returns_without_extended_block(
     monkeypatch.delenv("MTPLX_WARMUP_EXTENDED", raising=False)
     monkeypatch.delenv("MTPLX_WARMUP_BACKGROUND", raising=False)
     monkeypatch.setenv("MTPLX_WARMUP_LADDER", "16")
-    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: True)
-    monkeypatch.setattr(
-        server,
-        "_run_generation",
-        lambda _state, prompt_ids, **kwargs: {
-            "tok_s": 50.0,
-            "completion_tokens": kwargs.get("max_tokens"),
-        },
-    )
+    order: list[str] = []
+    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: order.append("prewarm") or True)
+
+    def fake_run_generation(_state, prompt_ids, **kwargs):
+        order.append("generation")
+        return {"tok_s": 50.0, "completion_tokens": kwargs.get("max_tokens")}
+
+    monkeypatch.setattr(server, "_run_generation", fake_run_generation)
     status = server._run_startup_warmup(state)
     # Startup returned with the extended pass still queued, not executed.
     assert status["ran"] is True
     assert status["extended"]["mode"] == "background"
     assert status["background"]["state"] == "pending"
     assert len(scheduler.idle) == 1
+    # The packed verify pipelines were built before ready, after the 16-token
+    # warmup, and are not a step of the plan a first request could queue behind.
+    assert order == ["generation", "prewarm"]
+    assert status["gqa_packed_pipelines"]["warmed"] is True
+    assert status["gqa_packed_pipelines"]["elapsed_s"] >= 0.0
+    assert [step["kind"] for step in status["background"]["steps"]] == ["ladder"]
     scheduler.drain()
     assert status["background"]["state"] == "done"
+    assert order == ["generation", "prewarm", "generation"]
     json.dumps(status)
 
 
@@ -324,7 +335,8 @@ def test_run_startup_warmup_legacy_blocking_mode(monkeypatch):
     )
     status = server._run_startup_warmup(state)
     assert status["extended"]["ran"] is True
-    assert status["extended"]["gqa_packed_pipelines"] is True
+    assert status["gqa_packed_pipelines"]["warmed"] is True
+    assert "gqa_packed_pipelines" not in status["extended"]
     assert "background" not in status
     assert not scheduler.idle
 
@@ -336,6 +348,46 @@ def test_run_startup_warmup_disabled_has_no_background_key(monkeypatch):
     assert status["enabled"] is False
     assert "background" not in status
     assert "extended" not in status
+    assert "gqa_packed_pipelines" not in status
+
+
+def _quiet_generation(_state, prompt_ids, **kwargs):
+    return {"tok_s": 50.0, "completion_tokens": kwargs.get("max_tokens")}
+
+
+def test_startup_prewarm_failure_is_shown_and_startup_continues(monkeypatch):
+    scheduler = FakeScheduler()
+    state = make_state(scheduler)
+    monkeypatch.delenv("MTPLX_WARMUP_EXTENDED", raising=False)
+    monkeypatch.delenv("MTPLX_WARMUP_BACKGROUND", raising=False)
+    monkeypatch.setenv("MTPLX_WARMUP_LADDER", "16")
+
+    def broken_prewarm():
+        raise RuntimeError("pipeline build failed")
+
+    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", broken_prewarm)
+    monkeypatch.setattr(server, "_run_generation", _quiet_generation)
+    status = server._run_startup_warmup(state)
+    assert status["ran"] is True
+    assert status["gqa_packed_pipelines"]["warmed"] is False
+    assert "RuntimeError: pipeline build failed" in status["gqa_packed_pipelines"]["error"]
+    # The ladder still runs after ready.
+    assert len(scheduler.idle) == 1
+    scheduler.drain()
+    assert status["background"]["state"] == "done"
+    json.dumps(status)
+
+
+def test_startup_prewarm_follows_the_extended_warmup_switch(monkeypatch):
+    scheduler = FakeScheduler()
+    state = make_state(scheduler)
+    monkeypatch.setenv("MTPLX_WARMUP_EXTENDED", "0")
+    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", _plan_must_not_prewarm)
+    monkeypatch.setattr(server, "_run_generation", _quiet_generation)
+    status = server._run_startup_warmup(state)
+    assert status["ran"] is True
+    assert "gqa_packed_pipelines" not in status
+    assert not scheduler.idle
 
 
 def test_dashboard_record_completion_skips_warmup_rows():

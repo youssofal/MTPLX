@@ -20451,10 +20451,11 @@ def _moe_route_receipt(state, *, forward_counts=None):
         getattr(text, "_mtplx_draft_lm_head", None) is head
         or getattr(getattr(text, "_mtp_draft_head_logits", None), "__self__", None) is head
     )
+    identity_error = getattr(proofs, "identity_error", None)
     return {
         **ranked,
         "kernel_proofs": {"checked": getattr(proofs, "checks", 0), "cached": getattr(proofs, "hits", 0),
-                          "identity_error": getattr(proofs, "identity_error", None)},
+                          "disk_cache_declines": int(identity_error is not None), "identity_error": identity_error},
         "compact_draft_weight_products": len(getattr(text, "_mtplx_compact_draft_weights", ()) or ()),
         "prepacked_draft_weight_products": len(getattr(text, "_mtplx_prepacked_draft_weights", ()) or ()),
         "draft_vocabulary_in_use": in_use,
@@ -34582,8 +34583,9 @@ def _background_warmup_enabled() -> bool:
     When on (default), the extended warmup runs on the model scheduler's
     idle lane AFTER the 16-token proof-of-life warmup instead of blocking
     startup (~5 s on the 27B): the server reports ready immediately and
-    the extended coverage (packed-GQA pipelines + a small context ladder)
-    warms silently while the daemon is idle. Real requests always win —
+    the extended coverage (a small context ladder) warms silently while the
+    daemon is idle; the packed verify pipelines, a compile no request can
+    preempt, are built before ready instead. Real requests always win —
     the idle lane only runs when no foreground work is queued, and every
     warming generation carries a foreground-yield abort (the postcommit
     prefill mechanism) so a request arriving mid-step cancels the step at
@@ -34672,14 +34674,9 @@ class _BackgroundWarmup:
         self.state = state
         self._status_host = status_host
         self.prompt_ids = [int(token) for token in prompt_ids] or [0]
-        self.steps: list[dict[str, Any]] = [
-            {
-                "kind": "gqa_packed_pipelines",
-                "state": "pending",
-                "elapsed_s": 0.0,
-                "yields": 0,
-            }
-        ]
+        # The packed verify pipelines are warmed before ready (_run_startup_warmup):
+        # a compile here could not yield to the first request.
+        self.steps: list[dict[str, Any]] = []
         for ctx in _warmup_ladder_contexts(state):
             self.steps.append(
                 {
@@ -34829,14 +34826,11 @@ class _BackgroundWarmup:
         started = time.perf_counter()
         yielded = False
         try:
-            if step["kind"] == "gqa_packed_pipelines":
-                step["state"] = "ok" if _prewarm_gqa_packed_pipelines() else "skipped"
-            else:
-                generated = self._ladder_generation(int(step["context"]))
-                tok_s = generated.get("tok_s")
-                if isinstance(tok_s, (int, float)):
-                    step["tok_s"] = round(float(tok_s), 2)
-                step["state"] = "ok"
+            generated = self._ladder_generation(int(step["context"]))
+            tok_s = generated.get("tok_s")
+            if isinstance(tok_s, (int, float)):
+                step["tok_s"] = round(float(tok_s), 2)
+            step["state"] = "ok"
         except _StreamCancelled:
             yielded = True
         except BaseException as exc:
@@ -35067,6 +35061,19 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         }
     )
     if _extended_warmup_enabled():
+        # The packed verify pipelines compile once per Mac and build (0.24-0.74 s
+        # on an M5 Max for the 35B's shapes), and a request cannot preempt that
+        # compile: run after ready, it held a resumed session's first turn in the
+        # queue for 0.5 s. It is first-use work, so it is paid here, before ready.
+        prewarm_started = time.perf_counter()
+        try:
+            warmed = _submit_foreground_model_work(
+                state, _prewarm_gqa_packed_pipelines, batch_key="startup.gqa_prewarm"
+            ).result()
+            status["gqa_packed_pipelines"] = {"warmed": bool(warmed)}
+        except Exception as exc:  # warming never blocks startup; the error is shown in /health
+            status["gqa_packed_pipelines"] = {"warmed": False, "error": f"{type(exc).__name__}: {exc}"}
+        status["gqa_packed_pipelines"]["elapsed_s"] = round(time.perf_counter() - prewarm_started, 3)
         if _background_warmup_enabled():
             # Lane E2: run the extended pass on the idle model lane instead
             # of blocking startup. The status key is created here — before
@@ -35117,7 +35124,6 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                 ).result()
                 extended["prefill_tokens"] = len(long_ids)
                 extended["tok_s"] = gen.get("tok_s")
-                extended["gqa_packed_pipelines"] = _prewarm_gqa_packed_pipelines()
                 extended["ran"] = True
             except BaseException as exc:  # pragma: no cover - never blocks startup
                 extended["error"] = f"{type(exc).__name__}: {exc}"

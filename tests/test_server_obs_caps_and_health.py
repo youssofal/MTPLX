@@ -436,6 +436,19 @@ def test_request_vocab_label_tracks_a_real_draft_forward():
     assert idle["compact_vocabulary_installed"] and not idle["draft_vocabulary_in_use"]
 
 
+def test_health_counts_one_unavailable_disk_proof_cache_per_loaded_model():
+    from mtplx.kernels.first_use import ProofCache
+
+    cache = ProofCache(None, None, identity_error="weight shard disappeared")
+    runtime = SimpleNamespace(routed_moe_lane=True, kernel_proofs=cache)
+    state = SimpleNamespace(runtime=runtime)
+    for _ in range(2):
+        proof = openai._health_degradation_payload(state)["kernel_proofs"]
+        assert proof["disk_cache_declines"] == 1 and proof["identity_error"] == "weight shard disappeared"
+    runtime.kernel_proofs = ProofCache(None, None)
+    assert openai._health_degradation_payload(state)["kernel_proofs"]["disk_cache_declines"] == 0
+
+
 def test_health_degradation_counts_the_launch_cuts(monkeypatch):
     """A cut that served, one whose proof failed and one that handed calls to
     the stock path are each told apart in /health; a cut nobody asked for and
