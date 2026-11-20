@@ -73,6 +73,7 @@ DEFAULT_ON = frozenset(
         "decode_widths",
         "dense_down_residual",
         "dense_gate_up",
+        "dense_kv_trim",
         "dense_recurrent_rows",
         "dense_residual_norm",
         "dense_tape_commit",
@@ -229,6 +230,7 @@ HOMES = (
     "mtplx.kernels.recurrent_projections",
     "mtplx.kernels.recurrent_rows",
     "mtplx.kernels.dense_mlp",
+    "mtplx.kernels.dense_kv_trim",
     "mtplx.kernels.dense_tape_commit",
 )
 

@@ -3286,6 +3286,7 @@ def commit_captured_prefix(
     }
     trim_tokens = verified_tokens - keep_tokens
     capture_index = keep_tokens - 1
+    dense_tape = False
     for capture in captures.values():
         if isinstance(capture, dict):
             if "conv_states" not in capture:
@@ -3298,6 +3299,14 @@ def commit_captured_prefix(
             capture_start = int(capture.get("capture_start", 0))
             if capture_index - capture_start < 0:
                 return False
+            meta = capture.get("gdn_meta")
+            if isinstance(meta, dict) and meta.get("dense_commit"):
+                dense_tape = True
+    offsets = {}
+    if dense_tape and trim_tokens:
+        from .kernels.dense_kv_trim import trimmed_offsets
+
+        offsets = trimmed_offsets(cache, captures, trim_tokens)
     for layer_idx, entry in enumerate(cache):
         capture = captures.get(layer_idx)
         if capture is not None and hasattr(entry, "state"):
@@ -3348,6 +3357,8 @@ def commit_captured_prefix(
             from .cache_state import replace_recurrent_cache_state
 
             replace_recurrent_cache_state(entry, [conv_state, gdn_state])
+        elif layer_idx in offsets:
+            entry.cache[2] = offsets[layer_idx]
         elif trim_tokens and hasattr(entry, "is_trimmable") and entry.is_trimmable():
             entry.trim(trim_tokens)
     return True

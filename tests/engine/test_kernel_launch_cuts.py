@@ -44,6 +44,7 @@ DEFAULT_SET = {
     "decode_widths",
     "dense_down_residual",
     "dense_gate_up",
+    "dense_kv_trim",
     "dense_recurrent_rows",
     "dense_residual_norm",
     "dense_tape_commit",
