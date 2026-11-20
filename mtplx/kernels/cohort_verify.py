@@ -189,7 +189,7 @@ def verify_rows(model, ids, row_caches, *, grouped, backend):
     text = getattr(model, "language_model", model)
     group_experts = grouped in ("paired", "separate")
     if grouped == "shared_rows":
-        launch_cuts.declined(cohort.CUT, "no complete shared expert plan at these member widths")
+        launch_cuts.declined(cohort.CUT, "expert products kept their independent member plans")
     embeddings = (_width_groups([(text.model.embed_tokens, tokens) for tokens in ids], _embed_members)
                   if grouped else [None] * len(ids))
     jobs = [

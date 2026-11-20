@@ -341,15 +341,18 @@ class CohortProgram:
         if self.phase == "verify":
             routes = [route for layer in layers if (route := group_plan(layer, width)) is not None]
             self.shared_layers_by_width[width] = len(routes)
+            modes = []
             if routes:
                 pairable = any(binding.geometry.routed_in == binding.geometry.routed_up
                                and plan.routed["routed_in"] == plan.routed["routed_up"] for binding, plan in routes)
-                modes = ("paired", "separate") if pairable else ("separate",)
-            elif counts is None or len(set(counts)) < streams:
-                # Equal-width members can still share their attention, recurrent
-                # and normalization kernels when their expert products cannot.
-                modes = ("shared_rows",)
-            else:
+                if pairable:
+                    modes.append("paired")
+                modes.append("separate")
+            if counts is None or len(set(counts)) < streams:
+                # A slower grouped expert product need not disqualify shared
+                # attention, recurrent and normalization kernels.
+                modes.append("shared_rows")
+            if not modes:
                 return None, "no complete expert plan or equal-width members"
         else:
             from ..kernels import draft_input_norms

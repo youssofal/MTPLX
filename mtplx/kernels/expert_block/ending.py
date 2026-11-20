@@ -195,17 +195,18 @@ def launch(
 
 
 @lru_cache(maxsize=32)
-def _cohort_ending(g, form, rows):
-    header = products.header({"TOP_K":g.top_k, "ROWS":rows}, {"SDOWN":g.shared_down, "RDOWN":g.routed_down})
-    shared = products.every_row(form, g.shared_down, "SDOWN", ("sd_w", "sd_s", "sd_b"),
-                                "shared_h", "shared_raw", "block", rows)
+def _cohort_ending(g, form):
+    header = products.header({"TOP_K":g.top_k}, {"SDOWN":g.shared_down, "RDOWN":g.routed_down})
+    shared = products.call(form, g.shared_down, "SDOWN", ("sd_w", "sd_s", "sd_b"),
+                           "shared_h", "shared_raw", "block", vector="row")
     source = f"""
         const uint sg = simdgroup_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
         const uint block = threadgroup_position_in_grid.x;
+        const uint row = threadgroup_position_in_grid.y;
         {shared}
         threadgroup_barrier(mem_flags::mem_device);
-        for (uint row = 0; row < EB_ROWS; ++row) {{ {_combine(RESIDUAL)} }}
+        {_combine(RESIDUAL)}
     """
     return mx.fast.metal_kernel(
         name=products.named("cohort_ending", header, source),
@@ -217,10 +218,10 @@ def _cohort_ending(g, form, rows):
 def cohort_ending(block, g, form, down_raw, scores, shared_h, shared_logit, residual):
     """One shared down projection and the scalar plan's unchanged top-k/residual sum across all token rows."""
     rows = int(shared_h.shape[0])
-    return _cohort_ending(g, form, rows)(
+    return _cohort_ending(g, form)(
         inputs=[down_raw, scores, shared_h, shared_logit, tables.gate(g.dtype, "compiled"), residual,
                 *pack(block.shared_expert.down_proj)],
-        template=[("T", g.dtype)], grid=(products.THREADS * products.blocks(g.hidden), 1, 1),
+        template=[("T", g.dtype)], grid=(products.THREADS * products.blocks(g.hidden), rows, 1),
         threadgroup=(products.THREADS, 1, 1), output_shapes=[(rows, g.hidden)]*2, output_dtypes=[g.dtype]*2,
     )[0]
 

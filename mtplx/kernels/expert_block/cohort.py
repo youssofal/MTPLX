@@ -290,7 +290,8 @@ def block_output(binding, plan, residuals, inputs, *, paired=True):
     widths = [int(x.shape[1]) for x in inputs]
     rows = sum(widths)
     flat = mx.concatenate(inputs, axis=1).reshape(rows, g.hidden)
-    logits, shared_logit, shared_h = front.launch(block, g, plan.front, flat)[:3]
+    uniform_width = widths[0] if len(set(widths)) == 1 else None
+    logits, shared_logit, shared_h = front.launch(block, g, plan.front, flat, rows_per_stream=uniform_width)[:3]
     softmax, _ = library_source.softmax_row()
     router_threads = tail.threads(g.experts, softmax.reads) if softmax else 0
     if (launch_cuts.requested(live_tiles.CUT) and g.top_k <= router_threads and g.experts < 65536
