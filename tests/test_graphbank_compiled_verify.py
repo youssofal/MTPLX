@@ -220,6 +220,33 @@ def test_prewarm_trigger_fires_once_per_process_and_is_env_gated(monkeypatch):
     assert "prewarm" not in bank3.stats
 
 
+def test_a_model_swap_gets_its_own_prewarm_walk_even_at_a_reused_address(monkeypatch):
+    """The walk is once per runtime, not once per process: the app switching
+    models builds a new runtime, often where the old one lived, and the new
+    model's first request at each bucket would otherwise pay the compile."""
+
+    import mtplx.graphbank as graphbank_module
+
+    monkeypatch.setattr(graphbank_module, "_PREWARM_DONE", False)
+    monkeypatch.setattr(graphbank_module, "_PREWARM_DONE_TOKEN", None)
+    monkeypatch.delenv("MTPLX_COMPILED_VERIFY_PREWARM", raising=False)
+    first = ToyHybridRuntime()
+    bank = CompiledVerifyBank(first)
+    bank.forward_ar_capture(mx.array([VERIFY_WINDOWS[0]]), cache=_prefill(first, [0, 1, 2]))
+    assert "prewarm" in bank.stats and graphbank_module._PREWARM_DONE is True
+    token = graphbank_module._runtime_token(first)
+    assert graphbank_module._runtime_token(first) == token  # stable for one runtime
+    swapped = ToyHybridRuntime()
+    # The same address would give the same id(); the token is the runtime's own.
+    assert graphbank_module._runtime_token(swapped) != token
+    bank2 = CompiledVerifyBank(swapped)
+    bank2.forward_ar_capture(mx.array([VERIFY_WINDOWS[0]]), cache=_prefill(swapped, [0, 1, 2]))
+    assert "prewarm" in bank2.stats
+    again = CompiledVerifyBank(swapped)
+    again.forward_ar_capture(mx.array([VERIFY_WINDOWS[0]]), cache=_prefill(swapped, [0, 1, 2]))
+    assert "prewarm" not in again.stats
+
+
 def test_prewarm_ladder_is_harmless_before_organic_calls(monkeypatch):
     # Calling prewarm_ladder directly must not perturb subsequent organic
     # dispatch: same compiled/fallback accounting, state still advances.
