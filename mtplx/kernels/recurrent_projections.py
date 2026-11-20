@@ -11,6 +11,7 @@ from itertools import accumulate
 import mlx.core as mx
 
 from . import launch_cuts
+from .first_use import Mismatch
 from .expert_block import products, tables
 from . import library_source
 from .expert_block.geometry import Product, Unfit, dense_product, pack
@@ -98,7 +99,7 @@ def _check_group(layers, shapes, rows, context):
     if len(layers) > 1:
         last, why = _prove(modules(layers[-1]), shapes, rows, context)
         if why or last != first:
-            return None, why or "the last recurrent layer selected different arithmetic"
+            return None, why or Mismatch("the last recurrent layer selected different arithmetic")
     return list(first), None
 
 

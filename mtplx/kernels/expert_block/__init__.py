@@ -54,7 +54,7 @@ from typing import Any, Optional
 import mlx.core as mx
 
 from mtplx.kernels import launch_cuts, library_source
-from mtplx.kernels.first_use import ProofCache
+from mtplx.kernels.first_use import Incomplete, Mismatch, ProofCache
 from mtplx.kernels.expert_block import ending, front, geometry, products, routed, routing, tables, tail
 from mtplx.kernels.expert_block.geometry import Geometry, NotRouted, Unfit
 from mtplx.kernels.expert_block.tables import COMPILED, EAGER
@@ -162,19 +162,16 @@ def _whole(block: Any, g: Geometry, plan: Plan, rows: int, context: str, seed: i
     """None when the block under ``plan`` gives the stock block's bits on ``block``, with and without the residual,
     on ``sets`` sets of operands."""
 
-    try:
-        for offset in range(sets):
-            h, x = _operands(g, rows, seed + offset)
-            want = tables.run(context, lambda a, b: a + stock(block, b), h, x)
-            got = tables.run(context, lambda a, b: forward(block, g, plan, context, a, b), h, x)
-            if not products.same(want, got):
-                return "the block's output and residual add differ from the stock block"
-            want = tables.run(context, lambda b: stock(block, b), x)
-            got = tables.run(context, lambda b: forward(block, g, plan, context, None, b), x)
-            if not products.same(want, got):
-                return "the block's output differs from the stock block"
-    except Exception as exc:  # noqa: BLE001 - a block that cannot be checked keeps the stock launches
-        return f"{type(exc).__name__}: {exc}"
+    for offset in range(sets):
+        h, x = _operands(g, rows, seed + offset)
+        want = tables.run(context, lambda a, b: a + stock(block, b), h, x)
+        got = tables.run(context, lambda a, b: forward(block, g, plan, context, a, b), h, x)
+        if not products.same(want, got):
+            return "the block's output and residual add differ from the stock block"
+        want = tables.run(context, lambda b: stock(block, b), x)
+        got = tables.run(context, lambda b: forward(block, g, plan, context, None, b), x)
+        if not products.same(want, got):
+            return "the block's output differs from the stock block"
     return None
 
 
@@ -358,11 +355,14 @@ def _width_plan(first, last, g, rows, context, seed, whole_eager):
             plan = whole_eager
     if plan is None:
         plan, notes = prove(first, g, rows, context, seed)
+    for stage, note in notes.items():
+        if isinstance(note, Incomplete):
+            return None, Incomplete(f"{stage}: {note}")
     why = notes.get("block")
     if plan is not None and last is not first:
         why = _whole(last, g, plan, rows, context, seed + 60, sets=2 if context == EAGER else 1)
     if plan is None or why:
-        return None, why or "; ".join(f"{stage}: {note}" for stage, note in notes.items())
+        return None, Mismatch(why or "; ".join(f"{stage}: {note}" for stage, note in notes.items()))
     return [[plan.front, plan.tail, plan.routed, plan.ending], notes], None
 
 
@@ -437,7 +437,7 @@ def install(model: Any, *, include_draft: bool = False, proofs=None) -> dict[str
         plans, refused = {}, {}
         def check_tables():
             reason = tables.check(g.dtype)
-            return (None, reason) if reason else (True, None)
+            return (None, Mismatch(reason)) if reason else (True, None)
         _, why = proofs.decide(CUT, ["tables", str(g.dtype)], check_tables)
         if why is not None:
             report["declined"][g.describe()] = why
