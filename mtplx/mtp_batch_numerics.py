@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
+import os
 from pathlib import Path
 
 
@@ -48,21 +49,12 @@ def native_exact_requested(value: object | None) -> bool:
 
 def apply_cohort_serve_defaults(args, model_path, *, generation_mode: str) -> None:
     """Keep explicit scheduling choices. A checked routed model can admit concurrent native requests."""
-    if getattr(args, "scheduler_mode", "serial") != "serial" or not native_exact_requested(MTPBatchNumerics.B1_EXACT):
+    if not native_exact_requested(MTPBatchNumerics.B1_EXACT):
         return
-    flags = getattr(args, "_cli_flags", ()) or ()
-    config = getattr(args, "mtplx_config", {}) or {}
-    def pinned(name):
-        return name.replace("_", "-") in flags or config.get(name) is not None
-
-    if pinned("scheduler_mode") or pinned("mtp_batch_numerics"):
-        return
-    if pinned("batching_preset") and args.batching_preset in ("solo", "latency"):
-        return
-    if (generation_mode != "mtp" or not 1 <= int(getattr(args, "depth", 0) or 0) <= 3
-            or str(getattr(args, "verify_strategy", "capture_commit")) != "capture_commit"
-            or str(getattr(args, "verify_core", "stock")).replace("-", "_") not in ("stock", "linear_gdn_from_conv_tape")
-            or str(getattr(args, "adaptive_policy", "none")) not in ("none", "None")):
+    from .launch_lane import native_cohort_scheduling
+    preset_flags = (os.getenv("MTPLX_APP_PRESET_FLAGS", "").split(",") if os.getenv("MTPLX_APP_PARENT_PID") else ())
+    settings = native_cohort_scheduling(args, generation_mode, preset_flags=preset_flags)
+    if not settings:
         return
     from .artifacts import load_config
     from .engine import runtime
@@ -73,9 +65,5 @@ def apply_cohort_serve_defaults(args, model_path, *, generation_mode: str) -> No
     geometry = moe_geometry(load_config(model_path))
     if geometry is None or not geometry.recurrent_layers or not geometry.attention_layers or not runtime.enabled():
         return
-    args.scheduler_mode = "mtp_batch"
-    args.mtp_batch_numerics = MTPBatchNumerics.B1_EXACT.value
-    if not pinned("batching_preset"):
-        args.batching_preset = "agent"
-    if not pinned("batch_wait_ms"):
-        args.batch_wait_ms = 0
+    for name, value in settings.items():
+        setattr(args, name, value)

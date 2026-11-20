@@ -560,6 +560,24 @@ def test_mtp_batch_over_context_request_fails_before_cohort_admission():
         )
 
 
+def test_native_install_failure_keeps_the_loaded_model_available_serially():
+    from mtplx.kernels import launch_cuts
+
+    state = _mtp_batch_dispatch_state()
+    failed = Future()
+    failed.set_exception(ValueError("unsupported verify layout"))
+    state.model_scheduler = SimpleNamespace(submit_foreground=lambda *args, **kwargs: failed)
+    state.mtp_batch_lane = state.mtp_batch_service = None
+    reason = "ValueError: unsupported verify layout"
+    assert openai._install_mtp_lane_on_owner(state, object(), {}, native=True) is None
+    health = openai._mtplx_scheduler_state(state)
+    assert health["mode"] == "serial" and health["active_lane"] == "solo_mtp"
+    assert health["native_cohort_install_fallback"] == reason
+    assert launch_cuts.report()["cohort_verify"]["declined"][f"install: {reason}"] >= 1
+    with pytest.raises(ValueError, match="unsupported verify layout"):
+        openai._install_mtp_lane_on_owner(state, object(), {}, native=False)
+
+
 def test_mtp_batch_scheduler_health_reports_real_width_and_acceptance():
     state = _mtp_batch_dispatch_state()
     state.mtp_batch_lane.numerics_profile = "balanced"

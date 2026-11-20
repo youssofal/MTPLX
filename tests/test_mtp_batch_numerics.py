@@ -55,6 +55,16 @@ def test_native_default_uses_geometry_and_honors_both_scheduler_pins(tmp_path, m
     for pinned in (args(_cli_flags={"scheduler-mode"}), args(mtplx_config={"scheduler_mode":"serial"})):
         apply_cohort_serve_defaults(pinned, tmp_path, generation_mode="mtp")
         assert pinned.scheduler_mode == "serial"
+    monkeypatch.setenv("MTPLX_APP_PARENT_PID", "1")
+    monkeypatch.setenv("MTPLX_APP_PRESET_FLAGS", "scheduler-mode,batching-preset,adaptive-policy,batch-wait-ms")
+    app = args(_cli_flags={"scheduler-mode", "batching-preset", "adaptive-policy"}, batching_preset="latency",
+               adaptive_policy="expected_value")
+    apply_cohort_serve_defaults(app, tmp_path, generation_mode="mtp")
+    assert (app.scheduler_mode, app.batching_preset, app.adaptive_policy) == ("mtp_batch", "agent", "none")
+    app_pin = args(_cli_flags={"scheduler-mode", "batching-preset"}, batching_preset="latency")
+    monkeypatch.delenv("MTPLX_APP_PRESET_FLAGS")
+    apply_cohort_serve_defaults(app_pin, tmp_path, generation_mode="mtp")
+    assert app_pin.scheduler_mode == "serial"
     stock_ar = args()
     apply_cohort_serve_defaults(stock_ar, tmp_path, generation_mode="ar")
     assert stock_ar.scheduler_mode == "serial"

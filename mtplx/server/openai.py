@@ -3878,6 +3878,29 @@ def _precision_receipt(resolved: Any, kv_quantization: str) -> dict[str, Any]:
     return fields
 
 
+def _install_mtp_lane_on_owner(state, installer, settings, *, native):
+    try:
+        lane = state.model_scheduler.submit_foreground(
+            installer, state.runtime, **settings, batch_key="startup.mtp_batch_lane",
+        ).result()
+        if native and (lane is None or not lane.selfcheck.get("ok")):
+            raise A3BMTPBatchInstallError("native cohort self-check did not pass")
+        return lane
+    except Exception as exc:
+        if not native:
+            raise
+        from mtplx.kernels import launch_cuts
+        from mtplx.kernels.expert_block import cohort
+
+        reason = f"{type(exc).__name__}: {exc}"
+        state.native_cohort_install_fallback = reason
+        state.args.scheduler_mode = SchedulerMode.SERIAL.value
+        state.args.mtp_batch_numerics = MTPBatchNumerics.THROUGHPUT.value
+        launch_cuts.declined(cohort.CUT, f"install: {reason}", at_install=True)
+        _startup_line(f"[4/6] Native cohort install failed ({reason}). Serving requests serially.")
+        return None
+
+
 class ServerState:
     def __init__(self, args: argparse.Namespace) -> None:
         _coerce_family_verify_strategy(args)
@@ -4217,22 +4240,18 @@ class ServerState:
                     prefill_chunk_tokens=_served_prefill_chunk_default(args), capture_backend=args.verify_core,
                     verify_strategy=args.verify_strategy,
                 )
-            self.mtp_batch_lane = self.model_scheduler.submit_foreground(
-                installer, self.runtime, **settings, batch_key="startup.mtp_batch_lane",
-            ).result()
-            self.mtp_batch_lanes = {
-                int(self.mtp_batch_lane.geometry.cohort_slots): self.mtp_batch_lane
-            }
-            _startup_line(
-                "[4/6] mtp_batch lane installed: "
-                f"width={int(self.mtp_batch_lane.geometry.cohort_slots)} "
-                f"route={self.mtp_batch_lane.route_id} "
-                f"selfcheck_ok={bool(self.mtp_batch_lane.selfcheck.get('ok'))}"
-            )
-            if (
-                normalize_mtp_batch_numerics(args.mtp_batch_numerics)
-                is MTPBatchNumerics.THROUGHPUT
-            ):
+            self.mtp_batch_lane = _install_mtp_lane_on_owner(self, installer, settings, native=native_requested)
+            if self.mtp_batch_lane is None:
+                scheduler_config = _scheduler_config_from_args(args)
+            else:
+                self.mtp_batch_lanes[int(self.mtp_batch_lane.geometry.cohort_slots)] = self.mtp_batch_lane
+                _startup_line(
+                    "[4/6] mtp_batch lane installed: "
+                    f"width={int(self.mtp_batch_lane.geometry.cohort_slots)} "
+                    f"route={self.mtp_batch_lane.route_id} "
+                    f"selfcheck_ok={bool(self.mtp_batch_lane.selfcheck.get('ok'))}"
+                )
+            if self.mtp_batch_lane is not None and normalize_mtp_batch_numerics(args.mtp_batch_numerics) is MTPBatchNumerics.THROUGHPUT:
                 # Native small-cohort width: 2-3 request cohorts run a
                 # physical B3/T2 graph instead of B8 with five inert rows.
                 # Install fails closed — a B3 selfcheck failure aborts
@@ -21316,6 +21335,8 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
         "mtp_disabled_reason": mtp_disabled_reason,
         "mtp_batch_numerics": getattr(mtp_batch_lane, "numerics_profile", None),
         "mtp_batch_route_id": getattr(mtp_batch_lane, "route_id", None),
+        **({"native_cohort_install_fallback": state.native_cohort_install_fallback}
+           if getattr(state, "native_cohort_install_fallback", None) else {}),
         "mtp_batch_config_fingerprint": getattr(
             mtp_batch_lane, "config_fingerprint", None
         ),
@@ -33283,6 +33304,8 @@ def _run_generation_dispatched(
         default=getattr(state.args, "generation_mode", "mtp"),
     )
     request_observability_for_lane = dict(kwargs.get("request_observability") or {})
+    if install_failure := getattr(state, "native_cohort_install_fallback", None):
+        request_observability_for_lane["native_cohort_serial_fallback"] = install_failure
     if response_id:
         request_observability_for_lane.setdefault("request_id", response_id)
     kwargs["request_observability"] = request_observability_for_lane
