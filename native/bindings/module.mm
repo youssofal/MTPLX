@@ -13,6 +13,8 @@
 
 #include <mach-o/dyld.h>
 #include <cstring>
+#include <new>
+#include <stdexcept>
 
 #include "mlx/memory.h"
 #include "mlx/transforms.h"
@@ -336,6 +338,111 @@ bool python_holders_exceed(PyProgram& program, nb::handle sequence, Py_ssize_t a
   return false;
 }
 
+// ------------------------------------------------ MLX's buffer protocol
+//
+// numpy and memoryview read an mlx.core.array on the host through its buffer
+// slot, and MLX's slot evaluates the array first.  When that evaluation
+// throws (a tracer read inside mx.compile, an allocation MLX refuses), the
+// C++ exception leaves the slot.  CPython calls the slot from C, so the
+// exception unwinds through the interpreter's own C frames without any of
+// their cleanup.  With no C++ handler above, the process aborts.  Under a
+// nanobind call that does catch it (a compiled function being traced), the
+// Python frames in between are never popped: the thread's current frame and
+// data-stack top still point at frames whose memory is then reused, and the
+// heap is corrupted from there (the SIGSEGV in the garbage collector and
+// SIGBUS past a data-stack chunk that ended full pytest runs on 20 November).
+//
+// This wrapper is the C boundary MLX's slot does not have: the exception
+// becomes the Python error nanobind raises for it, and the slot fails with -1
+// as the buffer protocol requires.  numpy then reads the array through
+// __array__, a nanobind method, which raises the same error cleanly.
+getbufferproc g_mlx_getbuffer = nullptr;
+
+PyObject* builtin_error_type(nb::exception_type type) {
+  switch (type) {
+    case nb::exception_type::stop_iteration: return PyExc_StopIteration;
+    case nb::exception_type::index_error: return PyExc_IndexError;
+    case nb::exception_type::key_error: return PyExc_KeyError;
+    case nb::exception_type::value_error: return PyExc_ValueError;
+    case nb::exception_type::type_error: return PyExc_TypeError;
+    case nb::exception_type::buffer_error: return PyExc_BufferError;
+    case nb::exception_type::import_error: return PyExc_ImportError;
+    case nb::exception_type::attribute_error: return PyExc_AttributeError;
+    default: return PyExc_RuntimeError;
+  }
+}
+
+int guarded_getbuffer(PyObject* obj, Py_buffer* view, int flags) noexcept {
+  try {
+    return g_mlx_getbuffer(obj, view, flags);
+  } catch (nb::python_error& error) {
+    error.restore();
+  } catch (const nb::builtin_exception& error) {
+    PyErr_SetString(builtin_error_type(error.type()), error.what());
+  } catch (const std::bad_alloc& error) {
+    PyErr_SetString(PyExc_MemoryError, error.what());
+  } catch (const std::domain_error& error) {
+    PyErr_SetString(PyExc_ValueError, error.what());
+  } catch (const std::invalid_argument& error) {
+    PyErr_SetString(PyExc_ValueError, error.what());
+  } catch (const std::length_error& error) {
+    PyErr_SetString(PyExc_ValueError, error.what());
+  } catch (const std::out_of_range& error) {
+    PyErr_SetString(PyExc_IndexError, error.what());
+  } catch (const std::range_error& error) {
+    PyErr_SetString(PyExc_ValueError, error.what());
+  } catch (const std::overflow_error& error) {
+    PyErr_SetString(PyExc_OverflowError, error.what());
+  } catch (const std::exception& error) {
+    PyErr_SetString(PyExc_RuntimeError, error.what());
+  } catch (...) {
+    PyErr_SetString(PyExc_SystemError, "mlx.core.array buffer: an exception of unknown type");
+  }
+  // MLX fills the view only after everything that can throw; a failed slot
+  // hands back no object.
+  view->obj = nullptr;
+  return -1;
+}
+
+// Puts the boundary on mlx.core.array and on any Python subclass of it made
+// before this module loaded (a subclass copies its base's slot when made).
+// "" once installed (also when it already was), otherwise why it is not.
+std::string guard_mlx_buffer_protocol() {
+  nb::handle type = nb::type<mx::array>();
+  if (!type.is_valid()) {
+    return "mlx_array_type_not_found";
+  }
+  PyBufferProcs* procs = ((PyTypeObject*)type.ptr())->tp_as_buffer;
+  if (procs == nullptr || procs->bf_getbuffer == nullptr) {
+    return "no_buffer_slot";
+  }
+  if (procs->bf_getbuffer == &guarded_getbuffer) {
+    return "";
+  }
+  const getbufferproc original = procs->bf_getbuffer;
+  // Every type that carries MLX's slot, found before anything changes and
+  // held until the slots are replaced.
+  std::vector<nb::object> types;
+  try {
+    types.push_back(nb::borrow(type));
+    for (size_t next = 0; next < types.size(); ++next) {
+      for (nb::handle sub : types[next].attr("__subclasses__")()) {
+        types.push_back(nb::borrow(sub));
+      }
+    }
+  } catch (nb::python_error& error) {
+    return std::string("subclasses_unreadable: ") + error.what();
+  }
+  g_mlx_getbuffer = original;
+  for (const nb::object& each : types) {
+    PyBufferProcs* slot = ((PyTypeObject*)each.ptr())->tp_as_buffer;
+    if (slot != nullptr && slot->bf_getbuffer == original) {
+      slot->bf_getbuffer = &guarded_getbuffer;
+    }
+  }
+  return "";
+}
+
 std::string g_self_check_result;
 bool g_self_check_done = false;
 
@@ -377,6 +484,10 @@ NB_MODULE(_engine, m) {
   m.attr("BUILT_AGAINST_MLX") = MTPLX_ENGINE_MLX_VERSION;
   m.attr("BUILT_AGAINST_NANOBIND") = MTPLX_ENGINE_NANOBIND_VERSION;
   m.attr("SNAPSHOT_BYTES") = (uint64_t)kSnapshotBytes;
+  // Process-wide from the moment the module loads; see guarded_getbuffer.
+  const std::string buffer_guard = guard_mlx_buffer_protocol();
+  m.attr("MLX_BUFFER_GUARD") =
+      buffer_guard.empty() ? std::string("installed") : "unavailable: " + buffer_guard;
 
   m.def("self_check", []() {
     int images = count_loaded_mlx_images();
