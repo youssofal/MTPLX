@@ -148,8 +148,10 @@ def install(model, geometry, proofs):
             return _decline("input products have different types or input widths")
         by_shape.setdefault((shapes, matrices[0].scales.dtype), []).append(layer)
     report = {"layers": 0, "served": [], "declined": {}}
-    from mtplx.nax_detect import dual_die_gpu, nax_available
-    price = dual_die_gpu() or not nax_available()
+    # On one die the same proven products replace four encodes with one.
+    # Across two dies the combined grid can change utilization at a given width.
+    from mtplx.nax_detect import dual_die_gpu
+    price = dual_die_gpu()
     for (shapes, dtype), layers in by_shape.items():
         plans = {}
         for rows in WIDTHS:

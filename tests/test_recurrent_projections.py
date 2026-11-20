@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
@@ -26,3 +28,26 @@ def test_one_dispatch_writes_each_projections_original_rows(rows, context, dtype
     expected = tables.run(context, lambda value: tuple(layer(value) for layer in matrices), x)
     actual = tables.run(context, lambda value: projections._launch(matrices, shapes, forms, value), x)
     assert all(products.same(old, new) for old, new in zip(expected, actual))
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_only_the_dual_die_layout_prices_a_proven_combined_launch(monkeypatch, dual):
+    from mtplx import nax_detect
+    from mtplx.kernels.first_use import ProofCache
+
+    matrices = {
+        "in_proj_" + name: nn.QuantizedLinear.from_linear(nn.Linear(512, size, bias=False), bits=4)
+        for name, size in zip(projections.NAMES, (256, 128, 32, 32))
+    }
+    for matrix in matrices.values():
+        matrix.set_dtype(mx.float16)
+    layer = SimpleNamespace(is_linear=True, linear_attn=SimpleNamespace(**matrices))
+    heads = SimpleNamespace(conv_width=256, value_width=128, value_heads=32)
+    geometry = SimpleNamespace(width=512, recurrent_layers=(0,), recurrent=heads)
+    monkeypatch.setattr(nax_detect, "dual_die_gpu", lambda: dual)
+    monkeypatch.setattr(projections, "WIDTHS", (4,))
+    monkeypatch.setattr(projections, "_price_group", lambda *_: (100, 98))
+    proofs = ProofCache(None, None)
+    report = projections.install(SimpleNamespace(layers=[layer]), geometry, proofs)
+    assert report["layers"] == (0 if dual else 1), report
+    assert len(proofs.race_report(projections.CUT)) == (2 if dual else 0)
