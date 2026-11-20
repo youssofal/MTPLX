@@ -85,6 +85,7 @@ def verify_site(runtime: Any, *, dense: bool = False) -> ReplaySite:
         pin_operands=True,
         names=sites.named_model_arrays,
         output_names=_output_name,
+        split=0 if dense else None,
     )
 
 

@@ -30,6 +30,18 @@ def _engine():
     return runtime.engine()
 
 
+def test_replay_uses_the_sites_buffer_size_unless_the_operator_sets_one(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_SPLIT", raising=False)
+    engine = runtime.Engine()
+    assert engine._program_split(SimpleNamespace(split=None)) == runtime.DEFAULT_SPLIT
+    assert engine._program_split(SimpleNamespace(split=0)) == 0
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_SPLIT", "128")
+    assert runtime.Engine()._program_split(SimpleNamespace(split=0)) == 128
+
+
 def _rand(seed: int, shape: tuple[int, ...], dtype=None):
     x = mx.random.normal(shape, key=mx.random.key(seed))
     return x.astype(dtype) if dtype is not None else x

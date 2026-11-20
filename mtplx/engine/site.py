@@ -751,12 +751,14 @@ class ReplaySite:
         log: Callable[[str], None] | None = None,
         fence_strided: bool = True,
         dispatch: tuple[str, str] | None = None,
+        split: int | None = None,
     ) -> None:
         self.name = str(name)
         # How this site's programs order their launches on the GPU, as
         # (dispatch, barriers) of ``runtime.DISPATCH`` and ``runtime.BARRIERS``;
         # None is the executor's own setting. Every form computes the same bits.
         self._dispatch = dispatch
+        self._split = split
         # The fence of STRIDED_INPUTS. A site whose function only reads its
         # inputs turns it off: what went wrong behind that fence was a write
         # past the end of an input's buffer (the executor now refuses or
@@ -2248,6 +2250,8 @@ class ReplaySite:
             entry.program = engine.seal(entry.ir)
             if self._dispatch is not None:
                 entry.program.dispatch, entry.program.barriers_form = self._dispatch
+            if self._split is not None:
+                entry.program.split = self._split
         except _runtime.BuildRefused as exc:
             self._refuse(entry, exc.code, exc.detail)
         except Exception as exc:
