@@ -549,6 +549,43 @@ _VISION_GENERIC_BANK_EAGER_REASON = (
 )
 
 
+_DENSE_OLDER_FP16_LONG_REASON = (
+    "a dense request that starts at a 64K view with an FP16 pack on a Mac without "
+    "tensor units verifies on the shipped eager route; the compiled verifier measured "
+    "slower in that cell (9B restored greedy 60.97 against 53.69 tok/s, 20 Nov)"
+)
+
+
+def _dense_older_fp16_long(rt: Any, cache: Any, prompt_len: int) -> bool:
+    """True when this dense-trunk request starts in the measured older-family FP16 cell
+    (``dense_causal_attention.older_fp16_long``): its first verify reads 64K rows or more.
+
+    Such a request keeps the shipped route end to end: no compiled verify bank, so its
+    caches stay the stock ones and every round verifies eager, as the parent does.
+    Naming ``dense_causal_attention`` in the launch-cut switch measures the native path
+    there again. A request that grows past 64K keeps its bank until the call that reaches
+    64K, which hands it to the same route (``CompiledVerifyBank._fallback_reason``)."""
+    from .kernels import dense_causal_attention, launch_cuts
+
+    if not getattr(rt, "dense_verify_default", False) or prompt_len + 1 < dense_causal_attention.LONG_ROWS:
+        return False
+    args = getattr(getattr(rt.model, "language_model", rt.model), "args", None)
+    # The first full-attention bank's keys: [batch, KV heads, rows, dims] (a quantized
+    # bank's tuple has no single dtype and is not this cell).
+    keys = None
+    for entry in cache or ():
+        keys = getattr(entry, "keys", None)
+        if len(getattr(keys, "shape", ())) == 4:
+            break
+        keys = None
+    if args is None or keys is None:
+        return False
+    _, kv_heads, _, dim = keys.shape
+    return dense_causal_attention.older_fp16_long(
+        int(getattr(args, "num_attention_heads", 0) or 0), int(kv_heads), int(dim), keys.dtype, prompt_len + 1,
+    ) and not launch_cuts.named(dense_causal_attention.CUT)
+
+
 def _vision_rope_request(vision_splice: Any | None) -> bool:
     """True when this request's forwards rope through the request context.
 
@@ -12038,6 +12075,9 @@ def generate_mtpk(
         _note_demotion(
             "vision_request_eager_verify", _VISION_GENERIC_BANK_EAGER_REASON
         )
+    _older_fp16_long = _dense_older_fp16_long(rt, cache, len(prompt_ids))
+    if _older_fp16_long and _compiled_verify_mode != "off" and _generic_compiled_verify:
+        _note_demotion("dense_older_fp16_long_eager", _DENSE_OLDER_FP16_LONG_REASON)
     compiled_verify_bank = (
         CompiledVerifyBank(
             rt,
@@ -12065,6 +12105,7 @@ def generate_mtpk(
         )
         if _compiled_verify_mode != "off"
         and _dense_admitted
+        and not _older_fp16_long
         and (
             (_generic_compiled_verify and not _context_roped_request)
             or qwen4_fixed_m4_compiled_verify
@@ -12106,6 +12147,8 @@ def generate_mtpk(
     # control and an image request read the same way.
     compiled_verify_admission: dict[str, object] = {}
     if _dense_mrope_capable(rt) or _dense_mrope_request is not None:
+        from .kernels.dense_causal_attention import OLDER_FP16_LONG
+
         _dense_engaged = compiled_verify_bank is not None or graphbank is not None
         compiled_verify_admission = {
             "family": "dense",
@@ -12118,6 +12161,8 @@ def generate_mtpk(
                 if not _dense_admitted
                 else "admitted"
                 if _dense_engaged
+                else OLDER_FP16_LONG
+                if _older_fp16_long
                 else "compiled_verify_off"
                 if _compiled_verify_mode == "off"
                 else "verify_strategy_not_compiled"

@@ -3178,6 +3178,11 @@ class CompiledVerifyBank:
         # The fixed-M4 lane instead performs explicit capacity-generation
         # transitions while keeping its installed direct route.
         self._growth_demoted = False
+        # The measured older-family FP16 cell (``dense_causal_attention.older_fp16_long``):
+        # None until the first dense call reads the geometry, then whether this bank is in it;
+        # ``_older_fp16_long`` once a call reached 64K there and the request went eager.
+        self._older_fp16_cell: bool | None = None
+        self._older_fp16_long = False
         # Per-call dispatch receipt.  Aggregate counters answer "how often";
         # these fields answer the more important Route Tape question: which
         # path served the most recent call.  Keep this on the bank so callers
@@ -6327,6 +6332,12 @@ class CompiledVerifyBank:
             # Cache was demoted back to stock entries when the growth budget
             # tripped; the plain eager path owns the rest of this request.
             return "growth_budget_exhausted"
+        if self._older_fp16_long:
+            # This request reached 64K in the older-family FP16 cell: the
+            # shipped eager route owns the rest of it.
+            from .kernels.dense_causal_attention import OLDER_FP16_LONG
+
+            return OLDER_FP16_LONG
         if self._post_restore_eager_remaining > 0:
             # Keep the restored cache unpromoted for the first round(s) so the
             # O(context) ensure_capacity copy lands after the first token is
@@ -6358,8 +6369,27 @@ class CompiledVerifyBank:
             self._dense_view_rows = tuple(entry.attention_rows for entry in dense_entries)
             self._dense_causal_plan = None
             if dense_entries:
-                from .kernels import dense_causal_attention
+                from .kernels import dense_causal_attention, launch_cuts
 
+                first = dense_entries[0]
+                if self._older_fp16_cell is None:
+                    model = getattr(self.runtime.model, "language_model", self.runtime.model)
+                    heads = int(getattr(getattr(model, "args", None), "num_attention_heads", 0) or 0)
+                    _, kv_heads, _, dim = first.keys.shape
+                    self._older_fp16_cell = dense_causal_attention.older_fp16_long(
+                        heads, int(kv_heads), int(dim), first.keys.dtype, dense_causal_attention.LONG_ROWS)
+                if (self._older_fp16_cell and first.size() + length >= dense_causal_attention.LONG_ROWS
+                        and not launch_cuts.named(dense_causal_attention.CUT)):
+                    # A request that started below 64K grew past it in the measured
+                    # older-family FP16 cell (a long agent turn). Hand it to the shipped
+                    # eager route here, once, the way growth demotion does: settle the
+                    # compiled state, restore stock containers (same buffers, no copy).
+                    self._older_fp16_long = True
+                    self.stats["older_fp16_long_handoffs"] = int(self.stats.get("older_fp16_long_handoffs", 0)) + 1
+                    if self._spec is not None:
+                        self._materialize_growth_handoff_state(cache)
+                    self.demote(cache)
+                    return dense_causal_attention.OLDER_FP16_LONG
                 self._dense_causal_plan = dense_causal_attention.prepare(self, dense_entries, length)
         self.stats["promoted"] += promoted
         self._stamp_rope_delta(cache)
