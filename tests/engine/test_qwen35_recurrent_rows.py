@@ -182,7 +182,7 @@ def test_the_switch_off_leaves_a_bound_model_on_the_stock_block(pair, monkeypatc
     stock, bound = pair
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "0")
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
-    monkeypatch.setenv(launch_cuts.ENV, "a")
+    monkeypatch.setenv(launch_cuts.ENV, "a,-recurrent_rows")
     off = _answer(stock, seed=SEED + 2)
     before = _engaged()
     on = _answer(bound, seed=SEED + 2)

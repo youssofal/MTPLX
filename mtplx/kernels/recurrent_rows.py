@@ -101,7 +101,7 @@ CONTEXTS = (EAGER_VERIFY, COMPILED)
 #: The head width the statements are written for.
 HEAD = 128
 #: The partitions of a head's work, in the order they are tried (the module's first lines say what each is).
-LAYOUTS = ("rows8", "head512", "head256")
+LAYOUTS = ("rows8", "head512", "head768", "head256")
 #: A measuring switch: ``rows`` or ``head`` keeps only that kind of partition.  It goes when the measurement on the
 #: real packs has picked one.
 LAYOUT_ENV = "MTPLX_RECURRENT_ROWS_LAYOUT"
@@ -246,7 +246,9 @@ _SOURCE = r"""
 
     // ---- convolution and activation over this head's q, k and v channels, every row;
     //      each row's convolution state and activated row for the commit ----
-    for (uint i = tid; i < 3u * (uint)HD; i += (uint)THREADS) {
+    for (uint task = tid; task < 3u * uint(HD) * uint(S); task += uint(THREADS)) {
+        const uint i = task % (3u * uint(HD));
+        const int s = int(task / (3u * uint(HD)));
         uint g;
         if (i < (uint)HD) {
             g = hk * (uint)HD + i;
@@ -256,24 +258,22 @@ _SOURCE = r"""
             g = 2u * (uint)QK + hv * (uint)HD + (i - 2u * (uint)HD);
         }
         const bool writes = i >= 2u * (uint)HD || owner;
-        for (int s = 0; s < S; ++s) {
 %(conv)s
-            const T activated = silu_table[as_type<ushort>(conv)];
-            const float value = static_cast<float>(activated);
-            if (i < (uint)HD) {
-                qn[s * HD + (int)i] = value;
-            } else if (i < 2u * (uint)HD) {
-                kn[s * HD + (int)(i - (uint)HD)] = value;
-            } else {
-                vn[s * HD + (int)(i - 2u * (uint)HD)] = value;
-            }
-            if (writes) {
-                conv_out[(size_t)s * C + g] = activated;
-                for (int k = 0; k < KEEP; ++k) {
-                    const T retained = RR_STREAM(s + 1 + k, g);
-                    conv_states[((size_t)s * KEEP + (size_t)k) * C + g] = retained;
-                    if (s == S - 1) conv_last[(size_t)k * C + g] = retained;
-                }
+        const T activated = silu_table[as_type<ushort>(conv)];
+        const float value = static_cast<float>(activated);
+        if (i < (uint)HD) {
+            qn[s * HD + (int)i] = value;
+        } else if (i < 2u * (uint)HD) {
+            kn[s * HD + (int)(i - (uint)HD)] = value;
+        } else {
+            vn[s * HD + (int)(i - 2u * (uint)HD)] = value;
+        }
+        if (writes) {
+            conv_out[(size_t)s * C + g] = activated;
+            for (int k = 0; k < KEEP; ++k) {
+                const T retained = RR_STREAM(s + 1 + k, g);
+                conv_states[((size_t)s * KEEP + (size_t)k) * C + g] = retained;
+                if (s == S - 1) conv_last[(size_t)k * C + g] = retained;
             }
         }
     }
@@ -294,25 +294,25 @@ _SOURCE = r"""
     const float inv_scale = 1.0f / metal::sqrt(float(HD));
     const float q_scale = inv_scale * inv_scale;
     const float k_scale = static_cast<float>(static_cast<T>(inv_scale));
-    if (sg < 2u) {
-        for (int s = 0; s < S; ++s) {
-            float raw[4];
-            float sum = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-                const int at = s * HD + 4 * (int)lane + i;
-                raw[i] = sg == 0u ? qn[at] : kn[at];
-                sum += raw[i] * raw[i];
-            }
-            sum = simd_sum(sum);
-            const float inv = metal::precise::rsqrt(sum / float(HD) + 1.0e-6f);
-            for (int i = 0; i < 4; ++i) {
-                const int at = s * HD + 4 * (int)lane + i;
-                const T normed = static_cast<T>(raw[i] * inv);
-                if (sg == 0u) {
-                    qn[at] = static_cast<float>(static_cast<T>(static_cast<float>(normed) * q_scale));
-                } else {
-                    kn[at] = static_cast<float>(static_cast<T>(static_cast<float>(normed) * k_scale));
-                }
+    for (int job = int(sg); job < 2 * S; job += NSG) {
+        const int s = job / 2;
+        const bool query = job % 2 == 0;
+        float raw[4];
+        float sum = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            const int at = s * HD + 4 * (int)lane + i;
+            raw[i] = query ? qn[at] : kn[at];
+            sum += raw[i] * raw[i];
+        }
+        sum = simd_sum(sum);
+        const float inv = metal::precise::rsqrt(sum / float(HD) + 1.0e-6f);
+        for (int i = 0; i < 4; ++i) {
+            const int at = s * HD + 4 * (int)lane + i;
+            const T normed = static_cast<T>(raw[i] * inv);
+            if (query) {
+                qn[at] = static_cast<float>(static_cast<T>(static_cast<float>(normed) * q_scale));
+            } else {
+                kn[at] = static_cast<float>(static_cast<T>(static_cast<float>(normed) * k_scale));
             }
         }
     }
@@ -734,7 +734,11 @@ def layouts(rows: int = 4) -> tuple[str, ...]:
         return kept
     # A whole head removes the gate launch at narrow widths. Wide rows amortize
     # a separate convolution across all the state-row groups of a head.
-    return ("head512", "prepare", "rows8", "head256") if rows <= 4 else ("prepare", "head512", "rows8", "head256")
+    if rows <= 2:
+        return ("head512", "head768", "prepare", "rows8", "head256")
+    if rows <= 6:
+        return ("head768", "head512", "prepare", "rows8", "head256")
+    return ("prepare", "head768", "head512", "rows8", "head256")
 
 
 def launches(layout: str) -> int:
