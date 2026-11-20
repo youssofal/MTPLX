@@ -223,6 +223,9 @@ class A3BMTPBatchRequest:
     # state (with interior GDN boundaries) before the B8 merge nulls it.
     session_restore: Callable[[], Any] | None = None
     session_commit: Callable[..., Any] | None = None
+    prepare_prompt: Callable[..., Any] | None = None
+    capture_final_state: bool = False
+    vision_splice: Any = None
 
 
 @dataclass(frozen=True)
@@ -242,6 +245,7 @@ class A3BMTPBatchStreamResult:
     # parallel token list it kept (the service's job.tokens is fed by
     # on_token, which fired before the trim).
     repetition_stop: RepetitionStopResult | None = None
+    final_state: Any = None
 
 
 @dataclass(frozen=True)

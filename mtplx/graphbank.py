@@ -2270,6 +2270,18 @@ def _compiled_verify_growth_reserve() -> int:
         return 512
 
 
+def verify_max_width(explicit: int | None = None) -> int:
+    if explicit is not None:
+        return int(explicit)
+    return int(os.environ.get("MTPLX_COMPILED_VERIFY_MAX_LEN", "").strip() or 6)
+
+
+def verify_growth_grant(width: int, budget: int | None, *, strict_fixed: bool = False) -> int:
+    """First-promotion allowance shared by the solo bank and each cohort member."""
+    ceiling = _fixed_m4_initial_growth_reserve() if strict_fixed else _compiled_verify_growth_reserve()
+    return ceiling if budget is None else min(max(0, budget) + width, max(ceiling, width))
+
+
 #: Rows a stepped bank's dense KV leaves are a multiple of, and grow by.
 #:
 #: The generic lane grants a leaf its first headroom and demotes the request
@@ -2927,10 +2939,7 @@ class CompiledVerifyBank:
         self._rope_delta: mx.array | None = None
         self._rope_delta_value: int | None = None
         self._adopt_rope_delta(rope_delta)
-        if max_verify_len is None:
-            raw = os.environ.get("MTPLX_COMPILED_VERIFY_MAX_LEN", "").strip()
-            max_verify_len = int(raw) if raw else 6
-        self.max_verify_len = int(max_verify_len)
+        self.max_verify_len = verify_max_width(max_verify_len)
         self.request_max_tokens = (
             None if request_max_tokens is None else max(0, int(request_max_tokens))
         )
@@ -2966,21 +2975,8 @@ class CompiledVerifyBank:
         # lane has its own 1K default, then grows and reinstalls its graph at
         # capacity boundaries instead of demoting to eager. An explicit env
         # reserve remains authoritative for both lanes.
-        reserve_ceiling = (
-            _fixed_m4_initial_growth_reserve()
-            if self.strict_no_fallback
-            else _compiled_verify_growth_reserve()
-        )
-        self.growth_reserve_tokens = (
-            min(
-                self.request_max_tokens + self.speculative_headroom,
-                max(
-                    reserve_ceiling,
-                    self.max_verify_len,
-                ),
-            )
-            if self.request_max_tokens is not None
-            else reserve_ceiling
+        self.growth_reserve_tokens = verify_growth_grant(
+            self.max_verify_len, self.request_max_tokens, strict_fixed=self.strict_no_fallback
         )
         if self.capacity_plan is not None:
             self.growth_reserve_tokens = self.capacity_plan.reserve_tokens

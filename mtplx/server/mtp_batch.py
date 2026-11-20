@@ -80,7 +80,7 @@ class MTPBatchFinalizeOwnership:
             return "not_required_before_admission"
 
 
-@dataclass
+@dataclass(eq=False)
 class MTPBatchJob:
     request_id: str
     prompt_ids: list[int]
@@ -114,6 +114,10 @@ class MTPBatchJob:
     admitted_s: float | None = field(default=None, init=False)
     finalize_owner_accepted: bool = field(default=False, init=False)
     finalize_owner_finished: bool = field(default=False, init=False)
+
+    prepare_prompt: Callable[..., Any] | None = None
+    capture_final_state: bool = False
+    vision_splice: Any = None
 
     def __post_init__(self) -> None:
         self.prompt_ids = [int(token) for token in self.prompt_ids]
@@ -192,6 +196,7 @@ class MTPBatchGenerationService:
         lane_map = {int(width): entry for width, entry in (lanes or {}).items()}
         lane_map.setdefault(default_width, lane)
         self.lanes = dict(sorted(lane_map.items()))
+        self.max_width = max(self.lanes)
         forced_raw = str(
             os.environ.get("MTPLX_MTP_BATCH_FORCE_WIDTH", "") or ""
         ).strip()
@@ -207,7 +212,8 @@ class MTPBatchGenerationService:
         self.batch_wait_s = max(0.0, float(batch_wait_s))
         self.auto_schedule = bool(auto_schedule)
         self.owner_finalize = owner_finalize
-        self._serial_b1_exact = str(getattr(lane, "numerics_profile", "")) == "b1-exact"
+        self._native_cohort = bool(getattr(lane, "native_programs", ()))
+        self._serial_b1_exact = str(getattr(lane, "numerics_profile", "")) == "b1-exact" and not self._native_cohort
         self._run_multiple = (
             self._run_b1_exact_serial if self._serial_b1_exact else self._run_cohort
         )
@@ -225,6 +231,11 @@ class MTPBatchGenerationService:
         self._accepted_drafts = 0
         self._rejected_drafts = 0
         self._solo_runs = 0
+        self._native_widths: Counter[int] = Counter()
+        self._late_admissions = 0
+        self._native_declines: Counter[str] = Counter()
+        self._native_phase_routes: dict[str, Counter] = {}
+        self._native_verify_cut_rounds: Counter[str] = Counter()
         self._last_owner_finalize: dict[str, Any] = {}
 
     def _lane_for_real_width(self, real_width: int) -> tuple[int, Any]:
@@ -237,6 +248,8 @@ class MTPBatchGenerationService:
         """
 
         width = int(real_width)
+        if self._native_cohort:
+            return width, self.lane
         if self._forced_width is not None and width <= self._forced_width:
             return self._forced_width, self.lanes[self._forced_width]
         for installed_width in self.lanes:
@@ -268,6 +281,12 @@ class MTPBatchGenerationService:
                 "accepted_draft_tokens": self._accepted_drafts,
                 "rejected_draft_tokens": self._rejected_drafts,
                 "solo_runs": self._solo_runs,
+                **({"native_verify_widths": dict(self._native_widths),
+                    "native_verify_cut_rounds": dict(self._native_verify_cut_rounds),
+                    "native_verify_share": (self._native_phase_routes.get("verify", {}).get("native", 0)
+                                            / self._target_verify_cycles if self._target_verify_cycles else None),
+                    "native_phase_routes": {phase: dict(routes) for phase, routes in self._native_phase_routes.items()},
+                    "admissions_during_decode": self._late_admissions, "native_serial_fallbacks": dict(self._native_declines)} if self._native_cohort else {}),
                 "last_owner_finalize": dict(self._last_owner_finalize),
             }
 
@@ -318,7 +337,7 @@ class MTPBatchGenerationService:
             job
             for job in self._pending
             if job.compatibility_key == key and not job.cancel_requested()
-        ][:8]
+        ][:self.max_width]
 
     def _seal(self, *, wait: bool) -> list[MTPBatchJob]:
         cancelled: list[MTPBatchJob] = []
@@ -331,7 +350,7 @@ class MTPBatchGenerationService:
                 key = self._pending[0].compatibility_key
                 deadline = time.perf_counter() + (self.batch_wait_s if wait else 0.0)
                 selected = self._compatible_pending_locked(key)
-                while wait and len(selected) < 8:
+                while wait and len(selected) < self.max_width:
                     remaining = deadline - time.perf_counter()
                     if remaining <= 0:
                         break
@@ -393,7 +412,9 @@ class MTPBatchGenerationService:
 
     def _run_sealed(self, jobs: list[MTPBatchJob]) -> None:
         try:
-            if len(jobs) == 1:
+            if self._native_cohort:
+                self._run_native(jobs)
+            elif len(jobs) == 1:
                 self._run_solo(jobs[0])
             else:
                 self._run_multiple(jobs)
@@ -459,6 +480,261 @@ class MTPBatchGenerationService:
                 if not job.future.done():
                     job.future.set_exception(exc)
 
+    def _request(self, job, request_id):
+        return A3BMTPBatchRequest(
+            request_id=request_id,
+            prompt_ids=tuple(job.prompt_ids),
+            sampler=job.sampler,
+            draft_sampler=job.draft_sampler,
+            seed=job.seed,
+            max_tokens=job.max_tokens,
+            stop_token_ids=frozenset(job.stop_token_ids),
+            omit_speculative_bonus=job.omit_speculative_bonus,
+            on_token=job.emit_token,
+            on_decode_start=job.mark_decode_started,
+            on_terminal=(
+                lambda finish_reason, _cycles, job=job: self._close_terminal_job(
+                    job,
+                    finish_reason=finish_reason,
+                )
+            ),
+            cancelled=job.cancel_requested,
+            repetition_stop=bool(
+                job.generation_limits.get("uncapped_repetition_stop_enabled")
+            ),
+            prepare_prompt=job.prepare_prompt,
+            capture_final_state=job.capture_final_state,
+            vision_splice=job.vision_splice,
+            session_restore=job.session_restore,
+            session_commit=job.session_commit,
+        )
+
+    def _take_native_pending(self, key, places):
+        with self._condition:
+            cancelled = self._drain_cancelled_locked()
+            admit = []
+            for job in self._compatible_pending_locked(key)[:places]:
+                self._pending.remove(job)
+                if not job.finalize_ownership.mark_admitted():
+                    cancelled.append(job)
+                    continue
+                job.admitted_s = time.perf_counter()
+                self._active.append(job)
+                self._late_admissions += 1
+                admit.append(job)
+        for job in cancelled:
+            job.finish_finalize_ownership(finalized=False)
+            if not job.future.done():
+                job.future.set_exception(self._cancelled_exception(job))
+        return admit
+
+    def _run_native(self, jobs):
+        from dataclasses import replace
+        from mtplx.batching.mtp_member import member_steps, read_members
+        from mtplx.batching.cohort_cache import CohortCacheDeclined
+        from mtplx.a3b_mtp_batch import A3BMTPBatchCapacityError
+        from mtplx.sampling import NonFiniteLogitsError
+        from starlette.exceptions import HTTPException
+        from mtplx.engine.cohort_qwen35 import run_members
+        from mtplx.attention_context import interleave_prefill
+
+        programs = {program.phase: program for program in self.lane.native_programs}
+        # A public request ID is a client hint and may repeat. The job object owns the live row.
+        live = {}
+        widths = {}
+        reports = {}
+        pending = list(jobs)
+        serial = []
+        started = time.perf_counter()
+        cohort_key = jobs[0].compatibility_key
+
+        def finish_report(job):
+            measured = widths.pop(job)
+            report = reports.pop(job)
+            rounds = sum(measured.values())
+            report["verify_share"] = report.get("verify", {}).get("native", 0) / rounds if rounds else None
+            job.request_observability["native_cohort"] = report
+            job.request_observability["native_verify_widths"] = dict(measured)
+            return measured
+
+        def advance(job, generator, result=None, *, first=False):
+            try:
+                step = next(generator) if first else generator.send(result)
+                live[job] = generator, step
+            except StopIteration as end:
+                live.pop(job, None)
+                stream = end.value
+                with self._condition:
+                    self._active.remove(job)
+                    self._accepted_drafts += stream.accepted_drafts
+                    self._rejected_drafts += stream.rejected_drafts
+                measured = finish_report(job)
+                # The owner releases a completed request before a later admission.
+                # Its tokens and final cache must not be held by a perpetual cohort.
+                self._finalize_on_owner([job])
+                job.finish_finalize_ownership(finalized=True)
+                if stream.finish_reason == "cancelled":
+                    self._close_terminal_job(job, finish_reason="cancelled")
+                    jobs.remove(job)
+                    return
+                peak = max(measured, default=1)
+                self._complete_cohort_job(
+                    job, finish_reason=stream.finish_reason, route_id=self.lane.route_id,
+                    real_width=peak, fixed_width=peak, target_cycles=stream.cycles,
+                    cohort_started_s=job.admitted_s if job.admitted_s is not None else started,
+                    row_accepted_drafts=stream.accepted_drafts, row_rejected_drafts=stream.rejected_drafts,
+                    terminal_perf_s=stream.terminal_perf_s, repetition_stop=stream.repetition_stop,
+                    final_state=stream.final_state,
+                )
+                jobs.remove(job)
+            except (A3BMTPBatchCapacityError, MemoryError, NonFiniteLogitsError, HTTPException) as exc:
+                # Admission, sampling and cache growth operate on this member's state.
+                # Its failure must not publish or rewind another member's completed round.
+                live.pop(job, None)
+                finish_report(job)
+                with self._condition:
+                    self._active.remove(job)
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                self._finalize_on_owner([job])
+                job.finish_finalize_ownership(finalized=True)
+                if not job.future.done():
+                    job.future.set_exception(exc)
+                jobs.remove(job)
+
+        def decode_round():
+            for phase in (*("draft",) * self.lane.geometry.speculative_depth, "verify", "append"):
+                members = list(live.items())
+                if not members:
+                    return
+                if any(step[0] != phase for _, (_, step) in members):
+                    raise RuntimeError(f"cohort arrived at different {phase} boundaries")
+                program = programs[phase]
+                groups = {}
+                for job, (_, step) in members:
+                    if step[1] is not None:
+                        width = None if phase == "verify" else step[1].shape[1]
+                        groups.setdefault(width, []).append((job, step))
+                outputs = {}
+                for group in groups.values():
+                    by_sampler = {}
+                    if phase in ("draft", "verify"):
+                        for i, (job, step) in enumerate(group):
+                            sampler = job.draft_sampler if phase == "draft" else job.sampler
+                            by_sampler.setdefault((sampler, step[1].shape[1]), []).append(i)
+                    samplers = {key[0] for key in by_sampler}
+                    common = next(iter(samplers)) if len(samplers) == 1 else None
+                    values = run_members(program, [step for _, step in group], sampler=common)
+                    with self._condition:
+                        routes = self._native_phase_routes.setdefault(phase, Counter())
+                        routes[program.last_route] += 1
+                        if phase == "verify":
+                            self._native_verify_cut_rounds.update(program.last_verify_cuts)
+                            self._native_widths[len(group)] += 1
+                            self._target_verify_cycles += 1
+                            self._last_real_width = len(group)
+                            self._last_route_id = self.lane.route_id
+                        if program.last_grouped:
+                            routes["grouped_expert_programs"] += 1
+                        if phase == "verify" and len(group) > 1:
+                            routes["shared_expert_layers"] += program.last_shared_expert_layers
+                            routes["independent_expert_layers"] += program.geometry.layers - program.last_shared_expert_layers
+                        if program.last_decline:
+                            routes[program.last_decline] += 1
+                    integrated = program.last_support is not None
+                    reads = dict(enumerate(program.last_support)) if integrated else {}
+                    if by_sampler and not integrated:
+                        import mlx.core as mx
+
+                        for (sampler, _width), indices in by_sampler.items():
+                            logits = mx.concatenate([values[i][0] for i in indices])
+                            support = read_members(logits, sampler)
+                            if support is not None:
+                                reads.update(zip(indices, support, strict=True))
+                    for i, ((job, _), value) in enumerate(zip(group, values, strict=True)):
+                        if phase in ("draft", "verify"):
+                            value = (value, reads.get(i))
+                            counters = reports[job].setdefault(phase, Counter())
+                            if phase == "verify":
+                                reports[job].setdefault("verify_cut_rounds", Counter()).update(program.last_verify_cuts)
+                            counters["shared_support_reads" if i in reads else "member_support_reads"] += 1
+                            if integrated:
+                                counters["support_reads_in_program"] += 1
+                            if program.last_decline:
+                                counters[program.last_decline] += 1
+                            if phase == "verify" and len(group) > 1:
+                                counters["shared_expert_layers"] += program.last_shared_expert_layers
+                                counters["independent_expert_layers"] += program.geometry.layers - program.last_shared_expert_layers
+                        outputs[job] = (value, program.last_route, program.last_grouped, program.last_indirect)
+                width = len(members)
+                for job, (generator, step) in members:
+                    counters = reports[job].setdefault(phase, Counter())
+                    skipped = "draft_beyond_budget" if phase == "draft" else "rejected_draft_skipped"
+                    output, route, grouped, indirect = outputs.pop(job, (None, skipped, False, 0))
+                    counters[route] += 1
+                    if phase == "verify":
+                        widths[job][width] += 1
+                        if route == "native" and grouped:
+                            counters["native_grouped_rounds"] += 1
+                        if indirect:
+                            counters["indirect_expert_dispatches"] += indirect
+                    advance(job, generator, output)
+
+        def prepare(job):
+            if reason := job.request_observability.get("native_cohort_serial_fallback"):
+                serial.append(job)
+                with self._condition:
+                    self._native_declines[reason] += 1
+                return
+            request = self._request(job, job.request_id)
+            widths[job] = Counter()
+            reports[job] = {}
+            base = request.prepare_prompt or self.lane.prefill_request
+            def prefill(ids, **kwargs):
+                if live:
+                    with interleave_prefill(decode_round):
+                        return base(ids, prefill_callback=job.emit_prefill, **kwargs)
+                return base(ids, prefill_callback=job.emit_prefill, **kwargs)
+            generator = member_steps(self.lane, replace(request, prepare_prompt=prefill))
+            try:
+                advance(job, generator, first=True)
+            except CohortCacheDeclined as exc:
+                # Only a prefill-time refusal can retry: no token has been emitted.
+                # Drain incumbents before executing an unbatchable request on the owner.
+                if job.tokens:
+                    raise
+                reason = str(exc)
+                job.request_observability["native_cohort_serial_fallback"] = reason
+                if job.vision_splice is not None:
+                    job.vision_splice.reset()
+                widths.pop(job, None)
+                reports.pop(job, None)
+                serial.append(job)
+                with self._condition:
+                    self._native_declines[reason] += 1
+
+        try:
+            while pending or live:
+                while pending:
+                    prepare(pending.pop(0))
+                if live:
+                    decode_round()
+                if not serial:
+                    joined = self._take_native_pending(cohort_key, self.lane.geometry.cohort_slots - len(live))
+                    jobs.extend(joined)
+                    pending.extend(joined)
+            for job in serial:
+                self._run_solo(job)
+                jobs.remove(job)
+        finally:
+            if jobs:
+                finalized = False
+                try:
+                    self._finalize_on_owner(jobs)
+                    finalized = True
+                finally:
+                    for job in jobs:
+                        job.finish_finalize_ownership(finalized=finalized)
+
     def _run_cohort(self, jobs: list[MTPBatchJob]) -> None:
         started = time.perf_counter()
         real_width = len(jobs)
@@ -473,33 +749,7 @@ class MTPBatchGenerationService:
                     "request_id": job.request_id,
                 }
             )
-        requests = [
-            A3BMTPBatchRequest(
-                request_id=str(row),
-                prompt_ids=tuple(job.prompt_ids),
-                sampler=job.sampler,
-                draft_sampler=job.draft_sampler,
-                seed=job.seed,
-                max_tokens=job.max_tokens,
-                stop_token_ids=frozenset(job.stop_token_ids),
-                omit_speculative_bonus=job.omit_speculative_bonus,
-                on_token=job.emit_token,
-                on_decode_start=job.mark_decode_started,
-                on_terminal=(
-                    lambda finish_reason, _cycles, job=job: self._close_terminal_job(
-                        job,
-                        finish_reason=finish_reason,
-                    )
-                ),
-                cancelled=job.cancel_requested,
-                repetition_stop=bool(
-                    job.generation_limits.get("uncapped_repetition_stop_enabled")
-                ),
-                session_restore=job.session_restore,
-                session_commit=job.session_commit,
-            )
-            for row, job in enumerate(jobs)
-        ]
+        requests = [self._request(job, str(row)) for row, job in enumerate(jobs)]
         try:
             result = self.driver(lane, requests)
             streams = list(result.streams)
@@ -620,6 +870,7 @@ class MTPBatchGenerationService:
         row_rejected_drafts: int | None = None,
         terminal_perf_s: float | None = None,
         repetition_stop: Any | None = None,
+        final_state: Any = None,
     ) -> None:
         if job.future.done():
             return
@@ -655,6 +906,8 @@ class MTPBatchGenerationService:
         end_to_end_tok_s = (
             completion_tokens / request_elapsed_s if request_elapsed_s > 0 else 0.0
         )
+        depth = self.lane.geometry.speculative_depth if self._native_cohort else 1
+        policy = "native_ragged_cohort" if self._native_cohort else f"fixed_mtp_batch_width_{int(fixed_width)}"
         stats = {
             "mode": "mtp",
             "generation_mode": "mtp",
@@ -667,10 +920,10 @@ class MTPBatchGenerationService:
             "decode_tok_s": decode_tok_s,
             "tok_s": decode_tok_s,
             "end_to_end_tok_s": end_to_end_tok_s,
-            "mtp_depth": 1,
-            "requested_mtp_depth": 1,
-            "speculative_depth": 1,
-            "requested_speculative_depth": 1,
+            "mtp_depth": depth,
+            "requested_mtp_depth": depth,
+            "speculative_depth": depth,
+            "requested_speculative_depth": depth,
             "verify_calls": int(target_cycles),
             "target_verify_cycles": int(target_cycles),
             "scheduler_lane": "mtp_batch",
@@ -704,7 +957,7 @@ class MTPBatchGenerationService:
                 if repetition_stop is None
                 else completion_tokens + int(repetition_stop.repeated_tokens)
             ),
-            "scheduler_policy": f"fixed_mtp_batch_width_{int(fixed_width)}",
+            "scheduler_policy": policy,
             "request_id": job.request_id,
             "active_batch_size": real_width,
             "mtp_batch_real_width": real_width,
@@ -723,7 +976,7 @@ class MTPBatchGenerationService:
         # unchanged.
         job.request_observability.update(
             {
-                "scheduler_policy": f"fixed_mtp_batch_width_{int(fixed_width)}",
+                "scheduler_policy": policy,
                 "mtp_batch_fixed_width": int(fixed_width),
                 "mtp_batch_route_id": route_id,
             }
@@ -767,14 +1020,14 @@ class MTPBatchGenerationService:
                 "request_elapsed_s": request_elapsed_s,
                 "tok_s": decode_tok_s,
                 "end_to_end_tok_s": end_to_end_tok_s,
-                "_final_state": None,
+                "_final_state": final_state,
                 "_token_times": list(job.token_times),
                 "_generation_limits": dict(job.generation_limits),
                 "_mtp_batch_defer_mlx_finalize": True,
                 "_mtp_batch_decode_on_request": True,
                 "_mtp_batch_stop_token_ids": sorted(job.stop_token_ids),
                 "_mtp_batch_prefill_callback": job.prefill_callback,
-                "_mtp_batch_prefill_completion": completion_prefill,
+                "_mtp_batch_prefill_completion": None if self._native_cohort else completion_prefill,
                 "finish_reason": finish_reason,
             }
         )

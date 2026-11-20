@@ -115,6 +115,7 @@ from .graphbank import (
     promote_kv_cache_offsets,
     set_paged_offsets_context_ok,
     stamp_rope_delta,
+    verify_max_width,
 )
 from .native_mlp import set_native_mlp_context
 from .prefill_rungs import draft_history_scope
@@ -6833,8 +6834,7 @@ def _compiled_verify_width_for_depth(depth: int) -> int | None:
     and its deepest rounds are not sent to the eager verify by their width.
     """
 
-    raw = os.environ.get("MTPLX_COMPILED_VERIFY_MAX_LEN", "").strip()
-    width = int(raw) if raw else 6
+    width = verify_max_width()
     return None if int(depth) + 1 <= width else int(depth) + 1
 
 
@@ -11287,20 +11287,6 @@ def generate_mtpk(
     target cache snapshot and re-forwards only the committed prefix. This keeps
     the hybrid GDN/attention cache contract exact while we measure depth.
     """
-    # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
-    # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
-    # the shortlist. They are remapped to full-vocab ids at the single draft
-    # convergence point below, width-guarded on the logits row so an
-    # unswapped graph degrades to exact full-vocab drafting, never a mismap.
-    _frspec_legacy_ids: np.ndarray | None = None
-    _frspec_legacy_full = 0
-    text_model = getattr(rt.model, "language_model", rt.model)
-    proposal_head = getattr(text_model, "_mtplx_frspec_draft_head", None)
-    if proposal_head is not None and getattr(text_model, "_mtplx_draft_lm_head", None) is proposal_head:
-        ids = getattr(text_model, "_mtplx_frspec_ids", None)
-        if ids is not None:
-            _frspec_legacy_ids = np.asarray(ids)
-            _frspec_legacy_full = int(text_model._mtplx_frspec_full_vocab)
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
         from .backends.gemma4_assistant import generate_gemma4_assistant
 
@@ -11335,6 +11321,21 @@ def generate_mtpk(
             first_token_logprobs_top_k=first_token_logprobs_top_k,
             abort_check=abort_check,
         )
+
+    # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
+    # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
+    # the shortlist. They are remapped to full-vocab ids at the single draft
+    # convergence point below, width-guarded on the logits row so an
+    # unswapped graph degrades to exact full-vocab drafting, never a mismap.
+    _frspec_legacy_ids: np.ndarray | None = None
+    _frspec_legacy_full = 0
+    text_model = getattr(rt.model, "language_model", rt.model)
+    proposal_head = getattr(text_model, "_mtplx_frspec_draft_head", None)
+    if proposal_head is not None and getattr(text_model, "_mtplx_draft_lm_head", None) is proposal_head:
+        ids = getattr(text_model, "_mtplx_frspec_ids", None)
+        if ids is not None:
+            _frspec_legacy_ids = np.asarray(ids)
+            _frspec_legacy_full = int(text_model._mtplx_frspec_full_vocab)
     if not rt.mtp_enabled:
         raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
     from .engine import sites_qwen35

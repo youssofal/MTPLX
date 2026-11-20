@@ -960,7 +960,14 @@ def _server_runtime_env_overrides(
     )
     scheduler_mode = getattr(args, "scheduler_mode", "serial")
     scheduler_mode = str(getattr(scheduler_mode, "value", scheduler_mode))
-    if scheduler_mode == SchedulerMode.MTP_BATCH.value:
+    from mtplx.mtp_batch_numerics import native_exact_requested
+
+    native_cohort = scheduler_mode == SchedulerMode.MTP_BATCH.value and native_exact_requested(
+        getattr(args, "mtp_batch_numerics", None)
+    )
+    if native_cohort and verify_strategy == "target_prefix" and os.environ.get("MTPLX_COMPILED_TARGET_PREFIX") is None:
+        overrides.setdefault("MTPLX_COMPILED_TARGET_PREFIX", "1")
+    if scheduler_mode == SchedulerMode.MTP_BATCH.value and not native_cohort:
         overrides.update(
             {
                 "MTPLX_A3B_GDN_POSTCONV_IMPL": "headquarter",
@@ -981,7 +988,7 @@ def _server_runtime_env_overrides(
     if (
         generation_mode == "mtp"
         and verify_strategy == "capture_commit"
-        and scheduler_mode != SchedulerMode.MTP_BATCH.value
+        and (scheduler_mode != SchedulerMode.MTP_BATCH.value or native_cohort)
         and _served_model_type_is_qwen3_5_moe(args)
     ):
         # The Qwen 3.6 35B-A3B verifies on the compiled bank, where the native
@@ -3702,6 +3709,21 @@ def _validate_mtp_batch_settings(args: argparse.Namespace) -> None:
             "settings (--mtp-batch-numerics, --verify-strategy target_prefix); the "
             "default scheduler serves one request at a time and queues the rest."
         )
+    from mtplx.mtp_batch_numerics import native_exact_requested
+    native = native_exact_requested(numerics)
+    if native:
+        capacity = _scheduler_config_from_args(args).to_dict()
+        limits = min(int(capacity["decode_batch_max"]), int(capacity["max_active_requests"]))
+        if not (str(args.generation_mode) == "mtp" and args.load_mtp):
+            raise A3BMTPBatchInstallError("native mtp_batch requires generation_mode=mtp and load_mtp=true")
+        if not 1 <= int(args.depth) <= 3 or not 1 <= limits <= 8:
+            raise A3BMTPBatchInstallError("native mtp_batch supports one to three drafts and one to eight active streams")
+        if str(args.verify_strategy) not in ("capture_commit", "target_prefix"):
+            raise A3BMTPBatchInstallError("native mtp_batch requires capture_commit or target_prefix verification")
+        if str(args.verify_core).replace("-", "_") not in ("stock", "linear_gdn_from_conv_tape"):
+            raise A3BMTPBatchInstallError("native mtp_batch requires stock or linear-gdn-from-conv-tape captures")
+        _require_mlx_lm_arrays_cache_fix()
+        return
     required = (
         (str(getattr(args, "generation_mode", "")) == "mtp", "generation_mode=mtp"),
         (bool(getattr(args, "load_mtp", False)), "load_mtp=true"),
@@ -4180,11 +4202,23 @@ class ServerState:
             self.mtp_batch_omit_speculative_bonus = str(
                 os.environ.get("MTPLX_OMIT_SPECULATIVE_BONUS", "")
             ).strip().lower() in {"1", "true", "yes", "on"}
+            from mtplx.engine import cohort_qwen35
+            from mtplx.mtp_batch_numerics import native_exact_requested
+
+            native_requested = native_exact_requested(args.mtp_batch_numerics)
+            installer = install_a3b_mtp_batch_lane
+            settings = {"numerics": args.mtp_batch_numerics}
+            if native_requested:
+                capacities = scheduler_config.to_dict()
+                installer = cohort_qwen35.install
+                settings = dict(
+                    speculative_depth=int(args.depth),
+                    cohort_slots=min(int(capacities["decode_batch_max"]), int(capacities["max_active_requests"])),
+                    prefill_chunk_tokens=_served_prefill_chunk_default(args), capture_backend=args.verify_core,
+                    verify_strategy=args.verify_strategy,
+                )
             self.mtp_batch_lane = self.model_scheduler.submit_foreground(
-                install_a3b_mtp_batch_lane,
-                self.runtime,
-                numerics=args.mtp_batch_numerics,
-                batch_key="startup.mtp_batch_lane",
+                installer, self.runtime, **settings, batch_key="startup.mtp_batch_lane",
             ).result()
             self.mtp_batch_lanes = {
                 int(self.mtp_batch_lane.geometry.cohort_slots): self.mtp_batch_lane
@@ -4287,7 +4321,7 @@ class ServerState:
         self.allow_swap = _allow_swap_enabled(args)
         if self.allow_swap:
             # The paged KV cache admits its own growth against the same line
-            # (cache_state._admit_paged_growth); env is the plumbing because
+            # (cache_state.admit_kv_growth); env is the plumbing because
             # cache_state has no server handle, as for the context window.
             os.environ["MTPLX_ALLOW_SWAP"] = "1"
         # Machine memory plan (issue #305): weights are a disk scan, RAM a
@@ -20740,14 +20774,16 @@ def _mtplx_apply_settings_payload(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             if key == "depth":
+                lane = getattr(state, "mtp_batch_lane", None)
+                installed_depth = lane.geometry.speculative_depth if getattr(lane, "native_programs", ()) else 1
                 if (
                     _scheduler_config_from_args(state.args).mode
                     == SchedulerMode.MTP_BATCH
-                    and int(value) != 1
+                    and int(value) != installed_depth
                 ):
                     raise HTTPException(
                         status_code=409,
-                        detail="mtp_batch has a fixed installed depth of 1",
+                        detail=f"mtp_batch has a fixed installed depth of {installed_depth}",
                     )
                 minimum = int(backend.draft_semantics.minimum)
                 maximum = int(backend.draft_semantics.maximum)
@@ -21188,6 +21224,7 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
     b1_exact_serial = bool(
         config.mode == SchedulerMode.MTP_BATCH
         and getattr(mtp_batch_lane, "numerics_profile", None) == "b1-exact"
+        and not getattr(mtp_batch_lane, "native_programs", ())
     )
     if mtp_batch_service is not None and hasattr(mtp_batch_service, "snapshot"):
         try:
@@ -21224,7 +21261,7 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
         active_lane = "mtp_batch_b1_exact_serial"
         mtp_disabled_reason = None
     elif mtp_batch_has_cohort and mtp_available:
-        active_lane = "mtp_batch_width_8"
+        active_lane = "native_cohort" if getattr(mtp_batch_lane, "native_programs", ()) else "mtp_batch_width_8"
         mtp_disabled_reason = None
     elif config.mode == SchedulerMode.MTP_BATCH and mtp_available:
         active_lane = (
@@ -21270,7 +21307,8 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
         "mode": config.mode.value,
         "preset": config.preset.value,
         "scheduler_policy": (
-            "serial_b1_exact" if b1_exact_serial else _scheduler_policy_label(config)
+            "native_ragged_cohort" if getattr(mtp_batch_lane, "native_programs", ())
+            else "serial_b1_exact" if b1_exact_serial else _scheduler_policy_label(config)
         ),
         "active_lane": active_lane,
         "active_requests": active_requests,
@@ -21711,6 +21749,14 @@ def _resource_count_failure_http_exception(
             f"shortage of memory. {outcome}"
         ),
     )
+
+
+def _critical_prefill_pressure_exception(state: "ServerState") -> HTTPException:
+    desktop_short = getattr(state.dashboard, "last_memory_pressure_source", None) == "system_available"
+    detail = ("the Mac ran out of free memory during prefill (other apps hold the rest); "
+              "aborted before the desktop started to swap" if desktop_short else
+              "sustained critical memory pressure during prefill; aborted before the allocator wall")
+    return _allocation_failure_http_exception(state, RuntimeError(detail))
 
 
 def _allocation_failure_http_exception(
@@ -27669,6 +27715,9 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "mtp_batch_real_width",
     "mtp_batch_fixed_width",
     "mtp_batch_route_id",
+    "native_cohort",
+    "native_verify_widths",
+    "native_cohort_serial_fallback",
     "target_verify_cycles",
     "verify_timing_scope",
     "mlx_finalize_scope",
@@ -31886,6 +31935,10 @@ def _finalize_mtp_batch_generation(
     restore_info = (request_observability or {}).get("mtp_batch_session_restore")
     restore_hit = bool(isinstance(restore_info, dict) and restore_info.get("hit"))
     restored_tokens = int(restore_info.get("restore_point") or 0) if restore_hit else 0
+    if stats.get("native_cohort") is not None:
+        restore_hit = bool(stats.get("session_cache_hit"))
+        restored_tokens = int(stats.get("cached_tokens") or 0)
+    depth = int(stats.get("speculative_depth") or 1)
     envelope = _metrics_envelope(
         stats=stats,
         prompt_tokens=len(prompt_ids),
@@ -31900,7 +31953,7 @@ def _finalize_mtp_batch_generation(
         session_restore_mode=(
             "mtp_batch_boundary_restore" if restore_hit else "mtp_batch_cold"
         ),
-        mtp_depth=1,
+        mtp_depth=depth,
         generation_limits=generation_limits,
     )
     if restore_hit:
@@ -31927,9 +31980,9 @@ def _finalize_mtp_batch_generation(
         }
     )
     envelope["generation_mode"] = "mtp"
-    envelope["requested_mtp_depth"] = 1
-    envelope["requested_speculative_depth"] = 1
-    envelope["speculative_depth"] = 1
+    envelope["requested_mtp_depth"] = depth
+    envelope["requested_speculative_depth"] = depth
+    envelope["speculative_depth"] = depth
     envelope["long_context_mtp_depth_policy"] = {}
     # The enabled lane carries no per-cycle timers: adding them would perturb
     # the measured hot path. Verify engagement is the physical cycle count;
@@ -32062,23 +32115,27 @@ def _validate_mtp_batch_request_contract(
     depth: int | None,
     resolved_mtp_depth: int | None,
     first_token_logprobs_top_k: int | None = None,
-) -> None:
-    if constraint_spec is not None:
-        raise MTPBatchRequestError("mtp_batch does not support response_format")
-    if first_token_logprobs_top_k is not None:
-        raise MTPBatchRequestError("mtp_batch does not support logprobs")
-    if vision_splice is not None:
-        raise MTPBatchRequestError("mtp_batch does not support vision_splice")
-    if background_request:
-        raise MTPBatchRequestError("mtp_batch does not support background_request")
-    for field, value in (
-        ("depth", depth),
-        ("resolved_mtp_depth", resolved_mtp_depth),
-    ):
-        if value is not None and int(value) != 1:
-            raise MTPBatchRequestError(f"mtp_batch requires {field}=1")
+) -> str | None:
+    """Return the native request's solo route reason, or reject a fixed MLX lane's unsupported request."""
     service = getattr(state, "mtp_batch_service", None)
     lane = getattr(state, "mtp_batch_lane", None)
+    native = bool(getattr(lane, "native_programs", ()))
+    installed_depth = lane.geometry.speculative_depth if native else 1
+    solo_reason = None
+    for unsupported, reason in (
+        (constraint_spec is not None, "mtp_batch does not support response_format"),
+        (first_token_logprobs_top_k is not None, "mtp_batch does not support logprobs"),
+        (vision_splice is not None and not native, "mtp_batch does not support vision_splice"),
+        (background_request, "mtp_batch does not support background_request"),
+        (depth is not None and depth != installed_depth, f"mtp_batch requires depth={installed_depth}"),
+        (resolved_mtp_depth is not None and resolved_mtp_depth != installed_depth,
+         f"mtp_batch requires resolved_mtp_depth={installed_depth}"),
+    ):
+        if unsupported:
+            if native:
+                solo_reason = reason
+                break
+            raise MTPBatchRequestError(reason)
     if service is None or lane is None:
         raise MTPBatchRequestError(
             "mtp_batch service was not installed at construction"
@@ -32088,6 +32145,7 @@ def _validate_mtp_batch_request_contract(
             "mtp_batch requires prompt_tokens + max_tokens <= "
             f"{lane.geometry.max_context_tokens}"
         )
+    return solo_reason
 
 
 def _build_mtp_batch_session_hooks(
@@ -32306,6 +32364,65 @@ def _mtp_batch_compatibility_key(
     )
 
 
+def _native_cohort_prefill(state, lane, job, kwargs, prompt, *, abort_check, vision_splice, prefill_callback):
+    """Price the incoming request on the model owner with the ordinary prefill and restore guards."""
+    from mtplx.generation import prefill_chunk_size_override
+
+    bank = kwargs.get("session_bank")
+    restore_mode = _session_bank_restore_mode(kwargs.get("session_restore_mode"))
+    identity = {
+        "model_path": str(state.runtime.model_path), "mtp_enabled": state.runtime.mtp_enabled,
+        "template_hash": kwargs.get("session_template_hash"), "mtp_history_policy": "committed",
+        "draft_head_identity": state.draft_head_identity, "policy_fingerprint": kwargs.get("session_policy_fingerprint"),
+    }
+    pricing = {}
+    chunk = getattr(state.args, "prefill_chunk_tokens", None)
+    shed = _prefill_admission_shed(
+        state, prompt_ids=prompt, session_bank=bank, session_id=job.session_id,
+        vision_splice=vision_splice, max_new_tokens=job.max_tokens, mtp_depth=lane.geometry.speculative_depth,
+        prefill_chunk_tokens=chunk, restore_mode=restore_mode, restore_identity=identity, pricing=pricing,
+        commit_prompt_prefix=bool(kwargs.get("commit_prompt_prefix_to_bank", True)),
+    )
+    if shed is not None:
+        job.request_observability["prefill_admission_shed"] = shed
+        if shed.get("refused"):
+            raise _prefill_admission_refusal(state, shed)
+        chunk = shed.get("prefill_chunk_tokens") or chunk
+
+    def shed_own_session(reason):
+        return _release_own_unusable_entries(
+            session_bank=bank, session_id=job.session_id, prompt_ids=prompt, vision_splice=vision_splice,
+            restore_identity=identity, reason=reason,
+        )
+
+    guard = make_prefill_system_guard(
+        state, prompt_tokens=len(prompt), chunk_tokens=chunk, priced=pricing.get("growth"),
+        own_session_shed=shed_own_session,
+    )
+    def should_abort():
+        if abort_check():
+            return True
+        if guard() and guard.tripped is not None:
+            job.request_observability["prefill_system_abort"] = dict(guard.tripped)
+            raise _prefill_system_abort_exception(state, guard.tripped)
+        if _pressure_abort_requested(state):
+            raise _critical_prefill_pressure_exception(state)
+        return False
+
+    def progress(event):
+        guard.note_prefill_progress(event)
+        prefill_callback(event)
+
+    with prefill_chunk_size_override(chunk):
+        return lane.prefill_request(
+            prompt, abort_check=should_abort, vision_splice=vision_splice, prefill_callback=progress,
+            session_bank=bank, session_id=job.session_id, restore_mode=restore_mode, template_hash=identity["template_hash"],
+            draft_head_identity=state.draft_head_identity, policy_fingerprint=identity["policy_fingerprint"],
+            store_prefix_snapshot=False if (shed or {}).get("prompt_publish_skipped") else None,
+            observability=job.request_observability,
+        )
+
+
 def _run_mtp_batch_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -32336,7 +32453,7 @@ def _run_mtp_batch_generation_dispatched(
     generation_limits["uncapped_repetition_stop_enabled"] = bool(
         _repetition_stop_enabled(generation_limits)
     )
-    _validate_mtp_batch_request_contract(
+    solo_reason = _validate_mtp_batch_request_contract(
         state,
         prompt_ids,
         response_max=response_max,
@@ -32349,16 +32466,18 @@ def _run_mtp_batch_generation_dispatched(
     )
     generation_seed, _seed_is_explicit = _resolve_seed(state, kwargs.get("seed"))
     request_observability = dict(kwargs.get("request_observability") or {})
+    if solo_reason is not None:
+        request_observability["native_cohort_serial_fallback"] = solo_reason
     solo_kwargs = dict(kwargs)
     finalize_ownership = solo_kwargs.pop(
         "mtp_batch_finalize_ownership", MTPBatchFinalizeOwnership()
     )
     solo_kwargs["seed"] = generation_seed
     solo_kwargs["request_observability"] = dict(request_observability)
-    b1_exact_serial = getattr(lane, "numerics_profile", None) == "b1-exact"
+    b1_exact_serial = getattr(lane, "numerics_profile", None) == "b1-exact" and not getattr(lane, "native_programs", ())
     session_restore_hook: Callable[[], Any] | None = None
     session_commit_hook: Callable[..., Any] | None = None
-    if kwargs.get("session_bank") is not None and not b1_exact_serial:
+    if kwargs.get("session_bank") is not None and not (b1_exact_serial or getattr(lane, "native_programs", ())):
         session_restore_hook, session_commit_hook = _build_mtp_batch_session_hooks(
             state,
             prompt_ids=prompt_ids,
@@ -32396,6 +32515,9 @@ def _run_mtp_batch_generation_dispatched(
     )
     cancel_event = kwargs.get("cancel_event") or Event()
     omit_bonus = bool(getattr(state, "mtp_batch_omit_speculative_bonus", False))
+    native = bool(getattr(lane, "native_programs", ()))
+    if native:
+        request_observability["mtp_batch_session_cache_bypass"] = False
     job = MTPBatchJob(
         request_id=response_id or f"mtpbatch-{uuid.uuid4().hex}",
         prompt_ids=prompt_ids,
@@ -32406,11 +32528,13 @@ def _run_mtp_batch_generation_dispatched(
         stop_token_ids=_default_stop_tokens(state.runtime.tokenizer),
         token_callback=kwargs.get("token_callback"),
         prefill_callback=kwargs.get("prefill_callback"),
-        compatibility_key=_mtp_batch_compatibility_key(
-            lane, omit_bonus, sampler, draft_sampler
-        ),
+        compatibility_key=(lane.config_fingerprint if native
+                           else _mtp_batch_compatibility_key(lane, omit_bonus, sampler, draft_sampler)),
         generation_limits=generation_limits,
-        solo_runner=lambda _job: _run_generation(state, prompt_ids, **solo_kwargs),
+        capture_final_state=native and kwargs.get("session_bank") is not None,
+        solo_runner=lambda member: _run_generation(
+            state, prompt_ids, **{**solo_kwargs, "request_observability": member.request_observability}
+        ),
         cancel_error=lambda item: _StreamCancelled(
             f"request {item.request_id} cancelled"
         ),
@@ -32422,6 +32546,10 @@ def _run_mtp_batch_generation_dispatched(
         session_restore=session_restore_hook,
         session_commit=session_commit_hook,
     )
+    if native:
+        from functools import partial
+        job.vision_splice = kwargs.get("vision_splice")
+        job.prepare_prompt = partial(_native_cohort_prefill, state, lane, job, kwargs)
     smart_fan_lease = _begin_smart_fan_request(
         state,
         request_id=_smart_fan_request_id(job.request_id, "mtpbatch"),
@@ -32450,13 +32578,15 @@ def _run_mtp_batch_generation_dispatched(
     # the envelope stages, so copy the truth back before finalization. At
     # width 8 the values equal the defaults (byte-identical payloads).
     sealed_stats = generated.get("stats") or {}
-    for width_truth_key in (
-        "scheduler_policy",
-        "mtp_batch_fixed_width",
-        "mtp_batch_route_id",
-    ):
-        if width_truth_key in sealed_stats:
-            request_observability[width_truth_key] = sealed_stats[width_truth_key]
+    completed_fields = ("scheduler_policy", "mtp_batch_fixed_width", "mtp_batch_route_id")
+    if native:
+        completed_fields += (
+            "native_cohort", "native_verify_widths", "cached_tokens", "new_prefill_tokens", "cache_source",
+            "session_cache_hit", "ssd_cache_hit", "ssd_cached_tokens", "ssd_restore_s", "prompt_eval_time_s",
+        )
+    for field in completed_fields:
+        if field in sealed_stats:
+            request_observability[field] = sealed_stats[field]
     return _finalize_mtp_batch_generation(
         state,
         prompt_ids,
@@ -34144,21 +34274,7 @@ def _run_generation(
                     state, prefill_system_guard.tripped
                 )
             if _pressure_abort_requested(state) and not client_cancelled:
-                desktop_short = (
-                    getattr(state.dashboard, "last_memory_pressure_source", None)
-                    == "system_available"
-                )
-                raise _allocation_failure_http_exception(
-                    state,
-                    RuntimeError(
-                        "sustained critical memory pressure during prefill; "
-                        "aborted before the allocator wall"
-                        if not desktop_short
-                        else "the Mac ran out of free memory during prefill "
-                        "(other apps hold the rest); aborted before the "
-                        "desktop started to swap"
-                    ),
-                )
+                raise _critical_prefill_pressure_exception(state)
             raise _StreamCancelled("client disconnected during prefill")
         finally:
             from mtplx.generation import set_live_decode_sink

@@ -574,8 +574,30 @@ _GATE_INPUTS = ["out_rows", "zrow", "norm_w", "gate_table"]
 _GATE_OUTPUTS = ["y"]
 
 
+def _stream_heads(source, head_index, *, split):
+    """Offset only request-owned operands. Each stream runs the original head's reduction."""
+    banks = """
+    const size_t stream = size_t(HEAD_INDEX / uint(HV));
+    const uint hv = HEAD_INDEX % uint(HV);
+    xnew += stream * S * C;
+    arow += stream * S * HV;
+    brow += stream * S * HV;
+    state += stream * KEEP * C;
+    dstate += stream * HV * HD * HD;
+    conv_out += stream * S * C;
+    conv_states += stream * S * KEEP * C;
+    g_out += stream * S * HV;
+    final_state += stream * HV * HD * HD;
+    tape += stream * S * HV * HD;
+    conv_last += stream * KEEP * C;
+    """
+    banks += ("out_rows += stream * S * HV * HD;" if split else
+              "zrow += stream * S * HV * HD; y += stream * S * HV * HD;")
+    return source.replace(f"const uint hv = {head_index};", banks.replace("HEAD_INDEX", head_index), 1)
+
+
 @lru_cache(maxsize=None)
-def _kernel(sizes: Sizes, rows: int, threads: int, form: str):
+def _kernel(sizes: Sizes, rows: int, threads: int, form: str, cohort: bool = False):
     import hashlib
 
     from mtplx.kernels import gdn_rows_fused
@@ -597,6 +619,8 @@ def _kernel(sizes: Sizes, rows: int, threads: int, form: str):
         + f"constant constexpr int KEEP = {sizes.keep};\n"
     )
     source = _SOURCE.replace("%(conv)s", _CONV[form])
+    if cohort:
+        source = _stream_heads(source, "threadgroup_position_in_grid.z", split=False)
     digest = hashlib.sha1((header + "\0" + source).encode()).hexdigest()[:12]
     return mx.fast.metal_kernel(
         name=f"mtplx_recurrent_rows_{digest}",
@@ -608,7 +632,7 @@ def _kernel(sizes: Sizes, rows: int, threads: int, form: str):
 
 
 @lru_cache(maxsize=None)
-def _split_kernel(sizes: Sizes, rows: int, form: str):
+def _split_kernel(sizes: Sizes, rows: int, form: str, cohort: bool = False):
     import hashlib
 
     from mtplx.kernels import gdn_rows_fused
@@ -629,6 +653,8 @@ def _split_kernel(sizes: Sizes, rows: int, form: str):
         + f"constant constexpr int KEEP = {sizes.keep};\n"
     )
     source = _SPLIT_SOURCE.replace("%(conv)s", _CONV[form])
+    if cohort:
+        source = _stream_heads(source, "thread_position_in_grid.z", split=True)
     digest = hashlib.sha1((header + "\0" + source).encode()).hexdigest()[:12]
     return mx.fast.metal_kernel(
         name=f"mtplx_recurrent_rows8_{digest}",
@@ -661,7 +687,7 @@ def _gate_kernel(sizes: Sizes):
 
 
 @lru_cache(maxsize=None)
-def _prepare_kernel(form: str):
+def _prepare_kernel(form: str, cohort: bool = False):
     """Convolve each projected channel once and retain the overlapping state windows on one tape."""
     from mtplx.kernels import gdn_rows_fused
 
@@ -691,37 +717,49 @@ def _prepare_kernel(form: str):
             beta[gate] = beta_table[as_type<ushort>(brow[gate])];
         }
     """ % {"conv": _CONV[form]}
+    if cohort:
+        source = """
+            const size_t stream = thread_position_in_grid.z;
+            xnew += stream * ROWS * C; conv_out += stream * ROWS * C;
+            state += stream * KEEP * C; conv_last += stream * KEEP * C;
+            state_tape += stream * (ROWS + KEEP - 1) * C;
+            arow += stream * ROWS * HV; brow += stream * ROWS * HV;
+            decay += stream * ROWS * HV; beta += stream * ROWS * HV;
+        """ + source
     return mx.fast.metal_kernel(
-        name=f"mtplx_recurrent_prepare_{form}",
+        name=f"mtplx_recurrent_prepare_{form}" + ("_cohort" if cohort else ""),
         input_names=["xnew", "arow", "brow", "state", "cw", "A_log", "dt_bias", "silu_table", "beta_table"],
         output_names=["conv_out", "state_tape", "decay", "beta", "conv_last"], header=ops + gdn_rows_fused._DECAY, source=source,
     )
 
 
-def _prepared_rows(gdn, sizes, context, form, qkv, z, a, b, conv_state, dstate, *, final_conv=False):
+def _prepared_rows(gdn, sizes, context, form, qkv, z, a, b, conv_state, dstate, *, final_conv=False, streams=1):
     """One convolution and gate preparation, the parent recurrence, then its output norm and gate."""
     from mtplx import gdn_capture
     from mtplx.kernels import gdn_rows_fused
 
-    rows, c = qkv.shape
+    total, c = qkv.shape
+    rows = total // streams
     hv, keep, dtype = sizes.heads_v, sizes.keep, sizes.dtype
-    conv_out, state_tape, g, beta, last = _prepare_kernel(form)(
+    conv_out, state_tape, g, beta, last = _prepare_kernel(form, streams > 1)(
         inputs=[qkv, a, b, conv_state, gdn.conv1d.weight, gdn.A_log, gdn.dt_bias,
                 silu_table(dtype, context), gdn_rows_fused.beta_table(dtype)],
         template=[("T", dtype), ("C", c), ("HV", hv), ("KEEP", keep), ("ROWS", rows)],
-        grid=(c, rows, 1), threadgroup=(min(c, 256), 1, 1),
-        output_shapes=[(rows, c), (rows + keep - 1, c), (rows, hv), (rows, hv), (keep, c)],
+        grid=(c, rows, streams), threadgroup=(min(c, 256), 1, 1),
+        output_shapes=[(total, c), (streams * (rows + keep - 1), c), (total, hv), (total, hv), (streams * keep, c)],
         output_dtypes=[dtype, dtype, mx.float32, dtype, dtype],
     )
-    windows = mx.as_strided(state_tape, shape=(rows, keep, c), strides=(c, c, 1))
+    windows = mx.as_strided(state_tape, shape=(streams, rows, keep, c),
+                            strides=((rows + keep - 1) * c, c, c, 1)).reshape(total, keep, c)
     out, final_state, tape = gdn_capture._linear_gated_delta_from_conv_tape_capture(
-        conv_out[None], g[None], beta[None], dstate[None], gdn
+        conv_out.reshape(streams, rows, c), g.reshape(streams, rows, hv),
+        beta.reshape(streams, rows, hv), dstate.reshape(streams, hv, HEAD, HEAD), gdn
     )
     (y,) = _gate_kernel(sizes)(
         inputs=[out, z, gdn.norm.weight, gate_table(gdn, dtype)], template=[("T", dtype)],
-        grid=(32, rows, hv), threadgroup=(32, 1, 1), output_shapes=[(rows, sizes.value_dim)], output_dtypes=[dtype],
+        grid=(32, total, hv), threadgroup=(32, 1, 1), output_shapes=[(total, sizes.value_dim)], output_dtypes=[dtype],
     )
-    outputs = (y, conv_out, windows, g, final_state.reshape(hv, HEAD, HEAD), tape.reshape(rows, hv, HEAD))
+    outputs = (y, conv_out, windows, g, final_state.reshape(streams * hv, HEAD, HEAD), tape.reshape(total, hv, HEAD))
     return (*outputs, last) if final_conv else outputs
 
 
@@ -791,7 +829,7 @@ def gate_table(gdn: Any, dtype) -> mx.array:
 # ---------------------------------------------------------------------------
 
 
-def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z, a, b, conv_state, dstate, *, final_conv=False):
+def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z, a, b, conv_state, dstate, *, final_conv=False, streams=1):
     """``(y, conv_out, conv_states, g, final_state, tape)`` for ``S`` rows in ``launches(layout)`` launches.
 
     ``qkv [S, C]``, ``z [S, Hv * 128]``, ``a`` and ``b [S, Hv]`` as the input
@@ -803,12 +841,14 @@ def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z,
 
     from mtplx.kernels import gdn_rows_fused
 
-    rows = int(qkv.shape[0])
+    total_rows = int(qkv.shape[0])
+    rows = total_rows // streams
     c, hv = sizes.conv_dim, sizes.heads_v
     if layout == "prepare":
-        return _prepared_rows(gdn, sizes, context, form, qkv, z, a, b, conv_state, dstate, final_conv=final_conv)
+        return _prepared_rows(gdn, sizes, context, form, qkv, z, a, b, conv_state, dstate,
+                              final_conv=final_conv, streams=streams)
     if layout.startswith("rows"):
-        out_rows, conv_out, conv_states, g, final_state, tape, last = _split_kernel(sizes, rows, form)(
+        out_rows, conv_out, conv_states, g, final_state, tape, last = _split_kernel(sizes, rows, form, streams > 1)(
             inputs=[
                 qkv,
                 a,
@@ -822,23 +862,24 @@ def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z,
                 gdn_rows_fused.beta_table(sizes.dtype),
             ],
             template=[("T", sizes.dtype), ("StT", dstate.dtype)],
-            grid=(32, HEAD, hv),
+            grid=(32, HEAD, hv * streams),
             threadgroup=(32, ROWS_A_GROUP, 1),
-            output_shapes=[(rows, hv, HEAD), (rows, c), (rows, sizes.keep, c), (rows, hv), (hv, HEAD, HEAD), (rows, hv, HEAD), (sizes.keep, c)],
+            output_shapes=[(total_rows, hv, HEAD), (total_rows, c), (total_rows, sizes.keep, c), (total_rows, hv),
+                           (streams * hv, HEAD, HEAD), (total_rows, hv, HEAD), (streams * sizes.keep, c)],
             output_dtypes=[sizes.dtype, sizes.dtype, sizes.dtype, mx.float32, dstate.dtype, mx.float32, sizes.dtype],
         )
         (y,) = _gate_kernel(sizes)(
             inputs=[out_rows, z, gdn.norm.weight, gate_table(gdn, sizes.dtype)],
             template=[("T", sizes.dtype)],
-            grid=(32, rows, hv),
+            grid=(32, total_rows, hv),
             threadgroup=(32, 1, 1),
-            output_shapes=[(rows, hv * HEAD)],
+            output_shapes=[(total_rows, hv * HEAD)],
             output_dtypes=[sizes.dtype],
         )
         outputs = (y, conv_out, conv_states, g, final_state, tape)
         return (*outputs, last) if final_conv else outputs
     threads = int(layout[len("head"):])
-    outputs = _kernel(sizes, rows, int(threads), form)(
+    outputs = _kernel(sizes, rows, int(threads), form, streams > 1)(
         inputs=[
             qkv,
             z,
@@ -855,9 +896,10 @@ def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z,
             gate_table(gdn, sizes.dtype),
         ],
         template=[("T", sizes.dtype), ("StT", dstate.dtype)],
-        grid=(int(threads), 1, hv),
+        grid=(int(threads), 1, hv * streams),
         threadgroup=(int(threads), 1, 1),
-        output_shapes=[(rows, hv * HEAD), (rows, c), (rows, sizes.keep, c), (rows, hv), (hv, HEAD, HEAD), (rows, hv, HEAD), (sizes.keep, c)],
+        output_shapes=[(total_rows, hv * HEAD), (total_rows, c), (total_rows, sizes.keep, c), (total_rows, hv),
+                       (streams * hv, HEAD, HEAD), (total_rows, hv, HEAD), (streams * sizes.keep, c)],
         output_dtypes=[sizes.dtype, sizes.dtype, sizes.dtype, mx.float32, dstate.dtype, mx.float32, sizes.dtype],
     )
     return tuple(outputs) if final_conv else tuple(outputs[:-1])
@@ -998,9 +1040,9 @@ class _Binding:
         if self.counts:  # a reason that holds for a whole forward is counted once, not once a layer
             launch_cuts.declined(CUT, why)
 
-    def __call__(self, qkv, z, a, b, conv_state, state, mask):
+    def __call__(self, qkv, z, a, b, conv_state, state, mask, *, streams=1):
         sizes = self.sizes
-        if qkv.ndim != 3 or int(qkv.shape[0]) != 1 or int(qkv.shape[1]) not in WIDTHS:
+        if qkv.ndim != 3 or int(qkv.shape[0]) != streams or int(qkv.shape[1]) not in WIDTHS:
             return None  # a prefill chunk or a batch: not a verify row count, nothing to count
         if not launch_cuts.requested(CUT):
             return None
@@ -1015,13 +1057,13 @@ class _Binding:
             qkv.dtype != sizes.dtype
             or z.dtype != sizes.dtype
             or a.dtype != sizes.dtype or b.dtype != sizes.dtype
-            or tuple(qkv.shape) != (1, rows, sizes.conv_dim)
-            or tuple(z.shape) != (1, rows, sizes.heads_v, HEAD)
-            or tuple(a.shape) != (1, rows, sizes.heads_v) or b.shape != a.shape
-            or tuple(conv_state.shape) != (1, sizes.keep, sizes.conv_dim)
+            or tuple(qkv.shape) != (streams, rows, sizes.conv_dim)
+            or tuple(z.shape) != (streams, rows, sizes.heads_v, HEAD)
+            or tuple(a.shape) != (streams, rows, sizes.heads_v) or b.shape != a.shape
+            or tuple(conv_state.shape) != (streams, sizes.keep, sizes.conv_dim)
             or conv_state.dtype != sizes.dtype
             or state.dtype != mx.float32
-            or tuple(state.shape) != (1, sizes.heads_v, HEAD, HEAD)
+            or tuple(state.shape) != (streams, sizes.heads_v, HEAD, HEAD)
         ):
             self._declined(f"{rows} rows: operands are not the layer's element type and shape")
             return None
@@ -1049,26 +1091,26 @@ class _Binding:
             context,
             layout,
             form,
-            qkv.reshape(rows, c),
-            z.reshape(rows, hv * HEAD),
-            a.reshape(rows, hv),
-            b.reshape(rows, hv),
-            conv_state.reshape(sizes.keep, c),
-            state.reshape(hv, HEAD, HEAD),
-            final_conv=True,
+            qkv.reshape(streams * rows, c),
+            z.reshape(streams * rows, hv * HEAD),
+            a.reshape(streams * rows, hv),
+            b.reshape(streams * rows, hv),
+            conv_state.reshape(streams * sizes.keep, c),
+            state.reshape(streams * hv, HEAD, HEAD),
+            final_conv=True, streams=streams,
         )
         return (
-            y.reshape(1, rows, hv, HEAD),
-            conv_out.reshape(1, rows, c),
-            conv_states.reshape(1, rows, sizes.keep, c),
-            g.reshape(1, rows, hv),
-            final_state.reshape(1, hv, HEAD, HEAD),
-            tape.reshape(1, rows, hv, HEAD),
-            last.reshape(1, sizes.keep, c),
+            y.reshape(streams, rows, hv, HEAD),
+            conv_out.reshape(streams, rows, c),
+            conv_states.reshape(streams, rows, sizes.keep, c),
+            g.reshape(streams, rows, hv),
+            final_state.reshape(streams, hv, HEAD, HEAD),
+            tape.reshape(streams, rows, hv, HEAD),
+            last.reshape(streams, sizes.keep, c),
         )
 
 
-def rows(gdn: Any, qkv, z, a, b, conv_state, state, mask):
+def rows(gdn: Any, qkv, z, a, b, conv_state, state, mask, *, streams=1):
     """The layer's rows in one to three launches where it is bound and this width is proven, else None.
 
     Returns ``(gated rows [1, S, Hv, 128], conv_out, conv_states, g, final
@@ -1076,7 +1118,11 @@ def rows(gdn: Any, qkv, z, a, b, conv_state, state, mask):
     """
 
     bound = getattr(gdn, _ATTR, None)
-    return None if bound is None else bound(qkv, z, a, b, conv_state, state, mask)
+    if bound is None:
+        return None
+    if streams == 1:
+        return bound(qkv, z, a, b, conv_state, state, mask)
+    return bound(qkv, z, a, b, conv_state, state, mask, streams=streams)
 
 
 def _recurrent_modules(model: Any) -> list[tuple[int, Any]]:

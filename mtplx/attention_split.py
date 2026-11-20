@@ -375,6 +375,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
         x: mx.array,
         mask: mx.array | None = None,
         cache: Any | None = None,
+        *,
+        projections=None,
     ) -> mx.array:
         route_off = not getattr(self, "_mtplx_split_full_attention_enabled", False)
         nax_prefill = route_off and _prefill_attention_nax_wanted(self, x, mask)
@@ -405,7 +407,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
         from mlx_lm.models.base import scaled_dot_product_attention
 
         B, L, _ = x.shape
-        projections = attention_verify.project(self, x)
+        if projections is None:
+            projections = attention_verify.project(self, x)
         if projections is None:
             q_proj_output, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         else:
@@ -904,6 +907,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
         return self.o_proj(gated.reshape(B, L, -1))
 
     cls.__call__ = split_call
+    cls._mtplx_attention_with_projections = split_call
     cls._mtplx_split_full_attention_installed = True
     return True
 

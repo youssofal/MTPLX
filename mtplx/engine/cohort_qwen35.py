@@ -1,0 +1,621 @@
+"""One recorded Qwen verify program over independently owned request caches."""
+
+from collections import OrderedDict
+from dataclasses import dataclass
+from functools import lru_cache, partial
+from hashlib import sha256
+from itertools import accumulate
+from typing import Callable, TYPE_CHECKING
+
+import mlx.core as mx
+from mlx_lm.models.cache import ArraysCache
+
+from ..attention_context import attention_phase
+from ..backends.geometry import Geometry
+from ..compile_state import compiled_step_body
+from ..gdn_capture import _gdn_tape_meta, resolve_gdn_capture_backend
+from ..batching.cohort_cache import CohortKV, KVLayout, reserve_member_cache
+from ..kernels import launch_cuts
+from ..kernels.cohort_verify import group_plan, verify_rows
+from ..kernels.expert_block import cohort
+from ..system_memory import admission_shortfall_bytes, read_system_memory
+from . import sites
+from .site import compare_outputs, private_copy
+
+CUT = cohort.CUT
+_PRIVATE_HISTORY_PRESSURE = "insufficient room for the private cohort verification histories"
+if TYPE_CHECKING:
+    from ..a3b_mtp_batch import A3BMTPBatchGeometry
+
+
+def _admit(nbytes):
+    memory = read_system_memory()
+    return memory is not None and admission_shortfall_bytes(memory, growth_bytes=nbytes, floor="shed") == 0
+
+
+def _site(runtime, phase):
+    return sites.site_for(
+        runtime,
+        "_mtplx_cohort_" + phase,
+        "qwen35.cohort." + phase,
+        weights=sites.model_arrays,
+        names=sites.named_model_arrays,
+        pin_operands=True,
+        split=0,
+    )
+
+
+@lru_cache(maxsize=32)
+def _device_read(plan):
+    from ..fast_sampling import step_read
+
+    if plan == "greedy":
+        def read(logits):
+            rows = logits.reshape(-1, logits.shape[-1])
+            invalid = mx.logical_or(mx.any(mx.isnan(rows), axis=-1), mx.isinf(mx.max(rows, axis=-1)))
+            return mx.argmax(rows, axis=-1), invalid
+    else:
+        read = partial(step_read, plan=plan)
+    return mx.compile(read)
+
+
+def _member_rows(array, widths):
+    """Rectangular rounds use batch views. Ragged verify rows share a single sequence axis."""
+    if widths is None:
+        return [array[i:i+1] for i in range(array.shape[0])]
+    return mx.split(array, list(accumulate(widths[:-1])), axis=1)
+
+
+def _last_member_rows(array, widths):
+    if widths is None:
+        return array[:, -1]
+    return mx.concatenate([row[:, -1] for row in _member_rows(array, widths)])
+
+
+class CohortProgram:
+    """Inputs are token rows, per-request positions, and explicit mutable leaves.
+
+    The compiled scalar calls are the reference at every new shape. A shared
+    expert graph only serves after all its outputs match those calls, including
+    the state for a rejection. ReplaySite then checks the recorded Metal
+    program against the selected graph.
+    """
+
+    def __init__(self, runtime, geometry, phase, *, capture_backend=None):
+        self.runtime = runtime
+        self.geometry = geometry
+        self.phase = phase
+        self.target = phase in ("verify", "commit")
+        self.site = _site(runtime, phase)
+        self.backend = resolve_gdn_capture_backend(capture_backend)
+        self.tape = phase == "verify" and self.backend == "linear_gdn_from_conv_tape"
+        # The tape is small. Only a rejected proposal needs a prefix replay.
+        self.capture_fields = ("conv_states", "tape", "conv_out", "g") if self.tape else ("conv_states", "states")
+        if self.tape and phase == "verify":
+            text = getattr(runtime.model, "language_model", runtime.model)
+            self.recurrent_metadata = {
+                i: _gdn_tape_meta(layer.linear_attn) for i, layer in enumerate(text.model.layers) if layer.is_linear
+            }
+        self.compiled = OrderedDict()
+        self.choices = OrderedDict()
+        self.last_route = "unseen"
+        self.last_grouped = False
+        self.last_shared_expert_layers = 0
+        self.shared_layers_by_width = {}
+        self.last_decline = None
+        self.last_indirect = 0
+        self.last_verify_cuts = ()
+        self.last_support = None
+
+    def _compiled(self, layouts, grouped, widths=None):
+        key = (layouts, grouped, widths)
+        if key not in self.compiled:
+            if len(self.compiled) >= 96:
+                self.compiled.popitem(last=False)
+            self.compiled[key] = mx.compile(partial(self._step, layouts=layouts, grouped=grouped, widths=widths))
+        self.compiled.move_to_end(key)
+        return self.compiled[key]
+
+    def _step(self, tokens, deltas, *leaves, layouts, grouped, widths):
+        streams = deltas.shape[0]
+        row_axis = 1 if widths is not None else 0
+        kinds = self.geometry.layer_kinds if self.target else ("full_attention",)
+        row_caches = [[] for _ in range(streams)]
+        args = iter(leaves)
+        banks = iter(layouts)
+        hidden = next(args) if not self.target else None
+        for kind in kinds:
+            if kind == "linear_attention":
+                for cache in row_caches:
+                    entry = ArraysCache(2)
+                    entry[0], entry[1] = next(args), next(args)
+                    cache.append(entry)
+            else:
+                for row, cache in enumerate(row_caches):
+                    spec = next(banks)
+                    cache.append(spec.shadow([next(args) for _ in range(spec.leaves)], deltas[row]))
+        if self.phase == "verify":
+            with attention_phase("decode_verify"), compiled_step_body():
+                results = verify_rows(
+                    self.runtime.model,
+                    _member_rows(tokens, widths),
+                    row_caches,
+                    grouped=grouped,
+                    backend=self.backend,
+                )
+            outputs = [mx.concatenate([r[i] for r in results], axis=row_axis) for i in (0, 1)]
+        elif self.phase == "commit":
+            with attention_phase("ar_decode"), compiled_step_body():
+                results = [
+                    self.runtime.forward_ar(
+                        tokens[i : i + 1], cache=cache, return_hidden=True, hidden_variant="post_norm"
+                    )
+                    for i, cache in enumerate(row_caches)
+                ]
+            outputs = [mx.concatenate(column) for column in zip(*results, strict=True)]
+        else:
+            with attention_phase("ar_decode"), compiled_step_body():
+                if self.phase == "draft":
+                    values = [
+                        self.runtime.draft_mtp(
+                            hidden[i : i + 1],
+                            tokens[i : i + 1],
+                            mtp_cache=cache,
+                            return_hidden=True,
+                            mtp_hidden_variant="post_norm",
+                        )
+                        for i, cache in enumerate(row_caches)
+                    ]
+                    outputs = [mx.concatenate(column) for column in zip(*values, strict=True)]
+                else:
+                    values = [
+                        self.runtime.update_mtp_cache(
+                            hidden[i : i + 1],
+                            tokens[i : i + 1],
+                            mtp_cache=cache,
+                            mtp_hidden_variant="post_norm",
+                        )
+                        for i, cache in enumerate(row_caches)
+                    ]
+                    outputs = [mx.concatenate(values)]
+        for i, kind in enumerate(kinds):
+            if kind == "linear_attention":
+                if self.phase == "commit":
+                    outputs.extend(mx.concatenate([cache[i][slot] for cache in row_caches]) for slot in (0, 1))
+                    continue
+                captures = [result[2][i] for result in results]
+                for name in self.capture_fields:
+                    outputs.append(mx.concatenate([c[name] for c in captures], axis=row_axis))
+                if self.tape:
+                    outputs.append(mx.concatenate([cache[i][1] for cache in row_caches]))
+            else:
+                for cache in row_caches:
+                    outputs.extend(cache[i].cache)
+        return tuple(outputs)
+
+    def _solo_rows(self, layouts, tokens, deltas, *leaves, widths=None):
+        """Separate compiled B1 invocations form the oracle, also when a joint kernel declines."""
+        kinds = self.geometry.layer_kinds if self.target else ("full_attention",)
+        inputs = [[row, deltas[i:i+1]] for i, row in enumerate(_member_rows(tokens, widths))]
+        args = iter(leaves)
+        banks = iter(layouts)
+        member_layouts = [[] for _ in inputs]
+        if not self.target:
+            hidden = next(args)
+            for i, row in enumerate(inputs):
+                row.append(hidden[i : i + 1])
+        for kind in kinds:
+            if kind == "linear_attention":
+                for row in inputs:
+                    row.extend((next(args), next(args)))
+            else:
+                for row, member in zip(inputs, member_layouts, strict=True):
+                    spec = next(banks)
+                    member.append(spec)
+                    row.extend(next(args) for _ in range(spec.leaves))
+        outputs = [
+            iter(self._compiled(tuple(member), False)(*row))
+            for row, member in zip(inputs, member_layouts, strict=True)
+        ]
+        banks = iter(layouts)
+        row_axis = 1 if widths is not None else 0
+
+        def collect(*, per_token=True):
+            return mx.concatenate([next(row) for row in outputs], axis=row_axis if per_token else 0)
+
+        flat = [collect()] if self.phase == "append" else [collect(), collect()]
+        for kind in kinds:
+            if kind == "linear_attention":
+                flat.extend(collect() for _ in self.capture_fields)
+                if self.tape:
+                    flat.append(collect(per_token=False))
+            else:
+                for row in outputs:
+                    flat.extend(next(row) for _ in range(next(banks).leaves))
+        return tuple(flat)
+
+    def _qualify_group(self, key, inputs, scalar):
+        from ..kernels.first_use import Mismatch, gpu_minima
+
+        streams, width = key[:2]
+        layers = getattr(self.runtime.model, "language_model", self.runtime.model).model.layers
+        counts = width if isinstance(width, tuple) else None
+        rows = sum(counts) if counts is not None else streams * width
+        if rows > 32 or rows * self.geometry.experts.per_token > 1024:
+            return None, "more token rows than the grouped expert kernel takes"
+        routes = [route for layer in layers if (route := group_plan(layer, width)) is not None]
+        self.shared_layers_by_width[width] = len(routes)
+        if not routes:
+            return None, "no complete scalar expert plan"
+        if not _admit(4 * sum(x.nbytes for x in inputs)):
+            return None, _PRIVATE_HISTORY_PRESSURE
+
+        def isolated_inputs(arrays):
+            copies = [private_copy(array) for array in arrays]
+            mx.eval(*copies)
+            return copies
+
+        def prove():
+            reference = scalar(*isolated_inputs(inputs))
+            mx.eval(*reference)
+            diff = compare_outputs(joint(*isolated_inputs(inputs)), reference)
+            return (None, Mismatch(f"cohort differs at output {diff['output']}")) if diff else (True, None)
+
+        proofs = getattr(self.runtime, "kernel_proofs", None)
+
+        def race(_plan):
+            operands = [*sites.model_arrays(self.runtime), *sites.persistent_operands()]
+            return gpu_minima(
+                scalar,
+                joint,
+                inputs,
+                pinned=operands,
+                include_encode=True,
+                fresh_inputs=isolated_inputs,
+            )
+
+        identity = [streams, width, self.backend, sha256(repr(key).encode()).hexdigest()[:24]]
+        pairable = any(binding.geometry.routed_in == binding.geometry.routed_up
+                       and plan.routed["routed_in"] == plan.routed["routed_up"] for binding, plan in routes)
+        reasons = []
+        for mode in (("paired", "separate") if pairable else ("separate",)):
+            joint = self._compiled(key[2], mode, counts)
+            _, reason = prove() if proofs is None else proofs.decide(CUT, [*identity, mode], prove, race=race)
+            if reason is None:
+                return mode, None
+            reasons.append(f"{mode}: {reason}")
+            launch_cuts.declined(CUT, reasons[-1])
+        return None, ", ".join(reasons)
+
+    def __call__(self, tokens, cache, hidden=None, *, sampler=None, widths=None):
+        from ..fast_sampling import sparse_distributions_from_step_read, step_read_plan
+
+        self.last_support = None
+        streams = len(widths) if widths is not None else tokens.shape[0]
+        counts = widths if widths is not None else (int(tokens.shape[1]),) * streams
+        width_key = widths if widths is not None else counts[0]
+        first_kv = next(entry for entry in cache if isinstance(entry, CohortKV))
+        deltas = mx.stack(
+            [r.rope_delta.reshape(()) if r.rope_delta is not None else mx.array(0, mx.int32) for r in first_kv.rows]
+        )
+        flat = [tokens, deltas]
+        if hidden is not None:
+            flat.append(hidden)
+        windows = []
+        bank_layouts = []
+        for entry in cache:
+            if isinstance(entry, CohortKV):
+                for row, width in zip(entry.rows, counts, strict=True):
+                    start = len(flat)
+                    layout = KVLayout.of(row)
+                    bank_layouts.append(layout)
+                    flat.extend(row.cache)
+                    if not layout.block_size:
+                        windows.extend(
+                            (
+                                (start, 2, start + 2, width),
+                                (start + 1, 2, start + 2, width),
+                            )
+                        )
+            elif isinstance(entry, tuple):
+                # The member's actual recurrent leaves enter the recorder. Packing belongs to its shared tile.
+                for row in entry:
+                    flat.extend((row[0], row[1]))
+            elif streams == 1:
+                flat.extend((entry[0], entry[1]))
+            else:
+                # A caller holding already packed recurrent tensors uses their existing request views.
+                for i in range(streams):
+                    flat.extend((entry[0][i:i+1], entry[1][i:i+1]))
+        # Capacities are per request. Neither another request's maximum offset
+        # nor a padding row changes an attention reduction.
+        layouts = tuple(bank_layouts)
+        key = (streams, width_key, layouts, tuple((tuple(x.shape), str(x.dtype)) for x in flat))
+        scalar = partial(self._solo_rows, layouts, widths=widths)
+        selected = scalar
+        mode = None
+        reason = None
+        if self.phase == "verify" and streams > 1:
+            if key in self.choices:
+                self.choices.move_to_end(key)
+                mode, reason = self.choices[key]
+            else:
+                mode, reason = self._qualify_group(key, flat, scalar)
+                if reason != _PRIVATE_HISTORY_PRESSURE:
+                    if len(self.choices) >= 96:
+                        self.choices.popitem(last=False)
+                    self.choices[key] = mode, reason
+                if reason:
+                    launch_cuts.declined(CUT, reason)
+            if mode is not None:
+                selected = self._compiled(layouts, mode, widths)
+        plan = None
+        if sampler is not None and not sampler.presence_penalty and not sampler.frequency_penalty:
+            plan = "greedy" if sampler.temperature <= 0 else step_read_plan(sampler)
+        program_key = (self.phase, mode, key, plan)
+        ticket = self.site.begin(program_key, flat, admit=_admit, extra_refs=1, windows=windows)
+        try:
+            out = ticket.outputs if ticket.native else selected(*flat)
+            if not ticket.native and plan is not None:
+                out = (*out, *_device_read(plan)(out[0]))
+            ticket.finish(out)
+        except BaseException as exc:
+            ticket.abandon("cohort_graph_error", f"{type(exc).__name__}: {exc}")
+            raise
+        self.last_route = "native" if ticket.native else ticket.reason
+        self.last_grouped = self.phase == "verify" and selected is not scalar
+        self.last_shared_expert_layers = self.shared_layers_by_width.get(width_key, 0) if self.last_grouped else 0
+        self.last_decline = reason
+        self.last_indirect = ticket.entry.cut_dispatches.get("indirect_dispatches", 0) if ticket.native else 0
+        self.last_verify_cuts = (
+            tuple(name for name in ticket.entry.cut_dispatches if name != "indirect_dispatches")
+            if ticket.native and self.phase == "verify" else ()
+        )
+        if ticket.native and self.last_grouped:
+            launch_cuts.model_verdict(CUT, None)
+            launch_cuts.engaged(CUT)
+        pos = 1 if self.phase == "append" else 2
+        captures = {}
+        for i, entry in enumerate(cache):
+            if isinstance(entry, CohortKV):
+                for row in entry.rows:
+                    count = len(row.cache)
+                    row.cache[:] = out[pos : pos + count]
+                    pos += count
+            else:
+                if self.phase == "commit":
+                    conv, final = out[pos : pos + 2]
+                    pos += 2
+                else:
+                    fields = self.capture_fields
+                    capture = dict(zip(fields, out[pos : pos + len(fields)], strict=True))
+                    pos += len(fields)
+                    conv = _last_member_rows(capture["conv_states"], widths)
+                    if self.tape:
+                        capture["state_in"] = tuple(row[1] for row in entry) if isinstance(entry, tuple) else entry[1]
+                        final = out[pos]
+                        pos += 1
+                    else:
+                        final = _last_member_rows(capture["states"], widths)
+                    captures[i] = capture
+                if isinstance(entry, tuple):
+                    for row, c, state in zip(entry, _member_rows(conv, None), _member_rows(final, None), strict=True):
+                        row[0], row[1] = c, state
+                else:
+                    entry[0], entry[1] = conv, final
+        arrays = out[pos:]
+        if arrays and plan is not None:
+            if plan == "greedy":
+                ids, invalid = arrays
+                reads = [None if bad else tok for tok, bad in zip(ids.tolist(), invalid.tolist(), strict=True)]
+            else:
+                reads = sparse_distributions_from_step_read(arrays, plan, out[0], sampler)
+            if reads is not None:
+                boundaries = list(accumulate(counts, initial=0))
+                self.last_support = [reads[start:end] for start, end in zip(boundaries, boundaries[1:])]
+        if self.phase == "verify":
+            return out[0], out[1], captures
+        return (out[0], out[1]) if self.phase in ("draft", "commit") else out[0]
+
+
+def bind(runtime, *, capture_backend=None):
+    from ..artifacts import load_config
+
+    geometry = Geometry.from_config(load_config(runtime.model_path))
+    verify, draft, append = (
+        CohortProgram(runtime, geometry, phase, capture_backend=capture_backend)
+        for phase in ("verify", "draft", "append")
+    )
+    return geometry, verify, draft, append
+
+
+def prefill(
+    runtime,
+    prompt_ids,
+    *,
+    abort_check=None,
+    vision_splice=None,
+    observability=None,
+    **options,
+):
+    """The same scalar prefill, image cache identity and disk restore as a solo request."""
+    from ..dense_mrope import dense_mrope_scope, state_of
+    from ..generation import restore_or_prefill_prompt_state
+
+    with dense_mrope_scope(state_of(vision_splice)):
+        state = restore_or_prefill_prompt_state(
+            runtime,
+            prompt_ids,
+            base_hidden_variant="post_norm",
+            mtp_hidden_variant="post_norm",
+            mtp_history_policy="committed",
+            abort_check=abort_check,
+            vision_splice=vision_splice,
+            **options,
+        )
+    if observability is not None:
+        observability.update(
+            session_cache_hit=state.cache_hit,
+            cached_tokens=state.cached_tokens,
+            ssd_cache_hit=state.ssd_cache_hit,
+            ssd_cached_tokens=state.ssd_cached_tokens,
+            ssd_restore_s=state.ssd_restore_s,
+            new_prefill_tokens=state.suffix_tokens,
+            prompt_eval_time_s=state.prompt_eval_time_s,
+            cache_source=state.cache_source,
+            cache_miss_reason=state.cache_miss_reason,
+        )
+    return (
+        state.trunk_cache,
+        state.logits,
+        state.hidden,
+        state.committed_mtp_cache,
+        state.prompt_eval_time_s,
+        state.prompt_mtp_history_time_s,
+        state.mtp_history_position_base,
+        tuple(state.gdn_boundaries),
+    )
+
+
+@dataclass
+class NativeCohortLane:
+    geometry: "A3BMTPBatchGeometry"
+    config_fingerprint: str
+    prefill_request: Callable
+    native_programs: tuple[CohortProgram, CohortProgram, CohortProgram]
+    commit_token: CohortProgram
+    selfcheck: dict
+    verify_strategy: str = "capture_commit"
+    numerics_profile = "b1-exact"
+    route_id = "qwen35_native_cohort"
+    attention_route_id = "request_local_kv"
+
+
+def install(
+    runtime,
+    *,
+    speculative_depth=1,
+    cohort_slots=8,
+    prefill_chunk_tokens=2048,
+    capture_backend=None,
+    verify_strategy="capture_commit",
+):
+    from ..a3b_mtp_batch import A3BMTPBatchGeometry
+    from ..artifacts import load_config
+    from ..backends.signature import text_section
+
+    config = load_config(runtime.model_path)
+    geometry, verify, draft, append = bind(runtime, capture_backend=capture_backend)
+    batch = A3BMTPBatchGeometry(
+        cohort_slots=cohort_slots,
+        speculative_depth=speculative_depth,
+        verify_tokens=1 + speculative_depth,
+        projection_rows=cohort_slots * (1 + speculative_depth),
+        prefill_chunk_tokens=prefill_chunk_tokens,
+        hidden_size=geometry.width,
+        vocab_size=geometry.vocab,
+        hidden_layers=geometry.layers,
+        num_kv_heads=geometry.kv_heads,
+        head_dim=geometry.head_dim,
+        experts=geometry.experts.count,
+        experts_per_token=geometry.experts.per_token,
+        max_context_tokens=int(text_section(config)["max_position_embeddings"]),
+    )
+    return NativeCohortLane(
+        geometry=batch,
+        config_fingerprint=repr(geometry),
+        prefill_request=partial(prefill, runtime),
+        native_programs=(verify, draft, append),
+        commit_token=CohortProgram(runtime, geometry, "commit"),
+        selfcheck={
+            "ok": launch_cuts.serves(CUT),
+            "proof": "expert grouping at install, scalar and native checks per shape",
+        },
+        verify_strategy=verify_strategy,
+    )
+
+
+def run_members(program, steps, *, sampler=None):
+    """Bind the live members of one round. KV allocations remain in their individual request rows."""
+    from ..dense_mrope import dense_mrope_scope
+
+    if len(steps) == 1:
+        _, ids, entries, hidden = steps[0]
+        with dense_mrope_scope(None):
+            return [program(ids, entries, hidden, sampler=sampler)]
+    counts = tuple(int(step[1].shape[1]) for step in steps)
+    widths = counts if len(set(counts)) > 1 else None
+    if widths is not None and program.phase != "verify":
+        raise ValueError(f"different token widths in {program.phase}")
+    ids = mx.concatenate([step[1] for step in steps], axis=1 if widths is not None else 0)
+    hidden = None if steps[0][3] is None else mx.concatenate([step[3] for step in steps], axis=0)
+    grouped_cache = []
+    for entries in zip(*(step[2] for step in steps), strict=True):
+        if isinstance(entries[0], CohortKV):
+            # Binding peers to a program takes references, without expanding or copying their banks.
+            grouped_cache.append(CohortKV.bind(entries))
+        else:
+            grouped_cache.append(entries)
+    with dense_mrope_scope(None):
+        output = program(ids, grouped_cache, hidden, sampler=sampler, widths=widths)
+    if program.phase == "append":
+        return [output[i : i + 1] for i in range(len(steps))]
+    if program.phase == "draft":
+        return [(output[0][i : i + 1], output[1][i : i + 1]) for i in range(len(steps))]
+    logits, hidden_out, captures = output
+    logits_rows, hidden_rows = _member_rows(logits, widths), _member_rows(hidden_out, widths)
+    by_member = [{index: {} for index in captures} for _ in steps]
+    for index, capture in captures.items():
+        for name, leaf in capture.items():
+            parts = leaf if isinstance(leaf, tuple) else _member_rows(leaf, None if name == "state_in" else widths)
+            for i, part in enumerate(parts):
+                by_member[i][index][name] = part
+    return list(zip(logits_rows, hidden_rows, by_member, strict=True))
+
+
+def final_state(lane, request, row, cache, mtp_cache, tokens, logits, hidden, reason, checkpoints):
+    """Hand the ordinary session bank scalar caches at the exact emitted token boundary."""
+    from ..dense_mrope import dense_mrope_scope
+    from ..generation import GenerationFinalState
+
+    def unpack(entries):
+        scalar = []
+        for entry in entries:
+            if isinstance(entry, CohortKV):
+                scalar.append(entry.rows[row].demote())
+            else:
+                c = ArraysCache(2)
+                c[0], c[1] = entry[0][row : row + 1], entry[1][row : row + 1]
+                scalar.append(c)
+        return scalar
+
+    expected = len(request.prompt_ids) + len(tokens)
+    positions = {entry.bounds[row] for entry in cache if isinstance(entry, CohortKV)}
+    aligned = len(positions) == 1
+    position = next(iter(positions)) if aligned else -1
+    aligned = aligned and all(entry.bounds[row] == position - 1 for entry in mtp_cache)
+    if aligned and position == expected - 1 and tokens:
+        # The correction or bonus has already been emitted. Both histories
+        # still need that one token, just as at the end of solo MTP.
+        token = mx.array([[tokens[-1]]], dtype=mx.int32)
+        reserve_member_cache(cache, 1)
+        reserve_member_cache(mtp_cache, 1)
+        with dense_mrope_scope(None):
+            appended = lane.native_programs[2](token, mtp_cache, hidden)
+            last, hidden = lane.commit_token(token, cache)
+            logits = last[:, -1, :]
+            mx.eval(appended, logits, hidden)
+    target, history = unpack(cache), unpack(mtp_cache)
+    target_positions = {entry.offset for entry in target if not isinstance(entry, ArraysCache)}
+    safe = aligned and target_positions == {expected} and all(entry.offset == expected - 1 for entry in history)
+    return GenerationFinalState(
+        final_trunk_cache=target,
+        final_logits=logits,
+        final_hidden=hidden,
+        final_committed_mtp_cache=history,
+        generated_token_ids=tuple(tokens),
+        safe_to_commit=safe,
+        finish_reason=reason,
+        mtp_history_policy="committed",
+        prompt_gdn_boundaries=checkpoints,
+    )

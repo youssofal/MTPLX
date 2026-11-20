@@ -1,0 +1,233 @@
+"""Exercise the native owner pump against the ordinary solo generator."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from mtplx.batching.cohort_cache import CohortKV
+from mtplx.engine import cohort_qwen35, runtime as engine
+from mtplx.generation import generate_mtpk
+from mtplx.kernels import expert_block
+from mtplx.mtp_patch import MTPContract
+from mtplx.runtime import MTPLXRuntime
+from mtplx.sampling import SamplerConfig
+from mtplx.server.mtp_batch import MTPBatchGenerationService, MTPBatchJob
+from tests.a3b_tiny_synth import tiny_model_with_draft_head
+
+
+@pytest.fixture
+def live_memory(monkeypatch):
+    from mtplx import system_memory
+    # The default suite simulates an unreadable host. These bounded GPU checks must pass real admission.
+    monkeypatch.setattr(system_memory, "_reader", system_memory._read_kernel)
+
+
+@pytest.mark.skipif(not engine.available(), reason="requires the native Metal module")
+@pytest.mark.parametrize(("depth", "core", "temperature"), [
+    (1, "stock", 0.0), (3, "linear-gdn-from-conv-tape", 0.0), (3, "linear-gdn-from-conv-tape", 0.6),
+])
+def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, monkeypatch, live_memory,
+                                                                 depth, core, temperature):
+    import mlx.core as mx
+    from mtplx.dense_mrope import configure_dense_mrope
+    from mtplx.engine import site
+    from mtplx.kernels import launch_cuts, recurrent_rows
+    from mtplx.vision.splice import VisionSplice
+    from tests import dense_mrope_synth as vision
+
+    monkeypatch.setenv(launch_cuts.ENV, "a,+cohort_verify,+recurrent_rows")
+    comparisons = []
+    structural_check = site.compare_structure
+    def check_recordings(first, second):
+        reason = structural_check(first, second)
+        if first.name.startswith("qwen35.cohort.verify") and first.inputs[0].shape == (4, depth + 1):
+            comparisons.append(reason)
+        return reason
+    monkeypatch.setattr(site, "compare_structure", check_recordings)
+    model = tiny_model_with_draft_head(
+        tmp_path,
+        max_position_embeddings=8192,
+        hidden_size=512,
+        moe_intermediate_size=512,
+        shared_expert_intermediate_size=512,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128, linear_value_head_dim=128,
+        layer_types=["linear_attention"] * 3 + ["full_attention"],
+    )
+    assert configure_dense_mrope(model, vision.pack_config(model_type="qwen3_5_moe")).installed
+    tokenizer = SimpleNamespace(eos_token_id=255, decode=lambda ids: " ".join(map(str, ids)))
+    rt = MTPLXRuntime(
+        model=model,
+        tokenizer=tokenizer,
+        model_path=tmp_path,
+        mtp_enabled=True,
+        contract=MTPContract(),
+    )
+    expert_block.install(model)
+    if depth == 3:
+        recurrent_rows.install(model)
+    lane = cohort_qwen35.install(rt, speculative_depth=depth, capture_backend=core)
+    service = MTPBatchGenerationService(SimpleNamespace(), lane=lane, auto_schedule=False)
+    sampler = SamplerConfig(temperature=temperature, top_p=.95, top_k=20)
+    jobs = [
+        MTPBatchJob(
+            request_id=str(i),
+            prompt_ids=[1, 2, 11 + i] * (4 + i),
+            max_tokens=36 + i,
+            sampler=sampler,
+            draft_sampler=sampler,
+            seed=11 + i,
+            stop_token_ids=set(),
+            token_callback=None,
+            compatibility_key="same_model",
+            generation_limits={},
+            solo_runner=None,
+            capture_final_state=True,
+            cancel_error=lambda job: RuntimeError("cancelled " + job.request_id),
+        )
+        for i in range(4)
+    ]
+    jobs[0].request_id = jobs[1].request_id = "retry-hint"
+    jobs[3].prompt_ids = [*vision.PROMPT, *jobs[3].prompt_ids]
+    jobs[3].vision_splice = VisionSplice(
+        image_pad_token_id=vision.PAD,
+        embeddings=mx.random.normal((6, 512), key=mx.random.key(519)).astype(mx.bfloat16),
+        image_digests=(314,), pad_counts=(6,), image_grids=(vision.GRID,),
+        dense_mrope=vision.position_state(jobs[3].prompt_ids),
+    )
+    solo = [
+        generate_mtpk(
+            rt,
+            job.prompt_ids,
+            max_tokens=job.max_tokens,
+            sampler=sampler,
+            draft_sampler=sampler,
+            speculative_depth=depth,
+            verify_core=core,
+            seed=job.seed,
+            mtp_cache_policy="persistent",
+            mtp_history_policy="committed",
+            verify_strategy="capture_commit",
+            stop_token_ids=set(),
+            vision_splice=job.vision_splice,
+        ).tokens
+        for job in jobs
+    ]
+    jobs[3].vision_splice.reset()
+
+    def admit(_tokens):
+        if not jobs[3].finalize_owner_accepted:
+            service.submit(jobs[3])
+
+    def cancel(_tokens):
+        if len(jobs[1].tokens) == 24:
+            jobs[1].cancel_event.set()
+
+    jobs[0].token_callback = admit
+    jobs[1].token_callback = cancel
+    for job in jobs[:3]:
+        service.submit(job)
+    assert service.pump_once()
+    for i, job in enumerate(jobs):
+        if i == 1:
+            with pytest.raises(RuntimeError, match="cancelled retry-hint"):
+                job.future.result(timeout=5)
+            assert job.tokens == solo[i][:24]
+        else:
+            result = job.future.result(timeout=5)
+            assert result["tokens"] == solo[i]
+            route = result["stats"]["native_cohort"]
+            assert route["verify"]["support_reads_in_program"] > 0
+            assert route["verify"]["native_grouped_rounds"] > 0
+            assert route["verify_share"] == route["verify"]["native"] / sum(result["stats"]["native_verify_widths"].values())
+            assert 0 < route["verify_cut_rounds"]["cohort_verify"] <= route["verify"]["native"]
+            state = result["_final_state"]
+            assert state.safe_to_commit
+            offsets = [entry.offset for entry in state.final_trunk_cache if hasattr(entry, "keys")]
+            assert offsets and set(offsets) == {len(job.prompt_ids) + len(solo[i])}
+    stats = service.snapshot()
+    assert stats["native_verify_share"] == stats["native_phase_routes"]["verify"]["native"] / stats["target_verify_cycles"]
+    assert stats["native_verify_widths"][4] > 0 and stats["admissions_during_decode"] == 1
+    assert stats["pending"] == stats["active"] == 0
+    # A real replay must issue one command buffer for all the verified rows.
+    report = lane.native_programs[0].site.report()
+    assert report["native"] > 0 and report["command_buffers_per_run"] == 1
+    assert comparisons and all(reason is None for reason in comparisons), comparisons
+
+
+def test_shared_sampled_reads_preserve_every_solo_probability_and_draw():
+    import mlx.core as mx
+    import numpy as np
+    from mtplx.batching.mtp_member import read_members
+    from mtplx.fast_sampling import sparse_distributions_from_step_read, step_read_plan
+    from mtplx.generation import _distribution_from_mlx_logits
+    from mtplx.sampling import sample_from_distribution
+
+    config = SamplerConfig(temperature=0.6, top_p=0.95, top_k=20)
+    logits = mx.random.normal((4, 4, 512), key=mx.random.key(103)).astype(mx.bfloat16)
+    plan = step_read_plan(config)
+    assert plan is not None
+    arrays = cohort_qwen35._device_read(plan)(logits)
+    integrated = sparse_distributions_from_step_read(arrays, plan, logits, config)
+    assert integrated is not None
+    for stream, reads in enumerate(read_members(logits, config)):
+        solo_rng, batch_rng = (np.random.default_rng(7 + stream) for _ in range(2))
+        for row, got in enumerate(reads):
+            want = _distribution_from_mlx_logits(logits[stream, row], config)
+            assert np.array_equal(got.token_ids, want.token_ids)
+            assert np.array_equal(got.probs, want.probs)
+            assert np.array_equal(integrated[4*stream + row].token_ids, want.token_ids)
+            assert np.array_equal(integrated[4*stream + row].probs, want.probs)
+            assert sample_from_distribution(got, batch_rng) == sample_from_distribution(want, solo_rng)
+
+
+@pytest.mark.skipif(not engine.available(), reason="requires the native Metal module")
+def test_one_native_verify_replays_different_member_widths_together(tmp_path, monkeypatch, live_memory):
+    import mlx.core as mx
+    from mtplx.attention_context import attention_phase
+    from mtplx.batching.cohort_cache import merge_caches, reserve_member_cache
+    from mtplx.batching.mtp_member import _advance
+    from mtplx.engine.site import compare_outputs
+    from mtplx.gdn_capture import commit_captured_prefix
+    from mtplx.kernels import launch_cuts
+
+    monkeypatch.setenv(launch_cuts.ENV, "a,+cohort_verify")
+    model = tiny_model_with_draft_head(tmp_path, hidden_size=512, num_hidden_layers=2, full_attention_interval=2,
+                                      moe_intermediate_size=512,
+                                      shared_expert_intermediate_size=512,
+                                      layer_types=["linear_attention", "full_attention"])
+    rt = MTPLXRuntime(model=model, tokenizer=None, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
+    expert_block.install(model)
+    geometry, verify, _, _ = cohort_qwen35.bind(rt, capture_backend="stock")
+    solo = cohort_qwen35.CohortProgram(rt, geometry, "verify", capture_backend="stock")
+    widths, keeps = (2, 4, 3, 2), (1, 3, 2, 2)
+
+    def fresh(i):
+        cache = rt.make_cache()
+        with attention_phase("prefill"):
+            mx.eval(rt.forward_ar(mx.array([[i+2] * (7+i)]), cache=cache))
+        return merge_caches([cache], geometry)
+
+    joint_caches, solo_caches = ([fresh(i) for i in range(4)] for _ in range(2))
+    for turn in range(7):
+        ids = [mx.array([[11 + i + j + turn for j in range(width)]]) for i, width in enumerate(widths)]
+        for i, width in enumerate(widths):
+            for cache in (joint_caches[i], solo_caches[i]):
+                reserve_member_cache(cache, width)
+        steps = [("verify", tokens, cache, None) for tokens, cache in zip(ids, joint_caches, strict=True)]
+        before = verify.site.snapshot()
+        results = cohort_qwen35.run_members(verify, steps)
+        measured = verify.site.report(since=before)
+        for i, ((actual_logits, actual_hidden, actual_capture), width, keep) in enumerate(zip(results, widths, keeps, strict=True)):
+            expect_logits, expect_hidden, expect_capture = solo(ids[i], solo_caches[i])
+            assert compare_outputs([actual_logits, actual_hidden], [expect_logits, expect_hidden]) is None
+            for cache, capture in ((joint_caches[i], actual_capture), (solo_caches[i], expect_capture)):
+                if keep != width:
+                    assert commit_captured_prefix(cache, capture, keep, width)
+                _advance(cache, keep, rewind=keep != width)
+            for actual, expected in zip(joint_caches[i], solo_caches[i], strict=True):
+                if isinstance(actual, CohortKV):
+                    assert actual.bounds == expected.bounds and compare_outputs(actual.rows[0].cache, expected.rows[0].cache) is None
+                else:
+                    assert compare_outputs(actual.state, expected.state) is None
+    assert measured["native"] == 1 and measured["command_buffers_per_run"] == 1, measured
+    assert verify.last_grouped and verify.last_shared_expert_layers == geometry.layers, verify.last_decline

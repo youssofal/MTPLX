@@ -7,6 +7,7 @@ result is written.
 """
 
 from functools import lru_cache
+from itertools import accumulate
 
 import mlx.core as mx
 
@@ -286,9 +287,9 @@ def block_output(binding, plan, residuals, inputs, *, paired=True):
     from . import ending, front, live_tiles, tables, tail
 
     block, g = binding.block, binding.geometry
-    width = int(inputs[0].shape[1])
-    rows = width * len(inputs)
-    flat = mx.concatenate(inputs, axis=0).reshape(rows, g.hidden)
+    widths = [int(x.shape[1]) for x in inputs]
+    rows = sum(widths)
+    flat = mx.concatenate(inputs, axis=1).reshape(rows, g.hidden)
     logits, shared_logit, shared_h = front.launch(block, g, plan.front, flat)[:3]
     softmax, _ = library_source.softmax_row()
     router_threads = tail.threads(g.experts, softmax.reads) if softmax else 0
@@ -316,7 +317,7 @@ def block_output(binding, plan, residuals, inputs, *, paired=True):
         groups,
         per_pair=True,
     )
-    residual = mx.concatenate(residuals).reshape(rows, g.hidden)
+    residual = mx.concatenate(residuals, axis=1).reshape(rows, g.hidden)
     output = ending.cohort_ending(
         block,
         g,
@@ -327,5 +328,4 @@ def block_output(binding, plan, residuals, inputs, *, paired=True):
         shared_logit,
         residual,
     )
-    output = output.reshape(len(inputs), width, g.hidden)
-    return [output[i : i + 1] for i in range(len(inputs))]
+    return mx.split(output.reshape(1, rows, g.hidden), list(accumulate(widths[:-1])), axis=1)

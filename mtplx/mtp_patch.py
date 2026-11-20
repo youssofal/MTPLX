@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .artifacts import expected_mtp_file, is_mtp_key, normalize_mtp_key, text_config
+from .attention_context import prefill_yield_callback
 from .constants import (
     EXPECTED_ALL_PREQUANTIZED_MTP_KEYS,
     EXPECTED_PREQUANTIZED_MTP_KEYS,
@@ -937,11 +938,17 @@ def inject_mtp_support(
 
             fa_mask = create_attention_mask(hidden_states, cache[inner.fa_idx])
             ssm_mask = create_ssm_mask(hidden_states, cache[inner.ssm_idx])
+            checkpoint = prefill_yield_callback() if hidden_states.shape[1] >= 64 else None
             for layer_idx, (layer, layer_cache) in enumerate(zip(inner.layers, cache)):
                 mask = ssm_mask if layer.is_linear else fa_mask
                 hidden_states = layer(hidden_states, mask=mask, cache=layer_cache)
                 if taps is not None and layer_idx in taps:
                     taps[layer_idx] = hidden_states
+                if checkpoint is not None and (layer_idx + 1) % 2 == 0:
+                    # Retain the solo prefill chunk, masks and reductions. Bound the amount of
+                    # queued GPU work before giving the owner back to the other requests.
+                    mx.eval(hidden_states)
+                    checkpoint()
 
             pre_norm = hidden_states
             variant = hidden_variant or getattr(self, "_mtplx_hidden_variant", "post_norm")

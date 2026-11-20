@@ -1,0 +1,84 @@
+"""Request-local KV storage, growth and restore across independent verify widths."""
+
+import pytest
+
+from mtplx.batching.cohort_cache import CohortKV, KVLayout
+
+
+@pytest.mark.parametrize("mode", ["plain", "q4", "q8"])
+def test_each_paged_member_keeps_its_own_position_and_bytes_after_restore(mode):
+    import mlx.core as mx
+    from tests.test_promoted_paged_capacity_526 import _promoted, _window
+
+    members = [_promoted(mode, rows=7 + i, seed=31 + i) for i in range(4)]
+    members = [entry if i % 2 else entry.demote() for i, entry in enumerate(members)]
+    cohort = CohortKV(members, geometry=None)
+    for i, key_bank in enumerate(cohort.rows):
+        layout = KVLayout.of(key_bank)
+        shadow = layout.shadow(key_bank.cache, mx.array(-2 * i, mx.int32))
+        inputs = _window(4, seed=90 + i)
+        reference = _promoted(mode, rows=7 + i, seed=31 + i)
+        shadow.update_without_fetch(*inputs)
+        reference.update_without_fetch(*inputs)
+        # The row accepts i proposals and reuses its rejected suffix on the next round.
+        shadow.offset = reference.offset = 8 + 2 * i
+        inputs = _window(1, seed=80 + i)
+        shadow.update_without_fetch(*inputs)
+        reference.update_without_fetch(*inputs)
+        restored = CohortKV([shadow.demote()], geometry=None).rows[0]
+        assert int(shadow.rope_delta.item()) == -2 * i
+        assert type(restored) is type(reference)
+        assert restored.capacity == reference.capacity and int(restored.offset) == 9 + 2 * i
+        assert all(mx.array_equal(a, b).item() for a, b in zip(restored.cache, reference.cache, strict=True))
+        assert int(members[i].offset) == 7+i
+
+
+def test_growing_dense_members_keep_the_solo_verify_bank_capacity():
+    import mlx.core as mx
+    from mlx_lm.models.cache import KVCache
+    from mtplx.batching.cohort_cache import reserve_member_cache
+    from mtplx.graphbank import DENSE_CAPACITY_STEP, TensorOffsetKVCache, verify_growth_grant, verify_max_width
+
+    for offset, budget in ((12, 16), (249, 512), (4089, 512), (4123, 24)):
+        src = KVCache()
+        src.update_and_fetch(*(mx.full((1, 2, offset, 8), value, mx.float16) for value in (2, 3)))
+        initial = verify_growth_grant(verify_max_width(), budget)
+        solo = TensorOffsetKVCache.from_kv_cache(src, reserve_tokens=initial, capacity_step=DENSE_CAPACITY_STEP)
+        cohort = CohortKV([src], geometry=None)
+        reserve_member_cache([cohort], 4, initial_dense_grant=initial, dense_capacity_step=DENSE_CAPACITY_STEP)
+        row = cohort.rows[0]
+        assert row.keys.shape == solo.keys.shape and int(row.offset) == int(solo.offset) == offset
+        assert mx.array_equal(row.keys, solo.keys).item() and mx.array_equal(row.values, solo.values).item()
+        edge = row.keys.shape[2] - 2
+        cohort.bounds[0] = edge
+        row.offset = solo.offset = edge
+        reserve_member_cache([cohort], 4)
+        solo.ensure_capacity(edge + 4)
+        assert row.keys.shape == solo.keys.shape and mx.array_equal(row.values, solo.values).item()
+
+
+def test_mixed_growth_prices_every_replacement_before_either_bank_changes(monkeypatch):
+    import mlx.core as mx
+    from mtplx import cache_state
+    from mtplx.batching.cohort_cache import reserve_member_cache
+    from mtplx.graphbank import TensorOffsetKVCache
+    from tests.test_promoted_paged_capacity_526 import _promoted
+
+    monkeypatch.setenv("MTPLX_DYNAMIC_PAGED_KV", "1")
+    planes = [mx.zeros((1, 2, 32, 8), dtype=mx.float16) for _ in range(2)]
+    dense = CohortKV([TensorOffsetKVCache(*planes, 31, step=16)], geometry=None)
+    paged = CohortKV([_promoted("q4", rows=31)], geometry=None)
+    row = paged.rows[0]
+    paged_bytes, paged_tail = row._growth_bytes(row._growth_blocks(35))
+    dense_per_row = sum(x.nbytes for x in planes) // 32
+    expected = 48 * dense_per_row + paged_bytes + max(16 * dense_per_row, paged_tail)
+
+    def refuse(cost, *, detail, layout, error_type):
+        assert cost == expected and detail == "2 member layers" and layout == "mixed"
+        raise error_type("combined request exceeds the floor")
+
+    monkeypatch.setattr(cache_state, "admit_kv_growth", refuse)
+    with pytest.raises(MemoryError, match="combined request"):
+        reserve_member_cache([dense, paged], 4)
+    assert dense.rows[0].keys.shape[2] == row.capacity == 32
+    assert dense.bounds == paged.bounds == [31]

@@ -175,9 +175,10 @@ def install_projections(attentions, proofs):
             attn._mtplx_verify_qkv = (matrices, shapes, dtype, plans)
 
 
-def project(attn, x):
+def project(attn, x, *, rows_per_stream=None):
     bound = getattr(attn, "_mtplx_verify_qkv", None)
-    if bound is None or not verify_cut.applies(PROJECTIONS, bound[3], x):
+    reference_rows = x if rows_per_stream is None else x[:, :rows_per_stream]
+    if bound is None or not verify_cut.applies(PROJECTIONS, bound[3], reference_rows):
         return None
     matrices, shapes, dtype, plans = bound
     if attn.q_proj is not matrices[0] or attn.k_proj is not matrices[1] or attn.v_proj is not matrices[2]:
@@ -187,7 +188,7 @@ def project(attn, x):
         launch_cuts.declined(PROJECTIONS, "attention projection input width or dtype")
         return None
     launch_cuts.engaged(PROJECTIONS)
-    forms = plans[x.shape[1], launch_cuts.call_context()]
+    forms = plans[reference_rows.shape[1], launch_cuts.call_context()]
     return parallel_projections.launch(matrices, shapes, forms, x, names=NAMES, kind="attention_inputs")
 
 
