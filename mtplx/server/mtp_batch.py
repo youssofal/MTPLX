@@ -236,6 +236,7 @@ class MTPBatchGenerationService:
         self._native_declines: Counter[str] = Counter()
         self._native_phase_routes: dict[str, Counter] = {}
         self._native_verify_cut_rounds: Counter[str] = Counter()
+        self._native_verify_cut_refusals: dict[str, Counter] = {}
         self._last_owner_finalize: dict[str, Any] = {}
 
     def _lane_for_real_width(self, real_width: int) -> tuple[int, Any]:
@@ -283,6 +284,7 @@ class MTPBatchGenerationService:
                 "solo_runs": self._solo_runs,
                 **({"native_verify_widths": dict(self._native_widths),
                     "native_verify_cut_rounds": dict(self._native_verify_cut_rounds),
+                    "native_verify_cut_refusals": {cut: dict(reasons) for cut, reasons in self._native_verify_cut_refusals.items()},
                     "native_verify_share": (self._native_phase_routes.get("verify", {}).get("native", 0)
                                             / self._target_verify_cycles if self._target_verify_cycles else None),
                     "native_phase_routes": {phase: dict(routes) for phase, routes in self._native_phase_routes.items()},
@@ -557,6 +559,10 @@ class MTPBatchGenerationService:
             job.request_observability["native_verify_widths"] = dict(measured)
             return measured
 
+        def count_refusals(destination, refusals):
+            for cut, reason in refusals:
+                destination.setdefault(cut, Counter())[reason] += 1
+
         def advance(job, generator, result=None, *, first=False):
             try:
                 step = next(generator) if first else generator.send(result)
@@ -629,6 +635,7 @@ class MTPBatchGenerationService:
                         routes[program.last_route] += 1
                         if phase == "verify":
                             self._native_verify_cut_rounds.update(program.last_verify_cuts)
+                            count_refusals(self._native_verify_cut_refusals, program.last_cut_refusals)
                             self._native_widths[len(group)] += 1
                             self._target_verify_cycles += 1
                             self._last_real_width = len(group)
@@ -656,6 +663,8 @@ class MTPBatchGenerationService:
                             counters = reports[job].setdefault(phase, Counter())
                             if phase == "verify":
                                 reports[job].setdefault("verify_cut_rounds", Counter()).update(program.last_verify_cuts)
+                                if program.last_cut_refusals:
+                                    count_refusals(reports[job].setdefault("verify_cut_refusals", {}), program.last_cut_refusals)
                             counters["shared_support_reads" if i in reads else "member_support_reads"] += 1
                             if integrated:
                                 counters["support_reads_in_program"] += 1

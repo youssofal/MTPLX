@@ -1682,14 +1682,9 @@ def _fused_quantized_many(
 def _gdn_input_projections(
     gdn: Any, inputs: mx.array
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
-    binding = getattr(gdn, "_mtplx_recurrent_inputs", None)
-    wide = getattr(gdn, "_mtplx_wide_recurrent_inputs", None)
-    if wide is not None:
-        binding = wide.get(inputs.shape[1], binding)
-    if binding is not None:
-        from .kernels.recurrent_projections import project
-
-        joined = project(binding, inputs, layer=gdn)
+    if getattr(gdn, "_mtplx_recurrent_inputs", None) or getattr(gdn, "_mtplx_wide_recurrent_inputs", None):
+        from .kernels.recurrent_projections import project_layer
+        joined = project_layer(gdn, inputs)
         if joined is not None:
             return joined
     fuse_mode = os.environ.get("MTPLX_FUSE_GDN_PROJECTIONS", "").lower()
@@ -2655,6 +2650,7 @@ def gdn_forward_with_capture(
     *,
     capture_backend: str | None = None,
     cohort: bool = False,
+    projections=None,
 ):
     if getattr(gdn, "sharding_group", None) is not None:
         _count_gdn_capture_fallback("sharding_group")
@@ -2663,7 +2659,7 @@ def gdn_forward_with_capture(
     from mlx_lm.models.gated_delta import compute_g
 
     B, S, _ = inputs.shape
-    qkv, z, b, a = _gdn_input_projections(gdn, inputs)
+    qkv, z, b, a = _gdn_input_projections(gdn, inputs) if projections is None else projections
     z = z.reshape(B, S, gdn.num_v_heads, gdn.head_v_dim)
 
     if cache is not None and cache[0] is not None:
@@ -3131,6 +3127,7 @@ def verify_layer_steps(
     taps: dict[int, mx.array] | None = None,
     collect_recurrent: bool = False,
     collect_attention: bool = False,
+    collect_residual: bool = False,
     collect_head: bool = False,
 ):
     """Yield the inputs to each expert block. The caller supplies that block's residual output."""
@@ -3194,7 +3191,12 @@ def verify_layer_steps(
                 r = yield layer.self_attn, normed, mask, layer_cache
             else:
                 r = layer.self_attn(normed, mask=mask, cache=layer_cache)
-        if diagnostic_norm:
+        shared_sum = None
+        if collect_residual:
+            shared_sum = yield (None if diagnostic_norm else layer.post_attention_layernorm), hidden_states, r
+        if shared_sum is not None:
+            h, mlp_input = shared_sum
+        elif diagnostic_norm:
             from .kernel_selfcheck import lane_disabled
             from .kernels.fused_norm import fused_add_rmsnorm
 

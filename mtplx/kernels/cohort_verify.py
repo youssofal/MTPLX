@@ -46,6 +46,11 @@ def _recurrent_members(members, backend):
     streams, width = len(inputs), inputs[0].shape[1]
     bound = getattr(gdn, recurrent_rows._ATTR, None)
     layout = bound.plans.get((width, expert_block.COMPILED)) if bound is not None else None
+    projected = None
+    if getattr(gdn, "_mtplx_recurrent_inputs", None) or getattr(gdn, "_mtplx_wide_recurrent_inputs", None):
+        products_out = recurrent_projections.project_layer(gdn, mx.concatenate(inputs, axis=1), rows_per_stream=width)
+        if products_out is not None:
+            projected = tuple(x.reshape(streams, width, -1) for x in products_out)
     fused = None
     if (
         backend == "linear_gdn_from_conv_tape"
@@ -56,14 +61,8 @@ def _recurrent_members(members, backend):
             for _, _, mask, cache in members
         )
     ):
-        binding = getattr(gdn, "_mtplx_recurrent_inputs", None)
-        wide = getattr(gdn, "_mtplx_wide_recurrent_inputs", None)
-        if wide is not None:
-            binding = wide.get(width, binding)
-        products_out = (recurrent_projections.project(binding, mx.concatenate(inputs, axis=1), layer=gdn,
-                                                      rows_per_stream=width) if binding is not None else None)
-        if products_out is not None:
-            qkv, z, b, a = (x.reshape(streams, width, -1) for x in products_out)
+        if projected is not None:
+            qkv, z, b, a = projected
         else:
             qkv, z, b, a = (
                 mx.concatenate(parts) for parts in zip(*(_gdn_input_projections(gdn, x) for x in inputs))
@@ -82,10 +81,10 @@ def _recurrent_members(members, backend):
             streams=streams,
         )
     if fused is None:
-        return [
-            gdn_forward_with_capture(gdn, value, mask=mask, cache=cache, capture_backend=backend, cohort=True)
-            for _, value, mask, cache in members
-        ]
+        return [gdn_forward_with_capture(
+            gdn, value, mask=mask, cache=cache, capture_backend=backend, cohort=True,
+            projections=None if projected is None else tuple(x[i:i+1] for x in projected),
+        ) for i, (_, value, mask, cache) in enumerate(members)]
     out, conv_out, conv_states, gates, final, tape, last_conv = fused
     results = []
     for stream, entry in enumerate(caches):
@@ -138,6 +137,23 @@ def _width_groups(members, fn):
     return results
 
 
+def _residual_members(members):
+    from . import residual_norm
+
+    norm = members[0][0]
+    streams = len(members)
+    if streams in getattr(norm, "_mtplx_residual_norm_streams", ()):
+        inputs = mx.concatenate([member[1] for member in members])
+        residuals = mx.concatenate([member[2] for member in members])
+        result = residual_norm.output(norm, inputs, residuals, streams=streams)
+        if result is not None:
+            summed, normalized = result
+            return [(summed[i:i+1], normalized[i:i+1]) for i in range(streams)]
+    # Each generator evaluates its original post-attention norm when the
+    # shared width is unavailable or a diagnostic norm was selected.
+    return [None] * streams
+
+
 def _head_members(members):
     from ..kernels import verify_head
 
@@ -172,6 +188,7 @@ def verify_rows(model, ids, row_caches, *, grouped, backend):
             capture_backend=backend,
             collect_recurrent=bool(grouped),
             collect_attention=grouped,
+            collect_residual=bool(grouped),
             collect_head=grouped,
         )
         for tokens, cache in zip(ids, row_caches, strict=True)
@@ -184,6 +201,9 @@ def verify_rows(model, ids, row_caches, *, grouped, backend):
             fn = (lambda group: _recurrent_members(group, backend)) if decoder_layer.is_linear else _attention_members
             values = _width_groups(awaiting, fn)
             awaiting = [job.send(value) for job, value in zip(jobs, values, strict=True)]
+        if grouped:
+            residuals = _width_groups(awaiting, _residual_members)
+            awaiting = [job.send(value) for job, value in zip(jobs, residuals, strict=True)]
         layer = awaiting[0][0]
         if any(item[0] is not layer for item in awaiting):
             raise RuntimeError("verify streams disagree on the next layer")

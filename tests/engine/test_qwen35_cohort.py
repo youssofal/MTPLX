@@ -150,6 +150,8 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
             assert route["verify"]["native_grouped_rounds"] > 0
             assert route["verify_share"] == route["verify"]["native"] / sum(result["stats"]["native_verify_widths"].values())
             assert 0 < route["verify_cut_rounds"]["cohort_verify"] <= route["verify"]["native"]
+            rounds = sum(result["stats"]["native_verify_widths"].values())
+            assert all(count <= rounds for reasons in route.get("verify_cut_refusals", {}).values() for count in reasons.values())
             state = result["_final_state"]
             assert state.safe_to_commit
             offsets = [entry.offset for entry in state.final_trunk_cache if hasattr(entry, "keys")]
@@ -191,7 +193,8 @@ def test_shared_sampled_reads_preserve_every_solo_probability_and_draw():
 
 
 @pytest.mark.skipif(not engine.available(), reason="requires the native Metal module")
-def test_one_native_verify_replays_different_member_widths_together(tmp_path, monkeypatch, live_memory):
+@pytest.mark.parametrize(("bits", "precision"), [(4, "bfloat16"), (6, "bfloat16"), (4, "float16"), (6, "float16")])
+def test_one_native_verify_replays_different_member_widths_together(tmp_path, monkeypatch, live_memory, bits, precision):
     import mlx.core as mx
     from mtplx.attention_context import attention_phase
     from mtplx.batching.cohort_cache import merge_caches, reserve_member_cache
@@ -201,10 +204,19 @@ def test_one_native_verify_replays_different_member_widths_together(tmp_path, mo
     from mtplx.kernels import launch_cuts
 
     monkeypatch.setenv(launch_cuts.ENV, "a,+cohort_verify")
+    def packing(path, layer):
+        if not hasattr(layer, "to_quantized"):
+            return False
+        if path.endswith(("mlp.gate", "mlp.shared_expert_gate")):
+            return {"group_size": 64, "bits": 8}
+        return True
+
     model = tiny_model_with_draft_head(tmp_path, hidden_size=512, num_hidden_layers=2, full_attention_interval=2,
+                                      weight_quantization={"bits": bits, "group_size":64, "class_predicate":packing},
                                       moe_intermediate_size=512,
                                       shared_expert_intermediate_size=512,
                                       layer_types=["linear_attention", "full_attention"])
+    model.set_dtype(getattr(mx, precision))
     rt = MTPLXRuntime(model=model, tokenizer=None, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
     expert_block.install(model)
     geometry, verify, _, _ = cohort_qwen35.bind(rt, capture_backend="stock")

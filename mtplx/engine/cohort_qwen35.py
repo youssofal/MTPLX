@@ -72,6 +72,10 @@ def _last_member_rows(array, widths):
     return mx.concatenate([row[:, -1] for row in _member_rows(array, widths)])
 
 
+def _operand_layout(arrays):
+    return tuple((tuple(array.shape), str(array.dtype)) for array in arrays)
+
+
 class CohortProgram:
     """Inputs are token rows, per-request positions, and explicit mutable leaves.
 
@@ -105,14 +109,42 @@ class CohortProgram:
         self.last_decline = None
         self.last_indirect = 0
         self.last_verify_cuts = ()
+        self.last_cut_refusals = ()
         self.last_support = None
+        self._rotary_origins = ()
+        self._rotary_deltas = None
+
+    def _deltas(self, rows):
+        origins = tuple(row.rope_delta for row in rows)
+        if len(origins) == len(self._rotary_origins) and all(a is b for a, b in zip(origins, self._rotary_origins)):
+            return self._rotary_deltas
+        # The origin belongs to the request. Reuse the same small replay
+        # operand until a request joins, leaves or restores another origin.
+        if all(delta is None for delta in origins):
+            packed = mx.zeros((len(origins),), dtype=mx.int32)
+        else:
+            zero = mx.array(0, mx.int32)
+            packed = mx.stack([zero if delta is None else delta.reshape(()) for delta in origins])
+        self._rotary_origins, self._rotary_deltas = origins, packed
+        return packed
 
     def _compiled(self, layouts, grouped, widths=None):
         key = (layouts, grouped, widths)
         if key not in self.compiled:
             if len(self.compiled) >= 96:
                 self.compiled.popitem(last=False)
-            self.compiled[key] = mx.compile(partial(self._step, layouts=layouts, grouped=grouped, widths=widths))
+            receipts = {}
+            def trace(*inputs):
+                with launch_cuts.capture_forward() as routes:
+                    outputs = self._step(*inputs, layouts=layouts, grouped=grouped, widths=widths)
+                receipts[_operand_layout(inputs)] = routes
+                return outputs
+            graph = mx.compile(trace)
+            def call(*inputs):
+                outputs = graph(*inputs)
+                receipts[_operand_layout(inputs)].publish()
+                return outputs
+            self.compiled[key] = call
         self.compiled.move_to_end(key)
         return self.compiled[key]
 
@@ -256,23 +288,19 @@ class CohortProgram:
             return copies
 
         def prove():
-            reference = scalar(*isolated_inputs(inputs))
-            mx.eval(*reference)
-            diff = compare_outputs(joint(*isolated_inputs(inputs)), reference)
+            with launch_cuts.capture_forward():
+                reference = scalar(*isolated_inputs(inputs))
+                mx.eval(*reference)
+                diff = compare_outputs(joint(*isolated_inputs(inputs)), reference)
             return (None, Mismatch(f"cohort differs at output {diff['output']}")) if diff else (True, None)
 
         proofs = getattr(self.runtime, "kernel_proofs", None)
 
         def race(_plan):
             operands = [*sites.model_arrays(self.runtime), *sites.persistent_operands()]
-            return gpu_minima(
-                scalar,
-                joint,
-                inputs,
-                pinned=operands,
-                include_encode=True,
-                fresh_inputs=isolated_inputs,
-            )
+            with launch_cuts.capture_forward():
+                return gpu_minima(scalar, joint, inputs, pinned=operands,
+                                  include_encode=True, fresh_inputs=isolated_inputs)
 
         identity = [streams, width, self.backend, sha256(repr(key).encode()).hexdigest()[:24]]
         pairable = any(binding.geometry.routed_in == binding.geometry.routed_up
@@ -295,9 +323,7 @@ class CohortProgram:
         counts = widths if widths is not None else (int(tokens.shape[1]),) * streams
         width_key = widths if widths is not None else counts[0]
         first_kv = next(entry for entry in cache if isinstance(entry, CohortKV))
-        deltas = mx.stack(
-            [r.rope_delta.reshape(()) if r.rope_delta is not None else mx.array(0, mx.int32) for r in first_kv.rows]
-        )
+        deltas = self._deltas(first_kv.rows)
         flat = [tokens, deltas]
         if hidden is not None:
             flat.append(hidden)
@@ -330,7 +356,7 @@ class CohortProgram:
         # Capacities are per request. Neither another request's maximum offset
         # nor a padding row changes an attention reduction.
         layouts = tuple(bank_layouts)
-        key = (streams, width_key, layouts, tuple((tuple(x.shape), str(x.dtype)) for x in flat))
+        key = (streams, width_key, layouts, _operand_layout(flat))
         scalar = partial(self._solo_rows, layouts, widths=widths)
         selected = scalar
         mode = None
@@ -355,13 +381,25 @@ class CohortProgram:
         program_key = (self.phase, mode, key, plan)
         ticket = self.site.begin(program_key, flat, admit=_admit, extra_refs=1, windows=windows)
         try:
-            out = ticket.outputs if ticket.native else selected(*flat)
+            if ticket.native:
+                out = ticket.outputs
+                routes = ticket.entry.forward_routes
+            else:
+                # A scalar graph per member still forms one physical verify.
+                # All repeated layer/member refusals are counted once here.
+                with launch_cuts.capture_forward() as routes:
+                    out = selected(*flat)
             if not ticket.native and plan is not None:
                 out = (*out, *_device_read(plan)(out[0]))
             ticket.finish(out)
         except BaseException as exc:
             ticket.abandon("cohort_graph_error", f"{type(exc).__name__}: {exc}")
             raise
+        if not ticket.native and ticket.entry is not None:
+            ticket.entry.forward_routes = routes
+        if routes is not None:
+            routes.publish()
+        self.last_cut_refusals = tuple(sorted(routes.refused)) if routes is not None else ()
         self.last_route = "native" if ticket.native else ticket.reason
         self.last_grouped = self.phase == "verify" and selected is not scalar
         self.last_shared_expert_layers = self.shared_layers_by_width.get(width_key, 0) if self.last_grouped else 0

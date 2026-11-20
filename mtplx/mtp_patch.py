@@ -1117,7 +1117,7 @@ def inject_mtp_support(
             from .kernels import draft_input_norms
 
             order = concat_order or getattr(self, "_mtplx_concat_order", "embedding_hidden")
-            joined = draft_input_norms.output(self.mtp, input_embeds, hidden_states, order)
+            joined = draft_input_norms.output(self.mtp, input_embeds, hidden_states, order, streams=hidden_states.shape[0])
             if joined is None:
                 e = self.mtp.pre_fc_norm_embedding(input_embeds)
                 h = self.mtp.pre_fc_norm_hidden(hidden_states)

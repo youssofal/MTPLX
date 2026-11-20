@@ -154,6 +154,17 @@ def project(binding, x, *, layer=None, rows_per_stream=None):
     return binding.matrices[0](x), binding.matrices[1](x), *gates
 
 
+def project_layer(layer, x, *, rows_per_stream=None):
+    rows = x.shape[1] if rows_per_stream is None else rows_per_stream
+    wide = getattr(layer, "_mtplx_wide_recurrent_inputs", None) or {}
+    for binding in (wide.get(rows), getattr(layer, "_mtplx_recurrent_inputs", None)):
+        if binding is not None:
+            values = project(binding, x, layer=layer, rows_per_stream=rows_per_stream)
+            if values is not None:
+                return values
+    return None
+
+
 def install_wide(layers, proofs):
     if not launch_cuts.serves(WIDE):
         return

@@ -94,5 +94,8 @@ def test_draft_input_rows_preserve_both_concat_orders_and_the_kill_switch(monkey
         en, hn = mtp.pre_fc_norm_embedding(e), mtp.pre_fc_norm_hidden(h)
         expected = mx.concatenate([en, hn] if order == "embedding_hidden" else [hn, en], axis=-1)
         assert launch_cuts.bits_equal(expected, draft_input_norms.output(mtp, e, h, order))
+        es, hs = (mx.concatenate([value * factor for factor in (1, -2, 3, .5)]) for value in (e, h))
+        solo = mx.concatenate([draft_input_norms.output(mtp, es[i:i+1], hs[i:i+1], order) for i in range(4)])
+        assert launch_cuts.bits_equal(solo, draft_input_norms.output(mtp, es, hs, order, streams=4))
     monkeypatch.setenv(launch_cuts.ENV, "a,-draft_input_norms")
     assert draft_input_norms.output(mtp, e, h, "embedding_hidden") is None

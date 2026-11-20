@@ -619,7 +619,7 @@ class _Entry:
     __slots__ = (
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
-        "owned_bytes", "rests", "rest_until", "kin", "cut_dispatches",
+        "owned_bytes", "rests", "rest_until", "kin", "cut_dispatches", "forward_routes",
     )
 
     def __init__(self, digest: str) -> None:
@@ -634,6 +634,7 @@ class _Entry:
         self.detail = ""
         self.native_runs = 0
         self.cut_dispatches: dict[str, int] = {}
+        self.forward_routes = None  # model bindings captured for this particular recorded graph
         self.clobbered: tuple[int, ...] = ()
         self.profiled = False
         self.digest = digest
