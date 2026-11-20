@@ -433,11 +433,12 @@ def test_sampled_chain_reads_the_configured_full_vocabulary_in_id_order():
 
 
 @pytest.mark.parametrize("queued", [False, True])
-def test_compact_rejection_removes_every_uncommitted_target_and_draft_cache_row(monkeypatch, queued):
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_compact_rejection_removes_every_uncommitted_target_and_draft_cache_row(monkeypatch, queued, dtype):
     from compact_proposal_law import IDS, PROMPT, continuation, logits, runtime
 
     monkeypatch.setenv("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", str(int(queued)))
-    result = continuation(runtime(*logits(disjoint=True), track_cache=True), 17, length=18, final_state=True)
+    result = continuation(runtime(*logits(disjoint=True), dtype=dtype, track_cache=True), 17, length=18, final_state=True)
     assert result.stats.rejected_drafts > 0 and sum(result.stats.accepted_by_depth) == 0
     assert (result.stats.sampled_draft_chain_rounds > 0) == queued
     assert set(result.tokens).isdisjoint(IDS.tolist())
@@ -506,19 +507,21 @@ def test_target_only_mass_and_equal_compact_logits_at_a_nucleus_boundary():
 
 
 @pytest.mark.parametrize("queued", [False, True], ids=["serial", "queued"])
-def test_compact_two_token_continuations_follow_the_native_target(monkeypatch, queued):
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_compact_two_token_continuations_follow_the_native_target(monkeypatch, queued, dtype):
     from compact_proposal_law import NATIVE, IDS, check_draws, continuation, logits, reference, runtime
 
     monkeypatch.setenv("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", str(int(queued)))
     target, draft = logits()
-    rt = runtime(target, draft)
-    expected = reference(target.astype(np.float16), np.arange(len(target)), NATIVE)
+    rt = runtime(target, draft, dtype=dtype)
+    input_logits = np.asarray(mx.array(target, dtype=dtype).astype(mx.float32))
+    expected = reference(input_logits, np.arange(len(target)), NATIVE)
     assert 0.05 < expected[IDS].sum() < 0.95
     # Quick deterministic integration gate in the suite; release qualification
     # runs the same entry point and laws with 100,000 independent seeds per reader.
     draws = 100_000 if os.environ.get("MTPLX_RUN_COMPACT_LAW") == "1" else 512
     row = check_draws(lambda seed: continuation(rt, seed), expected, draws, queued=queued)
-    print("COMPACT_LAW " + json.dumps(row))
+    print("COMPACT_LAW " + json.dumps({"dtype": str(dtype), **row}))
 
 
 def test_numpy_candidate_probabilities_reconstruct_the_exact_full_id_nucleus():

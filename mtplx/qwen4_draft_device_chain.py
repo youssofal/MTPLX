@@ -320,6 +320,12 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
     error: this lane removes syncs, it does not own correctness.
     """
 
+    routed = getattr(rt, "routed_moe_lane", False)
+    if routed:
+        from .kernels import launch_cuts
+        if not launch_cuts.requested("sampled_draft_chain"):
+            return None, "switch off"
+
     text = getattr(getattr(rt, "model", None), "language_model", None)
     if text is None:
         text = getattr(rt, "model", None)
@@ -364,12 +370,8 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
         head=head, ids_np=ids_np, ids_mx=ids, rows=rows, vocab_rows=vocab_rows, top_k=top_k,
         temperature=float(draft_sampler.temperature), top_p=float(draft_sampler.top_p),
     )
-    proofs = getattr(rt, "kernel_proofs", None) if getattr(rt, "routed_moe_lane", False) else None
+    proofs = getattr(rt, "kernel_proofs", None) if routed else None
     if proofs is not None:
-        from .kernels import launch_cuts
-        if not launch_cuts.requested("sampled_draft_chain"):
-            return None, "switch off"
-
         # Compare the queued reader's support and probabilities with the serial reader,
         # including for the native sampler on an FP16 head. Every real pick is still confirmed.
         import mlx.core as mx
