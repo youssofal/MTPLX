@@ -9,6 +9,7 @@ steps until those offsets become tensor inputs/outputs.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import math
 import os
 import sys
@@ -1840,13 +1841,32 @@ _UNSUPPORTED_CAPTURE_BACKENDS = {
 # `_PREWARMED_BUCKETS`. A retry with nothing new to walk is a few python
 # comparisons — no compiles, no kernel work.
 _PREWARM_DONE = False
+# The runtime `_PREWARM_DONE` holds for (`_runtime_token`); None means every
+# runtime. A model swap gets a runtime of its own and so its own walk.
+_PREWARM_DONE_TOKEN: int | None = None
 
 # Buckets already walked this process, keyed
-# (runtime id, verify length, hidden variant, bucket). A recycled runtime
-# id after a model swap can only SKIP a warmup walk (perf miss, never a
-# correctness risk — the compiled callables themselves are guarded by the
-# weakref check in _shared_or_new_verify_step).
+# (runtime token, verify length, hidden variant, bucket). The token is the
+# runtime's own and never reused: `id()` is, when a model swap allocates the
+# new runtime where the old one lived, and the new model then skipped its
+# walk (its first request at each bucket paid the compile). The compiled
+# callables themselves are guarded by the weakref check in
+# _shared_or_new_verify_step either way.
 _PREWARMED_BUCKETS: set[tuple[int, int, str, int]] = set()
+_RUNTIME_TOKENS = itertools.count(1)
+
+
+def _runtime_token(runtime: Any) -> int:
+    """A number for this runtime object, never reused for another."""
+
+    token = getattr(runtime, "_mtplx_prewarm_token", None)
+    if token is None:
+        token = next(_RUNTIME_TOKENS)
+        try:
+            object.__setattr__(runtime, "_mtplx_prewarm_token", token)
+        except (AttributeError, TypeError):  # an object without attributes keeps the old key
+            return id(runtime)
+    return int(token)
 
 # Importable prewarm truth for /health (read defensively via getattr).
 # "done": no further walk can add coverage; "buckets": bucket sizes warmed
@@ -5383,7 +5403,7 @@ class CompiledVerifyBank:
         the same dense math the eager forward takes at the same T, so
         exactness is unaffected either way.
         """
-        global _PREWARM_DONE
+        global _PREWARM_DONE, _PREWARM_DONE_TOKEN
         if self._fixed_m4_dispatch is not None:
             self.stats["calls"] += 1
             self.reserve_fixed_m4_window(
@@ -5445,7 +5465,7 @@ class CompiledVerifyBank:
                 )
             return result
         if (
-            not _PREWARM_DONE
+            not (_PREWARM_DONE and _PREWARM_DONE_TOKEN in (None, _runtime_token(self.runtime)))
             and not self.parity
             and not self.parity2
             and not extended_window
@@ -5484,6 +5504,7 @@ class CompiledVerifyBank:
                 }
             self.stats["prewarm"] = report
             _PREWARM_DONE = bool(report.get("complete"))
+            _PREWARM_DONE_TOKEN = _runtime_token(self.runtime) if _PREWARM_DONE else None
             prewarm_status["done"] = _PREWARM_DONE
             prewarm_status["walks"] = int(prewarm_status.get("walks", 0)) + 1
             prewarm_status["last_report"] = report
@@ -5972,7 +5993,7 @@ class CompiledVerifyBank:
         # larger cache (server warmup ladder rungs) extends the coverage.
         report["complete"] = bool(ladder) and int(ladder[-1]) >= ceiling
         variant_key = str(hidden_variant or "")
-        runtime_id = id(self.runtime)
+        runtime_id = _runtime_token(self.runtime)
         pending = [
             bucket
             for bucket in ladder
@@ -6064,7 +6085,7 @@ class CompiledVerifyBank:
             return _finish()
         ceiling = max(self.max_verify_len, _ccopy_bank_max_len())
         variant_key = str(hidden_variant or "")
-        runtime_id = id(self.runtime)
+        runtime_id = _runtime_token(self.runtime)
         for length in sorted({int(item) for item in lengths}):
             if length <= self.max_verify_len or length > ceiling:
                 report["skipped"].append(f"m{length}:outside_extended_window")
