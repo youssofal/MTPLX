@@ -14,10 +14,7 @@ from mtplx.runtime import MTPLXRuntime
 from tests.a3b_tiny_synth import tiny_model_with_draft_head
 
 
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_one_program_preserves_each_compact_row_and_live_history(tmp_path, monkeypatch, dtype):
-    if not engine.available() or not mx.metal.is_available():
-        pytest.skip("Metal recording is needed for the draft reduction check")
+def make_runtime(tmp_path, dtype):
     model = tiny_model_with_draft_head(tmp_path, hidden_size=256, head_dim=128,
                                        num_attention_heads=8, num_key_value_heads=1)
     model.set_dtype(dtype)
@@ -29,7 +26,15 @@ def test_one_program_preserves_each_compact_row_and_live_history(tmp_path, monke
     text._mtplx_draft_lm_head = wrapper
     text._mtplx_frspec_draft_head = wrapper
     wrapper.arm_prescatter_capture(True)
-    rt = MTPLXRuntime(model=model, tokenizer=None, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
+    return wrapper, MTPLXRuntime(model=model, tokenizer=None, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_one_program_preserves_each_compact_row_and_live_history(tmp_path, monkeypatch, dtype):
+    if not engine.available() or not mx.metal.is_available():
+        pytest.skip("Metal recording is needed for the draft reduction check")
+    wrapper, rt = make_runtime(tmp_path, dtype)
+    model = rt.model
     monkeypatch.setattr(draft_step, "gpu_minima", lambda *args, **kwargs: (100, 60))
     draft_step.install(rt, ProofCache(None, None))
     left, right = KVCache(), KVCache()
@@ -59,3 +64,45 @@ def test_one_program_preserves_each_compact_row_and_live_history(tmp_path, monke
     borrowed = right.keys
     rt.draft_mtp(hidden, token, mtp_cache=[right])
     assert right.keys is borrowed and launch_cuts.report()[draft_step.CUT]["declined"]["draft history arrays are borrowed"] > 0
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_sampled_chain_replays_changed_draws_and_preserves_the_committed_prefix(tmp_path, monkeypatch, dtype):
+    import numpy as np
+    from mtplx import qwen4_draft_device_chain as sampling
+    from mtplx.kernels import proposal_chain
+
+    if not engine.available():
+        pytest.skip(engine.unavailable())
+    head, rt = make_runtime(tmp_path, dtype)
+    model = rt.model
+    ids = head._ids
+    plan = sampling.SampledChainPlan(head, np.asarray(ids), ids, 128, 256, 8, 0.6, 0.95)
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "1")
+    monkeypatch.setattr(proposal_chain, "gpu_minima", lambda *a, **k: (100, 60))
+    draft_step.install(rt, ProofCache(None, None))
+    left, right = KVCache(), KVCache()
+    left.keys, left.values = [mx.random.normal((1, 1, 256, 128), key=mx.random.key(s)).astype(dtype) for s in (17, 18)]
+    right.keys, right.values = private_copy(left.keys), private_copy(left.values)
+    left.offset = right.offset = 47
+    mx.eval(left.keys, left.values, right.keys, right.values)
+    rng = np.random.default_rng(281)
+    for i in range(18):
+        h = mx.random.normal((1, 1, 256), key=mx.random.key(81 + i)).astype(dtype)
+        t = mx.array([[i + 11]], mx.int32)
+        draws = list(rng.random(3))
+        rows = proposal_chain.run(rt, plan, h, t, [right], draws, [None] * 3, "post_norm")
+        assert rows is not None, launch_cuts.report()[proposal_chain.CUT]
+        for result, u in zip(rows, draws):
+            logits, h = model.mtp_forward(h, t, mtp_cache=[left], return_hidden=True,
+                                          mtp_hidden_variant="post_norm", concat_order=rt.contract.concat_order)
+            support = sampling.device_support(plan, logits)
+            t = sampling.device_predict(plan, *support, mx.array(u, mx.float32)).reshape(1, 1).astype(mx.int32)
+            assert all(launch_cuts.bits_equal(a, b) for a, b in zip(result, [*support, t, h]))
+        assert left.offset == right.offset
+        assert launch_cuts.bits_equal(left.keys, right.keys) and launch_cuts.bits_equal(left.values, right.values)
+        # Follow a partially accepted round through the same public trim as generation.
+        left.trim(i % 3)
+        right.trim(i % 3)
+    site = draft_site(rt)
+    assert any(e.native_runs for e in site._entries.values()), (site.counters, [(e.state, e.refused, e.detail) for e in site._entries.values()])

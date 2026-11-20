@@ -398,11 +398,15 @@ def device_support(plan: SampledChainPlan, draft_logits: Any) -> tuple[Any, Any,
     relaxed-tie reader evaluates -- on the compact row.
     """
 
-    import mlx.core as mx
+    return row_support(plan, _compact_row(plan, draft_logits))
 
+
+def row_support(plan: SampledChainPlan, row: Any) -> tuple[Any, Any, Any]:
+    """The sampled proposal reader on the producing head's compact row."""
+    import mlx.core as mx
     from .fast_sampling import selected_top_k
 
-    row = _compact_row(plan, draft_logits)
+    row = row.reshape(-1)
     k = int(plan.top_k)
     # The k best by selection: the arrays the sort returns, in its order,
     # without sorting the row (``kernels/topk_select``, class A, checked
