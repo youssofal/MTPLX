@@ -161,7 +161,7 @@ def prepare(runtime, cache, rows):
             # Random key/value banks, two score buffers, and the recorder's
             # private copies must fit before this first use can allocate them.
             scratch = 4 * (2 * k.nbytes + heads * rows * n * k.dtype.size)
-            if admission_shortfall_bytes(read_system_memory(), scratch, floor="shed"):
+            if admission_shortfall_bytes(read_system_memory(), growth_bytes=scratch, floor="shed"):
                 launch_cuts.declined(CUT, "memory admission for the wide attention check")
                 return
             lanes, reason = _plan(proofs, *key)

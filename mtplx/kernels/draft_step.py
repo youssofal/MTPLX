@@ -18,7 +18,7 @@ CUT = "exact_draft_step"
 
 def _room_for(nbytes):
     from mtplx.system_memory import admission_shortfall_bytes, read_system_memory
-    return admission_shortfall_bytes(read_system_memory(), nbytes, floor="shed") == 0
+    return admission_shortfall_bytes(read_system_memory(), growth_bytes=nbytes, floor="shed") == 0
 
 
 @lru_cache(maxsize=1)
