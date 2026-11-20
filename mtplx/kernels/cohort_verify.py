@@ -47,8 +47,10 @@ def _recurrent_members(members, backend):
     bound = getattr(gdn, recurrent_rows._ATTR, None)
     layout = bound.plans.get((width, expert_block.COMPILED)) if bound is not None else None
     projected = None
-    if getattr(gdn, "_mtplx_recurrent_inputs", None) or getattr(gdn, "_mtplx_wide_recurrent_inputs", None):
-        products_out = recurrent_projections.project_layer(gdn, mx.concatenate(inputs, axis=1), rows_per_stream=width)
+    binding = getattr(gdn, "_mtplx_recurrent_inputs", None)
+    if binding is not None:
+        products_out = recurrent_projections.project(binding, mx.concatenate(inputs, axis=1),
+                                                     layer=gdn, rows_per_stream=width)
         if products_out is not None:
             projected = tuple(x.reshape(streams, width, -1) for x in products_out)
     fused = None
@@ -154,6 +156,13 @@ def _residual_members(members):
     return [None] * streams
 
 
+def _embed_members(members):
+    from . import token_embedding
+    ids = mx.concatenate([tokens for _, tokens in members])
+    vectors = token_embedding.lookup(members[0][0], ids)
+    return mx.split(vectors, len(members), axis=0)
+
+
 def _head_members(members):
     from ..kernels import verify_head
 
@@ -178,6 +187,8 @@ def _head_members(members):
 def verify_rows(model, ids, row_caches, *, grouped, backend):
     """Walk layers in lockstep. Shared projections use each member's solo reduction order."""
     text = getattr(model, "language_model", model)
+    embeddings = (_width_groups([(text.model.embed_tokens, tokens) for tokens in ids], _embed_members)
+                  if grouped else [None] * len(ids))
     jobs = [
         verify_layer_steps(
             model,
@@ -190,8 +201,9 @@ def verify_rows(model, ids, row_caches, *, grouped, backend):
             collect_attention=grouped,
             collect_residual=bool(grouped),
             collect_head=grouped,
+            input_embeddings=embedding,
         )
-        for tokens, cache in zip(ids, row_caches, strict=True)
+        for tokens, cache, embedding in zip(ids, row_caches, embeddings, strict=True)
     ]
     widths = tuple(int(tokens.shape[1]) for tokens in ids)
     awaiting = [next(job) for job in jobs]

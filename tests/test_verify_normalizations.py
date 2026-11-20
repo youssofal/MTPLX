@@ -3,11 +3,18 @@ import mlx.nn as nn
 import pytest
 
 from mtplx.attention_context import attention_phase
-from mtplx.kernels import attention_verify, launch_cuts, residual_norm, verify_cut
+from mtplx.kernels import attention_verify, launch_cuts, residual_norm
 from mtplx.kernels.first_use import ProofCache
 from tests.a3b_tiny_synth import tiny_model
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal verify kernels")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _observe_pipelines_before_proving_norms():
+    from mtplx.engine import runtime
+    if runtime.available():
+        runtime.engine()
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
@@ -21,8 +28,6 @@ def test_verified_norms_keep_both_rows_and_the_image_rotary_offset(monkeypatch, 
     norm = layers[-1].post_attention_layernorm
     assert type(norm) is nn.RMSNorm
     monkeypatch.setenv(launch_cuts.ENV, "a,+residual_norm,+verify_qk_norm,+verify_qk_rotary")
-    # Deterministic admission in a correctness test. The real timer is exercised separately.
-    monkeypatch.setattr(verify_cut, "gpu_minima", lambda *args, **kwargs: (200, 100))
     proofs = ProofCache(None, None)
     residual_norm.install(layers, proofs)
     attention_verify.install([attn], proofs)
@@ -34,7 +39,7 @@ def test_verified_norms_keep_both_rows_and_the_image_rotary_offset(monkeypatch, 
             # A restored image turn carries a tensor offset plus a nonzero rotary delta.
             pos = mx.array(131071, mx.int32) + mx.array(-37, mx.int32)
             for want, got in (
-                (residual_norm._stock(norm, x, r), residual_norm.output(norm, x, r)),
+                (residual_norm.stock(norm, x, r), residual_norm.output(norm, x, r)),
                 (attention_verify._stock(attn, q, k, pos), attention_verify.output(attn, q, k, pos)),
             ):
                 assert got is not None and all(launch_cuts.bits_equal(a, b) for a, b in zip(want, got))
@@ -61,6 +66,77 @@ def test_rejected_width_is_counted_and_serves_the_parent(monkeypatch):
         assert sum(launch_cuts.report()[residual_norm.CUT]["declined"].values()) == before + 1
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_four_stream_residuals_match_each_solo_row_and_count_the_forward_once(dtype, monkeypatch):
+    from types import SimpleNamespace
+    from mtplx.compile_state import compiled_step_body
+
+    norms = [nn.RMSNorm(256) for _ in range(2)]
+    for index, norm in enumerate(norms):
+        norm.weight = mx.random.normal((256,), key=mx.random.key(index + 7)).astype(dtype)
+    layers = [SimpleNamespace(post_attention_layernorm=norm) for norm in norms]
+    monkeypatch.setenv(launch_cuts.ENV, "a,+residual_norm")
+    proofs = ProofCache(None, None)
+    residual_norm.install(layers, proofs, streams=4)
+    x, r = residual_norm._cases(norms[0], 4, streams=4)[-1]
+    with compiled_step_body():
+        count = launch_cuts.report()[residual_norm.CUT]["engaged"]
+        for norm in norms:
+            assert residual_norm.output(norm, x[:2], r[:2], streams=2) is None
+            actual = residual_norm.output(norm, x, r, streams=4)
+            assert actual is not None
+            expected = [residual_norm.stock(norm, x[i:i + 1], r[i:i + 1]) for i in range(4)]
+            assert all(launch_cuts.bits_equal(a, mx.concatenate(solo, axis=0)) for a, solo in zip(actual, zip(*expected)))
+        assert launch_cuts.report()[residual_norm.CUT]["engaged"] == count + 1
+
+
+@pytest.mark.parametrize("width", [4, 8])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_partial_image_rope_records_the_same_launches_with_a_live_norm_view(monkeypatch, width, dtype):
+    from mtplx.attention_split import _full_attention_layers
+    from mtplx.dense_mrope import DenseMRopeAdapter, ROLE_TRUNK, dense_mrope_scope, mrope_axes
+    from mtplx.engine import runtime
+    from mtplx.engine.site import compare_outputs, compare_structure
+    from mtplx.kernels import paired_norm
+    from tests import dense_mrope_synth as images
+
+    if not runtime.available():
+        pytest.skip(runtime.unavailable())
+    engine = runtime.Engine()
+    model = tiny_model(head_dim=256, num_attention_heads=8, num_key_value_heads=1)
+    model.set_dtype(dtype)
+    attn = next(_full_attention_layers(model))
+    axes = mrope_axes((11, 11, 10), True, 32)
+    attn.rope = DenseMRopeAdapter(nn.RoPE(64, traditional=False), axes, ROLE_TRUNK)
+    q, k, _ = attention_verify._cases(attn, width)[0]
+    weights = [attn.q_norm.weight, attn.k_norm.weight]
+    mx.eval(q, k, weights)
+    engine.pin(weights)
+    state = images.position_state()
+    pos = len(images.PROMPT) + 23
+    held = []
+    join = paired_norm.join
+    with dense_mrope_scope(state):
+        record = lambda q, k: attention_verify.rotate(attn, q, k, pos)
+        first, before = engine.record_function(record, [q, k], name="partial image rotation")
+        def hold(*args, **kwargs):
+            joined = join(*args, **kwargs)
+            held.append(joined)
+            return joined
+        monkeypatch.setattr(paired_norm, "join", hold)
+        second, after = engine.record_function(record, [q, k], name="partial image rotation")
+        reference = attention_verify._stock(attn, q, k, pos)
+        assert compare_outputs(before, reference) is None
+        assert compare_outputs(after, reference) is None
+        assert [s.kernel_name for s in first.ir.steps] == [s.kernel_name for s in second.ir.steps]
+        assert compare_structure(first.ir, second.ir) is None
+        # The rows inside the image carry separate axes and take the model's adapter.
+        inside = state.plan(2, width)
+        assert inside[0] != "shift"
+        assert compare_outputs(attention_verify.rotate(attn, q, k, 2),
+                               attention_verify._stock(attn, q, k, 2)) is None
+
+
 def test_joined_attention_products_preserve_each_quantized_matrix(monkeypatch):
     from mtplx.attention_split import _full_attention_layers
 
@@ -83,11 +159,11 @@ def test_draft_input_rows_preserve_both_concat_orders_and_the_kill_switch(monkey
     from types import SimpleNamespace
     from mtplx.kernels import draft_input_norms
 
+    monkeypatch.setenv(launch_cuts.ENV, "a,+draft_input_norms")
+
     mtp = SimpleNamespace(pre_fc_norm_embedding=nn.RMSNorm(256), pre_fc_norm_hidden=nn.RMSNorm(256))
     mtp.pre_fc_norm_embedding.weight = mx.full((256,), .25, dtype)
     mtp.pre_fc_norm_hidden.weight = mx.full((256,), 3, dtype)
-    monkeypatch.setenv(launch_cuts.ENV, "a,+draft_input_norms")
-    monkeypatch.setattr(draft_input_norms, "gpu_minima", lambda *args, **kwargs: (200, 100))
     draft_input_norms.install(mtp, ProofCache(None, None))
     e, h = [mx.random.normal((1, 1, 256), key=mx.random.key(i)).astype(dtype) for i in (31, 41)]
     for order in ("embedding_hidden", "hidden_embedding"):

@@ -114,7 +114,7 @@ def test_with_nothing_set_the_proven_set_is_what_runs(unset):
         "hc_read_widths", "hc_v3_pending", "moe_draft_row", "moe_one_row", "moe_shared", "qsa_block_topk",
         "qsa_epilogue", "qsa_epilogue_row", "qsa_idx_f32", "qsa_pooled_inplace", "qsa_q_heads",
         "qsa_rows_attend", "qsa_select_widths", "recurrent_projections",
-        "packed_verify_attention", "draft_expert_block", "moe_prefill_combine",
+        "moe_prefill_combine", "draft_expert_block", "packed_verify_attention",
     }
     # The cuts outside the default set have no real-pack row yet: named only.
     for name in ("topk_select", "qsa_draft_rows"):

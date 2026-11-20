@@ -1,6 +1,6 @@
 """One recorded Qwen verify program over independently owned request caches."""
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from hashlib import sha256
@@ -106,6 +106,7 @@ class CohortProgram:
         self.last_grouped = False
         self.last_shared_expert_layers = 0
         self.shared_layers_by_width = {}
+        self.checked_residual_widths = set()
         self.last_decline = None
         self.last_indirect = 0
         self.last_verify_cuts = ()
@@ -190,9 +191,9 @@ class CohortProgram:
             with attention_phase("ar_decode"), compiled_step_body():
                 prepared = None
                 if grouped == "shared_inputs":
-                    from ..kernels import draft_input_norms
+                    from ..kernels import draft_input_norms, token_embedding
                     text = getattr(self.runtime.model, "language_model", self.runtime.model)
-                    embeddings = text.model.embed_tokens(tokens)
+                    embeddings = token_embedding.lookup(text.model.embed_tokens, tokens)
                     prepared = draft_input_norms.output(text.mtp, embeddings, hidden,
                                                         self.runtime.contract.concat_order, streams=streams)
                     if prepared is None:
@@ -321,6 +322,13 @@ class CohortProgram:
             return (None, Mismatch(f"cohort differs at output {diff['output']}")) if diff else (True, None)
 
         proofs = getattr(self.runtime, "kernel_proofs", None)
+        if self.phase == "verify" and proofs is not None:
+            from ..kernels import residual_norm
+            if launch_cuts.requested(residual_norm.CUT):
+                for rows, members in Counter(counts or (width,) * streams).items():
+                    if members > 1 and (rows, members) not in self.checked_residual_widths:
+                        residual_norm.install(layers, proofs, streams=members, row_widths=(rows,))
+                        self.checked_residual_widths.add((rows, members))
 
         def race(_plan):
             operands = [*sites.model_arrays(self.runtime), *sites.persistent_operands()]

@@ -41,6 +41,10 @@ _SUITE_VARIABLES = frozenset(
         "MTPLX_UPDATE_GOLDENS_ACK",
         "MTPLX_TEST_BASELINE",
         "MTPLX_TEST_TOKENIZER_DIR",
+        # These select the executable under test and the directory that owns
+        # its proof artifacts. Neither asks a kernel to serve.
+        "MTPLX_NATIVE_ENGINE_MODULE",
+        "MTPLX_KERNEL_PROOF_DIR",
         "MTPLX_RUN_LONG_CONTEXT_QA",
         "MTPLX_RUN_COMPACT_LAW",
         "MTPLX_NORMSCAN_MODEL_DIR",

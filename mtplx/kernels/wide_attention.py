@@ -24,6 +24,7 @@ def _scores():
             const uint hk = threadgroup_position_in_grid.z;
             const uint k_lane = lane % K_LANES;
             const uint first = hk * GQA * ROWS + chunk;
+            const float q_scale = float(scale);
             bool keep[VECS], any_visible = false;
             for (uint v = 0; v < VECS; ++v) {
                 keep[v] = chunk + v < GQA * ROWS && visible[((chunk + v) % ROWS) * N + col];
@@ -37,8 +38,8 @@ def _scores():
                     for (uint v = 0; v < VECS; ++v) {
                         if (keep[v]) {
                             const device T *q = query + (first + v) * D + i;
-                            const float4 x = float4(float(T(float(q[0]) * scale)), float(T(float(q[1]) * scale)),
-                                                    float(T(float(q[2]) * scale)), float(T(float(q[3]) * scale)));
+                            const float4 x = float4(float(T(float(q[0]) * q_scale)), float(T(float(q[1]) * q_scale)),
+                                                    float(T(float(q[2]) * q_scale)), float(T(float(q[3]) * q_scale)));
                             acc[v] += dot(w, x);
                         }
                     }
@@ -62,7 +63,10 @@ def scores(query, keys, mask, scale, *, lanes=32, vectors=8, subgroups=4):
     gqa = hq // hk
     cols = subgroups * (32 // lanes)
     (out,) = _scores()(
-        inputs=[query, keys, mask, float(scale)],
+        # The stock SDPA scales the query by a scalar of the query's own
+        # type before the grouped key product. Promote that scalar for
+        # multiplication only after its first rounding.
+        inputs=[query, keys, mask, mx.array(scale, dtype=query.dtype)],
         template=[("T", query.dtype), ("D", d), ("N", n), ("ROWS", rows), ("GQA", gqa),
                   ("VECS", vectors), ("SUBGROUPS", subgroups), ("K_LANES", lanes)],
         grid=(32 * subgroups * ((n + cols - 1) // cols),
@@ -111,6 +115,12 @@ def _plan(proofs, dtype, heads, kv_heads, rows, n, d, scale):
         trial = candidate(lanes)
         for i, end in enumerate((n, max(rows, n // 3), rows)):
             args = operands if i == 0 else inputs(8301 + i, end)
+            q, k, _, mask = args
+            grouped = (q * mx.array(scale, dtype=dtype)).reshape(1, kv_heads, heads // kv_heads, rows, d)
+            unmasked = (grouped @ k[:, :, None].swapaxes(-1, -2)).reshape(1, heads, rows, n)
+            expected_scores = mx.where(mask, unmasked, mx.array(mx.finfo(dtype).min, dtype))
+            if not launch_cuts.bits_equal(expected_scores, scores(q, k, mask, scale, lanes=lanes)):
+                return None, "the masked query-key scores differ from the stock reduction"
             if not launch_cuts.bits_equal(stock(*args), trial(*args)):
                 return None, "the masked attention output differs from the stock reduction"
         return lanes, None
@@ -149,6 +159,8 @@ def prepare(runtime, cache, rows):
             continue
         _, hk, n, d = k.shape
         heads = attn.num_attention_heads
+        # The reproduced GEMV remainder loop covers D/4 < 8*lanes. Both
+        # supported head widths meet that bound for 16 and 32 reduction lanes.
         if (d not in (128, 256) or hk != attn.num_key_value_heads or heads % hk or n < rows
                 or (getattr(attn, "_mtplx_gqa_packed_sdpa_enabled", False)
                     and n >= getattr(attn, "_mtplx_gqa_packed_sdpa_threshold", 8192))):
@@ -175,7 +187,7 @@ def output(attn, query, keys, values, mask):
     if (binding is None or not launch_cuts.requested(CUT) or query.ndim != 4
             or query.shape[2] <= 4 or query.shape[2] not in launch_cuts.DECODE_WIDTHS):
         return None
-    if launch_cuts.call_context() not in (launch_cuts.COMPILED, launch_cuts.EAGER_VERIFY):
+    if launch_cuts.call_context() != launch_cuts.COMPILED:
         return None
     if (not isinstance(keys, mx.array) or not isinstance(values, mx.array) or not isinstance(mask, mx.array)
             or keys.ndim != 4 or query.shape[0] != 1 or keys.shape[0] != 1
@@ -185,7 +197,10 @@ def output(attn, query, keys, values, mask):
         launch_cuts.declined(CUT, "wide attention tensor or mask layout")
         return None
     key = (query.dtype, query.shape[1], keys.shape[1], query.shape[2], keys.shape[2], query.shape[-1], attn.scale)
-    lanes = binding[1].get(key)
+    if key not in binding[1]:
+        launch_cuts.declined(CUT, "wide attention capacity has no tested plan")
+        return None
+    lanes = binding[1][key]
     if lanes is None:
         launch_cuts.declined(CUT, f"{query.shape[2]} rows and {keys.shape[2]} keys did not pass first use")
         return None
@@ -195,4 +210,4 @@ def output(attn, query, keys, values, mask):
 
 launch_cuts.register(CUT, "A", "combine query scaling, the grouped key product and the verify mask",
                      lambda: None if mx.metal.is_available() else "no Metal device",
-                     replay_markers=("mtplx_verify_wide_scores_",))
+                     bind_hybrid=lambda h: install(h.attentions, h.proofs), replay_markers=("mtplx_verify_wide_scores_",))

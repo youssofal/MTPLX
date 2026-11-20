@@ -101,7 +101,7 @@ def test_wide_verify_matches_the_stock_block_across_the_gather_sort_boundary(mon
     from mtplx.kernels.first_use import ProofCache
 
     monkeypatch.setenv(launch_cuts.ENV, "a,+verify_expert_widths")
-    monkeypatch.setattr(expert_block_wide, "gpu_minima", lambda *args, **kwargs: (200, 100))
+    monkeypatch.setattr(expert_block, "gpu_minima", lambda *args, **kwargs: (200, 100))
     block = make_block(**SHAPES["speed"], seed=41)
     model = make_model([block])
     layer = model.language_model.model.layers[0]

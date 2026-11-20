@@ -29,19 +29,51 @@ def make_runtime(tmp_path, dtype):
     return wrapper, MTPLXRuntime(model=model, tokenizer=None, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
 
 
+def test_an_unfinished_head_check_retries_on_a_new_install_not_at_each_growth(tmp_path, monkeypatch):
+    if not engine.available():
+        pytest.skip(engine.unavailable())
+    monkeypatch.setenv(launch_cuts.ENV, "a,+exact_draft_step,+draft_input_norms,+verify_qk_norm,+residual_norm")
+    _, rt = make_runtime(tmp_path, mx.float16)
+    hidden = mx.full((1, 1, 256), .125, mx.float16)
+    token = mx.array([[7]], mx.int32)
+    attempts = []
+
+    def fail(*args):
+        attempts.append(True)
+        raise RuntimeError("injected Metal allocation failure")
+
+    def step(capacity):
+        entry = KVCache()
+        entry.keys = mx.zeros((1, 1, capacity, 128), mx.float16)
+        entry.values = mx.ones((1, 1, capacity, 128), mx.float16)
+        entry.offset = capacity - 4
+        mx.eval(entry.keys, entry.values)
+        mx.eval(rt.draft_mtp(hidden, token, mtp_cache=[entry], return_hidden=True))
+
+    for i in range(2):
+        draft_step.install(rt, ProofCache(None, None))
+        monkeypatch.setattr(rt._mtplx_exact_draft, "_qualify", fail)
+        step(256)
+        step(512)
+        assert len(attempts) == i + 1
+    assert any("injected Metal allocation failure" in why for why in launch_cuts.report()[draft_step.CUT]["declined"])
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_one_program_preserves_each_compact_row_and_live_history(tmp_path, monkeypatch, dtype):
-    monkeypatch.setenv(launch_cuts.ENV, "a,+exact_draft_step,+draft_input_norms,+verify_qk_norm,+verify_qk_rotary,+residual_norm")
+    monkeypatch.setenv(launch_cuts.ENV, "a,+exact_draft_step,+draft_input_norms,+verify_qk_norm,+verify_qk_rotary,+verify_history_rows,+residual_norm")
     if not engine.available() or not mx.metal.is_available():
         pytest.skip("Metal recording is needed for the draft reduction check")
     wrapper, rt = make_runtime(tmp_path, dtype)
     model = rt.model
     monkeypatch.setattr(draft_step, "gpu_minima", lambda *args, **kwargs: (100, 60))
-    draft_step.install(rt, ProofCache(None, None))
+    proofs = ProofCache(None, None)
+    draft_step.install(rt, proofs)
+    prior_checks = proofs.checks
     left, right = KVCache(), KVCache()
     left.keys, left.values = [mx.random.normal((1, 1, 256, 128), key=mx.random.key(s)).astype(dtype) for s in (31, 98)]
     right.keys, right.values = private_copy(left.keys), private_copy(left.values)
-    left.offset = right.offset = 39
+    left.offset = right.offset = 248
     mx.eval(left.keys, left.values, right.keys, right.values)
     info = launch_cuts.report()[draft_step.CUT]
     initial = info["engaged"]
@@ -58,7 +90,11 @@ def test_one_program_preserves_each_compact_row_and_live_history(tmp_path, monke
         assert all(launch_cuts.bits_equal(a, b) for a, b in (
             (old, new), (old_hidden, new_hidden), (old_compact, new_compact),
             (left.keys, right.keys), (left.values, right.values)))
-        assert left.offset == right.offset == 40 + index
+        assert left.offset == right.offset == 249 + index
+    # Both histories grew from 256 to 512 rows. Buffer capacity changes the
+    # recorded program, while the same attention class and bound head keep their proof.
+    assert right.keys.shape[2] == 512
+    assert proofs.checks == prior_checks + 1
     info = launch_cuts.report()[draft_step.CUT]
     assert info["engaged"] > initial, info["declined"]
     assert any(entry.native_runs for entry in draft_site(rt)._entries.values()), draft_site(rt).counters
@@ -73,7 +109,7 @@ def test_sampled_chain_replays_changed_draws_and_preserves_the_committed_prefix(
     from mtplx import qwen4_draft_device_chain as sampling
     from mtplx.kernels import proposal_chain
 
-    monkeypatch.setenv(launch_cuts.ENV, "a,+exact_proposal_chain,+exact_draft_step,+draft_input_norms,+verify_qk_norm,+verify_qk_rotary,+residual_norm")
+    monkeypatch.setenv(launch_cuts.ENV, "a,+exact_draft_step,+exact_proposal_chain,+draft_input_norms,+verify_qk_norm,+verify_qk_rotary,+verify_history_rows,+residual_norm")
 
     if not engine.available():
         pytest.skip(engine.unavailable())

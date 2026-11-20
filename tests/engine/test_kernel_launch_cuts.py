@@ -56,7 +56,6 @@ DEFAULT_SET = {
     "moe_prefill_combine",
     "moe_one_row",
     "moe_shared",
-    "recurrent_projections",
     "qsa_block_topk",
     "qsa_epilogue",
     "qsa_epilogue_row",

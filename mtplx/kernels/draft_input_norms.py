@@ -4,7 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from . import launch_cuts, paired_norm
-from .first_use import gpu_minima
+from .first_use import Mismatch
 
 CUT = "draft_input_norms"
 
@@ -36,9 +36,6 @@ def install(mtp, proofs):
         def stock(x, y):
             return mx.concatenate([e(x), h(y)], axis=-1)
 
-        def candidate(x, y):
-            return joined(mtp, x, y, "embedding_hidden")
-
         def prove():
             x, y = inputs
             for order in ("embedding_hidden", "hidden_embedding"):
@@ -49,13 +46,10 @@ def install(mtp, proofs):
                 for before, after in ((original, combined), (mx.compile(original), mx.compile(combined))):
                     for a, b in ((x, y), (x * 32, y * 3)):
                         if not launch_cuts.bits_equal(before(a, b), after(a, b)):
-                            return None, "draft norm bits or concatenation order differ"
+                            return None, Mismatch(f"draft normalization differs for {order}")
             return True, None
 
-        def race(_):
-            return gpu_minima(stock, candidate, inputs, pinned=(e.weight, h.weight))
-
-        plan, why = proofs.decide(CUT, [width, str(dtype), e.eps, rows], prove, race=race)
+        plan, why = proofs.decide(CUT, [width, str(dtype), e.eps, rows], prove)
         if plan:
             allowed.add(rows)
         else:
@@ -85,4 +79,5 @@ def output(mtp, embedding, hidden, order, *, streams=1):
 
 launch_cuts.register(CUT, "A", "RMS-normalize and concatenate the draft embedding and hidden rows in one launch",
                      lambda: None if mx.metal.is_available() else "no Metal device",
+                     bind_hybrid=lambda h: install(getattr(h.text, "mtp", None), h.proofs),
                      replay_markers=("mtplx_draft_input_norms_",))

@@ -39,7 +39,16 @@ def test_verify_head_preserves_independent_offsets_rollback_and_image_origin(mon
     folded = mx.compile(lambda *args: call(True, *args))
     for pos in ((3, 51), (23, 16)):
         args = [x, history, *(mx.array(i, mx.int32) for i in pos)]
-        assert all(launch_cuts.bits_equal(a, b) for a, b in zip(stock(*args), folded(*args), strict=True))
+        after = folded(*args)
+        assert all(launch_cuts.bits_equal(a, b) for a, b in zip(stock(*args), after, strict=True))
+        for i, before in enumerate(pos):
+            k, v, offset, old, saved_k, saved_v = after[1 + 6*i:7 + 6*i]
+            cache = TensorOffsetKVCache(k, v, offset, rope_delta=delta)
+            cache.rollback_state[:] = [old, saved_k, saved_v]
+            assert cache.trim(rows) == rows
+            assert cache.offset.item() == before and cache.rope_offset.item() == before - 13
+            assert launch_cuts.bits_equal(cache.keys, history)
+            assert launch_cuts.bits_equal(cache.values, history)
     with compiled_step_body():
         untouched = [TensorOffsetKVCache(history, history, 3), TensorOffsetKVCache(history, history, 21)]
         origins = verify_head.origins(text, untouched, rows)

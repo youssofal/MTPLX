@@ -28,7 +28,7 @@ model library's own layer adds the residual after it).
 
 EXACTNESS.  Class A: every output bit equals the stock block (and its residual
 add).  ``install`` proves it when the model is built, on this GPU, on the first
-and last layers that share a geometry, at every width from one to six rows and
+and last layers that share a geometry, at the supported row widths and
 in both contexts a forward runs in (eager, or traced into a compiled graph):
 eager, each stage against the library's launches it replaces and then the
 whole block against the stock block; traced, the whole block against the stock
@@ -48,18 +48,21 @@ is NaN either way, and so is the row the block writes.
 from __future__ import annotations
 
 import time
+from collections import defaultdict
 from functools import lru_cache
 from typing import Any, Optional
 
 import mlx.core as mx
+from mlx.utils import tree_flatten
 
 from mtplx.kernels import launch_cuts, library_source
-from mtplx.kernels.first_use import Incomplete, Mismatch, ProofCache
+from mtplx.kernels.first_use import Incomplete, Mismatch, ProofCache, gpu_minima
 from mtplx.kernels.expert_block import cohort, ending, front, geometry, products, routed, routing, tables, tail
 from mtplx.kernels.expert_block.geometry import Geometry, NotRouted, Unfit
 from mtplx.kernels.expert_block.tables import COMPILED, EAGER
 
 CUT = "expert_block"
+WIDE = "verify_expert_widths"
 #: Rows of a decode forward: plain decode's one, a draft depth's two to four, copy windows to six.
 WIDTHS = (1, 2, 3, 4, 5, 6)
 #: From this many (row, expert) pairs the model library sorts its gathers: another path.
@@ -279,16 +282,14 @@ class _Binding:
                 self._declined(f"{rows} rows: a forward outside the decode phases ({phase})")
             return None
         if rows not in WIDTHS:
-            from ..expert_block_wide import CUT as wide_cut
-
-            if not launch_cuts.requested(wide_cut):
+            if not launch_cuts.requested(WIDE):
                 return None
             plan = self.wide.get((rows, context))
             if plan is None:
                 if self.counts:
-                    launch_cuts.declined(wide_cut, f"{rows} rows, {context}: width did not pass its first-use check")
+                    launch_cuts.declined(WIDE, f"{rows} rows, {context}: width did not pass its first-use check")
                 return None
-            launch_cuts.engaged(wide_cut)
+            launch_cuts.engaged(WIDE)
         else:
             plan = self.plans.get((rows, context))
         if plan is None:
@@ -369,6 +370,77 @@ def _unbind(layer: Any) -> None:
 def _trunk_layers(model: Any) -> list[Any]:
     text = getattr(model, "language_model", model)
     return list(getattr(getattr(text, "model", text), "layers", None) or ())
+
+
+def _wide_decision(g, bindings, rows, context, proofs):
+    first, last = bindings[0].block, bindings[-1].block
+    seed = 8800 + rows
+
+    def check():
+        plan, notes = prove(first, g, rows, context, seed)
+        for stage, note in notes.items():
+            if isinstance(note, Incomplete):
+                return None, Incomplete(f"{stage}: {note}")
+        if plan is None or plan.kernels != 4:
+            return None, str(notes)
+        # At the sorting boundary the stock block permutes (row, expert) pairs.
+        # Compare its final output after it restores their order, including the residual.
+        why = _whole(last, g, plan, rows, context, seed + 17)
+        if why:
+            return None, Mismatch(why)
+        return [plan.front, plan.tail, plan.routed, plan.ending], None
+
+    def race(data):
+        plan = Plan(*data)
+
+        def original(h, x):
+            return h + stock(first, x)
+
+        def candidate(h, x):
+            return forward(first, g, plan, context, h, x)
+
+        if context == COMPILED:
+            original, candidate = mx.compile(original), mx.compile(candidate)
+        h, x = _operands(g, rows, seed + 5)
+        weights = [v for _, v in tree_flatten(first.parameters())]
+        return gpu_minima(original, candidate, [h, x], pinned=weights)
+
+    return proofs.decide(WIDE, [g.proof_shape(), rows, context], check, race=race)
+
+
+def install_wide(layers, proofs):
+    if not launch_cuts.serves(WIDE):
+        return
+    groups = defaultdict(list)
+    for layer in layers:
+        binding = getattr(layer, _ATTR, None)
+        if binding is not None:
+            groups[binding.geometry].append(binding)
+    if not groups:
+        launch_cuts.declined(WIDE, "no proven routed expert block")
+    for geometry, bindings in groups.items():
+        widths = tuple(n for n in launch_cuts.DECODE_WIDTHS if n not in WIDTHS)
+        plans = {}
+        for rows in widths:
+            if rows * geometry.top_k > _SORTED_PAIRS:
+                launch_cuts.declined(WIDE, f"install, {rows} rows: beyond the proven gathered-pair range")
+                continue
+            for context in (EAGER, COMPILED):
+                data, why = _wide_decision(geometry, bindings, rows, context, proofs)
+                if data is None:
+                    launch_cuts.declined(WIDE, f"install, {rows} rows, {context}: {why}")
+                else:
+                    plans[rows, context] = Plan(*data)
+        for binding in bindings:
+            binding.widths = tuple(dict.fromkeys((*binding.widths, *widths)))
+            binding.wide = plans
+
+
+def bind_experts(hybrid):
+    from . import live_tiles
+
+    install_wide(hybrid.layers, hybrid.proofs)
+    live_tiles.install(hybrid.layers, hybrid.proofs)
 
 
 def reset_state() -> None:
@@ -557,7 +629,7 @@ def _probe() -> Optional[str]:
 launch_cuts.register(
     CUT,
     "A",
-    "a routed expert block at 1 to 6 rows in four launches built on the library's own quantized products "
+    "a routed expert block at verified widths in four launches built on the library's own quantized products "
     "(about 16 launches fewer a layer; a row whose router logits hold a NaN may name other experts, "
     "and is NaN either way)",
     _probe,
@@ -566,6 +638,11 @@ launch_cuts.register(
     cohort.CUT, "A", "verify independent requests in one checked Metal command buffer",
     cohort.check_grouping, replay_markers=("mtplx_cohort_expert_product",),
 )
+
+launch_cuts.register(WIDE, "A", "four expert-block dispatches at wider verify widths, including sorted stock gathers",
+                     _probe, bind_hybrid=bind_experts, replay_markers=tuple(
+                         f"mtplx_expert_block_front_r{n}_" for n in launch_cuts.DECODE_WIDTHS if n not in WIDTHS
+                     ))
 
 __all__ = [
     "CUT",

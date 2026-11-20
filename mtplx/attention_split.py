@@ -363,6 +363,15 @@ def _prefill_attention_nax_wanted(attn: Any, x: mx.array, mask: Any) -> bool:
     return prefill_attention_nax.route_enabled()
 
 
+def _stock_rotated_qk(attn, queries, keys, offset):
+    batch, rows = queries.shape[:2]
+    queries = attn.q_norm(queries).transpose(0, 2, 1, 3)
+    keys = attn.k_norm(keys.reshape(batch, rows, attn.num_key_value_heads, -1)).transpose(0, 2, 1, 3)
+    if offset is None:
+        return attn.rope(queries), attn.rope(keys)
+    return attn.rope(queries, offset=offset), attn.rope(keys, offset=offset)
+
+
 def _install_split_attention_hook(attn: Any) -> bool:
     cls = type(attn)
     if getattr(cls, "_mtplx_split_full_attention_installed", False):
@@ -423,13 +432,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
         rope_offset = _cache_rope_offset(cache)
         rotated = attention_verify.output(self, q_proj_output, keys, rope_offset)
         if rotated is None:
-            queries = self.q_norm(queries).transpose(0, 2, 1, 3)
-            keys = self.k_norm(keys.reshape(B, L, self.num_key_value_heads, -1)).transpose(0, 2, 1, 3)
-            if cache is None:
-                queries, keys = self.rope(queries), self.rope(keys)
-            else:
-                queries = self.rope(queries, offset=rope_offset)
-                keys = self.rope(keys, offset=rope_offset)
+            queries, keys = _stock_rotated_qk(self, queries, keys, None if cache is None else rope_offset)
         else:
             queries, keys = rotated
         values = values.reshape(B, L, self.num_key_value_heads, -1).transpose(
@@ -469,6 +472,14 @@ def _install_split_attention_hook(attn: Any) -> bool:
         if cache is not None:
             if blockwise_enabled or vllm_metal_paged_enabled:
                 cache.update_without_fetch(keys, values)
+            elif in_compiled_step_body() and getattr(self, "_mtplx_history_writer", None) is not None:
+                from .graphbank import TensorOffsetKVCache
+                from .kernels import history_rows
+                if type(cache) is TensorOffsetKVCache:
+                    write = history_rows.writer(self, cache.keys, cache.values, keys, values, cache.offset)
+                    keys, values = cache.update_and_fetch(keys, values, write_rows=write)
+                else:
+                    keys, values = cache.update_and_fetch(keys, values)
             else:
                 keys, values = cache.update_and_fetch(keys, values)
 

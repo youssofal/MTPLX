@@ -133,4 +133,5 @@ def output(bound, normalized):
 
 launch_cuts.register(CUT, "A", "project verify vocabulary rows and advance each full-attention position in the same launch",
                      lambda: None if mx.metal.is_available() else "no Metal device",
+                     bind_hybrid=lambda h: install(h.text, h.attentions, h.proofs),
                      replay_markers=("mtplx_expert_block_verify_head_offsets_",))

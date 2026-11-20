@@ -32,12 +32,15 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
     import mlx.core as mx
     from mtplx.dense_mrope import configure_dense_mrope
     from mtplx.engine import site
-    from mtplx.kernels import draft_input_norms, launch_cuts, recurrent_rows
+    from mtplx.artifacts import load_config
+    from mtplx.kernels import draft_input_norms, launch_cuts, recurrent_rows, residual_norm, token_embedding
     from mtplx.vision.splice import VisionSplice
     from tests import dense_mrope_synth as vision
 
-    shared_draft = depth == 3 and temperature == 0
-    cuts = "a,+cohort_verify,+recurrent_rows" + (",+draft_input_norms" if shared_draft else "")
+    shared_cuts = depth == 3 and temperature == 0
+    cuts = "a,+cohort_verify,+recurrent_rows"
+    if shared_cuts:
+        cuts += f",+{draft_input_norms.CUT},+{residual_norm.CUT},+{token_embedding.CUT}"
     monkeypatch.setenv(launch_cuts.ENV, cuts)
     comparisons = []
     structural_check = site.compare_structure
@@ -75,11 +78,13 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
         contract=MTPContract(),
     )
     expert_block.install(model)
-    if shared_draft:
+    if shared_cuts:
         # Correctness of the selected layout is deterministic. The production
         # store also races the two forms on the user's GPU.
         exact = SimpleNamespace(decide=lambda cut, shape, prove, **options: prove())
         draft_input_norms.install(model.language_model.mtp, exact)
+        residual_norm.install(model.language_model.model.layers, exact, streams=4, row_widths=(depth+1,))
+        token_embedding.install(SimpleNamespace(text=model.language_model, config=load_config(tmp_path), proofs=exact))
     if depth == 3:
         recurrent_rows.install(model)
     lane = cohort_qwen35.install(rt, speculative_depth=depth, capture_backend=core)
@@ -164,8 +169,11 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
             offsets = [entry.offset for entry in state.final_trunk_cache if hasattr(entry, "keys")]
             assert offsets and set(offsets) == {len(job.prompt_ids) + len(solo[i])}
     stats = service.snapshot()
-    if shared_draft:
+    if shared_cuts:
         assert stats["native_phase_routes"]["draft"]["native_shared_input_norm_rounds"] > 0
+        entries = [e for e in lane.native_programs[0].site._entries.values() if e.native_runs and e.ir.inputs[0].shape == (4, depth+1)]
+        assert any(e.cut_dispatches.get(token_embedding.CUT) == 1
+                   and e.cut_dispatches.get(residual_norm.CUT) == len(model.language_model.model.layers) for e in entries)
     assert stats["native_verify_share"] == stats["native_phase_routes"]["verify"]["native"] / stats["target_verify_cycles"]
     assert stats["native_verify_widths"][4] > 0 and stats["admissions_during_decode"] == 1
     assert stats["pending"] == stats["active"] == 0
