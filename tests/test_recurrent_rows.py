@@ -91,12 +91,12 @@ def test_every_width_gives_the_layers_own_bits(model, context, kind, monkeypatch
 
 
 def test_the_first_layout_matches_the_verify_width_and_the_measuring_switch(monkeypatch):
-    assert recurrent_rows.layouts(4)[0] == "head512"
+    assert recurrent_rows.layouts(4)[0] == "head768"
     assert recurrent_rows.layouts(8)[0] == "prepare"
     monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "head")
-    assert recurrent_rows.layouts() == ("head512", "head256")
+    assert recurrent_rows.layouts() == ("head512", "head768", "head256")
     monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "nothing of that name")
-    assert recurrent_rows.layouts(4)[0] == "head512"
+    assert recurrent_rows.layouts(4)[0] == "head768"
 
 
 class _Cache(list):
