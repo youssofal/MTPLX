@@ -72,6 +72,7 @@ DEFAULT_ON = frozenset(
     {
         "decode_widths",
         "dense_recurrent_rows",
+        "dense_tape_commit",
         "expert_block",
         "gdn_commit",
         "gdn_qkv_view",
@@ -224,6 +225,7 @@ HOMES = (
     "mtplx.kernels.expert_block",
     "mtplx.kernels.recurrent_projections",
     "mtplx.kernels.recurrent_rows",
+    "mtplx.kernels.dense_tape_commit",
 )
 
 

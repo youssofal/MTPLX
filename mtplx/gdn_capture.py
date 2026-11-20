@@ -6,7 +6,7 @@ import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any
 
 import mlx.core as mx
@@ -1054,7 +1054,8 @@ def _make_linear_gated_delta_from_conv_tape_kernel():
     )
 
 
-def _make_linear_gated_delta_from_conv_tape_replay_kernel():
+@lru_cache(maxsize=2)
+def _make_linear_gated_delta_from_conv_tape_replay_kernel(copy_window: bool = False):
     if not mx.metal.is_available():
         return None
 
@@ -1070,7 +1071,8 @@ def _make_linear_gated_delta_from_conv_tape_replay_kernel():
         auto dv_idx = thread_position_in_grid.y;
         float inv_scale = 1.0f / metal::sqrt(float(Dk));
         float k_scale = static_cast<float>(static_cast<InT>(inv_scale));
-        threadgroup float k_shared[Dk];
+    """
+    read_state = """
 
         const device StT* state_ptr = state_in + (n * Dv + dv_idx) * Dk;
         float state[n_per_t];
@@ -1079,10 +1081,10 @@ def _make_linear_gated_delta_from_conv_tape_replay_kernel():
           state[i] = static_cast<float>(state_ptr[s_idx]);
         }
 
-        for (int t = 0; t < Steps; ++t) {
+    """
+    read_key = """
           auto conv_t = conv_out + (b_idx * T + t) * ConvDim;
           auto k_t = conv_t + KeyDim + hk_idx * Dk;
-          auto g_t = g + (b_idx * T + t) * Hv;
 
           if (local_dv_idx == 0) {
             float k_sum = 0.0f;
@@ -1098,33 +1100,63 @@ def _make_linear_gated_delta_from_conv_tape_replay_kernel():
             for (int i = 0; i < n_per_t; ++i) {
               auto s_idx = n_per_t * dk_idx + i;
               auto k_norm = static_cast<InT>(k_raw[i] * k_inv);
-              k_shared[s_idx] =
+              KEY(s_idx) =
                 static_cast<float>(static_cast<InT>(static_cast<float>(k_norm) * k_scale));
             }
           }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
+    """
+    update_state = """
 
+          auto g_t = g + (b_idx * T + t) * Hv;
           auto delta = tape[((b_idx * T + t) * Hv + hv_idx) * Dv + dv_idx];
           for (int i = 0; i < n_per_t; ++i) {
             auto s_idx = n_per_t * dk_idx + i;
             state[i] = state[i] * g_t[hv_idx];
-            state[i] = state[i] + k_shared[s_idx] * delta;
+            state[i] = state[i] + KEY(s_idx) * delta;
             state[i] = static_cast<float>(static_cast<StT>(state[i]));
           }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
+    """
+    loop = "for (int t = 0; t < Steps; ++t) {\n"
+    barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    if copy_window:
+        # Stage every kept key before updating state. A length-three commit
+        # needs one shared-memory barrier instead of six.
+        source += "threadgroup float keys[Steps][Dk];\n#define KEY(i) keys[t][i]\n"
+        source += loop + read_key + "}\n" + barrier + read_state + loop + update_state + "}\n"
+    else:
+        source += "threadgroup float keys[Dk];\n#define KEY(i) keys[i]\n"
+        source += read_state + loop + read_key + barrier + update_state + barrier + "}\n"
+    source += """
         auto state_t = state_out + (n * Dv + dv_idx) * Dk;
         for (int i = 0; i < n_per_t; ++i) {
           auto s_idx = n_per_t * dk_idx + i;
           state_t[s_idx] = static_cast<StT>(state[i]);
         }
+        #undef KEY
     """
+    inputs = ["tape", "conv_out", "g", "state_in", "T"]
+    outputs = ["state_out"]
+    name = "mtplx_linear_gated_delta_from_conv_tape_replay_v1"
+    if copy_window:
+        # The same recurrence on its ordinary contiguous operands. Bind the
+        # selected convolution window as a view and write an owned tail.
+        # Strides are in elements and include a non-contiguous channel axis.
+        inputs.append("window")
+        outputs.append("window_out")
+        name = "mtplx_dense_tape_commit"
+        source += """
+            const size_t elements = size_t(WindowRows) * ConvDim;
+            const size_t worker = (size_t(dv_idx) * Hv + hv_idx) * 32 + dk_idx;
+            for (size_t at = worker; at < elements; at += size_t(Hv) * Dv * 32) {
+                const size_t src = b_idx * window_strides[0] + (
+                    window_strides[1] == ConvDim && window_strides[2] == 1 ? at :
+                    (at / ConvDim) * window_strides[1] + (at % ConvDim) * window_strides[2]);
+                window_out[b_idx * elements + at] = window[src];
+            }
+        """
     return mx.fast.metal_kernel(
-        name="mtplx_linear_gated_delta_from_conv_tape_replay_v1",
-        input_names=["tape", "conv_out", "g", "state_in", "T"],
-        output_names=["state_out"],
-        source=source,
+        name=name, input_names=inputs, output_names=outputs, source=source,
+        ensure_row_contiguous=not copy_window,
     )
 
 
@@ -1486,7 +1518,7 @@ def _maybe_contiguous_authoritative_gdn_leaf(value: mx.array) -> mx.array:
 
 
 def _gdn_tape_meta(gdn: Any) -> dict[str, int]:
-    return {
+    meta = {
         "conv_dim": int(gdn.conv_dim),
         "head_k_dim": int(gdn.head_k_dim),
         "head_v_dim": int(gdn.head_v_dim),
@@ -1494,6 +1526,9 @@ def _gdn_tape_meta(gdn: Any) -> dict[str, int]:
         "num_v_heads": int(gdn.num_v_heads),
         "key_dim": int(gdn.key_dim),
     }
+    if getattr(gdn, "_mtplx_dense_commit", False):
+        meta["dense_commit"] = 1
+    return meta
 
 
 def _gdn_meta_int(meta: Any, name: str) -> int:
@@ -1988,6 +2023,7 @@ def _linear_gated_delta_from_conv_tape_replay(
     gdn_meta: Any,
     *,
     steps: int,
+    window: mx.array | None = None,
 ):
     if _linear_gated_delta_from_conv_tape_replay_kernel is None:
         return None
@@ -2011,8 +2047,18 @@ def _linear_gated_delta_from_conv_tape_replay(
         tgy = 8 if Dv % 8 == 0 else 4
     input_type = conv_out.dtype
     state_type = state.dtype
-    (state_out,) = _linear_gated_delta_from_conv_tape_replay_kernel(
-        inputs=[tape, conv_out, g, state, T],
+    kernel = _linear_gated_delta_from_conv_tape_replay_kernel
+    inputs = [tape, conv_out, g, state]
+    extra_template = []
+    shapes, dtypes = [state.shape], [state_type]
+    if window is not None:
+        kernel = _make_linear_gated_delta_from_conv_tape_replay_kernel(True)
+        inputs = [mx.contiguous(value) for value in inputs]
+        extra_template = [("WindowRows", int(window.shape[1]))]
+        shapes.append(window.shape)
+        dtypes.append(window.dtype)
+    outputs = kernel(
+        inputs=[*inputs, T, *(() if window is None else (window,))],
         template=[
             ("InT", input_type),
             ("StT", state_type),
@@ -2023,13 +2069,13 @@ def _linear_gated_delta_from_conv_tape_replay(
             ("KeyDim", _gdn_meta_int(gdn_meta, "key_dim")),
             ("ConvDim", _gdn_meta_int(gdn_meta, "conv_dim")),
             ("Steps", steps),
+            *extra_template,
         ],
         grid=(32, Dv, B * Hv),
         threadgroup=(32, tgy, 1),
-        output_shapes=[state.shape],
-        output_dtypes=[state_type],
+        output_shapes=shapes, output_dtypes=dtypes,
     )
-    return state_out
+    return outputs[0] if window is None else (outputs[0], outputs[1])
 
 
 def _linear_gated_delta_from_conv_inline_g_capture(
@@ -3254,7 +3300,14 @@ def commit_captured_prefix(
         if capture is not None and hasattr(entry, "state"):
             capture_start = int(capture.get("capture_start", 0))
             adjusted_index = capture_index - capture_start
-            conv_state = mx.contiguous(capture["conv_states"][:, adjusted_index, :, :])
+            window = capture["conv_states"][:, adjusted_index, :, :]
+            fused = None
+            meta = capture.get("gdn_meta")
+            if "tape" in capture and isinstance(meta, dict) and meta.get("dense_commit"):
+                from .kernels.dense_tape_commit import commit
+
+                fused = commit(capture, window, capture_index + 1)
+            conv_state = mx.contiguous(window) if fused is None else fused[1]
             if "conv" in detach_requested:
                 from .cache_state import detach_array_leaf
 
@@ -3265,7 +3318,7 @@ def commit_captured_prefix(
                         conv_state.nbytes
                     )
             if "tape" in capture:
-                replayed_state = _linear_gated_delta_from_conv_tape_replay(
+                replayed_state = fused[0] if fused is not None else _linear_gated_delta_from_conv_tape_replay(
                     capture["tape"],
                     capture["conv_out"],
                     capture["g"],
