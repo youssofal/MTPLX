@@ -46,7 +46,7 @@ def native_exact_requested(value: object | None) -> bool:
     return launch_cuts.requested(name)
 
 
-def apply_cohort_serve_defaults(args, model_path) -> None:
+def apply_cohort_serve_defaults(args, model_path, *, generation_mode: str) -> None:
     """Keep explicit scheduling choices. A checked routed model can admit concurrent native requests."""
     if getattr(args, "scheduler_mode", "serial") != "serial" or not native_exact_requested(MTPBatchNumerics.B1_EXACT):
         return
@@ -59,7 +59,7 @@ def apply_cohort_serve_defaults(args, model_path) -> None:
         return
     if pinned("batching_preset") and args.batching_preset in ("solo", "latency"):
         return
-    if (getattr(args, "generation_mode", "mtp") != "mtp" or not 1 <= int(getattr(args, "depth", 0) or 0) <= 3
+    if (generation_mode != "mtp" or not 1 <= int(getattr(args, "depth", 0) or 0) <= 3
             or str(getattr(args, "verify_strategy", "capture_commit")) != "capture_commit"
             or str(getattr(args, "verify_core", "stock")).replace("-", "_") not in ("stock", "linear_gdn_from_conv_tape")
             or str(getattr(args, "adaptive_policy", "none")) not in ("none", "None")):

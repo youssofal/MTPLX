@@ -10256,7 +10256,7 @@ def cmd_serve_public(args: Any) -> int:
     _apply_backend_serve_defaults(args, inspection)
     _apply_qwen36_35b_optimized_speed_defaults(args, model_id)
     from mtplx.mtp_batch_numerics import apply_cohort_serve_defaults
-    apply_cohort_serve_defaults(args, runtime_model)
+    apply_cohort_serve_defaults(args, runtime_model, generation_mode=generation_mode)
     backend_descriptor = descriptor_from_inspection(inspection)
     draft_lm_head = _model_draft_lm_head_spec(inspection, profile) or {
         "bits": 4,

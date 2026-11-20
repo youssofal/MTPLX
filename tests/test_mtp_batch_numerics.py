@@ -47,17 +47,20 @@ def test_native_default_uses_geometry_and_honors_both_scheduler_pins(tmp_path, m
     monkeypatch.setattr(runtime, "enabled", lambda: True)
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe", "text_config": TEXT_CONFIG}))
     def args(**settings):
-        return SimpleNamespace(depth=3, scheduler_mode="serial", verify_strategy="capture_commit", **settings)
+        return SimpleNamespace(depth=3, scheduler_mode="serial", generation_mode=None, verify_strategy="capture_commit", **settings)
 
     bare = args()
-    apply_cohort_serve_defaults(bare, tmp_path)
+    apply_cohort_serve_defaults(bare, tmp_path, generation_mode="mtp")
     assert (bare.scheduler_mode, bare.mtp_batch_numerics, bare.batch_wait_ms) == ("mtp_batch", "b1-exact", 0)
     for pinned in (args(_cli_flags={"scheduler-mode"}), args(mtplx_config={"scheduler_mode":"serial"})):
-        apply_cohort_serve_defaults(pinned, tmp_path)
+        apply_cohort_serve_defaults(pinned, tmp_path, generation_mode="mtp")
         assert pinned.scheduler_mode == "serial"
+    stock_ar = args()
+    apply_cohort_serve_defaults(stock_ar, tmp_path, generation_mode="ar")
+    assert stock_ar.scheduler_mode == "serial"
     monkeypatch.setenv(launch_cuts.ENV, "a,-cohort_verify")
     disabled = args()
-    apply_cohort_serve_defaults(disabled, tmp_path)
+    apply_cohort_serve_defaults(disabled, tmp_path, generation_mode="mtp")
     assert disabled.scheduler_mode == "serial"
 
 
