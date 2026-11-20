@@ -27,6 +27,7 @@ def test_verified_norms_keep_both_rows_and_the_image_rotary_offset(monkeypatch, 
     residual_norm.install(layers, proofs)
     attention_verify.install([attn], proofs)
     with attention_phase("decode_verify"):
+        before = launch_cuts.report()[attention_verify.ROTARY]["engaged"]
         for width in (1, 4, 8):
             x, r = residual_norm._cases(norm, width)[2]
             q, k, _ = attention_verify._cases(attn, width)[0]
@@ -37,6 +38,12 @@ def test_verified_norms_keep_both_rows_and_the_image_rotary_offset(monkeypatch, 
                 (attention_verify._stock(attn, q, k, pos), attention_verify.output(attn, q, k, pos)),
             ):
                 assert got is not None and all(launch_cuts.bits_equal(a, b) for a, b in zip(want, got))
+            for offset in (-53, -2, 0, 65535):
+                source = mx.array(offset, mx.int32)
+                wanted = attention_verify._stock(attn, q, k, source)
+                actual = attention_verify.output(attn, q, k, source)
+                assert all(launch_cuts.bits_equal(a, b) for a, b in zip(wanted, actual))
+        assert launch_cuts.report()[attention_verify.ROTARY]["engaged"] > before
         monkeypatch.setenv(launch_cuts.ENV, "a,-residual_norm,-verify_qk_norm")
         assert residual_norm.output(norm, x, r) is None
         assert attention_verify.output(attn, q, k, pos) is None

@@ -81,6 +81,7 @@ DEFAULT_ON = frozenset(
         "decode_widths",
         "draft_input_norms",
         "exact_draft_step",
+        "exact_proposal_chain",
         "expert_block",
         "gdn_commit",
         "gdn_qkv_view",
@@ -100,6 +101,7 @@ DEFAULT_ON = frozenset(
         "verify_head_offsets",
         "verify_recurrent_widths",
         "verify_qk_norm",
+        "verify_qk_rotary",
         "verify_wide_attention",
         "qsa_block_topk",
         "qsa_epilogue",
@@ -286,6 +288,7 @@ HOMES = (
     "mtplx.kernels.attention_verify",
     "mtplx.kernels.draft_input_norms",
     "mtplx.kernels.draft_step",
+    "mtplx.kernels.proposal_chain",
     "mtplx.kernels.wide_attention",
     "mtplx.kernels.verify_head",
 )

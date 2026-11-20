@@ -12337,12 +12337,12 @@ def generate_mtpk(
         base=mtp_position_base,
     )
 
-    def mtp_position_offset_for_cache(mtp_cache) -> int | None:
+    def mtp_position_offset_for_cache(mtp_cache, ahead: int = 0) -> int | None:
         position_base = mtp_position_base
         if mtp_cache is mtp_history_cache and _mtp_history_uses_committed_cache(mtp_history_policy):
             position_base = mtp_history_position_base
         return _mtp_position_offset(
-            _mtp_cache_offset(mtp_cache),
+            _mtp_cache_offset(mtp_cache) + ahead,
             mode=mtp_position_mode,
             cap=mtp_position_cap,
             period=mtp_position_period,
@@ -15092,6 +15092,20 @@ def generate_mtpk(
             _sc_source = int(next_token)
             _sc_cut = False
             _sc_depth = 0
+            if _sc_issue_to == cycle_depth and cycle_depth > 1 and not _sc_wait_in_place:
+                from .kernels import proposal_chain
+                positions = [mtp_position_offset_for_cache(mtp_cache, j) for j in range(cycle_depth)]
+                start = _mtp_cache_offset(mtp_cache)
+                proposals = proposal_chain.run(rt, _sc_plan, _sc_hidden, _sc_tok, mtp_cache,
+                                               _sc_uniforms, positions, mtp_hidden_variant)
+                if proposals is not None:
+                    _sc_supports = [tuple(row[:3]) for row in proposals]
+                    _sc_predicted = [row[3] for row in proposals]
+                    _sc_hiddens = [row[4] for row in proposals]
+                    _sc_offsets = positions
+                    _sc_cache_offsets = list(range(start, start + cycle_depth))
+                    _sc_hidden = _sc_hiddens[-1]
+                    _sc_issued = cycle_depth
             while True:
                 while _sc_issued < _sc_issue_to:
                     _sc_cache_offsets.append(_mtp_cache_offset(mtp_cache))

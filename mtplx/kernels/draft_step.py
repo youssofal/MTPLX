@@ -102,6 +102,7 @@ class Step:
     def __init__(self, text, geometry, proofs):
         self.text, self.geometry, self.proofs = text, geometry, proofs
         self.plans = OrderedDict()
+        self.chains = OrderedDict()
         self.table = tables.gate(geometry[0], tables.EAGER)
 
     def _qualify(self, rt, inputs, entry, head, compact, capture, spec, position_offset, fn):
@@ -198,14 +199,13 @@ class Step:
                 return None, "padding changes the stock vector attention reduction"
         return True, None
 
-    def run(self, rt, hidden, token, cache, order, variant, position_offset):
+    def binding(self, rt, hidden, token, cache, position_offset, cut):
         from mlx_lm.models.cache import KVCache
         from mtplx import draft_program
         from mtplx.dense_mrope import DenseMRopeAdapter, dense_mrope_state
-        from mtplx.graphbank import _dense_lane_rows
 
         def decline(why):
-            launch_cuts.declined(CUT, why)
+            launch_cuts.declined(cut, why)
             return None
 
         if not launch_cuts.requested(CUT):
@@ -244,13 +244,27 @@ class Step:
         if type(project) is not nn.QuantizedLinear:
             return decline("draft projection uses a separate head implementation")
         capture = bool(compact and head._prescatter_capture)
+        return entry, head, project, compact, capture, origin
+
+    def run(self, rt, hidden, token, cache, order, variant, position_offset):
+        from mtplx import draft_program
+        from mtplx.graphbank import _dense_lane_rows
+
+        def decline(why):
+            launch_cuts.declined(CUT, why)
+            return None
+
+        bound = self.binding(rt, hidden, token, cache, position_offset, CUT)
+        if bound is None:
+            return None
+        entry, head, project, compact, capture, origin = bound
         cap = entry.keys.shape[2]
         extent = min(cap, _dense_lane_rows(entry.offset + 1, 1, entry.step))
         spec = (variant, order, extent)
         key = (id(head), id(project.weight), spec, cap, capture, position_offset is not None)
         inputs = [hidden, token, entry.keys, entry.values, mx.array(entry.offset, mx.int32), mx.array(origin, mx.int32)]
         if key not in self.plans:
-            if not _room_for(4 * (entry.keys.nbytes + entry.values.nbytes) + 4 * project.weight.shape[0] * dtype.size):
+            if not _room_for(4 * (entry.keys.nbytes + entry.values.nbytes) + 4 * project.weight.shape[0] * hidden.dtype.size):
                 return decline("memory admission for the private draft histories")
             def fn(*arrays):
                 return program(self.text, *arrays, extent=extent, order=order, variant=variant,

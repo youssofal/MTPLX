@@ -1087,14 +1087,14 @@ def load(
 
         from .backends import signature
         from .kernels import (
-            attention_verify, draft_input_norms, draft_step, expert_block_wide, launch_cuts, residual_norm,
+            attention_verify, draft_input_norms, draft_step, expert_block_wide, launch_cuts, proposal_chain, residual_norm,
             verify_head, wide_attention,
         )
         from .kernels.first_use import ProofCache
 
         cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT,
-                attention_verify.PROJECTIONS, expert_block_wide.CUT, draft_input_norms.CUT,
-                wide_attention.CUT, draft_step.CUT, recurrent_projections.WIDE, verify_head.CUT)
+                attention_verify.PROJECTIONS, attention_verify.ROTARY, expert_block_wide.CUT, draft_input_norms.CUT,
+                wide_attention.CUT, draft_step.CUT, proposal_chain.CUT, recurrent_projections.WIDE, verify_head.CUT)
         if (launch_cuts.on_gpu() and signature.family(config) == signature.QWEN3_5_MOE
                 and any(launch_cuts.requested(cut) for cut in cuts)):
             from .attention_split import _full_attention_layers
