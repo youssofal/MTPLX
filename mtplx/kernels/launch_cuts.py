@@ -75,6 +75,7 @@ DEFAULT_ON = frozenset(
         "dense_gate_up",
         "dense_kv_trim",
         "dense_recurrent_rows",
+        "ranked_draft_read",
         "dense_residual_norm",
         "dense_tape_commit",
         "expert_block",
@@ -230,6 +231,7 @@ HOMES = (
     "mtplx.kernels.recurrent_projections",
     "mtplx.kernels.recurrent_rows",
     "mtplx.kernels.dense_mlp",
+    "mtplx.kernels.ranked_draft_read",
     "mtplx.kernels.dense_kv_trim",
     "mtplx.kernels.dense_tape_commit",
 )

@@ -46,6 +46,7 @@ DEFAULT_SET = {
     "dense_gate_up",
     "dense_kv_trim",
     "dense_recurrent_rows",
+    "ranked_draft_read",
     "dense_residual_norm",
     "dense_tape_commit",
     "expert_block",

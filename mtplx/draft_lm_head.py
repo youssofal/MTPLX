@@ -561,7 +561,10 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
     text._mtplx_draft_lm_head = draft_head
     if automatic or explicit:
         report = dict(report)
-        report["frspec"] = install_frspec_draft_head(text, default_vocab=vocabulary)
+        report["frspec"] = install_frspec_draft_head(
+            text, default_vocab=vocabulary,
+            indexed=bool(getattr(rt, "dense_verify_default", False) and report.get("reused_existing_quantization")),
+        )
         if explicit and not report["frspec"].get("installed"):
             raise RuntimeError(
                 "FR-Spec draft head installation failed: "

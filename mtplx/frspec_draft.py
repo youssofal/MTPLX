@@ -190,7 +190,7 @@ def load_frspec_ids(default_vocab: str | None = None) -> list[int] | None:
 
 def install_frspec_draft_head(
     text: Any, *, default_vocab: str | None = None, source_head: Any = None,
-    packing: tuple[int, int, str] | None = None,
+    packing: tuple[int, int, str] | None = None, indexed: bool = False,
 ) -> dict[str, Any]:
     """Install a row-pruned proposal head at the model construction boundary.
 
@@ -251,14 +251,21 @@ def install_frspec_draft_head(
 
     from .draft_lm_head import ZeroedDraftHeadError, _make_requantized_head, _quantized_linear_from_parts
 
-    pruned = _quantized_linear_from_parts(
-        weight=mx.take(head.weight, ids_arr, axis=0),
-        scales=mx.take(head.scales, ids_arr, axis=0),
-        biases=mx.take(head.biases, ids_arr, axis=0) if head.get("biases") is not None else None,
-        bias=mx.take(head.bias, ids_arr, axis=0) if head.get("bias") is not None else None,
-        input_dims=in_dims, output_dims=n, bits=bits, group_size=group_size, mode=mode,
-    )
-    mx.eval(pruned.parameters())
+    pruned = None
+    if indexed and packing is None:
+        from .kernels.ranked_draft_read import bind
+
+        pruned = bind(head, ids_arr)
+    storage = "indexed_source" if pruned is not None else "packed_ranked_rows"
+    if pruned is None:
+        pruned = _quantized_linear_from_parts(
+            weight=mx.take(head.weight, ids_arr, axis=0),
+            scales=mx.take(head.scales, ids_arr, axis=0),
+            biases=mx.take(head.biases, ids_arr, axis=0) if head.get("biases") is not None else None,
+            bias=mx.take(head.bias, ids_arr, axis=0) if head.get("bias") is not None else None,
+            input_dims=in_dims, output_dims=n, bits=bits, group_size=group_size, mode=mode,
+        )
+        mx.eval(pruned.parameters())
     packing_failure = None
     if packing is not None:
         # Affine groups never cross an output row. Requantizing the selected
@@ -299,6 +306,7 @@ def install_frspec_draft_head(
         "group_size": group_size,
         "mode": mode,
         "bytes_ratio": round(n / vocab_rows, 4),
+        "storage": storage,
         "source": source,
         "output_mode": "full",
         "legacy_swap": bool(legacy),

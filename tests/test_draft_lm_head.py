@@ -138,6 +138,38 @@ def test_compact_dense_head_packs_only_ranked_rows_and_keeps_their_exact_weights
     assert made == [len(ids)]
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="ranked affine Metal read")
+@pytest.mark.parametrize("bits,group", [(4, 64), (5, 32), (6, 64), (8, 32)])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_same_format_ranked_draft_reads_the_resident_embedding(tmp_path, monkeypatch, bits, group, dtype):
+    from mtplx.kernels import launch_cuts
+    from mtplx.kernels.expert_block.products import same
+
+    embed = nn.Embedding(256, 512)
+    embed.set_dtype(dtype)
+    owner = nn.QuantizedEmbedding.from_embedding(embed, bits=bits, group_size=group)
+    text = SimpleNamespace(model=SimpleNamespace(embed_tokens=owner),
+                           args=SimpleNamespace(tie_word_embeddings=True))
+    ids = list(range(0, 256, 4))
+    vocab = tmp_path / "rows.json"
+    vocab.write_text(json.dumps(ids))
+    runtime = SimpleNamespace(model=text, dense_verify_default=True, draft_vocabulary=str(vocab))
+    monkeypatch.delenv("MTPLX_FRSPEC_DRAFT", raising=False)
+    monkeypatch.delenv("MTPLX_FRSPEC_LEGACY", raising=False)
+    monkeypatch.setenv(launch_cuts.ENV, "a")
+    report = _install_draft_lm_head(runtime, bits=bits, group_size=group, mode="affine")
+    assert report["frspec"]["storage"] == "indexed_source"
+    indexed = text._mtplx_draft_lm_head.head
+    assert indexed.projection is owner
+    assert "weight" not in indexed
+    for rows in (1, 3):
+        x = mx.random.normal((1, rows, 512), key=mx.random.key(rows)).astype(dtype)
+        expected = mx.quantized_matmul(x, owner.weight[ids], owner.scales[ids], owner.biases[ids],
+                                       group_size=group, bits=bits, transpose=True)
+        assert same(indexed(x), expected)
+        assert same(mx.compile(indexed)(x), expected)
+
+
 def test_install_draft_lm_head_quantizes_dense_linear_head() -> None:
     linear = nn.Linear(32, 64, bias=False)
     linear.weight = mx.ones((64, 32), dtype=mx.bfloat16)
