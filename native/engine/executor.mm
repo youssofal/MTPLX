@@ -404,7 +404,14 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
           }
           break;
         case Role::Output:
+          if (buffer.data.size() > buffer.nbytes) {
+            *error = "bytes_longer_than_buffer";
+            return nullptr;
+          }
           program->output_buffers.push_back((int)b);
+          if (!buffer.data.empty()) {
+            program->seeded_outputs.push_back((int)b);
+          }
           break;
         case Role::Pinned: {
           if (buffer.index < 0 || (size_t)buffer.index >= pins_.size()) {
@@ -1245,6 +1252,14 @@ std::string Engine::bind_run(
       }
     }
     for (int b : program.seed_buffers) {
+      const BufferSpec& seed = program.buffers[(size_t)b];
+      std::memcpy(host_bytes(program.table[(size_t)b]), seed.data.data(), seed.data.size());
+    }
+    // An output whose buffer still held a recycled constant when the recording
+    // first wrote it starts each run with that constant's bytes: MLX's donated
+    // in-place updates (slice update, scatter) write only some elements and
+    // leave the rest as the constant had them.  After the fill, like a seed.
+    for (int b : program.seeded_outputs) {
       const BufferSpec& seed = program.buffers[(size_t)b];
       std::memcpy(host_bytes(program.table[(size_t)b]), seed.data.data(), seed.data.size());
     }

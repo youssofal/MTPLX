@@ -179,9 +179,12 @@ def build_ir(
         buffer to an array computed later in the same evaluation. The trace
         sees one address read first and written later. Every read before the
         first write belongs to the constant, so a copy of its first-bind bytes
-        serves those reads and the output keeps its own buffer. A step that
-        reads and writes the address at once could depend on the old bytes,
-        so that recording stays refused.
+        serves those reads and the output keeps its own buffer. That buffer
+        starts every run with the same bytes (an output seed): MLX also donates
+        a live constant to an in-place update (a slice update or a scatter),
+        which writes only some elements and leaves the rest as the constant
+        had them. A step that reads and writes the address at once could
+        depend on the old bytes, so that recording stays refused.
         """
 
         first_write = written.get(trace_id)
@@ -236,7 +239,11 @@ def build_ir(
                 buffers.append(constant)
                 constant_before[trace_id] = (written[trace_id], constant.id)
                 new_id = len(buffers)
-            buf = BufferIR(new_id, "output", length, index=output_by_ptr[ptr][0])
+                # The elements the recording's writes leave alone keep the
+                # constant's bytes, as in MLX's buffer (see reused_constant).
+                buf = BufferIR(new_id, "output", length, index=output_by_ptr[ptr][0], data=constant.data)
+            else:
+                buf = BufferIR(new_id, "output", length, index=output_by_ptr[ptr][0])
         elif first_use[trace_id] == "r":
             if is_written:
                 if snapshot is None or length > limit:

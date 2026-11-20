@@ -1186,11 +1186,93 @@ def test_a_constant_whose_memory_an_output_reuses_keeps_its_own_bytes():
     assert ir.steps[0].bindings[1] == (1, 1, 0, "r")  # the add reads the constant's copy
     assert ir.steps[1].bindings[1] == (1, 2, 0, "w")  # the pick writes the output
     assert ir.outputs[0].buffer == 2
+    # The output starts every run with the constant's bytes: a write that
+    # covers only some of its elements leaves the rest as MLX's buffer had them.
+    assert ir.buffers[2].data == b"\x02\x00\x00\x00"
     try:
         builder.build_ir(exported(True), **kwargs)
         raise AssertionError("built a write that may depend on the constant's bytes")
     except builder.Refused as refused:
         assert refused.code == "undeclared_state", refused.code
+
+
+def test_an_output_given_bytes_starts_every_run_with_them(monkeypatch):
+    """An output buffer the program spec gives bytes (an output seed) starts
+    every run with them, after the fill: the elements the program leaves alone
+    read as MLX's buffer had them. The recording: MLX donates a host-made array
+    to a slice update that writes element 1 only; the seed is set here by hand
+    (the builder sets one on the recycled-constant path, see
+    test_a_constant_whose_memory_an_output_reuses_keeps_its_own_bytes)."""
+
+    from mtplx.engine.ir import ProgramIR
+
+    engine = _engine()
+    constant = [1.0, 2.0, 3.0, 4.0]
+
+    def fn(x):
+        c = mx.array(constant, dtype=mx.float32)
+        c[1:2] = (x * 2.0).sum(keepdims=True)
+        return [c]
+
+    make = lambda seed: [_rand(seed, (4,))]
+    _program, _trace, ir = record(engine, fn, make, name="output_seed")
+    [out] = [buf for buf in ir.buffers if buf.role == "output"]
+    writes = [binding for step in ir.steps for binding in step.bindings if binding[1] == out.id]
+    assert writes == [(1, out.id, 4, "w")], writes  # one launch writes element 1 and nothing else
+    seeded = ProgramIR.from_json(ir.to_json())
+    seeded.buffers[out.id].data = bits(mx.array(constant, dtype=mx.float32))
+    program = engine.seal(seeded)
+    for seed in (31, 32):
+        inputs = make(seed)
+        mx.eval(*inputs)
+        expected = [bits(x) for x in fn(*inputs)]
+        inputs = make(seed)
+        mx.eval(*inputs)
+        got, reason = engine.step_run(program, inputs, after_step=lambda _index: None, fill=0xAB, extra_refs=0)
+        assert reason == "", reason
+        assert [bits(x) for x in got] == expected
+    assert check(engine, program, fn, make) == ""
+
+    # A module that cannot seed an output refuses the program instead of
+    # handing back a fresh buffer without the bytes.
+    monkeypatch.setattr(runtime._NATIVE, "SUPPORTS_OUTPUT_SEEDS", False, raising=False)
+    try:
+        engine.seal(seeded)
+        raise AssertionError("sealed an output seed on a module without them")
+    except runtime.BuildRefused as refused:
+        assert refused.code == "output_seeds_unsupported", refused.code
+
+
+def test_a_live_constant_donated_to_an_update_keeps_the_elements_not_written():
+    """S4 F1: a host-made array read by one launch, then donated to a slice
+    update that writes one element and returned. The add reads the constant's
+    copy; the output starts from the constant's bytes. MLX 0.32.2 copies such
+    an array before the update instead of donating it, so this recording has
+    nothing to seed there; the case runs where MLX donates."""
+
+    engine = _engine()
+
+    def fn(x):
+        c = mx.array([1.0, 2.0, 3.0, 4.0], dtype=mx.float32)
+        s = x + c
+        c[1:2] = s[:1]
+        return [c, s]
+
+    make = lambda seed: [_rand(seed, (4,))]
+    program, _trace, ir = record(engine, fn, make, name="donated_constant_update")
+    if not any(buf.role == "output" and buf.data is not None for buf in ir.buffers):
+        if pytest is not None:
+            pytest.skip("MLX copied the constant before the update: no recycled output to seed")
+        return
+    assert check(engine, program, fn, make) == ""
+    inputs = make(31)
+    mx.eval(*inputs)
+    expected = [bits(x) for x in fn(*inputs)]
+    inputs = make(31)
+    mx.eval(*inputs)
+    got, reason = engine.step_run(program, inputs, after_step=lambda _index: None, fill=0xAB, extra_refs=0)
+    assert reason == "", reason
+    assert [bits(x) for x in got] == expected
 
 
 def test_an_input_buffer_used_as_working_memory_must_be_as_long_as_recorded():

@@ -583,6 +583,12 @@ class Engine:
                 step.indirect_grid is not None for step in ir.steps
             ):
                 raise RuntimeError("seal: indirect_dispatch_unsupported")
+            # A module older than 0.6.4 would hand such an output a fresh buffer
+            # without its bytes (builder.reused_constant): refuse instead.
+            if not getattr(_NATIVE, "SUPPORTS_OUTPUT_SEEDS", False) and any(
+                buf.role == "output" and buf.data is not None for buf in ir.buffers
+            ):
+                raise RuntimeError("seal: output_seeds_unsupported")
             native = self._native.seal(builder.to_spec(ir))
         except RuntimeError as exc:
             code = str(exc).removeprefix("seal: ").split(":")[0].strip() or "seal_failed"

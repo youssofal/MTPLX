@@ -481,6 +481,8 @@ NB_MODULE(_engine, m) {
   m.doc() = "MTPLX native executor: records MLX's Metal launches and replays them";
   m.attr("NATIVE_API") = kNativeApi;
   m.attr("SUPPORTS_INDIRECT_DISPATCH") = true;
+  // An output buffer given bytes in the program spec starts every run with them.
+  m.attr("SUPPORTS_OUTPUT_SEEDS") = true;
   m.attr("__version__") = MTPLX_ENGINE_VERSION;
   m.attr("BUILT_AGAINST_MLX") = MTPLX_ENGINE_MLX_VERSION;
   m.attr("BUILT_AGAINST_NANOBIND") = MTPLX_ENGINE_NANOBIND_VERSION;

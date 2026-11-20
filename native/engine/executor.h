@@ -175,6 +175,9 @@ class Program : public std::enable_shared_from_this<Program> {
   std::vector<int> seed_buffers;
   std::vector<int> input_buffers;
   std::vector<int> output_buffers;
+  // Output buffers that start each run with their recorded bytes (a recycled
+  // constant the recording's first write to that buffer only partly replaced).
+  std::vector<int> seeded_outputs;
   std::vector<int> clobbered_inputs;  // inputs the program writes into
   // Per buffer: the bytes, counted from the start of the recorded buffer, that
   // a run needs to exist in an input's buffer.  The recorded length at seal
