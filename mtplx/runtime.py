@@ -415,7 +415,13 @@ class MTPLXRuntime:
                 kwargs["mtp_depth"] = mtp_depth
             recording = draft_replay.recording()
             offset = draft_replay.cache_length(mtp_cache) if recording else 0
-            result = self.model.mtp_forward(hidden_states, next_token_ids, **kwargs)
+            exact = getattr(self, "_mtplx_exact_draft", None)
+            step = None if exact is None else exact.run(self, hidden_states, next_token_ids, mtp_cache,
+                                                         resolved_concat_order, resolved_hidden_variant, position_offset)
+            if step is None:
+                result = self.model.mtp_forward(hidden_states, next_token_ids, **kwargs)
+            else:
+                result = step if return_hidden else step[0]
         if recording:
             draft_replay.record(
                 hidden_states, next_token_ids, offset=offset, position=position_offset, depth=mtp_depth
@@ -1052,11 +1058,15 @@ def load(
             logger.info("[recurrent-projections] %s", projection_report)
 
         from .backends import signature
-        from .kernels import attention_verify, draft_input_norms, expert_block_wide, launch_cuts, residual_norm, wide_attention
+        from .kernels import (
+            attention_verify, draft_input_norms, draft_step, expert_block_wide, launch_cuts, residual_norm,
+            wide_attention,
+        )
         from .kernels.first_use import ProofCache
 
-        cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT, attention_verify.PROJECTIONS,
-                expert_block_wide.CUT, recurrent_projections.WIDE, wide_attention.CUT, draft_input_norms.CUT)
+        cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT,
+                attention_verify.PROJECTIONS, expert_block_wide.CUT, draft_input_norms.CUT,
+                wide_attention.CUT, draft_step.CUT, recurrent_projections.WIDE)
         if (launch_cuts.on_gpu() and signature.family(config) == signature.QWEN3_5_MOE
                 and any(launch_cuts.requested(cut) for cut in cuts)):
             from .attention_split import _full_attention_layers
@@ -1169,6 +1179,9 @@ def load(
         qwen_row_owned_router_report=router_report,
     )
     runtime.kernel_proofs = kernel_proofs
+    if kernel_proofs is not None and runtime.mtp_enabled:
+        from .kernels import draft_step
+        draft_step.install(runtime, kernel_proofs)
     if _signature.is_qwen4(config):
         from .backends import fences as _fences
 

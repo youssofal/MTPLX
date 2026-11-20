@@ -1,0 +1,61 @@
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+from mlx_lm.models.cache import KVCache
+
+from mtplx.draft_program import draft_site
+from mtplx.engine import runtime as engine
+from mtplx.engine.site import private_copy
+from mtplx.frspec_draft import _full_vocab_head
+from mtplx.kernels import draft_step, launch_cuts
+from mtplx.kernels.first_use import ProofCache
+from mtplx.mtp_patch import MTPContract
+from mtplx.runtime import MTPLXRuntime
+from tests.a3b_tiny_synth import tiny_model_with_draft_head
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_one_program_preserves_each_compact_row_and_live_history(tmp_path, monkeypatch, dtype):
+    if not engine.available() or not mx.metal.is_available():
+        pytest.skip("Metal recording is needed for the draft reduction check")
+    model = tiny_model_with_draft_head(tmp_path, hidden_size=256, head_dim=128,
+                                       num_attention_heads=8, num_key_value_heads=1)
+    model.set_dtype(dtype)
+    text = model.language_model
+    linear = nn.Linear(256, 128, bias=False)
+    linear.set_dtype(dtype)
+    wrapper = _full_vocab_head(nn.QuantizedLinear.from_linear(linear, group_size=64, bits=4),
+                               mx.arange(0, 256, 2, dtype=mx.uint32), 256)
+    text._mtplx_draft_lm_head = wrapper
+    text._mtplx_frspec_draft_head = wrapper
+    wrapper.arm_prescatter_capture(True)
+    rt = MTPLXRuntime(model=model, tokenizer=None, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
+    monkeypatch.setattr(draft_step, "gpu_minima", lambda *args, **kwargs: (100, 60))
+    draft_step.install(rt, ProofCache(None, None))
+    left, right = KVCache(), KVCache()
+    left.keys, left.values = [mx.random.normal((1, 1, 256, 128), key=mx.random.key(s)).astype(dtype) for s in (31, 98)]
+    right.keys, right.values = private_copy(left.keys), private_copy(left.values)
+    left.offset = right.offset = 39
+    mx.eval(left.keys, left.values, right.keys, right.values)
+    info = launch_cuts.report()[draft_step.CUT]
+    initial = info["engaged"]
+    for index in range(32):
+        hidden = mx.random.normal((1, 1, 256), key=mx.random.key(50 + index)).astype(dtype)
+        token = mx.array([[index + 4]], mx.int32)
+        old, old_hidden = model.mtp_forward(hidden, token, mtp_cache=[left], return_hidden=True,
+                                            mtp_hidden_variant="fc", concat_order="hidden_embedding")
+        old_compact = wrapper.take_prescatter_input(old) if index % 2 else wrapper.take_prescatter_row(old)
+        new, new_hidden = rt.draft_mtp(hidden, token, mtp_cache=[right], return_hidden=True,
+                                       mtp_hidden_variant="fc", concat_order="hidden_embedding")
+        new_compact = wrapper.take_prescatter_input(new) if index % 2 else wrapper.take_prescatter_row(new)
+        assert new_compact is not None and old_compact is not None
+        assert all(launch_cuts.bits_equal(a, b) for a, b in (
+            (old, new), (old_hidden, new_hidden), (old_compact, new_compact),
+            (left.keys, right.keys), (left.values, right.values)))
+        assert left.offset == right.offset == 40 + index
+    info = launch_cuts.report()[draft_step.CUT]
+    assert info["engaged"] > initial, info["declined"]
+    assert any(entry.native_runs for entry in draft_site(rt)._entries.values()), draft_site(rt).counters
+    borrowed = right.keys
+    rt.draft_mtp(hidden, token, mtp_cache=[right])
+    assert right.keys is borrowed and launch_cuts.report()[draft_step.CUT]["declined"]["draft history arrays are borrowed"] > 0

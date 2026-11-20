@@ -74,7 +74,10 @@ def _full_vocab_head(head: Any, ids: Any, vocab_rows: int) -> Any:
             object.__setattr__(self, "_prescatter_last", None)
 
         def __call__(self, x: Any) -> Any:
-            subset = self.head(x)
+            return self.expand_logits(self.head(x), x)
+
+        def expand_logits(self, subset: Any, x: Any, *, remember: bool = True) -> Any:
+            """Publish a computed compact row using this head's normal dense domain and capture identity."""
             output = mx.full(
                 (*subset.shape[:-1], self._vocab_rows),
                 -1.0e30,
@@ -87,7 +90,7 @@ def _full_vocab_head(head: Any, ids: Any, vocab_rows: int) -> Any:
                 subset.shape,
             )
             dense = mx.put_along_axis(output, index, subset, axis=-1)
-            if self._prescatter_capture:
+            if remember and self._prescatter_capture:
                 # MLX is lazy: `dense` is a graph node, not a buffer.  Stashing
                 # the compact row lets the draft reader build its K20 support
                 # from `subset` and never evaluate `dense`, so the scatter is

@@ -43,6 +43,7 @@ WINDOW_ROWS = (9, 13, 17, 25)
 DEFAULT_SET = {
     "decode_widths",
     "draft_input_norms",
+    "exact_draft_step",
     "expert_block",
     "gdn_commit",
     "gdn_qkv_view",

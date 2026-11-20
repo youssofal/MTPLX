@@ -73,6 +73,7 @@ DEFAULT_ON = frozenset(
     {
         "decode_widths",
         "draft_input_norms",
+        "exact_draft_step",
         "expert_block",
         "gdn_commit",
         "gdn_qkv_view",
@@ -253,6 +254,7 @@ HOMES = (
     "mtplx.kernels.residual_norm",
     "mtplx.kernels.attention_verify",
     "mtplx.kernels.draft_input_norms",
+    "mtplx.kernels.draft_step",
     "mtplx.kernels.wide_attention",
 )
 
