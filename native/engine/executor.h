@@ -50,6 +50,8 @@ struct StepSpec {
   std::vector<std::pair<int, std::vector<uint8_t>>> inline_bytes;  // (slot, bytes)
   std::vector<std::pair<int, uint64_t>> tg_memory;  // (slot, length)
   bool threads = false;
+  int indirect_buffer = -1;
+  uint64_t indirect_offset = 0;
   uint64_t grid[3] = {1, 1, 1};
   uint64_t group[3] = {1, 1, 1};
   bool barrier_before = false;
@@ -89,6 +91,8 @@ struct ExecStep {
   uint16_t inline_len;
   uint16_t tg_len;
   uint8_t threads;
+  int indirect_buffer;
+  uint64_t indirect_offset;
   uint8_t barrier;  // as MLX placed it in the recording (pass boundaries included)
   uint8_t barrier_min;  // needed by the buffers this launch touches, whole-pass barriers
   uint8_t barrier_kind;  // with per-buffer barriers: 0 none, 1 named buffers, 2 whole pass
@@ -179,6 +183,8 @@ class Program : public std::enable_shared_from_this<Program> {
   // that the program never touches the room past it (the allocator's slack,
   // which another buffer of the same array may not have).
   std::vector<uint64_t> required;
+  // Indirect descriptors read from relocatable inputs. Check their live offsets before encoding.
+  std::vector<std::pair<int, uint64_t>> indirect_inputs;
   // Per output buffer (same order as output_buffers): the length a fresh one
   // is allocated at.  At least the recorded length, and at least the recorded
   // length of every buffer the program writes into whose input has the shape

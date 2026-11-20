@@ -139,12 +139,19 @@ class StepIR:
     bindings: list[tuple[int, int, int, str]]
     # (binding index, bytes sent inline)
     inline: list[tuple[int, bytes]]
-    # ("groups" | "threads", (x, y, z), (tx, ty, tz))
+    # ("groups" | "threads" | "indirect", (x, y, z), (tx, ty, tz))
     dispatch: tuple[str, tuple[int, int, int], tuple[int, int, int]]
     barrier_before: bool = False
     mark: str = ""
     # (binding index, bytes of threadgroup memory); MLX's own kernels use none
     tg_memory: list[tuple[int, int]] = field(default_factory=list)
+    indirect_grid: tuple[int, int] | None = None  # buffer id and byte offset of three uint32 counts
+
+    def accesses(self):
+        """Shader arguments and the dispatch's own read, in signature order."""
+        yield from sorted(self.bindings)
+        if self.indirect_grid is not None:
+            yield -1, *self.indirect_grid, READ
 
     def to_obj(self) -> dict[str, Any]:
         return {
@@ -156,6 +163,7 @@ class StepIR:
                 for index, data in self.inline
             ],
             "dispatch": [self.dispatch[0], list(self.dispatch[1]), list(self.dispatch[2])],
+            **({"indirect_grid": list(self.indirect_grid)} if self.indirect_grid is not None else {}),
             "barrier_before": self.barrier_before,
             "mark": self.mark,
             "tg_memory": [list(t) for t in self.tg_memory],
@@ -174,6 +182,7 @@ class StepIR:
                 (int(grid[0]), int(grid[1]), int(grid[2])),
                 (int(group[0]), int(group[1]), int(group[2])),
             ),
+            indirect_grid=tuple(map(int, obj["indirect_grid"])) if "indirect_grid" in obj else None,
             barrier_before=bool(obj.get("barrier_before", False)),
             mark=str(obj.get("mark", "")),
             tg_memory=[(int(t[0]), int(t[1])) for t in obj.get("tg_memory", [])],
@@ -300,8 +309,7 @@ class ProgramIR:
                 feed("inline", index, inline_data(step.kernel_name, data))
             for index, length in sorted(step.tg_memory):
                 feed("tg", index, length)
-            ordered = sorted(step.bindings)
-            for index, buffer_id, offset, access in ordered:
+            for index, buffer_id, offset, access in step.accesses():
                 buf = by_id[buffer_id]
                 feed("bind", index, access)
                 if buf.role in ("temp", "output"):
@@ -321,7 +329,7 @@ class ProgramIR:
                         feed(position - last_writer.get(buffer_id, position + 1))
                 else:
                     feed(offset - base.get(buffer_id, 0), *stable_name(buf))
-            for _index, buffer_id, _offset, access in ordered:
+            for _index, buffer_id, _offset, access in step.bindings:
                 if access == WRITE:
                     last_writer[buffer_id] = position
         for index, arr in enumerate(self.outputs):
@@ -386,12 +394,19 @@ class ProgramIR:
                 problems.append(f"buffer {buf.id}: bytes longer than the buffer")
         written: set[int] = set()
         for position, step in enumerate(self.steps):
-            if step.dispatch[0] not in ("groups", "threads"):
+            if (step.dispatch[0] == "indirect") != (step.indirect_grid is not None):
+                problems.append(f"step {position}: indirect dispatch needs its grid address")
+            if step.indirect_grid is not None:
+                grid_buffer, grid_offset = step.indirect_grid
+                desc = by_id.get(grid_buffer)
+                if desc is None or grid_offset % 4 or not 0 <= grid_offset <= desc.nbytes - 12:
+                    problems.append(f"step {position}: indirect grid outside its buffer or unaligned")
+            if step.dispatch[0] not in ("groups", "threads", "indirect"):
                 problems.append(f"step {position}: unknown dispatch {step.dispatch[0]!r}")
             slots = [b[0] for b in step.bindings] + [i for i, _ in step.inline]
             if len(set(slots)) != len(slots):
                 problems.append(f"step {position}: a binding slot is used twice")
-            for index, buffer_id, offset, access in step.bindings:
+            for index, buffer_id, offset, access in step.accesses():
                 buf = by_id.get(buffer_id)
                 if buf is None:
                     problems.append(f"step {position}: unknown buffer {buffer_id}")
