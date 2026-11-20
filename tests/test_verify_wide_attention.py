@@ -12,6 +12,7 @@ from mtplx.kernels.first_use import ProofCache
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal verify attention")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_actual_bank_shape_proves_the_stock_reduction_and_switch(dtype, monkeypatch):
+    monkeypatch.setenv(launch_cuts.ENV, "a,+verify_wide_attention")
     from mtplx.engine import runtime as engine
 
     if not engine.available():

@@ -20,7 +20,7 @@ def test_verified_norms_keep_both_rows_and_the_image_rotary_offset(monkeypatch, 
     attn = list(_full_attention_layers(model))[0]
     norm = layers[-1].post_attention_layernorm
     assert type(norm) is nn.RMSNorm
-    monkeypatch.setenv(launch_cuts.ENV, "a,+residual_norm,+verify_qk_norm")
+    monkeypatch.setenv(launch_cuts.ENV, "a,+residual_norm,+verify_qk_norm,+verify_qk_rotary")
     # Deterministic admission in a correctness test. The real timer is exercised separately.
     monkeypatch.setattr(verify_cut, "gpu_minima", lambda *args, **kwargs: (200, 100))
     proofs = ProofCache(None, None)
@@ -44,7 +44,7 @@ def test_verified_norms_keep_both_rows_and_the_image_rotary_offset(monkeypatch, 
                 actual = attention_verify.output(attn, q, k, source)
                 assert all(launch_cuts.bits_equal(a, b) for a, b in zip(wanted, actual))
         assert launch_cuts.report()[attention_verify.ROTARY]["engaged"] > before
-        monkeypatch.setenv(launch_cuts.ENV, "a,-residual_norm,-verify_qk_norm")
+        monkeypatch.setenv(launch_cuts.ENV, "a,-residual_norm,-verify_qk_norm,-verify_qk_rotary")
         assert residual_norm.output(norm, x, r) is None
         assert attention_verify.output(attn, q, k, pos) is None
 
@@ -67,7 +67,6 @@ def test_joined_attention_products_preserve_each_quantized_matrix(monkeypatch):
     model = tiny_model(seed=13, hidden_size=512, head_dim=128, num_attention_heads=4, num_key_value_heads=1)
     attn = next(_full_attention_layers(model))
     monkeypatch.setenv(launch_cuts.ENV, "a,+verify_attention_projections")
-    monkeypatch.setattr(attention_verify.parallel_projections, "gpu_minima", lambda *args, **kwargs: (200, 100))
     attention_verify.install_projections([attn], ProofCache(None, None))
     with attention_phase("decode_verify"):
         for rows in (4, 8):
@@ -87,6 +86,7 @@ def test_draft_input_rows_preserve_both_concat_orders_and_the_kill_switch(monkey
     mtp = SimpleNamespace(pre_fc_norm_embedding=nn.RMSNorm(256), pre_fc_norm_hidden=nn.RMSNorm(256))
     mtp.pre_fc_norm_embedding.weight = mx.full((256,), .25, dtype)
     mtp.pre_fc_norm_hidden.weight = mx.full((256,), 3, dtype)
+    monkeypatch.setenv(launch_cuts.ENV, "a,+draft_input_norms")
     monkeypatch.setattr(draft_input_norms, "gpu_minima", lambda *args, **kwargs: (200, 100))
     draft_input_norms.install(mtp, ProofCache(None, None))
     e, h = [mx.random.normal((1, 1, 256), key=mx.random.key(i)).astype(dtype) for i in (31, 41)]

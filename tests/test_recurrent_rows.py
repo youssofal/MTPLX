@@ -173,9 +173,9 @@ def test_the_switch_off_and_unfit_layers_keep_the_layers_own_launches(monkeypatc
     assert all(getattr(gdn, "_mtplx_recurrent_rows", None) is None for gdn in _layers(fits))
 
 
-def test_the_registered_cut_is_class_a_and_default_on_after_its_local_race():
+def test_the_registered_cut_is_class_a_and_held_for_product_qualification():
     launch_cuts.load_all()
     assert launch_cuts.CUTS[recurrent_rows.CUT][0] == "A"
-    assert recurrent_rows.CUT in launch_cuts.DEFAULT_ON
+    assert recurrent_rows.CUT not in launch_cuts.DEFAULT_ON
     assert "mtplx.kernels.recurrent_rows" in launch_cuts.HOMES
     assert set(recurrent_rows.CONTEXTS) == {COMPILED, EAGER_VERIFY}
