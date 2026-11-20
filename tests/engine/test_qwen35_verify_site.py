@@ -283,6 +283,16 @@ def test_dense_verify_replays_the_entire_step(tmp_path, monkeypatch, image, samp
     assert _bank(on)["rope_delta_input"] == image
 
 
+@pytest.mark.parametrize("shape,dtype,split", [
+    ((4096, 12288), mx.float16, 64), ((4096, 12288), mx.bfloat16, None), ((2560, 9216), mx.float16, None),
+])
+def test_dense_submission_uses_the_proven_shape_and_actual_activation_type(shape, dtype, split):
+    args = SimpleNamespace(hidden_size=shape[0], intermediate_size=shape[1])
+    text = SimpleNamespace(args=args, model=SimpleNamespace(norm=SimpleNamespace(weight=mx.ones((1,), dtype))))
+    owner = SimpleNamespace(language_model=text)
+    assert sites_qwen35._dense_submission_size(owner) == split
+
+
 @gpu
 @pytest.mark.skipif(not real_engine_available(), reason="the compiled executor is not built")
 @pytest.mark.parametrize("dense", [False, True], ids=["routed", "dense"])

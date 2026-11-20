@@ -124,6 +124,20 @@ def dense_lookup_tables(model: Any) -> list:
     return list(found.values())
 
 
+def _dense_submission_size(model: Any) -> int | None:
+    """The qualified FP16 verify submits shorter buffers to overlap encoding with the GPU."""
+    import mlx.core as mx
+    from ..backends.fences import DENSE_9B_SHAPE
+
+    text = getattr(model, "language_model", model)
+    args = getattr(text, "args", None)
+    shape = (getattr(args, "hidden_size", None), getattr(args, "intermediate_size", None))
+    norm = getattr(getattr(text, "model", None), "norm", None)
+    if shape == DENSE_9B_SHAPE and getattr(getattr(norm, "weight", None), "dtype", None) == mx.float16:
+        return 64
+    return None
+
+
 def verify_site(runtime: Any, *, dense: bool = False) -> ReplaySite:
     """The runtime's site (one per loaded model; its programs serve every request)."""
 
@@ -138,6 +152,7 @@ def verify_site(runtime: Any, *, dense: bool = False) -> ReplaySite:
         pin_operands=True,
         names=sites.named_model_arrays,
         output_names=_output_name,
+        split=_dense_submission_size(runtime.model) if dense else None,
     )
 
 
