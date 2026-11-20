@@ -182,3 +182,31 @@ def test_a_sampled_round_the_host_draws_otherwise_is_served_by_the_stock_round(r
 def test_the_site_is_one_per_model(runtime):
     assert sites_qwen35.serves(runtime)
     assert round_program.round_site(runtime) is round_program.round_site(runtime)
+
+
+@pytest.mark.parametrize("sampled", [False, True], ids=["greedy", "sampled"])
+def test_a_long_answer_crosses_the_draft_extent_and_grows_the_banks_exactly(runtime, monkeypatch, sampled):
+    """Context growth: an answer whose draft history crosses the 1,024-row
+    attention extent (a new extent, inside the next attention class) and whose
+    target bank grows records new programs for the new shapes and stays the
+    stock answer token for token."""
+
+    if sampled:
+        _sampled_reads(monkeypatch)
+    sampler = FAMILY if sampled else GREEDY
+
+    def long_answer():
+        return generation.generate_mtpk(
+            runtime, prompt(1000), max_tokens=80, sampler=sampler, draft_sampler=sampler,
+            speculative_depth=3, seed=29, mtp_cache_policy="persistent", mtp_history_policy="committed",
+            verify_strategy="capture_commit", verify_core="linear-gdn-from-conv-tape", stop_token_ids=set(),
+        )
+
+    off = long_answer()
+    monkeypatch.setenv(round_program.SWITCH, "1")
+    on = long_answer()
+    report = _lane_report(on)
+    print("[round-program long]", sampled, {k: report.get(k) for k in ("rounds", "native", "mlx", "programs", "classes", "declined")})
+    assert on.tokens == off.tokens and len(on.tokens) == 80
+    assert report["rounds"] > 0 and report["native"] > 0, report
+    assert report["programs"] >= 2, report  # one extent below 1,024 rows, one above
