@@ -36,15 +36,16 @@ from typing import Any
 import mlx.core as mx
 
 
-def _compute_blocks(gqa_factor: int, n_kv: int) -> int:
-    override = (os.environ.get("MTPLX_SDPA_2PASS_BLOCKS") or "").strip()
+def _compute_blocks(gqa_factor: int, n_kv: int, *, stock: bool = False) -> int:
+    override_key = "MLX_SDPA_BLOCKS" if stock else "MTPLX_SDPA_2PASS_BLOCKS"
+    override = (os.environ.get(override_key) or "").strip()
     if override:
         try:
             blocks = int(override)
         except ValueError:
             blocks = 0
         if blocks > 0:
-            return int(blocks)
+            return ((blocks + 31) // 32) * 32 if stock else blocks
     arch = str(mx.device_info().get("architecture", ""))
     devc = arch[-1] if arch else ""
     n_simds = int(gqa_factor)

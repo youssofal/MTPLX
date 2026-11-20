@@ -72,13 +72,39 @@ def test_an_export_wins_including_off(tmp_path, monkeypatch):
     assert overrides["MTPLX_NAX_FLASH_ROUTE"] == "1"
 
 
-def test_portable_packed_attention_waits_for_teacher_forced_qualification(tmp_path, monkeypatch):
+def test_portable_packed_attention_prices_its_shapes_on_each_body(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_qwen4_tensor_unit_gpu", lambda: False)
-    overrides = server._server_runtime_env_overrides(_args(_pack(tmp_path)), {})
-    assert "MTPLX_GQA_PACKED_SDPA" not in overrides
-    assert "MTPLX_GQA_PACKED_SDPA_THRESHOLD" not in overrides
-    assert "MTPLX_NAX_FLASH_ROUTE" not in overrides
-    assert overrides["MTPLX_COMPILED_VERIFY"] == "1"  # the rest of the lane is unchanged
+    for bits in (4, 6):
+        overrides = server._server_runtime_env_overrides(_args(_pack(tmp_path, bits=bits)), {})
+        assert overrides["MTPLX_GQA_PACKED_SDPA"] == "1"
+        assert overrides["MTPLX_GQA_PACKED_SDPA_THRESHOLD"] == "2048"
+        assert "MTPLX_NAX_FLASH_ROUTE" not in overrides
+        assert overrides["MTPLX_COMPILED_VERIFY"] == "1"
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+@pytest.mark.parametrize("rows", [4, 5])
+def test_portable_verify_matches_the_stock_reduction_at_the_16k_boundary(dtype_name, rows):
+    import mlx.core as mx
+    from mtplx.kernels.sdpa_gqa_packed import verify_kernel
+
+    # Four rows use the stock vector reduction. Five exceed 32 SIMD groups
+    # and use the score/probability rounding of its matrix implementation.
+    cap, used, dtype = 16_640, 16_401, getattr(mx, dtype_name)
+    qkey, kkey, vkey = mx.random.split(mx.random.key(37), 3)
+    q = mx.random.normal((1, rows, 16, 256), key=qkey, dtype=dtype).transpose(0, 2, 1, 3)
+    k = mx.random.normal((1, 2, cap, 256), key=kkey, dtype=dtype)
+    v = mx.random.normal((1, 2, cap, 256), key=vkey, dtype=dtype)
+    mask = mx.arange(cap) <= used - rows + mx.arange(rows)[:, None]
+    stock = mx.fast.scaled_dot_product_attention(q, k, v, scale=1/16, mask=mask)
+    packed = verify_kernel(rows, False, portable=True)
+    def serve(q, k, v, off, mask):
+        return packed(queries=q, keys=k, values=v, offset=off, scale=1/16, mask=mask)
+    def reference(q, k, v, off, mask):
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=1/16, mask=mask)
+    args = q, k, v, mx.array(used), mask
+    assert mx.array_equal(stock, serve(*args)).item()
+    assert mx.array_equal(mx.compile(reference)(*args), mx.compile(serve)(*args)).item()
 
 
 def test_the_batch_service_keeps_its_own_contract(tmp_path):
@@ -164,18 +190,24 @@ def test_price_stops_at_independent_width_floors_and_two_growing_losses(monkeypa
     def race(kernel, heads, dtype, rows, capacity):
         seen.append((rows, capacity))
         if rows == 2:
-            return 100, 104 if capacity == 2048 else 120
+            return 100, 106 if capacity == 2048 else 120
         if rows == 4:
             raise RuntimeError("no timestamp")
         return 100, 93 if capacity == 4096 else 97
 
     monkeypatch.setattr(packed, "prove_attention", lambda *args: (True, None))
-    monkeypatch.setattr(packed, "verify_widths", lambda wide: (2, 3, 4))
+    def exact_at_capacity(proofs, lane, kernel, heads, dtype, rows, capacity):
+        if (rows, capacity) == (5, 2048):
+            return None, "portable verify differs from stock at 5 rows and capacity 2048"
+        return True, None
+
+    monkeypatch.setattr(packed, "_prove_capacity", exact_at_capacity)
+    monkeypatch.setattr(packed, "verify_widths", lambda wide: (2, 3, 4, 5))
     monkeypatch.setattr(packed, "_price_capacity", race)
     layout = SimpleNamespace(heads=16, kv_heads=2, head_dim=256)
     floors = packed.portable_thresholds(layout, ProofCache(None, None), 2048, 16384, dtype=mx.float16)
-    assert floors == {3: 4096}
-    assert seen == [(2, 2048), (2, 4096), (3, 2048), (3, 4096), (4, 2048)]
+    assert floors == {3: 4096, 5: 4096}
+    assert seen == [(2, 2048), (2, 4096), (3, 2048), (3, 4096), (4, 2048), (5, 4096)]
 
 
 def test_prewarm_compiles_only_admitted_widths_at_their_own_floors(monkeypatch):

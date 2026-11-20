@@ -432,16 +432,46 @@ def test_sampled_chain_reads_the_configured_full_vocabulary_in_id_order():
     chain.release(plan)
 
 
+@pytest.fixture
+def builtin_proposal_logits(monkeypatch):
+    """The shipping table with overlapping proposal and target-only probability mass."""
+    from pathlib import Path
+    from mtplx import frspec_draft
+
+    monkeypatch.delenv("MTPLX_FRSPEC_VOCAB", raising=False)
+    monkeypatch.delenv("MTPLX_FRSPEC_N", raising=False)
+    ids = np.asarray(frspec_draft.load_frspec_ids("builtin:qwen38-code-64k"), dtype=np.int64)
+    asset = Path(frspec_draft.__file__).with_name("data") / "qwen38_code_ranked_64k.npy"
+    np.testing.assert_array_equal(ids, np.load(asset, allow_pickle=False))
+    domain = np.arange(248_320)
+    assert ids.shape == (65_536,) and len(ids) < ids[-1] < len(domain) and np.all(np.diff(ids) > 0)
+    omitted = np.setdiff1d(domain, ids, assume_unique=True)
+    kept = ids[np.linspace(0, len(ids) - 1, 20, dtype=int)]
+    outside = omitted[np.linspace(0, len(omitted) - 1, 10, dtype=int)]
+    # Exact in both half precisions, including at the native sampler's cutoff.
+    scores = np.arange(20, 0, -1, dtype=np.float32) / 32
+    draft = np.full(len(domain), -12, np.float32)
+    target = draft.copy()
+    draft[kept] = scores
+    target[kept[::2]] = scores[::2]
+    target[outside] = scores[1::2]
+    return ids, target, draft
+
+
 @pytest.mark.parametrize("queued", [False, True])
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-def test_compact_rejection_removes_every_uncommitted_target_and_draft_cache_row(monkeypatch, queued, dtype):
-    from compact_proposal_law import IDS, PROMPT, continuation, logits, runtime
+def test_compact_rejection_removes_every_uncommitted_target_and_draft_cache_row(
+    monkeypatch, queued, dtype, builtin_proposal_logits
+):
+    from compact_proposal_law import PROMPT, continuation, runtime
 
+    ids, target, draft = builtin_proposal_logits
+    target[ids] = -np.inf
     monkeypatch.setenv("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", str(int(queued)))
-    result = continuation(runtime(*logits(disjoint=True), dtype=dtype, track_cache=True), 17, length=18, final_state=True)
+    result = continuation(runtime(target, draft, ids, dtype=dtype, track_cache=True), 17, length=18, final_state=True)
     assert result.stats.rejected_drafts > 0 and sum(result.stats.accepted_by_depth) == 0
     assert (result.stats.sampled_draft_chain_rounds > 0) == queued
-    assert set(result.tokens).isdisjoint(IDS.tolist())
+    assert set(result.tokens).isdisjoint(ids)
     state = result.final_state
     assert state.safe_to_commit
     for caches, expected in ((state.final_trunk_cache, PROMPT + list(result.tokens)),
@@ -450,6 +480,11 @@ def test_compact_rejection_removes_every_uncommitted_target_and_draft_cache_row(
         assert max(cache.trimmed) >= 2  # the verify and draft both wrote speculative successors
         assert cache.offset == len(expected)
         assert cache.state[0].reshape(-1).tolist() == expected
+    print("BUILTIN_COMPACT_REJECT " + json.dumps(dict(
+        dtype=str(dtype), queued=queued, rejected=result.stats.rejected_drafts,
+        target_cache=state.final_trunk_cache[0].offset, draft_cache=state.final_committed_mtp_cache[0].offset,
+        outside_table=len(result.tokens),
+    )))
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
@@ -471,24 +506,44 @@ def test_compact_device_distribution_matches_independently_ranked_full_logits(dt
     chain.release(plan)
 
 
-def test_million_cpu_proposals_keep_the_native_target_law():
-    from compact_proposal_law import IDS, assess, logits, reference
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_million_proposals_from_the_shipped_table_keep_the_native_target_law(dtype, builtin_proposal_logits):
+    from hashlib import sha256
+    from compact_proposal_law import NATIVE, assess, reference, runtime
     from mtplx.sampling import acceptance_probability, residual_distribution
 
-    target, draft = logits()
-    p = reference(target.astype(np.float16), np.arange(len(target)))
-    q = reference(draft.astype(np.float16), IDS)
+    ids, target, draft = builtin_proposal_logits
+    rt = runtime(target, draft, ids, dtype=dtype)
+    plan, reason = chain.claim(rt, NATIVE)
+    assert plan is not None, reason
+    try:
+        logits = rt.model._mtplx_draft_lm_head(mx.array([[3]]))
+        local, values, probs = chain.device_support(plan, logits)
+        q_sparse = chain.host_distribution(plan, np.asarray(local), np.asarray(values), np.asarray(probs))
+    finally:
+        chain.release(plan)
+    p = reference(target, np.arange(len(target)))
+    expected_q = reference(draft, ids)
+    assert q_sparse is not None and q_sparse.vocab_size == len(target)
+    np.testing.assert_array_equal(q_sparse.token_ids, np.flatnonzero(expected_q))
+    np.testing.assert_allclose(q_sparse.to_dense(), expected_q, rtol=4e-7, atol=2e-8)
+    assert 0.2 < p[ids].sum() < 0.8
     p_sparse = SparseDistribution(np.flatnonzero(p), p[p > 0], len(p))
-    q_sparse = SparseDistribution(np.flatnonzero(q), q[q > 0], len(q))
     rng = np.random.default_rng(78)
-    tokens = rng.choice(len(q), size=1_000_000, p=q)
-    ratio = np.array([acceptance_probability(p_sparse, q_sparse, i) for i in range(len(q))])
-    dropped = rng.random(len(tokens)) >= ratio[tokens]
+    picks = rng.choice(len(q_sparse.token_ids), size=1_000_000, p=q_sparse.probs)
+    tokens = q_sparse.token_ids[picks]
+    ratio = np.array([acceptance_probability(p_sparse, q_sparse, int(i)) for i in q_sparse.token_ids])
+    dropped = rng.random(len(tokens)) >= ratio[picks]
     residual = residual_distribution(p_sparse, q_sparse)
     tokens[dropped] = rng.choice(residual.token_ids, size=int(dropped.sum()), p=residual.probs)
     row = assess(np.bincount(tokens, minlength=len(p)), p, len(tokens), int((~dropped).sum()),
                  int(dropped.sum()), 0, 78)
-    print("CPU_COMPACT_LAW " + json.dumps(row))
+    counts = row.pop("counts")
+    row.update(dtype=str(dtype), ranked_ids=len(ids), target_ids=len(p),
+               table_sha256=sha256(ids.astype("<i4").tobytes()).hexdigest(),
+               emitted_outside_table=int((~np.isin(tokens, ids)).sum()),
+               counts={int(i): counts[i] for i in p_sparse.token_ids})
+    print("BUILTIN_COMPACT_LAW " + json.dumps(row))
 
 
 def test_target_only_mass_and_equal_compact_logits_at_a_nucleus_boundary():
@@ -508,20 +563,26 @@ def test_target_only_mass_and_equal_compact_logits_at_a_nucleus_boundary():
 
 @pytest.mark.parametrize("queued", [False, True], ids=["serial", "queued"])
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-def test_compact_two_token_continuations_follow_the_native_target(monkeypatch, queued, dtype):
+@pytest.mark.parametrize("use_builtin", [False, True], ids=["small-table", "shipped-table"])
+def test_compact_two_token_continuations_follow_the_native_target(
+    monkeypatch, queued, dtype, use_builtin, builtin_proposal_logits
+):
     from compact_proposal_law import NATIVE, IDS, check_draws, continuation, logits, reference, runtime
 
     monkeypatch.setenv("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", str(int(queued)))
-    target, draft = logits()
-    rt = runtime(target, draft, dtype=dtype)
+    ids, target, draft = builtin_proposal_logits if use_builtin else (IDS, *logits())
+    rt = runtime(target, draft, ids, dtype=dtype)
     input_logits = np.asarray(mx.array(target, dtype=dtype).astype(mx.float32))
     expected = reference(input_logits, np.arange(len(target)), NATIVE)
-    assert 0.05 < expected[IDS].sum() < 0.95
+    assert 0.05 < expected[ids].sum() < 0.95
     # Quick deterministic integration gate in the suite; release qualification
     # runs the same entry point and laws with 100,000 independent seeds per reader.
     draws = 100_000 if os.environ.get("MTPLX_RUN_COMPACT_LAW") == "1" else 512
     row = check_draws(lambda seed: continuation(rt, seed), expected, draws, queued=queued)
-    print("COMPACT_LAW " + json.dumps({"dtype": str(dtype), **row}))
+    if use_builtin:
+        counts = row.pop("counts")
+        row["counts"] = {int(i): counts[i] for i in np.flatnonzero(expected)}
+    print("COMPACT_LAW " + json.dumps({"dtype": str(dtype), "table_rows": len(ids), **row}))
 
 
 def test_numpy_candidate_probabilities_reconstruct_the_exact_full_id_nucleus():

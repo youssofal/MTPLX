@@ -967,9 +967,11 @@ def run_kernel_selfcheck(
             _record(lane, _SDPA_TOLERANCE, lambda: _check_gqa_packed(mx, dtype, kernel, d=d, q_len=rows))
             return
         from .kernels import launch_cuts
-        from .kernels.sdpa_gqa_packed import PROOF_CAPACITIES, prove_attention, sdpa_gqa_packed_tail
+        from .kernels.sdpa_gqa_packed import PROOF_CAPACITIES, prove_attention, verify_kernel
+        from .nax_detect import nax_available
 
-        results, why = prove_attention(proofs, lane, kernel or sdpa_gqa_packed_tail,
+        fallback = kernel or verify_kernel(rows, False, portable=not nax_available())
+        results, why = prove_attention(proofs, lane, fallback,
                                        attention_geometry, attention_dtype or dtype, rows,
                                        PROOF_CAPACITIES[-1] if attention_budget is None else attention_budget)
         launch_cuts.model_verdict("packed_verify_attention", f"{lane}: {why}" if why else None)

@@ -171,10 +171,35 @@ def build_ir(
         position = first_step[buffer]
         return f"step {position} ({raw_steps[position][1]})"
 
+    def reused_constant(trace_id: int, snapshot: Any, length: int) -> BufferIR | None:
+        """The constant an output's buffer held before MLX handed its memory to the output.
+
+        Evaluating one graph, MLX frees a one-use constant (a Python scalar
+        made into an array) after its last launch and may give the same Metal
+        buffer to an array computed later in the same evaluation. The trace
+        sees one address read first and written later. Every read before the
+        first write belongs to the constant, so a copy of its first-bind bytes
+        serves those reads and the output keeps its own buffer. A step that
+        reads and writes the address at once could depend on the old bytes,
+        so that recording stays refused.
+        """
+
+        first_write = written.get(trace_id)
+        if first_write is None or snapshot is None or length > limit:
+            return None
+        step = raw_steps[first_write]
+        if any(int(buffer) == trace_id and access == "r" for _slot, buffer, _offset, access in step[4]):
+            return None
+        if len(step) > 13 and step[13] is not None and int(step[13][0]) == trace_id:
+            return None
+        return BufferIR(len(buffers), "const", length, data=bytes(snapshot))
+
     # ---- roles
     buffers: list[BufferIR] = []
     id_of: dict[int, int] = {}  # trace buffer -> program buffer id
     id_by_ptr: dict[int, int] = {}
+    # trace buffer -> (first step that writes it, program buffer serving the reads before it)
+    constant_before: dict[int, tuple[int, int]] = {}
     for trace_id in order:
         row = trace_buffers[trace_id]
         _tid, ptr, length, snapshot = row[:4]
@@ -201,11 +226,16 @@ def build_ir(
             buf = BufferIR(new_id, "pinned", length, index=pin_slot(ptr))
         elif ptr in output_by_ptr:
             if first_use[trace_id] == "r":
-                raise Refused(
-                    "undeclared_state",
-                    f"output {output_by_ptr[ptr][0]} lives in a buffer that {where_first(trace_id)} "
-                    "reads before anything writes it, and no declared input covers it",
-                )
+                constant = reused_constant(trace_id, snapshot, length)
+                if constant is None:
+                    raise Refused(
+                        "undeclared_state",
+                        f"output {output_by_ptr[ptr][0]} lives in a buffer that {where_first(trace_id)} "
+                        "reads before anything writes it, and no declared input covers it",
+                    )
+                buffers.append(constant)
+                constant_before[trace_id] = (written[trace_id], constant.id)
+                new_id = len(buffers)
             buf = BufferIR(new_id, "output", length, index=output_by_ptr[ptr][0])
         elif first_use[trace_id] == "r":
             if is_written:
@@ -279,9 +309,13 @@ def build_ir(
             raise Refused("output_view_offset", f"output {index} over output {first}")
         output_irs.append(_array_ir(ref, buffer_id))
 
+    def program_buffer(trace_id: int, position: int) -> int:
+        early = constant_before.get(trace_id)
+        return early[1] if early is not None and position < early[0] else id_of[trace_id]
+
     # ---- steps
     steps: list[StepIR] = []
-    for step in raw_steps:
+    for position, step in enumerate(raw_steps):
         grid = step[13] if len(step) > 13 else None
         threadgroup = tuple(int(v) for v in step[9])
         if grid is None and _INDIRECT_GRIDS:
@@ -297,7 +331,7 @@ def build_ir(
                 kernel=int(step[0]),
                 kernel_name=str(step[1]),
                 bindings=[
-                    (int(slot), id_of[int(buffer)], int(offset), "r" if access == "r" else "w")
+                    (int(slot), program_buffer(int(buffer), position), int(offset), "r" if access == "r" else "w")
                     for slot, buffer, offset, access in step[4]
                 ],
                 inline=[(int(slot), bytes(data)) for slot, data in step[5]],
@@ -306,7 +340,7 @@ def build_ir(
                     (0, 0, 0) if grid is not None else tuple(int(v) for v in step[8]),
                     threadgroup,
                 ),
-                indirect_grid=(id_of[int(grid[0])], int(grid[1])) if grid is not None else None,
+                indirect_grid=(program_buffer(int(grid[0]), position), int(grid[1])) if grid is not None else None,
                 barrier_before=bool(step[10]),
                 mark=str(step[11]),
                 tg_memory=[(int(slot), int(length)) for slot, length in step[6]],

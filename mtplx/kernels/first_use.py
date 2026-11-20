@@ -23,10 +23,20 @@ from mtplx.backends.geometry import Geometry
 log = logging.getLogger(__name__)
 
 
-# Tight margins need millisecond buffers and interleaved samples. A losing
-# install must reproduce on a separate load before it can retire a shape.
-_WIN_PERCENT, _LOSS_PERCENT = 5, 2
+# A busy GPU may vary both arms while still pricing every replay of one below the other.
+_RACE_MARGIN_PERCENT = 5
+_OVERLAP_RETRY_SECONDS = 24 * 60 * 60
 _RACE_ROUNDS, _BUFFER_NS, _MIN_BUFFER_NS, _MAX_REPEATS = 9, 1_500_000, 1_000_000, 4096
+
+
+def _race_decision(stock, candidate):
+    """A separated sub-margin price is a tie. Touching or crossing ranges need another visit."""
+    stock_min, candidate_min = min(stock), min(candidate)
+    if max(candidate) < stock_min:
+        return "win" if candidate_min * 100 <= stock_min * (100 - _RACE_MARGIN_PERCENT) else "tie"
+    if max(stock) < candidate_min:
+        return "loss" if candidate_min * 100 >= stock_min * (100 + _RACE_MARGIN_PERCENT) else "tie"
+    return "inconclusive"
 
 
 @dataclass(frozen=True)
@@ -55,12 +65,9 @@ class GpuRace:
         if self.stock_encode:
             stock, candidate = self.priced_arms()
             fields.update(price_metric="encode_plus_gpu", stock_encode_gpu_ns=min(stock),
-                          candidate_encode_gpu_ns=min(candidate))
+                          candidate_encode_gpu_ns=min(candidate), stock_encode_gpu_max_ns=max(stock),
+                          candidate_encode_gpu_max_ns=max(candidate))
         return fields
-
-    def stable(self, margin):
-        return all((max(arm) - min(arm)) * 100 <= margin * min(arm)
-                   for arm in self.priced_arms())
 
 
 def moe_geometry(config):
@@ -252,8 +259,8 @@ class ProofCache:
     def decide(self, name, shape, prove, *, race=None):
         """Return (plan, reason). prove() returns that pair. Optional race(plan) returns two GPU minima in ns.
 
-        Deterministic declines are reusable too. An unavailable cache runs the proof in place.
-        A probe or timer that fails leaves the stock path serving and is retried on the next install.
+        Completed prices survive a reload. Overlapping samples can be retried once a day.
+        A first probe or timer that fails without a measurement is retried on the next install.
         """
         with self._lock:
             return self._decide(name, shape, prove, race)
@@ -264,20 +271,22 @@ class ProofCache:
             return self._memo[key]
         self._prepare()
         path = self.directory / f"{name}-{key}.json" if self.directory and re.fullmatch(r"[A-Za-z0-9_.-]+", name) else None
-        prior_loss = False
+        expired_race = None
         if path is not None:
             try:
                 saved = json.loads(path.read_bytes())
                 result, timing = saved["result"], saved["race"]
-                if saved["checksum"] != _digest([self.identity, key, result, timing]) or len(result) != 2:
+                if (saved["checksum"] != _digest([self.identity, key, result, timing]) or len(result) != 2 or
+                        (timing is not None and not isinstance(timing, dict))):
                     raise ValueError("proof checksum or result layout differs")
-                prior_loss = bool(timing and timing["decision"] == "loss" and not timing["confirmed"])
-                if not prior_loss:
+                retry_after = timing.get("retry_after") if timing else None
+                if retry_after is None or time.time() < retry_after:
                     if timing is not None:
                         self._races.setdefault(name, {})[key] = {**timing, "from_cache": True}
                     self.hits += 1
                     self._memo[key] = tuple(result)
                     return self._memo[key]
+                expired_race = timing
             except FileNotFoundError:
                 pass
             except (OSError, KeyError, TypeError, ValueError) as exc:
@@ -291,42 +300,37 @@ class ProofCache:
                 raise ValueError("a proof must return either a plan or a decline reason")
             persist = plan is not None or isinstance(reason, Mismatch)
             if plan is not None and race is not None:
+                started = time.perf_counter()
                 samples = race(plan)
+                elapsed = time.perf_counter() - started
                 stock, candidate = samples
                 if any(type(t) is not int or t <= 0 for t in (stock, candidate)):
                     raise ValueError("missing Metal command-buffer timestamps")
-                stock_price, candidate_price = stock, candidate
-                if isinstance(samples, GpuRace):
-                    stock_price, candidate_price = map(min, samples.priced_arms())
-                if candidate_price * 100 <= stock_price * (100 - _WIN_PERCENT):
-                    decision, margin = "win", _WIN_PERCENT
-                elif candidate_price * 100 >= stock_price * (100 + _LOSS_PERCENT):
-                    decision, margin = "loss", _LOSS_PERCENT
-                else:
-                    decision, margin = "inconclusive", _WIN_PERCENT
+                arms = ((stock,), (candidate,))
                 details = {}
                 if isinstance(samples, GpuRace):
+                    arms = samples.priced_arms()
                     details = samples.receipt()
-                    if not samples.stable(margin):
-                        decision = "inconclusive"
+                decision = _race_decision(*arms)
                 timing = {"shape": shape, "stock_gpu_ns": stock, "candidate_gpu_ns": candidate,
-                          "decision": decision, "confirmed": decision == "win" or (decision == "loss" and prior_loss),
-                          **details}
+                          "decision": decision, "confirmed": decision != "inconclusive", "measured_s": elapsed, **details}
+                if decision == "inconclusive":
+                    timing["retry_after"] = time.time() + _OVERLAP_RETRY_SECONDS
                 self._races.setdefault(name, {})[key] = {**timing, "from_cache": False}
                 if decision != "win":
+                    stock_price, candidate_price = map(min, arms)
                     metric = "encode plus GPU" if details.get("price_metric") == "encode_plus_gpu" else "GPU"
                     plan, reason = None, f"{metric} minimum {candidate_price} ns vs stock {stock_price} ns ({decision})"
-                persist = decision != "inconclusive"
         except Exception as exc:  # GPU or compiler failure is a verdict for this load only
             plan, reason = None, f"{name} first-use check raised {type(exc).__name__}: {exc}"
             persist = False
 
+        if expired_race is not None and not persist:
+            # A failed refresh must not charge the next launch for today's retry again.
+            timing = {**expired_race, "retry_after": time.time() + _OVERLAP_RETRY_SECONDS, "retry_error": str(reason)}
+            self._races.setdefault(name, {})[key] = {**timing, "from_cache": True}
+            persist = True
         self._memo[key] = (plan, reason)
-        if prior_loss and not persist and path is not None:
-            try:
-                path.unlink(missing_ok=True)  # a later loss needs a fresh confirming boot
-            except OSError as exc:
-                log.warning("Could not clear the earlier loss at %s: %s", path, exc)
         if persist and path is not None:
             result = [plan, reason]
             try:

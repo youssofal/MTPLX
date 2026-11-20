@@ -664,6 +664,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 )
         elif should_use_gqa_packed:
             from .kernels.sdpa_gqa_packed import (
+                sdpa_gqa_packed_portable,
                 sdpa_gqa_packed_tail,
                 sdpa_gqa_packed_tail_grouped,
             )
@@ -762,6 +763,12 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     )
             if output is not None:
                 pass
+            elif checked is not None and int(queries.shape[2]) <= 8:
+                route = "gqa_packed_portable"
+                output = sdpa_gqa_packed_portable(
+                    queries=queries, keys=cache.keys, values=cache.values, offset=cache.offset,
+                    scale=self.scale, mask=mask if isinstance(mask, mx.array) else None,
+                )
             # Grouped wins past the second-bank register cliff: 2026-08-25
             # three-way sweep at 71k — bank2 ahead at QL5-6; grouped ahead
             # from QL7 (QL8 68.6 vs stock 83.7; QL9 with the mixed 4+5 v3

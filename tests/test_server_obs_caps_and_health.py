@@ -419,11 +419,12 @@ def test_health_carries_the_static_race_and_requests_carry_forward_counts(monkey
     state.runtime = SimpleNamespace(kernel_proofs=cache, model=SimpleNamespace(), routed_moe_lane=True)
     launch_cuts.engaged("priced", 4)
     openai._record_request_metrics(state, {"request_id": "race", "launch_cuts": {"priced": {"engaged": 1, "declined": {}}}})
-    expected = [{"shape": [16, 2, 256], "stock_gpu_ns": 100, "candidate_gpu_ns": 98,
-                 "decision": "inconclusive", "confirmed": False, "from_cache": False}]
     assert _logged_record(state)["launch_cuts"]["priced"] == {"engaged": 1, "declined": {}}
     assert "kernel_proofs" not in _logged_record(state)
-    assert openai._health_degradation_payload(state)["launch_cuts"]["priced"]["races"] == expected
+    race, = openai._health_degradation_payload(state)["launch_cuts"]["priced"]["races"]
+    assert race["measured_s"] >= 0
+    assert race == {"shape": [16, 2, 256], "stock_gpu_ns": 100, "candidate_gpu_ns": 98,
+                    "decision": "tie", "confirmed": True, "measured_s": race["measured_s"], "from_cache": False}
 
 
 def test_request_vocab_label_tracks_a_real_draft_forward():

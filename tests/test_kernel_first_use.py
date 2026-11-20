@@ -1,5 +1,8 @@
+import csv
 import json
 import os
+from collections import Counter
+from pathlib import Path
 
 import pytest
 
@@ -29,25 +32,17 @@ def test_a_speed_race_requires_a_measured_margin_and_a_bit_proof(tmp_path):
         raise AssertionError("race reached a failed bit check")
 
     assert cache.decide("tile", 1, lambda: (None, "bits differ"), race=failed) == (None, "bits differ")
-    for shape, candidate, decision in ((2, 96, "inconclusive"), (3, 95, "win"), (5, 102, "loss"), (6, 101, "inconclusive")):
+    for shape, candidate, decision in ((2, 96, "tie"), (3, 95, "win"), (5, 105, "loss"), (6, 104, "tie")):
         plan, why = cache.decide("tile", shape, lambda: (True, None), race=lambda _: (100, candidate))
         assert (plan is True) == (decision == "win")
         assert (why is None) == (decision == "win")
         receipt = cache.race_report("tile")[-1]
-        assert receipt == {"shape": shape, "stock_gpu_ns": 100, "candidate_gpu_ns": candidate,
-                           "decision": decision, "confirmed": decision == "win", "from_cache": False}
+        assert receipt["decision"] == decision and receipt["confirmed"]
+        assert receipt["stock_gpu_ns"] == 100 and receipt["candidate_gpu_ns"] == candidate
+        assert receipt["measured_s"] >= 0 and not receipt["from_cache"]
         next_load = ProofCache("a", tmp_path)
-        if decision == "inconclusive":
-            assert next_load.decide("tile", shape, lambda: (True, None), race=lambda _: (100, 90)) == (True, None)
-        elif decision == "loss":
-            assert next_load.decide("tile", shape, lambda: (True, None), race=lambda _: (100, candidate)) == (plan, why)
-            assert next_load.race_report("tile")[0]["confirmed"]
-            third = ProofCache("a", tmp_path)
-            assert third.decide("tile", shape, lambda: pytest.fail("confirmed loss rechecked"), race=failed) == (plan, why)
-            assert third.race_report("tile")[0]["from_cache"]
-        else:
-            assert next_load.decide("tile", shape, lambda: (None, "again"), race=failed) == (plan, why)
-            assert next_load.race_report("tile") == [{**receipt, "from_cache": True}]
+        assert next_load.decide("tile", shape, lambda: pytest.fail("cached proof repeated"), race=failed) == (plan, why)
+        assert next_load.race_report("tile") == [{**receipt, "from_cache": True}]
     assert cache.decide("tile", 4, lambda: (True, None), race=lambda _: (100, 0))[0] is None
     assert ProofCache("a", tmp_path).decide("tile", 4, lambda: (True, None), race=lambda _: (100, 80)) == (True, None)
 
@@ -188,19 +183,70 @@ def test_expired_owned_identities_are_pruned_while_unknown_files_survive(tmp_pat
     assert legacy.read_text() == "old format"
 
 
-def test_unstable_batches_do_not_admit_or_confirm_a_loss(tmp_path):
+def test_measured_recurrent_row_ranges_admit_every_separated_win(tmp_path):
     from mtplx.kernels.first_use import GpuRace
 
-    def measure(a, b):
-        arm = GpuRace(tuple(a), tuple(b), 16)
-        cache = ProofCache("device", tmp_path)
-        cache.decide("test", 1, lambda: (True, None), race=lambda _: arm)
-        return cache.race_report("test")[0]
+    # Nine interleaved buffers per arm on a busy Mac. Its original health record
+    # kept both GPU endpoints and the encode-plus-GPU minima for all 80 shapes.
+    fixture = Path(__file__).parent / "fixtures/recurrent_rows_gpu_ranges.csv"
+    decisions = Counter()
+    cold = ProofCache("busy GPU", tmp_path)
+    results = []
+    with fixture.open() as data:
+        for shape, row in enumerate(csv.DictReader(data)):
+            stock = int(row["stock_gpu_ns"]), int(row["stock_gpu_max_ns"])
+            candidate = int(row["candidate_gpu_ns"]), int(row["candidate_gpu_max_ns"])
+            sample = GpuRace(stock, candidate, 1)
+            result = cold.decide("recurrent_rows", shape, lambda: (True, None), race=lambda _: sample)
+            results.append(result)
+            decision = cold.timing_for("recurrent_rows", shape)["decision"]
+            decisions[decision] += 1
+            if decision == "win":
+                assert result == (True, None)
+                assert max(candidate) < min(stock)
+                assert 100 * int(row["candidate_encode_gpu_ns"]) <= 95 * int(row["stock_encode_gpu_ns"])
+    assert decisions == {"win": 52, "loss": 10, "inconclusive": 18}
 
-    assert not measure([100] * 9, [104] * 9)["confirmed"]
-    assert measure([100] * 8 + [180], [84] * 9)["decision"] == "inconclusive"
-    assert not measure([100] * 9, [104] * 9)["confirmed"]
-    assert measure([100] * 9, [104] * 9)["confirmed"]
+    def unexpected(*_):
+        pytest.fail("a warm load repeated a recorded decision")
+
+    warm = ProofCache("busy GPU", tmp_path)
+    for shape, result in enumerate(results):
+        assert warm.decide("recurrent_rows", shape, unexpected, race=unexpected) == result
+    assert (cold.checks, warm.hits, warm.checks) == (80, 80, 0)
+
+
+def test_overlapping_prices_remain_cached_until_the_next_daily_retry(tmp_path, monkeypatch):
+    from mtplx.kernels import first_use
+
+    # The GPU arms separate, but including submission makes their ranges touch.
+    overlap = first_use.GpuRace((100, 120), (50, 60), 20, (0, 0), (0, 40))
+    now = 1000
+    monkeypatch.setattr(first_use.time, "time", lambda: now)
+    first = ProofCache("device", tmp_path)
+    plan, why = first.decide("tile", 1, lambda: (True, None), race=lambda _: overlap)
+    receipt, = first.race_report("tile")
+    assert plan is None and "inconclusive" in why and not receipt["confirmed"]
+    assert receipt["stock_encode_gpu_max_ns"] == 120 and receipt["candidate_encode_gpu_max_ns"] == 100
+    assert receipt["retry_after"] == now + 86400
+    now += 86399
+    warm = ProofCache("device", tmp_path)
+    assert warm.decide("tile", 1, lambda: pytest.fail("early retry"), race=lambda _: overlap) == (plan, why)
+    assert warm.race_report("tile") == [{**receipt, "from_cache": True}]
+    now += 1
+    def interrupted(_):
+        raise RuntimeError("timestamp unavailable")
+    failed = ProofCache("device", tmp_path)
+    assert "timestamp unavailable" in failed.decide("tile", 1, lambda: (True, None), race=interrupted)[1]
+    assert failed.race_report("tile")[0]["retry_after"] == now + 86400
+    warm = ProofCache("device", tmp_path)
+    assert "timestamp unavailable" in warm.decide("tile", 1, lambda: pytest.fail("repeated failed refresh"), race=interrupted)[1]
+    now += 86400
+    retry = ProofCache("device", tmp_path)
+    assert retry.decide("tile", 1, lambda: (True, None), race=lambda _: (100, 80)) == (True, None)
+    now += 7 * 86400
+    settled = ProofCache("device", tmp_path)
+    assert settled.decide("tile", 1, lambda: pytest.fail("settled win retried"), race=lambda _: overlap) == (True, None)
 
 
 def test_native_race_repeats_private_arithmetic_in_one_command_buffer():
@@ -252,7 +298,7 @@ def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(mon
         tiny_model(vocab_size=248_320), SimpleNamespace(eos_token_id=0)))
     actual = mx.device_info
     monkeypatch.setattr(mx, "device_info", lambda *args: {**actual(*args), "device_name": "unrecognized GPU"})
-    monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "a,+sampled_draft_chain,+compact_draft_weights,+compact_draft_vocabulary")
+    monkeypatch.delenv("MTPLX_QWEN4_LAUNCH_CUTS", raising=False)
     config = json.loads((path / "config.json").read_text())
     config["public_model_id"] = "unrecognized-serving-id"
     (path / "config.json").write_text(json.dumps(config))
