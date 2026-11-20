@@ -534,11 +534,11 @@ class MTPBatchGenerationService:
         from dataclasses import replace
         from mtplx.batching.mtp_member import member_steps, read_members
         from mtplx.batching.cohort_cache import CohortCacheDeclined
-        from mtplx.a3b_mtp_batch import A3BMTPBatchCapacityError
-        from mtplx.sampling import NonFiniteLogitsError
-        from starlette.exceptions import HTTPException
         from mtplx.engine.cohort_qwen35 import run_members
         from mtplx.attention_context import interleave_prefill
+
+        class InterleavedRoundFailure(Exception):
+            """Unwind an arriving prefill before disposing of a failed shared decode."""
 
         programs = {program.phase: program for program in self.lane.native_programs}
         # A public request ID is a client hint and may repeat. The job object owns the live row.
@@ -563,49 +563,66 @@ class MTPBatchGenerationService:
             for cut, reason in refusals:
                 destination.setdefault(cut, Counter())[reason] += 1
 
+        def release_member(job, stream=None):
+            live.pop(job, None)
+            measured = finish_report(job) if job in widths else {}
+            with self._condition:
+                self._active.remove(job)
+                if stream is not None:
+                    self._accepted_drafts += stream.accepted_drafts
+                    self._rejected_drafts += stream.rejected_drafts
+            self._finalize_on_owner([job])
+            job.finish_finalize_ownership(finalized=True)
+            jobs.remove(job)
+            return measured
+
+        def publish_error(job, exc):
+            job.request_observability["native_cohort_error_after_tokens"] = len(job.tokens)
+            with self._condition:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+            if not job.future.done():
+                job.future.set_exception(exc)
+
+        def fail_member(job, exc):
+            if self._shutdown:
+                raise exc  # owner cleanup failed; no further request may use it
+            release_member(job)
+            publish_error(job, exc)
+
+        def fail_round(exc):
+            # Only the rows that entered this physical round can have partial
+            # GPU writes. Unstarted requests still own their original prompts.
+            if self._shutdown:
+                raise exc
+            for incumbent in tuple(live):
+                fail_member(incumbent, exc)
+
         def advance(job, generator, result=None, *, first=False):
             try:
                 step = next(generator) if first else generator.send(result)
                 live[job] = generator, step
             except StopIteration as end:
-                live.pop(job, None)
                 stream = end.value
-                with self._condition:
-                    self._active.remove(job)
-                    self._accepted_drafts += stream.accepted_drafts
-                    self._rejected_drafts += stream.rejected_drafts
-                measured = finish_report(job)
-                # The owner releases a completed request before a later admission.
-                # Its tokens and final cache must not be held by a perpetual cohort.
-                self._finalize_on_owner([job])
-                job.finish_finalize_ownership(finalized=True)
-                if stream.finish_reason == "cancelled":
-                    self._close_terminal_job(job, finish_reason="cancelled")
-                    jobs.remove(job)
-                    return
-                peak = max(measured, default=1)
-                self._complete_cohort_job(
-                    job, finish_reason=stream.finish_reason, route_id=self.lane.route_id,
-                    real_width=peak, fixed_width=peak, target_cycles=stream.cycles,
-                    cohort_started_s=job.admitted_s if job.admitted_s is not None else started,
-                    row_accepted_drafts=stream.accepted_drafts, row_rejected_drafts=stream.rejected_drafts,
-                    terminal_perf_s=stream.terminal_perf_s, repetition_stop=stream.repetition_stop,
-                    final_state=stream.final_state,
-                )
-                jobs.remove(job)
-            except (A3BMTPBatchCapacityError, MemoryError, NonFiniteLogitsError, HTTPException) as exc:
-                # Admission, sampling and cache growth operate on this member's state.
-                # Its failure must not publish or rewind another member's completed round.
-                live.pop(job, None)
-                finish_report(job)
-                with self._condition:
-                    self._active.remove(job)
-                    self._last_error = f"{type(exc).__name__}: {exc}"
-                self._finalize_on_owner([job])
-                job.finish_finalize_ownership(finalized=True)
-                if not job.future.done():
-                    job.future.set_exception(exc)
-                jobs.remove(job)
+                measured = release_member(job, stream)
+                try:
+                    if stream.finish_reason == "cancelled":
+                        self._close_terminal_job(job, finish_reason="cancelled")
+                        return
+                    peak = max(measured, default=1)
+                    self._complete_cohort_job(
+                        job, finish_reason=stream.finish_reason, route_id=self.lane.route_id,
+                        real_width=peak, fixed_width=peak, target_cycles=stream.cycles,
+                        cohort_started_s=job.admitted_s if job.admitted_s is not None else started,
+                        row_accepted_drafts=stream.accepted_drafts, row_rejected_drafts=stream.rejected_drafts,
+                        terminal_perf_s=stream.terminal_perf_s, repetition_stop=stream.repetition_stop,
+                        final_state=stream.final_state,
+                    )
+                except Exception as exc:
+                    publish_error(job, exc)
+            except Exception as exc:
+                if isinstance(exc, InterleavedRoundFailure) or (first and isinstance(exc, CohortCacheDeclined)):
+                    raise
+                fail_member(job, exc)
 
         def decode_round():
             for phase in (*("draft",) * self.lane.geometry.speculative_depth, "verify", "append"):
@@ -692,6 +709,12 @@ class MTPBatchGenerationService:
                             counters["indirect_expert_dispatches"] += indirect
                     advance(job, generator, output)
 
+        def interleaved_round():
+            try:
+                decode_round()
+            except Exception as exc:
+                raise InterleavedRoundFailure() from exc
+
         def prepare(job):
             if reason := job.request_observability.get("native_cohort_serial_fallback"):
                 serial.append(job)
@@ -704,7 +727,7 @@ class MTPBatchGenerationService:
             base = request.prepare_prompt or self.lane.prefill_request
             def prefill(ids, **kwargs):
                 if live:
-                    with interleave_prefill(decode_round):
+                    with interleave_prefill(interleaved_round):
                         return base(ids, prefill_callback=job.emit_prefill, **kwargs)
                 return base(ids, prefill_callback=job.emit_prefill, **kwargs)
             generator = member_steps(self.lane, replace(request, prepare_prompt=prefill))
@@ -728,16 +751,31 @@ class MTPBatchGenerationService:
         try:
             while pending or live:
                 while pending:
-                    prepare(pending.pop(0))
+                    job = pending.pop(0)
+                    try:
+                        prepare(job)
+                    except InterleavedRoundFailure as failure:
+                        fail_round(failure.__cause__)
+                        # No token was emitted by this prefill. Start it on fresh
+                        # request state after the failed participants have exited.
+                        if job.vision_splice is not None:
+                            job.vision_splice.reset()
+                        job.request_observability["native_cohort_prefill_retried"] = True
+                        pending.insert(0, job)
+                    except Exception as exc:
+                        fail_member(job, exc)
                 if live:
-                    decode_round()
+                    try:
+                        decode_round()
+                    except Exception as exc:
+                        fail_round(exc)
                 if not serial:
                     joined = self._take_native_pending(cohort_key, self.lane.geometry.cohort_slots - len(live))
                     jobs.extend(joined)
                     pending.extend(joined)
-            for job in serial:
-                self._run_solo(job)
-                jobs.remove(job)
+            if serial:
+                self._run_b1_exact_serial(serial)
+                jobs.clear()
         finally:
             if jobs:
                 finalized = False

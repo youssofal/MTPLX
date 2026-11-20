@@ -111,8 +111,13 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
             capture_final_state=True,
             cancel_error=lambda job: RuntimeError("cancelled " + job.request_id),
         )
-        for i in range(4)
+        for i in range(5 if depth == 1 else 4)
     ]
+    invalid = jobs.pop() if depth == 1 else None
+    if invalid is not None:
+        def invalid_prompt(*args, **kwargs):
+            raise ValueError("invalid request prefill")
+        invalid.prepare_prompt = invalid_prompt
     jobs[0].request_id = jobs[1].request_id = "retry-hint"
     jobs[3].prompt_ids = [*vision.PROMPT, *jobs[3].prompt_ids]
     jobs[3].vision_splice = VisionSplice(
@@ -142,6 +147,8 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
     jobs[3].vision_splice.reset()
 
     def admit(_tokens):
+        if invalid is not None and not invalid.finalize_owner_accepted:
+            service.submit(invalid)
         if not jobs[3].finalize_owner_accepted:
             service.submit(jobs[3])
 
@@ -174,6 +181,10 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
             assert state.safe_to_commit
             offsets = [entry.offset for entry in state.final_trunk_cache if hasattr(entry, "keys")]
             assert offsets and set(offsets) == {len(job.prompt_ids) + len(solo[i])}
+    if invalid is not None:
+        with pytest.raises(ValueError, match="invalid request prefill"):
+            invalid.future.result(timeout=5)
+        assert invalid.request_observability["native_cohort_error_after_tokens"] == 0
     stats = service.snapshot()
     if shared_cuts:
         assert stats["native_phase_routes"]["draft"]["native_shared_input_norm_rounds"] > 0
@@ -181,7 +192,7 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
         assert any(e.cut_dispatches.get(token_embedding.CUT) == 1
                    and e.cut_dispatches.get(residual_norm.CUT) == len(model.language_model.model.layers) for e in entries)
     assert stats["native_verify_share"] == stats["native_phase_routes"]["verify"]["native"] / stats["target_verify_cycles"]
-    assert stats["native_verify_widths"][4] > 0 and stats["admissions_during_decode"] == 1
+    assert stats["native_verify_widths"][4] > 0 and stats["admissions_during_decode"] == 1 + (invalid is not None)
     assert stats["pending"] == stats["active"] == 0
     # A real replay must issue one command buffer for all the verified rows.
     report = lane.native_programs[0].site.report()
