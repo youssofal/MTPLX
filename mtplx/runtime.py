@@ -982,10 +982,8 @@ def load(
             logger.info("[nax-verify] %s", nax_report)
         from .kernels.gdn_recurrence_wide import serve_stock_hybrid_experts
 
-        # The 35B-A3B's prefill recurrence on the wide kernel (class C, checked
-        # against the stock kernel at first use; tensor-unit Macs, where it
-        # was timed). Other trunks keep their own routes.
-        wide_recurrence_report = serve_stock_hybrid_experts(model)
+        # The routed trunk prices its plain SIMD recurrence on its own GPU.
+        wide_recurrence_report = serve_stock_hybrid_experts(model, proofs=proofs)
         if wide_recurrence_report.get("served"):
             logger.info("[gdn-wide-recurrence] %s", wide_recurrence_report)
         from .qwen_row_owned_router import (

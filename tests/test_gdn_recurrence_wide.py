@@ -269,3 +269,27 @@ def test_a_short_prompt_keeps_the_stock_bits(monkeypatch):
     with attention_phase("prefill"):
         mx.eval(*wide.gated_delta_update(q, k, v, a, b, A_log, dt_bias, state))
     assert wide.stats()["calls"] == 1 and wide.stats()["checks"] == 1
+
+
+def test_a_portable_model_prices_a_prefill_rung_once_per_load(monkeypatch):
+    from mtplx.kernels import first_use
+    from mtplx.kernels.first_use import ProofCache
+
+    q, k, v, a, b, log, bias, state = _case(256, value_heads=4, key_heads=2)
+    g, beta = _gates(a, b, log, bias)
+    seen = []
+
+    def time_arms(stock, candidate, inputs):
+        seen.append(inputs[0].shape[1])
+        return 100, 98  # inconclusive; use stock until a new model is loaded
+
+    monkeypatch.setattr(first_use, "gpu_minima", time_arms)
+    monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
+    monkeypatch.delenv(wide.ENV)
+    proofs = ProofCache(None, None)
+    with attention_phase("prefill"):
+        for policy in ((proofs, {}), (proofs, {})):
+            assert wide.recurrence(q, k, v, g, beta, state, policy=policy) is None
+            assert wide.recurrence(q, k, v, g, beta, state, policy=policy) is None
+    assert seen == [256, 256]
+    assert proofs.race_report(wide.CUT)[0]["decision"] == "inconclusive"

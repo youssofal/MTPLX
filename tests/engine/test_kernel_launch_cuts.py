@@ -69,6 +69,9 @@ DEFAULT_SET = {
 NAMED_ONLY = ("topk_select", "qsa_draft_rows")
 
 
+PRICED_PREFILL_AND_VERIFY = {"packed_verify_attention", "gdn_prefill_recurrence"}
+
+
 def _class_a() -> list[str]:
     launch_cuts.load_all()
     return sorted(name for name, (klass, _what) in launch_cuts.CUTS.items() if klass == "A")
@@ -101,7 +104,7 @@ def test_switch_default_is_the_default_set_and_zero_is_none(monkeypatch):
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     names = _class_a()
     assert DEFAULT_SET | set(NAMED_ONLY) <= set(names)
-    defaults = DEFAULT_SET | {"compact_draft_weights", "compact_draft_vocabulary", "sampled_draft_chain", "packed_verify_attention"}
+    defaults = DEFAULT_SET | PRICED_PREFILL_AND_VERIFY | {"compact_draft_weights", "compact_draft_vocabulary", "sampled_draft_chain"}
     assert set(launch_cuts.DEFAULT_ON) == defaults
     for value in (None, "a"):
         if value is not None:
@@ -171,10 +174,10 @@ def test_a_new_class_a_cut_is_off_until_the_switch_names_it(monkeypatch):
         assert launch_cuts.requested(name), name
 
 
-def test_class_c_cuts_are_off_unless_named(monkeypatch):
+def test_unadmitted_class_c_cuts_are_off_unless_named(monkeypatch):
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     for name, (klass, _what) in launch_cuts.CUTS.items():
-        if klass == "C" and name != "packed_verify_attention":
+        if klass == "C" and name not in PRICED_PREFILL_AND_VERIFY:
             assert not launch_cuts.requested(name)
             monkeypatch.setenv(launch_cuts.ENV, f"a,{name}")
             assert launch_cuts.requested(name)
@@ -945,7 +948,7 @@ def test_cuts_are_proven_on_the_gpu_path_an_m1_to_m4_takes():
     line = next(l for l in out.stdout.splitlines() if l.startswith("REPORT "))
     report = json.loads(line[len("REPORT "):])
     for name, entry in report.items():
-        if name in {"draft_expert_block", "packed_verify_attention", "compact_draft_vocabulary", "compact_draft_weights", "sampled_draft_chain"}:
+        if name in PRICED_PREFILL_AND_VERIFY | {"draft_expert_block", "compact_draft_vocabulary", "compact_draft_weights", "sampled_draft_chain"}:
             assert entry["proven"] is None  # no model or request in this process
             continue
         if entry["requested"] and entry["off_reason"] != "the rows kernel itself is off on this GPU":
