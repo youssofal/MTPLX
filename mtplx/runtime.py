@@ -1049,7 +1049,7 @@ def load(
         # MoE block left gets the one-kernel prefill tail (class A, from #558).
         from .moe_prefill_combine import install as _install_moe_prefill_combine
 
-        combine_report = _install_moe_prefill_combine(model)
+        combine_report = _install_moe_prefill_combine(model, proofs=proofs)
         if combine_report.get("installed"):
             logger.info("[moe-prefill-combine] %s", combine_report)
         # A trunk of routed expert blocks runs each block's decode rows in

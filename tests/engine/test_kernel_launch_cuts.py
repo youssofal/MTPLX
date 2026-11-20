@@ -53,6 +53,7 @@ DEFAULT_SET = {
     "hc_read_widths",
     "hc_v3_pending",
     "moe_draft_row",
+    "moe_prefill_combine",
     "moe_one_row",
     "moe_shared",
     "qsa_block_topk",
@@ -189,7 +190,7 @@ def test_every_requested_cut_is_proven_on_this_gpu(monkeypatch):
     report = launch_cuts.prove_all()
     for name in _class_a():
         assert report[name]["requested"], name
-        if name == "draft_expert_block":
+        if name in {"draft_expert_block", "moe_prefill_combine"}:
             assert report[name]["proven"] is None  # the draft layer supplies its operands at install
         else:
             assert report[name]["proven"] is True, (name, report[name]["off_reason"])
@@ -948,7 +949,7 @@ def test_cuts_are_proven_on_the_gpu_path_an_m1_to_m4_takes():
     line = next(l for l in out.stdout.splitlines() if l.startswith("REPORT "))
     report = json.loads(line[len("REPORT "):])
     for name, entry in report.items():
-        if name in PRICED_PREFILL_AND_VERIFY | {"draft_expert_block", "compact_draft_vocabulary", "compact_draft_weights", "sampled_draft_chain"}:
+        if name in PRICED_PREFILL_AND_VERIFY | {"draft_expert_block", "moe_prefill_combine", "compact_draft_vocabulary", "compact_draft_weights", "sampled_draft_chain"}:
             assert entry["proven"] is None  # no model or request in this process
             continue
         if entry["requested"] and entry["off_reason"] != "the rows kernel itself is off on this GPU":
