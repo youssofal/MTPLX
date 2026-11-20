@@ -224,6 +224,11 @@ def install_frspec_draft_head(
         head = getattr(text, "_mtplx_draft_lm_head", None)
     if head is None:
         return {"installed": False, "reason": "no_draft_lm_head"}
+    # The full-domain projection the table is cut from, as a callable head (a
+    # tied embedding's wrapper, the target's own head, or the configured draft
+    # head): the compact-table guard drafts from it when a request's text keeps
+    # leaving the table (``compact_vocab_guard``).
+    full_source_head = head
     tied_rows = getattr(head, "_mtplx_proposal_rows", None)
     embedding = tied_rows() if tied_rows is not None else None
     if embedding is not None:
@@ -328,6 +333,7 @@ def install_frspec_draft_head(
         # _mtplx_draft_lm_head directly, so the swap is global here and
         # generate_mtpk remaps sampled local ids -> full ids at its single
         # draft convergence point (width-guarded).
+        text._mtplx_frspec_saved_head = full_source_head
         text._mtplx_draft_lm_head = full_head
     report = {
         "installed": True,
