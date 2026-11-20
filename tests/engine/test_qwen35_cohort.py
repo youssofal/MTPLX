@@ -444,3 +444,74 @@ def test_concurrent_proposals_record_with_a_module_draft_head(tmp_path, monkeypa
     draft = service.snapshot()["native_phase_routes"]["draft"]
     assert draft.get("native", 0) > 0, draft
     assert not [reason for reason in draft if "undeclared_external" in reason], draft
+
+
+@pytest.mark.skipif(not engine.available(), reason="requires the native Metal module")
+def test_four_long_histories_keep_every_solo_bit_on_the_packed_stepped_lane(tmp_path, monkeypatch, live_memory):
+    """Four distinct ~4K histories, two admitted mid-decode, on the 35B's stepped dense banks with the packed
+    verify attention route on (threshold lowered to 4,096 rows so ~4K banks take it): every member's tokens and
+    every final KV and recurrent leaf equal its ordinary solo run, at the same bank capacity, so the two lanes
+    took the same attention route at every round."""
+    import mlx.core as mx
+    from mtplx import graphbank
+    from mtplx.attention_split import configure_split_full_attention, gqa_packed_route_engaged_counts
+    from mtplx.batching import mtp_member
+    from mtplx.kernels import launch_cuts, recurrent_rows
+
+    monkeypatch.setenv(launch_cuts.ENV, "a,+cohort_verify,+recurrent_rows")
+    stepped = lambda runtime: True  # noqa: E731  (the 35B's native verify site sizes dense KV in steps)
+    monkeypatch.setattr(graphbank, "_grows_in_steps", stepped)
+    monkeypatch.setattr(mtp_member, "_grows_in_steps", stepped)
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "4096")
+    model = tiny_model_with_draft_head(
+        tmp_path, max_position_embeddings=16384, hidden_size=512, moe_intermediate_size=512,
+        shared_expert_intermediate_size=512, tie_word_embeddings=False, num_attention_heads=2,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128, linear_value_head_dim=128,
+        layer_types=["linear_attention"] * 3 + ["full_attention"],
+    )
+    configure_split_full_attention(model, packed_verify=True)
+    tokenizer = SimpleNamespace(eos_token_id=255, decode=lambda ids: " ".join(map(str, ids)))
+    rt = MTPLXRuntime(model=model, tokenizer=tokenizer, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
+    expert_block.install(model)
+    recurrent_rows.install(model)
+    lane = cohort_qwen35.install(rt, speculative_depth=3, capture_backend="linear-gdn-from-conv-tape")
+    sampler = SamplerConfig(temperature=0.0, top_p=.95, top_k=20)
+    prompts = [mx.random.randint(1, 250, (4095 + 37 * i,), key=mx.random.key(4095 + i)).tolist() for i in range(4)]
+    solo = [generate_mtpk(rt, prompt, max_tokens=48, sampler=sampler, draft_sampler=sampler, speculative_depth=3,
+                          verify_core="linear-gdn-from-conv-tape", seed=7 + i, mtp_cache_policy="persistent",
+                          mtp_history_policy="committed", verify_strategy="capture_commit", stop_token_ids=set(),
+                          capture_final_state=True) for i, prompt in enumerate(prompts)]
+    traced = dict(gqa_packed_route_engaged_counts)
+    service = MTPBatchGenerationService(SimpleNamespace(), lane=lane, auto_schedule=False)
+    jobs = [MTPBatchJob(request_id=str(i), prompt_ids=prompt, max_tokens=48, sampler=sampler, draft_sampler=sampler,
+                        seed=7 + i, stop_token_ids=set(), token_callback=None, compatibility_key="same_model",
+                        generation_limits={}, solo_runner=None, capture_final_state=True,
+                        cancel_error=lambda job: RuntimeError("cancelled")) for i, prompt in enumerate(prompts)]
+
+    def admit(_tokens):
+        for later in jobs[2:]:
+            if not later.finalize_owner_accepted:
+                service.submit(later)
+
+    jobs[0].token_callback = admit
+    for job in jobs[:2]:
+        service.submit(job)
+    assert service.pump_once()
+    for job, reference in zip(jobs, solo, strict=True):
+        result = job.future.result(timeout=60)
+        assert result["tokens"] == reference.tokens
+        ours, theirs = result["_final_state"].final_trunk_cache, reference.final_state.final_trunk_cache
+        for mine, other in zip(ours, theirs, strict=True):
+            if getattr(mine, "keys", None) is not None:
+                rows = int(mine.offset.item() if hasattr(mine.offset, "item") else mine.offset)
+                assert mine.keys.shape[2] == other.keys.shape[2] >= 4096
+                assert mx.array_equal(mine.keys[..., :rows, :], other.keys[..., :rows, :]).item()
+                assert mx.array_equal(mine.values[..., :rows, :], other.values[..., :rows, :]).item()
+            else:
+                leaves = [x for x in (mine.cache if hasattr(mine, "cache") else mine) if hasattr(x, "shape")]
+                others = [x for x in (other.cache if hasattr(other, "cache") else other) if hasattr(x, "shape")]
+                assert leaves and len(leaves) == len(others)
+                assert all(mx.array_equal(a, b).item() for a, b in zip(leaves, others))
+        assert max(result["stats"]["native_verify_widths"]) == 4
+    # Both lanes traced the packed route.
+    assert traced.get("q4_cap4096") and gqa_packed_route_engaged_counts["q4_cap4096"] > traced["q4_cap4096"]
