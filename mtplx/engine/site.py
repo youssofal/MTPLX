@@ -653,7 +653,7 @@ class _Entry:
     __slots__ = (
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
-        "owned_bytes", "rests", "rest_until", "kin", "cut_dispatches", "forward_routes",
+        "owned_bytes", "rests", "rest_until", "kin", "cut_dispatches", "forward_routes", "checks_left",
     )
 
     def __init__(self, digest: str) -> None:
@@ -678,6 +678,9 @@ class _Entry:
         self.rests = 0  # times the recheck budget was spent and started over
         self.rest_until = 0  # the call count at which the key is recorded again
         self.kin: Any = None  # the step this key is one layout of (``begin``'s ``kin``)
+        # Bit checks still to pass before the program goes live: one, or two
+        # for a program settled from recordings that differed by MLX copies.
+        self.checks_left = 1
 
 
 # An output over a bank checked in place that is not the bank itself (a view
@@ -797,8 +800,14 @@ class ReplaySite:
         fence_strided: bool = True,
         dispatch: tuple[str, str] | None = None,
         split: int | None = None,
+        settle_copies: bool = False,
     ) -> None:
         self.name = str(name)
+        # ``copies_only`` settling (two recordings that differ only by MLX
+        # copies are one program, the shorter): for a site that opts in (the
+        # round program's). Every other site keeps the stricter rule, two
+        # recordings that agree in full structure.
+        self._settle_copies = bool(settle_copies)
         # How this site's programs order their launches on the GPU, as
         # (dispatch, barriers) of ``runtime.DISPATCH`` and ``runtime.BARRIERS``;
         # None is the executor's own setting. Every form computes the same bits.
@@ -863,6 +872,7 @@ class ReplaySite:
             "rests": 0,
             # Recording pairs that differed only by MLX's copies, settled on the shorter.
             "copies_settled": 0,
+            "copies_settled_rechecked": 0,
             "timed": 0,
             "check_timed": 0,
             "record_s": 0.0,
@@ -1035,7 +1045,7 @@ class ReplaySite:
         if timing:
             report["check_timing_ms"] = timing
         for name in ("stability_checked", "stability_not_comparable", "steady_by_kin",
-                     "programs_rerecorded", "rechecks", "rests", "copies_settled"):
+                     "programs_rerecorded", "rechecks", "rests", "copies_settled", "copies_settled_rechecked"):
             value = delta(name)
             if value:
                 report[name] = value
@@ -2070,6 +2080,12 @@ class ReplaySite:
         if difference is not None:
             self._note_difference(entry, difference, shadow=False)
             return
+        if entry.checks_left > 1:
+            # Settled from recordings that differed by MLX copies: the next
+            # call checks it again before it goes live.
+            entry.checks_left -= 1
+            self.counters["copies_settled_rechecked"] += 1
+            return
         entry.state = "live"
         self.counters["programs_live"] += 1
         self._note_steady(entry)
@@ -2197,10 +2213,15 @@ class ReplaySite:
             # one copy kernel per bank, anything else is another question.
             extra = launch_difference(first, ir)
             shorter, longer = (ir, first) if now < was else (first, ir)
-            if copies_only(shorter, longer):
+            if self._settle_copies and copies_only(shorter, longer):
                 # The longer one is the shorter plus copies of arrays something
                 # (a command buffer still running) held when they were written:
                 # the shorter is the program. One pair settles it, no rests.
+                # The kernel names are all this compared, so the program is
+                # bit-checked on two calls, not one: a value the recorder kept
+                # as a constant that a call should have passed in shows when
+                # the next call's inputs move.
+                entry.checks_left = 2
                 self.counters["copies_settled"] += 1
                 self._say("canonical", f"recordings of {entry.digest} differ only by MLX copies "
                                        f"({was} launches, then {now}: {extra}); the shorter, written "
