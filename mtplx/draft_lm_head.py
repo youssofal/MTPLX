@@ -364,15 +364,10 @@ def _make_embedding_as_linear_head(
                 "reused_existing_quantization": True,
                 "elapsed_s": time.perf_counter() - started,
             }
-        dense = mx.dequantize(
-            module.weight,
-            module.scales,
-            module.biases,
-            group_size=module.group_size,
-            bits=module.bits,
-            mode=module.mode,
-        ).astype(mx.bfloat16)
-        mx.eval(dense)
+        # as_linear uses the same affine matrix as a QuantizedLinear. Keep
+        # the established BF16 requantization and bound its dense workspace.
+        linear, report = _make_requantized_head(module, bits=bits, group_size=group_size, mode=mode)
+        return linear, {**report, "source": "tied_embedding", "reused_existing_quantization": False}
     elif isinstance(module, nn.Embedding):
         dense = module.weight.astype(mx.bfloat16)
         original = {

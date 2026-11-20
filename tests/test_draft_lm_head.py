@@ -53,6 +53,24 @@ def test_install_draft_lm_head_supports_tied_quantized_embeddings() -> None:
     assert logits.shape == (1, 2, 32)
 
 
+def test_a_full_tied_head_requantizes_across_a_chunk_boundary_with_the_same_bits():
+    from mtplx.draft_lm_head import _make_embedding_as_linear_head
+    from mtplx.kernels.expert_block.products import same
+
+    base = nn.Embedding(8193, 128)
+    base.weight = mx.random.normal(base.weight.shape, key=mx.random.key(103)).astype(mx.bfloat16)
+    source = nn.QuantizedEmbedding.from_embedding(base, bits=6, group_size=64)
+    dense = mx.dequantize(source.weight, source.scales, source.biases, bits=6, group_size=64)
+    base.weight = dense.astype(mx.bfloat16)
+    whole = nn.QuantizedEmbedding.from_embedding(base, bits=4, group_size=64)
+    selected, report = _make_embedding_as_linear_head(source, bits=4, group_size=64, mode="affine")
+    assert report["source"] == "tied_embedding" and not report["reused_existing_quantization"]
+    for part in ("weight", "scales", "biases"):
+        assert same(getattr(whole, part), getattr(selected, part))
+    x = mx.random.normal((1, 3, 128), key=mx.random.key(42)).astype(mx.bfloat16)
+    assert same(whole.as_linear(x), selected(x))
+
+
 def test_compact_proposals_read_the_tied_rows_without_changing_the_target(monkeypatch, tmp_path):
     ids = [2, 5, 17, 31]
     vocab = tmp_path / "ids.json"
