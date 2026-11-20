@@ -95,12 +95,14 @@ def test_the_combined_prefill_tail_is_the_stock_block_bit_for_bit(rows):
 
 
 @pytest.mark.parametrize("bits", [6, 8])
-def test_the_balance_packs_six_bit_experts_take_the_combined_tail(bits):
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_the_balance_packs_six_bit_experts_take_the_combined_tail(bits, dtype):
     """The Optimized Balance packs quantize experts to 6 bits: the routed
     products stay on MLX's sorted kernel there, and the tail still combines."""
 
     model = _model(bits=bits)
-    x = _x(300)
+    model.set_dtype(dtype)
+    x = _x(300).astype(dtype)
     reference = _stock(model.mlp, x)
     combine.install(model)
     with attention_phase("prefill"):
@@ -109,6 +111,22 @@ def test_the_balance_packs_six_bit_experts_take_the_combined_tail(bits):
     assert mx.array_equal(_bits(got), _bits(reference)).item()
     stats = combine.stats()
     assert stats["check_failures"] == 0 and stats["combined_forwards"] == 1
+
+
+def test_a_cached_prefill_combine_proof_belongs_to_its_operand_type(tmp_path):
+    from mtplx.kernels.first_use import ProofCache
+
+    for dtype, expected_checks in ((mx.bfloat16, 1), (mx.float16, 1), (mx.float16, 0)):
+        model = _model()
+        model.set_dtype(dtype)
+        proofs = ProofCache("same weights and GPU", tmp_path)
+        combine.install(model, proofs=proofs)
+        x = _x(64).astype(dtype)
+        with attention_phase("prefill"):
+            got = model.mlp(x)
+        assert mx.array_equal(_bits(got), _bits(_stock(model.mlp, x))).item()
+        assert proofs.checks == expected_checks
+    assert combine.stats()["combined_forwards"] == 3
 
 
 def test_outside_prefill_and_below_the_sorted_threshold_the_stock_block_runs():

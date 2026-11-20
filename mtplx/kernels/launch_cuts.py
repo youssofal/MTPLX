@@ -92,6 +92,7 @@ DEFAULT_ON = frozenset(
         "hc_read_widths",
         "hc_v3_pending",
         "moe_draft_row",
+        "moe_prefill_combine",
         "moe_one_row",
         "moe_shared",
         "recurrent_projections",
@@ -213,6 +214,7 @@ def model_verdict(name: str, reason: str | None) -> bool:
 
 
 for _name, _klass, _what in (
+    ("moe_prefill_combine", "A", "unsort and combine the expert prefill rows in one launch"),
     ("gdn_prefill_recurrence", "C", "process several recurrent state rows in one SIMD group at prefill"),
     ("packed_verify_attention", "C", "use the portable packed verify kernel above its measured threshold"),
     ("draft_expert_block", "A", "run a proven expert block in the draft layer"),

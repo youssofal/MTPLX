@@ -987,10 +987,8 @@ def _server_runtime_env_overrides(
         # The Qwen 3.6 35B-A3B verifies on the compiled bank, where the native
         # verify site serves it and its dense KV grows in steps
         # (graphbank.DENSE_CAPACITY_STEP); its sustained profile leaves the
-        # bank off. Capture-commit only, the lane measured (V3 night 1 window
-        # moe-1). The bank's bits gate keeps a body it has no measured row for
-        # (the 6-bit Balance pack) on the eager verify, counted per round. "When
-        # unset" only: an operator export, =0 included, wins.
+        # bank off. Capture-commit records the actual routed trunk, including
+        # mixed projection precisions. An explicit operator export wins.
         if os.environ.get("MTPLX_COMPILED_VERIFY") is None:
             overrides.setdefault("MTPLX_COMPILED_VERIFY", "1")
         # The round reads all its verify rows' distributions at once (the
@@ -19060,6 +19058,7 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(windows, dict)
         else 0
     )
+    compiled_windows += int(bank.get("compiled_copy_calls") or 0)
     add("copy_round", int(stats.get("context_copy_rounds") or 0) - compiled_windows)
     for reason, count in (bank.get("uncompiled_rounds") or {}).items():
         add(reason, count)

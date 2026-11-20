@@ -2713,6 +2713,11 @@ def _prism_ternary_fp16_loaded(runtime: Any) -> bool:
 def _compiled_verify_bits_gate_ok(runtime: Any) -> bool:
     if _env_enabled("MTPLX_COMPILED_VERIFY_FORCE"):
         return True
+    from .engine import sites_qwen35
+    if sites_qwen35.serves(runtime):
+        # The routed site's program records the actual projections, including
+        # differently packed layers. Its first-use check compares their outputs.
+        return True
     bits = _runtime_trunk_quant_bits(runtime)
     # Measured-win allowlist: 4-bit and 8-bit affine trunks engage;
     # unquantized (None) passes for test rigs and bf16 research models.
@@ -2721,16 +2726,6 @@ def _compiled_verify_bits_gate_ok(runtime: Any) -> bool:
     # float16 checks: parity2 and speed receipts in the Bonsai night report.
     if bits == 2 and _prism_ternary_fp16_loaded(runtime):
         return True
-    if bits == 6:
-        # The Qwen 3.6 35B-A3B's 6-bit body (its Optimized Balance pack), the
-        # trunk the native verify site serves. The site replays the library's
-        # own quantized kernels, which take 6 bits as they take 4 and 8; the
-        # bank's eager-authoritative parity gate and the site's first-use
-        # check held bit for bit on it (V3 night 2, window packw1). The 6-bit
-        # 9B and every other 6-bit trunk stay eager until measured.
-        from .engine import sites_qwen35
-
-        return sites_qwen35.serves(runtime)
     return bits is None or bits in (4, 8)
 
 
@@ -3145,6 +3140,7 @@ class CompiledVerifyBank:
             "calls": 0,
             "compiled_calls": 0,
             "extended_calls": 0,
+            "compiled_copy_calls": 0,
             "fallback_calls": 0,
             "fallback_reasons": {},
             # Calls on an installed fixed-M4 bank that ran the eager forward,
@@ -5597,6 +5593,8 @@ class CompiledVerifyBank:
         self._exception_failures = 0
         t_unpack = time.perf_counter()
         self.stats["compiled_calls"] += 1
+        if extended_window:
+            self.stats["compiled_copy_calls"] = self.stats.get("compiled_copy_calls", 0) + 1
         if extended_window and length > self.max_verify_len:
             self.stats["extended_calls"] += 1
         bucket_key = str(int(bucket))
