@@ -44,11 +44,11 @@ kernel repeats MLX 0.32.2's own arithmetic in the same order:
   as MLX's small column reduce does (visible only as the sign of a zero).
 
 The read therefore engages only where that is its parent: inside a compiled
-step body (the fused elementwise lowering), in bfloat16 or float16, with
-unquantized mixers. The wide projection serves single-die GPUs from generation
-15 and dual-die GPUs from generation 17. The earlier single-die tiled lowering
-is available for explicit qualification with the read switch.
-``install`` proves every width it enables on this GPU against the
+step body (the fused elementwise lowering), at 2 to 8 rows, in bfloat16 or
+float16, with unquantized mixers, on a single-die GPU of generation 15 or
+newer or an M5 Ultra (where MLX serves these projections with its wide gemv;
+M1 and M2 run a tiled GEMM and keep the stock chain). An M3 Ultra keeps the
+stock chain until it is measured. ``install`` proves every width it enables on this GPU against the
 compiled stock chain with the model's own weights before the first verify
 trace; a difference, a build failure or a refused thread count turns the read
 off for the process with a printed reason, and the stock chain serves.
@@ -120,7 +120,6 @@ _STATE: dict[str, Any] = {
     "dtype": None,
     "geometry": None,
     "sigmoid": None,
-    "tiled_routes": {},
 }
 _COUNTS: dict[str, int] = {
     "installs": 0,
@@ -1078,17 +1077,6 @@ def read_rows(
         )
         written = x
 
-    if rows > 1 and tiled_projections():
-        # MLX selects a tiled GEMM for these widths on earlier generations.
-        # The pending write and all stream norms still share the first launch.
-        from mlx import nn
-        from mtplx.models.qwen4_exp import _verify_inject
-        from .hc_prefill import mix_streams
-
-        mix = nn.silu((normed @ w_down.T) / hc)
-        mixed = mix_streams(mix @ w_up.T, normed, sigmoid[1 << 16:], hc=hc, hidden=width)
-        return mixed, written, _verify_inject(normed @ w_inject.T, hc) if has_inject else None
-
     if rows == 1:
         mixed, inject_out = _one_row_products(
             normed, w_down, w_up, w_inject if has_inject else None, sigmoid,
@@ -1131,7 +1119,15 @@ def switched_on() -> bool:
 
 
 def device_route(architecture: Optional[str]) -> tuple[bool, str]:
-    """The Mac GPU classes with a projection lowering the bit check can try."""
+    """Does MLX serve these projections with its wide gemv on this GPU?
+
+    MLX reads the generation from the last three characters of its
+    architecture string (``MLX_METAL_GPU_ARCH`` overrides it, which is what
+    the M1-M4 rehearsal switch uses), and takes the wide gemv from generation
+    15. Of the Ultra-class GPUs (``d``), generation 17 (the M5 Ultra) has
+    measured this read; an earlier Ultra keeps the stock chain until it is
+    measured.
+    """
 
     if not isinstance(architecture, str):
         return False, "unknown GPU architecture"
@@ -1139,24 +1135,21 @@ def device_route(architecture: Optional[str]) -> tuple[bool, str]:
     if match is None:
         return False, f"unparsed GPU architecture {architecture!r}"
     generation, klass = int(match.group(1)), match.group(2)
-    if generation < 13 or klass not in {"g", "s", "d"}:
-        return False, f"{architecture}: unsupported Metal GPU class"
+    if generation < 15:
+        return False, (
+            f"{architecture}: MLX serves 2-15 row projections with a tiled "
+            "GEMM before GPU generation 15, so the stock chain is the parent"
+        )
     if klass == "d" and generation < 17:
-        # Issue 455: dual-die wrong output has no reproducible root cause.
-        # A single successful bit comparison cannot rule out an intermittent fault.
-        return False, f"{architecture}: the pre-generation-17 dual-die read is unqualified"
-    if generation < 15 and os.environ.get(ENV, "").strip().lower() not in {"1", "true", "on", "yes"}:
-        return False, f"{architecture}: the tiled read awaits real-pack token and restore parity"
+        # The M3 Ultra produced intermittent wrong tokens (#455). A single
+        # boot-time comparison cannot qualify the dual-die read.
+        return False, (
+            f"{architecture}: of the Ultra-class GPUs only generation 17 "
+            "(the M5 Ultra) has measured this read"
+        )
+    if klass not in {"g", "s", "d"}:
+        return False, f"{architecture}: no GPU of this class has measured this read"
     return True, ""
-
-
-@lru_cache(maxsize=1)
-def tiled_projections() -> bool:
-    """Match the installed library's small-matrix reduction on this GPU."""
-    from mtplx.nax_detect import gpu_architecture
-
-    arch = gpu_architecture() or ""
-    return re.search(r"(13|14)[gsd]$", arch.lower()) is not None
 
 
 def _module_geometry(module: Any) -> Optional[tuple[int, int, int]]:
@@ -1199,7 +1192,7 @@ def context_rows(context: Optional[str]) -> tuple[int, ...]:
     return tuple(_STATE["eager_rows"].get(context, ()))
 
 
-def serves(module: Any, dtype, rows: int, context: str = COMPILED, *, pending=False) -> bool:
+def serves(module: Any, dtype, rows: int, context: str = COMPILED) -> bool:
     """True when this read was proved for ``rows`` rows of ``module`` in ``context``.
 
     Called while a compiled verify body is traced, once per read, and once
@@ -1208,10 +1201,6 @@ def serves(module: Any, dtype, rows: int, context: str = COMPILED, *, pending=Fa
 
     if _PROBING[0] or not _STATE["installed"] or rows not in context_rows(context):
         return False
-    if rows > 1 and _STATE.get("tiled_proofs") is not None:
-        key = (rows, context, "block_inject_weight" in module, pending)
-        if _STATE["tiled_routes"].get(key, "unpriced") is not None:
-            return False
     if dtype != _STATE["dtype"]:
         return False
     if _module_geometry(module) != _STATE["geometry"]:
@@ -1352,17 +1341,19 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str =
         reference = (reference, None, None)
     ref_mixed, ref_written, ref_inject = reference
 
-    weights = [module.hc_norm.weight, module.input_mix_weight_down.weight, module.input_mix_weight_up.weight]
-    inject_weight = module.block_inject_weight.weight if combine else None
-    table = sigmoid_table(dtype)
-
-    def read(x, block, gates):
-        return read_rows(x.reshape(rows, hcd), *weights, inject_weight,
-                         block.reshape(rows, width) if pending else None,
-                         gates.reshape(rows, hc) if pending else None,
-                         hc=hc, eps=float(module.hc_norm.eps), sigmoid=table, plain_inject=context == EAGER_PLAIN)
-
-    mixed, written, inject = read(x, block, gates)
+    mixed, written, inject = read_rows(
+        x.reshape(rows, hcd),
+        module.hc_norm.weight,
+        module.input_mix_weight_down.weight,
+        module.input_mix_weight_up.weight,
+        module.block_inject_weight.weight if combine else None,
+        block.reshape(rows, width) if pending else None,
+        gates.reshape(rows, hc) if pending else None,
+        hc=hc,
+        eps=float(module.hc_norm.eps),
+        sigmoid=sigmoid_table(dtype),
+        plain_inject=context == EAGER_PLAIN,
+    )
     pairs = [("mixed", ref_mixed.reshape(rows, width), mixed)]
     if combine:
         pairs.append(("inject", ref_inject.reshape(rows, hc), inject))
@@ -1377,41 +1368,10 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str =
                 f"{name} differs from the {chain} at {rows} rows "
                 f"({'with' if pending else 'without'} a pending write)"
             )
-    if rows > 1 and (proofs := _STATE.get("tiled_proofs")) is not None:
-        from mtplx.attention_context import attention_phase
-        from .first_use import gpu_minima
-
-        def price(_):
-            def stock(x, block, gates):
-                return module(x, pending=(block, gates)) if pending else module(x)
-
-            def candidate(x, block, gates):
-                mixed, written, inject = read(x, block, gates)
-                if not combine:
-                    return mixed.reshape(1, rows, width)
-                return mixed.reshape(1, rows, width), written.reshape(x.shape), inject.reshape(1, rows, hc)
-
-            pinned = [*weights, table] + ([inject_weight] if combine else [])
-            _PROBING[0] = True
-            try:
-                with attention_phase(_EAGER_PHASE.get(context, "decode_verify")):
-                    if context == COMPILED:
-                        stock, candidate = mx.compile(stock), mx.compile(candidate)
-                    return gpu_minima(stock, candidate, [x, block, gates], pinned=pinned, include_encode=True)
-            finally:
-                _PROBING[0] = False
-
-        _, why = proofs.decide("hc_read_widths", [hc, width, lowrank, str(dtype), rows, pending, combine, context],
-                               lambda: (True, None), race=price)
-        # A slow mixer or pending write only declines its own lowering. The
-        # other reads at this width have different projections and launch costs.
-        from . import launch_cuts
-        _STATE["tiled_routes"][rows, context, combine, pending] = why
-        launch_cuts.model_verdict("hc_read_widths", why)
     return None
 
 
-def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[str] = None, proofs=None) -> dict:
+def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[str] = None) -> dict:
     """Prove the read on this GPU for each width in ``rows``, then enable it.
 
     ``model`` is the text model (its ``layers`` and ``hyper_connection_mixer``
@@ -1421,7 +1381,6 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
     """
 
     reset_state()
-    _STATE["tiled_proofs"] = proofs if tiled_projections() else None
     _COUNTS["installs"] += 1
     widths = tuple(sorted({int(r) for r in rows}))
     report: dict[str, Any] = {"rows": widths}
@@ -1467,10 +1426,9 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
         return _off(f"{dtype} mixers (the kernels serve bfloat16 and float16)")
     if not (_module_dtypes_match(reader, dtype) and _module_dtypes_match(mixer, dtype)):
         return _off("mixed-dtype hyper-connection weights")
-    if not tiled_projections():
-        _source, why = _gemv_template()
-        if _source is None:
-            return _off(why)
+    _source, why = _gemv_template()
+    if _source is None:
+        return _off(why)
 
     cases = 1
     _COUNTS["probe_cases"] += 1
@@ -1797,10 +1755,6 @@ def engagement() -> dict:
         "eager_rows": {name: tuple(rows) for name, rows in _STATE["eager_rows"].items()},
         "dtype": str(_STATE["dtype"]) if _STATE["dtype"] is not None else None,
         "geometry": _STATE["geometry"],
-        "tiled_routes": [
-            {"rows": r, "context": ctx, "inject": combine, "pending": pending, "declined": why}
-            for (r, ctx, combine, pending), why in _STATE["tiled_routes"].items()
-        ],
         "engaged_rows": tuple(sorted(_ENGAGED_ROWS)),
         "engaged_eager": tuple(sorted(_ENGAGED_EAGER)),
         **dict(_COUNTS),
@@ -1812,8 +1766,6 @@ def reset_state() -> None:
 
     _STATE.update(
         installed=False,
-        tiled_proofs=None,
-        tiled_routes={},
         disabled_reason=None,
         rows=(),
         eager_rows={EAGER_VERIFY: (), EAGER_PLAIN: ()},

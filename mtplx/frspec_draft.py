@@ -245,20 +245,16 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None, pr
     ids_arr = mx.array(ids, dtype=mx.int32)
     in_dims = int(head.scales.shape[1]) * group_size
 
-    pruned = nn.QuantizedLinear(
-        in_dims,
-        n,
-        bias="bias" in head,
-        group_size=group_size,
-        bits=bits,
-        mode=mode,
+    from .draft_lm_head import _quantized_linear_from_parts
+
+    def selected(name):
+        value = getattr(head, name, None)
+        return mx.take(value, ids_arr, axis=0) if value is not None else None
+
+    pruned = _quantized_linear_from_parts(
+        weight=selected("weight"), scales=selected("scales"), biases=selected("biases"), bias=selected("bias"),
+        input_dims=in_dims, output_dims=n, group_size=group_size, bits=bits, mode=mode,
     )
-    pruned.weight = mx.take(head.weight, ids_arr, axis=0)
-    pruned.scales = mx.take(head.scales, ids_arr, axis=0)
-    if "biases" in head:
-        pruned.biases = mx.take(head.biases, ids_arr, axis=0)
-    if "bias" in head:
-        pruned.bias = mx.take(head.bias, ids_arr, axis=0)
     mx.eval(pruned.parameters())
 
     full_head = _full_vocab_head(pruned, ids_arr, vocab_rows)
