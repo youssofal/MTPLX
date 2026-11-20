@@ -1065,7 +1065,7 @@ def load(
         from .kernels.first_use import ProofCache
 
         cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT,
-                attention_verify.PROJECTIONS, expert_block_wide.CUT, draft_input_norms.CUT,
+                attention_verify.PROJECTIONS, attention_verify.ROTARY, expert_block_wide.CUT, draft_input_norms.CUT,
                 wide_attention.CUT, draft_step.CUT, proposal_chain.CUT, recurrent_projections.WIDE, verify_head.CUT)
         if (launch_cuts.on_gpu() and signature.family(config) == signature.QWEN3_5_MOE
                 and any(launch_cuts.requested(cut) for cut in cuts)):

@@ -359,31 +359,23 @@ class DenseMRopeAdapter:
         self._selects: tuple[Any, Any] | None = None
 
     def __call__(self, x: Any, offset: Any = 0) -> Any:
-        state = _STATE.get()
-        if state is None:
-            return self.inner(x, offset=offset)
-        return self._armed(state, x, offset)
-
-    def _armed(self, state: DenseMRopeState, x: Any, offset: Any) -> Any:
-        if self.role == ROLE_MTP and not state.mtp_aligned:
-            return self.inner(x, offset=offset)
-        if not isinstance(offset, (int, np.integer)):
-            if _HOST_PLAN.get():
-                # The instrument's reference leg: a concrete offset resolved
-                # through the host table. A tracer has no value and raises.
-                offset = int(offset.item())
-            else:
-                # A tensor offset is the caller's rotary origin: the cache of
-                # a compiled route rotates at ``offset + delta`` and hands
-                # that array here (``rope_origin.rope_offset_of``, which also
-                # counts a cache that owns no delta). The stock kernel at it
-                # is the eager route's shift plan for every row past the
-                # prompt, and no table is ever sliced by a tensor.
-                return self.inner(x, offset=offset)
-        kind, payload = state.plan(int(offset), int(x.shape[-2]))
+        kind, payload = self.position_plan(offset, int(x.shape[-2]))
         if kind == "shift":
             return self.inner(x, offset=payload)
         return self._rope_axes(x, payload)
+
+    def position_plan(self, offset: Any, rows: int) -> tuple[str, Any]:
+        """Resolve the caller's rotary origin or the individual image axes."""
+        state = _STATE.get()
+        if state is None or (self.role == ROLE_MTP and not state.mtp_aligned):
+            return "shift", offset
+        if not isinstance(offset, (int, np.integer)):
+            if _HOST_PLAN.get():
+                offset = int(offset.item())
+            else:
+                # The compiled cache includes its image delta in this tensor.
+                return "shift", offset
+        return state.plan(int(offset), rows)
 
     def _select_masks(self) -> tuple[Any, Any]:
         """Bool masks over the rotary features: which follow h, which w."""

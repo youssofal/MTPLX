@@ -94,6 +94,7 @@ DEFAULT_ON = frozenset(
         "verify_head_offsets",
         "verify_recurrent_widths",
         "verify_qk_norm",
+        "verify_qk_rotary",
         "verify_wide_attention",
         "qsa_block_topk",
         "qsa_epilogue",

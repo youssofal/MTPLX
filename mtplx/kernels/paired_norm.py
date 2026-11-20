@@ -1,15 +1,46 @@
 """RMS-normalize two independent sets of heads and place both in the consumer's layout."""
 
 from functools import lru_cache
+import math
 
 import mlx.core as mx
 
 
+_NORM_WRITE = """
+    for (uint i = 0; i < 4; ++i) {
+        dst[base + i] = weight[base + i] * T(float(x[i]) * partials[0]);
+    }
+"""
+
+_ROTARY_WRITE = """
+    for (uint i = 0; i < 4; ++i) {
+        const uint j = base + i;
+        const T normed = weight[j] * T(float(x[i]) * partials[0]);
+        if (j >= ROT) {
+            dst[j] = normed;
+            continue;
+        }
+        const uint p = j % (ROT / 2);
+        const uint partner = j < ROT / 2 ? j + ROT / 2 : j - ROT / 2;
+        const T other = weight[partner] * T(float(src[partner]) * partials[0]);
+        const float inverse = metal::exp2(-(float(p) / float(ROT / 2)) * log_base);
+        // The stock single-row and multi-row kernels use signed and unsigned positions respectively.
+        const float position = ROWS == 1 ? float(offset) : float(uint(offset) + row);
+        const float theta = (position * scale) * inverse;
+        const float cosine = metal::fast::cos(theta);
+        const float sine = metal::fast::sin(theta);
+        dst[j] = j < ROT / 2 ? T(float(normed) * cosine - float(other) * sine)
+                             : T(float(other) * sine + float(normed) * cosine);
+    }
+"""
+
+
 @lru_cache(maxsize=None)
-def _kernel(name):
+def _kernel(name, rotate):
     return mx.fast.metal_kernel(
         name=name,
-        input_names=["q_gate", "k", "q_weight", "k_weight", "eps"],
+        input_names=["q_gate", "k", "q_weight", "k_weight", "eps"] +
+                    (["offset", "log_base", "scale"] if rotate else []),
         output_names=["joined"],
         source=r"""
             const uint lane = thread_position_in_threadgroup.x;
@@ -39,20 +70,23 @@ def _kernel(name):
                 if (lane == 0) partials[0] = metal::precise::rsqrt(sum / float(D) + eps);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = 0; i < 4; ++i) {
-                dst[base + i] = weight[base + i] * T(float(x[i]) * partials[0]);
-            }
-        """,
+        """ + (_ROTARY_WRITE if rotate else _NORM_WRITE),
     )
 
 
-def join(name, first, second, first_weight, second_weight, eps, hq, hk, *, first_stride, head_major):
+def join(name, first, second, first_weight, second_weight, eps, hq, hk, *, first_stride, head_major, rotary=None):
     rows, width = first.shape[1], first_weight.size
     output = (1, hq + hk, rows, width) if head_major else (1, rows, (hq + hk) * width)
-    (joined,) = _kernel(name)(
-        inputs=[first, second, first_weight, second_weight, float(eps)],
+    extra_inputs = []
+    extra_template = []
+    if rotary is not None:
+        rope, offset = rotary
+        extra_inputs = [offset, float(math.log2(rope.base)), float(rope.scale)]
+        extra_template = [("ROT", int(rope.dims))]
+    (joined,) = _kernel(name, rotary is not None)(
+        inputs=[first, second, first_weight, second_weight, float(eps), *extra_inputs],
         template=[("T", first.dtype), ("D", width), ("HQ", hq), ("HK", hk), ("ROWS", rows),
-                  ("FIRST_STRIDE", first_stride), ("HEAD_MAJOR", int(head_major))],
+                  ("FIRST_STRIDE", first_stride), ("HEAD_MAJOR", int(head_major)), *extra_template],
         grid=(width // 4, rows, hq + hk), threadgroup=(width // 4, 1, 1),
         output_shapes=[output], output_dtypes=[first.dtype],
     )
