@@ -129,6 +129,46 @@ def test_a_cached_prefill_combine_proof_belongs_to_its_operand_type(tmp_path):
     assert combine.stats()["combined_forwards"] == 3
 
 
+def test_one_check_per_shape_class_covers_every_prefill_length_on_this_mac(tmp_path):
+    """Agent turns rarely repeat a suffix length: a check per length would put a
+    second stock MoE forward and a sync into most first prompts after an update.
+    The bits depend on the element types, top_k and the width, so the first
+    eligible prefill checks the class once and a later boot checks nothing."""
+
+    from mtplx.kernels.first_use import ProofCache
+
+    model = _model()
+    proofs = ProofCache("same weights and GPU", tmp_path)
+    combine.install(model, proofs=proofs)
+    for rows in (8, 64, 300):
+        x = _x(rows, seed=rows)
+        with attention_phase("prefill"):
+            got = model.mlp(x)
+        assert mx.array_equal(_bits(got), _bits(_stock(model.mlp, x))).item()
+    assert proofs.checks == 1 and combine.stats()["checks"] == 1
+
+    later_boot = _model()
+    warm = ProofCache("same weights and GPU", tmp_path)
+    combine.install(later_boot, proofs=warm)
+    x = _x(600, seed=600)
+    with attention_phase("prefill"):
+        got = later_boot.mlp(x)
+    assert mx.array_equal(_bits(got), _bits(_stock(later_boot.mlp, x))).item()
+    assert warm.checks == 0
+    stats = combine.stats()
+    assert stats["checks"] == 1 and stats["check_failures"] == 0 and stats["combined_forwards"] == 4
+
+
+def test_the_shape_class_leaves_out_the_row_count_only():
+    block = SimpleNamespace(top_k=TOP_K)
+    scores = mx.zeros((3, TOP_K), dtype=mx.float32)
+    classes = {combine._shape_class(block, _x(rows), scores, rows) for rows in (8, 64, 4096)}
+    assert classes == {(TOP_K, HIDDEN, "mlx.core.bfloat16", "mlx.core.float32", "int32")}
+    assert combine._shape_class(block, _x(8).astype(mx.float16), scores, 8)[2] == "mlx.core.float16"
+    # MLX's 64-bit-index column sum is another stock kernel: its own class.
+    assert combine._shape_class(block, _x(8), scores, 2**31 // (TOP_K * HIDDEN) + 1)[-1] == "int64"
+
+
 def test_outside_prefill_and_below_the_sorted_threshold_the_stock_block_runs():
     model = _model()
     combine.install(model)

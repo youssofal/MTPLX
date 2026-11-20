@@ -20,10 +20,12 @@ tail does (generic in top_k and hidden). The routing, the experts and the shared
 expert are the stock calls; only the tail changes.
 
 Class A: bit-identical to the stock block. The first combined forward of each
-geometry also runs the stock block on the same input and compares every bit; a
-difference, or a kernel that fails to build or launch, turns the route off for
-the process (counted in :func:`stats`, demotion ``moe_prefill_combine_check_failed``)
-and the stock block serves. Prefill-phase forwards only: decode, verify, the
+shape class (element types, top_k, width; not the row count, see
+:func:`_shape_class`) also runs the stock block on the same input and compares
+every bit, once per Mac when a proof cache is bound; a difference, or a kernel
+that fails to build or launch, turns the route off for that class (counted in
+:func:`stats`, demotion ``moe_prefill_combine_check_failed``) and the stock
+block serves. Prefill-phase forwards only: decode, verify, the
 final prompt token and anything narrower than the sorted threshold keep the
 stock block, bit for bit. ``MTPLX_MOE_PREFILL_COMBINE=0`` is the A/B arm.
 """
@@ -96,6 +98,30 @@ def _same_bits(a: mx.array, b: mx.array) -> bool:
     return bool(mx.array_equal(a, b).item())
 
 
+#: Past this many elements MLX sums the stock tail's columns with 64-bit
+#: offsets (``col_reduce_small_large``), another kernel of the stock chain.
+_INT32_MAX = 2**31 - 1
+
+
+def _shape_class(block: Any, x: mx.array, scores: mx.array, rows: int) -> tuple:
+    """What the combined tail's bits, and the stock tail's, depend on.
+
+    Both sums run per output element in an order fixed by top_k and the width:
+    the kernel adds each element's top_k products into ``min(8, top_k)``
+    partials, one thread an element, at any row count; the stock
+    ``(y * scores[..., None]).sum(axis=-2)`` is MLX's ``col_reduce_small`` at
+    every prefill width (a column top_k deep, under 32), whose threadgroup
+    shape follows top_k and the width alone. So the row count enters neither
+    sum, and one check per class (element types, top_k, width, MLX's index
+    width) covers every prefill length. Its verdict is kept with the other
+    first-use proofs, so a Mac checks a class once, not once a prompt length.
+    """
+
+    top_k, hidden = int(block.top_k), int(x.shape[-1])
+    index = "int64" if rows * top_k * hidden > _INT32_MAX else "int32"
+    return (top_k, hidden, str(x.dtype), str(scores.dtype), index)
+
+
 def _fail(key: tuple, reason: str, checked) -> None:
     checked[key] = False
     _STATS["check_failures"] += 1
@@ -142,7 +168,7 @@ class CombinedPrefillSparseMoeBlock:
         from mtplx.moe_sorted_gather import switch_glu_sorted
 
         inds, scores = _routing(self, x)
-        key = (int(self.top_k), int(x.shape[-1]), str(x.dtype), str(scores.dtype), int(inds.size) // self.top_k)
+        key = _shape_class(self, x, scores, int(inds.size) // int(self.top_k))
         proofs, checked = getattr(self, "_mtplx_prefill_combine_policy", (None, _CHECKED))
         sorted_out = None if checked.get(key) is False else switch_glu_sorted(self.switch_mlp, x, inds)
         if sorted_out is None:
