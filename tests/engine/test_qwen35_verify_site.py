@@ -587,4 +587,34 @@ def test_the_draft_program_gives_the_eager_draft_steps(runtime, monkeypatch):
     assert len(answer.tokens) == len(eager.tokens)
     assert len(policy.seen) > 0  # the depth choice read the program's metrics
 
+@gpu
+@pytest.mark.skipif(not real_engine_available(), reason="this check observes native command buffer replays")
+def test_route_counts_one_forward_per_compiled_or_native_replay(runtime, monkeypatch):
+    from mtplx.compile_state import in_compiled_step_body
+    from mtplx.kernels import launch_cuts
 
+    monkeypatch.setattr(runtime, "routed_moe_lane", True)
+    # Earlier cases used this module-scoped runtime without the instrumented layer.
+    monkeypatch.setattr(graphbank, "_SHARED_VERIFY_STEPS", {})
+    monkeypatch.setitem(launch_cuts.CUTS, "test_verify_rows", ("A", "two layers on this compiled path"))
+    monkeypatch.setattr(launch_cuts, "_ENGAGED", {})
+    original = graphbank.CompiledVerifyBank._runtime_forward
+
+    def layers(bank, *args, **kwargs):
+        if in_compiled_step_body():
+            launch_cuts.engaged("test_verify_rows")
+            launch_cuts.engaged("test_verify_rows")
+            launch_cuts.declined("test_verify_rows", "a layer kept stock")
+        return original(bank, *args, **kwargs)
+
+    monkeypatch.setattr(graphbank.CompiledVerifyBank, "_runtime_forward", layers)
+    _fresh_site(runtime, monkeypatch, "native")
+    expected = 0
+    for n in (48, 80):
+        answer = _answer(runtime, sampler=GREEDY, max_tokens=n)
+        expected += _bank(answer)["compiled_calls"]
+        assert answer.stats.launch_cuts["test_verify_rows"] == {
+            "engaged": _bank(answer)["compiled_calls"], "declined": {"a layer kept stock": _bank(answer)["compiled_calls"]},
+        }
+        assert native_report(answer)["native"] > 0
+        assert launch_cuts.report()["test_verify_rows"]["engaged"] == expected

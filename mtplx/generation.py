@@ -74,6 +74,7 @@ from .qwen4_draft_k20_prescatter import (
     read_draft as _qwen4_draft_k20_prescatter_read,
     release_draft_route as _qwen4_draft_k20_prescatter_release,
 )
+from .kernels.launch_cuts import capture_forward, counted_request, trace_forwards, traced_body
 from . import draft_shortlist as _draft_shortlist
 from . import draft_program as _draft_program
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
@@ -4038,6 +4039,7 @@ class GenerationStats:
     sampled_draft_chain_rounds: int = 0
     sampled_draft_chain_cuts: int = 0
     sampled_draft_chain_status: str = "off"
+    launch_cuts: dict[str, dict] = field(default_factory=dict)
     # MTPLX_QWEN4_DRAFT_DEPTH_GATE (off by default): the threshold, the rounds
     # it stopped early and its table by how sure the first draft's
     # distribution was.
@@ -4079,7 +4081,10 @@ class GenerationStats:
     events: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        result = asdict(self)
+        if not self.launch_cuts:
+            result.pop("launch_cuts")
+        return result
 
 
 @dataclass(frozen=True)
@@ -8516,6 +8521,7 @@ def _reset_tensor_offset_cache(cache: Any) -> None:
             entry.rollback_state = [None, None, None]
 
 
+@capture_forward()
 def _make_device_d2_draft_core(
     rt: MTPLXRuntime,
     hidden: mx.array,
@@ -8569,8 +8575,9 @@ def _make_device_d2_draft_core(
         token2 = mx.argmax(logits2[:, -1, :], axis=-1).reshape(1, 1)
         return token1, token2
 
+    routes = []
     compiled = mx.compile(
-        draft2_fn,
+        traced_body()(trace_forwards(routes)(draft2_fn)),
         inputs=cache_array_tree(mtp_cache),
         outputs=cache_array_tree(mtp_cache),
     )
@@ -8579,6 +8586,7 @@ def _make_device_d2_draft_core(
     _reset_tensor_offset_cache(mtp_cache)
     return {
         "fn": compiled,
+        "served_forwards": routes,
         "cache": mtp_cache,
         "promoted": promoted,
         "promotion_failures": failures,
@@ -8593,6 +8601,8 @@ def _run_device_d2_draft_core(
     _reset_tensor_offset_cache(core["cache"])
     result = core["fn"](hidden, mx.array([[primary]]))
     _eval(result)
+    for routes in core.get("served_forwards", ()):
+        routes.publish()
     token1, token2 = result
     return [
         int(token1.reshape(-1)[0].item()),
@@ -8759,6 +8769,7 @@ def _make_device_draft_core(
         frspec_text._mtplx_draft_lm_head = saved_head
 
 
+@capture_forward()
 def _make_device_draft_core_inner(
     rt: MTPLXRuntime,
     hidden: mx.array,
@@ -8855,8 +8866,9 @@ def _make_device_draft_core_inner(
             tok = next_tok
         return tuple(tokens + q_ids + q_probs)
 
+    routes = []
     compiled = mx.compile(
-        chain_fn,
+        traced_body()(trace_forwards(routes)(chain_fn)),
         inputs=_device_core_state_tree(mtp_cache),
         outputs=_device_core_state_tree(mtp_cache),
     )
@@ -8866,6 +8878,7 @@ def _make_device_draft_core_inner(
     _rollback_mtp_cache(mtp_cache, base_offset)
     return {
         "fn": compiled,
+        "served_forwards": routes,
         "depth": depth,
         "greedy": greedy,
         # Distribution DOMAIN, not logits width: with the FR-Spec pruned head
@@ -8894,6 +8907,8 @@ def _run_device_draft_core(
     level_keys = mx.random.split(mx.random.key(int(seed) & 0x7FFFFFFF), depth)
     result = core["fn"](hidden, mx.array([[primary]]), level_keys)
     _eval(result)
+    for routes in core.get("served_forwards", ()):
+        routes.publish()
     tokens = [int(t.reshape(-1)[0].item()) for t in result[:depth]]
     if core["greedy"]:
         return tokens, [
@@ -9929,6 +9944,7 @@ def _commit_ar_prompt_state(
         }
 
 
+@counted_request
 def generate_ar(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -11200,6 +11216,7 @@ def generate_mtp1(
 
 
 @_with_dense_mrope_request
+@counted_request
 def generate_mtpk(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -13687,6 +13704,10 @@ def generate_mtpk(
         ]
         if _sampled_chain_blockers:
             _sampled_chain_status = "declined:" + ",".join(_sampled_chain_blockers)
+            if (getattr(rt, "routed_moe_lane", False) and sampler.temperature > 0
+                    and draft_sampler.temperature > 0):
+                from .kernels import launch_cuts
+                launch_cuts.declined("sampled_draft_chain", "request: " + ",".join(_sampled_chain_blockers))
         else:
             _sampled_chain_plan, _sc_reason = _qwen4_sampled_chain.claim(
                 rt, draft_sampler
@@ -13694,6 +13715,9 @@ def generate_mtpk(
             _sampled_chain_status = (
                 "installed" if _sampled_chain_plan is not None else f"declined:{_sc_reason}"
             )
+            if _sampled_chain_plan is None and getattr(rt, "routed_moe_lane", False):
+                from .kernels import launch_cuts
+                launch_cuts.declined("sampled_draft_chain", "request: " + str(_sc_reason))
             if _sampled_chain_plan is not None:
                 _sampled_chain_gate = _qwen4_sampled_chain.depth_gate()
                 if _sampled_chain_gate is not None:
@@ -15298,6 +15322,9 @@ def generate_mtpk(
             draft_time += _sc_elapsed
             if event["drafts"]:
                 event["drafts"][-1]["timing_s"]["draft"] = _sc_elapsed
+            if getattr(rt, "routed_moe_lane", False):
+                from .kernels import launch_cuts
+                launch_cuts.engaged("sampled_draft_chain", _sampled_chain_next_depth)
             _sampled_chain_rounds += 1
             if _sampled_chain_gate_table is not None and _sc_first_top is not None:
                 _sampled_chain_gate_table.note_round(

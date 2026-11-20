@@ -36,6 +36,7 @@ from .mtp_adapters import (
 )
 from .mtp_patch import MTPContract, inject_mtp_support, validate_mtp_support
 from .prefill_profile import forward_scope as _prefill_profile_scope
+from .kernels.launch_cuts import counted_forward
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +200,7 @@ class MTPLXRuntime:
         text_model = getattr(self.model, "language_model", self.model)
         return text_model.model.embed_tokens(input_ids)
 
+    @counted_forward
     def forward_ar(
         self,
         input_ids,
@@ -323,6 +325,7 @@ class MTPLXRuntime:
             self._compiled_ar_key = cache_key
         return self._compiled_ar
 
+    @counted_forward
     def forward_ar_capture(
         self,
         input_ids,
@@ -382,6 +385,7 @@ class MTPLXRuntime:
             postconv_implementations=postconv_implementations,
         )
 
+    @counted_forward
     def draft_mtp(
         self,
         hidden_states,
@@ -424,6 +428,7 @@ class MTPLXRuntime:
             )
         return result
 
+    @counted_forward
     def update_mtp_cache(
         self,
         hidden_states,
