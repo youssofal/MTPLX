@@ -183,23 +183,37 @@ def test_expired_owned_identities_are_pruned_while_unknown_files_survive(tmp_pat
     assert legacy.read_text() == "old format"
 
 
-def test_measured_recurrent_row_ranges_admit_every_separated_win():
-    from mtplx.kernels.first_use import _race_decision
+def test_measured_recurrent_row_ranges_admit_every_separated_win(tmp_path):
+    from mtplx.kernels.first_use import GpuRace
 
     # Nine interleaved buffers per arm on a busy Mac. Its original health record
     # kept both GPU endpoints and the encode-plus-GPU minima for all 80 shapes.
     fixture = Path(__file__).parent / "fixtures/recurrent_rows_gpu_ranges.csv"
     decisions = Counter()
+    cold = ProofCache("busy GPU", tmp_path)
+    results = []
     with fixture.open() as data:
-        for row in csv.DictReader(data):
+        for shape, row in enumerate(csv.DictReader(data)):
             stock = int(row["stock_gpu_ns"]), int(row["stock_gpu_max_ns"])
             candidate = int(row["candidate_gpu_ns"]), int(row["candidate_gpu_max_ns"])
-            decision = _race_decision(stock, candidate)
+            sample = GpuRace(stock, candidate, 1)
+            result = cold.decide("recurrent_rows", shape, lambda: (True, None), race=lambda _: sample)
+            results.append(result)
+            decision = cold.timing_for("recurrent_rows", shape)["decision"]
             decisions[decision] += 1
             if decision == "win":
+                assert result == (True, None)
                 assert max(candidate) < min(stock)
                 assert 100 * int(row["candidate_encode_gpu_ns"]) <= 95 * int(row["stock_encode_gpu_ns"])
     assert decisions == {"win": 52, "loss": 10, "inconclusive": 18}
+
+    def unexpected(*_):
+        pytest.fail("a warm load repeated a recorded decision")
+
+    warm = ProofCache("busy GPU", tmp_path)
+    for shape, result in enumerate(results):
+        assert warm.decide("recurrent_rows", shape, unexpected, race=unexpected) == result
+    assert (cold.checks, warm.hits, warm.checks) == (80, 80, 0)
 
 
 def test_overlapping_prices_remain_cached_until_the_next_daily_retry(tmp_path, monkeypatch):
