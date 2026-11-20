@@ -229,6 +229,51 @@ def test_shared_sampled_reads_preserve_every_solo_probability_and_draw():
 
 
 @pytest.mark.skipif(not engine.available(), reason="requires the native Metal module")
+def test_cohort_proposal_rows_match_ordinary_logits_and_reject_a_changed_hidden(tmp_path, monkeypatch):
+    import mlx.core as mx
+    from mlx_lm.models.cache import KVCache
+    from mtplx.a3b_mtp_batch import A3BMTPBatchInstallError
+    from mtplx.attention_context import attention_phase
+    from mtplx.batching.cohort_cache import merge_caches
+    from mtplx.batching.mtp_member import _advance
+    from mtplx.kernels import draft_step
+    from mtplx.kernels.expert_block.products import same
+
+    model = tiny_model_with_draft_head(tmp_path, hidden_size=512, head_dim=256)
+    rt = MTPLXRuntime(model=model, tokenizer=None, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
+    geometry, _, draft, _ = cohort_qwen35.bind(rt, capture_backend="stock")
+    assert draft.draft_row is not None
+    stocks, members, hidden = [], [], []
+    for length in (32, 270):
+        history = [mx.random.normal((1, 1, length, 256), key=mx.random.key(i)).astype(mx.bfloat16) for i in (3, 4)]
+        stock, member = KVCache(), KVCache()
+        for cache in (stock, member):
+            cache.update_and_fetch(*history)
+        stocks.append(stock)
+        members.append(merge_caches([[member]], geometry))
+        hidden.append(mx.random.normal((1, 1, 512), key=mx.random.key(length)).astype(mx.bfloat16))
+    with attention_phase("ar_decode"):
+        for depth in range(1, 4):
+            token = mx.array([[depth + 17]], mx.int32)
+            expected = [rt.draft_mtp(h, token, mtp_cache=[c], return_hidden=True, mtp_depth=depth)
+                        for h, c in zip(hidden, stocks, strict=True)]
+            actual = cohort_qwen35.run_members(draft, [("draft", token, c, h) for c, h in zip(members, hidden, strict=True)])
+            for i, ((logits, following), (want_logits, want_hidden)) in enumerate(zip(actual, expected, strict=True)):
+                assert same(logits, want_logits) and same(following, want_hidden)
+                _advance(members[i], 1, rewind=False)
+                assert members[i][0].bounds == [stocks[i].offset]
+                hidden[i] = following
+
+    original = draft_step.program
+    def changed_hidden(*args, **kwargs):
+        logits, following, *state = original(*args, **kwargs)
+        return logits, following + 1, *state
+    monkeypatch.setattr(draft_step, "program", changed_hidden)
+    with pytest.raises(A3BMTPBatchInstallError, match="ordinary draft hidden differ"):
+        draft_step.cohort_forward(rt)
+
+
+@pytest.mark.skipif(not engine.available(), reason="requires the native Metal module")
 @pytest.mark.parametrize(("bits", "precision"), [(4, "bfloat16"), (6, "bfloat16"), (4, "float16"), (6, "float16")])
 def test_one_native_verify_replays_different_member_widths_together(tmp_path, monkeypatch, live_memory, bits, precision):
     import mlx.core as mx

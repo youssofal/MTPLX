@@ -23,6 +23,7 @@ class KVLayout:
     static_max_offset: int | None = None
     step: int | None = None
     capacity_step: int = 0
+    draft_extent: int = 0
 
     @classmethod
     def of(cls, row):

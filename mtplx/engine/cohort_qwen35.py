@@ -1,6 +1,7 @@
 """One recorded Qwen verify program over independently owned request caches."""
 
 from collections import Counter, OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from hashlib import sha256
@@ -88,7 +89,8 @@ def _proof_geometry(streams, widths, layouts, operands, bank_starts):
         unit = layout.block_size or 1
         blocks = (required + unit - 1) // unit
         capacity = blocks * unit
-        short_layouts.append(replace(layout, static_max_offset=capacity) if layout.static_max_offset is not None else layout)
+        short_layouts.append(replace(layout, static_max_offset=capacity if layout.static_max_offset is not None else None,
+                                     draft_extent=capacity if layout.draft_extent else 0))
         pages = layout.block_size and layout.quantization is None
         for slot in range(layout.leaves):
             shape, dtype = operands[start + slot]
@@ -135,6 +137,10 @@ class CohortProgram:
         self.geometry = geometry
         self.phase = phase
         self.target = phase in ("verify", "commit")
+        self.draft_row = None
+        if phase == "draft" and getattr(runtime, "mtp_adapter_path", None) is None:
+            from ..kernels import draft_step
+            self.draft_row = draft_step.cohort_forward(runtime)
         self.site = _site(runtime, phase)
         self.backend = resolve_gdn_capture_backend(capture_backend)
         self.tape = phase == "verify" and self.backend == "linear_gdn_from_conv_tape"
@@ -233,7 +239,11 @@ class CohortProgram:
                 ]
             outputs = [mx.concatenate(column) for column in zip(*results, strict=True)]
         else:
-            with attention_phase("ar_decode"), compiled_step_body():
+            exact_draft = self.draft_row is not None and all(layout.draft_extent for layout in layouts)
+            # The stock proposal is an ordinary decode forward. Its proved
+            # scalar gates and expert products use that same arithmetic when
+            # their Metal operations are recorded here.
+            with attention_phase("ar_decode"), (nullcontext() if exact_draft else compiled_step_body()):
                 prepared = None
                 if grouped == "shared_inputs":
                     from ..kernels import draft_input_norms, token_embedding
@@ -246,7 +256,14 @@ class CohortProgram:
                 draft_inputs = [{}] * streams if prepared is None else [
                     {"joined_inputs": prepared[i:i+1]} for i in range(streams)
                 ]
-                if self.phase == "draft":
+                if exact_draft:
+                    values = [
+                        self.draft_row(hidden[i:i+1], tokens[i:i+1], cache[0], layout.draft_extent,
+                                       None if prepared is None else (embeddings[i:i+1], prepared[i:i+1]))
+                        for i, (cache, layout) in enumerate(zip(row_caches, layouts, strict=True))
+                    ]
+                    outputs = [mx.concatenate(column) for column in zip(*values, strict=True)]
+                elif self.phase == "draft":
                     values = [
                         self.runtime.draft_mtp(
                             hidden[i : i + 1],
@@ -424,9 +441,13 @@ class CohortProgram:
         bank_starts = []
         for entry in cache:
             if isinstance(entry, CohortKV):
-                for row, width in zip(entry.rows, counts, strict=True):
+                for i, (row, width) in enumerate(zip(entry.rows, counts, strict=True)):
                     start = len(flat)
                     layout = KVLayout.of(row)
+                    if self.draft_row and width == 1 and not layout.block_size:
+                        from ..graphbank import _dense_lane_rows
+                        extent = min(row.keys.shape[2], _dense_lane_rows(entry.bounds[i] + 1, 1, row.step))
+                        layout = replace(layout, draft_extent=extent)
                     bank_layouts.append(layout)
                     bank_starts.append(start)
                     flat.extend(row.cache)

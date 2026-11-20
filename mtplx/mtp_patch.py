@@ -1132,9 +1132,7 @@ def inject_mtp_support(
             if joined is None:
                 joined = draft_input_norms.output(self.mtp, input_embeds, hidden_states, order, streams=hidden_states.shape[0])
             if joined is None:
-                e = self.mtp.pre_fc_norm_embedding(input_embeds)
-                h = self.mtp.pre_fc_norm_hidden(hidden_states)
-                joined = mx.concatenate([e, h] if order == "embedding_hidden" else [h, e], axis=-1)
+                joined = draft_input_norms.stock(self.mtp, input_embeds, hidden_states, order)
             x = self.mtp.fc(joined)
             if getattr(self, "_mtplx_compact_draft_weights", ()):
                 from .kernels import launch_cuts

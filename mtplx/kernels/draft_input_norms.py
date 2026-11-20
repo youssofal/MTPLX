@@ -9,6 +9,12 @@ from .first_use import Mismatch
 CUT = "draft_input_norms"
 
 
+def stock(mtp, embedding, hidden, order):
+    e = mtp.pre_fc_norm_embedding(embedding)
+    h = mtp.pre_fc_norm_hidden(hidden)
+    return mx.concatenate([e, h] if order == "embedding_hidden" else [h, e], axis=-1)
+
+
 def joined(mtp, embedding, hidden, order):
     first, second = mtp.pre_fc_norm_embedding, mtp.pre_fc_norm_hidden
     if order != "embedding_hidden":

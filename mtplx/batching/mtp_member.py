@@ -149,6 +149,7 @@ def member_steps(lane, request):
                 mtp_cache,
                 draft_hidden,
             )
+            _advance(mtp_cache, 1, rewind=False)
             read = reads[-1] if reads else None
             if isinstance(read, SparseDistribution):
                 distribution = read
@@ -225,7 +226,7 @@ def member_steps(lane, request):
                 raise RuntimeError("verify did not capture the accepted recurrent prefix")
         # Only the first draft cache row came from a target hidden state. Rebuild the
         # accepted suffix from the target verifier, never from speculative hidden rows.
-        _advance(mtp_cache, 1, rewind=round_depth > 1)
+        _advance(mtp_cache, 1 - round_depth, rewind=round_depth > 1)
         if accepted:
             reserve_member_cache(mtp_cache, accepted)
             yield "append", ids[:, 1:keep], mtp_cache, verify_hidden[:, :accepted]

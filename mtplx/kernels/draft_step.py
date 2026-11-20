@@ -54,13 +54,19 @@ def gate(attended, query_and_gate, table):
     return out
 
 
-def program(text, hidden, token, keys, values, offset, rotary, *, extent, order, variant, table, project):
+def program(text, hidden, token, keys, values, offset, rotary, *, extent, order, variant, table, project,
+            prepared_inputs=None):
     """One MTP layer. ``offset`` owns the row write and mask. ``rotary`` owns its position."""
     mtp = text.mtp
     layer = mtp.layers[0]
     attn = layer.self_attn
-    embedding = token_embedding.lookup(text.model.embed_tokens, token)
-    x = mtp.fc(draft_input_norms.joined(mtp, embedding, hidden, order))
+    if prepared_inputs is None:
+        embedding = token_embedding.lookup(text.model.embed_tokens, token)
+        join = draft_input_norms.joined if launch_cuts.requested(draft_input_norms.CUT) else draft_input_norms.stock
+        joined = join(mtp, embedding, hidden, order)
+    else:
+        embedding, joined = prepared_inputs
+    x = mtp.fc(joined)
     normalized = layer.input_layernorm(x)
     q_gate, key, value = attn.q_proj(normalized), attn.k_proj(normalized), attn.v_proj(normalized)
     rotated = (attention_verify._fused_rotation(attn, q_gate, key, rotary)
@@ -76,8 +82,11 @@ def program(text, hidden, token, keys, values, offset, rotary, *, extent, order,
     attended = mx.fast.scaled_dot_product_attention(
         query, keys[..., :extent, :], values[..., :extent, :], scale=attn.scale, mask=mx.arange(extent) <= offset
     )
-    residual, normed = residual_norm.add_rows(layer.post_attention_layernorm, x,
-                                               attn.o_proj(gate(attended, q_gate, table)), draft=True)
+    projected = attn.o_proj(gate(attended, q_gate, table))
+    if launch_cuts.requested(residual_norm.CUT):
+        residual, normed = residual_norm.add_rows(layer.post_attention_layernorm, x, projected, draft=True)
+    else:
+        residual, normed = residual_norm.stock(layer.post_attention_layernorm, x, projected)
     pre = layer_output(layer, residual, normed, draft=True)
     post = mtp.norm(pre)
     following = text._mixed_hidden(variant, previous=hidden, fc_hidden=x, pre_norm=pre,
@@ -108,6 +117,89 @@ def _geometry(text):
     if type(rope) is not nn.RoPE or not _attention_has_gated_q_proj(attn):
         return None
     return (dtype, e.weight.size, attn.num_key_value_heads, q.weight.size)
+
+
+def cohort_forward(runtime):
+    """The ordinary one-row draft algebra inside a multi-request recording."""
+    text = getattr(runtime.model, "language_model", runtime.model)
+    geometry = _geometry(text)
+    if geometry is None:
+        return None
+    dtype = geometry[0]
+    head = getattr(text, "_mtplx_draft_lm_head", None)
+    if head is None:
+        head = text.model.embed_tokens.as_linear if text.args.tie_word_embeddings else text.lm_head
+    table = tables.gate(dtype, tables.EAGER)
+
+    def forward(hidden, token, cache, extent, prepared):
+        keys, values, offset = cache.cache
+        logits, following, keys, values, _ = program(
+            text, hidden, token, keys, values, offset, cache.rope_offset.reshape(()),
+            extent=extent, order=runtime.contract.concat_order, variant=runtime.contract.hidden_variant,
+            table=table, project=head, prepared_inputs=prepared,
+        )
+        cache.cache[:] = [keys, values, offset + 1]
+        return logits, following
+
+    # The cohort's compiled B1 trace is not the original proposal oracle.
+    # Compare the raw logits and recursive hidden (even for one-hot draws)
+    # against ordinary MTP on separately constructed short histories.
+    from .expert_block import cohort
+    from ..a3b_mtp_batch import A3BMTPBatchInstallError
+    from .first_use import Mismatch
+
+    def prove():
+        from mlx_lm.models.cache import KVCache
+        from ..attention_context import attention_phase
+        from ..engine.site import compare_outputs
+        from ..graphbank import TensorOffsetKVCache, _dense_lane_rows
+
+        _, width, kv_heads, head_dim = geometry
+        if not _room_for(dtype.size * (8 * KVCache.step * kv_heads * head_dim + 8 * text.args.vocab_size)):
+            return None, Incomplete("memory admission for the private proposal history")
+        for seed in (31, 61):
+            length = 1 + seed // 2
+            shape = (1, kv_heads, length, head_dim)
+            k, v, h = mx.random.split(mx.random.key(seed), 3)
+            prefix = [mx.random.normal(shape, key=key).astype(dtype) for key in (k, v)]
+            stock = KVCache()
+            stock.update_and_fetch(*prefix)
+            bank = KVCache()
+            bank.update_and_fetch(*prefix)
+            row = TensorOffsetKVCache.from_kv_cache(bank, reserve_tokens=3)
+            extent = min(row.keys.shape[2], _dense_lane_rows(length + 3, 1, row.step))
+
+            def candidate(hidden, token, keys, values, offset):
+                shadow = TensorOffsetKVCache(keys, values, offset)
+                logits, following = forward(hidden, token, shadow, extent, None)
+                return logits, following, *shadow.cache
+
+            checked = mx.compile(candidate)
+            hidden = mx.random.normal((1, 1, width), key=h).astype(dtype)
+            with attention_phase("ar_decode"):
+                for depth in range(1, 4):
+                    token = mx.array([[(seed + depth) % text.args.vocab_size]], mx.int32)
+                    expected = runtime.draft_mtp(hidden, token, mtp_cache=[stock], return_hidden=True,
+                                                 mtp_hidden_variant=runtime.contract.hidden_variant, mtp_depth=depth)
+                    logits, following, keys, values, offset = checked(hidden, token, *row.cache)
+                    row.cache[:] = [keys, values, offset]
+                    written = slice(stock.offset - 1, stock.offset)
+                    want = [*expected, stock.keys[:, :, written], stock.values[:, :, written]]
+                    got = [logits, following, keys[:, :, written], values[:, :, written]]
+                    if diff := compare_outputs(got, want):
+                        field = ("logits", "hidden", "keys", "values")[diff["output"]]
+                        return None, Mismatch(f"ordinary draft {field} differ at depth {depth}: {diff}")
+                    hidden = following
+        return True, None
+
+    proofs = getattr(runtime, "kernel_proofs", None)
+    identity = ["ordinary_draft_rows", str(dtype), *geometry[1:], runtime.contract.concat_order,
+                runtime.contract.hidden_variant, type(head).__name__,
+                sorted(name for name in launch_cuts.CUTS if launch_cuts.requested(name))]
+    ok, reason = prove() if proofs is None else proofs.decide(cohort.CUT, identity, prove)
+    if not ok:
+        raise A3BMTPBatchInstallError(f"concurrent draft did not match ordinary generation: {reason}")
+    return forward
 
 
 class Step:
