@@ -41,4 +41,12 @@ final class NativeEngineBadgeTests: XCTestCase {
     func testAMacWhoseEngineServesNothingShowsNoBadge() throws {
         XCTAssertFalse(mac(serving: []).nativeEngineServes(try card("flash-next-optimized-speed")))
     }
+
+    func testDenseVerifyCardsFollowTheAvailableDenseSite() throws {
+        let dense = mac(serving: ["qwen3_5"])
+        for id in ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality", "qwen35-9b-optimized-speed"] {
+            XCTAssertTrue(dense.nativeEngineServes(try card(id)), id)
+        }
+        XCTAssertFalse(dense.nativeEngineServes(try card("qwen36-35b-a3b-optimized-speed")))
+    }
 }

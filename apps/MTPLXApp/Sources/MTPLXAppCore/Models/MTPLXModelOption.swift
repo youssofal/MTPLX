@@ -274,6 +274,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if name.contains("35b-a3b") {
             return "qwen3_5_moe"
         }
+        if name.contains("qwen3.5-4b-") || name.contains("qwen3.5-9b-") {
+            return "qwen3_5"
+        }
         return nil
     }
 
