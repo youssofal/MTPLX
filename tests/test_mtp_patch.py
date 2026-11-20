@@ -516,8 +516,14 @@ def test_prequantized_nondivisor_padded_geometry_keeps_declared_contract() -> No
     assert corrected.mtp_quant_group_size == 64
 
 
-@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
-def test_compacting_a_draft_preserves_the_dtype_and_never_visits_the_target(dtype_name, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("dtype_name", "expert_switch", "products"), [
+    ("float16", None, 10), ("bfloat16", None, 10),
+    ("bfloat16", "MTPLX_QWEN_ROW_OWNED_ROUTER", 9),
+    ("bfloat16", "MTPLX_A3B_WHOLE_MOE_FUSION", 5),
+])
+def test_compacting_a_draft_preserves_the_dtype_and_never_visits_the_target(
+    dtype_name, expert_switch, products, tmp_path, monkeypatch
+):
     from types import SimpleNamespace
     import mlx.core as mx
     import mlx.nn as nn
@@ -525,6 +531,8 @@ def test_compacting_a_draft_preserves_the_dtype_and_never_visits_the_target(dtyp
     from mtplx.mtp_patch import compact_dense_draft_weights
 
     dtype = getattr(mx, dtype_name)
+    if expert_switch:
+        monkeypatch.setenv(expert_switch, "1")
     def linear(inputs=64):
         m = nn.Linear(inputs, 64, bias=False)
         m.set_dtype(dtype)
@@ -550,9 +558,17 @@ def test_compacting_a_draft_preserves_the_dtype_and_never_visits_the_target(dtyp
         assert not compact_dense_draft_weights(model, geometry, ProofCache(None, None))
         assert draft.fc is original_fc
     changed = compact_dense_draft_weights(model, geometry, proofs)
-    assert len(changed) == proofs.checks == 10
-    assert (draft.fc.bits, block.gate.bits, attention.q_proj.bits) == (4, 8, 4)
-    assert all(m.scales.dtype == dtype for m in (draft.fc, block.gate, shared.up_proj, attention.q_proj))
+    assert len(changed) == proofs.checks == products
+    assert draft.fc.bits == attention.q_proj.bits == 4
+    assert draft.fc.scales.dtype == attention.q_proj.scales.dtype == dtype
+    if expert_switch:
+        assert isinstance(block.gate, nn.Linear) and block.gate.weight.dtype == dtype
+    else:
+        assert block.gate.bits == 8 and block.gate.scales.dtype == dtype
+    if expert_switch == "MTPLX_A3B_WHOLE_MOE_FUSION":
+        assert all(isinstance(m, nn.Linear) for m in (block.shared_expert_gate, shared.gate_proj, shared.up_proj, shared.down_proj))
+    else:
+        assert shared.up_proj.scales.dtype == dtype
     assert model.fc is target and isinstance(model.fc, nn.Linear)
     assert compact_dense_draft_weights(model, geometry, proofs) == ()
     assert model._mtplx_compact_draft_weights == changed and not model._mtplx_prepacked_draft_weights

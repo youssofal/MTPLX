@@ -322,8 +322,10 @@ def compact_dense_draft_weights(model: Any, geometry, proofs) -> tuple[str, ...]
     """Pack the proposal's remaining dense products after checking their quantized arithmetic."""
     from mlx import nn
     import mlx.core as mx
+    from .a3b_whole_moe import a3b_whole_moe_enabled
     from .kernels import launch_cuts
     from .kernels.first_use import Mismatch
+    from .qwen_row_owned_router import qwen_row_owned_router_enabled
 
     cut = "compact_draft_weights"
     text = _text_model(model)
@@ -350,7 +352,14 @@ def compact_dense_draft_weights(model: Any, geometry, proofs) -> tuple[str, ...]
     pending = []
     previous = getattr(text, "_mtplx_compact_draft_weights", ())
     already_packed = []
+    # Explicit expert implementations validate their dense sidecar storage at load.
+    whole_block = a3b_whole_moe_enabled()
+    dense_router = whole_block or qwen_row_owned_router_enabled()
     for owner, name, label, bits in targets:
+        expert_product = owner is layer.mlp or owner is layer.mlp.shared_expert
+        if (dense_router and label == "router") or (whole_block and expert_product):
+            launch_cuts.declined(cut, f"{label}: selected expert route requires dense storage", at_install=True)
+            continue
         original = getattr(owner, name)
         if isinstance(original, nn.QuantizedLinear):
             if label not in previous:
