@@ -71,6 +71,7 @@ _ANNOUNCED: set[str] = set()
 DEFAULT_ON = frozenset(
     {
         "decode_widths",
+        "dense_causal_attention",
         "dense_down_residual",
         "dense_gate_up",
         "dense_kv_trim",
@@ -230,6 +231,7 @@ HOMES = (
     "mtplx.kernels.expert_block",
     "mtplx.kernels.recurrent_projections",
     "mtplx.kernels.recurrent_rows",
+    "mtplx.kernels.dense_causal_attention",
     "mtplx.kernels.dense_mlp",
     "mtplx.kernels.ranked_draft_read",
     "mtplx.kernels.dense_kv_trim",

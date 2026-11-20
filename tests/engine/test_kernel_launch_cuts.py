@@ -42,6 +42,7 @@ WINDOW_ROWS = (9, 13, 17, 25)
 
 DEFAULT_SET = {
     "decode_widths",
+    "dense_causal_attention",
     "dense_down_residual",
     "dense_gate_up",
     "dense_kv_trim",

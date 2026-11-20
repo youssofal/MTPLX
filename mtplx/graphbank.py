@@ -853,6 +853,10 @@ class TensorOffsetKVCache(RotaryOrigin):
         mask = linds[:, None] >= rinds[None, :]
         if window_size is not None:
             mask = mask & (linds[:, None] < rinds[None, :] + window_size)
+        elif self.attention_rows:
+            from .kernels import dense_causal_attention
+
+            dense_causal_attention.mark_causal(mask, self.cache[2], N)
         return mask
 
     def size(self):
@@ -3041,6 +3045,8 @@ class CompiledVerifyBank:
             else 0
         )
         self._dense_view_rows: tuple[int, ...] = ()
+        self._dense_causal_plan = None
+        self._dense_unit_coordinates: bool | None = None
         self.capture_backend = resolve_gdn_capture_backend(capture_backend)
         self.parity = bool(parity)
         self.parity2 = bool(parity2)
@@ -3278,7 +3284,8 @@ class CompiledVerifyBank:
             int(self._rope_delta is not None),
         )
         if self._dense_view_rows:
-            return (*key, read_plan, self._dense_view_rows)
+            key = (*key, read_plan, self._dense_view_rows)
+            return (*key, self._dense_causal_plan) if self._dense_causal_plan else key
         return key if read_plan is None else (*key, read_plan)
 
     def _traced_graph_identity(self, key: tuple) -> tuple:
@@ -6307,7 +6314,13 @@ class CompiledVerifyBank:
             new_dense_answer=dense and self._spec is None,
         )
         if dense:
-            self._dense_view_rows = tuple(entry.attention_rows for entry in cache if isinstance(entry, TensorOffsetKVCache))
+            dense_entries = [entry for entry in cache if isinstance(entry, TensorOffsetKVCache)]
+            self._dense_view_rows = tuple(entry.attention_rows for entry in dense_entries)
+            self._dense_causal_plan = None
+            if dense_entries:
+                from .kernels import dense_causal_attention
+
+                self._dense_causal_plan = dense_causal_attention.prepare(self, dense_entries, length)
         self.stats["promoted"] += promoted
         self._stamp_rope_delta(cache)
         if self.dense_capacity_step:
@@ -6566,6 +6579,7 @@ class CompiledVerifyBank:
         rope_delta_input = bool(key[3])
         read_plan = key[4] if len(key) > 4 else None
         view_rows = key[5] if len(key) > 5 else ()
+        causal_plan = key[6] if len(key) > 6 else None
         if not _env_enabled("MTPLX_COMPILED_VERIFY_SHARED_TRACES", default=True):
             return mx.compile(
                 self._make_verify_step(
@@ -6574,6 +6588,7 @@ class CompiledVerifyBank:
                     rope_delta_input=rope_delta_input,
                     read_plan=read_plan,
                     view_rows=view_rows,
+                    causal_plan=causal_plan,
                 )
             )
         global_key = (id(self.runtime), *self._traced_graph_identity(key))
@@ -6603,6 +6618,7 @@ class CompiledVerifyBank:
                 rope_delta_input=rope_delta_input,
                 read_plan=read_plan,
                 view_rows=view_rows,
+                causal_plan=causal_plan,
             )
         )
         def release_program(reference, *, key=global_key):
@@ -6626,6 +6642,7 @@ class CompiledVerifyBank:
         rope_delta_input: bool = False,
         read_plan: tuple | None = None,
         view_rows: tuple[int, ...] = (),
+        causal_plan: tuple | None = None,
     ):
         """The pure verify step: ``(input_ids, [aux], [rope_delta], *state)``.
 
@@ -6706,7 +6723,12 @@ class CompiledVerifyBank:
                         entry.cache[slot] = state_in[pos + slot]
                 pos += n_leaves
             # (2) The existing runtime forward, on shadow containers only.
-            with attention_phase("decode_verify"), compiled_step_body():
+            causal = contextlib.nullcontext()
+            if causal_plan is not None:
+                from .kernels import dense_causal_attention
+
+                causal = dense_causal_attention.trace(causal_plan)
+            with attention_phase("decode_verify"), compiled_step_body(), causal:
                 result = live._runtime_forward(
                     input_ids,
                     cache=shadow,
