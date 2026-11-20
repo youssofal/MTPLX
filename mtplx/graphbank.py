@@ -1935,6 +1935,15 @@ def _next_pow2(value: int) -> int:
     return 1 << (value - 1).bit_length()
 
 
+def verify_paged_bucket(needed: int, capacity: int | None) -> int | None:
+    """Paged attention uses this static reduction ceiling for one request's verify."""
+    if capacity is None:
+        return 0
+    if needed > capacity:
+        return None
+    return min(capacity, _next_pow2(needed + 512))
+
+
 def _owned_state_env_active(name: str) -> bool:
     """True when an owned-state wrapper env is set to any enabling value.
 
@@ -6324,14 +6333,7 @@ class CompiledVerifyBank:
             max_needed = max(max_needed, offset + length)
             min_capacity = capacity if min_capacity is None else min(min_capacity, capacity)
         self._last_context_estimate = max_needed
-        if min_capacity is None:
-            return 0  # no paged entries; bucket unused
-        if max_needed > min_capacity:
-            return None
-        bucket = min(min_capacity, _next_pow2(max_needed + 512))
-        if max_needed > bucket:  # hard precondition: offset+M <= bucket
-            bucket = min_capacity
-        return bucket
+        return verify_paged_bucket(max_needed, min_capacity)
 
     def _paged_ineligibility(self, cache: Any, length: int, bucket: int) -> str | None:
         for idx, kind, _n in self._spec or []:

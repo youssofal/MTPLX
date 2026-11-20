@@ -33,6 +33,24 @@ def test_each_paged_member_keeps_its_own_position_and_bytes_after_restore(mode):
         assert int(members[i].offset) == 7+i
 
 
+@pytest.mark.parametrize("mode", ["plain", "q4"])
+def test_paged_members_use_their_own_solo_attention_reduction_ceiling(mode):
+    from mtplx.batching.cohort_cache import reserve_member_cache
+    from mtplx.graphbank import CompiledVerifyBank, VERIFY_SPEC_KIND_FULL_ATTN
+    from types import SimpleNamespace
+    from tests.test_promoted_paged_capacity_526 import _promoted
+
+    for offset, expected in ((31, 1024), (701, 2048)):
+        member = CohortKV([_promoted(mode, rows=offset, blocks=256)], geometry=None)
+        row = member.rows[0]
+        solo = SimpleNamespace(_spec=[(0, VERIFY_SPEC_KIND_FULL_ATTN, len(row.cache))])
+        assert CompiledVerifyBank._resolve_bucket(solo, [row], 4) == expected
+        reserve_member_cache([member], 4, verify=True)
+        layout = KVLayout.of(row)
+        assert layout.static_max_offset == expected
+        assert layout.shadow(row.cache, None)._static_attention_max_offset() == expected
+
+
 def test_growing_dense_members_keep_the_solo_verify_bank_capacity():
     import mlx.core as mx
     from mlx_lm.models.cache import KVCache

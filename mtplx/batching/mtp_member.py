@@ -91,7 +91,7 @@ def member_steps(lane, request):
     verify_width = max(verify_max_width(), depth + 1)
     step = DENSE_CAPACITY_STEP if _grows_in_steps(lane.native_programs[0].runtime) else 0
     reserve_member_cache(cache, depth + 1, initial_dense_grant=verify_growth_grant(verify_width, request.max_tokens),
-                         dense_capacity_step=step)
+                         dense_capacity_step=step, verify=True)
     if request.on_decode_start:
         request.on_decode_start()
     proposal_ids, full_vocab = _installed_proposal_vocabulary(lane.native_programs[0].runtime.model)
@@ -172,7 +172,7 @@ def member_steps(lane, request):
             proposals.append((token, distribution))
         ids = mx.array([[primary, *(t for t, _ in proposals)]], mx.int32)
         drafted_total += len(proposals)
-        reserve_member_cache(cache, round_depth + 1)
+        reserve_member_cache(cache, round_depth + 1, verify=True)
         cycles += 1
         (verify_logits, verify_hidden, captures), reads = yield "verify", ids, cache, None
         if fresh_primary:

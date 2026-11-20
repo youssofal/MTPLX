@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache
 
-from ..graphbank import TensorOffsetKVCache, promote_kv_cache_offsets
+from ..graphbank import TensorOffsetKVCache, promote_kv_cache_offsets, verify_paged_bucket
 from ..rope_origin import RotaryOrigin
 
 
@@ -116,11 +116,12 @@ class CohortKV:
             row.offset = values[i]
 
 
-def reserve_member_cache(cache, count, *, initial_dense_grant=0, dense_capacity_step=0):
+def reserve_member_cache(cache, count, *, initial_dense_grant=0, dense_capacity_step=0, verify=False):
     from ..a3b_mtp_batch import A3BMTPBatchCapacityError
     from ..cache_state import admit_kv_growth, reserve_paged_window
     dense = []
     paged = []
+    verify_pages = []
     grown_bytes = tail_bytes = 0
     for entry in cache:
         if isinstance(entry, CohortKV):
@@ -139,7 +140,11 @@ def reserve_member_cache(cache, count, *, initial_dense_grant=0, dense_capacity_
                     grown_bytes += following * per_row
                     tail_bytes = max(tail_bytes, (following - capacity) * per_row)
                     dense.append((row, needed))
-            elif needed > row.capacity:
+            else:
+                if verify:
+                    verify_pages.append((row, needed))
+                if needed <= row.capacity:
+                    continue
                 blocks = row._growth_blocks(needed)
                 if blocks is None:
                     raise A3BMTPBatchCapacityError(f"request needs {needed} KV rows but its fixed pages hold {row.capacity}")
@@ -157,6 +162,12 @@ def reserve_member_cache(cache, count, *, initial_dense_grant=0, dense_capacity_
     for row, needed in dense:
         row.ensure_capacity(needed)
         mx.eval(row.keys, row.values)
+    if verify_pages:
+        ceiling = verify_paged_bucket(max(n for _, n in verify_pages), min(row.capacity for row, _ in verify_pages))
+        if ceiling is None:
+            raise CohortCacheDeclined("paged attention layers have no common verify ceiling")
+        for row, _ in verify_pages:
+            row.static_max_offset = ceiling
 
 
 def merge_caches(caches, geometry, *, activation_dtype=None):
