@@ -418,6 +418,7 @@ class Engine:
         # Streaming commit: commit every N launches while the rest is still
         # being encoded, so the GPU starts sooner (0: one command buffer).
         raw_split = os.environ.get("MTPLX_NATIVE_ENGINE_SPLIT", "").strip()
+        self._split_explicit = bool(raw_split)
         try:
             self.split = max(0, int(raw_split)) if raw_split else DEFAULT_SPLIT
         except ValueError:
@@ -624,7 +625,7 @@ class Engine:
             False,
             profile,
             False,
-            self.split if program.split is None else program.split,
+            self._program_split(program),
             extra_refs,
             dispatch,
             barriers,
@@ -648,6 +649,10 @@ class Engine:
             DISPATCH[dispatch if dispatch in DISPATCH else self.dispatch],
             BARRIERS[barriers if barriers in BARRIERS else self.barriers],
         )
+
+    def _program_split(self, program: Program) -> int:
+        split = getattr(program, "split", None)
+        return self.split if self._split_explicit or split is None else split
 
     def _maybe_lose(self, program: Program | None) -> None:
         """The test switch ``MTPLX_NATIVE_ENGINE_TEST_LOSE_REPLAY`` (see __init__)."""
@@ -702,7 +707,7 @@ class Engine:
         options = [
             program.native,
             inputs,
-            self.split if program.split is None else program.split,
+            self._program_split(program),
             extra_refs,
             dispatch,
             barriers,
