@@ -637,6 +637,7 @@ launch_cuts.register(
 launch_cuts.register(
     cohort.CUT, "A", "verify independent requests in one checked Metal command buffer",
     cohort.check_grouping, replay_markers=("mtplx_cohort_expert_product",),
+    replay_components=tuple((kind, f"mtplx_expert_block_{kind}_") for kind in cohort.OUTPUT_PROJECTIONS),
 )
 
 launch_cuts.register(WIDE, "A", "four expert-block dispatches at wider verify widths, including sorted stock gathers",

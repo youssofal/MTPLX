@@ -237,6 +237,7 @@ class MTPBatchGenerationService:
         self._native_declines: Counter[str] = Counter()
         self._native_phase_routes: dict[str, Counter] = {}
         self._native_verify_cut_rounds: Counter[str] = Counter()
+        self._native_verify_cut_launches: Counter[str] = Counter()
         self._native_verify_cut_refusals: dict[str, Counter] = {}
         self._last_owner_finalize: dict[str, Any] = {}
 
@@ -286,6 +287,7 @@ class MTPBatchGenerationService:
                 "solo_runs": self._solo_runs,
                 **({"native_verify_widths": dict(self._native_widths),
                     "native_verify_cut_rounds": dict(self._native_verify_cut_rounds),
+                    "native_verify_cut_launches": dict(self._native_verify_cut_launches),
                     "native_verify_cut_refusals": {cut: dict(reasons) for cut, reasons in self._native_verify_cut_refusals.items()},
                     "native_verify_share": (self._native_phase_routes.get("verify", {}).get("native", 0)
                                             / self._target_verify_cycles if self._target_verify_cycles else None),
@@ -655,7 +657,8 @@ class MTPBatchGenerationService:
                         routes = self._native_phase_routes.setdefault(phase, Counter())
                         routes[program.last_route] += 1
                         if phase == "verify":
-                            self._native_verify_cut_rounds.update(program.last_verify_cuts)
+                            self._native_verify_cut_rounds.update(program.last_verify_cuts.keys())
+                            self._native_verify_cut_launches.update(program.last_verify_cuts)
                             count_refusals(self._native_verify_cut_refusals, program.last_cut_refusals)
                             self._native_widths[len(group)] += 1
                             self._target_verify_cycles += 1
@@ -687,7 +690,8 @@ class MTPBatchGenerationService:
                             value = (value, reads.get(i))
                             counters = reports[job].setdefault(phase, Counter())
                             if phase == "verify":
-                                reports[job].setdefault("verify_cut_rounds", Counter()).update(program.last_verify_cuts)
+                                reports[job].setdefault("verify_cut_rounds", Counter()).update(program.last_verify_cuts.keys())
+                                reports[job].setdefault("verify_cut_launches", Counter()).update(program.last_verify_cuts)
                                 if program.last_cut_refusals:
                                     count_refusals(reports[job].setdefault("verify_cut_refusals", {}), program.last_cut_refusals)
                             counters["shared_support_reads" if i in reads else "member_support_reads"] += 1

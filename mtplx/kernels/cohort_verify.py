@@ -1,10 +1,85 @@
 """Build the shared expert and projection operations in a request-local verify walk."""
 
+from collections import defaultdict
+
 import mlx.core as mx
+import mlx.nn as nn
 
 from ..gdn_capture import verify_layer_steps
-from . import expert_block, launch_cuts
+from . import expert_block, launch_cuts, parallel_projections
 from .expert_block import cohort, products
+from .expert_block.geometry import Unfit, dense_product
+
+
+def install_output_projections(text, width, proofs):
+    """Find each original output matrix's scalar arithmetic at its member width."""
+    from . import attention_verify, recurrent_projections, verify_head
+
+    matrices = defaultdict(list)
+    for layer in text.model.layers:
+        if layer.is_linear:
+            matrices[recurrent_projections.CUT, "cohort_recurrent_output"].append(layer.linear_attn.out_proj)
+        else:
+            matrices[attention_verify.PROJECTIONS, "cohort_attention_output"].append(layer.self_attn.o_proj)
+    if not text.args.tie_word_embeddings:
+        matrices[verify_head.CUT, "cohort_vocabulary_output"].append(text.lm_head)
+    for (cut, kind), items in matrices.items():
+        if not launch_cuts.requested(cut):
+            continue
+        groups = defaultdict(list)
+        refused = set()
+        for matrix in items:
+            if type(matrix) is not nn.QuantizedLinear or matrix.scales.dtype not in (mx.bfloat16, mx.float16):
+                refused.add("output projection requires its original type or forward")
+                continue
+            try:
+                shape = dense_product(matrix, kind)
+            except Unfit as exc:
+                refused.add(str(exc))
+                continue
+            groups[shape, matrix.scales.dtype].append(matrix)
+        for reason in sorted(refused):
+            launch_cuts.declined(cut, f"{kind}: {reason}", at_install=True)
+        for (shape, dtype), group in groups.items():
+            forms, why = parallel_projections.select((group[0],), (group[-1],), (shape,), width,
+                launch_cuts.COMPILED, proofs, cut=cut, names=("projected",), kind=kind)
+            if forms is None:
+                launch_cuts.declined(cut, f"{kind} at {width} rows: {why}", at_install=True)
+                continue
+            for matrix in group:
+                plans = getattr(matrix, "_mtplx_cohort_output_rows", {})
+                plans[width] = (shape, forms[0], dtype)
+                matrix._mtplx_cohort_output_rows = plans
+
+
+def _output_members(matrix, cut, kind, width, streams, forward):
+    """Collect just the ordinary projections reached by this group. Other routes keep their output."""
+    plan = getattr(matrix, "_mtplx_cohort_output_rows", {}).get(width)
+    if streams == 1 or plan is None or not launch_cuts.requested(cut):
+        return [forward(i, None) for i in range(streams)]
+    shape, form, dtype = plan
+    collected, results = [], []
+
+    def collect(value):
+        if value.shape != (1, width, shape.inputs) or value.dtype != dtype:
+            launch_cuts.declined(cut, f"{kind} input layout differs from its first-use check")
+            return matrix(value)
+        collected.append((len(results), value))
+        return value
+
+    for i in range(streams):
+        results.append(forward(i, collect))
+    if len(collected) == 1:
+        index, value = collected[0]
+        results[index] = matrix(value), results[index][1]
+    elif collected:
+        indices, rows = zip(*collected, strict=True)
+        (output,) = parallel_projections.launch((matrix,), (shape,), (form,), mx.concatenate(rows, axis=1),
+                                              names=("projected",), kind=kind, rows_per_stream=width)
+        for index, value in zip(indices, mx.split(output, len(indices), axis=1), strict=True):
+            results[index] = value, results[index][1]
+        launch_cuts.engaged(cut)
+    return results
 
 
 def group_plan(layer, width):
@@ -82,14 +157,15 @@ def _recurrent_members(members, backend):
             None,
             streams=streams,
         )
-    if fused is None:
-        return [gdn_forward_with_capture(
-            gdn, value, mask=mask, cache=cache, capture_backend=backend, cohort=True,
-            projections=None if projected is None else tuple(x[i:i+1] for x in projected),
-        ) for i, (_, value, mask, cache) in enumerate(members)]
-    out, conv_out, conv_states, gates, final, tape, last_conv = fused
-    results = []
-    for stream, entry in enumerate(caches):
+    def forward(stream, project):
+        _, value, mask, entry = members[stream]
+        if fused is None:
+            return gdn_forward_with_capture(
+                gdn, value, mask=mask, cache=entry, capture_backend=backend, cohort=True,
+                projections=None if projected is None else tuple(x[stream:stream+1] for x in projected),
+                output_projection=project,
+            )
+        out, conv_out, conv_states, gates, final, tape, last_conv = fused
         row = slice(stream, stream + 1)
         capture = {
             "conv_states": conv_states[row],
@@ -101,27 +177,30 @@ def _recurrent_members(members, backend):
         }
         entry[0], entry[1] = last_conv[row], final[row]
         entry.advance(width)
-        results.append((gdn.out_proj(out[row].reshape(1, width, -1)), capture))
-    return results
+        projection = gdn.out_proj if project is None else project
+        return projection(out[row].reshape(1, width, -1)), capture
+
+    return _output_members(gdn.out_proj, recurrent_projections.CUT, "cohort_recurrent_output", width, streams, forward)
 
 
 def _attention_members(members):
     from ..kernels import attention_verify
 
     attn = members[0][0]
-    projected = None
-    if type(attn).__call__ is getattr(type(attn), "_mtplx_attention_with_projections", None):
-        inputs = [value for _, value, _, _ in members]
-        projected = attention_verify.project(
-            attn, mx.concatenate(inputs, axis=1), rows_per_stream=inputs[0].shape[1]
-        )
-    if projected is None:
+    if type(attn).__call__ is not getattr(type(attn), "_mtplx_attention_with_projections", None):
         return [attn(value, mask=mask, cache=row) for _, value, mask, row in members]
-    rows = zip(*(mx.split(value, len(members), axis=1) for value in projected), strict=True)
-    return [
-        attn(value, mask=mask, cache=row, projections=operands)
-        for (_, value, mask, row), operands in zip(members, rows, strict=True)
-    ]
+    inputs = [value for _, value, _, _ in members]
+    width, streams = inputs[0].shape[1], len(members)
+    projected = attention_verify.project(attn, mx.concatenate(inputs, axis=1), rows_per_stream=width)
+    rows = ([None] * streams if projected is None
+            else list(zip(*(mx.split(value, streams, axis=1) for value in projected), strict=True)))
+
+    def forward(i, project):
+        _, value, mask, row = members[i]
+        return attn(value, mask=mask, cache=row, projections=rows[i], output_projection=project), None
+
+    results = _output_members(attn.o_proj, attention_verify.PROJECTIONS, "cohort_attention_output", width, streams, forward)
+    return [value for value, _ in results]
 
 
 def _width_groups(members, fn):
@@ -169,6 +248,15 @@ def _head_members(members):
     text = members[0][0]
     normalized = [member[1] for member in members]
     width = normalized[0].shape[1]
+    head = getattr(text, "lm_head", None)
+    plan = getattr(head, "_mtplx_cohort_output_rows", {}).get(width)
+    if plan is not None and len(members) > 1 and launch_cuts.requested(verify_head.CUT):
+        shape, form, dtype = plan
+        if all(value.dtype == dtype and value.shape == (1, width, shape.inputs) for value in normalized):
+            (logits,) = parallel_projections.launch((head,), (shape,), (form,), mx.concatenate(normalized, axis=1),
+                names=("projected",), kind="cohort_vocabulary_output", rows_per_stream=width)
+            launch_cuts.engaged(verify_head.CUT)
+            return mx.split(logits, len(members), axis=1)
     binding = getattr(text, "_mtplx_verify_head_offsets", None)
     if (binding is not None and launch_cuts.requested(verify_head.CUT)
             and binding[0] is text.lm_head and width in binding[2]):

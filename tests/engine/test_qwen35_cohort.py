@@ -44,6 +44,7 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
     cuts = "a,+cohort_verify,+recurrent_rows"
     if shared_cuts:
         cuts += f",+{draft_input_norms.CUT},+{residual_norm.CUT},+{token_embedding.CUT}"
+        cuts += ",+verify_attention_projections,+verify_head_offsets"
     if not group_experts:
         cuts += f",-{expert_block.CUT}"
     monkeypatch.setenv(launch_cuts.ENV, cuts)
@@ -61,6 +62,8 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
         hidden_size=512,
         moe_intermediate_size=512,
         shared_expert_intermediate_size=512,
+        tie_word_embeddings=False,
+        num_attention_heads=8 if shared_cuts and group_experts else 2,
         linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128, linear_value_head_dim=128,
         layer_types=["linear_attention"] * 3 + ["full_attention"],
     )
@@ -84,9 +87,14 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
     )
     expert_block.install(model)
     if shared_cuts:
+        from mtplx.attention_split import configure_split_full_attention
+        from mtplx.kernels.cohort_verify import install_output_projections
+
         # Correctness of the selected layout is deterministic. The production
         # store also races the two forms on the user's GPU.
         exact = SimpleNamespace(decide=lambda cut, shape, prove, **options: prove())
+        configure_split_full_attention(model)
+        install_output_projections(model.language_model, depth + 1, exact)
         draft_input_norms.install(model.language_model.mtp, exact)
         residual_norm.install(model.language_model.model.layers, exact, streams=4, row_widths=(depth+1,))
         token_embedding.install(SimpleNamespace(text=model.language_model, config=load_config(tmp_path), proofs=exact))
@@ -193,6 +201,16 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
         entries = [e for e in lane.native_programs[0].site._entries.values() if e.native_runs and e.ir.inputs[0].shape == (4, depth+1)]
         assert any(e.cut_dispatches.get(token_embedding.CUT) == 1
                    and e.cut_dispatches.get(residual_norm.CUT) == len(model.language_model.model.layers) for e in entries)
+        attention = model.language_model.model.layers[-1].self_attn.o_proj
+        attention_bound = depth + 1 in getattr(attention, "_mtplx_cohort_output_rows", {})
+        if group_experts:
+            assert attention_bound
+        elif not attention_bound:
+            assert any("cohort_attention_output" in why for why in launch_cuts.report()["verify_attention_projections"]["declined"])
+        assert any([e.cut_dispatches.get(name, 0) for name in
+                    ("cohort_recurrent_output", "cohort_attention_output", "cohort_vocabulary_output")] == [3, int(attention_bound), 1]
+                   for e in entries)
+        assert stats["native_verify_cut_launches"]["cohort_recurrent_output"] > 0
     assert stats["native_verify_share"] == stats["native_phase_routes"]["verify"]["native"] / stats["target_verify_cycles"]
     assert stats["native_verify_widths"][4] > 0 and stats["admissions_during_decode"] == 1 + (invalid is not None)
     assert stats["pending"] == stats["active"] == 0

@@ -158,9 +158,10 @@ class CohortProgram:
         self.last_shared_expert_layers = 0
         self.shared_layers_by_width = {}
         self.checked_residual_widths = set()
+        self.checked_output_widths = set()
         self.last_decline = None
         self.last_indirect = 0
-        self.last_verify_cuts = ()
+        self.last_verify_cuts = {}
         self.last_cut_refusals = ()
         self.last_shared_inputs = False
         self.last_support = None
@@ -400,6 +401,9 @@ class CohortProgram:
         proofs = getattr(self.runtime, "kernel_proofs", None)
         if self.phase == "verify" and proofs is not None:
             from ..kernels import residual_norm
+            for rows, members in Counter(counts or (width,) * streams).items():
+                if members > 1:
+                    self.bind_output_width(rows, proofs)
             if launch_cuts.requested(residual_norm.CUT):
                 for rows, members in Counter(counts or (width,) * streams).items():
                     if members > 1 and (rows, members) not in self.checked_residual_widths:
@@ -423,6 +427,13 @@ class CohortProgram:
             reasons.append(f"{mode}: {reason}")
             launch_cuts.declined(CUT, reasons[-1])
         return None, ", ".join(reasons)
+
+    def bind_output_width(self, width, proofs):
+        if width not in self.checked_output_widths:
+            from ..kernels.cohort_verify import install_output_projections
+            text = getattr(self.runtime.model, "language_model", self.runtime.model)
+            install_output_projections(text, width, proofs)
+            self.checked_output_widths.add(width)
 
     def __call__(self, tokens, cache, hidden=None, *, sampler=None, widths=None):
         from ..fast_sampling import sparse_distributions_from_step_read, step_read_plan
@@ -519,10 +530,8 @@ class CohortProgram:
         self.last_shared_expert_layers = self.shared_layers_by_width.get(width_key, 0) if self.last_grouped else 0
         self.last_decline = reason
         self.last_indirect = ticket.entry.cut_dispatches.get("indirect_dispatches", 0) if ticket.native else 0
-        self.last_verify_cuts = (
-            tuple(name for name in ticket.entry.cut_dispatches if name != "indirect_dispatches")
-            if ticket.native and self.phase == "verify" else ()
-        )
+        self.last_verify_cuts = ({name: count for name, count in ticket.entry.cut_dispatches.items()
+                                  if name != "indirect_dispatches"} if ticket.native and self.phase == "verify" else {})
         self.last_shared_inputs = (ticket.native and mode == "shared_inputs"
                                    and ticket.entry.cut_dispatches.get("draft_input_norms") == 1)
         if ticket.native and self.last_grouped:
@@ -673,6 +682,8 @@ def install(
 
     config = load_config(runtime.model_path)
     geometry, verify, draft, append = bind(runtime, capture_backend=capture_backend)
+    if (proofs := getattr(runtime, "kernel_proofs", None)) is not None:
+        verify.bind_output_width(speculative_depth + 1, proofs)
     batch = A3BMTPBatchGeometry(
         cohort_slots=cohort_slots,
         speculative_depth=speculative_depth,

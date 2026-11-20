@@ -386,6 +386,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
         cache: Any | None = None,
         *,
         projections=None,
+        output_projection=None,
     ) -> mx.array:
         route_off = not getattr(self, "_mtplx_split_full_attention_enabled", False)
         nax_prefill = route_off and _prefill_attention_nax_wanted(self, x, mask)
@@ -922,7 +923,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
         # elementwise product does not depend on its operands' layout
         # (tests/test_attention_gate_layout.py, eager and traced).
         gated = attention_gate(output.transpose(0, 2, 1, 3), gate)
-        return self.o_proj(gated.reshape(B, L, -1))
+        project = self.o_proj if output_projection is None else output_projection
+        return project(gated.reshape(B, L, -1))
 
     cls.__call__ = split_call
     cls._mtplx_attention_with_projections = split_call

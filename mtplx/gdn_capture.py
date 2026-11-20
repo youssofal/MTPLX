@@ -2668,6 +2668,7 @@ def gdn_forward_with_capture(
     capture_backend: str | None = None,
     cohort: bool = False,
     projections=None,
+    output_projection=None,
 ):
     if getattr(gdn, "sharding_group", None) is not None:
         _count_gdn_capture_fallback("sharding_group")
@@ -2676,6 +2677,7 @@ def gdn_forward_with_capture(
     from mlx_lm.models.gated_delta import compute_g
 
     B, S, _ = inputs.shape
+    project = gdn.out_proj if output_projection is None else output_projection
     qkv, z, b, a = _gdn_input_projections(gdn, inputs) if projections is None else projections
     z = z.reshape(B, S, gdn.num_v_heads, gdn.head_v_dim)
 
@@ -2710,7 +2712,7 @@ def gdn_forward_with_capture(
                 cache[0] = last_conv
                 cache[1] = _maybe_contiguous_authoritative_gdn_leaf(final_state)
                 cache.advance(S)
-            out = gdn.out_proj(out.reshape(B, S, -1))
+            out = project(out.reshape(B, S, -1))
             return out, {
                 "conv_states": conv_states,
                 "conv_out": conv_out,
@@ -2901,7 +2903,7 @@ def gdn_forward_with_capture(
 
             out = stocklike_qmv8_matmul(out, gdn.out_proj)
         else:
-            out = gdn.out_proj(out)
+            out = project(out)
     if final_only_capture:
         return out, {"final_only": True}
     if backend == "linear_gdn_from_conv_tape":

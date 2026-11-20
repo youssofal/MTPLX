@@ -16,6 +16,7 @@ from . import products
 from .geometry import Product
 
 CUT = "cohort_verify"
+OUTPUT_PROJECTIONS = ("cohort_attention_output", "cohort_recurrent_output", "cohort_vocabulary_output")
 
 
 _GROUP = """
