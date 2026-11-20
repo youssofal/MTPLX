@@ -17812,7 +17812,7 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
     try:
         runtime = getattr(state, "runtime", None)
         if getattr(runtime, "routed_moe_lane", False):
-            record.update(_moe_route_receipt(state))
+            record.update(_moe_route_receipt(state, forward_counts=record.get("launch_cuts") or {}))
     except Exception as exc:  # diagnostic metadata cannot fail a completed request
         record["kernel_observability_error"] = type(exc).__name__
         LOGGER.debug("Routed request counters unavailable: %s", exc)
@@ -20411,6 +20411,11 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
     except Exception:
         demotions = "unknown"
 
+    try:
+        routed = _moe_route_receipt(state)
+    except Exception as exc:
+        LOGGER.debug("Routed health counters unavailable: %s", exc)
+        routed = {"kernel_observability_error": type(exc).__name__}
     return {
         "compiled_verify": compiled_verify,
         "profile_env_overridden": profile_env_overridden,
@@ -20418,11 +20423,11 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         "demotions": demotions,
         "prefill_lanes": _health_prefill_lanes_payload(),
         "launch_cuts": _health_launch_cuts_payload(getattr(getattr(state, "runtime", None), "kernel_proofs", None)),
-        **_moe_route_receipt(state),
+        **routed,
     }
 
 
-def _moe_route_receipt(state):
+def _moe_route_receipt(state, *, forward_counts=None):
     runtime = getattr(state, "runtime", None)
     if not getattr(runtime, "routed_moe_lane", False):
         return {}
@@ -20430,6 +20435,12 @@ def _moe_route_receipt(state):
     head_report = getattr(state, "draft_lm_head", None)
     frspec = head_report.get("frspec") if isinstance(head_report, dict) else None
     frspec = frspec if isinstance(frspec, dict) else {}
+    ranked = {"compact_vocabulary_installed": bool(frspec.get("installed")),
+              "draft_vocabulary_rows": frspec.get("n", 0)}
+    if forward_counts is not None:
+        used = bool(forward_counts.get("compact_draft_vocabulary", {}).get("engaged"))
+        return {**ranked, "draft_vocabulary_in_use": used,
+                "draft_vocabulary": frspec.get("vocabulary") if used else None}
     model = getattr(runtime, "model", None)
     text = getattr(model, "language_model", model)
     head = getattr(text, "_mtplx_frspec_draft_head", None)
@@ -20438,14 +20449,13 @@ def _moe_route_receipt(state):
         or getattr(getattr(text, "_mtp_draft_head_logits", None), "__self__", None) is head
     )
     return {
+        **ranked,
         "kernel_proofs": {"checked": getattr(proofs, "checks", 0), "cached": getattr(proofs, "hits", 0),
                           "identity_error": getattr(proofs, "identity_error", None)},
-        "compact_vocabulary_installed": bool(frspec.get("installed")),
         "compact_draft_weight_products": len(getattr(text, "_mtplx_compact_draft_weights", ()) or ()),
         "prepacked_draft_weight_products": len(getattr(text, "_mtplx_prepacked_draft_weights", ()) or ()),
         "draft_vocabulary_in_use": in_use,
         "draft_vocabulary": frspec.get("vocabulary") if in_use else None,
-        "draft_vocabulary_rows": frspec.get("n", 0),
         "draft_head_norm_checked": bool(getattr(text, "_mtplx_draft_head_norm_checked", False)),
     }
 
@@ -20453,7 +20463,7 @@ def _moe_route_receipt(state):
 def _health_launch_cuts_payload(proofs=None) -> dict[str, Any]:
     """Every launch cut this process was asked for or has counted: whether it
     proved itself on this GPU (True, False, or None before its first eligible
-    call), why not when it did not, how many graphs were built with it, and
+    call), why not when it did not, how many forwards it served, and
     how many calls it could have served and handed to the stock path, by
     reason. A cut whose proof fails prints one line and the stock path serves;
     until this block that line was the only place it showed, and a decline
