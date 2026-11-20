@@ -5,7 +5,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
-from . import launch_cuts, library_source
+from . import dense_mlp_wide, launch_cuts, library_source
 from .expert_block import products, tables
 from .expert_block.geometry import DTYPES, Product, Unfit, dense_product, pack
 from .fused_norm import fused_add_rmsnorm, is_fused_add_rmsnorm_eligible
@@ -13,6 +13,7 @@ from .fused_norm import fused_add_rmsnorm, is_fused_add_rmsnorm_eligible
 GATE_UP = "dense_gate_up"
 DOWN = "dense_down_residual"
 NORM = "dense_residual_norm"
+_REGISTER_WIDE = "wide_register"
 
 
 @lru_cache(maxsize=None)
@@ -60,6 +61,8 @@ def _kernel(shapes: tuple[Product, ...], forms: tuple[str, ...], rows: int):
 
 
 def _launch(layers, shapes, forms, x, residual=None):
+    if forms[0] == _REGISTER_WIDE:
+        return dense_mlp_wide.launch(layers, shapes, x, residual)
     rows = int(x.shape[-2])
     columns = shapes[0].outputs
     extra = tables.activation(x.dtype) if residual is None else residual
@@ -76,7 +79,9 @@ def _launch(layers, shapes, forms, x, residual=None):
 def prove(layers, shapes, rows, context):
     """Choose each matrix's summation order, then check the rounded epilogue."""
     from mlx_lm.models.activations import swiglu
+    from mtplx.engine import runtime as native
 
+    can_price = rows >= 4 and native.available()
     dtype = layers[0].scales.dtype
     pair = len(shapes) == 2
     names = ("gate", "up") if pair else ("down",)
@@ -109,7 +114,40 @@ def prove(layers, shapes, rows, context):
         return sorted(wrong)
 
     forms, reason = products.settle(dict(zip(names, ((s, rows) for s in shapes))), attempt)
-    return (tuple(forms[n] for n in names) if forms else None), reason
+    if not forms:
+        return None, reason
+    settled = tuple(forms[name] for name in names)
+    if not can_price or any(form != products.WIDE for form in settled):
+        return settled, None
+
+    # This partition uses the same group-at-a-time reduction and rounds each
+    # dot before its epilogue. Check both its diagnostic and shipping programs.
+    try:
+        for x, want in zip(cases, wanted):
+            got = tables.run(context, lambda a: dense_mlp_wide.launch(layers, shapes, a, residual, emit_raw=True), x)
+            shipping = tables.run(context, lambda a: dense_mlp_wide.launch(layers, shapes, a, residual)[0], x)
+            if not all(products.same(a, b) for a, b in zip(want, got)) or not products.same(want[0], shipping):
+                launch_cuts.declined(GATE_UP if pair else DOWN, f"{rows} rows in {context}: register epilogue bit check")
+                return settled, None
+    except (RuntimeError, ValueError) as exc:
+        launch_cuts.declined(GATE_UP if pair else DOWN, f"{rows} rows in {context}: register epilogue {exc}")
+        return settled, None
+    from .first_use import gpu_minima
+
+    operands = [cases[0]] if pair else [cases[0], residual]
+    pinned = [leaf for layer in layers for leaf in pack(layer)]
+    if pair:
+        pinned.append(tables.activation(dtype))
+    try:
+        current, direct = gpu_minima(
+            lambda *args: _launch(layers, shapes, settled, *args)[0],
+            lambda *args: dense_mlp_wide.launch(layers, shapes, *args)[0],
+            operands, pinned=pinned,
+        )
+    except (native.BuildRefused, RuntimeError, ValueError) as exc:
+        launch_cuts.declined(GATE_UP if pair else DOWN, f"{rows} rows in {context}: epilogue timing {exc}")
+        return settled, None
+    return ((_REGISTER_WIDE,) * len(shapes) if 0 < direct < current else settled), None
 
 
 def _product_probe(pair):
