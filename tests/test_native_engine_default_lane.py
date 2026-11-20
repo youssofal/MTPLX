@@ -115,7 +115,7 @@ def test_with_nothing_set_the_proven_set_is_what_runs(unset):
         "qsa_epilogue", "qsa_epilogue_row", "qsa_idx_f32", "qsa_pooled_inplace", "qsa_q_heads",
         "qsa_rows_attend", "qsa_select_widths", "recurrent_projections", "recurrent_rows", "residual_norm",
         "verify_qk_norm", "verify_attention_projections", "verify_expert_widths", "verify_wide_attention",
-        "draft_input_norms", "exact_draft_step", "verify_recurrent_widths",
+        "draft_input_norms", "exact_draft_step", "verify_recurrent_widths", "verify_head_offsets",
     }
     # The cuts outside the default set have no real-pack row yet: named only.
     for name in ("topk_select", "qsa_draft_rows"):

@@ -1060,13 +1060,13 @@ def load(
         from .backends import signature
         from .kernels import (
             attention_verify, draft_input_norms, draft_step, expert_block_wide, launch_cuts, residual_norm,
-            wide_attention,
+            verify_head, wide_attention,
         )
         from .kernels.first_use import ProofCache
 
         cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT,
                 attention_verify.PROJECTIONS, expert_block_wide.CUT, draft_input_norms.CUT,
-                wide_attention.CUT, draft_step.CUT, recurrent_projections.WIDE)
+                wide_attention.CUT, draft_step.CUT, recurrent_projections.WIDE, verify_head.CUT)
         if (launch_cuts.on_gpu() and signature.family(config) == signature.QWEN3_5_MOE
                 and any(launch_cuts.requested(cut) for cut in cuts)):
             from .attention_split import _full_attention_layers
@@ -1082,6 +1082,7 @@ def load(
             attention_verify.install(attentions, kernel_proofs)
             attention_verify.install_projections(attentions, kernel_proofs)
             wide_attention.install(attentions, kernel_proofs)
+            verify_head.install(text, attentions, kernel_proofs)
             expert_block_wide.install(layers, kernel_proofs)
             recurrent_projections.install_wide(layers, kernel_proofs)
             draft_input_norms.install(getattr(text, "mtp", None), kernel_proofs)

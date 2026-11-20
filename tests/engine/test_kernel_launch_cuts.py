@@ -60,6 +60,7 @@ DEFAULT_SET = {
     "residual_norm",
     "verify_attention_projections",
     "verify_expert_widths",
+    "verify_head_offsets",
     "verify_recurrent_widths",
     "verify_qk_norm",
     "verify_wide_attention",
