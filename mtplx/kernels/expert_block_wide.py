@@ -41,7 +41,7 @@ def _decision(g, bindings, rows, context, proofs):
         weights = [v for _, v in tree_flatten(first.parameters())]
         return gpu_minima(stock, candidate, [h, x], pinned=weights)
 
-    return proofs.decide(CUT, [1, g.describe(), g.norm_topk, rows, context], check, race=race)
+    return proofs.decide(CUT, [g.proof_shape(), rows, context], check, race=race)
 
 
 def install(layers, proofs):

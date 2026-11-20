@@ -13364,6 +13364,11 @@ def generate_mtpk(
     # forwards are not AR-exact).  With whole-MoE installed the compiled
     # route is kept and the flag is inert, recorded via disabled_reason.
     _ccopy_capture_lane = verify_strategy in {"capture_commit", "graphbank_capture_commit"}
+    from .engine import sites_qwen35
+    _ccopy_bank_enabled = (
+        _env_truthy("MTPLX_CCOPY_BANK_ROUTE") if "MTPLX_CCOPY_BANK_ROUTE" in os.environ
+        else compiled_verify_bank is not None and _ccopy_capture_lane and sites_qwen35.serves(rt)
+    )
     _ccopy_tp_requested = (
         context_copy_target_prefix_enabled() and verify_strategy == "target_prefix"
     )
@@ -14141,7 +14146,7 @@ def generate_mtpk(
             _cc_bank_route = (
                 _cc_block
                 and compiled_verify_bank is not None
-                and _env_truthy("MTPLX_CCOPY_BANK_ROUTE")
+                and _ccopy_bank_enabled
             )
             # Bank-routed copy blocks v2 (2026-08-26, HYPER-PLAN 0.2): dispatch
             # the block at its NATIVE ladder length through the compiled bank's
