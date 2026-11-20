@@ -198,6 +198,7 @@ MIXED = "mixed"
 VERIFY_MEMORY = "verify_memory"
 REQUEST_START = "request_start"  # a recording or a check put off: the request's first round
 RESTING = "resting"  # between two rounds of recordings that differed in length (see _REST_CALLS)
+LONG_WIDTH = "long_width"  # a rare verify width at a 64K view, kept on MLX by its caller (``refuse``)
 # A FENCE (10 Nov, 06:25), not a design: a program recorded on a call whose
 # inputs are strided views (a request's first verify round: the K and V banks
 # arrive as views of the longer buffers the prefill left) replayed wrong on
@@ -1174,6 +1175,14 @@ class ReplaySite:
         self.counters["calls"] += 1
         self._count(reason)
         return False
+
+    def refuse(self, reason: str) -> None:
+        """Count a call its caller keeps on the MLX path by a rule of its own,
+        without asking ``plan`` (so it never warms a geometry toward a
+        recording): one call, under ``reason``."""
+
+        self.last_decline = reason
+        self._decline(reason)
 
     def begin(
         self,

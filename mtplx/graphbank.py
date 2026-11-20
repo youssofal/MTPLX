@@ -2973,9 +2973,14 @@ class CompiledVerifyBank:
         rope_delta: mx.array | int | None = None,
         capacity_plan: FixedM4CapacityPlan | None = None,
         abort_check: Callable[[], bool] | None = None,
+        primary_width: int | None = None,
     ) -> None:
         self.runtime = runtime
         self.abort_check = abort_check
+        # The request's own verify width (its drafts plus the bonus row), or
+        # None. At a 64K dense view only that width is recorded and priced
+        # (``dense_causal_attention.secondary_long_width``).
+        self.primary_width = None if primary_width is None else int(primary_width)
         # The request's rotary delta (an image request on the QSA family) or
         # None (every text request). The bank is built per request, so this is
         # request state: every fixed QSA bank it promotes carries the delta
@@ -4265,7 +4270,18 @@ class CompiledVerifyBank:
         site = self._generic_native_site()
         if site is None:
             return None
+        from .engine.site import LONG_WIDTH
         from .engine.sites_qwen35 import windows
+        from .kernels.dense_causal_attention import secondary_long_width
+
+        if self._dense_view_rows and secondary_long_width(
+            min(self._dense_view_rows), int(key[0]), self.primary_width
+        ):
+            # Recorded and checked at this capacity, such a width would replay
+            # once or twice before the answer ends: the compiled MLX step
+            # serves it, as it did before the native lane.
+            site.refuse(LONG_WIDTH)
+            return None
 
         geometry = self._traced_graph_identity(key)
         # The step at every verify width is one family (the site adds the

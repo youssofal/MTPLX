@@ -17,7 +17,19 @@ CUT = "dense_causal_attention"
 # The long-turn comparison starts here. At shorter contexts the ordinary
 # compiled attention uses its existing reduction and needs no calibration.
 MIN_ROWS = 32769
+# From a 64K view on, only the request's own verify width (its drafts plus the
+# bonus row) takes this read or a native recording (``graphbank``). Any other
+# width there (a truncated last round, a copy window) comes once or twice an
+# answer, and its first priced proof and bit check cost 0.18-0.27 s each on the
+# M5 inside a 256-token 64K answer. The library reduction on the compiled path
+# serves it as the parent did.
+LONG_ROWS = 65536
 _current = ContextVar("mtplx_dense_causal_read", default=None)
+
+
+def secondary_long_width(bound: int, rows: int, primary: int | None) -> bool:
+    """A verify width other than the request's own at a long view (``LONG_ROWS``)."""
+    return bound >= LONG_ROWS and primary is not None and rows != primary
 
 
 @contextmanager
@@ -134,6 +146,10 @@ def prepare(bank, entries, rows):
     runtime, cache = bank.runtime, entries[0]
     bound = cache.attention_rows
     if bound < MIN_ROWS or rows not in range(1, 9) or not launch_cuts.requested(CUT):
+        return None
+    primary = getattr(bank, "primary_width", None)
+    if secondary_long_width(bound, rows, primary):
+        launch_cuts.declined(CUT, f"{rows} rows at 64K or above: only the {primary}-row verify is priced")
         return None
     model = getattr(runtime.model, "language_model", runtime.model)
     heads = int(getattr(getattr(model, "args", None), "num_attention_heads", 0))

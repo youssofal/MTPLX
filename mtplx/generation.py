@@ -12049,6 +12049,7 @@ def generate_mtpk(
             request_max_tokens=max_tokens,
             capacity_plan=fixed_m4_capacity_plan if qwen4_fixed_m4_compiled_verify else None,
             abort_check=abort_check,
+            primary_width=int(speculative_depth) + 1 if speculative_depth else None,
             capture_backend=verify_core_backend,
             parity=_compiled_verify_mode == "parity",
             parity2=_compiled_verify_mode == "parity2",

@@ -29,6 +29,56 @@ def test_long_portable_fp16_keeps_stock_attention_without_repricing(monkeypatch)
     assert checks == [lane.CUT]
 
 
+def test_a_rare_width_at_a_64k_view_keeps_the_library_reduction_unpriced(monkeypatch):
+    from types import SimpleNamespace
+
+    keys = SimpleNamespace(shape=(1, 4, 65797, 256), dtype=mx.bfloat16)
+    cache = SimpleNamespace(attention_rows=65797, keys=keys)
+    model = SimpleNamespace(args=SimpleNamespace(num_attention_heads=16))
+    bank = SimpleNamespace(runtime=SimpleNamespace(model=model), primary_width=4)
+    admitted = []
+    monkeypatch.setattr(launch_cuts, "serves", lambda cut: admitted.append(cut) or False)
+    monkeypatch.setenv(launch_cuts.ENV, "a")
+    with launch_cuts.capture_forward() as counts:
+        assert lane.prepare(bank, [cache], 2) is None
+    assert not admitted
+    assert any(cut == lane.CUT and "only the 4-row verify" in reason for cut, reason in counts.refused)
+    # The request's own width, and any width below 64K, go on to the ordinary admission.
+    assert lane.prepare(bank, [cache], 4) is None and admitted == [lane.CUT]
+    cache.attention_rows = 40000
+    assert lane.prepare(bank, [cache], 2) is None and admitted == [lane.CUT, lane.CUT]
+
+
+def test_a_rare_verify_width_at_a_64k_view_keeps_the_compiled_step_and_is_counted():
+    from types import SimpleNamespace
+
+    from mtplx.engine.site import LONG_WIDTH, ReplaySite
+    from mtplx.graphbank import CompiledVerifyBank
+
+    class Planned(Exception):
+        pass
+
+    def reach_the_site(key):
+        raise Planned(key)
+
+    site = ReplaySite("dense.long.width", log=lambda line: None)
+    bank = SimpleNamespace(parity=False, parity2=False, _fixed_m4_dispatch=None, primary_width=4,
+                           _dense_view_rows=(65797, 65797), _generic_native_site=lambda: site,
+                           _traced_graph_identity=reach_the_site)
+    assert CompiledVerifyBank._generic_native_begin(bank, (2, "step"), [], 0, 300) is None
+    assert site.counters["calls"] == 1 and site.counters["fallback"] == {LONG_WIDTH: 1}
+    assert site.last_decline == LONG_WIDTH
+    with pytest.raises(Planned):
+        CompiledVerifyBank._generic_native_begin(bank, (4, "step"), [], 0, 300)
+    bank._dense_view_rows = (40000, 40000)
+    with pytest.raises(Planned):
+        CompiledVerifyBank._generic_native_begin(bank, (2, "step"), [], 0, 300)
+    bank._dense_view_rows, bank.primary_width = (65797, 65797), None
+    with pytest.raises(Planned):
+        CompiledVerifyBank._generic_native_begin(bank, (2, "step"), [], 0, 300)
+    assert site.counters["fallback"] == {LONG_WIDTH: 1}
+
+
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 def test_a_sealed_causal_read_follows_the_live_end_and_keeps_the_library_bits(dtype):
     capacity, dim, width = 33280, 256, 4
