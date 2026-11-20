@@ -102,6 +102,28 @@ def dense_pack_refusal(model: Any) -> str | None:
     return None
 
 
+def dense_lookup_tables(model: Any) -> list:
+    """The installed cuts' immutable operands, shared by every checked width."""
+    from ..kernels import gdn_rows_fused, recurrent_rows
+    from ..kernels.expert_block import tables
+
+    text = getattr(model, "language_model", model)
+    found = {}
+    for layer in getattr(getattr(text, "model", text), "layers", ()):
+        mlp = getattr(layer, "_mtplx_dense_mlp", None)
+        if mlp is not None and mlp.gate is not None:
+            value = tables.activation(mlp.gate.matrices[0].scales.dtype)
+            found[id(value)] = value
+        gdn = getattr(layer, "linear_attn", None)
+        binding = getattr(gdn, "_mtplx_recurrent_rows", None)
+        if binding is not None and any(context == tables.COMPILED for _, context in binding.plans):
+            dtype = binding.sizes.dtype
+            for value in (gdn_rows_fused.beta_table(dtype), recurrent_rows.silu_table(dtype, tables.COMPILED),
+                          recurrent_rows.gate_table(gdn, dtype)):
+                found[id(value)] = value
+    return list(found.values())
+
+
 def verify_site(runtime: Any, *, dense: bool = False) -> ReplaySite:
     """The runtime's site (one per loaded model; its programs serve every request)."""
 
@@ -112,7 +134,7 @@ def verify_site(runtime: Any, *, dense: bool = False) -> ReplaySite:
         runtime,
         _ATTRIBUTE,
         DENSE_VERIFY if dense else VERIFY,
-        weights=sites.model_arrays,
+        weights=(lambda rt: [*sites.model_arrays(rt), *dense_lookup_tables(rt.model)]) if dense else sites.model_arrays,
         pin_operands=True,
         names=sites.named_model_arrays,
         output_names=_output_name,
