@@ -2679,9 +2679,9 @@ def gdn_forward_with_capture(
             )
         fused_rows = recurrent_rows.rows(gdn, qkv, z, a, b, conv_state, rows_state, mask)
         if fused_rows is not None:
-            out, conv_out, conv_states, g, final_state, tape = fused_rows
+            out, conv_out, conv_states, g, final_state, tape, last_conv = fused_rows
             if cache is not None:
-                cache[0] = mx.contiguous(conv_states[:, -1, :, :])
+                cache[0] = last_conv
                 cache[1] = _maybe_contiguous_authoritative_gdn_leaf(final_state)
                 cache.advance(S)
             out = gdn.out_proj(out.reshape(B, S, -1))

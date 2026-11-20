@@ -84,9 +84,9 @@ def test_every_width_gives_the_layers_own_bits(model, context, kind, monkeypatch
         assert layout.startswith(kind) and recurrent_rows.launches(layout) == (2 if kind == "rows" else 1)
         for seed in (1, 2, 3):
             ops = recurrent_rows._operands(sizes, rows, seed, 3.0)
-            want = recurrent_rows._run(context, lambda *a: recurrent_rows.chain(gdn, sizes, *a), *ops)
-            got = recurrent_rows._run(context, lambda *a: recurrent_rows.launch(gdn, sizes, context, layout, form, *a), *ops)
-            for name, left, right in zip(recurrent_rows._NAMES, want, got):
+            want = recurrent_rows._run(context, lambda *a: recurrent_rows.chain(gdn, sizes, *a, final_conv=True), *ops)
+            got = recurrent_rows._run(context, lambda *a: recurrent_rows.launch(gdn, sizes, context, layout, form, *a, final_conv=True), *ops)
+            for name, left, right in zip(recurrent_rows._NAMES, want, got, strict=True):
                 assert _same(left, right), (rows, context, seed, name)
 
 
@@ -108,10 +108,11 @@ def _forward(gdn, x, conv_state, state, compiled: bool):
     """The layer's verify forward as the generation loop calls it: the output and what the tape lane captures."""
 
     def body(inputs, conv_in, state_in):
+        cache = _Cache([conv_in, state_in])
         out, capture = gdn_capture.gdn_forward_with_capture(
-            gdn, inputs, cache=_Cache([conv_in, state_in]), capture_backend="linear_gdn_from_conv_tape"
+            gdn, inputs, cache=cache, capture_backend="linear_gdn_from_conv_tape"
         )
-        return out, capture["conv_states"], capture["conv_out"], capture["g"], capture["tape"]
+        return out, capture["conv_states"], capture["conv_out"], capture["g"], capture["tape"], cache[0], cache[1]
 
     with attention_phase("decode_verify"):
         if not compiled:

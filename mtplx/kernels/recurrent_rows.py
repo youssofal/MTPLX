@@ -270,7 +270,9 @@ _SOURCE = r"""
             if (writes) {
                 conv_out[(size_t)s * C + g] = activated;
                 for (int k = 0; k < KEEP; ++k) {
-                    conv_states[((size_t)s * KEEP + (size_t)k) * C + g] = RR_STREAM(s + 1 + k, g);
+                    const T retained = RR_STREAM(s + 1 + k, g);
+                    conv_states[((size_t)s * KEEP + (size_t)k) * C + g] = retained;
+                    if (s == S - 1) conv_last[(size_t)k * C + g] = retained;
                 }
             }
         }
@@ -390,7 +392,7 @@ _INPUTS = [
     "xnew", "zrow", "arow", "brow", "state", "cw", "A_log", "dt_bias", "dstate", "norm_w",
     "silu_table", "beta_table", "gate_table",
 ]
-_OUTPUTS = ["y", "conv_out", "conv_states", "g_out", "final_state", "tape"]
+_OUTPUTS = ["y", "conv_out", "conv_states", "g_out", "final_state", "tape", "conv_last"]
 
 #: ``rows8``, first launch.  A threadgroup is eight state rows of one value head: 256 threads, a simdgroup a state
 #: row, a lane four key columns, exactly the layer's recurrence kernel's.  Thread ``tid`` also owns one of the key
@@ -428,7 +430,9 @@ _SPLIT_SOURCE = r"""
             if (owner) {
                 conv_out[(size_t)s * C + g] = activated;
                 for (int k = 0; k < KEEP; ++k) {
-                    conv_states[((size_t)s * KEEP + (size_t)k) * C + g] = RR_STREAM(s + 1 + k, g);
+                    const T retained = RR_STREAM(s + 1 + k, g);
+                    conv_states[((size_t)s * KEEP + (size_t)k) * C + g] = retained;
+                    if (s == S - 1) conv_last[(size_t)k * C + g] = retained;
                 }
             }
         }
@@ -442,7 +446,9 @@ _SPLIT_SOURCE = r"""
             vn[s * TGY + (int)local] = static_cast<float>(activated);
             conv_out[(size_t)s * C + g] = activated;
             for (int k = 0; k < KEEP; ++k) {
-                conv_states[((size_t)s * KEEP + (size_t)k) * C + g] = RR_STREAM(s + 1 + k, g);
+                const T retained = RR_STREAM(s + 1 + k, g);
+                conv_states[((size_t)s * KEEP + (size_t)k) * C + g] = retained;
+                if (s == S - 1) conv_last[(size_t)k * C + g] = retained;
             }
         }
     }
@@ -537,7 +543,7 @@ _SPLIT_SOURCE = r"""
 """
 
 _SPLIT_INPUTS = ["xnew", "arow", "brow", "state", "cw", "A_log", "dt_bias", "dstate", "silu_table", "beta_table"]
-_SPLIT_OUTPUTS = ["out_rows", "conv_out", "conv_states", "g_out", "final_state", "tape"]
+_SPLIT_OUTPUTS = ["out_rows", "conv_out", "conv_states", "g_out", "final_state", "tape", "conv_last"]
 
 #: ``rows8``, second launch: the RMS norm of one head's 128 outputs of one row and the output gate, one simdgroup.
 _GATE_SOURCE = r"""
@@ -669,6 +675,9 @@ def _prepare_kernel(form: str):
         #define RR_STREAM(t, g) ((t) < KEEP ? state[(size_t)(t) * C + (g)] : xnew[(size_t)((t) - KEEP) * C + (g)])
         %(conv)s
         conv_out[at] = silu_table[as_type<ushort>(conv)];
+        if (s == ROWS - 1) {
+            for (int k = 0; k < KEEP; ++k) conv_last[k * C + g] = RR_STREAM(s + 1 + k, g);
+        }
         #undef RR_STREAM
         state_tape[at + (KEEP - 1) * C] = xnew[at];
         if (s == 0) {
@@ -685,24 +694,24 @@ def _prepare_kernel(form: str):
     return mx.fast.metal_kernel(
         name=f"mtplx_recurrent_prepare_{form}",
         input_names=["xnew", "arow", "brow", "state", "cw", "A_log", "dt_bias", "silu_table", "beta_table"],
-        output_names=["conv_out", "state_tape", "decay", "beta"], header=ops + gdn_rows_fused._DECAY, source=source,
+        output_names=["conv_out", "state_tape", "decay", "beta", "conv_last"], header=ops + gdn_rows_fused._DECAY, source=source,
     )
 
 
-def _prepared_rows(gdn, sizes, context, form, qkv, z, a, b, conv_state, dstate):
+def _prepared_rows(gdn, sizes, context, form, qkv, z, a, b, conv_state, dstate, *, final_conv=False):
     """One convolution and gate preparation, the parent recurrence, then its output norm and gate."""
     from mtplx import gdn_capture
     from mtplx.kernels import gdn_rows_fused
 
     rows, c = qkv.shape
     hv, keep, dtype = sizes.heads_v, sizes.keep, sizes.dtype
-    conv_out, state_tape, g, beta = _prepare_kernel(form)(
+    conv_out, state_tape, g, beta, last = _prepare_kernel(form)(
         inputs=[qkv, a, b, conv_state, gdn.conv1d.weight, gdn.A_log, gdn.dt_bias,
                 silu_table(dtype, context), gdn_rows_fused.beta_table(dtype)],
-        template=[("T", dtype), ("C", c), ("HV", hv), ("KEEP", keep)],
+        template=[("T", dtype), ("C", c), ("HV", hv), ("KEEP", keep), ("ROWS", rows)],
         grid=(c, rows, 1), threadgroup=(min(c, 256), 1, 1),
-        output_shapes=[(rows, c), (rows + keep - 1, c), (rows, hv), (rows, hv)],
-        output_dtypes=[dtype, dtype, mx.float32, dtype],
+        output_shapes=[(rows, c), (rows + keep - 1, c), (rows, hv), (rows, hv), (keep, c)],
+        output_dtypes=[dtype, dtype, mx.float32, dtype, dtype],
     )
     windows = mx.as_strided(state_tape, shape=(rows, keep, c), strides=(c, c, 1))
     out, final_state, tape = gdn_capture._linear_gated_delta_from_conv_tape_capture(
@@ -712,7 +721,8 @@ def _prepared_rows(gdn, sizes, context, form, qkv, z, a, b, conv_state, dstate):
         inputs=[out, z, gdn.norm.weight, gate_table(gdn, dtype)], template=[("T", dtype)],
         grid=(32, rows, hv), threadgroup=(32, 1, 1), output_shapes=[(rows, sizes.value_dim)], output_dtypes=[dtype],
     )
-    return y, conv_out, windows, g, final_state.reshape(hv, HEAD, HEAD), tape.reshape(rows, hv, HEAD)
+    outputs = (y, conv_out, windows, g, final_state.reshape(hv, HEAD, HEAD), tape.reshape(rows, hv, HEAD))
+    return (*outputs, last) if final_conv else outputs
 
 
 def layouts(rows: int = 4) -> tuple[str, ...]:
@@ -777,13 +787,14 @@ def gate_table(gdn: Any, dtype) -> mx.array:
 # ---------------------------------------------------------------------------
 
 
-def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z, a, b, conv_state, dstate):
+def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z, a, b, conv_state, dstate, *, final_conv=False):
     """``(y, conv_out, conv_states, g, final_state, tape)`` for ``S`` rows in ``launches(layout)`` launches.
 
     ``qkv [S, C]``, ``z [S, Hv * 128]``, ``a`` and ``b [S, Hv]`` as the input
     projections wrote them; ``conv_state [keep, C]``; ``dstate [Hv, 128, 128]``.
     ``y [S, Hv * 128]`` is the gated, normed output the output projection
-    takes; the other five are what the tape lane captures.
+    takes; the other five are what the tape lane captures. With ``final_conv``
+    the last array is the ready-to-install contiguous convolution state.
     """
 
     from mtplx.kernels import gdn_rows_fused
@@ -791,9 +802,9 @@ def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z,
     rows = int(qkv.shape[0])
     c, hv = sizes.conv_dim, sizes.heads_v
     if layout == "prepare":
-        return _prepared_rows(gdn, sizes, context, form, qkv, z, a, b, conv_state, dstate)
+        return _prepared_rows(gdn, sizes, context, form, qkv, z, a, b, conv_state, dstate, final_conv=final_conv)
     if layout.startswith("rows"):
-        out_rows, conv_out, conv_states, g, final_state, tape = _split_kernel(sizes, rows, form)(
+        out_rows, conv_out, conv_states, g, final_state, tape, last = _split_kernel(sizes, rows, form)(
             inputs=[
                 qkv,
                 a,
@@ -809,8 +820,8 @@ def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z,
             template=[("T", sizes.dtype), ("StT", dstate.dtype)],
             grid=(32, HEAD, hv),
             threadgroup=(32, ROWS_A_GROUP, 1),
-            output_shapes=[(rows, hv, HEAD), (rows, c), (rows, sizes.keep, c), (rows, hv), (hv, HEAD, HEAD), (rows, hv, HEAD)],
-            output_dtypes=[sizes.dtype, sizes.dtype, sizes.dtype, mx.float32, dstate.dtype, mx.float32],
+            output_shapes=[(rows, hv, HEAD), (rows, c), (rows, sizes.keep, c), (rows, hv), (hv, HEAD, HEAD), (rows, hv, HEAD), (sizes.keep, c)],
+            output_dtypes=[sizes.dtype, sizes.dtype, sizes.dtype, mx.float32, dstate.dtype, mx.float32, sizes.dtype],
         )
         (y,) = _gate_kernel(sizes)(
             inputs=[out_rows, z, gdn.norm.weight, gate_table(gdn, sizes.dtype)],
@@ -820,9 +831,10 @@ def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z,
             output_shapes=[(rows, hv * HEAD)],
             output_dtypes=[sizes.dtype],
         )
-        return y, conv_out, conv_states, g, final_state, tape
+        outputs = (y, conv_out, conv_states, g, final_state, tape)
+        return (*outputs, last) if final_conv else outputs
     threads = int(layout[len("head"):])
-    return _kernel(sizes, rows, int(threads), form)(
+    outputs = _kernel(sizes, rows, int(threads), form)(
         inputs=[
             qkv,
             z,
@@ -841,12 +853,13 @@ def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z,
         template=[("T", sizes.dtype), ("StT", dstate.dtype)],
         grid=(int(threads), 1, hv),
         threadgroup=(int(threads), 1, 1),
-        output_shapes=[(rows, hv * HEAD), (rows, c), (rows, sizes.keep, c), (rows, hv), (hv, HEAD, HEAD), (rows, hv, HEAD)],
-        output_dtypes=[sizes.dtype, sizes.dtype, sizes.dtype, mx.float32, dstate.dtype, mx.float32],
+        output_shapes=[(rows, hv * HEAD), (rows, c), (rows, sizes.keep, c), (rows, hv), (hv, HEAD, HEAD), (rows, hv, HEAD), (sizes.keep, c)],
+        output_dtypes=[sizes.dtype, sizes.dtype, sizes.dtype, mx.float32, dstate.dtype, mx.float32, sizes.dtype],
     )
+    return tuple(outputs) if final_conv else tuple(outputs[:-1])
 
 
-def chain(gdn: Any, sizes: Sizes, qkv, z, a, b, conv_state, dstate):
+def chain(gdn: Any, sizes: Sizes, qkv, z, a, b, conv_state, dstate, *, final_conv=False):
     """The same six arrays by the launches the layer runs today, in its order."""
 
     from mlx_lm.models.gated_delta import compute_g
@@ -863,7 +876,7 @@ def chain(gdn: Any, sizes: Sizes, qkv, z, a, b, conv_state, dstate):
         raise RuntimeError("the layer's recurrence kernel does not serve here")
     out, final_state, tape = result
     y = gdn.norm(out, z.reshape(1, rows, hv, HEAD))
-    return (
+    outputs = (
         y.reshape(rows, hv * HEAD),
         conv_out.reshape(rows, sizes.conv_dim),
         conv_states.reshape(rows, sizes.keep, sizes.conv_dim),
@@ -871,6 +884,10 @@ def chain(gdn: Any, sizes: Sizes, qkv, z, a, b, conv_state, dstate):
         final_state.reshape(hv, HEAD, HEAD),
         tape.reshape(rows, hv, HEAD),
     )
+    if final_conv:
+        latest = mx.contiguous(conv_states[:, -1]).reshape(sizes.keep, sizes.conv_dim)
+        return (*outputs, latest)
+    return outputs
 
 
 # ---------------------------------------------------------------------------
@@ -910,7 +927,8 @@ def _operands(sizes: Sizes, rows: int, seed: int, spread: float):
     )
 
 
-_NAMES = ("the gated rows", "the activated convolution rows", "the convolution states", "the decay", "the state", "the tape")
+_NAMES = ("the gated rows", "the activated convolution rows", "the convolution states", "the decay",
+          "the state", "the tape", "the final convolution state")
 
 
 def prove(gdn: Any, sizes: Sizes, rows: int, context: str, seed: int, *, candidates=None) -> tuple[Optional[tuple[str, str]], Optional[str]]:
@@ -918,7 +936,7 @@ def prove(gdn: Any, sizes: Sizes, rows: int, context: str, seed: int, *, candida
 
     cases = [_operands(sizes, rows, seed + at, spread) for at, spread in enumerate((1.0, 6.0))]
     try:
-        wants = [_run(context, lambda *ops: chain(gdn, sizes, *ops), *case) for case in cases]
+        wants = [_run(context, lambda *ops: chain(gdn, sizes, *ops, final_conv=True), *case) for case in cases]
     except Exception as exc:  # noqa: BLE001 - a chain that does not run here leaves the layer as it is
         return None, f"{type(exc).__name__}: {exc}"
     why = "no layout dispatches here"
@@ -927,8 +945,8 @@ def prove(gdn: Any, sizes: Sizes, rows: int, context: str, seed: int, *, candida
             try:
                 wrong: list[str] = []
                 for case, want in zip(cases, wants):
-                    got = _run(context, lambda *ops: launch(gdn, sizes, context, layout, form, *ops), *case)
-                    wrong = [name for name, left, right in zip(_NAMES, want, got) if not _same(left, right)]
+                    got = _run(context, lambda *ops: launch(gdn, sizes, context, layout, form, *ops, final_conv=True), *case)
+                    wrong = [name for name, left, right in zip(_NAMES, want, got, strict=True) if not _same(left, right)]
                     if wrong:
                         break
             except Exception as exc:  # noqa: BLE001 - a layout this GPU refuses tries the next
@@ -1021,7 +1039,7 @@ class _Binding:
                 flush=True,
             )
         c, hv = sizes.conv_dim, sizes.heads_v
-        y, conv_out, conv_states, g, final_state, tape = launch(
+        y, conv_out, conv_states, g, final_state, tape, last = launch(
             self.gdn,
             sizes,
             context,
@@ -1033,6 +1051,7 @@ class _Binding:
             b.reshape(rows, hv),
             conv_state.reshape(sizes.keep, c),
             state.reshape(hv, HEAD, HEAD),
+            final_conv=True,
         )
         return (
             y.reshape(1, rows, hv, HEAD),
@@ -1041,6 +1060,7 @@ class _Binding:
             g.reshape(1, rows, hv),
             final_state.reshape(1, hv, HEAD, HEAD),
             tape.reshape(1, rows, hv, HEAD),
+            last.reshape(1, sizes.keep, c),
         )
 
 
@@ -1048,7 +1068,7 @@ def rows(gdn: Any, qkv, z, a, b, conv_state, state, mask):
     """The layer's rows in one to three launches where it is bound and this width is proven, else None.
 
     Returns ``(gated rows [1, S, Hv, 128], conv_out, conv_states, g, final
-    state, tape)`` in the shapes ``gdn_capture.gdn_forward_with_capture`` uses.
+    state, tape, final convolution state)`` in the shapes the tape forward uses.
     """
 
     bound = getattr(gdn, _ATTR, None)
@@ -1082,13 +1102,17 @@ def _select_layout(first, last, sizes, width, context, seed, proofs):
             return plan, why
 
         def race(plan):
+            from .gdn_rows_fused import beta_table
+
             def stock(*args):
-                return chain(first, sizes, *args)
+                return chain(first, sizes, *args, final_conv=True)
             def candidate(*args):
-                return launch(first, sizes, context, *plan, *args)
+                return launch(first, sizes, context, *plan, *args, final_conv=True)
             if context == COMPILED:
                 stock, candidate = mx.compile(stock), mx.compile(candidate)
-            return gpu_minima(stock, candidate, list(_operands(sizes, width, seed + 1, 3.0)))
+            weights = (first.conv1d.weight, first.A_log, first.dt_bias, first.norm.weight,
+                       silu_table(sizes.dtype, context), beta_table(sizes.dtype), gate_table(first, sizes.dtype))
+            return gpu_minima(stock, candidate, list(_operands(sizes, width, seed + 1, 3.0)), pinned=weights)
 
         plan, why = check() if proofs is None else proofs.decide(CUT, [1, *shape, layout], check, race=race)
         if plan is not None:
