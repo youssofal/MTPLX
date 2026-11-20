@@ -88,7 +88,7 @@ from mtplx.one_copy import (
     one_copy_runtime,
     prefill_slack_rows as one_copy_prefill_slack_rows,
 )
-from mtplx.mtp_patch import MTPContract
+from mtplx.mtp_patch import MTPContract, draft_head_formats
 from mtplx.mtp_batch_numerics import (
     MTP_BATCH_NUMERICS_CHOICES,
     MTPBatchNumerics,
@@ -4174,6 +4174,16 @@ class ServerState:
                 f"[mtp norms] draft head gain restored: {_repair.get('tensor')} mean "
                 f"{_repair.get('mean_before')} -> {_repair.get('mean_after')} "
                 "(MTPLX_DRAFT_HEAD_NORM_REPAIR=0 loads it as stored)"
+            )
+        # How the head the drafts run through is stored, as loaded (a pack's
+        # mtp_quant_bits contract, a prequantized sidecar, or the source BF16).
+        self.draft_head_formats = (
+            draft_head_formats(_model_for_repairs) if self.runtime.mtp_enabled else {}
+        )
+        if self.draft_head_formats:
+            _startup_line(
+                "[mtp head] "
+                + ", ".join(f"{count} at {form}" for form, count in self.draft_head_formats.items())
             )
         scheduler_config = _scheduler_config_from_args(args)
         self.mtp_batch_lane = None
@@ -39406,6 +39416,7 @@ def create_app(state: ServerState) -> FastAPI:
             ),
             "draft_head_identity": state.draft_head_identity,
             "draft_head_norm_repairs": getattr(state, "draft_head_norm_repairs", []),
+            "draft_head_formats": getattr(state, "draft_head_formats", {}),
             "tokenizer_template_hash": state.template_hash,
             "fast_path_env": state.fast_path_env_status,
             "qwen4_install_reports": _qwen4_install_reports(state),

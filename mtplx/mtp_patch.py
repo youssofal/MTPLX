@@ -264,6 +264,27 @@ def _text_model(model: Any) -> Any:
     return getattr(model, "language_model", model)
 
 
+def draft_head_formats(model: Any) -> dict[str, int]:
+    """The loaded draft head's projections counted by storage format, as /health
+    reports them, so a pack's head contract (``mtp_quant_bits``) can be confirmed
+    from the running server: ``{"8-bit affine, group 64": 8}`` or ``{"bfloat16": 8}``."""
+    import mlx.nn as nn
+
+    head = getattr(_text_model(model), "mtp", None)
+    formats: dict[str, int] = {}
+    if not isinstance(head, nn.Module):
+        return formats
+    for _path, module in head.named_modules():
+        if isinstance(module, nn.QuantizedLinear):
+            key = f"{module.bits}-bit {getattr(module, 'mode', 'affine')}, group {module.group_size}"
+        elif isinstance(module, nn.Linear):
+            key = str(module.weight.dtype).removeprefix("mlx.core.")
+        else:
+            continue
+        formats[key] = formats.get(key, 0) + 1
+    return formats
+
+
 def _quantize_mtp_module(mtp: Any, contract: MTPContract) -> None:
     import mlx.nn as nn
 
