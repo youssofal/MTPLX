@@ -55,7 +55,7 @@ import mlx.core as mx
 
 from mtplx.kernels import launch_cuts, library_source
 from mtplx.kernels.first_use import ProofCache
-from mtplx.kernels.expert_block import ending, front, geometry, products, routed, routing, tables, tail
+from mtplx.kernels.expert_block import cohort, ending, front, geometry, products, routed, routing, tables, tail
 from mtplx.kernels.expert_block.geometry import Geometry, NotRouted, Unfit
 from mtplx.kernels.expert_block.tables import COMPILED, EAGER
 
@@ -545,6 +545,10 @@ launch_cuts.register(
     "(about 16 launches fewer a layer; a row whose router logits hold a NaN may name other experts, "
     "and is NaN either way)",
     _probe,
+)
+launch_cuts.register(
+    cohort.CUT, "A", "verify independent requests in one checked Metal command buffer",
+    cohort.check_grouping, replay_markers=("mtplx_cohort_expert_product",),
 )
 
 __all__ = [
