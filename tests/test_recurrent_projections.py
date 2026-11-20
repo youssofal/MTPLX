@@ -43,6 +43,7 @@ def test_eighth_row_uses_its_own_race_and_respects_the_kill_switch(monkeypatch):
         layer.set_dtype(mx.bfloat16)
         setattr(gdn, "in_proj_" + name, layer)
     monkeypatch.setattr(projections.parallel_projections, "gpu_minima", lambda *args, **kwargs: (200, 100))
+    monkeypatch.setenv(launch_cuts.ENV, "a,+verify_recurrent_widths")
     projections.install_wide([SimpleNamespace(linear_attn=gdn)], ProofCache(None, None))
     x = mx.random.normal((1, 8, 512), key=mx.random.key(507)).astype(mx.bfloat16)
     with attention_phase("decode_verify"):

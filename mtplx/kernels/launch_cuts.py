@@ -73,14 +73,15 @@ _ANNOUNCED: set[tuple[str, bool]] = set()
 #: programs of both packs.  It binds blocks of the model library's own class
 #: only, so Flash-Next and the other families with a block class of ours load
 #: as before.
+#: The 20 November hybrid candidates are qualified with their named switches.
+#: A 512-token Speed census matched all token IDs but its timing and image turns
+#: lost native verify coverage. Restore the defaults only with matching product
+#: tokens and stable native programs on Speed, Balance and FP16.
 DEFAULT_ON = frozenset(
     {
         "packed_verify_attention",
         "draft_expert_block",
         "decode_widths",
-        "draft_input_norms",
-        "exact_draft_step",
-        "exact_proposal_chain",
         "expert_block",
         "gdn_commit",
         "gdn_qkv_view",
@@ -94,16 +95,6 @@ DEFAULT_ON = frozenset(
         "moe_one_row",
         "moe_shared",
         "recurrent_projections",
-        "recurrent_rows",
-        "residual_norm",
-        "verify_attention_projections",
-        "verify_expert_grids",
-        "verify_expert_widths",
-        "verify_head_offsets",
-        "verify_recurrent_widths",
-        "verify_qk_norm",
-        "verify_qk_rotary",
-        "verify_wide_attention",
         "qsa_block_topk",
         "qsa_epilogue",
         "qsa_epilogue_row",
