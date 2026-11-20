@@ -14,10 +14,13 @@ session). These tests reproduce both on a synthetic step with a 9 MiB bank.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import pytest
 
 from mtplx.engine import runtime
+from mtplx.engine.ir import ArrayIR, ProgramIR
 from mtplx.engine.site import ReplaySite, compare_outputs
 
 pytestmark = pytest.mark.skipif(
@@ -268,3 +271,38 @@ def test_a_replay_that_writes_outside_its_named_rows_ends_the_request():
     assert lost is not None and "outside" in str(lost), lost
     assert site.counters["programs_refused"].get("wrote_outside_window") == 1, site.counters
     assert site.counters["native"] == 0
+
+
+def test_first_use_preserves_inputs_recycled_for_another_layers_output(monkeypatch):
+    engine = runtime.engine()
+    site = ReplaySite("bank.relocated", engine=engine, log=lambda line: None)
+    banks = [mx.contiguous(mx.full((1, 4, 299, 256), i, dtype=mx.bfloat16)) for i in range(3)]
+    inputs = [*banks, mx.array(44)]
+    mx.eval(*inputs)
+    arrays = [ArrayIR(i, 0, (1, 4, 299, 256), "bfloat16", (306176, 76544, 256, 1),
+                      nbytes=bank.nbytes, flags=2) for i, bank in enumerate(banks)]
+    # Output zero (the first bank's new state) used the second input's storage,
+    # and vice versa. All three bank arrays have indistinguishable layouts.
+    ir = ProgramIR("swap", [], [], inputs=[*arrays, ArrayIR(3, 0, (), "int32")],
+                   outputs=[arrays[1], arrays[0], arrays[2]],
+                   output_alias={0: 1, 1: 0, 2: 2})
+    entry = SimpleNamespace(ir=ir, clobbered=(0, 1, 2))
+    windows = [(bank, 2, 3, 4, bank) for bank in range(3)]
+    plan = site._in_place_plan(engine, entry, inputs, windows)
+    assert plan.relocated and set(plan.banks) == {2}
+    assert plan.banks[2].output == 2
+    assert site.counters["relocated_bank_checks"] == 2
+    checked = site._replay_inputs(engine, entry, inputs, admit=None, keep=tuple(plan.banks))
+    assert checked[0] is not banks[0] and checked[1] is not banks[1]
+    assert checked[2] is banks[2]
+
+    # At a tight memory seat the compiled round serves with every input intact.
+    charges = []
+
+    def decline(need):
+        charges.append(need)
+        return False
+
+    monkeypatch.setattr("mtplx.engine.site._room_for_relocated_banks", decline)
+    ticket = site._begin_check(engine, "swap", entry, inputs, None, "verify", windows=windows)
+    assert ticket.reason == "verify_memory" and charges == [banks[0].nbytes + banks[1].nbytes]

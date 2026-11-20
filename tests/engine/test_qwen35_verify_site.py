@@ -251,9 +251,11 @@ def test_the_windows_are_the_keys_and_values_of_full_attention_layers():
         (5, VERIFY_SPEC_KIND_FULL_ATTN, 3),
     ]
     # Inputs: the token rows, then the state leaves in the spec's order.
-    assert sites_qwen35.windows(spec, 1, 4) == [(7, 2, 9, 4), (8, 2, 9, 4), (12, 2, 14, 4), (13, 2, 14, 4)]
+    assert sites_qwen35.windows(spec, 1, 4, first_output=26) == [
+        (7, 2, 9, 4, 32), (8, 2, 9, 4, 33), (12, 2, 14, 4, 37), (13, 2, 14, 4, 38),
+    ]
     # A full-attention layer with other leaves than keys, values, offset is not a window.
-    assert sites_qwen35.windows([(0, VERIFY_SPEC_KIND_FULL_ATTN, 2)], 1, 4) == []
+    assert sites_qwen35.windows([(0, VERIFY_SPEC_KIND_FULL_ATTN, 2)], 1, 4, first_output=2) == []
 
 
 @gpu

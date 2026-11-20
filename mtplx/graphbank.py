@@ -4298,7 +4298,10 @@ class CompiledVerifyBank:
             extra_refs=2,
             quiet=quiet,
             planned=True,
-            windows=windows(self._spec or [], len(args) - state_leaves, _decode_length(args[0])),
+            windows=windows(
+                self._spec or [], len(args) - state_leaves, _decode_length(args[0]),
+                first_output=2 + self._capture_leaf_count(),
+            ),
         )
 
     def _generic_native_site(self):
@@ -6802,6 +6805,11 @@ class CompiledVerifyBank:
             return TAPE_CAPTURE_KEYS
         return STANDARD_CAPTURE_KEYS
 
+    def _capture_leaf_count(self) -> int:
+        layout = self._capture_layout()
+        gdn_layers = sum(kind == VERIFY_SPEC_KIND_GDN for _, kind, _ in self._spec or ())
+        return len(layout) * gdn_layers + sum(len(names) for _, names in self._extra_capture_layout)
+
     def _unpack_outputs(self, outputs, read_plan: tuple | None = None):
         """``(logits, hidden, captures, state)`` of a generic step's outputs.
 
@@ -6812,11 +6820,7 @@ class CompiledVerifyBank:
         """
 
         spec = self._spec or []
-        layout = self._capture_layout()
-        n_captures = sum(
-            len(layout) for _idx, kind, _n in spec if kind == VERIFY_SPEC_KIND_GDN
-        )
-        n_captures += sum(len(names) for _idx, names in self._extra_capture_layout)
+        n_captures = self._capture_leaf_count()
         n_state = sum(n for _idx, _kind, n in spec)
         expected = 2 + n_captures + n_state
         allowed = {expected}

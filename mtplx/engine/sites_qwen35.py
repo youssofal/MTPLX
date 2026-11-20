@@ -22,7 +22,7 @@ from itertools import chain
 from typing import Any
 
 from . import sites
-from .site import ReplaySite
+from .site import ReplaySite, StateWindow
 
 VERIFY = "qwen35.verify"
 #: The model type of the trunks ``serves`` takes, the key under which the
@@ -164,7 +164,9 @@ def _output_name(index: int) -> str:
     return f"output[{index}] (captures, then state leaves)"
 
 
-def windows(spec: list[tuple[int, str, int]], first_state: int, width: int) -> list[tuple[int, int, int, int]]:
+def windows(
+    spec: list[tuple[int, str, int]], first_state: int, width: int, *, first_output: int | None = None,
+) -> list[StateWindow]:
     """The banks a verify call writes only its own rows of (``ReplaySite.begin``).
 
     A full-attention layer's leaves are its keys and values ``[1, heads,
@@ -176,13 +178,14 @@ def windows(spec: list[tuple[int, str, int]], first_state: int, width: int) -> l
 
     from ..graphbank import VERIFY_SPEC_KIND_FULL_ATTN
 
-    found: list[tuple[int, int, int, int]] = []
+    found: list[StateWindow] = []
     position = first_state
     for _layer, kind, leaves in spec:
         if kind == VERIFY_SPEC_KIND_FULL_ATTN and leaves == 3:
             offset = position + 2
-            found.append((position, 2, offset, int(width)))
-            found.append((position + 1, 2, offset, int(width)))
+            for bank in (position, position + 1):
+                window = (bank, 2, offset, int(width))
+                found.append(window if first_output is None else (*window, first_output + bank - first_state))
         position += int(leaves)
     return found
 
