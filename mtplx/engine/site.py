@@ -2396,8 +2396,6 @@ class ReplaySite:
         try:
             self._dump(entry, key)
             entry.program = engine.seal(entry.ir)
-            if self._split is not None:
-                entry.program.split = self._split
             if self._dispatch is not None:
                 entry.program.dispatch, entry.program.barriers_form = self._dispatch
             if self._split is not None:
