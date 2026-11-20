@@ -91,30 +91,47 @@ def _prove(layers, shapes, rows, context):
     return (tuple(chosen[name] for name in NAMES) if chosen else None), reason
 
 
-def install(model):
+def install(model, *, dense_geometry=None):
+    from mlx import nn
+
     if not launch_cuts.serves(CUT):
         return {}
     text = getattr(model, "language_model", model)
     trunk = getattr(text, "model", text)
     recurrent = [layer.linear_attn for layer in getattr(trunk, "layers", ()) if getattr(layer, "is_linear", False)]
-    if len(recurrent) != 30:
+    count = 30 if dense_geometry is None else len(dense_geometry.recurrent_layers)
+    if len(recurrent) != count:
+        launch_cuts.declined(CUT, "recurrent layer count differs from the expected layout")
         return {"declined": "the model has a different recurrent layer count"}
+    width, outputs = 2048, (8192, 4096, 32, 32)
+    if dense_geometry is not None:
+        rec = dense_geometry.recurrent
+        width, outputs = dense_geometry.width, (rec.conv_width, rec.value_width, rec.value_heads, rec.value_heads)
     by_shape = {}
-    for layer in recurrent:
+    report = {"layers": 0, "served": [], "declined": {}}
+    widths = WIDTHS
+    if dense_geometry is not None:
+        widths = launch_cuts.DECODE_WIDTHS if launch_cuts.requested(launch_cuts.WIDTHS_CUT) else (4,)
+    for index, layer in enumerate(recurrent):
         matrices = modules(layer)
         try:
+            if dense_geometry is not None and any(type(m) is not nn.QuantizedLinear for m in matrices):
+                raise Unfit("recurrent input is not a plain affine linear")
             shapes = tuple(dense_product(m, name) for m, name in zip(matrices, NAMES))
+            if shapes[0].inputs != width or tuple(s.outputs for s in shapes) != outputs:
+                raise Unfit("unsupported recurrent input sizes")
+            if any(m.scales.dtype != matrices[0].scales.dtype or s.inputs != width for m, s in zip(matrices, shapes)):
+                raise Unfit("input products have different types or input widths")
         except Unfit as exc:
-            return {"declined": str(exc)}
-        if shapes[0].inputs != 2048 or tuple(s.outputs for s in shapes) != (8192, 4096, 32, 32):
-            return {"declined": "unsupported recurrent input sizes"}
-        if any(m.scales.dtype != matrices[0].scales.dtype or s.inputs != shapes[0].inputs for m, s in zip(matrices, shapes)):
-            return {"declined": "input products have different types or input widths"}
+            launch_cuts.declined(CUT, str(exc))
+            if dense_geometry is None:
+                return {"declined": str(exc)}
+            report["declined"][f"recurrent layer {index}"] = str(exc)
+            continue
         by_shape.setdefault((shapes, matrices[0].scales.dtype), []).append(layer)
-    report = {"layers": 0, "served": [], "declined": {}}
     for (shapes, dtype), layers in by_shape.items():
         plans = {}
-        for rows in WIDTHS:
+        for rows in widths:
             for context in ("eager", "compiled"):
                 label = f"{rows} rows, {context}"
                 first, reason = _prove(modules(layers[0]), shapes, rows, context)
@@ -124,6 +141,7 @@ def install(model):
                         reason = reason or "the last recurrent layer selected different arithmetic"
                 if reason:
                     report["declined"][label] = reason
+                    launch_cuts.declined(CUT, f"{label}: {reason}")
                 else:
                     plans[rows, context] = first
                     report["served"].append(label)

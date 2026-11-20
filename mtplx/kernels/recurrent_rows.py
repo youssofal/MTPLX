@@ -94,6 +94,7 @@ from mtplx.kernels import launch_cuts
 from mtplx.kernels.launch_cuts import COMPILED, EAGER_VERIFY
 
 CUT = "recurrent_rows"
+DENSE_CUT = "dense_recurrent_rows"
 #: Rows of a verify forward: one (no draft accepted yet) to six (copy windows).
 WIDTHS = (1, 2, 3, 4, 5, 6)
 CONTEXTS = (EAGER_VERIFY, COMPILED)
@@ -120,9 +121,6 @@ _OTHER_LANES = (
 _LIBRARY = "mlx_lm."
 _ATTR = "_mtplx_recurrent_rows"
 
-#: (sizes, rows, context) -> (layout, conv form) proven here.
-_PLANS: dict[tuple["Sizes", int, str], tuple[str, str]] = {}
-_REFUSED: dict[tuple["Sizes", int, str], str] = {}
 _ENGAGED: set[tuple[int, str]] = set()
 _REPORT: dict[str, Any] = {}
 
@@ -846,16 +844,28 @@ def _operands(sizes: Sizes, rows: int, seed: int, spread: float):
 _NAMES = ("the gated rows", "the activated convolution rows", "the convolution states", "the decay", "the state", "the tape")
 
 
-def prove(gdn: Any, sizes: Sizes, rows: int, context: str, seed: int) -> tuple[Optional[tuple[str, str]], Optional[str]]:
+def prove(gdn: Any, sizes: Sizes, rows: int, context: str, seed: int, *, dense: bool = False) -> tuple[Optional[tuple[str, str]], Optional[str]]:
     """``(layout, convolution form)`` under which the launch gives the chain's bits on ``gdn``, or why not."""
 
+    candidates = layouts()
+    if dense and not os.environ.get(LAYOUT_ENV):
+        from mtplx.nax_detect import nax_available
+
+        # Whole-command-buffer pairs on the base M4 and M5 Max favored one
+        # group per head. Wider copy windows keep the stock recurrent chain.
+        if rows > 6:
+            return None, "no measured recurrent speedup at this wide verify shape"
+        if nax_available():
+            candidates = ("head1024", "head512")
+        else:
+            candidates = ("head512", "head256") if rows in (3, 4) else ("head256", "head512")
     cases = [_operands(sizes, rows, seed + at, spread) for at, spread in enumerate((1.0, 6.0))]
     try:
         wants = [_run(context, lambda *ops: chain(gdn, sizes, *ops), *case) for case in cases]
     except Exception as exc:  # noqa: BLE001 - a chain that does not run here leaves the layer as it is
         return None, f"{type(exc).__name__}: {exc}"
     why = "no layout dispatches here"
-    for layout in layouts():
+    for layout in candidates:
         for form in _CONV_FORMS:
             try:
                 wrong: list[str] = []
@@ -899,20 +909,22 @@ def _context() -> Optional[str]:
 class _Binding:
     """A recurrent layer bound to the launch."""
 
-    __slots__ = ("gdn", "sizes", "counts")
+    __slots__ = ("gdn", "sizes", "counts", "cut", "widths", "plans", "refusals")
 
-    def __init__(self, gdn: Any, sizes: Sizes, counts: bool):
+    def __init__(self, gdn: Any, sizes: Sizes, counts: bool, cut: str, widths, plans, refusals):
         self.gdn, self.sizes, self.counts = gdn, sizes, counts
+        self.cut, self.widths = cut, widths
+        self.plans, self.refusals = plans, refusals
 
     def _declined(self, why: str) -> None:
         if self.counts:  # a reason that holds for a whole forward is counted once, not once a layer
-            launch_cuts.declined(CUT, why)
+            launch_cuts.declined(self.cut, why)
 
     def __call__(self, qkv, z, a, b, conv_state, state, mask):
         sizes = self.sizes
-        if qkv.ndim != 3 or int(qkv.shape[0]) != 1 or int(qkv.shape[1]) not in WIDTHS:
+        if qkv.ndim != 3 or int(qkv.shape[0]) != 1 or int(qkv.shape[1]) not in self.widths:
             return None  # a prefill chunk or a batch: not a verify row count, nothing to count
-        if not launch_cuts.requested(CUT):
+        if not launch_cuts.requested(self.cut):
             return None
         rows = int(qkv.shape[1])
         if mask is not None:
@@ -935,11 +947,11 @@ class _Binding:
         if context is None:
             self._declined(f"{rows} rows: a forward outside a compiled step and the eager verify")
             return None
-        plan = _PLANS.get((sizes, rows, context))
+        plan = self.plans.get((rows, context))
         if plan is None:
-            self._declined(f"{rows} rows, {context}: {_REFUSED.get((sizes, rows, context), 'not proven at model build')}")
+            self._declined(f"{rows} rows, {context}: {self.refusals.get((rows, context), 'not proven at model build')}")
             return None
-        launch_cuts.engaged(CUT)
+        launch_cuts.engaged(self.cut)
         layout, form = plan
         if (rows, context) not in _ENGAGED:
             _ENGAGED.add((rows, context))
@@ -990,13 +1002,11 @@ def _recurrent_modules(model: Any) -> list[tuple[int, Any]]:
 
 
 def reset_state() -> None:
-    _PLANS.clear()
-    _REFUSED.clear()
     _ENGAGED.clear()
     _REPORT.clear()
 
 
-def install(model: Any) -> dict[str, Any]:
+def install(model: Any, *, dense: bool = False) -> dict[str, Any]:
     """Prove the launch on this model's recurrent layers and bind the layers it serves.
 
     Called once the model is built, outside any trace.  A model without
@@ -1004,8 +1014,10 @@ def install(model: Any) -> dict[str, Any]:
     counted for it.
     """
 
+    cut = DENSE_CUT if dense else CUT
+    widths = launch_cuts.DECODE_WIDTHS if dense and launch_cuts.requested(launch_cuts.WIDTHS_CUT) else ((4,) if dense else WIDTHS)
     started = time.perf_counter()
-    report: dict[str, Any] = {"cut": CUT, "layers": 0, "sizes": [], "served": {}, "declined": {}, "fenced": {}, "proof_seconds": 0.0}
+    report: dict[str, Any] = {"cut": cut, "layers": 0, "sizes": [], "served": {}, "declined": {}, "fenced": {}, "proof_seconds": 0.0}
     by_sizes: dict[Sizes, list[tuple[int, Any]]] = {}
     unfit: dict[str, int] = {}
     fenced: dict[str, int] = {}
@@ -1025,14 +1037,14 @@ def install(model: Any) -> dict[str, Any]:
         return report
     _REPORT.clear()
     _REPORT.update(report)
-    if not launch_cuts.requested(CUT):
+    if not launch_cuts.requested(cut):
         report["declined"]["all"] = "switch off"
         return report
     for why, count in unfit.items():
         report["declined"][f"{count} layer(s)"] = why
-        launch_cuts.declined(CUT, f"install: {why}")
-    if by_sizes and not launch_cuts.serves(CUT):
-        report["declined"]["all"] = launch_cuts.report()[CUT]["off_reason"] or "not served on this device"
+        launch_cuts.declined(cut, f"install: {why}")
+    if by_sizes and not launch_cuts.serves(cut):
+        report["declined"]["all"] = launch_cuts.report()[cut]["off_reason"] or "not served on this device"
         return report
     seed = 7100
     for sizes, layers in by_sizes.items():
@@ -1043,31 +1055,31 @@ def install(model: Any) -> dict[str, Any]:
                 kept.append((index, gdn))
             else:
                 report["declined"][f"layer {index}"] = why
-                launch_cuts.declined(CUT, f"install, layer {index}: {why}")
+                launch_cuts.declined(cut, f"install, layer {index}: {why}")
         if not kept:
             continue
         first, last = kept[0][1], kept[-1][1]
-        served = 0
-        for width in WIDTHS:
+        plans, refusals = {}, {}
+        for width in widths:
             for context in CONTEXTS:
                 seed += 100
-                key, label = (sizes, width, context), f"{width} rows, {context}"
-                plan, why = prove(first, sizes, width, context, seed)
+                key, label = (width, context), f"{width} rows, {context}"
+                plan, why = prove(first, sizes, width, context, seed, dense=dense)
                 if plan is not None and last is not first:
-                    again, why = prove(last, sizes, width, context, seed + 50)
+                    again, why = prove(last, sizes, width, context, seed + 50, dense=dense)
                     if again != plan:
                         plan, why = None, why or "the first and the last layer do not agree on a form"
                 if plan is None:
-                    _REFUSED[key] = why or "not proven"
-                    report["declined"][label] = _REFUSED[key]
-                    launch_cuts.declined(CUT, f"install, {label}: {_REFUSED[key]}")
+                    refusals[key] = why or "not proven"
+                    report["declined"][label] = refusals[key]
+                    launch_cuts.declined(cut, f"install, {label}: {refusals[key]}")
                     continue
-                _PLANS[key] = plan
-                served += 1
+                plans[key] = plan
                 report["served"][label] = f"{plan[0]}, {plan[1]} convolution"
-        if served:
+        if plans:
             for at, (index, gdn) in enumerate(kept):
-                setattr(gdn, _ATTR, _Binding(gdn, sizes, counts=report["layers"] == 0 and at == 0))
+                binding = _Binding(gdn, sizes, report["layers"] == 0 and at == 0, cut, widths, plans, refusals)
+                setattr(gdn, _ATTR, binding)
             report["layers"] += len(kept)
             report["sizes"].append(sizes.describe())
     report["proof_seconds"] = round(time.perf_counter() - started, 3)
@@ -1109,6 +1121,9 @@ launch_cuts.register(
     "output norm and gate, capture rows) in one or two launches a layer instead of nine",
     _probe,
 )
+
+launch_cuts.register(DENSE_CUT, "A", "dense recurrent verify and its rollback tape in one or two launches", _probe)
+
 
 __all__ = [
     "CUT",

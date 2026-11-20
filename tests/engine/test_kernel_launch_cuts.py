@@ -42,6 +42,7 @@ WINDOW_ROWS = (9, 13, 17, 25)
 
 DEFAULT_SET = {
     "decode_widths",
+    "dense_recurrent_rows",
     "expert_block",
     "gdn_commit",
     "gdn_qkv_view",
@@ -61,6 +62,7 @@ DEFAULT_SET = {
     "qsa_q_heads",
     "qsa_rows_attend",
     "qsa_select_widths",
+    "recurrent_projections",
 }
 
 #: Class A cuts that are built and proven here but have no real-pack row yet: named only.

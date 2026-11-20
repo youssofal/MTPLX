@@ -71,6 +71,7 @@ _ANNOUNCED: set[str] = set()
 DEFAULT_ON = frozenset(
     {
         "decode_widths",
+        "dense_recurrent_rows",
         "expert_block",
         "gdn_commit",
         "gdn_qkv_view",
