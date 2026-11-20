@@ -120,7 +120,6 @@ def _lane(monkeypatch):
     # Prompt-lookup drafting adds windows of other widths; the case that keeps
     # it on says so.
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
     demotions.reset()
     yield
     demotions.reset()
@@ -306,7 +305,8 @@ def test_a_second_request_replays_the_first_ones_program(runtime, monkeypatch, e
 @gpu
 @pytest.mark.skipif(not real_engine_available(), reason="this proof needs the native executor")
 @pytest.mark.parametrize("packings", [(5,), (6,), (8,), (4, 5, 6, 8)])
-def test_the_routed_bank_replays_each_actual_projection_packing(tmp_path, monkeypatch, packings):
+@pytest.mark.parametrize("sampler", [GREEDY, FAMILY], ids=["greedy", "native-temperature"])
+def test_the_routed_bank_replays_each_actual_projection_packing(tmp_path, monkeypatch, packings, sampler):
     model = tiny_model_with_draft_head(tmp_path)
     used = []
     for _, module in model.named_modules():
@@ -315,8 +315,9 @@ def test_the_routed_bank_replays_each_actual_projection_packing(tmp_path, monkey
         bits = packings[len(used) % len(packings)]
         weight = mx.dequantize(module.weight, module.scales, module.biases,
                                group_size=module.group_size, bits=module.bits)
-        module.weight, module.scales, module.biases = mx.quantize(weight, group_size=module.group_size, bits=bits)
-        module.bits = bits
+        group = 32 if len(packings) > 1 and len(used) % 2 else 64
+        module.weight, module.scales, module.biases = mx.quantize(weight, group_size=group, bits=bits)
+        module.bits, module.group_size = bits, group
         used.append(bits)
     assert set(used) == set(packings)
     mx.eval(model.parameters())
@@ -324,12 +325,15 @@ def test_the_routed_bank_replays_each_actual_projection_packing(tmp_path, monkey
                       mtp_enabled=True, contract=MTPContract())
     assert graphbank._compiled_verify_bits_gate_ok(rt)
     tap = _RoundTap(monkeypatch)
-    off, hashes = _reference(rt, monkeypatch, tap, sampler=GREEDY)
+    off, hashes = _reference(rt, monkeypatch, tap, sampler=sampler)
+    _batched_read(monkeypatch)
     _fresh_site(rt, monkeypatch, "native")
-    on = _answer(rt, sampler=GREEDY)
+    on = _answer(rt, sampler=sampler)
     assert on.tokens == off.tokens and tap.take() == hashes
     report = native_report(on)
     assert report["native"] > 0 and not report["programs_refused"] and _bank(on)["fallback_calls"] == 0
+    if sampler.temperature > 0:
+        assert _bank(on)["round_reads"]["target_reads_in_verify_step"] == _bank(on)["compiled_calls"]
     print(f"[qwen35-site] packing {packings}: {report['native']} native, "
           f"{_bank(on)['compiled_calls']} compiled, {_bank(on)['fallback_calls']} eager")
 
