@@ -83,6 +83,28 @@ def test_three_saved_encodes_are_structural_on_both_die_layouts(monkeypatch, dua
     assert proofs.race_report(projections.CUT) == []
 
 
+def test_dense_fp16_declines_a_slower_join_at_the_measured_width(monkeypatch):
+    from mtplx.kernels import first_use, launch_cuts
+
+    matrices = {}
+    for name, size in zip(projections.NAMES, (256, 128, 32, 32)):
+        linear = nn.Linear(512, size, bias=False)
+        linear.set_dtype(mx.float16)
+        matrices["in_proj_" + name] = nn.QuantizedLinear.from_linear(linear, bits=6, group_size=64)
+    gdn = SimpleNamespace(**matrices)
+    layer = SimpleNamespace(is_linear=True, linear_attn=gdn)
+    geometry = SimpleNamespace(width=512, mlp_width=768, recurrent_layers=(0,),
+                               recurrent=SimpleNamespace(conv_width=256, value_width=128, value_heads=32))
+    monkeypatch.setenv(launch_cuts.ENV, "a,-decode_widths")
+    monkeypatch.setattr(first_use, "gpu_minima", lambda *args, **kwargs: (100, 120))
+    proofs = first_use.ProofCache(None, None)
+    report = projections.install(SimpleNamespace(layers=[layer]), geometry, proofs)
+    assert report["layers"] == 0 and gdn._mtplx_recurrent_inputs is None
+    assert report["gate_pairs"] == []
+    assert "loss" in report["declined"]["4 rows, compiled"]
+    assert len(proofs.race_report(projections.CUT)) == 2
+
+
 @pytest.mark.parametrize("only_gates", [False, True])
 def test_one_changed_projection_and_one_unserved_layer_leave_the_other_binding_live(monkeypatch, only_gates):
     from mtplx.attention_context import attention_phase

@@ -73,7 +73,24 @@ def prove(layers, shapes, rows, context, *, names, kind, last=None):
     return (tuple(chosen[name] for name in names) if chosen else None), reason
 
 
-def select(first, last, shapes, rows, context, proofs, *, cut, names, kind):
-    """A structural launch cut. The ordered matrix names identify the admitted subset."""
+def select(first, last, shapes, rows, context, proofs, *, cut, names, kind, price=False):
+    """Check both endpoint layers. Optionally price the join against their original products."""
     key = [kind, list(names), str(first[0].scales.dtype), *(astuple(s) for s in shapes), rows, context]
-    return proofs.decide(cut, key, lambda: prove(first, shapes, rows, context, names=names, kind=kind, last=last))
+
+    def race(forms):
+        from .first_use import gpu_minima
+
+        x = mx.random.normal((1, rows, shapes[0].inputs), key=mx.random.key(71 * rows)).astype(first[0].scales.dtype)
+
+        def stock(x):
+            return tuple(layer(x) for layer in first)
+
+        def joined(x):
+            return launch(first, shapes, forms, x, names=names, kind=kind)
+
+        if context == tables.COMPILED:
+            stock, joined = mx.compile(stock), mx.compile(joined)
+        return gpu_minima(stock, joined, [x], pinned=[leaf for layer in first for leaf in pack(layer)])
+
+    return proofs.decide(cut, key, lambda: prove(first, shapes, rows, context, names=names, kind=kind, last=last),
+                         race=race if price else None)

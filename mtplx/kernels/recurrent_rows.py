@@ -23,7 +23,7 @@ The install selects a layout whose bits match the layer and whose GPU time impro
   recurrence keeps every GPU core busy as it does today.  The output norm
   reduces over a whole head, which no threadgroup of that launch holds, so
   the norm and the output gate are a second launch, one simdgroup a head.
-* ``head1024``, ``head512``, ``head256``: one launch, one threadgroup a value head of that
+* ``head1024``, ``head768``, ``head512``, ``head256``: one launch, one threadgroup a value head of that
   many threads.  The head's convolution channels, its gates, its 128 by 128
   state rows and its 128 outputs all stay inside the threadgroup, so the norm
   needs no second launch; the price is 32 threadgroups where the recurrence
@@ -31,6 +31,8 @@ The install selects a layout whose bits match the layer and whose GPU time impro
 * ``prepare`` convolves each channel once. Overlapping convolution states
   are views of a single tape. The second launch runs the parent recurrence.
   The third normalizes and gates its output.
+* ``wide512`` streams the current row's query and key from threadgroup memory
+  during the recurrence at seven or eight dense verify rows.
 
 Each layout writes what the capture-commit lane keeps of a verify
 forward: each row's convolution state, the activated convolution rows, the

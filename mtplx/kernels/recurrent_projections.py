@@ -6,6 +6,7 @@ contiguous result. The model keeps its original weights for every other call.
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import partial
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -41,11 +42,11 @@ def _prove(layers, shapes, rows, context):
     return parallel_projections.prove(layers, shapes, rows, context, names=NAMES[-len(shapes):], kind="recurrent_inputs")
 
 
-def _select(group, shapes, rows, context, proofs):
+def _select(group, shapes, rows, context, proofs, *, price=False):
     first = group[0][1][-len(shapes):]
     last = first if len(group) == 1 else group[-1][1][-len(shapes):]
     return parallel_projections.select(first, last, shapes, rows, context, proofs,
-                                       cut=CUT, names=NAMES[-len(shapes):], kind="recurrent_inputs")
+                                       cut=CUT, names=NAMES[-len(shapes):], kind="recurrent_inputs", price=price)
 
 
 def install(model, geometry, proofs):
@@ -87,9 +88,10 @@ def install(model, geometry, proofs):
         groups[shapes, dtype].append((gdn, matrices))
     for (shapes, dtype), group in groups.items():
         plans = {}
+        choose = partial(_select, price=True) if dense and dtype == mx.float16 else _select
         for rows in (launch_cuts.dense_widths() if dense else WIDTHS):
             for context in (tables.EAGER, tables.COMPILED):
-                forms, reason = _select(group, shapes, rows, context, proofs)
+                forms, reason = choose(group, shapes, rows, context, proofs)
                 label = f"{rows} rows, {context}"
                 if forms is not None:
                     plans[rows, context] = tuple(forms)
