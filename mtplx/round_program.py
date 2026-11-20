@@ -221,6 +221,8 @@ class RoundLane:
         self.table = tables.gate(self.geometry[0], tables.EAGER)
         self.hidden_variant, self.draft_variant, self.order = hidden_variant, draft_variant, order
         self.site = round_site(rt)
+        # This request's share of the site's counters and native timing.
+        self._site_base = self.site.snapshot()
         self.programs: dict[tuple, Any] = {}
         self.classes: dict[tuple, Any] = {}
         self.stats: Counter = Counter()
@@ -495,7 +497,13 @@ class RoundLane:
         self.bank.round_restore(cache, restored)
 
     def report(self) -> dict:
-        return dict(rounds=int(self.stats["rounds"]), native=int(self.stats["native"]), mlx=int(self.stats["mlx"]),
+        try:
+            native = self.site.report(since=self._site_base)
+        except Exception as exc:  # a report never fails the request
+            native = {"error": f"{type(exc).__name__}: {exc}"}
+        rounds = int(self.stats["rounds"])
+        return dict(rounds=rounds, native=int(self.stats["native"]), mlx=int(self.stats["mlx"]),
                     undone=int(self.stats["undone"]), seconds=round(self.seconds, 4),
+                    ms_per_round=round(1000.0 * self.seconds / rounds, 3) if rounds else None,
                     declined=dict(self.reasons), programs=len(self.programs),
-                    classes={str(k): v for k, v in self.classes.items()})
+                    classes={str(k): v for k, v in self.classes.items()}, native_engine=native)
