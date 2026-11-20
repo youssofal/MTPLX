@@ -717,6 +717,27 @@ class Ticket:
             return
         self.site._finish(self, list(outputs))
 
+    def abandon(self, reason: str, detail: str) -> None:
+        """End a failed library call before its caller executes and counts a fallback."""
+        site = self.site
+        if self.native and self.entry.clobbered:
+            raise _runtime.ReplayLost(f"failed:outputs: {reason} ({detail})")
+        if site._open is self:
+            site._abandon_open(site._engine)
+        # No outputs were served through this ticket. The bank accounts for
+        # the round once when its eager forward takes over.
+        site.counters["calls"] -= 1
+        if self.native:
+            site.counters["native"] -= 1
+        else:
+            fallback = site.counters["fallback"]
+            fallback[self.reason] -= 1
+            if not fallback[self.reason]:
+                del fallback[self.reason]
+        abandoned = site.counters["abandoned"]
+        abandoned[reason] = abandoned.get(reason, 0) + 1
+        site._say(f"abandon:{reason}", f"the verify bank took back this call: {reason} ({detail})")
+
 
 class ReplaySite:
     """Record policy, first-use bit check, legality, fallback and counters."""
@@ -776,6 +797,7 @@ class ReplaySite:
             "calls": 0,
             "native": 0,
             "fallback": {},
+            "abandoned": {},
             "programs_built": 0,
             "programs_live": 0,
             "programs_refused": {},
@@ -960,6 +982,9 @@ class ReplaySite:
                 report[name] = round(value, 6)
         if self.last_refusal is not None:
             report["last_refusal"] = self.last_refusal
+        abandoned = delta("abandoned")
+        if abandoned:
+            report["abandoned"] = abandoned
         return report
 
     @staticmethod
@@ -1873,8 +1898,8 @@ class ReplaySite:
         if ticket._described is not None:
             try:
                 engine.record_end()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._say("abandoned_record", f"closing an abandoned recording raised {exc!r}")
         if ticket.kind == "record" and ticket.entry is not None:
             ticket.entry.state = "warming"
 

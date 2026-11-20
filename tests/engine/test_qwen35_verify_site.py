@@ -284,6 +284,45 @@ def test_dense_verify_replays_the_entire_step(tmp_path, monkeypatch, image, samp
 
 
 @gpu
+@pytest.mark.skipif(not real_engine_available(), reason="the compiled executor is not built")
+def test_a_failed_dense_recording_closes_before_eager_retry_and_counts_once(tmp_path, monkeypatch):
+    from mtplx.server.openai import _native_rounds
+
+    model = tiny_model_with_draft_head(tmp_path, dense=True)
+    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract())
+    site = sites_qwen35.verify_site(rt, dense=True)
+    original = graphbank.CompiledVerifyBank._verify_program
+    fallback = graphbank.CompiledVerifyBank._fallback
+    failed = False
+
+    def verify(bank, *args):
+        function = original(bank, *args)
+
+        def step(*operands):
+            nonlocal failed
+            if not failed and site._open is not None and site._open.kind == "record":
+                failed = True
+                raise KeyError("missing capture")
+            return function(*operands)
+
+        return step
+
+    def retry(bank, *args, **kwargs):
+        if kwargs["reason"] == "exception:KeyError":
+            assert site._open is None and not site._engine.recording()
+        return fallback(bank, *args, **kwargs)
+
+    monkeypatch.setattr(graphbank.CompiledVerifyBank, "_verify_program", verify)
+    monkeypatch.setattr(graphbank.CompiledVerifyBank, "_fallback", retry)
+    result = _answer(rt, sampler=GREEDY)
+    rounds = _native_rounds(result.stats.to_dict())
+    assert failed and rounds["native"] > 0
+    assert rounds["mlx_reasons"]["exception:KeyError"] == 1
+    assert sum(rounds["mlx_reasons"].values()) + rounds["native"] == rounds["rounds"]
+    assert site.report()["abandoned"] == {"exception:KeyError": 1}
+
+
+@gpu
 @pytest.mark.parametrize("executor", EXECUTORS)
 @pytest.mark.parametrize("sampler", [FAMILY, GREEDY], ids=["family_sampler", "greedy"])
 def test_engine_on_gives_the_tokens_and_logits_of_engine_off(runtime, monkeypatch, executor, sampler):
