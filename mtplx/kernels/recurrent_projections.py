@@ -4,7 +4,7 @@ Each threadgroup reads one original weight pack and writes directly into one
 contiguous result. The model keeps its original weights for every other call.
 """
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 from itertools import accumulate
 
@@ -91,7 +91,18 @@ def _prove(layers, shapes, rows, context):
     return (tuple(chosen[name] for name in NAMES) if chosen else None), reason
 
 
-def install(model, *, dense_geometry=None):
+def _check_group(layers, shapes, rows, context):
+    first, reason = _prove(modules(layers[0]), shapes, rows, context)
+    if reason or first is None:
+        return None, reason or "no proven arithmetic"
+    if len(layers) > 1:
+        last, reason = _prove(modules(layers[-1]), shapes, rows, context)
+        if reason or last != first:
+            return None, reason or "the last recurrent layer selected different arithmetic"
+    return first, None
+
+
+def install(model, *, dense_geometry=None, proof_cache=None):
     from mlx import nn
 
     if not launch_cuts.serves(CUT):
@@ -111,6 +122,8 @@ def install(model, *, dense_geometry=None):
     report = {"layers": 0, "served": [], "declined": {}}
     widths = launch_cuts.dense_widths() if dense_geometry is not None else WIDTHS
     for index, layer in enumerate(recurrent):
+        if dense_geometry is not None:
+            object.__setattr__(layer, "_mtplx_recurrent_inputs", None)
         matrices = modules(layer)
         try:
             if dense_geometry is not None and any(type(m) is not nn.QuantizedLinear for m in matrices):
@@ -132,16 +145,16 @@ def install(model, *, dense_geometry=None):
         for rows in widths:
             for context in ("eager", "compiled"):
                 label = f"{rows} rows, {context}"
-                first, reason = _prove(modules(layers[0]), shapes, rows, context)
-                if first is not None:
-                    last, reason = _prove(modules(layers[-1]), shapes, rows, context)
-                    if last != first:
-                        reason = reason or "the last recurrent layer selected different arithmetic"
+                if proof_cache is None:
+                    first, reason = _check_group(layers, shapes, rows, context)
+                else:
+                    key = [str(dtype), [asdict(shape) for shape in shapes], rows, context]
+                    first, reason = proof_cache.decide(CUT, key, lambda: _check_group(layers, shapes, rows, context))
                 if reason:
                     report["declined"][label] = reason
                     launch_cuts.declined(CUT, f"{label}: {reason}")
                 else:
-                    plans[rows, context] = first
+                    plans[rows, context] = tuple(first)
                     report["served"].append(label)
         if plans:
             for index, layer in enumerate(layers):

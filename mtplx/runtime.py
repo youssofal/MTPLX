@@ -1077,7 +1077,7 @@ def load(
                 len(getattr(getattr(text, "mtp", None), "layers", ())) == 1
                 and fences.DRAFT_VOCABULARY.admits(vocab=geometry.vocab)
             )
-            projection_report = recurrent_projections.install(model, dense_geometry=geometry)
+            projection_report = recurrent_projections.install(model, dense_geometry=geometry, proof_cache=dense_proofs)
         else:
             projection_report = recurrent_projections.install(model) if measured_35b_speed else {}
         if projection_report:
