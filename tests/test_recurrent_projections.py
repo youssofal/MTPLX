@@ -30,6 +30,24 @@ def test_one_dispatch_writes_each_projections_original_rows(rows, context, dtype
     assert all(products.same(old, new) for old, new in zip(expected, actual))
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_four_members_keep_the_proved_width_for_mixed_input_projections(dtype):
+    matrices = tuple(
+        nn.QuantizedLinear.from_linear(nn.Linear(512, size, bias=False), group_size=64, bits=bits)
+        for size, bits in ((256, 6), (128, 4), (32, 8), (32, 6))
+    )
+    for matrix in matrices:
+        matrix.set_dtype(dtype)
+    shapes = tuple(dense_product(m, name) for m, name in zip(matrices, projections.NAMES, strict=True))
+    forms, reason = projections._prove(matrices, shapes, 4, "compiled")
+    assert reason is None
+    x = mx.random.normal((1, 16, 512), key=mx.random.key(149)).astype(dtype)
+    solo = mx.compile(lambda rows: tuple(matrix(rows) for matrix in matrices))
+    expected = [mx.concatenate(cols, axis=1) for cols in zip(*(solo(chunk) for chunk in mx.split(x, 4, axis=1)))]
+    actual = projections._launch(matrices, shapes, forms, x, rows_per_stream=4)
+    assert all(products.same(a, b) for a, b in zip(actual, expected, strict=True))
+
+
 @pytest.mark.parametrize("dual", [False, True])
 def test_three_saved_encodes_are_structural_on_both_die_layouts(monkeypatch, dual):
     from mtplx import nax_detect

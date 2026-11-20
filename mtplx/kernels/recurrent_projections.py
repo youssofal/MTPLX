@@ -33,8 +33,9 @@ def modules(layer):
     return tuple(getattr(layer, "in_proj_" + name) for name in NAMES)
 
 
-def _launch(layers, shapes, forms, x):
-    return parallel_projections.launch(layers, shapes, forms, x, names=NAMES[-len(shapes):], kind="recurrent_inputs")
+def _launch(layers, shapes, forms, x, *, rows_per_stream=None):
+    return parallel_projections.launch(layers, shapes, forms, x, names=NAMES[-len(shapes):],
+                                       kind="recurrent_inputs", rows_per_stream=rows_per_stream)
 
 
 def _prove(layers, shapes, rows, context):
@@ -135,10 +136,10 @@ def project(binding, x, *, layer=None, rows_per_stream=None):
     if binding.counts:
         launch_cuts.engaged(CUT)
     if len(forms) == len(NAMES):
-        return _launch(binding.matrices, binding.shapes, forms, x)
+        return _launch(binding.matrices, binding.shapes, forms, x, rows_per_stream=rows_per_stream)
     if binding.counts:
         launch_cuts.declined(CUT, "four-product form unavailable, grouped the two gates")
-    gates = _launch(binding.matrices[2:], binding.shapes[2:], forms, x)
+    gates = _launch(binding.matrices[2:], binding.shapes[2:], forms, x, rows_per_stream=rows_per_stream)
     if rows_per_stream is not None and x.shape[1] != rows_per_stream:
         # Keep each library product at its proved solo width when only the
         # two gates can share a dispatch.

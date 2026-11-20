@@ -209,7 +209,8 @@ def project(attn, x, *, rows_per_stream=None):
         return None
     launch_cuts.engaged(PROJECTIONS)
     forms = plans[reference_rows.shape[1], launch_cuts.call_context()]
-    return parallel_projections.launch(matrices, shapes, forms, x, names=NAMES, kind="attention_inputs")
+    return parallel_projections.launch(matrices, shapes, forms, x, names=NAMES, kind="attention_inputs",
+                                       rows_per_stream=rows_per_stream)
 
 
 launch_cuts.register(PROJECTIONS, "A", "independent query, key and value projections packed into one launch",

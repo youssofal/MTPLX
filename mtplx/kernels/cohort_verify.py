@@ -173,7 +173,8 @@ def _head_members(members):
     if (binding is not None and launch_cuts.requested(verify_head.CUT)
             and binding[0] is text.lm_head and width in binding[2]):
         head, shape, plans, _ = binding
-        logits = verify_head.launch(head, shape, plans[width], mx.concatenate(normalized, axis=1), [])[0]
+        logits = verify_head.launch(head, shape, plans[width], mx.concatenate(normalized, axis=1), [],
+                                    rows_per_stream=width)[0]
         return mx.split(logits, len(members), axis=1)
     outputs = []
     for _, value, offsets in members:
