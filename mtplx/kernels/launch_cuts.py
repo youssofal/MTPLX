@@ -182,6 +182,17 @@ def serves(name: str) -> bool:
     return _VERDICT[name] == ""
 
 
+def model_verdict(name: str, reason: str | None) -> bool:
+    """Publish a model-bound proof. A partially served cut keeps each rejected shape's reason."""
+    if reason:
+        declined(name, reason)
+        if _VERDICT.get(name) != "":
+            _VERDICT[name] = reason
+        return False
+    _VERDICT[name] = ""
+    return True
+
+
 def _announce(name: str) -> None:
     if name in _ANNOUNCED:
         return

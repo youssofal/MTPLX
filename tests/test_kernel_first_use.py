@@ -35,10 +35,16 @@ def test_a_speed_race_requires_a_measured_margin_and_a_bit_proof(tmp_path):
         assert (why is None) == (decision == "win")
         receipt = cache.race_report("tile")[-1]
         assert receipt == {"shape": shape, "stock_gpu_ns": 100, "candidate_gpu_ns": candidate,
-                           "decision": decision, "from_cache": False}
+                           "decision": decision, "confirmed": decision == "win", "from_cache": False}
         next_load = ProofCache("a", tmp_path)
         if decision == "inconclusive":
             assert next_load.decide("tile", shape, lambda: (True, None), race=lambda _: (100, 90)) == (True, None)
+        elif decision == "loss":
+            assert next_load.decide("tile", shape, lambda: (True, None), race=lambda _: (100, candidate)) == (plan, why)
+            assert next_load.race_report("tile")[0]["confirmed"]
+            third = ProofCache("a", tmp_path)
+            assert third.decide("tile", shape, lambda: pytest.fail("confirmed loss rechecked"), race=failed) == (plan, why)
+            assert third.race_report("tile")[0]["from_cache"]
         else:
             assert next_load.decide("tile", shape, lambda: (None, "again"), race=failed) == (plan, why)
             assert next_load.race_report("tile") == [{**receipt, "from_cache": True}]
@@ -101,7 +107,7 @@ def test_only_completed_comparisons_persist_a_decline(tmp_path):
 def test_unreadable_build_metadata_keeps_live_checks_and_reports_the_reason(tmp_path, monkeypatch):
     from mtplx.kernels import first_use
 
-    (tmp_path / "config.json").touch()
+    (tmp_path / "config.json").write_text("{}")
     (tmp_path / "weights.safetensors").touch()
     def missing(*_):
         raise OSError("source disappeared")
@@ -129,6 +135,10 @@ def test_identity_tracks_content_versions_and_gpu_overrides(tmp_path, monkeypatc
     assert prior["files"][0] == ("model.safetensors", "a" * 64)
     os.utime(blob)
     assert ProofCache.for_pack(pack).identity == prior
+    import mlx.core as mx
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "__version__", mx.__version__ + ".changed")
+        assert ProofCache.for_pack(pack).identity != prior
     monkeypatch.setattr(first_use, "version", lambda _: "second")
     assert ProofCache.for_pack(pack).identity != prior
     monkeypatch.setattr(first_use, "version", lambda _: "first")
@@ -138,11 +148,22 @@ def test_identity_tracks_content_versions_and_gpu_overrides(tmp_path, monkeypatc
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "0" if prior["rehearsal"] else "1")
     assert ProofCache.for_pack(pack).identity != prior
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1" if prior["rehearsal"] else "0")
+    sidecar = tmp_path / "linked-sidecar"
+    sidecar.mkdir()
+    (pack / "mtp").symlink_to(sidecar, target_is_directory=True)
+    (sidecar / "weights.safetensors").write_bytes(b"new sidecar")
+    assert ProofCache.for_pack(pack).identity != prior
+    prior = ProofCache.for_pack(pack).identity
+    (sidecar / "weights.safetensors").write_bytes(b"replaced sidecar")
+    assert ProofCache.for_pack(pack).identity != prior
+    prior = ProofCache.for_pack(pack).identity
     (pack / "config.json").write_text('{"updated":true}')
     assert ProofCache.for_pack(pack).identity != prior
 
 
 def test_expired_owned_identities_are_pruned_while_unknown_files_survive(tmp_path):
+    from mtplx.kernels.first_use import _digest
+
     old = ProofCache("old GPU", tmp_path)
     old.decide("input", [1], lambda: (True, None))
     record, = old.directory.glob("input-*.json")
@@ -151,6 +172,77 @@ def test_expired_owned_identities_are_pruned_while_unknown_files_survive(tmp_pat
     os.utime(old.directory / "identity.json", (0, 0))
     legacy = tmp_path / ("f" * 64 + ".json")
     legacy.write_text("old format")
+    os.utime(legacy, (0, 0))
+    valid = [tmp_path / (digit * 64 + ".json") for digit in ("a", "b", "c")]
+    for index, path in enumerate(valid):
+        payload = {"result": [True, None]}
+        if index:
+            payload["race"] = None
+        payload["checksum"] = _digest([path.stem, *payload.values()])
+        path.write_text(json.dumps(payload))
+        if index < 2:
+            os.utime(path, (0, 0))
     ProofCache("current GPU", tmp_path).decide("input", 1, lambda: (True, None))
     assert not old.directory.exists()
+    assert [p.exists() for p in valid] == [False, False, True]
     assert legacy.read_text() == "old format"
+
+
+def test_unstable_batches_do_not_admit_or_confirm_a_loss(tmp_path):
+    from mtplx.kernels.first_use import GpuRace
+
+    def measure(a, b):
+        arm = GpuRace(tuple(a), tuple(b), 16)
+        cache = ProofCache("device", tmp_path)
+        cache.decide("test", 1, lambda: (True, None), race=lambda _: arm)
+        return cache.race_report("test")[0]
+
+    assert not measure([100] * 9, [104] * 9)["confirmed"]
+    assert measure([100] * 8 + [180], [84] * 9)["decision"] == "inconclusive"
+    assert not measure([100] * 9, [104] * 9)["confirmed"]
+    assert measure([100] * 9, [104] * 9)["confirmed"]
+
+
+def test_native_race_repeats_private_arithmetic_in_one_command_buffer():
+    import mlx.core as mx
+    from mtplx.engine.runtime import available
+    from mtplx.kernels.first_use import gpu_minima, _RACE_ROUNDS
+
+    if not available():
+        pytest.skip("native Metal timing module unavailable")
+    x = mx.ones(4096)
+    weight = mx.arange(4096, dtype=mx.float32)
+    timing = gpu_minima(lambda v: v + weight, lambda v: v * weight, [x], pinned=[weight])
+    assert len(timing.stock) == len(timing.candidate) == _RACE_ROUNDS
+    assert timing.repeats > 1 and all(t > 0 for t in timing)
+    assert float(mx.sum(x).item()) == 4096
+    different = gpu_minima(lambda v: v * weight, lambda v: (v * weight, mx.sum(v)), [x], pinned=[weight])
+    receipt = different.receipt()
+    assert receipt["stock_launches"] < receipt["candidate_launches"]
+    assert receipt["price_metric"] == "encode_plus_gpu" and len(different.stock_encode) == _RACE_ROUNDS
+
+
+@pytest.mark.parametrize("settings", [None, {"num_experts": 0}, {"hc_count": 4}])
+def test_incomplete_routed_model_geometry_counts_each_affected_cut(monkeypatch, settings):
+    from mtplx.kernels import first_use, launch_cuts
+    from tests.a3b_tiny_synth import TEXT_CONFIG
+
+    monkeypatch.setattr(launch_cuts, "_DECLINED", {})
+    text = {"hidden_size": 32} if settings is None else {**TEXT_CONFIG, **settings}
+    assert first_use.moe_geometry({"model_type": "qwen3_5_moe", "text_config": text}) is None
+    for cut in ("recurrent_projections", "draft_expert_block", "compact_draft_weights",
+                "compact_draft_vocabulary", "sampled_draft_chain", "packed_verify_attention"):
+        reason, = launch_cuts._DECLINED[cut]
+        assert "geometry" in reason and launch_cuts._DECLINED[cut][reason] == 1
+
+
+def test_a_launch_sensitive_price_uses_each_buffers_encode_and_gpu_time(tmp_path):
+    from mtplx.kernels.first_use import GpuRace
+
+    times = GpuRace((100,) * 9, (103,) * 9, 8, (30,) * 9, (4,) * 9)
+    cache = ProofCache("gpu", tmp_path)
+    assert cache.decide("tiled", [4], lambda: (True, None), race=lambda _: times) == (True, None)
+    receipt = cache.race_report("tiled")[0]
+    assert (receipt["stock_gpu_ns"], receipt["candidate_gpu_ns"]) == (100, 103)
+    assert (receipt["stock_encode_gpu_ns"], receipt["candidate_encode_gpu_ns"]) == (130, 107)
+    assert receipt["price_metric"] == "encode_plus_gpu"
