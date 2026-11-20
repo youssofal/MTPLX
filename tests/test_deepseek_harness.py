@@ -370,6 +370,12 @@ def test_first_open_installs_privately_and_reuses_it(monkeypatch, tmp_path):
 
     monkeypatch.setattr(dh, "root_dir", lambda: tmp_path)
     monkeypatch.setattr(shutil, "which", lambda _: None)
+    is_file = Path.is_file
+    def first_open_file(path):
+        if path.name == dh.EXECUTABLE and not path.is_relative_to(tmp_path):
+            return False
+        return is_file(path)
+    monkeypatch.setattr(Path, "is_file", first_open_file)
     attempts = []
 
     def install(root, env):
