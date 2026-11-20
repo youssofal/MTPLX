@@ -650,6 +650,8 @@ def prefill(
             prompt_eval_time_s=state.prompt_eval_time_s,
             cache_source=state.cache_source,
             cache_miss_reason=state.cache_miss_reason,
+            # The same chunk report a solo request logs: where its prefill forwards ended.
+            prefill_forwards=dict(getattr(state, "prefill_forwards", None) or {}),
         )
     return (
         state.trunk_cache,
