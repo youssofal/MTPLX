@@ -120,7 +120,6 @@ def _lane(monkeypatch):
     # Prompt-lookup drafting adds windows of other widths; the case that keeps
     # it on says so.
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
     demotions.reset()
     yield
     demotions.reset()
@@ -343,7 +342,8 @@ def test_a_second_request_replays_the_first_ones_program(runtime, monkeypatch, e
 @gpu
 @pytest.mark.skipif(not real_engine_available(), reason="this proof needs the native executor")
 @pytest.mark.parametrize("packings", [(5,), (6,), (8,), (4, 5, 6, 8)])
-def test_the_routed_bank_replays_each_actual_projection_packing(tmp_path, monkeypatch, packings):
+@pytest.mark.parametrize("sampler", [GREEDY, FAMILY], ids=["greedy", "native-temperature"])
+def test_the_routed_bank_replays_each_actual_projection_packing(tmp_path, monkeypatch, packings, sampler):
     model = tiny_model_with_draft_head(tmp_path)
     used = []
     for _, module in model.named_modules():
@@ -352,8 +352,9 @@ def test_the_routed_bank_replays_each_actual_projection_packing(tmp_path, monkey
         bits = packings[len(used) % len(packings)]
         weight = mx.dequantize(module.weight, module.scales, module.biases,
                                group_size=module.group_size, bits=module.bits)
-        module.weight, module.scales, module.biases = mx.quantize(weight, group_size=module.group_size, bits=bits)
-        module.bits = bits
+        group = 32 if len(packings) > 1 and len(used) % 2 else 64
+        module.weight, module.scales, module.biases = mx.quantize(weight, group_size=group, bits=bits)
+        module.bits, module.group_size = bits, group
         used.append(bits)
     assert set(used) == set(packings)
     mx.eval(model.parameters())
@@ -361,12 +362,15 @@ def test_the_routed_bank_replays_each_actual_projection_packing(tmp_path, monkey
                       mtp_enabled=True, contract=MTPContract())
     assert graphbank._compiled_verify_bits_gate_ok(rt)
     tap = _RoundTap(monkeypatch)
-    off, hashes = _reference(rt, monkeypatch, tap, sampler=GREEDY)
+    off, hashes = _reference(rt, monkeypatch, tap, sampler=sampler)
+    _batched_read(monkeypatch)
     _fresh_site(rt, monkeypatch, "native")
-    on = _answer(rt, sampler=GREEDY)
+    on = _answer(rt, sampler=sampler)
     assert on.tokens == off.tokens and tap.take() == hashes
     report = native_report(on)
     assert report["native"] > 0 and not report["programs_refused"] and _bank(on)["fallback_calls"] == 0
+    if sampler.temperature > 0:
+        assert _bank(on)["round_reads"]["target_reads_in_verify_step"] == _bank(on)["compiled_calls"]
     print(f"[qwen35-site] packing {packings}: {report['native']} native, "
           f"{_bank(on)['compiled_calls']} compiled, {_bank(on)['fallback_calls']} eager")
 
@@ -620,4 +624,34 @@ def test_the_draft_program_gives_the_eager_draft_steps(runtime, monkeypatch):
     assert len(answer.tokens) == len(eager.tokens)
     assert len(policy.seen) > 0  # the depth choice read the program's metrics
 
+@gpu
+@pytest.mark.skipif(not real_engine_available(), reason="this check observes native command buffer replays")
+def test_route_counts_one_forward_per_compiled_or_native_replay(runtime, monkeypatch):
+    from mtplx.compile_state import in_compiled_step_body
+    from mtplx.kernels import launch_cuts
 
+    monkeypatch.setattr(runtime, "routed_moe_lane", True)
+    # Earlier cases used this module-scoped runtime without the instrumented layer.
+    monkeypatch.setattr(graphbank, "_SHARED_VERIFY_STEPS", {})
+    monkeypatch.setitem(launch_cuts.CUTS, "test_verify_rows", ("A", "two layers on this compiled path"))
+    monkeypatch.setattr(launch_cuts, "_ENGAGED", {})
+    original = graphbank.CompiledVerifyBank._runtime_forward
+
+    def layers(bank, *args, **kwargs):
+        if in_compiled_step_body():
+            launch_cuts.engaged("test_verify_rows")
+            launch_cuts.engaged("test_verify_rows")
+            launch_cuts.declined("test_verify_rows", "a layer kept stock")
+        return original(bank, *args, **kwargs)
+
+    monkeypatch.setattr(graphbank.CompiledVerifyBank, "_runtime_forward", layers)
+    _fresh_site(runtime, monkeypatch, "native")
+    expected = 0
+    for n in (48, 80):
+        answer = _answer(runtime, sampler=GREEDY, max_tokens=n)
+        expected += _bank(answer)["compiled_calls"]
+        assert answer.stats.launch_cuts["test_verify_rows"] == {
+            "engaged": _bank(answer)["compiled_calls"], "declined": {"a layer kept stock": _bank(answer)["compiled_calls"]},
+        }
+        assert native_report(answer)["native"] > 0
+        assert launch_cuts.report()["test_verify_rows"]["engaged"] == expected

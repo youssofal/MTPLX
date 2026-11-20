@@ -997,16 +997,14 @@ def _server_runtime_env_overrides(
         # the compiled bank's steps make the read themselves inside the verify
         # program (graphbank.set_step_read), so it comes back with the forward.
         # The same pair Flash-Next's lane pins. "When unset" only, as above.
-        # Fenced to the 4-bit body (the Speed pack and its FP16 sibling): the
-        # 6-bit Balance pack keeps the per-row read until its own interleaved
-        # pair is measured (request T/queue/layers-1.win, V3 night 2).
-        if _served_trunk_quant_bits(args) == 4:
-            for key, value in (
-                ("MTPLX_BATCH_TARGET_ARRAYS", "1"),
-                ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0"),
-            ):
-                if os.environ.get(key) is None:
-                    overrides.setdefault(key, value)
+        # All weights have already produced their full-vocabulary target logits.
+        # Batching that read has the same support and saves the per-row GPU fences.
+        for key, value in (
+            ("MTPLX_BATCH_TARGET_ARRAYS", "1"),
+            ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0"),
+        ):
+            if os.environ.get(key) is None:
+                overrides.setdefault(key, value)
         # The long-context verify attention the 27B packs ship with (turbo
         # profile): from a dense KV capacity of 8,192 the verify window reads
         # each KV head once for all of its rows, up to the offset (the
@@ -1399,23 +1397,8 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
 def _served_model_type_is_qwen3_5_moe(args: argparse.Namespace) -> bool:
     """The Qwen 3.6 35B-A3B family: its packs and their FP16 siblings."""
 
-    config = _served_model_config(args) or {}
-    return str(config.get("model_type") or "").strip().lower() == "qwen3_5_moe"
-
-
-def _served_trunk_quant_bits(args: argparse.Namespace) -> int | None:
-    """The served pack's body quantization width from its config (4 for the
-    35B's Speed pack, 6 for its Balance pack), None when it states none."""
-
-    config = _served_model_config(args) or {}
-    for key in ("quantization", "quantization_config"):
-        block = config.get(key)
-        if isinstance(block, dict) and block.get("bits") is not None:
-            try:
-                return int(block["bits"])
-            except (TypeError, ValueError):
-                return None
-    return None
+    from mtplx.backends import signature
+    return signature.family(_served_model_config(args)) == signature.QWEN3_5_MOE
 
 
 def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:
@@ -17825,14 +17808,13 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
         )
     except Exception:
         pass
-    proofs = getattr(getattr(state, "runtime", None), "kernel_proofs", None)
-    if proofs is not None:
-        status = record.get("sampled_draft_chain_status") or ""
-        if status.startswith("declined:"):
-            from ..kernels import launch_cuts
-            launch_cuts.declined("sampled_draft_chain", "request: " + status.removeprefix("declined:"))
-        record["launch_cuts"] = _health_launch_cuts_payload(proofs)
-        record.update(_moe_route_receipt(state))
+    try:
+        runtime = getattr(state, "runtime", None)
+        if getattr(runtime, "routed_moe_lane", False):
+            record.update(_moe_route_receipt(state))
+    except Exception as exc:  # diagnostic metadata cannot fail a completed request
+        record["kernel_observability_error"] = type(exc).__name__
+        LOGGER.debug("Routed request counters unavailable: %s", exc)
     # Wall clock for the row. Every completion path (normal, cancelled,
     # disconnected, the OpenCode title fast path) funnels through this sink,
     # so stamping it here is what lets the dashboard's request log say when a
@@ -19243,6 +19225,7 @@ def _metrics_envelope(
         ),
         "sampled_draft_chain_cuts": int(stats.get("sampled_draft_chain_cuts") or 0),
         "sampled_draft_chain_status": stats.get("sampled_draft_chain_status"),
+        **({"launch_cuts": stats["launch_cuts"]} if stats.get("launch_cuts") else {}),
         # The round's own depth choice (off by default): emitted when it ran.
         **({"sampled_draft_chain_gate": stats["sampled_draft_chain_gate"]}
            if stats.get("sampled_draft_chain_gate") else {}),
@@ -20440,24 +20423,29 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
 
 def _moe_route_receipt(state):
     runtime = getattr(state, "runtime", None)
-    proofs = getattr(runtime, "kernel_proofs", None)
-    if proofs is None:
+    if not getattr(runtime, "routed_moe_lane", False):
         return {}
-    frspec = (getattr(state, "draft_lm_head", None) or {}).get("frspec", {})
-    text = getattr(runtime.model, "language_model", runtime.model)
+    proofs = getattr(runtime, "kernel_proofs", None)
+    head_report = getattr(state, "draft_lm_head", None)
+    frspec = head_report.get("frspec") if isinstance(head_report, dict) else None
+    frspec = frspec if isinstance(frspec, dict) else {}
+    model = getattr(runtime, "model", None)
+    text = getattr(model, "language_model", model)
     head = getattr(text, "_mtplx_frspec_draft_head", None)
     in_use = head is not None and (
         getattr(text, "_mtplx_draft_lm_head", None) is head
         or getattr(getattr(text, "_mtp_draft_head_logits", None), "__self__", None) is head
     )
     return {
-        "kernel_proofs": {"checked": proofs.checks, "cached": proofs.hits},
+        "kernel_proofs": {"checked": getattr(proofs, "checks", 0), "cached": getattr(proofs, "hits", 0),
+                          "identity_error": getattr(proofs, "identity_error", None)},
         "compact_vocabulary_installed": bool(frspec.get("installed")),
+        "compact_draft_weight_products": len(getattr(text, "_mtplx_compact_draft_weights", ()) or ()),
+        "prepacked_draft_weight_products": len(getattr(text, "_mtplx_prepacked_draft_weights", ()) or ()),
         "draft_vocabulary_in_use": in_use,
         "draft_vocabulary": frspec.get("vocabulary") if in_use else None,
         "draft_vocabulary_rows": frspec.get("n", 0),
         "draft_head_norm_checked": bool(getattr(text, "_mtplx_draft_head_norm_checked", False)),
-        "draft_head_norm_repairs": [r["tensor"] for r in getattr(state, "draft_head_norm_repairs", [])],
     }
 
 
@@ -27525,6 +27513,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "sampled_draft_chain_rounds",
     "sampled_draft_chain_cuts",
     "sampled_draft_chain_status",
+    "launch_cuts",
     # Grammar-constrained decoding (response_format) counters.
     "constraint_active",
     "constraint_completed",

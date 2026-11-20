@@ -74,3 +74,36 @@ def test_three_saved_encodes_are_structural_on_both_die_layouts(monkeypatch, dua
     report = projections.install(SimpleNamespace(layers=[layer]), geometry, proofs)
     assert report["layers"] == 1, report
     assert proofs.race_report(projections.CUT) == []
+
+
+def test_one_changed_projection_and_one_unserved_layer_leave_the_other_binding_live(monkeypatch):
+    from mtplx.attention_context import attention_phase
+    from mtplx.kernels import launch_cuts
+    from mtplx.kernels.first_use import ProofCache
+
+    sizes = (256, 128, 32, 32)
+
+    def lane():
+        return SimpleNamespace(**{
+            "in_proj_" + name: nn.QuantizedLinear.from_linear(nn.Linear(512, size, bias=False), bits=4)
+            for name, size in zip(projections.NAMES, sizes)
+        })
+
+    first, custom = lane(), lane()
+    for owner in (first, custom):
+        for matrix in projections.modules(owner):
+            matrix.set_dtype(mx.float16)
+    custom.in_proj_a = nn.Linear(512, 32)
+    heads = SimpleNamespace(conv_width=256, value_width=128, value_heads=32)
+    geometry = SimpleNamespace(width=512, recurrent_layers=(0, 1), recurrent=heads)
+    layers = [SimpleNamespace(is_linear=True, linear_attn=layer) for layer in (first, custom)]
+    monkeypatch.setattr(projections, "WIDTHS", (8,))
+    report = projections.install(SimpleNamespace(layers=layers), geometry, ProofCache(None, None))
+    assert report["layers"] == 1 and "custom forward" in report["declined"]["recurrent layer 1"]
+    bound = first._mtplx_recurrent_inputs
+    x = mx.ones((1, 8, 512), mx.float16)
+    with attention_phase("decode_verify"):
+        assert projections.project(bound, x, layer=first) is not None
+        first.in_proj_b = custom.in_proj_b
+        assert projections.project(bound, x, layer=first) is None
+    assert launch_cuts.report()[projections.CUT]["declined"]["a recurrent projection changed after its bit check"] >= 1

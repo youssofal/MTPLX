@@ -34,9 +34,8 @@ The switch is ``MTPLX_QWEN4_LAUNCH_CUTS``, a comma list:
                          write ``a,+name`` to keep the default set beside it
     ``-name``            without that cut
 
-``report()`` is the receipt: per cut its class, whether it was asked for, the
-probe's verdict, how many times it was built into a graph and how many times
-it declined, by reason.
+``report()`` returns each cut's class, admission, completed forwards and
+declines by reason. A routed request receives its own forward counts.
 """
 
 from __future__ import annotations
@@ -44,6 +43,8 @@ from __future__ import annotations
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
+from functools import wraps
 from typing import Callable
 
 ENV = "MTPLX_QWEN4_LAUNCH_CUTS"
@@ -57,7 +58,7 @@ _REPLAY_MARKERS: dict[str, tuple[str, ...]] = {}
 _VERDICT: dict[str, str | None] = {}  # name -> "" (passed) or the reason it is off
 _ENGAGED: dict[str, int] = {}
 _DECLINED: dict[str, dict[str, int]] = {}
-_ANNOUNCED: set[str] = set()
+_ANNOUNCED: set[tuple[str, bool]] = set()
 #: The admitted cuts that are on with the switch unset.  Every other cut is
 #: served only when the switch names it.
 #: ``hc_down_split``, ``hc_read_widths``, ``qsa_block_topk``,
@@ -220,11 +221,13 @@ def serves(name: str) -> bool:
 def model_verdict(name: str, reason: str | None) -> bool:
     """Publish a model-bound proof. A partially served cut keeps each rejected shape's reason."""
     if reason:
-        declined(name, reason)
+        declined(name, reason, at_install=True)
         if _VERDICT.get(name) != "":
             _VERDICT[name] = reason
+            _announce(name)
         return False
     _VERDICT[name] = ""
+    _announce(name)
     return True
 
 
@@ -241,9 +244,10 @@ for _name, _klass, _what in (
 
 
 def _announce(name: str) -> None:
-    if name in _ANNOUNCED:
+    decision = (name, _VERDICT.get(name) == "")
+    if decision in _ANNOUNCED or name not in CUTS:
         return
-    _ANNOUNCED.add(name)
+    _ANNOUNCED.add(decision)
     klass, what = CUTS[name]
     why = _VERDICT.get(name)
     if why == "":
@@ -252,17 +256,109 @@ def _announce(name: str) -> None:
         print(f"[mtplx] launch cut {name} off, stock path serves: {why}", flush=True)
 
 
+_FORWARD_CUTS = ContextVar("mtplx_forward_cuts", default=None)
+_REQUEST_CUTS = ContextVar("mtplx_request_cuts", default=None)
+_TRACED_FORWARDS = ContextVar("mtplx_traced_forwards", default=None)
+
+
+def counted_request(fn):
+    """Carry just this generation's serving counters through its stats, including overlapping requests."""
+    @wraps(fn)
+    def run(rt, *args, **kwargs):
+        if not getattr(rt, "routed_moe_lane", False) or _REQUEST_CUTS.get() is not None:
+            return fn(rt, *args, **kwargs)
+        counts = {}
+        token = _REQUEST_CUTS.set(counts)
+        try:
+            result = fn(rt, *args, **kwargs)
+            result.stats.launch_cuts = counts
+            return result
+        finally:
+            _REQUEST_CUTS.reset(token)
+    return run
+
+
+def _request_entry(name):
+    counts = _REQUEST_CUTS.get()
+    return counts.setdefault(name, {"engaged": 0, "declined": {}}) if counts is not None else None
+
+
+@dataclass
+class ForwardRoutes:
+    used: set[str] = field(default_factory=set)
+    refused: set[tuple[str, str]] = field(default_factory=set)
+
+    def publish(self):
+        for name in self.used:
+            engaged(name)
+        for name, reason in self.refused:
+            declined(name, reason)
+
+
+@contextmanager
+def capture_forward():
+    """Collect the cuts and refusals of one graph, to count when it actually serves."""
+    routes = ForwardRoutes()
+    token = _FORWARD_CUTS.set(routes)
+    try:
+        yield routes
+    finally:
+        _FORWARD_CUTS.reset(token)
+
+
 def engaged(name: str, count: int = 1) -> None:
-    """Count a graph that was built with the cut (trace time or eager call)."""
+    """Count completed forwards served, once per cut even if many layers use it."""
+    pending = _FORWARD_CUTS.get()
+    if pending is not None:
+        pending.used.add(name)
+    else:
+        _ENGAGED[name] = _ENGAGED.get(name, 0) + int(count)
+        entry = _request_entry(name)
+        if entry is not None:
+            entry["engaged"] += int(count)
 
-    _ENGAGED[name] = _ENGAGED.get(name, 0) + int(count)
+
+@contextmanager
+def trace_forwards(sequence):
+    """Remember each dependent draft forward in a fixed-shape compiled chain."""
+    sequence.clear()
+    token = _TRACED_FORWARDS.set(sequence)
+    try:
+        yield
+    finally:
+        _TRACED_FORWARDS.reset(token)
 
 
-def declined(name: str, reason: str) -> None:
+def counted_forward(fn):
+    """Account for an ordinary routed-trunk forward. An enclosing trace owns its receipt."""
+    @wraps(fn)
+    def run(rt, *args, **kwargs):
+        trace = _TRACED_FORWARDS.get()
+        if not getattr(rt, "routed_moe_lane", False) or (trace is None and _FORWARD_CUTS.get() is not None):
+            return fn(rt, *args, **kwargs)
+        with capture_forward() as routes:
+            result = fn(rt, *args, **kwargs)
+        if trace is None:
+            routes.publish()
+        else:
+            trace.append(routes)
+        return result
+    return run
+
+
+def declined(name: str, reason: str, *, at_install=False) -> None:
     """Count a call the cut could have served and did not, with the reason."""
 
+    pending = _FORWARD_CUTS.get()
+    if pending is not None and not at_install:
+        pending.refused.add((name, reason))
+        return
     bucket = _DECLINED.setdefault(name, {})
     bucket[reason] = bucket.get(reason, 0) + 1
+    entry = None if at_install else _request_entry(name)
+    if entry is not None:
+        reasons = entry["declined"]
+        reasons[reason] = reasons.get(reason, 0) + 1
 
 
 def report() -> dict[str, dict]:

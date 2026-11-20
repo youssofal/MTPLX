@@ -398,7 +398,6 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
         _, why = proofs.verdict("sampled_draft_chain", shape, check_distribution)
         if why is not None:
             return None, why
-        launch_cuts.engaged("sampled_draft_chain")
     if head is not None:
         head.arm_prescatter_capture(True)
     return plan, None

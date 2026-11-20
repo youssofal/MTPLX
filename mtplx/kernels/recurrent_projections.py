@@ -16,7 +16,7 @@ from .expert_block.geometry import Product, Unfit, dense_product, pack
 
 
 NAMES = ("qkv", "z", "b", "a")
-WIDTHS = range(1, 8)
+WIDTHS = launch_cuts.DECODE_WIDTHS
 CUT = "recurrent_projections"
 WIDE = "verify_recurrent_widths"
 
@@ -70,18 +70,25 @@ def install(model, geometry, proofs):
     heads = geometry.recurrent
     outputs = (heads.conv_width, heads.value_width, heads.value_heads, heads.value_heads)
     by_shape = {}
-    for layer in recurrent:
-        matrices = modules(layer)
-        try:
-            shapes = tuple(dense_product(m, name) for m, name in zip(matrices, NAMES))
-        except Unfit as exc:
-            return _decline(str(exc))
-        if shapes[0].inputs != geometry.width or tuple(s.outputs for s in shapes) != outputs:
-            return _decline("recurrent input sizes differ from the config")
-        if any(m.scales.dtype != matrices[0].scales.dtype or s.inputs != shapes[0].inputs for m, s in zip(matrices, shapes)):
-            return _decline("input products have different types or input widths")
-        by_shape.setdefault((shapes, matrices[0].scales.dtype), []).append(layer)
     report = {"layers": 0, "served": [], "declined": {}}
+    for index, layer in enumerate(recurrent):
+        layer._mtplx_recurrent_inputs = None  # A fresh install must supersede even a now-ineligible binding.
+        try:
+            matrices = modules(layer)
+            if any(type(m) is not nn.QuantizedLinear for m in matrices):
+                raise Unfit("a recurrent projection has a custom forward or layout")
+            shapes = tuple(dense_product(m, name) for m, name in zip(matrices, NAMES))
+            dtype = matrices[0].scales.dtype
+            if any(s.inputs != geometry.width for s in shapes) or tuple(s.outputs for s in shapes) != outputs:
+                raise Unfit("recurrent input sizes differ from the config")
+            if dtype not in (mx.float16, mx.bfloat16) or any(m.scales.dtype != dtype for m in matrices):
+                raise Unfit("recurrent projections do not share a supported activation type")
+        except (AttributeError, Unfit) as exc:
+            label = f"recurrent layer {index}"
+            report["declined"][label] = str(exc)
+            launch_cuts.declined(CUT, f"{label}: {exc}")
+            continue
+        by_shape.setdefault((shapes, dtype), []).append(layer)
     # The bit-proved products save three encodes on either die layout.
     for (shapes, dtype), layers in by_shape.items():
         plans = {}
@@ -107,7 +114,7 @@ def project(binding, x, *, layer=None):
     if not launch_cuts.requested(binding.cut):
         return None
     if layer is not None and any(getattr(layer, "in_proj_" + n, None) is not m for n, m in zip(NAMES, binding.matrices)):
-        launch_cuts.declined(binding.cut, "recurrent projection replaced after its first-use check")
+        launch_cuts.declined(binding.cut, "a recurrent projection changed after its bit check")
         return None
     if len(x.shape) != 3 or x.shape[0] != 1 or x.shape[-1] != binding.shapes[0].inputs or x.dtype != binding.dtype:
         if binding.counts:
@@ -115,8 +122,9 @@ def project(binding, x, *, layer=None):
         return None
     context = launch_cuts.call_context()
     if context is None:
-        if binding.counts:
-            launch_cuts.declined(CUT, "outside decode phases")
+        from mtplx.attention_context import current_attention_phase
+        if binding.counts and current_attention_phase() != "prefill":
+            launch_cuts.declined(binding.cut, "outside decode phases")
         return None
     forms = binding.plans.get((int(x.shape[1]), "compiled" if context == launch_cuts.COMPILED else "eager"))
     if forms is None:
