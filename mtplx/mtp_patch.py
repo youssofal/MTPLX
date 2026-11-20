@@ -1174,6 +1174,15 @@ def inject_mtp_support(
             if not emit_logits:
                 return None, hidden
             draft_lm_head = getattr(self, "_mtplx_draft_lm_head", None)
+            compact_head = getattr(self, "_mtplx_frspec_draft_head", None)
+            if draft_lm_head is not None and draft_lm_head is compact_head:
+                from .compact_vocab_guard import full_head as _guard_full_head
+
+                if _guard_full_head():
+                    # This request's text keeps falling outside the compact
+                    # table (mtplx/compact_vocab_guard.py): propose from the
+                    # full head the table was cut from. Same output domain.
+                    draft_lm_head = getattr(self, "_mtplx_frspec_saved_head", None) or draft_lm_head
             logits = (
                 draft_lm_head(post_norm)
                 if draft_lm_head is not None

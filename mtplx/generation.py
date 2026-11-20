@@ -75,6 +75,7 @@ from .qwen4_draft_k20_prescatter import (
     release_draft_route as _qwen4_draft_k20_prescatter_release,
 )
 from .kernels.launch_cuts import capture_forward, counted_request, trace_forwards, traced_body
+from . import compact_vocab_guard as _compact_vocab_guard
 from . import draft_shortlist as _draft_shortlist
 from . import draft_program as _draft_program
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
@@ -4039,6 +4040,9 @@ class GenerationStats:
     sampled_draft_chain_rounds: int = 0
     sampled_draft_chain_cuts: int = 0
     sampled_draft_chain_status: str = "off"
+    # The compact-table guard (mtplx/compact_vocab_guard.py): the head the
+    # request ended on, its switches and its window; empty when no table ran.
+    compact_vocabulary_guard: dict[str, object] = field(default_factory=dict)
     launch_cuts: dict[str, dict] = field(default_factory=dict)
     # MTPLX_QWEN4_DRAFT_DEPTH_GATE (off by default): the threshold, the rounds
     # it stopped early and its table by how sure the first draft's
@@ -13728,6 +13732,24 @@ def generate_mtpk(
     # propose from the request's shortlist of the vocabulary once it holds
     # enough ids (mtplx/draft_shortlist.py). None unless the switch is set.
     _draft_shortlist_state = _draft_shortlist.open_for(rt, _sampled_chain_plan, prompt_ids)
+    # The compact proposal table holds a third of the tokens of Chinese,
+    # Japanese or Russian text: a request whose committed tokens keep falling
+    # outside it drafts from the full head until they stop doing so
+    # (mtplx/compact_vocab_guard.py; class B, exact either way). The lanes that
+    # read the table's rows by themselves (shortlist, pre-scatter) keep it.
+    _vocab_guard = (
+        _compact_vocab_guard.open_for(rt)
+        if _draft_shortlist_state is None and _draft_k20_prescatter_plan is None
+        else None
+    )
+    if _vocab_guard is None:
+        _compact_vocab_guard.clear()
+    else:
+        _vocab_guard.seed(prompt_ids)
+    _vocab_guard_applied_full = False
+    _sampled_chain_compact_plan = _sampled_chain_plan
+    _sampled_chain_full_plan = None
+    _sampled_chain_full_reason: str | None = None
     # The draft step as one compiled program with its own read
     # (mtplx/draft_program.py): the stock serial draft of a sampled request,
     # nothing that reads or changes the draft another way. None leaves every
@@ -13787,6 +13809,21 @@ def generate_mtpk(
             why_not=_draft_program_admission,
         )
     while len(tokens) < max_tokens:
+        if _vocab_guard is not None:
+            _vocab_guard.observe(tokens)
+            if _vocab_guard.full != _vocab_guard_applied_full:
+                # The draft forward reads the guard's head itself; the sampled
+                # chain reads a row, so it moves to the plan of the same head.
+                _vocab_guard_applied_full = _vocab_guard.full
+                if _sampled_chain_compact_plan is not None:
+                    if _vocab_guard.full:
+                        if _sampled_chain_full_plan is None and _sampled_chain_full_reason is None:
+                            _sampled_chain_full_plan, _sampled_chain_full_reason = (
+                                _qwen4_sampled_chain.claim_full(rt, draft_sampler)
+                            )
+                        _sampled_chain_plan = _sampled_chain_full_plan
+                    else:
+                        _sampled_chain_plan = _sampled_chain_compact_plan
         if first_round_snapshot is None and step >= 1:
             # Top of iteration 2: the cumulative timers now hold exactly
             # round 1's totals. Pure bookkeeping — no evaluation forced.
@@ -17701,7 +17738,15 @@ def generate_mtpk(
     # it armed with at most one stale entry, which the next claim clears and
     # which `take_prescatter_row`'s identity check can never mis-consume.
     _qwen4_draft_k20_prescatter_release(_draft_k20_prescatter_plan)
-    _qwen4_sampled_chain.release(_sampled_chain_plan)
+    _qwen4_sampled_chain.release(_sampled_chain_compact_plan)
+    _vocab_guard_report: dict[str, object] = {}
+    if _vocab_guard is not None:
+        _vocab_guard.observe(tokens)
+        _vocab_guard_report = _vocab_guard.close()
+        if _sampled_chain_full_reason is not None:
+            _vocab_guard_report["full_head_chain"] = f"declined:{_sampled_chain_full_reason}"
+        elif _sampled_chain_full_plan is not None:
+            _vocab_guard_report["full_head_chain"] = "installed"
     if constraint is not None:
         # Final sync so `completed` reflects every committed token (the loop
         # may exit between the per-cycle sync and the last commit).
@@ -17963,6 +18008,7 @@ def generate_mtpk(
         sampled_draft_chain_rounds=_sampled_chain_rounds,
         sampled_draft_chain_cuts=_sampled_chain_cuts,
         sampled_draft_chain_status=_sampled_chain_status,
+        compact_vocabulary_guard=_vocab_guard_report,
         sampled_draft_chain_gate=(
             _sampled_chain_gate_table.to_dict()
             if _sampled_chain_gate_table is not None
