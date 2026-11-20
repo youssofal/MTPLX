@@ -84,7 +84,7 @@ def pair(tmp_path_factory):
         recurrent_rows.reset_state()
         report = recurrent_rows.install(bound.model)
     assert report["layers"] == 3 and report["declined"] == {}, report
-    assert len(report["served"]) == 12
+    assert len(report["served"]) == len(recurrent_rows.WIDTHS) * 2
     yield stock, bound
     recurrent_rows.reset_state()
 
@@ -151,6 +151,9 @@ def test_the_native_engine_replays_the_four_launches(pair, monkeypatch, executor
     assert site.report()["programs_live"] >= 1
     second = _answer(bound)  # the first request's programs serve the second
     assert second.tokens == off.tokens and tap.take() == off_rounds
+    if executor == "native":
+        warm = native_report(second)
+        assert warm["cut_dispatches"][recurrent_rows.CUT] == 3 * warm["native"]
 
 
 def test_prompt_lookup_windows_take_the_wider_widths(pair, monkeypatch):

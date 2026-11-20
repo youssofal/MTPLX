@@ -50,6 +50,7 @@ _OFF = {"0", "off", "none", "false", "no"}
 # name -> (class, what it removes)
 CUTS: dict[str, tuple[str, str]] = {}
 _PROBES: dict[str, Callable[[], str | None]] = {}
+_REPLAY_MARKERS: dict[str, tuple[str, ...]] = {}
 _VERDICT: dict[str, str | None] = {}  # name -> "" (passed) or the reason it is off
 _ENGAGED: dict[str, int] = {}
 _DECLINED: dict[str, dict[str, int]] = {}
@@ -95,7 +96,9 @@ DEFAULT_ON = frozenset(
 )
 
 
-def register(name: str, klass: str, what: str, probe: Callable[[], str | None]) -> None:
+def register(
+    name: str, klass: str, what: str, probe: Callable[[], str | None], *, replay_markers: tuple[str, ...] = ()
+) -> None:
     """Declare a cut.  ``probe`` returns None when the cut is proven here, or why not.
 
     Declaring a cut does not turn it on: see ``DEFAULT_ON``.
@@ -105,6 +108,21 @@ def register(name: str, klass: str, what: str, probe: Callable[[], str | None]) 
         raise ValueError(f"launch cut {name}: class must be A or C, got {klass!r}")
     CUTS[name] = (klass, what)
     _PROBES[name] = probe
+    if replay_markers:
+        _REPLAY_MARKERS[name] = tuple("custom_kernel_" + marker for marker in replay_markers)
+    else:
+        _REPLAY_MARKERS.pop(name, None)
+
+
+def replay_counts(steps) -> dict[str, int]:
+    """Count each cut's identifying dispatches once when sealing a native program."""
+    names = tuple(step.kernel_name for step in steps)
+    counts = {}
+    for cut, prefixes in _REPLAY_MARKERS.items():
+        count = sum(name.startswith(prefixes) for name in names)
+        if count:
+            counts[cut] = count
+    return counts
 
 
 def requested(name: str) -> bool:

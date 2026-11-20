@@ -90,12 +90,13 @@ def test_every_width_gives_the_layers_own_bits(model, context, kind, monkeypatch
                 assert _same(left, right), (rows, context, seed, name)
 
 
-def test_the_partition_of_the_layers_own_recurrence_is_tried_first(monkeypatch):
-    assert recurrent_rows.layouts() == recurrent_rows.LAYOUTS and recurrent_rows.LAYOUTS[0] == "rows8"
+def test_the_first_layout_matches_the_verify_width_and_the_measuring_switch(monkeypatch):
+    assert recurrent_rows.layouts(4)[0] == "head512"
+    assert recurrent_rows.layouts(8)[0] == "prepare"
     monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "head")
     assert recurrent_rows.layouts() == ("head512", "head256")
     monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "nothing of that name")
-    assert recurrent_rows.layouts() == recurrent_rows.LAYOUTS
+    assert recurrent_rows.layouts(4)[0] == "head512"
 
 
 class _Cache(list):
@@ -134,7 +135,7 @@ def _inputs(gdn, sizes, rows: int, seed: int):
 def test_install_binds_the_layers_and_the_verify_forward_serves_them(model, monkeypatch):
     report = recurrent_rows.install(model)
     assert report["layers"] == 3 and report["declined"] == {} and report["fenced"] == {}
-    assert len(report["served"]) == 12 and report["proof_seconds"] > 0
+    assert len(report["served"]) == len(recurrent_rows.WIDTHS) * 2 and report["proof_seconds"] > 0
     gdn = _layers(model)[2]
     sizes = recurrent_rows.of_module(gdn)
     for rows in (1, 2, 4, 6):

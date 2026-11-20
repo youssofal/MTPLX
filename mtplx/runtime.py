@@ -895,6 +895,7 @@ def load(
     compiled_target_factory = None
     whole_moe_plan = None
     selfcheck_report = None
+    kernel_proofs = None
     router_report: dict[str, Any] = {}
     # Laguna skips the qwen3-next kernel stack entirely; its own env-gated
     # fused lanes install right before runtime construction below.
@@ -1050,7 +1051,14 @@ def load(
         if projection_report:
             logger.info("[recurrent-projections] %s", projection_report)
 
-        recurrent_rows_report = recurrent_rows.install(model)
+        from .backends import signature
+        from .kernels import launch_cuts
+        from .kernels.first_use import ProofCache
+
+        if (launch_cuts.requested(recurrent_rows.CUT) and launch_cuts.on_gpu()
+                and signature.family(config) == signature.QWEN3_5_MOE):
+            kernel_proofs = ProofCache.for_pack(path)
+        recurrent_rows_report = recurrent_rows.install(model, proofs=kernel_proofs)
         if recurrent_rows_report["declined"].get("all") != "switch off" and (
             recurrent_rows_report["layers"] or recurrent_rows_report["declined"] or recurrent_rows_report["fenced"]
         ):
@@ -1144,6 +1152,7 @@ def load(
         a3b_whole_moe_installed=False,
         qwen_row_owned_router_report=router_report,
     )
+    runtime.kernel_proofs = kernel_proofs
     if _signature.is_qwen4(config):
         from .backends import fences as _fences
 
