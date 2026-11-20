@@ -20451,10 +20451,11 @@ def _moe_route_receipt(state, *, forward_counts=None):
         getattr(text, "_mtplx_draft_lm_head", None) is head
         or getattr(getattr(text, "_mtp_draft_head_logits", None), "__self__", None) is head
     )
+    identity_error = getattr(proofs, "identity_error", None)
     return {
         **ranked,
         "kernel_proofs": {"checked": getattr(proofs, "checks", 0), "cached": getattr(proofs, "hits", 0),
-                          "identity_error": getattr(proofs, "identity_error", None)},
+                          "disk_cache_declines": int(identity_error is not None), "identity_error": identity_error},
         "compact_draft_weight_products": len(getattr(text, "_mtplx_compact_draft_weights", ()) or ()),
         "prepacked_draft_weight_products": len(getattr(text, "_mtplx_prepacked_draft_weights", ()) or ()),
         "draft_vocabulary_in_use": in_use,
