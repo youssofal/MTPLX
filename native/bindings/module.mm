@@ -12,6 +12,7 @@
 #include "../engine/history_rows.h"
 
 #include <mach-o/dyld.h>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <stdexcept>
@@ -484,10 +485,26 @@ NB_MODULE(_engine, m) {
   m.attr("BUILT_AGAINST_MLX") = MTPLX_ENGINE_MLX_VERSION;
   m.attr("BUILT_AGAINST_NANOBIND") = MTPLX_ENGINE_NANOBIND_VERSION;
   m.attr("SNAPSHOT_BYTES") = (uint64_t)kSnapshotBytes;
-  // Process-wide from the moment the module loads; see guarded_getbuffer.
-  const std::string buffer_guard = guard_mlx_buffer_protocol();
-  m.attr("MLX_BUFFER_GUARD") =
-      buffer_guard.empty() ? std::string("installed") : "unavailable: " + buffer_guard;
+  // The boundary is for the test suite, where tracer reads fail on purpose
+  // (see guarded_getbuffer).  A serving process keeps MLX's own slot: the
+  // module installs it when it loads only with MTPLX_MLX_BUFFER_GUARD=1 (the
+  // suite's conftest sets it), and install_mlx_buffer_guard() installs it on
+  // request.  MLX_BUFFER_GUARD says which: "installed", "off", or why it is
+  // unavailable.
+  const char* guard_env = std::getenv("MTPLX_MLX_BUFFER_GUARD");
+  if (guard_env != nullptr && std::string(guard_env) == "1") {
+    const std::string buffer_guard = guard_mlx_buffer_protocol();
+    m.attr("MLX_BUFFER_GUARD") =
+        buffer_guard.empty() ? std::string("installed") : "unavailable: " + buffer_guard;
+  } else {
+    m.attr("MLX_BUFFER_GUARD") = std::string("off");
+  }
+  // "installed" (also when it already was), or why it is unavailable.
+  // MLX_BUFFER_GUARD keeps the state the module loaded with.
+  m.def("install_mlx_buffer_guard", []() {
+    const std::string buffer_guard = guard_mlx_buffer_protocol();
+    return buffer_guard.empty() ? std::string("installed") : "unavailable: " + buffer_guard;
+  });
 
   m.def("self_check", []() {
     int images = count_loaded_mlx_images();

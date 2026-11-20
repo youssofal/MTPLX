@@ -7,8 +7,11 @@ as a C++ exception, through CPython's C frames and without their cleanup.
 Under a traced call the frames it crossed were never popped and their memory
 was reused under the thread (the garbage-collector SIGSEGV and data-stack
 SIGBUS that ended full suite runs on 20 November); with no C++ handler above,
-the process aborted.  The native module puts a C boundary on that slot when it
-loads.  Each failing read runs in a process of its own, so a module without
+the process aborted.  The native module puts a C boundary on that slot, for
+the test suite only: it installs it when it loads with
+MTPLX_MLX_BUFFER_GUARD=1 (``tests/conftest.py`` sets it) or when
+``install_mlx_buffer_guard()`` is called; a serving process keeps MLX's own
+slot.  Each failing read runs in a process of its own, so a module without
 the boundary fails its case instead of taking the session down.
 """
 
@@ -29,11 +32,11 @@ from mtplx.engine import runtime
 pytestmark = [
     pytest.mark.skipif(not mx.metal.is_available(), reason="MLX evaluates on the Metal GPU here"),
     pytest.mark.skipif(not runtime.available(), reason="the compiled executor is not built"),
-    # A module built from this source carries MLX_BUFFER_GUARD; one built
-    # before the guard (a stored engine a measurement reuses) has no boundary
-    # to test, and says so instead of failing for its age.
-    pytest.mark.skipif(runtime.available() and not hasattr(runtime.native_module(), "MLX_BUFFER_GUARD"),
-                       reason="the loaded native module predates the buffer guard: rebuild native/ to test it"),
+    # A module built from this source can install the boundary on request;
+    # one built before (a stored engine a measurement reuses) has no switch to
+    # test, and says so instead of failing for its age.
+    pytest.mark.skipif(runtime.available() and not hasattr(runtime.native_module(), "install_mlx_buffer_guard"),
+                       reason="the loaded native module predates the switchable buffer guard: rebuild native/"),
 ]
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -77,15 +80,19 @@ except RuntimeError as exc:
 """
 
 
-def _run(body: str) -> list[str]:
+def _run(body: str, *, guard: bool = True) -> list[str]:
     """The script's output lines; a failed or aborted process fails the test."""
 
     path = os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])
     script = textwrap.dedent(PRELUDE) + textwrap.dedent(body)
+    env = dict(os.environ, PYTHONPATH=path)
+    env.pop("MTPLX_MLX_BUFFER_GUARD", None)
+    if guard:
+        env["MTPLX_MLX_BUFFER_GUARD"] = "1"
     result = subprocess.run(
         [sys.executable, "-c", script],
         cwd=ROOT,
-        env=dict(os.environ, PYTHONPATH=path),
+        env=env,
         capture_output=True,
         text=True,
         timeout=180,
@@ -94,8 +101,20 @@ def _run(body: str) -> list[str]:
     return result.stdout.splitlines()
 
 
-def test_the_module_puts_the_boundary_on_mlx_arrays_when_it_loads():
-    assert runtime.native_module().MLX_BUFFER_GUARD == "installed"
+def test_a_serving_process_keeps_mlx_s_own_slot_unless_asked():
+    # No switch: the module leaves mlx.core.array as MLX made it.
+    lines = _run('print("installed now:", runtime.native_module().install_mlx_buffer_guard())', guard=False)
+    assert "guard: off" in lines, lines
+    # Asked for: installed, and asking again is a no-op.
+    assert "installed now: installed" in lines, lines
+
+
+def test_the_suite_puts_the_boundary_on_mlx_arrays_when_the_module_loads():
+    assert os.environ.get("MTPLX_MLX_BUFFER_GUARD") == "1"  # tests/conftest.py
+    module = runtime.native_module()
+    if module.MLX_BUFFER_GUARD != "installed":
+        # The module was loaded before the suite set the switch.
+        assert module.install_mlx_buffer_guard() == "installed"
     # A read that succeeds is MLX's own: same bytes, shape and type.
     array = mx.arange(6, dtype=mx.float32).reshape(2, 3)
     view = memoryview(array)
