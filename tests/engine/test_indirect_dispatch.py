@@ -9,6 +9,7 @@ import pytest
 
 from mtplx.engine import runtime
 from mtplx.engine.ir import ProgramIR
+from mtplx.engine.site import compare_structure
 
 
 @pytest.fixture(scope="module")
@@ -48,7 +49,17 @@ def test_live_indirect_grid(fixture, external):
     assert offset == descriptor.offset + 4
     assert ir.buffers[buf].role == ("input" if external else "temp")
     assert ProgramIR.from_json(ir.to_json()).signature() == ir.signature()
-    assert replace(ir, steps=[*ir.steps[:-1], replace(last, indirect_grid=(buf, offset - 4))]).signature() != ir.signature()
+    shifted = replace(ir, steps=[*ir.steps[:-1], replace(last, indirect_grid=(buf, offset - 4))])
+    assert shifted.signature() != ir.signature()
+    assert "indirect grid" in compare_structure(ir, shifted)
+    if not external:
+        # The consumer line stays identical. Its earlier producer now wrote a different buffer.
+        clone = replace(ir.buffers[buf], id=len(ir.buffers))
+        producer = ir.steps[0]
+        bindings = [(slot, clone.id if buffer == buf and access == "w" else buffer, at, access)
+                    for slot, buffer, at, access in producer.bindings]
+        orphaned = replace(ir, buffers=[*ir.buffers, clone], steps=[replace(producer, bindings=bindings), *ir.steps[1:]])
+        assert "indirect grid" in compare_structure(ir, orphaned)
     for invalid in (offset + 1, ir.buffers[buf].nbytes - 8):
         bad = replace(ir, steps=[*ir.steps[:-1], replace(last, indirect_grid=(buf, invalid))])
         with pytest.raises(runtime.BuildRefused, match="indirect grid"):

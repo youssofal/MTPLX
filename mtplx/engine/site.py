@@ -540,7 +540,7 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
             # Same kernel, arguments and buffer ids: the same launch whenever
             # every buffer it reads means the same thing in both recordings.
             same = True
-            for _slot, buffer_id, offset, access in a.bindings:
+            for _slot, buffer_id, offset, access in a.accesses():
                 if access == "r" and held(one, buffer_id, offset) != held(two, buffer_id, offset):
                     same = False
                     break
@@ -572,7 +572,7 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
                 word_b = int.from_bytes(bytes_b[start:start + 8], "little", signed=True)
                 if word_a != word_b and not (word_a in one["free"] and word_b in two["free"]):
                     return f"{where}: inline word {start // 8} of slot {slot}: {word_a} against {word_b}"
-        bind_a, bind_b = sorted(a.bindings), sorted(b.bindings)
+        bind_a, bind_b = list(a.accesses()), list(b.accesses())
         if [(i, acc) for i, _b, _o, acc in bind_a] != [(i, acc) for i, _b, _o, acc in bind_b]:
             return f"{where}: bound slots or access differ"
         for (slot, id_a, off_a, access), (_s, id_b, off_b, _acc) in zip(bind_a, bind_b):
@@ -580,7 +580,8 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
                 continue  # where a result lands is the allocator's business
             left, right = held(one, id_a, off_a), held(two, id_b, off_b)
             if left != right:
-                return f"{where}: slot {slot} reads {left} against {right}"
+                operand = "indirect grid" if slot == -1 else f"slot {slot}"
+                return f"{where}: {operand} reads {left} against {right}"
         for program, bindings in ((one, bind_a), (two, bind_b)):
             for _slot, buffer_id, _offset, access in bindings:
                 if access != "r":
