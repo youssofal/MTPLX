@@ -204,7 +204,12 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None) ->
         head = getattr(text, "_mtplx_draft_lm_head", None)
     if head is None:
         return {"installed": False, "reason": "no_draft_lm_head"}
-    if not isinstance(head, nn.QuantizedLinear):
+    full_source_head = head
+    tied_rows = getattr(head, "_mtplx_proposal_rows", None)
+    embedding = tied_rows() if tied_rows is not None else None
+    if embedding is not None:
+        head = embedding
+    elif not isinstance(head, nn.QuantizedLinear):
         return {"installed": False, "reason": f"head_type_{type(head).__name__}"}
 
     bits = int(head.bits)
@@ -269,7 +274,7 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None) ->
         # _mtplx_draft_lm_head directly, so the swap is global here and
         # generate_mtpk remaps sampled local ids -> full ids at its single
         # draft convergence point (width-guarded).
-        text._mtplx_frspec_saved_head = head
+        text._mtplx_frspec_saved_head = full_source_head
         text._mtplx_draft_lm_head = full_head
     report = {
         "installed": True,

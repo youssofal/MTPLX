@@ -339,6 +339,11 @@ def _make_embedding_as_linear_head(
         def __call__(self, x):
             return self.embedding.as_linear(x)
 
+        def _mtplx_proposal_rows(self):
+            # A transformed embedding may override as_linear. Only the
+            # ordinary affine table has the same row layout as a linear head.
+            return self.embedding if type(self.embedding) is nn.QuantizedEmbedding else None
+
     started = time.perf_counter()
     if isinstance(module, nn.QuantizedEmbedding):
         original = _embedding_report(module)

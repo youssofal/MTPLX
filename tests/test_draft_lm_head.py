@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -49,6 +50,29 @@ def test_install_draft_lm_head_supports_tied_quantized_embeddings() -> None:
     assert report["source"] == "tied_embedding"
     assert report["reused_existing_quantization"] is True
     assert logits.shape == (1, 2, 32)
+
+
+def test_compact_proposals_read_the_tied_rows_without_changing_the_target(monkeypatch, tmp_path):
+    ids = [2, 5, 17, 31]
+    vocab = tmp_path / "ids.json"
+    vocab.write_text(json.dumps(ids))
+    monkeypatch.setenv("MTPLX_FRSPEC_DRAFT", "1")
+    monkeypatch.setenv("MTPLX_FRSPEC_VOCAB", str(vocab))
+    monkeypatch.setenv("MTPLX_FRSPEC_LEGACY", "1")
+    rt = SimpleNamespace(model=_TiedEmbeddingText())
+    embedding = nn.Embedding(32, 32)
+    embedding.weight = mx.random.normal((32, 32), key=mx.random.key(82)).astype(mx.bfloat16)
+    rt.model.model.embed_tokens = nn.QuantizedEmbedding.from_embedding(embedding, group_size=32, bits=4)
+    target = rt.model.model.embed_tokens
+    x = mx.ones((1, 2, 32), dtype=mx.bfloat16)
+    before = target.as_linear(x)
+    report = _install_draft_lm_head(rt, bits=4, group_size=32, mode="affine")
+    assert report["frspec"]["installed"]
+    compact = rt.model._mtplx_draft_lm_head(x)
+    assert bool(mx.array_equal(rt.model._mtplx_frspec_saved_head(x), before))
+    assert bool(mx.array_equal(compact[..., ids].view(mx.uint16), before[..., ids].view(mx.uint16)))
+    assert bool(mx.array_equal(target.as_linear(x).view(mx.uint16), before.view(mx.uint16)))
+    assert bool(mx.all(compact[..., 0] < -1e20))
 
 
 def test_install_draft_lm_head_quantizes_dense_linear_head() -> None:
