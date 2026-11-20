@@ -838,9 +838,12 @@ std::string Engine::can_run(
       return "indirect_grid_out_of_bounds";
     }
   }
-  // Two recorded buffers must not have become one.
+  // Independently bound read-only inputs may be views of one allocation:
+  // each binding retains its own offset and neither changes any bytes.
+  // A program with a written input still requires all its buffers to be
+  // distinct. Recorded aliases must preserve their relative offsets above.
   const size_t n = program.input_buffers.size();
-  if (n > 1) {
+  if (n > 1 && !program.clobbered_inputs.empty()) {
     static thread_local std::vector<const void*> seen;
     seen.clear();
     for (int b : program.input_buffers) {

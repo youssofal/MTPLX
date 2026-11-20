@@ -35,9 +35,20 @@ def _sized(g: Geometry) -> dict[str, Any]:
     return {"ROUTER": g.router, "GATE": g.shared_gate, "SIN": g.shared_in, "SUP": g.shared_up}
 
 
-def _source(g: Geometry, rows: int, forms: tuple[str, ...]) -> str:
+def _source(g: Geometry, rows: int, forms: tuple[str, ...], multiple_streams: bool = False) -> str:
     router, gate, shared_in, shared_up = forms
-    return f"""
+    # Each z slice executes the exact solo-width tile. Large cohorts do not
+    # turn the wide template's per-vector register array into a whole batch.
+    prefix = """
+    const size_t base = threadgroup_position_in_grid.z * size_t(EB_ROWS);
+    x += base * EB_ROUTER_IN;
+    logits += base * EB_ROUTER_OUT;
+    shared_logit += base;
+    shared_h += base * EB_SIN_OUT;
+    in_raw += base * EB_SIN_OUT;
+    up_raw += base * EB_SUP_OUT;
+    """ if multiple_streams else ""
+    return prefix + f"""
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint block = threadgroup_position_in_grid.y;
@@ -71,7 +82,7 @@ def _source(g: Geometry, rows: int, forms: tuple[str, ...]) -> str:
 
 
 @lru_cache(maxsize=None)
-def _kernel(g: Geometry, rows: int, forms: tuple[str, ...]):
+def _kernel(g: Geometry, rows: int, forms: tuple[str, ...], multiple_streams: bool = False):
     header = products.header(
         {
             "ROWS": rows,
@@ -80,7 +91,7 @@ def _kernel(g: Geometry, rows: int, forms: tuple[str, ...]):
         },
         _sized(g),
     )
-    source = _source(g, rows, forms)
+    source = _source(g, rows, forms, multiple_streams)
     return mx.fast.metal_kernel(
         name=products.named(f"front_r{rows}", header, source),
         input_names=[
@@ -97,13 +108,17 @@ def _kernel(g: Geometry, rows: int, forms: tuple[str, ...]):
     )
 
 
-def launch(block: Any, g: Geometry, forms: dict[str, str], x: mx.array):
+def launch(block: Any, g: Geometry, forms: dict[str, str], x: mx.array, *, rows_per_stream: int | None = None):
     """``(logits, shared_logit, shared_h, in_raw, up_raw)`` of ``x`` ``[rows, hidden]`` in one launch."""
 
     rows = int(x.shape[0])
+    tile = rows if rows_per_stream is None else rows_per_stream
+    if tile < 1 or rows % tile:
+        raise ValueError("the expert front requires complete member rows")
+    streams = rows // tile
     shared = block.shared_expert
     count = products.blocks(g.experts) + products.blocks(g.shared_inter) + 1
-    return _kernel(g, rows, tuple(forms[name] for name in NAMES))(
+    return _kernel(g, tile, tuple(forms[name] for name in NAMES), streams > 1)(
         inputs=[
             x,
             *pack(block.gate),
@@ -113,7 +128,7 @@ def launch(block: Any, g: Geometry, forms: dict[str, str], x: mx.array):
             tables.activation(g.dtype),
         ],
         template=[("T", g.dtype)],
-        grid=(products.THREADS, count, 1),
+        grid=(products.THREADS, count, streams),
         threadgroup=(products.THREADS, 1, 1),
         output_shapes=[(rows, g.experts), (rows,), (rows, g.shared_inter), (rows, g.shared_inter), (rows, g.shared_inter)],
         output_dtypes=[g.dtype] * 5,

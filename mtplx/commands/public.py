@@ -1378,11 +1378,14 @@ def _apply_qwen36_35b_optimized_speed_defaults(args: Any, model_id: str) -> None
     # at cold 16K, window leadw5; the choice ends a round after one draft in
     # a third of its rounds). So the default is the fixed depth with the
     # policy off, and the choice (``profiles.QWEN36_35B_LANE_POLICY``) is what
-    # the adaptive-depth switch turns on (``--adaptive-policy rounds``). The
-    # batch service (`--scheduler-mode mtp_batch`) is its own contract,
-    # target_prefix at depth 1 (_validate_mtp_batch_settings), and keeps it.
+    # the adaptive-depth switch turns on (``--adaptive-policy rounds``).
+    # The fixed-width throughput service has its own depth-one contract.
+    # The native request-local cohort uses the same verify policy as solo.
     scheduler = getattr(args, "scheduler_mode", "serial")
     batch_service = str(getattr(scheduler, "value", scheduler)) == "mtp_batch"
+    if batch_service:
+        from mtplx.mtp_batch_numerics import native_exact_requested
+        batch_service = not native_exact_requested(getattr(args, "mtp_batch_numerics", None))
     if "depth" not in cli_flags:
         # The fixed depth, also the choice's ceiling when the switch is on
         # (both 3).
@@ -10302,6 +10305,8 @@ def cmd_serve_public(args: Any) -> int:
         dense_ceiling = _dense_mtp_depth_ceiling(str(runtime_model))
         if dense_ceiling is not None:
             args._lane_depth_ceiling = dense_ceiling
+    from mtplx.mtp_batch_numerics import apply_cohort_serve_defaults
+    apply_cohort_serve_defaults(args, runtime_model, generation_mode=generation_mode)
     backend_descriptor = descriptor_from_inspection(inspection)
     draft_lm_head = _model_draft_lm_head_spec(inspection, profile) or {
         "bits": 4,
@@ -10652,6 +10657,8 @@ def cmd_serve_public(args: Any) -> int:
     if getattr(args, "strict_warmup", False):
         cmd.append("--strict-warmup")
     child_env_base = os.environ.copy()
+    # The app's provenance applies to this public serve invocation only.
+    child_env_base.pop("MTPLX_APP_PRESET_FLAGS", None)
     child_env_base.update(
         paged_kv_quantization_env(
             getattr(args, "paged_kv_quantization", "off") or "off"
@@ -12333,6 +12340,9 @@ def _batching_command_suffix(args: Any) -> str:
         parts.extend(["--scheduler-mode", shlex.quote(scheduler_mode)])
     if batching_preset != "latency":
         parts.extend(["--batching-preset", shlex.quote(batching_preset)])
+    numerics = getattr(args, "mtp_batch_numerics", None)
+    if scheduler_mode == "mtp_batch" and numerics and numerics != "throughput":
+        parts.extend(["--mtp-batch-numerics", shlex.quote(str(numerics))])
     for attr, flag in (
         ("max_active_requests", "--max-active-requests"),
         ("decode_batch_max", "--decode-batch-max"),
@@ -13973,7 +13983,15 @@ def _quickstart_apply_local_model_defaults(
     *,
     model: str,
 ) -> dict[str, Any] | None:
+    from mtplx.mtp_batch_numerics import MTPBatchNumerics, apply_cohort_serve_defaults, native_exact_requested
+
     model_path = Path(str(model)).expanduser()
+    native = native_exact_requested(MTPBatchNumerics.B1_EXACT)
+    if native and not model_path.exists():
+        local, _ = _quickstart_resolve_model(model, cache_dir=getattr(args, "cache_dir", None),
+                                             download=False, **_model_search_kwargs(args))
+        if local is not None:
+            model_path = Path(local)
     if not model_path.exists():
         return None
     inspection, gate_exit = _model_gate(
@@ -13986,6 +14004,9 @@ def _quickstart_apply_local_model_defaults(
     _apply_backend_serve_defaults(args, inspection)
     if gate_exit is not None:
         return inspection
+    if native:
+        _apply_qwen36_35b_optimized_speed_defaults(args, _public_model_id_for_args(args, str(model_path)))
+        apply_cohort_serve_defaults(args, model_path, generation_mode=_generation_mode_from_args(args))
     return inspection
 
 
@@ -13999,6 +14020,7 @@ def _with_batching_args(target: Any, source: Any) -> Any:
     for attr, default in (
         ("scheduler_mode", "serial"),
         ("batching_preset", "latency"),
+        ("mtp_batch_numerics", "throughput"),
         ("max_active_requests", None),
         ("decode_batch_max", None),
         ("batch_wait_ms", None),

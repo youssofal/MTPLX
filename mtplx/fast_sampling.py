@@ -876,20 +876,14 @@ def step_read(logits: mx.array, plan: tuple[int, float, bool]) -> tuple[mx.array
     return (top_idx, top_vals, reach)
 
 
-def batched_distributions_from_step_read(
+def _support_from_step_read(
     arrays: tuple[mx.array, ...],
     plan: tuple[int, float, bool],
     logits: mx.array,
     config: SamplerConfig,
     rows: int,
-) -> BatchedSparseDistributions | None:
-    """``batched_sparse_distributions_from_mlx_logits(logits[:, :rows], config)``
-    from what the verify step's own read returned for ``logits``.
-
-    None when the usual read has to serve this round: the plan is not this
-    sampler's, the arrays are not a read of these rows, a row is one the
-    selected read gives back, or this read is off.
-    """
+) -> tuple[np.ndarray, np.ndarray, int] | None:
+    """Check and decode the device read with the sampler's original support arithmetic."""
 
     if _STEP_READ["verdict"] or step_read_plan(config) != tuple(plan):
         return None
@@ -945,6 +939,18 @@ def batched_distributions_from_step_read(
             _step_read_decline("first_use_differed")
             return None
         _STEP_READ["checked"].add(geometry)
+    return token_rows, prob_rows, vocab_size
+
+
+def batched_distributions_from_step_read(
+    arrays: tuple[mx.array, ...], plan: tuple[int, float, bool], logits: mx.array,
+    config: SamplerConfig, rows: int,
+) -> BatchedSparseDistributions | None:
+    """The fixed-width reader's normalized matrix, or None when the ordinary read must serve."""
+    support = _support_from_step_read(arrays, plan, logits, config, rows)
+    if support is None:
+        return None
+    token_rows, prob_rows, vocab_size = support
     try:
         batch = BatchedSparseDistributions._from_execution_arrays(
             token_rows, prob_rows, vocab_size=vocab_size
@@ -953,6 +959,20 @@ def batched_distributions_from_step_read(
         return _step_read_decline("floating_point")
     _STEP_READ["served"] += 1
     return batch
+
+
+def sparse_distributions_from_step_read(arrays, plan, logits, config):
+    """Independent solo distributions from a joint program's checked device read."""
+    rows = int(logits.size) // int(logits.shape[-1])
+    support = _support_from_step_read(arrays, plan, logits, config, rows)
+    if support is None:
+        return None
+    ids, probs, vocab_size = support
+    values = [_serial_row_distribution(i, p, vocab_size) for i, p in zip(ids, probs, strict=True)]
+    if any(value is None for value in values):
+        return _step_read_decline("floating_point")
+    _STEP_READ["served"] += 1
+    return values
 
 
 def row_distribution_from_step_read(

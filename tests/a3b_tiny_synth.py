@@ -47,7 +47,7 @@ DENSE_TEXT_CONFIG = {
 }
 
 
-def tiny_model(seed: int = 0, *, dense: bool = False, **overrides):
+def tiny_model(seed: int = 0, *, dense: bool = False, weight_quantization=None, **overrides):
     from mlx_lm.models import qwen3_5, qwen3_5_moe
 
     family = qwen3_5 if dense else qwen3_5_moe
@@ -56,12 +56,12 @@ def tiny_model(seed: int = 0, *, dense: bool = False, **overrides):
     mx.random.seed(seed)
     model = family.Model(args)
     model.set_dtype(mx.bfloat16)
-    nn.quantize(model, group_size=64, bits=4)
+    nn.quantize(model, **(weight_quantization or {"group_size": 64, "bits": 4}))
     mx.eval(model.parameters())
     return model
 
 
-def tiny_model_with_draft_head(tmp_path: Path, seed: int = 0, *, dense: bool = False, **overrides):
+def tiny_model_with_draft_head(tmp_path: Path, seed: int = 0, *, dense: bool = False, weight_quantization=None, **overrides):
     """``tiny_model`` plus a one-layer MTP head (MoE, or a dense MLP for the
     dense layout), injected the product way."""
 
@@ -69,7 +69,7 @@ def tiny_model_with_draft_head(tmp_path: Path, seed: int = 0, *, dense: bool = F
 
     from mtplx.mtp_patch import inject_mtp_support
 
-    model = tiny_model(seed, dense=dense, **overrides)
+    model = tiny_model(seed, dense=dense, weight_quantization=weight_quantization, **overrides)
     args = model.language_model.args
     mx.random.seed(seed + 1)
     donor = DecoderLayer(args, layer_idx=args.full_attention_interval - 1)

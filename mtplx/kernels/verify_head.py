@@ -34,7 +34,10 @@ def _kernel(shape, form, rows, count):
                                 output_names=["logits", *next_positions], header=header, source=source)
 
 
-def launch(module, shape, form, x, positions):
+def launch(module, shape, form, x, positions, *, rows_per_stream=None):
+    if rows_per_stream is not None and not positions:
+        return parallel_projections.launch((module,), (shape,), (form,), x, names=("logits",),
+                                           kind=CUT, rows_per_stream=rows_per_stream)
     rows, count = x.shape[1], len(positions)
     return tuple(_kernel(shape, form, rows, count)(
         inputs=[x, *pack(module), *(p.reshape(1) for p in positions)], template=[("T", x.dtype)],

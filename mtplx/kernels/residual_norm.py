@@ -85,7 +85,7 @@ def _cases(norm, rows, *, streams=1):
     return [(x, r), (x * 60, r * 30), (x, (-x.astype(mx.float32) + small * .01).astype(dtype))]
 
 
-def install(layers, proofs, *, streams=1):
+def install(layers, proofs, *, streams=1, row_widths=launch_cuts.DECODE_WIDTHS):
     if not launch_cuts.serves(CUT):
         return
     if type(streams) is not int or streams < 1:
@@ -101,14 +101,15 @@ def install(layers, proofs, *, streams=1):
     first = next((norms[0] for norms in groups.values()), None)
     for shape, norms in groups.items():
         widths = verify_cut.proven_widths(CUT, (*shape, streams), norms, stock, add_rows,
-                                         partial(_cases, streams=streams), proofs)
+                                         partial(_cases, streams=streams), proofs, widths=row_widths)
         for norm in norms:
             norm._mtplx_count_residual_rows = norm is first
             if streams == 1:
                 norm._mtplx_residual_norm_widths = widths
             else:
                 plans = getattr(norm, "_mtplx_residual_norm_streams", {})
-                norm._mtplx_residual_norm_streams = {**plans, streams: widths}
+                prior = frozenset(key for key in plans.get(streams, ()) if key[0] not in row_widths)
+                norm._mtplx_residual_norm_streams = {**plans, streams: prior | widths}
 
 
 def output(norm, x, residual, *, streams=1):

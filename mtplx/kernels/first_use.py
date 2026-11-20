@@ -341,8 +341,8 @@ class ProofCache:
         return self._memo[key]
 
 
-def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False):
-    """Time warmed, interleaved batches on the process engine. Only private, read-only operands qualify.
+def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False, fresh_inputs=None):
+    """Time warmed, interleaved batches on the process engine. A mutable history needs fresh private inputs for every replay.
 
     Closed-over weights are declared as explicit replay inputs, so timing them cannot
     pin another copy of a model for the lifetime of the process. Each arm reuses one
@@ -356,35 +356,43 @@ def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False):
     operands = list(inputs) + list(pinned)
     mx.eval(*operands)
 
+    def fresh():
+        private = fresh_inputs(inputs)
+        result = list(private) + list(pinned)
+        mx.eval(*result)
+        return result
+
     def timed(program):
-        receipt, why = executor.time_form(program, operands, dispatch="concurrent", barriers="recorded", split=0)
+        receipt, why = executor.time_form(program, fresh() if fresh_inputs else operands, dispatch="concurrent", barriers="recorded", split=0)
         if why or receipt["command_buffers"] != 1 or receipt["gpu_ns"] <= 0:
             raise RuntimeError(why or "missing single-buffer GPU time")
         return int(receipt["gpu_ns"]), int(receipt["encode_ns"])
 
     programs = []
     for name, arm in (("stock", stock), ("candidate", candidate)):
-        mx.eval(arm(*inputs))
-        program, _ = executor.record_function(lambda *xs: arm(*xs[:len(inputs)]), operands, name=name)
-        if program.clobbered_inputs or not program.ir.steps or any(b.role == "seed" for b in program.ir.buffers):
+        mx.eval(arm(*(fresh()[:len(inputs)] if fresh_inputs else inputs)))
+        program, _ = executor.record_function(lambda *xs: arm(*xs[:len(inputs)]),
+                                              fresh() if fresh_inputs else operands, name=name)
+        illegal_writes = any(fresh_inputs is None or index >= len(inputs) for index in program.clobbered_inputs)
+        if illegal_writes or not program.ir.steps or any(b.role == "seed" for b in program.ir.buffers):
             raise ValueError(f"{name} timing requires an independently repeatable graph")
         programs.append(program)
 
     launches = (len(programs[0].ir.steps), len(programs[1].ir.steps))
     include_encode = include_encode or launches[0] != launches[1]
-    fastest = min(timed(program)[0] for program in programs)
-    repeats = min(_MAX_REPEATS, max(2, math.ceil(_BUFFER_NS / fastest)))
+    # Repeating a mutable graph would advance its KV offset inside the same buffer.
+    repeats = 1 if fresh_inputs else min(_MAX_REPEATS, max(2, math.ceil(_BUFFER_NS / min(timed(p)[0] for p in programs))))
     while True:
-        batches = []
-        for program in programs:
-            steps = program.ir.steps
-            between = [replace(steps[0], barrier_before=True), *steps[1:]]
-            batches.append(executor.seal(replace(program.ir, steps=steps + between * (repeats - 1))))
+        batches = programs
+        if repeats > 1:
+            batches = []
+            for program in programs:
+                steps = program.ir.steps
+                between = [replace(steps[0], barrier_before=True), *steps[1:]]
+                batches.append(executor.seal(replace(program.ir, steps=steps + between * (repeats - 1))))
         samples = [[], []]
         encodes = [[], []]
-        # A busy calibration replay can become much faster as the GPU warms.
-        # Restart both arms at the longer batch length if any measured replay is short.
-        order = (0, 1, 1, 0)  # Alternate which arm goes first in a pair.
+        order = (0, 1, 1, 0)
         for trial in range(2 * _RACE_ROUNDS):
             index = order[trial % len(order)]
             elapsed, encode = timed(batches[index])
@@ -395,6 +403,6 @@ def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False):
                 encodes[index].append(max(0, round(encode / repeats)))
         else:
             return GpuRace(tuple(samples[0]), tuple(samples[1]), repeats, tuple(encodes[0]), tuple(encodes[1]), launches)
-        if repeats == _MAX_REPEATS:
+        if fresh_inputs or repeats == _MAX_REPEATS:
             raise RuntimeError("GPU timing batch was shorter than one millisecond")
         repeats = min(_MAX_REPEATS, math.ceil(_BUFFER_NS * repeats / elapsed))

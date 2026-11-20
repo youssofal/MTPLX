@@ -89,6 +89,46 @@ def _service(driver):
     )
 
 
+def test_shared_failure_during_prefill_marks_the_decoders_and_restarts_the_arriving_request(monkeypatch):
+    from mtplx.attention_context import attention_phase, prefill_yield_callback
+    from mtplx.batching import mtp_member
+    from mtplx.engine import cohort_qwen35
+
+    attempts = []
+    def prefill(ids, **_kwargs):
+        attempts.append(ids[0])
+        with attention_phase("prefill"):
+            if callback := prefill_yield_callback():
+                callback()
+
+    def steps(_lane, request):
+        request.prepare_prompt(list(request.prompt_ids))
+        if request.prompt_ids[0] == 10:
+            yield "draft", SimpleNamespace(shape=(1, 1)), (), None
+        request.on_token(71)
+        return A3BMTPBatchStreamResult(request.request_id, (71,), "length")
+
+    def broken_round(*_args, **_kwargs):
+        raise MemoryError("shared draft failed")
+
+    monkeypatch.setattr(mtp_member, "member_steps", steps)
+    monkeypatch.setattr(cohort_qwen35, "run_members", broken_round)
+    lane = SimpleNamespace(geometry=SimpleNamespace(cohort_slots=4, speculative_depth=1),
+                           native_programs=(SimpleNamespace(phase="draft"),), prefill_request=prefill,
+                           route_id="qwen35_native_cohort")
+    service = MTPBatchGenerationService(SimpleNamespace(), lane=lane, auto_schedule=False)
+    incumbent, arriving = _job(0), _job(1)
+    for job in (incumbent, arriving):
+        service.submit(job)
+    assert service.pump_once()
+    with pytest.raises(MemoryError, match="shared draft failed"):
+        incumbent.future.result(timeout=1)
+    assert arriving.future.result(timeout=1)["tokens"] == [71]
+    assert attempts == [10, 11, 11]
+    assert arriving.request_observability["native_cohort_prefill_retried"]
+    assert service.snapshot()["active"] == 0
+
+
 class _WidthDriver(_Driver):
     """Driver that records which lane object each cohort ran on."""
 
@@ -921,6 +961,7 @@ def test_per_row_stream_truth_reaches_the_envelope():
                         cycles=row + 1,
                         accepted_drafts=row,
                         rejected_drafts=1,
+                        drafted_tokens=row + 1,
                         terminal_perf_s=time.perf_counter(),
                     )
                 )
@@ -946,6 +987,9 @@ def test_per_row_stream_truth_reaches_the_envelope():
         assert stats["target_verify_cycles"] == row + 1
         assert stats["row_accepted_drafts"] == row
         assert stats["row_rejected_drafts"] == 1
+        assert stats["accepted_drafts"] == row
+        assert stats["rejected_drafts"] == 1
+        assert stats["drafted_tokens"] == row + 1
         assert stats["row_terminal_to_cohort_end_s"] >= 0.0
 
 

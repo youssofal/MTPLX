@@ -11,13 +11,21 @@ from .expert_block.geometry import Product, pack
 
 
 @lru_cache(maxsize=None)
-def _kernel(shapes: tuple[Product, ...], rows: int, forms: tuple[str, ...], names, kind):
+def _kernel(shapes: tuple[Product, ...], rows: int, forms: tuple[str, ...], names, kind, member_grid=False):
     ends = tuple(accumulate(products.blocks(shape.outputs) for shape in shapes))
     body = [
         "const uint sg = simdgroup_index_in_threadgroup;",
         "const uint lane = thread_index_in_simdgroup;",
         "const uint block = threadgroup_position_in_grid.y;",
     ]
+    if member_grid:
+        # Each grid plane runs the exact solo-width tile on one member's
+        # rows. All planes bind the same original matrix packs.
+        body.extend((
+            "const uint first_row = threadgroup_position_in_grid.z * uint(EB_ROWS);",
+            f"x += first_row * uint(EB_{names[0].upper()}_IN);",
+        ))
+        body.extend(f"{name} += first_row * uint(EB_{name.upper()}_OUT);" for name in names)
     inputs = ["x"]
     for name, product, end, begin, form in zip(names, shapes, ends, (0, *ends), forms):
         buffers = tuple(name + suffix for suffix in ("_w", "_s", "_b"))
@@ -32,12 +40,16 @@ def _kernel(shapes: tuple[Product, ...], rows: int, forms: tuple[str, ...], name
     )
 
 
-def launch(layers, shapes, forms, x, *, names, kind):
+def launch(layers, shapes, forms, x, *, names, kind, rows_per_stream=None):
     rows = int(x.shape[1])
+    tile = rows if rows_per_stream is None else int(rows_per_stream)
+    if tile < 1 or rows % tile:
+        raise ValueError("projection rows must comprise whole member tiles")
+    streams = rows // tile
     groups = sum(products.blocks(shape.outputs) for shape in shapes)
-    return tuple(_kernel(shapes, rows, forms, names, kind)(
+    return tuple(_kernel(shapes, tile, forms, names, kind, streams > 1)(
         inputs=[x, *(leaf for layer in layers for leaf in pack(layer))],
-        template=[("T", x.dtype)], grid=(products.THREADS, groups, 1),
+        template=[("T", x.dtype)], grid=(products.THREADS, groups, streams),
         threadgroup=(products.THREADS, 1, 1),
         output_shapes=[(1, rows, shape.outputs) for shape in shapes],
         output_dtypes=[x.dtype] * len(shapes),

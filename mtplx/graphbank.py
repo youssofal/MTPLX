@@ -1989,6 +1989,15 @@ def _next_pow2(value: int) -> int:
     return 1 << (value - 1).bit_length()
 
 
+def verify_paged_bucket(needed: int, capacity: int | None) -> int | None:
+    """Paged attention uses this static reduction ceiling for one request's verify."""
+    if capacity is None:
+        return 0
+    if needed > capacity:
+        return None
+    return min(capacity, _next_pow2(needed + 512))
+
+
 def _owned_state_env_active(name: str) -> bool:
     """True when an owned-state wrapper env is set to any enabling value.
 
@@ -2321,6 +2330,18 @@ def _compiled_verify_growth_reserve() -> int:
         return max(0, int(raw))
     except (TypeError, ValueError):
         return 512
+
+
+def verify_max_width(explicit: int | None = None) -> int:
+    if explicit is not None:
+        return int(explicit)
+    return int(os.environ.get("MTPLX_COMPILED_VERIFY_MAX_LEN", "").strip() or 6)
+
+
+def verify_growth_grant(width: int, budget: int | None, *, strict_fixed: bool = False) -> int:
+    """First-promotion allowance shared by the solo bank and each cohort member."""
+    ceiling = _fixed_m4_initial_growth_reserve() if strict_fixed else _compiled_verify_growth_reserve()
+    return ceiling if budget is None else min(max(0, budget) + width, max(ceiling, width))
 
 
 #: Rows a stepped bank's dense KV leaves are a multiple of, and grow by.
@@ -2991,10 +3012,7 @@ class CompiledVerifyBank:
         self._rope_delta: mx.array | None = None
         self._rope_delta_value: int | None = None
         self._adopt_rope_delta(rope_delta)
-        if max_verify_len is None:
-            raw = os.environ.get("MTPLX_COMPILED_VERIFY_MAX_LEN", "").strip()
-            max_verify_len = int(raw) if raw else 6
-        self.max_verify_len = int(max_verify_len)
+        self.max_verify_len = verify_max_width(max_verify_len)
         self.request_max_tokens = (
             None if request_max_tokens is None else max(0, int(request_max_tokens))
         )
@@ -3030,21 +3048,8 @@ class CompiledVerifyBank:
         # lane has its own 1K default, then grows and reinstalls its graph at
         # capacity boundaries instead of demoting to eager. An explicit env
         # reserve remains authoritative for both lanes.
-        reserve_ceiling = (
-            _fixed_m4_initial_growth_reserve()
-            if self.strict_no_fallback
-            else _compiled_verify_growth_reserve()
-        )
-        self.growth_reserve_tokens = (
-            min(
-                self.request_max_tokens + self.speculative_headroom,
-                max(
-                    reserve_ceiling,
-                    self.max_verify_len,
-                ),
-            )
-            if self.request_max_tokens is not None
-            else reserve_ceiling
+        self.growth_reserve_tokens = verify_growth_grant(
+            self.max_verify_len, self.request_max_tokens, strict_fixed=self.strict_no_fallback
         )
         if self.capacity_plan is not None:
             self.growth_reserve_tokens = self.capacity_plan.reserve_tokens
@@ -6482,14 +6487,7 @@ class CompiledVerifyBank:
             max_needed = max(max_needed, offset + length)
             min_capacity = capacity if min_capacity is None else min(min_capacity, capacity)
         self._last_context_estimate = max_needed
-        if min_capacity is None:
-            return 0  # no paged entries; bucket unused
-        if max_needed > min_capacity:
-            return None
-        bucket = min(min_capacity, _next_pow2(max_needed + 512))
-        if max_needed > bucket:  # hard precondition: offset+M <= bucket
-            bucket = min_capacity
-        return bucket
+        return verify_paged_bucket(max_needed, min_capacity)
 
     def _paged_ineligibility(self, cache: Any, length: int, bucket: int) -> str | None:
         for idx, kind, _n in self._spec or []:

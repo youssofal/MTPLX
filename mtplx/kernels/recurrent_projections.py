@@ -34,8 +34,9 @@ def modules(layer):
     return tuple(getattr(layer, "in_proj_" + name) for name in NAMES)
 
 
-def _launch(layers, shapes, forms, x):
-    return parallel_projections.launch(layers, shapes, forms, x, names=NAMES[-len(shapes):], kind="recurrent_inputs")
+def _launch(layers, shapes, forms, x, *, rows_per_stream=None):
+    return parallel_projections.launch(layers, shapes, forms, x, names=NAMES[-len(shapes):],
+                                       kind="recurrent_inputs", rows_per_stream=rows_per_stream)
 
 
 def _prove(layers, shapes, rows, context):
@@ -115,7 +116,7 @@ def install(model, geometry, proofs):
     return report
 
 
-def project(binding, x, *, layer=None):
+def project(binding, x, *, layer=None, rows_per_stream=None):
     if not launch_cuts.requested(CUT):
         return None
     if layer is not None and any(getattr(layer, "in_proj_" + n, None) is not m for n, m in zip(NAMES, binding.matrices)):
@@ -131,18 +132,25 @@ def project(binding, x, *, layer=None):
         if binding.counts and current_attention_phase() != "prefill":
             launch_cuts.declined(CUT, "outside decode phases")
         return None
-    forms = binding.plans.get((int(x.shape[1]), tables.COMPILED if context == launch_cuts.COMPILED else tables.EAGER))
+    rows = int(x.shape[1]) if rows_per_stream is None else rows_per_stream
+    forms = binding.plans.get((rows, tables.COMPILED if context == launch_cuts.COMPILED else tables.EAGER))
     if forms is None:
         if binding.counts:
-            launch_cuts.declined(CUT, f"unserved verify width {x.shape[1]}")
+            launch_cuts.declined(CUT, f"unserved verify width {rows}")
         return None
     if binding.counts:
         launch_cuts.engaged(CUT)
     if len(forms) == len(NAMES):
-        return _launch(binding.matrices, binding.shapes, forms, x)
+        return _launch(binding.matrices, binding.shapes, forms, x, rows_per_stream=rows_per_stream)
     if binding.counts:
         launch_cuts.declined(CUT, "four-product form unavailable, grouped the two gates")
-    gates = _launch(binding.matrices[2:], binding.shapes[2:], forms, x)
+    gates = _launch(binding.matrices[2:], binding.shapes[2:], forms, x, rows_per_stream=rows_per_stream)
+    if rows_per_stream is not None and x.shape[1] != rows_per_stream:
+        # Keep each library product at its proved solo width when only the
+        # two gates can share a dispatch.
+        chunks = mx.split(x, x.shape[1] // rows_per_stream, axis=1)
+        qkv, z = (mx.concatenate([matrix(chunk) for chunk in chunks], axis=1) for matrix in binding.matrices[:2])
+        return qkv, z, *gates
     return binding.matrices[0](x), binding.matrices[1](x), *gates
 
 

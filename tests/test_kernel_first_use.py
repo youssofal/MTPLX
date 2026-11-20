@@ -302,15 +302,18 @@ def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(mon
     config = json.loads((path / "config.json").read_text())
     config["public_model_id"] = "unrecognized-serving-id"
     (path / "config.json").write_text(json.dumps(config))
-    seen = {}
+    seen, stores = {}, []
     def projected(model, layout, store):
         seen["projections"] = layout.width
+        stores.append(store)
         return {}
     def compacted(model, layout, store):
         seen["weights"] = layout.width
+        stores.append(store)
         return ()
     def experts(model, *, include_draft, proofs):
         seen["experts"] = include_draft
+        stores.append(proofs)
         return {"layers": 0, "declined": {}, "fenced": {}}
     monkeypatch.setattr(recurrent_projections, "install", projected)
     monkeypatch.setattr(mtp_patch, "compact_dense_draft_weights", compacted)
@@ -324,6 +327,7 @@ def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(mon
     assert why is None and plan.rows == 65_536
     release(plan)
     assert seen == {"projections": 128, "weights": 128, "experts": True}
+    assert loaded.kernel_proofs is not None and all(store is loaded.kernel_proofs for store in stores)
 
 
 def test_dense_hybrid_keeps_held_routed_cuts_out_of_its_defaults(tmp_path, monkeypatch):

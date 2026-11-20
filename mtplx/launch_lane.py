@@ -188,6 +188,30 @@ def _choice(value: Any, source: str, reason: str | None = None) -> dict[str, Any
     return item
 
 
+def native_cohort_scheduling(args: Any, generation_mode: str, *, preset_flags=()) -> dict[str, Any]:
+    """Scheduling defaults for a checked routed model. Manual CLI, config and app choices win."""
+    flags = set(getattr(args, "_cli_flags", ()) or ()) - set(preset_flags)
+    config = getattr(args, "mtplx_config", {}) or {}
+
+    def pinned(name):
+        return name.replace("_", "-") in flags or config.get(name) is not None
+
+    if (pinned("scheduler_mode") or pinned("mtp_batch_numerics")
+            or (pinned("batching_preset") and getattr(args, "batching_preset", None) in ("solo", "latency"))):
+        return {}
+    if (generation_mode != "mtp" or not 1 <= int(getattr(args, "depth", 0) or 0) <= 3
+            or getattr(args, "verify_strategy", "capture_commit") != "capture_commit"
+            or str(getattr(args, "verify_core", "stock")).replace("-", "_") not in ("stock", "linear_gdn_from_conv_tape")
+            or (pinned("adaptive_policy") and getattr(args, "adaptive_policy", None) not in (None, "none"))):
+        return {}
+    values = {"scheduler_mode": "mtp_batch", "mtp_batch_numerics": "b1-exact", "adaptive_policy": "none"}
+    if not pinned("batching_preset"):
+        values["batching_preset"] = "agent"
+    if not pinned("batch_wait_ms"):
+        values["batch_wait_ms"] = 0
+    return values
+
+
 def depth_policy_priors(family: str | None) -> dict[str, Any]:
     """The family's expected-value priors (server parser values when absent)."""
 

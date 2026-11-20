@@ -215,3 +215,18 @@ def test_the_registered_cut_is_class_a_and_named_during_product_qualification():
     assert recurrent_rows.CUT not in launch_cuts.DEFAULT_ON
     assert "mtplx.kernels.recurrent_rows" in launch_cuts.HOMES
     assert set(recurrent_rows.CONTEXTS) == {COMPILED, EAGER_VERIFY}
+
+
+@pytest.mark.parametrize("layout", [*recurrent_rows.LAYOUTS, "prepare"])
+def test_four_stream_grid_preserves_every_single_stream_capture(model, layout):
+    gdn = _layers(model)[0]
+    sizes = recurrent_rows.of_module(gdn)
+    width = 4
+    operands = [recurrent_rows._operands(sizes, width, 31 + stream, 2.0) for stream in range(4)]
+    # The convolution arithmetic is held fixed here. The layer's separate
+    # construction proof selects the form on the user's pack and GPU.
+    form = "fused"
+    parts = [recurrent_rows.launch(gdn, sizes, "compiled", layout, form, *op, final_conv=True) for op in operands]
+    group = [mx.concatenate(items, axis=0) for items in zip(*operands, strict=True)]
+    outputs = recurrent_rows.launch(gdn, sizes, "compiled", layout, form, *group, final_conv=True, streams=4)
+    assert all(_same(output, mx.concatenate(want, axis=0)) for output, want in zip(outputs, zip(*parts), strict=True))

@@ -55,6 +55,7 @@ _OFF = {"0", "off", "none", "false", "no"}
 CUTS: dict[str, tuple[str, str]] = {}
 _PROBES: dict[str, Callable[[], str | None] | None] = {}
 _REPLAY_MARKERS: dict[str, tuple[str, ...]] = {}
+_REPLAY_COMPONENTS: dict[str, tuple[tuple[str, str], ...]] = {}
 _HYBRID_INSTALLERS: dict[str, Callable] = {}
 _VERDICT: dict[str, str | None] = {}  # name -> "" (passed) or the reason it is off
 _ENGAGED: dict[str, int] = {}
@@ -142,6 +143,7 @@ def _default(name):
 def register(
     name: str, klass: str, what: str, probe: Callable[[], str | None] | None, *,
     replay_markers: tuple[str, ...] = (), bind_hybrid: Callable | None = None,
+    replay_components: tuple[tuple[str, str], ...] = (),
 ) -> None:
     """Declare a cut.  ``probe`` returns None when the cut is proven here, or why not.
 
@@ -157,6 +159,10 @@ def register(
         _REPLAY_MARKERS[name] = tuple("custom_kernel_" + marker for marker in replay_markers)
     else:
         _REPLAY_MARKERS.pop(name, None)
+    if replay_components:
+        _REPLAY_COMPONENTS[name] = tuple((component, "custom_kernel_" + prefix) for component, prefix in replay_components)
+    else:
+        _REPLAY_COMPONENTS.pop(name, None)
     if bind_hybrid is not None:
         _HYBRID_INSTALLERS[name] = bind_hybrid
     else:
@@ -177,6 +183,10 @@ def replay_counts(steps) -> dict[str, int]:
         count = sum(name.startswith(prefixes) for name in names)
         if count:
             counts[cut] = count
+    for components in _REPLAY_COMPONENTS.values():
+        for component, prefix in components:
+            if count := sum(name.startswith(prefix) for name in names):
+                counts[component] = count
     return counts
 
 

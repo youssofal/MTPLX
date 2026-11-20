@@ -66,8 +66,10 @@ import mlx.core as mx
 from . import runtime as _runtime
 from .ir import ProgramIR, inline_data
 
-# Input, axis, offset input, rows, and optionally the corresponding state output.
-StateWindow = tuple[int, int, int, int] | tuple[int, int, int, int, int]
+# Input, axis (or a pair of adjacent axes: rows of a physical page bank),
+# offset input, rows, and optionally the corresponding state output.
+StateWindow = (tuple[int, int | tuple[int, int], int, int]
+               | tuple[int, int | tuple[int, int], int, int, int])
 
 REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never replay
 # "1": per-step GPU times, once per key, into the dump folder; "forms": that,
@@ -572,7 +574,7 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
             # Same kernel, arguments and buffer ids: the same launch whenever
             # every buffer it reads means the same thing in both recordings.
             same = True
-            for _slot, buffer_id, offset, access in a.bindings:
+            for _slot, buffer_id, offset, access in a.accesses():
                 if access == "r" and held(one, buffer_id, offset) != held(two, buffer_id, offset):
                     same = False
                     break
@@ -604,7 +606,7 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
                 word_b = int.from_bytes(bytes_b[start:start + 8], "little", signed=True)
                 if word_a != word_b and not (word_a in one["free"] and word_b in two["free"]):
                     return f"{where}: inline word {start // 8} of slot {slot}: {word_a} against {word_b}"
-        bind_a, bind_b = sorted(a.bindings), sorted(b.bindings)
+        bind_a, bind_b = list(a.accesses()), list(b.accesses())
         if [(i, acc) for i, _b, _o, acc in bind_a] != [(i, acc) for i, _b, _o, acc in bind_b]:
             return f"{where}: bound slots or access differ"
         for (slot, id_a, off_a, access), (_s, id_b, off_b, _acc) in zip(bind_a, bind_b):
@@ -612,7 +614,8 @@ def compare_structure(first: ProgramIR, second: ProgramIR) -> str | None:
                 continue  # where a result lands is the allocator's business
             left, right = held(one, id_a, off_a), held(two, id_b, off_b)
             if left != right:
-                return f"{where}: slot {slot} reads {left} against {right}"
+                operand = "indirect grid" if slot == -1 else f"slot {slot}"
+                return f"{where}: {operand} reads {left} against {right}"
         for program, bindings in ((one, bind_a), (two, bind_b)):
             for _slot, buffer_id, _offset, access in bindings:
                 if access != "r":
@@ -650,7 +653,7 @@ class _Entry:
     __slots__ = (
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
-        "owned_bytes", "rests", "rest_until", "kin", "cut_dispatches",
+        "owned_bytes", "rests", "rest_until", "kin", "cut_dispatches", "forward_routes",
     )
 
     def __init__(self, digest: str) -> None:
@@ -665,6 +668,7 @@ class _Entry:
         self.detail = ""
         self.native_runs = 0
         self.cut_dispatches: dict[str, int] = {}
+        self.forward_routes = None  # model bindings captured for this particular recorded graph
         self.clobbered: tuple[int, ...] = ()
         self.profiled = False
         self.digest = digest
@@ -810,6 +814,7 @@ class ReplaySite:
         self._engine = engine  # None: the process engine, resolved lazily
         self._engine_error = ""
         self._entries: "OrderedDict[Any, _Entry]" = OrderedDict()
+        self._key_times: deque[float] = deque()
         self._geometries: "OrderedDict[Any, _Geometry]" = OrderedDict()
         # Families (``plan``'s ``family``) one of whose geometries has served a
         # live program in this process: a new geometry of one of them has
@@ -838,6 +843,7 @@ class ReplaySite:
         self._logged: dict[str, int] = {}
         self.counters: dict[str, Any] = {
             "calls": 0,
+            "keys_created": 0,
             "native": 0,
             "fallback": {},
             "abandoned": {},
@@ -981,6 +987,7 @@ class ReplaySite:
         mode = _runtime.mode()
         # Off never loads the compiled module, so it cannot say more.
         off = mode == "0" and self._engine is None
+        minute_ago = time.monotonic() - 60
         report: dict[str, Any] = {
             "site": self.name,
             "mode": mode,
@@ -1000,6 +1007,8 @@ class ReplaySite:
             ),
             "programs_budget_mb": self._program_budget() >> 20,
             "keys": len(self._entries),
+            "keys_created": delta("keys_created"),
+            "keys_last_minute": sum(t >= minute_ago for t in tuple(self._key_times)),
         }
         unavailable = self._engine_error or (
             "" if self._engine is not None or off else _runtime.unavailable()
@@ -1227,6 +1236,7 @@ class ReplaySite:
         planned: bool = False,
         should_stop: Callable[[], bool] | None = None,
         windows: list[StateWindow] | None = None,
+        protect_banks: bool = False,
         kin: Any = None,
     ) -> Ticket:
         """Decide which path serves this call.
@@ -1253,11 +1263,13 @@ class ReplaySite:
         writes only a few rows of, as ``(input, axis, offset input, rows)``:
         input ``input`` is written at rows ``[o, o + rows)`` of ``axis``,
         where ``o`` is the value of the scalar input ``offset input``, and
-        read only after those rows are written. A fifth element names the
+        read only after those rows are written. A pair of adjacent axes
+        addresses rows in a physical page bank. A fifth element names the
         logical output for that bank. A bank whose buffer now holds another
         logical state requires a private copy for the check. Banks that keep
         their own output can be checked in place at any context length
-        (see ``_begin_check``).
+        (see ``_begin_check``). With ``protect_banks``, the check declines if
+        it would clone a named bank.
         ``kin`` names the step this key is one layout of, when ``key`` says
         more than that (a caller whose key carries the bank's capacity passes
         the key without it); None: ``key`` itself, which the site completes
@@ -1306,6 +1318,11 @@ class ReplaySite:
         entry = self._entries.get(key)
         if entry is None:
             first_key = not self._entries
+            now = time.monotonic()
+            while self._key_times and self._key_times[0] < now - 60:
+                self._key_times.popleft()
+            self._key_times.append(now)
+            counters["keys_created"] += 1
             entry = _Entry(key_digest(key))
             entry.kin = geometry if kin is None else kin
             self._entries[key] = entry
@@ -1375,11 +1392,13 @@ class ReplaySite:
                 self._count(RECORD_ONLY)
                 return Ticket(self, entry, "fallback", RECORD_ONLY)
             return self._begin_check(
-                engine, key, entry, inputs, admit, "verify", windows=windows, extra_refs=extra_refs
+                engine, key, entry, inputs, admit, "verify", windows=windows, extra_refs=extra_refs,
+                protect_banks=protect_banks,
             )
         # live
         if mode == "shadow":
-            return self._begin_check(engine, key, entry, inputs, admit, "shadow")
+            return self._begin_check(engine, key, entry, inputs, admit, "shadow",
+                                     windows=windows, protect_banks=protect_banks)
         if self._mixed_declines():
             self._count(MIXED)
             return Ticket(self, entry, "fallback", MIXED)
@@ -1466,6 +1485,7 @@ class ReplaySite:
         self, engine: Any, key: Any, entry: _Entry, inputs: list,
         admit: Callable[[int], bool] | None, kind: str,
         *, windows: list[StateWindow] | None = None, extra_refs: int = 1,
+        protect_banks: bool = False,
     ) -> Ticket:
         """The first-use check: the program replays beside the MLX path, whose
         outputs it must give bit for bit (``_finish`` compares).
@@ -1498,7 +1518,7 @@ class ReplaySite:
         ticket._started = time.perf_counter()
         in_place: _InPlace | None = None
         try:
-            if _env_flag(DIAGNOSE_ENV) and _runtime.dump_dir() is not None:
+            if not protect_banks and _env_flag(DIAGNOSE_ENV) and _runtime.dump_dir() is not None:
                 # Agent A's diagnosis: every input copied before anything runs
                 # on it, so a mismatch can be stepped launch by launch.
                 from . import diagnose as _diagnose
@@ -1507,7 +1527,7 @@ class ReplaySite:
             # A measuring run that asks for this key's profile checks on
             # private copies of every written input, banks included, as every
             # check did before the in-place plan: the profile runs on copies.
-            profiling = bool(_profile_mode()) and not entry.profiled and _runtime.dump_dir() is not None
+            profiling = not protect_banks and bool(_profile_mode()) and not entry.profiled and _runtime.dump_dir() is not None
             in_place = (
                 self._in_place_plan(engine, entry, inputs, windows)
                 if kind == "verify" and ticket._pristine is None and not profiling
@@ -1521,6 +1541,9 @@ class ReplaySite:
                 if not in_place.banks:
                     in_place = None  # replay will have only private writable inputs
             kept = tuple(in_place.banks) if in_place is not None else ()
+            if protect_banks and any(index in entry.clobbered and index not in kept for index, *_ in windows or ()):
+                self._count("uncheckable_history_window")
+                return Ticket(self, entry, "fallback", "uncheckable_history_window")
             replay_inputs = self._replay_inputs(engine, entry, inputs, admit, keep=kept)
             if replay_inputs is None:
                 # No room for the private copies now: the MLX path serves and
@@ -1666,9 +1689,14 @@ class ReplaySite:
             if not usable or leaf is None:
                 continue
             start = int(inputs[start_index].item())
-            chunks = _digest.window_chunks(
-                tuple(array.shape), int(array.dtype.size), int(axis), start, int(rows)
-            )
+            shape = tuple(array.shape)
+            if isinstance(axis, tuple):
+                first, second = axis
+                if second != first + 1:
+                    raise ValueError("a paged write window requires adjacent axes")
+                shape = (*shape[:first], shape[first] * shape[second], *shape[second + 1:])
+                axis = first
+            chunks = _digest.window_chunks(shape, int(array.dtype.size), axis, start, int(rows))
             if not chunks:
                 continue
             plan.banks[index] = _Bank(index, leaf, small, chunks)
@@ -2347,6 +2375,8 @@ class ReplaySite:
         try:
             self._dump(entry, key)
             entry.program = engine.seal(entry.ir)
+            if self._split is not None:
+                entry.program.split = self._split
             if self._dispatch is not None:
                 entry.program.dispatch, entry.program.barriers_form = self._dispatch
             if self._split is not None:
@@ -2360,6 +2390,9 @@ class ReplaySite:
             from mtplx.kernels.launch_cuts import replay_counts
 
             entry.cut_dispatches = replay_counts(entry.ir.steps)
+            indirect = sum(step.indirect_grid is not None for step in entry.ir.steps)
+            if indirect:
+                entry.cut_dispatches["indirect_dispatches"] = indirect
             entry.owned_bytes = self._owned_bytes(entry.ir, entry.program)
             self.counters["programs_built"] += 1
             self._evict_programs()

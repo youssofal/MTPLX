@@ -2646,11 +2646,19 @@ def _stock_gated_delta_capture(
     state: mx.array,
     mask: Any,
     gdn: Any,
+    *,
+    cohort: bool = False,
 ):
     """Capture per-position recurrent state through stock MLX single-token steps."""
-    from mlx_lm.models.gated_delta import gated_delta_update
+    from mlx_lm.models.gated_delta import compute_g, gated_delta_kernel, gated_delta_ops, gated_delta_update
 
     T = int(q.shape[1])
+    # A sigmoid on a slice can reuse a nonzero byte offset. In the joint
+    # recording read beta from a single allocation. Keep compute_g at its
+    # original token width, where its compiled arithmetic was proved.
+    beta = mx.sigmoid(b) if cohort else None
+    use_kernel = not gdn.training and mx.default_device() == mx.gpu and mx.metal.is_available()
+    update = gated_delta_kernel if use_kernel else gated_delta_ops
     outs = []
     states = []
     current = state
@@ -2658,18 +2666,14 @@ def _stock_gated_delta_capture(
         step_mask = None
         if mask is not None and not isinstance(mask, str):
             step_mask = mask[:, idx : idx + 1]
-        out, current = gated_delta_update(
-            q[:, idx : idx + 1, :, :],
-            k[:, idx : idx + 1, :, :],
-            v[:, idx : idx + 1, :, :],
-            a[:, idx : idx + 1, :],
-            b[:, idx : idx + 1, :],
-            gdn.A_log,
-            gdn.dt_bias,
-            current,
-            step_mask,
-            use_kernel=not gdn.training,
-        )
+        row = slice(idx, idx + 1)
+        qkv = q[:, row], k[:, row], v[:, row]
+        if beta is None:
+            out, current = gated_delta_update(*qkv, a[:, row], b[:, row], gdn.A_log,
+                                              gdn.dt_bias, current, step_mask, use_kernel=not gdn.training)
+        else:
+            decay = compute_g(gdn.A_log, a[:, row], gdn.dt_bias)
+            out, current = update(*qkv, decay, beta[:, row], current, step_mask)
         outs.append(out)
         states.append(current)
     return mx.concatenate(outs, axis=1), mx.stack(states, axis=1)
@@ -2708,6 +2712,9 @@ def gdn_forward_with_capture(
     cache: Any = None,
     *,
     capture_backend: str | None = None,
+    cohort: bool = False,
+    projections=None,
+    output_projection=None,
 ):
     if getattr(gdn, "sharding_group", None) is not None:
         _count_gdn_capture_fallback("sharding_group")
@@ -2716,7 +2723,8 @@ def gdn_forward_with_capture(
     from mlx_lm.models.gated_delta import compute_g
 
     B, S, _ = inputs.shape
-    qkv, z, b, a = _gdn_input_projections(gdn, inputs)
+    project = gdn.out_proj if output_projection is None else output_projection
+    qkv, z, b, a = _gdn_input_projections(gdn, inputs) if projections is None else projections
     z = z.reshape(B, S, gdn.num_v_heads, gdn.head_v_dim)
 
     if cache is not None and cache[0] is not None:
@@ -2750,7 +2758,7 @@ def gdn_forward_with_capture(
                 cache[0] = last_conv
                 cache[1] = _maybe_contiguous_authoritative_gdn_leaf(final_state)
                 cache.advance(S)
-            out = gdn.out_proj(out.reshape(B, S, -1))
+            out = project(out.reshape(B, S, -1))
             return out, {
                 "conv_states": conv_states,
                 "conv_out": conv_out,
@@ -2889,7 +2897,7 @@ def gdn_forward_with_capture(
         inv_scale = k.shape[-1] ** -0.5
         q = (inv_scale**2) * mx.fast.rms_norm(q, None, 1e-6)
         k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
-        out, states = _stock_gated_delta_capture(q, k, v, a, b, state, mask, gdn)
+        out, states = _stock_gated_delta_capture(q, k, v, a, b, state, mask, gdn, cohort=cohort)
 
     if cache is not None:
         cache[0] = mx.contiguous(conv_states[:, -1, :, :])
@@ -2941,7 +2949,7 @@ def gdn_forward_with_capture(
 
             out = stocklike_qmv8_matmul(out, gdn.out_proj)
         else:
-            out = gdn.out_proj(out)
+            out = project(out)
     if final_only_capture:
         return out, {"final_only": True}
     if backend == "linear_gdn_from_conv_tape":
@@ -3166,11 +3174,40 @@ def forward_with_gdn_capture(
     outputs, so a block drafter's inputs come out of the verify itself.
     """
 
+    layers = verify_layer_steps(
+        model, inputs, cache, return_hidden, hidden_variant=hidden_variant,
+        capture_backend=capture_backend, taps=taps,
+    )
+    try:
+        layer, h, mlp_input = next(layers)
+        while True:
+            layer, h, mlp_input = layers.send(layer_output(layer, h, mlp_input))
+    except StopIteration as end:
+        return end.value
+
+
+def verify_layer_steps(
+    model: Any,
+    inputs: mx.array,
+    cache=None,
+    return_hidden: bool = False,
+    *,
+    hidden_variant: str | None = None,
+    capture_backend: str | None = None,
+    taps: dict[int, mx.array] | None = None,
+    collect_recurrent: bool = False,
+    collect_attention: bool = False,
+    collect_residual: bool = False,
+    collect_head: bool = False,
+    input_embeddings=None,
+):
+    """Yield the inputs to each expert block (a dense layer's own MLP runs here). The caller supplies that
+    block's residual output."""
     from .kernels import token_embedding, verify_head
 
     text_model = getattr(model, "language_model", model)
     inner = text_model.model
-    hidden_states = token_embedding.lookup(inner.embed_tokens, inputs)
+    hidden_states = token_embedding.lookup(inner.embed_tokens, inputs) if input_embeddings is None else input_embeddings
     if cache is None:
         cache = [None] * len(inner.layers)
 
@@ -3214,22 +3251,29 @@ def forward_with_gdn_capture(
             }:
                 r = mx.zeros_like(normed)
             else:
-                r, capture = gdn_forward_with_capture(
-                    layer.linear_attn,
-                    normed,
-                    mask=mask,
-                    cache=layer_cache,
-                    capture_backend=backend,
-                )
+                if collect_recurrent:
+                    r, capture = yield layer.linear_attn, normed, mask, layer_cache
+                else:
+                    r, capture = gdn_forward_with_capture(
+                        layer.linear_attn, normed, mask=mask, cache=layer_cache, capture_backend=backend,
+                    )
                 if capture is not None:
                     if capture.get("final_only"):
                         captures["__final_only__"] = True
                     else:
                         captures[layer_idx] = capture
         else:
-            r = layer.self_attn(normed, mask=mask, cache=layer_cache)
+            if collect_attention:
+                r = yield layer.self_attn, normed, mask, layer_cache
+            else:
+                r = layer.self_attn(normed, mask=mask, cache=layer_cache)
         dense = getattr(layer, "_mtplx_dense_mlp", None)
-        if diagnostic_norm:
+        shared_sum = None
+        if collect_residual:
+            shared_sum = yield (None if diagnostic_norm else layer.post_attention_layernorm), hidden_states, r
+        if shared_sum is not None:
+            h, mlp_input = shared_sum
+        elif diagnostic_norm:
             from .kernel_selfcheck import lane_disabled
             from .kernels.fused_norm import fused_add_rmsnorm
 
@@ -3260,10 +3304,14 @@ def forward_with_gdn_capture(
             h, mlp_input = dense.post_norm(layer.post_attention_layernorm, hidden_states, r)
         else:
             h, mlp_input = residual_norm.stock(layer.post_attention_layernorm, hidden_states, r)
-        # h + layer.mlp(mlp_input): a routed expert block the lane is bound to
-        # runs in its four launches, any other MLP as it always did.
-        hidden_states = (dense.output(layer.mlp, h, mlp_input, attention_rows=dense_attention_rows)
-                         if dense is not None else layer_output(layer, h, mlp_input))
+        # h + layer.mlp(mlp_input): a dense layer's MLP runs here in its own
+        # kernels; any other block's output comes from the caller, which runs
+        # it as ``layer_output`` does (a routed expert block the lane is bound
+        # to in its four launches, any other MLP as it always did).
+        if dense is not None:
+            hidden_states = dense.output(layer.mlp, h, mlp_input, attention_rows=dense_attention_rows)
+        else:
+            hidden_states = yield layer, h, mlp_input
         if taps is not None and layer_idx in taps:
             taps[layer_idx] = hidden_states
         if layer_eval_enabled and (layer_idx + 1) % layer_eval_every == 0:
@@ -3279,10 +3327,13 @@ def forward_with_gdn_capture(
 
     pre_norm = hidden_states
     post_norm = inner.norm(hidden_states)
-    logits = verify_head.output(head_offsets, post_norm)
-    if logits is None:
-        logits = (inner.embed_tokens.as_linear(post_norm) if text_model.args.tie_word_embeddings
-                  else text_model.lm_head(post_norm))
+    if collect_head:
+        logits = yield text_model, post_norm, head_offsets
+    else:
+        logits = verify_head.output(head_offsets, post_norm)
+        if logits is None:
+            logits = (inner.embed_tokens.as_linear(post_norm) if text_model.args.tie_word_embeddings
+                      else text_model.lm_head(post_norm))
     if return_hidden:
         hidden = pre_norm if hidden_variant == "pre_norm" else post_norm
         return logits, hidden, captures

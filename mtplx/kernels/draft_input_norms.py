@@ -9,6 +9,12 @@ from .first_use import Mismatch
 CUT = "draft_input_norms"
 
 
+def stock(mtp, embedding, hidden, order):
+    e = mtp.pre_fc_norm_embedding(embedding)
+    h = mtp.pre_fc_norm_hidden(hidden)
+    return mx.concatenate([e, h] if order == "embedding_hidden" else [h, e], axis=-1)
+
+
 def joined(mtp, embedding, hidden, order):
     first, second = mtp.pre_fc_norm_embedding, mtp.pre_fc_norm_hidden
     if order != "embedding_hidden":
@@ -57,11 +63,12 @@ def install(mtp, proofs):
     mtp._mtplx_draft_norm_widths = frozenset(allowed)
 
 
-def output(mtp, embedding, hidden, order):
+def output(mtp, embedding, hidden, order, *, streams=1):
     widths = getattr(mtp, "_mtplx_draft_norm_widths", None)
     if widths is None or not launch_cuts.requested(CUT):
         return None
-    if hidden.ndim != 3 or hidden.shape[0] != 1 or hidden.shape[1] not in launch_cuts.DECODE_WIDTHS:
+    if hidden.ndim != 3 or streams < 1 or hidden.shape[0] != streams or hidden.shape[1] not in launch_cuts.DECODE_WIDTHS:
+        launch_cuts.declined(CUT, "draft stream count or row width outside the checked layout")
         return None
     if (hidden.shape != embedding.shape or hidden.dtype != embedding.dtype
             or hidden.shape[-1] != mtp.pre_fc_norm_hidden.weight.size
@@ -69,6 +76,10 @@ def output(mtp, embedding, hidden, order):
         launch_cuts.declined(CUT, "draft inputs outside the proven shape or element type")
         return None
     launch_cuts.engaged(CUT)
+    if streams > 1:
+        _, rows, width = hidden.shape
+        packed = (1, streams * rows, width)
+        return joined(mtp, embedding.reshape(packed), hidden.reshape(packed), order).reshape(streams, rows, 2 * width)
     return joined(mtp, embedding, hidden, order)
 
 

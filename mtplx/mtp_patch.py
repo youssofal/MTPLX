@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .artifacts import expected_mtp_file, is_mtp_key, normalize_mtp_key, text_config
+from .attention_context import prefill_yield_callback
 from .constants import (
     EXPECTED_ALL_PREQUANTIZED_MTP_KEYS,
     EXPECTED_PREQUANTIZED_MTP_KEYS,
@@ -968,11 +969,17 @@ def inject_mtp_support(
 
             fa_mask = create_attention_mask(hidden_states, cache[inner.fa_idx])
             ssm_mask = create_ssm_mask(hidden_states, cache[inner.ssm_idx])
+            checkpoint = prefill_yield_callback() if hidden_states.shape[1] >= 64 else None
             for layer_idx, (layer, layer_cache) in enumerate(zip(inner.layers, cache)):
                 mask = ssm_mask if layer.is_linear else fa_mask
                 hidden_states = layer(hidden_states, mask=mask, cache=layer_cache)
                 if taps is not None and layer_idx in taps:
                     taps[layer_idx] = hidden_states
+                if checkpoint is not None and (layer_idx + 1) % 2 == 0:
+                    # Retain the solo prefill chunk, masks and reductions. Bound the amount of
+                    # queued GPU work before giving the owner back to the other requests.
+                    mx.eval(hidden_states)
+                    checkpoint()
 
             pre_norm = hidden_states
             variant = hidden_variant or getattr(self, "_mtplx_hidden_variant", "post_norm")
@@ -1138,6 +1145,7 @@ def inject_mtp_support(
             position_offset: int | None = None,
             emit_logits: bool = True,
             input_embeddings=None,
+            joined_inputs=None,
         ):
             # Vision prompts: the caller passes the same spliced embedding
             # rows the trunk prefill consumed, so the MTP history sees the
@@ -1150,11 +1158,11 @@ def inject_mtp_support(
             )
 
             order = concat_order or getattr(self, "_mtplx_concat_order", "embedding_hidden")
-            joined = draft_input_norms.output(self.mtp, input_embeds, hidden_states, order)
+            joined = joined_inputs
             if joined is None:
-                e = self.mtp.pre_fc_norm_embedding(input_embeds)
-                h = self.mtp.pre_fc_norm_hidden(hidden_states)
-                joined = mx.concatenate([e, h] if order == "embedding_hidden" else [h, e], axis=-1)
+                joined = draft_input_norms.output(self.mtp, input_embeds, hidden_states, order, streams=hidden_states.shape[0])
+            if joined is None:
+                joined = draft_input_norms.stock(self.mtp, input_embeds, hidden_states, order)
             x = self.mtp.fc(joined)
             if getattr(self, "_mtplx_compact_draft_weights", ()):
                 from .kernels import launch_cuts
@@ -1233,6 +1241,7 @@ def inject_mtp_support(
             return_hidden: bool = False,
             mtp_hidden_variant: str = "post_norm",
             position_offset: int | None = None,
+            joined_inputs=None,
         ):
             logits, hidden = self._mtp_core(
                 hidden_states,
@@ -1242,6 +1251,7 @@ def inject_mtp_support(
                 mtp_hidden_variant=mtp_hidden_variant,
                 position_offset=position_offset,
                 emit_logits=True,
+                joined_inputs=joined_inputs,
             )
             if not return_hidden:
                 return logits
@@ -1256,6 +1266,7 @@ def inject_mtp_support(
             mtp_hidden_variant: str | None = None,
             position_offset: int | None = None,
             input_embeddings=None,
+            joined_inputs=None,
         ):
             _logits, hidden = self._mtp_core(
                 hidden_states,
@@ -1267,6 +1278,7 @@ def inject_mtp_support(
                 position_offset=position_offset,
                 emit_logits=False,
                 input_embeddings=input_embeddings,
+                joined_inputs=joined_inputs,
             )
             return hidden
 

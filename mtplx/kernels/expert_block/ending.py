@@ -60,6 +60,34 @@ _WRITE = {
 _WRITE_INPUTS = {BLOCK: [], RESIDUAL: ["residual"], STREAMS: ["streams", "inject"]}
 
 
+def _combine(write: str) -> str:
+    return f"""
+    if (lane == 0u) {{
+        const T gate = gate_table[as_type<ushort>(shared_logit[row])];
+        for (uint j = 0; j < 4u; ++j) {{
+            const uint n = block * 8u + sg * 4u + j;
+            if (n >= uint(EB_RDOWN_OUT)) {{
+                continue;
+            }}
+            T routed = T(0);
+            for (uint first = 0; first < min(uint(EB_TOP_K), {_COLUMN_STRIDE}u); ++first) {{
+                T part = T(0);
+                for (uint slot = first; slot < uint(EB_TOP_K); slot += {_COLUMN_STRIDE}u) {{
+                    const uint pair = row * uint(EB_TOP_K) + slot;
+                    const T weighted = T(float(down_raw[pair * uint(EB_RDOWN_OUT) + n]) * float(scores[pair]));
+                    part = T(float(weighted) + float(part));
+                }}
+                routed = first == 0u ? part : T(float(part) + float(routed));
+            }}
+            const uint at = row * uint(EB_RDOWN_OUT) + n;
+            const T shared = T(float(gate) * float(shared_raw[at]));
+            const T mlp = T(float(routed) + float(shared));
+            {_WRITE[write]}
+        }}
+    }}
+"""
+
+
 def _source(g: Geometry, forms: tuple[str, ...], write: str) -> str:
     routed_down, shared_down = forms
     moved = (
@@ -86,29 +114,7 @@ def _source(g: Geometry, forms: tuple[str, ...], write: str) -> str:
     }}
     {shared}
     threadgroup_barrier(mem_flags::mem_device);
-    if (lane == 0u) {{
-        const T gate = gate_table[as_type<ushort>(shared_logit[row])];
-        for (uint j = 0; j < 4u; ++j) {{
-            const uint n = block * 8u + sg * 4u + j;
-            if (n >= uint(EB_RDOWN_OUT)) {{
-                continue;
-            }}
-            T routed = T(0);
-            for (uint first = 0; first < min(uint(EB_TOP_K), {_COLUMN_STRIDE}u); ++first) {{
-                T part = T(0);
-                for (uint slot = first; slot < uint(EB_TOP_K); slot += {_COLUMN_STRIDE}u) {{
-                    const uint pair = row * uint(EB_TOP_K) + slot;
-                    const T weighted = T(float(down_raw[pair * uint(EB_RDOWN_OUT) + n]) * float(scores[pair]));
-                    part = T(float(weighted) + float(part));
-                }}
-                routed = first == 0u ? part : T(float(part) + float(routed));
-            }}
-            const uint at = row * uint(EB_RDOWN_OUT) + n;
-            const T shared = T(float(gate) * float(shared_raw[at]));
-            const T mlp = T(float(routed) + float(shared));
-            {_WRITE[write]}
-        }}
-    }}
+    {_combine(write)}
 """
 
 
@@ -185,6 +191,39 @@ def launch(
         output_dtypes=[g.dtype] * 3,
     )
     return output, down_raw, shared_raw
+
+
+
+@lru_cache(maxsize=32)
+def _cohort_ending(g, form):
+    header = products.header({"TOP_K":g.top_k}, {"SDOWN":g.shared_down, "RDOWN":g.routed_down})
+    shared = products.call(form, g.shared_down, "SDOWN", ("sd_w", "sd_s", "sd_b"),
+                           "shared_h", "shared_raw", "block", vector="row")
+    source = f"""
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint block = threadgroup_position_in_grid.x;
+        const uint row = threadgroup_position_in_grid.y;
+        {shared}
+        threadgroup_barrier(mem_flags::mem_device);
+        {_combine(RESIDUAL)}
+    """
+    return mx.fast.metal_kernel(
+        name=products.named("cohort_ending", header, source),
+        input_names=["down_raw","scores","shared_h","shared_logit","gate_table","residual","sd_w","sd_s","sd_b"],
+        output_names=["output","shared_raw"], header=header, source=source,
+    )
+
+
+def cohort_ending(block, g, form, down_raw, scores, shared_h, shared_logit, residual):
+    """One shared down projection and the scalar plan's unchanged top-k/residual sum across all token rows."""
+    rows = int(shared_h.shape[0])
+    return _cohort_ending(g, form)(
+        inputs=[down_raw, scores, shared_h, shared_logit, tables.gate(g.dtype, "compiled"), residual,
+                *pack(block.shared_expert.down_proj)],
+        template=[("T", g.dtype)], grid=(products.THREADS * products.blocks(g.hidden), rows, 1),
+        threadgroup=(products.THREADS, 1, 1), output_shapes=[(rows, g.hidden)]*2, output_dtypes=[g.dtype]*2,
+    )[0]
 
 
 def library(

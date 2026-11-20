@@ -47,6 +47,31 @@ def _rand(seed: int, shape: tuple[int, ...], dtype=None):
     return x.astype(dtype) if dtype is not None else x
 
 
+def test_read_only_inputs_can_arrive_as_overlapping_views_of_one_buffer():
+    engine = _engine()
+    def multiply(a, b):
+        return [a @ b.T]
+    def separate(seed):
+        return [_rand(seed, (4, 64)), _rand(seed + 1, (4, 64))]
+    def shared(seed):
+        bank = _rand(seed, (6, 64))
+        return [bank[:4], bank[2:]]
+
+    program, _, _ = record(engine, multiply, separate, name="separate_read_owners")
+    assert not program.clobbered_inputs
+    values = shared(4)
+    mx.eval(*values)
+    got, reason = engine.try_run(program, values)
+    assert reason == "" and bits(got[0]) == bits(multiply(*values)[0])
+
+    # A recorded shared slot has one address in the program: it cannot
+    # supply two independent inputs after that relationship disappears.
+    program, _, _ = record(engine, multiply, shared, name="shared_read_owner")
+    values = separate(5)
+    mx.eval(*values)
+    assert engine.can_run(program, values) == "input_alias"
+
+
 def _assert_replays(fn, make_inputs, *, name: str, pinned=None, min_launches: int = 1):
     engine = _engine()
     program, trace, ir = record(engine, fn, make_inputs, name=name, pinned=pinned)
@@ -433,6 +458,10 @@ def test_streaming_commit_gives_the_same_bits():
             assert check(engine, program, fn, make, seeds=(3,)) == "", split
             expected = -(-program.launches // split)
             assert engine.last_run()["command_buffers"] == expected, (split, engine.last_run())
+        engine.split = 1
+        program.split = 0
+        assert check(engine, program, fn, make, seeds=(4,)) == ""
+        assert engine.last_run()["command_buffers"] == 1
     finally:
         engine.split = saved
 
