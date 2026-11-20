@@ -6,6 +6,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx import nax_detect
 from mtplx.float32_operand import float32_operand
 
 from . import launch_cuts, qsa_draft_rows
@@ -132,11 +133,21 @@ def prepare(bank, entries, rows):
     """Qualify a reduction class once per loaded runtime, before MLX traces it."""
     runtime, cache = bank.runtime, entries[0]
     bound = cache.attention_rows
-    if bound < MIN_ROWS or rows not in range(1, 9) or not launch_cuts.serves(CUT):
+    if bound < MIN_ROWS or rows not in range(1, 9) or not launch_cuts.requested(CUT):
         return None
     model = getattr(runtime.model, "language_model", runtime.model)
     heads = int(getattr(getattr(model, "args", None), "num_attention_heads", 0))
     _, kv_heads, _, dim = cache.keys.shape
+    # At 64K on the older FP16 path, even a declined first-use race cost
+    # 0.34–0.90 seconds per width on the M4. The stock masked reduction won.
+    if (
+        bound >= 65536 and cache.keys.dtype == mx.float16 and (heads, kv_heads, dim) == (16, 4, 256)
+        and not nax_detect.nax_available() and not launch_cuts.requested(CUT, default=False)
+    ):
+        launch_cuts.declined(CUT, f"{rows} rows at 64K or above: stock FP16 attention won")
+        return None
+    if not launch_cuts.serves(CUT):
+        return None
     ratio = heads // kv_heads
     if not heads or heads % kv_heads or ratio * rows > 32 or dim % 32:
         launch_cuts.declined(CUT, f"unproved geometry at {heads}/{kv_heads} heads, {rows} rows, {dim} coordinates")

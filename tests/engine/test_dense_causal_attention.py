@@ -9,6 +9,26 @@ from mtplx.kernels import dense_causal_attention as lane, launch_cuts, qsa_draft
 pytestmark = pytest.mark.skipif(not runtime.available(), reason=runtime.unavailable())
 
 
+def test_long_portable_fp16_keeps_stock_attention_without_repricing(monkeypatch):
+    from types import SimpleNamespace
+    from mtplx import nax_detect
+
+    keys = SimpleNamespace(shape=(1, 4, 65797, 256), dtype=mx.float16)
+    cache = SimpleNamespace(attention_rows=65797, keys=keys)
+    model = SimpleNamespace(args=SimpleNamespace(num_attention_heads=16))
+    bank = SimpleNamespace(runtime=SimpleNamespace(model=model))
+    checks = []
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
+    monkeypatch.setattr(launch_cuts, "serves", lambda cut: checks.append(cut) or False)
+    monkeypatch.setenv(launch_cuts.ENV, "a")
+    with launch_cuts.capture_forward() as counts:
+        assert lane.prepare(bank, [cache], 4) is None
+    assert not checks and any(cut == lane.CUT and "stock FP16" in reason for cut, reason in counts.refused)
+    monkeypatch.setenv(launch_cuts.ENV, "a,+dense_causal_attention")
+    assert lane.prepare(bank, [cache], 4) is None
+    assert checks == [lane.CUT]
+
+
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 def test_a_sealed_causal_read_follows_the_live_end_and_keeps_the_library_bits(dtype):
     capacity, dim, width = 33280, 256, 4
