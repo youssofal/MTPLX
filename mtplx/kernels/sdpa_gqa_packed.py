@@ -412,7 +412,7 @@ def model_thresholds(model, path, config, geometry, proofs):
         return {}, None
     try:
         tensor_units = nax_available()
-        if not _env_enabled("MTPLX_GQA_PACKED_SDPA", default=tensor_units):
+        if not _env_enabled("MTPLX_GQA_PACKED_SDPA", default=True):
             return {}, None
         budget = proof_context_budget(path, config, geometry)
         shapes = served_shapes(getattr(model, "language_model", model))

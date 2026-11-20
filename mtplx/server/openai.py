@@ -1016,15 +1016,18 @@ def _server_runtime_env_overrides(
         # context. Receipt: V3 night 2 window prefillw4-1117-1035 (WORK, pinned
         # depth 3): decode 172.6 to 174.6 tok/s at 4K, 144.8 to 186.3 at 16K,
         # 81.7 to 120.1 at 64K, peak flat. Class C, as on the 27B.
-        # The portable implementation is available for teacher-forced qualification.
-        if _qwen4_tensor_unit_gpu():
-            from mtplx.kernels.sdpa_gqa_packed import TENSOR_UNIT_FLOOR
-            for key, value in (
-                ("MTPLX_GQA_PACKED_SDPA", "1"), ("MTPLX_GQA_PACKED_SDPA_THRESHOLD", str(TENSOR_UNIT_FLOOR)),
-                ("MTPLX_NAX_FLASH_ROUTE", "1"),
-            ):
-                if os.environ.get(key) is None:
-                    overrides.setdefault(key, value)
+        from mtplx.kernels.sdpa_gqa_packed import PORTABLE_START, TENSOR_UNIT_FLOOR
+
+        tensor_units = _qwen4_tensor_unit_gpu()
+        attention = {
+            "MTPLX_GQA_PACKED_SDPA": "1",
+            "MTPLX_GQA_PACKED_SDPA_THRESHOLD": str(TENSOR_UNIT_FLOOR if tensor_units else PORTABLE_START),
+        }
+        if tensor_units:
+            attention["MTPLX_NAX_FLASH_ROUTE"] = "1"
+        for key, value in attention.items():
+            if os.environ.get(key) is None:
+                overrides.setdefault(key, value)
     if generation_mode == "mtp" and _served_model_type_is_qwen4_exp(args):
         # Flash-Next rejection rollback REQUIRES the recurrent-state
         # snapshot: it is both the safety fallback and the pre-state source
