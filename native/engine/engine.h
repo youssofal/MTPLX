@@ -24,6 +24,11 @@ namespace mtplx_engine {
 // Metal allows 31 buffer arguments per kernel.
 constexpr int kMaxSlots = 31;
 
+inline bool host_readable(id<MTLBuffer> buffer) {
+  const MTLStorageMode mode = buffer.storageMode;
+  return mode == MTLStorageModeShared || mode == MTLStorageModeManaged;
+}
+
 // A buffer no larger than this is copied when a recording first sees it, so a
 // small host-written array that MLX later recycles can be restored.
 constexpr uint64_t kSnapshotBytes = 64 * 1024;
@@ -76,6 +81,8 @@ struct TraceSlot {
 struct TraceStep {
   void* pso = nullptr;
   uint8_t threads = 0;  // 0: dispatchThreadgroups, 1: dispatchThreads
+  int indirect_buffer = -1;  // the grid argument is a read, separate from shader bindings
+  uint64_t indirect_offset = 0;
   uint64_t grid[3] = {0, 0, 0};
   uint64_t group[3] = {0, 0, 0};
   bool barrier_before = false;
@@ -97,21 +104,6 @@ struct TraceBuffer {
   bool changed = false;
 };
 
-struct Trace {
-  std::string label;
-  std::vector<TraceStep> steps;
-  std::vector<TraceSlot> slots;
-  std::vector<std::pair<uint8_t, uint64_t>> tg_memory;  // (index, length)
-  std::vector<uint8_t> bytes;
-  std::vector<TraceBuffer> buffers;
-  std::vector<std::string> marks;
-  uint64_t mlx_encoders = 0;
-  uint64_t mlx_command_buffers = 0;
-  std::string unsupported;  // first call seen that a replay cannot reproduce
-  // How often MLX made each encoder call during the recording (kCallNames).
-  uint64_t calls[12] = {};
-};
-
 enum Call : int {
   kSetPipeline = 0,
   kSetBuffer,
@@ -125,8 +117,26 @@ enum Call : int {
   kBarrierResources,
   kEndEncoding,
   kCommit,
+  kDispatchIndirect,
+  kCallCount,
 };
-extern const char* const kCallNames[12];
+
+struct Trace {
+  std::string label;
+  std::vector<TraceStep> steps;
+  std::vector<TraceSlot> slots;
+  std::vector<std::pair<uint8_t, uint64_t>> tg_memory;  // (index, length)
+  std::vector<uint8_t> bytes;
+  std::vector<TraceBuffer> buffers;
+  std::vector<std::string> marks;
+  uint64_t mlx_encoders = 0;
+  uint64_t mlx_command_buffers = 0;
+  std::string unsupported;  // first call seen that a replay cannot reproduce
+  // How often MLX made each encoder call during the recording (kCallNames).
+  uint64_t calls[kCallCount] = {};
+};
+
+extern const char* const kCallNames[kCallCount];
 
 // One recording per thread.  Each returns "" or the reason it failed.
 std::string record_begin(const std::string& label);

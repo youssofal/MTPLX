@@ -28,7 +28,7 @@ namespace mtplx_engine {
 
 std::string install_device_hooks(id<MTLDevice> device);  // kernels.mm
 
-const char* const kCallNames[12] = {
+const char* const kCallNames[kCallCount] = {
     "setComputePipelineState:",
     "setBuffer:offset:atIndex:",
     "setBufferOffset:atIndex:",
@@ -41,6 +41,7 @@ const char* const kCallNames[12] = {
     "memoryBarrierWithResources:count:",
     "endEncoding",
     "commit",
+    "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
 };
 
 namespace {
@@ -105,7 +106,7 @@ struct Recorder {
     TraceBuffer entry;
     entry.buffer = buffer;
     entry.length = buffer.length;
-    if (entry.length <= kSnapshotBytes) {
+    if (entry.length <= kSnapshotBytes && host_readable(buffer)) {
       const void* contents = buffer.contents;
       if (contents != nullptr) {
         entry.snapshot.resize((size_t)entry.length);
@@ -161,9 +162,11 @@ struct Recorder {
     }
   }
 
-  void dispatch(bool threads, MTLSize grid, MTLSize group) {
+  void dispatch(bool threads, MTLSize grid, MTLSize group, int indirect = -1, uint64_t offset = 0) {
     TraceStep step;
     step.pso = pso;
+    step.indirect_buffer = indirect;
+    step.indirect_offset = offset;
     step.threads = threads ? 1 : 0;
     step.grid[0] = grid.width;
     step.grid[1] = grid.height;
@@ -476,11 +479,20 @@ void h_set_offset_stride(id obj, SEL sel, NSUInteger offset, NSUInteger stride, 
     ((void (*) SIGNATURE)ORIG) ARGS;                                         \
   }
 
-MTPLX_UNSUPPORTED(
-    h_indirect_dispatch,
-    o_indirect_dispatch,
-    (id obj, SEL sel, id<MTLBuffer> buffer, NSUInteger offset, MTLSize group),
-    (obj, sel, buffer, offset, group))
+using IndirectFn = void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize);
+IndirectFn o_indirect_dispatch = nullptr;
+void h_indirect_dispatch(id obj, SEL sel, id<MTLBuffer> buffer, NSUInteger offset, MTLSize group) {
+  if (Recorder* r = active((__bridge void*)obj)) {
+    r->trace->calls[kDispatchIndirect]++;
+    if (buffer == nil) {
+      r->note_unsupported("indirect_without_buffer");
+    } else {
+      r->dispatch(false, MTLSizeMake(0, 0, 0), group, (int)r->buffer_id(buffer), offset);
+    }
+  }
+  o_indirect_dispatch(obj, sel, buffer, offset, group);
+}
+
 MTPLX_UNSUPPORTED(
     h_execute_range,
     o_execute_range,

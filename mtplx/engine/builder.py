@@ -137,6 +137,8 @@ def build_ir(
                 seen_here[buffer] = "r" if access == "r" else seen_here.get(buffer, "w")
             if access != "r":
                 written.setdefault(buffer, position)
+        if len(step) > 13 and step[13] is not None:
+            seen_here[int(step[13][0])] = "r"
         for buffer, access in seen_here.items():
             if buffer not in first_use:
                 first_use[buffer] = access
@@ -268,6 +270,7 @@ def build_ir(
     # ---- steps
     steps: list[StepIR] = []
     for step in raw_steps:
+        grid = step[13] if len(step) > 13 else None
         steps.append(
             StepIR(
                 kernel=int(step[0]),
@@ -278,10 +281,11 @@ def build_ir(
                 ],
                 inline=[(int(slot), bytes(data)) for slot, data in step[5]],
                 dispatch=(
-                    "threads" if step[7] else "groups",
+                    "indirect" if grid is not None else ("threads" if step[7] else "groups"),
                     tuple(int(v) for v in step[8]),
                     tuple(int(v) for v in step[9]),
                 ),
+                indirect_grid=(id_of[int(grid[0])], int(grid[1])) if grid is not None else None,
                 barrier_before=bool(step[10]),
                 mark=str(step[11]),
                 tg_memory=[(int(slot), int(length)) for slot, length in step[6]],
@@ -323,6 +327,7 @@ def to_spec(ir: ProgramIR) -> tuple:
             tuple(step.dispatch[1]),
             tuple(step.dispatch[2]),
             bool(step.barrier_before),
+            (position[step.indirect_grid[0]], step.indirect_grid[1]) if step.indirect_grid is not None else None,
         )
         for step in ir.steps
     ]

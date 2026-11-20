@@ -34,6 +34,10 @@
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
 }
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buffer
+                         indirectBufferOffset:(NSUInteger)offset
+                        threadsPerThreadgroup:(MTLSize)group {
+}
 - (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
@@ -476,6 +480,25 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
     exec.pso = kernel->pso;
     exec.kernel = step.kernel;
     exec.threads = step.threads ? 1 : 0;
+    exec.indirect_buffer = step.indirect_buffer;
+    exec.indirect_offset = step.indirect_offset;
+    if (step.indirect_buffer >= 0) {
+      const size_t b = (size_t)step.indirect_buffer;
+      const uint64_t offset = step.indirect_offset;
+      if (step.threads || b >= n_buffers || offset % alignof(uint32_t)) {
+        *error = "invalid_indirect_grid";
+        return nullptr;
+      }
+      const auto& buffer = program->buffers[b];
+      const uint64_t size = buffer.role == Role::Pinned ? program->table[b].length : buffer.nbytes;
+      if (offset > size || size - offset < sizeof(MTLDispatchThreadgroupsIndirectArguments)) {
+        *error = "indirect_grid_out_of_bounds";
+        return nullptr;
+      }
+      if (buffer.role == Role::Input) {
+        program->indirect_inputs.emplace_back((int)b, offset);
+      }
+    }
     exec.barrier = step.barrier_before ? 1 : 0;
     exec.barrier_min = 0;
     exec.barrier_kind = 0;
@@ -568,10 +591,15 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
       bool need = false;
       bool write_after_read = false;
       named.clear();
-      for (const auto& [slot, buffer, offset, can_write] : step.bindings) {
-        (void)slot;
-        (void)offset;
-        const size_t b = (size_t)buffer;
+      auto each_access = [&](auto visit) {
+        for (const auto& [slot, buffer, offset, writes] : step.bindings) {
+          visit((size_t)buffer, writes);
+        }
+        if (step.indirect_buffer >= 0) {
+          visit((size_t)step.indirect_buffer, false);
+        }
+      };
+      each_access([&](size_t b, bool can_write) {
         if (epoch_w[b] || (can_write && epoch_r[b])) {
           need = true;
         }
@@ -581,7 +609,7 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
         if (can_write && pend_r[b] && !pend_w[b]) {
           write_after_read = true;
         }
-      }
+      });
       if (need) {
         exec.barrier_min = 1;
         program->barriers_min += 1;
@@ -591,7 +619,7 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
         }
         touched.clear();
       }
-      if (write_after_read) {
+      if (write_after_read || named.size() > kMaxSlots + 1) {
         exec.barrier_kind = 2;
         program->barriers_whole += 1;
         std::fill(pend_w.begin(), pend_w.end(), 0);
@@ -606,10 +634,7 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
           pend_w[b] = 0;
         }
       }
-      for (const auto& [slot, buffer, offset, can_write] : step.bindings) {
-        (void)slot;
-        (void)offset;
-        const size_t b = (size_t)buffer;
+      each_access([&](size_t b, bool can_write) {
         if (can_write) {
           epoch_w[b] = 1;
           pend_w[b] = 1;
@@ -618,7 +643,7 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
           pend_r[b] = 1;
         }
         touched.push_back((uint32_t)b);
-      }
+      });
       if (exec.barrier) {
         program->barriers_recorded += 1;
       }
@@ -783,6 +808,16 @@ std::string Engine::can_run(
       }
     }
   }
+  for (const auto& [buffer, offset] : program.indirect_inputs) {
+    const int member = program.members[(size_t)buffer][0];
+    const mx::array& array = *inputs[(size_t)member];
+    const int64_t shifted = (int64_t)offset + array.offset() - program.inputs[(size_t)member].offset;
+    const uint64_t length = metal_buffer(array.buffer()).length;
+    if (shifted < 0 || shifted % alignof(uint32_t) || (uint64_t)shifted > length ||
+        length - (uint64_t)shifted < sizeof(MTLDispatchThreadgroupsIndirectArguments)) {
+      return "indirect_grid_out_of_bounds";
+    }
+  }
   // Two recorded buffers must not have become one.
   const size_t n = program.input_buffers.size();
   if (n > 1) {
@@ -934,8 +969,9 @@ void Engine::encode(
         barrier(encoder, sel_barrier, MTLBarrierScopeBuffers);
         ++barriers_sent;
       } else if (kind == 1) {
-        __unsafe_unretained id<MTLResource> named[kMaxSlots];
-        const uint16_t count = step.res_len < kMaxSlots ? step.res_len : (uint16_t)kMaxSlots;
+        // Up to one descriptor in addition to all shader binding slots.
+        __unsafe_unretained id<MTLResource> named[kMaxSlots + 1];
+        const uint16_t count = step.res_len;
         for (uint16_t k = 0; k < count; ++k) {
           named[k] = table[barrier_buffers[step.res_pos + k]];
         }
@@ -1006,7 +1042,12 @@ void Engine::encode(
         bound_tg[entry.first] = entry.second;
       }
     }
-    if (step.threads) {
+    if (step.indirect_buffer >= 0) {
+      const int b = step.indirect_buffer;
+      [encoder dispatchThreadgroupsWithIndirectBuffer:table[b]
+                                indirectBufferOffset:(NSUInteger)((int64_t)step.indirect_offset + delta[b])
+                               threadsPerThreadgroup:step.group];
+    } else if (step.threads) {
       dispatch_threads(encoder, sel_threads, step.grid, step.group);
     } else {
       dispatch_groups(encoder, sel_groups, step.grid, step.group);

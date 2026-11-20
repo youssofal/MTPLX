@@ -3111,6 +3111,8 @@ def forward_with_gdn_capture(
 
     from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 
+    from .kernels import verify_head
+    head_offsets = verify_head.origins(text_model, cache, int(inputs.shape[1]))
     fa_mask = create_attention_mask(hidden_states, cache[inner.fa_idx])
     ssm_mask = create_ssm_mask(hidden_states, cache[inner.ssm_idx])
     captures: dict[int, dict[str, mx.array]] = {}
@@ -3207,11 +3209,10 @@ def forward_with_gdn_capture(
 
     pre_norm = hidden_states
     post_norm = inner.norm(hidden_states)
-    logits = (
-        inner.embed_tokens.as_linear(post_norm)
-        if text_model.args.tie_word_embeddings
-        else text_model.lm_head(post_norm)
-    )
+    logits = verify_head.output(head_offsets, post_norm)
+    if logits is None:
+        logits = (inner.embed_tokens.as_linear(post_norm) if text_model.args.tie_word_embeddings
+                  else text_model.lm_head(post_norm))
     if return_hidden:
         hidden = pre_norm if hidden_variant == "pre_norm" else post_norm
         return logits, hidden, captures
