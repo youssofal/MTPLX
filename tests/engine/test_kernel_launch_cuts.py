@@ -43,6 +43,7 @@ WINDOW_ROWS = (9, 13, 17, 25)
 DEFAULT_SET = {
     "decode_widths",
     "expert_block",
+    "verify_expert_widths",
     "gdn_commit",
     "gdn_qkv_view",
     "gdn_rows",

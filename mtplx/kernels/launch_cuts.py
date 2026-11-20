@@ -73,6 +73,7 @@ DEFAULT_ON = frozenset(
     {
         "decode_widths",
         "expert_block",
+        "verify_expert_widths",
         "gdn_commit",
         "gdn_qkv_view",
         "gdn_rows",
@@ -239,6 +240,7 @@ HOMES = (
     "mtplx.kernels.topk_select",
     "mtplx.kernels.qsa_draft_rows",
     "mtplx.kernels.expert_block",
+    "mtplx.kernels.expert_block_wide",
     "mtplx.kernels.recurrent_projections",
     "mtplx.kernels.recurrent_rows",
     "mtplx.kernels.residual_norm",

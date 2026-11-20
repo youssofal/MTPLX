@@ -1052,10 +1052,10 @@ def load(
             logger.info("[recurrent-projections] %s", projection_report)
 
         from .backends import signature
-        from .kernels import attention_verify, launch_cuts, residual_norm
+        from .kernels import attention_verify, expert_block_wide, launch_cuts, residual_norm
         from .kernels.first_use import ProofCache
 
-        cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT, attention_verify.PROJECTIONS)
+        cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT, attention_verify.PROJECTIONS, expert_block_wide.CUT)
         if (launch_cuts.on_gpu() and signature.family(config) == signature.QWEN3_5_MOE
                 and any(launch_cuts.requested(cut) for cut in cuts)):
             from .attention_split import _full_attention_layers
@@ -1070,6 +1070,7 @@ def load(
             attentions = list(_full_attention_layers(model))
             attention_verify.install(attentions, kernel_proofs)
             attention_verify.install_projections(attentions, kernel_proofs)
+            expert_block_wide.install(layers, kernel_proofs)
         elif any(token.strip().lower() in (recurrent_rows.CUT, "+" + recurrent_rows.CUT)
                  for token in (os.environ.get(launch_cuts.ENV) or "").split(",")):
             # Preserve the existing explicit diagnostic on other model families.

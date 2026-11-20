@@ -96,6 +96,27 @@ def test_widths_stop_where_the_model_library_sorts_its_gathers():
     assert expert_block.widths(wide_k) == (1, 2, 3)
 
 
+def test_wide_verify_matches_the_stock_block_across_the_gather_sort_boundary(monkeypatch):
+    from mtplx.kernels import expert_block_wide
+    from mtplx.kernels.first_use import ProofCache
+
+    monkeypatch.setenv(launch_cuts.ENV, "a,+verify_expert_widths")
+    monkeypatch.setattr(expert_block_wide, "gpu_minima", lambda *args, **kwargs: (200, 100))
+    block = make_block(**SHAPES["speed"], seed=41)
+    model = make_model([block])
+    layer = model.language_model.model.layers[0]
+    assert expert_block.install(model)["layers"] == 1
+    expert_block_wide.install([layer], ProofCache(None, None))
+    g = geometry.of_block(block)
+    for rows in (7, 8):
+        h, x = expert_block._operands(g, rows, 39 + rows)
+        with attention_phase("decode_verify"):
+            actual = expert_block.layer_output(layer, h, x)
+            expected = h + expert_block.stock(block, x)
+        assert products.same(actual, expected)
+        assert (rows, tables.EAGER) in getattr(layer, expert_block._ATTR).wide
+
+
 def test_the_search_moves_a_product_whose_rows_differ_to_its_next_form(monkeypatch):
     """A product reported wrong moves to its next library form; one with no form left ends the search."""
 

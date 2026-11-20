@@ -235,11 +235,12 @@ class _Binding:
     forward, and not once a layer.
     """
 
-    __slots__ = ("block", "geometry", "widths", "layer", "served", "counts")
+    __slots__ = ("block", "geometry", "widths", "layer", "served", "counts", "wide")
 
     def __init__(self, block: Any, g: Geometry, layer: int, served: type, counts: bool):
         self.block, self.geometry, self.widths, self.layer = block, g, widths(g), layer
         self.served, self.counts = served, counts
+        self.wide = {}
 
     def _declined(self, why: str) -> None:
         if self.counts:
@@ -271,7 +272,19 @@ class _Binding:
             if phase != "prefill":  # a prompt's last rows are not a decode forward: nothing to count
                 self._declined(f"{rows} rows: a forward outside the decode phases ({phase})")
             return None
-        plan = _PLANS.get((g, rows, context))
+        if rows not in WIDTHS:
+            from ..expert_block_wide import CUT as wide_cut
+
+            if not launch_cuts.requested(wide_cut):
+                return None
+            plan = self.wide.get((rows, context))
+            if plan is None:
+                if self.counts:
+                    launch_cuts.declined(wide_cut, f"{rows} rows, {context}: width did not pass its first-use check")
+                return None
+            launch_cuts.engaged(wide_cut)
+        else:
+            plan = _PLANS.get((g, rows, context))
         if plan is None:
             why = _REFUSED.get((g, rows, context), "not proven at model build")
             self._declined(f"{rows} rows, {context}: {why}")
