@@ -294,7 +294,7 @@ def install(layers, proofs):
             if rows < 2:
                 continue  # each expert of a single row is distinct
             for context in (tables.EAGER, tables.COMPILED):
-                plan = first.wide.get((rows, context)) or expert_block._PLANS.get((g, rows, context))
+                plan = first.wide.get((rows, context)) or first.plans.get((rows, context))
                 if plan is not None and plan.tail and plan.routed:
                     tile = _choice(g, bindings, rows, context, plan, proofs)
                     if tile is not None:

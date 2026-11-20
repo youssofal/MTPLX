@@ -1,5 +1,6 @@
 """Real native replays change their expert grid with the selected rows."""
 from collections import Counter
+from types import SimpleNamespace
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
@@ -11,6 +12,21 @@ from mtplx.engine.site import compare_outputs
 from mtplx.kernels import expert_block
 from mtplx.kernels.expert_block import geometry, live_tiles, products, routed, tables, tail
 from tests.a3b_tiny_synth import tiny_model
+
+
+def test_install_prices_the_models_bound_expert_plan(monkeypatch):
+    normal = SimpleNamespace(tail=True, routed={"routed_in": "normal"})
+    wide = SimpleNamespace(tail=True, routed={"routed_in": "wide"})
+    binding = SimpleNamespace(geometry="shape", widths=(1, 2), plans={(2, tables.EAGER): normal},
+                              wide={(2, tables.COMPILED): wide})
+    layer = SimpleNamespace(**{expert_block._ATTR: binding})
+    monkeypatch.setattr(live_tiles.launch_cuts, "serves", lambda cut: True)
+    monkeypatch.setattr(live_tiles, "_choice", lambda *args: 2)
+    live_tiles.install([layer], proofs=None)
+    assert binding.live_tiles == {
+        (2, tables.EAGER): (2, (("routed_in", "normal"),)),
+        (2, tables.COMPILED): (2, (("routed_in", "wide"),)),
+    }
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
