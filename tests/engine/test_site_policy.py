@@ -1253,7 +1253,9 @@ def test_recordings_of_one_length_with_a_copy_in_another_place_are_recorded_agai
     g1_copybfloat16bfloat16 against" a GDN kernel, then 2,377 rounds of one
     answer on MLX): two recordings of one length, each with one transient copy
     of another array. Neither is the steady program; the next clean recording
-    is, and it is sealed instead of the key being refused."""
+    is, and it is sealed instead of the key being refused. It launches the held
+    recording's kernels minus its copy, so that pair settles on it at once
+    (``copies_only``): no fourth recording."""
 
     steady = ["fake_kernel_0", _GDN, "fake_kernel_1"]
     engine = FakeEngine(_fn)
@@ -1266,12 +1268,13 @@ def test_recordings_of_one_length_with_a_copy_in_another_place_are_recorded_agai
     driver = _Driver(_site(engine))
     for step in range(9):
         driver.call("k", _inputs(step))
-    assert driver.kinds == ["fallback"] + ["record"] * 4 + ["verify", "native", "native", "native"]
+    assert driver.kinds == ["fallback"] + ["record"] * 3 + ["verify"] + ["native"] * 4
     report = driver.site.report()
     assert report["programs_refused"] == {} and report["programs_live"] == 1
-    # One recheck for the moved copy, one for the shorter steady recording,
-    # which replaced the first.
-    assert report["rechecks"] == 2 and report["programs_rerecorded"] == 1
+    # One recheck for the moved copy; the shorter steady recording replaced
+    # the first and the pair settled on it (it is the other minus a copy).
+    assert report["rechecks"] == 1 and report["programs_rerecorded"] == 1
+    assert report["copies_settled"] == 1
     entry = driver.site._entries[next(iter(driver.site._entries))]
     assert [step.kernel_name for step in entry.ir.steps] == steady
 
@@ -1316,7 +1319,9 @@ def test_a_recording_with_a_copy_the_live_step_does_not_make_is_recorded_again()
         lane.call(("step", 1024), _inputs(step), family="step", kin="step")
     assert lane.kinds[5:] == ["mlx", "record", "record", "verify", "native", "native"]
     report = lane.site.report()
-    assert report["steady_by_kin"] == 1 and report["programs_rerecorded"] == 1
+    # The clean recording is the copying one minus its copy: the pair settles
+    # on it (``copies_only``) before the live step is asked.
+    assert report["copies_settled"] == 1 and report["programs_rerecorded"] == 1
     assert report["programs_refused"] == {} and report["programs_live"] == 2
     newest = list(lane.site._entries.values())[-1]
     assert [step.kernel_name for step in newest.ir.steps] == steady
@@ -1390,3 +1395,40 @@ def test_copy_moved_reads_only_the_first_differing_kernel():
     assert copy_moved(program("k0", "k1"), program("k0", "k2")) is None
     assert copy_moved(program("k0", "custom_kernel_mtplx_kv_copy_t"), program("k0", "k2")) is None
     assert copy_moved(a, a) is None
+
+
+def test_recordings_that_differ_only_by_copies_settle_on_the_shorter_without_rests():
+    """MLX copies a bank it cannot write in place because a command buffer it
+    committed earlier in the same evaluation still holds it: whether it does
+    depends on how far the GPU has got. Recordings that alternate between the
+    two are one program; each pair settles on the shorter (in place) at once,
+    whichever of the two came first, and no key ever rests."""
+
+    steady = ["fake_kernel_0", _GDN, "fake_kernel_1"]
+    copying = ["fake_kernel_0", _COPY, _GDN, _COPY, "fake_kernel_1"]
+    for builds in ([copying, steady], [steady, copying]):
+        engine = FakeEngine(_fn)
+        engine.kernels_by_build = list(builds) * 4
+        driver = _Driver(_site(engine))
+        for step in range(7):
+            driver.call("k", _inputs(step))
+        assert driver.kinds == ["fallback", "record", "record", "verify", "native", "native", "native"], builds
+        report = driver.site.report()
+        assert report["copies_settled"] == 1 and "rests" not in report and "rechecks" not in report, report
+        entry = driver.site._entries[next(iter(driver.site._entries))]
+        assert [step.kernel_name for step in entry.ir.steps] == steady
+
+
+def test_a_length_difference_that_is_not_only_copies_is_still_checked_again():
+    """Only MLX's copies settle a pair: a recording that launches another
+    kernel as well is the program's own difference and takes the old patience."""
+
+    steady = ["fake_kernel_0", _GDN, "fake_kernel_1"]
+    other = ["fake_kernel_0", _COPY, _GDN, "fake_kernel_2", "fake_kernel_1"]
+    engine = FakeEngine(_fn)
+    engine.kernels_by_build = [other, steady, steady]
+    driver = _Driver(_site(engine))
+    for step in range(6):
+        driver.call("k", _inputs(step))
+    report = driver.site.report()
+    assert "copies_settled" not in report and report["rechecks"] == 1, report

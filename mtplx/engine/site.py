@@ -445,6 +445,34 @@ def launch_difference(first: ProgramIR, second: ProgramIR, limit: int = 4) -> st
 _COPY_KERNEL = re.compile(r"^[a-z]+\d*_(?:dynamic_)?copy")
 
 
+def copies_only(shorter: ProgramIR, longer: ProgramIR) -> bool:
+    """True when ``longer`` launches exactly ``shorter``'s kernels in order,
+    plus some of MLX's copy kernels and nothing else.
+
+    MLX writes an array in place only when nothing else holds it at the moment
+    the write is encoded. Inside one evaluation it commits a command buffer
+    every few dozen launches, and a committed buffer holds the arrays it used
+    until the GPU has run it; so whether a later write into the same bank
+    finds it free depends on how far the GPU has got, and a recording can carry
+    a whole copy of a bank that another recording of the same call writes in
+    place. Such a pair is one program: the shorter is it (MLX's own in-place
+    writes), and its first-use bit check stays the proof of its bits.
+    """
+
+    if len(longer.steps) <= len(shorter.steps):
+        return False
+    extra = 0
+    position = 0
+    for step in longer.steps:
+        if position < len(shorter.steps) and step.kernel_name == shorter.steps[position].kernel_name:
+            position += 1
+            continue
+        if not _COPY_KERNEL.match(step.kernel_name or ""):
+            return False
+        extra += 1
+    return position == len(shorter.steps) and extra == len(longer.steps) - len(shorter.steps)
+
+
 def copy_moved(first: ProgramIR, second: ProgramIR) -> str | None:
     """Where two recordings of one length first launch different kernels, when
     one of the two kernels there is one of MLX's copies; else None.
@@ -815,6 +843,8 @@ class ReplaySite:
             "programs_rerecorded": 0,
             "rechecks": 0,
             "rests": 0,
+            # Recording pairs that differed only by MLX's copies, settled on the shorter.
+            "copies_settled": 0,
             "timed": 0,
             "check_timed": 0,
             "record_s": 0.0,
@@ -978,7 +1008,7 @@ class ReplaySite:
         if timing:
             report["check_timing_ms"] = timing
         for name in ("stability_checked", "stability_not_comparable", "steady_by_kin",
-                     "programs_rerecorded", "rechecks", "rests"):
+                     "programs_rerecorded", "rechecks", "rests", "copies_settled"):
             value = delta(name)
             if value:
                 report[name] = value
@@ -2040,14 +2070,18 @@ class ReplaySite:
         return None
 
     def _one_program(self, entry: _Entry, ir: ProgramIR) -> str:
-        """The second recording against the first: "same", "shorter", "longer"
-        or "refused" (the key was refused here).
+        """The second recording against the first: "same", "shorter",
+        "shorter_settled", "longer" or "refused" (the key was refused here).
 
         MLX writes a state bank in place only when nothing else holds it at
         the moment the write is encoded; otherwise it copies the whole bank
         first, one more launch. So one recording can be longer than another
-        of the same geometry. The shorter one is the steady program; the
-        check is repeated (a few times) until two recordings agree.
+        of the same geometry. The shorter one is the steady program. When the
+        longer launches exactly the shorter's kernels plus MLX copies
+        (``copies_only``), the pair settles on the shorter at once ("same"
+        when the held one is the shorter, "shorter_settled" when the new one
+        is); any other length difference is checked again (a few times) until
+        two recordings agree.
 
         MLX leaves an arbitrary stride on a dimension of extent 1 and hands it
         to some kernels inside their arguments, in a form that follows the
@@ -2090,6 +2124,16 @@ class ReplaySite:
             # Which kernels make the difference: a whole-bank copy reads as
             # one copy kernel per bank, anything else is another question.
             extra = launch_difference(first, ir)
+            shorter, longer = (ir, first) if now < was else (first, ir)
+            if copies_only(shorter, longer):
+                # The longer one is the shorter plus copies of arrays something
+                # (a command buffer still running) held when they were written:
+                # the shorter is the program. One pair settles it, no rests.
+                self.counters["copies_settled"] += 1
+                self._say("canonical", f"recordings of {entry.digest} differ only by MLX copies "
+                                       f"({was} launches, then {now}: {extra}); the shorter, written "
+                                       f"in place, is the program", limit=4)
+                return "shorter_settled" if now < was else "same"
             what = f"differ in length ({was} launches, then {now}: {extra})"
             spent = f"{was} launches against {now} ({extra})"
         if difference is None:
@@ -2146,6 +2190,10 @@ class ReplaySite:
             elif verdict == "shorter":
                 self.counters["programs_rerecorded"] += 1
                 if self._hold_recording(entry, ir) and self._steady_elsewhere(entry, ir):
+                    self._seal(engine, ticket._key, entry)
+            elif verdict == "shorter_settled":
+                self.counters["programs_rerecorded"] += 1
+                if self._hold_recording(entry, ir):
                     self._seal(engine, ticket._key, entry)
             return
         if not self._hold_recording(entry, ir):
