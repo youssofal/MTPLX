@@ -45,9 +45,9 @@ kernel repeats MLX 0.32.2's own arithmetic in the same order:
 
 The read therefore engages only where that is its parent: inside a compiled
 step body (the fused elementwise lowering), in bfloat16 or float16, with
-unquantized mixers. Generation 15 and newer, including dual-die GPUs, use
-the wide projection. Earlier GPUs fuse the stream write and norm and issue
-MLX's own tiled products so the dot products retain their reduction order.
+unquantized mixers. The wide projection serves single-die GPUs from generation
+15 and dual-die GPUs from generation 17. The earlier single-die tiled lowering
+is available for explicit qualification with the read switch.
 ``install`` proves every width it enables on this GPU against the
 compiled stock chain with the model's own weights before the first verify
 trace; a difference, a build failure or a refused thread count turns the read
@@ -1141,6 +1141,12 @@ def device_route(architecture: Optional[str]) -> tuple[bool, str]:
     generation, klass = int(match.group(1)), match.group(2)
     if generation < 13 or klass not in {"g", "s", "d"}:
         return False, f"{architecture}: unsupported Metal GPU class"
+    if klass == "d" and generation < 17:
+        # Issue 455: dual-die wrong output has no reproducible root cause.
+        # A single successful bit comparison cannot rule out an intermittent fault.
+        return False, f"{architecture}: the pre-generation-17 dual-die read is unqualified"
+    if generation < 15 and os.environ.get(ENV, "").strip().lower() not in {"1", "true", "on", "yes"}:
+        return False, f"{architecture}: the tiled read awaits real-pack token and restore parity"
     return True, ""
 
 
