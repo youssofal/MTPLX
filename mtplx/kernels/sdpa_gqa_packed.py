@@ -65,6 +65,7 @@ import os
 import mlx.core as mx
 
 from .sdpa_2pass_paged import _paged_reduce_kernel, unnormalized_partials_dtype
+from .sdpa_2pass import _compute_blocks
 
 # F23b (2026-08-16): contract bails, keyed by the first gate that declined.
 # Every ``return None`` below silently routes the caller back to fused SDPA
@@ -175,10 +176,8 @@ def _packed_partials_kernel():
                 if (QH > 2) score2.z += q[6][i] * k_vec[i];
                 if (QH > 3) score2.w += q[7][i] * k_vec[i];
             }
-            for (int off = 16; off > 0; off >>= 1) {
-                score += simd_shuffle_xor(score, off);
-                if (QH > 0) score2 += simd_shuffle_xor(score2, off);
-            }
+            score = mtplx_score_sum<StockReduction>(score);
+            if (QH > 0) score2 = mtplx_score_sum<StockReduction>(score2);
             float4 new_max = metal::max(max_score, score);
             float4 factor = fast::exp(max_score - new_max);
             float4 exp_score = fast::exp(score - new_max);
@@ -238,10 +237,8 @@ def _packed_partials_kernel():
                     if (QH > 2) score2.z += q[6][i] * k_vec[i];
                     if (QH > 3) score2.w += q[7][i] * k_vec[i];
                 }
-                for (int off = 16; off > 0; off >>= 1) {
-                    score += simd_shuffle_xor(score, off);
-                    if (QH > 0) score2 += simd_shuffle_xor(score2, off);
-                }
+                score = mtplx_score_sum<StockReduction>(score);
+                if (QH > 0) score2 = mtplx_score_sum<StockReduction>(score2);
                 // Query row j attends to n iff n <= n_kv - QL + j.
                 float4 vis;
                 vis.x = (n <= n_kv - QL + 0) ? 1.0f : 0.0f;
@@ -291,7 +288,12 @@ def _packed_partials_kernel():
                 + ((size_t)o_offset * blocks + block_idx) * V
                 + simd_lid * v_per_thread;
             for (int i = 0; i < v_per_thread; ++i) {
-                p[i] = static_cast<PartT>(o[j][i]);
+                float numerator = o[j][i];
+                // Match the stock intermediate rounding when representable.
+                // The float storage still preserves large FP16 numerators.
+                p[i] = (StockReduction && metal::abs(numerator) <= 65504.0f)
+                    ? static_cast<PartT>(static_cast<InT>(numerator))
+                    : static_cast<PartT>(numerator);
             }
             if (simd_lid == 0) {
                 const float se = (j < 4) ? sum_exp[j] : sum_exp2[j - 4];
@@ -314,6 +316,17 @@ def _packed_partials_kernel():
             "blocks",
         ],
         output_names=["partials", "sums", "maxs"],
+        header="""
+            template <bool StockReduction>
+            inline float4 mtplx_score_sum(float4 x) {
+                if constexpr (StockReduction) {
+                    return float4(simd_sum(x.x), simd_sum(x.y), simd_sum(x.z), simd_sum(x.w));
+                }
+                for (int offset = 16; offset > 0; offset >>= 1)
+                    x += simd_shuffle_xor(x, offset);
+                return x;
+            }
+        """,
         source=source,
     )
 
@@ -329,8 +342,23 @@ def verify_widths(wide=False):
     return range(2, 17 if wide else 9)
 
 
-def verify_kernel(rows, wide):
+def verify_kernel(rows, wide, *, portable=False):
+    if portable and rows <= 8:
+        return sdpa_gqa_packed_portable
     return sdpa_gqa_packed_tail_grouped if wide and rows >= 7 else sdpa_gqa_packed_tail
+
+
+def _portable_vector_blocks(simds, capacity):
+    return _env_blocks_override() or _compute_blocks(simds, capacity, stock=True)
+
+
+def _reduction_plan(kernel, heads, rows, capacity):
+    if kernel is sdpa_gqa_packed_portable:
+        simds = rows * (heads[0] // heads[1])
+        if simds > 32:
+            return "packed_value_rows"
+        return _portable_vector_blocks(simds, capacity)
+    return _blocks_for_capacity(capacity)
 
 
 def threshold_from_env(default=TENSOR_UNIT_FLOOR):
@@ -428,6 +456,8 @@ def check_attention(kernel, heads, dtype, rows, capacity):
     if got.shape != stock.shape or got.dtype != stock.dtype:
         return None, Mismatch("packed attention returned a different shape or dtype")
     mx.eval(got, stock)
+    if kernel is sdpa_gqa_packed_portable and not mx.array_equal(got, stock).item():
+        return None, Mismatch(f"portable verify differs from stock at {rows} rows and capacity {capacity}")
     packed_error = stock_error = peak = 0.0
     for head in range(hk):
         group = slice(head * (hq // hk), (head + 1) * (hq // hk))
@@ -457,12 +487,16 @@ def prove_attention(proofs, lane, kernel, heads, dtype, rows, max_context):
         capacities = [max_context]
     results = []
     for capacity in capacities:
-        key = [*heads, str(dtype), rows, capacity, _blocks_for_capacity(capacity)]
-        result, why = proofs.decide(lane, key, lambda: check_attention(kernel, heads, dtype, rows, capacity))
+        result, why = _prove_capacity(proofs, lane, kernel, heads, dtype, rows, capacity)
         if why:
             return None, why
         results.append(result)
     return results, None
+
+
+def _prove_capacity(proofs, lane, kernel, heads, dtype, rows, capacity):
+    key = [*heads, str(dtype), rows, capacity, kernel.__name__, _reduction_plan(kernel, heads, rows, capacity)]
+    return proofs.decide(lane, key, lambda: check_attention(kernel, heads, dtype, rows, capacity))
 
 
 def _price_capacity(kernel, heads, dtype, rows, capacity):
@@ -479,6 +513,8 @@ def _price_capacity(kernel, heads, dtype, rows, capacity):
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=d**-0.5, mask=mask)
 
     def packed(q, k, v, off, mask):
+        if kernel is sdpa_gqa_packed_portable:
+            return kernel(queries=q, keys=k, values=v, offset=off, scale=d**-0.5, mask=mask)
         return kernel(queries=q, keys=k, values=v, offset=off, scale=d**-0.5)
 
     return gpu_minima(stock, packed, [q, k, v, offset, mask])
@@ -492,15 +528,25 @@ def portable_thresholds(geometry, proofs, threshold, max_context, *, dtype, wide
     thresholds = {}
     cut = "packed_verify_attention"
     for rows in verify_widths(wide):
-        kernel = verify_kernel(rows, wide)
-        lane = "gqa_packed_sdpa_grouped" if wide and rows >= 7 else "gqa_packed_sdpa"
+        kernel = verify_kernel(rows, wide, portable=True)
+        lane = "gqa_packed_sdpa_grouped" if kernel is sdpa_gqa_packed_tail_grouped else "gqa_packed_sdpa"
         _, why = prove_attention(proofs, lane, kernel, heads, dtype, rows, max_context)
         if not launch_cuts.model_verdict(cut, why):
             continue
         capacity = threshold
         previous_loss = None
         while capacity <= max_context:
-            shape = [*heads, rows, str(dtype), lane, capacity, _blocks_for_capacity(capacity)]
+            # A smaller allocation can use a different stock reduction. A
+            # mismatch there cannot veto a larger, independently proved grid.
+            if kernel is sdpa_gqa_packed_portable:
+                _, why = _prove_capacity(proofs, lane, kernel, heads, dtype, rows, capacity)
+                if why:
+                    launch_cuts.model_verdict(cut, why)
+                    if why.startswith("portable verify differs from stock"):
+                        capacity *= 2
+                        continue
+                    break
+            shape = [*heads, rows, str(dtype), lane, capacity, _reduction_plan(kernel, heads, rows, capacity)]
             _, why = proofs.decide(cut, shape, lambda: (True, None),
                                    race=lambda _: _price_capacity(kernel, heads, dtype, rows, capacity))
             if launch_cuts.model_verdict(cut, f"{rows} rows at {capacity}: {why}" if why else None):
@@ -518,6 +564,12 @@ def portable_thresholds(geometry, proofs, threshold, max_context, *, dtype, wide
     return thresholds
 
 
+def sdpa_gqa_packed_portable(*, queries, keys, values, offset, scale, mask=None):
+    """Group the verify rows using the arithmetic chosen for this geometry by the target."""
+    return sdpa_gqa_packed_tail(queries=queries, keys=keys, values=values, offset=offset,
+                                scale=scale, stock_reduction=True, mask=mask)
+
+
 def sdpa_gqa_packed_tail(
     *,
     queries: mx.array,
@@ -526,6 +578,8 @@ def sdpa_gqa_packed_tail(
     offset: int | mx.array,
     scale: float,
     max_q_len: int = 8,
+    stock_reduction: bool = False,
+    mask: mx.array | None = None,
 ) -> mx.array | None:
     """Tail-causal SDPA over the first ``offset`` rows of full KV buffers.
 
@@ -577,7 +631,18 @@ def sdpa_gqa_packed_tail(
             return _bail("offset_range")
         offset_arr = mx.array([offset_int], dtype=mx.int32)
 
-    blocks = _blocks_for_capacity(capacity)
+    if stock_reduction and gqa_factor * q_len > 32:
+        # The target uses a matrix product here. Keep its query and score
+        # shapes, including the rounding at softmax, then pack the value read.
+        query = (queries * scale).reshape(bsz, hk, gqa_factor, q_len, d)
+        scores = (query @ keys[:, :, None].swapaxes(-1, -2)).reshape(bsz, hq, q_len, capacity)
+        if mask is None:
+            mask = mx.arange(capacity) <= offset_arr - q_len + mx.arange(q_len)[:, None]
+        probs = mx.softmax(mx.where(mask, scores, mx.finfo(queries.dtype).min), axis=-1, precise=True)
+        return (probs.reshape(bsz, hk, gqa_factor * q_len, capacity) @ values).reshape(bsz, hq, q_len, vdim)
+
+    blocks = (_portable_vector_blocks(gqa_factor * q_len, capacity)
+              if stock_reduction else _blocks_for_capacity(capacity))
     if blocks <= 0 or blocks % 32:
         return _bail("blocks_geometry")
 
@@ -603,6 +668,7 @@ def sdpa_gqa_packed_tail(
         template=[
             ("InT", queries.dtype),
             ("PartT", partial_dtype),
+            ("StockReduction", stock_reduction),
             ("D", d),
             ("V", vdim),
             ("GQA_F", gqa_factor),
