@@ -258,6 +258,43 @@ def test_the_windows_are_the_keys_and_values_of_full_attention_layers():
 
 
 @gpu
+@pytest.mark.skipif(not real_engine_available(), reason="the compiled executor is not built")
+def test_a_failed_recording_closes_before_retry_and_counts_once(runtime, monkeypatch):
+    from mtplx.server.openai import _native_rounds
+
+    site = _fresh_site(runtime, monkeypatch, "native")
+    original = graphbank.CompiledVerifyBank._verify_program
+    fallback = graphbank.CompiledVerifyBank._fallback
+    failed = False
+
+    def verify(bank, *args):
+        function = original(bank, *args)
+
+        def step(*operands):
+            nonlocal failed
+            if not failed and site._open is not None and site._open.kind == "record":
+                failed = True
+                raise KeyError("missing capture")
+            return function(*operands)
+
+        return step
+
+    def retry(bank, *args, **kwargs):
+        if kwargs["reason"] == "exception:KeyError":
+            assert site._open is None and not site._engine.recording()
+        return fallback(bank, *args, **kwargs)
+
+    monkeypatch.setattr(graphbank.CompiledVerifyBank, "_verify_program", verify)
+    monkeypatch.setattr(graphbank.CompiledVerifyBank, "_fallback", retry)
+    result = _answer(runtime, sampler=GREEDY)
+    rounds = _native_rounds(result.stats.to_dict())
+    assert failed and rounds["native"] > 0
+    assert rounds["mlx_reasons"]["exception:KeyError"] == 1
+    assert sum(rounds["mlx_reasons"].values()) + rounds["native"] == rounds["rounds"]
+    assert site.report()["abandoned"] == {"exception:KeyError": 1}
+
+
+@gpu
 @pytest.mark.parametrize("executor", EXECUTORS)
 @pytest.mark.parametrize("sampler", [FAMILY, GREEDY], ids=["family_sampler", "greedy"])
 def test_engine_on_gives_the_tokens_and_logits_of_engine_off(runtime, monkeypatch, executor, sampler):

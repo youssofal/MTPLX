@@ -5431,6 +5431,7 @@ class CompiledVerifyBank:
                 reason=reason,
             )
         length = _decode_length(input_ids)
+        native = None
         try:
             bucket = self._resolve_bucket(cache, length)
             if bucket is None:
@@ -5577,6 +5578,10 @@ class CompiledVerifyBank:
                 # state the eager fallback would read: nothing can serve
                 # this round, and the request ends (mtplx/engine/site.py).
                 raise
+            if native is not None:
+                # A recording must close before eager work starts. A native
+                # program that wrote live inputs cannot retry.
+                native.abandon(f"exception:{type(exc).__name__}", repr(exc)[:200])
             self._exception_failures += 1
             compiled_verify_status["transient_exception_count"] = (
                 int(compiled_verify_status.get("transient_exception_count", 0)) + 1
