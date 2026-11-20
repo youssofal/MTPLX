@@ -1,0 +1,31 @@
+"""Shared and disjoint expert assignments preserve each request's original slot order."""
+
+from types import SimpleNamespace
+
+import mlx.core as mx
+import pytest
+
+from mtplx.kernels.expert_block import cohort, products
+from mtplx.kernels.expert_block.geometry import Packing, Product
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_grouped_projections_match_independent_solo_gathers(dtype, bits):
+    rows, top_k, size = 8, 3, 512
+    ids = mx.array([[1, i + 2, 0] if i % 2 else [i + 2, 0, 1] for i in range(rows)], mx.uint32)
+    weights = mx.random.normal((rows+2, 32, size), key=mx.random.key(141)).astype(dtype)
+    w, s, b = mx.quantize(weights, group_size=64, bits=bits)
+    matrix = SimpleNamespace(weight=w, scales=s, biases=b)
+    shape = Product(size, 32, Packing(64, bits))
+    groups = cohort.group_pairs(ids)
+    assert int(mx.sum(groups[:, 0] > 0).item()) == rows + 2
+    for per_pair in (False, True):
+        x = mx.random.normal((rows, top_k if per_pair else 1, 1, size), key=mx.random.key(51)).astype(dtype)
+        expected = mx.concatenate([
+            mx.gather_qmm(x[i:i+2], w, s, b, rhs_indices=ids[i:i+2], transpose=True, group_size=64, bits=bits)
+            for i in range(0, rows, 2)
+        ]).reshape(rows, top_k, -1)
+        # The first-use arithmetic choice is device-specific.
+        assert any(products.same(cohort.project(matrix, shape, form, x, ids, groups, per_pair=per_pair), expected)
+                   for form in (products.FAST, products.PLAIN))
