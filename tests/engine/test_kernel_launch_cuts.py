@@ -70,7 +70,8 @@ DEFAULT_SET = {
 NAMED_ONLY = ("topk_select", "qsa_draft_rows")
 
 
-PRICED_PREFILL_AND_VERIFY = {"packed_verify_attention"}
+APPROVED_ATTENTION = {"packed_verify_attention"}
+APPROVED_DRAFT = {"compact_draft_vocabulary", "compact_draft_weights", "sampled_draft_chain"}
 
 
 def _class_a() -> list[str]:
@@ -105,7 +106,7 @@ def test_switch_default_is_the_default_set_and_zero_is_none(monkeypatch):
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     names = _class_a()
     assert DEFAULT_SET | set(NAMED_ONLY) <= set(names)
-    defaults = DEFAULT_SET | PRICED_PREFILL_AND_VERIFY
+    defaults = DEFAULT_SET | APPROVED_ATTENTION | APPROVED_DRAFT
     assert set(launch_cuts.DEFAULT_ON) == defaults
     for value in (None, "a"):
         if value is not None:
@@ -189,7 +190,7 @@ def test_default_set_cannot_grant_a_new_sampling_or_rounding_class(monkeypatch, 
 def test_unadmitted_class_c_cuts_are_off_unless_named(monkeypatch):
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     for name, (klass, _what) in launch_cuts.CUTS.items():
-        if klass == "C" and name not in PRICED_PREFILL_AND_VERIFY:
+        if klass == "C" and name not in APPROVED_ATTENTION:
             assert not launch_cuts.requested(name)
             monkeypatch.setenv(launch_cuts.ENV, f"a,{name}")
             assert launch_cuts.requested(name)
@@ -960,7 +961,7 @@ def test_cuts_are_proven_on_the_gpu_path_an_m1_to_m4_takes():
     line = next(l for l in out.stdout.splitlines() if l.startswith("REPORT "))
     report = json.loads(line[len("REPORT "):])
     for name, entry in report.items():
-        if name in PRICED_PREFILL_AND_VERIFY | {"draft_expert_block", "moe_prefill_combine", "compact_draft_vocabulary", "compact_draft_weights", "sampled_draft_chain"}:
+        if name in APPROVED_ATTENTION | APPROVED_DRAFT | {"draft_expert_block", "moe_prefill_combine"}:
             assert entry["proven"] is None  # no model or request in this process
             continue
         if entry["requested"] and entry["off_reason"] != "the rows kernel itself is off on this GPU":

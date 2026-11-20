@@ -252,7 +252,7 @@ def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(mon
         tiny_model(vocab_size=248_320), SimpleNamespace(eos_token_id=0)))
     actual = mx.device_info
     monkeypatch.setattr(mx, "device_info", lambda *args: {**actual(*args), "device_name": "unrecognized GPU"})
-    monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "a,+sampled_draft_chain,+compact_draft_weights,+compact_draft_vocabulary")
+    monkeypatch.delenv("MTPLX_QWEN4_LAUNCH_CUTS", raising=False)
     config = json.loads((path / "config.json").read_text())
     config["public_model_id"] = "unrecognized-serving-id"
     (path / "config.json").write_text(json.dumps(config))
