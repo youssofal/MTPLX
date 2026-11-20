@@ -6836,7 +6836,10 @@ def test_config_set_writes_model_directory_array(tmp_path, capsys):
     ]
 
 
-def test_debug_hotpath_reports_next_kernel_boundary(capsys):
+def test_debug_hotpath_reports_next_kernel_boundary(capsys, monkeypatch):
+    # The report inspects the native source in the checkout. A wheel
+    # contains the built extension and can be installed outside that tree.
+    monkeypatch.setattr(public, "repo_root", lambda: Path(__file__).resolve().parents[1])
     code = main(["debug", "hotpath"])
 
     payload = json.loads(capsys.readouterr().out)

@@ -200,7 +200,7 @@ def test_every_installed_head_is_repaired_only_where_a_gain_missed_its_shift():
     # Every head layout the loader reads (mtp.safetensors, mtp/weights.safetensors,
     # model-mtp.safetensors): the Qwen 3.5 and 3.6 dense packs keep theirs in mtp/.
     heads = (
-        sorted({path for rel in MTP_SIDECAR_FALLBACKS for path in models.glob(f"*/{rel}")})
+        sorted({path for rel in MTP_SIDECAR_FALLBACKS for path in models.glob(f"*/{rel}") if path.is_file()})
         if models.is_dir()
         else []
     )
