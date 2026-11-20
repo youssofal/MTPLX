@@ -4,18 +4,14 @@ Each threadgroup reads one original weight pack and writes directly into one
 contiguous result. The model keeps its original weights for every other call.
 """
 
-from dataclasses import asdict, dataclass
-from functools import lru_cache
-from itertools import accumulate
+from dataclasses import dataclass
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from . import launch_cuts
-from .first_use import Mismatch
-from .expert_block import products, tables
+from . import launch_cuts, parallel_projections
 from . import library_source
-from .expert_block.geometry import Product, Unfit, dense_product, pack
+from .expert_block.geometry import Product, Unfit, dense_product
 
 
 NAMES = ("qkv", "z", "b", "a")
@@ -36,72 +32,20 @@ def modules(layer):
     return tuple(getattr(layer, "in_proj_" + name) for name in NAMES)
 
 
-@lru_cache(maxsize=None)
-def _kernel(shapes: tuple[Product, ...], rows: int, forms: tuple[str, ...]):
-    ends = tuple(accumulate(products.blocks(shape.outputs) for shape in shapes))
-    body = [
-        "const uint sg = simdgroup_index_in_threadgroup;",
-        "const uint lane = thread_index_in_simdgroup;",
-        "const uint block = threadgroup_position_in_grid.y;",
-    ]
-    inputs = ["x"]
-    for name, product, end, begin, form in zip(NAMES, shapes, ends, (0, *ends), forms):
-        buffers = tuple(name + suffix for suffix in ("_w", "_s", "_b"))
-        inputs.extend(buffers)
-        statement = products.every_row(form, product, name.upper(), buffers, "x", name, f"(block - {begin}u)", rows)
-        body.append(f"if (block < {end}u) {{ {statement} return; }}")
-    source = "\n".join(body)
-    header = products.header({"ROWS": rows}, dict(zip((n.upper() for n in NAMES), shapes)))
-    return mx.fast.metal_kernel(
-        name=products.named("recurrent_inputs", header, source), input_names=inputs,
-        output_names=list(NAMES), header=header, source=source,
-    )
+def _launch(matrices, shapes, forms, x):
+    return parallel_projections.launch(matrices, shapes, forms, x, names=NAMES[-len(shapes):], kind="recurrent_inputs")
 
 
-def _launch(layers, shapes, forms, x):
-    rows = int(x.shape[1])
-    groups = sum(products.blocks(shape.outputs) for shape in shapes)
-    return tuple(_kernel(shapes, rows, forms)(
-        inputs=[x, *(leaf for layer in layers for leaf in pack(layer))],
-        template=[("T", x.dtype)], grid=(products.THREADS, groups, 1),
-        threadgroup=(products.THREADS, 1, 1),
-        output_shapes=[(1, rows, shape.outputs) for shape in shapes],
-        output_dtypes=[x.dtype] * len(shapes),
-    ))
+def _prove(matrices, shapes, rows, context):
+    return parallel_projections.prove(matrices, shapes, rows, context, names=NAMES[-len(shapes):], kind="recurrent_inputs")
 
 
-def _prove(layers, shapes, rows, context):
-    dtype = layers[0].scales.dtype
-    width = shapes[0].inputs
-    cases = [mx.random.normal((1, rows, width), key=mx.random.key(71 * rows)).astype(dtype)]
-    for index, (layer, shape) in enumerate(zip(layers, shapes)):
-        for sample in range(products.sharp_cases(rows)):
-            sharp = products.sharp_rows(pack(layer), shape, dtype, rows, seed=163 * index + sample)
-            if sharp is not None:
-                cases.append(sharp.reshape(1, rows, width))
-    expected = [tables.run(context, lambda x: tuple(layer(x) for layer in layers), x) for x in cases]
-
-    def disagree(forms):
-        ordered = tuple(forms[name] for name in NAMES)
-        failed = set()
-        for x, want in zip(cases, expected):
-            got = tables.run(context, lambda v: _launch(layers, shapes, ordered, v), x)
-            failed.update(name for name, old, new in zip(NAMES, want, got) if not products.same(old, new))
-        return sorted(failed)
-
-    chosen, reason = products.settle(dict(zip(NAMES, ((shape, rows) for shape in shapes))), disagree)
-    return (tuple(chosen[name] for name in NAMES) if chosen else None), reason
-
-
-def _check_group(layers, shapes, rows, context):
-    first, why = _prove(modules(layers[0]), shapes, rows, context)
-    if why or first is None:
-        return None, why or "no proven arithmetic"
-    if len(layers) > 1:
-        last, why = _prove(modules(layers[-1]), shapes, rows, context)
-        if why or last != first:
-            return None, why or Mismatch("the last recurrent layer selected different arithmetic")
-    return list(first), None
+def _select(layers, shapes, rows, context, proofs):
+    # A partial group contains the two gates, the tail of the same original matrices.
+    first = modules(layers[0])[-len(shapes):]
+    last = first if len(layers) == 1 else modules(layers[-1])[-len(shapes):]
+    return parallel_projections.select(first, last, shapes, rows, context, proofs,
+                                       cut=CUT, names=NAMES[-len(shapes):], kind="recurrent_inputs")
 
 
 def _decline(reason):
@@ -120,7 +64,7 @@ def install(model, geometry, proofs):
     heads = geometry.recurrent
     outputs = (heads.conv_width, heads.value_width, heads.value_heads, heads.value_heads)
     by_shape = {}
-    report = {"layers": 0, "served": [], "declined": {}}
+    report = {"layers": 0, "served": [], "gate_pairs": [], "declined": {}}
     for index, layer in enumerate(recurrent):
         layer._mtplx_recurrent_inputs = None  # A fresh install must supersede even a now-ineligible binding.
         try:
@@ -139,20 +83,28 @@ def install(model, geometry, proofs):
             launch_cuts.declined(CUT, f"{label}: {exc}")
             continue
         by_shape.setdefault((shapes, dtype), []).append(layer)
-    # The bit-proved products save three encodes on either die layout.
+    # A full group saves three encodes. A proved gate pair saves one.
     for (shapes, dtype), layers in by_shape.items():
         plans = {}
         for rows in WIDTHS:
             for context in ("eager", "compiled"):
                 label = f"{rows} rows, {context}"
-                key = [str(dtype), [asdict(shape) for shape in shapes], rows, context]
-                forms, reason = proofs.decide(CUT, key, lambda: _check_group(layers, shapes, rows, context))
-                if reason:
-                    report["declined"][label] = reason
-                    launch_cuts.declined(CUT, f"{label}: {reason}")
-                else:
+                forms, reason = _select(layers, shapes, rows, context, proofs)
+                if reason is None:
                     plans[rows, context] = tuple(forms)
                     report["served"].append(label)
+                    continue
+                report["declined"][label] = reason
+                launch_cuts.declined(CUT, f"{label}: {reason}")
+                # A tiled parent may produce different large products while
+                # both small gates still use the proven row arithmetic.
+                gates, gate_reason = _select(layers, shapes[2:], rows, context, proofs)
+                if gates is not None:
+                    plans[rows, context] = tuple(gates)
+                    report["gate_pairs"].append(label)
+                else:
+                    report["declined"][f"{label}, gates"] = gate_reason
+                    launch_cuts.declined(CUT, f"{label}, gates: {gate_reason}")
         if plans:
             for index, layer in enumerate(layers):
                 layer._mtplx_recurrent_inputs = Binding(modules(layer), shapes, dtype, plans, counts=index == 0)
@@ -183,8 +135,13 @@ def project(binding, x, *, layer=None):
         return None
     if binding.counts:
         launch_cuts.engaged(CUT)
-    return _launch(binding.matrices, binding.shapes, forms, x)
+    if len(forms) == len(NAMES):
+        return _launch(binding.matrices, binding.shapes, forms, x)
+    if binding.counts:
+        launch_cuts.declined(CUT, "four-product form unavailable, grouped the two gates")
+    gates = _launch(binding.matrices[2:], binding.shapes[2:], forms, x)
+    return binding.matrices[0](x), binding.matrices[1](x), *gates
 
 
-launch_cuts.register(CUT, "A", "four recurrent input projections in one verify launch",
+launch_cuts.register(CUT, "A", "issue four recurrent input products together, or group their two proven gates",
                      lambda: library_source.products()[1])

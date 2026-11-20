@@ -54,10 +54,11 @@ def test_three_saved_encodes_are_structural_on_both_die_layouts(monkeypatch, dua
     assert proofs.race_report(projections.CUT) == []
 
 
-def test_one_changed_projection_and_one_unserved_layer_leave_the_other_binding_live(monkeypatch):
+@pytest.mark.parametrize("only_gates", [False, True])
+def test_one_changed_projection_and_one_unserved_layer_leave_the_other_binding_live(monkeypatch, only_gates):
     from mtplx.attention_context import attention_phase
     from mtplx.kernels import launch_cuts
-    from mtplx.kernels.first_use import ProofCache
+    from mtplx.kernels.first_use import Mismatch, ProofCache
 
     sizes = (256, 128, 32, 32)
 
@@ -76,12 +77,47 @@ def test_one_changed_projection_and_one_unserved_layer_leave_the_other_binding_l
     geometry = SimpleNamespace(width=512, recurrent_layers=(0, 1), recurrent=heads)
     layers = [SimpleNamespace(is_linear=True, linear_attn=layer) for layer in (first, custom)]
     monkeypatch.setattr(projections, "WIDTHS", (8,))
+    if only_gates:
+        check = projections._select
+        def refuse_large(layers, shapes, rows, context, proofs):
+            if len(shapes) == 4:
+                return None, Mismatch("the large tiled product differs")
+            return check(layers, shapes, rows, context, proofs)
+        monkeypatch.setattr(projections, "_select", refuse_large)
     report = projections.install(SimpleNamespace(layers=layers), geometry, ProofCache(None, None))
     assert report["layers"] == 1 and "custom forward" in report["declined"]["recurrent layer 1"]
     bound = first._mtplx_recurrent_inputs
     x = mx.ones((1, 8, 512), mx.float16)
     with attention_phase("decode_verify"):
-        assert projections.project(bound, x, layer=first) is not None
+        got = projections.project(bound, x, layer=first)
+        assert all(products.same(matrix(x), y) for matrix, y in zip(projections.modules(first), got))
+        assert bool(report["gate_pairs"]) == only_gates
+        if only_gates:
+            assert launch_cuts.report()[projections.CUT]["declined"]["four-product form unavailable, grouped the two gates"]
         first.in_proj_b = custom.in_proj_b
         assert projections.project(bound, x, layer=first) is None
     assert launch_cuts.report()[projections.CUT]["declined"]["a recurrent projection changed after its bit check"] >= 1
+
+
+def test_shared_projection_proof_retries_a_metal_allocation_failure_on_next_boot(monkeypatch, tmp_path):
+    from mtplx.kernels import parallel_projections as shared
+    from mtplx.kernels.first_use import ProofCache
+
+    mats = tuple(nn.QuantizedLinear.from_linear(nn.Linear(512, size, bias=False), bits=4)
+                 for size in (256, 128, 32, 32))
+    for matrix in mats:
+        matrix.set_dtype(mx.float16)
+    shapes = tuple(dense_product(m, name) for m, name in zip(mats, projections.NAMES))
+
+    def select():
+        return shared.select(mats, mats, shapes, 4, "eager", ProofCache("test GPU", tmp_path),
+                             cut=projections.CUT, names=projections.NAMES, kind="recurrent_inputs")
+
+    with monkeypatch.context() as patch:
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("metal::malloc")
+        patch.setattr(shared, "launch", unavailable)
+        forms, reason = select()
+    assert forms is None and "metal::malloc" in reason
+    forms, reason = select()
+    assert reason is None and len(forms) == len(mats)
