@@ -187,6 +187,9 @@ def _head_members(members):
 def verify_rows(model, ids, row_caches, *, grouped, backend):
     """Walk layers in lockstep. Shared projections use each member's solo reduction order."""
     text = getattr(model, "language_model", model)
+    group_experts = grouped in ("paired", "separate")
+    if grouped == "shared_rows":
+        launch_cuts.declined(cohort.CUT, "no complete shared expert plan at these member widths")
     embeddings = (_width_groups([(text.model.embed_tokens, tokens) for tokens in ids], _embed_members)
                   if grouped else [None] * len(ids))
     jobs = [
@@ -219,7 +222,7 @@ def verify_rows(model, ids, row_caches, *, grouped, backend):
         layer = awaiting[0][0]
         if any(item[0] is not layer for item in awaiting):
             raise RuntimeError("verify streams disagree on the next layer")
-        route = group_plan(layer, widths) if grouped else None
+        route = group_plan(layer, widths) if group_experts else None
         if route:
             hidden = cohort.block_output(
                 *route, [item[1] for item in awaiting], [item[2] for item in awaiting], paired=grouped == "paired"

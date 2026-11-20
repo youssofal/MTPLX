@@ -23,12 +23,15 @@ def live_memory(monkeypatch):
 
 
 @pytest.mark.skipif(not engine.available(), reason="requires the native Metal module")
-@pytest.mark.parametrize(("depth", "core", "temperature", "ranked"), [
-    (1, "stock", 0.0, False), (3, "linear-gdn-from-conv-tape", 0.0, False), (3, "linear-gdn-from-conv-tape", 0.6, False),
-    pytest.param(3, "linear-gdn-from-conv-tape", 0.6, True, id="ranked-proposals"),
+@pytest.mark.parametrize(("depth", "core", "temperature", "ranked", "group_experts"), [
+    (1, "stock", 0.0, False, True),
+    (3, "linear-gdn-from-conv-tape", 0.0, False, True),
+    (3, "linear-gdn-from-conv-tape", 0.6, False, True),
+    pytest.param(3, "linear-gdn-from-conv-tape", 0.6, True, True, id="ranked-proposals"),
+    pytest.param(3, "linear-gdn-from-conv-tape", 0.0, False, False, id="independent-experts"),
 ])
 def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, monkeypatch, live_memory,
-                                                                 depth, core, temperature, ranked):
+                                                                 depth, core, temperature, ranked, group_experts):
     import mlx.core as mx
     from mtplx.dense_mrope import configure_dense_mrope
     from mtplx.engine import site
@@ -41,6 +44,8 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
     cuts = "a,+cohort_verify,+recurrent_rows"
     if shared_cuts:
         cuts += f",+{draft_input_norms.CUT},+{residual_norm.CUT},+{token_embedding.CUT}"
+    if not group_experts:
+        cuts += f",-{expert_block.CUT}"
     monkeypatch.setenv(launch_cuts.ENV, cuts)
     comparisons = []
     structural_check = site.compare_structure
@@ -159,9 +164,10 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
             assert result["tokens"] == solo[i]
             route = result["stats"]["native_cohort"]
             assert route["verify"]["support_reads_in_program"] > 0
-            assert route["verify"]["native_grouped_rounds"] > 0
+            assert bool(route["verify"].get("native_grouped_rounds")) == group_experts
             assert route["verify_share"] == route["verify"]["native"] / sum(result["stats"]["native_verify_widths"].values())
-            assert 0 < route["verify_cut_rounds"]["cohort_verify"] <= route["verify"]["native"]
+            shared_cut = "cohort_verify" if group_experts else residual_norm.CUT
+            assert 0 < route["verify_cut_rounds"][shared_cut] <= route["verify"]["native"]
             rounds = sum(result["stats"]["native_verify_widths"].values())
             assert all(count <= rounds for reasons in route.get("verify_cut_refusals", {}).values() for count in reasons.values())
             state = result["_final_state"]

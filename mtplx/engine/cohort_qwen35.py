@@ -294,11 +294,16 @@ class CohortProgram:
         if self.phase == "verify":
             routes = [route for layer in layers if (route := group_plan(layer, width)) is not None]
             self.shared_layers_by_width[width] = len(routes)
-            if not routes:
-                return None, "no complete scalar expert plan"
-            pairable = any(binding.geometry.routed_in == binding.geometry.routed_up
-                           and plan.routed["routed_in"] == plan.routed["routed_up"] for binding, plan in routes)
-            modes = ("paired", "separate") if pairable else ("separate",)
+            if routes:
+                pairable = any(binding.geometry.routed_in == binding.geometry.routed_up
+                               and plan.routed["routed_in"] == plan.routed["routed_up"] for binding, plan in routes)
+                modes = ("paired", "separate") if pairable else ("separate",)
+            elif counts is None or len(set(counts)) < streams:
+                # Equal-width members can still share their attention, recurrent
+                # and normalization kernels when their expert products cannot.
+                modes = ("shared_rows",)
+            else:
+                return None, "no complete expert plan or equal-width members"
         else:
             from ..kernels import draft_input_norms
             text = getattr(self.runtime.model, "language_model", self.runtime.model)
@@ -433,7 +438,7 @@ class CohortProgram:
             routes.publish()
         self.last_cut_refusals = tuple(sorted(routes.refused)) if routes is not None else ()
         self.last_route = "native" if ticket.native else ticket.reason
-        self.last_grouped = self.phase == "verify" and selected is not scalar
+        self.last_grouped = self.phase == "verify" and mode in ("paired", "separate")
         self.last_shared_expert_layers = self.shared_layers_by_width.get(width_key, 0) if self.last_grouped else 0
         self.last_decline = reason
         self.last_indirect = ticket.entry.cut_dispatches.get("indirect_dispatches", 0) if ticket.native else 0
