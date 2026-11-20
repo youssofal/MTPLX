@@ -31,6 +31,7 @@ def make_runtime(tmp_path, dtype):
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_one_program_preserves_each_compact_row_and_live_history(tmp_path, monkeypatch, dtype):
+    monkeypatch.setenv(launch_cuts.ENV, "a,+exact_draft_step,+draft_input_norms,+verify_qk_norm,+verify_qk_rotary,+residual_norm")
     if not engine.available() or not mx.metal.is_available():
         pytest.skip("Metal recording is needed for the draft reduction check")
     wrapper, rt = make_runtime(tmp_path, dtype)
@@ -71,6 +72,8 @@ def test_sampled_chain_replays_changed_draws_and_preserves_the_committed_prefix(
     import numpy as np
     from mtplx import qwen4_draft_device_chain as sampling
     from mtplx.kernels import proposal_chain
+
+    monkeypatch.setenv(launch_cuts.ENV, "a,+exact_proposal_chain,+exact_draft_step,+draft_input_norms,+verify_qk_norm,+verify_qk_rotary,+residual_norm")
 
     if not engine.available():
         pytest.skip(engine.unavailable())

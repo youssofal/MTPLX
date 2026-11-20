@@ -12,6 +12,7 @@ from mtplx.kernels.first_use import ProofCache
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_verify_head_preserves_independent_offsets_rollback_and_image_origin(monkeypatch, dtype):
+    monkeypatch.setenv(launch_cuts.ENV, "a,+verify_head_offsets")
     if not mx.metal.is_available():
         pytest.skip("Metal vocabulary projection")
     head = nn.QuantizedLinear.from_linear(nn.Linear(256, 512, bias=False), group_size=64, bits=4)

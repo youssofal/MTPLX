@@ -30,7 +30,7 @@ def test_one_dispatch_writes_each_projections_original_rows(rows, context, dtype
     assert all(products.same(old, new) for old, new in zip(expected, actual))
 
 
-def test_eighth_row_uses_its_own_race_and_respects_the_kill_switch(monkeypatch):
+def test_eighth_row_uses_the_checked_products_and_respects_the_kill_switch(monkeypatch):
     from types import SimpleNamespace
     from mtplx.attention_context import attention_phase
     from mtplx.gdn_capture import _gdn_input_projections
@@ -42,7 +42,6 @@ def test_eighth_row_uses_its_own_race_and_respects_the_kill_switch(monkeypatch):
         layer = nn.QuantizedLinear.from_linear(nn.Linear(512, size, bias=False), group_size=64, bits=4)
         layer.set_dtype(mx.bfloat16)
         setattr(gdn, "in_proj_" + name, layer)
-    monkeypatch.setattr(projections.parallel_projections, "gpu_minima", lambda *args, **kwargs: (200, 100))
     monkeypatch.setenv(launch_cuts.ENV, "a,+verify_recurrent_widths")
     projections.install_wide([SimpleNamespace(linear_attn=gdn)], ProofCache(None, None))
     x = mx.random.normal((1, 8, 512), key=mx.random.key(507)).astype(mx.bfloat16)

@@ -9,6 +9,7 @@
 #include <nanobind/stl/string.h>
 
 #import "../engine/executor.h"
+#include "../engine/history_rows.h"
 
 #include <mach-o/dyld.h>
 #include <cstring>
@@ -399,6 +400,7 @@ NB_MODULE(_engine, m) {
       "mb"_a = 0);
   // Fails with a TypeError when this module and mlx.core do not share types.
   m.def("abi_probe", [](const mx::array& a) { return (int64_t)a.size(); }, "a"_a);
+  m.def("write_history_rows", &write_history_rows, "history"_a, "rows"_a, "offset"_a);
   // Makes `target` (an existing array object) be `source`, in place.
   m.def(
       "overwrite_descriptor",

@@ -6,10 +6,8 @@ from itertools import accumulate
 
 import mlx.core as mx
 
-from . import launch_cuts
 from .expert_block import products, tables
 from .expert_block.geometry import Product, pack
-from .first_use import gpu_minima
 
 
 @lru_cache(maxsize=None)
@@ -46,22 +44,28 @@ def launch(layers, shapes, forms, x, *, names, kind):
     ))
 
 
-def prove(layers, shapes, rows, context, *, names, kind):
-    dtype = layers[0].scales.dtype
+def prove(layers, shapes, rows, context, *, names, kind, last=None):
+    """Find one arithmetic form per selected matrix that matches both endpoint layers."""
     width = shapes[0].inputs
-    cases = [mx.random.normal((1, rows, width), key=mx.random.key(71 * rows)).astype(dtype)]
-    for index, (layer, shape) in enumerate(zip(layers, shapes)):
-        for sample in range(products.sharp_cases(rows)):
-            sharp = products.sharp_rows(pack(layer), shape, dtype, rows, seed=163 * index + sample)
-            if sharp is not None:
-                cases.append(sharp.reshape(1, rows, width))
-    expected = [tables.run(context, lambda x: tuple(layer(x) for layer in layers), x) for x in cases]
+    ordinary = mx.random.normal((1, rows, width), key=mx.random.key(71 * rows)).astype(layers[0].scales.dtype)
+    cases = []
+    endpoints = (layers,) if last is None or last is layers else (layers, last)
+    for endpoint in endpoints:
+        inputs = [ordinary]
+        for index, (layer, shape) in enumerate(zip(endpoint, shapes)):
+            for sample in range(products.sharp_cases(rows)):
+                sharp = products.sharp_rows(pack(layer), shape, layer.scales.dtype, rows, seed=163 * index + sample)
+                if sharp is not None:
+                    inputs.append(sharp.reshape(1, rows, width))
+        for x in inputs:
+            expected = tables.run(context, lambda v: tuple(layer(v) for layer in endpoint), x)
+            cases.append((endpoint, x, expected))
 
     def disagree(forms):
         ordered = tuple(forms[name] for name in names)
         failed = set()
-        for x, want in zip(cases, expected):
-            got = tables.run(context, lambda v: launch(layers, shapes, ordered, v, names=names, kind=kind), x)
+        for endpoint, x, want in cases:
+            got = tables.run(context, lambda v: launch(endpoint, shapes, ordered, v, names=names, kind=kind), x)
             failed.update(name for name, old, new in zip(names, want, got) if not products.same(old, new))
         return sorted(failed)
 
@@ -70,27 +74,6 @@ def prove(layers, shapes, rows, context, *, names, kind):
 
 
 def select(first, last, shapes, rows, context, proofs, *, cut, names, kind):
-    options = {"names": names, "kind": kind}
-    shape_key = [str(first[0].scales.dtype), *(astuple(s) for s in shapes), rows, context]
-
-    def check():
-        forms, why = prove(first, shapes, rows, context, **options)
-        if forms is not None and last is not first:
-            other, why = prove(last, shapes, rows, context, **options)
-            if other != forms:
-                return None, why or "the first and last layers select different projection arithmetic"
-        return forms, why
-
-    def race(forms):
-        def stock(x):
-            return tuple(m(x) for m in first)
-
-        def grouped(x):
-            return launch(first, shapes, tuple(forms), x, **options)
-
-        if context == launch_cuts.COMPILED:
-            stock, grouped = mx.compile(stock), mx.compile(grouped)
-        x = mx.random.normal((1, rows, shapes[0].inputs), key=mx.random.key(141 + rows)).astype(first[0].scales.dtype)
-        return gpu_minima(stock, grouped, [x], pinned=[leaf for m in first for leaf in pack(m)])
-
-    return proofs.decide(cut, shape_key, check, race=race)
+    """A structural launch cut. The ordered matrix names identify the admitted subset."""
+    key = [kind, list(names), str(first[0].scales.dtype), *(astuple(s) for s in shapes), rows, context]
+    return proofs.decide(cut, key, lambda: prove(first, shapes, rows, context, names=names, kind=kind, last=last))
