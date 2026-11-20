@@ -127,13 +127,27 @@ def _write_json(path, value):
 
 
 def _prune(root, active):
-    """Remove only expired, self-identifying proof directories. Leave unrelated files alone."""
+    """Expire self-identifying directories and checksummed records from older builds."""
     cutoff = time.time() - 30 * 86400
     for folder in root.iterdir():
-        if folder == active or folder.is_symlink() or not re.fullmatch(r"[0-9a-f]{64}", folder.name):
+        if folder == active or folder.is_symlink():
             continue
-        marker = folder / "identity.json"
         try:
+            if re.fullmatch(r"[0-9a-f]{64}\.json", folder.name):
+                if not folder.is_file() or folder.stat().st_mtime >= cutoff:
+                    continue
+                saved = json.loads(folder.read_bytes())
+                if set(saved) not in ({"result", "checksum"}, {"result", "race", "checksum"}):
+                    continue
+                inputs = [folder.stem, saved["result"]]
+                if "race" in saved:
+                    inputs.append(saved["race"])
+                if _digest(inputs) == saved["checksum"]:
+                    folder.unlink(missing_ok=True)
+                continue
+            if not re.fullmatch(r"[0-9a-f]{64}", folder.name) or not folder.is_dir():
+                continue
+            marker = folder / "identity.json"
             if marker.is_symlink() or marker.stat().st_mtime >= cutoff:
                 continue
             if _digest(json.loads(marker.read_bytes())["identity"]) != folder.name:

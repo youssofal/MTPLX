@@ -162,6 +162,8 @@ def test_identity_tracks_content_versions_and_gpu_overrides(tmp_path, monkeypatc
 
 
 def test_expired_owned_identities_are_pruned_while_unknown_files_survive(tmp_path):
+    from mtplx.kernels.first_use import _digest
+
     old = ProofCache("old GPU", tmp_path)
     old.decide("input", [1], lambda: (True, None))
     record, = old.directory.glob("input-*.json")
@@ -170,8 +172,19 @@ def test_expired_owned_identities_are_pruned_while_unknown_files_survive(tmp_pat
     os.utime(old.directory / "identity.json", (0, 0))
     legacy = tmp_path / ("f" * 64 + ".json")
     legacy.write_text("old format")
+    os.utime(legacy, (0, 0))
+    valid = [tmp_path / (digit * 64 + ".json") for digit in ("a", "b", "c")]
+    for index, path in enumerate(valid):
+        payload = {"result": [True, None]}
+        if index:
+            payload["race"] = None
+        payload["checksum"] = _digest([path.stem, *payload.values()])
+        path.write_text(json.dumps(payload))
+        if index < 2:
+            os.utime(path, (0, 0))
     ProofCache("current GPU", tmp_path).decide("input", 1, lambda: (True, None))
     assert not old.directory.exists()
+    assert [p.exists() for p in valid] == [False, False, True]
     assert legacy.read_text() == "old format"
 
 
