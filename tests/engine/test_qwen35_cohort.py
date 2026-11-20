@@ -141,7 +141,7 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
             verify_strategy="capture_commit",
             stop_token_ids=set(),
             vision_splice=job.vision_splice,
-        ).tokens
+        )
         for job in jobs
     ]
     jobs[3].vision_splice.reset()
@@ -165,10 +165,12 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
         if i == 1:
             with pytest.raises(RuntimeError, match="cancelled retry-hint"):
                 job.future.result(timeout=5)
-            assert job.tokens == solo[i][:24]
+            assert job.tokens == solo[i].tokens[:24]
         else:
             result = job.future.result(timeout=5)
-            assert result["tokens"] == solo[i]
+            assert result["tokens"] == solo[i].tokens
+            for key in ("accepted_drafts", "rejected_drafts", "drafted_tokens"):
+                assert result["stats"][key] == getattr(solo[i].stats, key)
             route = result["stats"]["native_cohort"]
             assert route["verify"]["support_reads_in_program"] > 0
             assert bool(route["verify"].get("native_grouped_rounds")) == group_experts
@@ -180,7 +182,7 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
             state = result["_final_state"]
             assert state.safe_to_commit
             offsets = [entry.offset for entry in state.final_trunk_cache if hasattr(entry, "keys")]
-            assert offsets and set(offsets) == {len(job.prompt_ids) + len(solo[i])}
+            assert offsets and set(offsets) == {len(job.prompt_ids) + len(solo[i].tokens)}
     if invalid is not None:
         with pytest.raises(ValueError, match="invalid request prefill"):
             invalid.future.result(timeout=5)

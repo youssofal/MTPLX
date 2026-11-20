@@ -961,6 +961,7 @@ def test_per_row_stream_truth_reaches_the_envelope():
                         cycles=row + 1,
                         accepted_drafts=row,
                         rejected_drafts=1,
+                        drafted_tokens=row + 1,
                         terminal_perf_s=time.perf_counter(),
                     )
                 )
@@ -986,6 +987,9 @@ def test_per_row_stream_truth_reaches_the_envelope():
         assert stats["target_verify_cycles"] == row + 1
         assert stats["row_accepted_drafts"] == row
         assert stats["row_rejected_drafts"] == 1
+        assert stats["accepted_drafts"] == row
+        assert stats["rejected_drafts"] == 1
+        assert stats["drafted_tokens"] == row + 1
         assert stats["row_terminal_to_cohort_end_s"] >= 0.0
 
 

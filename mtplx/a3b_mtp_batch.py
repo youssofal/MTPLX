@@ -246,6 +246,7 @@ class A3BMTPBatchStreamResult:
     # on_token, which fired before the trim).
     repetition_stop: RepetitionStopResult | None = None
     final_state: Any = None
+    drafted_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -3368,6 +3369,7 @@ def generate_a3b_mtp_batch(
                 cycles=row_terminal_cycle[row],
                 accepted_drafts=row_accepted[row],
                 rejected_drafts=row_rejected[row],
+                drafted_tokens=row_accepted[row] + row_rejected[row],
                 terminal_perf_s=row_terminal_perf[row],
                 repetition_stop=row_repetition[row],
             )

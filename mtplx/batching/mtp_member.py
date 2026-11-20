@@ -98,7 +98,7 @@ def member_steps(lane, request):
     rng = np.random.default_rng(request.seed)
     tokens = []
     counts = Counter()
-    cycles = accepted_total = rejected_total = 0
+    cycles = accepted_total = rejected_total = drafted_total = 0
     pending = stop = repetition = None
     config = _repetition_stop_config(True) if request.repetition_stop else None
     long_cycle = _long_cycle_stop(config) if config else None
@@ -171,6 +171,7 @@ def member_steps(lane, request):
                 token, distribution = _restore_proposal_ids(token, distribution, draft_logits.shape[-1], proposal_ids, full_vocab)
             proposals.append((token, distribution))
         ids = mx.array([[primary, *(t for t, _ in proposals)]], mx.int32)
+        drafted_total += len(proposals)
         reserve_member_cache(cache, round_depth + 1)
         cycles += 1
         (verify_logits, verify_hidden, captures), reads = yield "verify", ids, cache, None
@@ -265,4 +266,5 @@ def member_steps(lane, request):
         ended,
         repetition,
         state,
+        drafted_tokens=drafted_total,
     )

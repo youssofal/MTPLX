@@ -230,6 +230,7 @@ class MTPBatchGenerationService:
         self._target_verify_cycles = 0
         self._accepted_drafts = 0
         self._rejected_drafts = 0
+        self._drafted_tokens = 0
         self._solo_runs = 0
         self._native_widths: Counter[int] = Counter()
         self._late_admissions = 0
@@ -281,6 +282,7 @@ class MTPBatchGenerationService:
                 "target_verify_cycles": self._target_verify_cycles,
                 "accepted_draft_tokens": self._accepted_drafts,
                 "rejected_draft_tokens": self._rejected_drafts,
+                "drafted_tokens": self._drafted_tokens,
                 "solo_runs": self._solo_runs,
                 **({"native_verify_widths": dict(self._native_widths),
                     "native_verify_cut_rounds": dict(self._native_verify_cut_rounds),
@@ -571,6 +573,7 @@ class MTPBatchGenerationService:
                 if stream is not None:
                     self._accepted_drafts += stream.accepted_drafts
                     self._rejected_drafts += stream.rejected_drafts
+                    self._drafted_tokens += stream.drafted_tokens
             self._finalize_on_owner([job])
             job.finish_finalize_ownership(finalized=True)
             jobs.remove(job)
@@ -614,6 +617,7 @@ class MTPBatchGenerationService:
                         real_width=peak, fixed_width=peak, target_cycles=stream.cycles,
                         cohort_started_s=job.admitted_s if job.admitted_s is not None else started,
                         row_accepted_drafts=stream.accepted_drafts, row_rejected_drafts=stream.rejected_drafts,
+                        drafted_tokens=stream.drafted_tokens,
                         terminal_perf_s=stream.terminal_perf_s, repetition_stop=stream.repetition_stop,
                         final_state=stream.final_state,
                     )
@@ -809,6 +813,7 @@ class MTPBatchGenerationService:
                 self._target_verify_cycles += int(result.cycles)
                 self._accepted_drafts += int(result.accepted_drafts)
                 self._rejected_drafts += int(result.rejected_drafts)
+                self._drafted_tokens += sum(stream.drafted_tokens for stream in streams)
                 self._fixed_width_histogram.update(
                     {
                         int(width): int(count)
@@ -851,6 +856,7 @@ class MTPBatchGenerationService:
                 cohort_started_s=started,
                 row_accepted_drafts=int(stream.accepted_drafts),
                 row_rejected_drafts=int(stream.rejected_drafts),
+                drafted_tokens=stream.drafted_tokens,
                 terminal_perf_s=stream.terminal_perf_s,
                 repetition_stop=stream.repetition_stop,
             )
@@ -917,8 +923,9 @@ class MTPBatchGenerationService:
         target_cycles: int,
         cohort_started_s: float,
         fixed_width: int = 8,
-        row_accepted_drafts: int | None = None,
-        row_rejected_drafts: int | None = None,
+        row_accepted_drafts: int,
+        row_rejected_drafts: int,
+        drafted_tokens: int,
         terminal_perf_s: float | None = None,
         repetition_stop: Any | None = None,
         final_state: Any = None,
@@ -979,12 +986,11 @@ class MTPBatchGenerationService:
             "target_verify_cycles": int(target_cycles),
             "scheduler_lane": "mtp_batch",
             "scheduler_mode": "mtp_batch",
-            "row_accepted_drafts": (
-                int(row_accepted_drafts) if row_accepted_drafts is not None else None
-            ),
-            "row_rejected_drafts": (
-                int(row_rejected_drafts) if row_rejected_drafts is not None else None
-            ),
+            "row_accepted_drafts": row_accepted_drafts,
+            "row_rejected_drafts": row_rejected_drafts,
+            "accepted_drafts": row_accepted_drafts,
+            "rejected_drafts": row_rejected_drafts,
+            "drafted_tokens": drafted_tokens,
             "row_terminal_to_cohort_end_s": (
                 max(0.0, completed_s - terminal_perf_s)
                 if terminal_perf_s is not None
