@@ -391,3 +391,56 @@ def test_one_native_verify_replays_different_member_widths_together(tmp_path, mo
                 start = 2 + i * (fields + int(verify.tape))
                 assert all(leaf.shape[:2] == (1, width) for leaf in entry.ir.outputs[start:start+fields])
         assert verify.site.report()["keys_last_minute"] >= 2
+
+
+@pytest.mark.skipif(not engine.available(), reason="requires the native Metal module")
+def test_concurrent_proposals_record_with_a_module_draft_head(tmp_path, monkeypatch, live_memory):
+    """A compact proposal head is an underscore attribute the model's parameter list skips. With
+    program constants capped below its weight, the cohort's draft programs still record and replay
+    natively because its site pins the head like the ordinary draft site, and tokens stay solo's."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mtplx.engine import builder, sites
+    from mtplx.kernels import launch_cuts, recurrent_rows
+
+    monkeypatch.setenv(launch_cuts.ENV, "a,+cohort_verify,+recurrent_rows")
+    model = tiny_model_with_draft_head(
+        tmp_path, max_position_embeddings=8192, hidden_size=512, moe_intermediate_size=512,
+        shared_expert_intermediate_size=512, tie_word_embeddings=False, num_attention_heads=2,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128, linear_value_head_dim=128,
+        layer_types=["linear_attention"] * 3 + ["full_attention"],
+    )
+    text = model.language_model
+    full = text.lm_head
+    head = nn.QuantizedLinear(full.weight.shape[1] * 32 // full.bits, full.weight.shape[0], bias=False,
+                              group_size=full.group_size, bits=full.bits)
+    head.weight, head.scales, head.biases = full.weight + 0, full.scales * 1, full.biases * 1
+    mx.eval(head.parameters())
+    text._mtplx_draft_lm_head = head
+    assert all(array is not head.weight for array in sites.model_arrays(SimpleNamespace(model=model)))
+    # Every other weight is pinned; only an unpinned head would now be refused as a constant.
+    monkeypatch.setattr(builder, "CONST_LIMIT", head.weight.nbytes // 2)
+    tokenizer = SimpleNamespace(eos_token_id=255, decode=lambda ids: " ".join(map(str, ids)))
+    rt = MTPLXRuntime(model=model, tokenizer=tokenizer, model_path=tmp_path, mtp_enabled=True, contract=MTPContract())
+    expert_block.install(model)
+    recurrent_rows.install(model)
+    lane = cohort_qwen35.install(rt, speculative_depth=3, capture_backend="linear-gdn-from-conv-tape")
+    service = MTPBatchGenerationService(SimpleNamespace(), lane=lane, auto_schedule=False)
+    sampler = SamplerConfig(temperature=0.0, top_p=.95, top_k=20)
+    jobs = [MTPBatchJob(request_id=str(i), prompt_ids=[1, 2, 11 + i] * (4 + i), max_tokens=28, sampler=sampler,
+                        draft_sampler=sampler, seed=11 + i, stop_token_ids=set(), token_callback=None,
+                        compatibility_key="same_model", generation_limits={}, solo_runner=None,
+                        capture_final_state=True, cancel_error=lambda job: RuntimeError("cancelled"))
+            for i in range(2)]
+    solo = [generate_mtpk(rt, job.prompt_ids, max_tokens=job.max_tokens, sampler=sampler, draft_sampler=sampler,
+                          speculative_depth=3, verify_core="linear-gdn-from-conv-tape", seed=job.seed,
+                          mtp_cache_policy="persistent", mtp_history_policy="committed",
+                          verify_strategy="capture_commit", stop_token_ids=set()) for job in jobs]
+    for job in jobs:
+        service.submit(job)
+    assert service.pump_once()
+    for job, reference in zip(jobs, solo, strict=True):
+        assert job.future.result(timeout=5)["tokens"] == reference.tokens
+    draft = service.snapshot()["native_phase_routes"]["draft"]
+    assert draft.get("native", 0) > 0, draft
+    assert not [reason for reason in draft if "undeclared_external" in reason], draft

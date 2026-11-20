@@ -35,12 +35,23 @@ def _admit(nbytes):
     return memory is not None and admission_shortfall_bytes(memory, growth_bytes=nbytes, floor="shed") == 0
 
 
+def _weights(phase):
+    """What a phase's programs bind and nothing writes. A proposal also projects through the
+    draft output head, which the model's parameter list skips (an underscore attribute); the
+    ordinary draft site pins it the same way, so a large compact head is never a refused constant."""
+    if phase == "draft":
+        from ..draft_program import _pins
+
+        return _pins
+    return sites.model_arrays
+
+
 def _site(runtime, phase):
     return sites.site_for(
         runtime,
         "_mtplx_cohort_" + phase,
         "qwen35.cohort." + phase,
-        weights=sites.model_arrays,
+        weights=_weights(phase),
         names=sites.named_model_arrays,
         pin_operands=True,
         split=0,
@@ -411,7 +422,7 @@ class CohortProgram:
                         self.checked_residual_widths.add((rows, members))
 
         def race(_plan):
-            operands = [*sites.model_arrays(self.runtime), *sites.persistent_operands()]
+            operands = [*_weights(self.phase)(self.runtime), *sites.persistent_operands()]
             with launch_cuts.capture_forward():
                 return gpu_minima(scalar, joint, fixture(), pinned=operands,
                                   include_encode=True, fresh_inputs=isolated_inputs)
