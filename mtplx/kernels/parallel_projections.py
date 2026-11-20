@@ -1,12 +1,15 @@
 """Run independent affine projections from their original packs in one launch."""
 
+from dataclasses import astuple
 from functools import lru_cache
 from itertools import accumulate
 
 import mlx.core as mx
 
+from . import launch_cuts
 from .expert_block import products, tables
 from .expert_block.geometry import Product, pack
+from .first_use import gpu_minima
 
 
 @lru_cache(maxsize=None)
@@ -64,3 +67,30 @@ def prove(layers, shapes, rows, context, *, names, kind):
 
     chosen, reason = products.settle(dict(zip(names, ((shape, rows) for shape in shapes))), disagree)
     return (tuple(chosen[name] for name in names) if chosen else None), reason
+
+
+def select(first, last, shapes, rows, context, proofs, *, cut, names, kind):
+    options = {"names": names, "kind": kind}
+    shape_key = [str(first[0].scales.dtype), *(astuple(s) for s in shapes), rows, context]
+
+    def check():
+        forms, why = prove(first, shapes, rows, context, **options)
+        if forms is not None and last is not first:
+            other, why = prove(last, shapes, rows, context, **options)
+            if other != forms:
+                return None, why or "the first and last layers select different projection arithmetic"
+        return forms, why
+
+    def race(forms):
+        def stock(x):
+            return tuple(m(x) for m in first)
+
+        def grouped(x):
+            return launch(first, shapes, tuple(forms), x, **options)
+
+        if context == launch_cuts.COMPILED:
+            stock, grouped = mx.compile(stock), mx.compile(grouped)
+        x = mx.random.normal((1, rows, shapes[0].inputs), key=mx.random.key(141 + rows)).astype(first[0].scales.dtype)
+        return gpu_minima(stock, grouped, [x], pinned=[leaf for m in first for leaf in pack(m)])
+
+    return proofs.decide(cut, shape_key, check, race=race)

@@ -1683,10 +1683,13 @@ def _gdn_input_projections(
     gdn: Any, inputs: mx.array
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
     binding = getattr(gdn, "_mtplx_recurrent_inputs", None)
+    wide = getattr(gdn, "_mtplx_wide_recurrent_inputs", None)
+    if wide is not None:
+        binding = wide.get(inputs.shape[1], binding)
     if binding is not None:
         from .kernels.recurrent_projections import project
 
-        joined = project(binding, inputs)
+        joined = project(binding, inputs, layer=gdn)
         if joined is not None:
             return joined
     fuse_mode = os.environ.get("MTPLX_FUSE_GDN_PROJECTIONS", "").lower()

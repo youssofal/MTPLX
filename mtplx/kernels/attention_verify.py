@@ -1,14 +1,12 @@
 """Normalize the gated query and key projections into the head layout used by rotary attention."""
 
 from collections import defaultdict
-from dataclasses import astuple
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from . import launch_cuts, library_source, paired_norm, parallel_projections, verify_cut
-from .expert_block.geometry import Unfit, dense_product, pack
-from .first_use import gpu_minima
+from .expert_block.geometry import Unfit, dense_product
 
 CUT = "verify_qk_norm"
 PROJECTIONS = "verify_attention_projections"
@@ -88,41 +86,15 @@ launch_cuts.register(CUT, "A", "normalize the gated queries and keys together be
                      replay_markers=("mtplx_verify_qk_norm_",))
 
 
-def _projection_plan(first, last, shapes, rows, context, proofs):
-    options = {"names": NAMES, "kind": "attention_inputs"}
-    shape_key = [str(first[0].scales.dtype), *(astuple(s) for s in shapes), rows, context]
-
-    def check():
-        forms, why = parallel_projections.prove(first, shapes, rows, context, **options)
-        if forms is not None and last is not first:
-            other, why = parallel_projections.prove(last, shapes, rows, context, **options)
-            if other != forms:
-                return None, why or "the first and last layers select different projection arithmetic"
-        return forms, why
-
-    def race(forms):
-        def stock(x):
-            return tuple(m(x) for m in first)
-
-        def grouped(x):
-            return parallel_projections.launch(first, shapes, tuple(forms), x, **options)
-
-        if context == launch_cuts.COMPILED:
-            stock, grouped = mx.compile(stock), mx.compile(grouped)
-        x = mx.random.normal((1, rows, shapes[0].inputs), key=mx.random.key(141 + rows)).astype(first[0].scales.dtype)
-        return gpu_minima(stock, grouped, [x], pinned=[leaf for m in first for leaf in pack(m)])
-
-    return proofs.decide(PROJECTIONS, shape_key, check, race=race)
-
-
 def install_projections(attentions, proofs):
     if not launch_cuts.serves(PROJECTIONS):
         return
     groups = defaultdict(list)
     for attn in attentions:
         matrices = tuple(getattr(attn, name + "_proj", None) for name in ("q", "k", "v"))
-        if any(not hasattr(m, "get") for m in matrices):
-            launch_cuts.declined(PROJECTIONS, "attention projections are not affine matrix modules")
+        if any(not isinstance(m, nn.QuantizedLinear) or type(m).__call__ is not nn.QuantizedLinear.__call__
+               for m in matrices):
+            launch_cuts.declined(PROJECTIONS, "attention projection has its own forward or is not an affine matrix")
             continue
         try:
             shapes = tuple(dense_product(m, n) for m, n in zip(matrices, NAMES))
@@ -140,7 +112,8 @@ def install_projections(attentions, proofs):
         plans = {}
         for rows in launch_cuts.DECODE_WIDTHS:
             for context in (launch_cuts.COMPILED, launch_cuts.EAGER_VERIFY):
-                forms, why = _projection_plan(group[0][1], group[-1][1], shapes, rows, context, proofs)
+                forms, why = parallel_projections.select(group[0][1], group[-1][1], shapes, rows, context, proofs,
+                                                          cut=PROJECTIONS, names=NAMES, kind="attention_inputs")
                 if forms is None:
                     launch_cuts.declined(PROJECTIONS, f"install, {rows} rows, {context}: {why}")
                 else:
@@ -154,6 +127,9 @@ def project(attn, x):
     if bound is None or not verify_cut.applies(PROJECTIONS, bound[3], x):
         return None
     matrices, shapes, dtype, plans = bound
+    if attn.q_proj is not matrices[0] or attn.k_proj is not matrices[1] or attn.v_proj is not matrices[2]:
+        launch_cuts.declined(PROJECTIONS, "attention projection replaced after its first-use check")
+        return None
     if x.dtype != dtype or x.shape[-1] != shapes[0].inputs:
         launch_cuts.declined(PROJECTIONS, "attention projection input width or dtype")
         return None

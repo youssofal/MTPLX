@@ -60,7 +60,7 @@ def test_joined_attention_products_preserve_each_quantized_matrix(monkeypatch):
     model = tiny_model(seed=13, hidden_size=512, head_dim=128, num_attention_heads=4, num_key_value_heads=1)
     attn = next(_full_attention_layers(model))
     monkeypatch.setenv(launch_cuts.ENV, "a,+verify_attention_projections")
-    monkeypatch.setattr(attention_verify, "gpu_minima", lambda *args, **kwargs: (200, 100))
+    monkeypatch.setattr(attention_verify.parallel_projections, "gpu_minima", lambda *args, **kwargs: (200, 100))
     attention_verify.install_projections([attn], ProofCache(None, None))
     with attention_phase("decode_verify"):
         for rows in (4, 8):
@@ -68,3 +68,5 @@ def test_joined_attention_products_preserve_each_quantized_matrix(monkeypatch):
             actual = attention_verify.project(attn, x)
             expected = (attn.q_proj(x), attn.k_proj(x), attn.v_proj(x))
             assert actual is not None and all(launch_cuts.bits_equal(a, b) for a, b in zip(actual, expected))
+        attn.v_proj = nn.Linear(512, attn.v_proj.weight.shape[0], bias=False)
+        assert attention_verify.project(attn, x) is None

@@ -74,6 +74,7 @@ DEFAULT_ON = frozenset(
         "decode_widths",
         "expert_block",
         "verify_expert_widths",
+        "verify_recurrent_widths",
         "gdn_commit",
         "gdn_qkv_view",
         "gdn_rows",
