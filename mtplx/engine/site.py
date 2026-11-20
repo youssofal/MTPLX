@@ -2201,7 +2201,14 @@ class ReplaySite:
         was, now = len(first.steps), len(ir.steps)
         difference: str | None = None
         if was == now:
-            difference = compare_structure(first, ir, same_bytes=self._settle_copies)
+            # Only a copies-settling site (the round program) names a constant
+            # and a seed by their bytes; every other site calls the comparison
+            # exactly as before.
+            difference = (
+                compare_structure(first, ir, same_bytes=True)
+                if self._settle_copies
+                else compare_structure(first, ir)
+            )
             if difference is None:
                 self.counters["stability_checked"] += 1
                 return "same"
