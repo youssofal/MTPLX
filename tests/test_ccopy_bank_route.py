@@ -318,3 +318,32 @@ def test_generate_mtpk_route_env_is_byte_identical(monkeypatch, compiled_verify)
         "context_copy_suspensions",
     ):
         assert getattr(routed.stats, field) == getattr(baseline.stats, field), field
+
+
+def test_hybrid_expert_copy_windows_use_the_compiled_bank_at_the_original_lengths(monkeypatch):
+    from mtplx.engine import sites_qwen35
+
+    class Cycle(_ScriptedModel):
+        # Reading input_ids on the host in the ordinary scripted model
+        # cannot exercise a traced verify. This is the same mod-vocab cycle.
+        def __call__(self, input_ids, *, return_hidden=False, emit_logits=True, logits_keep=None, **kwargs):
+            keep = input_ids.shape[1] if logits_keep is None else max(1, logits_keep)
+            next_ids = (input_ids[:, -keep:] + 1) % self.vocab
+            logits = 10.0 * (next_ids[..., None] == mx.arange(self.vocab)) if emit_logits else None
+            hidden = mx.zeros((*input_ids.shape, 2), dtype=mx.float32)
+            return (logits, hidden) if return_hidden else logits
+
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "1")
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_PREWARM", "0")
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    monkeypatch.setattr(sites_qwen35, "serves", lambda runtime: True)
+    prompt = [0, 1, 2, 3, 4, 5, 6, 7, 0]
+    monkeypatch.setenv("MTPLX_CCOPY_BANK_ROUTE", "0")
+    before = _mtpk(Cycle(8, lambda t: t + 1), prompt, max_tokens=80)
+    monkeypatch.delenv("MTPLX_CCOPY_BANK_ROUTE")
+    after = _mtpk(Cycle(8, lambda t: t + 1), prompt, max_tokens=80)
+    assert list(before.tokens) == list(after.tokens)
+    assert before.stats.context_copy_rounds == after.stats.context_copy_rounds > 0
+    blocks = [event for event in after.stats.events if (event.get("context_copy") or {}).get("block")]
+    assert len(blocks) == after.stats.context_copy_rounds
+    assert {event["verify_route"] for event in blocks} == {"ccopy_bank"}
