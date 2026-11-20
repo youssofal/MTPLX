@@ -396,6 +396,7 @@ class MTPLXRuntime:
         mtp_hidden_variant: str | None = None,
         mtp_depth: int | None = None,
         position_offset: int | None = None,
+        joined_inputs=None,
     ):
         if not self.mtp_enabled:
             raise RuntimeError("MTP is not enabled for this runtime")
@@ -416,7 +417,9 @@ class MTPLXRuntime:
                 "mtp_hidden_variant": resolved_hidden_variant,
                 "position_offset": position_offset,
             }
-            params, _accepts_kwargs = _keywords(self.model.mtp_forward)
+            params, accepts_kwargs = _keywords(self.model.mtp_forward)
+            if joined_inputs is not None and (accepts_kwargs or "joined_inputs" in params):
+                kwargs["joined_inputs"] = joined_inputs
             if "mtp_depth" in params:
                 kwargs["mtp_depth"] = mtp_depth
             recording = draft_replay.recording()
@@ -444,6 +447,7 @@ class MTPLXRuntime:
         mtp_hidden_variant: str | None = None,
         position_offset: int | None = None,
         input_embeddings=None,
+        joined_inputs=None,
     ):
         if not self.mtp_enabled:
             raise RuntimeError("MTP is not enabled for this runtime")
@@ -466,6 +470,8 @@ class MTPLXRuntime:
                 "position_offset": position_offset,
                 "input_embeddings": input_embeddings,
             }
+            if joined_inputs is not None:
+                candidates["joined_inputs"] = joined_inputs
             kwargs = {
                 key: value
                 for key, value in candidates.items()

@@ -1105,6 +1105,7 @@ def inject_mtp_support(
             position_offset: int | None = None,
             emit_logits: bool = True,
             input_embeddings=None,
+            joined_inputs=None,
         ):
             # Vision prompts: the caller passes the same spliced embedding
             # rows the trunk prefill consumed, so the MTP history sees the
@@ -1117,7 +1118,9 @@ def inject_mtp_support(
             from .kernels import draft_input_norms
 
             order = concat_order or getattr(self, "_mtplx_concat_order", "embedding_hidden")
-            joined = draft_input_norms.output(self.mtp, input_embeds, hidden_states, order, streams=hidden_states.shape[0])
+            joined = joined_inputs
+            if joined is None:
+                joined = draft_input_norms.output(self.mtp, input_embeds, hidden_states, order, streams=hidden_states.shape[0])
             if joined is None:
                 e = self.mtp.pre_fc_norm_embedding(input_embeds)
                 h = self.mtp.pre_fc_norm_hidden(hidden_states)
@@ -1200,6 +1203,7 @@ def inject_mtp_support(
             return_hidden: bool = False,
             mtp_hidden_variant: str = "post_norm",
             position_offset: int | None = None,
+            joined_inputs=None,
         ):
             logits, hidden = self._mtp_core(
                 hidden_states,
@@ -1209,6 +1213,7 @@ def inject_mtp_support(
                 mtp_hidden_variant=mtp_hidden_variant,
                 position_offset=position_offset,
                 emit_logits=True,
+                joined_inputs=joined_inputs,
             )
             if not return_hidden:
                 return logits
@@ -1223,6 +1228,7 @@ def inject_mtp_support(
             mtp_hidden_variant: str | None = None,
             position_offset: int | None = None,
             input_embeddings=None,
+            joined_inputs=None,
         ):
             _logits, hidden = self._mtp_core(
                 hidden_states,
@@ -1234,6 +1240,7 @@ def inject_mtp_support(
                 position_offset=position_offset,
                 emit_logits=False,
                 input_embeddings=input_embeddings,
+                joined_inputs=joined_inputs,
             )
             return hidden
 

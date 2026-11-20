@@ -642,6 +642,8 @@ class MTPBatchGenerationService:
                             self._last_route_id = self.lane.route_id
                         if program.last_grouped:
                             routes["grouped_expert_programs"] += 1
+                        if program.last_shared_inputs:
+                            routes["native_shared_input_norm_rounds"] += 1
                         if phase == "verify" and len(group) > 1:
                             routes["shared_expert_layers"] += program.last_shared_expert_layers
                             routes["independent_expert_layers"] += program.geometry.layers - program.last_shared_expert_layers
@@ -658,6 +660,8 @@ class MTPBatchGenerationService:
                             if support is not None:
                                 reads.update(zip(indices, support, strict=True))
                     for i, ((job, _), value) in enumerate(zip(group, values, strict=True)):
+                        if program.last_shared_inputs:
+                            reports[job].setdefault(phase, Counter())["native_shared_input_norm_rounds"] += 1
                         if phase in ("draft", "verify"):
                             value = (value, reads.get(i))
                             counters = reports[job].setdefault(phase, Counter())

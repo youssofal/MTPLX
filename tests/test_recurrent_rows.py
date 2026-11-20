@@ -181,7 +181,7 @@ def test_the_registered_cut_is_class_a_and_held_for_product_qualification():
     assert set(recurrent_rows.CONTEXTS) == {COMPILED, EAGER_VERIFY}
 
 
-@pytest.mark.parametrize("layout", ["rows8", "head512", "prepare"])
+@pytest.mark.parametrize("layout", [*recurrent_rows.LAYOUTS, "prepare"])
 def test_four_stream_grid_preserves_every_single_stream_capture(model, layout):
     gdn = _layers(model)[0]
     sizes = recurrent_rows.of_module(gdn)

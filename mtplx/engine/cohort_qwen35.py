@@ -110,6 +110,7 @@ class CohortProgram:
         self.last_indirect = 0
         self.last_verify_cuts = ()
         self.last_cut_refusals = ()
+        self.last_shared_inputs = False
         self.last_support = None
         self._rotary_origins = ()
         self._rotary_deltas = None
@@ -187,6 +188,18 @@ class CohortProgram:
             outputs = [mx.concatenate(column) for column in zip(*results, strict=True)]
         else:
             with attention_phase("ar_decode"), compiled_step_body():
+                prepared = None
+                if grouped == "shared_inputs":
+                    from ..kernels import draft_input_norms
+                    text = getattr(self.runtime.model, "language_model", self.runtime.model)
+                    embeddings = text.model.embed_tokens(tokens)
+                    prepared = draft_input_norms.output(text.mtp, embeddings, hidden,
+                                                        self.runtime.contract.concat_order, streams=streams)
+                    if prepared is None:
+                        raise ValueError("the model no longer serves this draft input layout")
+                draft_inputs = [{}] * streams if prepared is None else [
+                    {"joined_inputs": prepared[i:i+1]} for i in range(streams)
+                ]
                 if self.phase == "draft":
                     values = [
                         self.runtime.draft_mtp(
@@ -195,6 +208,7 @@ class CohortProgram:
                             mtp_cache=cache,
                             return_hidden=True,
                             mtp_hidden_variant="post_norm",
+                            **draft_inputs[i],
                         )
                         for i, cache in enumerate(row_caches)
                     ]
@@ -206,6 +220,7 @@ class CohortProgram:
                             tokens[i : i + 1],
                             mtp_cache=cache,
                             mtp_hidden_variant="post_norm",
+                            **draft_inputs[i],
                         )
                         for i, cache in enumerate(row_caches)
                     ]
@@ -275,10 +290,21 @@ class CohortProgram:
         rows = sum(counts) if counts is not None else streams * width
         if rows > 32 or rows * self.geometry.experts.per_token > 1024:
             return None, "more token rows than the grouped expert kernel takes"
-        routes = [route for layer in layers if (route := group_plan(layer, width)) is not None]
-        self.shared_layers_by_width[width] = len(routes)
-        if not routes:
-            return None, "no complete scalar expert plan"
+        if self.phase == "verify":
+            routes = [route for layer in layers if (route := group_plan(layer, width)) is not None]
+            self.shared_layers_by_width[width] = len(routes)
+            if not routes:
+                return None, "no complete scalar expert plan"
+            pairable = any(binding.geometry.routed_in == binding.geometry.routed_up
+                           and plan.routed["routed_in"] == plan.routed["routed_up"] for binding, plan in routes)
+            modes = ("paired", "separate") if pairable else ("separate",)
+        else:
+            from ..kernels import draft_input_norms
+            text = getattr(self.runtime.model, "language_model", self.runtime.model)
+            allowed = getattr(getattr(text, "mtp", None), "_mtplx_draft_norm_widths", ()) or ()
+            if not launch_cuts.requested(draft_input_norms.CUT) or width not in allowed:
+                return None, "draft input pair unavailable at this member width"
+            modes = ("shared_inputs",)
         if not _admit(4 * sum(x.nbytes for x in inputs)):
             return None, _PRIVATE_HISTORY_PRESSURE
 
@@ -302,11 +328,9 @@ class CohortProgram:
                 return gpu_minima(scalar, joint, inputs, pinned=operands,
                                   include_encode=True, fresh_inputs=isolated_inputs)
 
-        identity = [streams, width, self.backend, sha256(repr(key).encode()).hexdigest()[:24]]
-        pairable = any(binding.geometry.routed_in == binding.geometry.routed_up
-                       and plan.routed["routed_in"] == plan.routed["routed_up"] for binding, plan in routes)
+        identity = [self.phase, streams, width, self.backend, sha256(repr(key).encode()).hexdigest()[:24]]
         reasons = []
-        for mode in (("paired", "separate") if pairable else ("separate",)):
+        for mode in modes:
             joint = self._compiled(key[2], mode, counts)
             _, reason = prove() if proofs is None else proofs.decide(CUT, [*identity, mode], prove, race=race)
             if reason is None:
@@ -361,7 +385,7 @@ class CohortProgram:
         selected = scalar
         mode = None
         reason = None
-        if self.phase == "verify" and streams > 1:
+        if self.phase in ("verify", "draft", "append") and streams > 1:
             if key in self.choices:
                 self.choices.move_to_end(key)
                 mode, reason = self.choices[key]
@@ -409,6 +433,8 @@ class CohortProgram:
             tuple(name for name in ticket.entry.cut_dispatches if name != "indirect_dispatches")
             if ticket.native and self.phase == "verify" else ()
         )
+        self.last_shared_inputs = (ticket.native and mode == "shared_inputs"
+                                   and ticket.entry.cut_dispatches.get("draft_input_norms") == 1)
         if ticket.native and self.last_grouped:
             launch_cuts.model_verdict(CUT, None)
             launch_cuts.engaged(CUT)

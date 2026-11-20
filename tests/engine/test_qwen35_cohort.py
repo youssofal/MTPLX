@@ -32,11 +32,13 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
     import mlx.core as mx
     from mtplx.dense_mrope import configure_dense_mrope
     from mtplx.engine import site
-    from mtplx.kernels import launch_cuts, recurrent_rows
+    from mtplx.kernels import draft_input_norms, launch_cuts, recurrent_rows
     from mtplx.vision.splice import VisionSplice
     from tests import dense_mrope_synth as vision
 
-    monkeypatch.setenv(launch_cuts.ENV, "a,+cohort_verify,+recurrent_rows")
+    shared_draft = depth == 3 and temperature == 0
+    cuts = "a,+cohort_verify,+recurrent_rows" + (",+draft_input_norms" if shared_draft else "")
+    monkeypatch.setenv(launch_cuts.ENV, cuts)
     comparisons = []
     structural_check = site.compare_structure
     def check_recordings(first, second):
@@ -73,6 +75,11 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
         contract=MTPContract(),
     )
     expert_block.install(model)
+    if shared_draft:
+        # Correctness of the selected layout is deterministic. The production
+        # store also races the two forms on the user's GPU.
+        exact = SimpleNamespace(decide=lambda cut, shape, prove, **options: prove())
+        draft_input_norms.install(model.language_model.mtp, exact)
     if depth == 3:
         recurrent_rows.install(model)
     lane = cohort_qwen35.install(rt, speculative_depth=depth, capture_backend=core)
@@ -157,6 +164,8 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
             offsets = [entry.offset for entry in state.final_trunk_cache if hasattr(entry, "keys")]
             assert offsets and set(offsets) == {len(job.prompt_ids) + len(solo[i])}
     stats = service.snapshot()
+    if shared_draft:
+        assert stats["native_phase_routes"]["draft"]["native_shared_input_norm_rounds"] > 0
     assert stats["native_verify_share"] == stats["native_phase_routes"]["verify"]["native"] / stats["target_verify_cycles"]
     assert stats["native_verify_widths"][4] > 0 and stats["admissions_during_decode"] == 1
     assert stats["pending"] == stats["active"] == 0
