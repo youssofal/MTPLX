@@ -193,13 +193,16 @@ def _commit_differs(rt: Any) -> str | None:
 
 def _room(need: int) -> bool:
     """Law 5: a private copy for a first-use check only when the memory guard
-    leaves room for it beside the request (over the abort floor, as a
-    request's own growth is charged). A Mac the guard cannot read, or a guard
-    the operator switched off, reports no shortfall, as for every request."""
+    leaves room for it beside the request. A check is optional work, so it is
+    held to the shed floor (as the draft step's checks are), not the abort
+    floor a request's own growth may use; without room the MLX round serves
+    and the check waits for a later call. A Mac the guard cannot read, or a
+    guard the operator switched off, reports no shortfall, as for every
+    request."""
 
     from .system_memory import admission_shortfall_bytes, read_system_memory
 
-    return admission_shortfall_bytes(read_system_memory(), growth_bytes=int(need), floor="abort") == 0
+    return admission_shortfall_bytes(read_system_memory(), growth_bytes=int(need), floor="shed") == 0
 
 
 def _windows(spec: list, paged: list[bool], *, first_leaf: int) -> list[tuple]:
