@@ -915,7 +915,22 @@ def load(
         )
         from .native_mlp import configure_native_mlp
 
-        configure_split_full_attention(model)
+        thresholds = None
+        if proofs is not None:
+            from .attention_split import _env_enabled
+            from .backends.signature import text_section
+            from .nax_detect import nax_available
+            if not launch_cuts.requested("packed_verify_attention"):
+                thresholds = {}
+            elif _env_enabled("MTPLX_GQA_PACKED_SDPA") and not nax_available():
+                from .kernels.sdpa_gqa_packed import portable_thresholds
+                floor = int(_os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192"))
+                thresholds = portable_thresholds(geometry, proofs, floor,
+                                                 int(text_section(config).get("max_position_embeddings", floor)))
+        if proofs is None:
+            configure_split_full_attention(model)
+        else:
+            configure_split_full_attention(model, portable_thresholds=thresholds, count_verify=True)
         configure_native_mlp(model)
         from .dense_mrope import configure_dense_mrope
 
@@ -997,7 +1012,8 @@ def load(
         postconv_factory = None
         from .kernel_selfcheck import maybe_run_model_selfcheck
 
-        selfcheck_report = maybe_run_model_selfcheck(model)
+        selfcheck_report = (maybe_run_model_selfcheck(model, geometry=geometry, proofs=proofs)
+                            if proofs is not None else maybe_run_model_selfcheck(model))
         # The sampler's top-k read by selection proves its kernels here, once
         # a process, so no request's first sampled read carries the probe.
         from .fast_sampling import prove_selected_read
