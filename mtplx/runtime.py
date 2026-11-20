@@ -1052,11 +1052,11 @@ def load(
             logger.info("[recurrent-projections] %s", projection_report)
 
         from .backends import signature
-        from .kernels import attention_verify, expert_block_wide, launch_cuts, residual_norm
+        from .kernels import attention_verify, expert_block_wide, launch_cuts, residual_norm, wide_attention
         from .kernels.first_use import ProofCache
 
         cuts = (recurrent_rows.CUT, residual_norm.CUT, attention_verify.CUT, attention_verify.PROJECTIONS,
-                expert_block_wide.CUT, recurrent_projections.WIDE)
+                expert_block_wide.CUT, recurrent_projections.WIDE, wide_attention.CUT)
         if (launch_cuts.on_gpu() and signature.family(config) == signature.QWEN3_5_MOE
                 and any(launch_cuts.requested(cut) for cut in cuts)):
             from .attention_split import _full_attention_layers
@@ -1071,6 +1071,7 @@ def load(
             attentions = list(_full_attention_layers(model))
             attention_verify.install(attentions, kernel_proofs)
             attention_verify.install_projections(attentions, kernel_proofs)
+            wide_attention.install(attentions, kernel_proofs)
             expert_block_wide.install(layers, kernel_proofs)
             recurrent_projections.install_wide(layers, kernel_proofs)
         elif any(token.strip().lower() in (recurrent_rows.CUT, "+" + recurrent_rows.CUT)

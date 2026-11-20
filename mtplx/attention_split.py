@@ -849,7 +849,11 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 cached_prefix_len=cached_prefix_len,
             )
         else:
-            output = None
+            from .kernels import wide_attention
+
+            output = wide_attention.output(self, queries, keys, values, mask)
+            if output is not None:
+                route = "verify_wide_attention"
             if (
                 isinstance(mask, str)
                 and mask == "causal"

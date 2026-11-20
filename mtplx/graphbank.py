@@ -5502,6 +5502,10 @@ class CompiledVerifyBank:
             read_plan = self._generic_read_plan
             t_shadow = time.perf_counter()
             key = self._verify_key(length, hidden_variant, bucket, read_plan)
+            if length > 4 and key not in self._compiled:
+                from .kernels import wide_attention
+
+                wide_attention.prepare(self.runtime, cache, length)
             fn = self._verify_program(key, length, hidden_variant)
             state_in = self._read_state_leaves(cache)
             if state_in is None:

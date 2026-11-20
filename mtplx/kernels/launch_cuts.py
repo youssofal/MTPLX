@@ -75,6 +75,7 @@ DEFAULT_ON = frozenset(
         "expert_block",
         "verify_expert_widths",
         "verify_recurrent_widths",
+        "verify_wide_attention",
         "gdn_commit",
         "gdn_qkv_view",
         "gdn_rows",
@@ -246,6 +247,7 @@ HOMES = (
     "mtplx.kernels.recurrent_rows",
     "mtplx.kernels.residual_norm",
     "mtplx.kernels.attention_verify",
+    "mtplx.kernels.wide_attention",
 )
 
 

@@ -45,6 +45,7 @@ DEFAULT_SET = {
     "expert_block",
     "verify_expert_widths",
     "verify_recurrent_widths",
+    "verify_wide_attention",
     "gdn_commit",
     "gdn_qkv_view",
     "gdn_rows",
