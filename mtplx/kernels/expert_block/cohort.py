@@ -65,12 +65,12 @@ _PROJECT = """
     constexpr uint values = get_pack_factor<Bits, 32>() * Packs;
     constexpr uint bytes = get_bytes_per_pack<Bits, 32>() * Packs;
     const uint expert_tile = threadgroup_position_in_grid.y;
-    if (expert_tile >= live_grids[PerPair ? 4 : 1]) return;
+    if (expert_tile >= live_grid[1]) return;
     const uint group = expert_tile * (Rows + 2);
     const uint leader = groups[group + 1];
     const uint count = groups[group];
     if (count == 0) return;
-    const uint sg = simdgroup_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup % 2u;
     const uint lane = thread_index_in_simdgroup;
     const uint first_output = threadgroup_position_in_grid.x * 8 + sg * 4;
     if (first_output >= Outputs) return;
@@ -93,34 +93,33 @@ _PROJECT = """
         else
             qmv_impl<T, GroupSize, Bits>(weights + expert_weights, scales + expert_groups,
                 biases + expert_groups, input, output, CohortInputs, CohortOutputs, tile, sg, lane);
-        return;
-    }
-
-    float partial[Rows][4] = {};
-    for (uint k = lane * values; k < Inputs; k += 32 * values) {
-        alignas(4) uchar tile[4][bytes];
-        float scale[4], bias[4];
-        for (uint o = 0; o < 4; ++o) {
-            const size_t address = o * (Inputs * Bits / 8) + k * Bits / 8;
-            for (uint i = 0; i < bytes; ++i) tile[o][i] = packed[address + i];
-            const size_t at = scale_row + o * (Inputs / GroupSize) + k / GroupSize;
-            scale[o] = float(scales[at]);
-            bias[o] = float(biases[at]);
+    } else {
+        float partial[Rows][4] = {};
+        for (uint k = lane * values; k < Inputs; k += 32 * values) {
+            alignas(4) uchar tile[4][bytes];
+            float scale[4], bias[4];
+            for (uint o = 0; o < 4; ++o) {
+                const size_t address = o * (Inputs * Bits / 8) + k * Bits / 8;
+                for (uint i = 0; i < bytes; ++i) tile[o][i] = packed[address + i];
+                const size_t at = scale_row + o * (Inputs / GroupSize) + k / GroupSize;
+                scale[o] = float(scales[at]);
+                bias[o] = float(biases[at]);
+            }
+            for (uint member = 0; member < count; ++member) {
+                const uint pos = groups[group + 2 + member];
+                const size_t input_row = PerPair ? pos : pos / TopK;
+                float inputs[values];
+                const float sum = load_vector<T, float, values, Bits>(x + input_row * Inputs + k, inputs);
+                for (uint o = 0; o < 4; ++o)
+                    partial[member][o] += cohort_dot<float, values, Bits>(tile[o], inputs, scale[o], bias[o], sum);
+            }
         }
         for (uint member = 0; member < count; ++member) {
-            const uint pos = groups[group + 2 + member];
-            const size_t input_row = PerPair ? pos : pos / TopK;
-            float inputs[values];
-            const float sum = load_vector<T, float, values, Bits>(x + input_row * Inputs + k, inputs);
-            for (uint o = 0; o < 4; ++o)
-                partial[member][o] += cohort_dot<float, values, Bits>(tile[o], inputs, scale[o], bias[o], sum);
-        }
-    }
-    for (uint member = 0; member < count; ++member) {
-        const size_t base = size_t(groups[group + 2 + member]) * Outputs + first_output;
-        for (uint o = 0; o < 4; ++o) {
-            const float product = simd_sum(partial[member][o]);
-            if (lane == 0 && first_output + o < Outputs) y[base + o] = T(product);
+            const size_t base = size_t(groups[group + 2 + member]) * Outputs + first_output;
+            for (uint o = 0; o < 4; ++o) {
+                const float product = simd_sum(partial[member][o]);
+                if (lane == 0 && first_output + o < Outputs) y[base + o] = T(product);
+            }
         }
     }
 """
@@ -177,7 +176,10 @@ def check_grouping():
 
 
 @lru_cache(maxsize=32)
-def _project_kernel(per_pair, inputs, outputs):
+def _project_kernel(per_pair, inputs, outputs, paired):
+    from ...engine import builder, runtime
+    from .. import launch_cuts
+    from . import routed
     # Use the installed dot arithmetic on a register tile. Only the pointer
     # address space changes. No arithmetic from the dependency is vendored.
     templates, why = library_source.products()
@@ -195,23 +197,51 @@ def _project_kernel(per_pair, inputs, outputs):
         .replace(signature, "inline U cohort_dot(")
         .replace("const device ", "const thread ")
     )
+    name = "mtplx_cohort_expert_product_down" if per_pair else "mtplx_cohort_expert_product_input"
+    input_names = ["x", "weights", "scales", "biases", "ids", "groups", "live_grid"]
+    output_names = ["y"]
+    source = _PROJECT
+    threads = 64
+    if paired:
+        name = "mtplx_cohort_expert_product_gate_up"
+        threads = 128
+        input_names = ["x", "in_w", "in_s", "in_b", "ids", "groups", "live_grid", "up_w", "up_s", "up_b", "activation"]
+        output_names = ["routed_h", "in_raw", "up_raw"]
+        source = """
+            const bool is_up = simdgroup_index_in_threadgroup >= 2;
+            const device uint *weights = is_up ? up_w : in_w;
+            const device T *scales = is_up ? up_s : in_s;
+            const device T *biases = is_up ? up_b : in_b;
+            device T *y = is_up ? up_raw : in_raw;
+        """ + _PROJECT + """
+            threadgroup_barrier(mem_flags::mem_device);
+            if (!is_up && lane == 0) {
+                const uint block = threadgroup_position_in_grid.x;
+                constexpr int EB_RIN_OUT = Outputs;
+                for (uint member = 0; member < count; ++member) {
+                    const uint pair = groups[group + 2 + member];
+        """ + routed._ACTIVATE + """
+                }
+            }
+        """
+    if runtime.available() and getattr(runtime.native_module(), "SUPPORTS_INDIRECT_DISPATCH", False):
+        builder.register_indirect_grid(name, 6, (threads, 1, 1))
+    else:
+        launch_cuts.declined(CUT, "native indirect expert grids unavailable")
     return mx.fast.metal_kernel(
-        name="mtplx_cohort_expert_product_down"
-        if per_pair
-        else "mtplx_cohort_expert_product_input",
-        input_names=["x", "weights", "scales", "biases", "ids", "groups", "live_grids"],
-        output_names=["y"],
+        name=name,
+        input_names=input_names, output_names=output_names,
         header=(
             text
             + "\n"
             + register_dot
             + f"\nconstant int CohortInputs={inputs}, CohortOutputs={outputs};\n"
         ),
-        source=_PROJECT,
+        source=source,
     )
 
 
-def project(matrix, shape: Product, form, x, ids, groups, *, per_pair=False):
+def project(matrix, shape: Product, form, x, ids, groups, *, per_pair=False, paired_up=None):
     """One output per original pair. The down product reads each pair's own vector."""
     rows, top_k = ids.shape
     bits, group_size = shape.packing.bits, shape.packing.group
@@ -222,8 +252,15 @@ def project(matrix, shape: Product, form, x, ids, groups, *, per_pair=False):
     if shape.inputs % (32 * values) or group_size % values or shape.outputs % 8:
         raise ValueError("the scalar product has a partial SIMD tile")
     table, grids = groups
-    return _project_kernel(per_pair, shape.inputs, shape.outputs)(
-        inputs=[x, matrix.weight, matrix.scales, matrix.biases, ids, table, grids],
+    operands = [x, matrix.weight, matrix.scales, matrix.biases, ids, table, grids[int(per_pair)]]
+    paired = paired_up is not None
+    if paired:
+        from . import tables
+        operands.extend((paired_up.weight, paired_up.scales, paired_up.biases, tables.activation(x.dtype)))
+    threads = 128 if paired else 64
+    outputs = 3 if paired else 1
+    return _project_kernel(per_pair, shape.inputs, shape.outputs, paired)(
+        inputs=operands,
         template=[
             ("T", x.dtype),
             ("Inputs", shape.inputs),
@@ -236,35 +273,40 @@ def project(matrix, shape: Product, form, x, ids, groups, *, per_pair=False):
             ("PerPair", per_pair),
             ("Fast", form == products.FAST),
         ],
-        grid=(64 * (shape.outputs // 8), rows * top_k, 1),
-        threadgroup=(64, 1, 1),
-        output_shapes=[(rows, top_k, shape.outputs)],
-        output_dtypes=[x.dtype],
+        grid=(threads * (shape.outputs // 8), rows * top_k, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(rows, top_k, shape.outputs)] * outputs,
+        output_dtypes=[x.dtype] * outputs,
     )[0]
 
 
-def block_output(binding, plan, residuals, inputs):
+def block_output(binding, plan, residuals, inputs, *, paired=True):
     """The scalar plan's arithmetic, with the routed gate, up and down grouped across sessions."""
-    from . import ending, front, tables, tail
+    from .. import launch_cuts
+    from . import ending, front, live_tiles, tables, tail
 
     block, g = binding.block, binding.geometry
     width = int(inputs[0].shape[1])
     rows = width * len(inputs)
     flat = mx.concatenate(inputs, axis=0).reshape(rows, g.hidden)
     logits, shared_logit, shared_h = front.launch(block, g, plan.front, flat)[:3]
-    ids, scores = tail.launch(g, logits)[:2]
-    groups = group_pairs(ids, g.inter, g.hidden)
+    softmax, _ = library_source.softmax_row()
+    router_threads = tail.threads(g.experts, softmax.reads) if softmax else 0
+    if (launch_cuts.requested(live_tiles.CUT) and g.top_k <= router_threads and g.experts < 65536
+            and rows * router_threads <= 1024):
+        ids, scores, _, slots, dims = live_tiles.route(g, logits, rows, down_blocks=products.blocks(g.hidden))
+        groups = slots, dims
+    else:
+        ids, scores = tail.launch(g, logits)[:2]
+        groups = group_pairs(ids, g.inter, g.hidden)
     routed = block.switch_mlp
-    gate = project(
-        routed.gate_proj, g.routed_in, plan.routed["routed_in"], flat, ids, groups
-    )
-    up = project(
-        routed.up_proj, g.routed_up, plan.routed["routed_up"], flat, ids, groups
-    )
-    activated = (
-        tables.activation(g.dtype)[gate.view(mx.uint16)].astype(mx.float32)
-        * up.astype(mx.float32)
-    ).astype(g.dtype)
+    gate_form, up_form = plan.routed["routed_in"], plan.routed["routed_up"]
+    if paired and g.routed_in == g.routed_up and gate_form == up_form:
+        activated = project(routed.gate_proj, g.routed_in, gate_form, flat, ids, groups, paired_up=routed.up_proj)
+    else:
+        gate = project(routed.gate_proj, g.routed_in, gate_form, flat, ids, groups)
+        up = project(routed.up_proj, g.routed_up, up_form, flat, ids, groups)
+        activated = (tables.activation(g.dtype)[gate.view(mx.uint16)].astype(mx.float32) * up.astype(mx.float32)).astype(g.dtype)
     down = project(
         routed.down_proj,
         g.routed_down,

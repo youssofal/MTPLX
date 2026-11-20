@@ -97,11 +97,17 @@ _ROUTE = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint j = 0; j < warp; ++j) tile += tile_counts[j];
     if (owner) {
+        constexpr uint header = DOWN_BLOCKS ? 2 : 0;
+        const uint base = tile * (TILE + header);
         uint used = 0;
         for (uint j = tid; j < PAIRS && used < TILE; ++j) {
-            if (winners[j] == winners[tid]) slots[tile * TILE + used++] = j;
+            if (winners[j] == winners[tid]) slots[base + header + used++] = j;
         }
-        while (used < TILE) slots[tile * TILE + used++] = PAIRS;
+        if (DOWN_BLOCKS) {
+            slots[base] = used;
+            slots[base + 1] = tid;
+        }
+        while (used < TILE) slots[base + header + used++] = PAIRS;
     }
     if (tid == 0) {
         uint live = 0;
@@ -109,12 +115,13 @@ _ROUTE = """
         dims[0] = BLOCKS;
         dims[1] = live;
         dims[2] = 1;
+        if (DOWN_BLOCKS) { dims[3] = DOWN_BLOCKS; dims[4] = live; dims[5] = 1; }
     }
 """
 
 
 @lru_cache(maxsize=None)
-def _router(rows, experts, top_k, tile, blocks, normalize):
+def _router(rows, experts, top_k, tile, blocks, normalize, down_blocks=0):
     row, reason = library_source.softmax_row()
     if row is None:
         raise ValueError(reason)
@@ -122,7 +129,8 @@ def _router(rows, experts, top_k, tile, blocks, normalize):
     if rows * threads > 1024 or top_k > threads or experts >= (1 << 16):
         raise ValueError("router rows, expert IDs or tile owners exceed the kernel layout")
     sizes = dict(ROWS=rows, EXPERTS=experts, TOP_K=top_k, TILE=tile, BLOCKS=blocks, NORMALIZE=int(normalize),
-                 READS=row.reads, ROW_THREADS=threads, ROW_WARPS=threads // 32, PAIRS=rows * top_k)
+                 READS=row.reads, ROW_THREADS=threads, ROW_WARPS=threads // 32, PAIRS=rows * top_k,
+                 DOWN_BLOCKS=down_blocks)
     header = row.helpers + "\n" + "\n".join(f"constant uint {name} = {value};" for name, value in sizes.items())
     return mx.fast.metal_kernel(
         name=products.named("live_router", header, _ROUTE), header=header, source=_ROUTE,
@@ -161,15 +169,22 @@ def _routed(g, rows, forms, tile):
     )
 
 
+def route(g, logits, tile, *, down_blocks=0):
+    """Rank the live rows and emit the original pair positions and GPU dispatch dimensions."""
+    rows = logits.shape[0]
+    router, threads = _router(rows, g.experts, g.top_k, tile, products.blocks(g.inter), g.norm_topk, down_blocks)
+    return router(
+        inputs=[logits], template=[("T", g.dtype)], grid=(threads, 1, 1), threadgroup=(threads, 1, 1),
+        output_shapes=[(rows, g.top_k), (rows, g.top_k), (rows, g.experts),
+                       (rows * g.top_k, tile + (2 if down_blocks else 0)), (2, 3) if down_blocks else (3,)],
+        output_dtypes=[mx.uint32, g.dtype, g.dtype, mx.uint32, mx.uint32],
+    )
+
+
 def launch(block, g, forms, x, logits, tile):
     rows = x.shape[0]
     pairs, blocks = rows * g.top_k, products.blocks(g.inter)
-    router, threads = _router(rows, g.experts, g.top_k, tile, blocks, g.norm_topk)
-    ids, scores, gates, slots, dims = router(
-        inputs=[logits], template=[("T", g.dtype)], grid=(threads, 1, 1), threadgroup=(threads, 1, 1),
-        output_shapes=[(rows, g.top_k), (rows, g.top_k), (rows, g.experts), (pairs, tile), (3,)],
-        output_dtypes=[mx.uint32, g.dtype, g.dtype, mx.uint32, mx.uint32],
-    )
+    ids, scores, gates, slots, dims = route(g, logits, tile)
     experts = block.switch_mlp
     threads = products.THREADS
     samples = _routed(g, rows, tuple(forms[name] for name in routed.NAMES), tile)(

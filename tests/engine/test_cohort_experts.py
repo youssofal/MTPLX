@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
-from mtplx.kernels.expert_block import cohort, products
+from mtplx.kernels.expert_block import cohort, products, tables
 from mtplx.kernels.expert_block.geometry import Packing, Product
 
 
@@ -51,6 +51,18 @@ def test_grouped_projections_match_independent_solo_gathers(dtype, bits):
             )
             for form in (products.FAST, products.PLAIN)
         )
+        if not per_pair:
+            # A second affine projection shares the tile and its activation dependency.
+            up = SimpleNamespace(weight=w[::-1], scales=s[::-1], biases=b[::-1])
+            up_reference = mx.concatenate([
+                mx.gather_qmm(x[i:i+2], up.weight, up.scales, up.biases, rhs_indices=ids[i:i+2],
+                              transpose=True, group_size=64, bits=bits)
+                for i in range(0, rows, 2)
+            ]).reshape(rows, top_k, -1)
+            activated = (tables.activation(dtype)[expected.view(mx.uint16)].astype(mx.float32)
+                         * up_reference.astype(mx.float32)).astype(dtype)
+            assert any(products.same(cohort.project(matrix, shape, form, x, ids, groups, paired_up=up), activated)
+                       for form in (products.FAST, products.PLAIN))
 
 
 def test_repeated_slots_do_not_overrun_the_member_list():
