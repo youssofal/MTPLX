@@ -4310,10 +4310,15 @@ class CompiledVerifyBank:
         )
         if not site.plan(geometry, quiet=quiet, family=family):
             return None
+        from .engine.site import room_for_check_copies
+
         return site.begin(
             geometry,
             args,
             should_stop=self.abort_check,
+            # A check's private copies are admitted like Flash-Next's: by the
+            # capacity plan when the bank has one, else against the shed floor.
+            admit=self.capacity_plan.admit_growth if self.capacity_plan else room_for_check_copies,
             # Besides ``args``, a state leaf is held by its cache entry and by
             # the caller's ``state_in`` list.
             extra_refs=2,

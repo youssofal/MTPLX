@@ -676,11 +676,21 @@ class _InPlace:
         self.relocated = False
 
 
-def _room_for_relocated_banks(need: int) -> bool:
+def room_for_check_copies(need: int) -> bool:
+    """Whether a first-use check's private copies fit beside the request now.
+
+    A check is optional work, so its copies are charged against the shed floor
+    (as the draft step's are), not the abort floor a request's own growth may
+    reach: on an 8 or 16 GB Mac a copy the size of several KV banks must not
+    take the room the conversation needs to grow. A Mac the guard cannot read
+    reports no shortfall, as for every request."""
+
     from ..system_memory import admission_shortfall_bytes, read_system_memory
 
-    reading = read_system_memory()
-    return reading is not None and admission_shortfall_bytes(reading, growth_bytes=need, floor="abort") == 0
+    return admission_shortfall_bytes(read_system_memory(), growth_bytes=int(need), floor="shed") == 0
+
+
+_room_for_relocated_banks = room_for_check_copies
 
 
 def _changed_chunks(before: mx.array, after: mx.array, window: list[int]) -> list[int]:
