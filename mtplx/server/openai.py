@@ -17829,6 +17829,9 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
         )
     except Exception:
         pass
+    proofs = getattr(getattr(state, "runtime", None), "kernel_proofs", None)
+    if proofs is not None:
+        record["launch_cuts"] = _health_launch_cuts_payload(proofs)
     # Wall clock for the row. Every completion path (normal, cancelled,
     # disconnected, the OpenCode title fast path) funnels through this sink,
     # so stamping it here is what lets the dashboard's request log say when a
@@ -20428,11 +20431,11 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         "nax": nax,
         "demotions": demotions,
         "prefill_lanes": _health_prefill_lanes_payload(),
-        "launch_cuts": _health_launch_cuts_payload(),
+        "launch_cuts": _health_launch_cuts_payload(getattr(getattr(state, "runtime", None), "kernel_proofs", None)),
     }
 
 
-def _health_launch_cuts_payload() -> dict[str, Any]:
+def _health_launch_cuts_payload(proofs=None) -> dict[str, Any]:
     """Every launch cut this process was asked for or has counted: whether it
     proved itself on this GPU (True, False, or None before its first eligible
     call), why not when it did not, how many graphs were built with it, and
@@ -20446,7 +20449,9 @@ def _health_launch_cuts_payload() -> dict[str, Any]:
         from mtplx.kernels import launch_cuts as _cuts
 
         for name, entry in _cuts.report().items():
+            races = proofs.race_report(name) if proofs is not None else []
             if not (
+                races or
                 entry.get("requested")
                 or entry.get("engaged")
                 or entry.get("declined")
@@ -20457,6 +20462,8 @@ def _health_launch_cuts_payload() -> dict[str, Any]:
                 key: entry.get(key)
                 for key in ("requested", "default", "proven", "off_reason", "engaged", "declined")
             }
+            if races:
+                cuts[name]["races"] = races
     except Exception:
         return {}
     return cuts

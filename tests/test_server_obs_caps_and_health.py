@@ -407,6 +407,23 @@ def test_health_degradation_block_is_additive_with_defensive_defaults():
     assert nax["available"] in (True, False, "unknown")
 
 
+def test_shape_race_minima_reach_health_and_the_request_log(monkeypatch, tmp_path):
+    from mtplx.kernels import launch_cuts
+    from mtplx.kernels.first_use import ProofCache
+    from tests.test_request_log_privacy import _logged_record, _state_with_log
+
+    monkeypatch.setitem(launch_cuts.CUTS, "priced", ("A", "priced kernel"))
+    cache = ProofCache("gpu", tmp_path / "proofs")
+    cache.decide("priced", [16, 2, 256], lambda: (True, None), race=lambda _: (100, 98))
+    state = _state_with_log(tmp_path)
+    state.runtime = SimpleNamespace(kernel_proofs=cache, model=SimpleNamespace())
+    openai._record_request_metrics(state, {"request_id": "race"})
+    expected = [{"shape": [16, 2, 256], "stock_gpu_ns": 100, "candidate_gpu_ns": 98,
+                 "decision": "inconclusive", "from_cache": False}]
+    assert _logged_record(state)["launch_cuts"]["priced"]["races"] == expected
+    assert openai._health_degradation_payload(state)["launch_cuts"]["priced"]["races"] == expected
+
+
 def test_health_degradation_counts_the_launch_cuts(monkeypatch):
     """A cut that served, one whose proof failed and one that handed calls to
     the stock path are each told apart in /health; a cut nobody asked for and
