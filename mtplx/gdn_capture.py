@@ -1686,7 +1686,7 @@ def _gdn_input_projections(
     if binding is not None:
         from .kernels.recurrent_projections import project
 
-        joined = project(binding, inputs)
+        joined = project(binding, inputs, layer=gdn)
         if joined is not None:
             return joined
     fuse_mode = os.environ.get("MTPLX_FUSE_GDN_PROJECTIONS", "").lower()
