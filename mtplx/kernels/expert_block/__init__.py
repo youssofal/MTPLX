@@ -120,6 +120,7 @@ def forward(
     x: mx.array,
     *,
     layer: Optional[int] = None,
+    live_tile: int | None = None,
 ) -> mx.array:
     """``h + block(x)`` for ``h`` and ``x`` of shape ``[1, rows, hidden]``; ``block(x)`` when ``h`` is None.
 
@@ -132,13 +133,17 @@ def forward(
         logits, shared_logit, shared_h = front.launch(block, g, plan.front, flat)[:3]
     else:
         logits, shared_logit, shared_h = front.library(block, g, flat)[:3]
-    expert_ids, scores = (tail.launch(g, logits) if plan.tail else tail.library(g, logits))[:2]
+    if live_tile is not None:
+        from . import live_tiles
+        expert_ids, scores, _, routed_h, _, _ = live_tiles.launch(block, g, plan.routed, flat, logits, live_tile)
+    else:
+        expert_ids, scores = (tail.launch(g, logits) if plan.tail else tail.library(g, logits))[:2]
+        if plan.routed is not None:
+            routed_h = routed.launch(block, g, plan.routed, flat, expert_ids)[0]
+        else:
+            routed_h = routed.library(block, g, flat, expert_ids)[0]
     if layer is not None and context == EAGER and routing.folder() is not None:
         routing.record(layer, expert_ids)
-    if plan.routed is not None:
-        routed_h = routed.launch(block, g, plan.routed, flat, expert_ids)[0]
-    else:
-        routed_h = routed.library(block, g, flat, expert_ids)[0]
     residual = None if h is None else h.reshape(rows, g.hidden)
     operands = (routed_h, expert_ids, scores, shared_h, shared_logit, residual)
     if plan.ending is not None:
@@ -235,12 +240,13 @@ class _Binding:
     forward, and not once a layer.
     """
 
-    __slots__ = ("block", "geometry", "widths", "layer", "served", "counts", "wide")
+    __slots__ = ("block", "geometry", "widths", "layer", "served", "counts", "wide", "live_tiles")
 
     def __init__(self, block: Any, g: Geometry, layer: int, served: type, counts: bool):
         self.block, self.geometry, self.widths, self.layer = block, g, widths(g), layer
         self.served, self.counts = served, counts
         self.wide = {}
+        self.live_tiles = {}
 
     def _declined(self, why: str) -> None:
         if self.counts:
@@ -299,7 +305,17 @@ class _Binding:
                 + (f", the library's launches for {', '.join(kept)}" if kept else ""),
                 flush=True,
             )
-        return forward(self.block, g, plan, context, h, x, layer=self.layer)
+        tile = None
+        priced = self.live_tiles.get((rows, context))
+        if priced is not None:
+            from .live_tiles import CUT as grid_cut
+            if launch_cuts.requested(grid_cut):
+                if plan.tail and plan.routed and tuple(sorted(plan.routed.items())) == priced[1]:
+                    tile = priced[0]
+                    launch_cuts.engaged(grid_cut)
+                else:
+                    launch_cuts.declined(grid_cut, "the proven expert products changed")
+        return forward(self.block, g, plan, context, h, x, layer=self.layer, live_tile=tile)
 
 
 def layer_output(layer: Any, h: mx.array, x: mx.array, *, draft: bool = False) -> mx.array:

@@ -60,6 +60,7 @@ DEFAULT_SET = {
     "recurrent_rows",
     "residual_norm",
     "verify_attention_projections",
+    "verify_expert_grids",
     "verify_expert_widths",
     "verify_head_offsets",
     "verify_recurrent_widths",
@@ -138,17 +139,14 @@ def test_every_module_that_registers_a_cut_is_a_home():
     import pathlib
 
     kernels = pathlib.Path(launch_cuts.__file__).parent
-    registering = {
-        f"mtplx.kernels.{source.stem}"
-        for source in kernels.glob("*.py")
-        if source.stem != "launch_cuts" and "launch_cuts.register(" in source.read_text()
-    }
-    # A cut whose kernels are a package registers in the package's own module.
-    registering |= {
-        f"mtplx.kernels.{source.parent.name}"
-        for source in kernels.glob("*/__init__.py")
-        if "launch_cuts.register(" in source.read_text()
-    }
+    registering = set()
+    for source in kernels.rglob("*.py"):
+        if source.stem == "launch_cuts" or "launch_cuts.register(" not in source.read_text():
+            continue
+        module = source.relative_to(kernels).with_suffix("")
+        if source.name == "__init__.py":
+            module = module.parent
+        registering.add(".".join(("mtplx", "kernels", *module.parts)))
     assert registering == set(launch_cuts.HOMES)
     assert len(launch_cuts.HOMES) == len(set(launch_cuts.HOMES))
     launch_cuts.load_all()
