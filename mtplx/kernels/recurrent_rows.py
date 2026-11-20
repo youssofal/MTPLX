@@ -24,13 +24,16 @@ here until a measurement on the real packs picks one:
   recurrence keeps every GPU core busy as it does today.  The output norm
   reduces over a whole head, which no threadgroup of that launch holds, so
   the norm and the output gate are a second launch, one simdgroup a head.
-* ``head512``, ``head256``: one launch, one threadgroup a value head of that
+* ``head1024``, ``head512``, ``head256``: one launch, one threadgroup a value head of that
   many threads.  The head's convolution channels, its gates, its 128 by 128
   state rows and its 128 outputs all stay inside the threadgroup, so the norm
   needs no second launch; the price is 32 threadgroups where the recurrence
   has 512 today.
+* ``wide512``: a single head group streams one query and key row at a time,
+  while its simdgroups share the work on the convolution and norms across
+  seven or eight verify rows.
 
-Either way the launch writes what the capture-commit lane keeps of a verify
+In every layout the launch writes what the capture-commit lane keeps of a verify
 forward: each row's convolution state, the activated convolution rows, the
 decay and the recurrence's tape.
 
@@ -68,13 +71,13 @@ part repeats its parent's arithmetic in its parent's order:
 
 Nothing here is trusted from argument alone.  ``install`` proves the kernel on
 the first and the last recurrent layer of the model, with the layers' own
-weights, at every width from one to six rows and in both contexts, against the
+weights, at the admitted widths in both contexts, against the
 launches the layer runs today, every output and every capture row bit for bit;
 and the decay on every layer.  A width that fails keeps the nine launches and
 is counted under the cut's name in ``/health``.
 
 Scope: the verify forward's tape lane (``gdn_capture.gdn_forward_with_capture``),
-batch 1, no mask, one to six rows, a marked compiled step or the eager verify
+batch 1, no mask, up to eight rows for dense hybrids, a marked compiled step or the eager verify
 forward.  Text and image turns run the same layers.
 """
 
@@ -101,7 +104,8 @@ CONTEXTS = (EAGER_VERIFY, COMPILED)
 #: The head width the statements are written for.
 HEAD = 128
 #: The partitions of a head's work, in the order they are tried (the module's first lines say what each is).
-LAYOUTS = ("rows8", "head512", "head256")
+ORDINARY_LAYOUTS = ("rows8", "head512", "head256")
+LAYOUTS = (*ORDINARY_LAYOUTS, "head1024", "wide512")
 #: A measuring switch: ``rows`` or ``head`` keeps only that kind of partition.  It goes when the measurement on the
 #: real packs has picked one.
 LAYOUT_ENV = "MTPLX_RECURRENT_ROWS_LAYOUT"
@@ -687,12 +691,17 @@ def _gate_kernel(sizes: Sizes):
     )
 
 
-def layouts() -> tuple[str, ...]:
-    """The partitions to try, in order; the measuring switch keeps one kind."""
-
+def layouts(dense_rows: int = 0) -> tuple[str, ...]:
+    """Partitions of the measured family and width, narrowed by the operator's switch."""
     want = (os.environ.get(LAYOUT_ENV) or "").strip().lower()
-    kept = tuple(name for name in LAYOUTS if name.startswith(want)) if want else ()
-    return kept or LAYOUTS
+    if want:
+        available = LAYOUTS if dense_rows else ORDINARY_LAYOUTS
+        chosen = tuple(layout for layout in available if layout.startswith(want))
+        if chosen:
+            return chosen
+    if dense_rows:
+        return ("wide512", "head512") if dense_rows >= 7 else ("head512", "head256", "head1024")
+    return ORDINARY_LAYOUTS
 
 
 def launches(layout: str) -> int:
@@ -878,21 +887,10 @@ def _operands(sizes: Sizes, rows: int, seed: int, spread: float):
 _NAMES = ("the gated rows", "the activated convolution rows", "the convolution states", "the decay", "the state", "the tape")
 
 
-def prove(gdn: Any, sizes: Sizes, rows: int, context: str, seed: int, *, dense: bool = False) -> tuple[Optional[tuple[str, str]], Optional[str]]:
+def prove(gdn: Any, sizes: Sizes, rows: int, context: str, seed: int, *, dense: bool = False, layout: str | None = None) -> tuple[Optional[tuple[str, str]], Optional[str]]:
     """``(layout, convolution form)`` under which the launch gives the chain's bits on ``gdn``, or why not."""
 
-    candidates = layouts()
-    if dense and not os.environ.get(LAYOUT_ENV):
-        from mtplx.nax_detect import nax_available
-
-        # A full bank of wide rows profits from distributing convolution
-        # and norms across rows and reading one query/key row at a time.
-        if rows >= 7:
-            candidates = ("wide512",)
-        elif nax_available():
-            candidates = ("head1024", "head512")
-        else:
-            candidates = ("head512", "head256") if rows in (3, 4) else ("head256", "head512")
+    candidates = (layout,) if layout is not None else layouts(rows if dense else 0)
     cases = [_operands(sizes, rows, seed + at, spread) for at, spread in enumerate((1.0, 6.0))]
     try:
         wants = [_run(context, lambda *ops: chain(gdn, sizes, *ops), *case) for case in cases]
@@ -917,6 +915,46 @@ def prove(gdn: Any, sizes: Sizes, rows: int, context: str, seed: int, *, dense: 
             if _NAMES[1] not in wrong:
                 break  # the convolution's rows are right: another way of writing it cannot help
     return None, why
+
+
+def _dense_layout(first, last, sizes, width, context, seed):
+    """Choose among bit-checked partitions by command-buffer time on the serving GPU."""
+    from mtplx.engine import runtime as native
+    from mtplx.kernels import gdn_rows_fused
+    from mtplx.kernels.first_use import gpu_minima
+
+    native.available()  # Register the Metal observers before any partition is compiled.
+
+    operands = list(_operands(sizes, width, seed, 1.0))
+    pins = [first.conv1d.weight, first.A_log, first.dt_bias, first.norm.weight,
+            silu_table(sizes.dtype, context), gate_table(first, sizes.dtype), gdn_rows_fused.beta_table(sizes.dtype)]
+    winner = None
+    why = "no checked recurrent partition"
+    prices = {}
+    for layout in layouts(width):
+        plan, reason = prove(first, sizes, width, context, seed, layout=layout)
+        if plan is not None and last is not first:
+            again, reason = prove(last, sizes, width, context, seed + 50, layout=layout)
+            if again != plan:
+                plan = None
+        if plan is None:
+            why = reason or "layer endpoints disagree"
+            continue
+        if winner is None:
+            winner = plan
+            continue
+        try:
+            old, new = gpu_minima(
+                lambda *args: launch(first, sizes, context, *winner, *args),
+                lambda *args: launch(first, sizes, context, *plan, *args), operands, pinned=pins,
+            )
+        except (native.BuildRefused, RuntimeError, ValueError) as exc:
+            prices[layout] = {"refused": str(exc)}
+            continue
+        prices[winner[0]], prices[layout] = int(old), int(new)
+        if new < old:
+            winner = plan
+    return ([*winner, prices], None) if winner else (None, why)
 
 
 def decay_check(gdn: Any) -> Optional[str]:
@@ -1040,7 +1078,7 @@ def reset_state() -> None:
     _REPORT.clear()
 
 
-def install(model: Any, *, dense: bool = False) -> dict[str, Any]:
+def install(model: Any, *, dense: bool = False, proof_cache=None) -> dict[str, Any]:
     """Prove the launch on this model's recurrent layers and bind the layers it serves.
 
     Called once the model is built, outside any trace.  A model without
@@ -1049,7 +1087,7 @@ def install(model: Any, *, dense: bool = False) -> dict[str, Any]:
     """
 
     cut = DENSE_CUT if dense else CUT
-    widths = launch_cuts.DECODE_WIDTHS if dense and launch_cuts.requested(launch_cuts.WIDTHS_CUT) else ((4,) if dense else WIDTHS)
+    widths = launch_cuts.dense_widths() if dense else WIDTHS
     started = time.perf_counter()
     report: dict[str, Any] = {"cut": cut, "layers": 0, "sizes": [], "served": {}, "declined": {}, "fenced": {}, "proof_seconds": 0.0}
     by_sizes: dict[Sizes, list[tuple[int, Any]]] = {}
@@ -1098,9 +1136,19 @@ def install(model: Any, *, dense: bool = False) -> dict[str, Any]:
             for context in CONTEXTS:
                 seed += 100
                 key, label = (width, context), f"{width} rows, {context}"
-                plan, why = prove(first, sizes, width, context, seed, dense=dense)
-                if plan is not None and last is not first:
-                    again, why = prove(last, sizes, width, context, seed + 50, dense=dense)
+                if dense:
+                    check = lambda: _dense_layout(first, last, sizes, width, context, seed)
+                    if proof_cache is None:
+                        choice, why = check()
+                    else:
+                        choice, why = proof_cache.decide(cut, [repr(sizes), width, context, os.environ.get(LAYOUT_ENV)], check)
+                    plan = tuple(choice[:2]) if choice else None
+                    if choice:
+                        report.setdefault("layout_gpu_ns", {})[label] = choice[2]
+                else:
+                    plan, why = prove(first, sizes, width, context, seed)
+                if not dense and plan is not None and last is not first:
+                    again, why = prove(last, sizes, width, context, seed + 50)
                     if again != plan:
                         plan, why = None, why or "the first and the last layer do not agree on a form"
                 if plan is None:

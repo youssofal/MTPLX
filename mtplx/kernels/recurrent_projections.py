@@ -109,9 +109,7 @@ def install(model, *, dense_geometry=None):
         width, outputs = dense_geometry.width, (rec.conv_width, rec.value_width, rec.value_heads, rec.value_heads)
     by_shape = {}
     report = {"layers": 0, "served": [], "declined": {}}
-    widths = WIDTHS
-    if dense_geometry is not None:
-        widths = launch_cuts.DECODE_WIDTHS if launch_cuts.requested(launch_cuts.WIDTHS_CUT) else (4,)
+    widths = launch_cuts.dense_widths() if dense_geometry is not None else WIDTHS
     for index, layer in enumerate(recurrent):
         matrices = modules(layer)
         try:

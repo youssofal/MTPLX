@@ -466,6 +466,22 @@ class Engine:
 
         return Trace(self._native.record_end())
 
+    def record_function(self, fn, inputs: list, *, name: str):
+        """Record and seal one MLX evaluation. Return its program and live output arrays."""
+        import mlx.core as mx
+
+        refs = self.describe(inputs)
+        self.settle(inputs)
+        self.record_begin(label=name)
+        try:
+            result = fn(*inputs)
+            outputs = list(result) if isinstance(result, (list, tuple)) else [result]
+            mx.eval(*outputs)
+        finally:
+            trace = self.record_end()
+        ir = self.build(trace, inputs=refs, outputs=outputs, name=name)
+        return self.seal(ir), outputs
+
     def recording(self) -> bool:
         return bool(self._native.recording())
 

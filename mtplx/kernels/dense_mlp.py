@@ -175,6 +175,7 @@ class _Stage:
     matrices: tuple
     shapes: tuple[Product, ...]
     plans: dict
+    counts: bool = True
 
     def dispatch(self, x, residual=None, *, draft=False):
         context = launch_cuts.call_context()
@@ -189,7 +190,8 @@ class _Stage:
                 and (residual.dtype != x.dtype or residual.shape != (1, x.shape[1], shape.outputs))
             )
         ):
-            launch_cuts.declined(self.cut, "input or residual layout")
+            if self.counts:
+                launch_cuts.declined(self.cut, f"{x.shape} in {context}: input or residual layout")
             return None
         forms = self.plans.get(
             (int(x.shape[1]), tables.COMPILED if context == launch_cuts.COMPILED else tables.EAGER)
@@ -200,7 +202,8 @@ class _Stage:
             eager = self.plans.get((int(x.shape[1]), tables.EAGER))
             forms = eager if eager == self.plans.get((int(x.shape[1]), tables.COMPILED)) else None
         if (context is None and not draft) or forms is None:
-            launch_cuts.declined(self.cut, "unproved width, context or element type")
+            if self.counts:
+                launch_cuts.declined(self.cut, f"{x.shape[1]} rows in {context}: unproved width, context or element type")
             return None
         launch_cuts.engaged(self.cut)
         return _launch(self.matrices, self.shapes, forms, x, residual)[0]
@@ -212,6 +215,7 @@ class Binding:
     down: _Stage | None
     norm: bool
     widths: tuple[int, ...]
+    counts: bool = True
 
     def post_norm(self, norm, x, r, *, draft=False):
         if self.norm:
@@ -224,7 +228,8 @@ class Binding:
             ):
                 launch_cuts.engaged(NORM)
                 return fused_add_rmsnorm(x, r, norm.weight, norm.eps)
-            launch_cuts.declined(NORM, "unproved residual/norm layout")
+            if self.counts:
+                launch_cuts.declined(NORM, f"{x.shape} in {launch_cuts.call_context()}: unproved residual/norm layout")
         h = x + r
         return h, norm(h)
 
@@ -240,7 +245,7 @@ class Binding:
         return h + mlp.down_proj(gate) if out is None else out
 
 
-def _stage(cut, matrices, cache, enabled, widths):
+def _stage(cut, matrices, cache, enabled, widths, proof_cache=None):
     from mlx import nn
 
     if not enabled:
@@ -252,6 +257,10 @@ def _stage(cut, matrices, cache, enabled, widths):
         dtype = matrices[0].scales.dtype
         if dtype not in DTYPES or any(m.scales.dtype != dtype for m in matrices):
             raise Unfit("projection element types differ or are not 16-bit")
+        if cut == GATE_UP:
+            reason = tables.check(dtype)
+            if reason:
+                raise Unfit(reason)
         if any((s.inputs, s.outputs) != (shapes[0].inputs, shapes[0].outputs) for s in shapes):
             raise Unfit("gate and up dimensions differ")
         if any(
@@ -265,37 +274,49 @@ def _stage(cut, matrices, cache, enabled, widths):
         launch_cuts.declined(cut, str(exc))
         return None
     key = cut, shapes, dtype, widths
+    # A projection's reduction form depends on its geometry. Prove the
+    # first instance of each geometry using sharp rows from its own pack.
     if key not in cache:
         plans = {}
         for rows in widths:
             for context in tables.CONTEXTS:
                 try:
-                    forms, why = prove(matrices, shapes, rows, context)
+                    if proof_cache is None:
+                        forms, why = prove(matrices, shapes, rows, context)
+                    else:
+                        formats = [[p.inputs, p.outputs, p.packing.bits, p.packing.group] for p in shapes]
+                        forms, why = proof_cache.decide(
+                            cut, [formats, str(dtype), rows, context],
+                            lambda: prove(matrices, shapes, rows, context),
+                        )
                 except (ValueError, RuntimeError) as exc:
                     forms, why = None, f"{type(exc).__name__}: {exc}"
                 if forms is not None:
-                    plans[rows, context] = forms
+                    plans[rows, context] = tuple(forms)
                 else:
                     launch_cuts.declined(cut, f"{rows} rows, {context}: {why}")
         cache[key] = plans
     return _Stage(cut, matrices, shapes, cache[key]) if cache[key] else None
 
 
-def install(model):
+def install(model, *, proof_cache=None):
     """Bind only stock dense MLPs. Proofs are shared within one model and packing."""
     from mlx import nn
     from mlx_lm.models.qwen3_next import Qwen3NextMLP
 
     text = getattr(model, "language_model", model)
     inner = getattr(text, "model", None)
-    trunk = [layer for layer in getattr(inner, "layers", ()) if type(layer.mlp) is Qwen3NextMLP]
+    all_layers = getattr(inner, "layers", ())
+    trunk = [layer for layer in all_layers if type(layer.mlp) is Qwen3NextMLP]
+    for cls in {type(layer.mlp) for layer in all_layers if type(layer.mlp) is not Qwen3NextMLP}:
+        launch_cuts.declined(GATE_UP, f"install: unproved MLP class {cls.__name__}")
     if not trunk:
         return 0
     gate_on, down_on, norm_on = (launch_cuts.serves(cut) for cut in (GATE_UP, DOWN, NORM))
     cache = {}
     norms = {}
     bound = 0
-    widths = launch_cuts.DECODE_WIDTHS if launch_cuts.requested(launch_cuts.WIDTHS_CUT) else (4,)
+    widths = launch_cuts.dense_widths()
     layers = [(layer, widths) for layer in trunk]
     if 1 in widths:
         layers.extend(
@@ -303,10 +324,14 @@ def install(model):
             for layer in getattr(getattr(text, "mtp", None), "layers", ())
             if type(layer.mlp) is Qwen3NextMLP
         )
-    for layer, served_widths in layers:
+    for index, (layer, served_widths) in enumerate(layers):
         mlp, norm = layer.mlp, layer.post_attention_layernorm
-        gate = _stage(GATE_UP, (mlp.gate_proj, mlp.up_proj), cache, gate_on, served_widths)
-        down = _stage(DOWN, (mlp.down_proj,), cache, down_on, served_widths)
+        gate = _stage(GATE_UP, (mlp.gate_proj, mlp.up_proj), cache, gate_on, served_widths, proof_cache)
+        down = _stage(DOWN, (mlp.down_proj,), cache, down_on, served_widths, proof_cache)
+        counts = index in (0, len(trunk))
+        for stage in (gate, down):
+            if stage is not None:
+                stage.counts = counts
         norm_ok = False
         if norm_on and type(norm) is nn.RMSNorm and norm.weight.dtype in DTYPES:
             key = tuple(norm.weight.shape), norm.weight.dtype, norm.eps
@@ -318,7 +343,7 @@ def install(model):
                 if not norms[key]:
                     launch_cuts.declined(NORM, f"residual/norm bit check at {key}")
             norm_ok = norms[key]
-        binding = Binding(gate, down, norm_ok, served_widths) if gate or down or norm_ok else None
+        binding = Binding(gate, down, norm_ok, served_widths, counts) if gate or down or norm_ok else None
         object.__setattr__(layer, "_mtplx_dense_mlp", binding)
         bound += binding is not None
     return bound

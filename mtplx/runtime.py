@@ -827,6 +827,7 @@ def load(
     measured_35b_speed = _measured_35b_speed_lane(runtime_metadata)
     dense_trunk = False
     dense_refusal = None
+    dense_proofs = None
     compact_draft = measured_35b_speed
     contract = (
         (contract or MTPContract())
@@ -1067,6 +1068,9 @@ def load(
                 fences.count_decline(fences.DENSE_VERIFY.name, dense_refusal)
                 logger.info("[dense-verify] %s", dense_refusal)
         if dense_trunk:
+            from .kernels.first_use import ProofCache
+
+            dense_proofs = ProofCache.for_pack(path) if mtp_adapter is None else None
             for index in geometry.recurrent_layers:
                 object.__setattr__(text.model.layers[index].linear_attn, "_mtplx_dense_commit", True)
             compact_draft = (
@@ -1079,7 +1083,10 @@ def load(
         if projection_report:
             logger.info("[recurrent-projections] %s", projection_report)
 
-        recurrent_rows_report = recurrent_rows.install(model, dense=True) if dense_trunk else recurrent_rows.install(model)
+        recurrent_rows_report = (
+            recurrent_rows.install(model, dense=True, proof_cache=dense_proofs)
+            if dense_trunk else recurrent_rows.install(model)
+        )
         if recurrent_rows_report["declined"].get("all") != "switch off" and (
             recurrent_rows_report["layers"] or recurrent_rows_report["declined"] or recurrent_rows_report["fenced"]
         ):
@@ -1100,7 +1107,7 @@ def load(
 
         # Prove the final matrices, including any attached or merged draft
         # adapter. A wrapped projection must execute its own forward.
-        logger.info("[dense-mlp] %d layers bound", dense_mlp.install(model))
+        logger.info("[dense-mlp] %d layers bound", dense_mlp.install(model, proof_cache=dense_proofs))
     deepseek_v4_o_lora_report = None
     deepseek_v4_attention_island_report = None
     if str(config.get("model_type") or "").lower() == "deepseek_v4":
@@ -1181,6 +1188,11 @@ def load(
         qwen_row_owned_router_report=router_report,
     )
     runtime.dense_verify_refusal = dense_refusal
+    if dense_proofs is not None:
+        runtime.dense_proof_report = {
+            "checks": dense_proofs.checks, "cache_hits": dense_proofs.hits,
+            "recurrent_layout_gpu_ns": recurrent_rows_report.get("layout_gpu_ns", {}),
+        }
     if _signature.is_qwen4(config):
         from .backends import fences as _fences
 

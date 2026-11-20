@@ -268,6 +268,12 @@ def prove_all() -> dict[str, dict]:
 WIDTHS_CUT = "decode_widths"
 DECODE_WIDTHS = (1, 2, 3, 4, 5, 6, 7, 8)
 
+
+def dense_widths() -> tuple[int, ...]:
+    """Widths proved at bind for the dense hybrid's cuts."""
+    return DECODE_WIDTHS if requested(WIDTHS_CUT) else (4,)
+
+
 #: Where a decode forward runs.  A lane's kernels are the same in all three;
 #: what differs is which lowering of a sigmoid gate the stock chain takes
 #: there, so a lane proves each context on its own and keeps a list of widths

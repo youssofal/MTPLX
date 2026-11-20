@@ -49,21 +49,6 @@ def _as_list(value) -> list:
     return list(value) if isinstance(value, (list, tuple)) else [value]
 
 
-def _record(engine, fn, inputs, name: str):
-    import mlx.core as mx
-
-    refs = engine.describe(inputs)
-    engine.settle(inputs)
-    engine.record_begin(label=name)
-    try:
-        outputs = _as_list(fn(*inputs))
-        mx.eval(*outputs)
-    finally:
-        trace = engine.record_end()
-    ir = engine.build(trace, inputs=refs, outputs=outputs, name=name)
-    return engine.seal(ir), outputs
-
-
 def time_arms(arms: dict[str, Callable], inputs: list, *, pinned: list | None = None, repeats: int = 15) -> dict[str, Any]:
     """Per arm: launches, GPU microseconds (median of ``repeats``), and the same per kernel."""
 
@@ -82,7 +67,7 @@ def time_arms(arms: dict[str, Callable], inputs: list, *, pinned: list | None = 
         engine.pin(list(pinned or []))
         try:
             for name, fn in arms.items():
-                programs[name], _ = _record(engine, fn, inputs, name)
+                programs[name], _ = engine.record_function(fn, inputs, name=name)
         except Exception as exc:  # noqa: BLE001 - the wall clock still answers; the reason is printed
             result["mode"] = "wall"
             result["engine_refused"] = f"{type(exc).__name__}: {exc}"

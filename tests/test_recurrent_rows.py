@@ -103,11 +103,14 @@ def test_every_width_gives_the_layers_own_bits(model, context, kind, monkeypatch
 
 
 def test_the_partition_of_the_layers_own_recurrence_is_tried_first(monkeypatch):
-    assert recurrent_rows.layouts() == recurrent_rows.LAYOUTS and recurrent_rows.LAYOUTS[0] == "rows8"
+    stock = ("rows8", "head512", "head256")
+    assert recurrent_rows.layouts() == stock
+    assert recurrent_rows.layouts(8) == ("wide512", "head512")
     monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "head")
     assert recurrent_rows.layouts() == ("head512", "head256")
+    assert recurrent_rows.layouts(4) == ("head512", "head256", "head1024")
     monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "nothing of that name")
-    assert recurrent_rows.layouts() == recurrent_rows.LAYOUTS
+    assert recurrent_rows.layouts() == stock
 
 
 class _Cache(list):
