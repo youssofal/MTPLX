@@ -189,7 +189,7 @@ def test_price_stops_at_independent_width_floors_and_two_growing_losses(monkeypa
     def race(kernel, heads, dtype, rows, capacity):
         seen.append((rows, capacity))
         if rows == 2:
-            return 100, 104 if capacity == 2048 else 120
+            return 100, 106 if capacity == 2048 else 120
         if rows == 4:
             raise RuntimeError("no timestamp")
         return 100, 93 if capacity == 4096 else 97

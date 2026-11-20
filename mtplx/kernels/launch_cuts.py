@@ -80,8 +80,11 @@ _ANNOUNCED: set[tuple[str, bool]] = set()
 #: tokens and stable native programs on Speed, Balance and FP16.
 DEFAULT_ON = frozenset(
     {
+        "compact_draft_vocabulary",
+        "compact_draft_weights",
         "packed_verify_attention",
         "draft_expert_block",
+        "sampled_draft_chain",
         "decode_widths",
         "expert_block",
         "gdn_commit",
@@ -108,16 +111,18 @@ DEFAULT_ON = frozenset(
 )
 
 
-# A non-bit-identical cut also needs its class-specific go. The 20 Nov go for
-# "the long context attention" retains the established tensor-unit route.
-# Default portable admission requires real 8K, 16K and 64K teacher-forced rows.
-# The 20 Nov go for "the compact vocabulary, compact draft weights ... all that"
-# includes the sampled reader. They enter DEFAULT_ON after the empirical law passes.
+# Non-bit-identical defaults require the founder's class-specific go.
+# The shipped ranking passed a million device-support correction draws in
+# both head precisions, serial and queued generation, and forced KV rollback
+# (tests/test_qwen4_draft_device_chain.py). Compact weights also prove each
+# quantized proposal product against its own dense weight before replacement.
 ADMITTED_BEYOND_A = {
+    "compact_draft_vocabulary": "B",  # Founder, 20 Nov 2026: "the compact vocabulary".
+    "compact_draft_weights": "B",     # Founder, 20 Nov 2026: "compact draft weights". Check against dense products.
+    "sampled_draft_chain": "B",       # Founder, 20 Nov 2026: "all that", including the sampled-reader dependency.
+    # Founder, 20 Nov 2026: "the long context attention". The portable form
+    # checks the target's bits and races its actual verify width on this Mac.
     "packed_verify_attention": "C",
-    "compact_draft_vocabulary": "B",
-    "compact_draft_weights": "B",
-    "sampled_draft_chain": "B",
 }
 
 
