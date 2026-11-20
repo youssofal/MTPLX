@@ -70,3 +70,22 @@ def test_joined_attention_products_preserve_each_quantized_matrix(monkeypatch):
             assert actual is not None and all(launch_cuts.bits_equal(a, b) for a, b in zip(actual, expected))
         attn.v_proj = nn.Linear(512, attn.v_proj.weight.shape[0], bias=False)
         assert attention_verify.project(attn, x) is None
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_draft_input_rows_preserve_both_concat_orders_and_the_kill_switch(monkeypatch, dtype):
+    from types import SimpleNamespace
+    from mtplx.kernels import draft_input_norms
+
+    mtp = SimpleNamespace(pre_fc_norm_embedding=nn.RMSNorm(256), pre_fc_norm_hidden=nn.RMSNorm(256))
+    mtp.pre_fc_norm_embedding.weight = mx.full((256,), .25, dtype)
+    mtp.pre_fc_norm_hidden.weight = mx.full((256,), 3, dtype)
+    monkeypatch.setattr(draft_input_norms, "gpu_minima", lambda *args, **kwargs: (200, 100))
+    draft_input_norms.install(mtp, ProofCache(None, None))
+    e, h = [mx.random.normal((1, 1, 256), key=mx.random.key(i)).astype(dtype) for i in (31, 41)]
+    for order in ("embedding_hidden", "hidden_embedding"):
+        en, hn = mtp.pre_fc_norm_embedding(e), mtp.pre_fc_norm_hidden(h)
+        expected = mx.concatenate([en, hn] if order == "embedding_hidden" else [hn, en], axis=-1)
+        assert launch_cuts.bits_equal(expected, draft_input_norms.output(mtp, e, h, order))
+    monkeypatch.setenv(launch_cuts.ENV, "a,-draft_input_norms")
+    assert draft_input_norms.output(mtp, e, h, "embedding_hidden") is None

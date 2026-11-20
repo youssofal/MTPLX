@@ -72,10 +72,8 @@ _ANNOUNCED: set[str] = set()
 DEFAULT_ON = frozenset(
     {
         "decode_widths",
+        "draft_input_norms",
         "expert_block",
-        "verify_expert_widths",
-        "verify_recurrent_widths",
-        "verify_wide_attention",
         "gdn_commit",
         "gdn_qkv_view",
         "gdn_rows",
@@ -87,6 +85,13 @@ DEFAULT_ON = frozenset(
         "moe_one_row",
         "moe_shared",
         "recurrent_projections",
+        "recurrent_rows",
+        "residual_norm",
+        "verify_attention_projections",
+        "verify_expert_widths",
+        "verify_recurrent_widths",
+        "verify_qk_norm",
+        "verify_wide_attention",
         "qsa_block_topk",
         "qsa_epilogue",
         "qsa_epilogue_row",
@@ -247,6 +252,7 @@ HOMES = (
     "mtplx.kernels.recurrent_rows",
     "mtplx.kernels.residual_norm",
     "mtplx.kernels.attention_verify",
+    "mtplx.kernels.draft_input_norms",
     "mtplx.kernels.wide_attention",
 )
 

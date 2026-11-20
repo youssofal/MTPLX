@@ -1059,11 +1059,15 @@ def inject_mtp_support(
                 if input_embeddings is not None
                 else self.model.embed_tokens(next_token_ids)
             )
-            e = self.mtp.pre_fc_norm_embedding(input_embeds)
-            h = self.mtp.pre_fc_norm_hidden(hidden_states)
+            from .kernels import draft_input_norms
+
             order = concat_order or getattr(self, "_mtplx_concat_order", "embedding_hidden")
-            parts = [e, h] if order == "embedding_hidden" else [h, e]
-            x = self.mtp.fc(mx.concatenate(parts, axis=-1))
+            joined = draft_input_norms.output(self.mtp, input_embeds, hidden_states, order)
+            if joined is None:
+                e = self.mtp.pre_fc_norm_embedding(input_embeds)
+                h = self.mtp.pre_fc_norm_hidden(hidden_states)
+                joined = mx.concatenate([e, h] if order == "embedding_hidden" else [h, e], axis=-1)
+            x = self.mtp.fc(joined)
             fc_hidden = x
             num_draft_layers = len(self.mtp.layers)
             if mtp_cache:
