@@ -36,6 +36,7 @@ class GpuRace:
     repeats: int
     stock_encode: tuple[int, ...] = ()
     candidate_encode: tuple[int, ...] = ()
+    launches: tuple[int, int] | None = None
 
     def priced_arms(self):
         if not self.stock_encode:
@@ -49,6 +50,8 @@ class GpuRace:
     def receipt(self):
         fields = {"rounds": len(self.stock), "dispatch_repeats": self.repeats, "price_metric": "gpu",
                   "stock_gpu_max_ns": max(self.stock), "candidate_gpu_max_ns": max(self.candidate)}
+        if self.launches is not None:
+            fields["stock_launches"], fields["candidate_launches"] = self.launches
         if self.stock_encode:
             stock, candidate = self.priced_arms()
             fields.update(price_metric="encode_plus_gpu", stock_encode_gpu_ns=min(stock),
@@ -65,7 +68,10 @@ def moe_geometry(config):
     if signature.family(config) != signature.QWEN3_5_MOE:
         return None
     try:
-        return Geometry.from_config(config)
+        geometry = Geometry.from_config(config)
+        if geometry.experts is None or geometry.streams != 1:
+            raise ValueError("the routed trunk requires experts and one residual stream")
+        return geometry
     except (KeyError, TypeError, ValueError) as exc:
         from . import launch_cuts
         reason = f"unreadable routed-expert geometry: {exc}"
@@ -165,13 +171,18 @@ class ProofCache:
         """Local files survive a remount and content-addressed shards survive a cache move."""
         try:
             import mlx.core as mx
+            from mtplx.artifacts import expected_mtp_file
             from mtplx.nax_detect import gpu_family_fallback_forced
 
             info = mx.device_info(mx.gpu)
-            weights = sorted(path.rglob("*.safetensors"))
+            weights = set(path.rglob("*.safetensors"))
+            sidecar = expected_mtp_file(path)  # rglob does not descend through a linked sidecar directory
+            if sidecar.is_file():
+                weights.add(sidecar)
             if not weights or not info.get("architecture") or not info.get("device_name"):
                 raise ValueError("missing GPU identity or weight shards")
-            files = [_pack_file(p, path) for p in [*weights, path / "config.json"]]
+            metadata = [path / name for name in ("config.json", "model.safetensors.index.json", "mtplx_runtime.json")]
+            files = [_pack_file(p, path) for p in [*sorted(weights), *(p for p in metadata if p.is_file())]]
             package = Path(__file__).resolve().parents[1]
             roots = [package, Path(mx.__file__).resolve().parent / "include/mlx/backend/metal/kernels"]
             if (package.parent / "pyproject.toml").is_file():
@@ -318,7 +329,7 @@ def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False, fre
     Closed-over weights are declared as explicit replay inputs, so timing them cannot
     pin another copy of a model for the lifetime of the process. Each arm reuses one
     set of output/scratch buffers, with a barrier between invocations.
-    Include encoder time when the launch count changes and a price is required.
+    Unequal launch counts always include encoder time. Callers may also request it for equal counts.
     """
     import mlx.core as mx
     from mtplx.engine.runtime import engine
@@ -349,6 +360,8 @@ def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False, fre
             raise ValueError(f"{name} timing requires an independently repeatable graph")
         programs.append(program)
 
+    launches = (len(programs[0].ir.steps), len(programs[1].ir.steps))
+    include_encode = include_encode or launches[0] != launches[1]
     if fresh_inputs:
         # A second invocation of the same IR would advance the same logical offset again.
         # Full verify arms are already long enough to price as one command buffer.
@@ -376,4 +389,4 @@ def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False, fre
             samples[index].append(max(1, round(elapsed / repeats)))
             if include_encode:
                 encodes[index].append(max(0, round(encode / repeats)))
-    return GpuRace(tuple(samples[0]), tuple(samples[1]), repeats, tuple(encodes[0]), tuple(encodes[1]))
+    return GpuRace(tuple(samples[0]), tuple(samples[1]), repeats, tuple(encodes[0]), tuple(encodes[1]), launches)

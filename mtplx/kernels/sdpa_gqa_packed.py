@@ -372,6 +372,38 @@ def proof_context_budget(path, config, geometry):
     return limit
 
 
+def model_thresholds(model, path, config, geometry, proofs):
+    """Return the per-width floors and admitted context budget. A missing budget disables this model's route."""
+    from . import launch_cuts
+    from .copy_round_warmup import served_shapes
+    from mtplx.attention_split import _env_enabled
+    from mtplx.nax_detect import nax_available
+
+    cut = "packed_verify_attention"
+    if not launch_cuts.requested(cut):
+        return {}, None
+    try:
+        tensor_units = nax_available()
+        if not _env_enabled("MTPLX_GQA_PACKED_SDPA", default=tensor_units):
+            return {}, None
+        budget = proof_context_budget(path, config, geometry)
+        shapes = served_shapes(getattr(model, "language_model", model))
+        if shapes is None or shapes.attention != (geometry.heads, geometry.kv_heads, geometry.head_dim):
+            reason = "loaded attention differs from config"
+        elif budget < PORTABLE_START:
+            reason = "context memory budget is below the packed verify range"
+        elif tensor_units:
+            return None, budget
+        else:
+            floors = portable_thresholds(geometry, proofs, threshold_from_env(PORTABLE_START), budget,
+                                         dtype=shapes.dtype, wide=_env_enabled("MTPLX_GQA_PACKED_WIDE"))
+            return floors, budget
+    except (MemoryError, OSError, RuntimeError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+        reason = f"could not qualify attention on this load: {type(exc).__name__}: {exc}"
+    launch_cuts.model_verdict(cut, reason)
+    return {}, None
+
+
 def check_attention(kernel, heads, dtype, rows, capacity):
     """Compare with MLX's own rounding against float32 on the same dtype-rounded inputs."""
     from .first_use import Mismatch

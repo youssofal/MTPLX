@@ -12,7 +12,7 @@ import subprocess
 import sys
 import weakref
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -684,6 +684,7 @@ def load(
     gemma4_target_distribution_mode: str | None = None,
     proj_quant: str | None = None,
     proj_requant: str | None = None,
+    defer_draft_lm_head: bool = False,
 ) -> MTPLXRuntime:
     """Load an MLX model and optionally inject native MTP support.
 
@@ -691,7 +692,9 @@ def load(
     ``MTPLX_PROJ_REQUANT`` environment variables) quantize the trunk
     ``*_proj`` Linears at load time — see :mod:`mtplx.proj_quant`. Applied
     to the trunk only, before MTP injection, so a draft head's precision is
-    never reduced.
+    never reduced. The loader also prepares a routed pack's recommended
+    compact output head. Launchers that install their own spec can defer
+    that step to their existing startup stage.
     """
     path = Path(model_path)
     # The native executor (mtplx/engine) learns each Metal kernel at the
@@ -917,7 +920,6 @@ def load(
     compiled_target_factory = None
     whole_moe_plan = None
     selfcheck_report = None
-    kernel_proofs = None
     router_report: dict[str, Any] = {}
     # Laguna skips the qwen3-next kernel stack entirely; its own env-gated
     # fused lanes install right before runtime construction below.
@@ -931,29 +933,14 @@ def load(
 
         thresholds = None
         attention_budget = None
-        if proofs is not None:
-            from .attention_split import _env_enabled
-            from .kernels.copy_round_warmup import served_shapes
-            from .kernels.sdpa_gqa_packed import PORTABLE_START, portable_thresholds, proof_context_budget, threshold_from_env
-            from .nax_detect import nax_available
+        if routed_moe_lane:
+            from .kernels.sdpa_gqa_packed import model_thresholds
 
-            if not launch_cuts.requested("packed_verify_attention"):
-                thresholds = {}
-            elif _env_enabled("MTPLX_GQA_PACKED_SDPA"):
-                attention_budget = proof_context_budget(path, config, geometry)
-                if not nax_available():
-                    shapes = served_shapes(getattr(model, "language_model", model))
-                    if shapes is None or shapes.attention != (geometry.heads, geometry.kv_heads, geometry.head_dim):
-                        thresholds = {}
-                        launch_cuts.model_verdict("packed_verify_attention", "loaded attention differs from config")
-                    else:
-                        thresholds = portable_thresholds(geometry, proofs, threshold_from_env(PORTABLE_START),
-                                                         attention_budget, dtype=shapes.dtype,
-                                                         wide=_env_enabled("MTPLX_GQA_PACKED_WIDE"))
-        if proofs is None:
-            configure_split_full_attention(model)
+            thresholds, attention_budget = model_thresholds(model, path, config, geometry, proofs)
+            configure_split_full_attention(model, portable_thresholds=thresholds, count_verify=True,
+                                           packed_verify=attention_budget is not None)
         else:
-            configure_split_full_attention(model, portable_thresholds=thresholds, count_verify=True)
+            configure_split_full_attention(model)
         configure_native_mlp(model)
         from .dense_mrope import configure_dense_mrope
 
@@ -1034,7 +1021,10 @@ def load(
         from .kernel_selfcheck import maybe_run_model_selfcheck
 
         selfcheck_report = (maybe_run_model_selfcheck(model, geometry=geometry, proofs=proofs, attention_budget=attention_budget)
-                            if proofs is not None else maybe_run_model_selfcheck(model))
+                            if routed_moe_lane else maybe_run_model_selfcheck(model))
+        if attention_budget is not None and thresholds is None and selfcheck_report is None:
+            launch_cuts.model_verdict("packed_verify_attention", "tensor-unit attention selfcheck unavailable")
+            configure_split_full_attention(model, portable_thresholds={}, count_verify=True, packed_verify=False)
         # The sampler's top-k read by selection proves its kernels here, once
         # a process, so no request's first sampled read carries the probe.
         from .fast_sampling import prove_selected_read
@@ -1114,22 +1104,23 @@ def load(
                 and any(launch_cuts.requested(cut) for cut in cuts)):
             from .attention_split import _full_attention_layers
 
-            kernel_proofs = ProofCache.for_pack(path)
-            report = recurrent_rows.install(model, proofs=kernel_proofs)
+            if proofs is None:
+                proofs = ProofCache(None, None) if proj_quant or proj_requant or mtp_adapter else ProofCache.for_pack(path)
+            report = recurrent_rows.install(model, proofs=proofs)
             if report["layers"] or report["declined"] or report["fenced"]:
                 logger.info("[recurrent-rows] %s", report)
             text = getattr(model, "language_model", model)
             layers = getattr(getattr(text, "model", text), "layers", ())
-            residual_norm.install(layers, kernel_proofs)
+            residual_norm.install(layers, proofs)
             attentions = list(_full_attention_layers(model))
-            attention_verify.install(attentions, kernel_proofs)
-            attention_verify.install_projections(attentions, kernel_proofs)
-            wide_attention.install(attentions, kernel_proofs)
-            verify_head.install(text, attentions, kernel_proofs)
-            expert_block_wide.install(layers, kernel_proofs)
-            live_tiles.install(layers, kernel_proofs)
-            recurrent_projections.install_wide(layers, kernel_proofs)
-            draft_input_norms.install(getattr(text, "mtp", None), kernel_proofs)
+            attention_verify.install(attentions, proofs)
+            attention_verify.install_projections(attentions, proofs)
+            wide_attention.install(attentions, proofs)
+            verify_head.install(text, attentions, proofs)
+            expert_block_wide.install(layers, proofs)
+            live_tiles.install(layers, proofs)
+            recurrent_projections.install_wide(layers, proofs)
+            draft_input_norms.install(getattr(text, "mtp", None), proofs)
         elif any(token.strip().lower() in (recurrent_rows.CUT, "+" + recurrent_rows.CUT)
                  for token in (os.environ.get(launch_cuts.ENV) or "").split(",")):
             # Preserve the existing explicit diagnostic on other model families.
@@ -1232,10 +1223,23 @@ def load(
         a3b_whole_moe_installed=False,
         qwen_row_owned_router_report=router_report,
     )
-    runtime.kernel_proofs = kernel_proofs
-    if kernel_proofs is not None and runtime.mtp_enabled:
+    if vocabulary and not defer_draft_lm_head:
+        from .draft_lm_head import _install_draft_lm_head, draft_lm_head_spec_from_runtime_contract
+        from .profiles import get_profile
+
+        spec = None
+        try:
+            spec = draft_lm_head_spec_from_runtime_contract(runtime_metadata)
+            if spec is None:
+                requirement = get_profile((runtime_metadata or {}).get("recommended_profile")).draft_lm_head
+                spec = asdict(requirement) if requirement is not None else None
+        except (AttributeError, TypeError, ValueError) as exc:
+            launch_cuts.model_verdict("compact_draft_vocabulary", f"unusable draft head recommendation: {exc}")
+        if spec is not None:
+            _install_draft_lm_head(runtime, **spec)
+    if proofs is not None and runtime.mtp_enabled:
         from .kernels import draft_step
-        draft_step.install(runtime, kernel_proofs)
+        draft_step.install(runtime, proofs)
     if _signature.is_qwen4(config):
         from .backends import fences as _fences
 

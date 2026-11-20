@@ -88,7 +88,7 @@ def _env_on(name: str, *, default: bool = False) -> bool:
     return raw in {"1", "true", "on", "yes"}
 
 
-def selfcheck_enabled(*, prism_ternary: bool = False, flash_next: bool = False) -> bool:
+def selfcheck_enabled(*, prism_ternary: bool = False, flash_next: bool = False, packed_verify: bool | None = None) -> bool:
     """Selfcheck runs by default whenever a turbo kernel lane is active.
 
     ``prism_ternary``: the model is a Prism (Ternary Bonsai) load, whose two
@@ -105,7 +105,7 @@ def selfcheck_enabled(*, prism_ternary: bool = False, flash_next: bool = False) 
         prism_ternary
         or flash_next
         or _env_on("MTPLX_NAX_VERIFY")
-        or _env_on("MTPLX_GQA_PACKED_SDPA")
+        or (_env_on("MTPLX_GQA_PACKED_SDPA") if packed_verify is None else packed_verify)
         or _env_on("MTPLX_QWEN_ROW_OWNED_ROUTER")
         or _env_on("MTPLX_QWEN_COMBINE_TAIL")
         or _env_on("MTPLX_FUSE_GDN_POST_CONV")
@@ -710,6 +710,7 @@ def run_kernel_selfcheck(
     attention_geometry=None,
     attention_budget=None,
     attention_dtype=None,
+    packed_verify: bool | None = None,
     proofs=None,
 ) -> dict[str, Any]:
     """Probe every turbo lane that can engage for this model configuration.
@@ -975,7 +976,8 @@ def run_kernel_selfcheck(
         lanes[lane] = _STATUS_FALLBACK if why else _STATUS_OK
         dmax[lane] = float("inf") if why else max(row["packed_max_abs"] for row in results)
 
-    if _env_on("MTPLX_GQA_PACKED_SDPA"):
+    packed_on = _env_on("MTPLX_GQA_PACKED_SDPA") if packed_verify is None else packed_verify
+    if packed_on:
         record_attention("gqa_packed_sdpa")
     else:
         lanes["gqa_packed_sdpa"] = _STATUS_SKIPPED
@@ -1003,7 +1005,8 @@ def run_kernel_selfcheck(
         ("nax_flash_dsplit_wide_sdpa", "MTPLX_NAX_FLASH_WIDE", sdpa_nax_flash_dsplit_wide, 13),
         ("nax_tile_sdpa", "MTPLX_NAX_TILE_ROUTE", sdpa_nax_tile, 8),
     ):
-        if _env_on("MTPLX_GQA_PACKED_SDPA") and _env_on(env) and nax_verify.nax_available():
+        enabled = _env_on(env) or (packed_verify is True and env == "MTPLX_NAX_FLASH_ROUTE" and env not in os.environ)
+        if packed_on and enabled and nax_verify.nax_available():
             record_attention(lane, kernel, rows=rows, d=256)
         else:
             lanes[lane] = _STATUS_SKIPPED
@@ -1230,7 +1233,8 @@ def maybe_run_model_selfcheck(model: Any, *, geometry=None, proofs=None, attenti
         logger.warning("[mtplx] copy round warm-up could not read the model: %s", exc)
     prism_ternary = _prism_ternary_model(model)
     flash_next = _flash_next_model(model)
-    if not selfcheck_enabled(prism_ternary=prism_ternary, flash_next=flash_next):
+    packed_verify = attention_budget is not None if geometry is not None else None
+    if not selfcheck_enabled(prism_ternary=prism_ternary, flash_next=flash_next, packed_verify=packed_verify):
         return None
     try:
         signature = _model_quant_signature(model)
@@ -1252,7 +1256,8 @@ def maybe_run_model_selfcheck(model: Any, *, geometry=None, proofs=None, attenti
             flash_next=flash_next,
             matmul_layout=_model_matmul_layout(model),
             **({"attention_geometry": (geometry.heads, geometry.kv_heads, geometry.head_dim), "proofs": proofs,
-                "attention_budget": attention_budget, "attention_dtype": getattr(model_shapes, "dtype", dtype)}
+                "attention_budget": attention_budget, "attention_dtype": getattr(model_shapes, "dtype", dtype),
+                "packed_verify": packed_verify}
                if geometry is not None else {}),
         )
         fallbacks = sorted(

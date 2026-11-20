@@ -107,7 +107,7 @@ def test_only_completed_comparisons_persist_a_decline(tmp_path):
 def test_unreadable_build_metadata_keeps_live_checks_and_reports_the_reason(tmp_path, monkeypatch):
     from mtplx.kernels import first_use
 
-    (tmp_path / "config.json").touch()
+    (tmp_path / "config.json").write_text("{}")
     (tmp_path / "weights.safetensors").touch()
     def missing(*_):
         raise OSError("source disappeared")
@@ -148,9 +148,13 @@ def test_identity_tracks_content_versions_and_gpu_overrides(tmp_path, monkeypatc
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "0" if prior["rehearsal"] else "1")
     assert ProofCache.for_pack(pack).identity != prior
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1" if prior["rehearsal"] else "0")
-    sidecar = pack / "mtp"
+    sidecar = tmp_path / "linked-sidecar"
     sidecar.mkdir()
+    (pack / "mtp").symlink_to(sidecar, target_is_directory=True)
     (sidecar / "weights.safetensors").write_bytes(b"new sidecar")
+    assert ProofCache.for_pack(pack).identity != prior
+    prior = ProofCache.for_pack(pack).identity
+    (sidecar / "weights.safetensors").write_bytes(b"replaced sidecar")
     assert ProofCache.for_pack(pack).identity != prior
     prior = ProofCache.for_pack(pack).identity
     (pack / "config.json").write_text('{"updated":true}')
@@ -199,13 +203,20 @@ def test_native_race_repeats_private_arithmetic_in_one_command_buffer():
     assert len(timing.stock) == len(timing.candidate) == _RACE_ROUNDS
     assert timing.repeats > 1 and all(t > 0 for t in timing)
     assert float(mx.sum(x).item()) == 4096
+    different = gpu_minima(lambda v: v * weight, lambda v: (v * weight, mx.sum(v)), [x], pinned=[weight])
+    receipt = different.receipt()
+    assert receipt["stock_launches"] < receipt["candidate_launches"]
+    assert receipt["price_metric"] == "encode_plus_gpu" and len(different.stock_encode) == _RACE_ROUNDS
 
 
-def test_incomplete_routed_model_geometry_counts_each_affected_cut(monkeypatch):
+@pytest.mark.parametrize("settings", [None, {"num_experts": 0}, {"hc_count": 4}])
+def test_incomplete_routed_model_geometry_counts_each_affected_cut(monkeypatch, settings):
     from mtplx.kernels import first_use, launch_cuts
+    from tests.a3b_tiny_synth import TEXT_CONFIG
 
     monkeypatch.setattr(launch_cuts, "_DECLINED", {})
-    assert first_use.moe_geometry({"model_type": "qwen3_5_moe", "text_config": {"hidden_size": 32}}) is None
+    text = {"hidden_size": 32} if settings is None else {**TEXT_CONFIG, **settings}
+    assert first_use.moe_geometry({"model_type": "qwen3_5_moe", "text_config": text}) is None
     for cut in ("recurrent_projections", "draft_expert_block", "compact_draft_weights",
                 "compact_draft_vocabulary", "sampled_draft_chain", "packed_verify_attention"):
         reason, = launch_cuts._DECLINED[cut]
@@ -217,6 +228,8 @@ def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(mon
     import mlx.core as mx
     from mtplx import mtp_patch, runtime
     from mtplx.kernels import expert_block, recurrent_projections
+    from mtplx.qwen4_draft_device_chain import claim, release
+    from mtplx.sampling import SamplerConfig
     from tests.a3b_tiny_synth import tiny_model, tiny_model_with_draft_head
 
     path = tmp_path / "independent-pack-name"
@@ -230,15 +243,18 @@ def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(mon
     config = json.loads((path / "config.json").read_text())
     config["public_model_id"] = "unrecognized-serving-id"
     (path / "config.json").write_text(json.dumps(config))
-    seen = {}
+    seen, stores = {}, []
     def projected(model, layout, store):
         seen["projections"] = layout.width
+        stores.append(store)
         return {}
     def compacted(model, layout, store):
         seen["weights"] = layout.width
+        stores.append(store)
         return ()
     def experts(model, *, include_draft, proofs):
         seen["experts"] = include_draft
+        stores.append(proofs)
         return {"layers": 0, "declined": {}, "fenced": {}}
     monkeypatch.setattr(recurrent_projections, "install", projected)
     monkeypatch.setattr(mtp_patch, "compact_dense_draft_weights", compacted)
@@ -246,7 +262,13 @@ def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(mon
     loaded = runtime.load(path, mtp=True)
     assert loaded.routed_moe_lane and loaded.sampled_draft_chain_default
     assert loaded.draft_vocabulary == "builtin:qwen38-code-64k"
+    text = getattr(loaded.model, "language_model", loaded.model)
+    assert text._mtplx_draft_lm_head is text._mtplx_frspec_draft_head
+    plan, why = claim(loaded, SamplerConfig(temperature=0.6, top_p=0.95, top_k=20))
+    assert why is None and plan.rows == 65_536
+    release(plan)
     assert seen == {"projections": 128, "weights": 128, "experts": True}
+    assert loaded.kernel_proofs is not None and all(store is loaded.kernel_proofs for store in stores)
 
 
 def test_a_launch_sensitive_price_uses_each_buffers_encode_and_gpu_time(tmp_path):

@@ -4074,6 +4074,7 @@ class ServerState:
             self.runtime = self.model_scheduler.submit_foreground(
                 load,
                 args.model,
+                defer_draft_lm_head=True,
                 mtp=bool(args.load_mtp),
                 contract=MTPContract(
                     mtp_quant_bits=getattr(args, "mtp_quant_bits", None),
