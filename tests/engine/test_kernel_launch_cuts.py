@@ -122,6 +122,32 @@ def test_switch_default_is_the_default_set_and_zero_is_none(monkeypatch):
     assert not launch_cuts.requested("qsa_epilogue")
 
 
+@pytest.mark.parametrize("raw", [None, "", "a", "0", "off", "a,-gdn_rows", "gdn_rows", "+gdn_rows,-gdn_rows",
+                                 "-gdn_rows,gdn_rows", "a, +residual_norm ,-expert_block", "A,+Residual_Norm",
+                                 "a,none", "-a", "+a", "a,-+gdn_rows", ",,a,,"])
+def test_each_switch_value_parsed_once_answers_as_the_per_call_parse(monkeypatch, raw):
+    def reference(value, name):
+        value = (value or "a").strip().lower()
+        tokens = [token.strip() for token in value.split(",") if token.strip()]
+        if any(token in launch_cuts._OFF for token in tokens):
+            return False
+        on = launch_cuts._default(name) and ("a" in tokens or not tokens)
+        for token in tokens:
+            if token in (name, "+" + name):
+                on = True
+            elif token == "-" + name:
+                on = False
+        return on
+
+    names = sorted(launch_cuts.CUTS) + ["a", "not_a_cut"]  # cut names are identifiers, never signed
+    for value in (raw, "0", raw, "a,-gdn_rows", raw):  # flips between reads must not leak through the memo
+        if value is None:
+            monkeypatch.delenv(launch_cuts.ENV, raising=False)
+        else:
+            monkeypatch.setenv(launch_cuts.ENV, value)
+        assert {name: launch_cuts.requested(name) for name in names} == {name: reference(value, name) for name in names}
+
+
 def test_every_module_that_registers_a_cut_is_a_home():
     """``load_all`` finds every cut by itself, on either GPU path.
 

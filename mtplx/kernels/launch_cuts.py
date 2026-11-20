@@ -172,20 +172,31 @@ def replay_counts(steps) -> dict[str, int]:
     return counts
 
 
-def requested(name: str) -> bool:
-    """What the switch says about ``name`` (read per call: tests flip it)."""
+_SWITCHES: dict[str | None, tuple[bool, bool, dict[str, bool]]] = {}
 
-    raw = (os.environ.get(ENV) or "a").strip().lower()
-    tokens = [token.strip() for token in raw.split(",") if token.strip()]
-    if any(token in _OFF for token in tokens):
+
+def _switch(raw: str | None) -> tuple[bool, bool, dict[str, bool]]:
+    """(all off, default set kept, named overrides) for one value of the switch, the last naming winning."""
+
+    parsed = _SWITCHES.get(raw)
+    if parsed is None:
+        tokens = [token.strip() for token in (raw or "a").strip().lower().split(",") if token.strip()]
+        named: dict[str, bool] = {}
+        for token in tokens:
+            named[token[1:] if token[:1] in "+-" else token] = token[:1] != "-"
+        parsed = (any(token in _OFF for token in tokens), "a" in tokens or not tokens, named)
+        if len(_SWITCHES) < 64:
+            _SWITCHES[raw] = parsed
+    return parsed
+
+
+def requested(name: str) -> bool:
+    """What the switch says about ``name``. The switch is read per call (tests flip it); each value is parsed once."""
+
+    off, keep_default, named = _switch(os.environ.get(ENV))
+    if off:
         return False
-    on = _default(name) and ("a" in tokens or not tokens)
-    for token in tokens:
-        if token in (name, "+" + name):
-            on = True
-        elif token == "-" + name:
-            on = False
-    return on
+    return named.get(name, _default(name) and keep_default)
 
 
 def on_gpu() -> bool:
