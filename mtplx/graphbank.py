@@ -650,6 +650,7 @@ class TensorOffsetKVCache(RotaryOrigin):
         # of a long answer meet the same few capacities. ``step`` stays the
         # stock cache's own: ``demote`` hands it back unchanged.
         self.capacity_step = 0
+        self.answer_capacity: int | None = None
         # A large physical reserve must preserve the short attention kernel's
         # arithmetic. Traces bake in the read length for that reduction class.
         self.class_bound = False
@@ -657,7 +658,8 @@ class TensorOffsetKVCache(RotaryOrigin):
 
     @classmethod
     def from_kv_cache(
-        cls, entry: Any, *, reserve_tokens: int, capacity_step: int = 0
+        cls, entry: Any, *, reserve_tokens: int, capacity_step: int = 0,
+        answer_rows: int | None = None,
     ) -> "TensorOffsetKVCache":
         cache = cls(
             entry.keys,
@@ -666,6 +668,7 @@ class TensorOffsetKVCache(RotaryOrigin):
             step=getattr(entry, "step", 256),
         )
         cache.capacity_step = int(capacity_step)
+        cache.limit_answer(int(entry.offset), answer_rows)
         cache.ensure_capacity(int(entry.offset) + reserve_tokens)
         return cache
 
@@ -723,6 +726,12 @@ class TensorOffsetKVCache(RotaryOrigin):
             self.growth_after_grant = True
         unit = self.capacity_step or self.step
         new_capacity = ((needed + unit - 1) // unit) * unit
+        if self.answer_capacity is not None and new_capacity > self.answer_capacity:
+            # The final slab only needs to span the remaining answer and its
+            # speculative lookahead. An extended copy window may still ask
+            # for additional rows and must remain on the same compiled lane.
+            minimum = ((needed + self.step - 1) // self.step) * self.step
+            new_capacity = max(minimum, self.answer_capacity)
         extra = new_capacity - capacity
         k_shape = (*self.keys.shape[:2], extra, self.keys.shape[3])
         v_shape = (*self.values.shape[:2], extra, self.values.shape[3])
@@ -735,6 +744,13 @@ class TensorOffsetKVCache(RotaryOrigin):
             axis=2,
         )
         self._granted = True
+
+    def limit_answer(self, offset: int, additional_rows: int | None) -> None:
+        """Round this request's final grant to the stock cache step."""
+        self.answer_capacity = (
+            None if additional_rows is None
+            else -(-(offset + additional_rows) // self.step) * self.step
+        )
 
     def _concrete_offset(self):
         """The host-int offset when it is a materialized value, else None.
@@ -1563,6 +1579,8 @@ def promote_kv_cache_offsets(
     qsa_capacity_plan: FixedM4CapacityPlan | None = None,
     dense_capacity_step: int = 0,
     class_bound: bool = False,
+    dense_answer_rows: int | None = None,
+    new_dense_answer: bool = False,
 ) -> tuple[int, dict[str, int]]:
     """Replace stock full-attention KV caches with tensor-offset adapters.
 
@@ -1606,9 +1624,12 @@ def promote_kv_cache_offsets(
         if isinstance(entry, TensorOffsetQSACache):
             continue
         if isinstance(entry, TensorOffsetKVCache):
-            end = entry.size() + reserve_tokens
+            offset = entry.size()
+            end = offset + reserve_tokens
             if dense_capacity_step:
                 entry.capacity_step = dense_capacity_step
+                if new_dense_answer:
+                    entry.limit_answer(offset, dense_answer_rows)
             entry.ensure_capacity(end)
             if class_bound:
                 entry.class_bound = True
@@ -1722,6 +1743,7 @@ def promote_kv_cache_offsets(
                 else reserve_tokens
             ),
             capacity_step=dense_capacity_step,
+            answer_rows=dense_answer_rows,
         )
         if class_bound:
             added = cache[idx]
@@ -6265,6 +6287,11 @@ class CompiledVerifyBank:
             if consume_post_restore:
                 self._post_restore_eager_remaining -= 1
             return "post_restore_warmup"
+        dense = bool(getattr(self.runtime, "dense_verify_default", False))
+        answer_rows = (
+            self.request_max_tokens + self.speculative_headroom
+            if dense and self.request_max_tokens is not None else None
+        )
         promoted, failures = promote_kv_cache_offsets(
             cache,
             reserve_tokens=length,
@@ -6273,9 +6300,11 @@ class CompiledVerifyBank:
             qsa_capacity_bucket=self.fixed_m4_capacity_bucket,
             qsa_capacity_plan=self.capacity_plan,
             dense_capacity_step=self.dense_capacity_step,
-            class_bound=bool(getattr(self.runtime, "dense_verify_default", False)),
+            class_bound=dense,
+            dense_answer_rows=answer_rows,
+            new_dense_answer=dense and self._spec is None,
         )
-        if getattr(self.runtime, "dense_verify_default", False):
+        if dense:
             self._dense_view_rows = tuple(entry.attention_rows for entry in cache if isinstance(entry, TensorOffsetKVCache))
         self.stats["promoted"] += promoted
         self._stamp_rope_delta(cache)

@@ -420,6 +420,37 @@ def test_dense_copy_window_crosses_a_4096_row_grant_without_demoting(tmp_path):
 
 
 @gpu
+def test_dense_short_answer_reserves_its_last_slab_to_the_request_budget(tmp_path):
+    model = tiny_model_with_draft_head(tmp_path, dense=True)
+    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
+    bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=256)
+    cache = model.make_cache()
+    seed = mx.array([[2, 3, 4]], dtype=mx.int32)
+    mx.eval(model(seed, cache=cache), [entry.state for entry in cache])
+    for entry in cache:
+        if hasattr(entry, "keys"):
+            shape = (*entry.keys.shape[:2], 4096, entry.keys.shape[-1])
+            entry.keys, entry.values = mx.zeros(shape, entry.keys.dtype), mx.zeros(shape, entry.values.dtype)
+            entry.offset = 4095
+    assert bank._fallback_reason(seed, cache, True) is None
+    banks = [e for e in cache if isinstance(e, graphbank.TensorOffsetKVCache)]
+    assert banks and all(e.capacity_step == 4096 and e.keys.shape[2] == 4608 for e in banks)
+    for entry in banks:
+        entry.offset = 4600
+    copy = mx.zeros((1, 17), dtype=mx.int32)
+    assert bank._fallback_reason(copy, cache, True, extended_window=True) is None
+    assert all(e.keys.shape[2] == 4864 for e in banks)
+
+    # A second caller can hand the bank already promoted leaves.
+    # Its long answer gets full middle slabs again.
+    next_bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=8192)
+    for entry in banks:
+        entry.offset = 4863
+    assert next_bank._fallback_reason(seed, cache, True) is None
+    assert all(e.keys.shape[2] == 8192 for e in banks)
+
+
+@gpu
 @pytest.mark.parametrize("executor", EXECUTORS)
 def test_an_image_turn_takes_the_site_with_its_rotary_delta(image_runtime, monkeypatch, executor):
     """An image request roped at its grid positions is admitted to the
