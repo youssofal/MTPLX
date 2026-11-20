@@ -1937,10 +1937,13 @@ def test_vision_splice_kwargs_always_match_callee_signatures():
     # Every call passing vision_splice must target a function that
     # declares the parameter (or **kwargs), resolved by real signatures.
     import ast
+    import inspect
+    from functools import partial
 
     import mtplx.generation
     import mtplx.runtime
     import mtplx.vision.splice
+    from mtplx.engine import cohort_qwen35
 
     sources = [
         Path(openai.__file__),
@@ -1972,8 +1975,20 @@ def test_vision_splice_kwargs_always_match_callee_signatures():
 
     assert len(calls) >= 10, "vision_splice call sites disappeared; audit is stale"
 
+    # The native prefill hook is a partial bound at install. Resolve its
+    # actual target just as we resolve the plain function calls below.
+    installer = ast.parse(inspect.getsource(cohort_qwen35.install))
+    native_prefill, = (node.value for node in ast.walk(installer)
+                       if isinstance(node, ast.keyword) and node.arg == "prefill_request")
+    assert isinstance(native_prefill, ast.Call) and getattr(cohort_qwen35, native_prefill.func.id) is partial
+    native_callback = getattr(cohort_qwen35, native_prefill.args[0].id)
+    native_source, first_line = inspect.getsourcelines(openai._native_cohort_prefill)
+    native_lines = range(first_line, first_line + len(native_source))
     problems = []
     for filename, lineno, func in calls:
+        if filename == "openai.py" and lineno in native_lines and ast.unparse(func) == "lane.prefill_request":
+            assert "vision_splice" in inspect.signature(native_callback).parameters
+            continue
         if not isinstance(func, ast.Name):
             problems.append(
                 f"{filename}:{lineno} passes vision_splice to a non-plain callee"
