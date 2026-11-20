@@ -246,7 +246,13 @@ _SOURCE = r"""
 
     // ---- convolution and activation over this head's q, k and v channels, every row;
     //      each row's convolution state and activated row for the commit ----
+    #if RR_WIDE
+    for (uint work = tid; work < S * 3u * HD; work += THREADS) {
+        const uint i = work % (3u * HD);
+        const int s = int(work / (3u * HD));
+    #else
     for (uint i = tid; i < 3u * (uint)HD; i += (uint)THREADS) {
+    #endif
         uint g;
         if (i < (uint)HD) {
             g = hk * (uint)HD + i;
@@ -256,7 +262,11 @@ _SOURCE = r"""
             g = 2u * (uint)QK + hv * (uint)HD + (i - 2u * (uint)HD);
         }
         const bool writes = i >= 2u * (uint)HD || owner;
+        #if RR_WIDE
+        {
+        #else
         for (int s = 0; s < S; ++s) {
+        #endif
 %(conv)s
             const T activated = silu_table[as_type<ushort>(conv)];
             const float value = static_cast<float>(activated);
@@ -292,13 +302,21 @@ _SOURCE = r"""
     const float inv_scale = 1.0f / metal::sqrt(float(HD));
     const float q_scale = inv_scale * inv_scale;
     const float k_scale = static_cast<float>(static_cast<T>(inv_scale));
+    #if RR_WIDE
+    for (uint work = sg; work < 2u * S; work += NSG) {
+        const bool query = (work & 1u) == 0u;
+        const int s = int(work / 2u);
+        {
+    #else
     if (sg < 2u) {
+        const bool query = sg == 0u;
         for (int s = 0; s < S; ++s) {
+    #endif
             float raw[4];
             float sum = 0.0f;
             for (int i = 0; i < 4; ++i) {
                 const int at = s * HD + 4 * (int)lane + i;
-                raw[i] = sg == 0u ? qn[at] : kn[at];
+                raw[i] = query ? qn[at] : kn[at];
                 sum += raw[i] * raw[i];
             }
             sum = simd_sum(sum);
@@ -306,7 +324,7 @@ _SOURCE = r"""
             for (int i = 0; i < 4; ++i) {
                 const int at = s * HD + 4 * (int)lane + i;
                 const T normed = static_cast<T>(raw[i] * inv);
-                if (sg == 0u) {
+                if (query) {
                     qn[at] = static_cast<float>(static_cast<T>(static_cast<float>(normed) * q_scale));
                 } else {
                     kn[at] = static_cast<float>(static_cast<T>(static_cast<float>(normed) * k_scale));
@@ -318,6 +336,12 @@ _SOURCE = r"""
 
     // ---- delta recurrence: a simdgroup owns state rows sg, sg + NSG, ...;
     //      a lane owns four consecutive key columns of each ----
+    // Wide verifies read the current row from shared memory. Keeping all
+    // eight queries and keys in each lane's registers reduces occupancy.
+    #if RR_WIDE
+    #define RR_KEY(t, i) kn[(t) * HD + 4u * lane + (i)]
+    #define RR_QUERY(t, i) qn[(t) * HD + 4u * lane + (i)]
+    #else
     float kr[S][4];
     float qr[S][4];
     for (int t = 0; t < S; ++t) {
@@ -326,18 +350,24 @@ _SOURCE = r"""
             qr[t][i] = qn[t * HD + 4 * (int)lane + i];
         }
     }
+    #define RR_KEY(t, i) kr[t][i]
+    #define RR_QUERY(t, i) qr[t][i]
+    #endif
     for (uint dv = sg; dv < (uint)HD; dv += (uint)NSG) {
         const size_t srow = ((size_t)hv * HD + dv) * HD + 4u * lane;
         float st[4];
         for (int i = 0; i < 4; ++i) {
             st[i] = static_cast<float>(dstate[srow + (size_t)i]);
         }
+        #if RR_WIDE
+        #pragma clang loop unroll(disable)
+        #endif
         for (int t = 0; t < S; ++t) {
             const float g_t = decay[t];
             float kv_mem = 0.0f;
             for (int i = 0; i < 4; ++i) {
                 st[i] = st[i] * g_t;
-                kv_mem += st[i] * kr[t][i];
+                kv_mem += st[i] * RR_KEY(t, i);
             }
             kv_mem = simd_sum(kv_mem);
 
@@ -345,8 +375,8 @@ _SOURCE = r"""
 
             float out = 0.0f;
             for (int i = 0; i < 4; ++i) {
-                st[i] = st[i] + kr[t][i] * delta;
-                out += st[i] * qr[t][i];
+                st[i] = st[i] + RR_KEY(t, i) * delta;
+                out += st[i] * RR_QUERY(t, i);
             }
             out = simd_sum(out);
             if (lane == 0u) {
@@ -363,6 +393,8 @@ _SOURCE = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    #undef RR_KEY
+    #undef RR_QUERY
     // ---- RMS norm of each row's 128 outputs and the output gate: simdgroup s owns row s ----
     if (sg < (uint)S) {
         T values[4];
@@ -569,7 +601,7 @@ _GATE_OUTPUTS = ["y"]
 
 
 @lru_cache(maxsize=None)
-def _kernel(sizes: Sizes, rows: int, threads: int, form: str):
+def _kernel(sizes: Sizes, rows: int, threads: int, form: str, *, wide: bool = False):
     import hashlib
 
     from mtplx.kernels import gdn_rows_fused
@@ -580,6 +612,7 @@ def _kernel(sizes: Sizes, rows: int, threads: int, form: str):
     header = (
         ops
         + gdn_rows_fused._DECAY
+        + f"#define RR_WIDE {int(wide)}\n"
         + f"constant constexpr float NORM_EPS = {gdn_rows_fused._eps_literal(sizes.eps)};\n"
         + f"constant constexpr int THREADS = {int(threads)};\n"
         + f"constant constexpr int S = {int(rows)};\n"
@@ -752,8 +785,9 @@ def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z,
             output_dtypes=[sizes.dtype],
         )
         return y, conv_out, conv_states, g, final_state, tape
-    threads = int(layout[len("head"):])
-    return _kernel(sizes, rows, int(threads), form)(
+    wide = layout == "wide512"
+    threads = 512 if wide else int(layout[len("head"):])
+    return _kernel(sizes, rows, threads, form, wide=wide)(
         inputs=[
             qkv,
             z,
@@ -851,11 +885,11 @@ def prove(gdn: Any, sizes: Sizes, rows: int, context: str, seed: int, *, dense: 
     if dense and not os.environ.get(LAYOUT_ENV):
         from mtplx.nax_detect import nax_available
 
-        # Whole-command-buffer pairs on the base M4 and M5 Max favored one
-        # group per head. Wider copy windows keep the stock recurrent chain.
-        if rows > 6:
-            return None, "no measured recurrent speedup at this wide verify shape"
-        if nax_available():
+        # A full bank of wide rows profits from distributing convolution
+        # and norms across rows and reading one query/key row at a time.
+        if rows >= 7:
+            candidates = ("wide512",)
+        elif nax_available():
             candidates = ("head1024", "head512")
         else:
             candidates = ("head512", "head256") if rows in (3, 4) else ("head256", "head512")

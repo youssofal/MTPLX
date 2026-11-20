@@ -64,6 +64,18 @@ def test_sizes_are_read_from_the_layer(model):
         recurrent_rows.of_module(small)
 
 
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_wide_dense_rows_keep_the_convolution_norm_state_and_tape_bits(model, dtype):
+    gdn = type(_layers(model)[0])(model.language_model.args)
+    gdn.set_dtype(dtype)
+    sizes = recurrent_rows.of_module(gdn)
+    for width in (7, 8):
+        for context in recurrent_rows.CONTEXTS:
+            plan, why = recurrent_rows.prove(gdn, sizes, width, context, 127, dense=True)
+            assert plan is not None, why
+            assert plan[0] == "wide512" and recurrent_rows.launches(plan[0]) == 1
+
+
 def test_the_decay_is_the_compiled_chain_at_every_input(model):
     for gdn in _layers(model):
         assert recurrent_rows.decay_check(gdn) is None
