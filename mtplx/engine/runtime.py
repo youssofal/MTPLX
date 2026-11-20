@@ -754,6 +754,11 @@ class Engine:
 
         self._native.give_up()
 
+    def release_idle_temporaries(self) -> int:
+        """Return scratch to the MLX allocator while keeping every checked program."""
+        release = getattr(self._native, "release_idle_temporaries", None)
+        return int(release()) if release is not None else 0
+
     def in_flight(self) -> bool:
         return bool(self._native.in_flight())
 

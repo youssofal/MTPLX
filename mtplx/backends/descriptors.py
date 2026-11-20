@@ -1704,6 +1704,13 @@ def descriptor_from_runtime(runtime: Any, args: Any | None = None) -> BackendDes
     ref_family = model_family_from_inspection(
         model_ref=ref_text, descriptor=descriptor
     )
+    if (ref_family != "qwen3_8" and getattr(runtime, "dense_verify_default", False)
+            and getattr(runtime, "mtp_enabled", False) and family_semantics.request_field == "depth"):
+        text = getattr(runtime.model, "language_model", runtime.model)
+        if len(getattr(getattr(text, "mtp", None), "layers", ())) == 1:
+            from mtplx.kernels.launch_cuts import DECODE_WIDTHS
+
+            family_semantics = replace(family_semantics, maximum=max(DECODE_WIDTHS) - 1)
     family_reasoning = (
         reasoning_policy_for_model(ref_text, None, descriptor)
         if reasoning_family_override_applies(ref_family, descriptor.backend_id)

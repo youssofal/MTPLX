@@ -1108,6 +1108,7 @@ NB_MODULE(_engine, m) {
             }
             return out;
           })
+      .def("release_idle_temporaries", [](PyEngine& self) { return self.engine->release_idle_temporaries(); })
       .def(
           "counters",
           [](PyEngine& self) {

@@ -35,6 +35,17 @@ def install_hybrid(runtime, config, path, *, proofs=None):
         return None
     family = signature.family(config)
     reason = None
+    if family == signature.QWEN3_5:
+        if getattr(runtime, "dense_verify_default", False):
+            # Only the dense stream's verified defaults apply. Other hybrid cuts
+            # can be qualified explicitly without changing the served defaults.
+            admitted = {"recurrent_projections", "dense_recurrent_rows"}
+            installers = {name: fn for name, fn in installers.items()
+                          if name != "recurrent_rows" and launch_cuts.requested(name, default=name in admitted)}
+        else:
+            reason = "dense geometry or tensor packing is outside the proven verify scope"
+    else:
+        installers.pop("dense_recurrent_rows", None)
     if not launch_cuts.on_gpu():
         reason = "the hybrid Metal kernels require a GPU"
     elif family not in (signature.QWEN3_5, signature.QWEN3_5_MOE):

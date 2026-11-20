@@ -88,7 +88,7 @@ from mtplx.one_copy import (
     one_copy_runtime,
     prefill_slack_rows as one_copy_prefill_slack_rows,
 )
-from mtplx.mtp_patch import MTPContract
+from mtplx.mtp_patch import MTPContract, draft_head_formats
 from mtplx.mtp_batch_numerics import (
     MTP_BATCH_NUMERICS_CHOICES,
     MTPBatchNumerics,
@@ -4027,7 +4027,7 @@ class ServerState:
                     clear_cache_every
                 )
             self.runtime_env_overrides = runtime_env_overrides
-            apply_profile_env(
+            previous_profile_env = apply_profile_env(
                 self.profile.name,
                 runtime_env_overrides=self.runtime_env_overrides,
             )
@@ -4110,6 +4110,15 @@ class ServerState:
         pinned_limit = self.metal_memory_caps.get("memory_limit_bytes")
         if isinstance(pinned_limit, int) and pinned_limit > 0:
             self.runtime.metal_memory_limit_bytes = int(pinned_limit)
+        if (getattr(self.runtime, "dense_verify_default", False)
+                and args.generation_mode == "mtp" and not args.diagnostic_env_ablation):
+            # Read all verified rows in the replay. The loaded geometry owns
+            # the default, while explicit operator and checkpoint settings win.
+            for key, value in (("MTPLX_BATCH_TARGET_ARRAYS", "1"), ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0")):
+                if previous_profile_env.get(key, os.environ.get(key)) is None and key not in self.runtime_env_overrides:
+                    os.environ[key] = self.runtime_env_overrides[key] = value
+            self.profile_env_status = profile_env_status(self.profile.name, runtime_env_overrides=self.runtime_env_overrides)
+            self.fast_path_env_status = _fast_path_env_status(runtime_env_overrides=self.runtime_env_overrides)
         self.backend_descriptor = descriptor_from_runtime(self.runtime, args)
         args.backend_id = self.backend_descriptor.backend_id
         if self.backend_descriptor.uses_draft_lm_head:
@@ -4168,6 +4177,16 @@ class ServerState:
                 f"[mtp norms] draft head gain restored: {_repair.get('tensor')} mean "
                 f"{_repair.get('mean_before')} -> {_repair.get('mean_after')} "
                 "(MTPLX_DRAFT_HEAD_NORM_REPAIR=0 loads it as stored)"
+            )
+        # How the head the drafts run through is stored, as loaded (a pack's
+        # mtp_quant_bits contract, a prequantized sidecar, or the source BF16).
+        self.draft_head_formats = (
+            draft_head_formats(_model_for_repairs) if self.runtime.mtp_enabled else {}
+        )
+        if self.draft_head_formats:
+            _startup_line(
+                "[mtp head] "
+                + ", ".join(f"{count} at {form}" for form, count in self.draft_head_formats.items())
             )
         scheduler_config = _scheduler_config_from_args(args)
         self.mtp_batch_lane = None
@@ -19045,8 +19064,8 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(windows, dict)
         else 0
     )
-    compiled_windows += int(bank.get("compiled_copy_calls") or 0)
-    add("copy_round", int(stats.get("context_copy_rounds") or 0) - compiled_windows)
+    generic_windows = int(bank.get("copy_rounds_offered", bank.get("compiled_copy_calls")) or 0)
+    add("copy_round", int(stats.get("context_copy_rounds") or 0) - compiled_windows - generic_windows)
     for reason, count in (bank.get("uncompiled_rounds") or {}).items():
         add(reason, count)
     for reason, count in (bank.get("fallback_reasons") or {}).items():
@@ -20254,12 +20273,14 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         "permanent_eager": "unknown",
         "reason": "unknown",
     }
+    loaded = getattr(state, "runtime", None)
     try:
         from mtplx.graphbank import compiled_verify_mode
 
-        compiled_verify["mode"] = str(compiled_verify_mode())
+        compiled_verify["mode"] = str(compiled_verify_mode(loaded))
     except BaseException:
         pass
+    runtime_mode = compiled_verify["mode"]
     snapshot_data: Any = None
     module_status: Any = None
     try:
@@ -20287,6 +20308,11 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
                 if value is not None:
                     compiled_verify[key] = value
 
+    if getattr(loaded, "dense_verify_default", False):
+        compiled_verify["mode"] = runtime_mode
+        compiled_verify["dense_verify"] = True
+        compiled_verify["max_context_tokens"] = 0  # The context limit prices paged entries only.
+
     profile_env_overridden: list[str] = []
     try:
         from mtplx.profiles import profile_env_status
@@ -20294,7 +20320,7 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         status = profile_env_status(
             getattr(getattr(state, "profile", None), "name", None),
             runtime_env_overrides=getattr(
-                state, "model_runtime_env_overrides", None
+                state, "runtime_env_overrides", getattr(state, "model_runtime_env_overrides", None)
             ),
         )
         for key in sorted(status):
@@ -26752,6 +26778,16 @@ def _qwen4_install_reports(state: Any) -> dict[str, Any]:
     if runtime is None:
         return {}
     out: dict[str, Any] = {}
+    dense_refusal = getattr(runtime, "dense_verify_refusal", None)
+    if dense_refusal or getattr(runtime, "dense_verify_default", False):
+        from mtplx.backends import fences
+
+        out["dense_verify"] = {
+            "enabled": bool(getattr(runtime, "dense_verify_default", False)),
+            "refusal": dense_refusal,
+            "counts": fences.declines().get(fences.DENSE_VERIFY.name, {}),
+            "first_use": getattr(runtime, "dense_proof_report", None),
+        }
     lane_plan = getattr(runtime, "qwen4_lane_plan", None)
     if lane_plan is not None:
         # Which fenced fast paths this pack's sizes get, which they do not and
@@ -39389,6 +39425,7 @@ def create_app(state: ServerState) -> FastAPI:
             ),
             "draft_head_identity": state.draft_head_identity,
             "draft_head_norm_repairs": getattr(state, "draft_head_norm_repairs", []),
+            "draft_head_formats": getattr(state, "draft_head_formats", {}),
             "tokenizer_template_hash": state.template_hash,
             "fast_path_env": state.fast_path_env_status,
             "qwen4_install_reports": _qwen4_install_reports(state),

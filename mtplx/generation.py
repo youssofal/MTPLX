@@ -11288,20 +11288,6 @@ def generate_mtpk(
     target cache snapshot and re-forwards only the committed prefix. This keeps
     the hybrid GDN/attention cache contract exact while we measure depth.
     """
-    # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
-    # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
-    # the shortlist. They are remapped to full-vocab ids at the single draft
-    # convergence point below, width-guarded on the logits row so an
-    # unswapped graph degrades to exact full-vocab drafting, never a mismap.
-    _frspec_legacy_ids: np.ndarray | None = None
-    _frspec_legacy_full = 0
-    text_model = getattr(rt.model, "language_model", rt.model)
-    proposal_head = getattr(text_model, "_mtplx_frspec_draft_head", None)
-    if proposal_head is not None and getattr(text_model, "_mtplx_draft_lm_head", None) is proposal_head:
-        ids = getattr(text_model, "_mtplx_frspec_ids", None)
-        if ids is not None:
-            _frspec_legacy_ids = np.asarray(ids)
-            _frspec_legacy_full = int(text_model._mtplx_frspec_full_vocab)
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
         from .backends.gemma4_assistant import generate_gemma4_assistant
 
@@ -11338,11 +11324,25 @@ def generate_mtpk(
         )
     if not rt.mtp_enabled:
         raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
+    # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
+    # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
+    # the shortlist. They are remapped to full-vocab ids at the single draft
+    # convergence point below, width-guarded on the logits row so an
+    # unswapped graph degrades to exact full-vocab drafting, never a mismap.
+    _frspec_legacy_ids: np.ndarray | None = None
+    _frspec_legacy_full = 0
+    text_model = getattr(rt.model, "language_model", rt.model)
+    proposal_head = getattr(text_model, "_mtplx_frspec_draft_head", None)
+    if proposal_head is not None and getattr(text_model, "_mtplx_draft_lm_head", None) is proposal_head:
+        ids = getattr(text_model, "_mtplx_frspec_ids", None)
+        if ids is not None:
+            _frspec_legacy_ids = np.asarray(ids)
+            _frspec_legacy_full = int(text_model._mtplx_frspec_full_vocab)
     from .engine import sites_qwen35
     routed_verify = sites_qwen35.serves(rt)
     if verify_strategy is None:
         verify_strategy = "capture_commit" if routed_verify else "batched"
-    _compiled_verify_mode = compiled_verify_mode()
+    _compiled_verify_mode = compiled_verify_mode(rt if adaptive_width_policy is None else None)
     if routed_verify and "MTPLX_COMPILED_VERIFY" not in os.environ:
         _compiled_verify_mode = "on"
     base_hidden_variant = _resolve_runtime_base_hidden_variant(rt, base_hidden_variant)
@@ -12049,6 +12049,8 @@ def generate_mtpk(
             ),
             request_max_tokens=max_tokens,
             capacity_plan=fixed_m4_capacity_plan if qwen4_fixed_m4_compiled_verify else None,
+            abort_check=abort_check,
+            primary_width=int(speculative_depth) + 1 if speculative_depth else None,
             capture_backend=verify_core_backend,
             parity=_compiled_verify_mode == "parity",
             parity2=_compiled_verify_mode == "parity2",
@@ -12127,6 +12129,11 @@ def generate_mtpk(
                 else {}
             ),
         }
+    batch_target_arrays = (
+        _batch_target_arrays_enabled() if "MTPLX_BATCH_TARGET_ARRAYS" in os.environ
+        else compiled_verify_bank is not None and bool(getattr(rt, "dense_verify_default", False))
+    )
+    lazy_target_distributions = _lazy_target_distributions_enabled()
     if compiled_verify_bank is not None and not qwen4_fixed_m4_compiled_verify:
         # A request whose rounds read the support of all their verify rows
         # after the forward (the batched read, on the model's raw logits): the
@@ -12140,8 +12147,8 @@ def generate_mtpk(
             sampler
             if sampler.temperature > 0
             and constraint is None
-            and _batch_target_arrays_enabled()
-            and not _lazy_target_distributions_enabled()
+            and batch_target_arrays
+            and not lazy_target_distributions
             and not _loop_guard_config.enabled
             and not (thinking_guard is not None and thinking_guard.enabled)
             else None
@@ -12171,8 +12178,8 @@ def generate_mtpk(
                     sampler
                     if sampler.temperature > 0
                     and constraint is None
-                    and _batch_target_arrays_enabled()
-                    and not _lazy_target_distributions_enabled()
+                    and batch_target_arrays
+                    and not lazy_target_distributions
                     else None
                 ),
             )
@@ -12481,7 +12488,6 @@ def generate_mtpk(
     ).strip().lower() not in {"0", "false", "no", "off"}
     defer_verify_hidden_eval = _defer_verify_hidden_eval_enabled()
     verify_hidden_mode = _verify_hidden_mode()
-    lazy_target_distributions = _lazy_target_distributions_enabled()
     state_root_eval_events = 0
     state_root_eval_time_s = 0.0
     state_root_eval_arrays = 0
@@ -13417,7 +13423,7 @@ def generate_mtpk(
     ccopy_rounds = ccopy_drafted = ccopy_accepted = 0
     copy_bank_enabled = _env_truthy("MTPLX_CCOPY_BANK_ROUTE")
     if ccopy_active and _ccopy_capture_lane and "MTPLX_CCOPY_BANK_ROUTE" not in os.environ:
-        copy_bank_enabled = routed_verify
+        copy_bank_enabled = routed_verify or bool(getattr(rt, "dense_verify_default", False))
     ccopy_probes = ccopy_blocks_accepted = ccopy_suspensions = 0
     ccopy_capacity_growths = 0
     ccopy_disabled_reason = None
@@ -13808,7 +13814,7 @@ def generate_mtpk(
                 ("block_verify", _round_lane_sampled and _qwen4_block_verify_enabled()),
                 ("draft_program", _round_lane_sampled and draft_program is not None),
                 ("target_reads", _round_lane_sampled and (lazy_target_distributions
-                                                         or not _batch_target_arrays_enabled())),
+                                                         or not batch_target_arrays)),
                 ("verify_strategy", verify_strategy != "capture_commit"),
                 ("bank", compiled_verify_bank is None or qwen4_fixed_m4_compiled_verify),
                 ("image", vision_splice is not None or _dense_rope_delta is not None),
@@ -14308,6 +14314,9 @@ def generate_mtpk(
                         )
                         event["verify_route"] = (
                             compiled_verify_bank.last_dispatch_route("ccopy_bank")
+                        )
+                        compiled_verify_bank.stats["copy_rounds_offered"] = (
+                            compiled_verify_bank.stats.get("copy_rounds_offered", 0) + 1
                         )
                     else:
                         event["verify_route"] = "ccopy_block"
@@ -16439,7 +16448,7 @@ def generate_mtpk(
             and not lazy_target_distributions
             and not _steer_active
             and (
-                _batch_target_arrays_enabled() or _batch_target_distributions_enabled()
+                batch_target_arrays or _batch_target_distributions_enabled()
             )
         ):
             target_distribution_rows = min(
@@ -16448,7 +16457,7 @@ def generate_mtpk(
             )
             target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
             started_distribution = time.perf_counter()
-            if _batch_target_arrays_enabled():
+            if batch_target_arrays:
                 target_distribution_batch = _batched_target_distributions(
                     compiled_verify_bank,
                     verify_logits,
@@ -16477,7 +16486,7 @@ def generate_mtpk(
             event["defer_verify_hidden_eval"] = {
                 "mode": "target_distribution_first",
                 "verify_hidden_mode": verify_hidden_mode,
-                "batch_target_arrays": bool(_batch_target_arrays_enabled()),
+                "batch_target_arrays": bool(batch_target_arrays),
                 "batch_target_distributions": bool(
                     _batch_target_distributions_enabled()
                 ),
@@ -16553,7 +16562,7 @@ def generate_mtpk(
                 target_distribution_rows_needed,
             )
             target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
-            if _batch_target_arrays_enabled():
+            if batch_target_arrays:
                 target_distribution_batch = _batched_target_distributions(
                     compiled_verify_bank,
                     verify_logits,
@@ -16573,7 +16582,7 @@ def generate_mtpk(
                 event["target_distribution_materialized"] = {
                     "mode": "accept_path",
                     "rows": int(target_distribution_rows),
-                    "batch_target_arrays": bool(_batch_target_arrays_enabled()),
+                    "batch_target_arrays": bool(batch_target_arrays),
                     "batch_target_distributions": bool(
                         _batch_target_distributions_enabled()
                     ),
@@ -17800,6 +17809,8 @@ def generate_mtpk(
             compact=capture_final_state and pending_primary is None and repetition_result is None,
             keep_capacity=one_copy_runtime(rt),
         )
+        if "returned_temporary_bytes" in compiled_verify_bank.stats:
+            compiled_verify_report["returned_temporary_bytes"] = compiled_verify_bank.stats["returned_temporary_bytes"]
         compiled_verify_report["demote_time_s"] = time.perf_counter() - demote_started
         # What this request's accept reads and draft reads launched (exact on
         # the serial scheduler; the totals are the process's).

@@ -55,6 +55,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// MTP loads for these (Laguna), so launches must carry `--no-mtp` and
     /// the depth/auto-tune lane must stay out of the serve command.
     public var arOnly: Bool
+    /// Published hidden and intermediate dimensions when a dense checkpoint is not installed yet.
+    private var catalogDenseShape: [Int]?
     public init(
         id: String,
         displayName: String,
@@ -66,7 +68,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         sizeBytes: Int64 = 0,
         peakMemoryGiB: Double = 0,
         recommendedFor: [ChipTier] = [],
-        arOnly: Bool = false
+        arOnly: Bool = false,
+        catalogDenseShape: [Int]? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -80,6 +83,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         self.peakMemoryGiB = peakMemoryGiB
         self.recommendedFor = recommendedFor
         self.arOnly = arOnly
+        self.catalogDenseShape = catalogDenseShape
     }
 
     public init(
@@ -93,7 +97,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         sizeBytes: Int64 = 0,
         peakMemoryGiB: Double = 0,
         recommendedFor: [ChipTier] = [],
-        arOnly: Bool = false
+        arOnly: Bool = false,
+        catalogDenseShape: [Int]? = nil
     ) {
         self.init(
             id: id,
@@ -106,7 +111,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: sizeBytes,
             peakMemoryGiB: peakMemoryGiB,
             recommendedFor: recommendedFor,
-            arOnly: arOnly
+            arOnly: arOnly,
+            catalogDenseShape: catalogDenseShape
         )
         detailLocalizationKey = localizedDetailKey
     }
@@ -138,6 +144,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         case peakMemoryGiB
         case recommendedFor
         case arOnly
+        case catalogDenseShape
     }
 
     public init(from decoder: Decoder) throws {
@@ -155,6 +162,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         peakMemoryGiB = try container.decodeIfPresent(Double.self, forKey: .peakMemoryGiB) ?? 0
         recommendedFor = try container.decodeIfPresent([ChipTier].self, forKey: .recommendedFor) ?? []
         arOnly = try container.decodeIfPresent(Bool.self, forKey: .arOnly) ?? false
+        let decodedID = id
+        catalogDenseShape = try container.decodeIfPresent([Int].self, forKey: .catalogDenseShape)
+            ?? Self.officialCatalog.first(where: { $0.id == decodedID })?.catalogDenseShape
     }
 
     /// Custom rows created before `detailLocalizationKey` shipped persisted
@@ -263,7 +273,40 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// architecture an engine site adds its marker here with the value read
     /// from its packs.
     public var checkpointArchitecture: String? {
-        Self.checkpointArchitecture(for: hfModelID)
+        if let config = localCheckpointConfig {
+            let type = config["model_type"] as? String
+            if type == "qwen3_5_text" { return "qwen3_5" }
+            return type
+        }
+        return denseVerifyShape == nil ? Self.checkpointArchitecture(for: hfModelID) : "qwen3_5"
+    }
+
+    private var localCheckpointConfig: [String: Any]? {
+        let path = anyLocalCandidatePath ?? hfModelID
+        guard path.hasPrefix("/") || path.hasPrefix("~") else { return nil }
+        let file = URL(fileURLWithPath: Self.expand(path)).appendingPathComponent("config.json")
+        return Self.readJSONObject(at: file.path)
+    }
+
+    /// Installed packs supply their own dimensions. Catalog rows supply the
+    /// published dimensions for the picker before a download is available.
+    var denseVerifyShape: [Int]? {
+        if let config = localCheckpointConfig {
+            let text = config["text_config"] as? [String: Any] ?? config
+            guard let width = text["hidden_size"] as? Int, let mlp = text["intermediate_size"] as? Int,
+                  text["num_hidden_layers"] as? Int == 32, text["head_dim"] as? Int == 256,
+                  text["num_attention_heads"] as? Int == 16, text["num_key_value_heads"] as? Int == 4,
+                  text["linear_num_key_heads"] as? Int == 16, text["linear_num_value_heads"] as? Int == 32,
+                  text["linear_key_head_dim"] as? Int == 128, text["linear_value_head_dim"] as? Int == 128,
+                  (text["linear_conv_kernel_dim"] as? Int ?? 4) == 4 else { return nil }
+            if let layers = text["layer_types"] as? [String] {
+                guard layers.count == 32, layers.enumerated().allSatisfy({ index, kind in
+                    kind == (index % 4 == 3 ? "full_attention" : "linear_attention")
+                }) else { return nil }
+            } else if (text["full_attention_interval"] as? Int ?? 4) != 4 { return nil }
+            return [width, mlp]
+        }
+        return catalogDenseShape
     }
 
     static func checkpointArchitecture(for model: String) -> String? {
@@ -502,7 +545,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 2_567_456_768,
             peakMemoryGiB: 2.86,
-            recommendedFor: [.modernApple]
+            recommendedFor: [.modernApple],
+            catalogDenseShape: [2560, 9216]
         ),
         MTPLXModelOption(
             id: "qwen35-4b-optimized-quality",
@@ -522,7 +566,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 4_576_426_393,
             peakMemoryGiB: 4.75,
-            recommendedFor: [.modernApple]
+            recommendedFor: [.modernApple],
+            catalogDenseShape: [2560, 9216]
         ),
         // MiMo V2.6 Qwen 9B (2026-09-23): Xiaomi's supervised fine-tune of
         // Qwen3.5-9B for agentic coding (XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B,
@@ -549,7 +594,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             // 6-bit 9B, so its peak carries over; measured 8.70 GiB at 15K tokens.
             sizeBytes: 8_695_116_595,
             peakMemoryGiB: 10.0,
-            recommendedFor: [.modernApple]
+            recommendedFor: [.modernApple],
+            catalogDenseShape: [4096, 12288]
         ),
         MTPLXModelOption(
             id: "qwen35-9b-optimized-speed",
@@ -573,7 +619,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 8_695_118_659,
             peakMemoryGiB: 10.0,
-            recommendedFor: [.modernApple]
+            recommendedFor: [.modernApple],
+            catalogDenseShape: [4096, 12288]
         ),
         MTPLXModelOption(
             id: "qwen35-9b-optimized-speed-fp16",
@@ -592,7 +639,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 7_783_301_181,
             peakMemoryGiB: 10.5,
-            recommendedFor: [.legacyApple]
+            recommendedFor: [.legacyApple],
+            catalogDenseShape: [4096, 12288]
         ),
         MTPLXModelOption(
             id: "qwen38-27b-bare-speed",

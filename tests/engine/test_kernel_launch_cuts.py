@@ -44,6 +44,14 @@ DEFAULT_SET = {
     "draft_expert_block",
     "recurrent_projections",
     "decode_widths",
+    "dense_causal_attention",
+    "dense_down_residual",
+    "dense_gate_up",
+    "dense_kv_trim",
+    "dense_recurrent_rows",
+    "ranked_draft_read",
+    "dense_residual_norm",
+    "dense_tape_commit",
     "expert_block",
     "gdn_commit",
     "gdn_qkv_view",
@@ -64,6 +72,7 @@ DEFAULT_SET = {
     "qsa_q_heads",
     "qsa_rows_attend",
     "qsa_select_widths",
+    "recurrent_projections",
 }
 
 #: Class A cuts that are built and proven here but have no real-pack row yet: named only.

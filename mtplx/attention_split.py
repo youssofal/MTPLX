@@ -901,6 +901,12 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     )
                     if output is not None:
                         route = "prefill_attention_nax"
+            if output is None and in_compiled_step_body() and getattr(cache, "attention_rows", 0):
+                from .kernels import dense_causal_attention
+
+                output = dense_causal_attention.read(queries, cache.keys, cache.values, self.scale, mask)
+                if output is not None:
+                    route = dense_causal_attention.CUT
             if output is None:
                 output = scaled_dot_product_attention(
                     queries,

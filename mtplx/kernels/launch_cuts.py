@@ -86,6 +86,14 @@ DEFAULT_ON = frozenset(
         "draft_expert_block",
         "sampled_draft_chain",
         "decode_widths",
+        "dense_causal_attention",
+        "dense_down_residual",
+        "dense_gate_up",
+        "dense_kv_trim",
+        "dense_recurrent_rows",
+        "ranked_draft_read",
+        "dense_residual_norm",
+        "dense_tape_commit",
         "expert_block",
         "gdn_commit",
         "gdn_qkv_view",
@@ -190,13 +198,14 @@ def _switch(raw: str | None) -> tuple[bool, bool, dict[str, bool]]:
     return parsed
 
 
-def requested(name: str) -> bool:
-    """What the switch says about ``name``. The switch is read per call (tests flip it); each value is parsed once."""
+def requested(name: str, *, default: bool | None = None) -> bool:
+    """What the switch says about ``name``: an explicit naming wins, else ``default`` (the cut's own default
+    when None) under the default set. The switch is read per call (tests flip it); each value is parsed once."""
 
     off, keep_default, named = _switch(os.environ.get(ENV))
     if off:
         return False
-    return named.get(name, _default(name) and keep_default)
+    return named.get(name, (_default(name) if default is None else default) and keep_default)
 
 
 def on_gpu() -> bool:
@@ -280,11 +289,15 @@ _REQUEST_CUTS = ContextVar("mtplx_request_cuts", default=None)
 _TRACED_FORWARDS = ContextVar("mtplx_traced_forwards", default=None)
 
 
+def counts_hybrid(runtime) -> bool:
+    return bool(getattr(runtime, "routed_moe_lane", False) or getattr(runtime, "dense_verify_default", False))
+
+
 def counted_request(fn):
     """Carry just this generation's serving counters through its stats, including overlapping requests."""
     @wraps(fn)
     def run(rt, *args, **kwargs):
-        if not getattr(rt, "routed_moe_lane", False) or _REQUEST_CUTS.get() is not None:
+        if not counts_hybrid(rt) or _REQUEST_CUTS.get() is not None:
             return fn(rt, *args, **kwargs)
         counts = {}
         token = _REQUEST_CUTS.set(counts)
@@ -353,7 +366,7 @@ def counted_forward(fn):
     @wraps(fn)
     def run(rt, *args, **kwargs):
         trace = _TRACED_FORWARDS.get()
-        if not getattr(rt, "routed_moe_lane", False) or (trace is None and _FORWARD_CUTS.get() is not None):
+        if not counts_hybrid(rt) or (trace is None and _FORWARD_CUTS.get() is not None):
             return fn(rt, *args, **kwargs)
         with capture_forward() as routes:
             result = fn(rt, *args, **kwargs)
@@ -419,6 +432,11 @@ HOMES = (
     "mtplx.kernels.expert_block.live_tiles",
     "mtplx.kernels.recurrent_projections",
     "mtplx.kernels.recurrent_rows",
+    "mtplx.kernels.dense_causal_attention",
+    "mtplx.kernels.dense_mlp",
+    "mtplx.kernels.ranked_draft_read",
+    "mtplx.kernels.dense_kv_trim",
+    "mtplx.kernels.dense_tape_commit",
     "mtplx.kernels.residual_norm",
     "mtplx.kernels.attention_verify",
     "mtplx.kernels.draft_input_norms",
@@ -463,6 +481,12 @@ def prove_all() -> dict[str, dict]:
 #: counted under ``declined``.
 WIDTHS_CUT = "decode_widths"
 DECODE_WIDTHS = (1, 2, 3, 4, 5, 6, 7, 8)
+
+
+def dense_widths() -> tuple[int, ...]:
+    """Widths proved at bind for the dense hybrid's cuts."""
+    return DECODE_WIDTHS if requested(WIDTHS_CUT) else (4,)
+
 
 #: Where a decode forward runs.  A lane's kernels are the same in all three;
 #: what differs is which lowering of a sigmoid gate the stock chain takes

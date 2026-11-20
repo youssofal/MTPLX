@@ -15,7 +15,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
-import numpy as np
 
 from mtplx.generation import GenerationStats, generate_mtpk
 from mtplx.mtp_patch import MTPContract
@@ -63,7 +62,9 @@ class _ScriptedModel:
         emit_logits: bool = True,
         logits_keep: int | None = None,
     ):
-        tokens = [int(token) for token in np.asarray(input_ids).reshape(-1)]
+        # MLX reports a host read during tracing as a Python exception here.
+        # Exporting a tracer through NumPy's buffer protocol can skip frame cleanup.
+        tokens = input_ids.reshape(-1).tolist()
         keep = len(tokens) if logits_keep is None else min(len(tokens), max(1, int(logits_keep)))
         logits = self._logits_for(tokens[-keep:]) if emit_logits else None
         hidden = mx.zeros((1, len(tokens), 2), dtype=mx.float32)
@@ -84,7 +85,7 @@ class _ScriptedModel:
         mtp_hidden_variant: str | None = None,
         position_offset=None,
     ):
-        tokens = [int(token) for token in np.asarray(next_token_ids).reshape(-1)]
+        tokens = next_token_ids.reshape(-1).tolist()
         logits = self._logits_for(tokens)
         hidden = mx.zeros((1, len(tokens), 2), dtype=mx.float32)
         if return_hidden:

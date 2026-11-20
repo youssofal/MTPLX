@@ -264,6 +264,27 @@ def _text_model(model: Any) -> Any:
     return getattr(model, "language_model", model)
 
 
+def draft_head_formats(model: Any) -> dict[str, int]:
+    """The loaded draft head's projections counted by storage format, as /health
+    reports them, so a pack's head contract (``mtp_quant_bits``) can be confirmed
+    from the running server: ``{"8-bit affine, group 64": 8}`` or ``{"bfloat16": 8}``."""
+    import mlx.nn as nn
+
+    head = getattr(_text_model(model), "mtp", None)
+    formats: dict[str, int] = {}
+    if not isinstance(head, nn.Module):
+        return formats
+    for _path, module in head.named_modules():
+        if isinstance(module, nn.QuantizedLinear):
+            key = f"{module.bits}-bit {getattr(module, 'mode', 'affine')}, group {module.group_size}"
+        elif isinstance(module, nn.Linear):
+            key = str(module.weight.dtype).removeprefix("mlx.core.")
+        else:
+            continue
+        formats[key] = formats.get(key, 0) + 1
+    return formats
+
+
 def _quantize_mtp_module(mtp: Any, contract: MTPContract) -> None:
     import mlx.nn as nn
 
@@ -1010,7 +1031,12 @@ def inject_mtp_support(
             )
 
         def _mtp_full_attention_layer(self, layer, x, *, mask=None, cache=None, position_offset: int | None = None):
+            dense = getattr(layer, "_mtplx_dense_mlp", None) if x.shape[1] == 1 else None
             if position_offset is None:
+                if dense is not None:
+                    attention = layer.self_attn(layer.input_layernorm(x), mask=mask, cache=cache)
+                    h, normed = dense.post_norm(layer.post_attention_layernorm, x, attention, draft=True)
+                    return dense.output(layer.mlp, h, normed, draft=True)
                 return layer(x, mask=mask, cache=cache)
             if layer.is_linear:
                 raise ValueError("explicit MTP position offsets require a full-attention MTP layer")
@@ -1093,7 +1119,11 @@ def inject_mtp_support(
                     mask=mask,
                 )
             output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-            h = x + attn.o_proj(output * mx.sigmoid(gate))
+            attention = attn.o_proj(output * mx.sigmoid(gate))
+            if dense is not None:
+                h, normed = dense.post_norm(layer.post_attention_layernorm, x, attention, draft=True)
+                return dense.output(layer.mlp, h, normed, draft=True)
+            h = x + attention
             from .kernels.expert_block import layer_output
 
             return layer_output(layer, h, layer.post_attention_layernorm(h), draft=True)

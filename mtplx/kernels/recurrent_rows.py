@@ -23,7 +23,7 @@ The install selects a layout whose bits match the layer and whose GPU time impro
   recurrence keeps every GPU core busy as it does today.  The output norm
   reduces over a whole head, which no threadgroup of that launch holds, so
   the norm and the output gate are a second launch, one simdgroup a head.
-* ``head512``, ``head256``: one launch, one threadgroup a value head of that
+* ``head1024``, ``head768``, ``head512``, ``head256``: one launch, one threadgroup a value head of that
   many threads.  The head's convolution channels, its gates, its 128 by 128
   state rows and its 128 outputs all stay inside the threadgroup, so the norm
   needs no second launch; the price is 32 threadgroups where the recurrence
@@ -31,6 +31,8 @@ The install selects a layout whose bits match the layer and whose GPU time impro
 * ``prepare`` convolves each channel once. Overlapping convolution states
   are views of a single tape. The second launch runs the parent recurrence.
   The third normalizes and gates its output.
+* ``wide512`` streams the current row's query and key from threadgroup memory
+  during the recurrence at seven or eight dense verify rows.
 
 Each layout writes what the capture-commit lane keeps of a verify
 forward: each row's convolution state, the activated convolution rows, the
@@ -96,12 +98,14 @@ from mtplx.kernels import launch_cuts
 from mtplx.kernels.launch_cuts import COMPILED, EAGER_VERIFY
 
 CUT = "recurrent_rows"
+DENSE_CUT = "dense_recurrent_rows"
+LAYOUT_ENV = "MTPLX_RECURRENT_ROWS_LAYOUT"
 WIDTHS = launch_cuts.DECODE_WIDTHS
 CONTEXTS = (EAGER_VERIFY, COMPILED)
 #: The head width the statements are written for.
 HEAD = 128
 #: The partitions of a head's work, in the order they are tried (the module's first lines say what each is).
-LAYOUTS = ("rows8", "head512", "head768", "head256")
+LAYOUTS = ("rows8", "head512", "head768", "head256", "prepare", "head1024", "wide512")
 #: State rows a threadgroup in ``rows8``: the layer's own recurrence kernel's.
 ROWS_A_GROUP = 8
 #: Ways the convolution's four-tap sum can be written; the first that gives the library's bits serves.
@@ -317,6 +321,12 @@ _SOURCE = r"""
 
     // ---- delta recurrence: a simdgroup owns state rows sg, sg + NSG, ...;
     //      a lane owns four consecutive key columns of each ----
+    // Wide verifies read the current row from shared memory. Keeping all
+    // eight queries and keys in each lane's registers reduces occupancy.
+    #if RR_WIDE
+    #define RR_KEY(t, i) kn[(t) * HD + 4u * lane + (i)]
+    #define RR_QUERY(t, i) qn[(t) * HD + 4u * lane + (i)]
+    #else
     float kr[S][4];
     float qr[S][4];
     for (int t = 0; t < S; ++t) {
@@ -325,18 +335,24 @@ _SOURCE = r"""
             qr[t][i] = qn[t * HD + 4 * (int)lane + i];
         }
     }
+    #define RR_KEY(t, i) kr[t][i]
+    #define RR_QUERY(t, i) qr[t][i]
+    #endif
     for (uint dv = sg; dv < (uint)HD; dv += (uint)NSG) {
         const size_t srow = ((size_t)hv * HD + dv) * HD + 4u * lane;
         float st[4];
         for (int i = 0; i < 4; ++i) {
             st[i] = static_cast<float>(dstate[srow + (size_t)i]);
         }
+        #if RR_WIDE
+        #pragma clang loop unroll(disable)
+        #endif
         for (int t = 0; t < S; ++t) {
             const float g_t = decay[t];
             float kv_mem = 0.0f;
             for (int i = 0; i < 4; ++i) {
                 st[i] = st[i] * g_t;
-                kv_mem += st[i] * kr[t][i];
+                kv_mem += st[i] * RR_KEY(t, i);
             }
             kv_mem = simd_sum(kv_mem);
 
@@ -344,8 +360,8 @@ _SOURCE = r"""
 
             float out = 0.0f;
             for (int i = 0; i < 4; ++i) {
-                st[i] = st[i] + kr[t][i] * delta;
-                out += st[i] * qr[t][i];
+                st[i] = st[i] + RR_KEY(t, i) * delta;
+                out += st[i] * RR_QUERY(t, i);
             }
             out = simd_sum(out);
             if (lane == 0u) {
@@ -362,6 +378,8 @@ _SOURCE = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    #undef RR_KEY
+    #undef RR_QUERY
     // ---- RMS norm of each row's 128 outputs and the output gate: simdgroup s owns row s ----
     if (sg < (uint)S) {
         T values[4];
@@ -572,7 +590,7 @@ _GATE_OUTPUTS = ["y"]
 
 
 @lru_cache(maxsize=None)
-def _kernel(sizes: Sizes, rows: int, threads: int, form: str):
+def _kernel(sizes: Sizes, rows: int, threads: int, form: str, *, wide=False):
     import hashlib
 
     from mtplx.kernels import gdn_rows_fused
@@ -584,6 +602,7 @@ def _kernel(sizes: Sizes, rows: int, threads: int, form: str):
         ops
         + gdn_rows_fused._DECAY
         + f"constant constexpr float NORM_EPS = {gdn_rows_fused._eps_literal(sizes.eps)};\n"
+        + f"#define RR_WIDE {int(wide)}\n"
         + f"constant constexpr int THREADS = {int(threads)};\n"
         + f"constant constexpr int S = {int(rows)};\n"
         + f"constant constexpr int C = {sizes.conv_dim};\n"
@@ -726,8 +745,13 @@ def _prepared_rows(gdn, sizes, context, form, qkv, z, a, b, conv_state, dstate, 
     return (*outputs, last) if final_conv else outputs
 
 
-def layouts(rows: int = 4) -> tuple[str, ...]:
+def layouts(rows: int = 4, *, dense: bool = False) -> tuple[str, ...]:
     """Order the bit checks. With a proof cache, the fastest qualifying layout wins."""
+    if dense:
+        # Only the partitions qualified on dense trunks enter their default race.
+        available = ("wide512", "head512") if rows >= 7 else ("head512", "head256", "head1024")
+        choice = (os.environ.get(LAYOUT_ENV) or "").strip().lower()
+        return tuple(layout for layout in available if layout.startswith(choice)) or available
     # A whole head removes the gate launch at narrow widths. Wide rows amortize
     # a separate convolution across all the state-row groups of a head.
     if rows <= 2:
@@ -833,8 +857,9 @@ def launch(gdn: Any, sizes: Sizes, context: str, layout: str, form: str, qkv, z,
         )
         outputs = (y, conv_out, conv_states, g, final_state, tape)
         return (*outputs, last) if final_conv else outputs
-    threads = int(layout[len("head"):])
-    outputs = _kernel(sizes, rows, int(threads), form)(
+    wide = layout == "wide512"
+    threads = 512 if wide else int(layout[len("head"):])
+    outputs = _kernel(sizes, rows, threads, form, wide=wide)(
         inputs=[
             qkv,
             z,
@@ -983,21 +1008,22 @@ def _context() -> Optional[str]:
 class _Binding:
     """A recurrent layer bound to the launch."""
 
-    __slots__ = ("gdn", "sizes", "counts", "plans", "refused")
+    __slots__ = ("gdn", "sizes", "counts", "plans", "refused", "cut")
 
-    def __init__(self, gdn: Any, sizes: Sizes, counts: bool, plans, refused):
+    def __init__(self, gdn: Any, sizes: Sizes, counts: bool, plans, refused, cut=CUT):
+        self.cut = cut
         self.gdn, self.sizes, self.counts = gdn, sizes, counts
         self.plans, self.refused = plans, refused
 
     def _declined(self, why: str) -> None:
         if self.counts:  # a reason that holds for a whole forward is counted once, not once a layer
-            launch_cuts.declined(CUT, why)
+            launch_cuts.declined(self.cut, why)
 
     def __call__(self, qkv, z, a, b, conv_state, state, mask):
         sizes = self.sizes
         if qkv.ndim != 3 or int(qkv.shape[0]) != 1 or int(qkv.shape[1]) not in WIDTHS:
             return None  # a prefill chunk or a batch: not a verify row count, nothing to count
-        if not launch_cuts.requested(CUT):
+        if not launch_cuts.requested(self.cut):
             return None
         rows = int(qkv.shape[1])
         if mask is not None:
@@ -1028,7 +1054,7 @@ class _Binding:
         if plan is None:
             self._declined(f"{rows} rows, {context}: {self.refused.get((rows, context), 'not proven at model build')}")
             return None
-        launch_cuts.engaged(CUT)
+        launch_cuts.engaged(self.cut)
         layout, form = plan
         if (rows, context) not in _ENGAGED:
             _ENGAGED.add((rows, context))
@@ -1085,14 +1111,14 @@ def reset_state() -> None:
     _REPORT.clear()
 
 
-def _select_layout(first, last, sizes, width, context, seed, proofs):
+def _select_layout(first, last, sizes, width, context, seed, proofs, *, cut=CUT):
     from .first_use import gpu_minima
 
     shape = [sizes.conv_dim, sizes.key_dim, sizes.heads_v, sizes.heads_k, sizes.keep,
              str(sizes.dtype), str(sizes.a_log), sizes.eps, width, context]
     reasons = []
     winners = {}
-    for layout in layouts(width):
+    for layout in layouts(width, dense=cut == DENSE_CUT):
         def check():
             plan, why = prove(first, sizes, width, context, seed, candidates=(layout,))
             if plan is not None and last is not first:
@@ -1115,20 +1141,20 @@ def _select_layout(first, last, sizes, width, context, seed, proofs):
             return gpu_minima(stock, candidate, list(_operands(sizes, width, seed + 1, 3.0)),
                               pinned=weights, include_encode=True)
 
-        plan, why = check() if proofs is None else proofs.decide(CUT, [1, *shape, layout], check, race=race)
+        plan, why = check() if proofs is None else proofs.decide(cut, [1, *shape, layout], check, race=race)
         if plan is None:
             reasons.append(f"{layout}: {why}")
         elif proofs is None:
             return tuple(plan), None
         else:
-            timing = proofs.timing_for(CUT, [1, *shape, layout])
+            timing = proofs.timing_for(cut, [1, *shape, layout])
             winners[tuple(plan)] = timing.get("candidate_encode_gpu_ns", timing["candidate_gpu_ns"])
     if winners:
         return min(winners, key=winners.get), None
     return None, "; ".join(reasons)
 
 
-def install(model: Any, *, proofs=None) -> dict[str, Any]:
+def install(model: Any, *, proofs=None, dense=False) -> dict[str, Any]:
     """Prove the launch on this model's recurrent layers and bind the layers it serves.
 
     Called once the model is built, outside any trace.  A model without
@@ -1136,8 +1162,10 @@ def install(model: Any, *, proofs=None) -> dict[str, Any]:
     counted for it.
     """
 
+    cut = DENSE_CUT if dense else CUT
+    widths = launch_cuts.dense_widths() if dense else WIDTHS
     started = time.perf_counter()
-    report: dict[str, Any] = {"cut": CUT, "layers": 0, "sizes": [], "served": {}, "declined": {}, "fenced": {}, "proof_seconds": 0.0}
+    report: dict[str, Any] = {"cut": cut, "layers": 0, "sizes": [], "served": {}, "declined": {}, "fenced": {}, "proof_seconds": 0.0}
     by_sizes: dict[Sizes, list[tuple[int, Any]]] = {}
     unfit: dict[str, int] = {}
     fenced: dict[str, int] = {}
@@ -1157,14 +1185,14 @@ def install(model: Any, *, proofs=None) -> dict[str, Any]:
         return report
     _REPORT.clear()
     _REPORT.update(report)
-    if not launch_cuts.requested(CUT):
+    if not launch_cuts.requested(cut):
         report["declined"]["all"] = "switch off"
         return report
     for why, count in unfit.items():
         report["declined"][f"{count} layer(s)"] = why
-        launch_cuts.declined(CUT, f"install: {why}")
-    if by_sizes and not launch_cuts.serves(CUT):
-        report["declined"]["all"] = launch_cuts.report()[CUT]["off_reason"] or "not served on this device"
+        launch_cuts.declined(cut, f"install: {why}")
+    if by_sizes and not launch_cuts.serves(cut):
+        report["declined"]["all"] = launch_cuts.report()[cut]["off_reason"] or "not served on this device"
         return report
     seed = 7100
     for sizes, layers in by_sizes.items():
@@ -1174,25 +1202,25 @@ def install(model: Any, *, proofs=None) -> dict[str, Any]:
                 reason = decay_check(gdn)
                 return (None, reason) if reason else (True, None)
             _, why = (check_decay() if proofs is None else
-                      proofs.decide(CUT, [1, "decay", index, str(sizes.dtype), str(sizes.a_log)], check_decay))
+                      proofs.decide(cut, [1, "decay", index, str(sizes.dtype), str(sizes.a_log)], check_decay))
             if why is None:
                 kept.append((index, gdn))
             else:
                 report["declined"][f"layer {index}"] = why
-                launch_cuts.declined(CUT, f"install, layer {index}: {why}")
+                launch_cuts.declined(cut, f"install, layer {index}: {why}")
         if not kept:
             continue
         first, last = kept[0][1], kept[-1][1]
         plans, refused = {}, {}
-        for width in WIDTHS:
+        for width in widths:
             for context in CONTEXTS:
                 seed += 100
                 key, label = (width, context), f"{width} rows, {context}"
-                plan, why = _select_layout(first, last, sizes, width, context, seed, proofs)
+                plan, why = _select_layout(first, last, sizes, width, context, seed, proofs, cut=cut)
                 if plan is None:
                     refused[key] = why or "not proven"
                     report["declined"][label] = refused[key]
-                    launch_cuts.declined(CUT, f"install, {label}: {refused[key]}")
+                    launch_cuts.declined(cut, f"install, {label}: {refused[key]}")
                     continue
                 plans[key] = plan
                 report["served"][label] = f"{plan[0]}, {plan[1]} convolution"
@@ -1205,7 +1233,7 @@ def install(model: Any, *, proofs=None) -> dict[str, Any]:
             for context in {context for _, context in plans}:
                 silu_table(sizes.dtype, context)
             for at, (index, gdn) in enumerate(kept):
-                setattr(gdn, _ATTR, _Binding(gdn, sizes, report["layers"] == 0 and at == 0, plans, refused))
+                setattr(gdn, _ATTR, _Binding(gdn, sizes, report["layers"] == 0 and at == 0, plans, refused, cut))
             report["layers"] += len(kept)
             report["sizes"].append(sizes.describe())
     report["proof_seconds"] = round(time.perf_counter() - started, 3)
@@ -1240,13 +1268,22 @@ def _probe() -> Optional[str]:
     return why
 
 
+def _bind(hybrid):
+    dense = getattr(hybrid.runtime, "dense_verify_default", False)
+    return install(hybrid.model, proofs=hybrid.proofs, dense=dense)
+
+
+launch_cuts.register(
+    DENSE_CUT, "A", "dense recurrent verify and its rollback tape in the fastest proven partition", _probe,
+    bind_hybrid=_bind,
+)
 launch_cuts.register(
     CUT,
     "A",
     "a recurrent layer's verify rows between its projections (convolution, activation, norms, gates, recurrence, "
     "output norm and gate, capture rows) in one to three launches a layer",
     _probe,
-    bind_hybrid=lambda h: install(h.model, proofs=h.proofs),
+    bind_hybrid=_bind,
     replay_markers=("mtplx_recurrent_rows_", "mtplx_recurrent_rows8_", "mtplx_recurrent_prepare_"),
 )
 

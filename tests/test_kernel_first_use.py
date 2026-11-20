@@ -326,6 +326,32 @@ def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(mon
     assert seen == {"projections": 128, "weights": 128, "experts": True}
 
 
+def test_dense_hybrid_keeps_held_routed_cuts_out_of_its_defaults(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from mtplx.kernels import launch_cuts, verify_cut
+    from mtplx.kernels.first_use import ProofCache
+
+    launch_cuts.load_all()
+    model = SimpleNamespace(model=SimpleNamespace(layers=[]))
+    runtime = SimpleNamespace(model=model, dense_verify_default=True)
+    called = []
+    installers = {name: (lambda target, n=name: called.append(n)) for name in (
+        "dense_recurrent_rows", "recurrent_projections", "residual_norm", "verify_head_offsets",
+    )}
+    monkeypatch.setattr(launch_cuts, "hybrid_installers", lambda: installers.copy())
+    monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+    for switch, expected in (("a", ["dense_recurrent_rows", "recurrent_projections"]),
+                             ("a,+residual_norm", ["dense_recurrent_rows", "recurrent_projections", "residual_norm"])):
+        called.clear()
+        monkeypatch.setenv(launch_cuts.ENV, switch)
+        verify_cut.install_hybrid(runtime, {"model_type": "qwen3_5"}, tmp_path, proofs=ProofCache(None, None))
+        assert called == expected
+    runtime.dense_verify_default = False
+    called.clear()
+    verify_cut.install_hybrid(runtime, {"model_type": "qwen3_5"}, tmp_path, proofs=ProofCache(None, None))
+    assert called == []
+
+
 def test_a_launch_sensitive_price_uses_each_buffers_encode_and_gpu_time(tmp_path):
     from mtplx.kernels.first_use import GpuRace
 

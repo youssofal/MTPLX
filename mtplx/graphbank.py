@@ -649,16 +649,22 @@ class TensorOffsetKVCache(RotaryOrigin):
         # adds extra offset evals.
         self._granted = False
         self.growth_after_grant = False
-        # Rows the capacity is a multiple of; 0 rounds to ``step`` like the
-        # stock cache. A bank that grows in steps (CompiledVerifyBank.
+        # Rows per full slab. With zero, the stock cache's ``step`` determines
+        # the capacity. A bank that grows in steps (CompiledVerifyBank.
         # dense_capacity_step) sets it, so consecutive requests and the rows
         # of a long answer meet the same few capacities. ``step`` stays the
         # stock cache's own: ``demote`` hands it back unchanged.
         self.capacity_step = 0
+        self.answer_capacity: int | None = None
+        # A large physical reserve must preserve the short attention kernel's
+        # arithmetic. Traces bake in the read length for that reduction class.
+        self.class_bound = False
+        self.attention_rows = 0
 
     @classmethod
     def from_kv_cache(
-        cls, entry: Any, *, reserve_tokens: int, capacity_step: int = 0
+        cls, entry: Any, *, reserve_tokens: int, capacity_step: int = 0,
+        answer_rows: int | None = None,
     ) -> "TensorOffsetKVCache":
         cache = cls(
             entry.keys,
@@ -667,6 +673,7 @@ class TensorOffsetKVCache(RotaryOrigin):
             step=getattr(entry, "step", 256),
         )
         cache.capacity_step = int(capacity_step)
+        cache.limit_answer(int(entry.offset), answer_rows)
         cache.ensure_capacity(int(entry.offset) + reserve_tokens)
         return cache
 
@@ -724,6 +731,11 @@ class TensorOffsetKVCache(RotaryOrigin):
             self.growth_after_grant = True
         unit = self.capacity_step or self.step
         new_capacity = ((needed + unit - 1) // unit) * unit
+        if self.answer_capacity is not None and new_capacity > self.answer_capacity:
+            # The final slab only needs to span the remaining answer and its
+            # speculative lookahead. An extended copy window may still ask
+            # for additional rows and must remain on the same compiled lane.
+            new_capacity = max(needed, self.answer_capacity)
         extra = new_capacity - capacity
         k_shape = (*self.keys.shape[:2], extra, self.keys.shape[3])
         v_shape = (*self.values.shape[:2], extra, self.values.shape[3])
@@ -737,6 +749,10 @@ class TensorOffsetKVCache(RotaryOrigin):
         )
         self._granted = True
 
+    def limit_answer(self, offset: int, additional_rows: int | None) -> None:
+        """Reserve the exact final answer and lookahead rows from this prompt's offset."""
+        self.answer_capacity = None if additional_rows is None else offset + additional_rows
+
     def _concrete_offset(self):
         """The host-int offset when it is a materialized value, else None.
 
@@ -747,6 +763,17 @@ class TensorOffsetKVCache(RotaryOrigin):
             return int(self.cache[2].item())
         except Exception:
             return None
+
+    def _read_capacity(self, end: int | None) -> int:
+        capacity = int(self.keys.shape[2])
+        if self.class_bound and end is not None:
+            return _dense_lane_rows(end, 1, capacity)
+        return self.attention_rows or capacity
+
+    def _attention_view(self, rows: int):
+        if rows == int(self.keys.shape[2]):
+            return self.keys, self.values
+        return self.keys[:, :, :rows], self.values[:, :, :rows]
 
     def update_and_fetch(self, keys, values, *, write_rows=None):
         steps = int(keys.shape[2])
@@ -784,7 +811,7 @@ class TensorOffsetKVCache(RotaryOrigin):
             self.cache[0][:, :, off_i:end, :] = keys
             self.cache[1][:, :, off_i:end, :] = values
             self.cache[2] = self.cache[2] + steps
-            return self.cache[0], self.cache[1]
+            return self._attention_view(self._read_capacity(end))
         # Compiled trace: keep the compile-visible functional path so
         # mx.compile(inputs=..., outputs=...) can donate the buffers in the
         # replayed graph.
@@ -808,18 +835,23 @@ class TensorOffsetKVCache(RotaryOrigin):
             self.cache[0] = write_rows(self.cache[0], keys, self.cache[2])
             self.cache[1] = write_rows(self.cache[1], values, self.cache[2])
         self.cache[2] = self.cache[2] + steps
-        return self.cache[0], self.cache[1]
+        return self._attention_view(self._read_capacity(None))
 
     def make_mask(self, N: int, window_size=None, return_array: bool = False):
         del return_array
         if self.keys is None:
             return None
-        capacity = int(self.keys.shape[2])
+        offset = self._concrete_offset() if self.class_bound else None
+        capacity = self._read_capacity(offset + N if offset is not None else None)
         rinds = mx.arange(capacity)
         linds = self.cache[2] + mx.arange(N)
         mask = linds[:, None] >= rinds[None, :]
         if window_size is not None:
             mask = mask & (linds[:, None] < rinds[None, :] + window_size)
+        elif self.attention_rows:
+            from .kernels import dense_causal_attention
+
+            dense_causal_attention.mark_causal(mask, self.cache[2], N)
         return mask
 
     def size(self):
@@ -1545,6 +1577,9 @@ def promote_kv_cache_offsets(
     qsa_capacity_bucket: int = 0,
     qsa_capacity_plan: FixedM4CapacityPlan | None = None,
     dense_capacity_step: int = 0,
+    class_bound: bool = False,
+    dense_answer_rows: int | None = None,
+    new_dense_answer: bool = False,
 ) -> tuple[int, dict[str, int]]:
     """Replace stock full-attention KV caches with tensor-offset adapters.
 
@@ -1588,7 +1623,16 @@ def promote_kv_cache_offsets(
         if isinstance(entry, TensorOffsetQSACache):
             continue
         if isinstance(entry, TensorOffsetKVCache):
-            entry.ensure_capacity(entry.size() + reserve_tokens)
+            offset = entry.size()
+            end = offset + reserve_tokens
+            if dense_capacity_step:
+                entry.capacity_step = dense_capacity_step
+                if new_dense_answer:
+                    entry.limit_answer(offset, dense_answer_rows)
+            entry.ensure_capacity(end)
+            if class_bound:
+                entry.class_bound = True
+                entry.attention_rows = entry._read_capacity(end)
             continue
         try:
             from .models.qwen4_exp import QSACache
@@ -1698,7 +1742,12 @@ def promote_kv_cache_offsets(
                 else reserve_tokens
             ),
             capacity_step=dense_capacity_step,
+            answer_rows=dense_answer_rows,
         )
+        if class_bound:
+            added = cache[idx]
+            added.class_bound = True
+            added.attention_rows = added._read_capacity(int(entry.offset) + reserve_tokens)
         promoted += 1
     from .cache_state import link_paged_window_group
 
@@ -1913,7 +1962,7 @@ def _prewarm_enabled() -> bool:
     return raw not in {"0", "false", "off", ""}
 
 
-def compiled_verify_mode() -> str:
+def compiled_verify_mode(runtime: Any = None) -> str:
     """Resolve MTPLX_COMPILED_VERIFY into 'off' | 'on' | 'parity' | 'parity2'.
 
     ``parity``  — double-run with the eager leg authoritative; abort on the
@@ -1922,7 +1971,12 @@ def compiled_verify_mode() -> str:
                   clone tracking it; log mismatches, never abort (Gate B:
                   does compiled-committed state evolution diverge?).
     """
-    raw = (os.environ.get("MTPLX_COMPILED_VERIFY") or "").strip().lower()
+    configured = os.environ.get("MTPLX_COMPILED_VERIFY")
+    if configured is None and getattr(runtime, "dense_verify_default", False):
+        from .engine import runtime as engine_runtime
+
+        return "on" if engine_runtime.enabled() else "off"
+    raw = (configured or "").strip().lower()
     if raw in {"", "0", "false", "no", "off"}:
         return "off"
     if raw in {"parity", "parity2"}:
@@ -2291,7 +2345,7 @@ def _grows_in_steps(runtime: Any) -> bool:
 
     from .engine import sites_qwen35
 
-    return sites_qwen35.serves(runtime)
+    return bool(getattr(runtime, "dense_verify_default", False)) or sites_qwen35.serves(runtime)
 
 
 def _fixed_m4_initial_growth_reserve() -> int:
@@ -2658,38 +2712,21 @@ def _post_restore_min_tokens() -> int:
     return 2048
 
 
-def _runtime_trunk_quant_bits(runtime: Any) -> int | None:
-    """Bits of the first quantized trunk projection, or None if unquantized.
-
-    Used by the turbo-profile per-model gate. 4-bit (Optimized-Speed) and
-    8-bit (Optimized-Quality) trunks are measured wins with the growth-demote
-    + shared-traces bank (2026-07-04 re-measure: q8 +10% bare / flat @7k /
-    +6% rules-context, parity2 zero divergences — the 07-02 sprint's q8
-    -15/-18% verdict was the per-request trace tax, since removed). Other
-    quantizations (6-bit 9B) stay eager until measured.
-    """
-
-    try:
-        model = getattr(runtime, "model", None)
-        text_model = getattr(model, "language_model", model)
-        inner = getattr(text_model, "model", text_model)
-        for layer in getattr(inner, "layers", []) or []:
-            for attr_path in (
-                ("self_attn", "q_proj"),
-                ("mlp", "gate_proj"),
-                ("linear_attn", "in_proj_qkvz"),
-            ):
-                node = layer
-                for name in attr_path:
-                    node = getattr(node, name, None)
-                    if node is None:
-                        break
-                bits = getattr(node, "bits", None)
-                if bits is not None:
-                    return int(bits)
-        return None
-    except Exception:
-        return None
+def _runtime_trunk_quant_bits(runtime: Any) -> int | tuple[int, ...] | None:
+    """Widths of the projections covered by the general compiled-bank policy."""
+    model = getattr(runtime, "model", None)
+    text = getattr(model, "language_model", model)
+    inner = getattr(text, "model", text)
+    widths = set()
+    for layer in getattr(inner, "layers", ()) or ():
+        for owner, name in (("self_attn", "q_proj"), ("mlp", "gate_proj"), ("linear_attn", "in_proj_qkvz")):
+            projection = getattr(getattr(layer, owner, None), name, None)
+            bits = getattr(projection, "bits", None)
+            if bits is not None:
+                widths.add(int(bits))
+    if len(widths) == 1:
+        return widths.pop()
+    return tuple(sorted(widths)) if widths else None
 
 
 def _prism_ternary_fp16_loaded(runtime: Any) -> bool:
@@ -2723,22 +2760,30 @@ def _prism_ternary_fp16_loaded(runtime: Any) -> bool:
 
 
 def _compiled_verify_bits_gate_ok(runtime: Any) -> bool:
+    return _compiled_verify_pack_refusal(runtime) is None
+
+
+def _compiled_verify_pack_refusal(runtime: Any) -> str | None:
     if _env_enabled("MTPLX_COMPILED_VERIFY_FORCE"):
-        return True
+        return None
     from .engine import sites_qwen35
-    if sites_qwen35.serves(runtime):
-        # The routed site's program records the actual projections, including
-        # differently packed layers. Its first-use check compares their outputs.
-        return True
+
+    model = getattr(runtime, "model", None)
+    if getattr(runtime, "dense_verify_default", False):
+        reason = sites_qwen35.dense_pack_refusal(model)
+        if reason is None or _prism_ternary_fp16_loaded(runtime):
+            return None
+        return f"quant_bits_gate:{reason}"
+
     bits = _runtime_trunk_quant_bits(runtime)
-    # Measured-win allowlist: 4-bit and 8-bit affine trunks engage;
-    # unquantized (None) passes for test rigs and bf16 research models.
-    # Unmeasured quantizations (e.g. the 6-bit 9B) stay eager. The Prism
-    # ternary 2-bit trunk (Ternary Bonsai 2) engages after its loader's
-    # float16 checks: parity2 and speed receipts in the Bonsai night report.
+    widths = bits if isinstance(bits, tuple) else (() if bits is None else (bits,))
+    if all(b in (4, 8) for b in widths):
+        return None
+    if sites_qwen35.serves(runtime):
+        return None
     if bits == 2 and _prism_ternary_fp16_loaded(runtime):
-        return True
-    return bits is None or bits in (4, 8)
+        return None
+    return f"quant_bits_gate:bits={bits}"
 
 
 def _fused_kernel_keeps_float32(value: float) -> bool:
@@ -2927,8 +2972,15 @@ class CompiledVerifyBank:
         restored_tokens: int = 0,
         rope_delta: mx.array | int | None = None,
         capacity_plan: FixedM4CapacityPlan | None = None,
+        abort_check: Callable[[], bool] | None = None,
+        primary_width: int | None = None,
     ) -> None:
         self.runtime = runtime
+        self.abort_check = abort_check
+        # The request's own verify width (its drafts plus the bonus row), or
+        # None. At a 64K dense view only that width is recorded and priced
+        # (``dense_causal_attention.secondary_long_width``).
+        self.primary_width = None if primary_width is None else int(primary_width)
         # The request's rotary delta (an image request on the QSA family) or
         # None (every text request). The bank is built per request, so this is
         # request state: every fixed QSA bank it promotes carries the delta
@@ -3005,6 +3057,9 @@ class CompiledVerifyBank:
             if not self.strict_no_fallback and _grows_in_steps(runtime)
             else 0
         )
+        self._dense_view_rows: tuple[int, ...] = ()
+        self._dense_causal_plan = None
+        self._dense_unit_coordinates: bool | None = None
         self.capture_backend = resolve_gdn_capture_backend(capture_backend)
         self.parity = bool(parity)
         self.parity2 = bool(parity2)
@@ -3022,12 +3077,10 @@ class CompiledVerifyBank:
             # Per-model promotion gate: 4-bit and 8-bit affine trunks engage
             # (both parity2-validated; q8's early -15/-18% reading predated
             # the 2.4.0 compiled stack — measured 2026-07-31: q8 304/304
-            # compiled, 0 fallbacks, 41.3 tok/s at league parity). Unmeasured
-            # quantizations (e.g. the 6-bit 9B) stay eager.
+            # compiled, 0 fallbacks, 41.3 tok/s at league parity). Other
+            # widths need a matching model route.
             self.permanent_eager = True
-            self.permanent_eager_reason = (
-                f"quant_bits_gate:bits={_runtime_trunk_quant_bits(runtime)}"
-            )
+            self.permanent_eager_reason = _compiled_verify_pack_refusal(runtime) or "quant_bits_gate"
             _record_permanent_eager(self.permanent_eager_reason, once=True)
         if not parity and not parity2 and not self.permanent_eager:
             # Committed state must equal the eager verifier's. A float32
@@ -3244,6 +3297,9 @@ class CompiledVerifyBank:
             int(bucket),
             int(self._rope_delta is not None),
         )
+        if self._dense_view_rows:
+            key = (*key, read_plan, self._dense_view_rows)
+            return (*key, self._dense_causal_plan) if self._dense_causal_plan else key
         return key if read_plan is None else (*key, read_plan)
 
     def _traced_graph_identity(self, key: tuple) -> tuple:
@@ -3281,6 +3337,7 @@ class CompiledVerifyBank:
             # The support read a step makes itself bakes the sampler's k and
             # temperature into the graph.
             key[4] if len(key) > 4 else None,
+            *key[5:],
         )
 
     def _rope_args(self) -> tuple[mx.array, ...]:
@@ -4213,7 +4270,18 @@ class CompiledVerifyBank:
         site = self._generic_native_site()
         if site is None:
             return None
+        from .engine.site import LONG_WIDTH
         from .engine.sites_qwen35 import windows
+        from .kernels.dense_causal_attention import secondary_long_width
+
+        if self._dense_view_rows and secondary_long_width(
+            min(self._dense_view_rows), int(key[0]), self.primary_width
+        ):
+            # Recorded and checked at this capacity, such a width would replay
+            # once or twice before the answer ends: the compiled MLX step
+            # serves it, as it did before the native lane.
+            site.refuse(LONG_WIDTH)
+            return None
 
         geometry = self._traced_graph_identity(key)
         # The step at every verify width is one family (the site adds the
@@ -4240,12 +4308,16 @@ class CompiledVerifyBank:
         return site.begin(
             geometry,
             args,
+            should_stop=self.abort_check,
             # Besides ``args``, a state leaf is held by its cache entry and by
             # the caller's ``state_in`` list.
             extra_refs=2,
             quiet=quiet,
             planned=True,
-            windows=windows(self._spec or [], len(args) - state_leaves, _decode_length(args[0])),
+            windows=windows(
+                self._spec or [], len(args) - state_leaves, _decode_length(args[0]),
+                first_output=2 + self._capture_leaf_count(),
+            ),
         )
 
     def _generic_native_site(self):
@@ -4258,6 +4330,9 @@ class CompiledVerifyBank:
             self._generic_site_checked = True
             if sites_qwen35.serves(self.runtime):
                 self._native_site = sites_qwen35.verify_site(self.runtime)
+            elif getattr(self.runtime, "dense_verify_default", False):
+                self._native_site = sites_qwen35.verify_site(self.runtime, dense=True)
+            if self._native_site is not None:
                 self._native_base = self._native_site.snapshot()
         return self._native_site
 
@@ -5610,7 +5685,8 @@ class CompiledVerifyBank:
         self._exception_failures = 0
         t_unpack = time.perf_counter()
         self.stats["compiled_calls"] += 1
-        if getattr(self.runtime, "routed_moe_lane", False):
+        from .kernels import launch_cuts
+        if launch_cuts.counts_hybrid(self.runtime):
             layouts = (self._program_hosts.get(key) or {}).get("cut_routes", {})
             routes = layouts.get(self._cut_layout(cache))
             if routes is not None:
@@ -6128,6 +6204,8 @@ class CompiledVerifyBank:
                 count += 1
         if count:
             self.stats["demotions"] += count
+        if self._native_site is not None and getattr(self.runtime, "dense_verify_default", False):
+            self.stats["returned_temporary_bytes"] = self._native_site.release_idle_temporaries()
         return count
 
     def to_dict(self) -> dict[str, Any]:
@@ -6162,7 +6240,8 @@ class CompiledVerifyBank:
             f"m{length}:{variant or 'default'}:b{bucket}"
             + (":rope_delta" if rope_delta_input else "")
             # (A step that reads its own support: k, temperature, top-p on.)
-            + (":read" + "/".join(str(part) for part in read[0]) if read else "")
+            + (":read" + "/".join(str(part) for part in read[0]) if read and read[0] is not None else "")
+            + (":attention" + "/".join(map(str, dict.fromkeys(read[1]))) if len(read) > 1 else "")
             for length, variant, bucket, rope_delta_input, *read in sorted(
                 self._compiled, key=repr
             )
@@ -6316,6 +6395,11 @@ class CompiledVerifyBank:
             if consume_post_restore:
                 self._post_restore_eager_remaining -= 1
             return "post_restore_warmup"
+        dense = bool(getattr(self.runtime, "dense_verify_default", False))
+        answer_rows = (
+            self.request_max_tokens + self.speculative_headroom
+            if dense and self.request_max_tokens is not None else None
+        )
         promoted, failures = promote_kv_cache_offsets(
             cache,
             reserve_tokens=length,
@@ -6324,7 +6408,18 @@ class CompiledVerifyBank:
             qsa_capacity_bucket=self.fixed_m4_capacity_bucket,
             qsa_capacity_plan=self.capacity_plan,
             dense_capacity_step=self.dense_capacity_step,
+            class_bound=dense,
+            dense_answer_rows=answer_rows,
+            new_dense_answer=dense and self._spec is None,
         )
+        if dense:
+            dense_entries = [entry for entry in cache if isinstance(entry, TensorOffsetKVCache)]
+            self._dense_view_rows = tuple(entry.attention_rows for entry in dense_entries)
+            self._dense_causal_plan = None
+            if dense_entries:
+                from .kernels import dense_causal_attention
+
+                self._dense_causal_plan = dense_causal_attention.prepare(self, dense_entries, length)
         self.stats["promoted"] += promoted
         self._stamp_rope_delta(cache)
         if self.dense_capacity_step:
@@ -6588,11 +6683,14 @@ class CompiledVerifyBank:
 
         rope_delta_input = bool(key[3])
         read_plan = key[4] if len(key) > 4 else None
+        view_rows = key[5] if len(key) > 5 else ()
+        causal_plan = key[6] if len(key) > 6 else None
         if not _env_enabled("MTPLX_COMPILED_VERIFY_SHARED_TRACES", default=True):
             host = {"bank_ref": weakref.ref(self), "traces": 0}
             self._program_hosts[key] = host
             return mx.compile(self._make_verify_step(
                 length, hidden_variant, trace_host=host, rope_delta_input=rope_delta_input, read_plan=read_plan,
+                view_rows=view_rows, causal_plan=causal_plan,
             ))
         global_key = (id(self.runtime), *self._traced_graph_identity(key))
         entry = _SHARED_VERIFY_STEPS.get(global_key)
@@ -6620,6 +6718,8 @@ class CompiledVerifyBank:
                 trace_host=host,
                 rope_delta_input=rope_delta_input,
                 read_plan=read_plan,
+                view_rows=view_rows,
+                causal_plan=causal_plan,
             )
         )
         def release_program(reference, *, key=global_key):
@@ -6642,6 +6742,8 @@ class CompiledVerifyBank:
         trace_host: dict[str, Any] | None = None,
         rope_delta_input: bool = False,
         read_plan: tuple | None = None,
+        view_rows: tuple[int, ...] = (),
+        causal_plan: tuple | None = None,
     ):
         """The pure verify step: ``(input_ids, [aux], [rope_delta], *state)``.
 
@@ -6692,6 +6794,7 @@ class CompiledVerifyBank:
             # explicit inputs BEFORE any read, so nothing stale and no tracer
             # from a previous trace can leak into this graph.
             pos = 0
+            attention_views = iter(view_rows)
             for idx, kind, n_leaves in spec:
                 entry = shadow[idx]
                 if kind == VERIFY_SPEC_KIND_QSA:
@@ -6707,6 +6810,7 @@ class CompiledVerifyBank:
                     # trace, never whatever the twin held before.
                     entry.rope_delta = rope_delta
                 elif kind == VERIFY_SPEC_KIND_FULL_ATTN:
+                    entry.attention_rows = next(attention_views, 0)
                     for slot in range(n_leaves):
                         entry.cache[slot] = state_in[pos + slot]
                     for slot in range(len(entry.rollback_state)):
@@ -6720,10 +6824,15 @@ class CompiledVerifyBank:
                         entry.cache[slot] = state_in[pos + slot]
                 pos += n_leaves
             # (2) The existing runtime forward, on shadow containers only.
+            causal = contextlib.nullcontext()
+            if causal_plan is not None:
+                from .kernels import dense_causal_attention
+
+                causal = dense_causal_attention.trace(causal_plan)
             from mtplx.kernels import launch_cuts
-            capture_routes = (launch_cuts.capture_forward() if getattr(live.runtime, "routed_moe_lane", False)
+            capture_routes = (launch_cuts.capture_forward() if launch_cuts.counts_hybrid(live.runtime)
                               else contextlib.nullcontext())
-            with attention_phase("decode_verify"), compiled_step_body(), capture_routes as routes:
+            with attention_phase("decode_verify"), compiled_step_body(), causal, capture_routes as routes:
                 result = live._runtime_forward(
                     input_ids,
                     cache=shadow,
@@ -6771,6 +6880,11 @@ class CompiledVerifyBank:
             return TAPE_CAPTURE_KEYS
         return STANDARD_CAPTURE_KEYS
 
+    def _capture_leaf_count(self) -> int:
+        layout = self._capture_layout()
+        gdn_layers = sum(kind == VERIFY_SPEC_KIND_GDN for _, kind, _ in self._spec or ())
+        return len(layout) * gdn_layers + sum(len(names) for _, names in self._extra_capture_layout)
+
     def _unpack_outputs(self, outputs, read_plan: tuple | None = None):
         """``(logits, hidden, captures, state)`` of a generic step's outputs.
 
@@ -6781,11 +6895,7 @@ class CompiledVerifyBank:
         """
 
         spec = self._spec or []
-        layout = self._capture_layout()
-        n_captures = sum(
-            len(layout) for _idx, kind, _n in spec if kind == VERIFY_SPEC_KIND_GDN
-        )
-        n_captures += sum(len(names) for _idx, names in self._extra_capture_layout)
+        n_captures = self._capture_leaf_count()
         n_state = sum(n for _idx, _kind, n in spec)
         expected = 2 + n_captures + n_state
         allowed = {expected}

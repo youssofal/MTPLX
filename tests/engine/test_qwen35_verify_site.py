@@ -251,17 +251,62 @@ def test_the_windows_are_the_keys_and_values_of_full_attention_layers():
         (5, VERIFY_SPEC_KIND_FULL_ATTN, 3),
     ]
     # Inputs: the token rows, then the state leaves in the spec's order.
-    assert sites_qwen35.windows(spec, 1, 4) == [(7, 2, 9, 4), (8, 2, 9, 4), (12, 2, 14, 4), (13, 2, 14, 4)]
+    assert sites_qwen35.windows(spec, 1, 4, first_output=26) == [
+        (7, 2, 9, 4, 32), (8, 2, 9, 4, 33), (12, 2, 14, 4, 37), (13, 2, 14, 4, 38),
+    ]
     # A full-attention layer with other leaves than keys, values, offset is not a window.
-    assert sites_qwen35.windows([(0, VERIFY_SPEC_KIND_FULL_ATTN, 2)], 1, 4) == []
+    assert sites_qwen35.windows([(0, VERIFY_SPEC_KIND_FULL_ATTN, 2)], 1, 4, first_output=2) == []
 
 
 @gpu
 @pytest.mark.skipif(not real_engine_available(), reason="the compiled executor is not built")
-def test_a_failed_recording_closes_before_retry_and_counts_once(runtime, monkeypatch):
+@pytest.mark.parametrize("image,sampler", [(False, GREEDY), (True, FAMILY)], ids=["text_greedy", "image_sampled"])
+def test_dense_verify_replays_the_entire_step(tmp_path, monkeypatch, image, sampler):
+    from mtplx.attention_split import configure_split_full_attention
+    from mtplx.dense_mrope import configure_dense_mrope
+
+    model = tiny_model_with_draft_head(tmp_path, dense=True)
+    configure_split_full_attention(model)
+    if image:
+        assert configure_dense_mrope(model, dsynth.pack_config()).installed
+    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract())
+    assert sites_qwen35.serves_dense(model)
+    rt.dense_verify_default = True
+    tap = _RoundTap(monkeypatch)
+    request = dict(image=image, sampler=sampler)
+    off, reference = _reference(rt, monkeypatch, tap, **request)
+    sites_qwen35.verify_site(rt, dense=True)
+    on = _answer(rt, **request)
+    assert on.tokens == off.tokens and tap.take() == reference
+    report = native_report(on)
+    assert report["native"] > 0 and report["programs_refused"] == {}
+    assert report["calls"] == _bank(on)["compiled_calls"]
+    assert sum(report["fallback"].values()) + report["native"] == report["calls"]
+    assert _bank(on)["rope_delta_input"] == image
+
+
+@pytest.mark.parametrize("shape,dtype,split", [
+    ((4096, 12288), mx.float16, 64), ((4096, 12288), mx.bfloat16, None), ((2560, 9216), mx.float16, None),
+])
+def test_dense_submission_uses_the_proven_shape_and_actual_activation_type(shape, dtype, split):
+    args = SimpleNamespace(hidden_size=shape[0], intermediate_size=shape[1])
+    text = SimpleNamespace(args=args, model=SimpleNamespace(norm=SimpleNamespace(weight=mx.ones((1,), dtype))))
+    owner = SimpleNamespace(language_model=text)
+    assert sites_qwen35._dense_submission_size(owner) == split
+
+
+@gpu
+@pytest.mark.skipif(not real_engine_available(), reason="the compiled executor is not built")
+@pytest.mark.parametrize("dense", [False, True], ids=["routed", "dense"])
+def test_a_failed_recording_closes_before_retry_and_counts_once(runtime, tmp_path, monkeypatch, dense):
     from mtplx.server.openai import _native_rounds
 
-    site = _fresh_site(runtime, monkeypatch, "native")
+    if dense:
+        model = tiny_model_with_draft_head(tmp_path, dense=True)
+        runtime = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
+        site = sites_qwen35.verify_site(runtime, dense=True)
+    else:
+        site = _fresh_site(runtime, monkeypatch, "native")
     original = graphbank.CompiledVerifyBank._verify_program
     fallback = graphbank.CompiledVerifyBank._fallback
     failed = False
@@ -400,6 +445,61 @@ def test_a_long_answer_grows_the_bank_in_steps_and_stays_compiled(runtime, monke
     assert bank.get("dense_capacity_steps", 0) >= 2
     assert not bank.get("growth_demotions") and bank["fallback_calls"] == 0
     assert report["programs_refused"] == {} and report["programs_built"] >= 2
+
+
+@gpu
+def test_dense_copy_window_crosses_a_4096_row_grant_without_demoting(tmp_path):
+    model = tiny_model_with_draft_head(tmp_path, dense=True)
+    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
+    bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=8256)
+    cache = model.make_cache()
+    prefill = mx.array([[2, 3, 4]], dtype=mx.int32)
+    mx.eval(model(prefill, cache=cache), [entry.state for entry in cache])
+    assert bank._fallback_reason(prefill, cache, True) is None
+    for entry in cache:
+        if isinstance(entry, graphbank.TensorOffsetKVCache):
+            assert entry.keys.shape[2] == 4096
+            entry.offset = 4090
+    ids = mx.zeros((1, 17), dtype=mx.int32)
+    logits, hidden, _ = bank.forward_ar_capture(ids, cache=cache, extended_window=True)
+    mx.eval(logits, hidden, [entry.state for entry in cache])
+    for entry in cache:
+        if isinstance(entry, graphbank.TensorOffsetKVCache):
+            assert entry.size() == 4107 and entry.keys.shape[2] == 8192
+    assert bank.stats["dense_capacity_steps"] == 1
+    assert bank.stats["compiled_calls"] == 1 and bank.stats["fallback_calls"] == 0
+
+
+@gpu
+def test_dense_short_answer_reserves_its_last_slab_to_the_request_budget(tmp_path):
+    model = tiny_model_with_draft_head(tmp_path, dense=True)
+    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
+    bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=256)
+    cache = model.make_cache()
+    seed = mx.array([[2, 3, 4]], dtype=mx.int32)
+    mx.eval(model(seed, cache=cache), [entry.state for entry in cache])
+    for entry in cache:
+        if hasattr(entry, "keys"):
+            shape = (*entry.keys.shape[:2], 4096, entry.keys.shape[-1])
+            entry.keys, entry.values = mx.zeros(shape, entry.keys.dtype), mx.zeros(shape, entry.values.dtype)
+            entry.offset = 4095
+    assert bank._fallback_reason(seed, cache, True) is None
+    banks = [e for e in cache if isinstance(e, graphbank.TensorOffsetKVCache)]
+    final_rows = 4095 + 256 + bank.max_verify_len
+    assert banks and all(e.capacity_step == 4096 and e.keys.shape[2] == final_rows for e in banks)
+    for entry in banks:
+        entry.offset = final_rows - 3
+    copy = mx.zeros((1, 17), dtype=mx.int32)
+    assert bank._fallback_reason(copy, cache, True, extended_window=True) is None
+    assert all(e.keys.shape[2] == final_rows + 14 for e in banks)
+
+    # A second caller can hand the bank already promoted leaves.
+    # Its long answer gets full middle slabs again.
+    next_bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=8192)
+    for entry in banks:
+        entry.offset = final_rows + 13
+    assert next_bank._fallback_reason(seed, cache, True) is None
+    assert all(e.keys.shape[2] == 8192 for e in banks)
 
 
 @gpu

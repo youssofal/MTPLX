@@ -572,3 +572,37 @@ def test_compacting_a_draft_preserves_the_dtype_and_never_visits_the_target(
     assert model.fc is target and isinstance(model.fc, nn.Linear)
     assert compact_dense_draft_weights(model, geometry, proofs) == ()
     assert model._mtplx_compact_draft_weights == changed and not model._mtplx_prepacked_draft_weights
+
+
+def test_the_pack_contract_alone_stores_the_draft_head_at_eight_bits() -> None:
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    from mtplx.mtp_patch import _quantize_mtp_module, draft_head_formats
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(128, 128, bias=False)
+            self.down_proj = nn.Linear(128, 128, bias=False)
+
+    class Head(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(256, 128, bias=False)
+            self.layers = [Layer()]
+            self.norm = nn.RMSNorm(128)
+
+    contract = MTPContract().with_runtime_metadata(
+        {"mtp_contract": {"mtp_quant_bits": 8, "mtp_quant_group_size": 64, "mtp_quant_mode": "affine"}}
+    )
+    assert contract.mtp_quant_bits == 8
+    head = Head()
+    head.set_dtype(mx.bfloat16)
+    model = SimpleNamespace(language_model=SimpleNamespace(mtp=head))
+    assert draft_head_formats(model) == {"bfloat16": 3}
+    _quantize_mtp_module(head, contract)
+    assert draft_head_formats(model) == {"8-bit affine, group 64": 3}
+    assert draft_head_formats(SimpleNamespace(language_model=SimpleNamespace(mtp=None))) == {}

@@ -107,6 +107,31 @@ def test_the_cli_checks_a_typed_depth_against_the_lanes_ceiling(monkeypatch):
     assert public._public_depth_ceiling(other) == 3
 
 
+def test_dense_head_accepts_seven_proposals_and_rejects_eight(tmp_path):
+    import json
+
+    config = dict(
+        model_type="qwen3_5", hidden_size=2560, intermediate_size=9216, num_hidden_layers=32,
+        full_attention_interval=4, num_attention_heads=16, num_key_value_heads=4, head_dim=256,
+        vocab_size=248320, linear_num_key_heads=16, linear_num_value_heads=32,
+        linear_key_head_dim=128, linear_value_head_dim=128, mtp_num_hidden_layers=1,
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "mtp.safetensors").touch()
+    args = SimpleNamespace(model=str(tmp_path), depth=7, model_id=None, _cli_flags={"model"})
+    assert public._public_depth_ceiling(args) == 7
+    assert public._validate_public_depth(args) is None
+    args.depth = 8
+    assert public._validate_public_depth(args) == 2
+    runtime = _runtime()
+    runtime.model_path = tmp_path
+    runtime.model = SimpleNamespace(mtp=SimpleNamespace(layers=[object()]))
+    runtime.dense_verify_default = runtime.mtp_enabled = True
+    assert descriptor_from_runtime(runtime).draft_semantics.maximum == 7
+    runtime.dense_verify_default = False
+    assert descriptor_from_runtime(runtime).draft_semantics.maximum == 3
+
+
 def test_the_server_takes_the_ceiling_from_serve():
     assert openai.parse_args(["--lane-depth-ceiling", "6"])._lane_depth_ceiling == 6
     assert openai.parse_args([])._lane_depth_ceiling is None

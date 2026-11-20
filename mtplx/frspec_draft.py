@@ -13,7 +13,9 @@ corpus deliberately NOT workload-fit — see the rig's LOSSES.md S2-L9):
 0.99487 at n=65536 build-time out-of-sample, 0.99728 measured on real traces;
 acceptance-length ceiling cost <=2.2% over 8 draft positions.
 
-Env contract (all default-off):
+The vocabulary change is class B. Sampled output has the target law, while a
+fixed seed can take a different path through proposals and residual draws.
+An eligible model may supply a ranked vocabulary by default.
 - ``MTPLX_FRSPEC_DRAFT=1`` enables the pruned draft head.
 - ``MTPLX_FRSPEC_VOCAB=<path>`` JSON carrying ``{"ids": [...]}`` ranked
   most-frequent-first (the Y-PC artifact loads unchanged — same tokenizer).
@@ -196,7 +198,10 @@ def load_frspec_ids(default_vocab: str | None = None) -> list[int] | None:
     return resolved
 
 
-def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None, proofs=None) -> dict[str, Any]:
+def install_frspec_draft_head(
+    text: Any, *, default_vocab: str | None = None, source_head: Any = None,
+    packing: tuple[int, int, str] | None = None, indexed: bool = False, proofs=None,
+) -> dict[str, Any]:
     """Install a row-pruned proposal head at the model construction boundary.
 
     Call after the normal draft-head install. A contract miss returns an
@@ -210,11 +215,20 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None, pr
     native_head = getattr(text, "_mtplx_native_mtp_draft_head", None)
     head = native_head() if native_head is not None else None
     source = "native_mtp_head" if head is not None else "configured_draft_head"
+    if source_head is not None:
+        if head is not None:
+            return {"installed": False, "reason": "separate_native_head"}
+        head = source_head
+        source = "ranked_target_rows"
     if head is None:
         head = getattr(text, "_mtplx_draft_lm_head", None)
     if head is None:
         return {"installed": False, "reason": "no_draft_lm_head"}
-    if not isinstance(head, nn.QuantizedLinear):
+    tied_rows = getattr(head, "_mtplx_proposal_rows", None)
+    embedding = tied_rows() if tied_rows is not None else None
+    if embedding is not None:
+        head = embedding
+    elif not isinstance(head, nn.QuantizedLinear):
         return {"installed": False, "reason": f"head_type_{type(head).__name__}"}
 
     bits = int(head.bits)
@@ -245,17 +259,39 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None, pr
     ids_arr = mx.array(ids, dtype=mx.int32)
     in_dims = int(head.scales.shape[1]) * group_size
 
-    from .draft_lm_head import _quantized_linear_from_parts
+    from .draft_lm_head import ZeroedDraftHeadError, _make_requantized_head, _quantized_linear_from_parts
 
     def selected(name):
         value = getattr(head, name, None)
         return mx.take(value, ids_arr, axis=0) if value is not None else None
 
-    pruned = _quantized_linear_from_parts(
-        weight=selected("weight"), scales=selected("scales"), biases=selected("biases"), bias=selected("bias"),
-        input_dims=in_dims, output_dims=n, group_size=group_size, bits=bits, mode=mode,
-    )
-    mx.eval(pruned.parameters())
+    pruned = None
+    if indexed and packing is None:
+        from .kernels.ranked_draft_read import bind
+
+        pruned = bind(head, ids_arr)
+    storage = "indexed_source" if pruned is not None else "packed_ranked_rows"
+    if pruned is None:
+        pruned = _quantized_linear_from_parts(
+            weight=selected("weight"),
+            scales=selected("scales"),
+            biases=selected("biases"),
+            bias=selected("bias"),
+            input_dims=in_dims, output_dims=n, bits=bits, group_size=group_size, mode=mode,
+        )
+        mx.eval(pruned.parameters())
+    packing_failure = None
+    if packing is not None:
+        # Affine groups never cross an output row. Requantizing the selected
+        # rows uses the same chunked constructor as the full draft head.
+        bits, group_size, mode = packing
+        dtype = mx.float16 if head.scales.dtype == mx.float16 else mx.bfloat16
+        try:
+            pruned, _ = _make_requantized_head(pruned, bits=bits, group_size=group_size, mode=mode, dtype=dtype)
+        except (MemoryError, ZeroedDraftHeadError) as exc:
+            packing_failure = f"{type(exc).__name__}: {exc}"
+            bits, group_size, mode = int(pruned.bits), int(pruned.group_size), str(pruned.mode)
+            logger.warning("[frspec] retaining the ranked rows in their pack's precision: %s", packing_failure)
 
     full_head = _full_vocab_head(pruned, ids_arr, vocab_rows)
     mx.eval(full_head.parameters())
@@ -292,7 +328,6 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None, pr
         # _mtplx_draft_lm_head directly, so the swap is global here and
         # generate_mtpk remaps sampled local ids -> full ids at its single
         # draft convergence point (width-guarded).
-        text._mtplx_frspec_saved_head = head
         text._mtplx_draft_lm_head = full_head
     report = {
         "installed": True,
@@ -303,11 +338,14 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None, pr
         "mode": mode,
         "vocabulary": os.environ.get("MTPLX_FRSPEC_VOCAB", default_vocab),
         "bytes_ratio": round(n / vocab_rows, 4),
+        "storage": storage,
         "source": source,
         "output_mode": "full",
         "legacy_swap": bool(legacy),
         "elapsed_s": round(time.perf_counter() - started, 3),
     }
+    if packing_failure is not None:
+        report["requantization_failed"] = packing_failure
     logger.info("[frspec] pruned draft lm_head installed: %s", report)
     return report
 

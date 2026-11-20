@@ -358,6 +358,17 @@ def test_quickstart_download_branch_resolves_launch_rule_profile(
 # ---------------------------------------------------------------- doctor F15
 
 
+def test_doctor_uses_the_loaded_dense_lane_and_its_real_context_fence(monkeypatch):
+    from mtplx.commands import public
+
+    monkeypatch.setattr(public, "select_default_model", lambda: SimpleNamespace(model="someone/custom"))
+    health = {"degradation": {"compiled_verify": {"mode": "on", "dense_verify": True}}}
+    fence = public._compiled_verify_fence_report(SimpleNamespace(_cli_flags=set()), health)
+    assert fence["mode"] == "on"
+    assert fence["mode_source"] == "loaded dense runtime"
+    assert fence["max_context_tokens"] == 0 and not fence["fenced"]
+
+
 def test_doctor_reports_compiled_verify_fence_from_profile(monkeypatch):
     from mtplx.commands import public
 

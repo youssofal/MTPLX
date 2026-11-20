@@ -6,6 +6,7 @@ contiguous result. The model keeps its original weights for every other call.
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import partial
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -41,16 +42,17 @@ def _prove(layers, shapes, rows, context):
     return parallel_projections.prove(layers, shapes, rows, context, names=NAMES[-len(shapes):], kind="recurrent_inputs")
 
 
-def _select(group, shapes, rows, context, proofs):
+def _select(group, shapes, rows, context, proofs, *, price=False):
     first = group[0][1][-len(shapes):]
     last = first if len(group) == 1 else group[-1][1][-len(shapes):]
     return parallel_projections.select(first, last, shapes, rows, context, proofs,
-                                       cut=CUT, names=NAMES[-len(shapes):], kind="recurrent_inputs")
+                                       cut=CUT, names=NAMES[-len(shapes):], kind="recurrent_inputs", price=price)
 
 
 def install(model, geometry, proofs):
     """Bind the same four products at each verify width supported by the configuration."""
     text = getattr(model, "language_model", model)
+    dense = getattr(geometry, "mlp_width", None) is not None
     layers = getattr(getattr(text, "model", text), "layers", ())
     recurrent = [getattr(layer, "linear_attn", None) for layer in layers if getattr(layer, "is_linear", False)]
     report = {"layers": 0, "served": [], "gate_pairs": [], "declined": {}}
@@ -86,9 +88,10 @@ def install(model, geometry, proofs):
         groups[shapes, dtype].append((gdn, matrices))
     for (shapes, dtype), group in groups.items():
         plans = {}
-        for rows in WIDTHS:
+        choose = partial(_select, price=True) if dense and dtype == mx.float16 else _select
+        for rows in (launch_cuts.dense_widths() if dense else WIDTHS):
             for context in (tables.EAGER, tables.COMPILED):
-                forms, reason = _select(group, shapes, rows, context, proofs)
+                forms, reason = choose(group, shapes, rows, context, proofs)
                 label = f"{rows} rows, {context}"
                 if forms is not None:
                     plans[rows, context] = tuple(forms)
@@ -96,6 +99,8 @@ def install(model, geometry, proofs):
                     continue
                 report["declined"][label] = reason
                 launch_cuts.declined(CUT, f"{label}: {reason}")
+                if dense:
+                    continue  # The dense product rows qualified the four-product form.
                 gates, why = _select(group, shapes[2:], rows, context, proofs)
                 if gates is None:
                     report["declined"][f"{label}, gates"] = why
@@ -143,8 +148,9 @@ def project(binding, x, *, layer=None):
 
 def _bind(hybrid):
     from mtplx.backends.geometry import Geometry
+    dense = getattr(hybrid.runtime, "dense_verify_default", False)
     try:
-        geometry = Geometry.from_config(hybrid.config)
+        geometry = Geometry.from_config(vars(hybrid.text.args) if dense else hybrid.config)
     except (KeyError, TypeError, ValueError) as exc:
         launch_cuts.declined(CUT, f"unreadable recurrent geometry: {exc}")
         return

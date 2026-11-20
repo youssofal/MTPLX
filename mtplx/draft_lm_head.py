@@ -56,7 +56,9 @@ def _draft_dtype(source):
     return mx.float16 if source.dtype == mx.float16 else mx.bfloat16
 
 
-def _make_requantized_head(module: Any, *, bits: int, group_size: int, mode: str, dtype=None) -> tuple[Any, dict[str, Any]]:
+def _make_requantized_head(
+    module: Any, *, bits: int, group_size: int, mode: str, dtype: Any = None,
+) -> tuple[Any, dict[str, Any]]:
     started = time.perf_counter()
     if (
         int(module.bits) == int(bits)
@@ -164,7 +166,7 @@ def _requantize_in_row_chunks(
     group_size: int,
     mode: str,
     rows_per_chunk: int = _REQUANTIZE_ROWS_PER_CHUNK,
-    dtype=None,
+    dtype: Any = None,
 ) -> Any:
     """Requantize a ``QuantizedLinear`` head to ``bits``/``group_size`` in row chunks.
 
@@ -350,6 +352,11 @@ def _make_embedding_as_linear_head(
         def __call__(self, x):
             return self.embedding.as_linear(x)
 
+        def _mtplx_proposal_rows(self):
+            # A transformed embedding may override as_linear. Only the
+            # ordinary affine table has the same row layout as a linear head.
+            return self.embedding if type(self.embedding) is nn.QuantizedEmbedding else None
+
     started = time.perf_counter()
     if isinstance(module, nn.QuantizedEmbedding):
         original = _embedding_report(module)
@@ -365,15 +372,9 @@ def _make_embedding_as_linear_head(
                 "reused_existing_quantization": True,
                 "elapsed_s": time.perf_counter() - started,
             }
-        dense = mx.dequantize(
-            module.weight,
-            module.scales,
-            module.biases,
-            group_size=module.group_size,
-            bits=module.bits,
-            mode=module.mode,
-        ).astype(dtype or _draft_dtype(module.scales))
-        mx.eval(dense)
+        # Bound the workspace when the tied table needs another affine packing.
+        linear, report = _make_requantized_head(module, bits=bits, group_size=group_size, mode=mode, dtype=dtype)
+        return linear, {**report, "source": "tied_embedding", "reused_existing_quantization": False}
     elif isinstance(module, nn.Embedding):
         dense = module.weight.astype(dtype or _draft_dtype(module.weight))
         original = {
@@ -446,7 +447,45 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
             "elapsed_s": time.perf_counter() - started,
         }
 
+    from .frspec_draft import frspec_enabled, install_frspec_draft_head
+
+    explicit = frspec_enabled()
+    vocabulary = getattr(rt, "draft_vocabulary", None)
+    automatic = vocabulary is not None and "MTPLX_FRSPEC_DRAFT" not in os.environ
+    if getattr(rt, "routed_moe_lane", False):
+        from .kernels import launch_cuts
+        if launch_cuts.ENV in os.environ and not launch_cuts.requested("compact_draft_vocabulary"):
+            explicit = automatic = False
     module = getattr(text, "lm_head", None)
+    if automatic and getattr(rt, "dense_verify_default", False) and "MTPLX_FRSPEC_LEGACY" not in os.environ:
+        # Make only the configured vocabulary's rows on small-memory Macs.
+        # A custom projection or an explicitly selected full head takes its
+        # normal constructor below.
+        tied = module is None and bool(getattr(getattr(text, "args", None), "tie_word_embeddings", False))
+        target = getattr(getattr(text, "model", None), "embed_tokens", None) if tied else module
+        if type(target) in (nn.QuantizedLinear, nn.QuantizedEmbedding) and (
+            target.bits, target.group_size, target.mode
+        ) != (bits, group_size, mode):
+            source = target
+            if tied:
+                source, _ = _make_embedding_as_linear_head(
+                    target, bits=target.bits, group_size=target.group_size, mode=target.mode
+                )
+            compact = install_frspec_draft_head(
+                text, default_vocab=vocabulary, source_head=source, packing=(bits, group_size, mode)
+            )
+            if compact["installed"]:
+                return {
+                    "source": "tied_embedding" if tied else "lm_head",
+                    "original": _embedding_report(target),
+                    "draft_only": _embedding_report(text._mtplx_frspec_draft_head.head),
+                    "reused_existing_quantization": False,
+                    "frspec": compact,
+                }
+            from .backends import fences
+
+            fences.count_decline(fences.DRAFT_VOCABULARY.name, str(compact["reason"]))
+            print(f"[frspec] ranked construction declined: {compact}", file=sys.stderr, flush=True)
     if module is not None:
         if _is_rotated_packed_head(module):
             # Prism ML's rotated ternary head (Bonsai) is already 2.25 bits
@@ -531,20 +570,14 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
     else:
         raise AttributeError("model has no lm_head and does not tie output projection to embeddings")
     text._mtplx_draft_lm_head = draft_head
-    from .frspec_draft import frspec_enabled, install_frspec_draft_head
-
-    explicit = frspec_enabled()
-    vocabulary = getattr(rt, "draft_vocabulary", None)
-    automatic = vocabulary is not None and "MTPLX_FRSPEC_DRAFT" not in os.environ
-    if getattr(rt, "routed_moe_lane", False):
-        from .kernels import launch_cuts
-        if launch_cuts.ENV in os.environ and not launch_cuts.requested("compact_draft_vocabulary"):
-            explicit = automatic = False
     if automatic or explicit:
         report = dict(report)
         proofs = getattr(rt, "kernel_proofs", None) if getattr(rt, "routed_moe_lane", False) else None
         try:
-            report["frspec"] = install_frspec_draft_head(text, default_vocab=vocabulary, proofs=proofs)
+            report["frspec"] = install_frspec_draft_head(
+                text, default_vocab=vocabulary, proofs=proofs,
+                indexed=bool(getattr(rt, "dense_verify_default", False) and report.get("reused_existing_quantization")),
+            )
         except (MemoryError, RuntimeError, TypeError, ValueError, OSError) as exc:
             if not automatic or proofs is None:
                 raise

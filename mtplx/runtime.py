@@ -131,6 +131,7 @@ class MTPLXRuntime:
     model_path: Path
     mtp_enabled: bool
     contract: MTPContract
+    dense_verify_default: bool = field(default=False, kw_only=True)
     kernel_proofs: Any = field(default=None, kw_only=True, repr=False)
     routed_moe_lane: bool = field(default=False, kw_only=True)
     sampled_draft_chain_default: bool = field(default=False, kw_only=True)
@@ -849,6 +850,8 @@ def load(
     if routed_moe_lane:
         # In-memory weight edits have no immutable pack identity.
         proofs = ProofCache(None, None) if proj_quant or proj_requant or mtp_adapter else ProofCache.for_pack(path)
+    dense_trunk = compact_dense_draft = False
+    dense_refusal = None
     contract = (
         (contract or MTPContract())
         .with_runtime_metadata(runtime_metadata, preserve_explicit=True)
@@ -1080,6 +1083,30 @@ def load(
         )
         if expert_block_report["layers"] or expert_block_report["declined"] or expert_block_report["fenced"]:
             logger.info("[expert-block] %s", expert_block_report)
+        from .backends import signature
+        from .engine.sites_qwen35 import dense_pack_refusal, serves_dense
+
+        if signature.family(config) == signature.QWEN3_5 and serves_dense(model):
+            from .backends import fences
+            from .backends.geometry import Geometry
+
+            # The loaded argument object has resolved any omitted config
+            # defaults. Individual matrices still carry their own quantization.
+            text = getattr(model, "language_model", model)
+            geometry = Geometry.from_config(vars(text.args))
+            dense_refusal = fences.DENSE_VERIFY.why_not(geometry) or dense_pack_refusal(model)
+            dense_trunk = dense_refusal is None
+            if dense_refusal:
+                fences.count_decline(fences.DENSE_VERIFY.name, dense_refusal)
+                logger.info("[dense-verify] %s", dense_refusal)
+        if dense_trunk:
+            proofs = ProofCache(None, None) if proj_quant or proj_requant or mtp_adapter else ProofCache.for_pack(path)
+            for index in geometry.recurrent_layers:
+                object.__setattr__(text.model.layers[index].linear_attn, "_mtplx_dense_commit", True)
+            compact_dense_draft = (
+                len(getattr(getattr(text, "mtp", None), "layers", ())) == 1
+                and fences.DRAFT_VOCABULARY.admits(vocab=geometry.vocab)
+            )
     adapter_path = Path(mtp_adapter) if mtp_adapter is not None else None
     adapter_metadata = None
     adapter_merge_report = None
@@ -1091,6 +1118,12 @@ def load(
             adapter_merge_report = merge_installed_mtp_lora_adapters(model)
     elif merge_mtp_adapter:
         raise RuntimeError("merge_mtp_adapter requires mtp_adapter")
+    if dense_trunk:
+        from .kernels import dense_mlp
+
+        # Prove the final matrices, including any attached or merged draft
+        # adapter. A wrapped projection must execute its own forward.
+        logger.info("[dense-mlp] %d layers bound", dense_mlp.install(model, proof_cache=proofs))
     deepseek_v4_o_lora_report = None
     deepseek_v4_attention_island_report = None
     if str(config.get("model_type") or "").lower() == "deepseek_v4":
@@ -1151,7 +1184,8 @@ def load(
         if _is_laguna_s_2_1_mlx_4bit_config(config)
         else MTPLXRuntime
     )
-    vocabulary = None
+    vocabulary = ("builtin:qwen38-code-64k" if mtp_enabled and compact_dense_draft
+                  and launch_cuts.requested("compact_draft_vocabulary", default=True) else None)
     if mtp_enabled and routed_moe_lane and launch_cuts.requested("compact_draft_vocabulary"):
         why = DRAFT_VOCABULARY.why_not(geometry)
         if why:
@@ -1164,9 +1198,13 @@ def load(
         path,
         mtp_enabled,
         contract,
+        dense_verify_default=dense_trunk,
         kernel_proofs=proofs,
         routed_moe_lane=routed_moe_lane,
-        sampled_draft_chain_default=bool(mtp_enabled and routed_moe_lane and launch_cuts.requested("sampled_draft_chain")),
+        sampled_draft_chain_default=bool(
+            mtp_enabled and (routed_moe_lane or compact_dense_draft)
+            and launch_cuts.requested("sampled_draft_chain", default=compact_dense_draft or None)
+        ),
         draft_vocabulary=vocabulary,
         mtp_adapter_path=adapter_path,
         mtp_adapter_metadata=adapter_metadata,
@@ -1178,7 +1216,8 @@ def load(
         a3b_whole_moe_installed=False,
         qwen_row_owned_router_report=router_report,
     )
-    if vocabulary and not defer_draft_lm_head:
+    runtime.dense_verify_refusal = dense_refusal
+    if routed_moe_lane and vocabulary and not defer_draft_lm_head:
         from .draft_lm_head import _install_draft_lm_head, draft_lm_head_spec_from_runtime_contract
         from .profiles import get_profile
 
@@ -1201,6 +1240,12 @@ def load(
     installed = verify_cut.install_hybrid(runtime, config, path, proofs=hybrid_proofs)
     if installed is not None:
         runtime.kernel_proofs = installed
+    if dense_trunk and installed is not None:
+        runtime.dense_proof_report = {
+            "checks": installed.checks, "cache_hits": installed.hits,
+            "recurrent_layout_gpu_ns": installed.race_report("dense_recurrent_rows"),
+            "dense_mlp_races": {cut: installed.race_report(cut) for cut in ("dense_gate_up", "dense_down_residual")},
+        }
     if _signature.is_qwen4(config):
         from .backends import fences as _fences
 

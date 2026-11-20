@@ -66,6 +66,9 @@ import mlx.core as mx
 from . import runtime as _runtime
 from .ir import ProgramIR, inline_data
 
+# Input, axis, offset input, rows, and optionally the corresponding state output.
+StateWindow = tuple[int, int, int, int] | tuple[int, int, int, int, int]
+
 REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never replay
 # "1": per-step GPU times, once per key, into the dump folder; "forms": that,
 # the parameter names of the pinned buffers, and every dispatch form timed
@@ -195,6 +198,7 @@ MIXED = "mixed"
 VERIFY_MEMORY = "verify_memory"
 REQUEST_START = "request_start"  # a recording or a check put off: the request's first round
 RESTING = "resting"  # between two rounds of recordings that differed in length (see _REST_CALLS)
+LONG_WIDTH = "long_width"  # a rare verify width at a 64K view, kept on MLX by its caller (``refuse``)
 # A FENCE (10 Nov, 06:25), not a design: a program recorded on a call whose
 # inputs are strided views (a request's first verify round: the K and V banks
 # arrive as views of the longer buffers the prefill left) replayed wrong on
@@ -693,10 +697,18 @@ class _Bank:
 
 
 class _InPlace:
-    __slots__ = ("banks",)
+    __slots__ = ("banks", "relocated")
 
     def __init__(self) -> None:
         self.banks: dict[int, _Bank] = {}
+        self.relocated = False
+
+
+def _room_for_relocated_banks(need: int) -> bool:
+    from ..system_memory import admission_shortfall_bytes, read_system_memory
+
+    reading = read_system_memory()
+    return reading is not None and admission_shortfall_bytes(reading, growth_bytes=need, floor="abort") == 0
 
 
 def _changed_chunks(before: mx.array, after: mx.array, window: list[int]) -> list[int]:
@@ -868,6 +880,7 @@ class ReplaySite:
             "inputs_relaxed": 0,
             # First-use checks run on the live state banks (``_begin_check``).
             "checks_in_place": 0,
+            "relocated_bank_checks": 0,
         }
         self.last_refusal: dict[str, Any] | None = None
         # Why the last ``plan`` that declined did (for a caller that counts
@@ -907,6 +920,11 @@ class ReplaySite:
         reads says which layer and block it belongs to."""
 
         self._pin_names = source
+
+    def release_idle_temporaries(self) -> int:
+        """Release the existing executor's scratch after a served request."""
+        release = getattr(self._engine, "release_idle_temporaries", None)
+        return int(release()) if release is not None else 0
 
     def _resolve_engine(self) -> Any:
         if self._engine is not None:
@@ -989,7 +1007,7 @@ class ReplaySite:
         if unavailable:
             report["unavailable"] = unavailable
         for name in ("shadow_checks", "shadow_mismatches", "inputs_grown", "inputs_grown_bytes",
-                     "inputs_relaxed", "checks_in_place"):
+                     "inputs_relaxed", "checks_in_place", "relocated_bank_checks"):
             value = delta(name)
             if value:
                 report[name] = value
@@ -1188,6 +1206,14 @@ class ReplaySite:
         self._count(reason)
         return False
 
+    def refuse(self, reason: str) -> None:
+        """Count a call its caller keeps on the MLX path by a rule of its own,
+        without asking ``plan`` (so it never warms a geometry toward a
+        recording): one call, under ``reason``."""
+
+        self.last_decline = reason
+        self._decline(reason)
+
     def begin(
         self,
         key: Any,
@@ -1200,7 +1226,7 @@ class ReplaySite:
         quiet: bool = False,
         planned: bool = False,
         should_stop: Callable[[], bool] | None = None,
-        windows: list[tuple[int, int, int, int]] | None = None,
+        windows: list[StateWindow] | None = None,
         kin: Any = None,
     ) -> Ticket:
         """Decide which path serves this call.
@@ -1227,9 +1253,11 @@ class ReplaySite:
         writes only a few rows of, as ``(input, axis, offset input, rows)``:
         input ``input`` is written at rows ``[o, o + rows)`` of ``axis``,
         where ``o`` is the value of the scalar input ``offset input``, and
-        read only after those rows are written. The first-use check runs the
-        program on those banks themselves instead of copies of them (its
-        memory then does not grow with the context; see ``_begin_check``).
+        read only after those rows are written. A fifth element names the
+        logical output for that bank. A bank whose buffer now holds another
+        logical state requires a private copy for the check. Banks that keep
+        their own output can be checked in place at any context length
+        (see ``_begin_check``).
         ``kin`` names the step this key is one layout of, when ``key`` says
         more than that (a caller whose key carries the bank's capacity passes
         the key without it); None: ``key`` itself, which the site completes
@@ -1437,7 +1465,7 @@ class ReplaySite:
     def _begin_check(
         self, engine: Any, key: Any, entry: _Entry, inputs: list,
         admit: Callable[[int], bool] | None, kind: str,
-        *, windows: list[tuple[int, int, int, int]] | None = None, extra_refs: int = 1,
+        *, windows: list[StateWindow] | None = None, extra_refs: int = 1,
     ) -> Ticket:
         """The first-use check: the program replays beside the MLX path, whose
         outputs it must give bit for bit (``_finish`` compares).
@@ -1485,6 +1513,13 @@ class ReplaySite:
                 if kind == "verify" and ticket._pristine is None and not profiling
                 else None
             )
+            if in_place is not None and in_place.relocated:
+                # Copies of relocated KV banks can grow with the conversation.
+                # Charge the actual private workspace before cloning any input.
+                if admit is None:
+                    admit = _room_for_relocated_banks
+                if not in_place.banks:
+                    in_place = None  # replay will have only private writable inputs
             kept = tuple(in_place.banks) if in_place is not None else ()
             replay_inputs = self._replay_inputs(engine, entry, inputs, admit, keep=kept)
             if replay_inputs is None:
@@ -1575,12 +1610,12 @@ class ReplaySite:
 
     def _in_place_plan(
         self, engine: Any, entry: _Entry, inputs: list,
-        windows: list[tuple[int, int, int, int]] | None,
+        windows: list[StateWindow] | None,
     ) -> "_InPlace | None":
         """Which written banks of this call the check runs on in place, and the
-        chunks that hold the rows the round writes. None: every written input
-        is copied, as before (no windows, an executor without digests, or no
-        bank fit for it)."""
+        chunks that hold the rows the round writes. Relocated banks need a
+        private check with memory admission. None leaves the usual private
+        checks for callers without eligible or relocated banks."""
 
         if not windows or entry.ir is None or not hasattr(engine, "describe"):
             return None
@@ -1597,9 +1632,18 @@ class ReplaySite:
             aliased.setdefault(int(source), []).append(int(out))
         clobbered = set(entry.clobbered)
         plan = _InPlace()
-        for index, axis, start_index, rows in windows:
+        for window in windows:
+            index, axis, start_index, rows = window[:4]
+            state_output = window[4] if len(window) == 5 else None
             index, start_index = int(index), int(start_index)
             if index not in clobbered or not 0 <= start_index < len(inputs):
+                continue
+            # The allocator may recycle this buffer for another layer's
+            # identically shaped bank. That recording can still replay, but
+            # its whole-bank copy would overwrite the reference's live history.
+            if state_output is not None and ir.output_alias.get(state_output) != index:
+                plan.relocated = True
+                self.counters["relocated_bank_checks"] += 1
                 continue
             spec = ir.inputs[index]
             array = inputs[index]
@@ -1613,7 +1657,7 @@ class ReplaySite:
                 arr = ir.outputs[out]
                 if (tuple(arr.shape), arr.dtype, int(arr.offset), tuple(arr.strides)) == (
                     tuple(spec.shape), spec.dtype, int(spec.offset), tuple(spec.strides)
-                ) and leaf is None:
+                ) and leaf is None and (state_output is None or out == state_output):
                     leaf = out
                 elif int(arr.nbytes) <= _IN_PLACE_SMALL_ALIAS:
                     small.append(out)
@@ -1628,7 +1672,7 @@ class ReplaySite:
             if not chunks:
                 continue
             plan.banks[index] = _Bank(index, leaf, small, chunks)
-        return plan if plan.banks else None
+        return plan if plan.banks or plan.relocated else None
 
     def _in_place_before(self, engine: Any, plan: "_InPlace", replay_inputs: list) -> None:
         from . import digest as _digest

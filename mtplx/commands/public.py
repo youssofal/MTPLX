@@ -700,6 +700,9 @@ def _public_depth_ceiling(args: Any) -> int:
             return draft_semantics_for_model(
                 str(ref), descriptor=descriptor
             ).maximum
+        dense = _dense_mtp_depth_ceiling(str(ref), getattr(args, "cache_dir", None))
+        if dense is not None:
+            return dense
         # The artifact ref decides the ceiling. Once the default served
         # name became the 3.8 id (2026-08-14 flip), letting the model_id
         # alias widen the gate would grant D4-D6 to any non-3.8 artifact
@@ -708,6 +711,33 @@ def _public_depth_ceiling(args: Any) -> int:
         # artifact supports it.
         break
     return MAX_PUBLIC_SPECULATIVE_DEPTH
+
+
+def _dense_mtp_depth_ceiling(model: str, cache_dir=None) -> int | None:
+    """The native verify width of a local dense hybrid with a recursive MTP head."""
+    from mtplx.artifacts import expected_mtp_file, load_config
+    from mtplx.backends import fences, signature
+    from mtplx.backends.geometry import Geometry
+    from mtplx.hf_loader import resolve_model_path
+    from mtplx.kernels.launch_cuts import DECODE_WIDTHS
+
+    try:
+        path = resolve_model_path(model, cache_dir=cache_dir)
+        config = load_config(path)
+    except (OSError, ValueError):
+        return None
+    if (
+        signature.family(config) == signature.QWEN3_5
+        and signature.text_section(config).get("mtp_num_hidden_layers") == 1
+        and expected_mtp_file(path, config).is_file()
+    ):
+        try:
+            geometry = Geometry.from_config(config)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not fences.DENSE_VERIFY.why_not(geometry):
+            return max(DECODE_WIDTHS) - 1
+    return None
 
 
 def _validate_public_depth(args: Any, *, printer=print) -> int | None:
@@ -2542,7 +2572,7 @@ class _temporary_env:
                 os.environ[key] = value
 
 
-def _compiled_verify_fence_report(args: Any) -> dict[str, Any]:
+def _compiled_verify_fence_report(args: Any, health: dict[str, Any] | None = None) -> dict[str, Any]:
     """Static compiled-verify fence status for doctor (issue #255).
 
     The fence is the context ceiling of the compiled verify step: above it
@@ -2596,6 +2626,17 @@ def _compiled_verify_fence_report(args: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         max_context = engine_default_max_context
         max_source = "engine default"
+    live = ((health or {}).get("degradation") or {}).get("compiled_verify") or {}
+    dense = bool(live.get("dense_verify"))
+    if dense:
+        mode, mode_source = live["mode"], "loaded dense runtime"
+        max_context, max_source = 0, "dense attention"
+    elif default_model and _dense_mtp_depth_ceiling(default_model, getattr(args, "model_cache", None)):
+        dense = True
+        if mode_source == "engine default":
+            mode = "off" if os.environ.get("MTPLX_NATIVE_ENGINE", "").strip() == "0" else "on"
+            mode_source = "dense model default"
+        max_context, max_source = 0, "dense attention"
     return {
         "mode": mode,
         "mode_source": mode_source,
@@ -2605,7 +2646,7 @@ def _compiled_verify_fence_report(args: Any) -> dict[str, Any]:
         "fenced": bool(max_context),
         "resolved_default_profile": profile_name,
         "default_model": default_model,
-        "above_fence_behavior": "eager verify per call",
+        "above_fence_behavior": "dense verify has no paged context ceiling" if dense else "eager verify per call",
     }
 
 
@@ -2663,9 +2704,11 @@ def _build_doctor_report(args: Any) -> dict[str, Any]:
             "fanmax_counts_for_product_gate": False,
             "benchmark_exactness_smoke_context": 2048,
         },
-        "compiled_verify": _compiled_verify_fence_report(args),
     }
     cli_flags = getattr(args, "_cli_flags", set()) or set()
+    server_port = int(getattr(args, "port", 8000)) if "port" in cli_flags else 8000
+    health = _http_json(f"http://127.0.0.1:{server_port}/health", timeout=1.0)
+    report["compiled_verify"] = _compiled_verify_fence_report(args, health)
     report["diagnostics"] = build_diagnostics_payload(
         model_cache=getattr(args, "model_cache", None),
         model_search_dirs=getattr(args, "model_search_dirs", None),
@@ -2674,7 +2717,7 @@ def _build_doctor_report(args: Any) -> dict[str, Any]:
         # An explicit --port aims the server checks; the bare default (8008)
         # exists for the topic bridges and must not move the server probe off
         # the shipped :8000 default.
-        server_port=(int(getattr(args, "port", 8000)) if "port" in cli_flags else 8000),
+        server_port=server_port,
         mlx_info=env.get("mlx") if isinstance(env.get("mlx"), dict) else None,
         thermal_control=thermal_control,
         server_dependencies=server_deps if getattr(args, "deep", False) else None,
@@ -10255,6 +10298,10 @@ def cmd_serve_public(args: Any) -> int:
     _apply_model_contract_depth_default(args, inspection, profile)
     _apply_backend_serve_defaults(args, inspection)
     _apply_qwen36_35b_optimized_speed_defaults(args, model_id)
+    if generation_mode == "mtp" and model_family_from_inspection(inspection, model_ref=str(runtime_model)) != "qwen3_8":
+        dense_ceiling = _dense_mtp_depth_ceiling(str(runtime_model))
+        if dense_ceiling is not None:
+            args._lane_depth_ceiling = dense_ceiling
     backend_descriptor = descriptor_from_inspection(inspection)
     draft_lm_head = _model_draft_lm_head_spec(inspection, profile) or {
         "bits": 4,

@@ -64,6 +64,19 @@ def test_sizes_are_read_from_the_layer(model):
         recurrent_rows.of_module(small)
 
 
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_wide_dense_rows_keep_the_convolution_norm_state_and_tape_bits(model, dtype):
+    gdn = type(_layers(model)[0])(model.language_model.args)
+    gdn.set_dtype(dtype)
+    sizes = recurrent_rows.of_module(gdn)
+    for width in (7, 8):
+        for context in recurrent_rows.CONTEXTS:
+            plan, why = recurrent_rows.prove(gdn, sizes, width, context, 127,
+                                             candidates=recurrent_rows.layouts(width, dense=True))
+            assert plan is not None, why
+            assert plan[0] == "wide512" and recurrent_rows.launches(plan[0]) == 1
+
+
 def test_the_decay_is_the_compiled_chain_at_every_input(model):
     for gdn in _layers(model):
         assert recurrent_rows.decay_check(gdn) is None
@@ -93,6 +106,15 @@ def test_every_width_gives_the_layers_own_bits(arithmetic_model, context, kind):
             got = recurrent_rows._run(context, lambda *a: recurrent_rows.launch(gdn, sizes, context, layout, form, *a, final_conv=True), *ops)
             for name, left, right in zip(recurrent_rows._NAMES, want, got, strict=True):
                 assert _same(left, right), (rows, context, seed, name)
+
+
+def test_dense_widths_offer_only_their_qualified_partitions(monkeypatch):
+    assert recurrent_rows.layouts(8, dense=True) == ("wide512", "head512")
+    monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "head")
+    assert recurrent_rows.layouts(8, dense=True) == ("head512",)
+    assert recurrent_rows.layouts(4, dense=True) == ("head512", "head256", "head1024")
+    monkeypatch.setenv(recurrent_rows.LAYOUT_ENV, "nothing of that name")
+    assert recurrent_rows.layouts(8, dense=True) == ("wide512", "head512")
 
 
 def test_the_fastest_proven_layout_can_win_even_when_checked_last(model, monkeypatch):

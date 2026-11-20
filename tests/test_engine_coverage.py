@@ -15,9 +15,10 @@ def test_the_engine_serves_its_backends_only_where_it_loads(monkeypatch):
     assert coverage.status() == {
         "mode": "auto",
         "available": True,
-        "serves": ["qwen4_exp", "qwen3_5_moe"],
+        "serves": ["qwen4_exp", "qwen3_5_moe", "qwen3_5"],
         "reason": "",
         "module_version": "1.2",
+        "dense_shapes": [[2560, 9216], [4096, 12288]],
     }
     monkeypatch.setattr(engine_runtime, "available", lambda: False)
     monkeypatch.setattr(engine_runtime, "unavailable", lambda: "module_missing")
@@ -52,11 +53,9 @@ def test_hardware_inspect_tells_the_app(monkeypatch, capsys):
     assert "Metal engine (V3): serves Qwen 3.8 Flash-Next" in capsys.readouterr().out
 
 
-def test_the_35b_is_listed_by_the_model_type_its_site_takes():
-    """Listed by model type, not backend: the dense 27B shares the 35B's
-    backend and has no site, so its card must never carry the badge."""
+def test_dense_and_expert_trunks_are_listed_by_their_checkpoint_types():
 
     from mtplx.engine import sites_qwen35
 
     assert coverage.SERVED_BACKENDS[sites_qwen35.MODEL_TYPE] == "Qwen 3.6 35B-A3B"
-    assert "qwen3_5" not in coverage.SERVED_BACKENDS
+    assert coverage.SERVED_BACKENDS[sites_qwen35.DENSE_MODEL_TYPE] == "Dense Qwen hybrid"

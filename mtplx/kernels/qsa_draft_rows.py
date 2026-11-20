@@ -98,18 +98,31 @@ def _callable(block: str, name: str) -> str:
 
 
 @lru_cache(maxsize=1)
-def _sources() -> tuple[Optional[str], Optional[str]]:
-    """``(source, None)``: the library's two passes, the first walking a row
-    list, or ``(None, reason)`` when the installed header is not the one these
-    edits were written against (each edit must apply exactly once)."""
+def vector_passes() -> tuple[str, str]:
+    """The installed two-pass reduction, callable from a Metal dispatch."""
+    root = Path(mx.__file__).resolve().parent / "include"
+    text = (root / _HEADER).read_text()
+    first = _callable(_function_block(text, "[[kernel]] void sdpa_vector_2pass_1("), "sdpa_vector_2pass_1")
+    second = _callable(_function_block(text, "[[kernel]] void sdpa_vector_2pass_2("), "sdpa_vector_2pass_2")
+    # Threadgroup memory belongs to the kernel: the second pass's one array
+    # becomes a parameter.
+    for before, after in (
+        ("threadgroup U outputs[BN * BD];", ""),
+        ("uint simd_lid) {", "uint simd_lid, threadgroup float* outputs) {"),
+    ):
+        if second.count(before) != 1:
+            raise ValueError(f"unrecognised second attention pass declaration {before!r}")
+        second = second.replace(before, after)
+    return first, second
 
+
+@lru_cache(maxsize=1)
+def _sources() -> tuple[Optional[str], Optional[str]]:
+    """The installed reduction with a row-list walk, or its refusal reason."""
     try:
-        root = Path(mx.__file__).resolve().parent / "include"
-        text = (root / _HEADER).read_text()
-        first = _callable(_function_block(text, "[[kernel]] void sdpa_vector_2pass_1("), "sdpa_vector_2pass_1")
-        second = _callable(_function_block(text, "[[kernel]] void sdpa_vector_2pass_2("), "sdpa_vector_2pass_2")
+        first, second = vector_passes()
     except (OSError, ValueError) as exc:
-        return None, f"the installed MLX attention header is not readable here ({type(exc).__name__}: {exc})"
+        return None, f"cannot read the installed attention passes ({type(exc).__name__}: {exc})"
     edits_first = (
         (_LOOP,
          "const device T* mtplx_keys0 = keys;\n"
@@ -127,26 +140,17 @@ def _sources() -> tuple[Optional[str], Optional[str]]:
         if first.count(before) != 1:
             return None, f"the installed sdpa_vector_2pass_1 has {first.count(before)} of {before!r}, not one"
         first = first.replace(before, after)
-    # Threadgroup memory belongs to the kernel: the second pass's one array
-    # becomes a parameter.
-    for before, after in (
-        ("threadgroup U outputs[BN * BD];", ""),
-        ("uint simd_lid) {", "uint simd_lid, threadgroup float* outputs) {"),
-    ):
-        if second.count(before) != 1:
-            return None, f"the installed sdpa_vector_2pass_2 has {second.count(before)} of {before!r}, not one"
-        second = second.replace(before, after)
     return first + "\n" + second + "\n", None
 
 
-def _header(blocks: int, source: str) -> str:
+def _header(blocks: int, source: str, *, causal: bool = False) -> str:
     # The function constants of the first pass for a call with no mask (the
     # list is the mask), no sinks, no causal walk, a query that is not
     # transposed (one query row: either layout reads the same values).
     return (
         "constant constexpr bool has_mask = false;\n"
         "constant constexpr bool query_transposed = false;\n"
-        "constant constexpr bool do_causal = false;\n"
+        f"constant constexpr bool do_causal = {str(causal).lower()};\n"
         "constant constexpr bool bool_mask = false;\n"
         "constant constexpr bool float_mask = false;\n"
         "constant constexpr bool has_sinks = false;\n"

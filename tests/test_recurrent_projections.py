@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from types import SimpleNamespace
 
 from mtplx.kernels import recurrent_projections as projections
 from mtplx.kernels.expert_block import products, tables
@@ -30,6 +31,34 @@ def test_one_dispatch_writes_each_projections_original_rows(rows, context, dtype
     assert all(products.same(old, new) for old, new in zip(expected, actual))
 
 
+def test_reinstall_uses_the_dense_endpoint_proofs_and_discards_an_ineligible_binding(tmp_path, monkeypatch):
+    from mtplx.kernels import launch_cuts
+    from mtplx.kernels.first_use import ProofCache
+
+    monkeypatch.setenv(launch_cuts.ENV, "a,-decode_widths")
+    rec = SimpleNamespace(conv_width=256, value_width=128, value_heads=32)
+    geometry = SimpleNamespace(width=512, mlp_width=768, recurrent_layers=(0, 1), recurrent=rec)
+    layers = []
+    for _ in geometry.recurrent_layers:
+        gdn = SimpleNamespace()
+        for name, outputs, bits in zip(projections.NAMES, (256, 128, 32, 32), (4, 6, 8, 5)):
+            linear = nn.Linear(geometry.width, outputs, bias=False)
+            linear.weight = linear.weight.astype(mx.bfloat16)
+            matrix = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=bits)
+            setattr(gdn, "in_proj_" + name, matrix)
+        layers.append(SimpleNamespace(is_linear=True, linear_attn=gdn))
+    model = SimpleNamespace(layers=layers)
+    for checks, hits in ((2, 0), (0, 2)):
+        cache = ProofCache("fixture weights", tmp_path)
+        report = projections.install(model, geometry, cache)
+        assert report["layers"] == 2 and not report["declined"]
+        assert (cache.checks, cache.hits) == (checks, hits)
+    layers[0].linear_attn.in_proj_a = nn.Linear(512, 32, bias=False)
+    report = projections.install(model, geometry, cache)
+    assert "recurrent layer 0" in report["declined"]
+    assert layers[0].linear_attn._mtplx_recurrent_inputs is None
+
+
 @pytest.mark.parametrize("dual", [False, True])
 def test_three_saved_encodes_are_structural_on_both_die_layouts(monkeypatch, dual):
     from mtplx import nax_detect
@@ -52,6 +81,28 @@ def test_three_saved_encodes_are_structural_on_both_die_layouts(monkeypatch, dua
     report = projections.install(SimpleNamespace(layers=[layer]), geometry, proofs)
     assert report["layers"] == 1, report
     assert proofs.race_report(projections.CUT) == []
+
+
+def test_dense_fp16_declines_a_slower_join_at_the_measured_width(monkeypatch):
+    from mtplx.kernels import first_use, launch_cuts
+
+    matrices = {}
+    for name, size in zip(projections.NAMES, (256, 128, 32, 32)):
+        linear = nn.Linear(512, size, bias=False)
+        linear.set_dtype(mx.float16)
+        matrices["in_proj_" + name] = nn.QuantizedLinear.from_linear(linear, bits=6, group_size=64)
+    gdn = SimpleNamespace(**matrices)
+    layer = SimpleNamespace(is_linear=True, linear_attn=gdn)
+    geometry = SimpleNamespace(width=512, mlp_width=768, recurrent_layers=(0,),
+                               recurrent=SimpleNamespace(conv_width=256, value_width=128, value_heads=32))
+    monkeypatch.setenv(launch_cuts.ENV, "a,-decode_widths")
+    monkeypatch.setattr(first_use, "gpu_minima", lambda *args, **kwargs: (100, 120))
+    proofs = first_use.ProofCache(None, None)
+    report = projections.install(SimpleNamespace(layers=[layer]), geometry, proofs)
+    assert report["layers"] == 0 and gdn._mtplx_recurrent_inputs is None
+    assert report["gate_pairs"] == []
+    assert "loss" in report["declined"]["4 rows, compiled"]
+    assert len(proofs.race_report(projections.CUT)) == 2
 
 
 @pytest.mark.parametrize("only_gates", [False, True])

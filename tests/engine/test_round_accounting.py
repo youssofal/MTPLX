@@ -131,6 +131,16 @@ def test_a_turn_counts_its_native_rounds_and_names_the_rest(pack, monkeypatch, e
     assert warm_rounds["native_share"] > cold_rounds["native_share"]
 
 
+def test_a_native_context_copy_counts_once_in_the_request():
+    rounds = _native_rounds({
+        "verify_calls": 3, "context_copy_rounds": 2,
+        "graphbank": {"compiled_verify": {
+            "copy_rounds_offered": 2, "native_engine": {"native": 2, "fallback": {"recording": 1}},
+        }},
+    })
+    assert rounds["native"] == 2 and rounds["mlx_reasons"] == {"recording": 1}
+
+
 @pytest.mark.parametrize(
     "why",
     ["module_missing", "module_unusable: _engine.so: start check: kernel table differs"],

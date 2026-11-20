@@ -41,6 +41,9 @@ without a sync, and lets the host *prove* every prediction afterwards:
 
 Exactness
 ---------
+With the compact vocabulary this is class B relative to full-vocabulary
+sampling. The host confirms each draw against the serial compact reader.
+
 The drafted tokens, the proposal distributions and the generator stream are,
 by construction, exactly those of the serial compact-row reader
 (:func:`serial_read`), for every seed: same candidates, same float64 host
