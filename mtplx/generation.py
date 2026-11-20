@@ -17629,6 +17629,8 @@ def generate_mtpk(
             compact=capture_final_state and pending_primary is None and repetition_result is None,
             keep_capacity=one_copy_runtime(rt),
         )
+        if "returned_temporary_bytes" in compiled_verify_bank.stats:
+            compiled_verify_report["returned_temporary_bytes"] = compiled_verify_bank.stats["returned_temporary_bytes"]
         compiled_verify_report["demote_time_s"] = time.perf_counter() - demote_started
         # What this request's accept reads and draft reads launched (exact on
         # the serial scheduler; the totals are the process's).

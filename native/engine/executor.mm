@@ -275,12 +275,50 @@ int Engine::pin_slot_for(const void* buffer) const {
   return found == pin_by_buffer_.end() ? -1 : found->second;
 }
 
-uint64_t Engine::pool_bytes() const {
-  uint64_t total = 0;
-  for (const auto& slot : pool_) {
-    total += slot.length;
+bool Engine::reserve_temp(size_t index, uint64_t bytes) {
+  if (index >= pool_.size()) {
+    pool_.resize(index + 1);
+    pool_slots_.store(pool_.size(), std::memory_order_relaxed);
   }
-  return total;
+  PoolSlot& slot = pool_[index];
+  if (bytes == 0 || (slot.buffer.ptr() != nullptr && slot.length >= bytes)) {
+    return true;
+  }
+  // Invalidate every sealed table before replacing its allocation. A
+  // failed allocation must never leave a table pointing into a freed slot.
+  ++pool_generation_;
+  if (slot.buffer.ptr() != nullptr) {
+    pool_bytes_.fetch_sub(slot.length, std::memory_order_relaxed);
+    mx::allocator::free(slot.buffer);
+    slot.buffer = mx::allocator::Buffer{nullptr};
+    slot.length = 0;
+  }
+  slot.buffer = mx::allocator::malloc(bytes);
+  if (slot.buffer.ptr() == nullptr) {
+    return false;
+  }
+  slot.length = metal_buffer(slot.buffer).length;
+  pool_bytes_.fetch_add(slot.length, std::memory_order_relaxed);
+  return true;
+}
+
+uint64_t Engine::release_idle_temporaries() {
+  std::lock_guard lock(mutex_);
+  // Even a completed submission owns its buffers until it is collected.
+  if (flight_.active || stuck_ || pool_.empty()) {
+    return 0;
+  }
+  const uint64_t bytes = pool_bytes();
+  ++pool_generation_;
+  for (auto& slot : pool_) {
+    if (slot.buffer.ptr() != nullptr) {
+      mx::allocator::free(slot.buffer);
+    }
+  }
+  pool_.clear();
+  pool_bytes_.store(0, std::memory_order_relaxed);
+  pool_slots_.store(0, std::memory_order_relaxed);
+  return bytes;
 }
 
 void Engine::count_refusal(const std::string& reason) {
@@ -407,31 +445,13 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
     std::sort(temps.begin(), temps.end(), [](const auto& a, const auto& b) {
       return a.first > b.first || (a.first == b.first && a.second < b.second);
     });
-    bool grew = false;
     for (size_t k = 0; k < temps.size(); ++k) {
-      if (k >= pool_.size()) {
-        pool_.emplace_back();
-      }
-      PoolSlot& slot = pool_[k];
-      if (slot.length < temps[k].first) {
-        if (slot.buffer.ptr() != nullptr) {
-          mx::allocator::free(slot.buffer);
-          slot.buffer = mx::allocator::Buffer{nullptr};
-          slot.length = 0;
-        }
-        slot.buffer = mx::allocator::malloc(temps[k].first);
-        if (slot.buffer.ptr() == nullptr) {
-          *error = "allocation_failed";
-          return nullptr;
-        }
-        slot.length = metal_buffer(slot.buffer).length;
-        grew = true;
+      if (!reserve_temp(k, temps[k].first)) {
+        *error = "allocation_failed";
+        return nullptr;
       }
       program->temp_slot[(size_t)temps[k].second] = (int)k;
       program->temp_bytes += temps[k].first;
-    }
-    if (grew) {
-      pool_generation_ += 1;
     }
   } catch (const std::exception& failure) {
     *error = std::string("allocation_failed: ") + failure.what();
@@ -1159,8 +1179,12 @@ std::string Engine::bind_run(
     }
     if (program.pool_generation != pool_generation_) {
       for (size_t b = 0; b < program.temp_slot.size(); ++b) {
-        if (program.temp_slot[b] >= 0) {
-          program.table[b] = metal_buffer(pool_[(size_t)program.temp_slot[b]].buffer);
+        const int slot = program.temp_slot[b];
+        if (slot >= 0) {
+          if (!reserve_temp((size_t)slot, program.buffers[b].nbytes)) {
+            return "failed:prepare: allocation_failed";
+          }
+          program.table[b] = metal_buffer(pool_[(size_t)slot].buffer);
         }
       }
       program.pool_generation = pool_generation_;

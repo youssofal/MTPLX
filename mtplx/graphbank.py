@@ -6098,6 +6098,8 @@ class CompiledVerifyBank:
                 count += 1
         if count:
             self.stats["demotions"] += count
+        if self._native_site is not None and getattr(self.runtime, "dense_verify_default", False):
+            self.stats["returned_temporary_bytes"] = self._native_site.release_idle_temporaries()
         return count
 
     def to_dict(self) -> dict[str, Any]:

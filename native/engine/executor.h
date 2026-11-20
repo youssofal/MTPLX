@@ -405,9 +405,12 @@ class Engine {
   uint64_t settle_wait_ns() const {
     return settle_wait_ns_;
   }
-  uint64_t pool_bytes() const;
+  uint64_t pool_bytes() const {
+    return pool_bytes_.load(std::memory_order_relaxed);
+  }
+  uint64_t release_idle_temporaries();
   size_t pool_slots() const {
-    return pool_.size();
+    return pool_slots_.load(std::memory_order_relaxed);
   }
   const std::unordered_map<std::string, uint64_t>& refusals() const {
     return refusals_;
@@ -424,6 +427,8 @@ class Engine {
     mx::allocator::Buffer buffer{nullptr};
     uint64_t length = 0;
   };
+
+  bool reserve_temp(size_t slot, uint64_t bytes);
 
   void encode(
       Program& program,
@@ -508,6 +513,9 @@ class Engine {
   std::vector<mx::array> pins_;
   std::unordered_map<const void*, int> pin_by_buffer_;
   std::vector<PoolSlot> pool_;
+  // Health may sample these while a different thread runs a program.
+  std::atomic<uint64_t> pool_bytes_{0};
+  std::atomic<size_t> pool_slots_{0};
   uint64_t pool_generation_ = 1;
   std::vector<mx::array> held_;  // input handles kept for the length of a run
   std::vector<mx::allocator::Buffer> fresh_;  // output buffers of the run in flight

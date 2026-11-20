@@ -876,6 +876,11 @@ class ReplaySite:
 
         self._pin_names = source
 
+    def release_idle_temporaries(self) -> int:
+        """Release the existing executor's scratch after a served request."""
+        release = getattr(self._engine, "release_idle_temporaries", None)
+        return int(release()) if release is not None else 0
+
     def _resolve_engine(self) -> Any:
         if self._engine is not None:
             return self._engine

@@ -912,6 +912,34 @@ def test_submit_and_collect_are_a_run_in_two_halves():
     assert [bits(o) for o in outputs] == [bits(e) for e in expected]
 
 
+def test_idle_scratch_returns_to_mlx_and_sealed_programs_reacquire_their_sizes():
+    engine = runtime.Engine(label="idle scratch test")
+
+    def compute(x):
+        return [mx.sum(mx.tanh(x), axis=-1) + mx.sum(mx.square(x), axis=-1)]
+
+    programs = []
+    for count in (128, 4096):
+        make = lambda seed, rows=count: [_rand(seed, (rows, 32))]
+        program, _, _ = record(engine, compute, make, name=f"scratch_{count}")
+        programs.append((program, make))
+    allocated = engine.counters()["pool_bytes"]
+    assert allocated > 0
+    assert engine.release_idle_temporaries() == allocated
+    assert engine.counters()["pool_bytes"] == engine.release_idle_temporaries() == 0
+
+    for program, make in programs + programs[:1]:
+        inputs = make(71)
+        expected = compute(*make(71))
+        mx.eval(inputs, expected)
+        assert engine.submit(program, inputs, extra_refs=0) == ""
+        assert engine.release_idle_temporaries() == 0
+        got, reason = engine.wait()
+        assert not reason and bits(got[0]) == bits(expected[0])
+        assert engine.release_idle_temporaries() > 0
+        assert engine.counters()["pool_bytes"] == 0
+
+
 def test_one_replay_is_in_flight_at_a_time():
     engine = _engine()
     program, fn, make = _spin_program(engine, "engine_test_spin_turn")
