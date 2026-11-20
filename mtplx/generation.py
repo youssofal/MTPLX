@@ -12104,6 +12104,11 @@ def generate_mtpk(
                 else {}
             ),
         }
+    batch_target_arrays = (
+        _batch_target_arrays_enabled() if "MTPLX_BATCH_TARGET_ARRAYS" in os.environ
+        else compiled_verify_bank is not None and bool(getattr(rt, "dense_verify_default", False))
+    )
+    lazy_target_distributions = _lazy_target_distributions_enabled()
     if compiled_verify_bank is not None and not qwen4_fixed_m4_compiled_verify:
         # A request whose rounds read the support of all their verify rows
         # after the forward (the batched read, on the model's raw logits): the
@@ -12117,8 +12122,8 @@ def generate_mtpk(
             sampler
             if sampler.temperature > 0
             and constraint is None
-            and _batch_target_arrays_enabled()
-            and not _lazy_target_distributions_enabled()
+            and batch_target_arrays
+            and not lazy_target_distributions
             and not _loop_guard_config.enabled
             and not (thinking_guard is not None and thinking_guard.enabled)
             else None
@@ -12148,8 +12153,8 @@ def generate_mtpk(
                     sampler
                     if sampler.temperature > 0
                     and constraint is None
-                    and _batch_target_arrays_enabled()
-                    and not _lazy_target_distributions_enabled()
+                    and batch_target_arrays
+                    and not lazy_target_distributions
                     else None
                 ),
             )
@@ -12458,7 +12463,6 @@ def generate_mtpk(
     ).strip().lower() not in {"0", "false", "no", "off"}
     defer_verify_hidden_eval = _defer_verify_hidden_eval_enabled()
     verify_hidden_mode = _verify_hidden_mode()
-    lazy_target_distributions = _lazy_target_distributions_enabled()
     state_root_eval_events = 0
     state_root_eval_time_s = 0.0
     state_root_eval_arrays = 0
@@ -16268,7 +16272,7 @@ def generate_mtpk(
             and not lazy_target_distributions
             and not _steer_active
             and (
-                _batch_target_arrays_enabled() or _batch_target_distributions_enabled()
+                batch_target_arrays or _batch_target_distributions_enabled()
             )
         ):
             target_distribution_rows = min(
@@ -16277,7 +16281,7 @@ def generate_mtpk(
             )
             target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
             started_distribution = time.perf_counter()
-            if _batch_target_arrays_enabled():
+            if batch_target_arrays:
                 target_distribution_batch = _batched_target_distributions(
                     compiled_verify_bank,
                     verify_logits,
@@ -16306,7 +16310,7 @@ def generate_mtpk(
             event["defer_verify_hidden_eval"] = {
                 "mode": "target_distribution_first",
                 "verify_hidden_mode": verify_hidden_mode,
-                "batch_target_arrays": bool(_batch_target_arrays_enabled()),
+                "batch_target_arrays": bool(batch_target_arrays),
                 "batch_target_distributions": bool(
                     _batch_target_distributions_enabled()
                 ),
@@ -16382,7 +16386,7 @@ def generate_mtpk(
                 target_distribution_rows_needed,
             )
             target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
-            if _batch_target_arrays_enabled():
+            if batch_target_arrays:
                 target_distribution_batch = _batched_target_distributions(
                     compiled_verify_bank,
                     verify_logits,
@@ -16402,7 +16406,7 @@ def generate_mtpk(
                 event["target_distribution_materialized"] = {
                     "mode": "accept_path",
                     "rows": int(target_distribution_rows),
-                    "batch_target_arrays": bool(_batch_target_arrays_enabled()),
+                    "batch_target_arrays": bool(batch_target_arrays),
                     "batch_target_distributions": bool(
                         _batch_target_distributions_enabled()
                     ),

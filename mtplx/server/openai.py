@@ -4045,7 +4045,7 @@ class ServerState:
                     clear_cache_every
                 )
             self.runtime_env_overrides = runtime_env_overrides
-            apply_profile_env(
+            previous_profile_env = apply_profile_env(
                 self.profile.name,
                 runtime_env_overrides=self.runtime_env_overrides,
             )
@@ -4127,6 +4127,15 @@ class ServerState:
         pinned_limit = self.metal_memory_caps.get("memory_limit_bytes")
         if isinstance(pinned_limit, int) and pinned_limit > 0:
             self.runtime.metal_memory_limit_bytes = int(pinned_limit)
+        if (getattr(self.runtime, "dense_verify_default", False)
+                and args.generation_mode == "mtp" and not args.diagnostic_env_ablation):
+            # Read all verified rows in the replay. The loaded geometry owns
+            # the default, while explicit operator and checkpoint settings win.
+            for key, value in (("MTPLX_BATCH_TARGET_ARRAYS", "1"), ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0")):
+                if previous_profile_env.get(key, os.environ.get(key)) is None and key not in self.runtime_env_overrides:
+                    os.environ[key] = self.runtime_env_overrides[key] = value
+            self.profile_env_status = profile_env_status(self.profile.name, runtime_env_overrides=self.runtime_env_overrides)
+            self.fast_path_env_status = _fast_path_env_status(runtime_env_overrides=self.runtime_env_overrides)
         self.backend_descriptor = descriptor_from_runtime(self.runtime, args)
         args.backend_id = self.backend_descriptor.backend_id
         if self.backend_descriptor.uses_draft_lm_head:
@@ -20310,7 +20319,7 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         status = profile_env_status(
             getattr(getattr(state, "profile", None), "name", None),
             runtime_env_overrides=getattr(
-                state, "model_runtime_env_overrides", None
+                state, "runtime_env_overrides", getattr(state, "model_runtime_env_overrides", None)
             ),
         )
         for key in sorted(status):
