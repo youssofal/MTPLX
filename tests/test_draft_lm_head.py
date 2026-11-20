@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
+import pytest
 
 from mtplx.draft_lm_head import _install_draft_lm_head
 from mtplx.mtp_adapters import LoRALinear
@@ -73,6 +74,47 @@ def test_compact_proposals_read_the_tied_rows_without_changing_the_target(monkey
     assert bool(mx.array_equal(compact[..., ids].view(mx.uint16), before[..., ids].view(mx.uint16)))
     assert bool(mx.array_equal(target.as_linear(x).view(mx.uint16), before.view(mx.uint16)))
     assert bool(mx.all(compact[..., 0] < -1e20))
+
+
+@pytest.mark.parametrize("tied", [True, False])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_compact_dense_head_packs_only_ranked_rows_and_keeps_their_exact_weights(monkeypatch, tmp_path, tied, dtype):
+    import mtplx.draft_lm_head as heads
+
+    full = nn.Linear(128, 256, bias=False)
+    full.weight = mx.random.normal(full.weight.shape, key=mx.random.key(39)).astype(dtype)
+    text = SimpleNamespace(args=SimpleNamespace(tie_word_embeddings=tied))
+    if tied:
+        embed = nn.Embedding(256, 128)
+        embed.weight = full.weight
+        text.model = SimpleNamespace(embed_tokens=nn.QuantizedEmbedding.from_embedding(embed, bits=6, group_size=32))
+    else:
+        text.lm_head = nn.QuantizedLinear.from_linear(full, bits=6, group_size=32)
+    ids = list(range(0, 256, 4))
+    vocab = tmp_path / "ranked.json"
+    vocab.write_text(json.dumps(ids))
+    monkeypatch.delenv("MTPLX_FRSPEC_DRAFT", raising=False)
+    monkeypatch.delenv("MTPLX_FRSPEC_LEGACY", raising=False)
+    whole, _ = heads._make_requantized_head(
+        text.model.embed_tokens if tied else text.lm_head, bits=4, group_size=64, mode="affine", dtype=dtype
+    )
+    made = []
+    build = heads._requantize_in_row_chunks
+
+    def counted(layer, **kwargs):
+        made.append(layer.weight.shape[0])
+        return build(layer, **kwargs)
+
+    monkeypatch.setattr(heads, "_requantize_in_row_chunks", counted)
+    rt = SimpleNamespace(model=text, dense_verify_default=True, draft_vocabulary=str(vocab))
+    info = heads._install_draft_lm_head(rt, bits=4, group_size=64, mode="affine")
+    assert info["frspec"]["source"] == "ranked_target_rows" and made == [len(ids)]
+    for name in ("weight", "scales", "biases"):
+        assert bool(mx.array_equal(getattr(text._mtplx_draft_lm_head.head, name), getattr(whole, name)[ids]))
+    assert text._mtplx_draft_lm_head.head.scales.dtype == dtype
+    x = mx.ones((1, 128), dtype=dtype)
+    assert bool(mx.array_equal(text._mtplx_frspec_saved_head(x), whole(x)))
+    assert made == [len(ids), 256]
 
 
 def test_install_draft_lm_head_quantizes_dense_linear_head() -> None:

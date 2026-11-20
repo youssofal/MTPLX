@@ -186,7 +186,10 @@ def load_frspec_ids(default_vocab: str | None = None) -> list[int] | None:
     return resolved
 
 
-def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None) -> dict[str, Any]:
+def install_frspec_draft_head(
+    text: Any, *, default_vocab: str | None = None, source_head: Any = None,
+    packing: tuple[int, int, str] | None = None,
+) -> dict[str, Any]:
     """Install a row-pruned proposal head at the model construction boundary.
 
     Call after the normal draft-head install. A contract miss returns an
@@ -200,6 +203,11 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None) ->
     native_head = getattr(text, "_mtplx_native_mtp_draft_head", None)
     head = native_head() if native_head is not None else None
     source = "native_mtp_head" if head is not None else "configured_draft_head"
+    if source_head is not None:
+        if head is not None:
+            return {"installed": False, "reason": "separate_native_head"}
+        head = source_head
+        source = "ranked_target_rows"
     if head is None:
         head = getattr(text, "_mtplx_draft_lm_head", None)
     if head is None:
@@ -240,21 +248,40 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None) ->
     ids_arr = mx.array(ids, dtype=mx.int32)
     in_dims = int(head.scales.shape[1]) * group_size
 
-    pruned = nn.QuantizedLinear(
-        in_dims,
-        n,
-        bias="bias" in head,
-        group_size=group_size,
-        bits=bits,
-        mode=mode,
+    from .draft_lm_head import ZeroedDraftHeadError, _make_requantized_head, _quantized_linear_from_parts
+
+    pruned = _quantized_linear_from_parts(
+        weight=mx.take(head.weight, ids_arr, axis=0),
+        scales=mx.take(head.scales, ids_arr, axis=0),
+        biases=mx.take(head.biases, ids_arr, axis=0) if head.get("biases") is not None else None,
+        bias=mx.take(head.bias, ids_arr, axis=0) if head.get("bias") is not None else None,
+        input_dims=in_dims, output_dims=n, bits=bits, group_size=group_size, mode=mode,
     )
-    pruned.weight = mx.take(head.weight, ids_arr, axis=0)
-    pruned.scales = mx.take(head.scales, ids_arr, axis=0)
-    if "biases" in head:
-        pruned.biases = mx.take(head.biases, ids_arr, axis=0)
-    if "bias" in head:
-        pruned.bias = mx.take(head.bias, ids_arr, axis=0)
     mx.eval(pruned.parameters())
+    packing_failure = None
+    if packing is not None:
+        # Affine groups never cross an output row. Requantizing the selected
+        # rows uses the same chunked constructor as the full draft head.
+        from functools import cache
+
+        bits, group_size, mode = packing
+        dtype = mx.float16 if head.scales.dtype == mx.float16 else mx.bfloat16
+        try:
+            pruned, _ = _make_requantized_head(pruned, bits=bits, group_size=group_size, mode=mode, dtype=dtype)
+        except (MemoryError, ZeroedDraftHeadError) as exc:
+            packing_failure = f"{type(exc).__name__}: {exc}"
+            bits, group_size, mode = int(pruned.bits), int(pruned.group_size), str(pruned.mode)
+            logger.warning("[frspec] retaining the ranked rows in their pack's precision: %s", packing_failure)
+        else:
+            @cache
+            def unpruned():
+                return _make_requantized_head(head, bits=bits, group_size=group_size, mode=mode, dtype=dtype)[0]
+
+            # Diagnostic users can still call the original full readout.
+            def saved_projection(x):
+                return unpruned()(x)
+
+            full_source_head = saved_projection
 
     full_head = _full_vocab_head(pruned, ids_arr, vocab_rows)
     mx.eval(full_head.parameters())
@@ -289,6 +316,8 @@ def install_frspec_draft_head(text: Any, *, default_vocab: str | None = None) ->
         "legacy_swap": bool(legacy),
         "elapsed_s": round(time.perf_counter() - started, 3),
     }
+    if packing_failure is not None:
+        report["requantization_failed"] = packing_failure
     logger.info("[frspec] pruned draft lm_head installed: %s", report)
     return report
 

@@ -50,7 +50,9 @@ def _text_model(model: Any) -> Any:
     return getattr(model, "language_model", model)
 
 
-def _make_requantized_head(module: Any, *, bits: int, group_size: int, mode: str) -> tuple[Any, dict[str, Any]]:
+def _make_requantized_head(
+    module: Any, *, bits: int, group_size: int, mode: str, dtype: Any = None,
+) -> tuple[Any, dict[str, Any]]:
     started = time.perf_counter()
     if (
         int(module.bits) == int(bits)
@@ -81,6 +83,7 @@ def _make_requantized_head(module: Any, *, bits: int, group_size: int, mode: str
         bits=bits,
         group_size=group_size,
         mode=mode,
+        dtype=dtype,
     )
     report = {
         "original": {
@@ -157,6 +160,7 @@ def _requantize_in_row_chunks(
     group_size: int,
     mode: str,
     rows_per_chunk: int = _REQUANTIZE_ROWS_PER_CHUNK,
+    dtype: Any = None,
 ) -> Any:
     """Requantize a ``QuantizedLinear`` head to ``bits``/``group_size`` in row chunks.
 
@@ -175,6 +179,7 @@ def _requantize_in_row_chunks(
 
     import mlx.core as mx
 
+    dtype = mx.bfloat16 if dtype is None else dtype
     total_rows = int(module.weight.shape[0])
     weights: list[Any] = []
     scales: list[Any] = []
@@ -189,7 +194,7 @@ def _requantize_in_row_chunks(
             group_size=module.group_size,
             bits=module.bits,
             mode=module.mode,
-        ).astype(mx.bfloat16)
+        ).astype(dtype)
         parts = mx.quantize(dense_chunk, group_size=group_size, bits=bits, mode=mode)
         weights.append(parts[0])
         scales.append(parts[1])
@@ -440,7 +445,38 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
             "elapsed_s": time.perf_counter() - started,
         }
 
+    from .frspec_draft import frspec_enabled, install_frspec_draft_head
+
+    explicit = frspec_enabled()
+    vocabulary = getattr(rt, "draft_vocabulary", None)
+    automatic = vocabulary is not None and "MTPLX_FRSPEC_DRAFT" not in os.environ
     module = getattr(text, "lm_head", None)
+    if automatic and getattr(rt, "dense_verify_default", False) and "MTPLX_FRSPEC_LEGACY" not in os.environ:
+        # Make only the configured vocabulary's rows on small-memory Macs.
+        # A custom projection or an explicitly selected full head takes its
+        # normal constructor below.
+        tied = module is None and bool(getattr(getattr(text, "args", None), "tie_word_embeddings", False))
+        target = getattr(getattr(text, "model", None), "embed_tokens", None) if tied else module
+        if type(target) in (nn.QuantizedLinear, nn.QuantizedEmbedding) and (
+            target.bits, target.group_size, target.mode
+        ) != (bits, group_size, mode):
+            source = target
+            if tied:
+                source, _ = _make_embedding_as_linear_head(
+                    target, bits=target.bits, group_size=target.group_size, mode=target.mode
+                )
+            compact = install_frspec_draft_head(
+                text, default_vocab=vocabulary, source_head=source, packing=(bits, group_size, mode)
+            )
+            if compact["installed"]:
+                return {
+                    "source": "tied_embedding" if tied else "lm_head",
+                    "original": _embedding_report(target),
+                    "draft_only": _embedding_report(text._mtplx_frspec_draft_head.head),
+                    "reused_existing_quantization": False,
+                    "frspec": compact,
+                }
+            print(f"[frspec] ranked construction declined: {compact}", file=sys.stderr, flush=True)
     if module is not None:
         if _is_rotated_packed_head(module):
             # Prism ML's rotated ternary head (Bonsai) is already 2.25 bits
@@ -525,11 +561,6 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
     else:
         raise AttributeError("model has no lm_head and does not tie output projection to embeddings")
     text._mtplx_draft_lm_head = draft_head
-    from .frspec_draft import frspec_enabled, install_frspec_draft_head
-
-    explicit = frspec_enabled()
-    vocabulary = getattr(rt, "draft_vocabulary", None)
-    automatic = vocabulary is not None and "MTPLX_FRSPEC_DRAFT" not in os.environ
     if automatic or explicit:
         report = dict(report)
         report["frspec"] = install_frspec_draft_head(text, default_vocab=vocabulary)
