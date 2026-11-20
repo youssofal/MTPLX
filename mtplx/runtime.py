@@ -12,7 +12,7 @@ import subprocess
 import sys
 import weakref
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -678,6 +678,7 @@ def load(
     gemma4_target_distribution_mode: str | None = None,
     proj_quant: str | None = None,
     proj_requant: str | None = None,
+    defer_draft_lm_head: bool = False,
 ) -> MTPLXRuntime:
     """Load an MLX model and optionally inject native MTP support.
 
@@ -685,7 +686,9 @@ def load(
     ``MTPLX_PROJ_REQUANT`` environment variables) quantize the trunk
     ``*_proj`` Linears at load time — see :mod:`mtplx.proj_quant`. Applied
     to the trunk only, before MTP injection, so a draft head's precision is
-    never reduced.
+    never reduced. The loader also prepares a routed pack's recommended
+    compact output head. Launchers that install their own spec can defer
+    that step to their existing startup stage.
     """
     path = Path(model_path)
     # The native executor (mtplx/engine) learns each Metal kernel at the
@@ -1195,6 +1198,20 @@ def load(
         a3b_whole_moe_installed=False,
         qwen_row_owned_router_report=router_report,
     )
+    if vocabulary and not defer_draft_lm_head:
+        from .draft_lm_head import _install_draft_lm_head, draft_lm_head_spec_from_runtime_contract
+        from .profiles import get_profile
+
+        spec = None
+        try:
+            spec = draft_lm_head_spec_from_runtime_contract(runtime_metadata)
+            if spec is None:
+                requirement = get_profile((runtime_metadata or {}).get("recommended_profile")).draft_lm_head
+                spec = asdict(requirement) if requirement is not None else None
+        except (AttributeError, TypeError, ValueError) as exc:
+            launch_cuts.model_verdict("compact_draft_vocabulary", f"unusable draft head recommendation: {exc}")
+        if spec is not None:
+            _install_draft_lm_head(runtime, **spec)
     if _signature.is_qwen4(config):
         from .backends import fences as _fences
 

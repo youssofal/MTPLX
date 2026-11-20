@@ -153,6 +153,7 @@ def run_mtp_depth_sweep(
     rt = load(
         model_path,
         mtp=True,
+        defer_draft_lm_head=draft_lm_head_bits is not None,
         contract=MTPContract(**contract_kwargs),
         mtp_adapter=mtp_adapter_path,
         merge_mtp_adapter=merge_mtp_adapter,

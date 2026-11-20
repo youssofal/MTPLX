@@ -228,6 +228,8 @@ def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(mon
     import mlx.core as mx
     from mtplx import mtp_patch, runtime
     from mtplx.kernels import expert_block, recurrent_projections
+    from mtplx.qwen4_draft_device_chain import claim, release
+    from mtplx.sampling import SamplerConfig
     from tests.a3b_tiny_synth import tiny_model, tiny_model_with_draft_head
 
     path = tmp_path / "independent-pack-name"
@@ -257,6 +259,11 @@ def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(mon
     loaded = runtime.load(path, mtp=True)
     assert loaded.routed_moe_lane and loaded.sampled_draft_chain_default
     assert loaded.draft_vocabulary == "builtin:qwen38-code-64k"
+    text = getattr(loaded.model, "language_model", loaded.model)
+    assert text._mtplx_draft_lm_head is text._mtplx_frspec_draft_head
+    plan, why = claim(loaded, SamplerConfig(temperature=0.6, top_p=0.95, top_k=20))
+    assert why is None and plan.rows == 65_536
+    release(plan)
     assert seen == {"projections": 128, "weights": 128, "experts": True}
 
 
