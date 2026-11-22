@@ -339,14 +339,14 @@ def _groups(asking, limit):
     return [g for g in groups if g]
 
 
-def _shared_rounds(rt, group, record):
+def _shared_rounds(rt, group, record, wait=True):
     """Serve a group's program rounds as one shared round (``fast.shared_round``); None where it does not serve
     (the caller serves each alone). A failure of the shared work itself leaves every stream as it was (the shared
     round reads state and writes nothing) and is served alone, counted."""
     from .fast import round_program, shared_round
 
     try:
-        rounds = shared_round.serve(rt, [request for _stream, request in group])
+        rounds = shared_round.serve(rt, [request for _stream, request in group], wait=wait)
     except Exception as exc:  # noqa: BLE001 - the shared work failed: every stream's round alone, counted
         _count(f"fallback.shared_error.{type(exc).__name__}")
         return None
@@ -401,8 +401,12 @@ def run_round(rt, streams):
     shared_streams = 0
     if len(asking) > 1 and shared_round.enabled():
         _choose_depths(rt, asking, shared_round.flexible_mode())
-    for group in _groups(asking, shared.max_rows()):
-        rounds = _shared_rounds(rt, group, record) if len(group) > 1 else None
+    groups = _groups(asking, shared.max_rows())
+    # Every group's shared round goes to the GPU before any stream finishes its round: with several groups, one
+    # group's host work (its walks and commits) runs under the next group's GPU time.
+    served = [(group, _shared_rounds(rt, group, record, wait=len(groups) == 1) if len(group) > 1 else None)
+              for group in groups]
+    for group, rounds in served:
         if rounds is not None:
             shared_streams += len(group)
             _count(f"rounds.shared.n{len(group)}")

@@ -9,8 +9,9 @@ history (the same function the solo round runs), the verify of every stream's pa
 ``round_program.Round`` its solo call would have returned (deciding: the body commits the kept rows the stock way),
 with route "shared".
 
-Exactness: class A against each stream's solo round. The drafter and the decision are the solo round's own
-functions on the stream's own arrays; the verify is ``decode_streams``, checked on its first use of each width
+Exactness: class A against each stream's solo round. The decision is the solo round's own function on the stream's
+own arrays; the drafter is too, or ``shared_draft.propose_streams`` (the streams' blocks and head in one pass, proved
+against each stream's own proposals on first use); the verify is ``decode_streams``, checked on its first use of each width
 against every stream's ``decode_panel`` bit for bit (``fast.shared.check``); a width that disagrees is refused for
 the process and its rounds are served one stream at a time (counted ``shared.decline.<reason>``).
 """
@@ -24,6 +25,7 @@ import mlx.core as mx
 
 from . import round as fast_round
 from . import shared
+from . import shared_draft
 from .routes import count
 
 
@@ -104,10 +106,12 @@ def _plan(rt, request):
     return plan, None
 
 
-def serve(rt, requests):
+def serve(rt, requests, *, wait=True):
     """Serve the round requests of several streams (``generation.RoundRequest``, each from its own stream's
     context) as one shared round. Returns one ``round_program.Round`` per request, or None when the shared round
-    does not serve this set (counted; the caller serves each request alone)."""
+    does not serve this set (counted; the caller serves each request alone). ``wait=False`` (a shape already
+    proved): the round's arrays are handed to the GPU and not waited for (each body's packet read waits), so a
+    caller can start the next group's round under this one's host work."""
     from .decoder import FastPending, stage_spec
     from .round_program import Round, draft_kernel_on, propose
     from .step import stages_for
@@ -140,6 +144,12 @@ def serve(rt, requests):
     model, drafter = rt.model, rt.drafter
     stages = rt.fast._stages.get(spec) or stages_for(spec)
     proposer = draft_glue.propose if draft_glue.enabled() and draft_kernel_on() else propose
+    # The drafting streams' blocks and head in one pass where the shared drafter serves them (``shared_draft``:
+    # each stream's proposals and law as its own call gives them, proved on first use), else one stream at a time.
+    drafting = [p for p in plans if p.k > 0]
+    together = (shared_draft.propose_streams(drafter, model, drafting)
+                if len(drafting) > 1 and proposer is draft_glue.propose else None)
+    together = iter(together) if together is not None else None
     blocks, laws, ids = [], [], []
     for p in plans:
         if p.k == 0:
@@ -147,16 +157,20 @@ def serve(rt, requests):
             laws.append(None)
             blocks.append(p.anchor.reshape(1))
             continue
-        proposed, law = proposer(drafter, model, p.anchor, p.view, p.k, position=p.position, seed=p.seed,
-                                 temperature=p.t_draft, params=p.draft_params)
+        if together is not None:
+            proposed, law = next(together)
+        else:
+            proposed, law = proposer(drafter, model, p.anchor, p.view, p.k, position=p.position, seed=p.seed,
+                                     temperature=p.t_draft, params=p.draft_params)
         ids.append(proposed)
         laws.append(law)
         blocks.append(mx.concatenate([p.anchor.reshape(1), proposed]))
-    # The drafters run on the GPU while Python builds the shared verify.
-    mx.async_eval(blocks)
+        # Each drafter starts on the GPU while Python builds the next one and the shared verify.
+        mx.async_eval(blocks[-1])
     try:
         result = shared.decode_streams(model, blocks, [p.state for p in plans])
         if shared.verdict(key) is None:
+            wait = True
             ok, why = shared.check(model, blocks, [p.state for p in plans], stages, result)
             shared.record_verdict(key, ok, why)
             if not ok:
@@ -166,8 +180,8 @@ def serve(rt, requests):
         for p, (logits, _caps, _deltas), proposed, law in zip(plans, per_stream, ids, laws):
             packets.append(fast_round.decide(logits[0], proposed, position=p.position, seed=p.seed,
                                              temperature=p.t_target, draft=law, params=p.params))
-        mx.eval(packets, blocks, [s[0] for s in per_stream], [s[1] for s in per_stream],
-                [[d.arrays() for d in s[2]] for s in per_stream])
+        (mx.eval if wait else mx.async_eval)(packets, blocks, [s[0] for s in per_stream], [s[1] for s in per_stream],
+                                             [[d.arrays() for d in s[2]] for s in per_stream])
     except ValueError as exc:
         # The GPU refused a launch's thread group at this width (it checks when the launch is encoded): nothing
         # was written to any stream; narrower shared steps from now on, these rounds alone.

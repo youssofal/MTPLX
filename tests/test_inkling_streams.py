@@ -297,7 +297,7 @@ def test_flexible_rounds_are_cut_only_inside_a_shared_round(monkeypatch):
     monkeypatch.setenv("MTPLX_INKLING_SHARED_ROUND", "1")
     log, given = [], []
 
-    def shared(rt, requests):
+    def shared(rt, requests, **_options):
         given.append([r.proposals for r in requests])
         return [("shared", r.proposals) for r in requests]
 
@@ -317,7 +317,7 @@ def test_flexible_rounds_are_cut_only_inside_a_shared_round(monkeypatch):
     assert all(served == ("shared", 0) for _n, served in log)
     # The shared round declines: each stream's round alone, at its own count.
     log.clear()
-    monkeypatch.setattr(shared_round, "serve", lambda rt, requests: None)
+    monkeypatch.setattr(shared_round, "serve", lambda rt, requests, **_options: None)
     assert run() == [[0, 1]] * 4
     assert log and all(served == ("alone", 3) for _n, served in log)
 
@@ -343,3 +343,36 @@ def test_plain_and_off_modes():
     asking = [(None, _request(3, "greedy", 0.9)) for _ in range(5)]
     streams._choose_depths(rt, asking, "off")
     assert [r.proposals for _s, r in asking] == [3] * 5
+
+
+def test_every_group_goes_to_the_gpu_before_any_stream_finishes(monkeypatch):
+    from mtplx.models.inkling.fast import shared_round
+
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_ROUND", "1")
+    order = []
+
+    def body(name):
+        tokens, cache = [], [[], []]
+        boundary = generation.Boundary(tokens, cache, 4)
+        yield boundary
+        served = yield generation.RoundRequest(None, 0, cache, 7, position=4, seed=1, temperature=1.0,
+                                               draft_temperature=1.0, commit=False, stops=(), remaining=9)
+        order.append(("finished", name, served))
+        tokens.append(0)
+        return SimpleNamespace(tokens=tokens, finish_reason="length", stats=SimpleNamespace())
+
+    def shared(rt, requests, wait=True):
+        order.append(("served", len(requests), wait))
+        return [("shared", r.proposals) for r in requests]
+
+    monkeypatch.setattr(shared_round, "serve", shared)
+    monkeypatch.setattr(generation.RoundRequest, "serve", lambda self: ("alone", self.proposals))
+    monkeypatch.setattr(streams, "_scoped_body", lambda rt, prompt, kwargs: body(kwargs["name"]))
+    rt = SimpleNamespace(backend_id="inkling2_loop", mtp_enabled=True, round_cost_ms=None)
+    made = [streams.open_stream(rt, [1, 2, 3, 4], name=n, max_tokens=9) for n in "abcdefghi"]
+    streams.run_round(rt, made)
+    # 9 streams of 8 rows: groups of 4, 4 and 1; both shared groups go out (not waited for) before any stream
+    # finishes, the lone ninth stream is served alone in its turn.
+    assert order[:2] == [("served", 4, False), ("served", 4, False)]
+    assert [e[1] for e in order[2:]] == list("abcdefghi")
+    assert order[-1] == ("finished", "i", ("alone", 7))
