@@ -150,6 +150,7 @@ def served(monkeypatch):
         cap_receipt={"cap": 16, "reason": "test"},
         lock=state.lock,
         module_slots=(openai._stream_module_slots_get, openai._stream_module_slots_set),
+        read_share=None,  # a round at every boundary of a read: the tests count them
     )
     yield state, fake
     state.inkling_streams.shutdown()

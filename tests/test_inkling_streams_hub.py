@@ -89,7 +89,8 @@ def scheduler():
 
 
 def make_hub(scheduler, engine, cap=STREAM_CEILING, lock=None):
-    return StreamHub(scheduler=scheduler, run_round=engine.run_round, cap=cap, lock=lock)
+    # read_share None: a round at every boundary of a read, so the tests that count boundaries count them all.
+    return StreamHub(scheduler=scheduler, run_round=engine.run_round, cap=cap, lock=lock, read_share=None)
 
 
 def submit_all(hub, specs, log):
@@ -415,3 +416,70 @@ def test_stream_cap_arithmetic():
     cap, _ = stream_cap(usable_bytes=18 * gib, weights_bytes=16 * gib, reserved_bytes=int(1.2 * gib),
                         stream_fixed_bytes=320 << 20, bytes_per_token=40_960, explicit_cap=8)
     assert cap == 1
+
+
+class StepClock:
+    """A clock that moves only when the test moves it (exact binary fractions, so the share's comparisons are exact)."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def _reader_body(hub, clock, chunks, chunk_s):
+    def body():
+        for _ in range(chunks):
+            clock.t += chunk_s
+            hub.between_chunks()
+        stream = FakeStream("new", 1)
+        while not stream.done:
+            yield StreamRound(stream)
+        yield StreamFinish(stream)
+        return list(stream.tokens)
+
+    return body
+
+
+def _read_with_decoder(scheduler, *, round_s, chunk_s=0.25, chunks=10, read_share=0.5, pause_max_s=1.0):
+    clock, engine = StepClock(), FakeEngine()
+
+    def run_round(streams):
+        engine.run_round(streams)
+        clock.t += round_s
+
+    hub = StreamHub(scheduler=scheduler, run_round=run_round, cap=STREAM_CEILING, clock=clock,
+                    read_share=read_share, pause_max_s=pause_max_s)
+    release = hold_owner(scheduler)
+    dec = hub.submit(lambda: body("dec", 200, []), request_id="dec")
+    new = hub.submit(_reader_body(hub, clock, chunks, chunk_s), request_id="new")
+    release.set()
+    assert new.result(5) == ["new0"]
+    assert dec.result(5)["tokens"] == [f"dec{i}" for i in range(200)]
+    return hub.snapshot()
+
+
+def test_a_read_gives_the_decoders_at_most_their_share(scheduler):
+    # A decoder round costs what a chunk does: a round at boundaries 1, 2, 4, 6, 8 and 10 (its rounds never take more
+    # than half the reader's own time, give or take one round), so the reader is 1.6x as slow, not 2x.
+    snap = _read_with_decoder(scheduler, round_s=0.25)
+    assert snap["read_boundaries"] == 10
+    assert snap["rounds_during_reads"] == 6 and snap["read_boundaries_without_round"] == 4
+    # The longest the decoder waited: two chunks (between the rounds at boundaries 2 and 4).
+    assert snap["decoder_wait_ms_max"] == 500.0
+    assert snap["read_share"] == 0.5 and snap["pause_max_s"] == 1.0
+
+
+def test_decoders_never_wait_longer_than_the_pause_bound(scheduler):
+    # A decoder round as long as four chunks (many streams served in turn): the share alone would starve the decoder
+    # for eight chunks; the pause bound gives it a round every 1.0 s of waiting.
+    snap = _read_with_decoder(scheduler, round_s=1.0)
+    assert snap["rounds_during_reads"] == 3 and snap["read_boundaries_without_round"] == 7
+    assert snap["decoder_wait_ms_max"] == 1000.0
+
+
+def test_cheap_rounds_run_at_every_boundary(scheduler):
+    # The shared round or a few streams: a round a tenth of a chunk runs at every boundary.
+    snap = _read_with_decoder(scheduler, round_s=0.03125)
+    assert snap["rounds_during_reads"] == 10 and snap["read_boundaries_without_round"] == 0

@@ -27,9 +27,14 @@ each request in a context of its own. A hub (`mtplx/server/inkling_streams.py`) 
    the engine (`mtplx.models.inkling.streams.run_round`), then lets each stream emit its tokens and check its own
    stop conditions. Streams join and leave between rounds.
 2. **Joining while others decode.** One prompt is read at a time, first come first served. Between two chunks of
-   that read, the streams that are already decoding take one round, so they never freeze for a whole prompt read.
-   The reader's chunks are exactly the chunks it would read alone, so its tokens do not change. The longest pause a
-   decoding stream sees is one chunk of another request's read plus one round.
+   that read, the streams that are already decoding take a round, so they never freeze for a whole prompt read.
+   The reader's chunks are exactly the chunks it would read alone, so its tokens do not change. How often they take
+   one is bounded both ways: their rounds during a read take at most half the reader's own time (the reader is at
+   most about 1.5 times as slow as alone, and the decoders get at most a third of the time while it reads), and they
+   never wait more than about a second (plus one chunk) for a round. Cheap rounds (a few streams, or the shared
+   round) run at every chunk boundary; expensive ones (many streams taking turns) every few. `/health`
+   `scheduler.streams` reports the boundaries, the ones without a round, and the decoders' longest wait for a round
+   while another request read its prompt or finished (`decoder_wait_ms_max`).
 3. **Finishing.** A stream that reaches its end (a stop token, `max_tokens`, a stop string, a cancellation) is
    finalized at the hub's top level: its final state is banked and its record written, then its slot frees.
 4. **Other work on the owner thread.** Between two rounds the hub hands the owner thread back whenever other work is
