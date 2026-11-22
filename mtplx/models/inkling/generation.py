@@ -36,6 +36,7 @@ from .fast.state import MAX_PANEL
 from .fast.routes import count
 from .fast import round as fast_round
 from .fast import round_program
+from .fast import shared_round
 from .protocol import completion_text
 from .sampling import NativeDrawsAhead, draw_native, is_native_sampler
 from mtplx.token_ids import token_id_bytes
@@ -95,20 +96,39 @@ class RoundRequest:
     round, each stream getting the ``Round`` its solo call would have returned."""
 
     __slots__ = ("rt", "anchor", "cache", "proposals", "position", "seed", "temperature", "draft_temperature",
-                 "commit", "stops", "remaining")
+                 "commit", "stops", "remaining", "flexible", "rate", "asked")
 
     def __init__(self, rt, anchor, cache, proposals, *, position, seed, temperature, draft_temperature, commit,
-                 stops, remaining):
+                 stops, remaining, flexible=False, rate=None):
         self.rt, self.anchor, self.cache, self.proposals = rt, anchor, cache, proposals
         self.position, self.seed = position, seed
         self.temperature, self.draft_temperature = temperature, draft_temperature
         self.commit, self.stops, self.remaining = commit, stops, remaining
+        # ``flexible``: the stream's tokens do not depend on its proposal count (a greedy target: every token is
+        # the target's argmax after the committed history, and every verify row is the one-row step's), so a
+        # driver of several streams may serve this round with fewer proposals, down to none (a plain step).
+        # ``rate`` is the stream's measured acceptance (its depth controller's), ``asked`` its own choice.
+        self.flexible, self.rate, self.asked = flexible, rate, proposals
 
     def serve(self):
         return round_program.serve(self.rt, self.anchor, self.cache, self.proposals, position=self.position,
                                    seed=self.seed, temperature=self.temperature,
                                    draft_temperature=self.draft_temperature,
                                    **({"stops": self.stops, "remaining": self.remaining} if self.commit else {}))
+
+
+def flexible_kind_of(target_temperature, auto_depth, seed_explicit):
+    """Which rounds a driver of several streams may cut to fewer proposals (``RoundRequest.flexible``): a greedy
+    target's, "greedy" (its tokens are the argmax chain after its committed history whatever the count: class A),
+    and behind ``MTPLX_INKLING_PLAIN_UNSEEDED=1`` a sampled target's whose seed the server drew, "unseeded" (the same
+    output law, other tokens: class B). None for an explicit depth (always kept) and for every other request."""
+    if not auto_depth:
+        return None
+    if not target_temperature or target_temperature <= 0:
+        return "greedy"
+    if not seed_explicit and shared_round.unseeded_flexible_enabled():
+        return "unseeded"
+    return None
 
 
 def run_alone(body):
@@ -155,6 +175,7 @@ def generate(
     draft_sampler=None,
     repetition_stop=False,
     verify_strategy=None,
+    seed_explicit=True,
 ):
     """One request alone: ``stream_body``'s rounds back to back, every program round served as it asks."""
     return run_alone(stream_body(
@@ -166,7 +187,7 @@ def generate(
         commit_prompt_state_to_bank=commit_prompt_state_to_bank, vision_splice=vision_splice,
         constraint=constraint, abort_check=abort_check, first_token_logprobs_top_k=first_token_logprobs_top_k,
         store_prefix_snapshot=store_prefix_snapshot, draft_sampler=draft_sampler,
-        repetition_stop=repetition_stop, verify_strategy=verify_strategy,
+        repetition_stop=repetition_stop, verify_strategy=verify_strategy, seed_explicit=seed_explicit,
     ))
 
 
@@ -197,7 +218,13 @@ def stream_body(
     draft_sampler=None,
     repetition_stop=False,
     verify_strategy=None,
+    seed_explicit=True,
 ):
+    """One request's loop as a resumable body (see ``Boundary``, ``RoundRequest``, ``run_alone``).
+
+    ``seed_explicit``: the client (or the operator) chose the seed. False only when the server drew it itself:
+    then no solo run exists that anyone could compare with, and with ``MTPLX_INKLING_PLAIN_UNSEEDED=1`` a sampled
+    round in company may take fewer proposals than its own choice (same output law, other tokens: class B)."""
     if rt.drafter is None:
         raise RuntimeError("DSpark requires the Inkling draft weights")
     # depth None (no explicit depth from the operator or the client) = the per-round choice
@@ -288,6 +315,7 @@ def stream_body(
     depth_control = (fast_draft.DepthByYield(cost_ms=getattr(rt, "round_cost_ms", None) or fast_draft.RC6_COST_MS_2K,
                                              max_depth=rt.drafter.width - 1)
                      if depth is None else None)
+    flexible_kind = flexible_kind_of(target_temperature, depth_control is not None, seed_explicit)
     stop = (
         _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
     )
@@ -477,7 +505,9 @@ def stream_body(
             served = yield RoundRequest(rt, anchor, cache, min(selected_depth, remaining), position=position,
                                         seed=round_seed, temperature=target_temperature,
                                         draft_temperature=draft_temperature, commit=round_commit_on,
-                                        stops=stop, remaining=remaining)
+                                        stops=stop, remaining=remaining,
+                                        flexible=flexible_kind,
+                                        rate=depth_control.rate() if depth_control is not None else None)
         if served is not None:
             block = proposed = served.block
             device_proposal_rounds += 1

@@ -33,6 +33,21 @@ def enabled():
     return os.environ.get("MTPLX_INKLING_SHARED_ROUND", "off").strip().lower() not in ("0", "off", "false", "no")
 
 
+def unseeded_flexible_enabled():
+    """Whether a sampled request whose seed the server drew may have its rounds cut to fewer proposals in company
+    (``RoundRequest.flexible == "unseeded"``): the same output law, other tokens than a solo run would draw (class
+    B). Off unless ``MTPLX_INKLING_PLAIN_UNSEEDED=1`` (the founder's decision)."""
+    return os.environ.get("MTPLX_INKLING_PLAIN_UNSEEDED", "off").strip().lower() in ("1", "on", "true", "yes")
+
+
+def flexible_mode():
+    """How flexible rounds are cut in company: ``auto`` (default: the counts that give the most expected tokens a
+    ms across the boundary), ``plain`` (no proposals: one row a stream), ``off`` (never cut).
+    ``MTPLX_INKLING_FLEXIBLE_DEPTH``."""
+    mode = os.environ.get("MTPLX_INKLING_FLEXIBLE_DEPTH", "auto").strip().lower()
+    return mode if mode in ("auto", "plain", "off") else "auto"
+
+
 class _Plan:
     """One stream's part of a shared round, built from its ``RoundRequest``."""
 
@@ -61,7 +76,8 @@ def _plan(rt, request):
         return None, "engine_off"
     if rt.drafter is None:
         return None, "no_drafter"
-    if not 1 <= k <= MAX_PROPOSALS:
+    # No proposals: a plain step of the anchor (a flexible round its driver cut to none).
+    if not 0 <= k <= MAX_PROPOSALS:
         return None, "proposals"
     cache = request.cache
     why = rt.fast.decline(k + 1, cache)
@@ -69,9 +85,11 @@ def _plan(rt, request):
         return None, f"step_{why}"
     state = DecodeState(rt.model, cache[: rt.trunk_entries])
     state.prepare()
-    view, draft_in = draft_inputs(rt.drafter, cache[rt.trunk_entries:], state.length)
-    if view is None:
-        return None, draft_in
+    view = None
+    if k:
+        view, draft_in = draft_inputs(rt.drafter, cache[rt.trunk_entries:], state.length)
+        if view is None:
+            return None, draft_in
     plan = _Plan()
     plan.request, plan.state, plan.view, plan.k = request, state, view, k
     plan.anchor = mx.array([int(request.anchor)], mx.int32)
@@ -102,11 +120,15 @@ def serve(rt, requests):
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return _decline("device")
     spec = stage_spec()
-    rows = sum(int(r.proposals) + 1 for r in requests)
+    widths = [int(r.proposals) + 1 for r in requests]
+    rows = sum(widths)
+    key = shared.key_of(widths)
+    if rows > shared.max_rows():
+        return _decline("dispatch_cap")
     why = shared.reason(rt.model, spec, rows)
     if why is not None:
         return _decline(why)
-    if shared.verdict(rows) is False:
+    if shared.verdict(key) is False:
         return _decline(f"refused_r{rows}")
     plans = []
     for request in requests:
@@ -120,6 +142,11 @@ def serve(rt, requests):
     proposer = draft_glue.propose if draft_glue.enabled() and draft_kernel_on() else propose
     blocks, laws, ids = [], [], []
     for p in plans:
+        if p.k == 0:
+            ids.append(mx.zeros((0,), mx.int32))
+            laws.append(None)
+            blocks.append(p.anchor.reshape(1))
+            continue
         proposed, law = proposer(drafter, model, p.anchor, p.view, p.k, position=p.position, seed=p.seed,
                                  temperature=p.t_draft, params=p.draft_params)
         ids.append(proposed)
@@ -127,19 +154,27 @@ def serve(rt, requests):
         blocks.append(mx.concatenate([p.anchor.reshape(1), proposed]))
     # The drafters run on the GPU while Python builds the shared verify.
     mx.async_eval(blocks)
-    result = shared.decode_streams(model, blocks, [p.state for p in plans])
-    if shared.verdict(rows) is None:
-        ok, why = shared.check(model, blocks, [p.state for p in plans], stages, result)
-        shared.record_verdict(rows, ok, why)
-        if not ok:
-            return _decline(f"refused_r{rows}")
-    per_stream = shared.split(*result)
-    packets = []
-    for p, (logits, _caps, _deltas), proposed, law in zip(plans, per_stream, ids, laws):
-        packets.append(fast_round.decide(logits[0], proposed, position=p.position, seed=p.seed,
-                                         temperature=p.t_target, draft=law, params=p.params))
-    mx.eval(packets, blocks, [s[0] for s in per_stream], [s[1] for s in per_stream],
-            [[d.arrays() for d in s[2]] for s in per_stream])
+    try:
+        result = shared.decode_streams(model, blocks, [p.state for p in plans])
+        if shared.verdict(key) is None:
+            ok, why = shared.check(model, blocks, [p.state for p in plans], stages, result)
+            shared.record_verdict(key, ok, why)
+            if not ok:
+                return _decline(f"refused_r{rows}")
+        per_stream = shared.split(*result)
+        packets = []
+        for p, (logits, _caps, _deltas), proposed, law in zip(plans, per_stream, ids, laws):
+            packets.append(fast_round.decide(logits[0], proposed, position=p.position, seed=p.seed,
+                                             temperature=p.t_target, draft=law, params=p.params))
+        mx.eval(packets, blocks, [s[0] for s in per_stream], [s[1] for s in per_stream],
+                [[d.arrays() for d in s[2]] for s in per_stream])
+    except ValueError as exc:
+        # The GPU refused a launch's thread group at this width (it checks when the launch is encoded): nothing
+        # was written to any stream; narrower shared steps from now on, these rounds alone.
+        if not shared.dispatch_refused(exc):
+            raise
+        shared.record_dispatch_refusal(rows, str(exc))
+        return _decline("dispatch_refused")
     count(f"shared.round.n{len(plans)}")
     count("shared.rows", rows)
     rounds = []
@@ -157,4 +192,4 @@ def last():
     return dict(_LAST)
 
 
-__all__ = ["enabled", "last", "serve"]
+__all__ = ["enabled", "flexible_mode", "last", "serve", "unseeded_flexible_enabled"]

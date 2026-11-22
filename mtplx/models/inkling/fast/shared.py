@@ -148,7 +148,9 @@ def _experts(layer, source, partial, states, visit, segments, dtype):
                                                        None, dtype)
     tail = stacked_tails(states, visit, 3).reshape(-1, ex.HIDDEN)
     defines = (("CONV_FORM", 0), ("DIVISOR", ex._divisor_bits()))
-    cols = 32
+    # Columns a thread group covers: each thread computes one (row, column) element, so the column count moves no
+    # value; the group stays at 512 threads or fewer for any panel (older GPUs cap some pipelines below 1,024).
+    cols = 32 if rows <= 16 else 16
     out, conv_rows = ex._kernel("combine_rows_streams", fp4, defines)(
         inputs=[raw, *([mid_outer] if fp4 else []), experts, prob, *([block.down.outer] if fp4 else []),
                 layer.convs[3].weight, tail, part, segments.seg],
@@ -248,8 +250,39 @@ def _same(a, b):
     return a.shape == b.shape and a.dtype == b.dtype and bool(mx.array_equal(_bits(a), _bits(b)).item())
 
 
-#: rows -> True once a shared step of that width gave every stream its own decode_panel's bits on this Mac.
+#: key_of(widths) -> True once a shared step of that shape gave every stream its own decode_panel's bits on this
+#: Mac, False once one did not.
 _VERDICTS: dict = {}
+#: The widest panel this Mac's GPU dispatched for the shared step (lowered when a launch's thread group is refused).
+_CAP = {"rows": MAX_ROWS}
+
+
+def key_of(widths):
+    """What a first-use proof covers: the panel's rows, and whether a stream rides with a single row (a one-row
+    stream's solo step is the plain step, a panel of two or more rows the verify step)."""
+    widths = [int(w) for w in widths]
+    return (sum(widths), min(widths) == 1)
+
+
+def max_rows():
+    """Rows one shared step may carry on this Mac now."""
+    return _CAP["rows"]
+
+
+def dispatch_refused(exc):
+    """Whether ``exc`` is the GPU refusing a launch's thread group (older GPUs cap some pipelines below 1,024)."""
+    return isinstance(exc, ValueError) and "thread group size" in str(exc).lower()
+
+
+def record_dispatch_refusal(rows, why):
+    """A launch of a ``rows``-row shared step was refused by this Mac's GPU: narrower steps from now on (counted,
+    one line printed)."""
+    rows = int(rows)
+    if rows - 1 < _CAP["rows"]:
+        _CAP["rows"] = max(1, rows - 1)
+        count(f"shared.dispatch_refused.r{rows}")
+        print(f"[mtplx] inkling: this GPU refused a {rows}-row shared step ({why}); shared steps carry at most "
+              f"{_CAP['rows']} rows from now on", flush=True)
 
 
 def check(model, blocks, states, stages, shared_result):
@@ -278,17 +311,20 @@ def check(model, blocks, states, stages, shared_result):
     return True, None
 
 
-def verdict(rows):
-    return _VERDICTS.get(int(rows))
+def verdict(key):
+    """True (proved), False (refused) or None (not yet tried) for a shape ``key_of(widths)``."""
+    return _VERDICTS.get(tuple(key))
 
 
-def record_verdict(rows, ok, why=None):
-    _VERDICTS[int(rows)] = bool(ok)
-    count(f"shared.proof.r{rows}.{'proved' if ok else 'refused'}")
+def record_verdict(key, ok, why=None):
+    rows, single = key = tuple(key)
+    _VERDICTS[key] = bool(ok)
+    count(f"shared.proof.r{rows}{'s' if single else ''}.{'proved' if ok else 'refused'}")
     if not ok:
-        print(f"[mtplx] inkling: the shared step at {rows} rows disagreed with each stream alone ({why}); "
-              f"rounds of that width are served one stream at a time", flush=True)
+        print(f"[mtplx] inkling: the shared step at {rows} rows{' (a one-row stream inside)' if single else ''} "
+              f"disagreed with each stream alone ({why}); rounds of that shape are served one stream at a time",
+              flush=True)
 
 
-__all__ = ["MAX_ROWS", "Segments", "check", "decode_streams", "reason", "record_verdict", "split", "stacked_tails",
-           "verdict"]
+__all__ = ["MAX_ROWS", "Segments", "check", "decode_streams", "dispatch_refused", "key_of", "max_rows", "reason",
+           "record_dispatch_refusal", "record_verdict", "split", "stacked_tails", "verdict"]

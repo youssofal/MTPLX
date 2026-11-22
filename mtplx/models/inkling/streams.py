@@ -15,9 +15,11 @@ land in its receipts and nowhere else, whatever runs between two of its rounds (
 request's prompt read that calls ``run_round`` from its chunk callback).
 
 Exactness: a stream's tokens and logits are its solo run's for the same seed (class A), at any number of streams, in
-any order, with streams joining and leaving between rounds. This version serves the streams of a call one after
-another, each its own solo round (exact by construction); the shared round replaces the inside of ``run_round`` and
-nothing else.
+any order, with streams joining and leaving between rounds. With the shared round off the streams of a call are served
+one after another, each its own solo round (exact by construction). With it on (``fast.shared_round``) their program
+rounds share one verify step whose every row equals the one-row step's, each stream keeping its own proposals and
+decision; a greedy stream's round may be cut to fewer proposals (``RoundRequest.flexible``: a greedy stream's tokens
+are the target's argmax after its committed history whatever its proposal count), a sampled stream's never.
 
 A stream that fails (a non-finite row, a grammar error, a callback that raised) is closed with ``stream.error`` set;
 ``run_round`` finishes the round for the others and returns normally, and ``finish_stream`` raises that error for
@@ -257,6 +259,73 @@ def open_stream(rt, prompt_ids, **kwargs):
     return stream
 
 
+#: A shared round's cost in ms on Bare Speed (M5 Max, 4K history; ``k1/rowcurve`` receipts): a fixed part, each
+#: verify row, each proposal (the drafter), each stream that drafts (its drafter's fixed part and its decision), each
+#: stream that only steps. Scaled per load by the depth controller's measured one-proposal round.
+SHARED_COST_MS = {"fixed": 8.7, "row": 3.4, "proposal": 0.85, "drafting": 1.6, "plain": 0.3}
+_SOLO_K1_MS = 8.7 + 2 * 3.4 + 0.85 + 1.6
+
+
+def _expected(k, rate):
+    total, chain = 1.0, 1.0
+    for _ in range(int(k)):
+        chain *= rate
+        total += chain
+    return total
+
+
+def _choose_depths(rt, asking, mode="auto"):
+    """Proposal counts for the flexible rounds (``RoundRequest.flexible``: greedy streams, whose tokens the count
+    never changes, and with its switch unseeded sampled ones) that give the most expected tokens a ms across every
+    stream at this boundary (Dinkelbach's iteration over the shared round's cost); the other streams keep their own
+    counts. ``mode`` "plain" gives every flexible round none (one row a stream), "off" leaves them. Each flexible
+    request keeps ``asked`` (its own choice) and may get fewer, down to none."""
+    flexible = [r for _s, r in asking if getattr(r, "flexible", False)]
+    if not flexible or mode == "off":
+        return
+    if mode == "plain":
+        for r in flexible:
+            r.proposals = 0
+        return
+    table = getattr(rt, "round_cost_ms", None)
+    scale = 1.0
+    try:
+        if table and len(table) > 1 and float(table[1]) > 0:
+            scale = min(3.0, max(0.33, float(table[1]) / _SOLO_K1_MS))
+    except (TypeError, ValueError):
+        scale = 1.0
+    c = {name: value * scale for name, value in SHARED_COST_MS.items()}
+
+    def cost(k):
+        return c["row"] * (k + 1) + (c["drafting"] + c["proposal"] * k if k else c["plain"])
+
+    def rate_of(request):
+        rate = getattr(request, "rate", None)
+        return 0.7 if rate is None else min(0.99, max(0.0, float(rate)))
+
+    fixed_tokens = sum(_expected(r.proposals, rate_of(r)) for _s, r in asking if not getattr(r, "flexible", False))
+    fixed_cost = c["fixed"] + sum(cost(int(r.proposals)) for _s, r in asking if not getattr(r, "flexible", False))
+    choice = {id(r): int(r.asked) for r in flexible}
+    ratio = 0.0
+    for _ in range(12):
+        for r in flexible:
+            a = rate_of(r)
+            best, value = 0, None
+            for k in range(0, int(r.asked) + 1):
+                v = _expected(k, a) - ratio * cost(k)
+                if value is None or v > value + 1e-12:
+                    best, value = k, v
+            choice[id(r)] = best
+        tokens = fixed_tokens + sum(_expected(choice[id(r)], rate_of(r)) for r in flexible)
+        spent = fixed_cost + sum(cost(choice[id(r)]) for r in flexible)
+        new_ratio = tokens / spent
+        if abs(new_ratio - ratio) <= 1e-12:
+            break
+        ratio = new_ratio
+    for r in flexible:
+        r.proposals = choice[id(r)]
+
+
 def _groups(asking, limit):
     """Consecutive groups of (stream, request) whose verify rows fit one shared step."""
     groups, rows = [[]], 0
@@ -286,6 +355,8 @@ def _shared_rounds(rt, group, record):
     for (stream, request), served in zip(group, rounds):
         stream.context.run(round_program._note, "shared", None, int(request.proposals))
         stream.context.run(_count_in_receipt, f"round.shared.k{int(request.proposals)}")
+        if int(request.proposals) != int(request.asked):
+            stream.context.run(_count_in_receipt, f"round.shared.flexible_cut.{request.flexible}")
         record.rows += int(request.proposals) + 1
     return rounds
 
@@ -303,10 +374,12 @@ def run_round(rt, streams):
     streams it is given. Returns a ``RoundRecord``.
 
     With several live streams, each first runs to its round's request (its copy-lane, host and plain rounds run
-    whole inside its own body, alone); the program rounds asked for are then served as shared rounds of at most
-    ``fast.shared.MAX_ROWS`` verify rows (``fast.shared_round``), each stream getting the round its solo call would
-    return, or alone where the shared round does not serve; then each stream finishes its round."""
-    from .fast import shared
+    whole inside its own body, alone); the flexible rounds (greedy streams) get the proposal counts that give the most
+    expected tokens a ms across the boundary (``_choose_depths``); the program rounds are then served as shared rounds
+    of at most ``fast.shared.MAX_ROWS`` verify rows (``fast.shared_round``), each stream getting the round its solo
+    call would return for its count, or alone at its own count where the shared round does not serve; then each
+    stream finishes its round."""
+    from .fast import shared, shared_round
 
     started = time.perf_counter()
     live = [s for s in streams if not s.done]
@@ -326,7 +399,9 @@ def run_round(rt, streams):
         if isinstance(message, RoundRequest):
             asking.append((stream, message))
     shared_streams = 0
-    for group in _groups(asking, shared.MAX_ROWS):
+    if len(asking) > 1 and shared_round.enabled():
+        _choose_depths(rt, asking, shared_round.flexible_mode())
+    for group in _groups(asking, shared.max_rows()):
         rounds = _shared_rounds(rt, group, record) if len(group) > 1 else None
         if rounds is not None:
             shared_streams += len(group)
@@ -335,6 +410,8 @@ def run_round(rt, streams):
             if rounds is not None:
                 message = stream._advance(rounds[i])
             else:
+                # Served alone: the stream's own proposal count, whatever the shared round would have taken.
+                request.proposals = request.asked
                 message = request
                 while isinstance(message, RoundRequest):
                     try:

@@ -253,3 +253,93 @@ def test_each_stream_counts_into_its_own_receipt(monkeypatch):
     assert seen["a"].get("test.a") == 2 and "test.b" not in seen["a"]
     assert seen["b"].get("test.b") == 4 and "test.a" not in seen["b"]
     assert routes.request_receipt.get() is None
+
+
+def _request(proposals, flexible, rate):
+    return generation.RoundRequest(None, 0, None, proposals, position=0, seed=1,
+                                   temperature=0.0 if flexible else 1.0, draft_temperature=0.0, commit=False,
+                                   stops=(), remaining=99, flexible=flexible, rate=rate)
+
+
+def test_flexible_rounds_take_the_most_tokens_a_ms_across_the_boundary():
+    rt = SimpleNamespace(round_cost_ms=None)
+    # Four greedy streams: at this many rows a plain step each yields more tokens a ms than any drafting.
+    asking = [(None, _request(3, True, 0.7)) for _ in range(4)]
+    streams._choose_depths(rt, asking)
+    assert [r.proposals for _s, r in asking] == [0, 0, 0, 0]
+    assert all(r.asked == 3 for _s, r in asking)
+    # Two greedy streams that accept well: drafting still pays, never past their own count.
+    asking = [(None, _request(3, True, 0.75)) for _ in range(2)]
+    streams._choose_depths(rt, asking)
+    assert [r.proposals for _s, r in asking] == [2, 2]
+    # A sampled stream keeps its own count (its tokens depend on it); its greedy company is cut.
+    asking = [(None, _request(3, False, 0.7))] + [(None, _request(3, True, 0.7)) for _ in range(3)]
+    streams._choose_depths(rt, asking)
+    assert [r.proposals for _s, r in asking] == [3, 0, 0, 0]
+
+
+def _flexible_body(name, rounds, log):
+    tokens, cache = [], [[], []]
+    boundary = generation.Boundary(tokens, cache, 4)
+    for r in range(rounds):
+        yield boundary
+        served = yield generation.RoundRequest(None, 0, cache, 3, position=4 + r, seed=1, temperature=0.0,
+                                               draft_temperature=0.0, commit=False, stops=(), remaining=9,
+                                               flexible="greedy", rate=0.7)
+        log.append((name, served))
+        tokens.append(r)
+    return SimpleNamespace(tokens=tokens, finish_reason="length", stats=SimpleNamespace())
+
+
+def test_flexible_rounds_are_cut_only_inside_a_shared_round(monkeypatch):
+    from mtplx.models.inkling.fast import shared_round
+
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_ROUND", "1")
+    log, given = [], []
+
+    def shared(rt, requests):
+        given.append([r.proposals for r in requests])
+        return [("shared", r.proposals) for r in requests]
+
+    monkeypatch.setattr(shared_round, "serve", shared)
+    monkeypatch.setattr(generation.RoundRequest, "serve", lambda self: ("alone", self.proposals))
+    monkeypatch.setattr(streams, "_scoped_body", lambda rt, prompt, kwargs: _flexible_body(kwargs["name"], 2, log))
+    rt = SimpleNamespace(backend_id="inkling2_loop", mtp_enabled=True, round_cost_ms=None)
+
+    def run():
+        made = [streams.open_stream(rt, [1, 2, 3, 4], name=n, max_tokens=9) for n in "abcd"]
+        while not all(s.done for s in made):
+            streams.run_round(rt, made)
+        return [streams.finish_stream(rt, s).tokens for s in made]
+
+    assert run() == [[0, 1]] * 4
+    assert given == [[0, 0, 0, 0]] * 2
+    assert all(served == ("shared", 0) for _n, served in log)
+    # The shared round declines: each stream's round alone, at its own count.
+    log.clear()
+    monkeypatch.setattr(shared_round, "serve", lambda rt, requests: None)
+    assert run() == [[0, 1]] * 4
+    assert log and all(served == ("alone", 3) for _n, served in log)
+
+
+def test_which_rounds_may_be_cut(monkeypatch):
+    kind = generation.flexible_kind_of
+    monkeypatch.delenv("MTPLX_INKLING_PLAIN_UNSEEDED", raising=False)
+    assert kind(0.0, True, True) == "greedy"            # greedy: the same tokens at any count (class A)
+    assert kind(0.0, False, True) is None               # an explicit depth is kept
+    assert kind(1.0, True, True) is None                # seeded sampled: its solo tokens are the contract
+    assert kind(1.0, True, False) is None               # unseeded sampled: only behind the switch (class B)
+    monkeypatch.setenv("MTPLX_INKLING_PLAIN_UNSEEDED", "1")
+    assert kind(1.0, True, False) == "unseeded"
+    assert kind(1.0, True, True) is None
+    assert kind(0.7, False, False) is None
+
+
+def test_plain_and_off_modes():
+    rt = SimpleNamespace(round_cost_ms=None)
+    asking = [(None, _request(2, False, 0.7))] + [(None, _request(3, "greedy", 0.9)) for _ in range(2)]
+    streams._choose_depths(rt, asking, "plain")
+    assert [r.proposals for _s, r in asking] == [2, 0, 0]
+    asking = [(None, _request(3, "greedy", 0.9)) for _ in range(5)]
+    streams._choose_depths(rt, asking, "off")
+    assert [r.proposals for _s, r in asking] == [3] * 5
