@@ -28,6 +28,7 @@ rows; ``reason`` says why not otherwise.
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 
 import mlx.core as mx
 
@@ -155,10 +156,55 @@ def _caps(segments, states, visit, window):
     return found
 
 
+#: Tails one gather launch stacks (one buffer each of the 31 a launch binds).
+TAILS_A_LAUNCH = 8
+
+
+def _gather_text(n):
+    pick = " : ".join(f"s == {i} ? t{i}[i]" for i in range(n - 1)) + f" : t{n - 1}[i]" if n > 1 else "t0[i]"
+    return ("    const uint i = thread_position_in_grid.x;\n"
+            "    const uint s = thread_position_in_grid.y;\n"
+            "    if (i >= uint(SIZE)) {\n"
+            "        return;\n"
+            "    }\n"
+            f"    out[size_t(s) * uint(SIZE) + i] = {pick};\n")
+
+
+@lru_cache(maxsize=None)
+def _gather_kernel(n):
+    from .. import launch_limits
+
+    return launch_limits.kernel(name=f"mtplx_inkling_fast_stack_tails{n}", input_names=[f"t{i}" for i in range(n)],
+                                output_names=["out"], source=_gather_text(n))
+
+
+def _gather(tails):
+    """``tails`` (each ``(1, 3, width)`` float32) stacked ``(n, 3, width)`` in one launch: a copy, so the same values
+    (``mx.concatenate`` makes one copy launch a tail)."""
+    n = len(tails)
+    size = int(tails[0].size)
+    (out,) = _gather_kernel(n)(
+        inputs=list(tails), template=[("SIZE", size)], grid=(-(-size // 256) * 256, n, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(n, *tails[0].shape[1:])], output_dtypes=[tails[0].dtype])
+    return out
+
+
 def stacked_tails(states, visit, slot):
-    """Every stream's committed tail of one convolution, stacked ``(S, 3, width)`` float32."""
+    """Every stream's committed tail of one convolution, stacked ``(S, 3, width)`` float32: one gather launch for up
+    to ``TAILS_A_LAUNCH`` streams (not one copy a stream), where every tail is a float32 array of one shape."""
     tails = [st.tail(visit, slot) for st in states]
-    return tails[0] if len(tails) == 1 else mx.concatenate(tails, axis=0)
+    if len(tails) == 1:
+        return tails[0]
+    first = tails[0]
+    if (not _GATHER_ON[0] or first.dtype != mx.float32 or any(t.shape != first.shape or t.dtype != first.dtype
+                                                             for t in tails)):
+        return mx.concatenate(tails, axis=0)
+    parts = [_gather(tails[g:g + TAILS_A_LAUNCH]) for g in range(0, len(tails), TAILS_A_LAUNCH)]
+    return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0)
+
+
+#: The tails' gather launch (off: ``mx.concatenate``, one copy launch a tail): ``MTPLX_INKLING_SHARED_GATHER=0``.
+_GATHER_ON = [os.environ.get("MTPLX_INKLING_SHARED_GATHER", "on").strip().lower() not in ("0", "off", "false", "no")]
 
 
 def reason(model, spec, rows, dtype=None):
