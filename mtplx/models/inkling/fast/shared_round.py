@@ -32,9 +32,10 @@ from .routes import count
 
 
 def enabled():
-    """The shared round: off unless ``MTPLX_INKLING_SHARED_ROUND=1`` (off: every stream's round alone, one after
-    another, exact by construction)."""
-    return os.environ.get("MTPLX_INKLING_SHARED_ROUND", "off").strip().lower() not in ("0", "off", "false", "no")
+    """The shared round: on unless ``MTPLX_INKLING_SHARED_ROUND=0`` (off: every stream's round alone, one after
+    another, exact by construction). One stream alone never reaches it (``streams.run_round`` serves a lone stream its
+    solo round); with company each shape's first use is proved against every stream's own step before it serves."""
+    return os.environ.get("MTPLX_INKLING_SHARED_ROUND", "on").strip().lower() not in ("0", "off", "false", "no")
 
 
 def unseeded_flexible_enabled():

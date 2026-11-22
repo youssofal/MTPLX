@@ -67,6 +67,8 @@ def _host_model(monkeypatch):
     monkeypatch.setattr(generation, "restore_or_prefill_prompt_state", _prefill)
     monkeypatch.setenv("MTPLX_INKLING_RECEIPT_TOKEN_HASH", "1")
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
+    # The toy runtime has no fast decoder: the tests that share a round fake the shared round and say so.
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_ROUND", "0")
     with mx.stream(mx.cpu):
         yield
 
@@ -572,3 +574,18 @@ def test_a_copy_verify_and_a_program_round_share_one_call(monkeypatch):
     assert log == [("served", [("VerifyRequest", 3), ("RoundRequest", 2)]), ("a", ("verify", 4)),
                    ("b", ("round", 2))]
     assert record.route == "shared" and record.rows == 7
+
+
+def test_the_shared_round_is_on_by_default(monkeypatch):
+    from mtplx.models.inkling.fast import shared, shared_round, shared_site
+
+    monkeypatch.delenv("MTPLX_INKLING_SHARED_ROUND", raising=False)
+    assert shared_round.enabled()
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_ROUND", "0")
+    assert not shared_round.enabled()
+    # its parts: the multi-stream attention and copy rounds in company on, the native replay of the step off
+    monkeypatch.delenv("MTPLX_INKLING_STREAMS_ATTEND", raising=False)
+    monkeypatch.delenv("MTPLX_INKLING_SHARED_COPY", raising=False)
+    monkeypatch.delenv("MTPLX_INKLING_SHARED_NATIVE", raising=False)
+    monkeypatch.setattr(shared, "_ATTEND_REFUSED", [])
+    assert shared.streams_attend_enabled() and generation.copy_rounds_shared() and not shared_site.enabled()
