@@ -21133,6 +21133,13 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
             streams_payload = {"on": True, **stream_hub.snapshot()}
         except Exception as exc:  # noqa: BLE001
             streams_payload = {"on": True, "error": str(exc)}
+        try:
+            # The engine's own counters since load (rounds by route and width, rows, streams opened and finished).
+            counts = getattr(_inkling_stream_calls(), "route_counts", None)
+            if callable(counts):
+                streams_payload["engine_counts"] = dict(counts())
+        except Exception:  # noqa: BLE001 - telemetry never fails /health
+            pass
         policy_label = "inkling_streams"
         if int(streams_payload.get("open") or 0) > 1:
             active_lane = "inkling_streams"

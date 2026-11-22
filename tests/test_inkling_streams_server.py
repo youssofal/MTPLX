@@ -418,10 +418,13 @@ def test_background_request_never_waits_in_line_with_streams(served):
 
 def test_health_reports_the_streams_block(served):
     state, fake = served
+    fake.route_counts = lambda: {"rounds.solo": 2}
     request(state, 60, max_tokens=4)
     payload = openai._mtplx_scheduler_state(state)
     assert payload["streams"]["on"] is True
     assert payload["streams"]["cap"] == 16
+    assert payload["streams"]["engine_counts"] == {"rounds.solo": 2}
+    assert payload["streams"]["streams_per_round"] == {"1": 2}
     assert payload["scheduler_policy"] == "inkling_streams"
 
 
