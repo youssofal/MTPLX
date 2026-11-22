@@ -494,3 +494,81 @@ def test_the_multi_stream_attention_is_on_unless_switched_off_or_refused(monkeyp
     monkeypatch.setenv("MTPLX_INKLING_STREAMS_ATTEND", "1")
     shared._ATTEND_REFUSED.append("mtplx_inkling_fast_attend_merge_streams: refused")
     assert not shared.streams_attend_enabled()
+
+
+def _forced_copy(monkeypatch):
+    """The copy lane proposes three tokens every third round (the toy model mostly follows token + 1)."""
+    from mtplx.models.inkling import copy_draft
+
+    def propose(self, tokens, remaining, constraint=None):
+        if len(tokens) % 3 == 1 and remaining > 3:
+            last = tokens[-1]
+            return [(last + 1) % 17, (last + 2) % 17, (last + 3) % 17]
+        return None
+
+    monkeypatch.setattr(copy_draft.PromptCopy, "propose", propose)
+
+
+def test_copy_rounds_are_asked_of_the_driver_and_may_ride_a_shared_round(monkeypatch):
+    from mtplx.models.inkling.fast import shared_round
+
+    _forced_copy(monkeypatch)
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_COPY", "0")
+    inline = {i: _summary(*_alone(r)) for i, r in enumerate(REQUESTS)}
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_COPY", "1")
+    alone = {i: _summary(*_alone(r)) for i, r in enumerate(REQUESTS)}
+    assert alone == inline                       # alone, the driver serves the verify at once: the same call
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_ROUND", "1")
+    seen = []
+
+    def shared(rt, requests, **_options):
+        # each request's own serve, as one shared call: what a shared step gives every stream
+        seen.append([type(r).__name__ for r in requests])
+        return [r.serve() for r in requests]
+
+    monkeypatch.setattr(shared_round, "serve", shared)
+    n = len(REQUESTS)
+    together, records = _together(list(range(n)), [0] * n)
+    assert together == alone
+    assert any(len(call) > 1 and set(call) == {"VerifyRequest"} for call in seen)
+    assert any(r.route == "shared" for r in records)
+    # Switched off, a copy round verifies inline again (alone and together the same tokens).
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_COPY", "0")
+    seen.clear()
+    together, _records = _together(list(range(n)), [0] * n)
+    assert together == alone
+    assert not seen
+
+
+def test_a_copy_verify_and_a_program_round_share_one_call(monkeypatch):
+    from mtplx.models.inkling.fast import shared_round
+
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_ROUND", "1")
+    log = []
+
+    def body(name, copy):
+        tokens, cache = [], [[], []]
+        boundary = generation.Boundary(tokens, cache, 4)
+        yield boundary
+        if copy:
+            reply = yield generation.VerifyRequest(None, [7, 8, 9, 10], cache)
+        else:
+            reply = yield generation.RoundRequest(None, 0, cache, 2, position=4, seed=1, temperature=1.0,
+                                                  draft_temperature=1.0, commit=False, stops=(), remaining=9)
+        log.append((name, reply))
+        tokens.append(0)
+        return SimpleNamespace(tokens=tokens, finish_reason="length", stats=SimpleNamespace())
+
+    def shared(rt, requests, **_options):
+        log.append(("served", [(type(r).__name__, r.proposals) for r in requests]))
+        return [("verify", len(r.block)) if isinstance(r, generation.VerifyRequest) else ("round", r.proposals)
+                for r in requests]
+
+    monkeypatch.setattr(shared_round, "serve", shared)
+    monkeypatch.setattr(streams, "_scoped_body", lambda rt, prompt, kwargs: body(kwargs["name"], kwargs["copy"]))
+    rt = SimpleNamespace(backend_id="inkling2_loop", mtp_enabled=True, round_cost_ms=None)
+    made = [streams.open_stream(rt, [1, 2, 3, 4], name=n, copy=c, max_tokens=9) for n, c in (("a", True), ("b", False))]
+    record = streams.run_round(rt, made)
+    assert log == [("served", [("VerifyRequest", 3), ("RoundRequest", 2)]), ("a", ("verify", 4)),
+                   ("b", ("round", 2))]
+    assert record.route == "shared" and record.rows == 7

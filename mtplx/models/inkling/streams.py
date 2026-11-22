@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from threading import Lock
 import time
 
-from .generation import Boundary, RoundRequest, stream_body
+from .generation import PROGRAM_REQUESTS, Boundary, RoundRequest, VerifyRequest, stream_body
 
 _lock = Lock()
 _counts: Counter = Counter()
@@ -175,7 +175,7 @@ class InklingStream:
         """One round of this stream alone: into the round, its program round served at once (in its context),
         to the next boundary or the end (the caller accounts its tokens)."""
         message = self._advance()
-        while isinstance(message, RoundRequest):
+        while isinstance(message, PROGRAM_REQUESTS):
             try:
                 reply = self.context.run(message.serve)
             except Exception as exc:  # noqa: BLE001 - handed back to the body, which raises it where it asked
@@ -200,8 +200,10 @@ class InklingStream:
     def _deliver(self):
         """Give the body the shared round a pipelined call left in flight: it reads its packet (waiting for the GPU
         if it must), commits and runs to its next boundary."""
-        served, self._pending = self._pending, None
-        if served is not None and not self.done:
+        held, self._pending = self._pending, None
+        if held is not None and not self.done:
+            request, served = held
+            _note_shared(request)
             self._advance(served)
 
 
@@ -348,7 +350,7 @@ def _serve_alone(stream, request, record):
     """A program round served alone at the stream's own count, then the body to its next boundary."""
     request.proposals = request.asked
     message = request
-    while isinstance(message, RoundRequest):
+    while isinstance(message, PROGRAM_REQUESTS):
         try:
             reply = stream.context.run(message.serve)
         except Exception as exc:  # noqa: BLE001 - raised inside the body, where it asked
@@ -373,7 +375,7 @@ def _pipelined(rt, live, record):
             if stream.done:
                 continue
             message = stream._advance()
-            if isinstance(message, RoundRequest):
+            if isinstance(message, PROGRAM_REQUESTS):
                 asking.append((stream, message))
         if len(asking) > 1:
             _choose_depths(rt, asking, shared_round.flexible_mode())
@@ -385,8 +387,8 @@ def _pipelined(rt, live, record):
                 continue
             shared_streams += len(group)
             _count(f"rounds.shared.n{len(group)}")
-            for (stream, _request), served in zip(group, rounds):
-                stream._pending = served
+            for (stream, request), served in zip(group, rounds):
+                stream._pending = (request, served)
     return shared_streams
 
 
@@ -407,7 +409,7 @@ def _shared_rounds(rt, group, record, wait=True):
     """Serve a group's program rounds as one shared round (``fast.shared_round``); None where it does not serve
     (the caller serves each alone). A failure of the shared work itself leaves every stream as it was (the shared
     round reads state and writes nothing) and is served alone, counted."""
-    from .fast import round_program, shared_round
+    from .fast import shared_round
 
     try:
         rounds = shared_round.serve(rt, [request for _stream, request in group], wait=wait)
@@ -417,12 +419,27 @@ def _shared_rounds(rt, group, record, wait=True):
     if rounds is None:
         return None
     for (stream, request), served in zip(group, rounds):
-        stream.context.run(round_program._note, "shared", None, int(request.proposals))
-        stream.context.run(_count_in_receipt, f"round.shared.k{int(request.proposals)}")
-        if int(request.proposals) != int(request.asked):
-            stream.context.run(_count_in_receipt, f"round.shared.flexible_cut.{request.flexible}")
+        if isinstance(request, VerifyRequest):
+            stream.context.run(_count_in_receipt, f"round.shared.copy.w{int(request.proposals) + 1}")
+        else:
+            stream.context.run(_count_in_receipt, f"round.shared.k{int(request.proposals)}")
+            if int(request.proposals) != int(request.asked):
+                stream.context.run(_count_in_receipt, f"round.shared.flexible_cut.{request.flexible}")
         record.rows += int(request.proposals) + 1
     return rounds
+
+
+def _note_shared(request):
+    """The route the body's round tape reads for a round served inside a shared step, set just before that body
+    resumes (the notes are the process's last route, so each body's is written right before it reads it)."""
+    from .fast import engine_site, round_program
+
+    rows = int(request.proposals) + 1
+    if isinstance(request, VerifyRequest):
+        engine_site._note("shared", None, rows)
+    else:
+        round_program._note("shared", None, int(request.proposals))
+        engine_site._note("shared", None, rows)
 
 
 def _count_in_receipt(name):
@@ -469,7 +486,7 @@ def run_round(rt, streams):
     asking = []
     for stream in live:
         message = stream._advance()
-        if isinstance(message, RoundRequest):
+        if isinstance(message, PROGRAM_REQUESTS):
             asking.append((stream, message))
     t_asked = time.perf_counter()
     shared_streams = 0
@@ -487,6 +504,7 @@ def run_round(rt, streams):
             _count(f"rounds.shared.n{len(group)}")
         for i, (stream, request) in enumerate(group):
             if rounds is not None:
+                _note_shared(request)
                 stream._advance(rounds[i])
             else:
                 # Served alone: the stream's own proposal count, whatever the shared round would have taken.

@@ -27,6 +27,7 @@ from ..launch_limits import GroupRefused
 from . import round as fast_round
 from . import shared
 from . import shared_draft
+from . import shared_site
 from .routes import count
 
 
@@ -52,10 +53,11 @@ def flexible_mode():
 
 
 class _Plan:
-    """One stream's part of a shared round, built from its ``RoundRequest``."""
+    """One stream's part of a shared round, built from its ``RoundRequest`` (or its ``VerifyRequest``: a copy-lane
+    round's block, verified only)."""
 
     __slots__ = ("request", "state", "view", "k", "anchor", "position", "seed", "t_target", "t_draft", "params",
-                 "draft_params", "greedy", "draft_greedy")
+                 "draft_params", "greedy", "draft_greedy", "block")
 
 
 def _decline(reason):
@@ -77,6 +79,19 @@ def _plan(rt, request):
         return None, "fast_off"
     if engine_runtime.mode() == "0":
         return None, "engine_off"
+    if getattr(request, "block", None) is not None:
+        # A copy-lane round: its block verified beside the others, its decision and commit the body's own.
+        cache = request.cache
+        why = rt.fast.decline(k + 1, cache)
+        if why is not None:
+            return None, f"copy_{why}"
+        state = DecodeState(rt.model, cache[: rt.trunk_entries])
+        state.prepare()
+        plan = _Plan()
+        plan.request, plan.state, plan.view, plan.k = request, state, None, k
+        block = request.block
+        plan.block = (block if isinstance(block, mx.array) else mx.array(block)).reshape(-1).astype(mx.int32)
+        return plan, None
     if rt.drafter is None:
         return None, "no_drafter"
     # No proposals: a plain step of the anchor (a flexible round its driver cut to none).
@@ -95,6 +110,7 @@ def _plan(rt, request):
             return None, draft_in
     plan = _Plan()
     plan.request, plan.state, plan.view, plan.k = request, state, view, k
+    plan.block = None
     plan.anchor = mx.array([int(request.anchor)], mx.int32)
     plan.position = mx.array(int(request.position), mx.uint32)
     plan.seed = fast_round._seed_words(request.seed)
@@ -109,7 +125,8 @@ def _plan(rt, request):
 
 def serve(rt, requests, *, wait=True):
     """Serve the round requests of several streams (``generation.RoundRequest``, each from its own stream's
-    context) as one shared round. Returns one ``round_program.Round`` per request, or None when the shared round
+    context) as one shared round. Returns one ``round_program.Round`` per request (for a ``VerifyRequest``, a copy
+    round's verify: the ``(rows, features, pending)`` its own ``rt.verify`` returns), or None when the shared round
     does not serve this set (counted; the caller serves each request alone). ``wait=False`` (a shape already
     proved): the round's arrays are handed to the GPU and not waited for (each body's packet read waits), so a
     caller can start the next group's round under this one's host work."""
@@ -149,12 +166,17 @@ def serve(rt, requests, *, wait=True):
     proposer = draft_glue.propose if draft_glue.enabled() and draft_kernel_on() else propose
     # The drafting streams' blocks and head in one pass where the shared drafter serves them (``shared_draft``:
     # each stream's proposals and law as its own call gives them, proved on first use), else one stream at a time.
-    drafting = [p for p in plans if p.k > 0]
+    drafting = [p for p in plans if p.k > 0 and p.block is None]
     together = (shared_draft.propose_streams(drafter, model, drafting)
                 if len(drafting) > 1 and proposer is draft_glue.propose else None)
     together = iter(together) if together is not None else None
     blocks, laws, ids = [], [], []
     for p in plans:
+        if p.block is not None:
+            ids.append(None)
+            laws.append(None)
+            blocks.append(p.block)
+            continue
         if p.k == 0:
             ids.append(mx.zeros((0,), mx.int32))
             laws.append(None)
@@ -173,7 +195,7 @@ def serve(rt, requests, *, wait=True):
     phases["draft"] = time.perf_counter() - started
     try:
         mark = time.perf_counter()
-        result = shared.decode_streams(model, blocks, [p.state for p in plans])
+        result = shared_site.decode(rt, blocks, [p.state for p in plans], spec)
         phases["verify_build"] = time.perf_counter() - mark
         if shared.verdict(key) is None:
             wait = True
@@ -184,10 +206,12 @@ def serve(rt, requests, *, wait=True):
         per_stream = shared.split(*result)
         packets = []
         for p, (logits, _caps, _deltas), proposed, law in zip(plans, per_stream, ids, laws):
-            packets.append(fast_round.decide(logits[0], proposed, position=p.position, seed=p.seed,
+            packets.append(None if p.block is not None else
+                           fast_round.decide(logits[0], proposed, position=p.position, seed=p.seed,
                                              temperature=p.t_target, draft=law, params=p.params))
         mark = time.perf_counter()
-        (mx.eval if wait else mx.async_eval)(packets, blocks, [s[0] for s in per_stream], [s[1] for s in per_stream],
+        (mx.eval if wait else mx.async_eval)([x for x in packets if x is not None], blocks,
+                                             [s[0] for s in per_stream], [s[1] for s in per_stream],
                                              [[d.arrays() for d in s[2]] for s in per_stream])
         phases["eval_wait" if wait else "submit"] = time.perf_counter() - mark
     except (ValueError, GroupRefused) as exc:
@@ -200,9 +224,16 @@ def serve(rt, requests, *, wait=True):
         return _decline("dispatch_refused")
     count(f"shared.round.n{len(plans)}")
     count("shared.rows", rows)
+    copies = sum(1 for p in plans if p.block is not None)
+    if copies:
+        count("shared.copy_rounds", copies)
     rounds = []
     for p, (logits, captures, deltas), block, packet in zip(plans, per_stream, blocks, packets):
         pending = FastPending(p.state, deltas, p.k + 1)
+        if p.block is not None:
+            # A copy round's verify, as ``FastDecoder.verify`` returns it.
+            rounds.append((logits[0], captures, pending))
+            continue
         rounds.append(Round(block, logits[0], captures, pending, packet, False, "shared"))
     _LAST.update(streams=len(plans), rows=rows, seconds=time.perf_counter() - started, phases=phases)
     return rounds

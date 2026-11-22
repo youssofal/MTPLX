@@ -117,6 +117,34 @@ class RoundRequest:
                                    **({"stops": self.stops, "remaining": self.remaining} if self.commit else {}))
 
 
+class VerifyRequest:
+    """A verify the body asks its driver to serve: ``rt.verify(block, cache)`` for a copy-lane round (its proposals
+    are the prompt's own tokens, so there is no drafter and no decision to share). Alone (``run_alone``) the driver
+    serves it at once, exactly as the body used to call it; a driver of several streams may verify its block inside
+    a shared step beside the other streams' rows, the stream getting the ``(rows, features, pending)`` its own verify
+    would have returned (the body then decides and commits the round as it always does)."""
+
+    __slots__ = ("rt", "block", "cache", "proposals", "asked", "flexible", "rate", "commit")
+
+    def __init__(self, rt, block, cache):
+        self.rt, self.block, self.cache = rt, block, cache
+        self.proposals = self.asked = len(block) - 1
+        self.flexible, self.rate, self.commit = False, None, False
+
+    def serve(self):
+        return self.rt.verify(self.block, self.cache)
+
+
+#: What a body may ask its driver to serve between two boundaries.
+PROGRAM_REQUESTS = (RoundRequest, VerifyRequest)
+
+
+def copy_rounds_shared():
+    """Whether a copy-lane round's verify is asked of the driver (``VerifyRequest``: it may ride a shared step in
+    company) rather than run inline. On unless ``MTPLX_INKLING_SHARED_COPY=0``; alone it is the same call."""
+    return os.environ.get("MTPLX_INKLING_SHARED_COPY", "on").strip().lower() not in ("0", "off", "false", "no")
+
+
 def flexible_kind_of(target_temperature, auto_depth, seed_explicit):
     """Which rounds a driver of several streams may cut to fewer proposals (``RoundRequest.flexible``): a greedy
     target's, "greedy" (its tokens are the argmax chain after its committed history whatever the count: class A),
@@ -141,7 +169,7 @@ def run_alone(body):
         except StopIteration as done:
             return done.value
         reply, error = None, None
-        if isinstance(message, RoundRequest):
+        if isinstance(message, PROGRAM_REQUESTS):
             try:
                 reply = message.serve()
             except BaseException as exc:  # noqa: BLE001 - handed back to the body, which raises it
@@ -541,6 +569,10 @@ def stream_body(
         verify_started = perf_counter()
         if served is not None:
             rows, features, tapes = served.rows, served.features, served.pending
+        elif copied is not None and copy_rounds_shared():
+            # A copy round's verify: the driver serves it (alone: this very call; in company: maybe inside a
+            # shared step, the same rows).
+            rows, features, tapes = yield VerifyRequest(rt, block, cache)
         else:
             rows, features, tapes = rt.verify(block, cache)
         verified_rows = rows

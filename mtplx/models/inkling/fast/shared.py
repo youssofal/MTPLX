@@ -59,9 +59,14 @@ MAX_ROWS = 32
 class Segments:
     """Where each stream's rows sit in the shared panel: ``slices`` (start, stop) per stream, ``seg`` the (R,)
     uint32 row map (stream << 16 | place in its panel), ``pos_rows`` each row's position (its stream's committed
-    tokens plus its place in its panel)."""
+    tokens plus its place in its panel).
 
-    def __init__(self, widths, lengths):
+    ``arrays`` (the native replay site, ``shared_site``): ``(seg, pos_rows, pos, count, newest)`` given as the call's
+    inputs, the last three ``(S,)`` uint32 (each stream's committed tokens, its window rings' row count and newest
+    slot, every window visit of a stream in step). Every integer a step reads then comes from them (a recorded
+    program binds them per call); without them they are made here from the streams' lengths and rings."""
+
+    def __init__(self, widths, lengths, arrays=None):
         if len(widths) != len(lengths) or not widths:
             raise ValueError("one width and one committed length per stream")
         self.widths = [int(w) for w in widths]
@@ -75,22 +80,36 @@ class Segments:
             start += w
         self.rows = start
         self.streams = len(self.widths)
-        self.seg = mx.array([(s << 16) | i for s, w in enumerate(self.widths) for i in range(w)], mx.uint32)
-        self.pos_rows = mx.array([n + i for n, w in zip(self.lengths, self.widths) for i in range(w)], mx.uint32)
+        self._given = None
+        if arrays is None:
+            self.seg = mx.array([(s << 16) | i for s, w in enumerate(self.widths) for i in range(w)], mx.uint32)
+            self.pos_rows = mx.array([n + i for n, w in zip(self.lengths, self.widths) for i in range(w)],
+                                     mx.uint32)
+        else:
+            self.seg, self.pos_rows, pos, count_rows, newest = arrays
+            self._given = {"pos": pos, "length": pos, "count": count_rows, "newest": newest}
         self._scalars = {}
 
     def scalar(self, stream, name, value):
-        """A (1,) uint32 array holding ``value`` for one stream, made once a step."""
+        """A (1,) uint32 array holding ``value`` for one stream, made once a step (cut from the given arrays when
+        the call has them: ``name`` "pos" or "length" the committed tokens, "count" and "newest" the rings')."""
         key = (stream, name, int(value))
         found = self._scalars.get(key)
         if found is None:
-            found = self._scalars[key] = mx.array([int(value)], mx.uint32)
+            if self._given is not None:
+                found = self._given[name][stream:stream + 1]
+            else:
+                found = mx.array([int(value)], mx.uint32)
+            self._scalars[key] = found
         return found
 
     def integers(self, states, visit, window):
         """Every stream's ``(pos, count, newest)`` as (S,) uint32 arrays for one visit's attention (window visits:
         the ring's count and newest slot; global visits: the length for both), made once a step per kind; None when
         a stream's window rings are not in step (its visits would need their own newest slots)."""
+        if self._given is not None:
+            g = self._given
+            return (g["pos"], g["count"], g["newest"]) if window else (g["pos"], g["pos"], g["pos"])
         key = ("integers", bool(window), visit if window else None)
         found = self._scalars.get(key)
         if found is not None:
@@ -272,21 +291,27 @@ def _visit(layer, x, closed, message, states, visit, segments, panel):
 HAND_OVER_VISITS = 4
 
 
-def decode_streams(model, blocks, states, *, capture_ids=None, hand_over=True):
+def decode_streams(model, blocks, states, *, capture_ids=None, hand_over=True, ids=None, arrays=None,
+                   widths=None):
     """``(logits (1, R, vocab), captures, deltas, segments)`` for the panels ``blocks`` (one (W_s,) int32 array a
     stream) against ``states`` (one prepared ``DecodeState`` a stream). Reads every state and writes nothing:
-    ``split`` cuts the result into each stream's ``decode_panel`` result."""
+    ``split`` cuts the result into each stream's ``decode_panel`` result.
+
+    The native replay site (``shared_site``) passes the panel's ``ids`` (R,) int32 and ``widths`` in place of
+    ``blocks`` and the step's integers as ``arrays`` (see ``Segments``), so every value the step reads is one of
+    the call's inputs."""
     from .frame_reads import final_hidden, pass_stack
     from .pass_messages import attach as attach_message, pass_rows
     from .step import Message, Panel, embed, row_stable_head, row_stable_read
     from .. import model as ref
 
     capture_ids = model.capture_ids if capture_ids is None else capture_ids
-    widths = [int(b.shape[-1]) for b in blocks]
-    segments = Segments(widths, [st.length for st in states])
+    widths = [int(b.shape[-1]) for b in blocks] if widths is None else [int(w) for w in widths]
+    segments = Segments(widths, [st.length for st in states], arrays)
     rows = segments.rows
-    panel = Panel(rows, states[0].pos, True)
-    ids = blocks[0].reshape(-1) if len(blocks) == 1 else mx.concatenate([b.reshape(-1) for b in blocks])
+    panel = Panel(rows, states[0].pos if arrays is None else arrays[2][0], True)
+    if ids is None:
+        ids = blocks[0].reshape(-1) if len(blocks) == 1 else mx.concatenate([b.reshape(-1) for b in blocks])
     closed, captured, deltas = [], {}, []
     x = embed(model, ids.astype(mx.int32).reshape(1, rows))
     stack = entry = entry_blocks = pass_reads = None
