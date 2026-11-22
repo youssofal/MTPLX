@@ -83,6 +83,7 @@ class InklingStream:
         self.rounds = 0
         self._body = body
         self._boundary = None
+        self._pending = None   # a shared round handed to the GPU and not yet given to the body (pipelined calls)
 
     # ---------------------------------------------------------------- what the server reads
     @property
@@ -172,8 +173,7 @@ class InklingStream:
 
     def _solo_round(self, record):
         """One round of this stream alone: into the round, its program round served at once (in its context),
-        to the next boundary or the end."""
-        before = len(self._boundary.tokens) if self._boundary is not None else 0
+        to the next boundary or the end (the caller accounts its tokens)."""
         message = self._advance()
         while isinstance(message, RoundRequest):
             try:
@@ -183,22 +183,26 @@ class InklingStream:
                 continue
             record.rows += int(message.proposals) + 1
             message = self._advance(reply)
-        self.rounds += 1
-        after = len(self.output.tokens) if self.output is not None else (
-            len(self._boundary.tokens) if self._boundary is not None else before)
-        record.emitted[id(self)] = max(0, after - before)
 
     def close(self):
         """Give up a stream before its end (the server lost the request without a cancellation the body can see):
         its body is closed inside its own context, so its request scopes unwind where they were entered."""
         if self.done:
             return
+        self._pending = None   # a round in flight is dropped uncommitted: the stream's state stays as it was
         try:
             self.context.run(self._body.close)
         finally:
             self.done = True
             self._boundary = None
             _count("streams.closed")
+
+    def _deliver(self):
+        """Give the body the shared round a pipelined call left in flight: it reads its packet (waiting for the GPU
+        if it must), commits and runs to its next boundary."""
+        served, self._pending = self._pending, None
+        if served is not None and not self.done:
+            self._advance(served)
 
 
 def _scoped_body(rt, prompt_ids, kwargs):
@@ -327,6 +331,65 @@ def _choose_depths(rt, asking, mode="auto"):
         r.proposals = choice[id(r)]
 
 
+#: Streams from which a pipelined call splits them into two cohorts (fewer gain nothing: a cohort of one is served
+#: alone).
+PIPELINE_MIN = 4
+
+
+def pipeline_enabled():
+    """Two cohorts a call, each one's next round handed to the GPU while the other finishes its previous one (the
+    host work of one half under the GPU time of the other). Off unless ``MTPLX_INKLING_PIPELINE=1``."""
+    import os
+
+    return os.environ.get("MTPLX_INKLING_PIPELINE", "off").strip().lower() in ("1", "on", "true", "yes")
+
+
+def _serve_alone(stream, request, record):
+    """A program round served alone at the stream's own count, then the body to its next boundary."""
+    request.proposals = request.asked
+    message = request
+    while isinstance(message, RoundRequest):
+        try:
+            reply = stream.context.run(message.serve)
+        except Exception as exc:  # noqa: BLE001 - raised inside the body, where it asked
+            message = stream._advance(error=exc)
+            continue
+        record.rows += int(message.proposals) + 1
+        message = stream._advance(reply)
+
+
+def _pipelined(rt, live, record):
+    """Two cohorts: for each, deliver its rounds in flight (the previous call's), run its streams to their next
+    requests and hand its shared rounds to the GPU without waiting. Returns the number of streams in shared rounds."""
+    from .fast import shared, shared_round
+
+    half = (len(live) + 1) // 2
+    shared_streams = 0
+    for cohort in (live[:half], live[half:]):
+        for stream in cohort:
+            stream._deliver()
+        asking = []
+        for stream in cohort:
+            if stream.done:
+                continue
+            message = stream._advance()
+            if isinstance(message, RoundRequest):
+                asking.append((stream, message))
+        if len(asking) > 1:
+            _choose_depths(rt, asking, shared_round.flexible_mode())
+        for group in _groups(asking, shared.max_rows()):
+            rounds = _shared_rounds(rt, group, record, wait=False) if len(group) > 1 else None
+            if rounds is None:
+                for stream, request in group:
+                    _serve_alone(stream, request, record)
+                continue
+            shared_streams += len(group)
+            _count(f"rounds.shared.n{len(group)}")
+            for (stream, _request), served in zip(group, rounds):
+                stream._pending = served
+    return shared_streams
+
+
 def _groups(asking, limit):
     """Consecutive groups of (stream, request) whose verify rows fit one shared step."""
     groups, rows = [[]], 0
@@ -387,13 +450,22 @@ def run_round(rt, streams):
     record = RoundRecord(streams=len(live))
     if not live:
         return record
-    if len(live) == 1:
-        record.route = "solo"
-        _count("rounds.solo")
-        live[0]._solo_round(record)
-        _finish_record(record, live, started)
-        return record
+    called = live   # every stream this call advances (accounted at the end, finished or not)
     before = {id(s): len(s._boundary.tokens) if s._boundary is not None else 0 for s in live}
+    if len(live) >= PIPELINE_MIN and pipeline_enabled() and shared_round.enabled():
+        shared_streams = _pipelined(rt, live, record)
+        record.phases = {"pipelined": time.perf_counter() - started}
+        _account(record, called, before, shared_streams, started)
+        return record
+    for stream in live:
+        stream._deliver()   # rounds a pipelined call left in flight
+    live = [s for s in live if not s.done]
+    if len(live) <= 1:
+        if live:
+            _count("rounds.solo")
+            live[0]._solo_round(record)
+        _account(record, called, before, 0, started, route="solo")
+        return record
     asking = []
     for stream in live:
         message = stream._advance()
@@ -415,31 +487,26 @@ def run_round(rt, streams):
             _count(f"rounds.shared.n{len(group)}")
         for i, (stream, request) in enumerate(group):
             if rounds is not None:
-                message = stream._advance(rounds[i])
+                stream._advance(rounds[i])
             else:
                 # Served alone: the stream's own proposal count, whatever the shared round would have taken.
-                request.proposals = request.asked
-                message = request
-                while isinstance(message, RoundRequest):
-                    try:
-                        reply = stream.context.run(message.serve)
-                    except Exception as exc:  # noqa: BLE001 - raised inside the body, where it asked
-                        message = stream._advance(error=exc)
-                        continue
-                    record.rows += int(message.proposals) + 1
-                    message = stream._advance(reply)
+                _serve_alone(stream, request, record)
+    record.phases = {"to_request": t_asked - started, "serve": t_served - t_asked,
+                     "finish": time.perf_counter() - t_served}
+    _account(record, called, before, shared_streams, started)
+    return record
+
+
+def _account(record, live, before, shared_streams, started, route=None):
     for stream in live:
         stream.rounds += 1
         after = len(stream.output.tokens) if stream.output is not None else (
             len(stream._boundary.tokens) if stream._boundary is not None else before[id(stream)])
         record.emitted[id(stream)] = max(0, after - before[id(stream)])
-    record.phases = {"to_request": t_asked - started, "serve": t_served - t_asked,
-                     "finish": time.perf_counter() - t_served}
-    record.route = "shared" if shared_streams else "sequential"
-    if not shared_streams:
+    record.route = route or ("shared" if shared_streams else "sequential")
+    if route is None and not shared_streams:
         _count(f"rounds.sequential.n{len(live)}")
     _finish_record(record, live, started)
-    return record
 
 
 def _finish_record(record, live, started):

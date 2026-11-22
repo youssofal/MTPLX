@@ -376,3 +376,71 @@ def test_every_group_goes_to_the_gpu_before_any_stream_finishes(monkeypatch):
     assert order[:2] == [("served", 4, False), ("served", 4, False)]
     assert [e[1] for e in order[2:]] == list("abcdefghi")
     assert order[-1] == ("finished", "i", ("alone", 7))
+
+
+def test_pipelined_calls_give_each_stream_its_rounds_in_order(monkeypatch):
+    from mtplx.models.inkling.fast import shared_round
+
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_ROUND", "1")
+    monkeypatch.setenv("MTPLX_INKLING_PIPELINE", "1")
+    log, submitted = [], []
+
+    def body(name, rounds):
+        tokens, cache = [], [[], []]
+        boundary = generation.Boundary(tokens, cache, 4)
+        for r in range(rounds):
+            yield boundary
+            served = yield generation.RoundRequest(None, 0, cache, 3, position=4 + r, seed=1, temperature=1.0,
+                                                   draft_temperature=1.0, commit=False, stops=(), remaining=9)
+            log.append((name, r, served))
+            tokens.append(r)
+        return SimpleNamespace(tokens=tokens, finish_reason="length", stats=SimpleNamespace())
+
+    def shared(rt, requests, wait=True):
+        submitted.append((len(requests), wait, [r.position for r in requests]))
+        return [("shared", r.position) for r in requests]
+
+    monkeypatch.setattr(shared_round, "serve", shared)
+    monkeypatch.setattr(generation.RoundRequest, "serve", lambda self: ("alone", self.position))
+    rounds_of = {"a": 3, "b": 3, "c": 2, "d": 3, "e": 1}
+    monkeypatch.setattr(streams, "_scoped_body", lambda rt, prompt, kwargs: body(kwargs["name"], rounds_of[kwargs["name"]]))
+    rt = SimpleNamespace(backend_id="inkling2_loop", mtp_enabled=True, round_cost_ms=None)
+    made = [streams.open_stream(rt, [1, 2, 3, 4], name=n, max_tokens=9) for n in "abcde"]
+    first = streams.run_round(rt, made)
+    # The first call hands both cohorts' rounds to the GPU (abc, de), not waited for; nothing is delivered yet.
+    assert submitted == [(3, False, [4, 4, 4]), (2, False, [4, 4])]
+    assert log == [] and sum(first.emitted.values()) == 0
+    calls = 1
+    while not all(s.done for s in made):
+        streams.run_round(rt, made)
+        calls += 1
+    # Each stream received its rounds in order, each the round served for its own position (shared, or alone
+    # where its cohort had no company left).
+    for name, rounds in rounds_of.items():
+        mine = [(r, served) for n, r, served in log if n == name]
+        assert [r for r, _ in mine] == list(range(rounds))
+        assert all(served[1] == 4 + r and served[0] in ("shared", "alone") for r, served in mine)
+    assert [streams.finish_stream(rt, s).tokens for s in made] == [list(range(rounds_of[n])) for n in "abcde"]
+
+
+def test_a_stream_closed_with_a_round_in_flight_drops_it(monkeypatch):
+    from mtplx.models.inkling.fast import shared_round
+
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_ROUND", "1")
+    monkeypatch.setenv("MTPLX_INKLING_PIPELINE", "1")
+    log = []
+    monkeypatch.setattr(shared_round, "serve", lambda rt, requests, **_o: [("shared", r.position) for r in requests])
+    monkeypatch.setattr(generation.RoundRequest, "serve", lambda self: ("alone", self.position))
+    monkeypatch.setattr(streams, "_scoped_body", lambda rt, prompt, kwargs: _flexible_body(kwargs["name"], 3, log))
+    rt = SimpleNamespace(backend_id="inkling2_loop", mtp_enabled=True, round_cost_ms=None)
+    made = [streams.open_stream(rt, [1, 2, 3, 4], name=n, max_tokens=9) for n in "abcd"]
+    streams.run_round(rt, made)
+    made[1].close()
+    assert made[1].done and made[1]._pending is None
+    # Back to calls without the pipeline: the rounds still in flight are delivered first, then the usual round.
+    monkeypatch.setenv("MTPLX_INKLING_PIPELINE", "0")
+    while not all(s.done for s in made):
+        streams.run_round(rt, made)
+    assert [e[0] for e in log].count("b") == 0
+    for n in "acd":
+        assert [e for e in log if e[0] == n] and len([e for e in log if e[0] == n]) == 3
