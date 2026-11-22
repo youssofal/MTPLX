@@ -759,6 +759,11 @@ def stream_cap(
     if fits < 1:
         reason = ("memory: less than one more stream's floor beside the weights, so one request at a time "
                   "(a Mac with more memory, or a smaller pack, holds more)")
+    elif fits == 1:
+        # What would turn sharing on here: room for a second stream's floor beside the first.
+        need_gib = max(0, 2 * per_stream - room) / float(1024**3)
+        reason = (f"memory: a second stream needs {need_gib:.1f} GiB more beside the weights "
+                  "(a Mac with more memory, or a smaller pack)")
     elif fits > ceiling:
         reason = f"ceiling: the shared round carries at most {ceiling} streams"
     if explicit_cap is not None and int(explicit_cap) > 0 and int(explicit_cap) < cap:

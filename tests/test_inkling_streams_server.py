@@ -766,6 +766,11 @@ def test_a_small_mac_holds_one_stream_and_says_why(monkeypatch):
     # The arithmetic is on the receipt: what is left beside the weights, and what one stream needs at 16K tokens.
     assert receipt["per_stream_floor_bytes"] == (170 << 20) + (134 << 20) + (180 << 20) + 16_384 * 45_056
     assert any(line.startswith("[5/6] Streams: one stream at a time (memory") for line in lines), lines
+    if receipt["streams_that_fit"] == 1:
+        # The line says what would let a second request share: the memory a second stream's floor still needs.
+        need = (2 * receipt["per_stream_floor_bytes"] - receipt["room_bytes"]) / float(1024**3)
+        assert f"a second stream needs {need:.1f} GiB more" in receipt["reason"]
+        assert any("a second stream needs" in line for line in lines), lines
 
 
 @pytest.mark.parametrize(

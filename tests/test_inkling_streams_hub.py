@@ -409,6 +409,11 @@ def test_stream_cap_arithmetic():
     cap, receipt = stream_cap(usable_bytes=18 * gib, weights_bytes=16 * gib, reserved_bytes=int(1.2 * gib),
                               stream_fixed_bytes=320 << 20, bytes_per_token=40_960)
     assert cap == 1
+    # The served 24 GB run's own numbers (`k2-streams-24-1`): one stream fits, a second needs 0.7 GiB more.
+    cap, receipt = stream_cap(usable_bytes=19_327_352_832, weights_bytes=15_993_374_536, reserved_bytes=1_851_742_394,
+                              stream_fixed_bytes=494_216_192, bytes_per_token=36_864)
+    assert cap == 1 and receipt["streams_that_fit"] == 1
+    assert receipt["reason"].startswith("memory: a second stream needs 0.7 GiB more beside the weights")
     # An explicit --max-active-requests lowers it, never raises it.
     cap, receipt = stream_cap(usable_bytes=96 * gib, weights_bytes=17 * gib, reserved_bytes=4 * gib,
                               stream_fixed_bytes=320 << 20, bytes_per_token=40_960, explicit_cap=3)
