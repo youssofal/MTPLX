@@ -5,6 +5,7 @@ import logging
 import os
 import platform
 from collections import Counter
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 from importlib.metadata import version
@@ -64,9 +65,12 @@ def _pack_fingerprint(directory):
         return None
 
 
-def observe_attention_request(fn, rt, *args, **kwargs):
+@contextmanager
+def attention_request_scope(rt):
+    """The request-local attention receipt for the block, or None inside a request that already has one."""
     if _request.get() is not None:
-        return fn(rt, *args, **kwargs)
+        yield None
+        return
     mode = os.environ.get("MTPLX_INKLING_ATTENTION", "stock")
     pack = _pack_fingerprint(rt.model_path) if mode == "auto" and _MEASURED_RANGES else None
     receipt = {"mode": mode, "verify_mode": os.environ.get("MTPLX_INKLING_VERIFY_ATTENTION", "chronological"),
@@ -74,11 +78,17 @@ def observe_attention_request(fn, rt, *args, **kwargs):
                "verify_widths": {}, "verify_first_use": {}}
     token = _request.set((receipt, pack))
     try:
-        output = fn(rt, *args, **kwargs)
-        output.stats.inkling_attention = receipt
-        return output
+        yield receipt
     finally:
         _request.reset(token)
+
+
+def observe_attention_request(fn, rt, *args, **kwargs):
+    with attention_request_scope(rt) as receipt:
+        output = fn(rt, *args, **kwargs)
+        if receipt is not None:
+            output.stats.inkling_attention = receipt
+        return output
 
 
 @lru_cache(maxsize=1)

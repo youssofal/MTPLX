@@ -35,6 +35,7 @@ from the untouched pre-verify rows exactly as before.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 import math
@@ -91,21 +92,30 @@ def conv_route_counts():
         }
 
 
+@contextmanager
+def convolution_request_scope(rt=None):
+    """The request-local convolution receipt for the block, or None inside a request that has one."""
+    if _request.get() is not None:
+        yield None
+        return
+    receipt = {"mode": _route(), "routes": {}, "first_use": [], "first_use_seconds": 0.0}
+    token = _request.set(receipt)
+    try:
+        yield receipt
+    finally:
+        _request.reset(token)
+
+
 def observe_convolution_request(fn, rt, *args, **kwargs):
     """Serve one request with its own convolution receipt in ``stats.inkling_convolution``.
 
     Nested calls (a request inside a request) count into the outer receipt.
     """
-    if _request.get() is not None:
-        return fn(rt, *args, **kwargs)
-    receipt = {"mode": _route(), "routes": {}, "first_use": [], "first_use_seconds": 0.0}
-    token = _request.set(receipt)
-    try:
+    with convolution_request_scope(rt) as receipt:
         output = fn(rt, *args, **kwargs)
-        output.stats.inkling_convolution = receipt
+        if receipt is not None:
+            output.stats.inkling_convolution = receipt
         return output
-    finally:
-        _request.reset(token)
 
 
 def reset_conv_route_counts():

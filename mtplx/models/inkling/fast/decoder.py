@@ -23,6 +23,7 @@ MTPLX_NATIVE_ENGINE=0 serves the fast step from the MLX graph (a diagnostic roll
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 
 import mlx.core as mx
@@ -477,18 +478,27 @@ class DepthTableCheck:
         return {"rounds": self.seen, "verdict": self.verdict, "table": self.table}
 
 
-def observe_fast_request(fn, rt, *args, **kwargs):
-    """Run one request with its own fast-path counters in ``stats.inkling_fast``."""
+@contextmanager
+def fast_request_scope(rt=None):
+    """The request-local fast-path counters for the block, or None inside a request that has them."""
     if request_receipt.get() is not None:
-        return fn(rt, *args, **kwargs)
+        yield None
+        return
     receipt = {"mode": fast_mode(), "stages": stage_spec() or "reference"}
     token = request_receipt.set(receipt)
     try:
-        output = fn(rt, *args, **kwargs)
-        output.stats.inkling_fast = receipt
-        return output
+        yield receipt
     finally:
         request_receipt.reset(token)
+
+
+def observe_fast_request(fn, rt, *args, **kwargs):
+    """Run one request with its own fast-path counters in ``stats.inkling_fast``."""
+    with fast_request_scope(rt) as receipt:
+        output = fn(rt, *args, **kwargs)
+        if receipt is not None:
+            output.stats.inkling_fast = receipt
+        return output
 
 
 def fast_health(rt=None):

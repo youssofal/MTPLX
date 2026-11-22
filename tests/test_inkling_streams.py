@@ -1,0 +1,255 @@
+"""Several Inkling requests decoding at once through ``streams``: each stream is exactly its request alone.
+
+* Streams opened together, joining late and leaving early, in any order, give every request the tokens, finish
+  reason, streamed ids, receipts and final cache ``generate()`` gives it alone (the same seeds).
+* A stream that fails stays failed alone: ``run_round`` returns, the others finish as alone, ``finish_stream``
+  raises the error for that request only.
+* Program rounds are asked of the driver (``RoundRequest``) and served inside the asking stream's own context;
+  a round that raises raises inside the body, where it asked, alone and in a stream.
+* Each stream's request receipts are its own, whatever runs between its rounds.
+"""
+
+from contextvars import ContextVar
+from types import SimpleNamespace
+
+import mlx.core as mx
+import pytest
+
+from mtplx.generation import PromptState
+from mtplx.models.inkling import generation, streams
+from mtplx.models.inkling.fast import routes
+from mtplx.sampling import SamplerConfig
+
+
+class Runtime:
+    """A 17-token model whose scores follow the last token, with the verify / commit / forward contract of
+    ``InklingRuntime`` (the host decision path: penalties keep every round on the host)."""
+
+    backend_id = "inkling2_loop"
+    mtp_enabled = True
+    trunk_entries = 1
+
+    def __init__(self):
+        self.verified = []
+        self.drafter = SimpleNamespace(width=8, propose=lambda model, anchor, cache, count: mx.array([0] * count))
+        self.model = None
+        self.tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda s: 100, decode=lambda ids: str(ids))
+
+    def scores(self, token):
+        return mx.array([6.0 if n == (token + 1) % 17 else (1.0 if n == (token + 2) % 17 else -8.0)
+                         for n in range(17)])
+
+    def verify(self, block, cache):
+        cache[0].extend(block)
+        features = [mx.array([[block]]).transpose(0, 2, 1)]
+        return mx.stack([self.scores(t) for t in block]), features, None
+
+    def commit(self, cache, features, tapes, kept, total):
+        self.verified.append((kept, total))
+        if kept < total:
+            del cache[0][-(total - kept):]
+        cache[1].extend(cache[0][-kept:])
+
+    def forward_ar(self, ids, cache, **kwargs):
+        t = ids.item()
+        cache[0].append(t)
+        cache[1].append(t)
+        return self.scores(t)[None, None], mx.array([[[t]]])
+
+
+def _prefill(rt, ids, **kwargs):
+    return PromptState([list(ids), list(ids)], rt.scores(ids[-1])[None, None], mx.zeros((1, 1, 1)), None,
+                       tuple(ids), 0.0, suffix_tokens=len(ids))
+
+
+@pytest.fixture(autouse=True)
+def _host_model(monkeypatch):
+    monkeypatch.setattr(generation, "restore_or_prefill_prompt_state", _prefill)
+    monkeypatch.setenv("MTPLX_INKLING_RECEIPT_TOKEN_HASH", "1")
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
+    with mx.stream(mx.cpu):
+        yield
+
+
+REQUESTS = [  # prompt, seed, budget, stop ids, temperature, abort after n streamed
+    ([0, 1, 2, 3, 4, 5, 6, 7, 12, 10, 11, 12, 13, 0, 1, 2, 3], 37, 20, set(), 1.0, None),
+    ([5, 6, 7, 8, 9], 11, 13, {6}, 1.0, None),
+    ([3, 3, 3, 4, 5, 3, 3, 3, 4], 5, 20, set(), 0.0, None),
+    ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 2, 2, set(), 1.0, None),
+    ([9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 8, 7], 99, 20, set(), 1.0, 3),
+    ([2, 4, 6, 8, 10, 12, 14, 16], 7, 0, set(), 1.0, None),
+]
+
+
+def _kwargs(request, rt, streamed):
+    prompt, seed, budget, stop, temperature, abort = request
+    return dict(
+        max_tokens=budget,
+        sampler=SamplerConfig(temperature=temperature, top_p=1.0, top_k=0, presence_penalty=0.2,
+                              frequency_penalty=0.11),
+        depth=3, seed=seed, stop_token_ids=stop, token_callback=streamed.extend, prefill_callback=None,
+        session_bank=None, session_id=f"s{seed}", session_restore_mode="clone", session_template_hash=None,
+        session_draft_head_identity=None, session_policy_fingerprint=None, capture_final_state=True,
+        commit_prompt_state_to_bank=False, vision_splice=None, constraint=None,
+        abort_check=(lambda: len(streamed) >= abort) if abort else None, first_token_logprobs_top_k=None,
+        store_prefix_snapshot=False,
+    )
+
+
+def _alone(request):
+    rt, streamed = Runtime(), []
+    out = generation.generate(rt, request[0], **_kwargs(request, rt, streamed))
+    return out, streamed, rt.verified
+
+
+def _summary(out, streamed, verified):
+    final = out.final_state.final_trunk_cache if out.final_state is not None else None
+    return (out.tokens, out.finish_reason, out.stats.inkling_output_ids_sha256, streamed, final, verified,
+            out.stats.verify_calls, out.stats.accepted_drafts)
+
+
+def _together(order, join_at, leave=None):
+    """Every request as a stream; request i opens before round ``join_at[i]``; ``leave`` closes one early."""
+    rts = [Runtime() for _ in REQUESTS]
+    streamed = [[] for _ in REQUESTS]
+    opened = {}
+    records = []
+    for round_no in range(64):
+        for i in order:
+            if i not in opened and join_at[i] <= round_no:
+                opened[i] = streams.open_stream(rts[i], REQUESTS[i][0], **_kwargs(REQUESTS[i], rts[i], streamed[i]))
+        live = [opened[i] for i in order if i in opened and not opened[i].done]
+        if not live and len(opened) == len(REQUESTS):
+            break
+        if live:
+            records.append(streams.run_round(rts[0], live))
+    outs = {i: streams.finish_stream(rts[i], s) for i, s in opened.items()}
+    return {i: _summary(outs[i], streamed[i], rts[i].verified) for i in outs}, records
+
+
+def test_streams_together_are_each_request_alone():
+    alone = {i: _summary(*_alone(r)) for i, r in enumerate(REQUESTS)}
+    n = len(REQUESTS)
+    for order, join_at in (
+        (list(range(n)), [0] * n),
+        (list(reversed(range(n))), [0] * n),
+        ([2, 0, 5, 1, 4, 3], [0, 3, 1, 0, 7, 2]),
+    ):
+        together, records = _together(order, join_at)
+        assert together == alone
+        assert any(r.streams > 1 and r.route == "sequential" for r in records)
+        assert all(sum(r.emitted.values()) >= 0 for r in records)
+
+
+def test_a_failing_stream_fails_alone():
+    alone = {i: _summary(*_alone(r)) for i, r in enumerate(REQUESTS)}
+    rts = [Runtime() for _ in REQUESTS]
+    streamed = [[] for _ in REQUESTS]
+
+    class Broken(Exception):
+        pass
+
+    def broken_callback(ids):
+        streamed[1].extend(ids)
+        if len(streamed[1]) >= 3:
+            raise Broken("callback")
+
+    opened = []
+    for i, request in enumerate(REQUESTS):
+        kwargs = _kwargs(request, rts[i], streamed[i])
+        if i == 1:
+            kwargs["token_callback"] = broken_callback
+        opened.append(streams.open_stream(rts[i], request[0], **kwargs))
+    failed_in = []
+    for _ in range(64):
+        live = [s for s in opened if not s.done]
+        if not live:
+            break
+        record = streams.run_round(rts[0], live)
+        failed_in.append(record.failed)
+    assert sum(failed_in) == 1
+    assert opened[1].done and isinstance(opened[1].error, Broken)
+    with pytest.raises(Broken):
+        streams.finish_stream(rts[1], opened[1])
+    for i, s in enumerate(opened):
+        if i == 1:
+            continue
+        assert _summary(streams.finish_stream(rts[i], s), streamed[i], rts[i].verified) == alone[i]
+
+
+_WHO = ContextVar("test_streams_who", default=None)
+
+
+def _fake_body(name, rounds, log, fail_at=None):
+    """A stream body that asks for ``rounds`` program rounds and records who served them."""
+    _WHO.set(name)
+    tokens, cache = [], [[], []]
+    boundary = generation.Boundary(tokens, cache, 4)
+    for r in range(rounds):
+        yield boundary
+        try:
+            served = yield generation.RoundRequest(None, 0, cache, 3, position=4 + r, seed=1, temperature=1.0,
+                                                   draft_temperature=1.0, commit=False, stops=(), remaining=9)
+        except RuntimeError as exc:
+            log.append((name, "raised", str(exc)))
+            raise
+        log.append((name, "served", served))
+        tokens.append(r)
+    return SimpleNamespace(tokens=tokens, finish_reason="length", stats=SimpleNamespace())
+
+
+def test_round_requests_are_served_in_the_asking_streams_context(monkeypatch):
+    log = []
+
+    def serve(self):
+        if self.position == 6 and _WHO.get() == "b":
+            raise RuntimeError("round failed")
+        return (_WHO.get(), self.position)
+
+    monkeypatch.setattr(generation.RoundRequest, "serve", serve)
+    monkeypatch.setattr(streams, "_scoped_body", lambda rt, prompt, kwargs: _fake_body(kwargs["name"], 3, log))
+    rt = SimpleNamespace(backend_id="inkling2_loop", mtp_enabled=True)
+    a = streams.open_stream(rt, [1, 2, 3, 4], name="a", max_tokens=9)
+    b = streams.open_stream(rt, [1, 2, 3, 4], name="b", max_tokens=9)
+    while not (a.done and b.done):
+        streams.run_round(rt, [a, b])
+    assert [e for e in log if e[0] == "a"] == [("a", "served", ("a", 4)), ("a", "served", ("a", 5)),
+                                               ("a", "served", ("a", 6))]
+    assert [e for e in log if e[0] == "b"] == [("b", "served", ("b", 4)), ("b", "served", ("b", 5)),
+                                               ("b", "raised", "round failed")]
+    assert streams.finish_stream(rt, a).tokens == [0, 1, 2]
+    with pytest.raises(RuntimeError, match="round failed"):
+        streams.finish_stream(rt, b)
+    # Alone, the same failing round raises out of the blocking call, from inside the body.
+    log.clear()
+    with pytest.raises(RuntimeError, match="round failed"):
+        _WHO.set("b")
+        generation.run_alone(_fake_body("b", 3, log))
+    assert log[-1] == ("b", "raised", "round failed")
+
+
+def test_each_stream_counts_into_its_own_receipt(monkeypatch):
+    seen = {}
+
+    def body(name, rounds):
+        with generation_scope() as receipt:
+            seen[name] = receipt
+            tokens, cache = [], [[], []]
+            boundary = generation.Boundary(tokens, cache, 1)
+            for _ in range(rounds):
+                yield boundary
+                routes.count(f"test.{name}")
+                tokens.append(0)
+        return SimpleNamespace(tokens=tokens, finish_reason="length", stats=SimpleNamespace())
+
+    from mtplx.models.inkling.fast.decoder import fast_request_scope as generation_scope
+
+    monkeypatch.setattr(streams, "_scoped_body", lambda rt, prompt, kwargs: body(kwargs["name"], kwargs["rounds"]))
+    rt = SimpleNamespace(backend_id="inkling2_loop", mtp_enabled=True)
+    a = streams.open_stream(rt, [1], name="a", rounds=2, max_tokens=4)
+    b = streams.open_stream(rt, [1], name="b", rounds=4, max_tokens=4)
+    while not (a.done and b.done):
+        streams.run_round(rt, [b, a])
+    assert seen["a"].get("test.a") == 2 and "test.b" not in seen["a"]
+    assert seen["b"].get("test.b") == 4 and "test.a" not in seen["b"]
+    assert routes.request_receipt.get() is None
