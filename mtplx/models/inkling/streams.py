@@ -35,7 +35,8 @@ from dataclasses import dataclass, field
 from threading import Lock
 import time
 
-from .generation import PROGRAM_REQUESTS, Boundary, RoundRequest, VerifyRequest, stream_body
+from .generation import (PROGRAM_REQUESTS, Boundary, RoundRequest, VerifyRequest, set_round_company,
+                         stream_body)
 
 _lock = Lock()
 _counts: Counter = Counter()
@@ -469,6 +470,10 @@ def run_round(rt, streams):
         return record
     called = live   # every stream this call advances (accounted at the end, finished or not)
     before = {id(s): len(s._boundary.tokens) if s._boundary is not None else 0 for s in live}
+    company = len(live) > 1
+    for stream in live:
+        # Each body reads it in its own context: a round in company prices no depth (``DepthTableCheck``).
+        stream.context.run(set_round_company, company)
     if len(live) >= PIPELINE_MIN and pipeline_enabled() and shared_round.enabled():
         shared_streams = _pipelined(rt, live, record)
         record.phases = {"pipelined": time.perf_counter() - started}

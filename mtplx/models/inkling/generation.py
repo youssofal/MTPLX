@@ -1,6 +1,7 @@
 """Target-sampled prefix verification. Only committed tokens advance either model's history."""
 
 from collections import Counter
+from contextvars import ContextVar
 import hashlib
 import os
 import secrets
@@ -137,6 +138,20 @@ class VerifyRequest:
 
 #: What a body may ask its driver to serve between two boundaries.
 PROGRAM_REQUESTS = (RoundRequest, VerifyRequest)
+
+
+#: Whether the stream's driver advances other live streams around this one's rounds (``streams.run_round`` sets it in
+#: each stream's own context every call). A round's wall time in company carries the other streams' turns or rows,
+#: so it prices no depth of this stream (``DepthTableCheck`` reads rounds alone only).
+_IN_COMPANY: ContextVar = ContextVar("inkling_round_in_company", default=False)
+
+
+def set_round_company(value):
+    _IN_COMPANY.set(bool(value))
+
+
+def round_in_company():
+    return _IN_COMPANY.get()
 
 
 def copy_rounds_shared():
@@ -674,8 +689,10 @@ def stream_body(
                 depth_control.observe(len(block) - 1, kept - 1, emitted)
                 # The table's price for this round against what it took (DepthTableCheck).
                 table_check = getattr(rt, "depth_table_check", None)
-                # A shared round's wall time carries the other streams' rows: it prices no depth of this one.
-                if table_check is not None and getattr(served, "route", None) != "shared":
+                # A round in company (shared, or served in turn beside other streams) carries the other streams'
+                # rows or turns in its wall time: it prices no depth of this one.
+                if (table_check is not None and getattr(served, "route", None) != "shared"
+                        and not _IN_COMPANY.get()):
                     table_check.observe(len(block) - 1, round_s)
             else:
                 depth_control.observe(0, 0, emitted)  # copy rounds only move the channel

@@ -589,3 +589,27 @@ def test_the_shared_round_is_on_by_default(monkeypatch):
     monkeypatch.delenv("MTPLX_INKLING_SHARED_NATIVE", raising=False)
     monkeypatch.setattr(shared, "_ATTEND_REFUSED", [])
     assert shared.streams_attend_enabled() and generation.copy_rounds_shared() and not shared_site.enabled()
+
+
+def test_a_round_in_company_prices_no_depth(monkeypatch):
+    """A stream's round in company (shared, or served in turn beside others) carries the other streams' rows or turns
+    in its wall time: the depth table check reads rounds alone only (``generation.round_in_company``)."""
+    seen = []
+
+    def body(name):
+        tokens, cache = [], [[], []]
+        for _ in range(3):
+            yield generation.Boundary(tokens, cache, 4)
+            seen.append((name, generation.round_in_company()))
+            tokens.append(0)
+        return SimpleNamespace(tokens=tokens, finish_reason="length", stats=SimpleNamespace())
+
+    monkeypatch.setattr(streams, "_scoped_body", lambda rt, prompt, kwargs: body(kwargs["name"]))
+    rt = SimpleNamespace(backend_id="inkling2_loop", mtp_enabled=True, round_cost_ms=None)
+    a, b = (streams.open_stream(rt, [1, 2, 3, 4], name=n, max_tokens=9) for n in ("a", "b"))
+    streams.run_round(rt, [a, b])
+    assert seen and all(company for _name, company in seen)
+    seen.clear()
+    streams.run_round(rt, [a])                       # one stream alone this call
+    assert seen and not any(company for _name, company in seen)
+    assert generation.round_in_company() is False    # set in each stream's own context, never the caller's
