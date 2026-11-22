@@ -24635,8 +24635,12 @@ def _run_prefill_admission(
         )
         # What the other open streams may still grow by (0 with none open):
         # their answers are already admitted, so this one is priced beside
-        # their whole answers, never into their room.
-        reserved = _stream_reserved_bytes(state)
+        # their whole answers, never into their room. With company this
+        # request's own answer is priced whole too: alone, the memory plan's
+        # window already guarantees one conversation's growth, as in 2.13.0.
+        reserved = _stream_reserved_bytes(state) + _stream_own_growth_bytes(
+            state, prompt_tokens=prompt_tokens, max_new_tokens=max_new_tokens
+        )
         return {
             "active": active,
             "cache": cache,
@@ -32927,9 +32931,29 @@ def _inkling_generate_kwargs(kw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _inkling_stream_steps(state: Any, prompt_ids: list[int], mtpk_kwargs: Mapping[str, Any]) -> Any:
+def _inkling_body_takes(name: str) -> bool:
+    """Whether this build's Inkling stream body takes the keyword ``name`` (an engine without it ignores nothing:
+    it is simply not passed)."""
+
+    try:
+        from mtplx.models.inkling.generation import stream_body
+    except ImportError:
+        return False
+    try:
+        return name in inspect.signature(stream_body).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _inkling_stream_steps(
+    state: Any, prompt_ids: list[int], mtpk_kwargs: Mapping[str, Any], *, seed_explicit: bool = True
+) -> Any:
     """One request's generation as a stream of the hub: open (the prompt read or the restore, the first token),
-    one yield a round until it stops, one yield before it finalizes, then its output."""
+    one yield a round until it stops, one yield before it finalizes, then its output.
+
+    ``seed_explicit``: the request (or the server's ``--seed``) named its seed; False when the server drew a fresh
+    one. Handed to an engine whose stream body takes it, which may then serve an unseeded sampled request on a route
+    that does not reproduce a solo run's tokens for that seed (nobody can ask for them), and never a seeded one."""
 
     from mtplx.server.inkling_streams import StreamFinish, StreamRound, current_job
 
@@ -32939,6 +32963,8 @@ def _inkling_stream_steps(state: Any, prompt_ids: list[int], mtpk_kwargs: Mappin
     calls = _inkling_stream_calls()
     hub = getattr(state, "inkling_streams", None)
     kwargs = _inkling_generate_kwargs(mtpk_kwargs)
+    if _inkling_body_takes("seed_explicit"):
+        kwargs["seed_explicit"] = bool(seed_explicit)
     reader_callback = kwargs.get("prefill_callback")
 
     def prefill_callback(payload: dict[str, Any]) -> None:
@@ -33008,6 +33034,35 @@ def _stream_route_for(state: Any, kwargs: Mapping[str, Any], effective_mode: str
     if hub is None or effective_mode != "mtp" or kwargs.get("background_request"):
         return None
     return hub
+
+
+def _stream_own_growth_bytes(state: Any, *, prompt_tokens: int, max_new_tokens: int) -> int:
+    """What a newcomer's own answer may grow its global banks by, priced before its stream opens, when another stream
+    is open beside it (0 alone, or off the stream route). The read allocates the banks at the prompt's rows in whole
+    bank steps; the answer reaches ``max_new_tokens`` and one verify panel more (inside the window), in whole steps:
+    the same rule as an open stream's own reserve (``InklingStream.reserve_bytes``), before its cache exists."""
+
+    if not _stream_has_company(state):
+        return 0
+    runtime = getattr(state, "runtime", None)
+    try:
+        from mtplx.models.inkling.fast.state import BANK_STEP, MAX_PANEL, round_up
+    except ImportError:
+        return 0
+    per_token = sum(
+        int(getattr(part, "full_bytes_per_token", 0) or 0)
+        for part in (getattr(runtime, "target_footprint", None), getattr(runtime, "draft_footprint", None))
+        if part is not None
+    )
+    if per_token <= 0:
+        return 0
+    prompt = max(1, int(prompt_tokens))
+    reach = prompt + max(0, int(max_new_tokens)) + MAX_PANEL
+    window = int(getattr(state, "context_window", 0) or 0)
+    if window > 0:
+        reach = min(reach, window + MAX_PANEL)
+    rows = round_up(max(reach, 1), BANK_STEP) - round_up(prompt, BANK_STEP)
+    return max(0, int(rows)) * per_token
 
 
 def _stream_reserved_bytes(state: Any) -> int:
@@ -33132,10 +33187,11 @@ def _install_inkling_streams(state: Any, scheduler_config: Any) -> tuple[Any | N
         if "room_bytes" in receipt
         else ""
     )
+    reason = f"{receipt.get('reason')}" + (f"; {detail}" if detail else "")
     _startup_line(
-        f"[5/6] Streams: up to {cap} requests at once ({receipt.get('reason')}"
-        + (f"; {detail}" if detail else "")
-        + "); each is admitted on its own prompt and answer"
+        f"[5/6] Streams: up to {cap} requests at once ({reason}); each is admitted on its own prompt and answer"
+        if cap > 1
+        else f"[5/6] Streams: one stream at a time ({reason}); a second request waits for the first to finish"
     )
     return hub, None
 
@@ -34239,7 +34295,9 @@ def _run_generation_steps(
                     if stream_mode:
                         # One stream of the hub: the prompt read here (the decoding
                         # streams' rounds between its chunks), then one yield a round.
-                        out = yield from _inkling_stream_steps(state, prompt_ids, mtpk_kwargs)
+                        out = yield from _inkling_stream_steps(
+                            state, prompt_ids, mtpk_kwargs, seed_explicit=seed_is_explicit
+                        )
                     else:
                         out = generate_mtpk(state.runtime, prompt_ids, **mtpk_kwargs)
         except PostcommitAbort as _prefill_abort:

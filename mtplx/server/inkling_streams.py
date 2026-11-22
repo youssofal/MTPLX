@@ -125,6 +125,7 @@ class StreamJob:
             # ``shared_rounds`` (rounds this stream advanced in with at least one other stream, whatever the route).
             "routes": dict(self.routes),
             "round_s": round(self.round_s, 6),
+            "round_ms_mean": round(1e3 * self.round_s / self.rounds, 3) if self.rounds else None,
             "queue_wait_s": round((self.started_s or now) - self.created_s, 6),
             "queue_position_at_arrival": self.queue_position,
             "admission_waits": self.waits,

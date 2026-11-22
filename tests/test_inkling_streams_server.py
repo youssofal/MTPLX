@@ -14,6 +14,7 @@ import pytest
 
 from mtplx.model_scheduler import ModelWorkScheduler
 from mtplx.server import openai
+from mtplx.server import inkling_streams as openai_streams
 from mtplx.server.inkling_streams import StreamHub
 from tests.test_server_openai import _fake_streaming_session_state
 
@@ -601,3 +602,177 @@ def test_tool_calls_and_reasoning_stay_with_their_own_request(served):
     plain = bodies[83]["choices"][0]["message"]
     assert not plain.get("tool_calls")
     assert plain.get("content") and "session_status" not in plain["content"] and "plan B" not in plain["content"]
+
+
+def test_the_stream_says_whether_the_seed_was_named(served, monkeypatch):
+    """An engine whose stream body takes ``seed_explicit`` hears whether the request named its seed (it may serve an
+    unseeded sampled request on a route that does not reproduce a solo run; never a seeded one)."""
+
+    state, fake = served
+    monkeypatch.setattr(openai, "_inkling_body_takes", lambda name: name == "seed_explicit")
+    seen = []
+    original = fake.open_stream
+
+    def open_stream(rt, prompt_ids, **kwargs):
+        seen.append(kwargs.get("seed_explicit"))
+        return original(rt, prompt_ids, **{k: v for k, v in kwargs.items() if k != "seed_explicit"})
+
+    fake.open_stream = open_stream
+    request(state, 5, max_tokens=3)
+    request(state, None, max_tokens=3)
+    assert seen == [True, False]
+    # An engine without the keyword is never handed it.
+    monkeypatch.setattr(openai, "_inkling_body_takes", lambda name: False)
+    seen.clear()
+    request(state, 5, max_tokens=3)
+    assert seen == [None]
+
+
+def _install_state(*argv, plan="big", backend="inkling2_loop", mtp=True):
+    """A loaded server's state as ``_install_inkling_streams`` reads it: the runtime's memory footprint, the memory
+    plan and the parsed flags (no model)."""
+
+    args = openai.parse_args(["--warmup-tokens", "0", *argv])
+    gib = 1024**3
+    plans = {
+        # A 128 GB Mac: the engine budget is far above sixteen streams of 16K tokens.
+        "big": SimpleNamespace(available=True, tight_machine=False, usable_bytes=96 * gib, model_weights_bytes=17 * gib,
+                               runtime_transients_bytes=gib, bank_floor_bytes=gib),
+        # A 24 GB Mac with Bare Speed: about one stream's floor beside the weights.
+        "small": SimpleNamespace(available=True, tight_machine=True, usable_bytes=18 * gib,
+                                 model_weights_bytes=int(15.6 * gib), runtime_transients_bytes=int(0.85 * gib),
+                                 bank_floor_bytes=0),
+        "none": None,
+    }
+    runtime = SimpleNamespace(
+        backend_id=backend,
+        mtp_enabled=mtp,
+        keeps_few_checkpoints=lambda plan: bool(getattr(plan, "tight_machine", False)),
+        ring_bytes=lambda: 170 << 20,
+        bank_rounding_bytes=lambda: 134 << 20,
+        checkpoints_kept=lambda few, tight: 1 if tight else (2 if few else 8),
+        checkpoint_record_bytes=lambda: 180 << 20,
+        target_footprint=SimpleNamespace(full_bytes_per_token=40_960),
+        draft_footprint=SimpleNamespace(full_bytes_per_token=4_096),
+        fast_fixed_bytes=lambda: 600 << 20,
+    )
+    return SimpleNamespace(runtime=runtime, args=args, memory_plan=plans[plan],
+                           model_scheduler=ModelWorkScheduler(name="test-install", idle_grace_s=0.0),
+                           lock=threading.Lock())
+
+
+def _install(state, monkeypatch, lines):
+    monkeypatch.setattr(openai, "_startup_line", lambda text="": lines.append(text))
+    try:
+        return openai._install_inkling_streams(state, openai._scheduler_config_from_args(state.args))
+    finally:
+        state.model_scheduler.shutdown(wait=False, cancel_futures=True)
+
+
+@pytest.mark.parametrize("argv", [(), ("--scheduler-mode", "serial"), ("--scheduler-mode", "ar_batch")])
+def test_the_route_is_on_under_every_mode_a_surface_passes(monkeypatch, argv):
+    monkeypatch.delenv("MTPLX_INKLING_STREAMS", raising=False)
+    monkeypatch.setattr(openai, "_inkling_stream_calls", lambda: FakeStreams())
+    lines = []
+    hub, off = _install(_install_state(*argv), monkeypatch, lines)
+    assert hub is not None and off is None
+    assert hub.cap == 16 and hub.cap_receipt["reason"].startswith("ceiling")
+    assert any(line.startswith("[5/6] Streams: up to 16 requests at once (ceiling") for line in lines), lines
+
+
+def test_an_explicit_cap_lowers_the_memory_cap_and_the_line_says_so(monkeypatch):
+    monkeypatch.delenv("MTPLX_INKLING_STREAMS", raising=False)
+    monkeypatch.setattr(openai, "_inkling_stream_calls", lambda: FakeStreams())
+    lines = []
+    hub, _ = _install(_install_state("--scheduler-mode", "ar_batch", "--max-active-requests", "4"), monkeypatch, lines)
+    assert hub.cap == 4 and hub.cap_receipt["reason"] == "--max-active-requests"
+    assert any("up to 4 requests at once (--max-active-requests" in line for line in lines), lines
+
+
+def test_a_small_mac_holds_one_stream_and_says_why(monkeypatch):
+    monkeypatch.delenv("MTPLX_INKLING_STREAMS", raising=False)
+    monkeypatch.setattr(openai, "_inkling_stream_calls", lambda: FakeStreams())
+    lines = []
+    hub, _ = _install(_install_state(plan="small"), monkeypatch, lines)
+    assert hub is not None and hub.cap == 1
+    receipt = hub.cap_receipt
+    assert receipt["streams_that_fit"] in (0, 1) and receipt["reason"].startswith("memory")
+    # The arithmetic is on the receipt: what is left beside the weights, and what one stream needs at 16K tokens.
+    assert receipt["per_stream_floor_bytes"] == (170 << 20) + (134 << 20) + (180 << 20) + 16_384 * 45_056
+    assert any(line.startswith("[5/6] Streams: one stream at a time (memory") for line in lines), lines
+
+
+@pytest.mark.parametrize(
+    "case, needle",
+    [
+        ("hyper", "--scheduler-mode hyper"),
+        ("env", "MTPLX_INKLING_STREAMS=0"),
+        ("ar", "AR generation"),
+        ("no-calls", "no stream calls"),
+    ],
+)
+def test_where_the_route_is_off_the_reason_is_one_sentence(monkeypatch, case, needle):
+    monkeypatch.delenv("MTPLX_INKLING_STREAMS", raising=False)
+    monkeypatch.setattr(openai, "_inkling_stream_calls", lambda: FakeStreams())
+    argv = ()
+    if case == "hyper":
+        argv = ("--scheduler-mode", "hyper")
+    elif case == "env":
+        monkeypatch.setenv("MTPLX_INKLING_STREAMS", "0")
+    elif case == "ar":
+        argv = ("--generation-mode", "ar")
+    else:
+        def missing():
+            raise ImportError("no module named mtplx.models.inkling.streams")
+
+        monkeypatch.setattr(openai, "_inkling_stream_calls", missing)
+    lines = []
+    hub, off = _install(_install_state(*argv), monkeypatch, lines)
+    assert hub is None and needle in off
+    assert any(line.startswith("[5/6] Streams: off, one request at a time (") and needle in line for line in lines)
+
+
+def test_other_backends_never_get_a_hub(monkeypatch):
+    lines = []
+    assert _install(_install_state(backend="qwen3_mtp"), monkeypatch, lines) == (None, None)
+    assert not lines
+
+
+def test_with_company_a_newcomer_is_priced_with_its_own_whole_answer(served):
+    """Alone, the memory plan's window covers one conversation's growth (as in 2.13.0): nothing extra. With another
+    stream open, the newcomer's own answer growth (its global banks to max_tokens and one panel, in whole bank steps)
+    is added to its admission beside the others' reserves."""
+
+    from mtplx.models.inkling.fast.state import BANK_STEP, MAX_PANEL, round_up
+
+    state, fake = served
+    state.runtime.target_footprint = SimpleNamespace(full_bytes_per_token=40_960)
+    state.runtime.draft_footprint = SimpleNamespace(full_bytes_per_token=4_096)
+    state.context_window = 0
+    assert openai._stream_own_growth_bytes(state, prompt_tokens=5_000, max_new_tokens=8_000) == 0  # no hub job
+    seen = {}
+
+    def body():
+        seen["alone"] = openai._stream_own_growth_bytes(state, prompt_tokens=5_000, max_new_tokens=8_000)
+        while "company" not in seen:
+            yield openai_streams.StreamRound(SimpleNamespace(done=False))
+        return None
+
+    def other():
+        seen["company"] = openai._stream_own_growth_bytes(state, prompt_tokens=5_000, max_new_tokens=8_000)
+        state.context_window = 6_000
+        seen["windowed"] = openai._stream_own_growth_bytes(state, prompt_tokens=5_000, max_new_tokens=8_000)
+        return None
+        yield  # a generator body
+
+    hub = openai_streams.StreamHub(scheduler=state.model_scheduler, run_round=lambda streams: None, cap=4)
+    state.inkling_streams = hub
+    first = hub.submit(body, request_id="first")
+    second = hub.submit(other, request_id="second")
+    second.result(5)
+    first.result(5)
+    assert seen["alone"] == 0
+    rows = round_up(5_000 + 8_000 + MAX_PANEL, BANK_STEP) - round_up(5_000, BANK_STEP)
+    assert seen["company"] == rows * 45_056
+    rows = round_up(6_000 + MAX_PANEL, BANK_STEP) - round_up(5_000, BANK_STEP)
+    assert seen["windowed"] == rows * 45_056

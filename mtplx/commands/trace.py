@@ -671,7 +671,8 @@ def _turn_row(turn: dict) -> dict:
         # Rounds this request shared with other requests on the stream route, and the widest one.
         "streams": (
             {k: (receipt.get("inkling_streams") or {}).get(k)
-             for k in ("rounds", "shared_rounds", "mean_streams_per_round", "max_streams_per_round", "queue_wait_s")}
+             for k in ("rounds", "shared_rounds", "mean_streams_per_round", "max_streams_per_round",
+                       "round_ms_mean", "routes", "queue_wait_s")}
             if isinstance(receipt.get("inkling_streams"), dict) else None
         ),
         "tps_sparkline": _sparkline([float(s["tps"]) for s in samples
