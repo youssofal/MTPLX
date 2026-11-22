@@ -136,8 +136,40 @@ class VerifyRequest:
         return self.rt.verify(self.block, self.cache)
 
 
+class CommitRequest:
+    """A commit the body asks its driver to serve, for a round whose verify ran inside a shared step (its pending
+    carries ``panel``): ``rt.commit(cache, features, pending, kept, total)``. Alone the driver serves it at once,
+    exactly as the body used to call it; a driver of several streams may write every such stream's rows together
+    (``fast.shared_commit``: each visit's kept rows of up to 8 streams in one launch, the same bytes), then runs
+    each stream's ``finish`` in that stream's own context (its counters, its drafter's observe)."""
+
+    __slots__ = ("rt", "cache", "features", "pending", "kept", "total", "proposals", "asked", "flexible", "rate",
+                 "commit")
+
+    def __init__(self, rt, cache, features, pending, kept, total):
+        self.rt, self.cache, self.features, self.pending = rt, cache, features, pending
+        self.kept, self.total = kept, total
+        # No verify rows: the drivers' row counts (proposals + 1) add nothing for it.
+        self.proposals = self.asked = -1
+        self.flexible, self.rate, self.commit = False, None, False
+
+    def serve(self):
+        return self.rt.commit(self.cache, self.features, self.pending, self.kept, self.total)
+
+    def finish(self):
+        """What ``FastDecoder.commit`` does after the trunk's writes, once the driver wrote them."""
+        return self.rt.fast.finish_commit(self.cache, self.features, self.pending, self.kept)
+
+
+def shared_commit_enabled():
+    """Whether a round verified inside a shared step asks its driver to commit it (``CommitRequest``), so a driver
+    of several streams can write their rows together. On unless ``MTPLX_INKLING_SHARED_COMMIT=0``; alone it is the
+    same call."""
+    return os.environ.get("MTPLX_INKLING_SHARED_COMMIT", "on").strip().lower() not in ("0", "off", "false", "no")
+
+
 #: What a body may ask its driver to serve between two boundaries.
-PROGRAM_REQUESTS = (RoundRequest, VerifyRequest)
+PROGRAM_REQUESTS = (RoundRequest, VerifyRequest, CommitRequest)
 
 
 #: Whether the stream's driver advances other live streams around this one's rounds (``streams.run_round`` sets it in
@@ -674,7 +706,13 @@ def stream_body(
             # A cut the device cannot see (a cancellation, the opt-in repetition guard): the
             # round's writes are undone and the stock commit writes the loop's count (counted).
             served.rewind(kept)
-        commit(cache, features, tapes, kept, len(block), done=committed_in_round)
+        by_driver = (not committed_in_round and getattr(tapes, "panel", None) is not None
+                     and shared_commit_enabled())
+        if by_driver:
+            # Verified inside a shared step: the driver commits every such stream's rows together (alone, it
+            # serves this very call).
+            yield CommitRequest(rt, cache, features, tapes, kept, len(block))
+        commit(cache, features, tapes, kept, len(block), done=committed_in_round or by_driver)
         if rows is not None:
             logits = rows[kept - 1][None, None]
         else:

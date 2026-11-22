@@ -160,6 +160,11 @@ class FastDecoder:
         # The rows were evaluated with the logits; nothing reads the old arrays any more,
         # so the slice updates below stay in place.
         pending.state.commit(pending.deltas, kept)
+        self.finish_commit(cache, features, pending, kept)
+
+    def finish_commit(self, cache, features, pending, kept):
+        """``commit`` after the trunk's rows are written (by ``DecodeState.commit``, or for several streams at
+        once by ``state.commit_streams``): the counter, the drafter's observe, the launches handed over."""
         count("committed_rows", kept)
         if self.rt.drafter is not None:
             self.rt.drafter.observe([h[:, :kept] for h in features], cache[self.trunk:])

@@ -35,8 +35,8 @@ from dataclasses import dataclass, field
 from threading import Lock
 import time
 
-from .generation import (PROGRAM_REQUESTS, Boundary, RoundRequest, VerifyRequest, set_round_company,
-                         stream_body)
+from .generation import (PROGRAM_REQUESTS, Boundary, CommitRequest, RoundRequest, VerifyRequest,
+                         set_round_company, stream_body)
 
 _lock = Lock()
 _counts: Counter = Counter()
@@ -200,12 +200,23 @@ class InklingStream:
 
     def _deliver(self):
         """Give the body the shared round a pipelined call left in flight: it reads its packet (waiting for the GPU
-        if it must), commits and runs to its next boundary."""
+        if it must), commits (a commit it asks for is served at once, alone) and runs to its next boundary."""
         held, self._pending = self._pending, None
         if held is not None and not self.done:
             request, served = held
             _note_shared(request)
-            self._advance(served)
+            self._serve_through(self._advance(served))
+
+    def _serve_through(self, message):
+        """Serve the body's program requests alone, in its own context, until it reaches a boundary or its end."""
+        while isinstance(message, PROGRAM_REQUESTS):
+            try:
+                reply = self.context.run(message.serve)
+            except Exception as exc:  # noqa: BLE001 - handed back to the body, which raises it where it asked
+                message = self._advance(error=exc)
+                continue
+            message = self._advance(reply)
+        return message
 
 
 def _scoped_body(rt, prompt_ids, kwargs):
@@ -503,6 +514,7 @@ def run_round(rt, streams):
     served = [(group, _shared_rounds(rt, group, record, wait=len(groups) == 1) if len(group) > 1 else None)
               for group in groups]
     t_served = time.perf_counter()
+    commits = []
     for group, rounds in served:
         if rounds is not None:
             shared_streams += len(group)
@@ -510,14 +522,45 @@ def run_round(rt, streams):
         for i, (stream, request) in enumerate(group):
             if rounds is not None:
                 _note_shared(request)
-                stream._advance(rounds[i])
+                message = stream._advance(rounds[i])
+                if isinstance(message, CommitRequest):
+                    commits.append((stream, message))
+                else:
+                    stream._serve_through(message)
             else:
                 # Served alone: the stream's own proposal count, whatever the shared round would have taken.
                 _serve_alone(stream, request, record)
+    t_walked = time.perf_counter()
+    if commits:
+        _commit_together(commits)
     record.phases = {"to_request": t_asked - started, "serve": t_served - t_asked,
-                     "finish": time.perf_counter() - t_served}
+                     "finish": time.perf_counter() - t_served, "walk": t_walked - t_served,
+                     "commit": time.perf_counter() - t_walked}
     _account(record, called, before, shared_streams, started)
     return record
+
+
+def _commit_together(commits):
+    """The commits the bodies of shared rounds asked for: the trunk rows of those that share a step's panel written
+    together (``fast.shared_commit``), each finished in its own stream's context; the rest served alone. Every body
+    then runs on to its next boundary."""
+    from .fast import shared_commit
+
+    try:
+        written, _alone = shared_commit.write_together([message for _stream, message in commits])
+    except Exception as exc:  # noqa: BLE001 - refused before any write: every stream commits alone, counted
+        _count(f"fallback.shared_commit_error.{type(exc).__name__}")
+        written = []
+    together = {id(message) for message in written}
+    for stream, message in commits:
+        if stream.done:
+            continue
+        try:
+            stream.context.run(message.finish if id(message) in together else message.serve)
+        except Exception as exc:  # noqa: BLE001 - handed back to the body, which raises it where it asked
+            stream._serve_through(stream._advance(error=exc))
+            continue
+        stream._serve_through(stream._advance(None))
 
 
 def _account(record, live, before, shared_streams, started, route=None):

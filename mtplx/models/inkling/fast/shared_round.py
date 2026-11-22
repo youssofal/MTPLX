@@ -241,8 +241,13 @@ def serve(rt, requests, *, wait=True):
     if copies:
         count("shared.copy_rounds", copies)
     rounds = []
-    for p, (logits, captures, deltas), block, packet in zip(plans, per_stream, blocks, packets):
+    panel = result[2]
+    for p, (logits, captures, deltas), block, packet, (start, _stop) in zip(plans, per_stream, blocks, packets,
+                                                                             result[3].slices):
         pending = FastPending(p.state, deltas, p.k + 1)
+        # The whole panel's deltas and this stream's first row in them: a driver may commit the streams of this
+        # step together (``fast.shared_commit``).
+        pending.panel = (panel, start)
         if p.block is not None:
             # A copy round's verify, as ``FastDecoder.verify`` returns it.
             rounds.append((logits[0], captures, pending))
