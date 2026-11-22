@@ -36,8 +36,9 @@ class _State:
 
 def test_a_step_reads_every_integer_from_the_given_arrays():
     pos, cnt, new = mx.array([9, 3], mx.uint32), mx.array([4, 3], mx.uint32), mx.array([0, 2], mx.uint32)
+    wcaps, gcaps = mx.array([4, 4], mx.uint32), mx.array([8, 16], mx.uint32)
     seg, rows = mx.array([0, 1, 1 << 16], mx.uint32), mx.array([9, 10, 3], mx.uint32)
-    segments = shared.Segments([2, 1], [9, 3], (seg, rows, pos, cnt, new))
+    segments = shared.Segments([2, 1], [9, 3], (seg, rows, pos, cnt, new, wcaps, gcaps))
     assert segments.seg is seg and segments.pos_rows is rows
     assert segments.integers(None, 0, True) == (pos, cnt, new)
     assert segments.integers(None, 1, False) == (pos, pos, pos)
@@ -45,23 +46,26 @@ def test_a_step_reads_every_integer_from_the_given_arrays():
     assert segments.scalar(1, "newest", 2).tolist() == [2]
     assert segments.scalar(0, "pos", 9).tolist() == [9] and segments.scalar(0, "length", 9).tolist() == [9]
     assert segments.slices == [(0, 2), (2, 3)]
-    # Without them the same integers are made from the lengths.
+    assert shared._caps(segments, None, 0, True) is wcaps and shared._caps(segments, None, 1, False) is gcaps
+    # Without them the same integers are made from the lengths and the buffers.
     plain = shared.Segments([2, 1], [9, 3])
     assert plain.seg.tolist() == seg.tolist() and plain.pos_rows.tolist() == rows.tolist()
+    assert shared._caps(plain, [_State(9, 0), _State(3, 2)], 1, False).tolist() == [8, 8]
 
 
 def test_the_site_binds_ids_integers_then_each_streams_history():
     a, b = _State(9, 0), _State(3, 2)
     ids = mx.array([5, 6, 7], mx.int32)
     arrays, inputs = shared_site.step_inputs([a, b], ids, [2, 1])
-    seg, pos_rows, pos, cnt, new = arrays
+    seg, pos_rows, pos, cnt, new, wcaps, gcaps = arrays
     assert seg.tolist() == [0, 1, 1 << 16] and pos_rows.tolist() == [9, 10, 3]
     assert pos.tolist() == [9, 3] and cnt.tolist() == [4, 3] and new.tolist() == [0, 2]
-    assert inputs[0] is ids and inputs[1:6] == [seg, pos_rows, pos, cnt, new]
+    assert wcaps.tolist() == [4, 4] and gcaps.tolist() == [8, 8]
+    assert inputs[0] is ids and inputs[1:8] == [seg, pos_rows, pos, cnt, new, wcaps, gcaps]
     # per stream, per visit: keys, values, four tails
-    assert len(inputs) == 6 + 2 * 2 * 6
-    assert inputs[6] is a.cache[0].keys and inputs[7] is a.cache[0].values and inputs[8] is a.cache[1].cache[0]
-    assert inputs[18] is b.cache[0].keys
+    assert len(inputs) == 8 + 2 * 2 * 6
+    assert inputs[8] is a.cache[0].keys and inputs[9] is a.cache[0].values and inputs[10] is a.cache[1].cache[0]
+    assert inputs[20] is b.cache[0].keys
 
 
 def test_the_site_declines_rings_out_of_step_and_shared_buffers():
@@ -72,6 +76,10 @@ def test_the_site_declines_rings_out_of_step_and_shared_buffers():
     a, b = _State(9, 0), _State(3, 2)
     b.cache[1] = a.cache[1]                         # two streams holding one tail array
     assert shared_site.step_inputs([a, b], mx.array([1, 2]), [1, 1]) == (None, "shared_input")
+    grown = _State(9, 0)
+    grown.local = (True, False, False)
+    grown.cache += [_Ring(0, rows=16), _Tails()]    # two global banks of other capacities
+    assert shared_site.step_inputs([grown, _State(3, 2)], mx.array([1, 2]), [1, 1]) == (None, "bank_skew")
 
 
 def test_attention_groups_follow_the_launches_streams(monkeypatch):

@@ -73,26 +73,38 @@ def site(rt: Any):
 def step_inputs(states, ids, widths):
     """``(arrays, inputs)`` for one call, or ``(None, reason)``.
 
-    ``arrays`` is ``(seg, pos_rows, pos, count, newest)`` (``shared.Segments``); ``inputs`` the program's inputs in
-    order: ``ids``, those five, then per stream and visit its keys, values and four tails."""
-    pos, cnt, new = [], [], []
+    ``arrays`` is ``(seg, pos_rows, pos, count, newest, wcaps, gcaps)`` (``shared.Segments``); ``inputs`` the
+    program's inputs in order: ``ids``, those seven, then per stream and visit its keys, values and four tails.
+    Every stream's window visits must share one newest slot and one ring capacity, and its global visits one bank
+    capacity (they grow together); otherwise the step is not one program (declined)."""
+    pos, cnt, new, wcap, gcap = [], [], [], [], []
     for st in states:
-        newest = None
+        newest = ring = bank = None
         for visit, local in enumerate(st.local):
+            kv = st.cache[2 * visit]
+            if kv.keys is None:
+                return None, "state_missing"
+            held = int(kv.keys.shape[2])
             if not local:
+                if bank is None:
+                    bank = held
+                elif held != bank:
+                    return None, "bank_skew"
                 continue
-            slot = (st.cache[2 * visit]._idx - 1) % st.window
+            slot = (kv._idx - 1) % st.window
             if newest is None:
-                newest = slot
-            elif slot != newest:
+                newest, ring = slot, held
+            elif slot != newest or held != ring:
                 return None, "ring_skew"
         pos.append(st.length)
         cnt.append(min(st.length, st.window))
         new.append(0 if newest is None else newest)
+        wcap.append(0 if ring is None else ring)
+        gcap.append(0 if bank is None else bank)
     seg = mx.array([(s << 16) | i for s, w in enumerate(widths) for i in range(w)], mx.uint32)
     pos_rows = mx.array([n + i for n, w in zip(pos, widths) for i in range(w)], mx.uint32)
-    pos_a, cnt_a, new_a = (mx.array(v, mx.uint32) for v in (pos, cnt, new))
-    inputs = [ids, seg, pos_rows, pos_a, cnt_a, new_a]
+    made = tuple(mx.array(v, mx.uint32) for v in (pos, cnt, new, wcap, gcap))
+    inputs = [ids, seg, pos_rows, *made]
     for st in states:
         for visit in range(len(st.local)):
             kv, conv = st.cache[2 * visit], st.cache[2 * visit + 1]
@@ -103,7 +115,7 @@ def step_inputs(states, ids, widths):
     if len({id(a) for a in inputs}) != len(inputs):
         # Two streams holding one array (a restore that shares a buffer): the program binds each input once.
         return None, "shared_input"
-    return (seg, pos_rows, pos_a, cnt_a, new_a), inputs
+    return (seg, pos_rows, *made), inputs
 
 
 def _attention_groups(model, states, widths):

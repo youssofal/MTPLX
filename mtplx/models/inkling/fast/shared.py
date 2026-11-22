@@ -61,10 +61,11 @@ class Segments:
     uint32 row map (stream << 16 | place in its panel), ``pos_rows`` each row's position (its stream's committed
     tokens plus its place in its panel).
 
-    ``arrays`` (the native replay site, ``shared_site``): ``(seg, pos_rows, pos, count, newest)`` given as the call's
-    inputs, the last three ``(S,)`` uint32 (each stream's committed tokens, its window rings' row count and newest
-    slot, every window visit of a stream in step). Every integer a step reads then comes from them (a recorded
-    program binds them per call); without them they are made here from the streams' lengths and rings."""
+    ``arrays`` (the native replay site, ``shared_site``): ``(seg, pos_rows, pos, count, newest, wcaps, gcaps)`` given
+    as the call's inputs, the last five ``(S,)`` uint32 (each stream's committed tokens, its window rings' row count
+    and newest slot, every window visit of a stream in step, and the rows its window rings and its global banks hold).
+    Every integer a step reads then comes from them (a recorded program binds them per call: a small array made per
+    call is no constant of a program); without them they are made here from the streams' lengths and buffers."""
 
     def __init__(self, widths, lengths, arrays=None):
         if len(widths) != len(lengths) or not widths:
@@ -86,8 +87,9 @@ class Segments:
             self.pos_rows = mx.array([n + i for n, w in zip(self.lengths, self.widths) for i in range(w)],
                                      mx.uint32)
         else:
-            self.seg, self.pos_rows, pos, count_rows, newest = arrays
-            self._given = {"pos": pos, "length": pos, "count": count_rows, "newest": newest}
+            self.seg, self.pos_rows, pos, count_rows, newest, wcaps, gcaps = arrays
+            self._given = {"pos": pos, "length": pos, "count": count_rows, "newest": newest, "wcaps": wcaps,
+                           "gcaps": gcaps}
         self._scalars = {}
 
     def scalar(self, stream, name, value):
@@ -138,6 +140,19 @@ class Segments:
         if window:
             self._scalars[("integers", True, "rings")] = (found, tuple(new))
         return found
+
+
+def _caps(segments, states, visit, window):
+    """Every stream's history capacity for one visit's attention, ``(S,)`` uint32 (given, or made once a step per
+    set of capacities)."""
+    if segments._given is not None:
+        return segments._given["wcaps" if window else "gcaps"]
+    caps = tuple(int(st.cache[2 * visit].keys.shape[2]) for st in states)
+    key = ("caps", caps)
+    found = segments._scalars.get(key)
+    if found is None:
+        found = segments._scalars[key] = mx.array(caps, mx.uint32)
+    return found
 
 
 def stacked_tails(states, visit, slot):
@@ -195,7 +210,8 @@ def _attention(layer, p, x, states, visit, segments):
                 try:
                     hg = streams_attend.attend_streams(
                         p.q, profiles(p.rel, layer.rel_basis), p.sink, p.gate_logits, p.k_rows, p.v_rows,
-                        histories, segments.seg, *integers, window=layer.sliding, widths=segments.widths)
+                        histories, segments.seg, *integers, window=layer.sliding, widths=segments.widths,
+                        caps=_caps(segments, states, visit, layer.sliding))
                 except GroupRefused as refused:
                     # Refused at the call, before anything depends on it: each stream's own launches serve
                     # this visit and every later one (the same bits; they carry their own routes).

@@ -66,7 +66,7 @@ def _partials_text(n):
          "        return;\n"
          "    }\n"
          "    const uint seg_word = seg[rr];\n"
-         "    const int s = int(seg_word >> 16);                      // its stream\n"
+         "    const int s = int(seg_word >> 16) - GBASE;              // its stream within this launch's group\n"
          "    const int r = int(seg_word & 0xFFFFu);                  // its place in that stream's panel\n"
          "    const int first_row = rr - r;\n" + _select(n), 1),
         ("const int cap = int(kc_shape[2]);", "const int cap = int(caps[s]);", 1),
@@ -96,7 +96,7 @@ def _merge_text():
     ("    const int r = int(threadgroup_position_in_grid.y);\n",
      "    const int rr = int(threadgroup_position_in_grid.y);     // row of the shared panel\n"
      "    const uint seg_word = seg[rr];\n"
-     "    const int s = int(seg_word >> 16);\n"
+     "    const int s = int(seg_word >> 16) - GBASE;              // its stream within this launch's group\n"
      "    const int r = int(seg_word & 0xFFFFu);                  // its place in its stream's panel\n", 1),
     ("const int pos0 = int(pos[0]);", "const int pos0 = int(pos[s]);", 1),
     ("const int cnt = int(count[0]);", "const int cnt = int(count[s]);", 1),
@@ -170,16 +170,21 @@ def reason(dtype, window, rows, histories):
 
 
 def attend_streams(q, prof, sink, gate_logits, k_rows, v_rows, histories, seg, pos, count, newest, *, window,
-                   widths):
+                   widths, caps=None):
     """The gated attention result of the shared panel, ``(1, R, 3072)``: each row against its own stream's history.
 
     ``q (1, R, 24, 128)``, ``prof (1, R, 24, 1024)`` (the relative profiles), ``sink (1, R, 24)``,
     ``gate_logits (1, R, 3072)``, ``k_rows``/``v_rows (1, 8, R, 128)``: the shared panel's (row-contiguous).
     ``histories``: per stream ``(keys, values)`` (contiguous ``(1, 8, capacity, 128)``); ``seg`` the ``(R,)`` row map;
     ``pos``, ``count``, ``newest``: ``(S,)`` uint32, each stream's committed tokens, ring count (window visits; the
-    length on global visits) and newest slot. ``widths``: each stream's rows (for the launch groups)."""
+    length on global visits) and newest slot. ``widths``: each stream's rows (for the launch groups). ``caps``:
+    ``(S,)`` uint32, each history's capacity (rows a key/value head holds); made from the histories' shapes when
+    not given (a replayed program takes it as an input: a small array made per call is no constant of a program).
+    A launch group's first stream is a template integer of its kernels (``GBASE``), so no array is made per group."""
     threshold, blocks = solo.reduction_plan()
     dtype = q.dtype
+    if caps is None:
+        caps = mx.array([int(keys.shape[2]) for keys, _values in histories], mx.uint32)
     out = []
     start = 0
     for g0 in range(0, len(histories), STREAMS_A_LAUNCH):
@@ -188,18 +193,16 @@ def attend_streams(q, prof, sink, gate_logits, k_rows, v_rows, histories, seg, p
         a, b = start, start + rows
         start = b
         n = len(group)
-        # the group's rows, its streams numbered from 0 (the row map's stream half rebased)
-        seg_g = seg[a:b] - mx.array(g0 << 16, mx.uint32) if g0 else seg[a:b]
-        caps = mx.array([int(histories[s][0].shape[2]) for s in group], mx.uint32)
-        pos_g, count_g, newest_g = (x[g0:g0 + n] for x in (pos, count, newest))
+        seg_g = seg[a:b]
+        pos_g, count_g, newest_g, caps_g = (x[g0:g0 + n] for x in (pos, count, newest, caps))
         groups = -(-rows // solo.WIDE_GROUP)
         chains = rows * solo.HEADS * blocks
         po, pm, ps = _partials_kernel(n)(
             inputs=[q[:, a:b], k_rows[:, :, a:b], v_rows[:, :, a:b], prof[:, a:b], sink[:, a:b], seg_g, pos_g,
-                    count_g, newest_g, caps, *[histories[s][0] for s in group], *[histories[s][1] for s in group]],
+                    count_g, newest_g, caps_g, *[histories[s][0] for s in group], *[histories[s][1] for s in group]],
             template=[("T", dtype), ("WINDOW", bool(window)), ("BLOCKS", blocks), ("THRESH", threshold),
                       ("SCALE", solo.SCALE_BITS), ("ROWS", rows), ("LONG", 0 if window else 2),
-                      ("RG", solo.WIDE_GROUP), ("NG", groups)],
+                      ("RG", solo.WIDE_GROUP), ("NG", groups), ("GBASE", g0)],
             grid=(32 * solo.WIDE_GROUP * blocks * groups, solo.KV_HEADS, 1),
             threadgroup=(32 * solo.WIDE_GROUP, 1, 1),
             output_shapes=[(chains * solo.HEAD_DIM,), (chains,), (chains,)],
@@ -207,7 +210,8 @@ def attend_streams(q, prof, sink, gate_logits, k_rows, v_rows, histories, seg, p
         )
         (hg,) = _merge_kernel()(
             inputs=[po, pm, ps, gate_logits[:, a:b], seg_g, pos_g, count_g],
-            template=[("T", dtype), ("WINDOW", bool(window)), ("BLOCKS", blocks), ("THRESH", threshold)],
+            template=[("T", dtype), ("WINDOW", bool(window)), ("BLOCKS", blocks), ("THRESH", threshold),
+                      ("GBASE", g0)],
             grid=(1024 * solo.HEADS, rows, 1),
             threadgroup=(1024, 1, 1),
             output_shapes=[(1, rows, solo.HEADS * solo.HEAD_DIM)],
