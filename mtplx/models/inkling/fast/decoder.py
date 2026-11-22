@@ -23,6 +23,7 @@ MTPLX_NATIVE_ENGINE=0 serves the fast step from the MLX graph (a diagnostic roll
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 
 import mlx.core as mx
@@ -159,6 +160,11 @@ class FastDecoder:
         # The rows were evaluated with the logits; nothing reads the old arrays any more,
         # so the slice updates below stay in place.
         pending.state.commit(pending.deltas, kept)
+        self.finish_commit(cache, features, pending, kept)
+
+    def finish_commit(self, cache, features, pending, kept):
+        """``commit`` after the trunk's rows are written (by ``DecodeState.commit``, or for several streams at
+        once by ``state.commit_streams``): the counter, the drafter's observe, the launches handed over."""
         count("committed_rows", kept)
         if self.rt.drafter is not None:
             self.rt.drafter.observe([h[:, :kept] for h in features], cache[self.trunk:])
@@ -379,6 +385,34 @@ def _half_ms(value):
     return round(float(value) * 2) / 2
 
 
+DEPTH_TABLE_ENV = "MTPLX_INKLING_DEPTH_TABLE"
+
+
+def pinned_round_costs(width, raw=None):
+    """``(table, detail)`` from ``MTPLX_INKLING_DEPTH_TABLE`` (``rc6``: RC6's table; or ``width`` comma-separated ms
+    for 0 to width-1 proposals), or ``(None, None)`` when it is not set. For comparisons across loads and servers
+    only: every load times its own table (``round_costs``), and two tables can choose other depths for a sampled
+    request, which then draws other tokens from the same law. A value that does not parse is said and ignored."""
+    raw = os.environ.get(DEPTH_TABLE_ENV, "") if raw is None else raw
+    text = raw.strip().lower()
+    if not text:
+        return None, None
+    from . import draft as fast_draft
+
+    if text == "rc6":
+        values = list(fast_draft.RC6_COST_MS_2K)
+    else:
+        try:
+            values = [float(v) for v in text.split(",")]
+        except ValueError:
+            values = []
+    if len(values) < width or any(not v > 0 for v in values[:width]):
+        print(f"[mtplx] inkling: {DEPTH_TABLE_ENV}={raw!r} is not rc6 or {width} positive ms; this load times its "
+              "own table", flush=True)
+        return None, None
+    return tuple(values[:width]), {"source": "pinned", "env": raw.strip()}
+
+
 def round_costs(rt):
     """The depth controller's table for this load: what a round with k proposals costs here.
 
@@ -393,11 +427,15 @@ def round_costs(rt):
     (``implausible``) is refused and said in ``detail`` (so in /health and in the request
     record); the pieces' line from this load then serves, and if that is refused too, the fixed
     shape from the one-row round (``fixed_shape``). Every load also checks its table against the
-    rounds it serves (``DepthTableCheck``). Returns ``(cost_ms, detail)``; ``(None, reason)`` where
-    the fast round does not serve.""" 
+    rounds it serves (``DepthTableCheck``). ``MTPLX_INKLING_DEPTH_TABLE`` pins it instead
+    (``pinned_round_costs``: comparisons across loads). Returns ``(cost_ms, detail)``; ``(None, reason)``
+    where the fast round does not serve.""" 
     width = getattr(getattr(rt, "drafter", None), "width", None)
     if not width:
         return None, "no drafter"
+    pinned, detail = pinned_round_costs(width)
+    if pinned is not None:
+        return pinned, detail
     warm = getattr(rt, "round_warm", None) or {}
     program = {int(k): float(v) for k, v in (warm.get("round_ms") or {}).items()
                if v is not None and 1 <= int(k) < width}
@@ -477,24 +515,37 @@ class DepthTableCheck:
         return {"rounds": self.seen, "verdict": self.verdict, "table": self.table}
 
 
-def observe_fast_request(fn, rt, *args, **kwargs):
-    """Run one request with its own fast-path counters in ``stats.inkling_fast``."""
+@contextmanager
+def fast_request_scope(rt=None):
+    """The request-local fast-path counters for the block, or None inside a request that has them."""
     if request_receipt.get() is not None:
-        return fn(rt, *args, **kwargs)
+        yield None
+        return
     receipt = {"mode": fast_mode(), "stages": stage_spec() or "reference"}
     token = request_receipt.set(receipt)
     try:
-        output = fn(rt, *args, **kwargs)
-        output.stats.inkling_fast = receipt
-        return output
+        yield receipt
     finally:
         request_receipt.reset(token)
+
+
+def observe_fast_request(fn, rt, *args, **kwargs):
+    """Run one request with its own fast-path counters in ``stats.inkling_fast``."""
+    with fast_request_scope(rt) as receipt:
+        output = fn(rt, *args, **kwargs)
+        if receipt is not None:
+            output.stats.inkling_fast = receipt
+        return output
 
 
 def fast_health(rt=None):
     report = {"mode": fast_mode(), "stages": stage_spec() or "reference", "process": fast_route_counts(),
               "engine": engine_site.health()}
     if rt is not None:
+        from . import proofs
+
+        # The shared round's first-use proofs: read from this pack's book, proved this launch, where the book is.
+        report["shared_proofs"] = proofs.report(rt)
         report["round_cost_ms"] = getattr(rt, "round_cost_ms", None)
         report["round_cost_detail"] = getattr(rt, "round_cost_detail", None)
         check = getattr(rt, "depth_table_check", None)
@@ -502,6 +553,6 @@ def fast_health(rt=None):
     return report
 
 
-__all__ = ["DECLINED", "DepthTableCheck", "FastDecoder", "FastPending", "fast_enabled", "fast_health", "fast_mode",
-           "fit_round_costs", "measure_round_costs", "observe_fast_request", "round_commit_enabled",
-           "round_costs"]
+__all__ = ["DECLINED", "DEPTH_TABLE_ENV", "DepthTableCheck", "FastDecoder", "FastPending", "fast_enabled",
+           "fast_health", "fast_mode", "fit_round_costs", "measure_round_costs", "observe_fast_request",
+           "pinned_round_costs", "round_commit_enabled", "round_costs"]

@@ -83,6 +83,96 @@ def _row_writer(sample):
         return None
 
 
+def _many_writer():
+    """The native engine's ``write_history_rows_many`` (several streams' rows of one shared panel in one launch),
+    or None: no engine module, an engine built before it, a CPU run, or ``MTPLX_INKLING_SHARED_COMMIT=0``."""
+    import os
+
+    if os.environ.get("MTPLX_INKLING_SHARED_COMMIT", "1").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    try:
+        from mtplx.engine import runtime as engine_runtime
+
+        if not engine_runtime.available():
+            return None
+        return getattr(engine_runtime.native_module(), "write_history_rows_many", None)
+    except Exception:  # noqa: BLE001 - no engine module: each stream commits alone
+        return None
+
+
+#: Streams one launch of the many-stream writer carries (the engine's kMaxManyStreams).
+MANY_STREAMS = 8
+
+
+def commit_streams(states, panels, kepts, writer=None):
+    """Several streams' commits after one shared step, the same bytes as one ``DecodeState.commit`` each.
+
+    ``states``: each stream's ``DecodeState``; ``panels``: each stream's ``(panel_deltas, start, deltas)`` (the shared
+    step's whole-panel deltas, the stream's first row in them, and its own split deltas); ``kepts``: rows each keeps.
+    Every visit's kept key rows of up to ``MANY_STREAMS`` streams go in one launch of the engine's
+    ``write_history_rows_many`` (values likewise), instead of one or two launches a stream and visit; each stream's
+    tails, ring and bank counters and length then move exactly as its own commit moves them. Returns False, having
+    written nothing, where it does not serve (no writer, mixed shapes, a ring that is not whole); the caller then
+    commits each stream alone."""
+    writer = writer or _many_writer()
+    if writer is None or not states:
+        return False
+    first = states[0]
+    visits = len(first.local)
+    panel = panels[0][0]
+    for st, (deltas, _start, own), kept in zip(states, panels, kepts):
+        if deltas is not panel or len(own) != visits or not 1 <= kept <= min(MAX_PANEL, own[0].keys.shape[2]):
+            return False
+        if st.local != first.local or st.window != first.window or st.dtype != first.dtype:
+            return False
+        for visit in range(visits):
+            kv = st.cache[2 * visit]
+            if kv.keys.dtype != panel[visit].keys.dtype or kv.keys.ndim != 4:
+                return False
+            if st.local[visit] and kv.keys.shape[2] != st.window:
+                return False
+    ends = [st.length + kept for st, kept in zip(states, kepts)]
+    # Every launch is built before any cache object changes, so a refusal leaves every stream as it was (a grown
+    # bank holds the same rows in more room).
+    staged = []
+    for visit in range(visits):
+        local = first.local[visit]
+        plan = []
+        for st, (_deltas, start, _own), kept, end in zip(states, panels, kepts, ends):
+            kv = st.cache[2 * visit]
+            if local:
+                plan.append((kv._idx % st.window, start, kept, st.window))
+            else:
+                if end > kv.keys.shape[2]:
+                    st._grow(kv, end)
+                plan.append((st.length, start, kept, 0))
+        written = []
+        for a in range(0, len(states), MANY_STREAMS):
+            chunk = list(range(a, min(a + MANY_STREAMS, len(states))))
+            rows = [plan[s] for s in chunk]
+            new_keys = writer([states[s].cache[2 * visit].keys for s in chunk], panel[visit].keys, rows)
+            new_values = writer([states[s].cache[2 * visit].values for s in chunk], panel[visit].values, rows)
+            written += list(zip(chunk, new_keys, new_values))
+        staged.append(written)
+    for visit, written in enumerate(staged):
+        local = first.local[visit]
+        for s, k, v in written:
+            kv = states[s].cache[2 * visit]
+            kv.keys, kv.values = k, v
+        for st, (_deltas, _start, own), kept, end in zip(states, panels, kepts, ends):
+            kv, conv = st.cache[2 * visit], st.cache[2 * visit + 1]
+            if local:
+                kv._idx = (kv._idx + kept - 1) % st.window + 1
+            kv.offset = end
+            st._commit_tails(conv, own[visit].taps, kept)
+    for st, end in zip(states, ends):
+        st.length = end
+        st.pos = mx.array(end, mx.uint32)
+    return True
+
+
 def visit_tails(tails, rows, kept):
     from .commit_launches import visit_tails as one_launch
 
@@ -261,22 +351,26 @@ class DecodeState:
                     kv.keys[:, :, self.length : end, :] = keys
                     kv.values[:, :, self.length : end, :] = values
             kv.offset = end
-            tails = [conv[slot] for slot in range(len(delta.taps))]
-            if _one_launch_tails(tails, delta.taps):
-                # The visit's four new tails in one launch, the same bytes as the four slice copies
-                # or concatenations below (lane L7's ``commit_launches.visit_tails``).
-                for slot, tail in enumerate(visit_tails(tails, list(delta.taps), kept)):
-                    conv[slot] = tail
-                continue
-            for slot, rows in enumerate(delta.taps):
-                tail = conv[slot]
-                if kept >= self.keep:
-                    # The whole tail is replaced: one in-place write of the last three rows.
-                    tail[:, :, :] = rows[:, kept - self.keep : kept]
-                else:
-                    conv[slot] = mx.concatenate([tail[:, kept:], rows[:, :kept]], axis=1)
+            self._commit_tails(conv, delta.taps, kept)
         self.length = end
         self.pos = mx.array(end, mx.uint32)
+
+    def _commit_tails(self, conv, taps, kept):
+        """A visit's four convolution tails after ``kept`` committed rows of ``taps`` (its panel rows)."""
+        tails = [conv[slot] for slot in range(len(taps))]
+        if _one_launch_tails(tails, taps):
+            # The visit's four new tails in one launch, the same bytes as the four slice copies
+            # or concatenations below (lane L7's ``commit_launches.visit_tails``).
+            for slot, tail in enumerate(visit_tails(tails, list(taps), kept)):
+                conv[slot] = tail
+            return
+        for slot, rows in enumerate(taps):
+            tail = conv[slot]
+            if kept >= self.keep:
+                # The whole tail is replaced: one in-place write of the last three rows.
+                tail[:, :, :] = rows[:, kept - self.keep : kept]
+            else:
+                conv[slot] = mx.concatenate([tail[:, kept:], rows[:, :kept]], axis=1)
 
     def _grow(self, kv, end):
         cap = round_up(end, BANK_STEP)

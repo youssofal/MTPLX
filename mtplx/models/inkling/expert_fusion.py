@@ -49,6 +49,7 @@ widths; MTPLX_INKLING_PROMPT_EXPERTS=stock keeps the stock body.
 """
 
 from collections import Counter
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 import logging
@@ -914,18 +915,27 @@ def _experts_forward(block, hidden, linear, stock, prompt=False):
     return stock(hidden)
 
 
-def observe_expert_request(fn, rt, *args, **kwargs):
-    """Run one generation request with request-local expert route counters on its stats."""
+@contextmanager
+def expert_request_scope(rt=None):
+    """The request-local expert route counters for the block, or None inside a request that has them."""
     if _request.get() is not None:
-        return fn(rt, *args, **kwargs)
+        yield None
+        return
     receipt = {"mode": fusion_mode(), "route": route_variant(), "selections": {}, "first_use": {}}
     token = _request.set(receipt)
     try:
-        output = fn(rt, *args, **kwargs)
-        output.stats.inkling_experts = receipt
-        return output
+        yield receipt
     finally:
         _request.reset(token)
+
+
+def observe_expert_request(fn, rt, *args, **kwargs):
+    """Run one generation request with request-local expert route counters on its stats."""
+    with expert_request_scope(rt) as receipt:
+        output = fn(rt, *args, **kwargs)
+        if receipt is not None:
+            output.stats.inkling_experts = receipt
+        return output
 
 
 def expert_fusion_health(model):
