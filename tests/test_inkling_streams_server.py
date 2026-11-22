@@ -780,3 +780,22 @@ def test_with_company_a_newcomer_is_priced_with_its_own_whole_answer(served):
     assert seen["company"] == rows * 45_056
     rows = round_up(6_000 + MAX_PANEL, BANK_STEP) - round_up(5_000, BANK_STEP)
     assert seen["windowed"] == rows * 45_056
+
+
+def test_mtplx_trace_shows_a_turns_streams():
+    """`mtplx trace` reads a turn's stream receipt off its request-log row: rounds, how many it shared, the streams per
+    round, the mean round time, the engine's route names and the wait for a slot."""
+
+    from mtplx.commands import trace
+
+    receipt = {
+        "scheduler_lane": "inkling_streams",
+        "inkling_streams": {"rounds": 40, "shared_rounds": 31, "mean_streams_per_round": 2.6, "max_streams_per_round": 4,
+                            "round_ms_mean": 41.2, "routes": {"solo": 9, "sequential": 31}, "queue_wait_s": 0.0,
+                            "round_s": 1.648},
+    }
+    row = trace._turn_row({"turn": 3, "message": {"time": {"created": 1000, "completed": 4000}}, "receipt": receipt})
+    assert row["streams"] == {"rounds": 40, "shared_rounds": 31, "mean_streams_per_round": 2.6,
+                              "max_streams_per_round": 4, "round_ms_mean": 41.2,
+                              "routes": {"solo": 9, "sequential": 31}, "queue_wait_s": 0.0}
+    assert trace._turn_row({"turn": 4, "message": {}, "receipt": {}})["streams"] is None

@@ -32897,6 +32897,15 @@ async def _prompt_scoring_response(
 # --------------------------------------------------------------------------- the stream route (Inkling 2 Mini)
 
 
+def _generate_mtpk_kwargs(**kwargs: Any) -> dict[str, Any]:
+    """One generation's keyword arguments for ``generate_mtpk``, checked against its signature here: the blocking
+    route calls it with them, and the stream route hands the engine the same mapping (``_inkling_generate_kwargs``).
+    A name ``generate_mtpk`` does not declare fails at once (TypeError), never later inside a round."""
+
+    inspect.signature(generate_mtpk).bind_partial(**kwargs)
+    return kwargs
+
+
 def _inkling_stream_calls() -> Any:
     """The engine's stream calls (``open_stream``, ``run_round``, ``finish_stream``); a seam for tests."""
 
@@ -34222,7 +34231,7 @@ def _run_generation_steps(
                         # Retries and tool-loop redispatches replay the
                         # full prompt, so the image rows must rewind.
                         vision_splice.reset()
-                    mtpk_kwargs = dict(
+                    mtpk_kwargs = _generate_mtpk_kwargs(
                         constraint=constraint,
                         vision_splice=vision_splice,
                         first_token_logprobs_top_k=first_token_logprobs_top_k,

@@ -52,6 +52,11 @@ each request in a context of its own. A hub (`mtplx/server/inkling_streams.py`) 
   not fit beside the open streams waits in line until one of them leaves. It is refused only when it would not fit
   with nothing else running, which is the same 507 a single request gets, before any prompt read. A stream is never
   stopped in the middle because another one arrived.
+- **What a request reserves is what it may write.** A request with `max_tokens` reserves that many tokens of growth; a
+  request without one may write to the end of the context window, so it reserves the rest of the window. On a Mac
+  whose window is large beside its memory, two such requests may not fit together: the second waits until the
+  first finishes (it is never stopped part-way instead). Clients that send a `max_tokens` run more streams at once
+  (the Pi configuration `mtplx start pi` writes sends 32,768).
 - When a stream finishes while others are open, the allocator's buffer pool is kept for their rounds. It is handed
   back to macOS once the owner thread has nothing to run.
 
@@ -78,9 +83,11 @@ applies and why.
 curl -s http://127.0.0.1:8000/health | jq '.scheduler | {scheduler_policy, active_lane, streams}'
 ```
 
-`streams.cap` and `streams.cap_receipt` say how many streams this Mac holds and why. After requests have run,
-`streams.streams_per_round` is a histogram of how many streams shared each round, and `streams.round_ms_by_streams`
-is the mean round time for each width. A width above 1 proves that requests really shared rounds.
+`streams.cap` and `streams.cap_receipt` say how many streams this Mac holds and why. `streams.streams` lists the open
+streams right now (request id; reading, decoding or finishing; rounds so far) and `streams.waiting_request_ids` the
+requests waiting for a slot. After requests have run, `streams.streams_per_round` is a histogram of how many streams
+shared each round, `streams.round_ms_by_streams` is the mean round time for each width, and `streams.engine_counts`
+are the engine's own counters by route. A width above 1 proves that requests really shared rounds.
 
 Every request's record (the request log and the stats of the response) carries `inkling_streams`: the rounds it ran
 (`rounds`), how many of them it shared with at least one other stream (`shared_rounds`), the engine's name for each

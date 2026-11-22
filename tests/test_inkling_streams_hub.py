@@ -483,3 +483,26 @@ def test_cheap_rounds_run_at_every_boundary(scheduler):
     # The shared round or a few streams: a round a tenth of a chunk runs at every boundary.
     snap = _read_with_decoder(scheduler, round_s=0.03125)
     assert snap["rounds_during_reads"] == 10 and snap["read_boundaries_without_round"] == 0
+
+
+def test_the_snapshot_lists_who_shares_the_hub(scheduler):
+    engine, log = FakeEngine(), []
+    hub = make_hub(scheduler, engine, cap=1)
+    seen = {}
+
+    def run_round(streams):
+        engine.run_round(streams)
+        if "snap" not in seen:
+            seen["snap"] = hub.snapshot()
+
+    hub.run_round = run_round
+    release = hold_owner(scheduler)
+    futures = submit_all(hub, [("one", 3, {}), ("two", 2, {})], log)
+    release.set()
+    for f in futures.values():
+        f.result(5)
+    snap = seen["snap"]
+    # Inside the first round: "one" is open (its round under way), "two" waits for the cap.
+    assert [s["request_id"] for s in snap["streams"]] == ["one"]
+    assert snap["waiting_request_ids"] == ["two"]
+    assert snap["streams"][0]["state"] in {"running", "decoding"}

@@ -283,6 +283,7 @@ class StreamHub:
         with self._condition:
             running = list(self._running)
             waiting = len(self._waiting) + len(self._inbox)
+            waiting_ids = [job.request_id for job in list(self._waiting) + list(self._inbox)][:32]
             histogram = dict(self._streams_histogram)
             round_s = dict(self._round_s_by_streams)
             routes = dict(self._routes)
@@ -292,6 +293,20 @@ class StreamHub:
             "cap_receipt": dict(self.cap_receipt),
             "open": len(running),
             "waiting": waiting,
+            # Each open stream: whose, what it is doing, its rounds so far (who shares the hub right now).
+            "streams": [
+                {
+                    "request_id": job.request_id,
+                    "state": ("reading" if job is self._reader
+                              else "decoding" if isinstance(job.pending, StreamRound)
+                              else "finishing" if isinstance(job.pending, StreamFinish) else "running"),
+                    "rounds": job.rounds,
+                    "shared_rounds": job.shared_rounds,
+                    "admission_waits": job.waits,
+                }
+                for job in running[:32]
+            ],
+            "waiting_request_ids": waiting_ids,
             "peak_open": self._peak_open,
             "reading": self._reader.request_id if self._reader is not None else None,
             "submitted": self._submitted,
