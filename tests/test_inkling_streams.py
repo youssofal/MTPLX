@@ -576,10 +576,12 @@ def test_a_copy_verify_and_a_program_round_share_one_call(monkeypatch):
     assert record.route == "shared" and record.rows == 7
 
 
-def test_the_shared_round_is_on_by_default(monkeypatch):
+def test_the_shared_round_is_off_by_default(monkeypatch):
     from mtplx.models.inkling.fast import shared, shared_round, shared_site
 
     monkeypatch.delenv("MTPLX_INKLING_SHARED_ROUND", raising=False)
+    assert not shared_round.enabled()
+    monkeypatch.setenv("MTPLX_INKLING_SHARED_ROUND", "1")
     assert shared_round.enabled()
     monkeypatch.setenv("MTPLX_INKLING_SHARED_ROUND", "0")
     assert not shared_round.enabled()

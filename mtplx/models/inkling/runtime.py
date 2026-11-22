@@ -15,6 +15,7 @@ from .fast import prompt_flash
 from .fast import proofs
 from .fast import round as fast_round
 from .fast import round_program
+from .fast import shared_round
 from .fast import draft as fast_draft
 from .fast.decoder import (DECLINED, DepthTableCheck, FastDecoder, FastPending, fast_enabled,
                            round_commit_enabled, round_costs, stage_spec)
@@ -131,8 +132,9 @@ class InklingRuntime(MTPLXRuntime):
                                                        widest_recorded=widest_live)
             # The shared round's passed first-use proofs from earlier launches with this identity (pack, Mac,
             # macOS build, this build, switches): read now, so the first round with company proves only what
-            # no earlier launch did (``fast.proofs``; MTPLX_INKLING_PROOF_BOOK=0 keeps them in memory).
-            self.shared_proofs = proofs.open_for(self)
+            # no earlier launch did (``fast.proofs``; MTPLX_INKLING_PROOF_BOOK=0 keeps them in memory). With the
+            # round off the load reads nothing; the book opens on first use if it is turned on.
+            self.shared_proofs = proofs.open_for(self) if shared_round.enabled() else None
             if self.drafter is not None:
                 try:
                     self.round_cost_ms, self.round_cost_detail = round_costs(self)
