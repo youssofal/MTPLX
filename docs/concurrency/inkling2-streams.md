@@ -8,11 +8,12 @@ of the generic [concurrency contract](../concurrency.md). It is on by default: t
 - **Every request starts answering at once.** A request that arrives while others are decoding does not wait for
   their answers to end. Its prompt is read while the others keep decoding between the pieces of that read, and its
   first token comes as soon as its own prompt is read.
-- **One request alone is served exactly as before.** Its rounds are the same rounds, with the same tokens for the same
-  seed. The only difference is that a second request can now join them.
+- **One request alone is served exactly as before.** It runs the same rounds as before, so a greedy request gives
+  exactly the tokens it gave before. The only difference is that a second request can now join them.
 - **Every request keeps its own answer.** Each one has its own prompt, sampler, seed, stop strings, token budget,
-  cancellation, tool calls, reasoning and output stream. Its tokens for a given seed are the tokens it would have
-  produced alone.
+  cancellation, tool calls, reasoning and output stream. For a given seed, its tokens are the tokens it gets when it
+  runs alone on the same server. (A seeded sampled request can give different tokens on different server starts,
+  as it could before; a greedy one gives the same tokens on every start.)
 - **Sub-agents that share a long system prompt read it once.** Prompt reads run one at a time, in arrival order, so
   the second request's prompt is matched against the session bank after the first one has saved it. The followers
   restore the shared part, up to the last saved boundary inside it, while the first one is still answering, and read
