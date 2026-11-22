@@ -179,6 +179,16 @@ _PREFILL_CHUNK_SIZE_OVERRIDE: ContextVar[int | None] = ContextVar(
     default=None,
 )
 
+#: A request-local hook a server sets around one request's prompt read (``prefill_boundary_hook``): the cold reads
+#: (``_prefill``, ``_prefill_with_hidden_sequence``) call it after each span, outside every forward, so other work
+#: (another stream's decode round) can run between two spans. The spans are planned before the loop and the hook
+#: never changes them, so the read's cache, logits and hidden are the same with it or without it. The reads that
+#: report chunks through ``chunk_callback`` reach the same server code through that callback instead.
+_PREFILL_BOUNDARY_HOOK: ContextVar[Callable[[], None] | None] = ContextVar(
+    "mtplx_prefill_boundary_hook",
+    default=None,
+)
+
 
 def reject_non_k1_a3b_whole_moe_request(rt: MTPLXRuntime, *, entrypoint: str) -> None:
     """Reject unsupported generation modes once, before they construct a prompt.
@@ -2439,6 +2449,23 @@ def current_prefill_chunk_override() -> int | None:
     any (a caller's chunk, or the one the memory admission narrowed to)."""
 
     return _PREFILL_CHUNK_SIZE_OVERRIDE.get()
+
+
+@contextmanager
+def prefill_boundary_hook(hook: Callable[[], None] | None):
+    """Call ``hook`` between two spans of this context's cold prompt reads (see ``_PREFILL_BOUNDARY_HOOK``)."""
+
+    token = _PREFILL_BOUNDARY_HOOK.set(hook)
+    try:
+        yield
+    finally:
+        _PREFILL_BOUNDARY_HOOK.reset(token)
+
+
+def _prefill_boundary() -> None:
+    hook = _PREFILL_BOUNDARY_HOOK.get()
+    if hook is not None:
+        hook()
 
 
 @contextmanager
@@ -9025,6 +9052,7 @@ def _prefill(
             if capture_boundaries:
                 _capture_gdn_boundary(gdn_boundary_sink, end, cache)
             _check_postcommit_abort(abort_check)
+            _prefill_boundary()
         if vision_splice is not None and vision_splice.remaining() > 0:
             raise ValueError(
                 "vision splice overflow: request supplied more vision rows "
@@ -9408,6 +9436,7 @@ def _prefill_with_hidden_sequence(
             target_forward_time += time.perf_counter() - started
             target_forward_time += _prefill_chunk_cache_cleanup(rt)
             hidden_parts.append(chunk_hidden)
+            _prefill_boundary()
     if vision_splice is not None and vision_splice.remaining() > 0:
         # Same contract as _prefill: the final prompt token is forwarded
         # without embeddings, so it may never be an image pad slot.

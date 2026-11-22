@@ -49,8 +49,11 @@ class FakeInklingStream:
 class FakeStreams:
     """The engine's three stream calls, with the semantics K1's `streams.py` documents."""
 
-    def __init__(self, *, chunk=4, per_round=2, fail_seed=None, fail_after=None):
+    def __init__(self, *, chunk=4, per_round=2, fail_seed=None, fail_after=None, cold=False):
         self.eos: set[int] = set()
+        # cold: the read reports no chunk to its callback and calls the generic boundary hook between its chunks, as
+        # the cold prompt read (`mtplx.generation._prefill`) does.
+        self.cold = cold
         # seed -> the exact text that stream writes, one character a token, then it stops ("stop").
         self.scripts: dict[int, str] = {}
         self.chunk = chunk
@@ -90,9 +93,13 @@ class FakeStreams:
                 stream.done, stream.finish_reason = True, "length"
 
     def open_stream(self, rt, prompt_ids, **kwargs):
+        from mtplx.generation import _prefill_boundary
+
         callback = kwargs.get("prefill_callback")
         for start in range(0, len(prompt_ids), self.chunk):
-            if callback is not None:
+            if self.cold:
+                _prefill_boundary()
+            elif callback is not None:
                 callback({"phase": "chunk", "tokens_done": min(len(prompt_ids), start + self.chunk),
                           "tokens_total": len(prompt_ids)})
         stream = FakeInklingStream(prompt_ids, kwargs)
@@ -372,6 +379,61 @@ def test_a_newcomers_read_lets_decoding_streams_move(served):
     # The decoding stream took one round between every two of the newcomer's 79 chunks.
     assert snap["rounds_during_reads"] == 79
     assert box["first"]["stats"]["inkling_streams"]["rounds_during_other_reads"] == 79
+
+
+def test_a_cold_read_lets_decoding_streams_move_through_the_boundary_hook(served):
+    # The same as above for a cold prompt read, which tells its callback nothing and calls the boundary hook between
+    # its spans: the stream route sets the hook for its reads, so the decoder still takes a round between chunks.
+    state, fake = served
+    fake.chunk, fake.cold = 1, True
+    box = {}
+    release = hold_owner(state.model_scheduler)
+    try:
+        first = threading.Thread(target=lambda: box.setdefault("first", request(state, 30, max_tokens=200)))
+        first.start()
+        wait_submitted(state, 1)
+        second = threading.Thread(
+            target=lambda: box.setdefault("second", request(state, 31, max_tokens=4, prompt=list(range(1, 80))))
+        )
+        second.start()
+        wait_submitted(state, 2)
+    finally:
+        release.set()
+    second.join(20)
+    first.join(20)
+    assert box["second"]["tokens"] == solo_tokens(31, 79, 4)
+    assert box["first"]["tokens"] == solo_tokens(30, 10, 200)
+    snap = state.inkling_streams.snapshot()
+    # The first stream's own read (alone) called the hook too: with nobody decoding, those calls count nothing.
+    assert snap["read_boundaries"] == 79 and snap["rounds_during_reads"] == 79
+    assert box["first"]["stats"]["inkling_streams"]["rounds_during_other_reads"] == 79
+
+
+def test_the_cold_read_hook_runs_between_spans_and_leaves_the_read_unchanged(monkeypatch):
+    # The generic cold read (`_prefill`) with the hook set and without: the same spans, the same logits and hidden,
+    # and one call after each span of the prompt's body.
+    import mlx.core as mx
+
+    from mtplx.generation import _prefill, prefill_boundary_hook
+    from tests.test_generation_sustained import TinyModel, _runtime
+
+    # The serving profile's chunked reads (`mtplx serve` sets MTPLX_SUSTAINED_PREFILL=1), two rows a span.
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "2")
+
+    def read(hook):
+        model = TinyModel()
+        rt = _runtime(model, mtp_enabled=True)
+        with prefill_boundary_hook(hook):
+            _cache, logits, hidden, _seconds = _prefill(rt, [10, 11, 12, 13, 14, 15, 16], return_hidden=True)
+        return [call["tokens"] for call in model.calls], logits, hidden
+
+    calls = []
+    spans_hooked, logits_hooked, hidden_hooked = read(lambda: calls.append(len(calls)))
+    spans_plain, logits_plain, hidden_plain = read(None)
+    assert spans_hooked == spans_plain == [2, 2, 2, 1]
+    assert calls == [0, 1, 2]
+    assert mx.array_equal(logits_hooked, logits_plain) and mx.array_equal(hidden_hooked, hidden_plain)
 
 
 def test_admission_refusal_with_company_waits_instead_of_refusing(served, monkeypatch):

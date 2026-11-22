@@ -32991,7 +32991,11 @@ def _inkling_stream_steps(
             hub.between_chunks()
 
     kwargs["prefill_callback"] = prefill_callback
-    stream = calls.open_stream(runtime, prompt_ids, **kwargs)
+    from mtplx.generation import prefill_boundary_hook
+
+    # A cold read reports no chunks to its callback; it calls this hook between its spans instead (same spans).
+    with prefill_boundary_hook(hub.between_chunks if hub is not None else None):
+        stream = calls.open_stream(runtime, prompt_ids, **kwargs)
     job = current_job()
     if job is not None:
         window = int(getattr(state, "context_window", 0) or 0) or None
