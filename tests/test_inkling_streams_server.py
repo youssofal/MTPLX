@@ -799,3 +799,81 @@ def test_mtplx_trace_shows_a_turns_streams():
                               "max_streams_per_round": 4, "round_ms_mean": 41.2,
                               "routes": {"solo": 9, "sequential": 31}, "queue_wait_s": 0.0}
     assert trace._turn_row({"turn": 4, "message": {}, "receipt": {}})["streams"] is None
+
+
+def test_the_server_body_drives_the_engines_own_stream_calls(monkeypatch):
+    """On a tree that carries the engine's stream calls, the server's real body drives them through the hub on the
+    engine's own CPU toy (its test runtime: a 17-token model with the verify / commit / forward contract): two
+    requests at once each get the tokens, finish reason and output-id hash the same request gets alone through
+    ``generate_mtpk``, and their rounds were shared. Skipped where the engine has no stream calls."""
+
+    import mlx.core as mx
+
+    streams_mod = pytest.importorskip("mtplx.models.inkling.streams")
+    toy = pytest.importorskip("tests.test_inkling_streams")
+    from mtplx.models.inkling import generation as inkling_generation
+    from tests.test_server_openai import StreamingTokenizer
+
+    monkeypatch.setattr(inkling_generation, "restore_or_prefill_prompt_state", toy._prefill)
+    monkeypatch.setenv("MTPLX_INKLING_RECEIPT_TOKEN_HASH", "1")
+    # The toy has no timed round costs to choose depths from: the launch depth (3), as a client's depth pins it.
+    monkeypatch.setenv("MTPLX_INKLING_DEPTH", "fixed")
+
+    class ToyTokenizer(StreamingTokenizer):
+        def convert_tokens_to_ids(self, _token):
+            return 100
+
+    def make_state():
+        state = _fake_streaming_session_state()
+        state.draft_sampler = None
+        state.requests_completed = 0
+        runtime = toy.Runtime()
+        # The server reads more of its runtime than the engine's toy has (paths, ids, footprints): the fake server
+        # state's runtime lends those; the engine's own contract (verify, commit, forward, drafter) is the toy's.
+        for name, value in vars(state.runtime).items():
+            if not hasattr(runtime, name):
+                setattr(runtime, name, value)
+        runtime.backend_id = "inkling2_loop"
+        runtime.tokenizer = ToyTokenizer()
+        state.runtime = runtime
+        state.model_scheduler = ModelWorkScheduler(name="test-engine-streams", idle_grace_s=0.0)
+        state.inkling_streams = StreamHub(
+            scheduler=state.model_scheduler,
+            run_round=lambda streams: streams_mod.run_round(runtime, streams),
+            cap=4,
+            lock=state.lock,
+            module_slots=(openai._stream_module_slots_get, openai._stream_module_slots_set),
+        )
+        return state
+
+    prompts = {37: [0, 1, 2, 3, 4, 5, 6, 7, 12, 10, 11, 12, 13, 0, 1, 2, 3], 11: [5, 6, 7, 8, 9, 3, 2]}
+
+    def ask(state, seed):
+        return openai._run_generation_dispatched(
+            state, list(prompts[seed]), batch_key="chat.stream", response_id=f"chatcmpl-engine-{seed}",
+            max_tokens=20, temperature=1.0, top_p=1.0, top_k=0, seed=seed, depth=3, generation_mode="mtp",
+            request_observability={"request_id": f"chatcmpl-engine-{seed}"}, streaming_response=True,
+            token_callback=lambda tokens: None,
+        )
+
+    with mx.stream(mx.cpu):
+        alone_state = make_state()
+        alone = {}
+        for seed in prompts:
+            # The blocking route: an owner-thread caller runs generate_mtpk (the engine's generate) directly.
+            alone[seed] = alone_state.model_scheduler.submit_foreground(
+                lambda seed=seed: ask(alone_state, seed), batch_key="test"
+            ).result(30)
+        state = make_state()
+        results, errors = concurrently(lambda seed: ask(state, seed), [(s, (s,)) for s in prompts], state=state)
+    assert not errors, errors
+    for seed in prompts:
+        got, want = results[seed], alone[seed]
+        assert got["tokens"] == want["tokens"], seed
+        assert got.get("finish_reason") == want.get("finish_reason"), seed
+        assert got["stats"].get("inkling_output_ids_sha256") == want["stats"].get("inkling_output_ids_sha256"), seed
+        assert got["stats"]["inkling_streams"]["shared_rounds"] >= 1, seed
+        assert "inkling_streams" not in want["stats"], seed
+    for st in (alone_state, state):
+        st.inkling_streams.shutdown()
+        st.model_scheduler.shutdown(wait=False, cancel_futures=True)
