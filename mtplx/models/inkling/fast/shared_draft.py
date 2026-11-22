@@ -27,6 +27,8 @@ from .routes import count
 
 #: Rows one panel projection launch carries (each thread holds a sum per row).
 CHUNK_ROWS = max(1, int(os.environ.get("MTPLX_INKLING_SHARED_DRAFT_ROWS", "16")))
+#: The drafter head's rows go in whole multiples of this (zero rows after the real ones).
+HEAD_ROWS = 8
 _VERDICTS: dict = {}
 
 
@@ -183,6 +185,13 @@ def _propose(drafter, target, plans):
     normed = add_norm(h, residual, drafter.output_norm, drafter.cfg["rms_norm_eps"])[0]
     mine = [normed[:, s * width + 1 : s * width + 1 + p.k] for s, p in enumerate(plans)]
     rows = mx.concatenate(mine, axis=1)
+    # The head's launch is built per row count: the rows go in whole multiples of HEAD_ROWS (zero rows after them,
+    # dropped after), so a handful of counts serve every mix of proposal counts. A row's product does not depend on
+    # the rows beside it.
+    real = int(rows.shape[1])
+    padded = -(-real // HEAD_ROWS) * HEAD_ROWS
+    if padded > real:
+        rows = mx.concatenate([rows, mx.zeros((1, padded - real, rows.shape[-1]), rows.dtype)], axis=1)
     base = None
     if isinstance(target.unembed, AffineWeight):
         try:
@@ -194,6 +203,7 @@ def _propose(drafter, target, plans):
             raise _Refused("head")
     else:
         base = _linear(rows, target.unembed)[..., : drafter.vocab]
+    base = base[:, :real]
     cap = target.config.get("final_logit_softcapping") or 0.0
     out, at = [], 0
     for p, h_s in zip(plans, mine):
