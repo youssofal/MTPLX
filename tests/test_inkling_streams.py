@@ -458,9 +458,9 @@ def test_the_shared_combine_never_asks_more_than_256_threads():
 
 def test_a_refused_thread_group_refuses_that_shape_and_narrows_the_shared_step(monkeypatch, capsys):
     from mtplx.models.inkling.launch_limits import GroupRefused
-    from mtplx.models.inkling.fast import shared
+    from mtplx.models.inkling.fast import proofs, shared
 
-    monkeypatch.setattr(shared, "_VERDICTS", {})
+    monkeypatch.setattr(proofs, "_MEMORY", [])
     monkeypatch.setattr(shared, "_CAP", {"rows": shared.MAX_ROWS})
     refused = GroupRefused("mtplx_inkling_fast_attend_merge_streams", 1024, 704, "test hook")
     assert shared.dispatch_refused(refused)

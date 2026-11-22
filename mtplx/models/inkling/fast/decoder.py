@@ -505,6 +505,10 @@ def fast_health(rt=None):
     report = {"mode": fast_mode(), "stages": stage_spec() or "reference", "process": fast_route_counts(),
               "engine": engine_site.health()}
     if rt is not None:
+        from . import proofs
+
+        # The shared round's first-use proofs: read from this pack's book, proved this launch, where the book is.
+        report["shared_proofs"] = proofs.report(rt)
         report["round_cost_ms"] = getattr(rt, "round_cost_ms", None)
         report["round_cost_detail"] = getattr(rt, "round_cost_detail", None)
         check = getattr(rt, "depth_table_check", None)

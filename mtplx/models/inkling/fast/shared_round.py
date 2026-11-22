@@ -24,6 +24,7 @@ import time
 import mlx.core as mx
 
 from ..launch_limits import GroupRefused
+from . import proofs
 from . import round as fast_round
 from . import shared
 from . import shared_draft
@@ -151,7 +152,9 @@ def serve(rt, requests, *, wait=True):
     why = shared.reason(rt.model, spec, rows)
     if why is not None:
         return _decline(why)
-    if shared.verdict(key) is False:
+    book = proofs.book_for(rt)
+    known = shared.verdict(key, book)
+    if known is False:
         return _decline(f"refused_r{rows}")
     plans = []
     planned_at = time.perf_counter()
@@ -168,7 +171,7 @@ def serve(rt, requests, *, wait=True):
     # The drafting streams' blocks and head in one pass where the shared drafter serves them (``shared_draft``:
     # each stream's proposals and law as its own call gives them, proved on first use), else one stream at a time.
     drafting = [p for p in plans if p.k > 0 and p.block is None]
-    together = (shared_draft.propose_streams(drafter, model, drafting)
+    together = (shared_draft.propose_streams(drafter, model, drafting, book=book)
                 if len(drafting) > 1 and proposer is draft_glue.propose else None)
     together = iter(together) if together is not None else None
     blocks, laws, ids = [], [], []
@@ -198,7 +201,7 @@ def serve(rt, requests, *, wait=True):
         mark = time.perf_counter()
         result = shared_site.decode(rt, blocks, [p.state for p in plans], spec)
         phases["verify_build"] = time.perf_counter() - mark
-        if shared.verdict(key) is None:
+        if known is None:
             wait = True
             from . import engine_site
 
@@ -207,7 +210,7 @@ def serve(rt, requests, *, wait=True):
                 return engine_site.decode(rt.fast, ids, state, stages, spec)
 
             ok, why = shared.check(model, blocks, [p.state for p in plans], stages, result, solo=solo)
-            shared.record_verdict(key, ok, why)
+            shared.record_verdict(key, ok, why, book)
             if not ok:
                 return _decline(f"refused_r{rows}")
         per_stream = shared.split(*result)
@@ -227,7 +230,7 @@ def serve(rt, requests, *, wait=True):
         # carry fewer rows from now on, these rounds alone.
         if not shared.dispatch_refused(exc):
             raise
-        shared.record_dispatch_refusal(rows, str(exc), key)
+        shared.record_dispatch_refusal(rows, str(exc), key, book)
         return _decline("dispatch_refused")
     count(f"shared.round.n{len(plans)}")
     count("shared.rows", rows)

@@ -12,6 +12,7 @@ from . import expert_fusion
 from .draft import Drafter
 from .fast import engine_site
 from .fast import prompt_flash
+from .fast import proofs
 from .fast import round as fast_round
 from .fast import round_program
 from .fast import draft as fast_draft
@@ -128,6 +129,10 @@ class InklingRuntime(MTPLXRuntime):
             widest_live = bool(((self.engine_warm.get("widths") or {}).get(widest) or {}).get("live"))
             self.engine_pool_bound = engine_pool_price(self.engine_pool_bytes, widest,
                                                        widest_recorded=widest_live)
+            # The shared round's passed first-use proofs from earlier launches with this identity (pack, Mac,
+            # macOS build, this build, switches): read now, so the first round with company proves only what
+            # no earlier launch did (``fast.proofs``; MTPLX_INKLING_PROOF_BOOK=0 keeps them in memory).
+            self.shared_proofs = proofs.open_for(self)
             if self.drafter is not None:
                 try:
                     self.round_cost_ms, self.round_cost_detail = round_costs(self)

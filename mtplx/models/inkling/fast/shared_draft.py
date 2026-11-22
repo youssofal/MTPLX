@@ -13,8 +13,9 @@ and the head run once for every stream of a shared round:
 
 Exactness: class A against each stream's ``draft_glue.propose``, checked on the first use of each stream count on this
 Mac, bit for bit (proposals, law rows, stats and draft confidence); a count that disagrees is refused for the process
-(counted ``shared.draft.refused.n<N>``) and its streams propose one at a time. ``MTPLX_INKLING_SHARED_DRAFT=0`` keeps
-every stream's own proposals.
+(counted ``shared.draft.refused.n<N>``) and its streams propose one at a time. Passed checks are kept in the loaded
+pack's proof book (``fast.proofs``, kind ``draft``). ``MTPLX_INKLING_SHARED_DRAFT=0`` keeps every stream's own
+proposals.
 """
 
 from __future__ import annotations
@@ -23,13 +24,13 @@ import os
 
 import mlx.core as mx
 
+from . import proofs
 from .routes import count
 
 #: Rows one panel projection launch carries (each thread holds a sum per row).
 CHUNK_ROWS = max(1, int(os.environ.get("MTPLX_INKLING_SHARED_DRAFT_ROWS", "16")))
 #: The drafter head's rows go in whole multiples of this (zero rows after the real ones).
 HEAD_ROWS = 8
-_VERDICTS: dict = {}
 
 
 def enabled():
@@ -241,13 +242,16 @@ def _check(drafter, target, plans, got):
     return True, None
 
 
-def propose_streams(drafter, target, plans):
+def propose_streams(drafter, target, plans, book=None):
     """Each plan's ``(ids, DraftLaw)`` as its ``draft_glue.propose`` gives it, the blocks and the head shared; or None
-    where the shared drafter does not serve these streams (counted)."""
+    where the shared drafter does not serve these streams (counted). ``book``: the loaded pack's proof book
+    (``proofs.book_for(rt)``; none given, the process's memory book)."""
     n = len(plans)
     if not enabled() or n < 2:
         return None
-    if _VERDICTS.get(n) is False:
+    book = book or proofs.memory_book()
+    known = book.verdict("draft", n)
+    if known is False:
         count(f"shared.draft.declined.refused_n{n}")
         return None
     try:
@@ -255,9 +259,9 @@ def propose_streams(drafter, target, plans):
     except _Refused as why:
         count(f"shared.draft.declined.{why}")
         return None
-    if _VERDICTS.get(n) is None:
+    if known is None:
         ok, why = _check(drafter, target, plans, got)
-        _VERDICTS[n] = ok
+        book.record("draft", n, ok)
         count(f"shared.draft.{'proved' if ok else 'refused'}.n{n}")
         if not ok:
             print(f"[mtplx] inkling: the shared drafter for {n} streams disagreed with each stream alone ({why}); "

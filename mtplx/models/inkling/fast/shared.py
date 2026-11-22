@@ -18,7 +18,8 @@ with per-stream reads are their solo texts with only the reads' addresses change
 ``attn_output._SOURCE_STREAMS``, ``qproduct._OUTPUT_STREAMS``, ``experts.COMBINE_ROWS_STREAMS``). The first use of
 each panel width on this Mac is also checked against every stream's ``decode_panel`` bit for bit (logits, captures
 and every visit's delta); a width that disagrees is refused for the process (counted), and its rounds are served one
-stream at a time.
+stream at a time. Passed checks are kept in the loaded pack's proof book (``fast.proofs``), so a later launch on the
+same Mac, build and pack reads them instead of checking again.
 
 Served only where the fast step serves every visit with its fused lanes (stage A, the fused attention, the fused
 output or its stored-code form, the expert input read, the expert block) at the panel's width, up to ``MAX_ROWS``
@@ -33,7 +34,7 @@ from functools import lru_cache
 import mlx.core as mx
 
 from ..launch_limits import GroupRefused
-from . import streams_attend
+from . import proofs, streams_attend
 from .routes import count
 from .state import VisitDelta
 
@@ -430,9 +431,6 @@ def _same(a, b):
     return a.shape == b.shape and a.dtype == b.dtype and bool(mx.array_equal(_bits(a), _bits(b)).item())
 
 
-#: key_of(widths) -> True once a shared step of that shape gave every stream its own decode_panel's bits on this
-#: Mac, False once one did not.
-_VERDICTS: dict = {}
 #: The widest panel this Mac's GPU dispatched for the shared step (lowered when a launch's thread group is refused).
 _CAP = {"rows": MAX_ROWS}
 
@@ -470,13 +468,14 @@ def dispatch_refused(exc):
     return isinstance(exc, ValueError) and "thread group size" in str(exc).lower()
 
 
-def record_dispatch_refusal(rows, why, key=None):
+def record_dispatch_refusal(rows, why, key=None, book=None):
     """A launch of a ``rows``-row shared step was refused by this Mac's GPU (nothing was written to any stream):
     that shape is refused for the process (its rounds are served one stream at a time, each with its own routes) and
-    shared steps carry fewer rows from now on (counted, one line printed the first time)."""
+    shared steps carry fewer rows from now on (counted, one line printed the first time). ``book``: the loaded pack's
+    proof book (``fast.proofs``; a refusal is never written to disk)."""
     rows = int(rows)
     if key is not None:
-        _VERDICTS[tuple(key)] = False
+        (book or proofs.memory_book()).record("step", tuple(key), False)
     count(f"shared.dispatch_refused.r{rows}")
     if rows - 1 < _CAP["rows"]:
         first = _CAP["rows"] == MAX_ROWS
@@ -521,15 +520,17 @@ def check(model, blocks, states, stages, shared_result, solo=None):
     return True, None
 
 
-def verdict(key):
-    """True (proved), False (refused) or None (not yet tried) for a shape ``key_of(widths)``."""
-    return _VERDICTS.get(tuple(key))
+def verdict(key, book=None):
+    """True (proved: this process, or read from the pack's proof book), False (refused this process) or None (not
+    yet tried) for a shape ``key_of(widths)``. ``book``: the loaded pack's (``proofs.book_for(rt)``); none given,
+    the process's memory book."""
+    return (book or proofs.memory_book()).verdict("step", tuple(key))
 
 
-def record_verdict(key, ok, why=None):
+def record_verdict(key, ok, why=None, book=None):
     key = tuple(key)
     rows, single = key[0], key[1]
-    _VERDICTS[key] = bool(ok)
+    (book or proofs.memory_book()).record("step", key, bool(ok))
     count(f"shared.proof.{_key_name(key)}.{'proved' if ok else 'refused'}")
     if not ok:
         print(f"[mtplx] inkling: the shared step at {rows} rows{' (a one-row stream inside)' if single else ''} "
