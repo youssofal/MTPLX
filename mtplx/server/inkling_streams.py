@@ -13,13 +13,15 @@ A lone request is the one-stream case of the same code: its rounds are ``run_rou
 
 Joining while others decode: one prompt read at a time, first come first served. The reader's chunk callback calls
 ``between_chunks()``, which runs one round of every stream already decoding, so they keep moving between the
-reader's chunks; the reader's own chunks stay exactly its solo chunks. How often: a round at a boundary while the
-rounds run during this read have taken at most ``read_share`` of the reader's own time so far (0.5: the reader is at
-most half again as slow as alone, the decoders get at most a third of the wall time while it reads), and always once
-the decoders have waited ``pause_max_s`` (they never stall longer than about that plus one chunk). Cheap rounds (the
-shared round, a few streams) run at every boundary; expensive ones (many streams served in turn) every few. First come
-first served is also what lets requests that share a long prefix read it once: the second one's admission runs after
-the first one's read banked it.
+reader's chunks; the reader's own chunks stay exactly its solo chunks. How often: while requests are starting (one
+read, or several queued back to back: an admission phase), a round runs, at a read's chunk boundary or between two
+reads, only when it fits ``read_share`` of the phase's own time, its cost taken from the last rounds of that width
+(0.5: the newcomers start at most half again later than with nothing decoding, the decoders get at most a third of
+the wall time meanwhile), and always once some decoder has waited ``pause_max_s`` (no decoder stalls longer than
+about that plus one chunk or one short read). Cheap rounds (the shared round, a few streams) run at every boundary;
+expensive ones (many streams served in turn) every few, and the queue's reads go first between them. First come first
+served is also what lets requests that share a long prefix read it once: the second one's admission runs after the
+first one's read banked it.
 
 Memory: at most ``cap`` streams are open at once (computed at load from the memory plan by ``stream_cap``; the
 receipt says how). A request is admitted before its stream opens; an admission refusal raised while other streams
@@ -100,6 +102,8 @@ class StreamJob:
     created_s: float = field(default_factory=time.perf_counter)
     started_s: float | None = None
     opened_s: float | None = None
+    #: When this stream last moved (its first token, then the end of each round it took): what its wait is measured from.
+    moved_s: float | None = None
     finished_s: float | None = None
     gen: Iterator[Any] | None = None
     context: contextvars.Context | None = None
@@ -191,12 +195,15 @@ class StreamHub:
         self._shutdown = False
         self._reader: StreamJob | None = None
         self._nested = False
-        # The read under way: when it started, the time its boundaries' rounds took, when decoders last moved.
-        self._read_started: float | None = None
-        self._read_rounds_s = 0.0
+        # The admission phase under way (bodies reading or finishing while others decode, back to back while the queue
+        # can open more): when it started and the time its rounds took. A round's cost is predicted per width.
+        self._phase_started: float | None = None
+        self._phase_rounds_s = 0.0
+        self._round_ema_s: dict[int, float] = {}
         self._last_round_end: float | None = None
         self._boundaries = 0
         self._boundaries_skipped = 0
+        self._rounds_deferred = 0
         self._max_wait_during_reads_s = 0.0
         self._decoders_waiting_on_read = False
         self._leaves = 0
@@ -326,6 +333,8 @@ class StreamHub:
             "round_ms_during_reads_max": round(1e3 * self._max_nested_round_s, 3),
             "read_boundaries": self._boundaries,
             "read_boundaries_without_round": self._boundaries_skipped,
+            # Rounds put off between two reads so that the next waiting request's read went first (within the share).
+            "rounds_deferred_for_reads": self._rounds_deferred,
             # The longest the decoding streams waited for a round while another body ran (a prompt read, a finish).
             "decoder_wait_ms_max": round(1e3 * self._max_wait_during_reads_s, 3),
             "read_share": self.read_share,
@@ -393,6 +402,15 @@ class StreamHub:
                 self._drop_cancelled_waiting()
                 started = self._start_next()
                 ready = [job for job in self._running if isinstance(job.pending, StreamRound)]
+                more = started and self._can_open_more()
+                if ready and more and not self._round_fits(ready, self.clock()):
+                    # Another request waits to start: its read goes first, and the decoders get their round when
+                    # it fits the share of this admission phase, or once one of them has waited the pause bound.
+                    self._rounds_deferred += 1
+                    ready = []
+                if not more:
+                    # Nobody else can start now: the admission phase (if any) ends with this round.
+                    self._phase_started, self._phase_rounds_s = None, 0.0
                 if ready:
                     self._round(ready, nested=False)
                 self._finish_ready()
@@ -466,6 +484,33 @@ class StreamHub:
     def _finishable(self) -> bool:
         return any(isinstance(job.pending, StreamFinish) for job in self._running)
 
+    def _can_open_more(self) -> bool:
+        with self._condition:
+            return bool(self._waiting or self._inbox) and len(self._running) < self.cap and not self._blocked_locked()
+
+    def _round_estimate_s(self, width: int) -> float:
+        """What a round of ``width`` streams is expected to cost: the recent rounds of that width (or of the widest
+        narrower one, which a wider round costs at least), 0 before any round."""
+
+        with self._condition:
+            if width in self._round_ema_s:
+                return self._round_ema_s[width]
+            narrower = [w for w in self._round_ema_s if w < width]
+            return self._round_ema_s[max(narrower)] if narrower else 0.0
+
+    def _round_fits(self, ready: list[StreamJob], now: float) -> bool:
+        """Whether the decoding streams take a round now, during an admission phase: when the round, at its expected
+        cost, keeps the phase's rounds within ``read_share`` of the phase's own time, or when one of them has waited
+        ``pause_max_s``. Outside a phase (or with no share) every round runs."""
+
+        if self.read_share is None or self._phase_started is None:
+            return True
+        moved = [job.moved_s for job in ready if job.moved_s is not None]
+        if moved and now - min(moved) >= self.pause_max_s:
+            return True
+        own = max(0.0, (now - self._phase_started) - self._phase_rounds_s)
+        return self._phase_rounds_s + self._round_estimate_s(len(ready)) <= self.read_share * own
+
     def _start_next(self) -> bool:
         """Open the head of the queue if a slot is free: its body runs to its first round (admission, the prompt
         read with the decoding streams' rounds between its chunks, the first token)."""
@@ -496,13 +541,14 @@ class StreamHub:
         prompt (a newcomer's first resume, a finalizing body that retries), so ``between_chunks`` skips this job."""
 
         previous_reader = self._reader
-        previous_read = (self._read_started, self._read_rounds_s)
         if reading:
             self._reader = job
-            self._read_started, self._read_rounds_s = self.clock(), 0.0
             if any(other is not job and isinstance(other.pending, StreamRound) for other in self._running):
-                # Decoders wait while this body runs (a prompt read, a finish): the gap to their next round is a pause.
+                # Decoders wait while this body runs (a prompt read, a finish): the gap to their next round is a pause,
+                # and this body's time is an admission phase's own time (it lasts while the queue can open more).
                 self._decoders_waiting_on_read = True
+                if self._phase_started is None:
+                    self._phase_started, self._phase_rounds_s = self.clock(), 0.0
         saved = self.module_slots[0]() if self.module_slots is not None else None
         try:
             item = job.context.run(job.gen.send, value)
@@ -526,11 +572,10 @@ class StreamHub:
                 self.module_slots[1](saved)
             if reading:
                 self._reader = previous_reader
-                self._read_started, self._read_rounds_s = previous_read
         if isinstance(item, StreamRound):
             if not job.opened:
                 job.opened = True
-                job.opened_s = self.clock()
+                job.opened_s = job.moved_s = self.clock()
             job.pending = item
         elif isinstance(item, StreamFinish):
             job.pending = item
@@ -600,6 +645,8 @@ class StreamHub:
         seconds = ended - started
         self._last_round_end = ended
         width = len(streams)
+        if self._phase_started is not None:
+            self._phase_rounds_s += seconds
         rows = getattr(record, "rows", None)
         route = getattr(record, "route", None)
         with self._condition:
@@ -612,6 +659,8 @@ class StreamHub:
             self._last_round = {"streams": width, "ms": round(1e3 * seconds, 3), "during_read": nested,
                                 **({"rows": int(rows)} if rows is not None else {}),
                                 **({"route": str(route)} if route else {})}
+            previous = self._round_ema_s.get(width)
+            self._round_ema_s[width] = seconds if previous is None else 0.5 * previous + 0.5 * seconds
             if nested:
                 self._nested_calls += 1
                 self._nested_round_s += seconds
@@ -623,6 +672,7 @@ class StreamHub:
             except Exception:  # noqa: BLE001
                 pass
         for job in jobs:
+            job.moved_s = ended
             job.rounds += 1
             job.streams_sum += width
             job.streams_max = max(job.streams_max, width)
@@ -651,24 +701,18 @@ class StreamHub:
         ready = [job for job in self._running if job is not reader and isinstance(job.pending, StreamRound)]
         if not ready:
             return
-        now = self.clock()
         self._boundaries += 1
-        waited = now - (self._last_round_end if self._last_round_end is not None else now)
-        if self.read_share is not None and self._read_started is not None:
-            own = max(0.0, (now - self._read_started) - self._read_rounds_s)
-            if self._read_rounds_s > self.read_share * own and waited < self.pause_max_s:
-                # The decoders have had their share of this read and have not waited long: the reader goes on.
-                self._boundaries_skipped += 1
-                return
+        if not self._round_fits(ready, self.clock()):
+            # The decoders have had their share of this phase and none has waited long: the reader goes on.
+            self._boundaries_skipped += 1
+            return
         self._nested = True
-        started = self.clock()
         try:
             self._round(ready, nested=True)
         except BaseException as exc:  # noqa: BLE001 - recorded; the reader must not be torn down by it
             self._last_error = f"{type(exc).__name__}: {exc}"
         finally:
             self._nested = False
-            self._read_rounds_s += self.clock() - started
 
     def _fail_everything(self, exc: BaseException) -> None:
         with self._condition:

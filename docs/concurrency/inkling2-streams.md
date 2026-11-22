@@ -15,7 +15,8 @@ of the generic [concurrency contract](../concurrency.md). It is on by default: t
   produced alone.
 - **Sub-agents that share a long system prompt read it once.** Prompt reads run one at a time, in arrival order, so
   the second request's prompt is matched against the session bank after the first one has saved it. The followers
-  restore the shared part and read only their own turns.
+  restore the shared part, up to the last saved boundary inside it, while the first one is still answering, and read
+  only the rest; each follower's tokens are the tokens it gets when the requests are sent one after another.
 
 ## How it works
 
@@ -29,12 +30,15 @@ each request in a context of its own. A hub (`mtplx/server/inkling_streams.py`) 
 2. **Joining while others decode.** One prompt is read at a time, first come first served. Between two chunks of
    that read, the streams that are already decoding take a round, so they never freeze for a whole prompt read.
    The reader's chunks are exactly the chunks it would read alone, so its tokens do not change. How often they take
-   one is bounded both ways: their rounds during a read take at most half the reader's own time (the reader is at
-   most about 1.5 times as slow as alone, and the decoders get at most a third of the time while it reads), and they
-   never wait more than about a second (plus one chunk) for a round. Cheap rounds (a few streams, or the shared
-   round) run at every chunk boundary; expensive ones (many streams taking turns) every few. `/health`
-   `scheduler.streams` reports the boundaries, the ones without a round, and the decoders' longest wait for a round
-   while another request read its prompt or finished (`decoder_wait_ms_max`).
+   one is bounded both ways. While requests are starting (one prompt read, or several waiting requests read one
+   after another), the decoders' rounds take at most half the time those reads take, each round counted at the cost
+   the last rounds of its width had: the newcomers start at most about 1.5 times later than they would with nothing
+   decoding, and the decoders get at most a third of the time meanwhile. And no decoder waits more than about a
+   second (plus one chunk, or one short read) for a round. Cheap rounds (a few streams, or the shared round) run at
+   every chunk boundary; expensive ones (many streams taking turns) every few, and a queue of waiting requests is
+   read first between them. `/health` `scheduler.streams` reports the boundaries, the ones without a round, the
+   rounds put off so that a waiting request's read went first (`rounds_deferred_for_reads`), and the decoders'
+   longest wait for a round while another request read its prompt or finished (`decoder_wait_ms_max`).
 3. **Finishing.** A stream that reaches its end (a stop token, `max_tokens`, a stop string, a cancellation) is
    finalized at the hub's top level: its final state is banked and its record written, then its slot frees.
 4. **Other work on the owner thread.** Between two rounds the hub hands the owner thread back whenever other work is
