@@ -58,6 +58,15 @@ class Segments:
         self.streams = len(self.widths)
         self.seg = mx.array([(s << 16) | i for s, w in enumerate(self.widths) for i in range(w)], mx.uint32)
         self.pos_rows = mx.array([n + i for n, w in zip(self.lengths, self.widths) for i in range(w)], mx.uint32)
+        self._scalars = {}
+
+    def scalar(self, stream, name, value):
+        """A (1,) uint32 array holding ``value`` for one stream, made once a step."""
+        key = (stream, name, int(value))
+        found = self._scalars.get(key)
+        if found is None:
+            found = self._scalars[key] = mx.array([int(value)], mx.uint32)
+        return found
 
 
 def stacked_tails(states, visit, slot):
@@ -106,14 +115,17 @@ def _attention(layer, p, x, states, visit, segments):
     parts = []
     for s, st in enumerate(states):
         a, b = segments.slices[s]
+        # The views' integers as the (1,) uint32 arrays the attention takes, made once a step per stream (the
+        # solo step makes them per visit: the same values).
+        kv = st.cache[2 * visit]
         if layer.sliding:
-            keys, values, newest, valid = st.window_view(visit)
+            valid = segments.scalar(s, "count", min(st.length, st.window))
+            newest = segments.scalar(s, "newest", (kv._idx - 1) % st.window)
         else:
-            keys, values, valid = st.global_view(visit)
-            newest = valid
+            valid = newest = segments.scalar(s, "length", st.length)
         parts.append(panel_attend(p.q[:, a:b], p.rel[:, a:b], p.sink[:, a:b], p.gate_logits[:, a:b],
-                                  p.k_rows[:, :, a:b], p.v_rows[:, :, a:b], keys, values, valid, newest, st.pos,
-                                  layer.rel_basis, window=layer.sliding))
+                                  p.k_rows[:, :, a:b], p.v_rows[:, :, a:b], kv.keys, kv.values, valid, newest,
+                                  segments.scalar(s, "pos", st.length), layer.rel_basis, window=layer.sliding))
     hg = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
     tail = stacked_tails(states, visit, 2)
     if output_reason(layer, hg.dtype) is None:
