@@ -380,6 +380,34 @@ def _half_ms(value):
     return round(float(value) * 2) / 2
 
 
+DEPTH_TABLE_ENV = "MTPLX_INKLING_DEPTH_TABLE"
+
+
+def pinned_round_costs(width, raw=None):
+    """``(table, detail)`` from ``MTPLX_INKLING_DEPTH_TABLE`` (``rc6``: RC6's table; or ``width`` comma-separated ms
+    for 0 to width-1 proposals), or ``(None, None)`` when it is not set. For comparisons across loads and servers
+    only: every load times its own table (``round_costs``), and two tables can choose other depths for a sampled
+    request, which then draws other tokens from the same law. A value that does not parse is said and ignored."""
+    raw = os.environ.get(DEPTH_TABLE_ENV, "") if raw is None else raw
+    text = raw.strip().lower()
+    if not text:
+        return None, None
+    from . import draft as fast_draft
+
+    if text == "rc6":
+        values = list(fast_draft.RC6_COST_MS_2K)
+    else:
+        try:
+            values = [float(v) for v in text.split(",")]
+        except ValueError:
+            values = []
+    if len(values) < width or any(not v > 0 for v in values[:width]):
+        print(f"[mtplx] inkling: {DEPTH_TABLE_ENV}={raw!r} is not rc6 or {width} positive ms; this load times its "
+              "own table", flush=True)
+        return None, None
+    return tuple(values[:width]), {"source": "pinned", "env": raw.strip()}
+
+
 def round_costs(rt):
     """The depth controller's table for this load: what a round with k proposals costs here.
 
@@ -394,11 +422,15 @@ def round_costs(rt):
     (``implausible``) is refused and said in ``detail`` (so in /health and in the request
     record); the pieces' line from this load then serves, and if that is refused too, the fixed
     shape from the one-row round (``fixed_shape``). Every load also checks its table against the
-    rounds it serves (``DepthTableCheck``). Returns ``(cost_ms, detail)``; ``(None, reason)`` where
-    the fast round does not serve.""" 
+    rounds it serves (``DepthTableCheck``). ``MTPLX_INKLING_DEPTH_TABLE`` pins it instead
+    (``pinned_round_costs``: comparisons across loads). Returns ``(cost_ms, detail)``; ``(None, reason)``
+    where the fast round does not serve.""" 
     width = getattr(getattr(rt, "drafter", None), "width", None)
     if not width:
         return None, "no drafter"
+    pinned, detail = pinned_round_costs(width)
+    if pinned is not None:
+        return pinned, detail
     warm = getattr(rt, "round_warm", None) or {}
     program = {int(k): float(v) for k, v in (warm.get("round_ms") or {}).items()
                if v is not None and 1 <= int(k) < width}
@@ -516,6 +548,6 @@ def fast_health(rt=None):
     return report
 
 
-__all__ = ["DECLINED", "DepthTableCheck", "FastDecoder", "FastPending", "fast_enabled", "fast_health", "fast_mode",
-           "fit_round_costs", "measure_round_costs", "observe_fast_request", "round_commit_enabled",
-           "round_costs"]
+__all__ = ["DECLINED", "DEPTH_TABLE_ENV", "DepthTableCheck", "FastDecoder", "FastPending", "fast_enabled",
+           "fast_health", "fast_mode", "fit_round_costs", "measure_round_costs", "observe_fast_request",
+           "pinned_round_costs", "round_commit_enabled", "round_costs"]
