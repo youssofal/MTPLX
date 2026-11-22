@@ -23,6 +23,7 @@ import time
 
 import mlx.core as mx
 
+from ..launch_limits import GroupRefused
 from . import round as fast_round
 from . import shared
 from . import shared_draft
@@ -189,12 +190,13 @@ def serve(rt, requests, *, wait=True):
         (mx.eval if wait else mx.async_eval)(packets, blocks, [s[0] for s in per_stream], [s[1] for s in per_stream],
                                              [[d.arrays() for d in s[2]] for s in per_stream])
         phases["eval_wait" if wait else "submit"] = time.perf_counter() - mark
-    except ValueError as exc:
-        # The GPU refused a launch's thread group at this width (it checks when the launch is encoded): nothing
-        # was written to any stream; narrower shared steps from now on, these rounds alone.
+    except (ValueError, GroupRefused) as exc:
+        # The GPU refused a launch's thread group at this width (``launch_limits`` refuses at the call; MLX checks
+        # when the launch is encoded): nothing was written to any stream; this shape is refused and shared steps
+        # carry fewer rows from now on, these rounds alone.
         if not shared.dispatch_refused(exc):
             raise
-        shared.record_dispatch_refusal(rows, str(exc))
+        shared.record_dispatch_refusal(rows, str(exc), key)
         return _decline("dispatch_refused")
     count(f"shared.round.n{len(plans)}")
     count("shared.rows", rows)

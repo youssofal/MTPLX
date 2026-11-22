@@ -444,3 +444,53 @@ def test_a_stream_closed_with_a_round_in_flight_drops_it(monkeypatch):
     assert [e[0] for e in log].count("b") == 0
     for n in "acd":
         assert [e for e in log if e[0] == n] and len([e for e in log if e[0] == n]) == 3
+
+
+def test_the_shared_combine_never_asks_more_than_256_threads():
+    from mtplx.models.inkling.fast import shared
+
+    for rows in range(1, shared.MAX_ROWS + 1):
+        cols = shared.combine_cols(rows)
+        assert cols * rows <= 256 and 2304 % cols == 0, rows
+
+
+def test_a_refused_thread_group_refuses_that_shape_and_narrows_the_shared_step(monkeypatch, capsys):
+    from mtplx.models.inkling.launch_limits import GroupRefused
+    from mtplx.models.inkling.fast import shared
+
+    monkeypatch.setattr(shared, "_VERDICTS", {})
+    monkeypatch.setattr(shared, "_CAP", {"rows": shared.MAX_ROWS})
+    refused = GroupRefused("mtplx_inkling_fast_attend_merge_streams", 1024, 704, "test hook")
+    assert shared.dispatch_refused(refused)
+    assert shared.dispatch_refused(ValueError("[metal::Device] Thread group size (800) is greater than the maximum "
+                                              "allowed threads per threadgroup (704)."))
+    assert not shared.dispatch_refused(ValueError("a shape mismatch"))
+    with routes.capture_counts() as box:
+        shared.record_dispatch_refusal(24, str(refused), shared.key_of([8, 8, 8]))
+        shared.record_dispatch_refusal(12, str(refused), shared.key_of([4, 4, 4]))
+        shared.record_verdict(shared.key_of([1, 1], attend=True), True)
+        shared.record_verdict(shared.key_of([2] * 9 + [1], attend=True), True)
+        shared.record_verdict(shared.key_of([3, 4], attend=False), True)
+    assert shared.max_rows() == 11
+    assert shared.verdict(shared.key_of([8, 8, 8])) is False and shared.verdict(shared.key_of([4, 4, 4])) is False
+    assert box["shared.dispatch_refused.r24"] == 1 and box["shared.dispatch_refused.r12"] == 1
+    # A proof with the multi-stream attention covers its launches' stream counts (each one a kernel of its own).
+    assert box["shared.proof.r2sa2.proved"] == 1 and box["shared.proof.r19sa8-2.proved"] == 1
+    assert box["shared.proof.r7.proved"] == 1
+    assert shared.key_of([3, 4], attend=True) != shared.key_of([2, 2, 3], attend=True)
+    assert shared.key_of([3, 4], attend=False) == shared.key_of([2, 2, 3], attend=False)
+    # One line the first time, not one per narrower shape.
+    assert capsys.readouterr().out.count("refused a launch of a") == 1
+
+
+def test_the_multi_stream_attention_is_on_unless_switched_off_or_refused(monkeypatch):
+    from mtplx.models.inkling.fast import shared
+
+    monkeypatch.setattr(shared, "_ATTEND_REFUSED", [])
+    monkeypatch.delenv("MTPLX_INKLING_STREAMS_ATTEND", raising=False)
+    assert shared.streams_attend_enabled()
+    monkeypatch.setenv("MTPLX_INKLING_STREAMS_ATTEND", "0")
+    assert not shared.streams_attend_enabled()
+    monkeypatch.setenv("MTPLX_INKLING_STREAMS_ATTEND", "1")
+    shared._ATTEND_REFUSED.append("mtplx_inkling_fast_attend_merge_streams: refused")
+    assert not shared.streams_attend_enabled()

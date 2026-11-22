@@ -31,16 +31,25 @@ import os
 
 import mlx.core as mx
 
+from ..launch_limits import GroupRefused
 from . import streams_attend
 from .routes import count
 from .state import VisitDelta
 
 
 def streams_attend_enabled():
-    """Each visit's attention for every stream in one launch pair (``streams_attend``): off unless
-    ``MTPLX_INKLING_STREAMS_ATTEND=1`` until its bit proof against the solo launches (off: one solo launch pair per
-    stream and visit)."""
-    return os.environ.get("MTPLX_INKLING_STREAMS_ATTEND", "off").strip().lower() not in ("0", "off", "false", "no")
+    """Each visit's attention for every stream in one launch pair (``streams_attend``; proved bit for bit against
+    each stream's own launches, ``k1-attend-bits-1``: 11 of 11 cases, window and global, 2 to 16 streams). On unless
+    ``MTPLX_INKLING_STREAMS_ATTEND=0`` (then one solo launch pair per stream and visit), and off for the process once
+    this GPU refuses one of its launches' thread groups."""
+    if _ATTEND_REFUSED:
+        return False
+    return os.environ.get("MTPLX_INKLING_STREAMS_ATTEND", "on").strip().lower() not in ("0", "off", "false", "no")
+
+
+#: Set once this GPU refused a launch of ``streams_attend`` (issue #706's rule: a thread group above a pipeline's
+#: limit): every later shared step takes each stream's own attention launches, which have their own routes.
+_ATTEND_REFUSED: list = []
 
 #: Rows one shared step carries: the fused stages' panel limit (attention per stream, the output launches, the
 #: expert block's wide plan, the reads).
@@ -164,9 +173,15 @@ def _attention(layer, p, x, states, visit, segments):
             if integers is not None:
                 from .attend import profiles
 
-                hg = streams_attend.attend_streams(
-                    p.q, profiles(p.rel, layer.rel_basis), p.sink, p.gate_logits, p.k_rows, p.v_rows, histories,
-                    segments.seg, *integers, window=layer.sliding, widths=segments.widths)
+                try:
+                    hg = streams_attend.attend_streams(
+                        p.q, profiles(p.rel, layer.rel_basis), p.sink, p.gate_logits, p.k_rows, p.v_rows,
+                        histories, segments.seg, *integers, window=layer.sliding, widths=segments.widths)
+                except GroupRefused as refused:
+                    # Refused at the call, before anything depends on it: each stream's own launches serve
+                    # this visit and every later one (the same bits; they carry their own routes).
+                    _ATTEND_REFUSED.append(str(refused))
+                    why = "threadgroup"
             else:
                 why = "ring_skew"
         if why is not None:
@@ -196,6 +211,14 @@ def _attention(layer, p, x, states, visit, segments):
                          segments=segments.seg)
 
 
+def combine_cols(rows):
+    """Columns one thread group of the expert combine covers for a panel of ``rows`` rows. Each thread computes one
+    (row, column) element, so the column count moves no value; the group (``cols * rows`` threads) stays at 256 or
+    fewer for any panel (issue #706: no Inkling launch of 256 threads or fewer has been refused on any Mac on record,
+    and ``launch_limits`` checks none of them), and the columns divide the 2,304 of a row."""
+    return 32 if rows <= 8 else 16 if rows <= 16 else 8
+
+
 def _experts(layer, source, partial, states, visit, segments, dtype):
     """Stage E for every row: the expert block's inputs, routing and panel products once for the whole panel
     (each distinct expert read once), then the combine with each row's own stream's convolution tail."""
@@ -220,9 +243,7 @@ def _experts(layer, source, partial, states, visit, segments, dtype):
                                                        None, dtype)
     tail = stacked_tails(states, visit, 3).reshape(-1, ex.HIDDEN)
     defines = (("CONV_FORM", 0), ("DIVISOR", ex._divisor_bits()))
-    # Columns a thread group covers: each thread computes one (row, column) element, so the column count moves no
-    # value; the group stays at 512 threads or fewer for any panel (older GPUs cap some pipelines below 1,024).
-    cols = 32 if rows <= 16 else 16
+    cols = combine_cols(rows)
     out, conv_rows = ex._kernel("combine_rows_streams", fp4, defines)(
         inputs=[raw, *([mid_outer] if fp4 else []), experts, prob, *([block.down.outer] if fp4 else []),
                 layer.convs[3].weight, tail, part, segments.seg],
@@ -329,11 +350,23 @@ _VERDICTS: dict = {}
 _CAP = {"rows": MAX_ROWS}
 
 
-def key_of(widths):
+def key_of(widths, attend=None):
     """What a first-use proof covers: the panel's rows, and whether a stream rides with a single row (a one-row
-    stream's solo step is the plain step, a panel of two or more rows the verify step)."""
+    stream's solo step is the plain step, a panel of two or more rows the verify step); with the multi-stream
+    attention on (``attend``, default: as the process serves it), also its launches' stream counts (each count is a
+    kernel of its own: ``streams_attend.STREAMS_A_LAUNCH`` streams a launch at most)."""
     widths = [int(w) for w in widths]
-    return (sum(widths), min(widths) == 1)
+    key = (sum(widths), min(widths) == 1)
+    if streams_attend_enabled() if attend is None else attend:
+        per = streams_attend.STREAMS_A_LAUNCH
+        n = len(widths)
+        key += (tuple(min(per, n - g) for g in range(0, n, per)),) if n > 1 else ((1,),)
+    return key
+
+
+def _key_name(key):
+    rows, single, *attend = key
+    return f"r{rows}{'s' if single else ''}" + ("a" + "-".join(str(n) for n in attend[0]) if attend else "")
 
 
 def max_rows():
@@ -342,19 +375,29 @@ def max_rows():
 
 
 def dispatch_refused(exc):
-    """Whether ``exc`` is the GPU refusing a launch's thread group (older GPUs cap some pipelines below 1,024)."""
+    """Whether ``exc`` is the GPU refusing a launch's thread group: ``launch_limits.GroupRefused`` (every Inkling
+    kernel is made through ``launch_limits.kernel``, which refuses at the call), or MLX's own error where a launch
+    got past it (older GPUs cap some pipelines below 1,024 threads)."""
+    if isinstance(exc, GroupRefused):
+        return True
     return isinstance(exc, ValueError) and "thread group size" in str(exc).lower()
 
 
-def record_dispatch_refusal(rows, why):
-    """A launch of a ``rows``-row shared step was refused by this Mac's GPU: narrower steps from now on (counted,
-    one line printed)."""
+def record_dispatch_refusal(rows, why, key=None):
+    """A launch of a ``rows``-row shared step was refused by this Mac's GPU (nothing was written to any stream):
+    that shape is refused for the process (its rounds are served one stream at a time, each with its own routes) and
+    shared steps carry fewer rows from now on (counted, one line printed the first time)."""
     rows = int(rows)
+    if key is not None:
+        _VERDICTS[tuple(key)] = False
+    count(f"shared.dispatch_refused.r{rows}")
     if rows - 1 < _CAP["rows"]:
+        first = _CAP["rows"] == MAX_ROWS
         _CAP["rows"] = max(1, rows - 1)
-        count(f"shared.dispatch_refused.r{rows}")
-        print(f"[mtplx] inkling: this GPU refused a {rows}-row shared step ({why}); shared steps carry at most "
-              f"{_CAP['rows']} rows from now on", flush=True)
+        if first:
+            print(f"[mtplx] inkling: this GPU refused a launch of a {rows}-row shared step ({why}); shared steps "
+                  f"carry at most {_CAP['rows']} rows from now on, and a narrower shape it refuses lowers that "
+                  "again (each refused round is served one stream at a time)", flush=True)
 
 
 def check(model, blocks, states, stages, shared_result):
@@ -389,14 +432,16 @@ def verdict(key):
 
 
 def record_verdict(key, ok, why=None):
-    rows, single = key = tuple(key)
+    key = tuple(key)
+    rows, single = key[0], key[1]
     _VERDICTS[key] = bool(ok)
-    count(f"shared.proof.r{rows}{'s' if single else ''}.{'proved' if ok else 'refused'}")
+    count(f"shared.proof.{_key_name(key)}.{'proved' if ok else 'refused'}")
     if not ok:
         print(f"[mtplx] inkling: the shared step at {rows} rows{' (a one-row stream inside)' if single else ''} "
-              f"disagreed with each stream alone ({why}); rounds of that shape are served one stream at a time",
-              flush=True)
+              f"({_key_name(key)}) disagreed with each stream alone ({why}); rounds of that shape are served one "
+              "stream at a time", flush=True)
 
 
-__all__ = ["MAX_ROWS", "Segments", "check", "decode_streams", "dispatch_refused", "key_of", "max_rows", "reason",
-           "record_dispatch_refusal", "record_verdict", "split", "stacked_tails", "verdict"]
+__all__ = ["MAX_ROWS", "Segments", "check", "combine_cols", "decode_streams", "dispatch_refused", "key_of", "max_rows",
+           "reason", "record_dispatch_refusal", "record_verdict", "split", "stacked_tails", "streams_attend_enabled",
+           "verdict"]

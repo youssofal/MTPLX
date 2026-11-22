@@ -617,7 +617,7 @@ _OUTPUT_STREAMS = _rewrite_once(_OUTPUT, [
 
 @lru_cache(maxsize=1)
 def _output_streams_kernel():
-    return mx.fast.metal_kernel(
+    return launch_limits.kernel(
         name="mtplx_inkling_fast_qoutput_streams",
         input_names=["hg", "codes", "scales", "biases", "cw", "tail", "x", "seg"],
         output_names=["partial", "attn"],

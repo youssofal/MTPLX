@@ -189,7 +189,7 @@ _SOURCE_STREAMS = _rewrite_once(_SOURCE, [
 
 @lru_cache(maxsize=1)
 def _streams_kernel():
-    return mx.fast.metal_kernel(
+    return launch_limits.kernel(
         name="mtplx_inkling_fast_attn_output_streams",
         input_names=["hg", "wo", "cw", "tail", "x", "seg"],
         output_names=["partial", "rows"],

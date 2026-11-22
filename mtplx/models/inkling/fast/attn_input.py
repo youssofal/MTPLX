@@ -923,7 +923,7 @@ _PROJECT_STREAMS = _rewrite_once(_PROJECT, [
 
 @lru_cache(maxsize=1)
 def _project_streams_kernel():
-    return mx.fast.metal_kernel(
+    return launch_limits.kernel(
         name="mtplx_inkling_fast_project_streams",
         # 22 inputs and 8 outputs of the 31 buffers a launch may bind.
         input_names=[

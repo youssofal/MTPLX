@@ -18,8 +18,10 @@ with only the reads' addresses changed (exact-once rewrites, checked when the mo
 
 Every row runs the same chain loop as in its solo launch on the same keys, so it keeps its bits (the row-grouped and
 the whole-panel partials already give the same bits). The shared step checks its first use of every shape against
-each stream's ``decode_panel`` (``shared.check``), this stage included. A thread group is 256 threads (partials) and
-1,024 (merge, as the solo merge).
+each stream's ``decode_panel`` (``shared.check``), this stage included. A thread group is 256 threads (partials, at
+any number of rows: 8 rows a group) and 1,024 (merge, as the solo merge). Both kernels are made through
+``launch_limits.kernel``: a GPU that refuses the merge's group refuses it at the call (``GroupRefused``), and the
+shared step then takes each stream's own launches (``fast.shared``), which carry their own routes.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from .. import launch_limits
 from . import attend as solo
 
 #: Streams one launch pair carries (two buffers each of the 31 a launch binds).
@@ -124,7 +127,7 @@ _TEXT_CHECK = None
 
 @lru_cache(maxsize=None)
 def _partials_kernel(n):
-    return mx.fast.metal_kernel(
+    return launch_limits.kernel(
         name=f"mtplx_inkling_fast_attend_partials_streams{n}",
         input_names=["q", "kr", "vr", "prof", "sink", "seg", "pos", "count", "newest", "caps",
                      *[f"kc{i}" for i in range(n)], *[f"vc{i}" for i in range(n)]],
@@ -136,7 +139,7 @@ def _partials_kernel(n):
 
 @lru_cache(maxsize=1)
 def _merge_kernel():
-    return mx.fast.metal_kernel(
+    return launch_limits.kernel(
         name="mtplx_inkling_fast_attend_merge_streams",
         input_names=["po", "pm", "ps", "gate", "seg", "pos", "count"],
         output_names=["hg"],
