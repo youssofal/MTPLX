@@ -65,6 +65,7 @@ class RoundRecord:
     emitted: dict = field(default_factory=dict)   # id(stream) -> tokens it emitted this round
     finished: int = 0                    # streams that reached their end in this call
     failed: int = 0                      # streams closed with an error in this call
+    phases: dict = field(default_factory=dict)    # seconds: to_request, serve (shared rounds), finish (the bodies)
 
 
 class InklingStream:
@@ -398,6 +399,7 @@ def run_round(rt, streams):
         message = stream._advance()
         if isinstance(message, RoundRequest):
             asking.append((stream, message))
+    t_asked = time.perf_counter()
     shared_streams = 0
     if len(asking) > 1 and shared_round.enabled():
         _choose_depths(rt, asking, shared_round.flexible_mode())
@@ -406,6 +408,7 @@ def run_round(rt, streams):
     # group's host work (its walks and commits) runs under the next group's GPU time.
     served = [(group, _shared_rounds(rt, group, record, wait=len(groups) == 1) if len(group) > 1 else None)
               for group in groups]
+    t_served = time.perf_counter()
     for group, rounds in served:
         if rounds is not None:
             shared_streams += len(group)
@@ -430,6 +433,8 @@ def run_round(rt, streams):
         after = len(stream.output.tokens) if stream.output is not None else (
             len(stream._boundary.tokens) if stream._boundary is not None else before[id(stream)])
         record.emitted[id(stream)] = max(0, after - before[id(stream)])
+    record.phases = {"to_request": t_asked - started, "serve": t_served - t_asked,
+                     "finish": time.perf_counter() - t_served}
     record.route = "shared" if shared_streams else "sequential"
     if not shared_streams:
         _count(f"rounds.sequential.n{len(live)}")

@@ -135,12 +135,14 @@ def serve(rt, requests, *, wait=True):
     if shared.verdict(key) is False:
         return _decline(f"refused_r{rows}")
     plans = []
+    planned_at = time.perf_counter()
     for request in requests:
         plan, why = _plan(rt, request)
         if plan is None:
             return _decline(why)
         plans.append(plan)
     started = time.perf_counter()
+    phases = {"plan": started - planned_at}
     model, drafter = rt.model, rt.drafter
     stages = rt.fast._stages.get(spec) or stages_for(spec)
     proposer = draft_glue.propose if draft_glue.enabled() and draft_kernel_on() else propose
@@ -167,8 +169,11 @@ def serve(rt, requests, *, wait=True):
         blocks.append(mx.concatenate([p.anchor.reshape(1), proposed]))
         # Each drafter starts on the GPU while Python builds the next one and the shared verify.
         mx.async_eval(blocks[-1])
+    phases["draft"] = time.perf_counter() - started
     try:
+        mark = time.perf_counter()
         result = shared.decode_streams(model, blocks, [p.state for p in plans])
+        phases["verify_build"] = time.perf_counter() - mark
         if shared.verdict(key) is None:
             wait = True
             ok, why = shared.check(model, blocks, [p.state for p in plans], stages, result)
@@ -180,8 +185,10 @@ def serve(rt, requests, *, wait=True):
         for p, (logits, _caps, _deltas), proposed, law in zip(plans, per_stream, ids, laws):
             packets.append(fast_round.decide(logits[0], proposed, position=p.position, seed=p.seed,
                                              temperature=p.t_target, draft=law, params=p.params))
+        mark = time.perf_counter()
         (mx.eval if wait else mx.async_eval)(packets, blocks, [s[0] for s in per_stream], [s[1] for s in per_stream],
                                              [[d.arrays() for d in s[2]] for s in per_stream])
+        phases["eval_wait" if wait else "submit"] = time.perf_counter() - mark
     except ValueError as exc:
         # The GPU refused a launch's thread group at this width (it checks when the launch is encoded): nothing
         # was written to any stream; narrower shared steps from now on, these rounds alone.
@@ -195,11 +202,11 @@ def serve(rt, requests, *, wait=True):
     for p, (logits, captures, deltas), block, packet in zip(plans, per_stream, blocks, packets):
         pending = FastPending(p.state, deltas, p.k + 1)
         rounds.append(Round(block, logits[0], captures, pending, packet, False, "shared"))
-    _LAST.update(streams=len(plans), rows=rows, seconds=time.perf_counter() - started)
+    _LAST.update(streams=len(plans), rows=rows, seconds=time.perf_counter() - started, phases=phases)
     return rounds
 
 
-_LAST: dict = {"streams": 0, "rows": 0, "seconds": 0.0}
+_LAST: dict = {"streams": 0, "rows": 0, "seconds": 0.0, "phases": {}}
 
 
 def last():
