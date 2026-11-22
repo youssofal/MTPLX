@@ -1974,7 +1974,8 @@ class TestValidationTurn:
     def test_the_request_arms_its_check_with_that_bill(self, monkeypatch):
         import inspect
 
-        src = inspect.getsource(srv._run_generation)
+        # The generation body (``_run_generation`` drives it; the stream route resumes it round by round).
+        src = inspect.getsource(srv._run_generation_steps)
         admitted = src.index("admission_shed = _prefill_admission_shed(")
         handed = src.index("pricing=admission_pricing,")
         narrowed = src.index(
@@ -2014,7 +2015,8 @@ class TestValidationTurn:
 
         import inspect
 
-        src = inspect.getsource(srv._run_generation)
+        # The generation body (``_run_generation`` drives it; the stream route resumes it round by round).
+        src = inspect.getsource(srv._run_generation_steps)
         admitted = src.index("admission_shed = _prefill_admission_shed(")
         narrowed = src.index(
             'prefill_chunk_tokens = int(admission_shed["prefill_chunk_tokens"])'

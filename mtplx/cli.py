@@ -809,7 +809,11 @@ def _add_batching_args(parser: argparse.ArgumentParser) -> None:
             "Server scheduler mode. Default serial keeps every request on "
             "the solo MTP oracle (measured 2026-07-05: serialized MTP beats "
             "the batched-AR lane end to end on prefill-heavy concurrent "
-            "loads because MTP decode is ~4x faster per stream); ar_batch "
+            "loads because MTP decode is ~4x faster per stream); on Inkling "
+            "2 Mini, serial (and ar_batch) serve requests that arrive "
+            "together as streams that share rounds, each with its own "
+            "drafted rounds and its solo tokens, while a lone request runs "
+            "the solo route (docs/concurrency/inkling2-streams.md); ar_batch "
             "opts concurrent requests into the batched AR decode lane, "
             "which wins on decode-heavy many-client loads. hyper serves ONE "
             "request at a time (extra requests queue FIFO like serial) and "
@@ -829,7 +833,15 @@ def _add_batching_args(parser: argparse.ArgumentParser) -> None:
         default="throughput",
         help="Qwen MTP route: fast B8, balanced B8, or serial B1-exact.",
     )
-    parser.add_argument("--max-active-requests", type=_positive_int)
+    parser.add_argument(
+        "--max-active-requests",
+        type=_positive_int,
+        help=(
+            "Most requests served at once. On Inkling 2 Mini it lowers the "
+            "number of streams the memory plan gives this Mac (never raises "
+            "it); 1 serves one request at a time."
+        ),
+    )
     parser.add_argument("--decode-batch-max", type=_positive_int)
     parser.add_argument("--batch-wait-ms", type=float)
     parser.add_argument("--prefill-chunk-tokens", type=_positive_int)
