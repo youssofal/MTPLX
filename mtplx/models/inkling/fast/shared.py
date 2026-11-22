@@ -425,16 +425,24 @@ def record_dispatch_refusal(rows, why, key=None):
                   "again (each refused round is served one stream at a time)", flush=True)
 
 
-def check(model, blocks, states, stages, shared_result):
-    """The first use of a panel width: the shared step's result against every stream's ``decode_panel`` alone
-    (MLX graph, the same stages), bit for bit: logits, captures, and each visit's key and value rows and four
-    convolution inputs. Returns (True, None) or (False, what differed)."""
+def check(model, blocks, states, stages, shared_result, solo=None):
+    """The first use of a panel width: the shared step's result against every stream's own step alone, bit for bit:
+    logits, captures, and each visit's key and value rows and four convolution inputs. Returns (True, None) or
+    (False, what differed).
+
+    ``solo(ids, state)`` is a stream's own step: by default ``decode_panel`` (the MLX graph, the same stages); the
+    shared round passes the solo step as it serves (``engine_site.decode``: its native program where one is live,
+    which the engine proved bit for bit against ``decode_panel`` on its first replay, else ``decode_panel``), so a
+    proof costs each stream one replayed step instead of one graph build."""
     from .step import decode_panel
+
+    if solo is None:
+        def solo(ids, st):
+            return decode_panel(model, ids, st, stages=stages)
 
     per_stream = split(*shared_result)
     for s, (block, st) in enumerate(zip(blocks, states)):
-        want_logits, want_caps, want_deltas = decode_panel(model, block.reshape(-1).astype(mx.int32), st,
-                                                           stages=stages)
+        want_logits, want_caps, want_deltas = solo(block.reshape(-1).astype(mx.int32), st)
         got_logits, got_caps, got_deltas = per_stream[s]
         mx.eval(want_logits, want_caps, [d.arrays() for d in want_deltas], got_logits, got_caps,
                 [d.arrays() for d in got_deltas])

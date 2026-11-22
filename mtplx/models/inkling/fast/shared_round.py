@@ -199,7 +199,13 @@ def serve(rt, requests, *, wait=True):
         phases["verify_build"] = time.perf_counter() - mark
         if shared.verdict(key) is None:
             wait = True
-            ok, why = shared.check(model, blocks, [p.state for p in plans], stages, result)
+            from . import engine_site
+
+            def solo(ids, state):
+                # each stream's own step as the solo round serves it (its native program where live)
+                return engine_site.decode(rt.fast, ids, state, stages, spec)
+
+            ok, why = shared.check(model, blocks, [p.state for p in plans], stages, result, solo=solo)
             shared.record_verdict(key, ok, why)
             if not ok:
                 return _decline(f"refused_r{rows}")

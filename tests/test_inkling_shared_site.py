@@ -93,3 +93,35 @@ def test_the_site_is_off_unless_switched_on(monkeypatch):
     assert not shared_site.enabled()
     monkeypatch.setenv("MTPLX_INKLING_SHARED_NATIVE", "1")
     assert shared_site.enabled()
+
+
+def test_a_first_use_proof_compares_each_stream_with_its_own_step():
+    from mtplx.models.inkling.fast.state import VisitDelta
+
+    widths = [2, 3]
+    rows = sum(widths)
+    logits = mx.arange(rows * 4, dtype=mx.float32).reshape(1, rows, 4)
+    captures = [mx.arange(rows * 3, dtype=mx.float32).reshape(1, rows, 3)]
+    deltas = [VisitDelta(mx.ones((1, 2, rows, 4)), mx.zeros((1, 2, rows, 4)),
+                         tuple(mx.full((1, rows, 2), float(i)) for i in range(4)))]
+    segments = shared.Segments(widths, [5, 9])
+    result = (logits, captures, deltas, segments)
+    parts = shared.split(*result)
+    calls = []
+
+    def solo(ids, state):
+        calls.append((ids.tolist(), state))
+        s = len(calls) - 1
+        return parts[s]
+
+    blocks = [mx.array([1, 2]), mx.array([3, 4, 5])]
+    assert shared.check(None, blocks, ["a", "b"], None, result, solo=solo) == (True, None)
+    assert calls == [([1, 2], "a"), ([3, 4, 5], "b")]
+
+    def wrong(ids, state):
+        got = parts[1 if state == "b" else 0]
+        if state == "b":
+            return (got[0] + 1, got[1], got[2])
+        return got
+
+    assert shared.check(None, blocks, ["a", "b"], None, result, solo=wrong) == (False, "stream 1 logits")
