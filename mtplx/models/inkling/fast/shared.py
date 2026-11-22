@@ -27,10 +27,20 @@ rows; ``reason`` says why not otherwise.
 
 from __future__ import annotations
 
+import os
+
 import mlx.core as mx
 
+from . import streams_attend
 from .routes import count
 from .state import VisitDelta
+
+
+def streams_attend_enabled():
+    """Each visit's attention for every stream in one launch pair (``streams_attend``): off unless
+    ``MTPLX_INKLING_STREAMS_ATTEND=1`` until its bit proof against the solo launches (off: one solo launch pair per
+    stream and visit)."""
+    return os.environ.get("MTPLX_INKLING_STREAMS_ATTEND", "off").strip().lower() not in ("0", "off", "false", "no")
 
 #: Rows one shared step carries: the fused stages' panel limit (attention per stream, the output launches, the
 #: expert block's wide plan, the reads).
@@ -66,6 +76,39 @@ class Segments:
         found = self._scalars.get(key)
         if found is None:
             found = self._scalars[key] = mx.array([int(value)], mx.uint32)
+        return found
+
+    def integers(self, states, visit, window):
+        """Every stream's ``(pos, count, newest)`` as (S,) uint32 arrays for one visit's attention (window visits:
+        the ring's count and newest slot; global visits: the length for both), made once a step per kind; None when
+        a stream's window rings are not in step (its visits would need their own newest slots)."""
+        key = ("integers", bool(window), visit if window else None)
+        found = self._scalars.get(key)
+        if found is not None:
+            return found
+        pos, cnt, new = [], [], []
+        for st in states:
+            pos.append(st.length)
+            if window:
+                kv = st.cache[2 * visit]
+                slot = (kv._idx - 1) % st.window
+                cnt.append(min(st.length, st.window))
+                new.append(slot)
+            else:
+                cnt.append(st.length)
+                new.append(st.length)
+        if window:
+            # every window visit of a stream shares its rings' newest slot (they advance together)
+            ring = ("integers", True, "rings")
+            known = self._scalars.get(ring)
+            if known is not None and known[1] == tuple(new):
+                found = known[0]
+                self._scalars[key] = found
+                return found
+        found = tuple(mx.array(v, mx.uint32) for v in (pos, cnt, new))
+        self._scalars[key] = found
+        if window:
+            self._scalars[("integers", True, "rings")] = (found, tuple(new))
         return found
 
 
@@ -112,21 +155,38 @@ def _attention(layer, p, x, states, visit, segments):
     from .qproduct import affine_output
     from .step import output_reason
 
-    parts = []
-    for s, st in enumerate(states):
-        a, b = segments.slices[s]
-        # The views' integers as the (1,) uint32 arrays the attention takes, made once a step per stream (the
-        # solo step makes them per visit: the same values).
-        kv = st.cache[2 * visit]
-        if layer.sliding:
-            valid = segments.scalar(s, "count", min(st.length, st.window))
-            newest = segments.scalar(s, "newest", (kv._idx - 1) % st.window)
-        else:
-            valid = newest = segments.scalar(s, "length", st.length)
-        parts.append(panel_attend(p.q[:, a:b], p.rel[:, a:b], p.sink[:, a:b], p.gate_logits[:, a:b],
-                                  p.k_rows[:, :, a:b], p.v_rows[:, :, a:b], kv.keys, kv.values, valid, newest,
-                                  segments.scalar(s, "pos", st.length), layer.rel_basis, window=layer.sliding))
-    hg = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+    hg = None
+    if len(states) > 1 and streams_attend_enabled():
+        histories = [(st.cache[2 * visit].keys, st.cache[2 * visit].values) for st in states]
+        why = streams_attend.reason(p.q.dtype, layer.sliding, segments.rows, [k for k, _v in histories])
+        if why is None:
+            integers = segments.integers(states, visit, layer.sliding)
+            if integers is not None:
+                from .attend import profiles
+
+                hg = streams_attend.attend_streams(
+                    p.q, profiles(p.rel, layer.rel_basis), p.sink, p.gate_logits, p.k_rows, p.v_rows, histories,
+                    segments.seg, *integers, window=layer.sliding, widths=segments.widths)
+            else:
+                why = "ring_skew"
+        if why is not None:
+            count(f"shared.attend_streams.declined.{why}")
+    if hg is None:
+        parts = []
+        for s, st in enumerate(states):
+            a, b = segments.slices[s]
+            # The views' integers as the (1,) uint32 arrays the attention takes, made once a step per stream (the
+            # solo step makes them per visit: the same values).
+            kv = st.cache[2 * visit]
+            if layer.sliding:
+                valid = segments.scalar(s, "count", min(st.length, st.window))
+                newest = segments.scalar(s, "newest", (kv._idx - 1) % st.window)
+            else:
+                valid = newest = segments.scalar(s, "length", st.length)
+            parts.append(panel_attend(p.q[:, a:b], p.rel[:, a:b], p.sink[:, a:b], p.gate_logits[:, a:b],
+                                      p.k_rows[:, :, a:b], p.v_rows[:, :, a:b], kv.keys, kv.values, valid, newest,
+                                      segments.scalar(s, "pos", st.length), layer.rel_basis, window=layer.sliding))
+        hg = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
     tail = stacked_tails(states, visit, 2)
     if output_reason(layer, hg.dtype) is None:
         return attention_output(hg, layer.out, layer.convs[2].weight, tail, x, boundary=layer.boundary,
