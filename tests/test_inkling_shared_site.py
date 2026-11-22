@@ -133,3 +133,13 @@ def test_a_first_use_proof_compares_each_stream_with_its_own_step():
         return got
 
     assert shared.check(None, blocks, ["a", "b"], None, result, solo=wrong) == (False, "stream 1 logits")
+
+
+def test_a_proof_finds_the_first_pair_that_differs_in_any_bit():
+    a = mx.array([0.0, 1.0, 2.0], mx.float32)
+    neg = mx.array([-0.0, 1.0, 2.0], mx.float32)           # equal values, another bit pattern
+    pairs = [(a, a), (a, neg), (a, a + 1)]
+    assert shared._first_unequal(["same", "signed zero", "later"], pairs) == "signed zero"
+    assert shared._first_unequal(["same"], [(a, a)]) is None and shared._first_unequal([], []) is None
+    assert shared._first_unequal(["shape"], [(a, a[:2])]) == "shape"
+    assert shared._first_unequal(["type"], [(a, a.astype(mx.bfloat16))]) == "type"

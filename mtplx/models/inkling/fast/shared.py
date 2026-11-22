@@ -431,6 +431,21 @@ def _same(a, b):
     return a.shape == b.shape and a.dtype == b.dtype and bool(mx.array_equal(_bits(a), _bits(b)).item())
 
 
+def _first_unequal(names, pairs):
+    """The name of the first pair whose shape, type or any bit differs, or None. Every bit comparison of the list is
+    evaluated at once: one wait for the GPU, not one a pair (a stream's proof compares about 300 arrays)."""
+    for name, (a, b) in zip(names, pairs):
+        if a.shape != b.shape or a.dtype != b.dtype:
+            return name
+    if not pairs:
+        return None
+    flags = mx.stack([mx.array_equal(_bits(a), _bits(b)) for a, b in pairs])
+    mx.eval(flags)
+    if bool(mx.all(flags).item()):
+        return None
+    return names[flags.tolist().index(False)]
+
+
 #: The widest panel this Mac's GPU dispatched for the shared step (lowered when a launch's thread group is refused).
 _CAP = {"rows": MAX_ROWS}
 
@@ -505,18 +520,18 @@ def check(model, blocks, states, stages, shared_result, solo=None):
     for s, (block, st) in enumerate(zip(blocks, states)):
         want_logits, want_caps, want_deltas = solo(block.reshape(-1).astype(mx.int32), st)
         got_logits, got_caps, got_deltas = per_stream[s]
-        mx.eval(want_logits, want_caps, [d.arrays() for d in want_deltas], got_logits, got_caps,
-                [d.arrays() for d in got_deltas])
-        if not _same(got_logits, want_logits):
-            return False, f"stream {s} logits"
+        names, pairs = ["logits"], [(got_logits, want_logits)]
         for i, (g, w) in enumerate(zip(got_caps, want_caps)):
-            if not _same(g, w):
-                return False, f"stream {s} capture {i}"
+            names.append(f"capture {i}")
+            pairs.append((g, w))
         for v, (g, w) in enumerate(zip(got_deltas, want_deltas)):
             for name, ga, wa in zip(("keys", "values", "k_taps", "v_taps", "attn_taps", "mlp_taps"), g.arrays(),
                                     w.arrays()):
-                if not _same(ga, wa):
-                    return False, f"stream {s} visit {v} {name}"
+                names.append(f"visit {v} {name}")
+                pairs.append((ga, wa))
+        differs = _first_unequal(names, pairs)
+        if differs is not None:
+            return False, f"stream {s} {differs}"
     return True, None
 
 
