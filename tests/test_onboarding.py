@@ -154,11 +154,15 @@ def test_mode_label_covers_all_modes():
     """Mode labels explain runtime mechanics and hardware-neutral speed gain."""
     auto = onboarding.mode_label({"profile": onboarding.PROFILE_AUTO, "max": False})
     assert "Auto" in auto and "engine" in auto
+    turbo = onboarding.mode_label({"profile": "turbo", "max": False})
+    turbo_max = onboarding.mode_label({"profile": "turbo", "max": True})
     stable = onboarding.mode_label({"profile": "stable", "max": False})
     legacy = onboarding.mode_label({"profile": "performance-cold", "max": False})
     sustained = onboarding.mode_label({"profile": "sustained", "max": False})
     sustained_max = onboarding.mode_label({"profile": "sustained", "max": True})
     burst = onboarding.mode_label({"profile": "performance-cold", "max": True})
+    assert "Turbo" in turbo and "normal fan controller" in turbo
+    assert "Turbo Max" in turbo_max and "100%" in turbo_max
     assert "Stable" in stable and "exact/staged" in stable and "tok/s" not in stable
     assert "legacy" in legacy and "fan boost" in legacy
     assert "Sustained" in sustained and "long-context" in sustained
@@ -174,6 +178,9 @@ def test_interface_label_covers_all_targets():
     assert "CLI" in onboarding.interface_label("terminal")
     assert "Pi" in onboarding.interface_label("pi")
     assert "OpenCode" in onboarding.interface_label("opencode")
+    assert "Hermes" in onboarding.interface_label("hermes")
+    assert "Hermes" in onboarding.interface_label("hermes-agent")
+    assert "Live Dashboard" in onboarding.interface_label("dashboard")
 
 
 def test_run_onboarding_screens_with_stubbed_input(monkeypatch, capsys):
@@ -286,8 +293,8 @@ def test_run_onboarding_sustained_max_sets_max_flag_when_thermal_available(monke
 
 
 def test_run_onboarding_fan_mode_falls_back_to_sustained_when_thermal_unavailable(monkeypatch):
-    """Picking a fan-backed mode (Burst) + declined install -> Sustained no-fan."""
-    answers = iter(["1", "4", "2"])
+    """Picking a fan-backed mode (Sustained Max) + declined install -> Sustained no-fan."""
+    answers = iter(["1", "3", "2"])
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
     monkeypatch.setattr(onboarding, "ensure_thermal_control_installed", lambda: False)
     state = onboarding.run_onboarding_screens()
@@ -732,7 +739,7 @@ def test_custom_hf_repo_rejects_pasted_terminal_output(monkeypatch, capsys):
     answers = iter(
         [
             "Last login: Mon May  4 00:55:41 on ttys000",
-            "trevon/Qwen3.5-27B-MLX-MTP",
+            "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
         ]
     )
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
@@ -740,7 +747,7 @@ def test_custom_hf_repo_rejects_pasted_terminal_output(monkeypatch, capsys):
     chosen = onboarding.screen_model(configured=None)
 
     captured = capsys.readouterr().out
-    assert chosen == "trevon/Qwen3.5-27B-MLX-MTP"
+    assert chosen == "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
     assert "not a Hugging Face repo id" in captured
 
 
@@ -750,7 +757,7 @@ def test_custom_hf_repo_blank_after_invalid_does_not_accept_default(monkeypatch,
         [
             "Last login: Mon May  4 00:55:41 on ttys000",
             "",
-            "trevon/Qwen3.5-27B-MLX-MTP",
+            "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
         ]
     )
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
@@ -758,22 +765,22 @@ def test_custom_hf_repo_blank_after_invalid_does_not_accept_default(monkeypatch,
     chosen = onboarding.screen_model(configured=None)
 
     captured = capsys.readouterr().out
-    assert chosen == "trevon/Qwen3.5-27B-MLX-MTP"
-    assert captured.count("Example: trevon/Qwen3.5-27B-MLX-MTP") == 2
+    assert chosen == "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
+    assert captured.count("Example: Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed") == 2
 
 
 def test_custom_hf_repo_accepts_huggingface_url(monkeypatch):
     _select_rows(monkeypatch, "Custom Hugging Face repo")
     answers = iter(
         [
-            "https://huggingface.co/trevon/Qwen3.5-27B-MLX-MTP/tree/main",
+            "https://huggingface.co/Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed/tree/main",
         ]
     )
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
 
     chosen = onboarding.screen_model(configured=None)
 
-    assert chosen == "trevon/Qwen3.5-27B-MLX-MTP"
+    assert chosen == "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
 
 
 def test_run_quickstart_flow_fresh_skips_returning_prompt(tmp_path, monkeypatch):
@@ -1179,9 +1186,14 @@ def test_screen_model_local_folder_routes_through_picker(tmp_path, monkeypatch):
 
 
 def test_screen_tuning_offer_uses_numbered_choices(monkeypatch):
-    monkeypatch.setattr(builtins, "input", lambda _prompt="": "2")
-
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": "")
     assert onboarding.screen_tuning_offer() is False
+
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": "1")
+    assert onboarding.screen_tuning_offer() is False
+
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": "2")
+    assert onboarding.screen_tuning_offer() is True
 
 
 def test_quickstart_applies_saved_tuned_depth(monkeypatch):
@@ -1545,4 +1557,161 @@ def test_classify_scanned_model_verifies_local_inkling2_loop(tmp_path):
     scanned = onboarding._classify_scanned_model(model_dir)
     assert scanned.tier == "verified"
     assert scanned.arch_id == "inkling2-loop"
+
+
+def test_screen_mode_omits_burst_and_offers_three_choices(monkeypatch, capsys):
+    captured: dict[str, object] = {}
+
+    def fake_step_panel(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(onboarding, "_step_panel", fake_step_panel)
+    answers = iter(["4", "2"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
+
+    profile, max_mode = onboarding.screen_mode()
+
+    assert (profile, max_mode) == ("sustained", False)
+    options = captured["options"]
+    assert [opt[0] for opt in options] == ["1", "2", "3"]
+    titles = [opt[1] for opt in options]
+    assert titles[0].startswith("Auto (recommended)")
+    assert titles[1].startswith("Sustained")
+    assert titles[2].startswith("Sustained Max")
+    rendered = " ".join(str(item) for opt in options for item in opt)
+    assert "Burst" not in rendered
+    assert "performance-cold" not in rendered
+    assert "Please type one of: 1, 2, 3" in capsys.readouterr().out
+
+
+def test_screen_interface_offers_hermes_and_clean_dashboard_copy(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_step_panel(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(onboarding, "_step_panel", fake_step_panel)
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": "5")
+
+    target = onboarding.screen_interface(host="127.0.0.1", port=8000)
+
+    assert target == "hermes"
+    options = captured["options"]
+    assert [opt[0] for opt in options] == ["1", "2", "3", "4", "5", "6"]
+    assert options[4][1] == "Connect to Hermes [coding agent]"
+    assert "Hermes Agent" in options[4][2]
+    assert "OpenCode, Hermes" in options[5][2]
+    assert "hermes" in onboarding.DASHBOARD_COMPANION_TARGETS
+    assert len(onboarding.DASHBOARD_COMPANION_TARGETS) == 4
+
+
+def test_run_onboarding_can_select_hermes_with_and_without_dashboard(monkeypatch):
+    answers_no_dash = iter(["1", "1", "5", "2"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers_no_dash))
+    state_no_dash = onboarding.run_onboarding_screens()
+    assert state_no_dash["target"] == "hermes"
+    assert state_no_dash["open_dashboard"] is False
+
+    answers_with_dash = iter(["1", "1", "5", "1"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers_with_dash))
+    state_with_dash = onboarding.run_onboarding_screens()
+    assert state_with_dash["target"] == "hermes"
+    assert state_with_dash["open_dashboard"] is True
+
+
+def test_step_numbers_consistent_across_onboarding_paths(monkeypatch):
+    recorded: list[tuple[int, int]] = []
+    real_step_panel = onboarding._step_panel
+
+    def spy_step_panel(*, step, total, title, options):
+        recorded.append((step, total))
+        return real_step_panel(step=step, total=total, title=title, options=options)
+
+    monkeypatch.setattr(onboarding, "_step_panel", spy_step_panel)
+
+    # Full wizard to a server target (4 steps: model -> mode -> interface -> companion)
+    answers = iter(["1", "1", "1", "2"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
+    onboarding.run_onboarding_screens()
+    assert recorded == [(1, 4), (2, 4), (3, 4), (4, 4)]
+
+    # Wizard with --no-open-dashboard override (3 steps total)
+    recorded.clear()
+    answers = iter(["1", "1", "1"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
+    onboarding.run_onboarding_screens(open_dashboard_override=False)
+    assert recorded == [(1, 3), (2, 3), (3, 3)]
+
+    # Wizard picking terminal skips step 4 while keeping consistent /4 denominator
+    recorded.clear()
+    answers = iter(["1", "1", "2"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
+    onboarding.run_onboarding_screens()
+    assert recorded == [(1, 4), (2, 4), (3, 4)]
+
+    # Serve onboarding opening browser chat (4 steps)
+    recorded.clear()
+    answers = iter(["1", "1", "2", "2"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
+    onboarding.run_serve_onboarding_screens()
+    assert recorded == [(1, 4), (2, 4), (3, 4), (4, 4)]
+
+    # Serve onboarding API server only (3 steps shown out of 4)
+    recorded.clear()
+    answers = iter(["1", "1", "1"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
+    onboarding.run_serve_onboarding_screens()
+    assert recorded == [(1, 4), (2, 4), (3, 4)]
+
+
+def test_screen_tuning_offer_defaults_to_skip_and_omits_duplicate_step_number(monkeypatch):
+    panels: list[dict[str, object]] = []
+
+    def fake_choice_panel(**kwargs):
+        panels.append(kwargs)
+
+    monkeypatch.setattr(onboarding, "_choice_panel", fake_choice_panel)
+    prompts: list[str] = []
+
+    def enter_only(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return ""
+
+    monkeypatch.setattr(builtins, "input", enter_only)
+
+    assert onboarding.screen_tuning_offer() is False
+    assert len(panels) == 1
+    heading = str(panels[0]["heading"])
+    assert "Step " not in heading
+    assert "Optional" in heading
+    options = panels[0]["options"]
+    assert [opt[0] for opt in options] == ["1", "2"]
+    assert "Skip tuning and start chatting right away" in options[0][1]
+    assert "Run quick tuning (~2-3 min, ramps fans)" in options[1][1]
+    assert prompts == ["  Type 1-2 and press Enter [default 1]: "]
+
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": "2")
+    assert onboarding.screen_tuning_offer() is True
+
+
+def test_prompt_choice_and_yes_no_formatting(monkeypatch):
+    choice_prompts: list[str] = []
+
+    def capture_choice(prompt: str = "") -> str:
+        choice_prompts.append(prompt)
+        return ""
+
+    monkeypatch.setattr(builtins, "input", capture_choice)
+    assert onboarding._prompt_choice("Select", ["1", "2", "3"], default="1") == "1"
+    assert choice_prompts == ["  Type 1-3 and press Enter [default 1]: "]
+
+    yn_prompts: list[str] = []
+
+    def capture_yn(prompt: str = "") -> str:
+        yn_prompts.append(prompt)
+        return ""
+
+    monkeypatch.setattr(builtins, "input", capture_yn)
+    assert onboarding._prompt_yes_no("Use the same configuration?", default=True) is True
+    assert yn_prompts == ["  Use the same configuration? [Y/n] "]
 

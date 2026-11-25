@@ -1,8 +1,9 @@
 """Interactive onboarding flow for ``mtplx start``.
 
-Three screens for first-time users (model -> mode -> interface/client), and a
-"same as last time?" prompt for returning users. Choices persist to
-``~/.mtplx/quickstart.json`` so the next run can offer the same defaults.
+Guided setup screens for first-time users (model -> mode -> interface/client,
+plus a Live Dashboard companion option for server targets), and a "same as last
+time?" prompt for returning users. Choices persist to ``~/.mtplx/quickstart.json``
+so the next run can offer the same defaults.
 
 The module gracefully degrades to plain stdlib ``print`` and ``input`` when
 ``rich`` is not available, so the onboarding works even in minimal venvs.
@@ -43,6 +44,7 @@ from mtplx.model_catalog import LEGACY_TIER, chip_tier_for_generation, recommend
 from mtplx.server_urls import bind_label, is_wildcard_bind, local_url_for_bind
 
 DEFAULT_HF_MODEL = DEFAULT_HF_MODEL_ID
+CUSTOM_HF_MODEL_EXAMPLE = "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
 STATE_PATH = Path("~/.mtplx/quickstart.json").expanduser()
 # Persisted-state sentinel for "engine decides": no --profile is stamped
 # anywhere, so serve-time per-model resolution stays live (Turbo for the
@@ -713,8 +715,8 @@ def _choice_panel(
 def _prompt_choice(prompt: str, choices: list[str], default: str | None = None) -> str:
     """Read a digit choice from stdin, looping until valid. Raises on Ctrl-C.
 
-    The prompt is rendered as ``Type 1-N and press Enter [1]:`` so users with
-    no prior CLI familiarity know exactly what action to take.
+    The prompt is rendered as ``Type 1-N and press Enter [default 1]:`` so users
+    with no prior CLI familiarity know exactly what action to take.
     """
 
     if choices:
@@ -737,15 +739,42 @@ def _prompt_choice(prompt: str, choices: list[str], default: str | None = None) 
             return default
         if answer in choices:
             return answer
-        print(f"  please type one of: {', '.join(choices)}")
+        print(f"  Please type one of: {', '.join(choices)}")
 
 
 def _prompt_text(prompt: str, *, default: str | None = None) -> str:
+    """Read a free-text line from stdin, returning ``default`` on empty input.
+
+    Renders ``  <prompt> [<default>]: `` when ``default`` is provided, or
+    ``  <prompt>: `` otherwise.
+    """
+
     suffix = f" [{default}]" if default else ""
     answer = input(f"  {prompt}{suffix}: ").strip()
     if not answer and default:
         return default
     return answer
+
+
+def _prompt_yes_no(
+    prompt: str,
+    *,
+    default: bool = True,
+    extra_yes: Iterable[str] = (),
+) -> bool:
+    """Read a yes/no confirmation from stdin.
+
+    Renders ``  <prompt> [Y/n] `` when ``default`` is True (empty Enter returns
+    True) or ``  <prompt> [y/N] `` when ``default`` is False (empty Enter
+    returns False).
+    """
+
+    tag = "[Y/n]" if default else "[y/N]"
+    answer = input(f"  {prompt} {tag} ").strip().lower()
+    if not answer:
+        return default
+    yes_tokens = {"y", "yes", *(token.lower() for token in extra_yes)}
+    return answer in yes_tokens
 
 
 def _normalize_hf_repo_id(value: str) -> str:
@@ -770,7 +799,7 @@ def _hf_repo_id_error(value: str) -> str | None:
     if ":" in text or text.startswith(("╭", "│", "╰")):
         return "That looks like pasted terminal output, not a Hugging Face repo id."
     if "/" not in text:
-        return "Please include the namespace, for example trevon/Qwen3.5-27B-MLX-MTP."
+        return f"Please include the namespace, for example {CUSTOM_HF_MODEL_EXAMPLE}."
     if text.count("/") != 1:
         return "Please enter only namespace/name, not a nested path."
     namespace, name = text.split("/", 1)
@@ -798,33 +827,40 @@ def _prompt_hf_repo_id(*, default: str = DEFAULT_HF_MODEL) -> str:
             return candidate
         saw_invalid = True
         print(f"  {error}")
-        print("  Example: trevon/Qwen3.5-27B-MLX-MTP")
+        print(f"  Example: {CUSTOM_HF_MODEL_EXAMPLE}")
         print()
 
 
-def _print_welcome() -> None:
+def _print_welcome(*, total_steps: int = 4) -> None:
+    count_word = "Three" if total_steps <= 3 else "Four"
     try:
         from rich.panel import Panel
         from rich.text import Text
     except ImportError:
         print()
-        print("Welcome to MTPLX. Three quick questions to get you set up.")
+        print(f"Welcome to MTPLX. {count_word} quick questions to get you set up.")
         print("For each step, type the number of your choice and press Enter.")
         print()
         return
     console = _console()
     if console is None:
         print()
-        print("Welcome to MTPLX. Three quick questions to get you set up.")
+        print(f"Welcome to MTPLX. {count_word} quick questions to get you set up.")
         print("For each step, type the number of your choice and press Enter.")
         print()
         return
     body = Text()
     body.append("Welcome to MTPLX.\n\n", style="bold")
-    body.append("Three quick questions to get you set up:\n", style="")
+    body.append(f"{count_word} quick questions to get you set up:\n", style="")
     body.append("  1. Which model?\n", style="dim")
     body.append("  2. Which runtime mode?\n", style="dim")
-    body.append("  3. Browser chat, terminal chat, Pi, OpenCode, or Swival?\n\n", style="dim")
+    body.append(
+        "  3. Browser chat, terminal chat, Pi, OpenCode, Hermes, or Live Dashboard?\n",
+        style="dim",
+    )
+    if total_steps >= 4:
+        body.append("  4. Also open the Live Dashboard? (server targets)\n", style="dim")
+    body.append("\n")
     body.append("For each step, type the number of your choice and press Enter.", style="italic")
     panel = Panel(
         body,
@@ -949,6 +985,8 @@ def screen_model(
     configured: str | None = None,
     installed: list[Any] | None = None,
     app_model: str | None = None,
+    step: int = 1,
+    total: int = 4,
 ) -> str:
     """Render screen 1 and return the user's choice.
 
@@ -964,7 +1002,11 @@ def screen_model(
     """
 
     return _screen_model_choice(
-        configured=configured, installed=installed, app_model=app_model
+        configured=configured,
+        installed=installed,
+        app_model=app_model,
+        step=step,
+        total=total,
     )[0]
 
 
@@ -973,6 +1015,8 @@ def _screen_model_choice(
     configured: str | None = None,
     installed: list[Any] | None = None,
     app_model: str | None = None,
+    step: int = 1,
+    total: int = 4,
 ) -> tuple[str, dict | None]:
     """``screen_model``'s pick and the row it came from.
 
@@ -1061,7 +1105,7 @@ def _screen_model_choice(
     )
     default_choice = str((default_index or 0) + 1)
 
-    _step_panel(step=1, total=3, title="Choose your model", options=options)
+    _step_panel(step=step, total=total, title="Choose your model", options=options)
     valid_choices = [option[0] for option in options]
     choice = _prompt_choice("Select", valid_choices, default=default_choice)
     index = int(choice) - 1
@@ -1197,7 +1241,7 @@ def _scan_and_pick(root: Path) -> str | None:
     return str(visible[idx].path)
 
 
-def screen_mode() -> tuple[str, bool]:
+def screen_mode(*, step: int = 2, total: int = 4) -> tuple[str, bool]:
     """Return (profile_name, max_mode_flag).
 
     The default choice is Auto: no profile is pinned and the engine resolves
@@ -1207,15 +1251,14 @@ def screen_mode() -> tuple[str, bool]:
 
       Sustained     : native-MTP long-context path, normal fan controller
       Sustained Max : Sustained path, fans pinned 100% while running
-      Burst         : old max-fan native-MTP burst lane, short contexts only
 
-    The Stable/safe profile remains available through explicit flags, but it
-    is no longer part of the default onboarding path.
+    Legacy profiles such as Stable/safe and performance-cold remain available
+    through explicit CLI flags, but are no longer offered in onboarding.
     """
 
     _step_panel(
-        step=2,
-        total=3,
+        step=step,
+        total=total,
         title="Choose a runtime mode",
         options=[
             (
@@ -1233,20 +1276,13 @@ def screen_mode() -> tuple[str, bool]:
                 "Sustained Max  ·  Sustained + fans pinned at 100%",
                 "Same long-context-safe Sustained runtime, plus ThermalForge pins the fans while MTPLX runs and restores them after shutdown. Needs ThermalForge installed.",
             ),
-            (
-                "4",
-                "Burst  [not recommended; max 8K context]",
-                "Old max-fan performance-cold lane. Fastest headline burst for short prompts and benchmarks only; avoid for long documents or coding contexts.",
-            ),
         ],
     )
-    choice = _prompt_choice("Select", ["1", "2", "3", "4"], default="1")
+    choice = _prompt_choice("Select", ["1", "2", "3"], default="1")
     if choice == "2":
         return "sustained", False
     if choice == "3":
         return "sustained", True
-    if choice == "4":
-        return "performance-cold", True
     return PROFILE_AUTO, False
 
 
@@ -1262,14 +1298,16 @@ def screen_interface(
     *,
     host: str = "127.0.0.1",
     port: int = 8000,
+    step: int = 3,
+    total: int = 4,
 ) -> str:
-    """Return the target string (``openwebui``, ``terminal``, ``pi``, ``opencode``, ``swival``, or ``dashboard``)."""
+    """Return the target string (``openwebui``, ``terminal``, ``pi``, ``opencode``, ``hermes``, or ``dashboard``)."""
 
     chat_url = _surface_url(host, port)
     dashboard_url = _surface_url(host, port, path="/dashboard")
     _step_panel(
-        step=3,
-        total=3,
+        step=step,
+        total=total,
         title="Where do you want to chat?",
         options=[
             (
@@ -1294,13 +1332,13 @@ def screen_interface(
             ),
             (
                 "5",
-                "Connect to Swival [coding agent]",
-                "Prints the Swival generic-provider command and starts the server.",
+                "Connect to Hermes [coding agent]",
+                "Writes Hermes's MTPLX provider config, starts the server, and opens Hermes Agent in Terminal.",
             ),
             (
                 "6",
                 f"Live Dashboard [browser at {dashboard_url}]",
-                "Live TPS gauge · acceptance · cache · memory · fans · request log. Drive load from any client (Web UI, Pi, OpenCode, hippo).",
+                "Live TPS gauge · acceptance · cache · memory · fans · request log. Drive load from any client (Web UI, Pi, OpenCode, Hermes).",
             ),
         ],
     )
@@ -1314,7 +1352,7 @@ def screen_interface(
     if choice == "4":
         return "opencode"
     if choice == "5":
-        return "swival"
+        return "hermes"
     return "dashboard"
 
 
@@ -1322,7 +1360,7 @@ def screen_interface(
 # question makes sense. Terminal/CLI runs the model in-process with no
 # server, so the dashboard can't attach. "dashboard" already IS the
 # dashboard target, no point asking again.
-DASHBOARD_COMPANION_TARGETS = ("openwebui", "pi", "opencode", "swival", "hermes")
+DASHBOARD_COMPANION_TARGETS = ("openwebui", "pi", "opencode", "hermes")
 
 
 def screen_dashboard_companion(
@@ -1331,6 +1369,8 @@ def screen_dashboard_companion(
     default: bool = False,
     host: str = "127.0.0.1",
     port: int = 8000,
+    step: int = 4,
+    total: int = 4,
 ) -> bool:
     """Offer to open the live Dashboard alongside the chosen client.
 
@@ -1343,8 +1383,8 @@ def screen_dashboard_companion(
         return False
     dashboard_url = _surface_url(host, port, path="/dashboard")
     _step_panel(
-        step=4,
-        total=4,
+        step=step,
+        total=total,
         title="Also open the Live Dashboard in your browser?",
         options=[
             (
@@ -1365,28 +1405,40 @@ def screen_dashboard_companion(
     return choice == "1"
 
 
-def screen_tuning_offer() -> bool:
+def screen_tuning_offer(
+    *,
+    step: int | None = None,
+    total: int | None = None,
+) -> bool:
     """Return whether the first-run interactive flow should tune depth now."""
 
-    _step_panel(
-        step=4,
-        total=4,
-        title="Tune MTPLX for this Mac?",
-        options=[
-            (
-                "1",
-                "Run tuning [recommended]",
-                "Tests AR, D1, D2, and D3 on a short coding prompt, then saves the fastest depth for this model and Mac. This takes a few minutes; close heavy background apps for cleaner results. Fans may get loud and will be restored after tuning.",
-            ),
-            (
-                "2",
-                "Skip for now",
-                "Start MTPLX with the default depth. You can run mtplx tune later.",
-            ),
-        ],
-    )
+    options = [
+        (
+            "1",
+            "Skip tuning and start chatting right away (recommended)",
+            "Start MTPLX immediately with the default depth. You can run `mtplx tune` later.",
+        ),
+        (
+            "2",
+            "Run quick tuning (~2-3 min, ramps fans)",
+            "Tests AR, D1, D2, and D3 on a short coding prompt, then saves the fastest depth for this model and Mac. Close heavy background apps for cleaner results; fans will be restored after tuning.",
+        ),
+    ]
+    if step is not None and total is not None:
+        _step_panel(
+            step=step,
+            total=total,
+            title="Tune MTPLX for this Mac?",
+            options=options,
+        )
+    else:
+        _choice_panel(
+            heading="Optional  ·  Tune MTPLX for this Mac?",
+            options=options,
+            border_style="cyan",
+        )
     choice = _prompt_choice("Select", ["1", "2"], default="1")
-    return choice == "1"
+    return choice == "2"
 
 
 def screen_server_surface(
@@ -1394,6 +1446,8 @@ def screen_server_surface(
     host: str = "127.0.0.1",
     port: int = 8000,
     default_open_browser: bool = False,
+    step: int = 3,
+    total: int = 4,
 ) -> bool:
     """Return whether the server flow should open the browser chat."""
 
@@ -1405,8 +1459,8 @@ def screen_server_surface(
         else base
     )
     _step_panel(
-        step=3,
-        total=3,
+        step=step,
+        total=total,
         title="How should the server start?",
         options=[
             (
@@ -1435,7 +1489,7 @@ def run_onboarding_screens(
     host: str = "127.0.0.1",
     port: int = 8000,
 ) -> dict:
-    """Walk all three screens and return the chosen state dict.
+    """Walk the setup screens and return the chosen state dict.
 
     When the user picks a fan-backed mode but no fan controller is detected,
     this function offers to install ThermalForge automatically. If install is
@@ -1447,6 +1501,7 @@ def run_onboarding_screens(
     ``True``/``False`` skip the question; ``None`` (default) asks.
     """
 
+    total_steps = 3 if open_dashboard_override is not None else 4
     model, model_selection = _screen_model_choice(
         configured=configured_model,
         installed=_installed_models_for_screen(
@@ -1454,20 +1509,28 @@ def run_onboarding_screens(
             search_dirs=search_dirs,
         ),
         app_model=_app_settings_model(),
+        step=1,
+        total=total_steps,
     )
-    profile, max_mode = screen_mode()
+    profile, max_mode = screen_mode(step=2, total=total_steps)
     if max_mode and not ensure_thermal_control_installed():
         profile = "sustained"
         max_mode = False
-    target = screen_interface(host=host, port=port)
+    target = screen_interface(host=host, port=port, step=3, total=total_steps)
     # Only ask about the dashboard companion for targets that spawn a
-    # server (openwebui/pi/opencode/swival). Terminal runs in-process with
+    # server (openwebui/pi/opencode/hermes). Terminal runs in-process with
     # no server, "dashboard" already opens the dashboard, so neither
     # benefits from the companion question.
     if open_dashboard_override is not None:
         open_dashboard = bool(open_dashboard_override) and target in DASHBOARD_COMPANION_TARGETS
     else:
-        open_dashboard = screen_dashboard_companion(target, host=host, port=port)
+        open_dashboard = screen_dashboard_companion(
+            target,
+            host=host,
+            port=port,
+            step=4,
+            total=total_steps,
+        )
     state = {
         "model": model,
         "profile": profile,
@@ -1495,6 +1558,7 @@ def run_serve_onboarding_screens(
 ) -> dict:
     """Walk the advanced server setup screens and return the chosen state."""
 
+    total_steps = 4
     model, model_selection = _screen_model_choice(
         configured=configured_model,
         installed=_installed_models_for_screen(
@@ -1502,8 +1566,10 @@ def run_serve_onboarding_screens(
             search_dirs=search_dirs,
         ),
         app_model=_app_settings_model(),
+        step=1,
+        total=total_steps,
     )
-    profile, max_mode = screen_mode()
+    profile, max_mode = screen_mode(step=2, total=total_steps)
     if max_mode and not ensure_thermal_control_installed():
         profile = "sustained"
         max_mode = False
@@ -1511,6 +1577,8 @@ def run_serve_onboarding_screens(
         host=host,
         port=port,
         default_open_browser=default_open_browser,
+        step=3,
+        total=total_steps,
     )
     target = "openwebui" if open_browser else "server"
     # The serve flow doesn't spawn a coding-agent client, but it still
@@ -1518,7 +1586,13 @@ def run_serve_onboarding_screens(
     # "Open browser chat too" branch. For "API server only" we skip the
     # question (the user wanted minimal UI).
     open_dashboard = (
-        screen_dashboard_companion(target, host=host, port=port)
+        screen_dashboard_companion(
+            target,
+            host=host,
+            port=port,
+            step=4,
+            total=total_steps,
+        )
         if target == "openwebui"
         else False
     )
@@ -1657,7 +1731,7 @@ def _quickstart_state_is_reusable(last: dict) -> bool:
 
     Stable/safe remains a supported explicit profile, but Quickstart no longer
     advertises or reuses it as the default consumer path. The current wizard
-    choices are Auto, Sustained, Sustained Max, and Burst; old Medium saved
+    choices are Auto, Sustained, and Sustained Max; old Medium saved
     states are intentionally re-onboarded so users see the new tradeoff copy.
     """
 
@@ -1675,7 +1749,7 @@ def _quickstart_state_is_reusable(last: dict) -> bool:
         return False
     if profile == "performance-cold" and not max_mode:
         return False
-    if profile not in {PROFILE_AUTO, "performance-cold", "sustained"}:
+    if profile not in {PROFILE_AUTO, "turbo", "performance-cold", "sustained"}:
         return False
     if target not in {
         "openwebui",
@@ -1688,8 +1762,6 @@ def _quickstart_state_is_reusable(last: dict) -> bool:
         "opencode",
         "open-code",
         "oc",
-        "swival",
-        "sv",
         "hermes",
         "hermes-agent",
         "dashboard",
@@ -1806,15 +1878,23 @@ def _default_moved_note(last: dict) -> str | None:
 
 
 def confirm_same_as_last(last: dict) -> bool:
-    """Ask the user whether to reuse the last configuration."""
+    """Ask the user whether to reuse the last configuration via ``[Y/n]``."""
 
     model_display = _model_display(last.get("model")) or "?"
     moved_note = _default_moved_note(last)
+    console = None
+    rich_types = None
     try:
         from rich.panel import Panel
         from rich.table import Table
         from rich.text import Text
+
+        rich_types = (Panel, Table, Text)
+        console = _console()
     except ImportError:
+        pass
+
+    if console is None or rich_types is None:
         print()
         print("  Last time you used:")
         print(f"    Model:     {model_display}")
@@ -1823,45 +1903,35 @@ def confirm_same_as_last(last: dict) -> bool:
         print(f"    Mode:      {mode_label(last)}")
         print(f"    Interface: {interface_label(last.get('target'))}")
         print()
-        answer = input("  Use the same configuration? [Y/n] ").strip().lower()
-        return answer in {"", "y", "yes", "same"}
-
-    console = _console()
-    if console is None:
-        print()
-        print("  Last time you used:")
-        print(f"    Model:     {model_display}")
+    else:
+        Panel, Table, Text = rich_types
+        table = Table.grid(padding=(0, 2))
+        table.add_column(style="dim", justify="right", no_wrap=True)
+        # Fold a long folder path onto the next line instead of cutting off
+        # the pack name at the end.
+        table.add_column(no_wrap=False, overflow="fold")
+        table.add_row("Model", model_display)
         if moved_note:
-            print(f"               {moved_note}")
-        print(f"    Mode:      {mode_label(last)}")
-        print(f"    Interface: {interface_label(last.get('target'))}")
-        print()
-        answer = input("  Use the same configuration? [Y/n] ").strip().lower()
-        return answer in {"", "y", "yes", "same"}
+            table.add_row("", Text(moved_note, style="dim"))
+        table.add_row("Mode", mode_label(last))
+        table.add_row("Interface", interface_label(last.get("target")))
+        panel = Panel(
+            table,
+            title=Text("Welcome back", style="bold cyan"),
+            title_align="left",
+            border_style="cyan",
+            padding=(1, 2),
+            expand=False,
+        )
+        console.print()
+        console.print(panel)
+        console.print()
 
-    table = Table.grid(padding=(0, 2))
-    table.add_column(style="dim", justify="right", no_wrap=True)
-    # Fold a long folder path onto the next line instead of cutting off
-    # the pack name at the end.
-    table.add_column(no_wrap=False, overflow="fold")
-    table.add_row("Model", model_display)
-    if moved_note:
-        table.add_row("", Text(moved_note, style="dim"))
-    table.add_row("Mode", mode_label(last))
-    table.add_row("Interface", interface_label(last.get("target")))
-    panel = Panel(
-        table,
-        title=Text("Welcome back", style="bold cyan"),
-        title_align="left",
-        border_style="cyan",
-        padding=(1, 2),
-        expand=False,
+    return _prompt_yes_no(
+        "Use the same configuration?",
+        default=True,
+        extra_yes=("same",),
     )
-    console.print()
-    console.print(panel)
-    console.print()
-    answer = input("  Use the same configuration? [Y/n] ").strip().lower()
-    return answer in {"", "y", "yes", "same"}
 
 
 def _detect_running_daemon() -> Any | None:
@@ -2074,7 +2144,9 @@ def run_quickstart_flow(
                 refreshed_default_state = False
                 return reuse_state(app_state)
         else:
-            _print_welcome()
+            _print_welcome(
+                total_steps=3 if open_dashboard_override is not None else 4
+            )
         choice = run_onboarding_screens(
             configured_model=configured_model,
             cache_dir=cache_dir,
@@ -2094,29 +2166,40 @@ def run_quickstart_flow(
         return None
 
 
-def _print_server_welcome() -> None:
+def _print_server_welcome(*, total_steps: int = 4) -> None:
+    intro = (
+        "Three quick questions before the server starts."
+        if total_steps <= 3
+        else "Up to four quick questions before the server starts."
+    )
+    console = None
+    rich_types = None
     try:
         from rich.panel import Panel
         from rich.text import Text
+
+        rich_types = (Panel, Text)
+        console = _console()
     except ImportError:
+        pass
+
+    if console is None or rich_types is None:
         print()
-        print("MTPLX server setup. Three quick questions before the server starts.")
+        print(f"MTPLX server setup. {intro}")
         print("For each step, type the number of your choice and press Enter.")
         print()
         return
-    console = _console()
-    if console is None:
-        print()
-        print("MTPLX server setup. Three quick questions before the server starts.")
-        print("For each step, type the number of your choice and press Enter.")
-        print()
-        return
+
+    Panel, Text = rich_types
     body = Text()
     body.append("MTPLX server setup.\n\n", style="bold")
-    body.append("Three questions before the OpenAI-compatible server starts:\n", style="")
+    body.append("Up to four questions before the OpenAI-compatible server starts:\n", style="")
     body.append("  1. Which model?\n", style="dim")
     body.append("  2. Which runtime mode?\n", style="dim")
-    body.append("  3. API only, or also open the browser chat?\n\n", style="dim")
+    body.append("  3. API only, or also open the browser chat?\n", style="dim")
+    if total_steps >= 4:
+        body.append("  4. Also open the Live Dashboard? (when opening browser chat)\n", style="dim")
+    body.append("\n")
     body.append("For each step, type the number of your choice and press Enter.", style="italic")
     panel = Panel(
         body,
@@ -2179,6 +2262,10 @@ def mode_label(state: dict) -> str:
     profile = state.get("profile", "safe")
     if profile == PROFILE_AUTO:
         return "Auto  ·  engine picks the fastest verified mode for this model"
+    if state.get("max") and profile == "turbo":
+        return "Turbo Max  ·  fastest quantized native-MTP decode + fans pinned at 100%"
+    if profile == "turbo":
+        return "Turbo  ·  fastest quantized native-MTP decode  ·  normal fan controller"
     if state.get("max") and profile == "sustained":
         return "Sustained Max  ·  long-context path + fans pinned at 100%"
     if state.get("max") and profile == "performance-cold":
@@ -2203,8 +2290,8 @@ def interface_label(target: str | None) -> str:
         return "Pi  ·  coding agent"
     if target in ("opencode", "open-code", "oc"):
         return "OpenCode Desktop  ·  coding agent"
-    if target in ("swival", "sv"):
-        return "Swival  ·  coding agent"
+    if target in ("hermes", "hermes-agent"):
+        return "Hermes  ·  coding agent"
     if target in ("dashboard", "live-dashboard", "live"):
         return "Live Dashboard  ·  browser"
     return target or "?"
