@@ -71,13 +71,18 @@ def bind_qwen4_qsa_m4_fused_kv_gather(
     def gather(
         keys: mx.array, values: mx.array, token_idx: mx.array
     ) -> tuple[mx.array, mx.array]:
+        if keys.dtype not in (mx.bfloat16, mx.float16) or values.dtype != keys.dtype:
+            raise ValueError(
+                "Qwen4 fixed-M4 fused K/V gather requires matching BF16 or FP16 "
+                f"keys and values; got keys={keys.dtype}, values={values.dtype}"
+            )
         return kernel(
             inputs=[keys, values, token_idx],
-            template=[("T", mx.bfloat16)],
+            template=[("T", keys.dtype)],
             grid=(_ELEMENTS, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[_OUTPUT_SHAPE, _OUTPUT_SHAPE],
-            output_dtypes=[mx.bfloat16, mx.bfloat16],
+            output_dtypes=[keys.dtype, values.dtype],
         )
 
     return gather
