@@ -13,6 +13,7 @@ import pwd
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -74,26 +75,95 @@ def _run_probe(command: list[str], *, timeout_s: float = 3.0) -> dict[str, Any]:
     }
 
 
-# Unix socket the ThermalForge privileged daemon listens on (matches
-# ThermalForgeDaemon.socketPath). Reaching it resets fans as root without sudo
-# and, unlike the `thermalforge auto` CLI, without quitting the menu bar app.
-THERMALFORGE_DAEMON_SOCKET = "/tmp/thermalforge.sock"
+# Unix sockets the ThermalForge privileged daemon listens on:
+# - v0.2.0+: /var/run/thermalforge.sock (4-byte big-endian length-prefixed JSON
+#   frames; matches ThermalForgeDaemon.socketPath)
+# - v0.1.x:  /tmp/thermalforge.sock (newline-delimited text protocol)
+# Reaching the daemon controls fans as root without sudo and without quitting
+# the menu bar app.
+THERMALFORGE_DAEMON_SOCKET = "/var/run/thermalforge.sock"
+THERMALFORGE_LEGACY_DAEMON_SOCKET = "/tmp/thermalforge.sock"
+THERMALFORGE_PROTOCOL_VERSION = 1
+THERMALFORGE_MAX_REQUEST_BYTES = 4 * 1024
+THERMALFORGE_MAX_RESPONSE_BYTES = 64 * 1024
+_THERMALFORGE_HOLD_VERBS = frozenset({"max", "set", "setfan"})
+_THERMALFORGE_NON_HOLD_VERBS = frozenset({"auto", "status", "state", "heartbeat", "version"})
+_THERMALFORGE_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)(?:\.(\d+))?")
 
 
-def _daemon_socket_send(command: str, *, timeout_s: float = 3.0) -> dict[str, Any] | None:
-    """Send one newline-terminated command to the ThermalForge daemon socket.
+def _recv_exact(sock: socket.socket, count: int) -> bytes | None:
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
-    Returns None when no daemon is reachable, so callers fall back to the CLI;
-    otherwise ``{"ok": bool, "response": str, "command": [...]}``. The daemon
-    speaks "auto" / "max" / "set <rpm>" / "status" and replies "ok", JSON, or
-    "error: ...".
+
+def _build_framed_request(command: str) -> dict[str, Any] | None:
+    """Translate a ThermalForge daemon command string into a v0.2+ framed JSON
+    ``DaemonRequest`` payload.
+
+    Hold commands (``max``, ``set``, ``setfan``) set ``oneshot=True`` so the
+    daemon records an unsupervised CLI hold rather than arming the 15-second
+    menu-bar-app heartbeat watchdog. Non-hold commands (``auto``, ``status``,
+    ``state``, ``heartbeat``, ``version``) set ``oneshot=False``.
     """
-    if not os.path.exists(THERMALFORGE_DAEMON_SOCKET):
+    parts = command.strip().split()
+    if not parts:
+        return None
+    verb = parts[0].lower()
+    args = parts[1:]
+    if args and args[-1].lower() == "oneshot":
+        args = args[:-1]
+
+    if verb == "max" and not args:
+        return {"v": THERMALFORGE_PROTOCOL_VERSION, "verb": "max", "oneshot": True}
+    if verb == "set" and len(args) == 1:
+        try:
+            rpm = int(float(args[0]))
+        except ValueError:
+            return None
+        return {
+            "v": THERMALFORGE_PROTOCOL_VERSION,
+            "verb": "set",
+            "rpm": rpm,
+            "oneshot": True,
+        }
+    if verb == "setfan" and len(args) == 2:
+        try:
+            fan = int(args[0])
+            rpm = int(float(args[1]))
+        except ValueError:
+            return None
+        return {
+            "v": THERMALFORGE_PROTOCOL_VERSION,
+            "verb": "setfan",
+            "fan": fan,
+            "rpm": rpm,
+            "oneshot": True,
+        }
+    if verb in _THERMALFORGE_NON_HOLD_VERBS and not args:
+        return {"v": THERMALFORGE_PROTOCOL_VERSION, "verb": verb, "oneshot": False}
+    return None
+
+
+def _daemon_socket_send_legacy(
+    socket_path: str,
+    command: str,
+    *,
+    timeout_s: float = 3.0,
+) -> dict[str, Any] | None:
+    """Send one newline-terminated command to a v0.1.x ThermalForge daemon socket."""
+    if not os.path.exists(socket_path):
         return None
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout_s)
-            sock.connect(THERMALFORGE_DAEMON_SOCKET)
+            sock.connect(socket_path)
             sock.sendall((command + "\n").encode())
             response = sock.recv(8192).decode(errors="replace").strip()
     except OSError:
@@ -102,7 +172,147 @@ def _daemon_socket_send(command: str, *, timeout_s: float = 3.0) -> dict[str, An
         "ok": bool(response) and not response.lower().startswith("error"),
         "response": response,
         "command": ["<thermalforge-daemon-socket>", command],
+        "protocol": "legacy",
+        "socket_path": socket_path,
     }
+
+
+def _daemon_socket_send_framed(
+    socket_path: str,
+    command: str,
+    *,
+    timeout_s: float = 3.0,
+) -> dict[str, Any] | None:
+    """Send one length-prefixed JSON frame to a v0.2+ ThermalForge daemon socket."""
+    import json as _local_json
+
+    if not os.path.exists(socket_path):
+        return None
+    req = _build_framed_request(command)
+    if req is None:
+        return None
+    body = _local_json.dumps(req, separators=(",", ":")).encode("utf-8")
+    if len(body) > THERMALFORGE_MAX_REQUEST_BYTES:
+        return None
+    frame = struct.pack(">I", len(body)) + body
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout_s)
+            sock.connect(socket_path)
+            sock.sendall(frame)
+            header = _recv_exact(sock, 4)
+            if header is None:
+                return None
+            length = struct.unpack(">I", header)[0]
+            if length == 0 or length > THERMALFORGE_MAX_RESPONSE_BYTES:
+                if 0x20 <= header[0] <= 0x7E and req["verb"] != "max":
+                    # Printable ASCII prefix: pre-v0.2 legacy daemon on this path.
+                    return _daemon_socket_send_legacy(
+                        socket_path, command, timeout_s=timeout_s
+                    )
+                return None
+            raw_body = _recv_exact(sock, length)
+            if raw_body is None:
+                return None
+    except OSError:
+        return None
+    try:
+        payload = _local_json.loads(raw_body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    ok = payload.get("ok") is True
+    if ok:
+        if payload.get("statusJSON") is not None:
+            response_text = str(payload["statusJSON"])
+        elif payload.get("version") is not None:
+            response_text = str(payload["version"])
+        elif payload.get("note"):
+            response_text = f"ok ({payload['note']})"
+        else:
+            response_text = "ok"
+    else:
+        detail = payload.get("message") or payload.get("error") or "daemon error"
+        response_text = f"error: {detail}"
+    return {
+        "ok": ok,
+        "response": response_text,
+        "command": ["<thermalforge-daemon-socket>", command],
+        "protocol": "framed_v1",
+        "socket_path": socket_path,
+        "payload": payload,
+    }
+
+
+def _daemon_socket_send(command: str, *, timeout_s: float = 3.0) -> dict[str, Any] | None:
+    """Send one command to the ThermalForge daemon socket.
+
+    Prefers the ThermalForge v0.2+ daemon socket (``/var/run/thermalforge.sock``)
+    speaking the length-prefixed JSON framed protocol, and falls back to the
+    legacy v0.1.x newline-delimited socket (``/tmp/thermalforge.sock``) for
+    backwards compatibility. Returns ``None`` when no daemon is reachable, so
+    callers fall back to the CLI; otherwise ``{"ok": bool, "response": str,
+    "command": [...]}``.
+    """
+    framed = _daemon_socket_send_framed(
+        THERMALFORGE_DAEMON_SOCKET, command, timeout_s=timeout_s
+    )
+    if framed is not None:
+        return framed
+    if (
+        THERMALFORGE_LEGACY_DAEMON_SOCKET
+        and THERMALFORGE_LEGACY_DAEMON_SOCKET != THERMALFORGE_DAEMON_SOCKET
+    ):
+        # Legacy v0.1 daemons treat plain "max" as a supervised hold that reverts
+        # after ~15s without heartbeats, so only send non-max commands to the
+        # legacy socket unless the caller explicitly passed "oneshot".
+        parts = command.strip().lower().split()
+        if parts and (parts[0] != "max" or "oneshot" in parts[1:]):
+            return _daemon_socket_send_legacy(
+                THERMALFORGE_LEGACY_DAEMON_SOCKET, command, timeout_s=timeout_s
+            )
+    return None
+
+
+def _parse_thermalforge_version(tool: dict[str, Any] | None) -> tuple[int, int, int] | None:
+    if not isinstance(tool, dict):
+        return None
+    raw_version = tool.get("version")
+    text = ""
+    if isinstance(raw_version, dict):
+        if not raw_version.get("ok"):
+            return None
+        text = str(raw_version.get("stdout") or "")
+    elif isinstance(raw_version, str):
+        text = raw_version
+    match = _THERMALFORGE_VERSION_RE.search(text)
+    if not match:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
+    return (major, minor, patch)
+
+
+def _prefer_non_sudo_thermalforge_cli(tool: dict[str, Any] | None) -> bool:
+    """True when plain ``thermalforge`` routes through a running privileged daemon.
+
+    ThermalForge v0.1.5+ routes ``max`` / ``auto`` / ``set`` through its daemon
+    without needing ``sudo`` (and ``auto`` no longer quits the menu bar app),
+    with v0.2.0+ serving ``/var/run/thermalforge.sock``. When no daemon socket
+    exists (for example MTPLX's own private ``~/.mtplx/bin/thermalforge`` build
+    backed by ``/etc/sudoers.d/mtplx-thermalforge``), keep ``sudo -n`` first so
+    commands succeed on the first attempt without a wasted non-root failure.
+    """
+    if THERMALFORGE_DAEMON_SOCKET and os.path.exists(THERMALFORGE_DAEMON_SOCKET):
+        return True
+    if (
+        THERMALFORGE_LEGACY_DAEMON_SOCKET
+        and os.path.exists(THERMALFORGE_LEGACY_DAEMON_SOCKET)
+    ):
+        parsed = _parse_thermalforge_version(tool)
+        if parsed is not None and parsed >= (0, 1, 5):
+            return True
+    return False
 
 
 def _version(path: str) -> dict[str, Any]:
@@ -181,20 +391,28 @@ def _profile_command_candidates(tool: dict[str, Any], profile: str) -> list[list
     path = str(tool["path"])
     kind = str(tool["kind"])
     if kind == "thermalforge":
-        # Verified on macOS 14+ (May 2026): even with the privileged daemon
-        # running, ``thermalforge max`` and ``thermalforge auto`` still fail
-        # without sudo ("Fan unlock failed: Run with sudo."). Status is fine
-        # without sudo. So we always wrap fan-set commands in ``sudo -n``,
-        # which the install path enables via a passwordless sudoers rule.
-        # Keep the unprefixed form as a fallback for hand-configured daemon
-        # setups, but try sudo first so cleanup can finish inside macOS
-        # Terminal's short SIGHUP grace window.
+        # ThermalForge v0.1.5+ / v0.2+ routes `max` / `auto` / `set` through
+        # its privileged daemon without sudo (and `auto` no longer quits the
+        # menu bar app). Prefer the non-sudo CLI when the daemon socket is
+        # present; otherwise keep `sudo -n` first for MTPLX's sudoers-backed
+        # private binary and v0.1.x installs without a daemon.
+        prefer_non_sudo = _prefer_non_sudo_thermalforge_cli(tool)
         if profile in ("performance", "max"):
+            if prefer_non_sudo:
+                return [
+                    [path, "max"],
+                    ["sudo", "-n", path, "max"],
+                ]
             return [
                 ["sudo", "-n", path, "max"],
                 [path, "max"],
             ]
         if profile == "silent":
+            if prefer_non_sudo:
+                return [
+                    [path, "auto"],
+                    ["sudo", "-n", path, "auto"],
+                ]
             return [
                 ["sudo", "-n", path, "auto"],
                 [path, "auto"],
@@ -1663,10 +1881,16 @@ def set_fan_rpm(rpm: int, *, dry_run: bool = False) -> dict[str, Any]:
             "message": "ThermalForge is required to set intermediate fan RPM.",
         }
     path = str(selected["path"])
-    commands = [
-        ["sudo", "-n", path, "set", str(target_rpm)],
-        [path, "set", str(target_rpm)],
-    ]
+    if _prefer_non_sudo_thermalforge_cli(selected):
+        commands = [
+            [path, "set", str(target_rpm)],
+            ["sudo", "-n", path, "set", str(target_rpm)],
+        ]
+    else:
+        commands = [
+            ["sudo", "-n", path, "set", str(target_rpm)],
+            [path, "set", str(target_rpm)],
+        ]
     if dry_run:
         return {
             "ok": True,
@@ -2651,6 +2875,20 @@ def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any
     # rows are back on the auto curve before accepting the socket path; on
     # verification failure fall through to the CLI candidates in this same
     # call instead of reporting a restore that never happened.
+    if profile in ("performance", "max") and str(selected.get("kind")) == "thermalforge":
+        ramp = _daemon_socket_send("max")
+        if ramp is not None:
+            attempts.append(ramp)
+            if ramp["ok"] and ramp.get("protocol") != "legacy":
+                return {
+                    "ok": True,
+                    "profile": profile,
+                    "dry_run": False,
+                    "detection": detection,
+                    "command": ramp["command"],
+                    "attempts": attempts,
+                }
+
     if profile == "silent" and str(selected.get("kind")) == "thermalforge":
         reset = _daemon_socket_send("auto")
         if reset is not None:

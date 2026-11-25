@@ -5,12 +5,20 @@ import time as _time
 
 import pytest
 
+_REAL_DAEMON_SOCKET_SEND = thermal._daemon_socket_send
+_DEFAULT_DAEMON_SOCKET = thermal.THERMALFORGE_DAEMON_SOCKET
+_DEFAULT_LEGACY_DAEMON_SOCKET = thermal.THERMALFORGE_LEGACY_DAEMON_SOCKET
+
 
 @pytest.fixture(autouse=True)
-def _default_no_daemon_socket(monkeypatch):
+def _default_no_daemon_socket(monkeypatch, tmp_path):
     """Default every test to "no ThermalForge daemon socket" so the suite never
     touches a real daemon on the dev machine. Socket-path tests opt back in by
-    re-patching ``_daemon_socket_send``."""
+    re-patching ``_daemon_socket_send`` or the socket path constants."""
+    monkeypatch.setattr(thermal, "THERMALFORGE_DAEMON_SOCKET", str(tmp_path / "no-v2.sock"))
+    monkeypatch.setattr(
+        thermal, "THERMALFORGE_LEGACY_DAEMON_SOCKET", str(tmp_path / "no-v1.sock")
+    )
     monkeypatch.setattr(thermal, "_daemon_socket_send", lambda *a, **k: None)
 
 
@@ -2031,3 +2039,287 @@ def test_smart_fan_end_request_during_in_flight_set_fan_rpm_restores_auto(monkey
     assert ctrl.status()["current_level"] == 0
     assert end_result and end_result[0]["current_level"] == 0
     ctrl._shutdown = True
+
+
+# -- ThermalForge v0.2+ daemon socket (/var/run/thermalforge.sock) & non-sudo CLI (#587) --
+
+
+def _start_unix_socket_server(socket_path: str, handler):
+    """Start a single-use mocked AF_UNIX server thread in a temp directory."""
+    import socket as _socket
+
+    server = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    server.bind(socket_path)
+    server.listen(4)
+    server.settimeout(5.0)
+    ready = _threading.Event()
+    errors: list[BaseException] = []
+
+    def _serve():
+        ready.set()
+        try:
+            conn, _ = server.accept()
+            with conn:
+                conn.settimeout(5.0)
+                handler(conn)
+        except BaseException as exc:  # pragma: no cover - surfaced by test assertion
+            errors.append(exc)
+        finally:
+            server.close()
+
+    thread = _threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=2.0)
+    return thread, errors
+
+
+def _read_framed_json(conn) -> dict:
+    import json as _json
+    import struct as _struct
+
+    header = thermal._recv_exact(conn, 4)
+    assert header is not None and len(header) == 4
+    length = _struct.unpack(">I", header)[0]
+    body = thermal._recv_exact(conn, length)
+    assert body is not None
+    return _json.loads(body.decode("utf-8"))
+
+
+def _write_framed_json(conn, payload: dict, *, chunk_size: int | None = None) -> None:
+    import json as _json
+    import struct as _struct
+
+    body = _json.dumps(payload).encode("utf-8")
+    frame = _struct.pack(">I", len(body)) + body
+    if chunk_size is None:
+        conn.sendall(frame)
+        return
+    for offset in range(0, len(frame), chunk_size):
+        conn.sendall(frame[offset : offset + chunk_size])
+
+
+def test_thermalforge_daemon_socket_defaults_to_var_run_with_tmp_legacy():
+    """Module-level defaults point at v0.2+ `/var/run/thermalforge.sock` while
+    retaining v0.1 `/tmp/thermalforge.sock` as the legacy fallback."""
+    assert _DEFAULT_DAEMON_SOCKET == "/var/run/thermalforge.sock"
+    assert _DEFAULT_LEGACY_DAEMON_SOCKET == "/tmp/thermalforge.sock"
+
+
+@pytest.fixture()
+def _short_sock_dir():
+    """Short directory under /tmp so AF_UNIX paths stay well under macOS's 104-byte limit."""
+    import shutil as _shutil
+    import tempfile as _tempfile
+    from pathlib import Path as _Path
+
+    d = _tempfile.mkdtemp(prefix="tf-", dir="/tmp")
+    try:
+        yield _Path(d)
+    finally:
+        _shutil.rmtree(d, ignore_errors=True)
+
+
+def test_daemon_socket_send_v2_framed_protocol_commands(monkeypatch, _short_sock_dir):
+    """ThermalForge v0.2+ `/var/run/thermalforge.sock` uses 4-byte big-endian
+    length-prefixed JSON frames with `v=1` and `oneshot=True` on hold verbs."""
+    monkeypatch.setattr(thermal, "_daemon_socket_send", _REAL_DAEMON_SOCKET_SEND)
+    sock_path = str(_short_sock_dir / "v2.sock")
+    monkeypatch.setattr(thermal, "THERMALFORGE_DAEMON_SOCKET", sock_path)
+    monkeypatch.setattr(
+        thermal, "THERMALFORGE_LEGACY_DAEMON_SOCKET", str(_short_sock_dir / "no.sock")
+    )
+
+    cases = [
+        ("auto", {"v": 1, "verb": "auto", "oneshot": False}, {"v": 1, "ok": True}, True, "ok"),
+        ("max", {"v": 1, "verb": "max", "oneshot": True}, {"v": 1, "ok": True}, True, "ok"),
+        (
+            "set 2600",
+            {"v": 1, "verb": "set", "rpm": 2600, "oneshot": True},
+            {"v": 1, "ok": True, "appliedRPM": 2600},
+            True,
+            "ok",
+        ),
+        (
+            "status",
+            {"v": 1, "verb": "status", "oneshot": False},
+            {"v": 1, "ok": True, "statusJSON": '{"fans":[]}'},
+            True,
+            '{"fans":[]}',
+        ),
+        (
+            "set 3000",
+            {"v": 1, "verb": "set", "rpm": 3000, "oneshot": True},
+            {"v": 1, "ok": False, "error": "rateLimited", "message": "too many fan commands"},
+            False,
+            "error: too many fan commands",
+        ),
+    ]
+
+    for cmd, expected_req, reply, expected_ok, expected_resp in cases:
+        if (_short_sock_dir / "v2.sock").exists():
+            (_short_sock_dir / "v2.sock").unlink()
+        seen: list[dict] = []
+
+        def _handler(conn, *, _reply=reply, _seen=seen):
+            _seen.append(_read_framed_json(conn))
+            # Send in small chunks to exercise partial-read reassembly too.
+            _write_framed_json(conn, _reply, chunk_size=3)
+
+        thread, errors = _start_unix_socket_server(sock_path, _handler)
+        result = thermal._daemon_socket_send(cmd, timeout_s=3.0)
+        thread.join(timeout=3.0)
+
+        assert not errors, errors
+        assert seen == [expected_req]
+        assert result is not None
+        assert result["ok"] is expected_ok
+        assert result["response"] == expected_resp
+        assert result["protocol"] == "framed_v1"
+        assert result["socket_path"] == sock_path
+        assert result["command"] == ["<thermalforge-daemon-socket>", cmd]
+
+
+def test_daemon_socket_send_rejects_oversized_v2_frame_header(monkeypatch, _short_sock_dir):
+    """A hostile/corrupt frame length over 64 KiB is rejected at the header."""
+    import struct as _struct
+
+    monkeypatch.setattr(thermal, "_daemon_socket_send", _REAL_DAEMON_SOCKET_SEND)
+    sock_path = str(_short_sock_dir / "big.sock")
+    monkeypatch.setattr(thermal, "THERMALFORGE_DAEMON_SOCKET", sock_path)
+    monkeypatch.setattr(
+        thermal, "THERMALFORGE_LEGACY_DAEMON_SOCKET", str(_short_sock_dir / "no.sock")
+    )
+
+    def _handler(conn):
+        _read_framed_json(conn)
+        # Non-ASCII first byte (0x01) + > 64 KiB declared length.
+        conn.sendall(_struct.pack(">I", 0x01000001))
+
+    thread, errors = _start_unix_socket_server(sock_path, _handler)
+    result = thermal._daemon_socket_send("auto", timeout_s=2.0)
+    thread.join(timeout=3.0)
+    assert not errors, errors
+    assert result is None
+
+
+def test_daemon_socket_send_falls_back_to_v1_legacy_socket(monkeypatch, _short_sock_dir):
+    """When `/var/run/thermalforge.sock` is absent, v0.1 `/tmp/thermalforge.sock`
+    newline-delimited commands still work for `auto` and `set`, while `max` is
+    not sent to the legacy socket (where it would expire on the 15s watchdog)."""
+    monkeypatch.setattr(thermal, "_daemon_socket_send", _REAL_DAEMON_SOCKET_SEND)
+    legacy_path = str(_short_sock_dir / "v1.sock")
+    monkeypatch.setattr(
+        thermal, "THERMALFORGE_DAEMON_SOCKET", str(_short_sock_dir / "no-v2.sock")
+    )
+    monkeypatch.setattr(thermal, "THERMALFORGE_LEGACY_DAEMON_SOCKET", legacy_path)
+
+    received: list[str] = []
+
+    def _handler(conn):
+        received.append(conn.recv(1024).decode("utf-8"))
+        conn.sendall(b"ok\n")
+
+    thread, errors = _start_unix_socket_server(legacy_path, _handler)
+    res = thermal._daemon_socket_send("auto", timeout_s=3.0)
+    thread.join(timeout=3.0)
+
+    assert not errors, errors
+    assert received == ["auto\n"]
+    assert res is not None
+    assert res["ok"] is True
+    assert res["response"] == "ok"
+    assert res["protocol"] == "legacy"
+    assert res["socket_path"] == legacy_path
+
+    # Plain "max" must not hit legacy v0.1 socket (would revert in 15s).
+    assert thermal._daemon_socket_send("max", timeout_s=1.0) is None
+
+
+def test_thermalforge_v2_daemon_prefers_non_sudo_cli_candidates(monkeypatch, tmp_path):
+    """With the v0.2+ `/var/run/thermalforge.sock` present (or a v0.1.5+ binary
+    with legacy daemon socket), CLI fallback candidates prefer plain
+    daemon-routed `thermalforge max/auto/set` without `sudo -n` first."""
+    v2_sock = tmp_path / "thermalforge-v2.sock"
+    v2_sock.write_text("")
+    monkeypatch.setattr(thermal, "THERMALFORGE_DAEMON_SOCKET", str(v2_sock))
+
+    tool = {"kind": "thermalforge", "path": "/opt/homebrew/bin/thermalforge"}
+    assert thermal._profile_command_candidates(tool, "max") == [
+        ["/opt/homebrew/bin/thermalforge", "max"],
+        ["sudo", "-n", "/opt/homebrew/bin/thermalforge", "max"],
+    ]
+    assert thermal._profile_command_candidates(tool, "performance") == [
+        ["/opt/homebrew/bin/thermalforge", "max"],
+        ["sudo", "-n", "/opt/homebrew/bin/thermalforge", "max"],
+    ]
+    assert thermal._profile_command_candidates(tool, "silent") == [
+        ["/opt/homebrew/bin/thermalforge", "auto"],
+        ["sudo", "-n", "/opt/homebrew/bin/thermalforge", "auto"],
+    ]
+
+    # set_fan_rpm dry_run also selects plain non-sudo `set <rpm>` first.
+    monkeypatch.setattr(
+        thermal,
+        "detect_thermal_control",
+        lambda: {"available": True, "selected": tool, "instructions": ""},
+    )
+    dry = thermal.set_fan_rpm(2800, dry_run=True)
+    assert dry["ok"] is True
+    assert dry["command"] == ["/opt/homebrew/bin/thermalforge", "set", "2800"]
+
+    # Legacy socket + v0.1.5+ CLI also prefers non-sudo; v0.1.4 keeps sudo -n first.
+    monkeypatch.setattr(thermal, "THERMALFORGE_DAEMON_SOCKET", str(tmp_path / "none.sock"))
+    v1_sock = tmp_path / "thermalforge-v1.sock"
+    v1_sock.write_text("")
+    monkeypatch.setattr(thermal, "THERMALFORGE_LEGACY_DAEMON_SOCKET", str(v1_sock))
+
+    tool_v015 = {
+        "kind": "thermalforge",
+        "path": "/usr/local/bin/thermalforge",
+        "version": {"ok": True, "stdout": "0.1.5"},
+    }
+    assert thermal._profile_command_candidates(tool_v015, "silent")[0] == [
+        "/usr/local/bin/thermalforge",
+        "auto",
+    ]
+    tool_v014 = {
+        "kind": "thermalforge",
+        "path": "/usr/local/bin/thermalforge",
+        "version": {"ok": True, "stdout": "0.1.4"},
+    }
+    assert thermal._profile_command_candidates(tool_v014, "silent")[0] == [
+        "sudo",
+        "-n",
+        "/usr/local/bin/thermalforge",
+        "auto",
+    ]
+
+
+def test_set_thermal_profile_max_uses_v2_daemon_socket_without_sudo(monkeypatch):
+    """When the v0.2+ framed daemon socket handles `max`, `set_thermal_profile`
+    succeeds directly over the socket without spawning `sudo` or CLI."""
+    monkeypatch.setattr(thermal, "detect_thermal_control", lambda: _FAKE_THERMALFORGE_DETECTION)
+
+    sent: list[str] = []
+
+    def fake_socket(command, *, timeout_s=3.0):
+        sent.append(command)
+        return {
+            "ok": True,
+            "response": "ok",
+            "command": ["<thermalforge-daemon-socket>", command],
+            "protocol": "framed_v1",
+        }
+
+    monkeypatch.setattr(thermal, "_daemon_socket_send", fake_socket)
+
+    def no_cli(command, *, timeout_s=None, cwd=None):
+        raise AssertionError(f"CLI should not run when v0.2 socket handles max: {command}")
+
+    monkeypatch.setattr(thermal, "_run_probe", no_cli)
+
+    result = thermal.set_thermal_profile("performance")
+    assert result["ok"] is True
+    assert sent == ["max"]
+    assert result["command"] == ["<thermalforge-daemon-socket>", "max"]
+
