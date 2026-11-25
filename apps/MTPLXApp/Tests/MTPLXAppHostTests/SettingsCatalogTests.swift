@@ -47,6 +47,15 @@ final class SettingsCatalogTests: XCTestCase {
         XCTAssertEqual(SettingsGroupID.openIn.items, [.piOpensIn, .openCodeOpensIn, .hermesOpensIn])
     }
 
+    func testDeadExperimentalMTPCohortsToggleIsHiddenFromSettings() {
+        XCTAssertFalse(SettingsItem.mtpCohorts.isOffered)
+        XCTAssertFalse(SettingsGroupID.batching.items.contains(.mtpCohorts))
+        XCTAssertFalse(SettingsSection.performance.items.contains(.mtpCohorts))
+        let search = SettingsSearch(query: "cohorts")
+        XCTAssertFalse(search.matches(SettingsGroupID.batching))
+        XCTAssertFalse(search.hasMatches(.performance))
+    }
+
     func testEmptySearchShowsEverything() {
         let search = SettingsSearch(query: "   ")
         XCTAssertFalse(search.isActive)

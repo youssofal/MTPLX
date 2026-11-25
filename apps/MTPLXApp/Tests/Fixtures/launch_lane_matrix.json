@@ -569,23 +569,7 @@
    }
   }
  },
- "declared_differences": [
-  {
-   "choice": "ssd_session_cache",
-   "client": "chat",
-   "why": "app chat ships it off, the CLI on: unmeasured, cell P3.1"
-  },
-  {
-   "choice": "ssd_session_cache",
-   "client": "openwebui",
-   "why": "same owner as chat: unmeasured, cell P3.1"
-  },
-  {
-   "choice": "ssd_session_cache",
-   "client": "pi",
-   "why": "app Pi ships it off, `mtplx start pi` on: unmeasured, cell P5.0"
-  }
- ],
+ "declared_differences": [],
  "families_with_one_compiled_depth": [
   "qwen4_exp"
  ],
@@ -601,7 +585,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -620,7 +604,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -639,7 +623,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -658,7 +642,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -677,7 +661,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -696,7 +680,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -772,7 +756,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -791,7 +775,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -810,7 +794,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -1171,7 +1155,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -1190,7 +1174,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -1209,7 +1193,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -1228,7 +1212,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -1247,7 +1231,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -1266,7 +1250,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -1342,7 +1326,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -1361,7 +1345,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },
@@ -1380,7 +1364,7 @@
     "decode_batch_max": null,
     "max_active_requests": null,
     "scheduler_mode": "serial",
-    "ssd_session_cache": "off",
+    "ssd_session_cache": "on",
     "ssd_session_cache_max_size": "auto",
     "ssd_session_cache_min_prefix_tokens": 512
    },

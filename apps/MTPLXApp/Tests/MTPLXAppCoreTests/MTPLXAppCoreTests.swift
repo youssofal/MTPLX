@@ -2242,6 +2242,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--profile", "sustained"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--scheduler-mode", "serial"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--batching-preset", "latency"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache", "off"]))
         // PX.0: presets never pin the prefill chunk; the engine's family block owns it.
         XCTAssertFalse(command.arguments.contains("--prefill-chunk-tokens"))
         XCTAssertFalse(command.arguments.contains("--max-active-requests"))
@@ -2356,6 +2357,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-temperature", "1.0"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-top-p", "0.95"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-top-k", "64"]))
+        XCTAssertFalse(command.arguments.contains("--tool-prompt-mode"))
         XCTAssertTrue(command.arguments.containsInOrder(["--chat-template-profile", "tokenizer"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--reasoning", "auto"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--reasoning-parser", "gemma4"]))
@@ -2468,6 +2470,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertFalse(command.arguments.contains("--batch-wait-ms"))
         // PX.0: presets never pin the prefill chunk; the engine's family block owns it.
         XCTAssertFalse(command.arguments.contains("--prefill-chunk-tokens"))
+        XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache", "on"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--tool-prompt-mode", "hybrid"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--chat-template-profile", "local_qwen36"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--top-p", "0.95"]))
@@ -2531,6 +2534,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-temperature", "1.0"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-top-p", "0.95"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-top-k", "64"]))
+        XCTAssertFalse(command.arguments.contains("--tool-prompt-mode"))
         XCTAssertTrue(command.arguments.containsInOrder(["--chat-template-profile", "tokenizer"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--reasoning-parser", "gemma4"]))
         XCTAssertFalse(command.arguments.contains("--adaptive-policy"))
@@ -2565,6 +2569,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-temperature", "1.0"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-top-p", "0.95"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-top-k", "64"]))
+        XCTAssertFalse(command.arguments.contains("--tool-prompt-mode"))
         XCTAssertTrue(command.arguments.containsInOrder(["--chat-template-profile", "tokenizer"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--reasoning-parser", "gemma4"]))
         XCTAssertFalse(command.arguments.contains("--adaptive-policy"))
@@ -2594,6 +2599,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-temperature", "0.9"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-top-p", "1.0"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-top-k", "0"]))
+        XCTAssertFalse(command.arguments.contains("--tool-prompt-mode"))
         XCTAssertTrue(command.arguments.containsInOrder(["--chat-template-profile", "tokenizer"]))
         XCTAssertFalse(command.arguments.containsInOrder(["--chat-template-profile", "local_qwen36"]))
         XCTAssertEqual(command.environment["MTPLX_CHAT_TEMPLATE_PROFILE"], "tokenizer")
@@ -2636,6 +2642,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-temperature", "0.6"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-top-p", "0.95"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-top-k", "20"]))
+        XCTAssertFalse(command.arguments.contains("--tool-prompt-mode"))
         XCTAssertTrue(command.arguments.containsInOrder(["--chat-template-profile", "tokenizer"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--reasoning", "auto"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--preserve-thinking", "auto"]))
@@ -2937,9 +2944,10 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertFalse(command.arguments.contains("--decode-batch-max"))
         XCTAssertFalse(command.arguments.contains("--batch-wait-ms"))
         XCTAssertFalse(command.arguments.contains("--prefill-chunk-tokens"))
-        // The chat preset is SSD-off by design; that must reach argv
-        // explicitly now that the serve CLI defaults to "on".
-        XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache", "off"]))
+        // Chat aligns with CLI `start chat` / `serve` on SSD session cache.
+        XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache", "on"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache-max-size", "auto"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache-min-prefix-tokens", "512"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--reasoning", "auto"]))
         XCTAssertFalse(command.arguments.contains("--top-k"))
         XCTAssertFalse(command.arguments.contains("--draft-temperature"))
@@ -3060,6 +3068,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--max-active-requests", "8"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--decode-batch-max", "8"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--batch-wait-ms", "20.0"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache", "on"]))
         XCTAssertFalse(command.arguments.contains("--tool-prompt-mode"))
         XCTAssertTrue(command.arguments.containsInOrder(["--temperature", "1.0"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--top-p", "1.0"]))
@@ -10503,7 +10512,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         process.arguments = [
             "start", "opencode",
             "--dry-run", "--json",
-            "--model", "/tmp/mtplx-parity-model",
+            "--model", "/tmp/Qwen3.6-parity-model",
         ]
         var environment = ProcessInfo.processInfo.environment
         environment["HOME"] = isolatedHome.path
@@ -10547,7 +10556,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/tmp/mtplx-parity-model"
+                model: "/tmp/Qwen3.6-parity-model"
             ),
             target: .openCode,
             launchID: "parity-launch"
@@ -12426,5 +12435,294 @@ final class CompletionFingerprintTests: XCTestCase {
             DashboardSnapshot.CodingKeys.allocatorFraction.rawValue,
             "allocator_fraction"
         )
+    }
+}
+
+final class Lane7AppCLIParityTests: XCTestCase {
+    private func temporaryDirectory(prefix: String = "mtplx-lane7") throws -> URL {
+        let base = FileManager.default.temporaryDirectory
+        let url = base.appendingPathComponent("\(prefix)-\(String(UUID().uuidString.prefix(8)))", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private func makeBuilder(in directory: URL) throws -> (MTPLXCommandBuilder, URL) {
+        let fake = directory.appendingPathComponent("mtplx")
+        try "#!/bin/sh\nexit 0\n".write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        let builder = MTPLXCommandBuilder(environment: [
+            "PATH": directory.path,
+            "HOME": directory.path,
+            "MTPLX_APP_TEST_PHYSICAL_MEMORY_BYTES": String(UInt64(128) * 1024 * 1024 * 1024),
+        ])
+        return (builder, fake)
+    }
+
+    private func bindUnixSocket(at path: String) throws -> Int32 {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOTSUP)
+        }
+        var addr = sockaddr_un()
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(path.utf8CString)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard pathBytes.count <= maxLen else {
+            Darwin.close(fd)
+            throw POSIXError(.ENAMETOOLONG)
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuffer in
+            pathBytes.withUnsafeBytes { src in
+                rawBuffer.copyMemory(from: src)
+            }
+        }
+        let result = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard result == 0 else {
+            let err = POSIXErrorCode(rawValue: errno) ?? .EIO
+            Darwin.close(fd)
+            throw POSIXError(err)
+        }
+        return fd
+    }
+
+    func testLagunaAndThirdPartyMlxLmArClearQwenCodingPinsOnAgentTargets() throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (builder, fake) = try makeBuilder(in: dir)
+
+        let forbiddenFlags = [
+            "--tool-prompt-mode",
+            "--chat-template-profile",
+            "--temperature",
+            "--top-p",
+            "--top-k",
+            "--draft-temperature",
+            "--draft-top-p",
+            "--draft-top-k",
+        ]
+        let lagunaRefs = [
+            "mlx-community/Laguna-S-2.1-oQ4e",
+            "laguna-s21-oq4e",
+        ]
+        let genericRefs = [
+            "mlx-community/Llama-3.3-70B-Instruct-4bit",
+            "LiquidAI/LFM2-2.6B",
+            "Qwen/Qwen3-8B",
+            "zai-org/GLM-4.7-FP8",
+            "deepseek-ai/DeepSeek-V3",
+            "/Volumes/Models/Custom-AR",
+        ]
+
+        for model in lagunaRefs + genericRefs {
+            for target in [LaunchTarget.openCode, .pi, .hermes] {
+                let command = try builder.buildServeCommand(
+                    configuration: MTPLXAppConfiguration(
+                        executablePath: fake.path,
+                        model: model,
+                        profile: "auto"
+                    ),
+                    target: target,
+                    launchID: "lane7-ar-\(target.rawValue)"
+                )
+                for flag in forbiddenFlags {
+                    XCTAssertFalse(
+                        command.arguments.contains(flag),
+                        "\(model) on \(target.rawValue) must not emit \(flag): \(command.arguments)"
+                    )
+                }
+                if lagunaRefs.contains(model) {
+                    XCTAssertTrue(command.arguments.contains("--no-mtp"), "\(model) must emit --no-mtp")
+                    XCTAssertFalse(command.arguments.contains("--depth"), "\(model) must omit --depth")
+                    XCTAssertFalse(
+                        command.arguments.contains("--adaptive-policy"),
+                        "\(model) must omit --adaptive-policy"
+                    )
+                }
+            }
+        }
+
+        XCTAssertEqual(MTPLXModelOption.modelFamily(for: "mlx-community/Laguna-S-2.1-oQ4e"), "laguna")
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(forFamily: "laguna"), 1_048_576)
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(for: "mlx-community/Laguna-S-2.1-oQ4e"), 1_048_576)
+    }
+
+    func testCustomLocalFoldersDetectRealFamilyAndKeepFamilyContract() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (builder, fake) = try makeBuilder(in: root)
+
+        let qwenDir = root.appendingPathComponent("custom-local-a", isDirectory: true)
+        try FileManager.default.createDirectory(at: qwenDir, withIntermediateDirectories: true)
+        try #"{"model_type": "qwen3_5"}"#.write(
+            to: qwenDir.appendingPathComponent("config.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        XCTAssertEqual(MTPLXModelOption.modelFamily(for: qwenDir.path), "qwen3_5")
+        let qwenCmd = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(executablePath: fake.path, model: qwenDir.path, profile: "auto"),
+            target: .openCode
+        )
+        XCTAssertTrue(qwenCmd.arguments.containsInOrder(["--tool-prompt-mode", "hybrid"]))
+        XCTAssertTrue(qwenCmd.arguments.containsInOrder(["--chat-template-profile", "local_qwen36"]))
+        XCTAssertTrue(qwenCmd.arguments.containsInOrder(["--temperature", "0.6"]))
+
+        let flashDir = root.appendingPathComponent("custom-local-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: flashDir, withIntermediateDirectories: true)
+        try #"{"model_family": "qwen4_exp"}"#.write(
+            to: flashDir.appendingPathComponent("mtplx_runtime.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        XCTAssertEqual(MTPLXModelOption.modelFamily(for: flashDir.path), "qwen4_exp")
+        let flashCmd = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(executablePath: fake.path, model: flashDir.path, profile: "auto"),
+            target: .openCode
+        )
+        XCTAssertTrue(flashCmd.arguments.containsInOrder(["--reasoning-parser", "qwen3"]))
+        XCTAssertTrue(flashCmd.arguments.containsInOrder(["--reasoning-effort", "xhigh"]))
+        XCTAssertFalse(flashCmd.arguments.contains("--temperature"))
+
+        let inklingDir = root.appendingPathComponent("custom-local-c", isDirectory: true)
+        try FileManager.default.createDirectory(at: inklingDir, withIntermediateDirectories: true)
+        try #"{"model_family": "inkling2"}"#.write(
+            to: inklingDir.appendingPathComponent("mtplx_runtime.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        XCTAssertEqual(MTPLXModelOption.modelFamily(for: inklingDir.path), "inkling2")
+        let inklingCmd = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(executablePath: fake.path, model: inklingDir.path, profile: "auto"),
+            target: .openCode
+        )
+        XCTAssertFalse(inklingCmd.arguments.contains("--tool-prompt-mode"))
+        XCTAssertFalse(inklingCmd.arguments.contains("--chat-template-profile"))
+        XCTAssertFalse(inklingCmd.arguments.contains("--temperature"))
+
+        let lagunaDir = root.appendingPathComponent("custom-local-d", isDirectory: true)
+        try FileManager.default.createDirectory(at: lagunaDir, withIntermediateDirectories: true)
+        try #"{"model_type": "laguna"}"#.write(
+            to: lagunaDir.appendingPathComponent("config.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        XCTAssertEqual(MTPLXModelOption.modelFamily(for: lagunaDir.path), "laguna")
+        let lagunaCmd = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(executablePath: fake.path, model: lagunaDir.path, profile: "auto"),
+            target: .openCode
+        )
+        XCTAssertFalse(lagunaCmd.arguments.contains("--tool-prompt-mode"))
+        XCTAssertFalse(lagunaCmd.arguments.contains("--chat-template-profile"))
+        XCTAssertFalse(lagunaCmd.arguments.contains("--temperature"))
+        XCTAssertFalse(lagunaCmd.arguments.contains("--adaptive-policy"))
+    }
+
+    func testUnsafeForceUnverifiedOnlyEmittedForUnregisteredModels() throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (builder, fake) = try makeBuilder(in: dir)
+
+        let officialModels = [
+            "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
+            "qwen38-27b-optimized-speed",
+            "mlx-community/Laguna-S-2.1-oQ4e",
+            "inkling2-mini-bare-speed",
+            "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
+        ]
+        for model in officialModels {
+            for target in [LaunchTarget.chat, .openCode, .hermes, .pi] {
+                let command = try builder.buildServeCommand(
+                    configuration: MTPLXAppConfiguration(
+                        executablePath: fake.path,
+                        model: model,
+                        profile: "auto"
+                    ),
+                    target: target
+                )
+                XCTAssertFalse(
+                    command.arguments.contains("--unsafe-force-unverified"),
+                    "official catalog pack \(model) on \(target.rawValue) must not bypass preflight"
+                )
+            }
+        }
+
+        let customModels = [
+            "mlx-community/Llama-3.3-70B-Instruct-4bit",
+            "/models/qwen",
+            "/Volumes/Models/Custom-AR",
+        ]
+        for model in customModels {
+            let command = try builder.buildServeCommand(
+                configuration: MTPLXAppConfiguration(
+                    executablePath: fake.path,
+                    model: model,
+                    profile: "auto"
+                ),
+                target: .chat
+            )
+            XCTAssertTrue(
+                command.arguments.contains("--unsafe-force-unverified"),
+                "unregistered/custom model \(model) should keep --unsafe-force-unverified"
+            )
+        }
+    }
+
+    func testFanControlInstallerDetectsThermalForgeDaemonSockets() throws {
+        XCTAssertEqual(
+            FanControlInstaller.defaultDaemonSocketPaths,
+            ["/var/run/thermalforge.sock", "/tmp/thermalforge.sock"]
+        )
+
+        let root = try temporaryDirectory(prefix: "tf")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socketRoot: URL
+        if root.appendingPathComponent("v2.sock").path.utf8.count < 100 {
+            socketRoot = root
+        } else {
+            let short = URL(fileURLWithPath: "/tmp/mtplx-tf-\(String(UUID().uuidString.prefix(8)))", isDirectory: true)
+            try FileManager.default.createDirectory(at: short, withIntermediateDirectories: true)
+            socketRoot = short
+        }
+        defer {
+            if socketRoot != root {
+                try? FileManager.default.removeItem(at: socketRoot)
+            }
+        }
+
+        let env: [String: String] = [
+            "HOME": root.path,
+            "PATH": "",
+            "MTPLX_APP_DISABLE_STANDARD_PATHS": "1",
+        ]
+        let v2Socket = socketRoot.appendingPathComponent("v2.sock").path
+        let v1Socket = socketRoot.appendingPathComponent("v1.sock").path
+
+        let noSockets = FanControlInstaller(processEnvironment: env, daemonSocketPaths: [])
+        XCTAssertFalse(noSockets.helperPresent())
+
+        let missingSockets = FanControlInstaller(processEnvironment: env, daemonSocketPaths: [v2Socket, v1Socket])
+        XCTAssertFalse(missingSockets.helperPresent())
+
+        var v2FD: Int32? = try bindUnixSocket(at: v2Socket)
+        defer {
+            if let fd = v2FD { Darwin.close(fd) }
+        }
+        XCTAssertTrue(missingSockets.helperPresent(), "v0.2+ daemon socket should count as helperPresent")
+
+        if let fd = v2FD {
+            Darwin.close(fd)
+            v2FD = nil
+        }
+        try? FileManager.default.removeItem(atPath: v2Socket)
+        XCTAssertFalse(missingSockets.helperPresent())
+
+        let v1FD = try bindUnixSocket(at: v1Socket)
+        defer { Darwin.close(v1FD) }
+        XCTAssertTrue(missingSockets.helperPresent(), "legacy fallback daemon socket should count as helperPresent")
     }
 }

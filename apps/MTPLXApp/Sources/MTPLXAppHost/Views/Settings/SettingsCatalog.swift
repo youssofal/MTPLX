@@ -157,13 +157,14 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case embeddingModels, rerankerModels, retrievalIdle, retrievalResident
     case logs, settingsFile
 
-    /// Whether this release shows the setting: the opening of a client that arrives in MTPLX 3 does not
-    /// (`LaunchTarget.v3AgentClients`).
+    /// Whether this release shows the setting: the opening of a client that arrives in MTPLX 3
+    /// (`LaunchTarget.v3AgentClients`) and hidden no-op experimental switches stay out of Settings.
     var isOffered: Bool {
         switch self {
         case .claudeCodeOpensIn: return LaunchTarget.claudeCode.isOffered()
         case .codexOpensIn: return LaunchTarget.codex.isOffered()
         case .deepseekHarnessOpensIn: return LaunchTarget.deepseekHarness.isOffered()
+        case .mtpCohorts: return false
         default: return true
         }
     }

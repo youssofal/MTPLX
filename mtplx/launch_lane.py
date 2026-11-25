@@ -79,14 +79,12 @@ AGENT_BANK_ENTRIES_HIGH_MEMORY = "32"
 
 ADAPTIVE_NO_EFFECT_REASON = "adaptive depth has no effect on this model yet"
 
-# SSD session cache ON/OFF still differs by entry point for two clients, and
-# both data sets that read slow on 2026-09-17/18 ran with it off. These are
-# DECLARED differences until cell P3.1 / P5.0 measures them; settle each by
-# editing one value here.
+# SSD session cache ON/OFF is aligned across app, start, and serve:
+# on for interactive/agent surfaces, off for benchmark.
 SSD_SESSION_CACHE_BY_ENTRY: dict[str, dict[str, str]] = {
-    "chat": {"app": "off", "start": "on", "serve": "on"},
-    "openwebui": {"app": "off", "start": "on", "serve": "on"},
-    "pi": {"app": "off", "start": "on", "serve": "on"},
+    "chat": {"app": "on", "start": "on", "serve": "on"},
+    "openwebui": {"app": "on", "start": "on", "serve": "on"},
+    "pi": {"app": "on", "start": "on", "serve": "on"},
     "benchmark": {"app": "off", "start": "off", "serve": "off"},
 }
 
@@ -98,11 +96,7 @@ SSD_SESSION_CACHE_BY_ENTRY: dict[str, dict[str, str]] = {
 FAMILY_SSD_SESSION_CACHE: dict[str, str] = {"inkling2": "on"}
 
 # (client, choice) pairs allowed to differ between entry points, with why.
-DECLARED_ENTRY_POINT_DIFFERENCES: dict[tuple[str, str], str] = {
-    ("chat", "ssd_session_cache"): "app chat ships it off, the CLI on: unmeasured, cell P3.1",
-    ("openwebui", "ssd_session_cache"): "same owner as chat: unmeasured, cell P3.1",
-    ("pi", "ssd_session_cache"): "app Pi ships it off, `mtplx start pi` on: unmeasured, cell P5.0",
-}
+DECLARED_ENTRY_POINT_DIFFERENCES: dict[tuple[str, str], str] = {}
 
 _AGENT_CLIENTS = frozenset(
     {"opencode", "pi", "hermes", "claude-code", "codex", "deepseek-harness"}

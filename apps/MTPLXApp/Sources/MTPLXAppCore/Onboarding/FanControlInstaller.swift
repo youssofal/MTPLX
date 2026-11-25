@@ -71,16 +71,43 @@ final class SubprocessInterruptBox: @unchecked Sendable {
 // auto-tuner (verifies/repairs right before measuring).
 
 struct FanControlInstaller: Sendable {
-    let processEnvironment: [String: String]
+    static let defaultDaemonSocketPaths = [
+        "/var/run/thermalforge.sock",
+        "/tmp/thermalforge.sock",
+    ]
 
-    init(processEnvironment: [String: String] = ProcessInfo.processInfo.environment) {
+    let processEnvironment: [String: String]
+    let daemonSocketPaths: [String]?
+
+    init(
+        processEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        daemonSocketPaths: [String]? = nil
+    ) {
         self.processEnvironment = processEnvironment
+        self.daemonSocketPaths = daemonSocketPaths
     }
 
-    /// The CLI needs `~/.mtplx/bin/thermalforge` or an executable on
-    /// the (expanded) PATH; the ThermalForge app bundle alone is not
-    /// enough.
+    private var effectiveDaemonSocketPaths: [String] {
+        if let daemonSocketPaths {
+            return daemonSocketPaths
+        }
+        let disableStandardPaths = processEnvironment["MTPLX_APP_DISABLE_STANDARD_PATHS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if disableStandardPaths == "1" || disableStandardPaths == "true" || disableStandardPaths == "yes" {
+            return []
+        }
+        return Self.defaultDaemonSocketPaths
+    }
+
+    /// The CLI can use a running ThermalForge v0.2+ (`/var/run/thermalforge.sock`)
+    /// or v0.1 (`/tmp/thermalforge.sock`) daemon socket, `~/.mtplx/bin/thermalforge`,
+    /// or an executable on the (expanded) PATH; the ThermalForge app bundle alone is
+    /// not enough.
     func helperPresent() -> Bool {
+        if effectiveDaemonSocketPaths.contains(where: { FileManager.default.fileExists(atPath: $0) }) {
+            return true
+        }
         let home = processEnvironment["HOME"] ?? NSHomeDirectory()
         let privateThermalForge = URL(fileURLWithPath: home)
             .appendingPathComponent(".mtplx")

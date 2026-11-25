@@ -1931,6 +1931,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("inkling2") || normalized.contains("inkling-2") || normalized.contains("inkling_2") {
             return "inkling2"
         }
+        if normalized.contains("laguna") { return "laguna" }
         if normalized.contains("gemma") { return "gemma4" }
         if normalized.contains("step") { return "step" }
         if normalized.contains("deepseek") { return "deepseek" }
@@ -1991,6 +1992,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("inkling2") || normalized.contains("inkling-2") || normalized.contains("inkling_2") {
             return "inkling2"
         }
+        if normalized.contains("laguna") { return "laguna" }
         if normalized.contains("gemma") { return "gemma4" }
         if normalized.contains("step") { return "step" }
         if normalized.contains("deepseek") { return "deepseek" }
@@ -2070,7 +2072,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     public static func maxContextWindow(forFamily family: String) -> Int {
         switch family {
-        case "inkling2":
+        case "inkling2", "laguna":
             return 1_048_576
         case "qwen3_5", "qwen3_6", "qwen3_8", "gemma4", "step", "glm", "deepseek":
             return 262_144

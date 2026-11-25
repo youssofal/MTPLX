@@ -340,10 +340,13 @@ public struct MTPLXCommandBuilder: Sendable {
         if let launchID, !launchID.isEmpty {
             arguments.append(contentsOf: ["--app-launch-id", launchID])
         }
-        // App launches are explicit user actions. If the backend marks a
-        // model as architecture-compatible but not release-verified, still
-        // attempt the real start and surface the actual loader result.
-        arguments.append("--unsafe-force-unverified")
+        // Official catalog packs go through real preflight verification on both
+        // App and CLI. Custom HF repos and unregistered local folders that are
+        // architecture-compatible but not release-verified still attempt the
+        // real start so the app surfaces the loader result.
+        if MTPLXModelOption.option(matching: configuration.model) == nil {
+            arguments.append("--unsafe-force-unverified")
+        }
         arguments.append("--yes")
         if let reasoning = resolved.reasoning {
             arguments.append(contentsOf: ["--reasoning", reasoning])
@@ -423,9 +426,10 @@ public struct MTPLXCommandBuilder: Sendable {
             environment.merge(mirror) { _, new in new }
         }
         // Settings memory card (#431 asks for a higher cap on a 128 GB Mac,
-        // #427 for an "I know what I'm doing" swap opt-in). Both are engine
-        // env-only knobs, and the user's explicit number outranks whatever
-        // the surrounding app process happened to inherit.
+        // #427 for an "I know what I'm doing" swap opt-in). Both are
+        // forwarded through the engine's env override channel, and the user's
+        // explicit number outranks whatever the surrounding app process
+        // happened to inherit.
         environment.merge(
             MTPLXAppConfiguration.memoryOverrideEnvironment(
                 memoryLimitGB: configuration.memoryLimitGB,
@@ -1267,6 +1271,8 @@ private enum ModelLaunchFamily {
     case step
     case hy3
     case inkling2
+    case laguna
+    case genericAROrCustom
     case qwenDefault
 
     static func detect(_ model: String) -> ModelLaunchFamily {
@@ -1274,13 +1280,17 @@ private enum ModelLaunchFamily {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .replacingOccurrences(of: "_", with: "-")
+        let family = MTPLXModelOption.modelFamily(for: model)
         // Inkling 2 Mini first: no Qwen launch contract applies to it (engine twin:
         // descriptors.INKLING_DESCRIPTOR, family "inkling2").
         if normalized.contains("inkling-2-mini")
             || normalized.contains("inkling2-mini")
-            || MTPLXModelOption.modelFamily(for: model) == "inkling2"
+            || family == "inkling2"
         {
             return .inkling2
+        }
+        if normalized.contains("laguna") || family == "laguna" {
+            return .laguna
         }
         if normalized.contains("qwen3.6-35b-a3b-mtplx-official4-cyankiwi")
             || normalized.contains("qwen3.6-35b-a3b-mtplx-optimized-speed")
@@ -1308,7 +1318,7 @@ private enum ModelLaunchFamily {
         // descriptors._QWEN4_PREVIEW_MARKER routes flash-next away first).
         if normalized.contains("flash-next")
             || normalized.contains("flashnext")
-            || MTPLXModelOption.modelFamily(for: model) == "qwen4_exp"
+            || family == "qwen4_exp"
         {
             return .flashNext
         }
@@ -1325,7 +1335,7 @@ private enum ModelLaunchFamily {
         // thinking sampler) is the model card's, not the 3.6 coding one.
         if normalized.contains("qwen3.8-27b-mtplx")
             || normalized.contains("qwen38-27b")
-            || MTPLXModelOption.modelFamily(for: model) == "qwen3_8"
+            || family == "qwen3_8"
         {
             return .qwen38_27B
         }
@@ -1358,6 +1368,7 @@ private enum ModelLaunchFamily {
         if normalized.contains("gemma4")
             || normalized.contains("gemma-4")
             || normalized.contains("gemma-4-")
+            || family == "gemma4"
         {
             return .gemma4
         }
@@ -1366,6 +1377,9 @@ private enum ModelLaunchFamily {
             .path
         if FileManager.default.fileExists(atPath: marker) {
             return .gemma4
+        }
+        if family == "laguna" || family == "glm" || family == "deepseek" || family == "unknown" {
+            return .genericAROrCustom
         }
         return .qwenDefault
     }
@@ -1513,7 +1527,29 @@ private struct TargetPreset {
             return applyingHy3Defaults()
         case .inkling2:
             return applyingInklingDefaults()
+        case .laguna:
+            return applyingLagunaDefaults()
+        case .genericAROrCustom:
+            return applyingEngineOwnedDefaults()
         }
+    }
+
+    /// Engine-owned non-Qwen / third-party `mlx_lm_ar` defaults: sampler, tool-call format,
+    /// and chat template belong to the backend descriptor and model contract rather than a
+    /// coding-target preset's Qwen pins (`--tool-prompt-mode hybrid`, `--chat-template-profile
+    /// local_qwen36`, or 0.6/0.95/20). Clearing them here prevents `mtplx serve` from rejecting
+    /// descriptors that require native tool calling and the tokenizer's own chat template.
+    private func applyingEngineOwnedDefaults() -> TargetPreset {
+        var preset = self
+        preset.temperature = nil
+        preset.topP = nil
+        preset.topK = nil
+        preset.draftTemperature = nil
+        preset.draftTopP = nil
+        preset.draftTopK = nil
+        preset.toolPromptMode = nil
+        preset.chatTemplateProfile = nil
+        return preset
     }
 
     /// Inkling 2 Mini's sampler, tool-call format and chat template belong to the engine's
@@ -1527,15 +1563,18 @@ private struct TargetPreset {
     /// engine forwards the descriptor's tool format and template to the daemon as flags, so
     /// the environment's Qwen defaults never reach an Inkling daemon.
     private func applyingInklingDefaults() -> TargetPreset {
-        var preset = self
-        preset.temperature = nil
-        preset.topP = nil
-        preset.topK = nil
-        preset.draftTemperature = nil
-        preset.draftTopP = nil
-        preset.draftTopK = nil
-        preset.toolPromptMode = nil
-        preset.chatTemplateProfile = nil
+        applyingEngineOwnedDefaults()
+    }
+
+    /// Laguna S-2.1 runs target-only AR (`LAGUNA_AR_DESCRIPTOR`): leave sampler, tool prompt
+    /// mode, and chat template to the descriptor, and strip speculative adaptive-depth pins.
+    private func applyingLagunaDefaults() -> TargetPreset {
+        var preset = applyingEngineOwnedDefaults()
+        preset.adaptivePolicy = nil
+        preset.adaptiveMinDepth = nil
+        preset.adaptiveEVBaseDepth = nil
+        preset.adaptiveEVWarmupFullDepthCycles = nil
+        preset.adaptiveEVExplorationInterval = nil
         return preset
     }
 
@@ -1688,6 +1727,7 @@ private struct TargetPreset {
         preset.draftTemperature = 0.9
         preset.draftTopP = 1.0
         preset.draftTopK = 0
+        preset.toolPromptMode = nil
         preset.chatTemplateProfile = "tokenizer"
         preset.environment["MTPLX_CHAT_TEMPLATE_PROFILE"] = "tokenizer"
         return preset
@@ -1711,6 +1751,7 @@ private struct TargetPreset {
         preset.draftTemperature = 1.0
         preset.draftTopP = 0.95
         preset.draftTopK = 64
+        preset.toolPromptMode = nil
         preset.chatTemplateProfile = "tokenizer"
         preset.reasoningParser = "gemma4"
         preset.adaptivePolicy = nil
@@ -1749,6 +1790,7 @@ private struct TargetPreset {
         preset.draftTemperature = 0.6
         preset.draftTopP = 0.95
         preset.draftTopK = 20
+        preset.toolPromptMode = nil
         preset.chatTemplateProfile = "tokenizer"
         preset.reasoning = "auto"
         preset.preserveThinking = "auto"
@@ -1838,6 +1880,7 @@ private struct TargetPreset {
             return TargetPreset(
                 schedulerMode: "serial",
                 batchingPreset: "solo",
+                ssdSessionCache: "on",
                 reasoning: "auto"
             )
         case .pi:
@@ -1845,8 +1888,9 @@ private struct TargetPreset {
             // shorter than OpenCode's, but tool-history turns can still
             // cross the long-context verify-cost cliff. Give it the
             // coding-agent batch lane without OpenCode's four-slot
-            // sidecar posture, keep SSD off by default, use the same
-            // measured sampler as OpenCode. Reasoning is app-owned; the
+            // sidecar posture, enable SSD session cache parity with
+            // `mtplx start pi`, and use the same measured sampler as
+            // OpenCode. Reasoning is app-owned; the
             // preset must not silently enable thinking behind the UI.
             // Draft sampler stays model/stamp-owned — never target-pinned
             // (see the openCode case).
@@ -1875,6 +1919,7 @@ private struct TargetPreset {
             return TargetPreset(
                 schedulerMode: TargetPreset.piSchedulerMode,
                 batchingPreset: TargetPreset.piBatchingPreset,
+                ssdSessionCache: "on",
                 topP: 0.95,
                 topK: 20,
                 toolPromptMode: "hybrid",
@@ -1896,6 +1941,7 @@ private struct TargetPreset {
             return TargetPreset(
                 schedulerMode: "serial",
                 batchingPreset: "solo",
+                ssdSessionCache: "on",
                 reasoning: "auto"
             )
         case .openCode:

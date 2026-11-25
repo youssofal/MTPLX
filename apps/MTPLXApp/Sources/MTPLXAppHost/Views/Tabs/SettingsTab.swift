@@ -721,7 +721,9 @@ private struct SettingsTabContent: View {
                     width: 64
                 )
             }
-            SettingsToggleRow(item: .mtpCohorts, isOn: $drafts.draft.experimentalMTPCohorts)
+            if SettingsItem.mtpCohorts.isOffered {
+                SettingsToggleRow(item: .mtpCohorts, isOn: $drafts.draft.experimentalMTPCohorts)
+            }
         }
     }
 

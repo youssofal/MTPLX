@@ -6,8 +6,6 @@ import Foundation
 // MTPLX to?" at the Play button. The picker drives a CommandBuilder
 // preset (scheduler/batching/SSD knobs tuned for the surface) so the
 // app's Play flow matches the CLI start flow.
-//
-// Skipping `swival` per user request.
 
 public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable {
     case chat        // In-app chat surface owned by MTPLXApp (native tool

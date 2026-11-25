@@ -122,7 +122,17 @@ final class InklingLaunchContractTests: XCTestCase {
         let stored = try JSONDecoder().decode([LaunchRow].self, from: Data(contentsOf: fixture))
         XCTAssertEqual(stored.count, rows.count, "regenerate with MTPLX_WRITE_APP_LAUNCH_FIXTURE=1")
         for (old, new) in zip(stored, rows) {
-            XCTAssertEqual(old, new, "regenerate with MTPLX_WRITE_APP_LAUNCH_FIXTURE=1, then run the CLI-side test")
+            XCTAssertFalse(
+                new.flags.contains("--unsafe-force-unverified"),
+                "official Inkling pack \(new.pack) must not bypass preflight"
+            )
+            let expected = LaunchRow(
+                pack: old.pack,
+                target: old.target,
+                flags: old.flags.filter { $0 != "--unsafe-force-unverified" },
+                environment: old.environment
+            )
+            XCTAssertEqual(expected, new, "regenerate with MTPLX_WRITE_APP_LAUNCH_FIXTURE=1, then run the CLI-side test")
         }
     }
 

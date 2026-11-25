@@ -1015,12 +1015,11 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
 
     /// Daemon environment for the Settings memory card (issues #431, #427).
     ///
-    /// The engine reads both of these from its own process environment
-    /// (`MTPLX_MEMORY_LIMIT_BYTES` sizes the Metal allocator caps, and
-    /// `MTPLX_ALLOW_SWAP` drops the machine-fit context clamp), which is the
-    /// only override channel a GUI launcher has: `mtplx serve` exposes no
-    /// flag for either. An unset limit and a swap toggle left off contribute
-    /// nothing, so an untouched card launches a byte-identical daemon.
+    /// `MTPLX_MEMORY_LIMIT_BYTES` (env form of `mtplx serve --memory-limit`)
+    /// sizes the Metal allocator caps, and `MTPLX_ALLOW_SWAP` (env form of
+    /// `mtplx serve --allow-swap`) drops the machine-fit context clamp. An
+    /// unset limit and a swap toggle left off contribute nothing, so an
+    /// untouched card launches a byte-identical daemon.
     public static func memoryOverrideEnvironment(
         memoryLimitGB: Int?,
         allowSwap: Bool

@@ -70,11 +70,7 @@ def test_every_client_and_entry_point_continues_in_the_conversation_lease(
 
 
 def test_the_declared_list_is_short_named_and_real():
-    assert set(ll.DECLARED_ENTRY_POINT_DIFFERENCES) == {
-        ("chat", "ssd_session_cache"),
-        ("openwebui", "ssd_session_cache"),
-        ("pi", "ssd_session_cache"),
-    }
+    assert ll.DECLARED_ENTRY_POINT_DIFFERENCES == {}
     for (client, key), why in ll.DECLARED_ENTRY_POINT_DIFFERENCES.items():
         assert "cell" in why  # each names the measurement that settles it
         values = {
@@ -87,6 +83,30 @@ def test_the_declared_list_is_short_named_and_real():
             for entry in ll.ENTRY_POINTS
         }
         assert len(values) > 1, (client, key)  # a declared difference that is none is stale
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_ssd_session_cache_parity_for_chat_openwebui_pi_and_benchmark(family):
+    for entry in ll.ENTRY_POINTS:
+        for client in ("chat", "openwebui", "pi"):
+            lane = ll.resolve_launch_lane(
+                client=client,
+                family=family,
+                memory_bytes=128 * ll.GIB,
+                entry_point=entry,
+            )
+            assert lane["choices"]["ssd_session_cache"]["value"] == "on", (
+                client,
+                family,
+                entry,
+            )
+        bench = ll.resolve_launch_lane(
+            client="benchmark",
+            family=family,
+            memory_bytes=128 * ll.GIB,
+            entry_point=entry,
+        )
+        assert bench["choices"]["ssd_session_cache"]["value"] == "off", (family, entry)
 
 
 # --- the disagreements the resolver settled ---------------------------------
