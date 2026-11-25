@@ -35,14 +35,17 @@ from typing import Any
 from .trace import (
     METRICS_DIR,
     _detect_pathologies,
+    _extract_priority_telemetry,
     _fmt_dur,
     _fmt_thinking,
     _fmt_tok,
+    _format_priority,
     _load_flight,
     _load_joined,
     _load_receipts,
     _opencode_parts,
     _source_port,
+    _summarize_health_preemptions,
     _think_tokens,
     _thinking_summary,
     _turn_row,
@@ -186,7 +189,17 @@ def _sec_timeline(rows: list[dict]) -> str:
                 out.append(f'<rect x="{bx:.1f}" y="{y}" width="{max(ttft_w - gap, 0.5):.1f}" height="14" fill="{_ORANGE}"/>')
             out.append(_rbar(bx + ttft_w, y, bw - ttft_w, 14, _BLUE))
         comp = r["completion_tokens"] or ((r["client_reasoning_tokens"] or 0) + (r["client_output_tokens"] or 0))
-        ann = " · ".join(p for p in (f"{_fmt_tok(comp)} tok", _share(r), "cancelled" if cancelled else "") if p)
+        prio_tag = (
+            f"prio:{r['priority_label']}"
+            if r.get("priority_label") and r.get("request_priority") not in (None, 0)
+            else ""
+        )
+        preempt_tag = (
+            f"{int(r['prefill_preemptions'])} preempt"
+            if r.get("prefill_preemptions")
+            else ""
+        )
+        ann = " · ".join(p for p in (f"{_fmt_tok(comp)} tok", _share(r), prio_tag, preempt_tag, "cancelled" if cancelled else "") if p)
         out.append(f'<text x="{bx + bw + 8:.1f}" y="{y + 11}" class="ann">{_esc(ann)}</text>')
         ttft = f"{r['ttft_s']:.2f}s" if r["ttft_s"] is not None else "-"
         tip = (f"t{r['turn']} · {_hms(r['start'])} → {_hms(r['start'] + dur)}\n"
@@ -195,6 +208,12 @@ def _sec_timeline(rows: list[dict]) -> str:
                   if r["first_visible_s"] is not None else "")
                + f"completion {_fmt_tok(comp)} tok · {_share(r) or 'think -'}"
                + (f"\ndecode {r['decode_tok_s']:.1f} tok/s" if r["decode_tok_s"] else "")
+               + (f"\nX-MTPLX-Priority: {r['priority_label']} ({r['request_priority']})"
+                  if r.get("request_priority") is not None else "")
+               + (f"\nprefill preemptions: {r['prefill_preemptions']}"
+                  + (f" ({r['prefill_preemption_wait_s']:.3f}s wait)"
+                     if r.get("prefill_preemption_wait_s") is not None else "")
+                  if r.get("prefill_preemptions") is not None else "")
                + ("\nCANCELLED / ERROR" if cancelled else "")
                + ("\nno matched server receipt" if r["receipt_missing"] else ""))
         out.append(f'<rect x="0" y="{y - 3}" width="{_W}" height="{rh}" fill="transparent" data-tip="{_esc(tip)}" tabindex="0"/>')
@@ -578,6 +597,83 @@ def _part_chars(conn: Any, message: dict) -> tuple[int | None, int | None]:
         return None, None
 
 
+def _sec_priority_preemption(rows: list[dict], system: list[dict]) -> str:
+    """Render X-MTPLX-Priority and inter-chunk prefill preemption telemetry when present."""
+    prio_rows = [
+        r
+        for r in rows
+        if r.get("request_priority") is not None
+        or r.get("prefill_preemptions") is not None
+        or r.get("prefill_preemption_wait_s") is not None
+    ]
+    health_summary = _summarize_health_preemptions(system)
+    if not prio_rows and not health_summary:
+        return ""
+    blocks: list[str] = [
+        '<p class="quiet">Foreground priority via <code>X-MTPLX-Priority</code> and cooperative '
+        'inter-chunk prefill preemption telemetry from request logs and scheduler health records.</p>'
+    ]
+    if health_summary:
+        items: list[str] = []
+        if "prefill_preemptions" in health_summary:
+            delta = health_summary.get("prefill_preemptions_delta")
+            delta_note = f" (+{delta} observed in window)" if delta is not None else ""
+            items.append(
+                f"<tr><th scope=\"row\">Scheduler prefill preemptions (health)</th>"
+                f"<td class=\"n\">{_fmt_tok(health_summary['prefill_preemptions'])}{_esc(delta_note)}</td></tr>"
+            )
+        if "prefill_preemption_wait_s" in health_summary:
+            wdelta = health_summary.get("prefill_preemption_wait_delta_s")
+            wnote = f" (+{wdelta:.3f}s in window)" if wdelta is not None else ""
+            items.append(
+                f"<tr><th scope=\"row\">Prefill preemption wait (health)</th>"
+                f"<td class=\"n\">{health_summary['prefill_preemption_wait_s']:.3f}s{_esc(wnote)}</td></tr>"
+            )
+        if "active_priority_label" in health_summary:
+            observed = ", ".join(health_summary.get("observed_priorities") or [])
+            obs_note = f" (seen: {observed})" if observed else ""
+            items.append(
+                f"<tr><th scope=\"row\">Latest active priority (health)</th>"
+                f"<td>{_esc(health_summary['active_priority_label'])} ({_esc(health_summary['active_priority'])}){_esc(obs_note)}</td></tr>"
+            )
+        if items:
+            blocks.append('<table class="dg"><tbody>' + "".join(items) + "</tbody></table>")
+    if prio_rows:
+        trows = []
+        for r in prio_rows:
+            prio_val = r.get("request_priority")
+            prio_str = (
+                f"{r.get('priority_label') or _format_priority(prio_val) or '-'} ({prio_val})"
+                if prio_val is not None
+                else "-"
+            )
+            preempt_str = (
+                _fmt_tok(r["prefill_preemptions"])
+                if r.get("prefill_preemptions") is not None
+                else "-"
+            )
+            wait_str = (
+                f"{float(r['prefill_preemption_wait_s']):.3f}s"
+                if r.get("prefill_preemption_wait_s") is not None
+                else "-"
+            )
+            ttft_str = f"{float(r['ttft_s']):.2f}s" if r.get("ttft_s") is not None else "-"
+            trows.append(
+                f"<tr><td>t{r['turn']}</td><td>{_esc(prio_str)}</td>"
+                f"<td class=\"n\">{_esc(preempt_str)}</td><td class=\"n\">{_esc(wait_str)}</td>"
+                f"<td class=\"n\">{_esc(ttft_str)}</td></tr>"
+            )
+        blocks.append(
+            '<div class="scroll"><table class="dg">'
+            '<thead><tr><th>Turn</th><th>X-MTPLX-Priority</th>'
+            '<th class="n">Prefill preemptions</th><th class="n">Preemption wait</th>'
+            '<th class="n">TTFT</th></tr></thead><tbody>'
+            + "".join(trows)
+            + "</tbody></table></div>"
+        )
+    return _card("Priority & inter-chunk prefill preemption", "".join(blocks))
+
+
 def _sec_attribution(joined: dict, system: list[dict]) -> str:
     rows = []
     for turn in joined["turns"]:
@@ -624,6 +720,7 @@ def _sec_inspector(joined: dict, conn: Any, ar_tok_s: float | None, system: list
                          "kind": message.get("_request_kind", "assistant"),
                          "compaction": message.get("_compaction"),
                          "join": turn.get("join"), "receipt": receipt,
+                         "priority_preemption": _extract_priority_telemetry(receipt) or None,
                          "diagnosis": {k: v for k, v in diagnosis.items() if k != "intervals"},
                          "economics": mtp_economics(receipt, ar_tok_s),
                          "intervals": diagnosis["intervals"],
@@ -632,7 +729,8 @@ def _sec_inspector(joined: dict, conn: Any, ar_tok_s: float | None, system: list
                                                     if k != "output"}}
                                    for p in parts if p.get("type") == "tool"]})
     evidence = {"session": joined["session"], "requests": requests,
-                "unmatched_receipts": joined.get("unmatched_receipts", [])}
+                "unmatched_receipts": joined.get("unmatched_receipts", []),
+                "health_preemptions": _summarize_health_preemptions(system)}
     payload = json.dumps(evidence, ensure_ascii=False).replace("<", "\\u003c")
     options = ''.join(f'<option value="{i}">Step {r["turn"]} · {_esc(r["kind"])} · {_esc(r["request_id"] or "unmatched")}</option>'
                       for i, r in enumerate(requests))
@@ -663,9 +761,12 @@ def _sec_inspector(joined: dict, conn: Any, ar_tok_s: float | None, system: list
         'function render(reset){const r=data.requests[Number(select.value)];if(!r)return;'
         'slider.max=Math.max(0,r.intervals.length-1);slider.disabled=!r.intervals.length;if(reset)slider.value=0;'
         'document.getElementById("inspect-summary").textContent="Join: "+r.join+" · "+r.intervals.length+" recorded intervals";'
-        'const d=r.diagnosis,i=r.intervals[Number(slider.value)]||{};'
+        'const d=r.diagnosis,i=r.intervals[Number(slider.value)]||{},pp=r.priority_preemption||{};'
+        'const ppLabel=pp.request_priority!=null?((pp.priority_label||"—")+" ("+pp.request_priority+")"):"—";'
+        'const ppPre=pp.prefill_preemptions!=null?(fmt(pp.prefill_preemptions,0)+(pp.prefill_preemption_wait_s!=null?" ("+fmt(pp.prefill_preemption_wait_s,3)+"s)":"")):"—";'
         'facts("inspect-facts",[["Request",r.kind],["Input / ending context",fmt(d.prompt_tokens,0)+" / "+fmt(d.end_context_tokens,0)],'
         '["Images / image rows",fmt(d.images,0)+" / "+fmt(d.image_rows,0)],'
+        '["X-MTPLX-Priority / preemptions",ppLabel+" / "+ppPre],'
         '["Recorded verifier route",d.recorded_verify_routes.join(", ")||"Not recorded"],'
         '["Compiled bank dispatches",fmt(d.verifier.compiled_calls,0)+" / "+fmt(d.verifier.bank_calls,0)+" ("+fmt(d.verifier.compiled_share==null?null:100*d.verifier.compiled_share)+"%)"],'
         '["Verify time per call",fmt(r.economics.verify_ms_per_round,2)+" ms"],'
@@ -766,70 +867,92 @@ def cmd_trace_report(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    session_id = joined["session"]["id"]
-    a_turns = [t for t in joined["turns"] if t["kind"] == "assistant"]
-    rows = [_enrich(t) for t in a_turns]
-    flags = _detect_pathologies(joined["turns"])
-    session_ids = {id(t["receipt"]) for t in a_turns if t.get("receipt")}
+    try:
+        session_id = joined["session"]["id"]
+        a_turns = [t for t in joined["turns"] if t["kind"] == "assistant"]
+        rows = [_enrich(t) for t in a_turns]
+        flags = _detect_pathologies(joined["turns"])
+        session_ids = {id(t["receipt"]) for t in a_turns if t.get("receipt")}
 
-    warm = [r for r in rows[1:] if r["prompt_tokens"] and r["cached_tokens"] is not None]
-    reuse = (sum(r["cached_tokens"] or 0 for r in warm)
-             / max(1, sum(r["prompt_tokens"] or 0 for r in warm))) if warm else None
-    dec = [(r["completion_tokens"], r["decode_elapsed_s"]) for r in rows
-           if r["completion_tokens"] and r["decode_elapsed_s"]]
-    mean_dec = sum(c for c, _ in dec) / sum(s for _, s in dec) if dec else None
-    starts = [r["start"] for r in rows if r["start"]]
-    span = "-"
-    if starts:
-        lo = min(starts)
-        hi = max(r["start"] + _row_dur(r) for r in rows if r["start"])
-        day = _dt.datetime.fromtimestamp(lo, tz=_dt.UTC).astimezone()
-        span = f"{day:%Y-%m-%d} {_hms(lo)} → {_hms(hi)} {day:%Z %z}"
-    cards = [
-        ("Turns", str(len(rows))),
-        ("Warm cache reuse", f"{reuse * 100:.1f}%" if reuse is not None else "-"),
-        ("Completion tokens", _fmt_tok(sum(r["completion_tokens"] or 0 for r in rows))),
-        ("Client think tokens", _fmt_tok(None if any(r["client_reasoning_tokens"] is None for r in rows)
-                                         else sum(r["client_reasoning_tokens"] for r in rows))),
-        ("Wall time (turns)", _fmt_dur(None if any(r["wall_s"] is None for r in rows)
-                                      else sum(r["wall_s"] for r in rows))),
-        ("Mean decode", f"{mean_dec:.1f} tok/s" if mean_dec else "-"),
-        ("Thinking before the answer", _fmt_thinking(_thinking_summary(rows))),
-    ]
-    join_mode = joined["join_mode"]
-    session = joined["session"]
-    header = (f'<h1>mtplx trace report</h1><p class="meta"><b>{_esc(session_id)}</b>'
-              f' · {_esc(session.get("title") or "untitled")}<br>{_esc(session.get("directory") or "-")}'
-              f' · {_esc(span)} · port {port} · join: {join_mode}</p><div class="tiles">'
-              + "".join(f'<div class="tile"><div class="tl">{_esc(k)}</div><div class="tv">{_esc(v)}</div></div>'
-                        for k, v in cards) + "</div>")
-    pathology = _card("Pathology flags", '<ul class="flags">' + "".join(
-        f'<li><span class="bang">!!</span>{_esc(f)}</li>' for f in flags) + "</ul>"
-        if flags else _QUIET.format("none detected"))
+        warm = [r for r in rows[1:] if r["prompt_tokens"] and r["cached_tokens"] is not None]
+        reuse = (sum(r["cached_tokens"] or 0 for r in warm)
+                 / max(1, sum(r["prompt_tokens"] or 0 for r in warm))) if warm else None
+        dec = [(r["completion_tokens"], r["decode_elapsed_s"]) for r in rows
+               if r["completion_tokens"] and r["decode_elapsed_s"]]
+        mean_dec = sum(c for c, _ in dec) / sum(s for _, s in dec) if dec else None
+        starts = [r["start"] for r in rows if r["start"]]
+        span = "-"
+        if starts:
+            lo = min(starts)
+            hi = max(r["start"] + _row_dur(r) for r in rows if r["start"])
+            day = _dt.datetime.fromtimestamp(lo, tz=_dt.UTC).astimezone()
+            span = f"{day:%Y-%m-%d} {_hms(lo)} → {_hms(hi)} {day:%Z %z}"
+        cards = [
+            ("Turns", str(len(rows))),
+            ("Warm cache reuse", f"{reuse * 100:.1f}%" if reuse is not None else "-"),
+            ("Completion tokens", _fmt_tok(sum(r["completion_tokens"] or 0 for r in rows))),
+            ("Client think tokens", _fmt_tok(None if any(r["client_reasoning_tokens"] is None for r in rows)
+                                             else sum(r["client_reasoning_tokens"] for r in rows))),
+            ("Wall time (turns)", _fmt_dur(None if any(r["wall_s"] is None for r in rows)
+                                          else sum(r["wall_s"] for r in rows))),
+            ("Mean decode", f"{mean_dec:.1f} tok/s" if mean_dec else "-"),
+            ("Thinking before the answer", _fmt_thinking(_thinking_summary(rows))),
+        ]
+        prio_counts: dict[str, int] = {}
+        for r in rows:
+            if r.get("request_priority") is not None:
+                lbl = r.get("priority_label") or str(r["request_priority"])
+                prio_counts[lbl] = prio_counts.get(lbl, 0) + 1
+        if prio_counts:
+            cards.append(("X-MTPLX-Priority", " · ".join(f"{n} {lbl}" for lbl, n in prio_counts.items())))
+        health_preemptions = _summarize_health_preemptions(system)
+        req_preemptions = [r for r in rows if r.get("prefill_preemptions") is not None]
+        if req_preemptions:
+            tot_p = sum(int(r["prefill_preemptions"] or 0) for r in req_preemptions)
+            tot_w = sum(float(r["prefill_preemption_wait_s"] or 0.0) for r in req_preemptions)
+            has_w = any(r.get("prefill_preemption_wait_s") is not None for r in req_preemptions)
+            cards.append(("Prefill preemptions", f"{_fmt_tok(tot_p)} ({tot_w:.2f}s)" if has_w else _fmt_tok(tot_p)))
+        elif health_preemptions and health_preemptions.get("prefill_preemptions") is not None:
+            hp_p = health_preemptions["prefill_preemptions"]
+            hp_w = health_preemptions.get("prefill_preemption_wait_s")
+            cards.append(("Prefill preemptions", f"{_fmt_tok(hp_p)} ({hp_w:.2f}s)" if hp_w is not None else _fmt_tok(hp_p)))
+        join_mode = joined["join_mode"]
+        session = joined["session"]
+        header = (f'<h1>mtplx trace report</h1><p class="meta"><b>{_esc(session_id)}</b>'
+                  f' · {_esc(session.get("title") or "untitled")}<br>{_esc(session.get("directory") or "-")}'
+                  f' · {_esc(span)} · port {port} · join: {join_mode}</p><div class="tiles">'
+                  + "".join(f'<div class="tile"><div class="tl">{_esc(k)}</div><div class="tv">{_esc(v)}</div></div>'
+                            for k, v in cards) + "</div>")
+        pathology = _card("Pathology flags", '<ul class="flags">' + "".join(
+            f'<li><span class="bang">!!</span>{_esc(f)}</li>' for f in flags) + "</ul>"
+            if flags else _QUIET.format("none detected"))
 
-    digest, pending, by_turn = [], None, {r["turn"]: r for r in rows}
-    for turn in joined["turns"]:
-        if turn["kind"] == "user":
-            pending = _user_snippet(conn, turn["message"]) or pending
-            continue
-        reasoning_chars, output_chars = _part_chars(conn, turn["message"])
-        digest.append({"row": by_turn[turn["turn"]], "prompt": pending,
-                       "reasoning_chars": reasoning_chars, "output_chars": output_chars})
-        pending = None
+        digest, pending, by_turn = [], None, {r["turn"]: r for r in rows}
+        for turn in joined["turns"]:
+            if turn["kind"] == "user":
+                pending = _user_snippet(conn, turn["message"]) or pending
+                continue
+            reasoning_chars, output_chars = _part_chars(conn, turn["message"])
+            digest.append({"row": by_turn[turn["turn"]], "prompt": pending,
+                           "reasoning_chars": reasoning_chars, "output_chars": output_chars})
+            pending = None
 
-    page = ('<!doctype html><html><head><meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f"<title>mtplx trace — {_esc(session_id)}</title><style>" + _CSS + "</style></head><body><main>"
-            + header + pathology + _sec_attribution(joined, system)
-            + _sec_timeline(rows) + _sec_cache(rows) + _sec_tps(rows)
-            + _sec_mtp(rows) + _sec_inspector(joined, conn, getattr(args, "ar_tok_s", None), system)
-            + _sec_scatter(receipts, session_ids, port) + _sec_digest(digest)
-            + '</main><div id="tip"></div><script>' + _JS + "</script></body></html>")
+        page = ('<!doctype html><html><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                f"<title>mtplx trace — {_esc(session_id)}</title><style>" + _CSS + "</style></head><body><main>"
+                + header + pathology + _sec_priority_preemption(rows, system) + _sec_attribution(joined, system)
+                + _sec_timeline(rows) + _sec_cache(rows) + _sec_tps(rows)
+                + _sec_mtp(rows) + _sec_inspector(joined, conn, getattr(args, "ar_tok_s", None), system)
+                + _sec_scatter(receipts, session_ids, port) + _sec_digest(digest)
+                + '</main><div id="tip"></div><script>' + _JS + "</script></body></html>")
 
-    out_path = Path(args.out).expanduser() if args.out else METRICS_DIR / "reports" / f"{session_id}.html"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(page, encoding="utf-8")
-    print(f"wrote {out_path} ({out_path.stat().st_size:,} bytes)")
-    if getattr(args, "open", False):
-        subprocess.run(["open", str(out_path)], check=False)
-    return 0
+        out_path = Path(args.out).expanduser() if getattr(args, "out", None) else METRICS_DIR / "reports" / f"{session_id}.html"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(page, encoding="utf-8")
+        print(f"wrote {out_path} ({out_path.stat().st_size:,} bytes)")
+        if getattr(args, "open", False):
+            subprocess.run(["open", str(out_path)], check=False)
+        return 0
+    finally:
+        if conn is not None:
+            conn.close()
