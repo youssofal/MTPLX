@@ -34,7 +34,13 @@ from .a3b_compiled_target_prefix import (
 from .a3b_whole_moe import validate_a3b_whole_moe_request
 from .adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from .adaptive_dtemp import build_adaptive_dtemp_controller
-from .attention_context import attention_phase, exact_verify, model_forward_kind
+from .attention_context import (
+    attention_phase,
+    exact_verify,
+    model_forward_kind,
+    row_stable_verify,
+    row_stable_verify_enabled,
+)
 from .checkpoint_anchors import (
     AnchorPlan,
     CheckpointSink,
@@ -10690,7 +10696,10 @@ def generate_mtp1(
 
         if verify_strategy == "sequential":
             started = time.perf_counter()
-            with attention_phase("decode_verify"):
+            with (
+                attention_phase("decode_verify"),
+                row_stable_verify(sampler.temperature <= 0),
+            ):
                 verify_logits, verify_hidden = rt.forward_ar(
                     mx.array([[primary]]),
                     cache=cache,
@@ -10800,7 +10809,10 @@ def generate_mtp1(
         captures = None
         if verify_strategy in {"capture", "capture_commit", "graphbank_capture_commit"}:
             started = time.perf_counter()
-            with attention_phase("decode_verify"):
+            with (
+                attention_phase("decode_verify"),
+                row_stable_verify(sampler.temperature <= 0),
+            ):
                 if graphbank is not None:
                     verify_logits, verify_hidden, captures = (
                         graphbank.forward_ar_capture(
@@ -10916,7 +10928,10 @@ def generate_mtp1(
                         rollback_time += elapsed_rollback
                         _add_timing(event, "rollback", elapsed_rollback)
                         started = time.perf_counter()
-                        with attention_phase("decode_verify"):
+                        with (
+                            attention_phase("decode_verify"),
+                            row_stable_verify(sampler.temperature <= 0),
+                        ):
                             logits_next, hidden_next = rt.forward_ar(
                                 mx.array([[primary]]),
                                 cache=cache,
@@ -10965,7 +10980,10 @@ def generate_mtp1(
                         event["pending_primary"] = int(correction)
                     else:
                         started = time.perf_counter()
-                        with attention_phase("decode_verify"):
+                        with (
+                            attention_phase("decode_verify"),
+                            row_stable_verify(sampler.temperature <= 0),
+                        ):
                             logits_next, hidden_next = rt.forward_ar(
                                 mx.array([[primary, int(correction)]]),
                                 cache=cache,
@@ -10992,6 +11010,7 @@ def generate_mtp1(
         with (
             attention_phase("decode_verify"),
             model_forward_kind("target_verify"),
+            row_stable_verify(sampler.temperature <= 0),
         ):
             if graphbank is not None:
                 verify_logits, verify_hidden = graphbank.forward_ar(
@@ -11086,6 +11105,7 @@ def generate_mtp1(
             with (
                 attention_phase("decode_verify"),
                 model_forward_kind("repair"),
+                row_stable_verify(sampler.temperature <= 0),
             ):
                 logits_next, hidden_next = rt.forward_ar(
                     mx.array([[primary]]),
@@ -12136,8 +12156,12 @@ def generate_mtpk(
     ):
         # The install keys and binds the shared verify trace, so it must see
         # the same kernel route the request's verify forwards run under
-        # (main keys shared traces on exact_verify for the greedy contract).
-        with exact_verify(sampler.temperature <= 0):
+        # (main keys shared traces on exact_verify / row_stable_verify for
+        # the greedy contract).
+        with (
+            exact_verify(sampler.temperature <= 0),
+            row_stable_verify(sampler.temperature <= 0),
+        ):
             compiled_verify_bank.install_fixed_m4(
                 cache,
                 prompt_ids=prompt_ids,
@@ -14037,6 +14061,11 @@ def generate_mtpk(
                     else ccopy_probation_k
                 )
                 _cc_klen = block_for_ext(_cc_ext, _cc_k_now)
+                if sampler.temperature <= 0 and row_stable_verify_enabled():
+                    # Issue #700: keep greedy verify width 1 + len(_cc_block) <= 8
+                    # so SDPA stays in MLX's bit-exact sdpa_vector kernel instead
+                    # of crossing into steel_attention at L_q >= 9.
+                    _cc_klen = min(_cc_klen, 7)
                 _cc_block = [int(t) for t in prompt_ids[_cc_pos:_cc_pos + _cc_klen]]
                 _cc_block = _cc_block[: max(1, max_tokens - len(tokens))]
                 if constraint is not None:
@@ -14071,15 +14100,21 @@ def generate_mtpk(
                     # spikes. Ext domain mirrors NgramIndex.find.
                     _cc_ladder = sorted(
                         {
-                            1 + block_for_ext(_cc_e, ccopy_k)
+                            1
+                            + (
+                                min(7, block_for_ext(_cc_e, ccopy_k))
+                                if sampler.temperature <= 0 and row_stable_verify_enabled()
+                                else block_for_ext(_cc_e, ccopy_k)
+                            )
                             for _cc_e in range(
                                 0, max(0, ccopy_ng_max - ccopy_ng_min) + 1
                             )
                         }
                     )
-                    compiled_verify_bank.prewarm_extended_lengths(
-                        cache, _cc_ladder, hidden_variant=base_hidden_variant
-                    )
+                    with row_stable_verify(sampler.temperature <= 0):
+                        compiled_verify_bank.prewarm_extended_lengths(
+                            cache, _cc_ladder, hidden_variant=base_hidden_variant
+                        )
             if _cc_block:
                 _cc_T = 1 + len(_cc_block)
                 if qsa_mtp_precompute_active:
@@ -14107,7 +14142,10 @@ def generate_mtpk(
                         int(compiled_verify_bank.stats["fallback_calls"]),
                     )
                 started_forward = time.perf_counter()
-                with _decode_trunk_scope(vision_splice):
+                with (
+                    _decode_trunk_scope(vision_splice),
+                    row_stable_verify(sampler.temperature <= 0),
+                ):
                     event["verify_width"] = 1 + len(_cc_block)
                     if _cc_bank_route:
                         # Native-length dispatch; the bank's extended window
@@ -14260,7 +14298,10 @@ def generate_mtpk(
                     rollback_after_verify(cache, _cc_before, verified_tokens=_cc_T)
                     rollback_time += time.perf_counter() - started_rollback
                     started = time.perf_counter()
-                    with _decode_trunk_scope(vision_splice):
+                    with (
+                        _decode_trunk_scope(vision_splice),
+                        row_stable_verify(sampler.temperature <= 0),
+                    ):
                         _cc_l2, _cc_h2 = rt.forward_ar(
                             mx.array([[primary]]),
                             cache=cache,
@@ -14387,6 +14428,11 @@ def generate_mtpk(
                     else ccopy_probation_k
                 )
                 _cb_klen = block_for_ext(_cb_ext, _cb_k_now)
+                if sampler.temperature <= 0 and row_stable_verify_enabled():
+                    # Issue #700: keep greedy verify width 1 + len(_cb_block) <= 8
+                    # so SDPA stays in MLX's bit-exact sdpa_vector kernel instead
+                    # of crossing into steel_attention at L_q >= 9.
+                    _cb_klen = min(_cb_klen, 7)
                 _cb_block = [int(t) for t in prompt_ids[_cb_pos:_cb_pos + _cb_klen]]
                 _cb_block = _cb_block[: max(1, max_tokens - len(tokens))]
                 if constraint is not None:
@@ -14449,6 +14495,7 @@ def generate_mtpk(
                 with (
                     _decode_trunk_scope(vision_splice),
                     model_forward_kind("target_verify"),
+                    row_stable_verify(sampler.temperature <= 0),
                     _cb_scope,
                 ):
                     # A full-length block replays on the fixed-M4 bank when
@@ -14551,7 +14598,10 @@ def generate_mtpk(
                     rollback_after_verify(cache, _cb_before, verified_tokens=_cb_T)
                     rollback_time += time.perf_counter() - started_rollback
                     started = time.perf_counter()
-                    with _decode_trunk_scope(vision_splice):
+                    with (
+                        _decode_trunk_scope(vision_splice),
+                        row_stable_verify(sampler.temperature <= 0),
+                    ):
                         _cb_l2, _cb_h2 = rt.forward_ar(
                             mx.array([[primary]]),
                             cache=cache,
@@ -15750,11 +15800,11 @@ def generate_mtpk(
             # of this loop enters the same scope.
             _decode_trunk_scope(vision_splice),
             model_forward_kind("target_verify"),
-            # Greedy exactness contract: at t<=0 the verify forward must use
-            # stock matmuls so MTP argmax matches AR argmax at near-ties (the
-            # vk/nax lanes are ~6e-3 off stock, flip band ~1.6e-2 measured
-            # 2026-08-29). Sampled requests keep the fast kernels.
+            # Greedy exactness contract: at t<=0 the verify forward must match
+            # M=1 AR numerics (row-stable affine QMV + precise attention gate).
+            # Sampled requests keep the fast vk/nax kernels.
             exact_verify(sampler.temperature <= 0),
+            row_stable_verify(sampler.temperature <= 0),
             family_capture_scope,
         ):
             if verify_strategy in {"capture_commit", "graphbank_capture_commit"}:
@@ -16652,7 +16702,10 @@ def generate_mtpk(
                     )
             if lazy_bonus_verify:
                 started_bonus_commit_forward = time.perf_counter()
-                with _decode_trunk_scope(vision_splice):
+                with (
+                    _decode_trunk_scope(vision_splice),
+                    row_stable_verify(sampler.temperature <= 0),
+                ):
                     bonus_commit_logits, bonus_commit_hidden = rt.forward_ar(
                         mx.array([[int(draft_tokens[-1])]]),
                         cache=cache,
@@ -17083,6 +17136,7 @@ def generate_mtpk(
             with (
                 _decode_trunk_scope(vision_splice),
                 model_forward_kind("repair"),
+                row_stable_verify(sampler.temperature <= 0),
             ):
                 if generic_compiled_target_prefix and compiled_verify_bank is not None:
                     repair_logits, repair_hidden, _repair_captures = (
@@ -17267,7 +17321,10 @@ def generate_mtpk(
                 )
                 commit_time += time.perf_counter() - commit_started
             commit_started = time.perf_counter()
-            with _decode_trunk_scope(vision_splice):
+            with (
+                _decode_trunk_scope(vision_splice),
+                row_stable_verify(sampler.temperature <= 0),
+            ):
                 commit_logits, commit_hidden = rt.forward_ar(
                     mx.array([[pending_token]]),
                     cache=cache,
@@ -17817,7 +17874,10 @@ def generate_mtpa(
         _add_timing(event, "snapshot", elapsed_snapshot)
         verify_input = [primary] + draft_tokens
         started = time.perf_counter()
-        with attention_phase("decode_verify"):
+        with (
+            attention_phase("decode_verify"),
+            row_stable_verify(sampler.temperature <= 0),
+        ):
             verify_logits, verify_hidden = rt.forward_ar(
                 mx.array([verify_input]),
                 cache=cache,
@@ -17908,7 +17968,10 @@ def generate_mtpa(
         rollback_time += elapsed_rollback
         _add_timing(event, "rollback", elapsed_rollback)
         started = time.perf_counter()
-        with attention_phase("decode_verify"):
+        with (
+            attention_phase("decode_verify"),
+            row_stable_verify(sampler.temperature <= 0),
+        ):
             repair_logits, repair_hidden = rt.forward_ar(
                 mx.array([committed]),
                 cache=cache,

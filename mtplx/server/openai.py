@@ -28924,6 +28924,50 @@ def _agent_tool_contract_client_hint(
     return None
 
 
+def _content_contains_vision_image(content: Any) -> bool:
+    if isinstance(content, str):
+        return _VISION_PLACEHOLDER in content
+    if not isinstance(content, (list, tuple)):
+        return False
+    for item in content:
+        if isinstance(item, Mapping):
+            item_type = str(item.get("type") or "").strip().lower()
+            if (
+                item_type in {"image_url", "image", "input_image"}
+                or "image_url" in item
+                or "image" in item
+            ):
+                return True
+            if "content" in item and _content_contains_vision_image(item.get("content")):
+                return True
+        else:
+            item_type = str(getattr(item, "type", None) or "").strip().lower()
+            if (
+                item_type in {"image_url", "image", "input_image"}
+                or getattr(item, "image_url", None) is not None
+                or getattr(item, "image", None) is not None
+            ):
+                return True
+            nested = getattr(item, "content", None)
+            if nested is not None and _content_contains_vision_image(nested):
+                return True
+    return False
+
+
+def _messages_contain_vision_images(messages: Sequence[Any] | None) -> bool:
+    """Return True if any message in the conversation carries a vision image."""
+    if not messages:
+        return False
+    for message in messages:
+        if isinstance(message, Mapping):
+            content = message.get("content")
+        else:
+            content = getattr(message, "content", None)
+        if _content_contains_vision_image(content):
+            return True
+    return False
+
+
 def _tool_prompt_mode_for_request(
     args: argparse.Namespace,
     *,
@@ -28932,6 +28976,7 @@ def _tool_prompt_mode_for_request(
     tools_active: bool,
     backend: BackendDescriptor | None = None,
     prefers_parallel_tool_calls: bool = False,
+    has_vision_input: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     launch_mode = _tool_prompt_mode_from_args(args)
     requested_mode = _request_tool_prompt_mode_override(
@@ -28969,8 +29014,18 @@ def _tool_prompt_mode_for_request(
         mode = requested_mode
         source = "request"
     elif tools_active and client_hint == "opencode":
-        mode = _TOOL_PROMPT_MODE_COMPACT
-        source = "client:opencode"
+        if has_vision_input:
+            # Issue #584: OpenCode's compact tool-prompt omits the chat
+            # template's native tool schema block and XML parameter examples,
+            # causing vision turns after screenshots to emit corrupted
+            # <parameter=...> tags. Use hybrid on vision turns so screenshots
+            # get the same reliable tool-calling contract as other clients;
+            # text-only OpenCode turns remain on compact.
+            mode = _TOOL_PROMPT_MODE_HYBRID
+            source = "client:opencode:vision"
+        else:
+            mode = _TOOL_PROMPT_MODE_COMPACT
+            source = "client:opencode"
     elif tools_active and client_hint is not None and prefers_parallel_tool_calls:
         # PI and Hermes normally use the richer hybrid contract for agent
         # choreography. The declarative sibling-call mode is more reliable

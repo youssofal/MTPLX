@@ -748,7 +748,11 @@ def install_nax_qlinear_patch() -> dict[str, object]:
 
     original = nn.QuantizedLinear.__call__
 
-    from .attention_context import current_attention_phase, exact_verify_required
+    from .attention_context import (
+        current_attention_phase,
+        exact_verify_required,
+        row_stable_verify_required,
+    )
     from .kernel_selfcheck import lane_disabled
 
     def patched(self, x: mx.array) -> mx.array:  # type: ignore[no-untyped-def]
@@ -760,6 +764,11 @@ def install_nax_qlinear_patch() -> dict[str, object]:
             nax_qlinear_fallback_counts["exact_t0"] = (
                 nax_qlinear_fallback_counts.get("exact_t0", 0) + 1
             )
+            return original(self, x)
+        if row_stable_verify_required():
+            # Issue #700: greedy (t<=0) MTP verify runs through the row-stable
+            # mx.quantized_matmul route so every verify row matches M=1 AR
+            # bit-for-bit without changing sampled (t>0) turbo routing.
             return original(self, x)
         bits = int(getattr(self, "bits", 0) or 0)
         group_size = int(getattr(self, "group_size", 0) or 0)

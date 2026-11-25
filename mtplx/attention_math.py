@@ -13,7 +13,7 @@ compiled expression; prefill and plain decode keep the stock one.
 
 import mlx.core as mx
 
-from .attention_context import current_attention_phase
+from .attention_context import current_attention_phase, row_stable_verify_required
 
 
 @mx.compile
@@ -38,6 +38,10 @@ def _f32_attention_gate(output: mx.array, gate: mx.array) -> mx.array:
 
 def attention_gate(output: mx.array, gate: mx.array) -> mx.array:
     if current_attention_phase() == "decode_verify":
+        if row_stable_verify_required():
+            from .row_stable_verify import precise_attention_gate
+
+            return precise_attention_gate(output, gate)
         if gate.dtype == mx.bfloat16:
             return _bf16_attention_gate(output, gate)
         if gate.dtype == mx.float32:

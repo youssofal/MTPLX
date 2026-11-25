@@ -239,7 +239,19 @@ class SpecDecodeGraphBank:
             )
 
         try:
-            key = (kind, length, str(hidden_variant or ""), _cache_container_signature(cache))
+            from .attention_context import (
+                exact_verify_required,
+                row_stable_verify_required,
+            )
+
+            key = (
+                kind,
+                length,
+                str(hidden_variant or ""),
+                _cache_container_signature(cache),
+                bool(exact_verify_required()),
+                bool(row_stable_verify_required()),
+            )
             fn = self._compiled.get(key)
             if fn is None:
                 if kind == "capture":
@@ -298,10 +310,10 @@ class SpecDecodeGraphBank:
         data["allow_python_cache_capture"] = self.allow_python_cache_capture
         data["promote_tensor_offsets"] = self.promote_tensor_offsets
         data["capture_backend"] = self.capture_backend
-        data["compiled_lengths"] = sorted({length for _, length, _, _ in self._compiled})
+        data["compiled_lengths"] = sorted({entry[1] for entry in self._compiled})
         data["compiled_paths"] = [
             f"{kind}:{length}"
-            for kind, length in sorted({(kind, length) for kind, length, _, _ in self._compiled})
+            for kind, length in sorted({(entry[0], entry[1]) for entry in self._compiled})
         ]
         data["compiled_entry_count"] = len(self._compiled)
         data["rope_delta"] = (
@@ -5455,7 +5467,10 @@ class CompiledVerifyBank:
                 )
             )
         spec_sig = tuple(self._spec or [])
-        from .attention_context import exact_verify_required
+        from .attention_context import (
+            exact_verify_required,
+            row_stable_verify_required,
+        )
 
         global_key = (
             id(self.runtime),
@@ -5467,12 +5482,13 @@ class CompiledVerifyBank:
             int(length),
             str(hidden_variant or ""),
             int(key[2]),
-            # Kernel-route dimension: a trace compiled under the sampled
+            # Kernel-route dimensions: a trace compiled under the sampled
             # (vk/nax) verify route bakes those kernels into the graph; a
-            # greedy (t<=0, stock-route) request must never replay it, and
-            # vice versa. Without this key a t=0.6 request's shared trace
-            # would silently serve a t=0 request with non-exact kernels.
+            # greedy (t<=0, row-stable / stock-route) request must never replay
+            # it, and vice versa. Without these keys a t=0.6 request's shared
+            # trace would silently serve a t=0 request with non-exact kernels.
             bool(exact_verify_required()),
+            bool(row_stable_verify_required()),
             # Input-signature dimension: an image request's step takes the
             # rotary delta as one more graph input. The VALUE never keys
             # anything, so every image request of the process shares one

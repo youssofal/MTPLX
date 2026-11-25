@@ -759,6 +759,10 @@ def resolve_request_policy(
         and thinking_enabled
         and srv._reasoning_parser_for_state(state) in {"qwen3", "step3p5"}
     )
+    has_vision_input = bool(
+        srv._messages_contain_vision_images(request.messages)
+        or srv._messages_contain_vision_images(messages_for_generation)
+    )
     tool_prompt_mode, tool_prompt_mode_resolution = srv._tool_prompt_mode_for_request(
         state.args,
         headers=headers,
@@ -768,6 +772,7 @@ def resolve_request_policy(
         prefers_parallel_tool_calls=srv._request_prefers_parallel_tool_calls(
             request
         ),
+        has_vision_input=has_vision_input,
     )
     template_tool_prompt_mode = tool_prompt_mode
     if chat and read_only_force_answer_contract_active and tools_active:
@@ -794,6 +799,7 @@ def resolve_request_policy(
             prefers_parallel_tool_calls=srv._request_prefers_parallel_tool_calls(
                 request
             ),
+            has_vision_input=has_vision_input,
         )
     if not chat:
         return RequestPolicy(

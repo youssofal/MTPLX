@@ -55,6 +55,10 @@ _EXACT_VERIFY_REQUIRED: ContextVar[bool] = ContextVar(
     "mtplx_exact_verify_required",
     default=False,
 )
+_ROW_STABLE_VERIFY_REQUIRED: ContextVar[bool] = ContextVar(
+    "mtplx_row_stable_verify_required",
+    default=False,
+)
 
 # The t<=0 stock-matmul guard is OPT-IN as of 2026-08-31 (founder order:
 # restore turbo at greedy). Receipts (SPEEDWAR-20260831/turbo-guard-27b):
@@ -120,6 +124,37 @@ def exact_verify(required: bool) -> Iterator[None]:
         yield
     finally:
         _EXACT_VERIFY_REQUIRED.reset(token)
+
+
+def row_stable_verify_enabled() -> bool:
+    """Whether greedy (t<=0) MTP verify enforces row-stable M==1 numerics (ON by default).
+
+    Disable with ``MTPLX_ROW_STABLE_GREEDY_VERIFY=0`` for diagnostics.
+    """
+    raw = os.environ.get("MTPLX_ROW_STABLE_GREEDY_VERIFY")
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def row_stable_verify_required() -> bool:
+    """True while the current greedy verify forward must match M=1 AR bit-for-bit."""
+    return bool(_ROW_STABLE_VERIFY_REQUIRED.get())
+
+
+@contextmanager
+def row_stable_verify(required: bool) -> Iterator[None]:
+    """Scope greedy (t<=0) MTP verify/repair forwards for M==1 AR exactness."""
+    active = bool(required) and row_stable_verify_enabled()
+    if active:
+        from .row_stable_verify import ensure_row_stable_qmm_hook
+
+        ensure_row_stable_qmm_hook()
+    token = _ROW_STABLE_VERIFY_REQUIRED.set(active)
+    try:
+        yield
+    finally:
+        _ROW_STABLE_VERIFY_REQUIRED.reset(token)
 
 
 @contextmanager
