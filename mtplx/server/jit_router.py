@@ -1,0 +1,1452 @@
+"""Just-in-time model loading for ``mtplx serve --jit``.
+
+One MTPLX server process owns one model: its Metal buffers are wired, its
+family patches are process-global, and a 20-70 GB pack cannot be released
+reliably inside a live interpreter. So switching models means switching
+processes. This module is a small front door that owns the public port,
+reads the ``model`` field of each request, and keeps exactly one ordinary
+``mtplx serve`` child running for the model that was asked for. A request
+for a different model reserves the swap, drains the requests in flight,
+stops the old child (whole process group, so the wrapper cannot orphan the
+wired server), starts the new one through the same ``mtplx serve --model``
+path a user would type, and replays the request against it.
+
+Stdlib only (plus MLX-free MTPLX planning helpers): the router must run in
+every install flavor and must never import MLX.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
+
+# Bodies that carry a ``model`` the router must route on.
+MODEL_ROUTED_PATHS = frozenset(
+    {
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/completions",
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+    }
+)
+# Cadence of SSE comments while a streaming request waits for a model load,
+# well under the 120 s client inactivity timeout and the 5 s the server itself
+# uses before its first token.
+KEEPALIVE_INTERVAL_S = 5.0
+CHILD_READY_TIMEOUT_S = 900.0
+CHILD_STOP_GRACE_S = 20.0
+_CATALOG_TTL_S = 10.0
+_HOP_BY_HOP = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+    }
+)
+# Headers owned by the router that must never be forwarded to the loopback child.
+_STRIPPED_PROXY_HEADERS = frozenset({"host", "authorization", "x-api-key"})
+# Environment variables that configure API-key auth on a child server; the
+# supervisor proxy owns auth and runs its loopback child with ``--no-auth``.
+_CHILD_SCRUBBED_ENV_KEYS = frozenset(
+    {"MTPLX_API_KEY", "MTPLX_AUTH", "MTPLX_API_KEY_FILE"}
+)
+# serve flags the router owns and must not forward to a child. Every one
+# takes a value except the ones in _JIT_VALUELESS_FLAGS.
+_JIT_STRIPPED_VALUE_FLAGS = frozenset(
+    {
+        "--model",
+        "--model-id",
+        "--host",
+        "--port",
+        "--jit-models",
+        "--jit-idle-unload",
+        "--api-key",
+        "--api-key-file",
+    }
+)
+_JIT_VALUELESS_FLAGS = frozenset(
+    {"--jit", "--open-browser", "--dry-run", "--no-auth", "--trust-network"}
+)
+_GIB = 1024**3
+_LOCALHOST_BINDS = frozenset({"", "127.0.0.1", "::1", "localhost"})
+
+
+class JitError(Exception):
+    """A request the router can answer without touching a child."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class JitModel:
+    """One model the router can load, as a client names it."""
+
+    model_id: str
+    ref: str
+    peak_memory_gib: float | None
+    names: frozenset[str]
+    weights_bytes: int | None = None
+
+
+def _key(value: str) -> str:
+    return value.strip().lower().replace("\\", "/").replace("--", "/")
+
+
+def _model_weights_bytes(model_path: str | Path) -> int | None:
+    """Wired ``*.safetensors`` bytes under ``model_path``, excluding SSD sidecars.
+
+    Mirrors ``engine_session.model_weights_bytes`` without importing MLX.
+    Follows symlinks (e.g. Hugging Face Hub snapshot trees) while deduplicating
+    inodes and guarding against directory symlink cycles.
+    """
+    from mtplx.memory_plan import NGRAM_TABLE_FILENAME
+
+    try:
+        root = Path(str(model_path)).expanduser()
+        if not root.is_dir():
+            return None
+        total = 0
+        seen_dirs: set[tuple[int, int]] = set()
+        seen_files: set[tuple[int, int]] = set()
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+            try:
+                dir_stat = os.stat(dirpath)
+                dir_key = (dir_stat.st_dev, dir_stat.st_ino)
+            except OSError:
+                dirnames.clear()
+                continue
+            if dir_key in seen_dirs:
+                dirnames.clear()
+                continue
+            seen_dirs.add(dir_key)
+            for filename in filenames:
+                if not filename.endswith(".safetensors"):
+                    continue
+                if filename == NGRAM_TABLE_FILENAME:
+                    continue
+                try:
+                    file_stat = os.stat(os.path.join(dirpath, filename))
+                except OSError:
+                    continue
+                file_key = (file_stat.st_dev, file_stat.st_ino)
+                if file_key in seen_files:
+                    continue
+                seen_files.add(file_key)
+                total += int(file_stat.st_size)
+        return total if total > 0 else None
+    except Exception:
+        return None
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        if not path.is_file():
+            return None
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _parse_byte_size(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    text = str(raw).strip().upper()
+    if not text:
+        return None
+    suffixes = (("T", 1024**4), ("G", _GIB), ("M", 1024**2), ("K", 1024))
+    scale = 1
+    for suffix, factor in suffixes:
+        if text.endswith(suffix + "IB"):
+            text, scale = text[:-3], factor
+            break
+        if text.endswith(suffix + "B"):
+            text, scale = text[:-2], factor
+            break
+        if text.endswith(suffix):
+            text, scale = text[:-1], factor
+            break
+    try:
+        value = int(float(text) * scale)
+    except (ValueError, OverflowError):
+        return None
+    return value if value > 0 else None
+
+
+def _argv_flag_value(raw_argv: Iterable[str], flag: str) -> str | None:
+    tokens = list(raw_argv)
+    found: str | None = None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token == flag:
+            if index < len(tokens):
+                found = tokens[index]
+                index += 1
+        elif token.startswith(flag + "="):
+            found = token.split("=", 1)[1]
+    return found
+
+
+def discover_models(
+    *,
+    cache_dir: str | None = None,
+    search_dirs: Iterable[str] | None = None,
+    allow: Iterable[str] | None = None,
+) -> list[JitModel]:
+    """Complete local installs, optionally limited to an allowlist.
+
+    Only models that are on disk are listed: advertising a model the daemon
+    cannot load ends in a 400 or a download in the middle of a request.
+    """
+
+    from mtplx.default_models import public_model_id_for_ref
+    from mtplx.model_catalog import (
+        _is_complete_install,
+        catalog_model_matching,
+        scan_installed_models,
+    )
+
+    allow_list = [str(ref).strip() for ref in allow if str(ref).strip()] if allow else []
+    allowed: set[str] | None = None
+    if allow_list:
+        allowed = set()
+        for ref in allow_list:
+            catalog = catalog_model_matching(ref)
+            allowed.add(_key(ref))
+            if catalog is not None:
+                allowed.add(_key(catalog.hf_model_id))
+                allowed.add(_key(catalog.id))
+            expanded = Path(ref).expanduser()
+            if expanded.exists():
+                allowed.add(_key(str(expanded.resolve(strict=False))))
+
+    models: list[JitModel] = []
+    seen_paths: set[str] = set()
+    for installed in scan_installed_models(cache_dir, search_dirs=search_dirs):
+        catalog = installed.catalog
+        model_id = catalog.hf_model_id if catalog else installed.name
+        names = {
+            _key(model_id),
+            _key(installed.name),
+            _key(installed.display_name),
+            _key(str(installed.path)),
+            _key(str(installed.path.resolve(strict=False))),
+            _key(installed.path.name),
+            _key(public_model_id_for_ref(installed.path)),
+        }
+        if catalog is not None:
+            names.update(
+                {
+                    _key(catalog.id),
+                    _key(catalog.display_name),
+                    *(_key(alias) for alias in catalog.aliases),
+                    _key(public_model_id_for_ref(catalog.hf_model_id)),
+                }
+            )
+        if allowed is not None and not (names & allowed):
+            continue
+        identity = os.path.normcase(str(installed.path.resolve(strict=False)))
+        seen_paths.add(identity)
+        models.append(
+            JitModel(
+                model_id=model_id,
+                ref=str(installed.path),
+                peak_memory_gib=catalog.peak_memory_gib if catalog else None,
+                names=frozenset(names),
+                weights_bytes=_model_weights_bytes(installed.path),
+            )
+        )
+
+    # Also admit explicit local model folders named in --jit-models even when
+    # they live outside the configured cache/search directories.
+    for ref in allow_list:
+        candidate = Path(ref).expanduser()
+        if not candidate.is_dir():
+            continue
+        resolved = candidate.resolve(strict=False)
+        identity = os.path.normcase(str(resolved))
+        if identity in seen_paths:
+            continue
+        if not _is_complete_install(resolved):
+            continue
+        catalog = catalog_model_matching(resolved)
+        model_id = catalog.hf_model_id if catalog else resolved.name
+        names = {
+            _key(ref),
+            _key(model_id),
+            _key(str(candidate)),
+            _key(str(resolved)),
+            _key(resolved.name),
+            _key(public_model_id_for_ref(resolved)),
+        }
+        if catalog is not None:
+            names.update(
+                {
+                    _key(catalog.id),
+                    _key(catalog.display_name),
+                    *(_key(alias) for alias in catalog.aliases),
+                    _key(public_model_id_for_ref(catalog.hf_model_id)),
+                }
+            )
+        seen_paths.add(identity)
+        models.append(
+            JitModel(
+                model_id=model_id,
+                ref=str(resolved),
+                peak_memory_gib=catalog.peak_memory_gib if catalog else None,
+                names=frozenset(names),
+                weights_bytes=_model_weights_bytes(resolved),
+            )
+        )
+    return models
+
+
+def child_serve_argv(
+    raw_argv: Iterable[str], *, model_ref: str, port: int
+) -> list[str]:
+    """``mtplx serve`` for one model: the user's flags minus the router's."""
+
+    passthrough: list[str] = []
+    tokens = list(raw_argv)
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        head = token.split("=", 1)[0]
+        if head in _JIT_STRIPPED_VALUE_FLAGS:
+            if "=" not in token:
+                index += 1
+            continue
+        if token in _JIT_VALUELESS_FLAGS:
+            continue
+        passthrough.append(token)
+    if passthrough and passthrough[0] == "serve":
+        passthrough = passthrough[1:]
+    return [
+        sys.executable,
+        "-P",
+        "-m",
+        "mtplx.cli",
+        "serve",
+        "--model",
+        model_ref,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--no-auth",
+        *passthrough,
+    ]
+
+
+def child_serve_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment for the internal loopback child, with auth env vars scrubbed."""
+
+    env = dict(os.environ if base_env is None else base_env)
+    for key in _CHILD_SCRUBBED_ENV_KEYS:
+        env.pop(key, None)
+    return env
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _total_ram_gib() -> float | None:
+    try:
+        from mtplx.memory_plan import detect_total_ram_bytes
+
+        total = detect_total_ram_bytes()
+    except Exception:
+        return None
+    return float(total) / float(_GIB) if total else None
+
+
+def _default_read_system_memory() -> Any:
+    try:
+        from mtplx.system_memory import read_system_memory
+
+        return read_system_memory()
+    except Exception:
+        return None
+
+
+class ModelSupervisor:
+    """Keeps at most one ``mtplx serve`` child, swapping it on demand."""
+
+    def __init__(
+        self,
+        *,
+        raw_argv: list[str],
+        discover: Callable[[], list[JitModel]],
+        default_ref: str | None = None,
+        spawn: Callable[[list[str]], subprocess.Popen[Any]] | None = None,
+        ready_timeout_s: float = CHILD_READY_TIMEOUT_S,
+        stop_grace_s: float = CHILD_STOP_GRACE_S,
+        ram_gib: float | None = None,
+        read_memory: Callable[[], Any] | None = None,
+        idle_unload_s: float = 0.0,
+    ) -> None:
+        self._raw_argv = raw_argv
+        self._discover = discover
+        self._default_ref = default_ref
+        self._spawn = spawn or self._spawn_child
+        self._ready_timeout_s = ready_timeout_s
+        self._stop_grace_s = stop_grace_s
+        self._ram_gib = ram_gib if ram_gib is not None else _total_ram_gib()
+        # Only consult live host kernel memory by default when running against
+        # the real machine's RAM; tests that simulate a machine with ``ram_gib``
+        # stay deterministic unless they explicitly pass ``read_memory``.
+        self._read_memory = (
+            read_memory
+            if read_memory is not None
+            else (_default_read_system_memory if ram_gib is None else None)
+        )
+        self._cond = threading.Condition()
+        self._spawn_lock = threading.Lock()
+        self._catalog: list[JitModel] = []
+        self._catalog_at = 0.0
+        self._current: JitModel | None = None
+        self._proc: subprocess.Popen[Any] | None = None
+        self._loading_proc: subprocess.Popen[Any] | None = None
+        self._port: int | None = None
+        self._leases = 0
+        # Reserved BEFORE awaiting ``_leases == 0`` so continuous traffic to
+        # the outgoing model queues behind the pending swap instead of
+        # starving it.
+        self._swapping_to: str | None = None
+        self._shutting_down = False
+        self._idle_unload_s = max(0.0, float(idle_unload_s))
+        self._last_active = time.monotonic()
+        self._reaper_stop = threading.Event()
+        if self._idle_unload_s > 0:
+            threading.Thread(
+                target=self._reap_idle, name="mtplx-jit-reaper", daemon=True
+            ).start()
+
+    # -- model resolution -------------------------------------------------
+
+    def models(self, *, refresh: bool = False) -> list[JitModel]:
+        with self._cond:
+            if refresh or time.monotonic() - self._catalog_at > _CATALOG_TTL_S:
+                self._catalog = self._discover()
+                self._catalog_at = time.monotonic()
+            return list(self._catalog)
+
+    def resolve(self, requested: str | None) -> JitModel:
+        wanted = (requested or "").strip()
+        if not wanted:
+            loaded = self.current
+            wanted = loaded.model_id if loaded else (self._default_ref or "")
+        if not wanted:
+            raise JitError(
+                400,
+                "model_required",
+                "this server loads models on demand, so the request must name one "
+                "in its 'model' field; see GET /v1/models",
+            )
+        key = _key(wanted)
+        for refresh in (False, True):
+            for model in self.models(refresh=refresh):
+                if key in model.names:
+                    return model
+        available = ", ".join(model.model_id for model in self.models()) or "none"
+        raise JitError(
+            404,
+            "model_not_found",
+            f"model {wanted!r} is not installed; installed models: {available}. "
+            "Install one with: mtplx pull <repo>",
+        )
+
+    # -- state ------------------------------------------------------------
+
+    @property
+    def current(self) -> JitModel | None:
+        with self._cond:
+            return self._current if self._alive() else None
+
+    @property
+    def port(self) -> int | None:
+        with self._cond:
+            return self._port if self._alive() else None
+
+    def snapshot(self) -> tuple[JitModel | None, int | None]:
+        with self._cond:
+            if self._alive():
+                return self._current, self._port
+            return None, None
+
+    def _alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    # -- leases -----------------------------------------------------------
+
+    def acquire_current(self) -> int:
+        """Lease whichever model is currently loaded without triggering a load."""
+
+        with self._cond:
+            if self._shutting_down:
+                raise JitError(503, "server_shutting_down", "router is shutting down")
+            if self._alive() and self._swapping_to is None and self._port is not None:
+                self._leases += 1
+                return self._port
+            if self._swapping_to is not None:
+                raise JitError(
+                    503,
+                    "model_swapping",
+                    "a model swap is in progress; retry once the model is ready",
+                )
+            raise JitError(
+                503,
+                "no_model_loaded",
+                "no model is loaded yet; send a request that names one",
+            )
+
+    def acquire(
+        self,
+        model: JitModel,
+        *,
+        tick: Callable[[], None] | None = None,
+        on_wait: Callable[[], None] | None = None,
+    ) -> int:
+        """Load ``model`` if needed and lease it; returns the child's port.
+
+        ``on_wait`` runs at most once, only when a load, swap, or drain wait
+        is actually needed (never on a warm hit or an immediate fit refusal).
+        ``tick`` runs about every KEEPALIVE_INTERVAL_S while this waits, so a
+        streaming caller can keep its connection warm.
+        """
+
+        # Fast-path warm hit: zero waiting, zero early SSE header commit.
+        with self._cond:
+            if self._shutting_down:
+                raise JitError(503, "server_shutting_down", "router is shutting down")
+            if (
+                self._alive()
+                and self._current == model
+                and self._swapping_to is None
+            ):
+                self._leases += 1
+                assert self._port is not None
+                return self._port
+
+        # Refuse an oversized model before reserving a swap slot, pausing
+        # active traffic, or committing SSE 200 headers.
+        self._check_fits(model)
+
+        reserved = False
+        notified_wait = False
+        next_tick = time.monotonic() + KEEPALIVE_INTERVAL_S
+
+        def _notify_wait_unlocked() -> None:
+            nonlocal notified_wait, next_tick
+            if on_wait is not None and not notified_wait:
+                notified_wait = True
+                next_tick = time.monotonic() + KEEPALIVE_INTERVAL_S
+                self._cond.release()
+                try:
+                    on_wait()
+                finally:
+                    self._cond.acquire()
+
+        try:
+            with self._cond:
+                while True:
+                    if self._shutting_down:
+                        raise JitError(
+                            503, "server_shutting_down", "router is shutting down"
+                        )
+                    if (
+                        not reserved
+                        and self._alive()
+                        and self._current == model
+                        and self._swapping_to is None
+                    ):
+                        self._leases += 1
+                        assert self._port is not None
+                        return self._port
+                    # Reserve the swap BEFORE waiting for ``_leases == 0`` so
+                    # new requests targeting the outgoing model queue behind
+                    # this swap rather than starving it.
+                    if not reserved and self._swapping_to is None:
+                        self._swapping_to = model.model_id
+                        reserved = True
+                    # Commit SSE headers only now that a load or wait is real.
+                    _notify_wait_unlocked()
+                    if self._shutting_down:
+                        raise JitError(
+                            503, "server_shutting_down", "router is shutting down"
+                        )
+                    if reserved and self._leases == 0:
+                        break
+                    self._cond.wait(timeout=max(0.05, next_tick - time.monotonic()))
+                    if tick is not None and time.monotonic() >= next_tick:
+                        next_tick = time.monotonic() + KEEPALIVE_INTERVAL_S
+                        self._cond.release()
+                        try:
+                            tick()
+                        finally:
+                            self._cond.acquire()
+            self._swap_to(model, tick)
+            with self._cond:
+                if self._shutting_down:
+                    raise JitError(
+                        503, "server_shutting_down", "router is shutting down"
+                    )
+                self._swapping_to = None
+                reserved = False
+                self._leases += 1
+                self._cond.notify_all()
+                assert self._port is not None
+                return self._port
+        except BaseException:
+            if reserved:
+                with self._cond:
+                    if self._swapping_to == model.model_id:
+                        self._swapping_to = None
+                    self._cond.notify_all()
+            raise
+
+    def release(self) -> None:
+        with self._cond:
+            self._leases = max(0, self._leases - 1)
+            self._last_active = time.monotonic()
+            self._cond.notify_all()
+
+    # -- swap -------------------------------------------------------------
+
+    def _swap_to(self, model: JitModel, tick: Callable[[], None] | None) -> None:
+        self._check_fits(model)
+        with self._cond:
+            if self._shutting_down:
+                raise JitError(503, "server_shutting_down", "router is shutting down")
+        self._stop_child()
+        with self._cond:
+            if self._shutting_down:
+                raise JitError(503, "server_shutting_down", "router is shutting down")
+        port = _free_port()
+        argv = child_serve_argv(self._raw_argv, model_ref=model.ref, port=port)
+        print(f"[mtplx-jit] loading {model.model_id}", file=sys.stderr, flush=True)
+        with self._spawn_lock:
+            with self._cond:
+                if self._shutting_down:
+                    raise JitError(
+                        503, "server_shutting_down", "router is shutting down"
+                    )
+            proc = self._spawn(argv)
+            with self._cond:
+                self._loading_proc = proc
+        try:
+            self._wait_ready(proc, port, tick)
+        except BaseException:
+            with self._cond:
+                if self._loading_proc is proc:
+                    self._loading_proc = None
+            self._terminate(proc)
+            raise
+        with self._cond:
+            if self._loading_proc is proc:
+                self._loading_proc = None
+            if self._shutting_down:
+                aborted = True
+            else:
+                self._proc, self._port, self._current = proc, port, model
+                self._last_active = time.monotonic()
+                aborted = False
+        if aborted:
+            self._terminate(proc)
+            raise JitError(503, "server_shutting_down", "router is shutting down")
+        print(f"[mtplx-jit] {model.model_id} ready", file=sys.stderr, flush=True)
+
+    def _memory_overrides(
+        self, total_ram_bytes: int
+    ) -> tuple[int | None, int | None, bool]:
+        """Resolve ``--memory-budget`` / ``--memory-limit`` (and env counterparts)."""
+        from mtplx.memory_plan import max_engine_bytes
+
+        budget_raw = _argv_flag_value(self._raw_argv, "--memory-budget") or os.environ.get(
+            "MTPLX_MEMORY_BUDGET"
+        )
+        budget_bytes = _parse_byte_size(budget_raw)
+        planning_ram = (
+            min(total_ram_bytes, budget_bytes)
+            if budget_bytes is not None
+            else total_ram_bytes
+        )
+
+        limit_raw = _argv_flag_value(self._raw_argv, "--memory-limit") or os.environ.get(
+            "MTPLX_MEMORY_LIMIT_BYTES"
+        )
+        limit_override: int | None = None
+        limit_explicit = False
+        if limit_raw is not None and str(limit_raw).strip():
+            token = str(limit_raw).strip().lower()
+            if token in {"max", "all"}:
+                limit_override = max_engine_bytes(planning_ram)
+                limit_explicit = True
+            else:
+                parsed = _parse_byte_size(limit_raw)
+                if parsed is not None:
+                    limit_override = parsed
+                    limit_explicit = True
+        return budget_bytes, limit_override, limit_explicit
+
+    def _model_footprint_bytes(self, model: JitModel | None) -> int:
+        if model is None:
+            return 0
+        weights = (
+            model.weights_bytes
+            if model.weights_bytes is not None
+            else _model_weights_bytes(model.ref)
+        )
+        if weights is not None and weights > 0:
+            return int(weights)
+        if model.peak_memory_gib is not None and model.peak_memory_gib > 0:
+            return int(model.peak_memory_gib * _GIB)
+        return 0
+
+    def _check_fits(self, model: JitModel) -> None:
+        """Check ``model`` against usable engine budget and live headroom.
+
+        Runs before stopping the loaded child so a refused swap always leaves
+        the working model serving. Reuses ``mtplx.memory_plan`` and
+        ``mtplx.system_memory`` rather than comparing against raw physical RAM,
+        and measures on-disk weights so non-catalog local models and cached HF
+        repos are sized accurately without false rejections.
+        """
+        from mtplx.memory_plan import (
+            CONTEXT_FLOOR_TOKENS,
+            DEFAULT_DENSE_KV_BYTES_PER_TOKEN,
+            RUNTIME_TRANSIENTS_BYTES,
+            dense_kv_bytes_per_token_from_config,
+            measured_on_tight_machine,
+            plan_memory,
+            qsa_aux_bytes_per_token_from_config,
+            usable_engine_bytes,
+        )
+        from mtplx.system_memory import system_memory_floors
+
+        if self._ram_gib is None or self._ram_gib <= 0:
+            return
+        total_ram_bytes = int(self._ram_gib * _GIB)
+        budget_bytes, limit_override, limit_explicit = self._memory_overrides(
+            total_ram_bytes
+        )
+        weights_bytes = (
+            model.weights_bytes
+            if model.weights_bytes is not None
+            else _model_weights_bytes(model.ref)
+        )
+
+        needed_bytes: int | None = None
+        if weights_bytes is not None and weights_bytes > 0:
+            model_dir = Path(model.ref).expanduser()
+            config = _read_json_dict(model_dir / "config.json")
+            contract = _read_json_dict(model_dir / "mtplx_runtime.json")
+            kv_bpt = (
+                dense_kv_bytes_per_token_from_config(config)
+                or DEFAULT_DENSE_KV_BYTES_PER_TOKEN
+            )
+            aux_bpt = qsa_aux_bytes_per_token_from_config(config)
+            tight_measured = measured_on_tight_machine(contract, weights_bytes)
+            tight_transients: int | None = None
+            resident_floor_bytes: int | None = None
+            if isinstance(config, dict):
+                text_cfg = (
+                    config.get("text_config")
+                    if isinstance(config.get("text_config"), dict)
+                    else config
+                )
+                model_type = str(config.get("model_type") or "").strip().lower()
+                if model_type == "inkling2_loop":
+                    tight_measured = True
+                    tight_transients = 1 * _GIB
+                elif model_type == "laguna" or (
+                    isinstance(text_cfg.get("indexer_n_heads"), int)
+                    and int(text_cfg["indexer_n_heads"]) > 0
+                ):
+                    resident_floor_bytes = weights_bytes + RUNTIME_TRANSIENTS_BYTES
+            plan = plan_memory(
+                total_ram_bytes=total_ram_bytes,
+                model_weights_bytes=weights_bytes,
+                kv_bytes_per_token=kv_bpt,
+                aux_bytes_per_token=aux_bpt,
+                memory_budget_bytes=budget_bytes,
+                usable_bytes_override=limit_override,
+                usable_bytes_explicit=limit_explicit,
+                resident_floor_bytes=resident_floor_bytes,
+                tight_machine_measured=tight_measured,
+                tight_runtime_transients_bytes=tight_transients,
+            )
+            if plan.available and not plan.model_fits:
+                min_needed_bytes = (
+                    weights_bytes
+                    + plan.fixed_cache_bytes
+                    + plan.runtime_transients_bytes
+                    + plan.bank_floor_bytes
+                    + (plan.kv_bytes_per_token_effective + plan.aux_bytes_per_token)
+                    * CONTEXT_FLOOR_TOKENS
+                )
+                raise JitError(
+                    503,
+                    "model_does_not_fit",
+                    f"{model.model_id} needs about {min_needed_bytes / _GIB:.1f} GiB "
+                    f"(weights {weights_bytes / _GIB:.1f} GiB) and the usable engine "
+                    f"memory budget is {plan.usable_bytes / _GIB:.1f} GiB "
+                    f"(of {self._ram_gib:.0f} GiB RAM)",
+                )
+            needed_bytes = (
+                weights_bytes
+                + plan.runtime_transients_bytes
+                + (plan.kv_bytes_per_token_effective + plan.aux_bytes_per_token)
+                * CONTEXT_FLOOR_TOKENS
+            )
+        elif model.peak_memory_gib is not None:
+            planning_ram = (
+                min(total_ram_bytes, budget_bytes)
+                if budget_bytes is not None
+                else total_ram_bytes
+            )
+            usable_bytes = (
+                min(limit_override, total_ram_bytes)
+                if (limit_explicit and limit_override is not None)
+                else usable_engine_bytes(planning_ram)
+            )
+            usable_gib = usable_bytes / float(_GIB)
+            if model.peak_memory_gib > usable_gib:
+                raise JitError(
+                    503,
+                    "model_does_not_fit",
+                    f"{model.model_id} needs about {model.peak_memory_gib:.1f} GiB "
+                    f"and the usable engine memory budget is {usable_gib:.1f} GiB "
+                    f"(of {self._ram_gib:.0f} GiB RAM)",
+                )
+            needed_bytes = int(model.peak_memory_gib * _GIB)
+        else:
+            # Non-catalog model with neither measurable safetensors on disk
+            # nor a catalog peak estimate: degrade gracefully rather than
+            # issuing a false refusal.
+            return
+
+        # Live headroom check: account for memory other desktop apps hold right
+        # now while crediting what stopping the outgoing child will release.
+        if self._read_memory is not None and needed_bytes is not None:
+            try:
+                reading = self._read_memory()
+            except Exception:
+                reading = None
+            if reading is not None and getattr(reading, "total_bytes", 0) > 0:
+                current_loaded = self.current
+                reclaimable = (
+                    self._model_footprint_bytes(current_loaded)
+                    if current_loaded is not None
+                    else 0
+                )
+                reading_total = int(reading.total_bytes)
+                projected_available = min(
+                    reading_total,
+                    int(reading.available_bytes) + reclaimable,
+                )
+                projected_wired = (
+                    max(0, int(getattr(reading, "wired_bytes", 0) or 0) - reclaimable)
+                    + needed_bytes
+                )
+                _shed_floor, abort_floor = system_memory_floors(
+                    reading_total, projected_wired
+                )
+                headroom_bytes = max(0, projected_available - abort_floor)
+                if needed_bytes > headroom_bytes:
+                    raise JitError(
+                        503,
+                        "model_does_not_fit",
+                        f"{model.model_id} needs about {needed_bytes / _GIB:.1f} GiB "
+                        f"but only {headroom_bytes / _GIB:.1f} GiB of available memory "
+                        "headroom remains on this Mac",
+                    )
+
+    @staticmethod
+    def _spawn_child(argv: list[str]) -> subprocess.Popen[Any]:
+        # Own session: the `mtplx serve` wrapper and the server module it
+        # spawns die together on killpg. Killing the wrapper alone leaves the
+        # module holding the whole model wired.
+        return subprocess.Popen(
+            argv,
+            env=child_serve_env(),
+            start_new_session=True,
+        )
+
+    def _wait_ready(
+        self,
+        proc: subprocess.Popen[Any],
+        port: int,
+        tick: Callable[[], None] | None,
+    ) -> None:
+        deadline = time.monotonic() + self._ready_timeout_s
+        next_tick = time.monotonic() + KEEPALIVE_INTERVAL_S
+        while True:
+            if self._shutting_down or self._reaper_stop.is_set():
+                raise JitError(503, "server_shutting_down", "router is shutting down")
+            code = proc.poll()
+            if code is not None:
+                raise JitError(
+                    502,
+                    "model_failed_to_load",
+                    f"the model server exited with status {code} while loading; "
+                    "its output is in the router's terminal",
+                )
+            if _child_healthy(port):
+                return
+            if time.monotonic() > deadline:
+                raise JitError(
+                    504,
+                    "model_load_timeout",
+                    f"the model did not become ready within {self._ready_timeout_s:.0f}s",
+                )
+            if tick is not None and time.monotonic() >= next_tick:
+                tick()
+                next_tick = time.monotonic() + KEEPALIVE_INTERVAL_S
+            self._reaper_stop.wait(0.5)
+
+    def _reap_idle(self) -> None:
+        interval = min(5.0, max(0.05, self._idle_unload_s / 4))
+        while not self._reaper_stop.wait(interval):
+            with self._cond:
+                if (
+                    self._shutting_down
+                    or not self._alive()
+                    or self._leases
+                    or self._swapping_to is not None
+                    or time.monotonic() - self._last_active < self._idle_unload_s
+                ):
+                    continue
+                # Claim the swap slot so a request arriving mid-stop waits
+                # for the unload, then loads the model afresh.
+                self._swapping_to = "<idle-unload>"
+                name = self._current.model_id if self._current else "model"
+            print(
+                f"[mtplx-jit] unloading {name} after {self._idle_unload_s:.0f}s idle",
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                self._stop_child()
+            finally:
+                with self._cond:
+                    if self._swapping_to == "<idle-unload>":
+                        self._swapping_to = None
+                    self._cond.notify_all()
+
+    def _stop_child(self) -> None:
+        with self._cond:
+            proc, self._proc, self._port, self._current = self._proc, None, None, None
+        if proc is not None:
+            self._terminate(proc)
+
+    def _terminate(self, proc: subprocess.Popen[Any]) -> None:
+        if proc.poll() is None:
+            self._signal_group(proc, signal.SIGTERM)
+            try:
+                proc.wait(timeout=self._stop_grace_s)
+            except subprocess.TimeoutExpired:
+                self._signal_group(proc, signal.SIGKILL)
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+    @staticmethod
+    def _signal_group(proc: subprocess.Popen[Any], sig: int) -> None:
+        try:
+            pgid = os.getpgid(proc.pid)
+        except (ProcessLookupError, PermissionError, OSError):
+            pgid = None
+        if pgid is not None and pgid == proc.pid and pgid != os.getpgrp():
+            try:
+                os.killpg(pgid, sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.send_signal(sig)
+        except (ProcessLookupError, OSError):
+            pass
+
+    def shutdown(self) -> None:
+        self._reaper_stop.set()
+        with self._cond:
+            self._shutting_down = True
+            self._cond.notify_all()
+        with self._spawn_lock:
+            with self._cond:
+                procs: list[subprocess.Popen[Any]] = []
+                if self._proc is not None:
+                    procs.append(self._proc)
+                    self._proc = None
+                    self._port = None
+                    self._current = None
+                if self._loading_proc is not None:
+                    if self._loading_proc not in procs:
+                        procs.append(self._loading_proc)
+                    self._loading_proc = None
+                self._cond.notify_all()
+        for proc in procs:
+            self._terminate(proc)
+
+
+def _child_healthy(port: int) -> bool:
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+        try:
+            conn.request("GET", "/health")
+            return conn.getresponse().status == 200
+        finally:
+            conn.close()
+    except OSError:
+        return False
+
+
+def _error_body(status: int, code: str, message: str) -> bytes:
+    return json.dumps(
+        {"error": {"message": message, "type": code, "code": code}}
+    ).encode("utf-8")
+
+
+def _responses_error_sse(
+    code: str, message: str, *, model_id: str | None = None
+) -> str:
+    """Valid Responses SSE error + terminal ``response.failed`` events."""
+    error_payload = {
+        "type": "error",
+        "sequence_number": 1,
+        "code": code,
+        "message": message,
+        "param": None,
+    }
+    failed_payload = {
+        "type": "response.failed",
+        "sequence_number": 2,
+        "response": {
+            "id": "resp_" + uuid.uuid4().hex,
+            "object": "response",
+            "created_at": int(time.time()),
+            "status": "failed",
+            "error": {"code": code, "message": message},
+            "incomplete_details": None,
+            "model": model_id,
+            "output": [],
+        },
+    }
+    return (
+        f"event: error\ndata: {json.dumps(error_payload)}\n\n"
+        f"event: response.failed\ndata: {json.dumps(failed_payload)}\n\n"
+    )
+
+
+def make_handler(
+    supervisor: ModelSupervisor, *, api_key: str | None
+) -> type[BaseHTTPRequestHandler]:
+    expected_key_bytes = api_key.encode("utf-8") if api_key else None
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "mtplx-jit"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        # -- plumbing -----------------------------------------------------
+
+        def _authorized(self) -> bool:
+            if expected_key_bytes is None:
+                return True
+            bearer = self.headers.get("Authorization", "")
+            scheme, _, token = bearer.partition(" ")
+            supplied = token if scheme.lower() == "bearer" and token else None
+            if not supplied:
+                supplied = self.headers.get("x-api-key") or None
+            if not supplied:
+                return False
+            return secrets.compare_digest(supplied.encode("utf-8"), expected_key_bytes)
+
+        def _send_json(self, status: int, payload: Any) -> None:
+            body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_error(self, error: JitError) -> None:
+            self._send_json(
+                error.status, _error_body(error.status, error.code, error.message)
+            )
+
+        def _read_body(self) -> bytes:
+            length = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(length) if length else b""
+
+        # -- routes -------------------------------------------------------
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._dispatch(b"")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._dispatch(b"")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch(self._read_body())
+
+        def _dispatch(self, body: bytes) -> None:
+            path = self.path.split("?", 1)[0]
+            # /health stays open like the server's own, so supervisors and
+            # `mtplx` can probe the daemon without a key.
+            if path != "/health" and not self._authorized():
+                self._send_json(
+                    401, _error_body(401, "invalid_api_key", "invalid API key")
+                )
+                return
+            try:
+                if self.command == "GET" and path == "/v1/models":
+                    self._models()
+                elif self.command == "GET" and path == "/health":
+                    self._health()
+                elif self.command == "POST" and path in MODEL_ROUTED_PATHS:
+                    self._routed(path, body)
+                else:
+                    self._passthrough_current(body)
+            except JitError as error:
+                self._send_error(error)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+
+        def _models(self) -> None:
+            query = self.path.partition("?")[2]
+            capability = next(
+                (
+                    p.split("=", 1)[1]
+                    for p in query.split("&")
+                    if p.startswith("capability=")
+                ),
+                None,
+            )
+            if capability not in (None, "chat"):
+                self._passthrough_current(b"")
+                return
+            loaded, port = supervisor.snapshot()
+            child_entry: dict[str, Any] = {}
+            if port is not None:
+                child_entry = _child_chat_entry(port)
+            now = int(time.time())
+            data = []
+            for model in supervisor.models(refresh=True):
+                entry: dict[str, Any] = {
+                    "id": model.model_id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "mtplx",
+                    "capability": "chat",
+                    "loaded": loaded == model,
+                }
+                if loaded == model:
+                    for field in (
+                        "supports_vision",
+                        "modalities",
+                        "context_length",
+                        "max_context_length",
+                        "max_model_len",
+                    ):
+                        if field in child_entry:
+                            entry[field] = child_entry[field]
+                data.append(entry)
+            self._send_json(200, {"object": "list", "data": data})
+
+        def _health(self) -> None:
+            loaded, port = supervisor.snapshot()
+            payload: dict[str, Any] = {}
+            if port is not None:
+                payload = _child_json(port, "/health") or {}
+            payload.setdefault("ok", True)
+            payload.setdefault("model", loaded.model_id if loaded else None)
+            payload["jit"] = {
+                "enabled": True,
+                "loaded_model": loaded.model_id if loaded else None,
+                "router_pid": os.getpid(),
+            }
+            self._send_json(200, payload)
+
+        def _passthrough_current(self, body: bytes) -> None:
+            port = supervisor.acquire_current()
+            try:
+                self._proxy(port, body, committed=False)
+            finally:
+                supervisor.release()
+
+        def _routed(self, path: str, body: bytes) -> None:
+            try:
+                parsed = json.loads(body) if body else {}
+            except ValueError:
+                parsed = {}
+            requested = parsed.get("model") if isinstance(parsed, dict) else None
+            streaming = bool(isinstance(parsed, dict) and parsed.get("stream"))
+            model = supervisor.resolve(requested if isinstance(requested, str) else None)
+            committed = False
+
+            def begin_stream() -> None:
+                nonlocal committed
+                if committed:
+                    return
+                # Only open the event stream early when a cold load or model
+                # swap is actually waiting; warm streams forward upstream
+                # status and headers directly.
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                committed = True
+                self.wfile.write(b": loading model\n\n")
+                self.wfile.flush()
+
+            def tick() -> None:
+                # A client that hung up must not abort a load other
+                # requests are waiting on.
+                if committed:
+                    try:
+                        self.wfile.write(b": loading model\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+
+            try:
+                port = supervisor.acquire(
+                    model,
+                    tick=tick if streaming else None,
+                    on_wait=begin_stream if streaming else None,
+                )
+            except JitError as error:
+                if not committed:
+                    raise
+                self._stream_error(
+                    path, error.code, error.message, model_id=model.model_id
+                )
+                return
+            try:
+                self._proxy(
+                    port,
+                    body,
+                    committed=committed,
+                    path=path,
+                    model_id=model.model_id,
+                )
+            finally:
+                supervisor.release()
+
+        def _stream_error(
+            self,
+            path: str,
+            code: str,
+            message: str,
+            *,
+            model_id: str | None = None,
+        ) -> None:
+            if path == "/v1/responses" or path.startswith("/v1/responses/"):
+                frame = _responses_error_sse(code, message, model_id=model_id)
+            elif path.startswith("/v1/messages"):
+                frame = (
+                    "event: error\n"
+                    f"data: {json.dumps({'type': 'error', 'error': {'type': code, 'message': message}})}\n\n"
+                )
+            else:
+                payload = json.dumps(
+                    {"error": {"message": message, "type": code, "code": code}}
+                )
+                frame = f"data: {payload}\n\ndata: [DONE]\n\n"
+            self.wfile.write(frame.encode("utf-8"))
+            self.wfile.flush()
+
+        def _proxy(
+            self,
+            port: int,
+            body: bytes,
+            *,
+            committed: bool,
+            path: str = "",
+            model_id: str | None = None,
+        ) -> None:
+            connection_tokens = {
+                token.strip().lower()
+                for header_val in self.headers.get_all("Connection", [])
+                for token in header_val.split(",")
+                if token.strip()
+            }
+            blocked = _HOP_BY_HOP | _STRIPPED_PROXY_HEADERS | connection_tokens
+            headers = {
+                k: v for k, v in self.headers.items() if k.lower() not in blocked
+            }
+            if body:
+                headers["Content-Length"] = str(len(body))
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=None)
+            try:
+                try:
+                    conn.request(
+                        self.command, self.path, body=body or None, headers=headers
+                    )
+                    upstream = conn.getresponse()
+                except OSError as exc:
+                    error = JitError(
+                        502, "model_unreachable", f"model server unreachable: {exc}"
+                    )
+                    if committed:
+                        self._stream_error(
+                            path, error.code, error.message, model_id=model_id
+                        )
+                        return
+                    raise error from exc
+                if committed:
+                    if upstream.status != 200:
+                        detail = upstream.read().decode("utf-8", "replace")
+                        self._stream_error(
+                            path, "upstream_error", detail, model_id=model_id
+                        )
+                        return
+                else:
+                    self.send_response(upstream.status)
+                    for name, value in upstream.getheaders():
+                        if name.lower() not in _HOP_BY_HOP:
+                            self.send_header(name, value)
+                    length = upstream.getheader("Content-Length")
+                    if length is not None:
+                        self.send_header("Content-Length", length)
+                    else:
+                        self.send_header("Connection", "close")
+                        self.close_connection = True
+                    self.end_headers()
+                while True:
+                    chunk = upstream.read1(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            finally:
+                conn.close()
+
+    return Handler
+
+
+def _child_json(port: int, path: str) -> dict[str, Any] | None:
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            data = json.loads(response.read())
+            return data if isinstance(data, dict) else None
+        finally:
+            conn.close()
+    except (OSError, ValueError):
+        return None
+
+
+def _child_chat_entry(port: int) -> dict[str, Any]:
+    listing = _child_json(port, "/v1/models") or {}
+    for entry in listing.get("data") or []:
+        if isinstance(entry, dict) and entry.get("capability") == "chat":
+            return entry
+    return {}
+
+
+def run_jit_router(args: Any, raw_argv: list[str]) -> int:
+    """Serve the router on ``--host``/``--port`` until interrupted."""
+
+    host = str(getattr(args, "host", "127.0.0.1"))
+    port = int(getattr(args, "port", 8000))
+    no_auth = bool(getattr(args, "no_auth", False))
+    trust_network = bool(getattr(args, "trust_network", False))
+    # cmd_serve_public already resolved the key (flag, file, env) onto args,
+    # except --no-auth overrides env-provided keys at the server layer.
+    api_key = None if no_auth else (getattr(args, "api_key", None) or None)
+    if (
+        host.strip().lower().strip("[]") not in _LOCALHOST_BINDS
+        and not api_key
+        and not (no_auth and trust_network)
+    ):
+        print(
+            "error: --api-key or --api-key-file is required when --host is not localhost",
+            file=sys.stderr,
+        )
+        return 2
+    allow = [
+        m for m in str(getattr(args, "jit_models", "") or "").split(",") if m.strip()
+    ]
+    cache_dir = getattr(args, "cache_dir", None)
+    search_dirs = getattr(args, "model_search_dirs", None)
+    cli_flags = getattr(args, "_cli_flags", set()) or set()
+    default_ref = str(args.model) if "model" in cli_flags else None
+    # The child runs on loopback with --no-auth and auth env vars scrubbed, so
+    # a key-protected router is the single place the key is checked.
+    supervisor = ModelSupervisor(
+        raw_argv=raw_argv,
+        discover=lambda: discover_models(
+            cache_dir=cache_dir, search_dirs=search_dirs, allow=allow or None
+        ),
+        default_ref=default_ref,
+        idle_unload_s=float(getattr(args, "jit_idle_unload", 0) or 0),
+    )
+    server = ThreadingHTTPServer(
+        (host, port), make_handler(supervisor, api_key=api_key)
+    )
+    server.daemon_threads = True
+    stopping = threading.Event()
+
+    def stop(*_: Any) -> None:
+        if stopping.is_set():
+            return
+        stopping.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    installed = supervisor.models(refresh=True)
+    print(
+        f"[mtplx-jit] listening on http://{host}:{port} "
+        f"({len(installed)} installed model(s); loaded on first request)",
+        file=sys.stderr,
+        flush=True,
+    )
+    for model in installed:
+        print(f"[mtplx-jit]   {model.model_id}", file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        supervisor.shutdown()
+    return 0
