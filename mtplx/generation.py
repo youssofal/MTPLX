@@ -6572,6 +6572,8 @@ def _inherited_gdn_boundaries(
     if not kept:
         return []
     token_ids = getattr(entry, "token_ids", None)
+    from mtplx.vision.splice import image_key_runs
+
     return retain_checkpoints(
         kept,
         AnchorPlan(
@@ -6579,6 +6581,7 @@ def _inherited_gdn_boundaries(
             prompt_end=int(restore_point),
             tail_backoff=0,
             restore_point=int(restore_point),
+            image_spans=tuple(image_key_runs(token_ids)) if token_ids else (),
             system_end=system_segment_end(token_ids) if token_ids else None,
             turn_start=(
                 user_turn_start(token_ids, limit=int(restore_point)) if token_ids else None

@@ -557,7 +557,7 @@ def _near_prefix_candidate_len(
     # An image prompt is matched in its content-keyed view: the match is
     # content-true, but a restore never cuts an image (image_safe_restore_len).
     # A cut back to an image's start is no tiny gap; the block rules judge it.
-    from .vision.splice import image_safe_restore_len
+    from .vision.splice import image_key_runs, image_safe_restore_len, inside_image
 
     whole = image_safe_restore_len(
         tokens, matched, reforwards_last_token=not entry.has_recurrent
@@ -587,6 +587,21 @@ def _near_prefix_candidate_len(
     safe_block = min(
         block_aligned_prefix_len(matched, block_size=block), len(prefix), len(tokens)
     )
+    if inside_image(tokens, safe_block):
+        # Block rounding landed inside an image span that matched in full:
+        # snap forward to the clean post-image edge instead of pulling back
+        # before the image and throwing away the cached vision prefix.
+        for span_start, span_end in image_key_runs(tokens):
+            if span_start < safe_block < span_end:
+                if span_end <= matched:
+                    safe_block = (
+                        min(matched, span_end + 1)
+                        if (not entry.has_recurrent and span_end < matched)
+                        else span_end
+                    )
+                else:
+                    safe_block = span_start
+                break
     exact_capable = (not entry.has_recurrent) or bool(
         entry.gdn_boundaries or getattr(entry, "gdn_boundary_loader", None)
     )
@@ -1339,6 +1354,13 @@ class SessionBank:
         # dispatch, a cancel, a job the dispatcher dropped): a leaf lock,
         # never held while calling out.
         self._persistence_pending_lock = threading.Lock()
+        # Monotonic per-key persistence generation and in-flight tracking so
+        # stale async canonical SSD saves or interrupted retries never
+        # overwrite a newer generation and flush_persistence() drains cleanly.
+        self._persistence_generation: dict[str, int] = {}
+        self._persistence_in_flight: int = 0
+        self._persistence_futures: set[Any] = set()
+        self._persistence_done_cv = threading.Condition(self._persistence_pending_lock)
         self.last_restore_source: str | None = None
         self.last_ssd_restore_s: float = 0.0
         self.last_prefix_diagnostic: dict[str, Any] | None = None
@@ -1729,6 +1751,8 @@ class SessionBank:
             # read back from disk, the batched lane's plain list), and the
             # one at the end of the system prompt, where a new session of the
             # same client resumes. A set already within it is kept whole.
+            from .vision.splice import image_key_runs
+
             normalized_boundaries = retain_checkpoints(
                 normalized_boundaries,
                 AnchorPlan(
@@ -1736,6 +1760,7 @@ class SessionBank:
                     prompt_end=len(tokens) - 1,
                     tail_backoff=default_tail_backoff(),
                     restore_point=resumed_at or None,
+                    image_spans=tuple(image_key_runs(tokens)),
                     system_end=system_segment_end(tokens),
                     turn_start=user_turn_start(tokens),
                 ),
@@ -3754,8 +3779,15 @@ class SessionBank:
                 # Per-session, only the newest entry's encode stays queued.
                 # Attribute-carried so legacy dispatch wirings that ignore
                 # it keep their exact behavior.
+                key = cold_persistence_key(entry)
+                gen = self._bump_persistence_generation(key)
                 self._dispatch_persistence(
-                    entry, lambda: self._cold_enqueue_job(entry, put_entry)
+                    entry,
+                    lambda entry=entry, put=put_entry, gen=gen: self._cold_enqueue_job(
+                        entry, put, generation=gen
+                    ),
+                    key=key,
+                    generation=gen,
                 )
                 if cold is not None:
                     cold["deferred"] = True
@@ -3811,8 +3843,15 @@ class SessionBank:
             raise
 
     def _cold_enqueue_job(
-        self, entry: SessionBankEntry, put_entry: Callable[..., Any]
+        self,
+        entry: SessionBankEntry,
+        put_entry: Callable[..., Any],
+        *,
+        generation: int | None = None,
     ) -> None:
+        key = cold_persistence_key(entry)
+        if not self._persistence_generation_current(key, generation):
+            return
         # The tier serializes only MATERIALIZED boundary records. An entry
         # whose records still sit behind the lazy loader (inherited from an
         # SSD-restored donor) would persist a boundary-less package and
@@ -3835,6 +3874,8 @@ class SessionBank:
             # same foreground signal and the same re-dispatch as the encode
             # (issue #505: it ran before the try, unchecked).
             self._hydrate_boundaries_for_persistence(entry)
+            if not self._persistence_generation_current(key, generation):
+                return
             try:
                 if use_spill:
                     stored = spill(
@@ -3854,15 +3895,20 @@ class SessionBank:
                 entry.cold_encode_completed_at = time.monotonic()
         except ColdEncodeInterrupted:
             # A foreground request arrived mid-encode; the encode aborted at a
-            # tensor boundary. Re-dispatch the same job for the next quiet
-            # window — the coalesce key keeps at most one pending copy, and a
-            # newer commit for the same session supersedes it (newest-wins).
-            if self.cold_enqueue_dispatch is not None:
-                # Same key as the original dispatch so the retry coalesces
-                # with (and is superseded by) newer commits.
+            # tensor boundary. Re-dispatch the same job ONLY if no newer
+            # generation has superseded this session's persistence key.
+            if (
+                self.cold_enqueue_dispatch is not None
+                and self._persistence_generation_current(key, generation)
+            ):
                 try:
                     self._dispatch_persistence(
-                        entry, lambda: self._cold_enqueue_job(entry, put_entry)
+                        entry,
+                        lambda entry=entry, put=put_entry, gen=generation: self._cold_enqueue_job(
+                            entry, put, generation=gen
+                        ),
+                        key=key,
+                        generation=generation,
                     )
                 except Exception:
                     pass
@@ -3885,8 +3931,8 @@ class SessionBank:
         reference lease — displacement or restart used to cost a FULL
         re-prefill (514 s at 134k tokens in the #305 traces) because
         nothing durable ever existed. The job re-derives a lazy COW
-        snapshot from the live cache AT RUN TIME (epoch-guarded, so a
-        superseded commit is skipped) and streams it to the SSD tier
+        snapshot from the live cache AT RUN TIME (epoch- and generation-guarded,
+        so a superseded commit is skipped) and streams it to the SSD tier
         tensor-by-tensor. Without an idle dispatcher there is no safe
         window for the encode, so the skip is recorded, not silent.
         """
@@ -3905,9 +3951,17 @@ class SessionBank:
             return
         token_ids = tuple(entry.token_ids)
         epoch = int(entry.snapshot_epoch)
+        key = cold_persistence_key(entry)
+        gen = self._bump_persistence_generation(key)
         try:
             self._dispatch_persistence(
-                entry, lambda: self.run_live_ref_spill(token_ids, epoch), pins=False
+                entry,
+                lambda tids=token_ids, ep=epoch, gen=gen: self.run_live_ref_spill(
+                    tids, ep, generation=gen
+                ),
+                key=key,
+                pins=False,
+                generation=gen,
             )
         except BaseException as exc:
             self.eviction_log.append(
@@ -3921,18 +3975,26 @@ class SessionBank:
             )
 
     def run_live_ref_spill(
-        self, token_ids: tuple[int, ...], snapshot_epoch: int
+        self,
+        token_ids: tuple[int, ...],
+        snapshot_epoch: int,
+        *,
+        generation: int | None = None,
     ) -> bool:
         """Idle-lane body of the live-ref spill; safe to call directly.
 
         Looks up the CURRENT entry (never a captured one — holding the
         entry in the closure would pin a superseded session's whole KV in
-        RAM), verifies the commit epoch, snapshots lazily (zero-copy COW
-        views: later cache writes cannot mutate what gets encoded — the
-        lazy-snapshot COW pin covers this), and streams to disk.
+        RAM), verifies the commit epoch and persistence generation, snapshots
+        lazily (zero-copy COW views: later cache writes cannot mutate what
+        gets encoded — the lazy-snapshot COW pin covers this), and streams to
+        disk.
         """
         entry = self._entries.get(as_token_tuple(token_ids))
         if entry is None or not entry.live_ref_only or entry.cache_ref is None:
+            return False
+        key = cold_persistence_key(entry)
+        if not self._persistence_generation_current(key, generation):
             return False
         if int(entry.snapshot_epoch) != int(snapshot_epoch):
             # Superseded: the newer commit scheduled its own (coalesced) job.
@@ -3980,6 +4042,8 @@ class SessionBank:
             return False
         try:
             self._hydrate_boundaries_for_persistence(entry)
+            if not self._persistence_generation_current(key, generation):
+                return False
             view = replace(
                 entry,
                 cache_snapshot=snapshot,
@@ -3993,15 +4057,21 @@ class SessionBank:
                 view, capabilities=_persistence_capabilities(view), raise_on_yield=True
             )
         except ColdEncodeInterrupted:
-            # A foreground request arrived mid-encode. Re-dispatch for the
-            # next quiet window; the coalesce key keeps at most one pending
-            # spill per session and newer commits supersede it.
-            if self.cold_enqueue_dispatch is not None:
+            # A foreground request arrived mid-encode. Re-dispatch ONLY if no
+            # newer generation has superseded this session's persistence key.
+            if (
+                self.cold_enqueue_dispatch is not None
+                and self._persistence_generation_current(key, generation)
+            ):
                 try:
                     self._dispatch_persistence(
                         entry,
-                        lambda: self.run_live_ref_spill(token_ids, snapshot_epoch),
+                        lambda tids=token_ids, ep=snapshot_epoch, gen=generation: self.run_live_ref_spill(
+                            tids, ep, generation=gen
+                        ),
+                        key=key,
                         pins=False,
+                        generation=generation,
                     )
                 except Exception:
                     pass
@@ -5225,6 +5295,66 @@ class SessionBank:
             )
         return sorted(rows.values(), key=lambda row: -int(row["held_bytes"]))
 
+    def _bump_persistence_generation(self, key: str) -> int:
+        with self._persistence_pending_lock:
+            gen = int(self._persistence_generation.get(key, 0)) + 1
+            self._persistence_generation[key] = gen
+            return gen
+
+    def persistence_generation(self, entry_or_key: Any) -> int:
+        key = (
+            str(entry_or_key)
+            if isinstance(entry_or_key, str)
+            else cold_persistence_key(entry_or_key)
+        )
+        with self._persistence_pending_lock:
+            return int(self._persistence_generation.get(key, 0))
+
+    def _persistence_generation_current(
+        self, key: str, generation: int | None
+    ) -> bool:
+        if generation is None:
+            return True
+        with self._persistence_pending_lock:
+            return int(self._persistence_generation.get(key, 0)) == int(generation)
+
+    def flush_persistence(self, *, timeout_s: float = 30.0) -> bool:
+        """Wait for queued/in-flight async persistence jobs and flush SSD writes.
+
+        Never holds ``_persistence_pending_lock`` while waiting on futures or
+        calling into ``cold_tier.flush()``, keeping lock ordering acyclic.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            with self._persistence_pending_lock:
+                futures = [
+                    fut
+                    for fut in list(self._persistence_futures)
+                    if not fut.done()
+                ]
+                in_flight = int(self._persistence_in_flight)
+            if not futures and in_flight <= 0:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            if futures:
+                fut = futures[0]
+                try:
+                    fut.result(timeout=min(remaining, 0.25))
+                except BaseException:
+                    pass
+                continue
+            with self._persistence_done_cv:
+                if self._persistence_in_flight > 0:
+                    self._persistence_done_cv.wait(timeout=min(remaining, 0.1))
+        tier = self.cold_tier
+        flush = getattr(tier, "flush", None) if tier is not None else None
+        if callable(flush):
+            remaining = max(0.0, deadline - time.monotonic())
+            return bool(flush(timeout_s=remaining))
+        return True
+
     def _dispatch_persistence(
         self,
         entry: SessionBankEntry,
@@ -5232,7 +5362,8 @@ class SessionBank:
         *,
         key: str | None = None,
         pins: bool = True,
-    ) -> None:
+        generation: int | None = None,
+    ) -> bool:
         """File one idle-lane job for ``entry`` (raises what the dispatcher
         raises): its SSD encode, keyed by ``cold_persistence_key``, or its
         snapshot settle (``key``). The dispatcher keeps only the newest per
@@ -5240,16 +5371,29 @@ class SessionBank:
         for: every queued job holds its entry's arrays until it runs.
         ``pins`` is False for a job whose body holds no arrays (a live-ref
         spill carries token ids and an epoch); the others carry the entry's
-        size as ``pinned_bytes`` for the dispatcher's pending-bytes budget."""
+        size as ``pinned_bytes`` for the dispatcher's pending-bytes budget.
+        When ``generation`` is provided and no longer matches the key's
+        latest generation, the stale dispatch is skipped and returns False."""
 
         key = cold_persistence_key(entry) if key is None else str(key)
+        if not self._persistence_generation_current(key, generation):
+            return False
         # A weak reference: the map must not pin what the job itself does
         # not (a lease spill job carries only token ids and an epoch).
         entry_ref = weakref.ref(entry)
 
         def job() -> Any:
             self._retire_persistence_pending(key, entry_ref)
-            return body()
+            if not self._persistence_generation_current(key, generation):
+                return False
+            with self._persistence_done_cv:
+                self._persistence_in_flight += 1
+            try:
+                return body()
+            finally:
+                with self._persistence_done_cv:
+                    self._persistence_in_flight = max(0, self._persistence_in_flight - 1)
+                    self._persistence_done_cv.notify_all()
 
         job.coalesce_key = key
         if pins:
@@ -5270,7 +5414,8 @@ class SessionBank:
             raise RuntimeError("no idle-lane dispatcher")
         future = dispatch(job)
         with self._persistence_pending_lock:
-            self._persistence_pending[key] = entry_ref
+            if generation is None or int(self._persistence_generation.get(key, 0)) == int(generation):
+                self._persistence_pending[key] = entry_ref
         # A job the dispatcher drops unrun (its pending-bytes budget, or a
         # newer job under the same key) never reaches its own retirement
         # above: its cancelled future retires it here, only while the map
@@ -5278,12 +5423,18 @@ class SessionBank:
         # through the budget left 99 dead rows behind).
         add_done_callback = getattr(future, "add_done_callback", None)
         if callable(add_done_callback):
+            with self._persistence_pending_lock:
+                self._persistence_futures.add(future)
 
-            def retire_if_cancelled(done: Any) -> None:
+            def on_done(done: Any) -> None:
                 if done.cancelled():
                     self._retire_persistence_pending(key, entry_ref)
+                with self._persistence_done_cv:
+                    self._persistence_futures.discard(done)
+                    self._persistence_done_cv.notify_all()
 
-            add_done_callback(retire_if_cancelled)
+            add_done_callback(on_done)
+        return True
 
     def _retire_persistence_pending(
         self, key: str, entry_ref: "weakref.ref[SessionBankEntry]"

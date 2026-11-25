@@ -16,7 +16,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from mtplx.cache_state import CacheSnapshot
 from mtplx.checkpoint_anchors import system_prompt_checkpoint_enabled
@@ -423,14 +423,20 @@ _PREFIX_BOUNDARY_ROWS_TRIED = 4
 
 
 def _payload_boundary_at_or_below(
-    payload_spec: dict[str, Any], prefix_len: int
+    payload_spec: dict[str, Any],
+    prefix_len: int,
+    *,
+    token_ids: Sequence[int] | None = None,
 ) -> int | None:
     """Return the newest persisted recurrent boundary at or below ``prefix_len``.
 
     This deliberately inspects JSON metadata only.  The matching boundary's
     tensors are decoded later by ``decode_payload_prefix``; no large blob is
-    read merely to choose a safe restore point.
+    read merely to choose a safe restore point.  When ``token_ids`` is given,
+    any boundary strictly inside a content-keyed image span is skipped.
     """
+
+    from mtplx.vision.splice import inside_image
 
     best: int | None = None
     for record in payload_spec.get("gdn_boundaries") or []:
@@ -438,7 +444,11 @@ def _payload_boundary_at_or_below(
             tokens = int(record.get("tokens", 0))
         except (AttributeError, TypeError, ValueError):
             continue
-        if 0 < tokens <= int(prefix_len) and (best is None or tokens > best):
+        if (
+            0 < tokens <= int(prefix_len)
+            and (best is None or tokens > best)
+            and (token_ids is None or not inside_image(token_ids, tokens))
+        ):
             best = tokens
     return best
 
@@ -1535,7 +1545,11 @@ class SessionBankColdTier:
                 min_prefix_len=floor,
             )
 
-            from mtplx.vision.splice import is_image_key
+            from mtplx.vision.splice import (
+                image_key_runs,
+                image_safe_restore_len,
+                inside_image,
+            )
 
             def rank_row(
                 row: sqlite3.Row,
@@ -1546,15 +1560,42 @@ class SessionBankColdTier:
                 prefix = self._row_token_ids(row)
                 if not prefix:
                     return None
-                matched = common_prefix_len(tokens, prefix)
+                raw_matched = common_prefix_len(tokens, prefix)
+                # Never end a match strictly inside an image span (matches RAM
+                # near-prefix rules); a cut back to an image's start is no
+                # tiny gap and falls through to block rules.
+                matched = image_safe_restore_len(
+                    tokens, raw_matched, reforwards_last_token=False
+                )
+                cut_before_image = matched != raw_matched
                 gap = len(prefix) - matched
                 safe_block = min(
                     block_aligned_prefix_len(matched, block_size=block),
                     len(prefix),
                     len(tokens),
                 )
+                if inside_image(tokens, safe_block):
+                    # Block rounding landed inside an image span that matched
+                    # completely: advance to the clean post-image edge instead
+                    # of re-prefilling the entire image.
+                    for span_start, span_end in image_key_runs(tokens):
+                        if span_start < safe_block < span_end:
+                            if span_end <= matched:
+                                safe_block = (
+                                    min(matched, span_end + 1)
+                                    if span_end < matched
+                                    else span_end
+                                )
+                            else:
+                                safe_block = span_start
+                            break
                 required_match = min(min_match, max(1, len(prefix) - gap_limit))
-                near_match = gap >= 0 and gap <= gap_limit and matched >= required_match
+                near_match = (
+                    not cut_before_image
+                    and gap >= 0
+                    and gap <= gap_limit
+                    and matched >= required_match
+                )
                 block_match = (
                     bool(allow_block_prefix)
                     and safe_block >= block_min_match
@@ -1571,27 +1612,17 @@ class SessionBankColdTier:
                     # The token-exact match, as an addition to the block edge
                     # (which still ranks the row and decides eligibility):
                     # _decode_restore_row takes it only when a hybrid row
-                    # holds a newer recurrent checkpoint at or below it than
-                    # at or below the edge. The edge hid the checkpoint at
-                    # the end of a system prompt from a new session (12 Nov
-                    # bank: a Pi and an OpenCode pair matched 8,277 and 8,749
-                    # tokens, block 8,192 and 8,704, system prompts ending at
-                    # 8,274 and 8,746). One token short of the prompt's end:
-                    # a hybrid restore resumes AT its checkpoint, and a
-                    # checkpoint at the prompt's last token (an identical
-                    # first turn's prompt-end anchor) leaves no token to read.
-                    # Nor past an image row: a checkpoint inside an image
-                    # would be cut back to the image's start, where this row
-                    # holds no state (the edge's restore stands instead).
-                    exact = min(int(matched), len(tokens) - 1)
-                    if (
-                        exact > candidate_matched
-                        and system_prompt_checkpoint_enabled()
-                        and not any(
-                            is_image_key(token)
-                            for token in tokens[candidate_matched:exact]
-                        )
-                    ):
+                    # holds a newer valid recurrent checkpoint (outside all
+                    # image spans) at or below it than at or below the edge.
+                    # One token short of the prompt's end: a hybrid restore
+                    # resumes AT its checkpoint, and a checkpoint at the
+                    # prompt's last token leaves no token to read.
+                    exact = image_safe_restore_len(
+                        tokens,
+                        min(int(matched), len(tokens) - 1),
+                        reforwards_last_token=False,
+                    )
+                    if exact > candidate_matched and system_prompt_checkpoint_enabled():
                         exact_point = exact
                 else:
                     return None
@@ -1924,6 +1955,7 @@ class SessionBankColdTier:
                     pass
                 break
             dropped += 1
+            self._release_pending(pending.pinned_nbytes)
             self._queue.task_done()
         if dropped:
             with self._stats_lock:
@@ -3512,10 +3544,20 @@ class SessionBankColdTier:
         )
         exact_point_taken: int | None = None
         if partial_restore:
+            from mtplx.vision.splice import image_safe_restore_len
+
             requested_prefix = int(prefix_restore_tokens)
             has_recurrent = bool(payload_spec.get("has_recurrent", False))
+            if not has_recurrent:
+                requested_prefix = image_safe_restore_len(
+                    token_ids, requested_prefix, reforwards_last_token=True
+                )
+                if requested_prefix < 2 or requested_prefix < int(min_restore_point):
+                    self._inc("prefix_restores_below_caller_floor")
+                    self._set_last_miss("ssd_prefix_boundary_below_floor")
+                    return None
             boundary_prefix = _payload_boundary_at_or_below(
-                payload_spec, requested_prefix
+                payload_spec, requested_prefix, token_ids=token_ids
             )
             if (
                 has_recurrent
@@ -3523,11 +3565,11 @@ class SessionBankColdTier:
                 and int(exact_restore_tokens) > requested_prefix
             ):
                 # The lookup's token-exact point, taken only when this row
-                # holds a newer recurrent checkpoint at or below it than at
-                # or below the block edge; otherwise the edge stands and the
-                # restore is the one it always was.
+                # holds a newer valid recurrent checkpoint (outside image
+                # spans) at or below it than at or below the block edge;
+                # otherwise the edge stands and the restore is unchanged.
                 exact_boundary = _payload_boundary_at_or_below(
-                    payload_spec, int(exact_restore_tokens)
+                    payload_spec, int(exact_restore_tokens), token_ids=token_ids
                 )
                 if exact_boundary is not None and (
                     boundary_prefix is None or exact_boundary > boundary_prefix

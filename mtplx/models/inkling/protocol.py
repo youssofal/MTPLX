@@ -377,22 +377,39 @@ def _turn_start(stream, at, floor, words):
     return start
 
 
-def _turn_end(stream, start, words, *, open_ok):
-    """One past the turn's closing marker, or the stream's end for a turn the bank holds open
-    when `open_ok`; None when another message starts inside the turn."""
-    try:
-        end = stream.index(words.turn_end, start) + 1
-    except ValueError:
-        if not open_ok:
-            return None
-        end = len(stream)
+def _earliest_other_header(stream, start, stop, words):
+    """Index of the first non-model message header in ``stream[start:stop]``,
+    or None when none appears."""
+    found = None
     for header in words.others:
         try:
-            stream.index(header, start, end)
+            pos = stream.index(header, start, stop)
         except ValueError:
             continue
+        if found is None or pos < found:
+            found = pos
+    return found
+
+
+def _turn_end(stream, start, words, *, open_ok):
+    """One past the turn's closing marker, or the start of the next message
+    when a tool/assistant turn closed cleanly with ``<|end_message|>`` right
+    before ``<|message_tool|>`` / ``<|message_user|>`` / ``<|message_system|>``,
+    or the stream's end for a turn the bank holds open when ``open_ok``; None
+    when another message starts inside an unclosed segment."""
+    try:
+        turn_end_pos = stream.index(words.turn_end, start)
+    except ValueError:
+        turn_end_pos = None
+    limit = turn_end_pos if turn_end_pos is not None else len(stream)
+    other = _earliest_other_header(stream, start, limit, words)
+    if other is not None:
+        if other > start and stream[other - 1] == words.end:
+            return other
         return None
-    return end
+    if turn_end_pos is not None:
+        return turn_end_pos + 1
+    return len(stream) if open_ok else None
 
 
 def answer_floor(prompt_ids, tokenizer):
@@ -404,13 +421,12 @@ def answer_floor(prompt_ids, tokenizer):
     words = dialect(tokenizer)
     prompt = prompt_ids if isinstance(prompt_ids, (list, tuple)) else list(prompt_ids)
     try:
-        finished = prompt.index(words.turn_end)
+        model_pos = prompt.index(words.model)
     except ValueError:
         return None
-    try:
-        return prompt.index(words.model, 0, finished) + 1
-    except ValueError:
+    if _turn_end(prompt, model_pos, words, open_ok=False) is None:
         return None
+    return model_pos + 1
 
 
 def splice_committed(prompt_ids, committed, tokenizer, *, substitute_reasoning=False, visible_gate=None):
@@ -459,9 +475,14 @@ def splice_committed(prompt_ids, committed, tokenizer, *, substitute_reasoning=F
         if sent_end is None or banked_end is None:
             stopped = "turn_shape"
             break
-        closed = stream[banked_end - 1] == words.turn_end
-        sent = _read_turn(prompt, sent_start, sent_end - 1, words, tokenizer)
-        banked = _read_turn(stream, start, banked_end - 1 if closed else banked_end, words, tokenizer)
+        sent_closed = prompt[sent_end - 1] == words.turn_end
+        banked_closed = stream[banked_end - 1] == words.turn_end
+        sent = _read_turn(
+            prompt, sent_start, sent_end - 1 if sent_closed else sent_end, words, tokenizer
+        )
+        banked = _read_turn(
+            stream, start, banked_end - 1 if banked_closed else banked_end, words, tokenizer
+        )
         if sent is None or banked is None:
             stopped = "turn_unreadable"
             break
@@ -470,18 +491,45 @@ def splice_committed(prompt_ids, committed, tokenizer, *, substitute_reasoning=F
             stopped = reason
             break
         resume = sent_end
-        if not closed:
-            # The bank holds this answer open (cut at its length): the prompt goes on from its own
-            # closing marker, or from the end of the segment the bank stops inside.
-            resume, mark = (sent_end - 2, words.end) if banked.open_tail else (sent_end - 1, words.turn_end)
-            if resume < sent_start or prompt[resume] != mark:
-                stopped = "turn_shape"
-                break
+        out_end = banked_end
+        if not banked_closed:
+            if sent_closed:
+                # The bank holds this answer open (cut at its length or ended at
+                # `<|end_message|>` without `<|content_model_end_sampling|>`):
+                # the prompt goes on from its own closing marker, or from the end
+                # of the segment the bank stops inside.
+                resume, mark = (
+                    (sent_end - 2, words.end)
+                    if banked.open_tail
+                    else (sent_end - 1, words.turn_end)
+                )
+                if resume < sent_start or prompt[resume] != mark:
+                    stopped = "turn_shape"
+                    break
+            elif banked.open_tail:
+                # Neither side carries `<|content_model_end_sampling|>` (tool call
+                # followed directly by `<|message_tool|>`), and the banked segment
+                # was cut before `<|end_message|>`: resume at sent's `<|end_message|>`.
+                resume = sent_end - 1
+                if resume < sent_start or prompt[resume] != words.end:
+                    stopped = "turn_shape"
+                    break
+        elif not sent_closed:
+            # The banked turn ended with `<|content_model_end_sampling|>` while the
+            # sent prompt transitions directly from `<|end_message|>` to the next
+            # message header (e.g. `<|message_tool|>`). Serve the banked ids up to
+            # `<|end_message|>` without injecting a phantom `<|content_model_end_sampling|>`.
+            out_end = banked_end - 1
         receipt["spans"] += 1
         receipt["tokens_in"] += resume - sent_start
-        receipt["tokens_out"] += banked_end - start
+        receipt["tokens_out"] += out_end - start
         put_back += int(restored)
-        p, c, floor = resume, banked_end, banked_end
+        p, c, floor = resume, out_end, out_end
+        if banked_closed != sent_closed:
+            # The closing sentinel differs right at this turn boundary, so
+            # `stream[:c]` cannot continue contiguously past it into a later
+            # turn; end the splice cleanly at this boundary.
+            break
     if receipt["spans"]:
         receipt["first_divergence"] = int(common)
         receipt["cp_after"] = int(c)
