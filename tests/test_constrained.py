@@ -1682,3 +1682,129 @@ def test_bounded_prelude_grammars_compile(monkeypatch, bound):
         ),
     ):
         assert not llguidance.LLMatcher.validate_grammar(grammar)
+
+
+# --- parser limits (MTPLX_MAX_LEXER_STATES, #716) --------------------------
+
+
+def test_llguidance_parser_limits_default_raised_and_env_override(monkeypatch):
+    from mtplx import constrained
+
+    seen = []
+
+    class _Limits:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+
+    monkeypatch.setattr(constrained, "_llg", SimpleNamespace(LLParserLimits=_Limits))
+    monkeypatch.delenv("MTPLX_MAX_LEXER_STATES", raising=False)
+    limits = constrained._llguidance_parser_limits()
+    assert isinstance(limits, _Limits)
+    assert seen == [{"max_lexer_states": constrained._DEFAULT_MAX_LEXER_STATES}]
+    assert constrained._DEFAULT_MAX_LEXER_STATES >= 2_000_000
+
+    # Empty, zero, negative, and non-integer values safely fall back to the
+    # raised shipping default rather than refusing the request.
+    seen.clear()
+    for raw in ("", "0", "-1", "not-a-number"):
+        monkeypatch.setenv("MTPLX_MAX_LEXER_STATES", raw)
+        constrained._llguidance_parser_limits()
+    assert seen == [
+        {"max_lexer_states": constrained._DEFAULT_MAX_LEXER_STATES}
+    ] * 4
+
+    seen.clear()
+    monkeypatch.setenv("MTPLX_MAX_LEXER_STATES", "3000000")
+    limits = constrained._llguidance_parser_limits()
+    assert isinstance(limits, _Limits)
+    assert seen == [{"max_lexer_states": 3_000_000}]
+
+
+def test_grammar_constraint_passes_the_lexer_cap_to_llguidance(monkeypatch):
+    from mtplx import constrained
+
+    seen = []
+
+    class _Matcher:
+        def __init__(self, tokenizer, grammar, *, limits=None):
+            seen.append(limits)
+
+        def get_error(self):
+            return None
+
+    class _Mlx:
+        @staticmethod
+        def allocate_token_bitmask(rows, n_vocab):
+            return object()
+
+    monkeypatch.setattr(
+        constrained,
+        "_llg",
+        SimpleNamespace(
+            LLMatcher=_Matcher,
+            LLParserLimits=lambda **kwargs: kwargs,
+        ),
+    )
+    monkeypatch.setattr(constrained, "_llg_mlx", _Mlx)
+    monkeypatch.setattr(
+        constrained, "_cached_ll_tokenizer", lambda tokenizer, n_vocab: object()
+    )
+
+    monkeypatch.setenv("MTPLX_MAX_LEXER_STATES", "3000000")
+    constraint = constrained.GrammarConstraint('start: "x"', object())
+    constraint._bind(8)
+    assert seen == [{"max_lexer_states": 3_000_000}]
+
+    monkeypatch.delenv("MTPLX_MAX_LEXER_STATES", raising=False)
+    constraint = constrained.GrammarConstraint('start: "x"', object())
+    constraint._bind(8)
+    assert seen == [
+        {"max_lexer_states": 3_000_000},
+        {"max_lexer_states": constrained._DEFAULT_MAX_LEXER_STATES},
+    ]
+
+
+def test_lexer_state_limit_hit_logs_actionable_warning_once(monkeypatch, caplog):
+    import logging
+
+    hf_tok = _tiny_tool_tokenizer()
+    spec = constraint_spec_from_response_format(
+        {"type": "json_schema", "json_schema": {"name": "t", "schema": _SCHEMA}},
+        tokenizer=hf_tok,
+    )
+    assert spec is not None
+    think_open = hf_tok.encode("<think>", add_special_tokens=False)
+    prelude = hf_tok.encode("checking safety carefully", add_special_tokens=False)
+
+    # Deliberately tiny cap trips llguidance's max_lexer_states and must log
+    # clearly (once) naming MTPLX_MAX_LEXER_STATES.
+    monkeypatch.setenv("MTPLX_MAX_LEXER_STATES", "5")
+    small = spec.build(hf_tok, prompt_ids=think_open)
+    with caplog.at_level(logging.WARNING, logger="mtplx.constrained"):
+        for token in prelude:
+            small.mask_logits_row(mx.zeros((160,)))
+            if small.stopped:
+                small.advance(token)
+                break
+            small.advance(token)
+    assert small.stopped and not small.completed
+    warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "MTPLX_MAX_LEXER_STATES" in rec.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "max_lexer_states=5" in warnings[0]
+
+    # Default raised cap handles the same prelude + schema cleanly.
+    monkeypatch.delenv("MTPLX_MAX_LEXER_STATES", raising=False)
+    raised = spec.build(hf_tok, prompt_ids=think_open)
+    full = (
+        prelude
+        + hf_tok.encode("</think>", add_special_tokens=False)
+        + hf_tok.encode('{"age":1,"tag":"a"}', add_special_tokens=False)
+    )
+    for token in full:
+        raised.mask_logits_row(mx.zeros((160,)))
+        raised.advance(token)
+    assert raised.completed

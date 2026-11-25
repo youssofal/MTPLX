@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import logging
 import os
 import re
 import shlex
@@ -32,6 +33,8 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 # The floor the [server] extra declares in pyproject.toml (raised for #547).
 LLGUIDANCE_REQUIREMENT = "llguidance>=1.8"
@@ -541,6 +544,37 @@ def _single_token_id(tokenizer: Any, text: str) -> int | None:
     return int(ids[0]) if len(ids) == 1 else None
 
 
+# llguidance's built-in LLParserLimits.max_lexer_states is 250,000, which long
+# thinking preludes before a JSON schema cross at ~53,700 characters, stopping
+# constrained decoding silently (#716). Lexer states allocate lazily as prefixes
+# are visited, so raising the shipping default costs zero memory on normal
+# generations while unblocking long reasoning preludes.
+_DEFAULT_MAX_LEXER_STATES = 2_000_000
+
+
+def _max_lexer_states() -> int:
+    """Configured llguidance lexer-state cap (``MTPLX_MAX_LEXER_STATES``).
+
+    Unset, empty, non-positive, or non-integer values keep the shipping
+    default (``_DEFAULT_MAX_LEXER_STATES``); a positive integer overrides it.
+    """
+    raw = (os.environ.get("MTPLX_MAX_LEXER_STATES") or "").strip()
+    if not raw:
+        return _DEFAULT_MAX_LEXER_STATES
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_MAX_LEXER_STATES
+    return value if value > 0 else _DEFAULT_MAX_LEXER_STATES
+
+
+def _llguidance_parser_limits() -> Any | None:
+    """llguidance parser limits carrying the configured ``max_lexer_states``."""
+    if _llg is None or not hasattr(_llg, "LLParserLimits"):
+        return None
+    return _llg.LLParserLimits(max_lexer_states=_max_lexer_states())
+
+
 class GrammarConstraint:
     """Per-generation matcher state: mask logits rows, advance per token.
 
@@ -555,12 +589,43 @@ class GrammarConstraint:
         self._tokenizer = tokenizer
         self._matcher: Any | None = None
         self._bitmask: Any | None = None
+        self._max_lexer_states: int | None = None
+        self._logged_error = False
         self.masked_steps = 0
         self.mask_time_s = 0.0
 
+    def _check_matcher_error(self) -> None:
+        if self._logged_error or self._matcher is None:
+            return
+        err = self._matcher.get_error()
+        if not err:
+            return
+        self._logged_error = True
+        text = str(err)
+        headline = text.splitlines()[0] if text else text
+        if "too many states" in text or "LexerTooComplex" in text:
+            _log.warning(
+                "constrained decoding stopped after hitting llguidance "
+                "max_lexer_states=%s (%s); raise MTPLX_MAX_LEXER_STATES to "
+                "allow longer preludes or larger grammars",
+                self._max_lexer_states,
+                headline,
+            )
+        else:
+            _log.warning(
+                "constrained decoding matcher stopped with error: %s",
+                headline,
+            )
+
     def _bind(self, n_vocab: int) -> None:
         ll_tokenizer = _cached_ll_tokenizer(self._tokenizer, n_vocab)
-        matcher = _llg.LLMatcher(ll_tokenizer, self._grammar)
+        self._max_lexer_states = _max_lexer_states()
+        limits = _llguidance_parser_limits()
+        matcher = (
+            _llg.LLMatcher(ll_tokenizer, self._grammar, limits=limits)
+            if limits is not None
+            else _llg.LLMatcher(ll_tokenizer, self._grammar)
+        )
         err = matcher.get_error()
         if err:
             raise ResponseFormatError(f"response_format grammar rejected: {err}")
@@ -581,6 +646,7 @@ class GrammarConstraint:
         if self._matcher is None:
             self._bind(int(row.shape[-1]))
         if self._matcher.is_stopped():
+            self._check_matcher_error()
             return row
         prefix = [int(t) for t in prefix]
         if prefix and self._matcher.validate_tokens(prefix) != len(prefix):
@@ -592,6 +658,7 @@ class GrammarConstraint:
             )
         try:
             _llg_mlx.fill_next_token_bitmask(self._matcher, self._bitmask)
+            self._check_matcher_error()
         finally:
             if prefix and not self._matcher.rollback(len(prefix)):
                 raise RuntimeError("constrained decoding could not roll back a mask prefix")
@@ -621,6 +688,7 @@ class GrammarConstraint:
         if self._matcher is None:
             self._bind(int(logits.shape[-1]))
         if self._matcher.is_stopped():
+            self._check_matcher_error()
             return logits
         started = time.perf_counter()
         rows = int(logits.shape[1])
@@ -631,6 +699,7 @@ class GrammarConstraint:
         self._matcher.unsafe_compute_mask_ptr_with_draft_token(
             bitmask.ctypes.data, bitmask.shape[1] * bitmask.itemsize, drafts
         )
+        self._check_matcher_error()
         head = _llg_mlx.apply_token_bitmask(logits[0, : len(drafts) + 1, :], bitmask)
         masked = (
             mx.concatenate([head[None], logits[:, len(drafts) + 1 :, :]], axis=1)
@@ -642,11 +711,15 @@ class GrammarConstraint:
         return masked
 
     def advance(self, token_id: int) -> None:
-        if self._matcher is None or self._matcher.is_stopped():
+        if self._matcher is None:
+            return
+        if self._matcher.is_stopped():
+            self._check_matcher_error()
             return
         self._matcher.consume_token(int(token_id))
         err = self._matcher.get_error()
         if err:
+            self._check_matcher_error()
             # A committed token the grammar rejects means the decode loop
             # desynced from the matcher — fail loudly rather than stream
             # unconstrained output labeled as completed.
