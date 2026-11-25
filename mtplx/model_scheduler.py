@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import logging
 import os
 import sys
 from collections import Counter, deque
@@ -22,12 +23,51 @@ import time
 from typing import Any, Callable, Iterator
 
 
+LOGGER = logging.getLogger(__name__)
 PRIORITY_LOW = -1
 PRIORITY_NORMAL = 0
 PRIORITY_HIGH = 1
 REQUEST_PRIORITY_HEADER = "x-mtplx-priority"
+PRIORITY_WARNING_HEADER = "X-MTPLX-Priority-Warning"
+_HIGH_PRIORITY_TOKENS = frozenset({"high", "urgent", "interactive", "1"})
+_LOW_PRIORITY_TOKENS = frozenset({"low", "background", "batch", "-1"})
+_NORMAL_PRIORITY_TOKENS = frozenset({"normal", "default", "standard", "0"})
 _NO_PENDING_PRIORITY = -(1 << 30)
 _OWNER_SCHEDULER = local()
+
+
+def _resolve_priority(value: Any, *, source: str) -> tuple[int, str | None]:
+    if value is None:
+        return PRIORITY_NORMAL, None
+    if isinstance(value, bool):
+        warning = (
+            f"unrecognized {source} value {value!r}; "
+            "expected high, normal, or low (defaulting to normal)"
+        )
+        LOGGER.warning(warning)
+        return PRIORITY_NORMAL, warning
+    if isinstance(value, int):
+        return int(value), None
+    raw_str = str(value).strip()
+    text = raw_str.lower()
+    if not text:
+        return PRIORITY_NORMAL, None
+    if text in _HIGH_PRIORITY_TOKENS:
+        return PRIORITY_HIGH, None
+    if text in _LOW_PRIORITY_TOKENS:
+        return PRIORITY_LOW, None
+    if text in _NORMAL_PRIORITY_TOKENS:
+        return PRIORITY_NORMAL, None
+    try:
+        return int(text), None
+    except ValueError:
+        preview = raw_str if len(raw_str) <= 64 else raw_str[:61] + "..."
+        warning = (
+            f"unrecognized {source} value {preview!r}; "
+            "expected high, normal, or low (defaulting to normal)"
+        )
+        LOGGER.warning(warning)
+        return PRIORITY_NORMAL, warning
 
 
 def normalize_priority(value: Any) -> int:
@@ -37,27 +77,18 @@ def normalize_priority(value: Any) -> int:
     chunked prefill cleanly at chunk boundaries:
     ``PRIORITY_HIGH`` (1) > ``PRIORITY_NORMAL`` (0) > ``PRIORITY_LOW`` (-1).
     """
-    if value is None or isinstance(value, bool):
-        return PRIORITY_NORMAL
-    if isinstance(value, int):
-        return int(value)
-    text = str(value).strip().lower()
-    if not text:
-        return PRIORITY_NORMAL
-    if text in {"high", "urgent", "interactive", "1"}:
-        return PRIORITY_HIGH
-    if text in {"low", "background", "batch", "-1"}:
-        return PRIORITY_LOW
-    if text in {"normal", "default", "standard", "0"}:
-        return PRIORITY_NORMAL
-    try:
-        return int(text)
-    except ValueError:
-        return PRIORITY_NORMAL
+    rank, _warning = _resolve_priority(value, source="priority")
+    return rank
 
 
-def parse_request_priority(headers: Any = None, metadata: Any = None) -> int:
-    """Parse ``X-MTPLX-Priority`` (case-insensitive) from request headers or metadata."""
+def parse_request_priority_with_warning(
+    headers: Any = None, metadata: Any = None
+) -> tuple[int, str | None]:
+    """Parse ``X-MTPLX-Priority`` (or ``metadata.priority``) and report warnings.
+
+    Returns ``(priority_rank, warning_message)``. Unrecognized non-empty values
+    log a warning and fall back to ``PRIORITY_NORMAL``.
+    """
     raw: Any = None
     if headers is not None:
         if hasattr(headers, "get"):
@@ -69,9 +100,19 @@ def parse_request_priority(headers: Any = None, metadata: Any = None) -> int:
                 if str(key).strip().lower() == REQUEST_PRIORITY_HEADER:
                     raw = value
                     break
-    if (raw is None or str(raw).strip() == "") and metadata is not None and hasattr(metadata, "get"):
-        raw = metadata.get("priority")
-    return normalize_priority(raw)
+    if raw is not None and str(raw).strip() != "":
+        return _resolve_priority(raw, source="X-MTPLX-Priority")
+    if metadata is not None and hasattr(metadata, "get"):
+        meta_raw = metadata.get("priority")
+        if meta_raw is not None and str(meta_raw).strip() != "":
+            return _resolve_priority(meta_raw, source="metadata.priority")
+    return PRIORITY_NORMAL, None
+
+
+def parse_request_priority(headers: Any = None, metadata: Any = None) -> int:
+    """Parse ``X-MTPLX-Priority`` (case-insensitive) from request headers or metadata."""
+    rank, _warning = parse_request_priority_with_warning(headers, metadata)
+    return rank
 
 
 def current_owner_scheduler() -> "ModelWorkScheduler | None":

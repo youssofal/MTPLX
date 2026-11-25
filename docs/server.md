@@ -66,7 +66,10 @@ the loaded model is stopped.
 
 - `GET /v1/models` lists every installed model, with `loaded: true` on the
   one in memory. Models that are not on disk are not listed and are not
-  downloaded by a request; run `mtplx pull` first.
+  downloaded by a request; run `mtplx pull` first. Queries with
+  `?capability=embedding` or `?capability=rerank` work before any chat model
+  loads and return the configured retrieval models (or an empty list when none
+  are configured) instead of `503 no_model_loaded`.
 - `model` accepts the Hugging Face id, the catalog id, an alias, the id the
   plain server reports (`mtplx-qwen38-27b-optimized-speed`), or the folder
   name (including non-catalog local model folders and cached HF repos). An id
@@ -84,9 +87,13 @@ the loaded model is stopped.
 - A loaded model stays loaded until another model is requested or the router
   stops. `--jit-idle-unload SECONDS` also stops it after that long with no
   request in flight, which frees its memory; the next request reloads it.
-- Every other `mtplx serve` flag (`--depth`, `--profile`, `--cache-dir`,
-  `--model-search-dir`, ...) is passed to each model's server. `--model`,
-  if given, is only the model that model-less requests load.
+  (Configured retrieval models use `--retrieval-idle-timeout SECONDS`.)
+- Other `mtplx serve` flags (`--depth`, `--profile`, `--memory-limit`,
+  `--allow-swap`, `--cache-dir`, `--model-search-dir`, ...) are forwarded to
+  each model's server, and `--memory-limit` is also enforced by the router's
+  fit check. `--model`, if given, is only the model that model-less requests
+  load. Under `--jit`, `--open-browser` prints a notice instead of launching a
+  browser tab at startup because no model is loaded until the first request.
 - `--api-key`, `--api-key-file`, and `MTPLX_API_KEY` are checked by the
   router using constant-time comparison; internal loopback model servers run
   with `--no-auth`, auth env vars scrubbed, and client auth headers stripped.
@@ -97,6 +104,29 @@ the loaded model is stopped.
 A swap takes as long as loading the model (tens of seconds for a 20 GB pack),
 and alternating models on every request reloads each time, so switch between
 sessions rather than between turns.
+
+## Request priority (`X-MTPLX-Priority`)
+
+Foreground requests on `/v1/chat/completions`, `/v1/responses`, `/v1/messages`,
+and `/v1/completions` accept a priority hint via the case-insensitive
+`X-MTPLX-Priority` HTTP header (or `metadata.priority` in the request body;
+the explicit header takes precedence):
+
+| Value | Behavior |
+|---|---|
+| `high` | Runs ahead of queued `normal`/`low` requests and cleanly preempts an in-flight lower-priority chunked prefill at chunk boundaries. |
+| `normal` | Default priority; requests within the same priority rank run FIFO. |
+| `low` | Runs behind `high` and `normal` foreground traffic (ideal for background or batch turns). |
+
+Unrecognized priority values log a warning, emit an `X-MTPLX-Priority-Warning`
+response header, and safely fall back to `normal`:
+
+```bash
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-MTPLX-Priority: high" \
+  -d '{"messages": [{"role": "user", "content": "Hello"}]}'
+```
 
 ### Hermes
 
@@ -169,42 +199,36 @@ If the headroom goes negative the pre-read is skipped with
 ### Which rows
 
 A budget smaller than the table has to choose. `--ngram-prewarm-order PATH`
-(default `<model>/ngram-hotness.npy` when present) supplies row ids in
-descending gather frequency; the pre-read warms those, coalesced into
-page-aligned runs, instead of the first N bytes of the file.
+(default `<model>/ngram-hotness.npy` when present) supplies a 1-D `.npy`
+array of `int64` row ids in descending gather frequency; the pre-read warms
+those rows, coalesced into page-aligned runs, instead of the first N bytes of
+the file.
 
 At a given budget both orders warm the *same number of pages* - a 16 KiB page
 holds ~163 of the 100-byte rows and the rows are hash-scattered, so a hot row
-costs a whole page either way. What changes is which pages. Build the file
-with:
-
-```bash
-python tests/ngram_row_hotness.py --model <model dir> --prompt-tokens 65536
-```
-
-It hashes a corpus through the model's own n-gram hash (lifted out of the
-shipped source, not copied) and prints its coverage. On HumanEval, 50,000 rows
-- 0.016% of the table's 320,001,536 rows, ~0.8 GiB of pages - cover 76% of
-that corpus's gathers. The cost is random reads: measured ~4.6 GiB/s against
-~12 GiB/s sequential, so hotness ordering pays when the budget is a fraction
-of the table and loses when it is not (a budget that covers the table always
-takes the sequential path).
+costs a whole page either way. What changes is which pages. On HumanEval,
+50,000 hot rows - 0.016% of the table's 320,001,536 rows, ~0.8 GiB of pages -
+cover 76% of that corpus's gathers. The cost is random reads: measured
+~4.6 GiB/s against ~12 GiB/s sequential, so hotness ordering pays when the
+budget is a fraction of the table and loses when it is not (a budget that
+covers the table always takes the sequential path).
 
 ### The other pool
 
-The pre-read competes with MLX's own reclaimable buffer cache, which is a
-separate, existing knob: `--mlx-cache-limit` (env `MTPLX_MLX_CACHE_LIMIT`,
-`off`/`none`/`unlimited` to disable). It defaults to
-`max(1 GiB, min(8 GiB, memory_budget / 8))` when `--memory-budget` is set, and
-otherwise to a RAM tier - 8 GiB at 100 GB and above. `/health` reports it as
-`mlx_cache_limit` with the applied `limit_bytes`. That pool is reclaimable, so
-it is not lost memory, but it is 8 GiB the page cache does not get; lowering it
-is the first lever if `auto` keeps sizing the budget too small. The engine
-returns the pool to macOS after every completed request and about a second
-after its model thread goes idle, so between requests it holds nothing
+The pre-read competes with MLX's own reclaimable buffer cache, which is
+controlled by `MTPLX_MLX_CACHE_LIMIT` (`off`/`none`/`unlimited` to disable;
+`--mlx-cache-limit` is also accepted when invoking `mtplx.server.openai`
+directly). It defaults to a RAM tier - 8 GiB at 100 GB and above - and is
+bounded down automatically when `--memory-limit` (`MTPLX_MEMORY_LIMIT_BYTES`)
+or `MTPLX_MEMORY_BUDGET` is set. `/health` reports it as `mlx_cache_limit`
+with the applied `limit_bytes`. That pool is reclaimable, so it is not lost
+memory, but it is 8 GiB the page cache does not get; lowering it is the first
+lever if `auto` keeps sizing the budget too small. The engine returns the pool
+to macOS after every completed request and about a second after its model thread
+goes idle, so between requests it holds nothing
 (`MTPLX_CLEAR_CACHE_AFTER_REQUEST=off` keeps it; the scheduler stats count the
-idle returns under `owner_idle`). While work runs the pool keeps its
-full limit: a prefill reuses its buffers inside every chunk, and a 2 GiB limit
+idle returns under `owner_idle`). While work runs the pool keeps its full
+limit: a prefill reuses its buffers inside every chunk, and a 2 GiB limit
 cost 6 to 10% of the 16K and 64K prefill rate on a 128 GB Mac.
 
 ### What `/health` reports
@@ -275,7 +299,8 @@ both under `mem`: `phys_footprint_bytes` and `host_overhang_bytes`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `--memory-limit SIZE\|max` (`MTPLX_MEMORY_LIMIT_BYTES`) | 75% of RAM; from 128 GB up at most RAM minus 38 GiB (90 GiB on a 128 GB Mac); 192 GiB at most | The engine's Metal memory limit: weights, KV, the session cache and transients are planned inside it. The 128 GB default leaves a desktop's other apps room: with 16 GB of other apps open, a 96 GiB limit made the guard refuse a compaction-size prompt to keep the Mac alive, where 90 GiB served it. A model whose resident floor is above that keeps the 75% rule (96 GiB on 128 GB), and one above the 75% rule gets everything outside macOS's reserve. `max` uses everything outside macOS's own reserve (112 GiB on a 128 GB Mac), for a headless server with nothing else running (issue #548); it is never under the default, so on Macs of 32 GB and under it is the default. The guard's whole-Mac checks (free pages, compressor growth) apply at every limit. Sizes such as `96G` are accepted; the app's Memory setting writes the same variable. |
+| `--memory-limit SIZE\|max` (`MTPLX_MEMORY_LIMIT_BYTES`) | 75% of RAM; from 128 GB up at most RAM minus 38 GiB (90 GiB on a 128 GB Mac); 192 GiB at most | The engine's Metal memory limit: weights, KV, the session cache and transients are planned inside it. The 128 GB default leaves a desktop's other apps room: with 16 GB of other apps open, a 96 GiB limit made the guard refuse a compaction-size prompt to keep the Mac alive, where 90 GiB served it. A model whose resident floor is above that keeps the 75% rule (96 GiB on 128 GB), and one above the 75% rule gets everything outside macOS's reserve. `max` uses everything outside macOS's own reserve (112 GiB on a 128 GB Mac), for a headless server with nothing else running; it is never under the default, so on Macs of 32 GB and under it is the default. The guard's whole-Mac checks (free pages, compressor growth) apply at every limit. Sizes such as `96G` are accepted; the app's Memory setting writes the same variable. |
+| `--allow-swap` (`MTPLX_ALLOW_SWAP=1`) | off | Serve past this machine's memory fit: restores the model's full default context window and admits prompts past the fit instead of refusing with HTTP 507. Expect swap and slower decode when active. |
 | `MTPLX_HOST_MEMORY_ALLOWANCE_BYTES` | `auto` | Process memory outside MLX's account that the guards treat as normal. `auto` is RAM/16, at most 8 GiB, and at most a twelfth of an explicit memory limit. `0` makes every byte above MLX's account count, which is stricter than the memory plan and reads a full session on a 48 GB Mac as critical. Sizes such as `12G` are accepted. |
 
 ## SSD session cache (cold tier) limits
@@ -379,7 +404,7 @@ Default. A value left on Default is not sent, so MTPLX applies the sampler and
 reasoning settings it uses for the loaded model, the ones the dashboard shows.
 A value changed in Open WebUI is sent with every request; see
 [Who controls connected-app settings](api.md#who-controls-connected-app-settings)
-for when MTPLX follows it (#513).
+for when MTPLX follows it.
 
 For Anthropic Messages-compatible clients, point the client base URL at the
 bare server root — no `/v1` suffix:

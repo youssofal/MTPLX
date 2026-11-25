@@ -17,6 +17,7 @@ every install flavor and must never import MLX.
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
@@ -32,6 +33,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
+from urllib.parse import parse_qs
 
 # Bodies that carry a ``model`` the router must route on.
 MODEL_ROUTED_PATHS = frozenset(
@@ -85,6 +87,8 @@ _JIT_STRIPPED_VALUE_FLAGS = frozenset(
     }
 )
 _JIT_VALUELESS_FLAGS = frozenset(
+    # --open-browser is handled by run_jit_router; child servers bind internal
+    # loopback ports and swap on demand, so they must not launch browser tabs.
     {"--jit", "--open-browser", "--dry-run", "--no-auth", "--trust-network"}
 )
 _GIB = 1024**3
@@ -210,6 +214,22 @@ def _argv_flag_value(raw_argv: Iterable[str], flag: str) -> str | None:
                 index += 1
         elif token.startswith(flag + "="):
             found = token.split("=", 1)[1]
+    return found
+
+
+def _argv_flag_values(raw_argv: Iterable[str], flag: str) -> list[str]:
+    tokens = list(raw_argv)
+    found: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token == flag:
+            if index < len(tokens):
+                found.append(tokens[index])
+                index += 1
+        elif token.startswith(flag + "="):
+            found.append(token.split("=", 1)[1])
     return found
 
 
@@ -689,11 +709,18 @@ class ModelSupervisor:
     def _memory_overrides(
         self, total_ram_bytes: int
     ) -> tuple[int | None, int | None, bool]:
-        """Resolve ``--memory-budget`` / ``--memory-limit`` (and env counterparts)."""
+        """Resolve ``--memory-limit`` (and ``--memory-budget`` fallback) with env counterparts."""
         from mtplx.memory_plan import max_engine_bytes
 
-        budget_raw = _argv_flag_value(self._raw_argv, "--memory-budget") or os.environ.get(
-            "MTPLX_MEMORY_BUDGET"
+        cli_limit_raw = _argv_flag_value(self._raw_argv, "--memory-limit")
+        if cli_limit_raw is not None and not str(cli_limit_raw).strip():
+            cli_limit_raw = None
+        cli_budget_raw = _argv_flag_value(self._raw_argv, "--memory-budget")
+        if cli_budget_raw is not None and not str(cli_budget_raw).strip():
+            cli_budget_raw = None
+
+        budget_raw = cli_budget_raw or (
+            None if cli_limit_raw is not None else os.environ.get("MTPLX_MEMORY_BUDGET")
         )
         budget_bytes = _parse_byte_size(budget_raw)
         planning_ram = (
@@ -702,9 +729,7 @@ class ModelSupervisor:
             else total_ram_bytes
         )
 
-        limit_raw = _argv_flag_value(self._raw_argv, "--memory-limit") or os.environ.get(
-            "MTPLX_MEMORY_LIMIT_BYTES"
-        )
+        limit_raw = cli_limit_raw or os.environ.get("MTPLX_MEMORY_LIMIT_BYTES")
         limit_override: int | None = None
         limit_explicit = False
         if limit_raw is not None and str(limit_raw).strip():
@@ -718,6 +743,47 @@ class ModelSupervisor:
                     limit_override = parsed
                     limit_explicit = True
         return budget_bytes, limit_override, limit_explicit
+
+    def retrieval_models(self, role: str) -> list[dict[str, Any]]:
+        """Configured embedding or reranker models from CLI flags.
+
+        Used by ``GET /v1/models?capability=embedding|rerank`` before a chat
+        child has loaded so clients can inspect retrieval capability without
+        hitting ``503 no_model_loaded``.
+        """
+        from mtplx.retrieval import DEFAULT_MAX_TOKENS, parse_model_flag
+
+        flag = "--embedding-model" if role == "embedding" else "--reranker-model"
+        raw_specs = _argv_flag_values(self._raw_argv, flag)
+        if not raw_specs:
+            return []
+        max_tokens_raw = _argv_flag_value(self._raw_argv, "--retrieval-max-tokens")
+        max_tokens = DEFAULT_MAX_TOKENS
+        if max_tokens_raw is not None:
+            try:
+                parsed_tokens = int(str(max_tokens_raw).strip())
+                if parsed_tokens > 0:
+                    max_tokens = parsed_tokens
+            except ValueError:
+                pass
+        by_id: dict[str, dict[str, Any]] = {}
+        now = int(time.time())
+        for raw_value in raw_specs:
+            try:
+                spec = parse_model_flag(raw_value, role)  # type: ignore[arg-type]
+            except ValueError:
+                continue
+            by_id[spec.served_id] = {
+                "id": spec.served_id,
+                "object": "model",
+                "created": now,
+                "owned_by": "mtplx",
+                "capability": role,
+                "root": spec.model_ref,
+                "max_model_len": max_tokens,
+                "loaded": False,
+            }
+        return [by_id[key] for key in sorted(by_id)]
 
     def _model_footprint_bytes(self, model: JitModel | None) -> int:
         if model is None:
@@ -1149,16 +1215,35 @@ def make_handler(
 
         def _models(self) -> None:
             query = self.path.partition("?")[2]
-            capability = next(
-                (
-                    p.split("=", 1)[1]
-                    for p in query.split("&")
-                    if p.startswith("capability=")
-                ),
-                None,
+            qs = parse_qs(query, keep_blank_values=True)
+            raw_capability = qs["capability"][0] if "capability" in qs else None
+            capability = (
+                raw_capability.strip().lower() if raw_capability is not None else None
             )
-            if capability not in (None, "chat"):
-                self._passthrough_current(b"")
+            if capability is not None and capability not in {
+                "chat",
+                "embedding",
+                "rerank",
+            }:
+                raise JitError(
+                    400,
+                    "invalid_capability",
+                    f"unknown capability {raw_capability!r}; "
+                    "expected 'chat', 'embedding', or 'rerank'",
+                )
+            if capability in {"embedding", "rerank"}:
+                _, port = supervisor.snapshot()
+                if port is not None:
+                    try:
+                        self._passthrough_current(b"")
+                        return
+                    except JitError as err:
+                        if err.code not in {"no_model_loaded", "model_swapping"}:
+                            raise
+                self._send_json(
+                    200,
+                    {"object": "list", "data": supervisor.retrieval_models(capability)},
+                )
                 return
             loaded, port = supervisor.snapshot()
             child_entry: dict[str, Any] = {}
@@ -1384,6 +1469,48 @@ def _child_chat_entry(port: int) -> dict[str, Any]:
     return {}
 
 
+def _format_port_conflict_lines(
+    host: str, port: int, *, api_key: str | None = None
+) -> list[str]:
+    """Return actionable stderr lines when ``host:port`` fails with EADDRINUSE."""
+    probe_host = "127.0.0.1" if host in {"", "0.0.0.0", "::", "::0"} else host
+    try:
+        from mtplx.daemon_client import (
+            PORT_APP_DAEMON,
+            PORT_AUTH_REQUIRED,
+            PORT_FOREIGN,
+            PORT_MTPLX_SERVER,
+            classify_port_occupant,
+            describe_foreign_listener,
+            port_busy_advice,
+        )
+
+        occupant = classify_port_occupant(probe_host, port, api_key=api_key)
+        listener = None
+        if occupant.kind == PORT_FOREIGN:
+            try:
+                listener = describe_foreign_listener(port)
+            except Exception:
+                listener = None
+        if occupant.kind in {PORT_APP_DAEMON, PORT_MTPLX_SERVER, PORT_AUTH_REQUIRED}:
+            return [
+                f"error: MTPLX is already running on port {port}",
+                *port_busy_advice(occupant, port=port, listener=listener),
+            ]
+        if occupant.kind == PORT_FOREIGN:
+            return [
+                f"error: port {port} is already in use",
+                *port_busy_advice(occupant, port=port, listener=listener),
+                f"Try another port with: mtplx serve --jit --port {port + 1}",
+            ]
+    except Exception:
+        pass
+    return [
+        f"error: port {port} is already in use on {host}",
+        f"If MTPLX is running on that port, stop it with: mtplx stop --port {port}",
+    ]
+
+
 def run_jit_router(args: Any, raw_argv: list[str]) -> int:
     """Serve the router on ``--host``/``--port`` until interrupted."""
 
@@ -1404,6 +1531,24 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 2
+    effective_argv = list(raw_argv)
+    memory_limit_arg = getattr(args, "memory_limit", None)
+    if (
+        memory_limit_arg is not None
+        and str(memory_limit_arg).strip()
+        and _argv_flag_value(effective_argv, "--memory-limit") is None
+    ):
+        effective_argv.extend(["--memory-limit", str(memory_limit_arg).strip()])
+    for attr_name, flag_name in (
+        ("embedding_model", "--embedding-model"),
+        ("reranker_model", "--reranker-model"),
+    ):
+        existing = set(_argv_flag_values(effective_argv, flag_name))
+        for item in getattr(args, attr_name, None) or []:
+            text = str(item).strip()
+            if text and text not in existing:
+                effective_argv.extend([flag_name, text])
+                existing.add(text)
     allow = [
         m for m in str(getattr(args, "jit_models", "") or "").split(",") if m.strip()
     ]
@@ -1414,16 +1559,24 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
     # The child runs on loopback with --no-auth and auth env vars scrubbed, so
     # a key-protected router is the single place the key is checked.
     supervisor = ModelSupervisor(
-        raw_argv=raw_argv,
+        raw_argv=effective_argv,
         discover=lambda: discover_models(
             cache_dir=cache_dir, search_dirs=search_dirs, allow=allow or None
         ),
         default_ref=default_ref,
         idle_unload_s=float(getattr(args, "jit_idle_unload", 0) or 0),
     )
-    server = ThreadingHTTPServer(
-        (host, port), make_handler(supervisor, api_key=api_key)
-    )
+    try:
+        server = ThreadingHTTPServer(
+            (host, port), make_handler(supervisor, api_key=api_key)
+        )
+    except OSError as exc:
+        supervisor.shutdown()
+        if exc.errno == errno.EADDRINUSE:
+            for line in _format_port_conflict_lines(host, port, api_key=api_key):
+                print(line, file=sys.stderr, flush=True)
+            return 2
+        raise
     server.daemon_threads = True
     stopping = threading.Event()
 
@@ -1444,6 +1597,14 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
     )
     for model in installed:
         print(f"[mtplx-jit]   {model.model_id}", file=sys.stderr, flush=True)
+    if bool(getattr(args, "open_browser", False)) or "--open-browser" in raw_argv:
+        connect_host = "127.0.0.1" if host in {"", "0.0.0.0", "::", "::0"} else host
+        print(
+            f"[mtplx-jit] note: --open-browser is skipped under --jit because no model "
+            f"is loaded at startup; open http://{connect_host}:{port}/ once a model loads",
+            file=sys.stderr,
+            flush=True,
+        )
     try:
         server.serve_forever()
     finally:

@@ -152,7 +152,11 @@ from mtplx.gemma4_pair import (
     is_gemma4_pair_repo_id,
     resolve_gemma4_pair_paths,
 )
-from mtplx.model_scheduler import ModelWorkScheduler
+from mtplx.model_scheduler import (
+    PRIORITY_WARNING_HEADER,
+    ModelWorkScheduler,
+    parse_request_priority_with_warning,
+)
 from mtplx.os_memory import phys_footprint_bytes
 from mtplx.server.hyper import HYPER_ADMISSION_CAP, HyperAdmissionGate
 from mtplx.reasoning_effort import (
@@ -10051,7 +10055,7 @@ def _with_mtplx_native_agent_tail(
 ) -> tuple[list[dict[str, Any]], bool]:
     """Keep native template tools, but add the coding-agent tool-start nudge.
 
-    Native/oMLX mode should own the actual tool schema and XML format. The
+    Native bridge mode should own the actual tool schema and XML format. The
     extra tail here is only the product guard that prevents coding-agent tasks
     from stopping at "let me inspect" reasoning without emitting a declared
     tool call.
@@ -11784,7 +11788,7 @@ class _PythonicToolCallStreamParser(_SuffixedNativeToolCallStreamParser):
     few dozen tokens; buffering to the end marker costs nothing perceptible),
     reusing its normalize/validate/delta pipeline via _finish_complete. Only
     the span recognition differs: a literal marker pair around a python-call
-    list, parsed by the omlx pythonic_marker branch.
+    list, parsed by the bridge's pythonic_marker branch.
     """
 
     dialect = "pythonic_marker"
@@ -39365,8 +39369,8 @@ def _request_chat_template_kwargs(request: Any) -> dict[str, Any]:
     """Qwen-style ``chat_template_kwargs`` from the request body, if any.
 
     The official Qwen3.8 quickstart sends thinking controls as
-    ``extra_body={"chat_template_kwargs": {"enable_thinking": ...}}`` (the
-    vLLM/SGLang convention). The request models allow extra fields, so the
+    ``extra_body={"chat_template_kwargs": {"enable_thinking": ...}}`` (a common
+    OpenAI-compatible client convention). The request models allow extra fields, so the
     dict rides along; honoring the known keys keeps card-copied client code
     working against MTPLX unchanged.
     """
@@ -42316,11 +42320,21 @@ def create_app(state: ServerState) -> FastAPI:
             request_depth=request_depth,
         )
         request_observability["request_received_monotonic_s"] = request_received_monotonic_s
-        from mtplx.model_scheduler import parse_request_priority
+        from mtplx.model_scheduler import (
+            PRIORITY_WARNING_HEADER,
+            parse_request_priority_with_warning,
+        )
 
-        request_priority = parse_request_priority(headers, metadata)
+        request_priority, priority_warning = parse_request_priority_with_warning(
+            headers, metadata
+        )
         if request_priority != 0:
             request_observability["request_priority"] = request_priority
+        if priority_warning:
+            request_observability["request_priority_warning"] = priority_warning
+        priority_response_headers = (
+            {PRIORITY_WARNING_HEADER: priority_warning} if priority_warning else None
+        )
         if constraint_spec is not None:
             request_observability["constrained_decoding"] = constraint_spec.source_type
         if vision_splice is not None:
@@ -46381,7 +46395,11 @@ def create_app(state: ServerState) -> FastAPI:
                 yield mark_sse_sent(f"data: {json.dumps(done)}\n\n")
                 yield mark_sse_sent("data: [DONE]\n\n")
 
-            return StreamingResponse(event_stream(), media_type="text/event-stream")
+            return StreamingResponse(
+                event_stream(),
+                media_type="text/event-stream",
+                headers=priority_response_headers,
+            )
 
         def run_nonstream_generation() -> dict[str, Any]:
             return run_generation_for_response()
@@ -46474,7 +46492,8 @@ def create_app(state: ServerState) -> FastAPI:
                     "usage": _usage_payload(stop_generated),
                     "mtplx_stats": _public_mtplx_stats(stop_generated),
                     "timings": _build_timings(stop_generated),
-                }
+                },
+                headers=priority_response_headers,
             )
         except _StreamCancelled as exc:
             state.dashboard.lifetime.record_cancellation()
@@ -46750,7 +46769,8 @@ def create_app(state: ServerState) -> FastAPI:
                 "usage": _usage_payload(generated),
                 "mtplx_stats": _public_mtplx_stats(generated),
                 "timings": _build_timings(generated),
-            }
+            },
+            headers=priority_response_headers,
         )
 
     @app.post("/v1/responses")
@@ -46785,6 +46805,11 @@ def create_app(state: ServerState) -> FastAPI:
             return chat_response
         if chat_response.status_code >= 400:
             return chat_response
+        passthrough_headers = (
+            {PRIORITY_WARNING_HEADER: chat_response.headers[PRIORITY_WARNING_HEADER]}
+            if PRIORITY_WARNING_HEADER in chat_response.headers
+            else None
+        )
         if request.stream:
             if not isinstance(chat_response, StreamingResponse):
                 return chat_response
@@ -46798,6 +46823,7 @@ def create_app(state: ServerState) -> FastAPI:
                     namespace_functions=conversion.namespace_functions,
                 ),
                 media_type="text/event-stream",
+                headers=passthrough_headers,
             )
         if not isinstance(chat_response, JSONResponse):
             return chat_response
@@ -46814,7 +46840,11 @@ def create_app(state: ServerState) -> FastAPI:
             custom_tool_names=conversion.custom_tool_names,
             namespace_functions=conversion.namespace_functions,
         )
-        return JSONResponse(payload, status_code=chat_response.status_code)
+        return JSONResponse(
+            payload,
+            status_code=chat_response.status_code,
+            headers=passthrough_headers,
+        )
 
     @app.post("/v1/messages")
     async def anthropic_messages(
@@ -46829,6 +46859,12 @@ def create_app(state: ServerState) -> FastAPI:
         )
         chat_request.stream = bool(request.stream)
         response = await chat_completions(raw_request, chat_request)
+        passthrough_headers = (
+            {PRIORITY_WARNING_HEADER: response.headers[PRIORITY_WARNING_HEADER]}
+            if isinstance(response, (JSONResponse, StreamingResponse))
+            and PRIORITY_WARNING_HEADER in response.headers
+            else None
+        )
         if request.stream:
             if not isinstance(response, StreamingResponse):
                 return response
@@ -46838,6 +46874,7 @@ def create_app(state: ServerState) -> FastAPI:
                     model=state.model_id,
                 ),
                 media_type="text/event-stream",
+                headers=passthrough_headers,
             )
         if not isinstance(response, JSONResponse):
             return response
@@ -46850,7 +46887,11 @@ def create_app(state: ServerState) -> FastAPI:
         if response.status_code >= 400:
             return response
         payload = _anthropic_payload_from_openai(openai_payload)
-        return JSONResponse(payload, status_code=response.status_code)
+        return JSONResponse(
+            payload,
+            status_code=response.status_code,
+            headers=passthrough_headers,
+        )
 
     @app.post("/v1/messages/count_tokens")
     async def anthropic_count_tokens(
@@ -46958,6 +46999,16 @@ def create_app(state: ServerState) -> FastAPI:
         }
         request_observability.update(policy.as_observability())
         request_observability["agent_rewrites"] = _agent_rewrites_mode()
+        request_priority, priority_warning = parse_request_priority_with_warning(
+            headers, metadata
+        )
+        if request_priority != 0:
+            request_observability["request_priority"] = request_priority
+        if priority_warning:
+            request_observability["request_priority_warning"] = priority_warning
+        priority_response_headers = (
+            {PRIORITY_WARNING_HEADER: priority_warning} if priority_warning else None
+        )
         if completions_cross_yield is not None:
             request_observability["postcommit_cross_session_yield"] = (
                 completions_cross_yield
@@ -47502,7 +47553,11 @@ def create_app(state: ServerState) -> FastAPI:
                 yield f"data: {json.dumps(final_payload)}\n\n"
                 yield "data: [DONE]\n\n"
 
-            return StreamingResponse(event_stream(), media_type="text/event-stream")
+            return StreamingResponse(
+                event_stream(),
+                media_type="text/event-stream",
+                headers=priority_response_headers,
+            )
 
         nonstream_stop_monitor: _StopSequenceStreamMonitor | None = None
         nonstream_stop_decoder: _IncrementalTokenDecoder | None = None
@@ -47685,7 +47740,8 @@ def create_app(state: ServerState) -> FastAPI:
                 "usage": _usage_payload(generated),
                 "mtplx_stats": _public_mtplx_stats(generated),
                 "timings": _build_timings(generated),
-            }
+            },
+            headers=priority_response_headers,
         )
 
     @app.exception_handler(HTTPException)
@@ -48317,8 +48373,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help=(
             "Serve without API-key auth even when MTPLX_API_KEY or a config "
-            "key is set (#235). A non-localhost bind also needs "
-            "--trust-network."
+            "key is set. A non-localhost bind also needs --trust-network."
         ),
     )
     parser.add_argument(
@@ -48327,7 +48382,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "With --no-auth, serve without an API key on a non-localhost "
             "bind. Anyone who can reach the port can use the model, so use "
-            "it only on a network you trust (#491)."
+            "it only on a network you trust."
         ),
     )
     parser.add_argument(
@@ -48526,10 +48581,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--allow-swap",
         action="store_true",
         help=(
-            "Serve past this machine's memory fit (#427): the default window "
-            "is the model's own maximum again and prompts past the fit are "
-            "admitted instead of refused with 507. Expect swap and slow "
-            "decode there. MTPLX_ALLOW_SWAP=1 is the env form."
+            "Serve past this machine's memory fit: the default window is the "
+            "model's own maximum again and prompts past the fit are admitted "
+            "instead of refused with 507. Expect swap and slow decode there. "
+            "MTPLX_ALLOW_SWAP=1 is the env form."
         ),
     )
     parser.add_argument(
@@ -48712,12 +48767,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "'recent' schema; numeric/hash fields only, no prompt or "
             "completion content — user-preview text is digest-redacted "
             "unless MTPLX_REQUEST_LOG_CONTENT=1) as one JSON line to this "
-            "path. The durable "
-            "twin of the 100-entry RAM ring; scripts/session_forensics.py "
-            "reads it. Default: ON at ~/.mtplx/logs/request-log-<port>.jsonl "
-            "with 64MB x4 rotation; pass 'off' (or set "
-            "MTPLX_REQUEST_LOG_JSONL=off) to disable. Env: "
-            "MTPLX_REQUEST_LOG_JSONL."
+            "path (durable twin of the 100-entry RAM ring). Default: ON at "
+            "~/.mtplx/logs/request-log-<port>.jsonl with 64MB x4 rotation; "
+            "pass 'off' (or set MTPLX_REQUEST_LOG_JSONL=off) to disable. "
+            "Env: MTPLX_REQUEST_LOG_JSONL."
         ),
     )
     parser.add_argument(
@@ -48852,16 +48905,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "leave MLX defaults untouched. Defaults to MTPLX_MLX_CACHE_LIMIT "
             "when set, otherwise a RAM-tiered default (2-8 GiB) bounds the "
             "allocator so freed transients cannot accumulate for the process "
-            "lifetime (#150)."
+            "lifetime."
         ),
     )
     parser.add_argument(
         "--memory-budget",
         default=None,
         help=(
-            "Total RAM MTPLX should aim to keep resident (weights + KV + "
+            "Simulated total RAM envelope for memory planning (weights + KV + "
             "session cache + allocator cache), e.g. 32GB. Scales the session "
-            "bank budget and the MLX allocator cache bound down to fit. "
+            "bank budget and MLX allocator cache down to fit; use "
+            "--memory-limit to set the Metal engine memory limit directly. "
             "Defaults to MTPLX_MEMORY_BUDGET when set; unset auto-sizes from "
             "machine RAM."
         ),
@@ -48893,11 +48947,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--strict-mlx-fork-assert",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help=(
-            "Deprecated, no effect: MTPLX runs on stock PyPI MLX and no "
-            "profile requires an MLX fork. Accepted for launcher "
-            "compatibility only."
-        ),
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--open-browser",

@@ -16132,3 +16132,42 @@ def test_web_chat_topbar_model_badge_popover_shows_model_and_switch_commands():
     assert "mtplx start --fresh" in body
     assert "mtplx start --model &lt;id&gt;" in body
 
+
+def test_server_help_scrubs_internal_refs_and_hides_deprecated_fork_flag(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        parse_args(["--help"])
+    assert exc_info.value.code == 0
+    help_text = capsys.readouterr().out
+
+    assert "--strict-mlx-fork-assert" not in help_text
+    assert "--no-strict-mlx-fork-assert" not in help_text
+    assert re.search(r"#\d+\b", help_text) is None
+    assert "scripts/session_forensics.py" not in help_text
+    assert "tests/ngram_row_hotness.py" not in help_text
+
+    assert "--memory-limit" in help_text
+    assert "--memory-budget" in help_text
+    assert "Simulated total RAM envelope" in help_text
+
+    # Deprecated fork flag stays accepted for launcher compatibility.
+    compat_args = parse_args(["--no-strict-mlx-fork-assert", "--warmup-tokens", "0"])
+    assert compat_args.strict_mlx_fork_assert is False
+
+
+def test_server_docs_clean_and_document_priority_and_serve_flags():
+    doc_path = Path(__file__).resolve().parents[1] / "docs" / "server.md"
+    doc_text = doc_path.read_text(encoding="utf-8")
+
+    assert re.search(r"#\d+\b", doc_text) is None
+    assert "tests/ngram_row_hotness.py" not in doc_text
+    assert "scripts/session_forensics.py" not in doc_text
+
+    for expected in (
+        "X-MTPLX-Priority",
+        "--memory-limit",
+        "--allow-swap",
+        "--jit",
+        "--jit-idle-unload",
+    ):
+        assert expected in doc_text
+
