@@ -1691,6 +1691,33 @@ def _annotate_prefill_chunk(**fields: float) -> None:
         _PREFILL_CHUNK_RECORDS[-1].update(fields)
 
 
+from mtplx.model_scheduler import current_owner_scheduler as _current_owner_scheduler
+
+
+def _yield_prefill_chunk_to_higher_priority() -> int:
+    """Yield cleanly at a chunk boundary when a higher-priority request is waiting.
+
+    Lock-free fast path (one TLS lookup + integer comparison) when no higher-
+    priority foreground request is queued. When yielding, saves and restores
+    module-global chunk timing records and ``MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS``
+    so the preempted prefill resumes with intact state.
+    """
+    scheduler = _current_owner_scheduler()
+    if scheduler is None or not scheduler.has_higher_priority_pending():
+        return 0
+    saved_chunk_records = list(_PREFILL_CHUNK_RECORDS)
+    had_ctx_tokens = "MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS" in os.environ
+    saved_ctx_tokens = os.environ.get("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS")
+    try:
+        return int(scheduler.yield_to_higher_priority())
+    finally:
+        _PREFILL_CHUNK_RECORDS[:] = saved_chunk_records
+        if had_ctx_tokens and saved_ctx_tokens is not None:
+            os.environ["MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS"] = saved_ctx_tokens
+        else:
+            os.environ.pop("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", None)
+
+
 def _prefill_chunk_memory_fields() -> dict[str, float]:
     try:
         return {
@@ -5083,6 +5110,8 @@ def _prefill_restored_prompt_suffix(
             del logits_chunk
             target_forward_time += _prefill_chunk_cache_cleanup(rt)
             _check_postcommit_abort(abort_check)
+            if _yield_prefill_chunk_to_higher_priority():
+                _check_postcommit_abort(abort_check)
 
     started = time.perf_counter()
     _check_postcommit_abort(abort_check)
@@ -9048,6 +9077,8 @@ def _prefill(
             if capture_boundaries:
                 _capture_gdn_boundary(gdn_boundary_sink, end, cache)
             _check_postcommit_abort(abort_check)
+            if _yield_prefill_chunk_to_higher_priority():
+                _check_postcommit_abort(abort_check)
         if vision_splice is not None and vision_splice.remaining() > 0:
             raise ValueError(
                 "vision splice overflow: request supplied more vision rows "
@@ -9341,6 +9372,8 @@ def _prefill_committed_mtp_history_streaming(
                     iter_s=time.perf_counter() - _iter_started,
                     **_prefill_chunk_memory_fields(),
                 )
+            if _yield_prefill_chunk_to_higher_priority():
+                _check_postcommit_abort(abort_check)
 
     started = time.perf_counter()
     _check_postcommit_abort(abort_check)
@@ -9431,6 +9464,7 @@ def _prefill_with_hidden_sequence(
             target_forward_time += time.perf_counter() - started
             target_forward_time += _prefill_chunk_cache_cleanup(rt)
             hidden_parts.append(chunk_hidden)
+            _yield_prefill_chunk_to_higher_priority()
     if vision_splice is not None and vision_splice.remaining() > 0:
         # Same contract as _prefill: the final prompt token is forwarded
         # without embeddings, so it may never be an image pad slot.

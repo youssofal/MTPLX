@@ -4507,16 +4507,53 @@ def _submit_foreground_model_work(
     fn: Callable[..., Any],
     *args: Any,
     batch_key: str | None = None,
+    priority: int = 0,
     **kwargs: Any,
 ) -> Any:
     fn = _with_kv_attention_scope(fn)
     scheduler = getattr(state, "model_scheduler", None)
     if scheduler is not None and hasattr(scheduler, "submit_foreground"):
+        if getattr(scheduler, "SUPPORTS_FOREGROUND_PRIORITY", False):
+            return scheduler.submit_foreground(
+                fn, *args, batch_key=batch_key, priority=priority, **kwargs
+            )
         return scheduler.submit_foreground(fn, *args, batch_key=batch_key, **kwargs)
     executor = getattr(state, "generation_executor", None)
     if executor is None:
         raise RuntimeError("state has no model work executor")
     return executor.submit(fn, *args, **kwargs)
+
+
+@contextmanager
+def _owner_preemption_guard(
+    state: Any,
+    *,
+    live_decode_sink: Any = None,
+    route_tape_sink: Any = None,
+):
+    """Suspend/resume non-reentrant owner state across inter-chunk prefill preemption."""
+    scheduler = getattr(state, "model_scheduler", None)
+    guard = getattr(scheduler, "preemption_guard", None) if scheduler is not None else None
+    if not callable(guard):
+        yield
+        return
+    from mtplx.generation import set_live_decode_sink
+    from mtplx.route_tape import set_route_tape_sink
+
+    def _suspend():
+        set_live_decode_sink(None)
+        set_route_tape_sink(None)
+        state.lock.release()
+
+        def _resume() -> None:
+            state.lock.acquire()
+            set_live_decode_sink(live_decode_sink)
+            set_route_tape_sink(route_tape_sink)
+
+        return _resume
+
+    with guard(_suspend):
+        yield
 
 
 def _with_kv_attention_scope(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -33985,6 +34022,7 @@ def _run_generation_dispatched(
             state,
             submitted_run,
             batch_key=batch_key,
+            priority=int(request_observability_for_lane.get("request_priority", 0) or 0),
         ).result()
     finally:
         # Settles hyper tickets whose work item never started (cancelled
@@ -34600,11 +34638,10 @@ def _run_generation(
             from mtplx.generation import set_live_decode_sink
             from mtplx.route_tape import set_route_tape_sink
 
-            set_live_decode_sink(
-                _flight(state).live_depth_sink(
-                    str((request_observability or {}).get("request_id") or "")
-                )
+            _live_decode_sink = _flight(state).live_depth_sink(
+                str((request_observability or {}).get("request_id") or "")
             )
+            set_live_decode_sink(_live_decode_sink)
             # Route Tape: recorder-level sink; the server stamps the request id
             # onto every record so generation stays rid-agnostic.
             _rt_rid = str((request_observability or {}).get("request_id") or "")
@@ -34630,6 +34667,11 @@ def _run_generation(
             with (
                 _temporary_env(request_env),
                 prefill_chunk_size_override(prefill_chunk_tokens),
+                _owner_preemption_guard(
+                    state,
+                    live_decode_sink=_live_decode_sink,
+                    route_tape_sink=_emit_route_tape,
+                ),
             ):
                 constraint = (
                     constraint_spec.build(
@@ -42274,6 +42316,11 @@ def create_app(state: ServerState) -> FastAPI:
             request_depth=request_depth,
         )
         request_observability["request_received_monotonic_s"] = request_received_monotonic_s
+        from mtplx.model_scheduler import parse_request_priority
+
+        request_priority = parse_request_priority(headers, metadata)
+        if request_priority != 0:
+            request_observability["request_priority"] = request_priority
         if constraint_spec is not None:
             request_observability["constrained_decoding"] = constraint_spec.source_type
         if vision_splice is not None:

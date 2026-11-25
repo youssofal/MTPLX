@@ -8,6 +8,8 @@ maintenance work such as SessionBank postcommit snapshots.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import sys
 from collections import Counter, deque
@@ -15,9 +17,78 @@ from collections import Counter, deque
 from . import progress_heartbeat
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from threading import Condition, Event, Thread, get_ident
+from threading import Condition, Event, Thread, get_ident, local
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+
+PRIORITY_LOW = -1
+PRIORITY_NORMAL = 0
+PRIORITY_HIGH = 1
+REQUEST_PRIORITY_HEADER = "x-mtplx-priority"
+_NO_PENDING_PRIORITY = -(1 << 30)
+_OWNER_SCHEDULER = local()
+
+
+def normalize_priority(value: Any) -> int:
+    """Normalize a foreground request priority to an integer rank.
+
+    Higher integers run ahead of lower integers and may preempt a lower-priority
+    chunked prefill cleanly at chunk boundaries:
+    ``PRIORITY_HIGH`` (1) > ``PRIORITY_NORMAL`` (0) > ``PRIORITY_LOW`` (-1).
+    """
+    if value is None or isinstance(value, bool):
+        return PRIORITY_NORMAL
+    if isinstance(value, int):
+        return int(value)
+    text = str(value).strip().lower()
+    if not text:
+        return PRIORITY_NORMAL
+    if text in {"high", "urgent", "interactive", "1"}:
+        return PRIORITY_HIGH
+    if text in {"low", "background", "batch", "-1"}:
+        return PRIORITY_LOW
+    if text in {"normal", "default", "standard", "0"}:
+        return PRIORITY_NORMAL
+    try:
+        return int(text)
+    except ValueError:
+        return PRIORITY_NORMAL
+
+
+def parse_request_priority(headers: Any = None, metadata: Any = None) -> int:
+    """Parse ``X-MTPLX-Priority`` (case-insensitive) from request headers or metadata."""
+    raw: Any = None
+    if headers is not None:
+        if hasattr(headers, "get"):
+            raw = headers.get(REQUEST_PRIORITY_HEADER)
+            if raw is None:
+                raw = headers.get("X-MTPLX-Priority")
+        if raw is None and hasattr(headers, "items"):
+            for key, value in headers.items():
+                if str(key).strip().lower() == REQUEST_PRIORITY_HEADER:
+                    raw = value
+                    break
+    if (raw is None or str(raw).strip() == "") and metadata is not None and hasattr(metadata, "get"):
+        raw = metadata.get("priority")
+    return normalize_priority(raw)
+
+
+def current_owner_scheduler() -> "ModelWorkScheduler | None":
+    """Return the ModelWorkScheduler executing on the current owner thread, if any."""
+    return getattr(_OWNER_SCHEDULER, "scheduler", None)
+
+
+def yield_for_higher_priority_prefill() -> int:
+    """Yield at a chunked-prefill boundary if a higher-priority request is waiting.
+
+    Lock-free fast path (one TLS lookup + integer comparison) when no higher-priority
+    foreground work is queued. Returns the number of higher-priority items executed.
+    """
+    scheduler = getattr(_OWNER_SCHEDULER, "scheduler", None)
+    if scheduler is None or not scheduler.has_higher_priority_pending():
+        return 0
+    return scheduler.yield_to_higher_priority()
 
 
 _PERSISTENCE_PENDING_MIN_BYTES = 512 * 1024**2
@@ -148,6 +219,7 @@ class _WorkItem:
     # work its time-to-first-token waited behind.
     submitted_behind: dict[str, Any] | None = None
     pinned_bytes: int | Callable[[], int] = 0
+    priority: int = PRIORITY_NORMAL
 
 
 class _KeepaliveTurn:
@@ -199,6 +271,9 @@ class ModelWorkScheduler:
 
     # Capability marker for server wiring: submit_idle_persistence exists.
     SUPPORTS_IDLE_PERSISTENCE = True
+    # Capability marker for server wiring: submit_foreground accepts priority=
+    # and supports cooperative inter-chunk prefill preemption.
+    SUPPORTS_FOREGROUND_PRIORITY = True
 
     def __init__(
         self,
@@ -312,6 +387,12 @@ class ModelWorkScheduler:
         self._active_started_at_s: float | None = None
         self._active_queue_wait_s: float | None = None
         self._active_receipt: dict[str, Any] | None = None
+        self._active_priority: int | None = None
+        self._highest_pending_fg_priority: int = _NO_PENDING_PRIORITY
+        self._preemption_guards: list[Callable[[], Callable[[], None] | None]] = []
+        self._preemption_depth: int = 0
+        self._prefill_preemptions: int = 0
+        self._prefill_preemption_wait_s: float = 0.0
         self.owner_qos: str | None = None
         self._thread = Thread(
             target=self._run,
@@ -614,8 +695,11 @@ class ModelWorkScheduler:
                 "active_kind": self._active_kind,
                 "active_sequence": self._active_sequence,
                 "active_batch_key": self._active_batch_key,
+                "active_priority": self._active_priority,
                 "active_run_s": active_run_s,
                 "active_queue_wait_s": self._active_queue_wait_s,
+                "prefill_preemptions": self._prefill_preemptions,
+                "prefill_preemption_wait_s": round(self._prefill_preemption_wait_s, 6),
                 "started": self._started,
                 "completed": self._completed,
                 "cancelled_before_start": self._cancelled_before_start,
@@ -674,6 +758,7 @@ class ModelWorkScheduler:
         fn: Callable[..., Any],
         *args: Any,
         batch_key: str | None = None,
+        priority: int = PRIORITY_NORMAL,
         **kwargs: Any,
     ) -> Future:
         return self._submit(
@@ -683,7 +768,146 @@ class ModelWorkScheduler:
             kwargs=kwargs,
             batch_key=batch_key,
             earliest_start_s=time.monotonic(),
+            priority=normalize_priority(priority),
         )
+
+    def has_higher_priority_pending(self) -> bool:
+        """Lock-free check: True when a queued foreground item outranks the active one."""
+        active = self._active_priority
+        return active is not None and self._highest_pending_fg_priority > active
+
+    @contextlib.contextmanager
+    def preemption_guard(
+        self,
+        on_suspend: Callable[[], Callable[[], None] | None],
+    ) -> Iterator[None]:
+        """Register an owner-thread suspend/resume hook around preemptible work.
+
+        When ``yield_to_higher_priority()`` preempts between prefill chunks, each
+        registered ``on_suspend()`` runs LIFO (e.g. releasing a non-reentrant lock
+        and clearing per-request module globals) and returns a ``resume()`` callable
+        invoked in reverse order before the preempted request continues.
+        """
+        if not self.is_owner_thread():
+            yield
+            return
+        self._preemption_guards.append(on_suspend)
+        try:
+            yield
+        finally:
+            if self._preemption_guards and self._preemption_guards[-1] is on_suspend:
+                self._preemption_guards.pop()
+            else:
+                try:
+                    self._preemption_guards.remove(on_suspend)
+                except ValueError:
+                    pass
+
+    def yield_to_higher_priority(self) -> int:
+        """Cooperatively execute higher-priority queued foreground items now.
+
+        Safe to call ONLY on the owner thread at a clean chunk boundary where all
+        MLX arrays for the current request's chunk have been evaluated. Returns
+        the number of higher-priority items executed.
+        """
+        if not self.is_owner_thread() or not self.has_higher_priority_pending():
+            return 0
+        saved_priority = self._active_priority
+        if saved_priority is None:
+            return 0
+
+        # Pop the first non-cancelled higher-priority item BEFORE suspending any
+        # guards so already-cancelled requests never trigger a lock handoff.
+        first_item: _WorkItem | None = None
+        while True:
+            with self._condition:
+                candidate = self._pop_higher_priority_foreground_locked(saved_priority)
+            if candidate is None:
+                return 0
+            if candidate.future.set_running_or_notify_cancel():
+                first_item = candidate
+                break
+            with self._condition:
+                self._cancelled_before_start += 1
+            del candidate
+
+        saved_guards = self._preemption_guards
+        self._preemption_guards = []
+        resumers: list[Callable[[], None]] = []
+        with self._condition:
+            saved_active = (
+                self._active_kind,
+                self._active_sequence,
+                self._active_batch_key,
+                self._active_started_at_s,
+                self._active_queue_wait_s,
+                self._active_receipt,
+                self._active_self_reported,
+                self._active_priority,
+            )
+        wait_started = time.monotonic()
+        ran = 0
+        depth_entered = False
+        try:
+            for guard in reversed(saved_guards):
+                resumer = guard()
+                if callable(resumer):
+                    resumers.append(resumer)
+            self._preemption_depth += 1
+            depth_entered = True
+            next_item: _WorkItem | None = first_item
+            first_item = None
+            while next_item is not None:
+                self._execute_item(
+                    next_item,
+                    isolated_context=True,
+                    already_running=True,
+                )
+                ran += 1
+                del next_item
+                next_item = None
+                while True:
+                    with self._condition:
+                        candidate = self._pop_higher_priority_foreground_locked(
+                            saved_priority
+                        )
+                    if candidate is None:
+                        break
+                    if candidate.future.set_running_or_notify_cancel():
+                        next_item = candidate
+                        break
+                    with self._condition:
+                        self._cancelled_before_start += 1
+                    del candidate
+        finally:
+            if first_item is not None:
+                # A guard raised before first_item could run: fail its future
+                # rather than leaving callers blocked forever.
+                first_item.future.set_exception(
+                    RuntimeError("preemption guard failed before high-priority item started")
+                )
+                del first_item
+            if depth_entered:
+                self._preemption_depth = max(0, self._preemption_depth - 1)
+            elapsed = max(0.0, time.monotonic() - wait_started)
+            with self._condition:
+                (
+                    self._active_kind,
+                    self._active_sequence,
+                    self._active_batch_key,
+                    self._active_started_at_s,
+                    self._active_queue_wait_s,
+                    self._active_receipt,
+                    self._active_self_reported,
+                    self._active_priority,
+                ) = saved_active
+                self._prefill_preemptions += ran
+                self._prefill_preemption_wait_s += elapsed
+                self._condition.notify_all()
+            self._preemption_guards = saved_guards
+            for resume in reversed(resumers):
+                resume()
+        return ran
 
     def foreground_busy(self) -> bool:
         """True while a foreground item is queued or running.
@@ -793,6 +1017,7 @@ class ModelWorkScheduler:
                     while queue:
                         item = queue.popleft()
                         item.future.cancel()
+                self._refresh_fg_priority_locked()
             self._condition.notify_all()
         if wait and not park and self._thread.is_alive():
             self._thread.join()
@@ -820,6 +1045,37 @@ class ModelWorkScheduler:
             item.future.cancel()
             self._persistence_budget_dropped += 1
 
+    def _refresh_fg_priority_locked(self) -> None:
+        self._highest_pending_fg_priority = (
+            self._foreground[0].priority if self._foreground else _NO_PENDING_PRIORITY
+        )
+
+    def _enqueue_foreground_locked(self, item: _WorkItem) -> None:
+        if not self._foreground or self._foreground[-1].priority >= item.priority:
+            self._foreground.append(item)
+        else:
+            ordered = list(self._foreground)
+            insert_at = len(ordered)
+            for idx, existing in enumerate(ordered):
+                if existing.priority < item.priority:
+                    insert_at = idx
+                    break
+            ordered.insert(insert_at, item)
+            self._foreground = deque(ordered)
+        self._refresh_fg_priority_locked()
+
+    def _pop_foreground_locked(self) -> _WorkItem:
+        item = self._foreground.popleft()
+        self._refresh_fg_priority_locked()
+        return item
+
+    def _pop_higher_priority_foreground_locked(
+        self, min_exclusive_priority: int
+    ) -> _WorkItem | None:
+        if self._foreground and self._foreground[0].priority > min_exclusive_priority:
+            return self._pop_foreground_locked()
+        return None
+
     def _submit(
         self,
         kind: str,
@@ -831,6 +1087,7 @@ class ModelWorkScheduler:
         earliest_start_s: float,
         coalesce_key: str | None = None,
         pinned_bytes: int = 0,
+        priority: int = PRIORITY_NORMAL,
     ) -> Future:
         future: Future = Future()
         with self._condition:
@@ -866,13 +1123,14 @@ class ModelWorkScheduler:
                     if callable(pinned_bytes)
                     else max(0, int(pinned_bytes or 0))
                 ),
+                priority=normalize_priority(priority),
             )
             if kind == "foreground":
                 # A request is arriving: its tail postcommit is imminent.
                 # Any armed idle-pump slot must not survive into that
                 # window (issue #290 valve; tail-gap fence intact).
                 self._persistence_pump_budget = 0
-                self._foreground.append(item)
+                self._enqueue_foreground_locked(item)
             elif kind == "idle_persistence":
                 self._persistence.append(item)
                 self._enforce_persistence_budget_locked(keep=item)
@@ -893,95 +1151,113 @@ class ModelWorkScheduler:
                 # in pthread_cond_wait without re-entering the interpreter.
                 Event().wait()
 
-    def _run_loop(self) -> None:
-        self._owner_thread_id = get_ident()
-        self.owner_qos = _pin_owner_thread_qos()
-        while True:
-            item = self._take_next()
-            if item is None:
-                return
-            if item is _KEEPALIVE:
-                self._run_keepalive()
-                continue
-            if item is _OWNER_IDLE:
-                self._run_owner_idle()
-                continue
-            if not item.future.set_running_or_notify_cancel():
-                with self._condition:
-                    self._cancelled_before_start += 1
-                # Same lifetime contract as the completed path below: the
-                # loop is about to park in _take_next, so the canceled
-                # item must not survive in this frame.
-                del item
-                continue
-            now = time.monotonic()
-            queue_wait_s = max(0.0, now - item.queued_at_s)
-            receipt = {"queue_wait_s": queue_wait_s, **(item.submitted_behind or {})}
-            # Readable by whoever holds the future once the item finished.
-            item.future.queue_receipt = receipt
+    def _execute_item(
+        self,
+        item: _WorkItem,
+        *,
+        isolated_context: bool = False,
+        already_running: bool = False,
+    ) -> bool:
+        if not already_running and not item.future.set_running_or_notify_cancel():
             with self._condition:
-                self._active_kind = item.kind
-                self._active_sequence = item.sequence
-                self._active_batch_key = item.batch_key
-                self._active_started_at_s = now
-                self._active_queue_wait_s = queue_wait_s
-                self._active_receipt = receipt
-                self._active_self_reported = False
-                self._queue_wait_samples_s.append(queue_wait_s)
-                self._started += 1
-                self._started_by_batch_key[
-                    _batch_key_class(item.batch_key) if item.batch_key else "none"
-                ] += 1
-            try:
-                item.future.set_result(item.fn(*item.args, **item.kwargs))
-            except BaseException as exc:
-                item.future.set_exception(exc)
-            finally:
-                progress_heartbeat.tick()
-                run_duration_s = max(0.0, time.monotonic() - now)
-                with self._condition:
-                    self._completed += 1
-                    self._completed_by_kind[item.kind] += 1
-                    if item.kind == "foreground" and not self._active_self_reported:
-                        # One foreground item that never reported microbatch
-                        # sizes is a single-request unit of owner work. Pumps
-                        # report their true per-step sizes via
-                        # record_batch_step, and idle/persistence bookkeeping
-                        # is not a batch at all — stamping [1] for those
-                        # polluted the histogram with phantom size-1 batches.
-                        self._batch_histogram[1] += 1
-                    self._run_duration_samples_s.append(run_duration_s)
-                    # Any owner work is GPU activity: the keepalive clock
-                    # restarts from here. Only a FOREGROUND completion
-                    # extends the attentive window — a background warm
-                    # rung or a postcommit snapshot is not a user talking
-                    # to the model.
-                    self._last_owner_activity_s = time.monotonic()
-                    self._owner_worked = True
-                    self._owner_last_done_s = self._last_owner_activity_s
-                    if item.kind == "foreground":
-                        self._keepalive_attentive_anchor_s = self._last_owner_activity_s
-                    if item.kind != "idle_persistence":
-                        # Foreground AND postcommit completions re-arm the
-                        # persistence quiet grace: cold work may only start
-                        # after a full quiet window with no latency-critical
-                        # completion — closing the race where a
-                        # submission-time grace expires during a long
-                        # generation and releases cold in the few-ms gap
-                        # before the tail postcommit arrives.
-                        self._last_quiet_anchor_s = time.monotonic()
+                self._cancelled_before_start += 1
+            return False
+        now = time.monotonic()
+        queue_wait_s = max(0.0, now - item.queued_at_s)
+        receipt = {"queue_wait_s": queue_wait_s, **(item.submitted_behind or {})}
+        # Readable by whoever holds the future once the item finished.
+        item.future.queue_receipt = receipt
+        with self._condition:
+            self._active_kind = item.kind
+            self._active_sequence = item.sequence
+            self._active_batch_key = item.batch_key
+            self._active_started_at_s = now
+            self._active_queue_wait_s = queue_wait_s
+            self._active_receipt = receipt
+            self._active_self_reported = False
+            self._active_priority = item.priority if item.kind == "foreground" else None
+            self._queue_wait_samples_s.append(queue_wait_s)
+            self._started += 1
+            self._started_by_batch_key[
+                _batch_key_class(item.batch_key) if item.batch_key else "none"
+            ] += 1
+        try:
+            if isolated_context:
+                result = contextvars.Context().run(item.fn, *item.args, **item.kwargs)
+            else:
+                result = item.fn(*item.args, **item.kwargs)
+            item.future.set_result(result)
+        except BaseException as exc:
+            item.future.set_exception(exc)
+        finally:
+            progress_heartbeat.tick()
+            run_duration_s = max(0.0, time.monotonic() - now)
+            with self._condition:
+                self._completed += 1
+                self._completed_by_kind[item.kind] += 1
+                if item.kind == "foreground" and not self._active_self_reported:
+                    # One foreground item that never reported microbatch
+                    # sizes is a single-request unit of owner work. Pumps
+                    # report their true per-step sizes via
+                    # record_batch_step, and idle/persistence bookkeeping
+                    # is not a batch at all — stamping [1] for those
+                    # polluted the histogram with phantom size-1 batches.
+                    self._batch_histogram[1] += 1
+                self._run_duration_samples_s.append(run_duration_s)
+                # Any owner work is GPU activity: the keepalive clock
+                # restarts from here. Only a FOREGROUND completion
+                # extends the attentive window — a background warm
+                # rung or a postcommit snapshot is not a user talking
+                # to the model.
+                self._last_owner_activity_s = time.monotonic()
+                self._owner_worked = True
+                self._owner_last_done_s = self._last_owner_activity_s
+                if item.kind == "foreground":
+                    self._keepalive_attentive_anchor_s = self._last_owner_activity_s
+                if item.kind != "idle_persistence":
+                    # Foreground AND postcommit completions re-arm the
+                    # persistence quiet grace: cold work may only start
+                    # after a full quiet window with no latency-critical
+                    # completion — closing the race where a
+                    # submission-time grace expires during a long
+                    # generation and releases cold in the few-ms gap
+                    # before the tail postcommit arrives.
+                    self._last_quiet_anchor_s = time.monotonic()
+                if not isolated_context:
                     self._active_kind = None
                     self._active_sequence = None
                     self._active_batch_key = None
                     self._active_started_at_s = None
                     self._active_queue_wait_s = None
                     self._active_receipt = None
-                    self._condition.notify_all()
+                    self._active_priority = None
+                self._condition.notify_all()
+        return True
+
+    def _run_loop(self) -> None:
+        self._owner_thread_id = get_ident()
+        self.owner_qos = _pin_owner_thread_qos()
+        _OWNER_SCHEDULER.scheduler = self
+        try:
+            while True:
+                item = self._take_next()
+                if item is None:
+                    return
+                if item is _KEEPALIVE:
+                    self._run_keepalive()
+                    continue
+                if item is _OWNER_IDLE:
+                    self._run_owner_idle()
+                    continue
+                self._execute_item(item)
                 # Release the finished item before looping: _take_next can
                 # park this frame indefinitely, and a bound local would pin
                 # the completed closure (persistence items can reference
                 # GB-scale snapshot views) across the entire idle period.
                 del item
+        finally:
+            if getattr(_OWNER_SCHEDULER, "scheduler", None) is self:
+                _OWNER_SCHEDULER.scheduler = None
 
     def _take_next(self) -> _WorkItem | _KeepaliveTurn | None:
         with self._condition:
@@ -994,7 +1270,7 @@ class ModelWorkScheduler:
                 ):
                     return None
                 if self._foreground:
-                    return self._foreground.popleft()
+                    return self._pop_foreground_locked()
                 now = time.monotonic()
                 wait_until: float | None = None
                 if self._idle:
