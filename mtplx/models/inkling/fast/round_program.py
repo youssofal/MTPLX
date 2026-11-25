@@ -248,7 +248,9 @@ def _is_ring(entry, window: int) -> bool:
 def _make_ring(entry, window: int) -> None:
     """The same chronological rows as a ``window``-slot ring (RC6's window cache in the
     form the decode state keeps the target's rings: ``_idx`` is the slot after the newest)."""
-    keys, values = entry._temporal_order(entry.keys), entry._temporal_order(entry.values)
+    from ..model import temporal_order_kv
+
+    keys, values = temporal_order_kv(entry, entry.keys, entry.values)
     rows = min(int(entry.offset), window)
     if keys.shape[2] < rows:
         raise ValueError("a draft window cache holds fewer rows than its position needs")

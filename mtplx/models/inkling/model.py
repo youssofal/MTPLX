@@ -7,7 +7,7 @@ import os
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models.cache import ArraysCache, BatchKVCache, BatchRotatingKVCache, KVCache
 
 from mtplx import moe_sorted_gather
 
@@ -26,6 +26,63 @@ from .short_conv import convolve
 
 def stock_linear(x, weight):
     return weight.product(x) if isinstance(weight, AffineWeight) else x @ weight.T
+
+
+def temporal_order_kv(kv, keys=None, values=None):
+    """Return ``(keys, values)`` in chronological order for both ``WindowCache`` /
+    ``RotatingKVCache`` (1-arg ``_temporal_order(v)``) and ``BatchRotatingKVCache``
+    (0-arg in-place ``_temporal_order()``), without mutating ``kv``.
+    """
+    if keys is None:
+        keys = kv.keys
+    if values is None:
+        values = kv.values
+    if isinstance(kv, BatchRotatingKVCache) or hasattr(kv, "rotated"):
+        if kv.rotated and keys.shape[2]:
+            shift = kv._idx % keys.shape[2]
+            if shift:
+                return mx.roll(keys, -shift, axis=2), mx.roll(values, -shift, axis=2)
+            return keys, values
+        if keys.shape[2] > kv._idx:
+            return keys[..., : kv._idx, :], values[..., : kv._idx, :]
+        return keys, values
+    return kv._temporal_order(keys), kv._temporal_order(values)
+
+
+def _batched_attention(query, key, value, profiles, sink, window, left_padding):
+    """Relative attention with per-row left-padding masking for batched KV caches."""
+    from .attention import relative_bias
+
+    batch, heads, rows, width = query.shape
+    keys = key.shape[2]
+    zero = mx.zeros((batch, key.shape[1], 1, width), key.dtype)
+    key = mx.concatenate([key, zero], axis=2)
+    value = mx.concatenate([value, zero], axis=2)
+    col_idx = mx.arange(keys)[None, None, None, :]
+    valid_key = col_idx >= left_padding[:, None, None, None]
+    neg_inf = mx.array(-float("inf"), profiles.dtype)
+    step = max(1, (4 * 1024 * 1024) // (batch * heads * (keys + 1)))
+    parts = []
+    for start in range(0, rows, step):
+        end = min(rows, start + step)
+        bias = relative_bias(
+            profiles[:, start:end],
+            sink[:, start:end],
+            keys,
+            keys - rows + start,
+            window,
+        )
+        key_bias = mx.where(valid_key, bias[..., :keys], neg_inf)
+        bias = mx.concatenate([key_bias, bias[..., keys:]], axis=-1)
+        part = mx.fast.scaled_dot_product_attention(
+            query[:, :, start:end], key, value, scale=width**-0.5, mask=bias
+        )
+        if rows > step:
+            from .fast.prompt_route import hand_over
+
+            hand_over(parts, part)
+        parts.append(part)
+    return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
 
 
 _projection_pack = None
@@ -370,7 +427,12 @@ class Convolution(nn.Module):
         ``(out.astype(float32) + add.astype(float32)).astype(out_dtype)`` (``add`` optional)."""
         size = self.size
         change = None if self.dynamic is None else linear(drive, self.dynamic)
-        fused = convolve(x, cache[slot], self.weight, change, tape is not None, add, out_dtype)
+        lengths = getattr(cache, "lengths", None)
+        fused = (
+            None
+            if lengths is not None
+            else convolve(x, cache[slot], self.weight, change, tape is not None, add, out_dtype)
+        )
         if fused is not None:
             out, cache[slot], history = fused
             if tape is not None:
@@ -381,7 +443,12 @@ class Convolution(nn.Module):
         if prev is None:
             prev = mx.zeros((x.shape[0], size - 1, x.shape[-1]), mx.float32)
         history = mx.concatenate([prev, xf], axis=1)
-        if x.shape[1] > size:
+        if lengths is not None:
+            keep = size - 1
+            ends = mx.clip(lengths, 0, x.shape[1])
+            positions = (ends[:, None] + mx.arange(keep))[..., None]
+            cache[slot] = mx.contiguous(mx.take_along_axis(history, positions, axis=1))
+        elif x.shape[1] > size:
             # A slice would keep the entire prefill allocation alive in each visit's state.
             cache[slot] = mx.take(
                 xf, mx.arange(x.shape[1] - size + 1, x.shape[1]), axis=1
@@ -484,10 +551,14 @@ class Layer(nn.Module):
             (v_lin,) = shared_linear(v_input, [self.v], "value_projection", tape)
         k_conv = self.convs[0](k_lin, conv, 0, k_input, tape)
         v_conv = self.convs[1](v_lin, conv, 1, v_input, tape)
+        is_batched_cache = (
+            isinstance(kv, (BatchKVCache, BatchRotatingKVCache))
+            or getattr(kv, "left_padding", None) is not None
+        )
         # A prompt chunk's clips, value norm and position scale run as one launch of ours, same bits.
         joined = (
             prompt_glue.heads(self, q_lin, r_lin, k_conv, v_conv, kv.offset)
-            if tape is None
+            if tape is None and q_input.shape[0] == 1 and not is_batched_cache
             else None
         )
         if joined is not None:
@@ -500,17 +571,30 @@ class Layer(nn.Module):
             if cfg["use_value_norm_no_gamma"]:
                 v = norm(v, None, self.eps).astype(v_input.dtype)
             if not self.sliding:
-                pos = mx.arange(q_input.shape[1]) + kv.offset + 1
-                tau = 1 + cfg["log_scaling_alpha"] * mx.log(
-                    mx.maximum(pos / cfg["log_scaling_n_floor"], 1)
-                )
-                q = (q.astype(mx.float32) * tau[:, None, None]).astype(q.dtype)
-                rel = (rel.astype(mx.float32) * tau[:, None, None]).astype(rel.dtype)
+                if isinstance(kv.offset, mx.array) and kv.offset.ndim > 0:
+                    pos = mx.arange(q_input.shape[1])[None, :] + kv.offset[:, None] + 1
+                    tau = 1 + cfg["log_scaling_alpha"] * mx.log(
+                        mx.maximum(pos / cfg["log_scaling_n_floor"], 1)
+                    )
+                    q = (q.astype(mx.float32) * tau[:, :, None, None]).astype(q.dtype)
+                    rel = (rel.astype(mx.float32) * tau[:, :, None, None]).astype(rel.dtype)
+                else:
+                    pos = mx.arange(q_input.shape[1]) + kv.offset + 1
+                    tau = 1 + cfg["log_scaling_alpha"] * mx.log(
+                        mx.maximum(pos / cfg["log_scaling_n_floor"], 1)
+                    )
+                    q = (q.astype(mx.float32) * tau[:, None, None]).astype(q.dtype)
+                    rel = (rel.astype(mx.float32) * tau[:, None, None]).astype(rel.dtype)
         window = cfg["sliding_window_size"] if self.sliding else 0
         query, k_rows, v_rows = q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3)
         profiles = rel @ self.rel_basis.astype(rel.dtype)
         heads_first = None
-        if tape is None and q_input.shape[1] > 32:
+        if (
+            tape is None
+            and q_input.shape[1] > 32
+            and q_input.shape[0] == 1
+            and not is_batched_cache
+        ):
             # A prompt chunk's cache write and attention on our launches where they read faster
             # (fast.prompt_flash.stage: chosen per prompt, counted); the inputs and the gate stay the layer's.
             from .fast.prompt_flash import stage
@@ -519,16 +603,21 @@ class Layer(nn.Module):
         if heads_first is None:
             k, v = kv.update_and_fetch(k_rows, v_rows)
             if self.sliding:
-                k, v = kv._temporal_order(k), kv._temporal_order(v)
-            heads_first = attend(
-                query,
-                k,
-                v,
-                profiles,
-                sink,
-                window,
-                **({"verify": True} if tape is not None else {}),
-            )
+                k, v = temporal_order_kv(kv, k, v)
+            if is_batched_cache:
+                heads_first = _batched_attention(
+                    query, k, v, profiles, sink, window, kv.left_padding
+                )
+            else:
+                heads_first = attend(
+                    query,
+                    k,
+                    v,
+                    profiles,
+                    sink,
+                    window,
+                    **({"verify": True} if tape is not None else {}),
+                )
         # A prompt chunk's output gate runs as one launch of ours reading attend's output in place, same bits.
         gated = prompt_glue.output_gate(heads_first, gate_lin) if tape is None else None
         if gated is None:
@@ -540,17 +629,18 @@ class Layer(nn.Module):
 
     def __call__(self, x, closed, kv, conv, messages=None, tape=None):
         read_depth = depth_reader(tape, x.shape[1])
+        single_batch = x.shape[0] == 1
         # A prompt chunk's one-query read and its norm run as one launch of ours, same bits.
         fused_in = (
             prompt_glue.input_norm(x, closed, self.attn_query, self.qkv_norm[0], self.eps,
                                    "attention_input", stand_in=self.experts.router)
-            if tape is None and self.sliding and messages is None and self.cfg["attn_res_normalize_values"]
+            if tape is None and single_batch and self.sliding and messages is None and self.cfg["attn_res_normalize_values"]
             else None
         )
         # Passes two and three: the read, the three controllers and the norms as our launches, same bits.
         looped = (
             prompt_loop.visit_inputs(self, x, closed, messages)
-            if tape is None and fused_in is None and messages is not None
+            if tape is None and single_batch and fused_in is None and messages is not None
             else None
         )
         read = (
@@ -568,7 +658,7 @@ class Layer(nn.Module):
         )
         normed = (
             prompt_loop.global_norms(self, read, x.dtype)
-            if tape is None and read is not None and not self.sliding and messages is None
+            if tape is None and single_batch and read is not None and not self.sliding and messages is None
             else None
         )
         if fused_in is not None:
@@ -603,9 +693,9 @@ class Layer(nn.Module):
             closed.append(x)
         ffn_in = (
             prompt_glue.input_norm(residual, closed, self.mlp_query, self.ffn_norm, self.eps, "expert_input")
-            if tape is None and messages is None and self.cfg["attn_res_normalize_values"]
+            if tape is None and single_batch and messages is None and self.cfg["attn_res_normalize_values"]
             else prompt_loop.expert_input(self, residual, closed, messages, x.dtype)
-            if tape is None and messages is not None
+            if tape is None and single_batch and messages is not None
             else None
         )
         if ffn_in is None:
@@ -620,7 +710,10 @@ class Layer(nn.Module):
                 ffn = self.controllers[3](ffn, messages[..., 3, :], self.eps)
             ffn_in = norm(ffn, self.ffn_norm, self.eps).astype(x.dtype)
         routed = self.experts(ffn_in, prompt=tape is None)
-        return self.convs[3](routed, conv, 3, tape=tape, add=residual, out_dtype=x.dtype)
+        out = self.convs[3](routed, conv, 3, tape=tape, add=residual, out_dtype=x.dtype)
+        if getattr(conv, "lengths", None) is not None:
+            conv.advance(x.shape[1])
+        return out
 
 
 class Embedding(nn.Module):
@@ -743,7 +836,7 @@ class Model(nn.Module):
                     mx.async_eval(x)
         hidden = (
             prompt_glue.input_norm(x, closed, self.final_query, self.final_norm, self.eps, "final_norm")
-            if tapes is None and self.config["attn_res_normalize_values"]
+            if tapes is None and x.shape[0] == 1 and self.config["attn_res_normalize_values"]
             else None
         )
         if hidden is None:

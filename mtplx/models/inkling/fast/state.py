@@ -166,7 +166,9 @@ class DecodeState:
             kv.keys, kv.values = mx.zeros(shape, self.dtype), mx.zeros(shape, self.dtype)
             kv._idx = 0
             return
-        keys, values = kv._temporal_order(kv.keys), kv._temporal_order(kv.values)
+        from ..model import temporal_order_kv
+
+        keys, values = temporal_order_kv(kv, kv.keys, kv.values)
         count = min(kv.offset, self.window)
         if keys.shape[2] < count:
             raise ValueError("window cache holds fewer rows than its position needs")

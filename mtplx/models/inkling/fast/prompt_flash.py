@@ -1405,8 +1405,10 @@ def stage(layer, query, k_rows, v_rows, profiles, sink, kv):
     if reason is not None:
         return None
     if layer.sliding:
+        from ..model import temporal_order_kv
+
         keys, values = window_update(kv, k_rows, v_rows)
-        keys, values = kv._temporal_order(keys), kv._temporal_order(values)
+        keys, values = temporal_order_kv(kv, keys, values)
     else:
         reserve_bank(kv, k_rows)
         keys, values = kv.update_and_fetch(k_rows, v_rows)
