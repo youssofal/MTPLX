@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -223,6 +224,21 @@ TOOL_CALL_END = "</tool_call>"
 THINK_START = "<think>"
 THINK_END = "</think>"
 
+# Inkling typed message/channel markers (see mtplx/models/inkling/protocol.py).
+# Unlike Qwen/Hermes templates, Inkling does not pre-open thinking in the
+# generation prompt: the model emits `<|message_model|><|content_thinking|> ...
+# <|end_message|>` followed by `<|message_model|><|content_text|> ...
+# <|end_message|>`. When reasoning is off, the chat template emits the system
+# message below with effort level 0.
+INKLING_MESSAGE_MODEL = "<|message_model|>"
+INKLING_MESSAGE_SYSTEM = "<|message_system|>"
+INKLING_CONTENT_THINKING = "<|content_thinking|>"
+INKLING_CONTENT_TEXT = "<|content_text|>"
+INKLING_END_MESSAGE = "<|end_message|>"
+INKLING_THINKING_OFF_MARKER = (
+    "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+)
+
 
 def tool_call_strict_enabled() -> bool:
     """Opt-in via MTPLX_TOOL_CALL_STRICT=1/true/on. Default off."""
@@ -259,12 +275,24 @@ class ConstraintSpec:
     grammar_with_prelude: str | None = None
     think_start_id: int | None = None
     think_end_id: int | None = None
+    prelude_dialect: str = "think"
+    thinking_off_ids: tuple[int, ...] = ()
+    grammar_open_think: str | None = None
 
     def build(
         self, tokenizer: Any, prompt_ids: list[int] | None = None
     ) -> "GrammarConstraint":
         grammar = self.grammar
-        if self.grammar_with_prelude is not None and _prompt_ends_inside_think(
+        if self.prelude_dialect == "inkling":
+            if self.grammar_open_think is not None and _prompt_ends_inside_think(
+                prompt_ids, self.think_start_id, self.think_end_id
+            ):
+                grammar = self.grammar_open_think
+            elif self.grammar_with_prelude is not None and not _prompt_has_subsequence(
+                prompt_ids, self.thinking_off_ids
+            ):
+                grammar = self.grammar_with_prelude
+        elif self.grammar_with_prelude is not None and _prompt_ends_inside_think(
             prompt_ids, self.think_start_id, self.think_end_id
         ):
             grammar = self.grammar_with_prelude
@@ -284,6 +312,63 @@ def _prompt_ends_inside_think(
         if think_end_id is not None and token == think_end_id:
             return False
     return False
+
+
+def _prompt_has_subsequence(
+    prompt_ids: Sequence[int] | None,
+    needle: tuple[int, ...],
+) -> bool:
+    if not prompt_ids or not needle:
+        return False
+    n = len(needle)
+    if len(prompt_ids) < n:
+        return False
+    first = needle[0]
+    limit = len(prompt_ids) - n + 1
+    for idx in range(limit):
+        if int(prompt_ids[idx]) == first and all(
+            int(prompt_ids[idx + offset]) == needle[offset] for offset in range(1, n)
+        ):
+            return True
+    return False
+
+
+def _inkling_channel_markers(tokenizer: Any) -> tuple[int, int, int, int] | None:
+    """Return ``(model, thinking, text, end_message)`` single-token ids for
+    Inkling's message protocol, or None when absent."""
+    if tokenizer is None:
+        return None
+    ids = (
+        _single_token_id(tokenizer, INKLING_MESSAGE_MODEL),
+        _single_token_id(tokenizer, INKLING_CONTENT_THINKING),
+        _single_token_id(tokenizer, INKLING_CONTENT_TEXT),
+        _single_token_id(tokenizer, INKLING_END_MESSAGE),
+    )
+    if any(token_id is None for token_id in ids) or len(set(ids)) != 4:
+        return None
+    return (int(ids[0]), int(ids[1]), int(ids[2]), int(ids[3]))
+
+
+def _inkling_thinking_off_ids(tokenizer: Any) -> tuple[int, ...]:
+    """Token sequence emitted by Inkling's template when reasoning is off."""
+    if tokenizer is None:
+        return ()
+    sys_id = _single_token_id(tokenizer, INKLING_MESSAGE_SYSTEM)
+    text_id = _single_token_id(tokenizer, INKLING_CONTENT_TEXT)
+    end_id = _single_token_id(tokenizer, INKLING_END_MESSAGE)
+    if sys_id is None or text_id is None or end_id is None:
+        return ()
+    unwrapped = _unwrap_hf_tokenizer(tokenizer)
+    try:
+        ids = unwrapped.encode(
+            INKLING_THINKING_OFF_MARKER, add_special_tokens=False
+        )
+    except Exception:
+        return ()
+    seq = tuple(int(t) for t in ids)
+    if len(seq) < 4 or seq[0] != sys_id or seq[1] != text_id or seq[-1] != end_id:
+        return ()
+    return seq
 
 
 def constraint_spec_from_response_format(
@@ -338,22 +423,48 @@ def constraint_spec_from_response_format(
                 "to be a JSON Schema object"
             )
     schema_json = _grammar_schema_json(schema)
-    grammar = _cached_grammar_for_schema(schema_json, think_prelude=False)
     think_start_id = (
         _single_token_id(tokenizer, THINK_START) if tokenizer is not None else None
     )
     think_end_id = (
         _single_token_id(tokenizer, THINK_END) if tokenizer is not None else None
     )
-    grammar_with_prelude = (
-        _cached_grammar_for_schema(schema_json, think_prelude=True)
-        if think_start_id is not None and think_end_id is not None
-        else None
-    )
+    if think_start_id is not None and think_end_id is not None:
+        grammar = _cached_grammar_for_schema(schema_json, think_prelude=False)
+        grammar_with_prelude = _cached_grammar_for_schema(
+            schema_json, think_prelude=True
+        )
+        return ConstraintSpec(
+            grammar=grammar,
+            source_type=str(format_type),
+            grammar_with_prelude=grammar_with_prelude,
+            think_start_id=think_start_id,
+            think_end_id=think_end_id,
+        )
+    inkling_markers = _inkling_channel_markers(tokenizer)
+    if inkling_markers is not None:
+        _, inkling_think_id, _, inkling_end_id = inkling_markers
+        return ConstraintSpec(
+            grammar=_cached_grammar_for_schema(
+                schema_json, think_prelude=False, dialect="inkling"
+            ),
+            source_type=str(format_type),
+            grammar_with_prelude=_cached_grammar_for_schema(
+                schema_json, think_prelude=True, dialect="inkling"
+            ),
+            think_start_id=inkling_think_id,
+            think_end_id=inkling_end_id,
+            prelude_dialect="inkling",
+            thinking_off_ids=_inkling_thinking_off_ids(tokenizer),
+            grammar_open_think=_cached_grammar_for_schema(
+                schema_json, think_prelude=True, dialect="inkling_open_think"
+            ),
+        )
+    grammar = _cached_grammar_for_schema(schema_json, think_prelude=False)
     return ConstraintSpec(
         grammar=grammar,
         source_type=str(format_type),
-        grammar_with_prelude=grammar_with_prelude,
+        grammar_with_prelude=None,
         think_start_id=think_start_id,
         think_end_id=think_end_id,
     )
@@ -770,10 +881,12 @@ _TOKENIZER_CACHE_MAX = 4
 _CACHE_LOCK = threading.Lock()
 
 
-def _cached_grammar_for_schema(schema_json: str, *, think_prelude: bool = False) -> str:
+def _cached_grammar_for_schema(
+    schema_json: str, *, think_prelude: bool = False, dialect: str = "default"
+) -> str:
     prelude_max = _think_prelude_max_chars() if think_prelude else 0
     key = (
-        f"{LLGUIDANCE_VERSION}:think={int(think_prelude)}"
+        f"{LLGUIDANCE_VERSION}:dialect={dialect}:think={int(think_prelude)}"
         f":pmax={prelude_max}:{schema_json}"
     )
     with _CACHE_LOCK:
@@ -782,7 +895,29 @@ def _cached_grammar_for_schema(schema_json: str, *, think_prelude: bool = False)
             _GRAMMAR_CACHE.move_to_end(key)
             return cached
     try:
-        if think_prelude:
+        if dialect == "inkling":
+            if think_prelude:
+                grammar = (
+                    "%llguidance {}\n"
+                    f"start: prelude? {INKLING_MESSAGE_MODEL} {INKLING_CONTENT_TEXT} doc {INKLING_END_MESSAGE}\n"
+                    f"prelude: {INKLING_MESSAGE_MODEL} {INKLING_CONTENT_THINKING} PRELUDE_TEXT {INKLING_END_MESSAGE}\n"
+                    f"{_prelude_terminal(prelude_max)}"
+                    f"doc: %json {schema_json}\n"
+                )
+            else:
+                grammar = (
+                    "%llguidance {}\n"
+                    f"start: {INKLING_MESSAGE_MODEL} {INKLING_CONTENT_TEXT} doc {INKLING_END_MESSAGE}\n"
+                    f"doc: %json {schema_json}\n"
+                )
+        elif dialect == "inkling_open_think":
+            grammar = (
+                "%llguidance {}\n"
+                f"start: PRELUDE_TEXT {INKLING_END_MESSAGE} {INKLING_MESSAGE_MODEL} {INKLING_CONTENT_TEXT} doc {INKLING_END_MESSAGE}\n"
+                f"{_prelude_terminal(prelude_max)}"
+                f"doc: %json {schema_json}\n"
+            )
+        elif think_prelude:
             grammar = (
                 "%llguidance {}\n"
                 "start: prelude? doc\n"
