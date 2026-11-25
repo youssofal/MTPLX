@@ -1346,7 +1346,10 @@ def _native_construction_path(inspection: Any) -> str | None:
     not a verification policy.
     """
     model_type = _text(getattr(inspection, "model_type", None))
-    if model_type in _INTREE_MODEL_TYPES:
+    if model_type in _INTREE_MODEL_TYPES or (
+        model_type.endswith("_text")
+        and model_type[: -len("_text")] in _INTREE_MODEL_TYPES
+    ):
         return f"in-tree MTPLX model '{model_type}'"
 
     _spec_exists = _mlx_lm_module_exists

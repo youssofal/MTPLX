@@ -19,5 +19,5 @@ jobs:
       - run: python -m pip install -U pip
       - run: python -m pip install -e ".[dev,server]"
       - run: python -m pip install "openai==2.52.0"
-      - run: python -m pytest tests/test_no_mlx_imports.py tests/test_public_cli.py tests/test_runtime_kpis.py tests/test_server_openai.py tests/test_server_responses.py tests/test_endpoint_probe_hygiene.py tests/test_openai_bridge.py tests/test_thermal.py tests/test_cache_state.py tests/test_aria2_downloader.py
-      - run: python -m compileall -q mtplx tests
+      - run: python -m pytest tests/test_no_mlx_imports.py tests/test_public_cli.py tests/test_runtime_kpis.py tests/test_server_openai.py tests/test_server_responses.py tests/test_endpoint_probe_hygiene.py tests/test_openai_bridge.py tests/test_thermal.py tests/test_cache_state.py tests/test_aria2_downloader.py tests/test_official_catalog_preflight.py tests/test_artifacts.py tests/test_model_catalog.py tests/test_pack_contract_states.py
+      - run: python -m compileall -q mtplx tests scripts

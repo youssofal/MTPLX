@@ -88,6 +88,7 @@ _SUITE_VARIABLES = frozenset(
         "MTPLX_PREFILL_TPS_ARTIFACT",
         "MTPLX_PREFILL_TPS_REQUIRE_FULL",
         "MTPLX_SSE_DUMP",
+        "MTPLX_LIVE_HF_CATALOG_TEST",
         # The M1-M4 rehearsal runs the suite on the fallback routes on
         # purpose: MLX_METAL_GPU_ARCH=applegpu_g16s plus this switch is the
         # release gate's rehearsal subset, which dropping it would turn into

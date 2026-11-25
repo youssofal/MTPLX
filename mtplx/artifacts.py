@@ -8,7 +8,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .constants import (
     EXPECTED_ALL_PREQUANTIZED_MTP_KEYS,
@@ -429,17 +429,44 @@ def text_config(config: dict[str, Any]) -> dict[str, Any]:
     return config.get("text_config", config)
 
 
+_MTP_SIDECAR_CANDIDATES = (
+    "mtp.safetensors",
+    "mtp/weights.safetensors",
+    "model-mtp.safetensors",
+)
+
+
+def _strip_leading_relative_path(path_text: str) -> str:
+    text = str(path_text).strip()
+    while text.startswith("./"):
+        text = text[2:]
+    return text.lstrip("/")
+
+
+def _expected_mtp_file_from_listing(
+    config: dict[str, Any], files: Iterable[str]
+) -> str:
+    extra = config.get("mlx_lm_extra_tensors", {})
+    if isinstance(extra, dict) and extra.get("mtp_file"):
+        return _strip_leading_relative_path(str(extra["mtp_file"]))
+    file_set = {_strip_leading_relative_path(entry) for entry in files}
+    for rel in _MTP_SIDECAR_CANDIDATES:
+        if rel in file_set:
+            return rel
+    return _MTP_SIDECAR_CANDIDATES[0]
+
+
 def expected_mtp_file(model_dir: Path | str, config: dict[str, Any] | None = None) -> Path:
     model_path = Path(model_dir)
     config = config if config is not None else load_config(model_path)
     extra = config.get("mlx_lm_extra_tensors", {})
     if isinstance(extra, dict) and extra.get("mtp_file"):
         return model_path / str(extra["mtp_file"])
-    for rel in ("mtp.safetensors", "mtp/weights.safetensors", "model-mtp.safetensors"):
+    for rel in _MTP_SIDECAR_CANDIDATES:
         candidate = model_path / rel
         if candidate.exists():
             return candidate
-    return model_path / "mtp.safetensors"
+    return model_path / _MTP_SIDECAR_CANDIDATES[0]
 
 
 def mtp_weights_present_on_disk(
@@ -1159,10 +1186,7 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
             if Path(name).name.startswith("model") and name.endswith(".safetensors")
         )
     )
-    mtp_file = str(expected_mtp_file(Path("."), config))
-    if mtp_file.startswith("./"):
-        mtp_file = mtp_file[2:]
-    mtp_file = mtp_file.lstrip("/")
+    mtp_file = _expected_mtp_file_from_listing(config, files)
     mtp_exists = mtp_file in files if files else False
     weight_keys: tuple[str, ...] = ()
     config_declares_mtp = bool(
