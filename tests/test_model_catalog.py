@@ -393,6 +393,16 @@ def test_catalog_model_matching_accepts_ids_repos_cache_dirs_and_aliases():
     assert catalog_model_matching(None) is None
 
 
+def test_catalog_model_matching_accepts_extra_served_public_ids():
+    gemma = catalog_model_with_id("gemma4-optimized-speed")
+    laguna = catalog_model_with_id("laguna-s21-oq4e")
+    qwen4b = catalog_model_with_id("qwen35-4b-optimized-speed")
+    assert catalog_model_matching("mtplx-gemma4-31b-assistant-mtp") == gemma
+    assert catalog_model_matching("MTPLX-Gemma4-31B-Assistant-MTP") == gemma
+    assert catalog_model_matching("mtplx-laguna-s-2-1-4bit") == laguna
+    assert catalog_model_matching("mtplx-qwen35-4b-speed") == qwen4b
+
+
 def _write_complete_model(path: Path) -> Path:
     path.mkdir(parents=True)
     (path / "config.json").write_text("{}", encoding="utf-8")

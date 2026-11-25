@@ -515,8 +515,8 @@ def _no_mtp_probe_message(diagnostic: str | None, *, config_only: bool = False) 
         "Source has no MTP head, and Forge currently builds speculative "
         "MTP artifacts only; it cannot create missing trained MTP weights. "
         "AR-only Forge conversion/quantization is not supported yet. "
-        "For runtime-compatible checkpoints, use mtplx run / mtplx serve "
-        "directly with MTP disabled (mtp_off)."
+        "For runtime-compatible checkpoints, use `mtplx serve --generation-mode ar` "
+        "(or `--no-mtp`)."
     )
 
 
@@ -877,7 +877,7 @@ def probe_source(source: str) -> dict[str, Any]:
         SOURCE_AUTOAWQ: "AutoAWQ MTP source detected; Forge will convert packed INT4 weights to MLX affine.",
         SOURCE_COMPRESSED_TENSORS_AWQ: "Compressed-tensors/AWQ source detected; Forge will attempt MLX conversion.",
         SOURCE_COMPRESSED_TENSORS_NVFP4: "Compressed-tensors NVFP4 MTP source detected; Forge will convert FP4 weights to MLX affine and verify.",
-        SOURCE_HF_VLLM: "HF/vLLM-compatible MTP source detected; Forge will attempt MLX conversion.",
+        SOURCE_HF_VLLM: "Hugging Face safetensors MTP source detected; Forge will attempt MLX conversion.",
         SOURCE_UNKNOWN: "MTP source detected but format is unfamiliar; Forge will attempt the conservative path.",
     }
     return {

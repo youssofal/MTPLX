@@ -737,6 +737,15 @@ def _normalized(value: str) -> str:
     return value.strip().lower().replace("\\", "/").replace("--", "/")
 
 
+# Extra CLI / served public model IDs kept outside OFFICIAL_CATALOG.aliases
+# so OFFICIAL_CATALOG stays in strict parity with MTPLXModelOption.swift.
+_EXTRA_CATALOG_ALIASES: dict[str, str] = {
+    "mtplx-gemma4-31b-assistant-mtp": "gemma4-optimized-speed",
+    "mtplx-laguna-s-2-1-4bit": "laguna-s21-oq4e",
+    "mtplx-qwen35-4b-speed": "qwen35-4b-optimized-speed",
+}
+
+
 def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
     """Match a model reference (id, HF repo, path, alias) to the catalog."""
 
@@ -748,6 +757,13 @@ def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
     normalized = _normalized(text)
     basename = _normalized(Path(text).name)
     folder = Path(text).expanduser()
+    extra_id = _EXTRA_CATALOG_ALIASES.get(normalized) or _EXTRA_CATALOG_ALIASES.get(basename)
+    if extra_id is not None:
+        matched = catalog_model_with_id(extra_id)
+        if matched is not None and not (
+            matched.id in PACK_IDENTITIES and folder.is_dir() and pack_identity_problem(folder, matched)
+        ):
+            return matched
     for model in OFFICIAL_CATALOG:
         candidates = {
             _normalized(model.id),

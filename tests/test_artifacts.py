@@ -1966,6 +1966,72 @@ def test_complete_laguna_s_2_1_mlx_4bit_is_runnable_ar_only(
     assert result.compatibility["runtime_compatibility"] == "native-ar-only"
 
 
+def test_complete_laguna_s_2_1_with_v29_provenance_marker_is_runnable(
+    tmp_path, monkeypatch
+):
+    from mtplx.models.laguna_config import LAGUNA_S_2_1_REPO_ID, LAGUNA_S_2_1_REVISION
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(_laguna_s_2_1_config()),
+        encoding="utf-8",
+    )
+    _write_laguna_s_2_1_artifacts(tmp_path, monkeypatch)
+    (tmp_path / ".mtplx-source.json").write_text(
+        json.dumps(
+            {
+                "repo_id": LAGUNA_S_2_1_REPO_ID,
+                "revision": LAGUNA_S_2_1_REVISION,
+                "resolved_sha": LAGUNA_S_2_1_REVISION,
+                "pulled_at": "2026-11-25T00:00:00Z",
+                "engine_version": "2.13.3",
+                "files": {"config.json": {"size": 123, "blob_id": "abc"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = inspect_model(tmp_path)
+
+    assert result.laguna_s_2_1_artifacts_complete is True
+    assert result.compatibility["tier"] == "AR-only"
+    assert result.compatibility["arch_id"] == "laguna-s-2.1-ar"
+    assert result.compatibility["recognized"] is True
+    assert result.compatibility["supported"] is True
+    assert result.compatibility["can_run"] is True
+    assert result.compatibility["runtime_compatibility"] == "native-ar-only"
+
+
+@pytest.mark.parametrize(
+    "source_payload",
+    [
+        {"repo_id": "mlx-community/Laguna-S-2.1-oQ4e", "revision": "deadbeef"},
+        {"repo_id": "someone/Laguna-S-2.1-oQ4e", "revision": "8e3f5cad513746264940c1c4195de48d7ea345a5"},
+        ["not", "a", "dict"],
+    ],
+)
+def test_laguna_source_marker_rejects_wrong_pin_or_non_dict(
+    tmp_path, monkeypatch, source_payload
+):
+    (tmp_path / "config.json").write_text(
+        json.dumps(_laguna_s_2_1_config()),
+        encoding="utf-8",
+    )
+    _write_laguna_s_2_1_artifacts(tmp_path, monkeypatch)
+    (tmp_path / ".mtplx-source.json").write_text(
+        json.dumps(source_payload),
+        encoding="utf-8",
+    )
+
+    result = inspect_model(tmp_path)
+
+    assert result.laguna_s_2_1_artifacts_complete is False
+    assert result.compatibility["can_run"] is False
+    assert (
+        result.compatibility["runtime_compatibility"]
+        == "pinned-artifact-integrity-failed"
+    )
+
+
 def test_laguna_shard_with_wrong_size_is_not_runnable(tmp_path, monkeypatch):
     (tmp_path / "config.json").write_text(
         json.dumps(_laguna_s_2_1_config()),
@@ -2818,6 +2884,63 @@ def test_served_public_ids_resolve_to_first_party_repos():
     )
     assert _hf_repo_id_from_ref("mtplx-qwopus-madeup-id") is None
     assert _hf_repo_id_from_ref("some-random-model-name") is None
+
+
+def test_official_catalog_ids_aliases_and_served_public_ids_resolve():
+    from pathlib import Path as _Path
+
+    from mtplx.artifacts import _hf_repo_id_from_ref
+    from mtplx.default_models import public_model_id_for_ref
+    from mtplx.model_catalog import OFFICIAL_CATALOG
+    from mtplx.models.laguna_config import LAGUNA_S_2_1_REPO_ID
+
+    for entry in OFFICIAL_CATALOG:
+        assert _hf_repo_id_from_ref(entry.id) == entry.hf_model_id
+        assert _hf_repo_id_from_ref(entry.hf_model_id) == entry.hf_model_id
+        assert _hf_repo_id_from_ref(entry.hf_model_id.lower()) == entry.hf_model_id
+        assert _hf_repo_id_from_ref(_Path(entry.hf_model_id).name) == entry.hf_model_id
+        served_id = public_model_id_for_ref(entry.hf_model_id)
+        assert _hf_repo_id_from_ref(served_id) == entry.hf_model_id
+        for alias in entry.aliases:
+            assert _hf_repo_id_from_ref(alias) == entry.hf_model_id
+            assert _hf_repo_id_from_ref(alias.lower()) == entry.hf_model_id
+
+    extra_served_expected = {
+        "mtplx-inkling-2-mini-bare-speed": "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed",
+        "mtplx-inkling-2-mini-optimized-speed": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed",
+        "mtplx-inkling-2-mini-optimized-quality": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality",
+        "mtplx-inkling-2-mini-bare-speed-fp16": "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed-FP16",
+        "mtplx-inkling-2-mini-optimized-speed-fp16": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed-FP16",
+        "mtplx-inkling-2-mini-optimized-quality-fp16": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality-FP16",
+        "mtplx-gemma4-31b-assistant-mtp": "Youssofal/Gemma4-MTPLX-Optimized-Speed",
+        "mtplx-gemma4-optimized-speed": "Youssofal/Gemma4-MTPLX-Optimized-Speed",
+        "mtplx/gemma4-mtplx-optimized-speed": "Youssofal/Gemma4-MTPLX-Optimized-Speed",
+        "mtplx-laguna-s-2-1-4bit": LAGUNA_S_2_1_REPO_ID,
+        "mtplx-laguna-s21": LAGUNA_S_2_1_REPO_ID,
+        "mtplx-qwen35-4b-optimized-speed": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed",
+        "mtplx-qwen35-4b-optimized-quality": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Quality",
+        "mtplx-qwen35-4b-speed": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed",
+    }
+    for alias, expected_repo in extra_served_expected.items():
+        assert _hf_repo_id_from_ref(alias) == expected_repo
+        assert _hf_repo_id_from_ref(alias.upper()) == expected_repo
+
+    # Local path forms must never resolve as remote HF repos.
+    for local_ref in (
+        "/tmp/Youssofal--Qwen3.8-27B-MTPLX-Optimized-Speed",
+        "./Qwen3.6-27B-MTPLX-Optimized-Quality",
+        "./inkling2-mini-bare-speed",
+        "~/models/qwen38-27b-optimized-speed",
+        "models/laguna-s21-oq4e",
+        "foo/bar/qwen38-27b-optimized-speed",
+    ):
+        assert _hf_repo_id_from_ref(local_ref) is None
+
+    # Third-party repos sharing a catalog basename must stay intact, and derivatives stay None.
+    assert _hf_repo_id_from_ref("alice/Laguna-S-2.1-oQ4e") == "alice/Laguna-S-2.1-oQ4e"
+    assert _hf_repo_id_from_ref("alice/Inkling-2-Mini-MTPLX-Bare-Speed") == "alice/Inkling-2-Mini-MTPLX-Bare-Speed"
+    assert _hf_repo_id_from_ref("alice/Qwen3.8-27B-MTPLX-Optimized-Speed") == "alice/Qwen3.8-27B-MTPLX-Optimized-Speed"
+    assert _hf_repo_id_from_ref("Inkling-2-Mini-MTPLX-Bare-Speed-V2") is None
 
 
 def test_lfm2_moe_trunk_serves_target_only_ar(tmp_path):

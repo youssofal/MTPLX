@@ -213,7 +213,7 @@ QWEN4_EXP_SETTINGS: dict[str, ModelTunedSetting] = _block(
         key="qsa_prefill_score_mb",
         value=128,
         source=INHERITED,
-        receipt="origin not stated in code (mlx-serve uses 256 MB). Moves with P2.2",
+        receipt="128 MB conservative score-tile cap (tracked under P2.2)",
         env=("MTPLX_QSA_PREFILL_SCORE_MB",),
         engine_default=128,
     ),

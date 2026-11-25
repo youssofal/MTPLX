@@ -144,6 +144,21 @@ _KNOWN_PUBLIC_MODEL_ALIASES = {
     Path(
         FLASH_NEXT_OPTIMIZED_SPEED_HF_MODEL_ID
     ).name.lower(): FLASH_NEXT_OPTIMIZED_SPEED_HF_MODEL_ID,
+    # Additional served public IDs and catalog aliases for models outside mtplx.profiles.
+    "mtplx-gemma4-31b-assistant-mtp": "Youssofal/Gemma4-MTPLX-Optimized-Speed",
+    "mtplx-gemma4-optimized-speed": "Youssofal/Gemma4-MTPLX-Optimized-Speed",
+    "mtplx/gemma4-mtplx-optimized-speed": "Youssofal/Gemma4-MTPLX-Optimized-Speed",
+    "mtplx-laguna-s-2-1-4bit": LAGUNA_S_2_1_REPO_ID,
+    "mtplx-laguna-s21": LAGUNA_S_2_1_REPO_ID,
+    "mtplx-qwen35-4b-optimized-speed": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed",
+    "mtplx-qwen35-4b-optimized-quality": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Quality",
+    "mtplx-qwen35-4b-speed": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed",
+    "mtplx-inkling-2-mini-bare-speed": "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed",
+    "mtplx-inkling-2-mini-optimized-speed": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed",
+    "mtplx-inkling-2-mini-optimized-quality": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality",
+    "mtplx-inkling-2-mini-bare-speed-fp16": "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed-FP16",
+    "mtplx-inkling-2-mini-optimized-speed-fp16": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed-FP16",
+    "mtplx-inkling-2-mini-optimized-quality-fp16": "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality-FP16",
 }
 
 
@@ -774,9 +789,21 @@ def _hf_repo_id_from_ref(value: Path | str) -> str | None:
         return "/".join(parts[:2])
     if parsed.scheme:
         return None
+    if "/" not in text and "\\" not in text:
+        from .model_catalog import catalog_model_matching
+
+        catalog_match = catalog_model_matching(text)
+        if catalog_match is not None:
+            return catalog_match.hf_model_id
     parts = [part for part in text.split("/") if part]
     if len(parts) == 2 and all(part not in {".", ".."} for part in parts):
-        return "/".join(parts)
+        repo_id = "/".join(parts)
+        from .model_catalog import catalog_model_for_repo
+
+        catalog_match = catalog_model_for_repo(repo_id)
+        if catalog_match is not None:
+            return catalog_match.hf_model_id
+        return repo_id
     return None
 
 
@@ -1093,10 +1120,11 @@ def _local_laguna_artifacts_complete(model_path: Path) -> bool:
         )
     except (OSError, UnicodeError, json.JSONDecodeError):
         return False
-    if source != {
-        "repo_id": LAGUNA_S_2_1_REPO_ID,
-        "revision": LAGUNA_S_2_1_REVISION,
-    }:
+    if (
+        not isinstance(source, dict)
+        or source.get("repo_id") != LAGUNA_S_2_1_REPO_ID
+        or source.get("revision") != LAGUNA_S_2_1_REVISION
+    ):
         return False
     if laguna_s_2_1_artifact_integrity_errors(model_path):
         return False

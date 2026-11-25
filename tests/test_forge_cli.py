@@ -410,6 +410,33 @@ def test_probe_does_not_treat_runnable_qwen_trunk_as_mtp_evidence(tmp_path):
     assert payload["runtime_compatibility"] == "native-ar-only-missing-mtp"
     assert payload["diagnostic"] == "native-ar-only-missing-mtp"
     assert "AR-only Forge" in payload["message"]
+    assert "mtp_off" not in payload["message"]
+    assert "--generation-mode ar" in payload["message"]
+    assert "--no-mtp" in payload["message"]
+
+
+def test_probe_hf_safetensors_message_has_accurate_cli_guidance_and_clean_wording(
+    tmp_path, monkeypatch
+):
+    message = forge._no_mtp_probe_message(None)
+    assert "mtp_off" not in message
+    assert "--generation-mode ar" in message
+    assert "--no-mtp" in message
+
+    _write_json(
+        tmp_path / "config.json",
+        {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"},
+    )
+    monkeypatch.setattr(
+        forge,
+        "_probe_runtime_mtp_evidence",
+        lambda *_a, **_k: (True, "native", {}),
+    )
+    payload = forge.probe_source(str(tmp_path))
+    assert payload["verdict"] == "forgeable"
+    assert payload["source_format"] == forge.SOURCE_HF_VLLM
+    assert "vllm" not in payload["message"].lower()
+    assert "Hugging Face safetensors MTP source detected" in payload["message"]
 
 
 def test_probe_refuses_config_only_mtp_sources(tmp_path):

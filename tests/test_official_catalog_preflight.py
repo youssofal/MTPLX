@@ -584,6 +584,31 @@ def test_every_official_catalog_pack_passes_hf_preflight_and_start_gate(
     assert "gate_inspection" not in resolution
 
 
+@pytest.mark.parametrize(
+    "entry",
+    OFFICIAL_CATALOG,
+    ids=[entry.id for entry in OFFICIAL_CATALOG],
+)
+def test_every_official_catalog_id_and_served_public_id_resolves_to_hf_repo(
+    entry: CatalogModel,
+) -> None:
+    from mtplx.default_models import public_model_id_for_ref
+
+    assert artifacts._hf_repo_id_from_ref(entry.id) == entry.hf_model_id
+    assert (
+        artifacts._hf_repo_id_from_ref(public_model_id_for_ref(entry.hf_model_id))
+        == entry.hf_model_id
+    )
+    for alias in entry.aliases:
+        assert artifacts._hf_repo_id_from_ref(alias) == entry.hf_model_id
+    runtime_blob = (
+        ALL_CATALOG_FIXTURES[entry.id].json_blobs.get("mtplx_runtime.json") or {}
+    )
+    runtime_public_id = runtime_blob.get("public_model_id")
+    if isinstance(runtime_public_id, str) and runtime_public_id:
+        assert artifacts._hf_repo_id_from_ref(runtime_public_id) == entry.hf_model_id
+
+
 def _materialize_local_pack(
     directory: Path,
     spec: _CatalogFixtureSpec,
