@@ -125,6 +125,9 @@ def report_for_health() -> dict[str, Any]:
         payload["elapsed_ms"] = float(_LAST_REPORT.get("elapsed_ms", 0.0))
         payload["dtype"] = str(_LAST_REPORT.get("dtype", ""))
         payload["bits"] = int(_LAST_REPORT.get("bits", 0) or 0)
+        cache_hits = _LAST_REPORT.get("cache_hits")
+        if isinstance(cache_hits, list):
+            payload["cache_hits"] = len(cache_hits)
     for lane, status in sorted(_LANE_STATUS.items()):
         payload[lane] = status
     return payload
@@ -727,11 +730,90 @@ def run_kernel_selfcheck(
     bits = int(bits)
     group_size = int(group_size)
     started = time.perf_counter()
+    dtype_tag = {mx.bfloat16: "bfloat16", mx.float16: "float16"}.get(dtype, str(dtype))
+
+    from .engine.selfcheck_cache import (
+        KernelSelfCheckCache,
+        callable_is_cacheable,
+        compute_kernel_source_sha256,
+        detect_gpu_arch_or_chip,
+        detect_macos_version,
+        detect_mlx_version,
+        detect_mtplx_version,
+        make_fingerprint,
+        selfcheck_cache_enabled,
+    )
+
+    cache_on = selfcheck_cache_enabled()
+    disk_cache = KernelSelfCheckCache() if cache_on else None
+    cached_entries = disk_cache.load_snapshot() if disk_cache is not None else {}
+    mtplx_ver = detect_mtplx_version() if cache_on else ""
+    mlx_ver = detect_mlx_version() if cache_on else ""
+    macos_ver = detect_macos_version() if cache_on else ""
+    gpu_arch = detect_gpu_arch_or_chip() if cache_on else ""
+    pending_cache_passes: list[tuple[Any, float, float, str]] = []
+    cache_hits: list[str] = []
 
     lanes: dict[str, str] = {}
     dmax: dict[str, float] = {}
 
-    def _record(lane: str, tolerance: float, probe) -> None:
+    def _lane_dtype_sig(tolerance: float, env_keys: tuple[str, ...] = ()) -> str:
+        parts = [
+            f"dtype={dtype_tag}",
+            f"bits={bits}",
+            f"gs={group_size}",
+            f"layout={matmul_layout}",
+            f"tol={tolerance!r}",
+        ]
+        for key in env_keys:
+            parts.append(f"{key}={os.environ.get(key, '')}")
+        return ";".join(parts)
+
+    def _record(
+        lane: str,
+        tolerance: float,
+        probe,
+        *,
+        modules: tuple[str, ...] = (),
+        callables: tuple[Any, ...] = (),
+        env_keys: tuple[str, ...] = (),
+    ) -> None:
+        fingerprint = None
+        if (
+            cache_on
+            and disk_cache is not None
+            and modules
+            and callables
+            and all(callable_is_cacheable(fn) for fn in callables)
+        ):
+            try:
+                src_sha = compute_kernel_source_sha256(
+                    module_names=modules,
+                    callables=callables,
+                )
+                fingerprint = make_fingerprint(
+                    check_id=lane,
+                    dtype_sig=_lane_dtype_sig(tolerance, env_keys),
+                    kernel_source_sha256=src_sha,
+                    mtplx_version=mtplx_ver,
+                    mlx_version=mlx_ver,
+                    macos_version=macos_ver,
+                    gpu_arch_or_chip=gpu_arch,
+                )
+                hit = disk_cache.lookup(
+                    fingerprint,
+                    max_dmax=tolerance,
+                    entries=cached_entries,
+                )
+            except Exception:
+                fingerprint = None
+                hit = None
+            if hit is not None:
+                lanes[lane] = _STATUS_OK
+                dmax[lane] = hit.dmax
+                cache_hits.append(lane)
+                return
+
         try:
             value = float(probe())
         except Exception as exc:  # any kernel-side failure means fallback
@@ -746,6 +828,8 @@ def run_kernel_selfcheck(
         dmax[lane] = value
         if value <= tolerance:
             lanes[lane] = _STATUS_OK
+            if fingerprint is not None:
+                pending_cache_passes.append((fingerprint, value, tolerance, _STATUS_OK))
         else:
             logger.warning(
                 "[mtplx] kernel selfcheck: %s mismatched (dmax=%.4g) — "
@@ -779,6 +863,14 @@ def run_kernel_selfcheck(
                 group_size,
                 dtype,
             ),
+            modules=(
+                "mtplx.kernel_selfcheck",
+                "mtplx.nax_verify",
+                "mtplx.verify_kernels",
+                "mtplx.verify_qmv",
+            ),
+            callables=(_check_qmm_lane, nax_verify.nax_qmm_m4),
+            env_keys=("MTPLX_NAX_M4_IMPL", "MTPLX_VK_M4_NSG", "MTPLX_M5_PADDED_LANE"),
         )
         _record(
             "qmm_m6",
@@ -791,6 +883,14 @@ def run_kernel_selfcheck(
                 group_size,
                 dtype,
             ),
+            modules=(
+                "mtplx.kernel_selfcheck",
+                "mtplx.nax_verify",
+                "mtplx.verify_kernels",
+                "mtplx.verify_qmv",
+            ),
+            callables=(_check_qmm_lane, nax_verify.nax_qmm_m6),
+            env_keys=("MTPLX_VK_M6_NSG",),
         )
         lanes["qmm_m4_wide"] = _STATUS_SKIPPED  # single m4 impl covers all N at 4-bit
         lanes["qmm_m6_wide"] = _STATUS_SKIPPED
@@ -806,6 +906,9 @@ def run_kernel_selfcheck(
                     group_size,
                     dtype,
                 ),
+                modules=("mtplx.kernel_selfcheck", "mtplx.nax_verify", "mtplx.nax_detect"),
+                callables=(_check_qmm_lane, nax_verify.nax_qmm_m16),
+                env_keys=("MTPLX_FORCE_GPU_FAMILY_FALLBACK",),
             )
         else:
             lanes["qmm_m16_nax"] = _STATUS_SKIPPED
@@ -830,6 +933,9 @@ def run_kernel_selfcheck(
                 group_size,
                 dtype,
             ),
+            modules=("mtplx.kernel_selfcheck", "mtplx.verify_kernels"),
+            callables=(_check_qmm_lane, vk_qmm_m4_ksplit),
+            env_keys=("MTPLX_VK_M4_NSG",),
         )
         _record(
             "qmm_m4_wide",
@@ -842,6 +948,9 @@ def run_kernel_selfcheck(
                 group_size,
                 dtype,
             ),
+            modules=("mtplx.kernel_selfcheck", "mtplx.verify_kernels"),
+            callables=(_check_qmm_lane, vk_qmm_m4),
+            env_keys=("MTPLX_VK_M4_NSG",),
         )
         _record(
             "qmm_m6",
@@ -854,6 +963,9 @@ def run_kernel_selfcheck(
                 group_size,
                 dtype,
             ),
+            modules=("mtplx.kernel_selfcheck", "mtplx.verify_kernels"),
+            callables=(_check_qmm_lane, vk_qmm_m6_ksplit),
+            env_keys=("MTPLX_VK_M6_NSG",),
         )
         _record(
             "qmm_m6_wide",
@@ -866,6 +978,9 @@ def run_kernel_selfcheck(
                 group_size,
                 dtype,
             ),
+            modules=("mtplx.kernel_selfcheck", "mtplx.verify_kernels"),
+            callables=(_check_qmm_lane, vk_qmm_m6),
+            env_keys=("MTPLX_VK_M6_NSG",),
         )
         lanes["qmm_m16_nax"] = _STATUS_SKIPPED  # 4-bit-only tile
     elif nax_on and bits == 6:
@@ -883,6 +998,9 @@ def run_kernel_selfcheck(
                 group_size,
                 dtype,
             ),
+            modules=("mtplx.kernel_selfcheck", "mtplx.verify_kernels"),
+            callables=(_check_qmm_lane, vk_qmm_m4_ksplit),
+            env_keys=("MTPLX_VK_M4_NSG",),
         )
         _record(
             "qmm_m6",
@@ -895,6 +1013,9 @@ def run_kernel_selfcheck(
                 group_size,
                 dtype,
             ),
+            modules=("mtplx.kernel_selfcheck", "mtplx.verify_kernels"),
+            callables=(_check_qmm_lane, vk_qmm_m6_ksplit),
+            env_keys=("MTPLX_VK_M6_NSG",),
         )
         lanes["qmm_m4_wide"] = _STATUS_SKIPPED  # split-K only at 6-bit
         lanes["qmm_m6_wide"] = _STATUS_SKIPPED
@@ -907,25 +1028,52 @@ def run_kernel_selfcheck(
     lanes["lm_head_topk"] = _STATUS_SKIPPED
 
     if _env_on("MTPLX_QWEN_ROW_OWNED_ROUTER"):
+        from . import qwen_row_owned_router as _qror
+
         _record(
             "qwen_row_owned_router",
             0.002,
             lambda: _check_qwen_row_owned_router(mx, dtype),
+            modules=("mtplx.kernel_selfcheck", "mtplx.qwen_row_owned_router"),
+            callables=(_check_qwen_row_owned_router, _qror.qwen_row_owned_route),
         )
     else:
         lanes["qwen_row_owned_router"] = _STATUS_SKIPPED
 
     if _env_on("MTPLX_QWEN_COMBINE_TAIL"):
+        from . import qwen_row_owned_router as _qror
+
         _record(
             "qwen_combine_tail_m1_m2",
             0.0,
             lambda: _check_qwen_combine_tail_m1_m2(mx, dtype),
+            modules=("mtplx.kernel_selfcheck", "mtplx.qwen_row_owned_router"),
+            callables=(
+                _check_qwen_combine_tail_m1_m2,
+                _qror.qwen_combine_tail_m1,
+                _qror.qwen_combine_tail_m2,
+                _qror.qwen_combine_tail_m8,
+                _qror.qwen_combine_tail_m16,
+            ),
         )
     else:
         lanes["qwen_combine_tail_m1_m2"] = _STATUS_SKIPPED
 
     if _env_on("MTPLX_GQA_PACKED_SDPA"):
-        _record("gqa_packed_sdpa", _SDPA_TOLERANCE, lambda: _check_gqa_packed(mx, dtype))
+        from .kernels import sdpa_gqa_packed as _sgp
+
+        _record(
+            "gqa_packed_sdpa",
+            _SDPA_TOLERANCE,
+            lambda: _check_gqa_packed(mx, dtype),
+            modules=(
+                "mtplx.kernel_selfcheck",
+                "mtplx.kernels.sdpa_gqa_packed",
+                "mtplx.kernels.sdpa_2pass_paged",
+            ),
+            callables=(_check_gqa_packed, _sgp.sdpa_gqa_packed_tail),
+            env_keys=("MTPLX_GQA_PACKED_SDPA_BLOCKS",),
+        )
     else:
         lanes["gqa_packed_sdpa"] = _STATUS_SKIPPED
 
@@ -936,19 +1084,81 @@ def run_kernel_selfcheck(
     from .kernels.sdpa_nax_flash_dsplit import sdpa_nax_flash_dsplit
     from .kernels.sdpa_nax_tile import sdpa_nax_tile
 
-    for lane, env, kernel, rows in (
-        ("nax_flash_sdpa", "MTPLX_NAX_FLASH_ROUTE", sdpa_nax_flash, 8),
-        ("nax_flash_dsplit_sdpa", "MTPLX_NAX_FLASH_ROUTE", sdpa_nax_flash_dsplit, 4),
-        ("nax_tile_sdpa", "MTPLX_NAX_TILE_ROUTE", sdpa_nax_tile, 8),
+    for lane, env, kernel, rows, lane_mods, lane_envs in (
+        (
+            "nax_flash_sdpa",
+            "MTPLX_NAX_FLASH_ROUTE",
+            sdpa_nax_flash,
+            8,
+            (
+                "mtplx.kernel_selfcheck",
+                "mtplx.kernels.sdpa_nax_flash",
+                "mtplx.kernels.sdpa_2pass_paged",
+                "mtplx.nax_detect",
+            ),
+            (
+                "MTPLX_NAX_FLASH",
+                "MTPLX_NAX_FLASH_KS",
+                "MTPLX_NAX_FLASH_QTG",
+                "MTPLX_NAX_FLASH_BLOCKS",
+                "MTPLX_FORCE_GPU_FAMILY_FALLBACK",
+            ),
+        ),
+        (
+            "nax_flash_dsplit_sdpa",
+            "MTPLX_NAX_FLASH_ROUTE",
+            sdpa_nax_flash_dsplit,
+            4,
+            (
+                "mtplx.kernel_selfcheck",
+                "mtplx.kernels.sdpa_nax_flash_dsplit",
+                "mtplx.kernels.sdpa_2pass_paged",
+                "mtplx.nax_detect",
+            ),
+            (
+                "MTPLX_NAX_FLASH_DSPLIT",
+                "MTPLX_NAX_FLASH_DSPLIT_BLOCKS",
+                "MTPLX_FORCE_GPU_FAMILY_FALLBACK",
+            ),
+        ),
+        (
+            "nax_tile_sdpa",
+            "MTPLX_NAX_TILE_ROUTE",
+            sdpa_nax_tile,
+            8,
+            (
+                "mtplx.kernel_selfcheck",
+                "mtplx.kernels.sdpa_nax_tile",
+                "mtplx.kernels.sdpa_gqa_packed",
+                "mtplx.kernels.sdpa_2pass_paged",
+                "mtplx.nax_detect",
+            ),
+            (
+                "MTPLX_NAX_TILE",
+                "MTPLX_NAX_TILE_BLOCKS",
+                "MTPLX_NAX_TILE_DIRECTV",
+                "MTPLX_FORCE_GPU_FAMILY_FALLBACK",
+            ),
+        ),
     ):
         if _env_on("MTPLX_GQA_PACKED_SDPA") and _env_on(env) and nax_verify.nax_available():
-            _record(lane, _SDPA_TOLERANCE,
-                    lambda kernel=kernel, rows=rows: _check_gqa_packed(
-                        mx, dtype, kernel, d=256, q_len=rows))
+            _record(
+                lane,
+                _SDPA_TOLERANCE,
+                lambda kernel=kernel, rows=rows: _check_gqa_packed(
+                    mx, dtype, kernel, d=256, q_len=rows
+                ),
+                modules=lane_mods,
+                callables=(_check_gqa_packed, kernel),
+                env_keys=lane_envs,
+            )
         else:
             lanes[lane] = _STATUS_SKIPPED
 
     if _env_on("MTPLX_FUSE_POST_NORM_RESIDUAL"):
+        from . import gdn_capture as _gdn_cap
+        from .kernels import fused_norm as _fn
+
         # Bitwise gate: this lane's contract is exact identity with the
         # unfused reference (#319). _NORM_TOLERANCE stays loose only for
         # fused_gdn_norm_gate, whose fp32 gate/SiLU is legitimately not
@@ -957,34 +1167,67 @@ def run_kernel_selfcheck(
             "fused_add_rmsnorm",
             0.0,
             lambda: _check_fused_add_rmsnorm(mx, dtype),
+            modules=(
+                "mtplx.kernel_selfcheck",
+                "mtplx.kernels.fused_norm",
+                "mtplx.gdn_capture",
+            ),
+            callables=(
+                _check_fused_add_rmsnorm,
+                _fn.fused_add_rmsnorm,
+                _gdn_cap._fused_post_norm_tg_override,
+            ),
+            env_keys=("MTPLX_FUSE_POST_NORM_RESIDUAL_TG",),
         )
     else:
         lanes["fused_add_rmsnorm"] = _STATUS_SKIPPED
 
     if _env_on("MTPLX_FUSE_GDN_NORM_GATE"):
+        from .kernels import fused_norm as _fn
+
         _record(
             "fused_gdn_norm_gate",
             _NORM_TOLERANCE,
             lambda: _check_fused_gdn_norm_gate(mx, dtype),
+            modules=("mtplx.kernel_selfcheck", "mtplx.kernels.fused_norm"),
+            callables=(_check_fused_gdn_norm_gate, _fn.fused_gdn_norm_gate),
         )
     else:
         lanes["fused_gdn_norm_gate"] = _STATUS_SKIPPED
 
     if _env_on("MTPLX_FUSE_GDN_POST_CONV"):
-        from .gdn_capture import _a3b_gdn_postconv_headquarter_requested
+        from . import gdn_capture as _gdn_cap
 
-        if _a3b_gdn_postconv_headquarter_requested():
+        if _gdn_cap._a3b_gdn_postconv_headquarter_requested():
             lanes["gdn_postconv_inline_g"] = _STATUS_SKIPPED
             _record(
                 "gdn_postconv_headquarter",
                 0.03125,
                 lambda: _check_gdn_postconv_headquarter(mx, dtype),
+                modules=(
+                    "mtplx.kernel_selfcheck",
+                    "mtplx.gdn_capture",
+                    "mtplx.kernels.gdn_tape_headquarter",
+                ),
+                callables=(
+                    _check_gdn_postconv_headquarter,
+                    _gdn_cap._a3b_compiled_target_gdn_postconv_m1_headquarter,
+                    _gdn_cap._a3b_compiled_target_gdn_postconv_m2_headquarter,
+                    _gdn_cap._stock_gated_delta_capture,
+                ),
             )
         else:
             _record(
                 "gdn_postconv_inline_g",
                 0.03125,
                 lambda: _check_gdn_postconv_inline_g(mx, dtype),
+                modules=("mtplx.kernel_selfcheck", "mtplx.gdn_capture"),
+                callables=(
+                    _check_gdn_postconv_inline_g,
+                    _gdn_cap._a3b_compiled_target_gdn_postconv_m1_tgy4,
+                    _gdn_cap._a3b_compiled_target_gdn_postconv_m2_tgy4,
+                    _gdn_cap._stock_gated_delta_capture,
+                ),
             )
             lanes["gdn_postconv_headquarter"] = _STATUS_SKIPPED
     else:
@@ -997,22 +1240,39 @@ def run_kernel_selfcheck(
     # a previous run turned off must be probed again, not skipped.
     from .kernels import hadamard_rotate, ternary_qmv
 
-    for lane, switched_on, tolerance, probe in (
+    for lane, switched_on, tolerance, probe, lane_mods, lane_fns, lane_envs in (
         (
             hadamard_rotate.LANE,
             hadamard_rotate.switched_on(),
             0.0,
             lambda: _check_prism_fused_rotation(mx),
+            (
+                "mtplx.kernel_selfcheck",
+                "mtplx.kernels.hadamard_rotate",
+                "mtplx.models.prism_hadamard_qwen35",
+            ),
+            (_check_prism_fused_rotation, hadamard_rotate._launch),
+            (),
         ),
         (
             ternary_qmv.LANE,
             ternary_qmv.switched_on(),
             _TERNARY_TOLERANCE,
             lambda: _check_bonsai_ternary_qmv(mx),
+            ("mtplx.kernel_selfcheck", "mtplx.kernels.ternary_qmv"),
+            (_check_bonsai_ternary_qmv, ternary_qmv._launch),
+            ("MTPLX_TERNARY_QMV_GEOMETRY",),
         ),
     ):
         if prism_ternary and switched_on:
-            _record(lane, tolerance, probe)
+            _record(
+                lane,
+                tolerance,
+                probe,
+                modules=lane_mods,
+                callables=lane_fns,
+                env_keys=lane_envs,
+            )
         else:
             lanes[lane] = _STATUS_SKIPPED
 
@@ -1028,32 +1288,53 @@ def run_kernel_selfcheck(
         qwen4_moe_prefill_combine,
     )
 
-    for lane, switched_on, probe in (
+    for lane, switched_on, probe, lane_mods, lane_fns in (
         (
             hc_prefill.LANE,
             hc_prefill.switched_on(),
             lambda: _check_qwen4_hc_prefill_read(mx),
+            ("mtplx.kernel_selfcheck", "mtplx.kernels.hc_prefill"),
+            (_check_qwen4_hc_prefill_read, hc_prefill._normalize, hc_prefill._mix),
         ),
         (
             gdn_gated_norm.LANE,
             gdn_gated_norm.switched_on(),
             lambda: _check_qwen4_gdn_gated_norm(mx),
+            ("mtplx.kernel_selfcheck", "mtplx.kernels.gdn_gated_norm"),
+            (_check_qwen4_gdn_gated_norm, gdn_gated_norm.sigmoid_gate),
         ),
         (
             gdn_prefill_prework.LANE,
             gdn_prefill_prework.switched_on(),
             lambda: _check_qwen4_gdn_prefill_prework(mx),
+            ("mtplx.kernel_selfcheck", "mtplx.kernels.gdn_prefill_prework"),
+            (_check_qwen4_gdn_prefill_prework, gdn_prefill_prework.gdn_prefill_prework),
         ),
         (
             qwen4_moe_prefill_combine.LANE,
             qwen4_moe_prefill_combine.switched_on(),
             lambda: _check_qwen4_moe_prefill_combine(mx),
+            ("mtplx.kernel_selfcheck", "mtplx.kernels.qwen4_moe_prefill_combine"),
+            (
+                _check_qwen4_moe_prefill_combine,
+                qwen4_moe_prefill_combine._launch,
+                qwen4_moe_prefill_combine.moe_prefill_combine_reference,
+            ),
         ),
     ):
         if flash_next and switched_on:
-            _record(lane, 0.0, probe)
+            _record(
+                lane,
+                0.0,
+                probe,
+                modules=lane_mods,
+                callables=lane_fns,
+            )
         else:
             lanes[lane] = _STATUS_SKIPPED
+
+    if disk_cache is not None and pending_cache_passes:
+        disk_cache.store_passes(pending_cache_passes)
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
 
@@ -1063,7 +1344,6 @@ def run_kernel_selfcheck(
     _DISABLED_LANES.update(
         lane for lane, status in lanes.items() if status == _STATUS_FALLBACK
     )
-    dtype_tag = {mx.bfloat16: "bfloat16", mx.float16: "float16"}.get(dtype, str(dtype))
     report = {
         "lanes": dict(lanes),
         "dmax": {lane: float(value) for lane, value in dmax.items()},
@@ -1071,6 +1351,7 @@ def run_kernel_selfcheck(
         "bits": bits,
         "group_size": group_size,
         "elapsed_ms": elapsed_ms,
+        "cache_hits": sorted(cache_hits),
     }
     _LAST_REPORT.clear()
     _LAST_REPORT.update(report)

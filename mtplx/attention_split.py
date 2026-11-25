@@ -29,6 +29,128 @@ def _env_enabled(name: str, *, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+# Packed-GQA verify threshold defaults (#506):
+# - 8192 on M5+ (tensor-unit GPUs where NAX/stock SDPA crossover sits near 8K).
+# - 2048 on M1-M4 Macs (no tensor units; stock MLX SDPA sweeps KV per query
+#   row on GQA!=8 / head_dim=256 verify windows, so packed-GQA wins far below
+#   8K).
+_DEFAULT_GQA_PACKED_SDPA_THRESHOLD = 8192
+_NON_NAX_GQA_PACKED_SDPA_THRESHOLD = 2048
+_INT32_MAX = 0x7FFFFFFF
+
+
+def _gqa_packed_nax_available() -> bool:
+    try:
+        from .nax_detect import nax_available
+
+        return bool(nax_available())
+    except Exception:
+        return False
+
+
+def _default_gqa_packed_threshold(*, enabled: bool) -> int:
+    if not enabled:
+        return _DEFAULT_GQA_PACKED_SDPA_THRESHOLD
+    return (
+        _DEFAULT_GQA_PACKED_SDPA_THRESHOLD
+        if _gqa_packed_nax_available()
+        else _NON_NAX_GQA_PACKED_SDPA_THRESHOLD
+    )
+
+
+def _parse_gqa_packed_threshold(
+    raw: str | None,
+    *,
+    default: int,
+    auto_default: int | None = None,
+) -> tuple[int, bool]:
+    """Parse ``MTPLX_GQA_PACKED_SDPA_THRESHOLD`` without raising on blanks.
+
+    Returns ``(threshold, explicit)``. Accepts non-negative integers (including
+    ``"0"`` to force packed-GQA on at any valid buffer capacity) and ``"auto"``
+    for the hardware-appropriate default.
+    """
+    if raw is None:
+        return max(0, int(default)), False
+    token = str(raw).strip().lower()
+    if not token:
+        return max(0, int(default)), False
+    if token == "auto":
+        target = default if auto_default is None else auto_default
+        return max(0, int(target)), False
+    try:
+        return max(0, int(token)), True
+    except ValueError:
+        return max(0, int(default)), False
+
+
+def _resolve_gqa_packed_threshold(attn: Any) -> int:
+    """Resolve the active packed-GQA threshold, honoring live env overrides."""
+    hw_default = _default_gqa_packed_threshold(enabled=True)
+    raw = os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD")
+    if raw is not None and raw.strip():
+        configured = max(
+            0,
+            int(getattr(attn, "_mtplx_gqa_packed_sdpa_threshold", hw_default)),
+        )
+        parsed, _ = _parse_gqa_packed_threshold(
+            raw,
+            default=configured,
+            auto_default=hw_default,
+        )
+        return parsed
+    configured = getattr(attn, "_mtplx_gqa_packed_sdpa_threshold", None)
+    if configured is not None:
+        if getattr(attn, "_mtplx_gqa_packed_sdpa_threshold_explicit", False):
+            return max(0, int(configured))
+        if int(configured) != _DEFAULT_GQA_PACKED_SDPA_THRESHOLD:
+            return max(0, int(configured))
+    return hw_default
+
+
+def _dense_kv_buffers(
+    cache: Any,
+    fetched_keys: Any,
+    fetched_values: Any,
+) -> tuple[mx.array | None, mx.array | None]:
+    """Return dense backing ``(keys, values)`` buffers once without copies.
+
+    Prefers plain full-capacity instance buffers (``KVCache`` /
+    ``TailOwnedKVCache``) and tensor-offset adapter slots
+    (``TensorOffsetKVCache``) so the packed kernel never forces a whole-buffer
+    slice copy or re-evaluates concatenating ``.keys`` properties multiple
+    times. Rejects non-array containers (e.g. ``QuantizedKVCache`` tuples) so
+    callers fall back cleanly.
+    """
+    if cache is None:
+        return None, None
+    fields = getattr(cache, "__dict__", {})
+    if "keys" in fields or "values" in fields:
+        k = fields.get("keys")
+        v = fields.get("values")
+        if isinstance(k, mx.array) and isinstance(v, mx.array):
+            return k, v
+        return None, None
+    slots = fields.get("cache")
+    if (
+        isinstance(slots, (list, tuple))
+        and len(slots) >= 2
+        and isinstance(slots[0], mx.array)
+        and isinstance(slots[1], mx.array)
+    ):
+        return slots[0], slots[1]
+    if hasattr(cache, "active_block_slices"):
+        if isinstance(fetched_keys, mx.array) and isinstance(fetched_values, mx.array):
+            return fetched_keys, fetched_values
+        return None, None
+    if not hasattr(cache, "paged_attention"):
+        k = getattr(cache, "keys", None)
+        v = getattr(cache, "values", None)
+        if isinstance(k, mx.array) and isinstance(v, mx.array):
+            return k, v
+    return None, None
+
+
 # KV attention diagnostic (issue #526: all-NaN logits under q4/q8 KV with no
 # way to tell from the log which attention route produced them).
 #
@@ -460,9 +582,15 @@ def _install_split_attention_hook(attn: Any) -> bool:
         gqa_packed_enabled = bool(
             getattr(self, "_mtplx_gqa_packed_sdpa_enabled", False)
         )
-        gqa_packed_threshold = int(
-            getattr(self, "_mtplx_gqa_packed_sdpa_threshold", 8192)
-        )
+        raw_gqa_enable = os.environ.get("MTPLX_GQA_PACKED_SDPA")
+        if (
+            gqa_packed_enabled
+            and raw_gqa_enable is not None
+            and raw_gqa_enable.strip()
+            and not _env_enabled("MTPLX_GQA_PACKED_SDPA", default=True)
+        ):
+            gqa_packed_enabled = False
+        gqa_packed_threshold = _resolve_gqa_packed_threshold(self)
         if gqa_packed_enabled:
             from .kernel_selfcheck import lane_disabled
 
@@ -471,6 +599,43 @@ def _install_split_attention_hook(attn: Any) -> bool:
         # to the query-group kernel instead of the second-bank path the QL
         # sweep measured as the depth cliff. Off = shipping behavior.
         gqa_packed_wide = _env_enabled("MTPLX_GQA_PACKED_WIDE")
+        gqa_packed_max_q = 16 if gqa_packed_wide else 8
+        q_len = int(queries.shape[2])
+        q_head_dim = int(queries.shape[3])
+        packed_keys: mx.array | None = None
+        packed_values: mx.array | None = None
+        packed_capacity = 0
+        packed_kv_valid = False
+        packed_bounds_valid = False
+        if (
+            gqa_packed_enabled
+            and cache is not None
+            and not blockwise_enabled
+            and not vllm_metal_paged_enabled
+        ):
+            packed_keys, packed_values = _dense_kv_buffers(cache, keys, values)
+            if packed_keys is not None and packed_values is not None:
+                packed_kv_valid = (
+                    packed_keys.ndim == 4
+                    and packed_values.ndim == 4
+                    and int(packed_keys.shape[0]) == 1
+                    and int(packed_values.shape[0]) == 1
+                    and int(packed_keys.shape[1]) == int(packed_values.shape[1])
+                    and int(packed_keys.shape[2]) == int(packed_values.shape[2])
+                    and int(packed_keys.shape[3]) == q_head_dim
+                    and int(packed_values.shape[3]) == q_head_dim
+                )
+                if packed_kv_valid:
+                    packed_capacity = int(packed_keys.shape[2])
+                    post_offset = _cache_offset_static_int(cache)
+                    packed_bounds_valid = (
+                        0 < packed_capacity <= _INT32_MAX
+                        and q_len <= packed_capacity
+                        and (
+                            post_offset is None
+                            or (q_len <= post_offset <= packed_capacity)
+                        )
+                    )
         should_use_gqa_packed = (
             gqa_packed_enabled
             and cache is not None
@@ -478,20 +643,21 @@ def _install_split_attention_hook(attn: Any) -> bool:
             and not vllm_metal_paged_enabled
             # 8 rows since 2026-07-21 (second float4 bank): depth 4's
             # verify window is q_len 5; QL <= 4 compiles identically.
-            and 2 <= int(queries.shape[2]) <= (16 if gqa_packed_wide else 8)
+            and 2 <= q_len <= gqa_packed_max_q
             and can_slice_mask
-            and getattr(cache, "keys", None) is not None
-            and getattr(cache, "values", None) is not None
-            and int(cache.keys.shape[2]) >= gqa_packed_threshold
+            and packed_kv_valid
+            and packed_bounds_valid
+            and packed_capacity >= gqa_packed_threshold
         )
         if should_use_gqa_packed and isinstance(mask, mx.array):
             # Only the capacity-wide tail-causal bool mask our cache
             # adapters emit is equivalent to the kernel's built-in
             # semantics; anything else falls back to stock.
             should_use_gqa_packed = (
-                mask.dtype == mx.bool_
-                and int(mask.shape[-2]) == int(queries.shape[2])
-                and int(mask.shape[-1]) == int(cache.keys.shape[2])
+                mask.ndim >= 2
+                and mask.dtype == mx.bool_
+                and int(mask.shape[-2]) == q_len
+                and int(mask.shape[-1]) == packed_capacity
             )
         if (
             gqa_packed_enabled
@@ -499,16 +665,17 @@ def _install_split_attention_hook(attn: Any) -> bool:
             and cache is not None
             and not blockwise_enabled
             and not vllm_metal_paged_enabled
-            and 2 <= int(queries.shape[2]) <= 8
+            and 2 <= q_len <= gqa_packed_max_q
         ):
             # F23b: enabled verify-shaped dense-cache window that the packed
             # route declined — record why (bail path only).
-            if (
-                getattr(cache, "keys", None) is None
-                or getattr(cache, "values", None) is None
-            ):
+            if packed_keys is None or packed_values is None:
                 _count_gqa_packed_route_bail("kv_buffers_none")
-            elif int(cache.keys.shape[2]) < gqa_packed_threshold:
+            elif not packed_kv_valid:
+                _count_gqa_packed_route_bail("kv_layout_mismatch")
+            elif not packed_bounds_valid:
+                _count_gqa_packed_route_bail("offset_out_of_bounds")
+            elif packed_capacity < gqa_packed_threshold:
                 _count_gqa_packed_route_bail("capacity_below_threshold")
             elif not can_slice_mask:
                 _count_gqa_packed_route_bail("mask_type_unsupported")
@@ -525,14 +692,14 @@ def _install_split_attention_hook(attn: Any) -> bool:
             # branch the ladder takes and why — the 147.4k lane went dark
             # because every fast branch declined SILENTLY (2026-08-26).
             dbg_count = int(getattr(self, "_mtplx_route_debug_calls", 0))
-            if dbg_count < 8 and int(queries.shape[2]) <= 16:
+            if dbg_count < 8 and q_len <= 16:
                 self._mtplx_route_debug_calls = dbg_count + 1
                 import sys as _sys
 
                 print(
                     "mtplx_route_debug "
                     f"layer={getattr(self, '_mtplx_full_attention_index', -1)} "
-                    f"q_len={int(queries.shape[2])} "
+                    f"q_len={q_len} "
                     f"cache={type(cache).__name__} "
                     f"blockwise={blockwise_enabled} "
                     f"vllm_flag={bool(getattr(self, '_mtplx_vllm_metal_paged_enabled', False))} "
@@ -540,10 +707,11 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     f"vllm_should={should_use_vllm_metal_paged} "
                     f"packed_enabled={gqa_packed_enabled} "
                     f"packed_should={should_use_gqa_packed} "
+                    f"packed_threshold={gqa_packed_threshold} "
                     f"has_uwf={hasattr(cache, 'update_without_fetch')} "
                     f"has_pa={hasattr(cache, 'paged_attention')} "
-                    f"keys_none={getattr(cache, 'keys', None) is None} "
-                    f"cap={0 if getattr(cache, 'keys', None) is None else int(cache.keys.shape[2])} "
+                    f"keys_none={packed_keys is None} "
+                    f"cap={packed_capacity} "
                     f"mask={type(mask).__name__} "
                     f"can_slice={can_slice_mask} "
                     f"twopass={should_use_2pass}",
@@ -620,16 +788,16 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 if not lane_disabled("nax_flash_dsplit_sdpa"):
                     output = sdpa_nax_flash_dsplit(
                         queries=queries,
-                        keys=cache.keys,
-                        values=cache.values,
+                        keys=packed_keys,
+                        values=packed_values,
                         offset=cache.offset,
                         scale=self.scale,
                     )
                 if output is None and not lane_disabled("nax_flash_sdpa"):
                     output = sdpa_nax_flash(
                         queries=queries,
-                        keys=cache.keys,
-                        values=cache.values,
+                        keys=packed_keys,
+                        values=packed_values,
                         offset=cache.offset,
                         scale=self.scale,
                     )
@@ -646,8 +814,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
                         print(
                             "mtplx_nax_flash_route engaged "
                             f"layer={getattr(self, '_mtplx_full_attention_index', -1)} "
-                            f"q_len={int(queries.shape[2])} "
-                            f"capacity={int(cache.keys.shape[2])}",
+                            f"q_len={q_len} "
+                            f"capacity={packed_capacity}",
                             file=_sys.stderr,
                             flush=True,
                         )
@@ -659,15 +827,15 @@ def _install_split_attention_hook(attn: Any) -> bool:
             # 71k/128k). Bails fall through to the scalar routes unchanged.
             elif (
                 _env_enabled("MTPLX_NAX_TILE_ROUTE")
-                and int(queries.shape[2]) >= 6
+                and q_len >= 6
                 and not lane_disabled("nax_tile_sdpa")
             ):
                 from .kernels.sdpa_nax_tile import sdpa_nax_tile
 
                 output = sdpa_nax_tile(
                     queries=queries,
-                    keys=cache.keys,
-                    values=cache.values,
+                    keys=packed_keys,
+                    values=packed_values,
                     offset=cache.offset,
                     scale=self.scale,
                 )
@@ -682,12 +850,12 @@ def _install_split_attention_hook(attn: Any) -> bool:
             # three-way sweep at 71k — bank2 ahead at QL5-6; grouped ahead
             # from QL7 (QL8 68.6 vs stock 83.7; QL9 with the mixed 4+5 v3
             # tail 61.1 vs stock 83.6, -27%).
-            elif gqa_packed_wide and int(queries.shape[2]) >= 7:
+            elif gqa_packed_wide and q_len >= 7:
                 route = "gqa_packed_grouped"
                 output = sdpa_gqa_packed_tail_grouped(
                     queries=queries,
-                    keys=cache.keys,
-                    values=cache.values,
+                    keys=packed_keys,
+                    values=packed_values,
                     offset=cache.offset,
                     scale=self.scale,
                 )
@@ -695,8 +863,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 route = "gqa_packed"
                 output = sdpa_gqa_packed_tail(
                     queries=queries,
-                    keys=cache.keys,
-                    values=cache.values,
+                    keys=packed_keys,
+                    values=packed_values,
                     offset=cache.offset,
                     scale=self.scale,
                 )
@@ -704,9 +872,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 self._mtplx_gqa_packed_sdpa_calls = (
                     int(getattr(self, "_mtplx_gqa_packed_sdpa_calls", 0)) + 1
                 )
-                _count_gqa_packed_route_engaged(
-                    int(queries.shape[2]), int(cache.keys.shape[2])
-                )
+                _count_gqa_packed_route_engaged(q_len, packed_capacity)
                 if _env_enabled("MTPLX_GQA_PACKED_SDPA_TRACE") and (
                     self._mtplx_gqa_packed_sdpa_calls <= 2
                 ):
@@ -715,8 +881,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     print(
                         "mtplx_gqa_packed_route engaged "
                         f"layer={getattr(self, '_mtplx_full_attention_index', -1)} "
-                        f"q_len={int(queries.shape[2])} "
-                        f"capacity={int(cache.keys.shape[2])}",
+                        f"q_len={q_len} "
+                        f"capacity={packed_capacity}",
                         file=_sys.stderr,
                         flush=True,
                     )
@@ -859,8 +1025,11 @@ def configure_split_full_attention(
     blockwise_threshold = int(os.environ.get("MTPLX_BLOCKWISE_ATTN_THRESHOLD", "1024"))
     sdpa_2pass_threshold = int(os.environ.get("MTPLX_SDPA_2PASS_THRESHOLD", "1024"))
     sdpa_2pass_max_q = int(os.environ.get("MTPLX_SDPA_2PASS_MAX_Q", "16"))
-    gqa_packed_threshold = int(
-        os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192")
+    default_gqa_threshold = _default_gqa_packed_threshold(enabled=gqa_packed)
+    gqa_packed_threshold, gqa_packed_threshold_explicit = _parse_gqa_packed_threshold(
+        os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD"),
+        default=default_gqa_threshold,
+        auto_default=default_gqa_threshold,
     )
     exact_gather_last_n = int(
         os.environ.get("MTPLX_VLLM_METAL_PAGED_ATTN_EXACT_GATHER_LAST_N", "0")
@@ -924,6 +1093,9 @@ def configure_split_full_attention(
         attn._mtplx_sdpa_2pass_max_q = int(sdpa_2pass_max_q)
         attn._mtplx_gqa_packed_sdpa_enabled = bool(gqa_packed)
         attn._mtplx_gqa_packed_sdpa_threshold = int(gqa_packed_threshold)
+        attn._mtplx_gqa_packed_sdpa_threshold_explicit = bool(
+            gqa_packed_threshold_explicit
+        )
         attn._mtplx_gqa_packed_sdpa_calls = 0
         attn._mtplx_vllm_metal_paged_enabled = bool(vllm_metal_paged)
         attn._mtplx_vllm_metal_exact_gather_layer = exact_gather_layer
