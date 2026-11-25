@@ -1546,6 +1546,8 @@ def _matching_quantized_linears(left: Any, right: Any) -> bool:
         return False
     if "bias" in left or "bias" in right:
         return False
+    if left.biases is None or right.biases is None:
+        return False
     return (
         int(left.bits) == int(right.bits)
         and int(left.group_size) == int(right.group_size)
@@ -1629,9 +1631,138 @@ def _fused_quantized_many(
     return tuple(mx.split(out, list(split_points), axis=-1))
 
 
+def _slice_gdn_projection(src: Any, rows: list[int]) -> nn.Module:
+    """Lossless Class-A row-permutation slice of a dense or quantized linear layer.
+
+    Quantization groups run along the input dimension (axis=1), so permuting or
+    selecting output rows along axis=0 requires zero requantization and keeps
+    every per-row dot product and scale/bias group intact.
+    """
+    idx = mx.array(rows, dtype=mx.uint32)
+    src_bias = (
+        src.get("bias") if isinstance(src, nn.Module) else getattr(src, "bias", None)
+    )
+    if isinstance(src, nn.QuantizedLinear) or hasattr(src, "scales"):
+        weight = mx.take(src.weight, idx, axis=0)
+        scales = mx.take(src.scales, idx, axis=0)
+        src_biases = (
+            src.get("biases")
+            if isinstance(src, nn.Module)
+            else getattr(src, "biases", None)
+        )
+        biases = mx.take(src_biases, idx, axis=0) if src_biases is not None else None
+        out = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+        nn.Module.__init__(out)
+        out.group_size = int(src.group_size)
+        out.bits = int(src.bits)
+        out.mode = str(getattr(src, "mode", "affine"))
+        out.weight = weight
+        out.scales = scales
+        out.biases = biases
+        to_eval = [weight, scales]
+        if biases is not None:
+            to_eval.append(biases)
+        if src_bias is not None:
+            bias = mx.take(src_bias, idx, axis=0)
+            out.bias = bias
+            to_eval.append(bias)
+        out.freeze()
+        mx.eval(*to_eval)
+        return out
+
+    weight = mx.take(src.weight, idx, axis=0)
+    out = nn.Linear.__new__(nn.Linear)
+    nn.Module.__init__(out)
+    out.weight = weight
+    to_eval = [weight]
+    if src_bias is not None:
+        bias = mx.take(src_bias, idx, axis=0)
+        out.bias = bias
+        to_eval.append(bias)
+    mx.eval(*to_eval)
+    return out
+
+
+def _ensure_split_gdn_projections(gdn: Any) -> bool:
+    """Adapt fused Qwen3-Next GDN projections (``in_proj_qkvz``, ``in_proj_ba``)
+    into the split ``in_proj_qkv`` / ``in_proj_z`` / ``in_proj_b`` / ``in_proj_a``
+    layout expected by ``gdn_capture`` via lossless row permutation.
+
+    Each key-head group in ``in_proj_qkvz`` holds ``[q (dn) | k (dn) | v (r*dv) |
+    z (r*dv)]`` and each group in ``in_proj_ba`` holds ``[b (r) | a (r)]`` where
+    ``r = num_v_heads // num_k_heads``. Gathering all ``q``, then ``k``, then ``v``
+    rows yields contiguous ``in_proj_qkv`` while ``z``, ``b``, and ``a`` yield the
+    remaining three projections with identical weights and quantization groups.
+
+    Returns ``True`` when split projections were attached on this call, ``False``
+    if the layer already exposes them or has no fused projections to adapt.
+    """
+    if (
+        hasattr(gdn, "in_proj_qkv")
+        and hasattr(gdn, "in_proj_z")
+        and hasattr(gdn, "in_proj_b")
+        and hasattr(gdn, "in_proj_a")
+    ):
+        return False
+    if not (hasattr(gdn, "in_proj_qkvz") and hasattr(gdn, "in_proj_ba")):
+        return False
+
+    nk = int(gdn.num_k_heads)
+    dn = int(gdn.head_k_dim)
+    nv = int(gdn.num_v_heads)
+    dv = int(gdn.head_v_dim)
+    if nk <= 0 or nv <= 0 or nv % nk != 0:
+        raise ValueError(
+            f"Cannot split fused GDN projections: num_v_heads ({nv}) must be a "
+            f"positive multiple of num_k_heads ({nk})"
+        )
+    r = nv // nk
+    group_qkvz = 2 * dn + 2 * r * dv
+    expected_qkvz_rows = nk * group_qkvz
+    actual_qkvz_rows = int(gdn.in_proj_qkvz.weight.shape[0])
+    if actual_qkvz_rows != expected_qkvz_rows:
+        raise ValueError(
+            f"in_proj_qkvz row count mismatch: expected {expected_qkvz_rows} "
+            f"(nk={nk}, dn={dn}, nv={nv}, dv={dv}), got {actual_qkvz_rows}"
+        )
+    group_ba = 2 * r
+    expected_ba_rows = nk * group_ba
+    actual_ba_rows = int(gdn.in_proj_ba.weight.shape[0])
+    if actual_ba_rows != expected_ba_rows:
+        raise ValueError(
+            f"in_proj_ba row count mismatch: expected {expected_ba_rows} "
+            f"(nk={nk}, nv={nv}), got {actual_ba_rows}"
+        )
+
+    q_rows: list[int] = []
+    k_rows: list[int] = []
+    v_rows: list[int] = []
+    z_rows: list[int] = []
+    for g in range(nk):
+        base = g * group_qkvz
+        q_rows.extend(range(base, base + dn))
+        k_rows.extend(range(base + dn, base + 2 * dn))
+        v_rows.extend(range(base + 2 * dn, base + 2 * dn + r * dv))
+        z_rows.extend(range(base + 2 * dn + r * dv, base + group_qkvz))
+
+    b_rows: list[int] = []
+    a_rows: list[int] = []
+    for g in range(nk):
+        base = g * group_ba
+        b_rows.extend(range(base, base + r))
+        a_rows.extend(range(base + r, base + group_ba))
+
+    gdn.in_proj_qkv = _slice_gdn_projection(gdn.in_proj_qkvz, q_rows + k_rows + v_rows)
+    gdn.in_proj_z = _slice_gdn_projection(gdn.in_proj_qkvz, z_rows)
+    gdn.in_proj_b = _slice_gdn_projection(gdn.in_proj_ba, b_rows)
+    gdn.in_proj_a = _slice_gdn_projection(gdn.in_proj_ba, a_rows)
+    return True
+
+
 def _gdn_input_projections(
     gdn: Any, inputs: mx.array
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    _ensure_split_gdn_projections(gdn)
     fuse_mode = os.environ.get("MTPLX_FUSE_GDN_PROJECTIONS", "").lower()
     if fuse_mode in {"all", "4to1", "one"}:
         fused = _fused_quantized_many(
