@@ -381,7 +381,9 @@ def _reference_runtime(model: Model, splice: VisionSplice) -> MTPLXRuntime:
     return rt
 
 
-def _lane_receipts(lane: str, out, trunk: list[_Seen]) -> None:
+def _lane_receipts(
+    lane: str, out, trunk: list[_Seen], *, sampler: SamplerConfig = GREEDY
+) -> None:
     """The request really ran the forwards this lane is about."""
     decode = [call for call in trunk if call.phase == "decode_verify"]
     events = [event for event in out.stats.events if isinstance(event, dict)]
@@ -391,7 +393,14 @@ def _lane_receipts(lane: str, out, trunk: list[_Seen]) -> None:
         "the prompt, so no copy round was forced: build the model from another seed"
     )
     # The first decode round is the forced copy round: primary + block.
-    assert decode[0].rows == 1 + COPY_BLOCK and decode[0].offset == n
+    # Issue #700 caps greedy copy blocks to <= 7 (L_q <= 8) when row-stable
+    # verify is active so SDPA stays in MLX's bit-exact sdpa_vector kernel.
+    expected_block = (
+        min(COPY_BLOCK, 7)
+        if sampler.temperature <= 0 and generation.row_stable_verify_enabled()
+        else COPY_BLOCK
+    )
+    assert decode[0].rows == 1 + expected_block and decode[0].offset == n
     assert any(call.kind == "target_verify" and call.rows <= 4 for call in decode)
     # The final pending commit: one row, at the last committed index.
     assert out.final_state.safe_to_commit
@@ -443,11 +452,11 @@ def test_every_trunk_forward_of_an_image_request_sees_the_position_scope(
     _arm_lane(lane, monkeypatch, model)
     rt, seen = _spy_runtime(model)
     splice = _splice()
-    out = _generate(rt, splice=splice)
+    out = _generate(rt, splice=splice, sampler=GREEDY)
     assert len(out.tokens) == MAX_TOKENS
 
     trunk = [call for call in seen if call.surface == "trunk"]
-    _lane_receipts(lane, out, trunk)
+    _lane_receipts(lane, out, trunk, sampler=GREEDY)
     unscoped = [call for call in trunk if call.rope is None]
     assert not unscoped, (
         f"{len(unscoped)} of {len(trunk)} trunk forwards roped at the raw cache "

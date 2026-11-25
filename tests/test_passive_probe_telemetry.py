@@ -82,9 +82,42 @@ def test_cold_encode_completion_not_set_when_tier_declines():
 
 
 def test_same_token_hash_replacement_never_reports_new_entry_settled():
-    """The blocker scenario: entry A enqueues, is replaced by entry B with
-    the SAME token prefix/hash, then A's encode completes late. B must stay
-    unsettled; only A's object carries the completion."""
+    """The blocker scenario: entry A begins encoding, is replaced in-flight by
+    entry B with the SAME token prefix/hash, then A's encode completes late.
+    B must stay unsettled; only A's object carries the completion."""
+    stored: list = []
+    dispatched: list = []
+    replaced: list = []
+
+    def put_entry(entry, capabilities=None):
+        stored.append(entry)
+        if not replaced:
+            replaced.append(_put(bank, [1, 2, 3]))  # replaces A under the same key mid-encode
+        return True
+
+    cold = SimpleNamespace(put_entry=put_entry)
+    bank = _bank(cold_tier=cold)
+    bank.cold_enqueue_dispatch = dispatched.append
+    entry_a = _put(bank, [1, 2, 3])
+    assert entry_a is not None
+    # A's encode starts, B replaces A mid-flight, then A's encode finishes late.
+    dispatched[0]()
+    entry_b = replaced[0]
+    assert entry_b is not None and entry_a is not entry_b
+    assert entry_a.token_hash == entry_b.token_hash
+    assert bank.longest_prefix([1, 2, 3]) is entry_b
+    assert entry_a.cold_encode_completed_at is not None
+    assert entry_b.cold_encode_completed_at is None
+    # B settles only when B's own job runs.
+    dispatched[1]()
+    assert entry_b.cold_encode_completed_at is not None
+    assert stored == [entry_a, entry_b]
+
+
+def test_superseded_queued_encode_is_skipped_without_settling_either_entry():
+    """When entry B supersedes queued entry A on the same persistence key before
+    A's job begins executing, the generation guard skips A's stale job and only
+    B persists and settles."""
     stored: list = []
     dispatched: list = []
     cold = SimpleNamespace(
@@ -93,16 +126,17 @@ def test_same_token_hash_replacement_never_reports_new_entry_settled():
     bank = _bank(cold_tier=cold)
     bank.cold_enqueue_dispatch = dispatched.append
     entry_a = _put(bank, [1, 2, 3])
-    entry_b = _put(bank, [1, 2, 3])  # replaces A under the same key
+    entry_b = _put(bank, [1, 2, 3])  # bumps persistence generation before A runs
     assert entry_a is not None and entry_b is not None
     assert entry_a is not entry_b
     assert entry_a.token_hash == entry_b.token_hash
-    # A's encode job (enqueued first) completes AFTER B was installed.
     dispatched[0]()
-    assert entry_a.cold_encode_completed_at is not None
+    assert stored == []
+    assert entry_a.cold_encode_completed_at is None
     assert entry_b.cold_encode_completed_at is None
-    # B settles only when B's own job runs.
     dispatched[1]()
+    assert stored == [entry_b]
+    assert entry_a.cold_encode_completed_at is None
     assert entry_b.cold_encode_completed_at is not None
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
@@ -221,11 +222,19 @@ def test_json_roundtrip_and_atomic_persistence(tmp_path) -> None:
 
 def test_hot_path_bounded_memory_no_container_growth() -> None:
     tracker = RoundCostTracker(initial_depths=(1, 2, 3, 4), window_size=32)
-    # Warm up all slots.
+    # Warm up all slots and steady-state call expression before tracing.
     for d in (1, 2, 3, 4):
         for _ in range(32):
             tracker.record(kv_len=1000, depth=d, round_ms=50.0, accepted_tokens=2.5)
+    for i in range(16):
+        tracker.record(
+            kv_len=1000,
+            depth=(i % 4) + 1,
+            round_ms=50.0 + (i % 5) * 0.1,
+            accepted_tokens=2.5,
+        )
 
+    gc.collect()
     tracemalloc.start()
     try:
         before_cur, _ = tracemalloc.get_traced_memory()
