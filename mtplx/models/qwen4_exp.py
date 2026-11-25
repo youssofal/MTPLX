@@ -1484,7 +1484,7 @@ def _moe_prefill_combine_applies(block, x: mx.array) -> bool:
     ``MTPLX_QWEN4_MOE_PREFILL_COMBINE=0`` keeps the stock tail, and so does a
     failed load-time self-check on this GPU)."""
 
-    if x.ndim < 2 or x.dtype != mx.bfloat16:
+    if x.ndim < 2 or x.dtype not in (mx.bfloat16, mx.float16):
         return False
     rows = x.size // x.shape[-1]
     if rows < _MOE_PREFILL_COMBINE_MIN_ROWS or rows * block.top_k < 64:

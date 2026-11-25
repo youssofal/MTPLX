@@ -855,7 +855,7 @@ TURBO_PROFILE = RuntimeProfile(
             # only on dense-cache decode windows; bails to fused SDPA on
             # any contract miss.
             "MTPLX_GQA_PACKED_SDPA": "1",
-            "MTPLX_GQA_PACKED_SDPA_THRESHOLD": "8192",
+            "MTPLX_GQA_PACKED_SDPA_THRESHOLD": "auto",
             # K2 TensorOps flash-decoding verify walk (hyper window
             # 2026-09-01, default 2026-09-02): inside every packed-eligible
             # window the dim-split kernel serves M<=32 and the key-split

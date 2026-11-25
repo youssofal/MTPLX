@@ -71,7 +71,7 @@ def test_apply_records_and_prints_operator_overrides(capsys) -> None:
     assert profiles.profile_env_overridden == [
         {
             "var": "MTPLX_GQA_PACKED_SDPA_THRESHOLD",
-            "profile_value": "8192",
+            "profile_value": "auto",
             "actual_value": "4096",
         }
     ]

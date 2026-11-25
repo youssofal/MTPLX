@@ -128,3 +128,22 @@ def test_the_switch_turns_the_kernel_off(monkeypatch):
     assert not qwen4_exp._moe_prefill_combine_applies(block, x.astype(mx.float32))
     block.switch_mlp = nn.Identity()
     assert not qwen4_exp._moe_prefill_combine_applies(block, x)
+
+
+def test_fp16_block_forward_dispatches_prefill_combine(monkeypatch):
+    import mtplx.kernels.qwen4_moe_prefill_combine as combine
+
+    block = _block()
+    block.set_dtype(mx.float16)
+    x = mx.random.normal((1, 64, 256)).astype(mx.float16)
+    calls = []
+    real = combine.moe_prefill_combine
+    monkeypatch.setattr(combine, "moe_prefill_combine", lambda *a: calls.append(1) or real(*a))
+    monkeypatch.delenv("MTPLX_QWEN4_MOE_PREFILL_COMBINE", raising=False)
+    assert qwen4_exp._moe_prefill_combine_applies(block, x)
+    fused = block(x)
+    monkeypatch.setenv("MTPLX_QWEN4_MOE_PREFILL_COMBINE", "0")
+    stock = block(x)
+    assert calls == [1]
+    assert fused.dtype == stock.dtype == mx.float16
+    assert np.array_equal(_bits(fused), _bits(stock))
