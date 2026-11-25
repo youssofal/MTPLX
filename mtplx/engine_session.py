@@ -2858,6 +2858,7 @@ class EngineSessionManager:
         protect_tokens: list[int] | tuple[int, ...] | None = None,
         restore_identity: dict[str, Any] | None = None,
         reason: str = "idle_session_release",
+        write_out_before_release: bool = False,
     ) -> dict[str, Any]:
         """Give back the memory of conversations that are not generating.
 
@@ -2913,6 +2914,7 @@ class EngineSessionManager:
                 restore_identity=restore_identity,
                 hold_session=hold,
                 reason=reason,
+                write_out_before_release=write_out_before_release,
             )
         except QueuedPersistenceCancelError as exc:
             # The release happened; a queued job it could not cancel still

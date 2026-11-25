@@ -4300,7 +4300,10 @@ class ServerState:
                 "for; the rest can be paged out while idle. To wire it all: "
                 f"sudo sysctl iogpu.wired_limit_mb={math.ceil(requested_wired / 1024**2)}"
             )
-        self.session_bank_cold_tier = _session_bank_cold_tier_from_args(args)
+        self.session_bank_cold_tier = _session_bank_cold_tier_from_args(
+            args,
+            server_identity=lambda: _session_bank_server_identity(self),
+        )
         # Inkling 2 Mini's restore checkpoints copy every window ring (about 180 MB each), so on a
         # tight Mac the runtime keeps fewer of them; every other family keeps the shared default.
         _checkpoint_budget_fn = getattr(self.runtime, "checkpoint_budget_bytes", None)
@@ -4533,7 +4536,11 @@ def _with_kv_attention_scope(fn: Callable[..., Any]) -> Callable[..., Any]:
     return run
 
 
-def _session_bank_cold_tier_from_args(args: argparse.Namespace) -> Any | None:
+def _session_bank_cold_tier_from_args(
+    args: argparse.Namespace,
+    *,
+    server_identity: Callable[[], Any] | None = None,
+) -> Any | None:
     mode = str(getattr(args, "ssd_session_cache", "off") or "off").strip().lower()
     if mode == "off":
         return None
@@ -4580,6 +4587,52 @@ def _session_bank_cold_tier_from_args(args: argparse.Namespace) -> Any | None:
         max_bytes=max_bytes,
         min_prefix_tokens=min_prefix_tokens,
         reconcile_listener=_reconcile_event,
+        server_identity=server_identity,
+    )
+
+
+# Session policy fingerprint components fixed for the life of this serving
+# process. An SSD entry that differs in one of them can never be restored by
+# this server (lookups match the full fingerprint). Request-level components
+# (thinking, reasoning_history, tool contracts, generation_mode, depth,
+# adaptive, cache_scope) are intentionally excluded.
+_SERVER_LEVEL_POLICY_COMPONENTS: tuple[str, ...] = (
+    "template",
+    "openai_bridge",
+    "hidden_variant",
+    "mtp_history_policy",
+    "draft_head",
+    "proposal_cache",
+    "online_hidden",
+    "vision_attention",
+    "qsa_pooled_index",
+    "mtp_batch_numerics",
+    "mtp_batch_route",
+    "mtp_batch_config",
+)
+
+
+def _session_bank_server_identity(state: ServerState) -> Any | None:
+    """What an SSD session entry must match for this server to restore it.
+
+    Derived from a fingerprint built the same way requests build theirs, so
+    the server-level values are byte-identical to what entries store. None
+    while no runtime is loaded: then nothing is classified as foreign.
+    """
+
+    runtime = getattr(state, "runtime", None)
+    if runtime is None or getattr(runtime, "model_path", None) is None:
+        return None
+    from mtplx.cache_bank.cold_tier import ServerIdentity, parse_policy_fingerprint
+
+    parsed = parse_policy_fingerprint(_policy_fingerprint(state, thinking_enabled=False))
+    draft_head = getattr(state, "draft_head_identity", None)
+    return ServerIdentity(
+        model_path=str(runtime.model_path),
+        draft_head_identity=None if draft_head is None else str(draft_head),
+        fingerprint_components={
+            key: parsed.get(key) for key in _SERVER_LEVEL_POLICY_COMPONENTS
+        },
     )
 
 
@@ -22834,6 +22887,7 @@ class _PrefillSystemGuard:
                     target,
                     keep_session_ids=_in_flight_session_ids(self.state),
                     reason="prefill_shed_before_abort",
+                    write_out_before_release=True,
                 )
             except Exception as exc:  # noqa: BLE001
                 released = getattr(exc, "receipt", None)
@@ -22848,6 +22902,10 @@ class _PrefillSystemGuard:
                     for row in released.get("sessions") or []
                     if isinstance(row, dict)
                 ]
+                receipt["written_out_entries"] = int(
+                    released.get("written_out_entries") or 0
+                )
+                receipt["write_out_s"] = float(released.get("write_out_s") or 0.0)
             try:
                 _release_allocator_pool()
             except Exception:
@@ -22868,6 +22926,9 @@ class _PrefillSystemGuard:
             own_bytes = int(own_receipt.get("held_bytes") or 0)
             receipt["own_session_released_bytes"] = own_bytes
             receipt["own_session_released_entries"] = int(own_receipt.get("entries") or 0)
+            receipt["own_session_written_out_entries"] = int(
+                own_receipt.get("written_out_entries") or 0
+            )
             receipt["released_bytes"] = int(receipt["released_bytes"]) + own_bytes
             if own_bytes > 0:
                 try:
@@ -24534,6 +24595,8 @@ def _merge_release_receipts(rounds: list[dict[str, Any]]) -> dict[str, Any]:
         "entries": 0,
         "held_bytes": 0,
         "dropped_entries": 0,
+        "written_out_entries": 0,
+        "write_out_s": 0.0,
         "persistence_cancelled": 0,
         "queued_persistence_entries": 0,
         "queued_persistence_bytes": 0,
@@ -24550,8 +24613,12 @@ def _merge_release_receipts(rounds: list[dict[str, Any]]) -> dict[str, Any]:
             "queued_persistence_entries",
             "queued_persistence_bytes",
             "postcommits_aborted",
+            "written_out_entries",
         ):
             merged[key] += int(receipt.get(key) or 0)
+        merged["write_out_s"] = round(
+            float(merged["write_out_s"]) + float(receipt.get("write_out_s") or 0.0), 3
+        )
         merged["session_records_dropped"].extend(
             receipt.get("session_records_dropped") or ()
         )
@@ -24759,6 +24826,7 @@ def _release_own_unusable_entries(
         "protect_tokens": probe_ids,
         "restore_identity": dict(restore_identity or {}),
         "reason": reason,
+        "write_out_before_release": True,
     }
     same_conversation_fn = getattr(session_bank, "same_conversation_entries", None)
     if callable(same_conversation_fn):
@@ -25828,6 +25896,7 @@ def _run_prefill_admission(
                         protect_tokens=probe_ids,
                         restore_identity=identity,
                         reason="prefill_admission_idle_release",
+                        write_out_before_release=True,
                     )
                 )
                 clear_pool()
@@ -25869,6 +25938,7 @@ def _run_prefill_admission(
                 "protect_tokens": probe_ids,
                 "restore_identity": identity,
                 "reason": "prefill_admission_own_session",
+                "write_out_before_release": True,
             }
             if kept_keys:
                 # The same-conversation entries and their SSD writes stay.
