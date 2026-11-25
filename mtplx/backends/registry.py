@@ -1272,7 +1272,13 @@ _DECLARED_MODULES_LOWERED = {
 # deliberately absent: its runnability is decided by the pinned-artifact
 # geometry/sidecar gate on its catalog row (supply-chain fence), never by
 # model_type alone.
-_INTREE_MODEL_TYPES = {"deepseek_v4", "inkling2_loop", "qwen4_exp", "qwen4_exp_text"}
+_INTREE_MODEL_TYPES = {
+    "deepseek_v4",
+    "inkling2_loop",
+    "inkling2_loop_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+}
 
 # Families whose catalog family_gate is an artifact-integrity fence (pinned
 # geometry + pinned sidecars). A gate failure here refuses outright and is
@@ -1289,8 +1295,11 @@ def _file_present(inspection: Any, name: str) -> bool:
                 return True
         except OSError:
             pass
-    files = getattr(inspection, "model_files", None) or ()
-    return any(str(entry).rsplit("/", 1)[-1] == name for entry in files)
+    for attr in ("repo_files", "model_files"):
+        files = getattr(inspection, attr, None) or ()
+        if any(str(entry).rsplit("/", 1)[-1] == name for entry in files):
+            return True
+    return False
 
 
 def _trunk_weights_present(inspection: Any) -> bool:

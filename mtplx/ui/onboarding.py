@@ -422,6 +422,9 @@ def _classify_scanned_model(model_dir: Path) -> ScannedModel:
         _maybe_int(tcfg.get("num_mtp_modules")),
         _maybe_int(config.get("num_nextn_predict_layers")) if isinstance(config, dict) else 0,
         _maybe_int(config.get("num_mtp_modules")) if isinstance(config, dict) else 0,
+        _maybe_int((config.get("mtp_config") or {}).get("num_hidden_layers"))
+        if isinstance(config, dict) and config.get("model_type") == "inkling2_loop"
+        else 0,
     )
 
     # Runtime contract is a small JSON file — safe to read.
@@ -434,8 +437,12 @@ def _classify_scanned_model(model_dir: Path) -> ScannedModel:
         except Exception as exc:
             runtime_contract_error = str(exc)[:80]
 
-    # List ``model*.safetensors`` filenames without reading tensor data, so the
-    # non-Qwen verified-runtime gate has the file presence it expects.
+    # List top-level filenames without reading tensor data, so family
+    # verified-runtime gates have the file presence they expect.
+    try:
+        repo_files = tuple(sorted(p.name for p in model_dir.iterdir() if p.is_file()))
+    except OSError:
+        repo_files = ()
     try:
         model_files = tuple(sorted(p.name for p in model_dir.glob("model*.safetensors")))
     except OSError:
@@ -464,6 +471,7 @@ def _classify_scanned_model(model_dir: Path) -> ScannedModel:
     stub.mtp_num_hidden_layers = mtp_num_hidden_layers
     stub.mtp = _StubMTP()
     stub.model_files = model_files
+    stub.repo_files = repo_files
     stub.runtime_contract_data = runtime_contract_data
     stub.runtime_contract_error = runtime_contract_error
     stub.runtime_contract_path = str(contract_path) if contract_path.is_file() else None

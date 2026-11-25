@@ -10473,3 +10473,144 @@ def test_start_preview_of_a_pack_named_by_its_repository(monkeypatch, tmp_path):
     assert (args.tool_prompt_mode, args.chat_template_profile, args.temperature) == ("native", "tokenizer", 1.0)
     other = SimpleNamespace(model="Youssofal/Some-Other-Model", _cli_flags=set(), cache_dir=None)
     assert public._quickstart_apply_local_model_defaults(other, model=other.model) is None
+
+
+def test_model_gate_error_lines_include_model_in_unsafe_force_hint():
+    from mtplx.commands.public import _model_gate_error_lines
+
+    inspection = {
+        "model_dir": "Youssofal/Custom-Unverified-Repo",
+        "compatibility": {
+            "tier": "architecture-compatible-but-unverified",
+            "can_run": False,
+            "message": "unverified remote pack",
+        },
+        "mtp": {"exists": True, "tensor_count": 3, "passes_tensor_gate": False},
+        "mtp_num_hidden_layers": 1,
+    }
+    lines = _model_gate_error_lines(inspection)
+    try_line = next(line for line in lines if line.startswith("try:"))
+    assert "--model Youssofal/Custom-Unverified-Repo" in try_line
+    assert "--unsafe-force-unverified --yes" in try_line
+
+    spaced = {**inspection, "model_dir": "/tmp/my models/unverified"}
+    spaced_try = next(line for line in _model_gate_error_lines(spaced) if line.startswith("try:"))
+    assert "--model '/tmp/my models/unverified'" in spaced_try
+    assert "--unsafe-force-unverified --yes" in spaced_try
+
+
+def test_quickstart_resolve_model_honors_unsafe_force_unverified_only_when_safe(
+    monkeypatch, tmp_path
+):
+    from mtplx.backends.registry import (
+        ENGINE_UPDATE_REQUIRED,
+        TIER_ARCH_COMPATIBLE_UNVERIFIED,
+        TIER_INCOMPATIBLE_ARCHITECTURE,
+    )
+    import mtplx.hf_loader as hf_loader
+
+    repo = "someone/unverified-compatible-model"
+    downloaded_dir = str(tmp_path / "downloaded")
+    pull_calls: list[str] = []
+
+    def fake_resolve(model, **_kw):
+        if pull_calls:
+            return downloaded_dir, None
+        return None, {"error": "model is not available locally", "model": model}
+
+    def fake_pull(ref, **_kw):
+        pull_calls.append(ref)
+        return {"local_dir": downloaded_dir}
+
+    monkeypatch.setattr(public, "_resolve_runtime_model_path", fake_resolve)
+    monkeypatch.setattr(hf_loader, "pull_model", fake_pull)
+
+    class _Insp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def to_dict(self):
+            return self._payload
+
+    unverified_payload = {
+        "model_dir": repo,
+        "mtp_num_hidden_layers": 1,
+        "mtp": {"exists": True, "passes_tensor_gate": False},
+        "compatibility": {
+            "tier": TIER_ARCH_COMPATIBLE_UNVERIFIED,
+            "can_run": False,
+            "exit_code": 3,
+            "runtime_compatibility": "needs-contract",
+            "message": "unverified",
+        },
+    }
+    monkeypatch.setattr(public, "inspect_model", lambda _ref: _Insp(unverified_payload))
+
+    # Refused without both flags.
+    rt, res = public._quickstart_resolve_model(repo, cache_dir=None, download=True)
+    assert rt is None and res.get("gate_inspection") == unverified_payload
+    assert pull_calls == []
+
+    rt, res = public._quickstart_resolve_model(
+        repo, cache_dir=None, download=True, unsafe_force_unverified=True, yes=False
+    )
+    assert rt is None and pull_calls == []
+
+    # Proceeds when both unsafe_force_unverified and yes are True.
+    rt, res = public._quickstart_resolve_model(
+        repo, cache_dir=None, download=True, unsafe_force_unverified=True, yes=True
+    )
+    assert rt == downloaded_dir and res["downloaded"] is True
+    assert pull_calls == [repo]
+
+    # Strictly refused even with unsafe_force_unverified=True, yes=True.
+    refused_cases = [
+        (TIER_INCOMPATIBLE_ARCHITECTURE, ENGINE_UPDATE_REQUIRED, True),
+        (TIER_INCOMPATIBLE_ARCHITECTURE, "unsupported", True),
+        (TIER_ARCH_COMPATIBLE_UNVERIFIED, "pinned-artifact-integrity-failed", True),
+        (TIER_ARCH_COMPATIBLE_UNVERIFIED, "missing-mtp-weights", False),
+        (TIER_ARCH_COMPATIBLE_UNVERIFIED, "needs-contract", False),
+        (TIER_ARCH_COMPATIBLE_UNVERIFIED, "trust-remote-code-required", True),
+        (TIER_ARCH_COMPATIBLE_UNVERIFIED, "unsupported-quant-bits", True),
+    ]
+    for tier, rc, mtp_exists in refused_cases:
+        pull_calls.clear()
+        payload = {
+            "model_dir": repo,
+            "mtp_num_hidden_layers": 1,
+            "mtp": {"exists": mtp_exists, "passes_tensor_gate": False},
+            "compatibility": {
+                "tier": tier,
+                "can_run": False,
+                "exit_code": 3,
+                "runtime_compatibility": rc,
+                "message": f"blocked: {rc}",
+            },
+        }
+        monkeypatch.setattr(public, "inspect_model", lambda _ref, p=payload: _Insp(p))
+        rt, res = public._quickstart_resolve_model(
+            repo, cache_dir=None, download=True, unsafe_force_unverified=True, yes=True
+        )
+        assert rt is None, (tier, rc, mtp_exists)
+        assert pull_calls == [], (tier, rc, mtp_exists)
+
+
+def test_serve_start_banner_prints_model_switch_tip(monkeypatch, capsys):
+    import mtplx.ui as ui
+
+    monkeypatch.setattr(ui, "render_banner", lambda: None)
+    monkeypatch.setattr(ui, "render_startup_panel", lambda **_kw: None)
+    args = SimpleNamespace(
+        host="127.0.0.1",
+        port=8000,
+        profile="turbo",
+        warmup_tokens=16,
+        model_id="mtplx-qwen38-27b-optimized-speed",
+        model="/tmp/model",
+        api_key=None,
+        max=False,
+    )
+    public._print_serve_start_banner(args)
+    out = capsys.readouterr().out
+    assert "switch models: mtplx start --fresh  (or mtplx start --model <repo-or-id>)" in out
+

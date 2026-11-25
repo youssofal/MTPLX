@@ -22,15 +22,20 @@ import shlex
 import subprocess
 import sys
 import uuid
+import xml.parsers.expat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 APPLE_TERMINAL_BUNDLE_ID = "com.apple.Terminal"
-# A ``.command`` file is this content type. An app that declares it with the
-# Shell role runs the script in a new window, as Terminal does; an editor
-# declares it as Editor or Viewer and is not a terminal.
+# A ``.command`` file is ``com.apple.terminal.shell-script``. Some terminals
+# (such as Ghostty) declare the Shell role on ``public.unix-executable``
+# instead. An app that declares either content type with the Shell role runs
+# the script in a new window, as Terminal does; an editor declares Editor or
+# Viewer and is not a terminal.
 SHELL_SCRIPT_TYPE = "com.apple.terminal.shell-script"
+UNIX_EXECUTABLE_TYPE = "public.unix-executable"
+TERMINAL_CONTENT_TYPES: tuple[str, ...] = (SHELL_SCRIPT_TYPE, UNIX_EXECUTABLE_TYPE)
 TERMINAL_SEARCH_DIRS: tuple[Path, ...] = (
     Path("/System/Applications/Utilities"),
     Path("/Applications"),
@@ -96,7 +101,10 @@ def terminal_from_info(info: Mapping[str, Any], path: str) -> TerminalApp | None
     runs_scripts = any(
         isinstance(kind, dict)
         and kind.get("CFBundleTypeRole") == "Shell"
-        and SHELL_SCRIPT_TYPE in (kind.get("LSItemContentTypes") or ())
+        and any(
+            content_type in (kind.get("LSItemContentTypes") or ())
+            for content_type in TERMINAL_CONTENT_TYPES
+        )
         for kind in info.get("CFBundleDocumentTypes") or ()
     )
     if not runs_scripts:
@@ -109,7 +117,12 @@ def terminal_from_bundle(bundle: Path) -> TerminalApp | None:
     try:
         with (bundle / "Contents" / "Info.plist").open("rb") as handle:
             info = plistlib.load(handle)
-    except (OSError, ValueError, plistlib.InvalidFileException):
+    except (
+        OSError,
+        ValueError,
+        plistlib.InvalidFileException,
+        xml.parsers.expat.ExpatError,
+    ):
         return None
     return terminal_from_info(info, str(bundle)) if isinstance(info, dict) else None
 
@@ -379,11 +392,41 @@ FIXTURE_INFOS: tuple[dict[str, Any], ...] = (
             {"CFBundleTypeRole": "Shell", "LSItemContentTypes": [SHELL_SCRIPT_TYPE]},
         ],
     },
+    {
+        "CFBundleIdentifier": "com.mitchellh.ghostty",
+        "CFBundleDisplayName": "Ghostty",
+        "CFBundleName": "Ghostty",
+        "CFBundleDocumentTypes": [
+            {
+                "CFBundleTypeExtensions": ["command", "tool", "sh", "zsh", "csh", "pl"],
+                "CFBundleTypeIconFile": "AppIcon.icns",
+                "CFBundleTypeName": "Terminal scripts",
+                "CFBundleTypeRole": "Editor",
+            },
+            {
+                "CFBundleTypeName": "Folders",
+                "CFBundleTypeRole": "Editor",
+                "LSHandlerRank": "Alternate",
+                "LSItemContentTypes": ["public.directory"],
+            },
+            {
+                "CFBundleTypeRole": "Shell",
+                "LSItemContentTypes": [UNIX_EXECUTABLE_TYPE],
+            },
+        ],
+    },
     {  # an editor that opens .command files to edit them: not a terminal
         "CFBundleIdentifier": "com.example.editor",
         "CFBundleName": "Editor",
         "CFBundleDocumentTypes": [
             {"CFBundleTypeRole": "Editor", "LSItemContentTypes": [SHELL_SCRIPT_TYPE]},
+        ],
+    },
+    {  # a hex editor / disassembler opening unix executables as Editor: not a terminal
+        "CFBundleIdentifier": "com.example.hexeditor",
+        "CFBundleName": "HexEditor",
+        "CFBundleDocumentTypes": [
+            {"CFBundleTypeRole": "Editor", "LSItemContentTypes": [UNIX_EXECUTABLE_TYPE]},
         ],
     },
     {"CFBundleName": "No Id"},

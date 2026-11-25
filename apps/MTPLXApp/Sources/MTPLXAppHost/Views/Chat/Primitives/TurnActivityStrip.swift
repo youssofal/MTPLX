@@ -219,19 +219,196 @@ struct StreamingThoughtWell: View {
 /// (founder order, 2026-08-18): reasoning is the model talking to
 /// itself, styling it buys nothing, and running MarkdownUI over a
 /// 10k-char thought dump is real parse + layout work.
+///
+/// Backed by an AppKit TextKit 1 `NSTextView` inside `NSScrollView`
+/// rather than a SwiftUI `ScrollView { Text(...) }`: a single SwiftUI
+/// `Text` backs its full laid-out height with one non-tiled
+/// `CGDrawingLayer`. On long reasoning dumps (such as stopping a model
+/// mid-thought after a repetition loop, issue #697) that backing layer
+/// exceeds Metal's 16,384 px texture ceiling (8,192 pt at 2x Retina)
+/// and renders completely invisible even though mouse selection and
+/// right-click "Look Up" still hit-test the text. TextKit 1 with
+/// `allowsNonContiguousLayout` renders into a single viewport-sized
+/// `ContentLayer` regardless of document height or line length.
 struct SettledThoughtWell: View {
     let content: String
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ScrollView {
-            Text(verbatim: content)
-                .font(.system(size: 13, design: .monospaced))
-                .foregroundStyle(Brand.typeSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
+        SettledThoughtTextViewport(content: content, colorScheme: colorScheme)
+    }
+
+    static let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    static let textColor = BrandPalette.nsColor(\.typeSecondary)
+
+    /// Measures the wrapped height for `content` at `width`, clamped to
+    /// `maxHeight`. Bounds measurement to a generous leading prefix so
+    /// 100k-character repetition loops hit the cap in <1 ms instead of
+    /// laying out the entire thought on disclosure expand.
+    static func measuredHeight(
+        for content: String,
+        width: CGFloat,
+        maxHeight: CGFloat = ThoughtViewportMetrics.settledMaxHeight
+    ) -> CGFloat {
+        let clampedWidth = max(1, width)
+        let singleLineHeight = ceil(font.ascender - font.descender + font.leading)
+        guard !content.isEmpty else { return singleLineHeight }
+
+        // A 13pt monospace character is ~7.8pt wide and ~16pt tall; 8,192
+        // characters fills several times the 360pt viewport at any chat width.
+        let sampleLimit = 8_192
+        let sample: String
+        if content.count > sampleLimit {
+            sample = String(content.prefix(sampleLimit))
+        } else {
+            sample = content
         }
-        .frame(maxHeight: ThoughtViewportMetrics.settledMaxHeight)
+
+        let storage = NSTextStorage(
+            string: sample,
+            attributes: [.font: font]
+        )
+        let layoutManager = NSLayoutManager()
+        let container = NSTextContainer(
+            size: NSSize(width: clampedWidth, height: .greatestFiniteMagnitude)
+        )
+        container.lineFragmentPadding = 0
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: container)
+
+        var usedHeight = layoutManager.usedRect(for: container).height
+        if layoutManager.extraLineFragmentTextContainer === container {
+            usedHeight = max(usedHeight, layoutManager.extraLineFragmentUsedRect.maxY)
+        }
+        return min(maxHeight, max(singleLineHeight, ceil(usedHeight) + 2))
+    }
+}
+
+@MainActor
+final class SettledThoughtContainerScrollView: NSScrollView {
+    let thoughtTextView: NSTextView
+
+    override init(frame frameRect: NSRect = .zero) {
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: max(1, frameRect.width), height: 0))
+        // Activate TextKit 1 explicitly with non-contiguous layout so
+        // AppKit paints into a viewport-sized ContentLayer even for huge
+        // single-line or multi-thousand-line repetition thoughts (#697).
+        _ = textView.layoutManager
+        textView.layoutManager?.allowsNonContiguousLayout = true
+        textView.drawsBackground = false
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.allowsUndo = false
+        textView.font = SettledThoughtWell.font
+        textView.textColor = SettledThoughtWell.textColor
+        textView.textContainerInset = .zero
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        self.thoughtTextView = textView
+
+        super.init(frame: frameRect)
+        drawsBackground = false
+        borderType = .noBorder
+        hasVerticalScroller = true
+        hasHorizontalScroller = false
+        autohidesScrollers = true
+        documentView = textView
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private var needsVerticalScroll: Bool {
+        thoughtTextView.bounds.height > contentView.bounds.height + 1
+    }
+
+    func apply(content: String) {
+        let contentChanged = thoughtTextView.string != content
+        if contentChanged {
+            thoughtTextView.string = content
+            thoughtTextView.scroll(NSPoint(x: 0, y: 0))
+        }
+        thoughtTextView.font = SettledThoughtWell.font
+        thoughtTextView.textColor = SettledThoughtWell.textColor
+        syncDocumentWidthAndScrollers()
+        thoughtTextView.needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        syncDocumentWidthAndScrollers()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if !needsVerticalScroll {
+            nextResponder?.scrollWheel(with: event)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+
+    private func syncDocumentWidthAndScrollers() {
+        let targetWidth = max(1, contentSize.width)
+        if abs(thoughtTextView.frame.width - targetWidth) > 0.5 {
+            var frame = thoughtTextView.frame
+            frame.size.width = targetWidth
+            thoughtTextView.frame = frame
+        }
+        if let container = thoughtTextView.textContainer,
+           abs(container.containerSize.width - targetWidth) > 0.5
+        {
+            container.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+        }
+        let scrollable = needsVerticalScroll
+        if hasVerticalScroller != scrollable {
+            hasVerticalScroller = scrollable
+        }
+    }
+}
+
+private struct SettledThoughtTextViewport: NSViewRepresentable {
+    let content: String
+    let colorScheme: ColorScheme
+
+    func makeNSView(context: Context) -> SettledThoughtContainerScrollView {
+        let scrollView = SettledThoughtContainerScrollView(frame: .zero)
+        scrollView.apply(content: content)
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: SettledThoughtContainerScrollView, context: Context) {
+        _ = colorScheme
+        scrollView.apply(content: content)
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView: SettledThoughtContainerScrollView,
+        context: Context
+    ) -> CGSize? {
+        let width = max(1, proposal.width ?? 552)
+        let maxHeight = min(
+            ThoughtViewportMetrics.settledMaxHeight,
+            proposal.height ?? ThoughtViewportMetrics.settledMaxHeight
+        )
+        let height = SettledThoughtWell.measuredHeight(
+            for: content,
+            width: width,
+            maxHeight: max(1, maxHeight)
+        )
+        return CGSize(width: width, height: height)
     }
 }
 

@@ -106,6 +106,47 @@
   },
   {
    "info": {
+    "CFBundleDisplayName": "Ghostty",
+    "CFBundleDocumentTypes": [
+     {
+      "CFBundleTypeExtensions": [
+       "command",
+       "tool",
+       "sh",
+       "zsh",
+       "csh",
+       "pl"
+      ],
+      "CFBundleTypeIconFile": "AppIcon.icns",
+      "CFBundleTypeName": "Terminal scripts",
+      "CFBundleTypeRole": "Editor"
+     },
+     {
+      "CFBundleTypeName": "Folders",
+      "CFBundleTypeRole": "Editor",
+      "LSHandlerRank": "Alternate",
+      "LSItemContentTypes": [
+       "public.directory"
+      ]
+     },
+     {
+      "CFBundleTypeRole": "Shell",
+      "LSItemContentTypes": [
+       "public.unix-executable"
+      ]
+     }
+    ],
+    "CFBundleIdentifier": "com.mitchellh.ghostty",
+    "CFBundleName": "Ghostty"
+   },
+   "terminal": {
+    "bundle_id": "com.mitchellh.ghostty",
+    "name": "Ghostty",
+    "path": "/Applications/X.app"
+   }
+  },
+  {
+   "info": {
     "CFBundleDocumentTypes": [
      {
       "CFBundleTypeRole": "Editor",
@@ -116,6 +157,21 @@
     ],
     "CFBundleIdentifier": "com.example.editor",
     "CFBundleName": "Editor"
+   },
+   "terminal": null
+  },
+  {
+   "info": {
+    "CFBundleDocumentTypes": [
+     {
+      "CFBundleTypeRole": "Editor",
+      "LSItemContentTypes": [
+       "public.unix-executable"
+      ]
+     }
+    ],
+    "CFBundleIdentifier": "com.example.hexeditor",
+    "CFBundleName": "HexEditor"
    },
    "terminal": null
   },

@@ -3231,3 +3231,98 @@ def test_inspect_reports_vision_capability_from_metadata(tmp_path):
     stripped = inspect_model(tmp_path).to_dict()["vision"]
     assert stripped["declared"] is True and stripped["capable"] is False
 
+
+def test_inspect_hf_inkling2_loop_repo_passes_verified_gate_offline(monkeypatch):
+    from mtplx import artifacts
+    from mtplx.models.inkling.layout import draft_keys
+
+    repo_id = "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed"
+    remote_files = [
+        ".gitattributes",
+        "README.md",
+        "chat_template.jinja",
+        "config.json",
+        "hf_quant_config.json",
+        "model-00001-of-00004.safetensors",
+        "model-00002-of-00004.safetensors",
+        "model.safetensors.index.json",
+        "mtp.safetensors",
+        "mtplx_runtime.json",
+        "processor_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+    ]
+    config = {
+        "architectures": ["Inkling2LoopForConditionalGeneration"],
+        "model_type": "inkling2_loop",
+        "mtp_config": {"num_hidden_layers": 2},
+        "text_config": {
+            "model_type": "inkling2_loop_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 16,
+            "vocab_size": 151936,
+        },
+    }
+    runtime_contract = {
+        "mtplx_version": "2.13.3",
+        "arch_id": "inkling2-loop",
+        "mtp_depth_max": 3,
+        "recommended_profile": "turbo",
+        "exactness_baseline": {"status": "passed", "greedy_match": True},
+        "verified_on": {"platform": "apple-silicon"},
+    }
+
+    monkeypatch.setattr(artifacts, "_hf_list_repo_files", lambda _r, **_kw: (remote_files, None))
+
+    def fake_download_json(_repo, filename, **_kw):
+        if filename == "config.json":
+            return config, "/cache/config.json", None
+        if filename == "mtplx_runtime.json":
+            return runtime_contract, "/cache/mtplx_runtime.json", None
+        return None, None, "404 Not Found"
+
+    monkeypatch.setattr(artifacts, "_hf_download_json", fake_download_json)
+    monkeypatch.setattr(
+        artifacts,
+        "_remote_safetensors_keys",
+        lambda _r, _f: (tuple(sorted(draft_keys(2))), None),
+    )
+
+    insp = inspect_model(repo_id)
+    assert insp.model_type == "inkling2_loop_text"
+    assert insp.model_files == (
+        "model-00001-of-00004.safetensors",
+        "model-00002-of-00004.safetensors",
+    )
+    assert "mtplx_runtime.json" in insp.repo_files
+    assert "hf_quant_config.json" in insp.repo_files
+    assert "mtp.safetensors" in insp.repo_files
+
+    compat = insp.compatibility
+    assert compat["tier"] == "verified"
+    assert compat["can_run"] is True
+    assert compat["exit_code"] == 0
+    assert compat["unsafe_force_required"] is False
+
+
+def test_inkling2_loop_text_is_recognized_as_intree_constructable():
+    from mtplx.artifacts import ModelInspection
+    from mtplx.backends.registry import _native_construction_path
+
+    insp = ModelInspection(
+        model_dir="Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed",
+        source="hf",
+        config_exists=True,
+        architecture="Inkling2LoopForConditionalGeneration",
+        model_type="inkling2_loop_text",
+        mtp_num_hidden_layers=2,
+        hidden_size=2048,
+        num_hidden_layers=16,
+        vocab_size=151936,
+        model_files=("model-00001-of-00004.safetensors",),
+        repo_files=("model-00001-of-00004.safetensors", "tokenizer.json"),
+    )
+    path = _native_construction_path(insp)
+    assert path is not None and "inkling2_loop_text" in path
+
+

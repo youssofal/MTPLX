@@ -1497,3 +1497,52 @@ def test_quickstart_flow_attach_declined_continues_to_setup(tmp_path, monkeypatc
     assert state is not None
     assert "attach" not in state
     assert state["model"] == onboarding._verified_default_model()
+
+
+def test_classify_scanned_model_verifies_local_inkling2_loop(tmp_path):
+    model_dir = tmp_path / "Inkling-2-Mini-MTPLX-Bare-Speed"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Inkling2LoopForConditionalGeneration"],
+                "model_type": "inkling2_loop",
+                "mtp_config": {"num_hidden_layers": 2},
+                "text_config": {
+                    "model_type": "inkling2_loop_text",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 16,
+                    "vocab_size": 151936,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model_dir / "mtplx_runtime.json").write_text(
+        json.dumps(
+            {
+                "mtplx_version": "2.13.3",
+                "arch_id": "inkling2-loop",
+                "mtp_depth_max": 3,
+                "recommended_profile": "turbo",
+                "exactness_baseline": {"status": "passed", "greedy_match": True},
+                "verified_on": {"platform": "apple-silicon"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    for name in (
+        "model-00001-of-00004.safetensors",
+        "model.safetensors.index.json",
+        "hf_quant_config.json",
+        "processor_config.json",
+        "tokenizer.json",
+        "chat_template.jinja",
+        "mtp.safetensors",
+    ):
+        (model_dir / name).write_text("{}", encoding="utf-8")
+
+    scanned = onboarding._classify_scanned_model(model_dir)
+    assert scanned.tier == "verified"
+    assert scanned.arch_id == "inkling2-loop"
+

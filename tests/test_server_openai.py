@@ -16117,3 +16117,18 @@ def test_completions_nonstream_keeps_its_blank_retry_answer_per_shape(monkeypatc
             stats = response.json()["mtplx_stats"]
             assert stats["server_blank_retry_suppressed"] is expected_suppressed, body
             assert stats["server_blank_retries"] == 0, body
+
+
+def test_web_chat_topbar_model_badge_popover_shows_model_and_switch_commands():
+    client = TestClient(create_app(_fake_state()))
+    root = client.get("/")
+    assert root.status_code == 200
+    body = root.text
+    assert 'id="model-badge"' in body
+    assert 'id="model-popover"' in body
+    assert "mtplx-test-model" in body
+    assert 'data-copy="mtplx start --fresh"' in body
+    assert 'data-copy="mtplx start --model <id>"' in body
+    assert "mtplx start --fresh" in body
+    assert "mtplx start --model &lt;id&gt;" in body
+

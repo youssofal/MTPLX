@@ -14,9 +14,13 @@ public enum ClientOpenings {
     public static let mtplxApp = "mtplx-app"
     public static let ownApp = "app"
     static let appleTerminalBundleID = "com.apple.Terminal"
-    /// A `.command` file's content type. An app that declares it with the
-    /// Shell role runs the script in a new window, as Terminal does.
+    /// A `.command` file's content type, plus `public.unix-executable` (which
+    /// terminals such as Ghostty declare with the Shell role). An app that
+    /// declares either content type with the Shell role runs the script in a
+    /// new window, as Terminal does.
     static let shellScriptType = "com.apple.terminal.shell-script"
+    static let unixExecutableType = "public.unix-executable"
+    static let terminalContentTypes: Set<String> = [shellScriptType, unixExecutableType]
 
     public struct Client: Equatable, Sendable {
         public let id: String
@@ -113,7 +117,8 @@ public enum ClientOpenings {
         let kinds = info["CFBundleDocumentTypes"] as? [[String: Any]] ?? []
         let runsScripts = kinds.contains { kind in
             (kind["CFBundleTypeRole"] as? String) == "Shell"
-                && ((kind["LSItemContentTypes"] as? [String]) ?? []).contains(shellScriptType)
+                && ((kind["LSItemContentTypes"] as? [String]) ?? [])
+                    .contains(where: terminalContentTypes.contains)
         }
         guard runsScripts else { return nil }
         let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent

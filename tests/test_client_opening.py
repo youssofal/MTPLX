@@ -66,6 +66,67 @@ def test_the_same_terminal_in_two_folders_is_listed_once(tmp_path):
     assert found.path == str(first / "Ghostty.app")
 
 
+def test_malformed_xml_info_plist_is_skipped_without_crashing(tmp_path):
+    """Issue #718: an app with malformed XML in Info.plist triggers ExpatError
+    from plistlib.load; installed_terminals must skip it and keep scanning."""
+    apps = tmp_path / "apps"
+    _bundle(apps, "Terminal", _shell_role("com.apple.Terminal", "Terminal"))
+    broken = apps / "Overload.app" / "Contents"
+    broken.mkdir(parents=True)
+    (broken / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<plist version="1.0">\n<dict>\n'
+        "<key>CFBundleName</key>\n<string>Bad & Unescaped</string>\n"
+        "</dict>\n</plist>\n",
+        encoding="utf-8",
+    )
+    found = co.installed_terminals([apps])
+    assert [t.name for t in found] == ["Terminal"]
+
+
+def test_ghostty_1_4_info_plist_is_detected_without_false_positives(tmp_path):
+    """Issues #719 and #685: Ghostty 1.4.0 declares Shell on public.unix-executable
+    and Editor on .command extensions rather than com.apple.terminal.shell-script."""
+    apps = tmp_path / "apps"
+    ghostty_info = {
+        "CFBundleIdentifier": "com.mitchellh.ghostty",
+        "CFBundleDisplayName": "Ghostty",
+        "CFBundleName": "Ghostty",
+        "CFBundleDocumentTypes": [
+            {
+                "CFBundleTypeExtensions": ["command", "tool", "sh", "zsh", "csh", "pl"],
+                "CFBundleTypeIconFile": "AppIcon.icns",
+                "CFBundleTypeName": "Terminal scripts",
+                "CFBundleTypeRole": "Editor",
+            },
+            {
+                "CFBundleTypeName": "Folders",
+                "CFBundleTypeRole": "Editor",
+                "LSHandlerRank": "Alternate",
+                "LSItemContentTypes": ["public.directory"],
+            },
+            {
+                "CFBundleTypeRole": "Shell",
+                "LSItemContentTypes": ["public.unix-executable"],
+            },
+        ],
+    }
+    hex_editor_info = {
+        "CFBundleIdentifier": "com.example.hexeditor",
+        "CFBundleName": "HexEditor",
+        "CFBundleDocumentTypes": [
+            {
+                "CFBundleTypeRole": "Editor",
+                "LSItemContentTypes": ["public.unix-executable"],
+            }
+        ],
+    }
+    _bundle(apps, "Ghostty", ghostty_info)
+    _bundle(apps, "HexEditor", hex_editor_info)
+    found = co.installed_terminals([apps])
+    assert [(t.bundle_id, t.name) for t in found] == [("com.mitchellh.ghostty", "Ghostty")]
+
+
 @pytest.mark.parametrize(
     "client, choice, surface, terminal",
     [

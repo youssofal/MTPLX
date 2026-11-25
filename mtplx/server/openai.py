@@ -37505,6 +37505,8 @@ def _chat_ui_html(
     /* Topbar */
     header.topbar {
       grid-area: topbar;
+      position: relative;
+      z-index: 40;
       padding: 0 16px;
       border-bottom: 1px solid var(--line);
       background: rgba(20, 22, 26, 0.85);
@@ -37528,6 +37530,119 @@ def _chat_ui_html(
       background: linear-gradient(135deg, #a5b4fc, var(--accent));
       display: flex; align-items: center; justify-content: center;
       color: white; font-weight: 800; font-size: 13px;
+    }
+    .model-picker {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      min-width: 0;
+      max-width: 42vw;
+    }
+    .model-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      max-width: 100%;
+      min-height: 26px;
+      padding: 0 10px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--surface);
+      color: var(--text);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: border-color 0.12s, background 0.12s;
+    }
+    .model-badge:hover, .model-badge[aria-expanded="true"] {
+      border-color: var(--line-strong);
+      background: var(--surface-2);
+    }
+    .model-badge-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .model-badge-chev {
+      width: 10px;
+      height: 10px;
+      flex-shrink: 0;
+      color: var(--muted-2);
+      transition: transform 0.12s;
+    }
+    .model-badge[aria-expanded="true"] .model-badge-chev { transform: rotate(180deg); }
+    .model-popover {
+      position: absolute;
+      top: calc(100% + 8px);
+      left: 0;
+      width: min(360px, calc(100vw - 24px));
+      padding: 12px 14px;
+      border: 1px solid var(--line-strong);
+      border-radius: 12px;
+      background: var(--surface);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+      z-index: 50;
+    }
+    .model-popover[hidden] { display: none; }
+    .mp-label {
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.55px;
+      color: var(--muted-2);
+      margin: 0 0 5px;
+    }
+    .mp-model {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text);
+      word-break: break-all;
+      padding: 6px 8px;
+      margin-bottom: 10px;
+      border-radius: 7px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+    }
+    .mp-cmd-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      margin-bottom: 6px;
+      border-radius: 7px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+    }
+    .mp-cmd-row code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mp-copy {
+      flex-shrink: 0;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--line);
+      border-radius: 5px;
+      color: var(--muted);
+      font: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 8px;
+      cursor: pointer;
+      transition: color 0.12s, border-color 0.12s;
+    }
+    .mp-copy:hover { color: var(--text); border-color: var(--line-strong); }
+    .mp-copy.copied { color: var(--ok); border-color: rgba(95, 210, 139, 0.4); }
+    .mp-note {
+      margin-top: 6px;
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--muted-2);
     }
     .topbar-meta { color: var(--muted); font-size: 13px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .topbar-meta .sep { color: var(--muted-2); margin: 0 8px; }
@@ -37898,6 +38013,7 @@ def _chat_ui_html(
 
     @media (max-width: 900px) {
       header.topbar { padding: 0 12px; }
+      .model-picker { max-width: 48vw; }
       .topbar-meta { display: none; }
       .runtime-pill { max-width: 45vw; overflow: hidden; text-overflow: ellipsis; }
       #messages { padding: 18px 14px 6px; }
@@ -37908,7 +38024,27 @@ def _chat_ui_html(
 <body>
   <header class="topbar">
     <span class="brand"><span class="logo">M</span>MTPLX</span>
-    <span class="topbar-meta"><span>__MODEL__</span><span class="sep">·</span><span class="dim">__API_NOTE__</span><span class="sep">·</span><span class="dim">__SERVER_URL__/v1</span></span>
+    <div id="model-picker" class="model-picker">
+      <button id="model-badge" class="model-badge" type="button" aria-expanded="false" aria-controls="model-popover" title="Loaded model · click to switch models">
+        <span class="model-badge-name">__MODEL__</span>
+        <svg class="model-badge-chev" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.75L5 6.25l2.5-2.5"/></svg>
+      </button>
+      <div id="model-popover" class="model-popover" role="dialog" aria-label="Model info and switch commands" hidden>
+        <div class="mp-label">Loaded model</div>
+        <div class="mp-model">__MODEL__</div>
+        <div class="mp-label">Switch models</div>
+        <div class="mp-cmd-row">
+          <code>mtplx start --fresh</code>
+          <button class="mp-copy" type="button" data-copy="mtplx start --fresh">Copy</button>
+        </div>
+        <div class="mp-cmd-row">
+          <code>mtplx start --model &lt;id&gt;</code>
+          <button class="mp-copy" type="button" data-copy="mtplx start --model <id>">Copy</button>
+        </div>
+        <div class="mp-note">Run either command in your terminal to pick or load another model.</div>
+      </div>
+    </div>
+    <span class="topbar-meta"><span class="sep">·</span><span class="dim">__API_NOTE__</span><span class="sep">·</span><span class="dim">__SERVER_URL__/v1</span></span>
     <div class="topbar-actions">
       <span id="runtime-pill" class="runtime-pill" hidden>Runtime</span>
       <button id="sidebar-toggle" class="icon-btn" title="Toggle settings" aria-label="Toggle settings">
@@ -38034,6 +38170,71 @@ def _chat_ui_html(
     const sidebarToggleBtn = document.getElementById("sidebar-toggle");
     const sidebarEl = document.getElementById("sidebar");
     const runtimePillEl = document.getElementById("runtime-pill");
+    const modelPickerEl = document.getElementById("model-picker");
+    const modelBadgeBtn = document.getElementById("model-badge");
+    const modelPopoverEl = document.getElementById("model-popover");
+    let modelPopoverPinned = false;
+    let modelPopoverCloseTimer = null;
+    function setModelPopoverOpen(open, {pinned = false} = {}) {
+      if (!modelBadgeBtn || !modelPopoverEl) return;
+      if (modelPopoverCloseTimer) {
+        window.clearTimeout(modelPopoverCloseTimer);
+        modelPopoverCloseTimer = null;
+      }
+      modelPopoverPinned = open ? pinned : false;
+      modelPopoverEl.hidden = !open;
+      modelBadgeBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+    if (modelPickerEl && modelBadgeBtn && modelPopoverEl) {
+      modelBadgeBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (!modelPopoverEl.hidden && modelPopoverPinned) {
+          setModelPopoverOpen(false);
+        } else {
+          setModelPopoverOpen(true, {pinned: true});
+        }
+      });
+      modelPickerEl.addEventListener("mouseenter", () => {
+        if (modelPopoverCloseTimer) {
+          window.clearTimeout(modelPopoverCloseTimer);
+          modelPopoverCloseTimer = null;
+        }
+        if (modelPopoverEl.hidden) setModelPopoverOpen(true, {pinned: false});
+      });
+      modelPickerEl.addEventListener("mouseleave", () => {
+        if (modelPopoverPinned) return;
+        modelPopoverCloseTimer = window.setTimeout(() => setModelPopoverOpen(false), 160);
+      });
+      document.addEventListener("click", (event) => {
+        if (!modelPopoverEl.hidden && !modelPickerEl.contains(event.target)) {
+          setModelPopoverOpen(false);
+        }
+      });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && !modelPopoverEl.hidden) {
+          setModelPopoverOpen(false);
+          modelBadgeBtn.focus();
+        }
+      });
+      for (const copyBtn of modelPopoverEl.querySelectorAll(".mp-copy")) {
+        copyBtn.addEventListener("click", async () => {
+          const text = copyBtn.dataset.copy || "";
+          if (!text) return;
+          try {
+            await navigator.clipboard.writeText(text);
+            copyBtn.textContent = "Copied";
+            copyBtn.classList.add("copied");
+            window.setTimeout(() => {
+              copyBtn.textContent = "Copy";
+              copyBtn.classList.remove("copied");
+            }, 1400);
+          } catch (_) {
+            copyBtn.textContent = "Failed";
+            window.setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+          }
+        });
+      }
+    }
     const history = [];
     let activeAbort = null;
     let pinnedToBottom = true;

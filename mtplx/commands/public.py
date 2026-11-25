@@ -551,9 +551,10 @@ def _model_gate_error_lines(inspection: dict[str, Any]) -> list[str]:
     if compatibility.get("runtime_compatibility") == ENGINE_UPDATE_REQUIRED:
         return [f"error: {compatibility.get('message')}"]
     mtp = inspection.get("mtp") or {}
+    model_ref = inspection.get("model_dir") or inspection.get("model")
     lines = [
         "error: model cannot run with MTPLX",
-        f"model: {inspection.get('model_dir') or inspection.get('model') or 'unknown'}",
+        f"model: {model_ref or 'unknown'}",
         f"tier: {compatibility.get('tier') or 'unknown'}",
     ]
     runtime_compatibility = compatibility.get(
@@ -595,9 +596,16 @@ def _model_gate_error_lines(inspection: dict[str, Any]) -> list[str]:
             "their trunk lineage."
         )
     elif compatibility.get("tier") == TIER_ARCH_COMPATIBLE_UNVERIFIED:
-        lines.append(
-            "try: add --unsafe-force-unverified --yes to run without support guarantees"
-        )
+        if model_ref:
+            lines.append(
+                f"try: mtplx start --model {shlex.quote(str(model_ref))} "
+                "--unsafe-force-unverified --yes to run without support guarantees"
+            )
+        else:
+            lines.append(
+                "try: add --model <repo-or-path> --unsafe-force-unverified --yes "
+                "to run without support guarantees"
+            )
     else:
         lines.append("try: mtplx inspect MODEL")
     return lines
@@ -9571,6 +9579,9 @@ def _print_serve_start_banner(args: Any) -> None:
         mode_label=mode_label,
         extra_lines=extra_lines,
     )
+    _print_serve_start_line(
+        "switch models: mtplx start --fresh  (or mtplx start --model <repo-or-id>)"
+    )
 
 
 def _print_serve_handoff(args: Any, runtime_model: str, profile_name: str) -> None:
@@ -10232,6 +10243,7 @@ def cmd_serve_public(args: Any) -> int:
                 args.model,
                 cache_dir=cache_dir,
                 **_model_search_kwargs(args),
+                **_quickstart_force_kwargs(args),
                 download=True,
             )
         except KeyboardInterrupt:
@@ -11786,12 +11798,34 @@ def _unplugged_model_folders(
     ]
 
 
+_UNFORCEABLE_RUNTIME_COMPATIBILITIES = frozenset(
+    {
+        ENGINE_UPDATE_REQUIRED,
+        "pinned-artifact-integrity-failed",
+        "missing-mtp-weights",
+        "trust-remote-code-required",
+        "unsupported-quant-bits",
+    }
+)
+
+
+def _quickstart_force_kwargs(args: Any) -> dict[str, bool]:
+    if not bool(getattr(args, "unsafe_force_unverified", False)):
+        return {}
+    return {
+        "unsafe_force_unverified": True,
+        "yes": bool(getattr(args, "yes", False)),
+    }
+
+
 def _quickstart_resolve_model(
     model: str,
     *,
     cache_dir: str | None,
     search_dirs: Iterable[str | Path] | None = None,
     download: bool,
+    unsafe_force_unverified: bool = False,
+    yes: bool = False,
 ) -> tuple[str | None, dict[str, Any]]:
     resolve_kwargs: dict[str, Any] = {"cache_dir": cache_dir}
     if search_dirs:
@@ -11828,18 +11862,46 @@ def _quickstart_resolve_model(
             },
         }
     compatibility = inspection.get("compatibility") or {}
+    tier = compatibility.get("tier")
+    runtime_compatibility = (
+        compatibility.get("runtime_compatibility")
+        or inspection.get("runtime_compatibility")
+    )
+    mtp = inspection.get("mtp") or {}
+    mtp_layers = int(inspection.get("mtp_num_hidden_layers") or 0)
+    missing_mtp_weights = (
+        mtp_layers > 0
+        and bool(mtp)
+        and not bool(mtp.get("exists"))
+        and tier != "no-MTP"
+    )
+    forced_unverified = (
+        unsafe_force_unverified
+        and yes
+        and tier == TIER_ARCH_COMPATIBLE_UNVERIFIED
+        and not missing_mtp_weights
+        and runtime_compatibility not in _UNFORCEABLE_RUNTIME_COMPATIBILITIES
+    )
     if not bool(compatibility.get("can_run")):
-        return None, {
-            "model": model,
-            "runtime_model": None,
-            "downloaded": False,
-            "download_ref": download_ref,
-            "gate_inspection": inspection,
-            "error": {
-                "error": "model failed MTPLX compatibility gate",
-                "model": inspection,
-            },
-        }
+        if forced_unverified:
+            print(
+                "WARNING: attempting an architecture-compatible but unverified MTPLX "
+                "model; download and startup will continue and the loader result is "
+                "authoritative.",
+                file=sys.stderr,
+            )
+        else:
+            return None, {
+                "model": model,
+                "runtime_model": None,
+                "downloaded": False,
+                "download_ref": download_ref,
+                "gate_inspection": inspection,
+                "error": {
+                    "error": "model failed MTPLX compatibility gate",
+                    "model": inspection,
+                },
+            }
 
     from mtplx.hf_loader import pull_model
 
@@ -15963,6 +16025,7 @@ def cmd_quickstart_public(args: Any) -> int:
             model,
             cache_dir=cache_dir,
             **_model_search_kwargs(args),
+            **_quickstart_force_kwargs(args),
             download=download and not unplugged,
         )
         if runtime_model is None and unplugged:
@@ -16036,6 +16099,7 @@ def cmd_quickstart_public(args: Any) -> int:
                         download_model,
                         cache_dir=cache_dir,
                         **_model_search_kwargs(args),
+                        **_quickstart_force_kwargs(args),
                         download=True,
                     )
                 except KeyboardInterrupt:

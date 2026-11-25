@@ -575,6 +575,7 @@ class ModelInspection:
     quantization: dict[str, Any] = field(default_factory=dict)
     sidecars: dict[str, bool] = field(default_factory=dict)
     model_files: tuple[str, ...] = ()
+    repo_files: tuple[str, ...] = ()
     weight_keys: tuple[str, ...] = field(default_factory=tuple, repr=False)
     mtp: MTPInspection | None = None
     runtime_contract_data: dict[str, Any] | None = None
@@ -1086,6 +1087,13 @@ def _local_laguna_artifacts_complete(model_path: Path) -> bool:
     return set(weight_map.values()) == set(LAGUNA_S_2_1_WEIGHT_SHARDS)
 
 
+def _local_repo_files(model_path: Path) -> tuple[str, ...]:
+    try:
+        return tuple(sorted(p.name for p in model_path.iterdir() if p.is_file()))
+    except OSError:
+        return ()
+
+
 def _inspect_hf_model(repo_id: str) -> ModelInspection:
     revision = (
         LAGUNA_S_2_1_REVISION
@@ -1143,6 +1151,7 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
     quant = config.get("quantization_config") or config.get("quantization") or {}
     if not quant:
         quant = tcfg.get("quantization_config") or tcfg.get("quantization") or {}
+    repo_files = tuple(sorted(str(name) for name in files))
     model_files = tuple(
         sorted(
             name
@@ -1224,6 +1233,7 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         sidecars={name: name in files for name in MULTIMODAL_SIDECARS},
         vision_declared=isinstance(config.get("vision_config"), dict),
         model_files=model_files,
+        repo_files=repo_files,
         weight_keys=combined_weight_keys,
         mtp=mtp,
         runtime_contract_data=runtime_contract_data,
@@ -1254,6 +1264,7 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         sidecars=inspection.sidecars,
         vision_declared=inspection.vision_declared,
         model_files=inspection.model_files,
+        repo_files=inspection.repo_files,
         weight_keys=inspection.weight_keys,
         mtp=inspection.mtp,
         runtime_contract_data=inspection.runtime_contract_data,
@@ -1314,6 +1325,7 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
             quantization=target_quant,
             sidecars={name: False for name in MULTIMODAL_SIDECARS},
             model_files=tuple(sorted(p.name for p in Path(pair["target_model"]).glob("model*.safetensors"))),
+            repo_files=_local_repo_files(model_path),
             runtime_model=payload.get("runtime_model"),
             assistant_model=payload.get("assistant_model"),
             recommended_sampler=payload.get("recommended_sampler")
@@ -1388,6 +1400,7 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
         sidecars={name: (model_path / name).exists() for name in MULTIMODAL_SIDECARS},
         vision_declared=isinstance(config.get("vision_config"), dict),
         model_files=tuple(sorted(p.name for p in model_path.glob("model*.safetensors"))),
+        repo_files=_local_repo_files(model_path),
         weight_keys=weight_keys,
         mtp=mtp,
     )
@@ -1413,6 +1426,7 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
         sidecars=inspection.sidecars,
         vision_declared=inspection.vision_declared,
         model_files=inspection.model_files,
+        repo_files=inspection.repo_files,
         weight_keys=inspection.weight_keys,
         mtp=inspection.mtp,
         runtime_contract_data=inspection.runtime_contract_data,

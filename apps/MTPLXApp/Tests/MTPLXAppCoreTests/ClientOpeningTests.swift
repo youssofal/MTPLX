@@ -208,4 +208,58 @@ final class ClientOpeningTests: XCTestCase {
             "# mine\ncontext_window = 65536\ncodex_opens_in = \"terminal\"\n"
         )
     }
+
+    func testGhostty14InfoPlistIsDetectedWithoutFalsePositives() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("client-opening-ghostty-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func writeBundle(_ name: String, info: [String: Any]) throws {
+            let contents = root.appendingPathComponent("\(name).app/Contents", isDirectory: true)
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+        }
+
+        // Real Ghostty 1.4.0 CFBundleDocumentTypes: Shell on public.unix-executable,
+        // Editor on .command extensions, Editor on public.directory.
+        try writeBundle("Ghostty", info: [
+            "CFBundleIdentifier": "com.mitchellh.ghostty",
+            "CFBundleDisplayName": "Ghostty",
+            "CFBundleName": "Ghostty",
+            "CFBundleDocumentTypes": [
+                [
+                    "CFBundleTypeExtensions": ["command", "tool", "sh", "zsh", "csh", "pl"],
+                    "CFBundleTypeIconFile": "AppIcon.icns",
+                    "CFBundleTypeName": "Terminal scripts",
+                    "CFBundleTypeRole": "Editor",
+                ],
+                [
+                    "CFBundleTypeName": "Folders",
+                    "CFBundleTypeRole": "Editor",
+                    "LSHandlerRank": "Alternate",
+                    "LSItemContentTypes": ["public.directory"],
+                ],
+                [
+                    "CFBundleTypeRole": "Shell",
+                    "LSItemContentTypes": ["public.unix-executable"],
+                ],
+            ],
+        ])
+        // Non-terminal app opening unix executables as Editor must not match.
+        try writeBundle("HexEditor", info: [
+            "CFBundleIdentifier": "com.example.hexeditor",
+            "CFBundleName": "HexEditor",
+            "CFBundleDocumentTypes": [
+                [
+                    "CFBundleTypeRole": "Editor",
+                    "LSItemContentTypes": ["public.unix-executable"],
+                ],
+            ],
+        ])
+
+        let found = ClientOpenings.installedTerminals(in: [root])
+        XCTAssertEqual(found.map(\.bundleID), ["com.mitchellh.ghostty"])
+        XCTAssertEqual(found.map(\.name), ["Ghostty"])
+    }
 }
