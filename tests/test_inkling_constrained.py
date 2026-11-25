@@ -363,3 +363,663 @@ def test_inkling_generate_end_to_end_with_json_schema_preserves_thinking():
     assert out.stats.constraint_active is True
     assert out.stats.constraint_completed is True
     assert out.text == '<think>unsafe</think>{"outcome":"deny","rationale":"no"}'
+
+
+# --- Issue #714: Inkling thinking_budget config & enforcement ---------------
+
+
+def _inkling_guard_state(tok, argv=()):
+    from mtplx.server import openai
+
+    return SimpleNamespace(
+        args=openai.parse_args(["--warmup-tokens", "0", *argv]),
+        runtime=SimpleNamespace(tokenizer=tok, backend_id="inkling2_loop"),
+    )
+
+
+def test_thinking_guard_config_resolves_inkling_channel_markers_plain_and_tools(
+    monkeypatch,
+):
+    from mtplx.server import openai
+
+    monkeypatch.delenv("MTPLX_THINKING_BUDGET", raising=False)
+    monkeypatch.delenv("MTPLX_THINKING_GUARD_SCOPE", raising=False)
+    monkeypatch.setenv("MTPLX_THINKING_BRIDGE", "Done.")
+    tok = _tiny_inkling_tokenizer()
+    model_id = _ids(tok, "<|message_model|>")[0]
+    think_id = _ids(tok, "<|content_thinking|>")[0]
+    text_id = _ids(tok, "<|content_text|>")[0]
+    end_id = _ids(tok, "<|end_message|>")[0]
+    tool_json_id = _ids(tok, "<|content_invoke_tool_json|>")[0]
+    bridge_ids = tuple(_ids(tok, "Done."))
+
+    prompt = _inkling_prompt(tok, "Plan Minesweeper", effort="0.9")
+
+    # Plain chat with client thinking_budget -> forces bridge + <|end_message|> +
+    # <|message_model|> + <|content_text|>.
+    plain = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 0,
+            "request_thinking_budget": 300,
+        },
+    )
+    assert plain is not None and plain.enabled is True
+    assert plain.budget_tokens == 300
+    assert plain.think_open_token == think_id
+    assert plain.think_close_token == end_id
+    assert plain.forced_close_ids == (*bridge_ids, end_id, model_id, text_id)
+    assert plain.starts_in_think is False
+    assert plain.mask_open_token == tool_json_id
+    assert plain.mask_close_token == end_id
+
+    # Request with tools declared -> forces bridge + <|end_message|> +
+    # <|message_model|> (leaving channel opener free for text or tool call).
+    agent = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 3,
+            "request_thinking_budget": 300,
+        },
+    )
+    assert agent is not None and agent.enabled is True
+    assert agent.forced_close_ids == (*bridge_ids, end_id, model_id)
+
+    # Disabled when request_enable_thinking is False.
+    no_think = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt,
+        request_observability={
+            "request_enable_thinking": False,
+            "request_tool_count": 0,
+            "request_thinking_budget": 300,
+        },
+    )
+    assert no_think is None
+
+
+def test_thinking_guard_config_inkling_env_and_operator_precedence(monkeypatch):
+    from mtplx.server import openai
+
+    tok = _tiny_inkling_tokenizer()
+    prompt = _inkling_prompt(tok, "hi", effort="0.9")
+
+    # Default off without client budget or operator opt-in.
+    monkeypatch.delenv("MTPLX_THINKING_BUDGET", raising=False)
+    monkeypatch.delenv("MTPLX_THINKING_GUARD_SCOPE", raising=False)
+    assert (
+        openai._thinking_guard_config_for_request(
+            _inkling_guard_state(tok),
+            prompt_ids=prompt,
+            request_observability={
+                "request_enable_thinking": True,
+                "request_tool_count": 2,
+                "request_reasoning_effort": "high",
+            },
+        )
+        is None
+    )
+
+    # Operator --agent-thinking-budget auto works on Inkling agent requests.
+    auto = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok, ["--agent-thinking-budget", "auto"]),
+        prompt_ids=prompt,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 2,
+            "request_reasoning_effort": "high",
+        },
+    )
+    assert auto is not None and auto.budget_tokens == 6144
+
+    # Operator env lowers a client cap, never raises it, and "off" disables it.
+    monkeypatch.setenv("MTPLX_THINKING_BUDGET", "500")
+    capped = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 0,
+            "request_thinking_budget": 300,
+        },
+    )
+    assert capped is not None and capped.budget_tokens == 300
+
+    monkeypatch.setenv("MTPLX_THINKING_BUDGET", "200")
+    lowered = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 0,
+            "request_thinking_budget": 300,
+        },
+    )
+    assert lowered is not None and lowered.budget_tokens == 200
+
+    monkeypatch.setenv("MTPLX_THINKING_BUDGET", "off")
+    disabled = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 0,
+            "request_thinking_budget": 300,
+        },
+    )
+    assert disabled is None
+
+    # Scope=all + env opt-in covers plain chat on Inkling too.
+    monkeypatch.setenv("MTPLX_THINKING_BUDGET", "256")
+    monkeypatch.setenv("MTPLX_THINKING_GUARD_SCOPE", "all")
+    scoped = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 0,
+        },
+    )
+    assert scoped is not None and scoped.budget_tokens == 256
+
+    # starts_in_think checks open vs closed thinking block accurately.
+    closed_recent = _ids(
+        tok,
+        "<|message_model|><|content_thinking|>x<|end_message|>"
+        "<|message_user|><|content_text|>q<|end_message|>",
+    )
+    open_tail = _ids(tok, "<|message_model|><|content_thinking|>wip")
+    cfg_closed = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=closed_recent,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 0,
+            "request_thinking_budget": 100,
+        },
+    )
+    cfg_open = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=open_tail,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 0,
+            "request_thinking_budget": 100,
+        },
+    )
+    assert cfg_closed is not None and cfg_closed.starts_in_think is False
+    assert cfg_open is not None and cfg_open.starts_in_think is True
+
+
+class _ChannelAwareInklingRuntime:
+    """Deterministic Inkling runtime stub whose next-token logits depend on
+    which channel segment the history is currently in."""
+
+    backend_id = "inkling2_loop"
+    mtp_enabled = True
+    trunk_entries = 1
+
+    def __init__(self, tok, *, answer_text: str, prompt_len: int, tool_call: tuple[str, str] | None = None, natural_think_tokens: int | None = None):
+        self.tokenizer = tok
+        self.vocab = len(tok) + 16
+        self.model = self
+        self.drafter = SimpleNamespace(width=4, propose=self.propose)
+        self.prompt_len = prompt_len
+        self.model_id = _ids(tok, "<|message_model|>")[0]
+        self.think_id = _ids(tok, "<|content_thinking|>")[0]
+        self.text_id = _ids(tok, "<|content_text|>")[0]
+        self.end_id = _ids(tok, "<|end_message|>")[0]
+        self.tool_json_id = _ids(tok, "<|content_invoke_tool_json|>")[0]
+        self.eos_id = 0
+        self.think_char = _ids(tok, "t")[0]
+        self.answer_ids = [*_ids(tok, answer_text), self.end_id, self.eos_id]
+        self.tool_seq = (
+            [
+                *_ids(tok, tool_call[0]),
+                self.tool_json_id,
+                *_ids(tok, tool_call[1]),
+                self.end_id,
+                self.eos_id,
+            ]
+            if tool_call is not None
+            else None
+        )
+        self.natural_think_tokens = natural_think_tokens
+
+    def _scores_for_history(self, generated: list[int]) -> mx.array:
+        row = np.full(self.vocab, -10.0, dtype=np.float32)
+        if not generated:
+            row[self.model_id] = 20.0
+            return mx.array(row)
+        if len(generated) == 1 and generated[0] == self.model_id:
+            row[self.think_id] = 20.0
+            return mx.array(row)
+
+        # Find current open channel segment in generated tokens.
+        last_model = max((i for i, t in enumerate(generated) if t == self.model_id), default=-1)
+        seg = generated[last_model + 1 :] if last_model >= 0 else generated
+
+        # Right after <|message_model|> (second or later segment):
+        if not seg:
+            # Model still strongly wants to re-open thinking (to test reentry ban),
+            # with tool call or <|content_text|> as runner-up.
+            row[self.think_id] = 20.0
+            if self.tool_seq is not None:
+                row[self.tool_seq[0]] = 12.0
+            else:
+                row[self.text_id] = 12.0
+            return mx.array(row)
+
+        if seg[0] == self.think_id and self.end_id not in seg:
+            think_count = len(seg) - 1
+            if self.natural_think_tokens is not None and think_count >= self.natural_think_tokens:
+                row[self.end_id] = 20.0
+            else:
+                row[self.think_char] = 20.0
+            return mx.array(row)
+
+        if seg[0] == self.text_id and self.end_id not in seg:
+            pos = len(seg) - 1
+            target = self.answer_ids[pos] if pos < len(self.answer_ids) else self.eos_id
+            row[target] = 20.0
+            return mx.array(row)
+
+        if self.tool_seq is not None and seg[0] == self.tool_seq[0] and self.end_id not in seg:
+            pos = len(seg)
+            target = self.tool_seq[pos] if pos < len(self.tool_seq) else self.eos_id
+            row[target] = 20.0
+            return mx.array(row)
+
+        # After a closed thinking segment: open next model segment or finish after answer/tool.
+        if seg and seg[-1] == self.end_id:
+            if seg[0] == self.think_id:
+                row[self.model_id] = 20.0
+            else:
+                row[self.eos_id] = 20.0
+            return mx.array(row)
+
+        row[self.eos_id] = 20.0
+        return mx.array(row)
+
+    def propose(self, target, anchor, cache, count, **_):
+        # Propose the current thinking char repeatedly so the draft matches
+        # during thinking and mismatches once the guard forces close/answer.
+        return mx.array([self.think_char] * count, dtype=mx.int32)
+
+    def verify(self, block, cache):
+        block_ids = [int(t) for t in block]
+        base_gen = list(cache[0][self.prompt_len :])
+        rows = []
+        for idx, tok_id in enumerate(block_ids):
+            rows.append(self._scores_for_history(base_gen + block_ids[: idx + 1]))
+        cache[0].extend(block_ids)
+        return mx.stack(rows), [mx.array(block_ids)[None, :, None]], None
+
+    def commit(self, cache, features, tapes, kept, total):
+        if kept < total:
+            del cache[0][kept - total :]
+
+    def forward_ar(self, ids, *, cache, **_):
+        token = int(ids.item())
+        cache[0].append(token)
+        gen = list(cache[0][self.prompt_len :])
+        return self._scores_for_history(gen)[None, None], ids[..., None]
+
+    def prefill(self, rt, ids, **_):
+        return api.PromptState(
+            [list(ids)], self._scores_for_history([])[None, None], None, None, tuple(ids), 0
+        )
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
+def test_inkling_thinking_budget_closes_cleanly_and_outputs_answer(
+    monkeypatch, temperature
+):
+    from mtplx.server import openai
+
+    monkeypatch.delenv("MTPLX_THINKING_BUDGET", raising=False)
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    monkeypatch.setenv("MTPLX_THINKING_BRIDGE", "Stop.")
+
+    tok = _tiny_inkling_tokenizer()
+    prompt_ids = _inkling_prompt(tok, "Plan Minesweeper", effort="0.9")
+    config = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt_ids,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 0,
+            "request_thinking_budget": 5,
+        },
+    )
+    assert config is not None
+
+    rt = _ChannelAwareInklingRuntime(
+        tok, answer_text="Minesweeper files: App.swift", prompt_len=len(prompt_ids)
+    )
+    streamed: list[int] = []
+    sampler = SamplerConfig(temperature=temperature, top_p=1.0, top_k=0)
+    with mx.stream(mx.cpu), patch.object(
+        inkling, "restore_or_prefill_prompt_state", rt.prefill
+    ):
+        out = api.generate_mtpk(
+            rt,
+            prompt_ids,
+            max_tokens=96,
+            sampler=sampler,
+            speculative_depth=3,
+            seed=7,
+            stop_token_ids={0},
+            token_callback=streamed.extend,
+            capture_final_state=True,
+            thinking_guard=config,
+        )
+
+    assert out.finish_reason == "stop"
+    assert out.text == "<think>tttttStop.</think>Minesweeper files: App.swift"
+    tg = out.stats.thinking_guard
+    assert tg["enabled"] is True
+    assert tg["budget_tokens"] == 5
+    assert tg["engaged"] == "budget"
+    assert tg["forced_emitted"] == len(config.forced_close_ids)
+    assert tg["closed_at"] is not None
+    # KV cache stays exact across forced-close rejections and final state capture.
+    assert out.final_state is not None
+    assert out.final_state.final_trunk_cache == [[*prompt_ids, *out.tokens]]
+    assert streamed == [t for t in out.tokens if t != 0]
+
+
+def test_inkling_thinking_budget_with_tools_allows_tool_call_and_bans_reentry(
+    monkeypatch,
+):
+    from mtplx.server import openai
+
+    monkeypatch.delenv("MTPLX_THINKING_BUDGET", raising=False)
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    monkeypatch.setenv("MTPLX_THINKING_BRIDGE", "Act.")
+
+    tok = _tiny_inkling_tokenizer()
+    prompt_ids = _inkling_prompt(tok, "Inspect workspace", effort="0.9")
+    config = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt_ids,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 2,
+            "request_thinking_budget": 4,
+        },
+    )
+    assert config is not None
+
+    rt = _ChannelAwareInklingRuntime(
+        tok,
+        answer_text="unused",
+        prompt_len=len(prompt_ids),
+        tool_call=("ls", '{"name":"ls","args":{"path":"."}}'),
+    )
+    with mx.stream(mx.cpu), patch.object(
+        inkling, "restore_or_prefill_prompt_state", rt.prefill
+    ):
+        out = api.generate_mtpk(
+            rt,
+            prompt_ids,
+            max_tokens=96,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            speculative_depth=2,
+            seed=0,
+            stop_token_ids={0},
+            thinking_guard=config,
+        )
+
+    assert out.finish_reason == "stop"
+    assert (
+        out.text
+        == '<think>ttttAct.</think><tool_call>{"name":"ls","arguments":{"path":"."}}</tool_call>'
+    )
+    assert out.stats.thinking_guard["engaged"] == "budget"
+    assert out.stats.thinking_guard["reentry_banned_positions"] >= 1
+
+
+def test_inkling_thinking_budget_natural_close_below_budget_is_bit_exact(monkeypatch):
+    from mtplx.server import openai
+
+    monkeypatch.delenv("MTPLX_THINKING_BUDGET", raising=False)
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+
+    tok = _tiny_inkling_tokenizer()
+    prompt_ids = _inkling_prompt(tok, "Quick question", effort="0.7")
+    config = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt_ids,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 0,
+            "request_thinking_budget": 20,
+        },
+    )
+    assert config is not None
+
+    def run(guard_cfg):
+        rt = _ChannelAwareInklingRuntime(
+            tok,
+            answer_text="42",
+            prompt_len=len(prompt_ids),
+            natural_think_tokens=3,
+        )
+        # Allow natural transition from <|message_model|> -> <|content_text|> after closing thinking.
+        orig = rt._scores_for_history
+
+        def natural_scores(gen):
+            if gen and gen[-1] == rt.model_id and rt.end_id in gen:
+                row = np.full(rt.vocab, -10.0, dtype=np.float32)
+                row[rt.text_id] = 20.0
+                return mx.array(row)
+            return orig(gen)
+
+        rt._scores_for_history = natural_scores
+        with mx.stream(mx.cpu), patch.object(
+            inkling, "restore_or_prefill_prompt_state", rt.prefill
+        ):
+            return api.generate_mtpk(
+                rt,
+                prompt_ids,
+                max_tokens=64,
+                sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+                speculative_depth=3,
+                seed=0,
+                stop_token_ids={0},
+                thinking_guard=guard_cfg,
+            )
+
+    baseline = run(None)
+    guarded = run(config)
+    assert guarded.tokens == baseline.tokens
+    assert guarded.text == "<think>ttt</think>42"
+    assert guarded.stats.thinking_guard["engaged"] is None
+    assert guarded.stats.thinking_guard["natural_closes"] == 1
+    assert guarded.stats.thinking_guard["think_tokens"] == 3
+
+
+def test_inkling_thinking_budget_cuts_gpu_device_packet_at_exact_budget(monkeypatch):
+    """When the fast GPU decision route accepts a multi-token packet that crosses
+    the thinking budget mid-packet, Inkling stops accepting unsteered GPU tokens
+    at the budget token, switches to host steering for the forced close + ban
+    window, and returns to the GPU device route once the guard goes dormant."""
+    from mtplx.models.inkling.fast.round import Decision
+    from mtplx.server import openai
+
+    monkeypatch.delenv("MTPLX_THINKING_BUDGET", raising=False)
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    monkeypatch.setenv("MTPLX_THINKING_BRIDGE", "B")
+    monkeypatch.setenv("MTPLX_THINKING_REENTRY_BAN", "2")
+    monkeypatch.setenv("MTPLX_INKLING_ROUND_PROGRAM", "0")
+
+    tok = _tiny_inkling_tokenizer()
+    prompt_ids = _inkling_prompt(tok, "Think", effort="0.9")
+    config = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt_ids,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 0,
+            "request_thinking_budget": 3,
+        },
+    )
+    assert config is not None
+
+    rt = _ChannelAwareInklingRuntime(
+        tok, answer_text="abcdef", prompt_len=len(prompt_ids)
+    )
+    device_decisions: list[list[int]] = []
+
+    def fake_propose(drafter, model, anchor, draft_cache, count, **_):
+        return mx.array([rt.think_char] * count, dtype=mx.int32), None
+
+    def fake_decide(rows, proposed, **_):
+        # Greedy target choices across the panel (simulating GPU packet).
+        winners = [int(mx.argmax(rows[i]).item()) for i in range(int(rows.shape[0]))]
+        props = [int(t) for t in proposed.tolist()]
+        accepted = 0
+        for p, w in zip(props, winners):
+            if p == w:
+                accepted += 1
+            else:
+                break
+        dec = Decision(accepted=accepted, status=0, tokens=winners[: accepted + 1], accept_probability=[])
+        device_decisions.append(dec.tokens)
+        return dec
+
+    with (
+        mx.stream(mx.cpu),
+        patch.object(inkling, "restore_or_prefill_prompt_state", rt.prefill),
+        patch.object(inkling, "decision_route", lambda *a, **k: (True, None)),
+        patch.object(
+            inkling,
+            "checked_device_draw",
+            lambda row, **k: (int(mx.argmax(row).item()), True),
+        ),
+        patch.object(inkling.fast_draft, "propose", fake_propose),
+        patch.object(inkling.fast_round, "decide", fake_decide),
+        patch.object(inkling.fast_round, "read_packet", lambda pkt, w, settle=None: pkt),
+        patch.object(inkling.nucleus, "request_words", lambda *a, **k: None),
+    ):
+        out = api.generate_mtpk(
+            rt,
+            prompt_ids,
+            max_tokens=64,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            speculative_depth=3,
+            seed=0,
+            stop_token_ids={0},
+            capture_final_state=True,
+            thinking_guard=config,
+        )
+
+    assert out.finish_reason == "stop"
+    # Budget was 3: even though the GPU packet accepted 4 thinking tokens,
+    # only 3 't' tokens were kept before the forced bridge 'B'.
+    assert out.text == "<think>tttB</think>abcdef"
+    assert out.stats.thinking_guard["engaged"] == "budget"
+    assert out.stats.thinking_guard["dormant"] is True
+    assert out.final_state.final_trunk_cache == [[*prompt_ids, *out.tokens]]
+    # Device rounds ran both before engagement and again after dormancy.
+    assert out.stats.inkling_draft_sampling["device_round"]["rounds"] >= 2
+    assert out.stats.inkling_draft_sampling["device_round"]["host_rounds"] >= 1
+
+
+def test_inkling_thinking_budget_and_json_schema_compose_cleanly(monkeypatch):
+    from mtplx.server import openai
+
+    monkeypatch.delenv("MTPLX_THINKING_BUDGET", raising=False)
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    monkeypatch.setenv("MTPLX_THINKING_BRIDGE", "Done.")
+    monkeypatch.setenv("MTPLX_THINK_PRELUDE_MAX_CHARS", "100")
+
+    tok = _tiny_inkling_tokenizer()
+    prompt_ids = _inkling_prompt(tok, "Check safety", effort="0.9")
+    spec = constraint_spec_from_response_format(
+        {
+            "type": "json_schema",
+            "json_schema": {"name": "verdict", "strict": True, "schema": _VERDICT_SCHEMA},
+        },
+        tokenizer=tok,
+    )
+    assert spec is not None
+    config = openai._thinking_guard_config_for_request(
+        _inkling_guard_state(tok),
+        prompt_ids=prompt_ids,
+        request_observability={
+            "request_enable_thinking": True,
+            "request_tool_count": 0,
+            "request_thinking_budget": 4,
+        },
+    )
+    assert config is not None
+
+    rt = _ChannelAwareInklingRuntime(
+        tok,
+        answer_text='{"outcome":"deny","rationale":"risky"}',
+        prompt_len=len(prompt_ids),
+    )
+    constraint = spec.build(tok, prompt_ids=prompt_ids)
+    with mx.stream(mx.cpu), patch.object(
+        inkling, "restore_or_prefill_prompt_state", rt.prefill
+    ):
+        out = api.generate_mtpk(
+            rt,
+            prompt_ids,
+            max_tokens=128,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            speculative_depth=2,
+            seed=0,
+            stop_token_ids={0},
+            constraint=constraint,
+            thinking_guard=config,
+        )
+
+    assert out.finish_reason == "stop"
+    assert out.stats.constraint_completed is True
+    assert out.stats.thinking_guard["engaged"] == "budget"
+    assert out.text == '<think>ttttDone.</think>{"outcome":"deny","rationale":"risky"}'
+
+    # Early grammar prelude cap firing mid-bridge must never inject bridge
+    # characters into the constrained JSON answer.
+    monkeypatch.setenv("MTPLX_THINK_PRELUDE_MAX_CHARS", "6")
+    spec_tight = constraint_spec_from_response_format(
+        {
+            "type": "json_schema",
+            "json_schema": {"name": "verdict", "strict": True, "schema": _VERDICT_SCHEMA},
+        },
+        tokenizer=tok,
+    )
+    assert spec_tight is not None
+    rt2 = _ChannelAwareInklingRuntime(
+        tok,
+        answer_text='{"outcome":"allow","rationale":"ok"}',
+        prompt_len=len(prompt_ids),
+    )
+    with mx.stream(mx.cpu), patch.object(
+        inkling, "restore_or_prefill_prompt_state", rt2.prefill
+    ):
+        out2 = api.generate_mtpk(
+            rt2,
+            prompt_ids,
+            max_tokens=128,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            speculative_depth=2,
+            seed=0,
+            stop_token_ids={0},
+            constraint=spec_tight.build(tok, prompt_ids=prompt_ids),
+            thinking_guard=config,
+        )
+
+    assert out2.finish_reason == "stop"
+    assert out2.stats.constraint_completed is True
+    think_part, json_part = out2.text.split("</think>", 1)
+    assert think_part == "<think>ttttDo"
+    assert json.loads(json_part) == {"outcome": "allow", "rationale": "ok"}
+

@@ -25,6 +25,7 @@ from mtplx.generation import (
 from mtplx.one_copy import one_copy_store
 from mtplx.route_tape import RouteTape, counter_deltas
 from mtplx.sampling import client_controls
+from mtplx.thinking_guard import ThinkingGuard
 from .cache import prompt_rows
 from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import ProposalSampler, RepetitionOutput
@@ -115,6 +116,7 @@ def generate(
     draft_sampler=None,
     repetition_stop=False,
     verify_strategy=None,
+    thinking_guard=None,
 ):
     if rt.drafter is None:
         raise RuntimeError("DSpark requires the Inkling draft weights")
@@ -219,6 +221,19 @@ def generate(
         _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
     )
     tokens, counts = [], Counter()
+    guard = (
+        ThinkingGuard(thinking_guard)
+        if thinking_guard is not None and getattr(thinking_guard, "enabled", False)
+        else None
+    )
+    guard_close_index = None
+    if guard is not None and guard.config.think_close_token is not None:
+        try:
+            guard_close_index = guard.config.forced_close_ids.index(
+                int(guard.config.think_close_token)
+            )
+        except ValueError:
+            guard_close_index = None
     proposals = ProposalSampler(draft_sampler, seed)
     repetition = (
         RepetitionOutput(token_callback, stop) if repetition_stop and constraint is None else None
@@ -257,6 +272,7 @@ def generate(
             "round_program": round_program_on, "round_commit": round_program_on and round_commit_on,
             "draft_clock": "host_submission", "verify_clock": "includes_pending_draft",
             "vision_splice": vision_splice is not None, "constraint_active": constraint is not None,
+            "thinking_guard": guard is not None,
             "sampler": {"temperature": float(sampler.temperature), "top_p": float(sampler.top_p),
                         "top_k": int(sampler.top_k)},
         })
@@ -301,7 +317,7 @@ def generate(
                 "engine": engine_site.last_route(),
                 # Whether the whole round ran as one native program (lane L7), and why not.
                 "round": ({"route": "declined", "reason": program_decline, "proposals": total - 1}
-                          if program_decline and copied is None and device_ok else round_program.last_route()),
+                          if program_decline and copied is None and use_device else round_program.last_route()),
                 "fallback_deltas": {"prompt_copy_decline": declines} if declines else {},
                 # Host seconds. Verify includes the existing logits synchronization.
                 # Commit ends on return from the existing cache update and draft observation.
@@ -320,15 +336,35 @@ def generate(
                 ),
             })
 
-    def draw(row):
+    def guard_overlay(working):
+        if guard is None or not guard.steering_active:
+            return None
+        if (
+            constraint is not None
+            and guard.engaged is not None
+            and not guard.forced_done
+            and not guard._state.in_think
+            and guard_close_index is not None
+        ):
+            # Thinking already closed early (e.g. a grammar prelude cap fired
+            # mid-bridge); never boost pre-close bridge tokens into the answer.
+            index = len(working) - int(guard.engaged_at or 0)
+            if 0 <= index <= guard_close_index:
+                return None
+        return guard.overlay_for(working)
+
+    def draw(row, working=None):
         if constraint is not None:
             row = constraint.mask_logits_row(row)
-        if native_draw:
+        overlay = guard_overlay(tokens if working is None else working)
+        if native_draw and overlay is None:
             token = draw_native(row, rng)
         elif controls is not None:
-            token = controls.draw(row, rng, token_counts=counts)
+            token = controls.draw(row, rng, token_counts=counts, penalty_overlay=overlay)
         else:
-            token, _ = _sample_from_logits(row, sampler, rng, token_counts=counts)
+            token, _ = _sample_from_logits(
+                row, sampler, rng, token_counts=counts, penalty_overlay=overlay
+            )
         if constraint is not None:
             constraint.advance(token)
         counts[token] += 1
@@ -355,7 +391,10 @@ def generate(
     decode_start = perf_counter()
     if max_tokens and not (abort_check and abort_check()):
         row = logits.reshape(-1, logits.shape[-1])[-1]
-        tokens.append(device_draw(row, len(prompt_ids)) if device_ok else draw(row))
+        use_device = device_ok and (guard is None or not guard.steering_active)
+        tokens.append(device_draw(row, len(prompt_ids)) if use_device else draw(row, tokens))
+        if guard is not None:
+            guard.observe(tokens)
         if first_token_logprobs_top_k is not None:
             first_logprobs = first_token_logprobs(
                 row, token_id=tokens[0], top_k=first_token_logprobs_top_k
@@ -377,7 +416,9 @@ def generate(
         engine_site.reset_route()
         round_program.reset_route()
         remaining = max_tokens - len(tokens)
-        copied = copy.propose(tokens, remaining, constraint)
+        steer_active = guard is not None and guard.steering_active
+        use_device = device_ok and not steer_active
+        copied = None if steer_active else copy.propose(tokens, remaining, constraint)
         selected_depth = depth_control.choose(remaining) if depth_control is not None else depth
         if copied is None and selected_depth == 0:
             result = rt.forward_ar(mx.array([[anchor]]), cache=cache, logits_keep=1,
@@ -392,9 +433,11 @@ def generate(
             if abort_check and abort_check():
                 break
             last_row = logits.reshape(-1, logits.shape[-1])[-1]
-            token = (device_draw(last_row, len(prompt_ids) + len(tokens)) if device_ok
-                     else draw(last_row))
+            token = (device_draw(last_row, len(prompt_ids) + len(tokens)) if use_device
+                     else draw(last_row, tokens))
             tokens.append(token)
+            if guard is not None:
+                guard.observe(tokens)
             pending = True
             stream([token])
             cost = perf_counter() - round_started
@@ -404,9 +447,9 @@ def generate(
             continue
         position = len(prompt_ids) + len(tokens)
         law = served = None
-        if copied is None and device_ok and round_program_on and program_decline:
+        if copied is None and use_device and round_program_on and program_decline:
             count(f"round.decline.{program_decline}")
-        elif copied is None and device_ok and round_program_on:
+        elif copied is None and use_device and round_program_on:
             # The whole round (proposals, verify and decision) as one native program where one
             # is live (lane L7); otherwise the same round from the pieces below, same law.
             served = round_program.serve(rt, anchor, cache, min(selected_depth, remaining),
@@ -416,7 +459,7 @@ def generate(
         if served is not None:
             block = proposed = served.block
             device_proposal_rounds += 1
-        elif copied is None and device_ok:
+        elif copied is None and use_device:
             # Proposals drawn on the GPU from the drafter's soft-capped law at the draft
             # temperature; the law comes back for the acceptance test.
             proposed, law = fast_draft.propose(
@@ -457,11 +500,11 @@ def generate(
         verified_rows = rows
         decision = None
         width = len(block) if isinstance(block, list) else int(block.shape[0])
-        if device_ok and width > (fast_round.WIDE_ROWS if wide_decision else fast_round.MAX_ROWS):
+        if use_device and width > (fast_round.WIDE_ROWS if wide_decision else fast_round.MAX_ROWS):
             # A copy round wider than the device decision's 8 rows: the host decides it
             # (exact under the seed-match rule; counted), the step stays fast.
             count("decision.host.wide_copy")
-        elif device_ok:
+        elif use_device:
             if width > fast_round.MAX_ROWS:
                 count("decision.device.wide_copy")
             packet = (served.packet if served is not None else
@@ -527,6 +570,17 @@ def generate(
                     controls.observe(token)
                 emitted.append(token)
                 repeated = repetition is not None and repetition.observe(tokens, emitted) is not None
+                engaged_now = False
+                if guard is not None:
+                    guard.observe([*tokens, *emitted])
+                    engaged_now = guard.steering_active
+                stopping = repeated or token in stop or len(tokens) + len(emitted) == max_tokens
+                if engaged_now and not stopping and pos < decision.accepted:
+                    # Stop accepting unsteered device proposals right at the thinking
+                    # budget; leave this token pending so the next host round forces
+                    # the close sequence immediately after it.
+                    pending = True
+                    break
                 if pos < decision.accepted:
                     accepted += 1
                     kept += 1
@@ -536,8 +590,13 @@ def generate(
                     break
                 if repeated or token in stop:
                     break
-            if host_suffix and len(emitted) == decision.accepted and not (
-                emitted and (emitted[-1] in stop or (repetition is not None and repetition.result is not None))
+            if (
+                host_suffix
+                and not pending
+                and len(emitted) == decision.accepted
+                and not (
+                    emitted and (emitted[-1] in stop or (repetition is not None and repetition.result is not None))
+                )
             ):
                 rows = verified_rows[decision.accepted:]
                 eval_rows(rows)
@@ -549,19 +608,22 @@ def generate(
         # order (the same FP64 operations, so the same tokens): a wide copy round walks up to
         # 32 rows of about 1 ms each on the host while the GPU waits.
         ahead = (NativeDrawsAhead(rows) if rows is not None and native_draw and constraint is None
-                 and width > 1 else None)
+                 and not steer_active and width > 1 else None)
         for pos, row in enumerate(rows if rows is not None else ()):
             if len(tokens) + len(emitted) == max_tokens or (
                 abort_check and abort_check()
             ):
                 break
-            if ahead is None:
-                token = draw(row)
+            working = [*tokens, *emitted]
+            if ahead is None or (guard is not None and guard.steering_active):
+                token = draw(row, working)
             else:
                 token = ahead.draw(pos, rng)
                 counts[token] += 1
             emitted.append(token)
             repeated = repetition is not None and repetition.observe(tokens, emitted) is not None
+            if guard is not None:
+                guard.observe([*tokens, *emitted])
             if pos < len(guesses) and guesses[pos] == token:
                 accepted += 1
                 kept += 1
@@ -605,6 +667,8 @@ def generate(
             verify_s += max(0.0, round_end - verify_started)
     if repetition is not None:
         repetition.stream(tokens, flush=True)
+        if guard is not None:
+            guard.observe(tokens)
     control_stats = repetition.stats() if repetition is not None else {}
     repeated = bool(control_stats)
     if constraint is not None and constraint.stopped and tokens and tokens[-1] not in stop:
@@ -697,6 +761,7 @@ def generate(
         constraint_completed=getattr(constraint, "completed", None),
         constraint_masked_steps=getattr(constraint, "masked_steps", 0),
         constraint_mask_time_s=getattr(constraint, "mask_time_s", 0.0),
+        thinking_guard=(guard.summary() if guard is not None else {}),
         **control_stats,
         **copy.finish(len(tokens)),
     )

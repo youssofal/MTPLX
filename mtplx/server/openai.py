@@ -39407,20 +39407,140 @@ def _thinking_guard_config_for_request(
         enabled, budget = operator
     tokenizer = getattr(state.runtime, "tokenizer", None)
     markers = think_marker_ids(tokenizer)
-    if markers is None:
+    if markers is not None:
+        starts_in_think = int(markers[0]) in {int(t) for t in prompt_ids[-8:]}
+        config = thinking_guard_config_from_env(
+            enabled,
+            budget_tokens=budget,
+            tokenizer=tokenizer,
+            starts_in_think=starts_in_think,
+        )
+        if not getattr(config, "enabled", False):
+            return None
+        if 0 < client_budget < config.budget_tokens:
+            config = replace(config, budget_tokens=client_budget)
+        return config
+    # Inkling uses typed channel markers rather than <think>/</think>:
+    # <|message_model|><|content_thinking|> ... <|end_message|>, followed by
+    # <|message_model|><|content_text|> (or a tool-call segment).
+    encode = getattr(tokenizer, "encode", None) if tokenizer is not None else None
+    if encode is None:
         return None
-    starts_in_think = int(markers[0]) in {int(t) for t in prompt_ids[-8:]}
-    config = thinking_guard_config_from_env(
-        enabled,
-        budget_tokens=budget,
-        tokenizer=tokenizer,
-        starts_in_think=starts_in_think,
+
+    def _single_id(text: str) -> int | None:
+        try:
+            ids = encode(text, add_special_tokens=False)
+        except TypeError:
+            ids = encode(text)
+        except Exception:
+            return None
+        try:
+            ids = [int(token) for token in ids]
+        except (TypeError, ValueError):
+            return None
+        return ids[0] if len(ids) == 1 else None
+
+    model_id = _single_id("<|message_model|>")
+    think_open_id = _single_id("<|content_thinking|>")
+    text_id = _single_id("<|content_text|>")
+    end_msg_id = _single_id("<|end_message|>")
+    if (
+        model_id is None
+        or think_open_id is None
+        or text_id is None
+        or end_msg_id is None
+        or len({model_id, think_open_id, text_id, end_msg_id}) != 4
+    ):
+        return None
+
+    disabled_values = {"0", "false", "off", "no"}
+    raw_env = os.environ.get("MTPLX_THINKING_BUDGET")
+    if raw_env is not None and raw_env.strip() != "":
+        lowered = raw_env.strip().lower()
+        if lowered in disabled_values:
+            enabled = False
+        else:
+            try:
+                budget = int(lowered)
+                enabled = budget > 0
+            except ValueError:
+                pass
+    nov_raw = os.environ.get("MTPLX_THINKING_NOVELTY_CLOSE", "").strip().lower()
+    novelty_close = bool(nov_raw and nov_raw not in disabled_values)
+    if not enabled or budget <= 0:
+        return None
+    if 0 < client_budget < budget:
+        budget = client_budget
+
+    bridge = os.environ.get(
+        "MTPLX_THINKING_BRIDGE",
+        "\n\nI have enough analysis — deciding now and acting.\n",
     )
-    if not getattr(config, "enabled", False):
-        return None
-    if 0 < client_budget < config.budget_tokens:
-        config = replace(config, budget_tokens=client_budget)
-    return config
+    forced: list[int] = []
+    if bridge:
+        try:
+            forced = [int(token) for token in encode(bridge, add_special_tokens=False)]
+        except TypeError:
+            forced = [int(token) for token in encode(bridge)]
+        except Exception:
+            forced = []
+    try:
+        tool_count = int(obs.get("request_tool_count") or 0)
+    except (TypeError, ValueError):
+        tool_count = 0
+    # Close the thinking block (<|end_message|>) and open the next assistant
+    # segment (<|message_model|>). When no tools are declared, transition
+    # straight into <|content_text|>; when tools are declared, leave the
+    # channel opener to the model (with <|content_thinking|> banned) so it can
+    # choose either <|content_text|> or a tool call.
+    forced.extend(
+        [end_msg_id, model_id] if tool_count > 0 else [end_msg_id, model_id, text_id]
+    )
+
+    starts_in_think = False
+    for token in reversed(prompt_ids):
+        tok_id = int(token)
+        if tok_id == think_open_id:
+            starts_in_think = True
+            break
+        if tok_id == end_msg_id:
+            break
+
+    def _tg_env_int(name: str, default: int) -> int:
+        raw = os.environ.get(name)
+        if raw is None or raw.strip() == "":
+            return default
+        try:
+            return int(raw)
+        except ValueError:
+            return default
+
+    tool_json_id = _single_id("<|content_invoke_tool_json|>")
+    from mtplx.thinking_guard import ThinkingGuardConfig
+
+    return ThinkingGuardConfig(
+        enabled=True,
+        think_open_token=think_open_id,
+        think_close_token=end_msg_id,
+        budget_tokens=int(budget),
+        forced_close_ids=tuple(forced),
+        starts_in_think=starts_in_think,
+        reentry_ban_tokens=max(0, _tg_env_int("MTPLX_THINKING_REENTRY_BAN", 64)),
+        mask_open_token=tool_json_id,
+        mask_close_token=end_msg_id if tool_json_id is not None else None,
+        novelty_close=novelty_close,
+        novelty_ngram=max(8, _tg_env_int("MTPLX_THINKING_NOVELTY_NGRAM", 24)),
+        novelty_occurrences=max(
+            2, _tg_env_int("MTPLX_THINKING_NOVELTY_OCCURRENCES", 3)
+        ),
+        novelty_window=max(512, _tg_env_int("MTPLX_THINKING_NOVELTY_WINDOW", 4096)),
+        novelty_min_tokens=max(
+            256, _tg_env_int("MTPLX_THINKING_NOVELTY_MIN_TOKENS", 1024)
+        ),
+        novelty_scan_interval=max(
+            16, _tg_env_int("MTPLX_THINKING_NOVELTY_SCAN_INTERVAL", 64)
+        ),
+    )
 
 
 def _aime_visible_working_for_request(metadata: Mapping[str, Any]) -> bool:
