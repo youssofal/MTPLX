@@ -37,6 +37,7 @@ from mtplx.models.laguna_config import (
 )
 from mtplx.ui import onboarding
 from scripts.audit_official_catalog_preflight import (
+    KNOWN_LIVE_HF_VISION_DEBT,
     QUALIFICATION_PENDING_OFFICIAL_IDS,
     USER_PROMOTED_LEGACY_OFFICIAL_IDS,
     audit_catalog,
@@ -55,7 +56,7 @@ class _CatalogFixtureSpec:
     resolved_sha: str = "a" * 40
 
 
-def _qwen3_next_config(*, vision: bool = True) -> dict[str, Any]:
+def _qwen3_next_config(*, vision: bool = True, vision_depth: int = 27) -> dict[str, Any]:
     cfg: dict[str, Any] = {
         "architectures": ["Qwen3_5ForConditionalGeneration"],
         "model_type": "qwen3_5",
@@ -68,7 +69,7 @@ def _qwen3_next_config(*, vision: bool = True) -> dict[str, Any]:
         },
     }
     if vision:
-        cfg["vision_config"] = {"hidden_size": 1152, "depth": 27}
+        cfg["vision_config"] = {"hidden_size": 1152, "depth": vision_depth}
     return cfg
 
 
@@ -361,12 +362,12 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
 
     return {
         "qwen35-4b-optimized-speed": _standard_spec(
-            config=_qwen3_next_config(vision=False),
+            config=_qwen3_next_config(vision=True, vision_depth=24),
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_prequant,
         ),
         "qwen35-4b-optimized-quality": _standard_spec(
-            config=_qwen3_next_config(vision=False),
+            config=_qwen3_next_config(vision=True, vision_depth=24),
             arch_id="qwen3-next-mtp",
         ),
         "mimo-v26-qwen-9b-optimized-speed": _standard_spec(
@@ -378,8 +379,9 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             arch_id="qwen3-next-mtp",
         ),
         "qwen35-9b-optimized-speed-fp16": _standard_spec(
-            config=_qwen3_next_config(vision=False),
+            config=_qwen3_next_config(),
             arch_id="qwen3-next-mtp",
+            vision_dtype="F16",
         ),
         "qwen38-27b-bare-speed": _standard_spec(
             config=_qwen3_next_config(),
@@ -400,19 +402,19 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             config=_qwen3_next_config(),
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_all_prequant,
-            vision_dtype="BF16",
+            vision_dtype="F16",
         ),
         "qwen38-27b-optimized-speed-fp16": _standard_spec(
             config=_qwen3_next_config(),
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_all_prequant,
-            vision_dtype="BF16",
+            vision_dtype="F16",
         ),
         "qwen38-27b-optimized-quality-fp16": _standard_spec(
             config=_qwen3_next_config(),
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_all_prequant,
-            vision_dtype="BF16",
+            vision_dtype="F16",
         ),
         "flash-next-bare-speed": _standard_spec(
             config=_flash_next_config(),
@@ -439,7 +441,7 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             vision_dtype="F16",
         ),
         "optimized-speed-v2": _standard_spec(
-            config=_qwen3_next_config(vision=False),
+            config=_qwen3_next_config(),
             arch_id="qwen3-next-mtp",
             mtp_file="mtp/weights.safetensors",
             mtp_keys=qwen_prequant,
@@ -1272,6 +1274,250 @@ def test_laguna_with_remote_auto_map_passes_via_native_loader(
     )
     insp = artifacts.inspect_model(entry.hf_model_id).to_dict()
     assert validate_official_pack_verdict(entry, insp) == [], insp
+
+
+def test_r2_1_law1_catalog_annotations_debt_allowlist_and_strict_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2.1: Law 1 annotations are strict; KNOWN_LIVE_HF_VISION_DEBT is narrow & loud; --strict-law1 fails it."""
+    by_id = {e.id: e for e in OFFICIAL_CATALOG}
+    assert by_id["qwen35-4b-optimized-speed"].vision_required is True
+    assert by_id["qwen35-4b-optimized-speed"].expected_vision_tensors == 297
+    assert by_id["qwen35-4b-optimized-speed"].expected_vision_dtypes == frozenset({"BF16"})
+    assert by_id["qwen35-4b-optimized-quality"].vision_required is True
+    assert by_id["qwen35-4b-optimized-quality"].expected_vision_tensors == 297
+    assert by_id["qwen35-4b-optimized-quality"].expected_vision_dtypes == frozenset({"BF16"})
+    assert by_id["qwen35-9b-optimized-speed-fp16"].vision_required is True
+    assert by_id["qwen35-9b-optimized-speed-fp16"].expected_vision_tensors == 333
+    assert by_id["qwen35-9b-optimized-speed-fp16"].expected_vision_dtypes == frozenset({"F16"})
+    assert by_id["optimized-speed-v2"].vision_required is True
+    assert by_id["optimized-speed-v2"].expected_vision_tensors == 333
+    assert by_id["optimized-speed-v2"].expected_vision_dtypes == frozenset({"BF16"})
+    for fp16_id in (
+        "qwen38-27b-bare-speed-fp16",
+        "qwen38-27b-optimized-speed-fp16",
+        "qwen38-27b-optimized-quality-fp16",
+    ):
+        assert by_id[fp16_id].vision_required is True
+        assert by_id[fp16_id].expected_vision_tensors == 333
+        assert by_id[fp16_id].expected_vision_dtypes == frozenset({"F16"})
+
+    assert set(KNOWN_LIVE_HF_VISION_DEBT.keys()) == {
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-quality",
+        "qwen35-9b-optimized-speed-fp16",
+        "optimized-speed-v2",
+        "qwen38-27b-bare-speed-fp16",
+        "qwen38-27b-optimized-speed-fp16",
+        "qwen38-27b-optimized-quality-fp16",
+    }
+
+    # 1) Debt repo matching its exact live stripped debt emits [WARN][LAW1_DEBT] without --strict-law1,
+    #    and FAILS with --strict-law1.
+    _install_hf_catalog_mocks(monkeypatch)
+    entry_4b = by_id["qwen35-4b-optimized-speed"]
+    base_4b = ALL_CATALOG_FIXTURES[entry_4b.id]
+    stripped_4b_blobs = {
+        **base_4b.json_blobs,
+        "config.json": _qwen3_next_config(vision=False),
+        "model.safetensors.index.json": {
+            "weight_map": {
+                "model.layers.0.input_layernorm.weight": "model-00001-of-00004.safetensors"
+            }
+        },
+    }
+    monkeypatch.setattr(
+        artifacts,
+        "_hf_download_json",
+        lambda _r, fn, **_kw: (stripped_4b_blobs[fn], f"/hf-cache/{fn}", None)
+        if fn in stripped_4b_blobs
+        else (None, None, "404 Not Found"),
+    )
+    rows_warn, failures_warn = audit_catalog(entries=[entry_4b], strict_law1=False)
+    assert failures_warn == 0
+    assert any("[WARN][LAW1_DEBT]" in w for w in rows_warn[0][1].get("law1_debt_warnings") or ())
+
+    rows_strict, failures_strict = audit_catalog(entries=[entry_4b], strict_law1=True)
+    assert failures_strict == 1
+    assert any("Law 1 vision" in v for v in rows_strict[0][2])
+
+    # 2) Debt repo for Qwen 3.8 FP16 carrying BF16 tower emits [WARN][LAW1_DEBT] without --strict-law1,
+    #    fails with --strict-law1, AND fails even without --strict-law1 if dtype degrades to U32!
+    _install_hf_catalog_mocks(monkeypatch)
+    entry_38_fp16 = by_id["qwen38-27b-optimized-speed-fp16"]
+    base_38 = ALL_CATALOG_FIXTURES[entry_38_fp16.id]
+    vkeys_38 = sorted(artifacts._expected_vision_tower_keys(base_38.json_blobs["config.json"])[0])
+    monkeypatch.setattr(
+        artifacts,
+        "_remote_safetensors_tensor_infos",
+        lambda _r, _f, **_kw: (tuple(artifacts.TensorInfo(k, "BF16", (1,)) for k in vkeys_38), None),
+    )
+    rows_38_warn, fail_38_warn = audit_catalog(entries=[entry_38_fp16], strict_law1=False)
+    assert fail_38_warn == 0
+    assert any("[WARN][LAW1_DEBT]" in w for w in rows_38_warn[0][1].get("law1_debt_warnings") or ())
+    _rows_38_strict, fail_38_strict = audit_catalog(entries=[entry_38_fp16], strict_law1=True)
+    assert fail_38_strict == 1
+
+    # Regressing Qwen 3.8 FP16 to U32 MUST fail even without --strict-law1.
+    monkeypatch.setattr(
+        artifacts,
+        "_remote_safetensors_tensor_infos",
+        lambda _r, _f, **_kw: (tuple(artifacts.TensorInfo(k, "U32", (1,)) for k in vkeys_38), None),
+    )
+    _rows_u32, fail_u32 = audit_catalog(entries=[entry_38_fp16], strict_law1=False)
+    assert fail_u32 == 1
+
+    # 3) A repo OUTSIDE KNOWN_LIVE_HF_VISION_DEBT with stripped vision ALWAYS fails.
+    _install_hf_catalog_mocks(monkeypatch)
+    entry_other = by_id["qwen35-9b-optimized-speed"]
+    base_other = ALL_CATALOG_FIXTURES[entry_other.id]
+    stripped_other_blobs = {
+        **base_other.json_blobs,
+        "config.json": _qwen3_next_config(vision=False),
+        "model.safetensors.index.json": {
+            "weight_map": {
+                "model.layers.0.input_layernorm.weight": "model-00001-of-00004.safetensors"
+            }
+        },
+    }
+    monkeypatch.setattr(
+        artifacts,
+        "_hf_download_json",
+        lambda _r, fn, **_kw: (stripped_other_blobs[fn], f"/hf-cache/{fn}", None)
+        if fn in stripped_other_blobs
+        else (None, None, "404 Not Found"),
+    )
+    _rows_other, fail_other = audit_catalog(entries=[entry_other], strict_law1=False)
+    assert fail_other == 1
+
+
+def test_r2_1_immutable_sha_and_index_plus_header_vision_mismatch_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2.1: audit fails closed when resolved_revision is None/non-SHA AND when index has 1 vision key while header has 333."""
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "qwen38-27b-optimized-speed")
+    base_spec = ALL_CATALOG_FIXTURES[entry.id]
+
+    # 1) Timeout / unresolved SHA (resolved_revision=None or "main") MUST fail preflight.
+    _install_hf_catalog_mocks(monkeypatch)
+    monkeypatch.setattr(artifacts, "_hf_resolve_repo_sha", lambda _r, **_kw: (None, "timed out"))
+    insp_no_sha = artifacts.inspect_model(entry.hf_model_id).to_dict()
+    assert insp_no_sha["resolved_revision"] is None
+    sha_violations = validate_official_pack_verdict(entry, insp_no_sha)
+    assert any("resolved_revision" in v for v in sha_violations), sha_violations
+
+    monkeypatch.setattr(artifacts, "_hf_resolve_repo_sha", lambda _r, **_kw: ("main", None))
+    insp_branch = artifacts.inspect_model(entry.hf_model_id).to_dict()
+    assert insp_branch["resolved_revision"] is None
+    assert any("resolved_revision" in v for v in validate_official_pack_verdict(entry, insp_branch))
+
+    # 2) 1 indexed vision key + 333 header keys MUST fail cleanly!
+    _install_hf_catalog_mocks(monkeypatch)
+    one_index_blobs = {
+        **base_spec.json_blobs,
+        "model.safetensors.index.json": {
+            "weight_map": {
+                "model.layers.0.input_layernorm.weight": "model-00001-of-00004.safetensors",
+                "model.visual.patch_embed.proj.weight": "model-00001-of-00004.safetensors",
+            }
+        },
+    }
+    monkeypatch.setattr(
+        artifacts,
+        "_hf_download_json",
+        lambda _r, fn, **_kw: (one_index_blobs[fn], f"/hf-cache/{fn}", None)
+        if fn in one_index_blobs
+        else (None, None, "404 Not Found"),
+    )
+    mismatch_insp = artifacts.inspect_model(entry.hf_model_id).to_dict()
+    assert mismatch_insp["vision"]["index_tower_tensors"] == 1
+    assert mismatch_insp["vision"]["tower_tensors"] == 1
+    assert mismatch_insp["vision"]["missing_expected_count"] == 332
+    assert mismatch_insp["vision"]["capable"] is False
+    mismatch_violations = validate_official_pack_verdict(entry, mismatch_insp)
+    assert any("Law 1 vision" in v for v in mismatch_violations), mismatch_violations
+
+
+def test_r2_2_gemma4_pair_unindexed_multi_shard_rejects_missing_shard_and_missing_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2.2: removing target/model.safetensors.index.json from multi-shard Gemma pair MUST fail."""
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "gemma4-optimized-speed")
+    base = ALL_CATALOG_FIXTURES[entry.id]
+
+    # Case A: index removed AND shard 2 of 2 missing -> missing shard detected + index required.
+    no_idx_missing_shard = [
+        f
+        for f in base.remote_files
+        if f not in {"target/model.safetensors.index.json", "target/model-00002-of-00002.safetensors"}
+    ]
+    _install_hf_catalog_mocks(monkeypatch)
+    monkeypatch.setattr(
+        artifacts, "_hf_list_repo_files", lambda _r, **_kw: (set(no_idx_missing_shard), None)
+    )
+    insp_missing = artifacts.inspect_model(entry.hf_model_id).to_dict()
+    assert insp_missing["gemma4_pair"]["complete"] is False
+    assert "target/model-00002-of-00002.safetensors" in insp_missing["gemma4_pair"]["target"]["missing_index_shards"]
+    assert insp_missing["gemma4_pair"]["target"]["index_error"]
+    assert insp_missing["compatibility"]["can_run"] is False
+    assert validate_official_pack_verdict(entry, insp_missing)
+
+    # Case B: index removed while both shards 1 & 2 exist -> still fails (multi-shard requires index).
+    no_idx_both_shards = [
+        f for f in base.remote_files if f != "target/model.safetensors.index.json"
+    ]
+    _install_hf_catalog_mocks(monkeypatch)
+    monkeypatch.setattr(
+        artifacts, "_hf_list_repo_files", lambda _r, **_kw: (set(no_idx_both_shards), None)
+    )
+    insp_no_idx = artifacts.inspect_model(entry.hf_model_id).to_dict()
+    assert insp_no_idx["gemma4_pair"]["complete"] is False
+    assert insp_no_idx["gemma4_pair"]["target"]["index_error"]
+    assert insp_no_idx["compatibility"]["can_run"] is False
+    assert validate_official_pack_verdict(entry, insp_no_idx)
+
+
+def test_r2_4_http_401_403_and_gated_repo_errors_never_pass_as_not_yet_published() -> None:
+    """R2.4: HTTP 401/403 RepositoryNotFoundError & GatedRepoError MUST fail as auth errors, NEVER 404."""
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "flash-next-optimized-quality")
+
+    class RepositoryNotFoundError(Exception):
+        def __init__(self, msg: str, status_code: int) -> None:
+            super().__init__(msg)
+            self.response = SimpleNamespace(status_code=status_code)
+
+    class GatedRepoError(Exception):
+        def __init__(self, msg: str, status_code: int) -> None:
+            super().__init__(msg)
+            self.response = SimpleNamespace(status_code=status_code)
+
+    auth_errors = [
+        RepositoryNotFoundError("401 Client Error: Unauthorized (Repository Not Found)", 401),
+        RepositoryNotFoundError("403 Client Error: Forbidden (Repository Not Found)", 403),
+        GatedRepoError("403 Client Error: Cannot access gated repo", 403),
+        GatedRepoError("401 Client Error: Gated repo", 401),
+        GatedRepoError("404 Client Error: Gated repo", 404),
+    ]
+    for exc in auth_errors:
+        assert artifacts._is_hf_repo_not_found_exception(exc) is False, exc
+        rows, failures = audit_catalog(
+            entries=[entry],
+            not_yet_published={entry.hf_model_id},
+            inspect_fn=lambda _ref, _exc=exc: (_ for _ in ()).throw(_exc),
+        )
+        assert failures == 1, exc
+        assert rows[0][1] == {}, rows[0]
+
+    # Confirmed HTTP 404 RepositoryNotFoundError still passes with --not-yet-published.
+    real_404 = RepositoryNotFoundError("404 Client Error: Repository Not Found", 404)
+    assert artifacts._is_hf_repo_not_found_exception(real_404) is True
+    rows_404, failures_404 = audit_catalog(
+        entries=[entry],
+        not_yet_published={entry.hf_model_id},
+        inspect_fn=lambda _ref: (_ for _ in ()).throw(real_404),
+    )
+    assert failures_404 == 0
+    assert rows_404[0][1]["compatibility"]["tier"] == "not-yet-published"
 
 
 @pytest.mark.skipif(

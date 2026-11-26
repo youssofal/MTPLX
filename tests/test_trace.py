@@ -1321,3 +1321,56 @@ def test_trace_inspector_and_diagnostics_exclude_foreign_port_system_samples():
     )
     assert "9000" not in html
     assert '"system_sample_count": 0' in html
+
+
+def test_r2_10_source_port_parses_request_log_filename_and_drops_foreign_port_samples():
+    """R2.10: request-log-<port>.jsonl parses port cleanly and foreign-port samples never leak."""
+    from mtplx.commands import trace_analysis
+
+    # 1) Explicit --request-log without --port parses port from filename (never 0!).
+    assert (
+        trace._source_port(Namespace(port=None, request_log="/tmp/logs/request-log-8000.jsonl"))
+        == 8000
+    )
+    assert (
+        trace._source_port(
+            Namespace(port=None, request_log="/tmp/logs/request-log-18083.jsonl.1")
+        )
+        == 18083
+    )
+    assert (
+        trace._source_port(
+            Namespace(port=9000, request_log="/tmp/logs/request-log-8000.jsonl")
+        )
+        == 9000
+    )
+
+    # 2) Samples appearing BEFORE a foreign-port runtime event (inferred foreign runtime port)
+    #    or tagged with another port must NEVER leak into port 8000 scoping or diagnostics.
+    raw_system = [
+        {"ev": "system", "ts": 1003.0, "thermal_state": "critical", "swap_used_mb": 7777},
+        {"ev": "runtime", "ts": 1005.0, "port": 18083, "pid": 9999},
+        {"ev": "system", "ts": 1007.0, "thermal_state": "critical", "swap_used_mb": 8888},
+    ]
+    assert (
+        trace._scope_system_records(raw_system, start_s=1000.0, end_s=1010.0, port=8000)
+        == []
+    )
+    receipt = {
+        "request_id": "req-8000",
+        "logged_at_s": 1010.0,
+        "request_elapsed_s": 10.0,
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+    }
+    flight = [
+        {"ev": "s", "ts": 1001.0, "gen": 0, "context_tokens": 100, "active_memory_bytes": 1000},
+        {"ev": "s", "ts": 1008.0, "gen": 20, "context_tokens": 120, "active_memory_bytes": 1000},
+    ]
+    diag = trace_analysis.request_diagnostics(receipt, flight, raw_system, port=8000)
+    assert diag["system_sample_count"] == 0
+    assert all("system" not in interval for interval in diag["intervals"])
+
+    # Matching port 18083 still keeps its own samples cleanly.
+    diag_18083 = trace_analysis.request_diagnostics(receipt, flight, raw_system, port=18083)
+    assert diag_18083["system_sample_count"] == 2

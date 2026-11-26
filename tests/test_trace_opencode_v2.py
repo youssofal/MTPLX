@@ -439,3 +439,39 @@ def test_connect_sqlite_readonly_never_falls_back_to_immutable_on_live_lock(
 
     assert len(uris_seen) == 1
     assert "immutable=1" not in uris_seen[0]
+
+    # R2.10: Extended SQLite lock codes (SQLITE_IOERR_LOCK, SQLITE_IOERR_RDLOCK,
+    # SQLITE_READONLY_CANTLOCK) MUST NEVER trigger immutable=1 fallback, while
+    # SQLITE_READONLY_DIRECTORY (1544) still allows readonly-dir WAL fallback.
+    class _ExtendedOpError(sqlite3.OperationalError):
+        def __init__(self, msg: str, code: int, name: str) -> None:
+            super().__init__(msg)
+            self.sqlite_errorcode = code
+            self.sqlite_errorname = name
+
+    for code, name, msg in (
+        (3850, "SQLITE_IOERR_LOCK", "disk I/O error"),
+        (2314, "SQLITE_IOERR_RDLOCK", "disk I/O error"),
+        (520, "SQLITE_READONLY_CANTLOCK", "attempt to write a readonly database"),
+        (5130, "SQLITE_IOERR_SHMLOCK", "disk I/O error"),
+        (8, "SQLITE_READONLY", "unable to acquire cantlock on WAL"),
+    ):
+        err = _ExtendedOpError(msg, code, name)
+        assert trace_clients._is_readonly_wal_fallback_error(err) is False, (code, name)
+        uris_seen.clear()
+
+        def fake_connect_lock(database: str, _err=err, **_kw):
+            uris_seen.append(database)
+            raise _err
+
+        monkeypatch.setattr(trace_clients.sqlite3, "connect", fake_connect_lock)
+        with pytest.raises(sqlite3.OperationalError):
+            trace_clients.connect_sqlite_readonly(db_path)
+        assert len(uris_seen) == 1
+        assert "immutable=1" not in uris_seen[0]
+
+    # Genuine readonly-directory error (SQLITE_READONLY_DIRECTORY = 1544) IS allowed to fallback.
+    ro_dir_err = _ExtendedOpError(
+        "attempt to write a readonly database", 1544, "SQLITE_READONLY_DIRECTORY"
+    )
+    assert trace_clients._is_readonly_wal_fallback_error(ro_dir_err) is True

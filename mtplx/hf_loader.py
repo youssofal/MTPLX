@@ -1486,6 +1486,135 @@ def _landed_file_matches_repo_file(
     return allow_unvouched_without_digest
 
 
+def _predict_kept_manifest_bytes(
+    destination: Path,
+    *,
+    repo_id: str,
+    repo_files: Iterable[RepoFile],
+    discard_unvouched: bool = False,
+) -> int:
+    """Compute bytes already on disk that will survive ``_discard_superseded_transfers``.
+
+    Pure read-only preflight helper so disk-headroom checks can run BEFORE
+    deleting any existing revision's working shards.
+    """
+
+    if not destination.is_dir():
+        return 0
+    recorded = _recorded_file_identities(destination, repo_id)
+    total = 0
+    for repo_file in repo_files:
+        try:
+            target = _safe_destination_for_repo_file(destination, repo_file)
+        except RuntimeError:
+            continue
+        recorded_id = recorded.get(repo_file.path)
+        if target.is_file() and _landed_file_matches_repo_file(
+            target,
+            repo_file,
+            recorded=recorded_id,
+            allow_unvouched_without_digest=not discard_unvouched,
+        ):
+            try:
+                total += target.stat().st_size
+            except OSError:
+                pass
+            continue
+        partial = target.with_name(target.name + ".incomplete")
+        if partial.is_file() and _identity_matches_repo_file(recorded_id, repo_file):
+            try:
+                total += partial.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _verify_candidate_against_source_manifest(
+    candidate: Path,
+    path_marker: dict[str, Any] | None,
+    *,
+    repo_id: str,
+) -> bool:
+    """Verify every file recorded in ``.mtplx-source.json`` against real on-disk digests.
+
+    Used when an interrupted ``.mtplx-transfer.json`` marker coexists with a
+    previously completed ``.mtplx-source.json``: an interrupted update to
+    revision B may already have overwritten one or more of revision A's shards,
+    so revision A may only be reused if every file in A's manifest is proven
+    intact on disk by content digest (SHA-256 or Git blob SHA-1) and no extra
+    files from B were left behind.
+    """
+
+    if not isinstance(path_marker, dict):
+        return False
+    files = path_marker.get("files")
+    if not isinstance(files, dict) or not files:
+        return False
+    transfer_marker = _read_json_dict(candidate / TRANSFER_MARKER_FILE)
+    if not isinstance(transfer_marker, dict):
+        return False
+    transfer_repo = transfer_marker.get("repo_id")
+    if (
+        isinstance(transfer_repo, str)
+        and transfer_repo.strip()
+        and transfer_repo.casefold() != repo_id.casefold()
+    ):
+        return False
+
+    for rel_path, entry in files.items():
+        if not isinstance(rel_path, str) or not isinstance(entry, dict):
+            return False
+        size = entry.get("size")
+        try:
+            target = _safe_destination_for_repo_file(
+                candidate,
+                RepoFile(
+                    path=rel_path,
+                    size_bytes=size if isinstance(size, int) else None,
+                ),
+            )
+        except RuntimeError:
+            return False
+        if not target.is_file() or target.is_symlink():
+            return False
+        try:
+            actual_size = target.stat().st_size
+        except OSError:
+            return False
+        if isinstance(size, int) and actual_size != size:
+            return False
+        sha256 = entry.get("sha256")
+        blob_id = entry.get("blob_id")
+        if isinstance(sha256, str) and sha256.strip():
+            actual_sha = _file_sha256(target)
+            if actual_sha is None or actual_sha != sha256.strip().lower():
+                return False
+        elif isinstance(blob_id, str) and _is_commit_sha(blob_id):
+            actual_git_sha = _file_git_blob_sha1(target)
+            if actual_git_sha is None or actual_git_sha != blob_id.strip().lower():
+                return False
+        else:
+            # No verifiable content digest for this file — cannot prove the
+            # interrupted transfer did not overwrite it with same-size bytes.
+            return False
+
+    transfer_files = transfer_marker.get("files")
+    if isinstance(transfer_files, dict):
+        for extra_rel in transfer_files:
+            if not isinstance(extra_rel, str) or extra_rel in files:
+                continue
+            try:
+                extra_target = _safe_destination_for_repo_file(
+                    candidate,
+                    RepoFile(path=extra_rel, size_bytes=None),
+                )
+            except RuntimeError:
+                return False
+            if extra_target.exists():
+                return False
+    return True
+
+
 def _discard_superseded_transfers(
     destination: Path,
     *,
@@ -2154,6 +2283,25 @@ def _download_snapshot_with_structured_progress(
         )
     if not repo_files:
         raise RuntimeError(f"Hugging Face repo {repo_id} did not return downloadable files.")
+    for repo_file in repo_files:
+        _safe_destination_for_repo_file(destination, repo_file)
+    total_bytes = sum(
+        repo_file.size_bytes
+        for repo_file in repo_files
+        if isinstance(repo_file.size_bytes, int) and repo_file.size_bytes > 0
+    ) or None
+    predicted_kept = _predict_kept_manifest_bytes(
+        destination,
+        repo_id=repo_id,
+        repo_files=repo_files,
+        discard_unvouched=True,
+    )
+    disk_root = destination.parent if destination.parent.exists() else destination
+    _require_download_disk_headroom(
+        disk_root,
+        total_bytes=total_bytes,
+        started_size_bytes=predicted_kept,
+    )
     pre_identities = _recorded_file_identities(destination, repo_id)
     _discard_superseded_transfers(
         destination,
@@ -2163,11 +2311,6 @@ def _download_snapshot_with_structured_progress(
     )
     _record_transfer(destination, repo_id=repo_id, revision=revision, repo_files=repo_files)
 
-    total_bytes = sum(
-        repo_file.size_bytes
-        for repo_file in repo_files
-        if isinstance(repo_file.size_bytes, int) and repo_file.size_bytes > 0
-    ) or None
     session = get_session()
 
     def measure() -> int:
@@ -2483,8 +2626,19 @@ def pull_model(
             and _fresh_against_remote(candidate, path_marker)
         ):
             return None
-        if writable:
-            (candidate / TRANSFER_MARKER_FILE).unlink(missing_ok=True)
+        transfer_marker_path = candidate / TRANSFER_MARKER_FILE
+        if transfer_marker_path.exists():
+            # An interrupted update (.mtplx-transfer.json) may have already
+            # overwritten one or more files of the previously completed
+            # revision recorded in .mtplx-source.json. Never return
+            # reused_existing=True or delete the transfer marker unless every
+            # file in the source manifest verifies cleanly on disk.
+            if not _verify_candidate_against_source_manifest(
+                candidate, path_marker, repo_id=repo_id
+            ):
+                return None
+            if writable:
+                transfer_marker_path.unlink(missing_ok=True)
         validation = validate_mtplx_model_files(candidate)
         _validate_pinned_laguna_files(candidate, repo_id)
         if repo_id.lower().startswith("youssofal/qwen3.6-27b-mtplx") and not validation["ok"]:
@@ -2565,23 +2719,9 @@ def pull_model(
         download_revision = (
             revision if _is_commit_sha(revision) else (remote_sha or revision)
         )
-        if manifest:
-            # Files from a superseded snapshot go first, so the resume figure
-            # counts only what this pull keeps. Then only what this download
-            # ships counts toward the resume/start decision, the disk
-            # headroom, and the progress the app shows.
-            use_structured_pull = (
-                progress_callback is not None or selected_backend == "aria2"
-            )
-            _discard_superseded_transfers(
-                destination,
-                repo_id=repo_id,
-                repo_files=manifest,
-                discard_unvouched=use_structured_pull,
-            )
-            started_size = manifest_bytes_on_disk(destination, manifest)
-            started_disk_bytes = directory_size_bytes(destination)
-        resumed_existing = destination.exists() and started_size > 0
+        use_structured_pull = (
+            progress_callback is not None or selected_backend == "aria2"
+        )
         if repo_id.casefold() == LAGUNA_S_2_1_REPO_ID.casefold():
             total_bytes: int | None = LAGUNA_S_2_1_REPO_BYTES
         elif remote_files:
@@ -2602,11 +2742,35 @@ def pull_model(
                 destination,
                 RepoFile(path=name, size_bytes=entry.get("size")),
             )
+        # Check disk space BEFORE discarding any superseded revision's files so
+        # a low-disk update never destroys an existing working cache on disk.
+        predicted_started_size = (
+            _predict_kept_manifest_bytes(
+                destination,
+                repo_id=repo_id,
+                repo_files=manifest,
+                discard_unvouched=use_structured_pull,
+            )
+            if manifest
+            else started_size
+        )
         _require_download_disk_headroom(
             root,
             total_bytes=total_bytes,
-            started_size_bytes=started_size,
+            started_size_bytes=predicted_started_size,
         )
+        if manifest:
+            # Disk check passed: now drop files from a superseded snapshot so
+            # the resume figure counts only what this pull keeps.
+            _discard_superseded_transfers(
+                destination,
+                repo_id=repo_id,
+                repo_files=manifest,
+                discard_unvouched=use_structured_pull,
+            )
+            started_size = manifest_bytes_on_disk(destination, manifest)
+            started_disk_bytes = directory_size_bytes(destination)
+        resumed_existing = destination.exists() and started_size > 0
 
         def _landed_bytes(path: Path) -> int:
             if not manifest:

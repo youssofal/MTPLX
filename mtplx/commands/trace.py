@@ -256,6 +256,36 @@ def _record_daemon_instance(record: dict[str, Any]) -> tuple[Any, Any] | None:
     return (pid, launch_id)
 
 
+def _extract_record_port(record: dict[str, Any]) -> int | None:
+    """Extract an explicit or embedded daemon port from a system/runtime record."""
+    if not isinstance(record, dict):
+        return None
+    for key in ("port", "server_port", "daemon_port", "_inferred_port"):
+        raw = record.get(key)
+        if _is_finite_number(raw) and int(raw) > 0:
+            return int(raw)
+    for container_key in ("health", "startup"):
+        nested = record.get(container_key)
+        if isinstance(nested, dict):
+            raw = nested.get("port")
+            if _is_finite_number(raw) and int(raw) > 0:
+                return int(raw)
+            startup = nested.get("startup")
+            if isinstance(startup, dict):
+                raw = startup.get("port")
+                if _is_finite_number(raw) and int(raw) > 0:
+                    return int(raw)
+    for url_key in ("url", "base_url", "server_url"):
+        raw_url = record.get(url_key)
+        if isinstance(raw_url, str) and raw_url.strip():
+            match = re.search(r":(\d+)(?:/|$)", raw_url.strip())
+            if match:
+                parsed = int(match.group(1))
+                if parsed > 0:
+                    return parsed
+    return None
+
+
 def _scope_system_records(
     records: Iterable[dict],
     *,
@@ -264,34 +294,57 @@ def _scope_system_records(
     pad_s: float = 5.0,
     port: int | None = None,
 ) -> list[dict]:
-    """Filter ``system.jsonl`` records to a session/request window and matching daemon port."""
+    """Filter ``system.jsonl`` records to a session/request window and matching daemon port.
+
+    Never leaks samples from another port: drops samples whose explicit or
+    inferred runtime port differs from ``port``, as well as untagged samples
+    in a port-tagged log whose runtime port does not match.
+    """
     if start_s is None or end_s is None:
         return []
     lo = float(start_s) - float(pad_s)
     hi = float(end_s) + float(pad_s)
+    rec_list = [rec for rec in records if isinstance(rec, dict)]
+    target_port = int(port) if _is_finite_number(port) and int(port) > 0 else None
+
+    first_runtime_port: int | None = None
+    any_known_port = False
+    for rec in rec_list:
+        rec_port = _extract_record_port(rec)
+        if rec_port is not None:
+            any_known_port = True
+            if first_runtime_port is None and rec.get("ev") == "runtime":
+                first_runtime_port = rec_port
+
     scoped: list[dict] = []
     current_port: int | None = None
     current_instance: tuple[Any, Any] | None = None
-    for rec in records:
-        if not isinstance(rec, dict):
-            continue
+    for rec in rec_list:
         if rec.get("ev") == "runtime":
-            rec_port = rec.get("port")
-            current_port = int(rec_port) if _is_finite_number(rec_port) else None
+            current_port = _extract_record_port(rec)
             current_instance = _record_daemon_instance(rec)
-        rec_port = rec.get("port")
-        effective_port = int(rec_port) if _is_finite_number(rec_port) else current_port
-        if port and effective_port is not None and effective_port != int(port):
-            continue
+        rec_port = _extract_record_port(rec)
+        effective_port = (
+            rec_port
+            if rec_port is not None
+            else (current_port if current_port is not None else first_runtime_port)
+        )
+        if target_port is not None:
+            if effective_port is not None and effective_port != target_port:
+                continue
+            if effective_port is None and any_known_port:
+                continue
         raw_ts = rec.get("ts")
         if not _is_finite_number(raw_ts):
             continue
         ts = float(raw_ts)
         if lo <= ts <= hi:
-            if current_instance is not None and "_daemon_instance" not in rec:
-                scoped.append({**rec, "_daemon_instance": current_instance})
-            else:
-                scoped.append(rec)
+            enriched = dict(rec)
+            if current_instance is not None and "_daemon_instance" not in enriched:
+                enriched["_daemon_instance"] = current_instance
+            if effective_port is not None and "_inferred_port" not in enriched:
+                enriched["_inferred_port"] = effective_port
+            scoped.append(enriched)
     return scoped
 
 
@@ -453,9 +506,33 @@ def _load_rotated(path: Path) -> list[dict]:
             for row in _load_jsonl(part)] + _load_jsonl(path)
 
 
+def _port_from_log_filename(path: str | Path | None) -> int | None:
+    """Parse the daemon port from explicit ``request-log-<port>.jsonl`` / ``flight-<port>.jsonl`` paths."""
+    if not path:
+        return None
+    name = Path(str(path)).expanduser().name
+    match = re.match(r"^(?:request-log|flight)-(\d+)\.jsonl(?:\.\d+)?$", name)
+    if match:
+        parsed = int(match.group(1))
+        return parsed if parsed > 0 else None
+    return None
+
+
 def _source_port(args: argparse.Namespace) -> int | None:
     port = getattr(args, "port", None)
-    return (port or 0) if getattr(args, "request_log", None) else _detect_port(port)
+    if port:
+        return int(port)
+    request_log = getattr(args, "request_log", None)
+    if request_log:
+        inferred = _port_from_log_filename(request_log)
+        if inferred is not None:
+            return inferred
+        flight_log = getattr(args, "flight_log", None)
+        inferred_flight = _port_from_log_filename(flight_log)
+        if inferred_flight is not None:
+            return inferred_flight
+        return 0
+    return _detect_port(port)
 
 
 def _resolve_opencode_db(args: argparse.Namespace) -> tuple[Path, bool]:
@@ -1727,11 +1804,12 @@ def _cmd_request(args: argparse.Namespace) -> int:
                     if _is_finite_number(receipt.get("request_elapsed_s"))
                     else 0.0
                 )
+                req_port = port if port else _extract_record_port(receipt)
                 scoped_sys = _scope_system_records(
                     raw_sys,
                     start_s=end_f - max(0.0, elapsed_f),
                     end_s=end_f,
-                    port=port,
+                    port=req_port,
                 )
             else:
                 scoped_sys = []

@@ -161,6 +161,10 @@ _PAIR_TOKENIZER_FILENAMES = (
     "vocab.json",
 )
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_MULTI_SHARD_SAFETENSORS_RE = re.compile(
+    r"^(?P<stem>.+)-(?P<index>\d+)-of-(?P<total>\d+)\.safetensors$"
+)
+_NON_404_STATUS_RE = re.compile(r"\b(401|403|429|500|502|503|504)\b")
 
 
 class HFRepositoryNotFoundError(RuntimeError):
@@ -1129,9 +1133,54 @@ def _looks_like_missing_hf_file(error: str | None) -> bool:
     )
 
 
+def _exception_http_status_code(exc: BaseException) -> int | None:
+    """Return the first HTTP status code attached to ``exc`` or its cause chain."""
+    seen: set[int] = set()
+    cursor: BaseException | None = exc
+    while cursor is not None and id(cursor) not in seen:
+        seen.add(id(cursor))
+        for raw in (
+            getattr(getattr(cursor, "response", None), "status_code", None),
+            getattr(cursor, "status_code", None),
+            getattr(cursor, "code", None),
+        ):
+            if isinstance(raw, int) and not isinstance(raw, bool) and 100 <= raw <= 599:
+                return raw
+        cursor = cursor.__cause__ or cursor.__context__
+    return None
+
+
+def _looks_like_auth_or_non_404_text(error: str | None) -> bool:
+    text = str(error or "").lower()
+    if not text:
+        return False
+    if _NON_404_STATUS_RE.search(text):
+        return True
+    return any(
+        marker in text
+        for marker in (
+            "unauthorized",
+            "forbidden",
+            "gatedrepoerror",
+            "gated repo",
+            "access to model",
+            "cannot access gated",
+            "invalid username or password",
+            "invalid token",
+            "timeout",
+            "timed out",
+            "connection",
+            "temporary failure",
+            "rate limit",
+        )
+    )
+
+
 def _looks_like_repo_not_found_text(error: str | None) -> bool:
     text = str(error or "").lower()
     if not text:
+        return False
+    if _looks_like_auth_or_non_404_text(text):
         return False
     if any(
         file_marker in text
@@ -1155,13 +1204,18 @@ def _looks_like_repo_not_found_text(error: str | None) -> bool:
 
 
 def _is_hf_repo_not_found_exception(exc: BaseException) -> bool:
-    if isinstance(exc, HFRepositoryNotFoundError):
-        return True
     if isinstance(exc, HFMissingArtifactFileError):
         return False
+    status_code = _exception_http_status_code(exc)
+    if status_code is not None and status_code != 404:
+        return False
+    if _looks_like_auth_or_non_404_text(str(exc)):
+        return False
+
     try:
         from huggingface_hub.errors import (
             EntryNotFoundError,
+            GatedRepoError,
             LocalEntryNotFoundError,
             RemoteEntryNotFoundError,
             RepositoryNotFoundError,
@@ -1169,22 +1223,35 @@ def _is_hf_repo_not_found_exception(exc: BaseException) -> bool:
 
         if isinstance(
             exc,
-            (EntryNotFoundError, RemoteEntryNotFoundError, LocalEntryNotFoundError),
+            (
+                EntryNotFoundError,
+                RemoteEntryNotFoundError,
+                LocalEntryNotFoundError,
+                GatedRepoError,
+            ),
         ):
             return False
         if isinstance(exc, RepositoryNotFoundError):
-            return True
+            # HF Hub raises RepositoryNotFoundError with HTTP 401/403 for
+            # private repos or invalid credentials; require HTTP 404 when a
+            # response status is attached.
+            return status_code == 404 if status_code is not None else True
     except Exception:
         pass
+
+    if isinstance(exc, HFRepositoryNotFoundError):
+        return True
     name = type(exc).__name__
     if name in {
         "EntryNotFoundError",
         "RemoteEntryNotFoundError",
         "LocalEntryNotFoundError",
+        "GatedRepoError",
+        "FileNotFoundError",
     }:
         return False
     if name == "RepositoryNotFoundError":
-        return True
+        return status_code == 404 if status_code is not None else True
     return _looks_like_repo_not_found_text(str(exc))
 
 
@@ -1216,9 +1283,9 @@ def _hf_resolve_repo_sha(
             ) from exc
         return None, str(exc)
     sha = getattr(info, "sha", None)
-    if isinstance(sha, str) and sha.strip():
-        return sha.strip(), None
-    return None, None
+    if isinstance(sha, str) and _is_commit_sha(sha):
+        return sha.strip().lower(), None
+    return None, f"HF repository {repo_id} did not return a valid 40-hex commit SHA: {sha!r}"
 
 
 def _hf_list_repo_files(
@@ -1744,6 +1811,38 @@ def _inspect_hf_pair_half(
                 and not _is_mtp_sidecar_path(name)
             )
         )
+        # If any shard uses multi-shard naming (e.g. model-00001-of-00002.safetensors),
+        # require model.safetensors.index.json AND verify every 00001..0000N shard exists.
+        multi_shard_groups: set[tuple[str, str, int, int]] = set()
+        malformed_shards: list[str] = []
+        for shard_path in weight_shards:
+            rel_parent = shard_path.rsplit("/", 1)[0]
+            shard_name = shard_path.rsplit("/", 1)[-1]
+            match = _MULTI_SHARD_SAFETENSORS_RE.match(shard_name)
+            if match is None:
+                continue
+            idx_str = match.group("index")
+            total_str = match.group("total")
+            idx_val = int(idx_str)
+            total_val = int(total_str)
+            width = max(len(idx_str), len(total_str))
+            if total_val < 1 or idx_val < 1 or idx_val > total_val:
+                malformed_shards.append(shard_path)
+            else:
+                multi_shard_groups.add((rel_parent, match.group("stem"), width, total_val))
+        if multi_shard_groups or malformed_shards:
+            index_error = f"missing required {index_file} for multi-shard weights"
+            expected_multi: set[str] = set()
+            for rel_parent, stem, width, total_val in multi_shard_groups:
+                for shard_idx in range(1, total_val + 1):
+                    expected_multi.add(
+                        f"{rel_parent}/{stem}-{shard_idx:0{width}d}-of-{total_val:0{width}d}.safetensors"
+                    )
+            missing_shards = tuple(sorted(s for s in expected_multi if s not in files))
+            if malformed_shards and not missing_shards:
+                index_error = (
+                    f"{index_error}; invalid multi-shard numbering: {malformed_shards}"
+                )
 
     issues: list[str] = []
     if not config_exists:
@@ -1789,8 +1888,8 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         sha, sha_error = _call_with_optional_revision(
             _hf_resolve_repo_sha, repo_id, revision=pinned_revision
         )
-        if sha:
-            resolved_revision = sha
+        if sha and _is_commit_sha(sha):
+            resolved_revision = sha.strip().lower()
         elif sha_error and _looks_like_repo_not_found_text(sha_error):
             raise HFRepositoryNotFoundError(
                 f"HF repository {repo_id} not found: {sha_error}"
@@ -2016,6 +2115,7 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
     if vision_declared or index_vision_keys:
         if vision_shards and should_fetch_vision_headers:
             header_vision_infos: list[TensorInfo] = []
+            header_keys_by_shard: dict[str, set[str]] = {}
             header_errors: list[str] = []
             for shard in vision_shards:
                 if shard not in files:
@@ -2029,15 +2129,32 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
                 )
                 if shard_err:
                     header_errors.append(f"{shard}: {shard_err}")
+                shard_vkeys: set[str] = set()
                 for info in shard_infos:
                     if info.key.startswith(_VISION_TENSOR_PREFIXES):
                         header_vision_infos.append(info)
+                        shard_vkeys.add(info.key)
+                header_keys_by_shard[shard] = shard_vkeys
             if header_errors:
                 vision_header_error = "; ".join(header_errors)
             else:
                 vision_header_verified = True
             header_vision_keys = {info.key for info in header_vision_infos}
-            vision_header_tensors = len(header_vision_keys)
+            if weight_map:
+                matched_index_and_header_keys = {
+                    key
+                    for key in (index_vision_keys & header_vision_keys)
+                    if isinstance(weight_map.get(key), str)
+                    and key
+                    in header_keys_by_shard.get(
+                        _strip_leading_relative_path(f"{shard_prefix}{weight_map[key]}"),
+                        set(),
+                    )
+                }
+                effective_vision_keys = matched_index_and_header_keys
+            else:
+                effective_vision_keys = header_vision_keys
+            vision_header_tensors = len(effective_vision_keys)
             vision_dtypes = tuple(
                 sorted({info.dtype.upper() for info in header_vision_infos if info.dtype})
             )
@@ -2046,7 +2163,11 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
             )
             vision_expected_tensors = min_count
             if expected_keys:
-                vision_missing_keys = tuple(sorted(expected_keys - header_vision_keys))
+                missing_keys = set(expected_keys - effective_vision_keys)
+                if weight_map:
+                    missing_keys |= expected_keys - index_vision_keys
+                missing_keys |= expected_keys - header_vision_keys
+                vision_missing_keys = tuple(sorted(missing_keys))
         else:
             expected_keys, min_count = _expected_vision_tower_keys(
                 config, index_vision_keys
@@ -2299,13 +2420,15 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
     }
     if config_exists and (vision_declared or local_index_vision_keys):
         local_vision_shards: list[Path] = []
+        local_wmap: dict[str, Any] | None = None
         index_path = model_path / "model.safetensors.index.json"
         if index_path.is_file():
             try:
-                local_wmap = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map")
+                parsed_wmap = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map")
             except Exception:
-                local_wmap = None
-            if isinstance(local_wmap, dict):
+                parsed_wmap = None
+            if isinstance(parsed_wmap, dict):
+                local_wmap = parsed_wmap
                 shard_names = sorted(
                     {
                         str(shard)
@@ -2321,18 +2444,31 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
         existing_shards = [p for p in local_vision_shards if p.is_file()]
         if local_vision_shards and len(existing_shards) == len(local_vision_shards):
             header_infos: list[TensorInfo] = []
+            local_keys_by_shard: dict[str, set[str]] = {}
             header_errs: list[str] = []
             for shard_path in existing_shards:
                 infos, err = _safetensors_header_tensor_infos(shard_path)
                 if err:
                     header_errs.append(f"{shard_path.name}: {err}")
+                shard_vkeys: set[str] = set()
                 for info in infos:
                     if info.key.startswith(_VISION_TENSOR_PREFIXES):
                         header_infos.append(info)
+                        shard_vkeys.add(info.key)
+                local_keys_by_shard[shard_path.name] = shard_vkeys
             if not header_errs:
                 local_vision_header_verified = True
                 header_keys = {info.key for info in header_infos}
-                local_vision_header_tensors = len(header_keys)
+                if local_wmap is not None:
+                    effective_local_vkeys = {
+                        key
+                        for key in (local_index_vision_keys & header_keys)
+                        if isinstance(local_wmap.get(key), str)
+                        and key in local_keys_by_shard.get(Path(str(local_wmap[key])).name, set())
+                    }
+                else:
+                    effective_local_vkeys = header_keys
+                local_vision_header_tensors = len(effective_local_vkeys)
                 local_vision_dtypes = tuple(
                     sorted({info.dtype.upper() for info in header_infos if info.dtype})
                 )
@@ -2341,7 +2477,11 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
                 )
                 local_vision_expected = min_count
                 if expected_keys:
-                    local_vision_missing = tuple(sorted(expected_keys - header_keys))
+                    missing_local = set(expected_keys - effective_local_vkeys)
+                    if local_wmap is not None:
+                        missing_local |= expected_keys - local_index_vision_keys
+                    missing_local |= expected_keys - header_keys
+                    local_vision_missing = tuple(sorted(missing_local))
             else:
                 local_vision_header_error = "; ".join(header_errs)
                 expected_keys, min_count = _expected_vision_tower_keys(

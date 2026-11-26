@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
+import re
 from pathlib import Path
+from typing import Any
 
 from .trace_metrics import mtp_economics, sample_intervals
 
@@ -41,6 +44,40 @@ def load_system_log(path: str | None) -> list[dict]:
         return [json.loads(line) for line in handle if line.strip()]
 
 
+def _positive_port(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _record_port(rec: dict[str, Any]) -> int | None:
+    for key in ("port", "server_port", "daemon_port", "_inferred_port"):
+        parsed = _positive_port(rec.get(key))
+        if parsed is not None:
+            return parsed
+    for container_key in ("health", "startup"):
+        nested = rec.get(container_key)
+        if isinstance(nested, dict):
+            parsed = _positive_port(nested.get("port"))
+            if parsed is not None:
+                return parsed
+            startup = nested.get("startup")
+            if isinstance(startup, dict):
+                parsed = _positive_port(startup.get("port"))
+                if parsed is not None:
+                    return parsed
+    for url_key in ("url", "base_url", "server_url"):
+        raw_url = rec.get(url_key)
+        if isinstance(raw_url, str) and raw_url.strip():
+            match = re.search(r":(\d+)(?:/|$)", raw_url.strip())
+            if match:
+                parsed = int(match.group(1))
+                if parsed > 0:
+                    return parsed
+    return None
+
+
 def _filter_system_for_window(
     system: list[dict],
     *,
@@ -48,30 +85,43 @@ def _filter_system_for_window(
     end: float,
     port: int | None = None,
 ) -> list[dict]:
-    """Filter ``system.jsonl`` records to ``[start, end]`` and matching daemon port."""
+    """Filter ``system.jsonl`` records to ``[start, end]`` and matching daemon port.
+
+    Drops foreign-port samples cleanly whenever ``port`` is known, including
+    samples whose inferred runtime port differs or untagged samples inside a
+    port-tagged system log.
+    """
+    rec_list = [rec for rec in system if isinstance(rec, dict)]
+    target_port = _positive_port(port)
+
+    first_runtime_port: int | None = None
+    any_known_port = False
+    for rec in rec_list:
+        rec_port = _record_port(rec)
+        if rec_port is not None:
+            any_known_port = True
+            if first_runtime_port is None and rec.get("ev") == "runtime":
+                first_runtime_port = rec_port
+
     filtered: list[dict] = []
     current_port: int | None = None
-    target_port = int(port) if isinstance(port, (int, float)) and not isinstance(port, bool) and port else None
-    for rec in system:
-        if not isinstance(rec, dict):
-            continue
+    for rec in rec_list:
         if rec.get("ev") == "runtime":
-            rec_port = rec.get("port")
-            if isinstance(rec_port, (int, float)) and not isinstance(rec_port, bool):
-                current_port = int(rec_port)
-            else:
-                current_port = None
+            current_port = _record_port(rec)
             continue
         if rec.get("ev") != "system":
             continue
-        rec_port = rec.get("port")
+        rec_port = _record_port(rec)
         eff_port = (
-            int(rec_port)
-            if isinstance(rec_port, (int, float)) and not isinstance(rec_port, bool)
-            else current_port
+            rec_port
+            if rec_port is not None
+            else (current_port if current_port is not None else first_runtime_port)
         )
-        if target_port is not None and eff_port is not None and eff_port != target_port:
-            continue
+        if target_port is not None:
+            if eff_port is not None and eff_port != target_port:
+                continue
+            if eff_port is None and any_known_port:
+                continue
         ts = rec.get("ts", 0)
         if start <= ts <= end:
             filtered.append(rec)
@@ -94,7 +144,7 @@ def request_diagnostics(
                  for i, n in enumerate(drafted)] if cycles else []
     end = receipt.get("logged_at_s") or 0
     start = end - (receipt.get("request_elapsed_s") or 0)
-    effective_port = port if port is not None else receipt.get("port")
+    effective_port = _positive_port(port) or _positive_port(receipt.get("port"))
     system = _filter_system_for_window(system, start=start, end=end, port=effective_port)
     for interval in intervals:
         recent = [s for s in system if 0 <= interval["end_s"] - s["ts"] <= 5]

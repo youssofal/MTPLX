@@ -427,7 +427,30 @@ def test_scan_installed_models_orders_catalog_first_and_skips_partials(tmp_path)
         encoding="utf-8",
     )
     _write_complete_model(pair / "target")
+    (pair / "target" / "tokenizer.json").write_text("{}", encoding="utf-8")
     _write_complete_model(pair / "assistant")
+    (pair / "assistant" / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    # Local model-library Gemma pair missing target or assistant tokenizer must be rejected (R2.2).
+    missing_assistant_tok_pair = cache / "missing-assistant-tokenizer-pair"
+    missing_assistant_tok_pair.mkdir()
+    (missing_assistant_tok_pair / "mtplx_pair.json").write_text(
+        json.dumps({"layout": {"target": "target", "assistant": "assistant"}}),
+        encoding="utf-8",
+    )
+    _write_complete_model(missing_assistant_tok_pair / "target")
+    (missing_assistant_tok_pair / "target" / "tokenizer.json").write_text("{}", encoding="utf-8")
+    _write_complete_model(missing_assistant_tok_pair / "assistant")
+
+    missing_target_tok_pair = cache / "missing-target-tokenizer-pair"
+    missing_target_tok_pair.mkdir()
+    (missing_target_tok_pair / "mtplx_pair.json").write_text(
+        json.dumps({"layout": {"target": "target", "assistant": "assistant"}}),
+        encoding="utf-8",
+    )
+    _write_complete_model(missing_target_tok_pair / "target")
+    _write_complete_model(missing_target_tok_pair / "assistant")
+    (missing_target_tok_pair / "assistant" / "tokenizer.json").write_text("{}", encoding="utf-8")
 
     # An incomplete Gemma pair directory (empty target/assistant or missing assistant weights)
     # must NEVER be accepted as a complete install.

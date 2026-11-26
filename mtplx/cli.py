@@ -3085,8 +3085,8 @@ def build_parser() -> argparse.ArgumentParser:
     stop_p.add_argument(
         "--grace-seconds",
         type=float,
-        default=10.0,
-        help="Seconds to wait after SIGTERM before escalating to SIGKILL.",
+        default=None,
+        help="Seconds to wait after SIGTERM before escalating to SIGKILL (default: 10s, or 15s for a JIT router).",
     )
     stop_p.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON"

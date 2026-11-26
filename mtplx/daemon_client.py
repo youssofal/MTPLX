@@ -12,6 +12,7 @@ bootstraps.
 from __future__ import annotations
 
 import http.client
+import inspect
 import ipaddress
 import json
 import os
@@ -43,6 +44,15 @@ ATTACH_CHAT_CONNECT_TIMEOUT_S = 5.0
 # (or a dead connection) puts nothing on the wire for this long, so waiting
 # it out never trips on a slow prefill of a large prompt.
 ATTACH_CHAT_INACTIVITY_TIMEOUT_S = 120.0
+DEFAULT_STOP_GRACE_S = 10.0
+JIT_ROUTER_STOP_GRACE_S = 15.0
+
+
+def _format_host_port(host: str, port: int) -> str:
+    clean = str(host or "").strip()
+    if ":" in clean and not (clean.startswith("[") and clean.endswith("]")):
+        return f"[{clean}]:{int(port)}"
+    return f"{clean}:{int(port)}"
 
 
 @dataclass(frozen=True)
@@ -60,7 +70,7 @@ class RunningDaemon:
 
     @property
     def base_url(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        return f"http://{_format_host_port(self.host, self.port)}"
 
     @property
     def owned_by_app(self) -> bool:
@@ -395,7 +405,7 @@ def _probe_daemon_health(
     only after confirming MTPLX identity."""
 
     connect_host = _connect_host(host)
-    netloc = f"{connect_host}:{int(port)}"
+    netloc = _format_host_port(connect_host, port)
     url = f"http://{netloc}/health"
 
     # Phase 1: Always probe without credentials so an API key is never sent
@@ -669,15 +679,160 @@ class ForeignListener:
         return bool(self.launch_id)
 
 
-def listening_process_ids(port: int) -> list[int]:
-    """PIDs with a TCP listener on ``port`` (``lsof``; empty on failure)."""
+def _parse_lsof_listen_endpoint(name: str) -> tuple[str, int] | None:
+    """Parse an ``lsof -nP -F n`` TCP LISTEN endpoint into ``(bind_host, port)``."""
+    text = str(name or "").strip()
+    if not text or "->" in text:
+        return None
+    if text.startswith("["):
+        host_part, sep, port_part = text[1:].partition("]:")
+        if not sep:
+            return None
+    else:
+        host_part, sep, port_part = text.rpartition(":")
+        if not sep:
+            return None
+    try:
+        parsed_port = int(port_part)
+    except ValueError:
+        return None
+    if parsed_port <= 0 or not host_part:
+        return None
+    return host_part, parsed_port
+
+
+def _resolve_target_local_ips(
+    host: str, port: int
+) -> set[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Resolve the addressed local host into concrete IP address objects."""
+    raw = _connect_host(str(host or "").strip())
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    raw = raw.split("%", 1)[0].strip()
+    if not raw:
+        return set()
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        resolved: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+        try:
+            for _fam, _socktype, _proto, _canon, sockaddr in socket.getaddrinfo(
+                raw, int(port), type=socket.SOCK_STREAM
+            ):
+                if not sockaddr:
+                    continue
+                ip_text = str(sockaddr[0]).split("%", 1)[0]
+                try:
+                    ip_obj = ipaddress.ip_address(ip_text)
+                except ValueError:
+                    continue
+                resolved.add(ip_obj)
+                if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+                    resolved.add(ip_obj.ipv4_mapped)
+        except OSError:
+            pass
+        if not resolved and raw.lower() == "localhost":
+            return {ipaddress.IPv4Address("127.0.0.1"), ipaddress.IPv6Address("::1")}
+        return resolved
+    out: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = {addr}
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        out.add(addr.ipv4_mapped)
+    return out
+
+
+def _listen_endpoint_matches_target_ips(
+    sock_type: str | None,
+    bind_host: str,
+    target_ips: set[ipaddress.IPv4Address | ipaddress.IPv6Address],
+) -> bool:
+    """True iff a TCP listener bound to ``(sock_type, bind_host)`` can serve ``target_ips``."""
+    if not target_ips:
+        return False
+    clean_bind = bind_host.strip()
+    if clean_bind.startswith("[") and clean_bind.endswith("]"):
+        clean_bind = clean_bind[1:-1]
+    clean_bind = clean_bind.split("%", 1)[0].strip()
+    if not clean_bind:
+        return False
+    has_v4 = any(ip.version == 4 for ip in target_ips)
+    has_v6 = any(ip.version == 6 for ip in target_ips)
+    norm_type = str(sock_type or "").strip().lower()
+    if clean_bind == "*":
+        if norm_type == "ipv4":
+            return has_v4
+        if norm_type == "ipv6":
+            # Dual-stack IPv6 wildcard (`::` / `*:port`) serves IPv6 and may
+            # also accept IPv4 connections when IPV6_V6ONLY=0.
+            return has_v6 or has_v4
+        return True
+    try:
+        bind_ip = ipaddress.ip_address(clean_bind)
+    except ValueError:
+        return False
+    if bind_ip == ipaddress.IPv4Address("0.0.0.0"):
+        return has_v4
+    if bind_ip == ipaddress.IPv6Address("::"):
+        return has_v6 or has_v4
+    if isinstance(bind_ip, ipaddress.IPv6Address) and bind_ip.ipv4_mapped is not None:
+        return bind_ip in target_ips or bind_ip.ipv4_mapped in target_ips
+    return bind_ip in target_ips
+
+
+def _parse_lsof_listening_pids(
+    stdout: str,
+    port: int,
+    *,
+    host: str | None = None,
+) -> list[int]:
+    """Parse ``lsof -nP -iTCP:<port> -sTCP:LISTEN -F ptn`` output, matching both bind address and port."""
+    target_port = int(port)
+    target_ips = _resolve_target_local_ips(host, target_port) if host is not None else None
+    pids: list[int] = []
+    seen: set[int] = set()
+    current_pid: int | None = None
+    current_type: str | None = None
+    for raw_line in stdout.splitlines():
+        if not raw_line:
+            continue
+        tag, value = raw_line[0], raw_line[1:].strip()
+        if tag == "p":
+            current_type = None
+            try:
+                parsed_pid = int(value)
+            except ValueError:
+                current_pid = None
+                continue
+            current_pid = parsed_pid if parsed_pid > 1 else None
+        elif tag == "f":
+            current_type = None
+        elif tag == "t":
+            current_type = value
+        elif tag == "n" and current_pid is not None:
+            endpoint = _parse_lsof_listen_endpoint(value)
+            if endpoint is None:
+                continue
+            bind_host, bind_port = endpoint
+            if bind_port != target_port:
+                continue
+            if target_ips is not None and not _listen_endpoint_matches_target_ips(
+                current_type, bind_host, target_ips
+            ):
+                continue
+            if current_pid not in seen:
+                seen.add(current_pid)
+                pids.append(current_pid)
+    return pids
+
+
+def listening_process_ids(port: int, *, host: str | None = None) -> list[int]:
+    """PIDs with a TCP listener on ``port`` (optionally filtered to ``host``'s local address)."""
 
     lsof_bin = "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else shutil.which("lsof")
     if not lsof_bin:
         return []
     try:
         proc = subprocess.run(
-            [lsof_bin, "-nP", f"-iTCP:{int(port)}", "-sTCP:LISTEN", "-t"],
+            [lsof_bin, "-nP", f"-iTCP:{int(port)}", "-sTCP:LISTEN", "-F", "ptn"],
             capture_output=True,
             text=True,
             timeout=10.0,
@@ -685,15 +840,25 @@ def listening_process_ids(port: int) -> list[int]:
         )
     except (OSError, subprocess.SubprocessError):
         return []
-    pids: list[int] = []
-    for line in proc.stdout.splitlines():
-        try:
-            pid = int(line.strip())
-        except ValueError:
-            continue
-        if pid > 1:
-            pids.append(pid)
-    return pids
+    return _parse_lsof_listening_pids(proc.stdout, int(port), host=host)
+
+
+_listening_pids_on_port = listening_process_ids
+
+
+def _call_listening_process_ids(port: int, *, host: str | None = None) -> list[int]:
+    if host is None:
+        return listening_process_ids(port)
+    try:
+        params = inspect.signature(listening_process_ids).parameters
+        accepts_host = "host" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_host = True
+    if accepts_host:
+        return listening_process_ids(port, host=host)
+    return listening_process_ids(port)
 
 
 def process_app_launch_id(pid: int) -> str | None:
@@ -895,14 +1060,22 @@ def _pid_looks_like_local_mtplx(pid: int) -> bool:
     return False
 
 
-def _verify_local_pid_owns_port(pid: int, port: int) -> tuple[bool, str]:
-    """Confirm that local ``pid`` owns the TCP listener on ``port`` before signaling.
+def _is_jit_router_daemon(daemon: RunningDaemon) -> bool:
+    jit = daemon.health.get("jit") if isinstance(daemon.health, Mapping) else None
+    return bool(jit is True or (isinstance(jit, Mapping) and jit.get("enabled")))
 
-    Requires verified local socket ownership from ``lsof``; never falls back to
-    command-line text matching when listening-socket discovery is empty or fails.
+
+def _verify_local_pid_owns_port(
+    pid: int, port: int, *, host: str | None = None
+) -> tuple[bool, str]:
+    """Confirm that local ``pid`` owns the TCP listener on ``host:port`` before signaling.
+
+    Requires verified local socket ownership from ``lsof`` matching BOTH the
+    addressed local IP/host (or compatible wildcard) and port; never falls back
+    to command-line text matching when listening-socket discovery is empty or fails.
     """
 
-    listening = listening_process_ids(port)
+    listening = _call_listening_process_ids(port, host=host)
     if not listening:
         return False, "pid_unverified"
     if pid in listening:
@@ -914,18 +1087,19 @@ def stop_daemon(
     host: str,
     port: int,
     *,
-    grace_s: float = 10.0,
+    grace_s: float | None = None,
     timeout: float = 1.5,
     api_key: str | None = None,
     kill: Callable[[int, int], None] = os.kill,
     sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
     verify_pid_owner: Callable[[int, int], bool] | None = None,
 ) -> dict[str, Any]:
     """Stop the local MTPLX daemon on ``host:port`` via its verified local pid.
 
     Refuses non-loopback hosts outright (never passes a remote server's PID
     to local ``os.kill``). On loopback, verifies the PID is ``> 1`` and owns
-    the local listening socket on ``port`` before ``SIGTERM`` and rechecks
+    the local listening socket on ``host:port`` before ``SIGTERM`` and rechecks
     ownership/identity before escalating to ``SIGKILL``.
     """
 
@@ -967,7 +1141,9 @@ def stop_daemon(
         owner_ok = bool(verify_pid_owner(daemon.pid, int(port)))
         owner_reason = "ok" if owner_ok else "pid_mismatch"
     else:
-        owner_ok, owner_reason = _verify_local_pid_owns_port(daemon.pid, int(port))
+        owner_ok, owner_reason = _verify_local_pid_owns_port(
+            daemon.pid, int(port), host=host
+        )
     if not owner_ok:
         return {
             "ok": False,
@@ -975,6 +1151,16 @@ def stop_daemon(
             "pid": daemon.pid,
             "port": int(port),
         }
+
+    is_jit_router = _is_jit_router_daemon(daemon)
+    if grace_s is None:
+        effective_grace_s = (
+            JIT_ROUTER_STOP_GRACE_S if is_jit_router else DEFAULT_STOP_GRACE_S
+        )
+    else:
+        effective_grace_s = max(0.0, float(grace_s))
+        if is_jit_router and effective_grace_s > 0.0:
+            effective_grace_s = max(effective_grace_s, JIT_ROUTER_STOP_GRACE_S)
 
     pre_launch_id = process_app_launch_id(daemon.pid)
     pre_identity = _process_identity(daemon.pid)
@@ -1007,9 +1193,9 @@ def stop_daemon(
             if pre_launch_id is not None or pre_identity != (None, None):
                 return _same_process_identity()
             return True
-        listening = listening_process_ids(int(port))
+        listening = _call_listening_process_ids(int(port), host=host)
         if listening and daemon.pid not in listening:
-            # Another process now owns this port — refuse to SIGKILL old PID.
+            # Another process now owns this host:port — refuse to SIGKILL old PID.
             return False
         # Always verify the captured pre-SIGTERM process identity (lstart/command
         # and/or app launch id) before escalating to SIGKILL — even when daemon.pid
@@ -1033,8 +1219,8 @@ def stop_daemon(
             "pid": daemon.pid,
             "port": int(port),
         }
-    deadline = time.monotonic() + max(0.0, float(grace_s))
-    while time.monotonic() < deadline:
+    deadline = clock() + effective_grace_s
+    while clock() < deadline:
         if not process_alive():
             return {
                 "ok": True,

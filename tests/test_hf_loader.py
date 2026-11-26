@@ -2050,3 +2050,168 @@ def test_structured_pull_update_replaces_same_size_changed_shard_after_transfer_
     )
     assert _SHARD in aria2_fetched
     assert (cached_a2 / _SHARD).read_bytes() == new_bytes
+
+
+def test_r2_3_low_disk_update_preserves_working_revision_a_shards(tmp_path: Path, monkeypatch):
+    """R2.3: disk headroom check must run BEFORE _discard_superseded_transfers so rev A survives low disk."""
+    from mtplx import hf_loader
+
+    old_bytes = b"working-rev-a-shard"
+    new_bytes = b"updated-rev-b-shard"
+    sha_a = "1" * 40
+    sha_b = "2" * 40
+    old_digest = hashlib.sha256(old_bytes).hexdigest()
+    new_digest = hashlib.sha256(new_bytes).hexdigest()
+
+    _install_fake_hub(
+        monkeypatch,
+        _remote_pack(old_bytes),
+        blob_ids={_SHARD: "blob-a"},
+        sha256={_SHARD: old_digest},
+        sha=sha_a,
+    )
+    res_a = pull_model(
+        "mtplx/example",
+        cache_dir=tmp_path,
+        progress_callback=lambda _e: None,
+        progress_interval_s=0,
+    )
+    cached = Path(res_a["path"])
+    assert (cached / _SHARD).read_bytes() == old_bytes
+
+    # Switch remote to rev B and simulate low free disk (< 5 GiB headroom).
+    _install_fake_hub(
+        monkeypatch,
+        _remote_pack(new_bytes),
+        blob_ids={_SHARD: "blob-b"},
+        sha256={_SHARD: new_digest},
+        sha=sha_b,
+    )
+    monkeypatch.setattr(
+        hf_loader.shutil,
+        "disk_usage",
+        lambda _root: SimpleNamespace(free=1 * 1024**3),
+    )
+
+    with pytest.raises(RuntimeError, match="insufficient free disk space"):
+        pull_model(
+            "mtplx/example",
+            cache_dir=tmp_path,
+            progress_callback=lambda _e: None,
+            progress_interval_s=0,
+        )
+
+    # Revision A's working shard MUST still be intact on disk!
+    assert (cached / _SHARD).is_file()
+    assert (cached / _SHARD).read_bytes() == old_bytes
+
+
+def test_r2_3_interrupted_transfer_marker_blocks_blind_reuse_of_pin_a(tmp_path: Path, monkeypatch):
+    """R2.3: when .mtplx-transfer.json for rev B coexists with .mtplx-source.json for rev A,
+    never return reused_existing=True for pin A or delete B's transfer marker unless A's files
+    cryptographically match A's manifest on disk."""
+    from mtplx import hf_loader
+
+    bytes_a = b"revision-a-bytes"
+    bytes_b = b"revision-b-bytes"
+    assert len(bytes_a) == len(bytes_b)
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    digest_a = hashlib.sha256(bytes_a).hexdigest()
+    digest_b = hashlib.sha256(bytes_b).hexdigest()
+
+    pack_a = _remote_pack(bytes_a)
+    files_a = {
+        name: {
+            "size": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }
+        for name, content in pack_a.items()
+    }
+
+    cached = tmp_path / "mtplx--example"
+    cached.mkdir(parents=True)
+    for name, content in pack_a.items():
+        (cached / name).write_bytes(content)
+    # Completed source marker for A.
+    (cached / ".mtplx-source.json").write_text(
+        json.dumps(
+            {
+                "repo_id": "mtplx/example",
+                "revision": sha_a,
+                "resolved_sha": sha_a,
+                "files": files_a,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Simulate an interrupted update to B that ALREADY overwrote _SHARD on disk!
+    (cached / _SHARD).write_bytes(bytes_b)
+    (cached / ".mtplx-transfer.json").write_text(
+        json.dumps(
+            {
+                "repo_id": "mtplx/example",
+                "revision": sha_b,
+                "files": {_SHARD: {"blob_id": "blob-b", "sha256": digest_b}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) Offline pull for pin A MUST refuse reuse AND preserve .mtplx-transfer.json.
+    with monkeypatch.context() as mp:
+        mp.setattr(hf_loader, "_query_repo_snapshot", lambda _r, revision=None: (None, None))
+        mp.setitem(
+            sys.modules,
+            "huggingface_hub",
+            SimpleNamespace(
+                snapshot_download=lambda **_kw: (_ for _ in ()).throw(RuntimeError("offline-sync-needed"))
+            ),
+        )
+        with pytest.raises(RuntimeError, match="offline-sync-needed"):
+            pull_model("mtplx/example", cache_dir=tmp_path, revision=sha_a)
+    assert (cached / ".mtplx-transfer.json").is_file()
+
+    # 2) Online pull for pin A MUST NOT return reused_existing=True — it re-downloads A's shard!
+    digests_a = {
+        name: hashlib.sha256(content).hexdigest() for name, content in pack_a.items()
+    }
+    _install_fake_hub(
+        monkeypatch,
+        pack_a,
+        blob_ids={_SHARD: "blob-a"},
+        sha256=digests_a,
+        sha=sha_a,
+    )
+    repaired = pull_model(
+        "mtplx/example",
+        cache_dir=tmp_path,
+        revision=sha_a,
+        progress_callback=lambda _e: None,
+        progress_interval_s=0,
+    )
+    assert repaired["reused_existing"] is False
+    assert (cached / _SHARD).read_bytes() == bytes_a
+    assert not (cached / ".mtplx-transfer.json").exists()
+
+    # 3) If a stale transfer marker exists while ALL of A's files DO match A's manifest digests,
+    #    reuse succeeds cleanly and clears the stale transfer marker.
+    (cached / ".mtplx-transfer.json").write_text(
+        json.dumps(
+            {
+                "repo_id": "mtplx/example",
+                "revision": sha_b,
+                "files": {_SHARD: {"blob_id": "blob-b", "sha256": digest_b}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    reused = pull_model(
+        "mtplx/example",
+        cache_dir=tmp_path,
+        revision=sha_a,
+        progress_callback=lambda _e: None,
+        progress_interval_s=0,
+    )
+    assert reused["reused_existing"] is True
+    assert not (cached / ".mtplx-transfer.json").exists()

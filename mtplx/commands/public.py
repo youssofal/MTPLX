@@ -27,7 +27,7 @@ import importlib.metadata
 import importlib.util
 import re
 import webbrowser
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -3265,7 +3265,8 @@ def cmd_stop_public(args: Any) -> int:
             return 1
         port = daemons[0].port
 
-    grace_s = float(getattr(args, "grace_seconds", 10.0))
+    raw_grace = getattr(args, "grace_seconds", None)
+    grace_s = float(raw_grace) if raw_grace is not None else None
     result = stop_daemon(host, int(port), grace_s=grace_s, api_key=api_key)
     if result.get("ok"):
         emit(
@@ -15318,22 +15319,106 @@ def _resolve_terminal_attach_api_key(args: Any) -> tuple[str | None, str | None]
     return None, None
 
 
-def _terminal_attach_probe_ports(args: Any) -> tuple[int, ...]:
+def _explicit_terminal_port(
+    args: Any, cli_flags: set[str] | None = None
+) -> int | None:
+    """Return the user-specified port when explicitly provided, else None."""
+    flags = cli_flags if cli_flags is not None else getattr(args, "_cli_flags", None)
+    raw_port = getattr(args, "port", None)
+    if raw_port is None or isinstance(raw_port, bool):
+        return None
+    try:
+        port_val = int(raw_port)
+    except (TypeError, ValueError):
+        return None
+    if port_val <= 0:
+        return None
+    if flags is not None:
+        return port_val if "port" in flags else None
+    # Synthetic Namespace built without `_cli_flags` that specifies a `port`.
+    return port_val
+
+
+def _terminal_attach_probe_ports(
+    args: Any, *, cli_flags: set[str] | None = None
+) -> tuple[int, ...]:
     from mtplx.daemon_client import default_probe_ports
 
-    ports: list[int] = []
-    raw_port = getattr(args, "port", None)
-    if raw_port is not None and not isinstance(raw_port, bool):
-        try:
-            explicit_port = int(raw_port)
-        except (TypeError, ValueError):
-            explicit_port = 0
-        if explicit_port > 0:
-            ports.append(explicit_port)
-    for candidate in default_probe_ports():
-        if candidate not in ports:
-            ports.append(int(candidate))
-    return tuple(ports)
+    explicit_port = _explicit_terminal_port(args, cli_flags)
+    if explicit_port is not None:
+        # When --port is explicitly passed, probe ONLY that explicit port so we
+        # never probe unrelated daemons or send credentials to another port.
+        return (explicit_port,)
+    return tuple(int(candidate) for candidate in default_probe_ports())
+
+
+def _daemon_is_loading_worker(daemon: Any) -> tuple[bool, str | None]:
+    """True when a daemon (such as a JIT router) is actively loading/swapping a worker."""
+    health = getattr(daemon, "health", None)
+    if not isinstance(health, Mapping):
+        return False, None
+    jit = health.get("jit")
+    jit_map = jit if isinstance(jit, Mapping) else {}
+    startup = health.get("startup")
+    startup_map = startup if isinstance(startup, Mapping) else {}
+
+    loading_model_raw = (
+        jit_map.get("loading_model")
+        or health.get("loading_model")
+        or jit_map.get("swapping_to")
+        or jit_map.get("target_model")
+    )
+    loading_model = (
+        str(loading_model_raw).strip()
+        if isinstance(loading_model_raw, str) and loading_model_raw.strip()
+        else None
+    )
+
+    if bool(health.get("loading")) or bool(jit_map.get("loading")):
+        return True, loading_model
+    if loading_model is not None:
+        return True, loading_model
+
+    for state_raw in (jit_map.get("state"), health.get("state")):
+        state = str(state_raw or "").strip().lower()
+        if state in {"loading", "starting", "swapping", "warming", "busy"}:
+            return True, loading_model
+
+    for pid_key in ("worker_pid", "loading_pid", "child_pid"):
+        raw_pid = jit_map.get(pid_key)
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1:
+            return True, loading_model
+
+    router_pid = jit_map.get("router_pid")
+    startup_pid = startup_map.get("pid")
+    if (
+        isinstance(router_pid, int)
+        and not isinstance(router_pid, bool)
+        and isinstance(startup_pid, int)
+        and not isinstance(startup_pid, bool)
+        and startup_pid > 1
+        and startup_pid != router_pid
+    ):
+        return True, loading_model
+
+    return False, None
+
+
+def _refuse_parallel_load_beside_loading_daemon(
+    daemon: Any, loading_model: str | None
+) -> int:
+    model_suffix = f" ({loading_model})" if loading_model else ""
+    _quickstart_line(
+        f"error: an MTPLX server on port {daemon.port} is currently loading a model{model_suffix}"
+    )
+    _quickstart_line(
+        "Refusing to load a second model in parallel (would double unified memory use)."
+    )
+    _quickstart_line(
+        f"try: mtplx start cli --port {daemon.port}   # once loading finishes"
+    )
+    _quickstart_line(f"try: mtplx stop --port {daemon.port}")
+    return 2
 
 
 def _find_confirmed_keyed_mtplx_ports(
@@ -15384,12 +15469,13 @@ def _quickstart_probe_terminal_daemon(
     target: str,
     cli_flags: set[str],
 ) -> int | None:
-    """Keyed-daemon pre-check for ``mtplx start cli`` / ``terminal`` (Law 5).
+    """Keyed-daemon & loading-worker pre-check for ``mtplx start cli`` / ``terminal`` (Law 5).
 
     Runs before model download/selection so ``start cli`` passes the resolved
     ``api_key`` and explicit ``port`` into the probe, adopts an already-running
     daemon's model path when ``--model`` was omitted, and refuses to proceed
-    when a confirmed keyed MTPLX daemon is already running without credentials.
+    when a confirmed keyed MTPLX daemon or a JIT router actively loading a
+    worker is already running.
     """
 
     if target not in {"terminal", "cli"}:
@@ -15406,21 +15492,29 @@ def _quickstart_probe_terminal_daemon(
         _quickstart_line(f"error: {key_err}")
         return 2
     host = str(getattr(args, "host", None) or "127.0.0.1")
-    ports = _terminal_attach_probe_ports(args)
+    ports = _terminal_attach_probe_ports(args, cli_flags=cli_flags)
     try:
         daemons = probe_running_daemons(host=host, ports=ports, api_key=api_key)
     except Exception:
         daemons = []
     if daemons:
-        daemon = daemons[0]
-        args._attached_running_port = daemon.port
-        explicit = bool(getattr(args, "_model_explicit", False))
-        model_path = str(daemon.model_path or "")
-        if not explicit and model_path and Path(model_path).is_dir():
-            args.model = model_path
-            args._model_explicit = True
-            args._cli_flags = set(getattr(args, "_cli_flags", set()) or set()) | {"model"}
-            args._running_server_model = True
+        loaded_daemon = next((d for d in daemons if getattr(d, "model", None)), None)
+        if loaded_daemon is not None:
+            daemon = loaded_daemon
+            args._attached_running_port = daemon.port
+            explicit = bool(getattr(args, "_model_explicit", False))
+            model_path = str(daemon.model_path or "")
+            if not explicit and model_path and Path(model_path).is_dir():
+                args.model = model_path
+                args._model_explicit = True
+                args._cli_flags = set(getattr(args, "_cli_flags", set()) or set()) | {"model"}
+                args._running_server_model = True
+            return None
+        for daemon in daemons:
+            is_loading, loading_model = _daemon_is_loading_worker(daemon)
+            if is_loading:
+                return _refuse_parallel_load_beside_loading_daemon(daemon, loading_model)
+        args._attached_running_port = daemons[0].port
         return None
     keyed_ports = _find_confirmed_keyed_mtplx_ports(host, ports, api_key=api_key)
     if keyed_ports:
@@ -15518,6 +15612,9 @@ def _terminal_chat_attach_guard(args: Any, *, runtime_model: str) -> int | None:
                 return _refuse_parallel_load_beside_keyed_daemon(keyed_ports)
         return None
     if not getattr(daemon, "model", None):
+        is_loading, loading_model = _daemon_is_loading_worker(daemon)
+        if is_loading:
+            return _refuse_parallel_load_beside_loading_daemon(daemon, loading_model)
         return None
     same_model = _daemon_runs_model(daemon, runtime_model)
     owner = "the MTPLX app" if daemon.owned_by_app else "another terminal"

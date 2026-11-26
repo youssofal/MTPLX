@@ -1345,3 +1345,235 @@ def test_toml_lines_handles_escaped_triple_quotes_inside_multiline_basic_string(
     assert parsed["other"]["value"] == 1
     assert updated.count('profile = "turbo"') == 1
     assert 'profile = "sustained"' not in updated
+
+
+# ---------------------------------------------------------------------------
+# 11. Round 3 hardening regressions (R2.6, R2.8)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_6_lsof_bind_address_matching_and_jit_router_grace(monkeypatch):
+    """R2.6: listener verification matches bind address + port, and JIT router gets >=15s grace."""
+    lsof_output = "\n".join(
+        [
+            "p1111",
+            "f3",
+            "tIPv4",
+            "n127.0.0.1:8000",
+            "p2222",
+            "f4",
+            "tIPv4",
+            "n127.0.0.2:8000",
+            "p3333",
+            "f5",
+            "tIPv6",
+            "n[::1]:8000",
+            "p4444",
+            "f6",
+            "tIPv4",
+            "n*:8000",
+            "p5555",
+            "f7",
+            "tIPv6",
+            "n*:8000",
+            "p6666",
+            "f8",
+            "tIPv4",
+            "n127.0.0.1:9000",
+        ]
+    )
+    assert daemon_client._parse_lsof_listening_pids(lsof_output, 8000, host="127.0.0.1") == [
+        1111,
+        4444,
+        5555,
+    ]
+    assert daemon_client._parse_lsof_listening_pids(lsof_output, 8000, host="127.0.0.2") == [
+        2222,
+        4444,
+        5555,
+    ]
+    # IPv4-only wildcard (p4444) and 127.0.0.1 (p1111) MUST NOT authorize ::1!
+    assert daemon_client._parse_lsof_listening_pids(lsof_output, 8000, host="::1") == [
+        3333,
+        5555,
+    ]
+
+    # stop_daemon refuses to cross-authorize a PID bound only on another local IP (127.0.0.2 vs 127.0.0.1).
+    other_ip_pid = 2222
+
+    class _JitHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *_a):
+            return
+
+        def do_GET(self):
+            body = json.dumps(
+                {
+                    "ok": True,
+                    "model": "m",
+                    "jit": {"enabled": True, "loaded_model": "m", "router_pid": other_ip_pid},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with _http_server(_JitHandler) as (_srv, port):
+        only_other_ip_lsof = f"p{other_ip_pid}\nf4\ntIPv4\nn127.0.0.2:{port}\n"
+        monkeypatch.setattr(
+            daemon_client.subprocess,
+            "run",
+            lambda *_a, **_kw: SimpleNamespace(stdout=only_other_ip_lsof, returncode=0),
+        )
+        signaled: list[tuple[int, int]] = []
+        refused = daemon_client.stop_daemon(
+            "127.0.0.1", port, kill=lambda p, s: signaled.append((p, s))
+        )
+        assert refused["ok"] is False
+        assert refused["reason"] == "pid_unverified"
+        assert signaled == []
+
+        # When bound on 127.0.0.1, stop_daemon waits at least 15.0s for a JIT router before SIGKILL.
+        matching_ip_lsof = f"p{other_ip_pid}\nf4\ntIPv4\nn127.0.0.1:{port}\n"
+        monkeypatch.setattr(
+            daemon_client.subprocess,
+            "run",
+            lambda *_a, **_kw: SimpleNamespace(stdout=matching_ip_lsof, returncode=0),
+        )
+        monkeypatch.setattr(daemon_client, "process_app_launch_id", lambda _pid: "app-jit-1")
+        now = {"t": 100.0}
+        slept_total = {"s": 0.0}
+
+        def fake_sleep(dt: float) -> None:
+            now["t"] += dt
+            slept_total["s"] += dt
+
+        signaled = []
+        res = daemon_client.stop_daemon(
+            "127.0.0.1",
+            port,
+            kill=lambda p, s: signaled.append((p, s)),
+            sleep=fake_sleep,
+            clock=lambda: now["t"],
+        )
+        assert res["ok"] is True
+        assert res["signal"] == "SIGKILL"
+        assert round(slept_total["s"], 6) >= 15.0
+        assert (other_ip_pid, signal.SIGTERM) in signaled
+        assert (other_ip_pid, signal.SIGKILL) in signaled
+
+
+def test_r2_8_explicit_port_probes_only_explicit_port_and_loading_jit_worker_blocks_load(
+    monkeypatch,
+):
+    """R2.8: explicit --port never probes/leaks key to default ports; loading JIT worker blocks in-process load."""
+    seen_default_requests: list[tuple[str, str | None]] = []
+
+    class _DefaultPortDaemon(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *_a):
+            return
+
+        def do_GET(self):
+            seen_default_requests.append((self.path, self.headers.get("Authorization")))
+            body = json.dumps({"error": {"message": "MTPLX auth required"}}).encode("utf-8")
+            self.send_response(401)
+            self.send_header("X-MTPLX-Server", "1")
+            self.send_header("WWW-Authenticate", 'Bearer realm="mtplx"')
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class _LoadingJitDaemon(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *_a):
+            return
+
+        def do_GET(self):
+            body = json.dumps(
+                {
+                    "ok": True,
+                    "model": None,
+                    "loading": True,
+                    "jit": {
+                        "enabled": True,
+                        "loaded_model": None,
+                        "loading": True,
+                        "loading_model": "mtplx-qwen38-27b-optimized-speed",
+                        "router_pid": os.getpid(),
+                        "worker_pid": os.getpid() + 1,
+                    },
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    monkeypatch.setenv("MTPLX_START_ATTACH_PROBE", "on")
+    monkeypatch.delenv("MTPLX_API_KEY", raising=False)
+    monkeypatch.setattr("mtplx.app_settings.read_app_settings", lambda: None)
+
+    with _http_server(_DefaultPortDaemon) as (_def_srv, default_port):
+        monkeypatch.setattr(daemon_client, "default_probe_ports", lambda: (default_port,))
+
+        # 1) Explicit --port to an unused port probes ONLY that port, NEVER default_port,
+        #    and NEVER sends api_key to default_port!
+        unused_port = default_port + 1
+        args_explicit = SimpleNamespace(
+            host="127.0.0.1",
+            port=unused_port,
+            api_key="super-secret",
+            api_key_file=None,
+            yes=True,
+            _model_explicit=False,
+            _cli_flags={"port", "api_key"},
+        )
+        assert public._terminal_attach_probe_ports(args_explicit) == (unused_port,)
+        assert public._quickstart_probe_terminal_daemon(
+            args_explicit, target="cli", cli_flags={"port", "api_key"}
+        ) is None
+        assert public._terminal_chat_attach_guard(
+            args_explicit, runtime_model="/models/example"
+        ) is None
+        assert seen_default_requests == []
+
+    # 2) Loading JIT router (model=None, loading=True / jit.loading=True / worker_pid) MUST block
+    #    both early pre-check AND attach guard from loading a second model in-process!
+    with _http_server(_LoadingJitDaemon) as (_jit_srv, jit_port):
+        monkeypatch.setattr(daemon_client, "default_probe_ports", lambda: (jit_port,))
+        args_default = SimpleNamespace(
+            host="127.0.0.1",
+            port=8000,
+            api_key=None,
+            api_key_file=None,
+            yes=True,
+            _model_explicit=False,
+            _cli_flags=set(),
+        )
+        assert public._quickstart_probe_terminal_daemon(
+            args_default, target="cli", cli_flags=set()
+        ) == 2
+        assert public._terminal_chat_attach_guard(
+            args_default, runtime_model="/models/example"
+        ) == 2
+
+        # Also verify worker_pid-only / state="loading" health payload blocks even without loading=True.
+        worker_pid_daemon = daemon_client.RunningDaemon(
+            host="127.0.0.1",
+            port=jit_port,
+            model=None,
+            model_path=None,
+            launch_id=None,
+            pid=os.getpid(),
+            api_key_required=False,
+            health={"ok": True, "model": None, "jit": {"enabled": True, "router_pid": 100, "worker_pid": 200}},
+        )
+        assert public._daemon_is_loading_worker(worker_pid_daemon)[0] is True

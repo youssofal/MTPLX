@@ -55,11 +55,11 @@ UNKNOWN_TIER = "unknown"
 _LEGACY_GENERATIONS = frozenset({"m1", "m2"})
 _MODERN_GENERATIONS = frozenset({"m3", "m4", "m5"})
 
+_QWEN35_4B_VISION_TENSORS = 297
 _QWEN3_VL_VISION_TENSORS = 333
 _INKLING2_VISION_TENSORS = 422
 _VISION_BF16 = frozenset({"BF16"})
 _VISION_F16 = frozenset({"F16"})
-_VISION_BF16_OR_F16 = frozenset({"BF16", "F16"})
 
 
 @dataclass(frozen=True)
@@ -104,6 +104,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen 3.5 4B",
             "Small Qwen",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN35_4B_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="qwen35-4b-optimized-quality",
@@ -119,6 +122,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.5 4B Optimized Quality",
             "Qwen 3.5 4B Quality",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN35_4B_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     # MiMo V2.6 Qwen 9B (2026-09-23): Xiaomi's supervised fine-tune of Qwen3.5-9B
     # for agentic coding (XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B, MIT), packed like
@@ -177,6 +183,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.5 9B Optimized Speed FP16",
             "Qwen 3.5 9B Speed FP16",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
     ),
     CatalogModel(
         id="qwen38-27b-bare-speed",
@@ -277,7 +286,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         vision_required=True,
         expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
-        expected_vision_dtypes=_VISION_BF16_OR_F16,
+        expected_vision_dtypes=_VISION_F16,
     ),
     CatalogModel(
         id="qwen38-27b-optimized-speed-fp16",
@@ -300,7 +309,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         vision_required=True,
         expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
-        expected_vision_dtypes=_VISION_BF16_OR_F16,
+        expected_vision_dtypes=_VISION_F16,
     ),
     CatalogModel(
         id="qwen38-27b-optimized-quality-fp16",
@@ -323,7 +332,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         vision_required=True,
         expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
-        expected_vision_dtypes=_VISION_BF16_OR_F16,
+        expected_vision_dtypes=_VISION_F16,
     ),
     # Qwen 3.8 Flash-Next (day-0 native, 2026-08-26): the 125B-A6B
     # Qwen4-generation preview (GDN hybrid MoE + Qwen Sparse Attention +
@@ -432,6 +441,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.6 27B Optimized Speed V2",
             "Optimized Speed V2",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="optimized-speed",
@@ -1116,7 +1128,7 @@ def _directory_size_bytes(path: Path) -> int:
 
 
 def _is_complete_install(path: Path) -> bool:
-    if path.parent.name == "snapshots":
+    if path.parent.name == "snapshots" or (path / "mtplx_pair.json").is_file():
         from mtplx.hf_loader import _has_tokenizer_files
 
         if not _has_tokenizer_files(path):

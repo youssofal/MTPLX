@@ -46,21 +46,41 @@ def _to_epoch_s(value: Any) -> float | None:
 
 _SQLITE_READONLY_WAL_ERROR_CODES = frozenset({8, 10, 14})  # READONLY, IOERR, CANTOPEN
 _SQLITE_LOCK_ERROR_CODES = frozenset({5, 6})  # BUSY, LOCKED
+_SQLITE_EXTENDED_LOCK_ERROR_CODES = frozenset(
+    {
+        getattr(sqlite3, "SQLITE_READONLY_CANTLOCK", 520),  # 8 | (2 << 8)
+        getattr(sqlite3, "SQLITE_IOERR_UNLOCK", 2058),  # 10 | (8 << 8)
+        getattr(sqlite3, "SQLITE_IOERR_RDLOCK", 2314),  # 10 | (9 << 8)
+        getattr(sqlite3, "SQLITE_IOERR_CHECKRESERVEDLOCK", 3594),  # 10 | (14 << 8)
+        getattr(sqlite3, "SQLITE_IOERR_LOCK", 3850),  # 10 | (15 << 8)
+        getattr(sqlite3, "SQLITE_IOERR_SHMLOCK", 5130),  # 10 | (20 << 8)
+    }
+)
 
 
 def _is_readonly_wal_fallback_error(exc: sqlite3.OperationalError) -> bool:
     """Return True only when ``exc`` indicates a read-only dir / cannot-open-WAL error.
 
-    Never treat live-writer lock/busy errors as immutable-fallback candidates:
-    opening a live database with ``immutable=1`` bypasses locking and WAL and
-    risks reading torn or corrupt pages.
+    Never treat live-writer lock/busy errors — including extended lock codes
+    such as ``SQLITE_IOERR_LOCK``, ``SQLITE_IOERR_RDLOCK``, and
+    ``SQLITE_READONLY_CANTLOCK`` — as immutable-fallback candidates: opening a
+    live database with ``immutable=1`` bypasses locking and WAL and risks
+    reading torn or corrupt pages.
     """
     raw_code = getattr(exc, "sqlite_errorcode", None)
-    primary_code = (int(raw_code) & 0xFF) if isinstance(raw_code, int) else None
+    if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        if raw_code in _SQLITE_EXTENDED_LOCK_ERROR_CODES:
+            return False
+        primary_code: int | None = raw_code & 0xFF
+    else:
+        primary_code = None
     if primary_code in _SQLITE_LOCK_ERROR_CODES:
         return False
+    error_name = str(getattr(exc, "sqlite_errorname", "") or "").upper()
+    if "LOCK" in error_name or "CANTLOCK" in error_name or "BUSY" in error_name:
+        return False
     msg = str(exc).lower()
-    if "locked" in msg or "busy" in msg:
+    if "lock" in msg or "cantlock" in msg or "busy" in msg:
         return False
     if primary_code in _SQLITE_READONLY_WAL_ERROR_CODES:
         return True

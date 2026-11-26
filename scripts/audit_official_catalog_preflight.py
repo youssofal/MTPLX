@@ -10,6 +10,7 @@ drops below its expected verification contract.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -36,6 +37,53 @@ QUALIFICATION_PENDING_OFFICIAL_IDS = frozenset({"flash-next-optimized-quality"})
 USER_PROMOTED_LEGACY_OFFICIAL_IDS = frozenset(
     {"optimized-quality", "optimized-quality-fp16"}
 )
+
+#: Narrow, explicit debt allowlist for ALREADY-PUBLISHED live Hugging Face repos
+#: that predate Law 1 vision enforcement and require a fresh HF weight upload.
+#: NEVER silently hide these in model_catalog.py: catalog entries declare their
+#: true Law 1 contract, default audit logs loud [WARN][LAW1_DEBT] lines ONLY
+#: when the observed state matches the exact known debt below, and --strict-law1
+#: fails on every entry in this table.
+KNOWN_LIVE_HF_VISION_DEBT: dict[str, dict[str, str]] = {
+    "qwen35-4b-optimized-speed": {
+        "repo_id": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed",
+        "kind": "missing_vision_tower",
+        "reason": "live HF repo currently lacks vision_config and 297 BF16 vision tensors (requires re-upload)",
+    },
+    "qwen35-4b-optimized-quality": {
+        "repo_id": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Quality",
+        "kind": "missing_vision_tower",
+        "reason": "live HF repo currently lacks vision_config and 297 BF16 vision tensors (requires re-upload)",
+    },
+    "qwen35-9b-optimized-speed-fp16": {
+        "repo_id": "Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed-FP16",
+        "kind": "missing_vision_tower",
+        "reason": "live HF repo currently lacks vision_config and 333 F16 vision tensors (requires re-upload)",
+    },
+    "optimized-speed-v2": {
+        "repo_id": "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed-V2",
+        "kind": "missing_vision_tower",
+        "reason": "live HF repo currently lacks vision_config and 333 BF16 vision tensors (requires re-upload)",
+    },
+    "qwen38-27b-bare-speed-fp16": {
+        "repo_id": "Youssofal/Qwen3.8-27B-MTPLX-Bare-Speed-FP16",
+        "kind": "bf16_vision_tower_on_fp16_pack",
+        "reason": "live HF FP16 repo currently ships BF16 vision tower tensors instead of F16 (requires FP16 cast + re-upload)",
+    },
+    "qwen38-27b-optimized-speed-fp16": {
+        "repo_id": "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed-FP16",
+        "kind": "bf16_vision_tower_on_fp16_pack",
+        "reason": "live HF FP16 repo currently ships BF16 vision tower tensors instead of F16 (requires FP16 cast + re-upload)",
+    },
+    "qwen38-27b-optimized-quality-fp16": {
+        "repo_id": "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Quality-FP16",
+        "kind": "bf16_vision_tower_on_fp16_pack",
+        "reason": "live HF FP16 repo currently ships BF16 vision tower tensors instead of F16 (requires FP16 cast + re-upload)",
+    },
+}
+
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_NON_404_STATUS_RE = re.compile(r"\b(401|403|429|500|502|503|504)\b")
 
 _FORBIDDEN_RUNTIME_COMPATIBILITIES = frozenset(
     {
@@ -89,45 +137,66 @@ _FILE_404_CLASS_NAMES = frozenset(
 )
 
 
+def _exception_http_status_code(exc: BaseException) -> int | None:
+    """Return the first HTTP status code attached to ``exc`` or its cause chain."""
+    seen: set[int] = set()
+    cursor: BaseException | None = exc
+    while cursor is not None and id(cursor) not in seen:
+        seen.add(id(cursor))
+        for raw in (
+            getattr(getattr(cursor, "response", None), "status_code", None),
+            getattr(cursor, "status_code", None),
+            getattr(cursor, "code", None),
+        ):
+            if isinstance(raw, int) and not isinstance(raw, bool) and 100 <= raw <= 599:
+                return raw
+        cursor = cursor.__cause__ or cursor.__context__
+    return None
+
+
 def _is_confirmed_repo_not_found(exc: BaseException) -> bool:
     """True only when ``exc`` confirms the HF repository itself is absent (HTTP 404).
 
-    Never treats a file-level 404 (e.g. an existing repo missing ``config.json``)
-    or a transient/server error as an unpublished repository.
+    Never treats HTTP 401/403 auth/gated errors, file-level 404s (e.g. an
+    existing repo missing ``config.json``), or transient/server errors as an
+    unpublished repository.
     """
     from mtplx.artifacts import HFMissingArtifactFileError, HFRepositoryNotFoundError
 
-    if isinstance(exc, HFRepositoryNotFoundError):
-        return True
     if isinstance(exc, HFMissingArtifactFileError):
         return False
 
-    try:
-        from huggingface_hub.errors import (
-            EntryNotFoundError,
-            LocalEntryNotFoundError,
-            RemoteEntryNotFoundError,
-            RepositoryNotFoundError,
-        )
-
-        if isinstance(
-            exc,
-            (EntryNotFoundError, RemoteEntryNotFoundError, LocalEntryNotFoundError),
-        ):
-            return False
-        if isinstance(exc, RepositoryNotFoundError):
-            return True
-    except Exception:
-        pass
-
-    exc_type_name = type(exc).__name__
-    if exc_type_name in _FILE_404_CLASS_NAMES:
+    # Check HTTP status BEFORE RepositoryNotFoundError / GatedRepoError:
+    # HF Hub raises RepositoryNotFoundError with HTTP 401/403 on auth failures
+    # or private repos, and GatedRepoError is an access error, NEVER 404.
+    status_code = _exception_http_status_code(exc)
+    if status_code is not None and status_code != 404:
         return False
-    if exc_type_name == "RepositoryNotFoundError":
-        return True
 
     text = str(exc).lower()
-    # Explicitly reject file-level 404s and transient/server failures first.
+    if _NON_404_STATUS_RE.search(text):
+        return False
+    if any(
+        auth_or_transient in text
+        for auth_or_transient in (
+            "unauthorized",
+            "forbidden",
+            "gatedrepoerror",
+            "gated repo",
+            "access to model",
+            "cannot access gated",
+            "invalid username or password",
+            "invalid token",
+            "timeout",
+            "timed out",
+            "connection",
+            "temporary failure",
+            "rate limit",
+        )
+    ):
+        return False
+
+    # Explicitly reject file-level 404s before inspecting exception types.
     if any(
         file_marker in text
         for file_marker in (
@@ -142,30 +211,42 @@ def _is_confirmed_repo_not_found(exc: BaseException) -> bool:
         )
     ):
         return False
-    if any(
-        non_404 in text
-        for non_404 in (
-            "500",
-            "502",
-            "503",
-            "504",
-            "429",
-            "timeout",
-            "timed out",
-            "connection",
-            "temporary failure",
-            "rate limit",
-        )
-    ):
-        return False
 
-    status_code = getattr(getattr(exc, "response", None), "status_code", None)
-    if status_code is None:
-        status_code = getattr(exc, "code", None)
-    if isinstance(status_code, int):
-        if status_code != 404:
+    try:
+        from huggingface_hub.errors import (
+            EntryNotFoundError,
+            GatedRepoError,
+            LocalEntryNotFoundError,
+            RemoteEntryNotFoundError,
+            RepositoryNotFoundError,
+        )
+
+        if isinstance(
+            exc,
+            (
+                EntryNotFoundError,
+                RemoteEntryNotFoundError,
+                LocalEntryNotFoundError,
+                GatedRepoError,
+            ),
+        ):
             return False
-        # Require repo-not-found confirmation rather than an arbitrary file 404.
+        if isinstance(exc, RepositoryNotFoundError):
+            return status_code == 404 if status_code is not None else True
+    except Exception:
+        pass
+
+    if isinstance(exc, HFRepositoryNotFoundError):
+        return True
+
+    exc_type_name = type(exc).__name__
+    if exc_type_name in _FILE_404_CLASS_NAMES or exc_type_name == "GatedRepoError":
+        return False
+    if exc_type_name == "RepositoryNotFoundError":
+        return status_code == 404 if status_code is not None else True
+
+    if isinstance(status_code, int):
+        # status_code is guaranteed == 404 here; require repo-not-found confirmation.
         return any(
             marker in text
             for marker in (
@@ -195,6 +276,16 @@ def validate_official_pack_verdict(
     compat = inspection.get("compatibility")
     if not isinstance(compat, dict) or not compat:
         return ["missing compatibility verdict"]
+
+    # Release preflight must pin every remote HF inspection to a real immutable
+    # 40-hex commit SHA (fail closed on timeout or unresolved revision).
+    if inspection.get("source", "hf") == "hf":
+        resolved_rev = inspection.get("resolved_revision")
+        if not (isinstance(resolved_rev, str) and _COMMIT_SHA_RE.fullmatch(resolved_rev.strip())):
+            violations.append(
+                f"missing or non-immutable resolved_revision={resolved_rev!r} "
+                "(release preflight requires a 40-hex commit SHA)"
+            )
 
     tier = compat.get("tier")
     can_run = compat.get("can_run")
@@ -359,6 +450,16 @@ def validate_official_pack_verdict(
                 f"Law 1 vision violation: {entry.id} has {observed_tensors} vision tower "
                 f"tensors (expected at least {entry.expected_vision_tensors})"
             )
+        if (
+            "index_tower_tensors" in vision
+            and entry.expected_vision_tensors is not None
+            and int(vision.get("index_tower_tensors") or 0) < entry.expected_vision_tensors
+        ):
+            violations.append(
+                f"Law 1 vision violation: {entry.id} weight index lists "
+                f"{int(vision.get('index_tower_tensors') or 0)} vision tower tensors "
+                f"(expected at least {entry.expected_vision_tensors})"
+            )
         if int(vision.get("missing_expected_count") or 0) > 0:
             violations.append(
                 f"Law 1 vision violation: {entry.id} is missing "
@@ -444,11 +545,87 @@ def validate_official_pack_verdict(
     return violations
 
 
+def partition_known_live_law1_debt(
+    entry: CatalogModel,
+    inspection: dict[str, Any],
+    violations: list[str],
+) -> tuple[list[str], list[str]]:
+    """Split ``violations`` into ``(remaining_failures, known_debt_warnings)``.
+
+    ONLY downgrades violations matching an exact entry in
+    ``KNOWN_LIVE_HF_VISION_DEBT`` AND matching that entry's exact documented
+    live HF state. Any other repo, any non-vision violation, or any regression
+    beyond the documented debt remains a hard failure.
+    """
+    debt = KNOWN_LIVE_HF_VISION_DEBT.get(entry.id)
+    if debt is None or debt["repo_id"].casefold() != entry.hf_model_id.casefold():
+        return list(violations), []
+
+    vision = inspection.get("vision") or {}
+    kind = debt["kind"]
+    observed_dtypes = {
+        str(d).upper() for d in (vision.get("dtypes") or ()) if str(d).strip()
+    }
+
+    if kind == "missing_vision_tower":
+        matches_exact_debt = (
+            not bool(vision.get("declared"))
+            and int(vision.get("tower_tensors") or 0) == 0
+            and int(vision.get("index_tower_tensors") or 0) == 0
+            and vision.get("header_error") is None
+        )
+        if not matches_exact_debt:
+            return list(violations), []
+        remaining = [v for v in violations if not v.startswith("Law 1 vision violation:")]
+        waived = [v for v in violations if v.startswith("Law 1 vision violation:")]
+        if not waived:
+            return remaining, []
+        warnings = [
+            f"[WARN][LAW1_DEBT] {entry.id} ({entry.hf_model_id}): {debt['reason']} "
+            f"[expected >= {entry.expected_vision_tensors} {sorted(entry.expected_vision_dtypes)} tensors; "
+            f"re-run with --strict-law1 to fail]"
+        ]
+        return remaining, warnings
+
+    if kind == "bf16_vision_tower_on_fp16_pack":
+        expected_count = int(entry.expected_vision_tensors or 0)
+        matches_exact_debt = (
+            bool(vision.get("declared"))
+            and bool(vision.get("capable"))
+            and bool(vision.get("header_verified"))
+            and vision.get("header_error") is None
+            and int(vision.get("missing_expected_count") or 0) == 0
+            and int(vision.get("tower_tensors") or 0) >= expected_count
+            and int(vision.get("index_tower_tensors") or 0) >= expected_count
+            and observed_dtypes == {"BF16"}
+        )
+        if not matches_exact_debt:
+            return list(violations), []
+        remaining: list[str] = []
+        waived_dtype = False
+        for v in violations:
+            if v.startswith("Law 1 vision violation:") and "vision tower dtypes" in v:
+                waived_dtype = True
+            else:
+                remaining.append(v)
+        if not waived_dtype:
+            return remaining, []
+        warnings = [
+            f"[WARN][LAW1_DEBT] {entry.id} ({entry.hf_model_id}): {debt['reason']} "
+            f"[observed={sorted(observed_dtypes)} expected={sorted(entry.expected_vision_dtypes)}; "
+            f"re-run with --strict-law1 to fail]"
+        ]
+        return remaining, warnings
+
+    return list(violations), []
+
+
 def audit_catalog(
     *,
     entries: Iterable[CatalogModel] | None = None,
     not_yet_published: Iterable[str] = (),
     inspect_fn: Callable[[str], Any] | None = None,
+    strict_law1: bool = False,
 ) -> tuple[list[tuple[CatalogModel, dict[str, Any], list[str]]], int]:
     """Run ``inspect_model`` + verdict checks across ``OFFICIAL_CATALOG``."""
 
@@ -482,6 +659,13 @@ def audit_catalog(
             continue
 
         violations = validate_official_pack_verdict(entry, payload)
+        debt_warnings: list[str] = []
+        if violations and not strict_law1:
+            violations, debt_warnings = partition_known_live_law1_debt(
+                entry, payload, violations
+            )
+        if debt_warnings:
+            payload = {**payload, "law1_debt_warnings": debt_warnings}
         if violations:
             failures += 1
         rows.append((entry, payload, violations))
@@ -494,19 +678,36 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description=__doc__)
     add_not_yet_published_argument(parser)
+    parser.add_argument(
+        "--strict-law1",
+        action="store_true",
+        help=(
+            "Fail on all KNOWN_LIVE_HF_VISION_DEBT entries instead of logging "
+            "[WARN][LAW1_DEBT] warnings."
+        ),
+    )
     args = parser.parse_args(argv)
 
-    rows, failures = audit_catalog(not_yet_published=args.not_yet_published)
+    rows, failures = audit_catalog(
+        not_yet_published=args.not_yet_published,
+        strict_law1=bool(args.strict_law1),
+    )
+    debt_count = 0
     for entry, payload, violations in rows:
         compat = payload.get("compatibility") or {}
         tier = compat.get("tier") or "error"
         can_run = compat.get("can_run")
         rc = compat.get("runtime_compatibility")
-        status = "FAIL" if violations else "OK  "
+        debt_warnings = list(payload.get("law1_debt_warnings") or ())
+        if debt_warnings:
+            debt_count += 1
+        status = "FAIL" if violations else ("WARN" if debt_warnings else "OK  ")
         print(
             f"[{status}] {entry.id:38s} | {entry.hf_model_id:54s} | "
             f"tier={tier} can_run={can_run} rc={rc}"
         )
+        for warning in debt_warnings:
+            print(f"       {warning}")
         for violation in violations:
             print(f"       -> {violation}")
 
@@ -517,7 +718,13 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"\nPASSED: {total}/{total} official catalog packs satisfy preflight invariants.")
+    if debt_count:
+        print(
+            f"\nPASSED WITH LAW 1 DEBT WARNINGS: {total}/{total} packs passed "
+            f"({debt_count} known live HF vision debt warning(s); run with --strict-law1 to enforce)."
+        )
+    else:
+        print(f"\nPASSED: {total}/{total} official catalog packs satisfy preflight invariants.")
     return 0
 
 

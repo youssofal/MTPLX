@@ -685,13 +685,18 @@ def _sec_priority_preemption(rows: list[dict], system: list[dict]) -> str:
     return _card("Priority & inter-chunk prefill preemption", "".join(blocks))
 
 
-def _sec_attribution(joined: dict, system: list[dict]) -> str:
+def _sec_attribution(
+    joined: dict,
+    system: list[dict],
+    *,
+    port: int | None = None,
+) -> str:
     rows = []
     for turn in joined["turns"]:
         if turn["kind"] != "assistant":
             continue
         receipt = turn.get("receipt") or {}
-        d = request_diagnostics(receipt, turn.get("flight", []), system)
+        d = request_diagnostics(receipt, turn.get("flight", []), system, port=port)
         kind = turn["message"].get("_request_kind", "assistant")
         route = ", ".join(d["recorded_verify_routes"]) or "not recorded"
         depth = d["depth_cycle_shares"]
@@ -723,6 +728,7 @@ def _sec_inspector(
     system: list[dict] = (),
     *,
     scoped_system: list[dict] | None = None,
+    port: int | None = None,
 ) -> str:
     """One request selector and time scrubber over the original evidence."""
     effective_system = system if scoped_system is None else scoped_system
@@ -734,7 +740,9 @@ def _sec_inspector(
         message = turn["message"]
         parts = (message["_parts"] if "_parts" in message
                  else _opencode_parts(conn, message.get("_id") or ""))
-        diagnosis = request_diagnostics(receipt, turn.get("flight", []), effective_system)
+        diagnosis = request_diagnostics(
+            receipt, turn.get("flight", []), effective_system, port=port
+        )
         requests.append({"turn": turn["turn"], "request_id": receipt.get("request_id"),
                          "kind": message.get("_request_kind", "assistant"),
                          "compaction": message.get("_compaction"),
@@ -928,11 +936,23 @@ def cmd_trace_report(args: argparse.Namespace) -> int:
             hi = max(r["start"] + _row_dur(r) for r in rows if r["start"])
             day = _dt.datetime.fromtimestamp(lo, tz=_dt.UTC).astimezone()
             span = f"{day:%Y-%m-%d} {_hms(lo)} → {_hms(hi)} {day:%Z %z}"
+        effective_port = port if port else None
+        if effective_port is None:
+            receipt_ports = {
+                int(t["receipt"]["port"])
+                for t in a_turns
+                if isinstance(t.get("receipt"), dict)
+                and isinstance(t["receipt"].get("port"), (int, float))
+                and not isinstance(t["receipt"].get("port"), bool)
+                and int(t["receipt"]["port"]) > 0
+            }
+            if len(receipt_ports) == 1:
+                effective_port = next(iter(receipt_ports))
         scoped_system = _scope_system_records(
             system,
             start_s=win_lo,
             end_s=win_hi,
-            port=port,
+            port=effective_port,
         )
         cards = [
             ("Turns", str(len(rows))),
@@ -995,9 +1015,9 @@ def cmd_trace_report(args: argparse.Namespace) -> int:
         page = ('<!doctype html><html><head><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width,initial-scale=1">'
                 f"<title>mtplx trace — {_esc(session_id)}</title><style>" + _CSS + "</style></head><body><main>"
-                + header + pathology + _sec_priority_preemption(rows, scoped_system) + _sec_attribution(joined, scoped_system)
+                + header + pathology + _sec_priority_preemption(rows, scoped_system) + _sec_attribution(joined, scoped_system, port=effective_port)
                 + _sec_timeline(rows) + _sec_cache(rows) + _sec_tps(rows)
-                + _sec_mtp(rows) + _sec_inspector(joined, conn, getattr(args, "ar_tok_s", None), scoped_system, scoped_system=scoped_system)
+                + _sec_mtp(rows) + _sec_inspector(joined, conn, getattr(args, "ar_tok_s", None), scoped_system, scoped_system=scoped_system, port=effective_port)
                 + _sec_scatter(receipts, session_ids, port) + _sec_digest(digest)
                 + '</main><div id="tip"></div><script>' + _JS + "</script></body></html>")
 
