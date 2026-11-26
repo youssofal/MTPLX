@@ -234,13 +234,19 @@ def test_empty_cli_shows_friendly_consumer_help(capsys):
 
     captured = capsys.readouterr().out
     assert code == 0
-    # Compact help: ASCII banner + version pill + Commands + Examples + footer.
+    # Compact help: ASCII banner + version pill + grouped sections + Examples + footer.
     assert f"v{DISPLAY_VERSION}" in captured
     assert "Native MTP speculative decoding" in captured
-    assert "mtplx quickstart" in captured
-    assert "Prepare config and the model cache" in captured
+    assert "Start & Serve" in captured
+    assert "Models" in captured
+    assert "Control & Diagnostics" in captured
+    assert "Clients & Forge" in captured
     assert "mtplx start" in captured
+    assert "mtplx serve --port 8000" in captured
+    assert "mtplx quickstart" not in captured
     assert "mtplx help advanced" in captured
+    assert "mtplx --help" not in captured
+    assert "swival" not in captured.lower()
     assert "runtime-smoke" not in captured
     assert "capture-commit-equivalence" not in captured
 
@@ -458,7 +464,7 @@ def test_shell_banner_env_suppresses_compact_help_ascii(monkeypatch, capsys):
     captured = capsys.readouterr().out
     assert code == 0
     assert "███╗" not in captured
-    assert "Commands" in captured
+    assert "Start & Serve" in captured
     assert "mtplx start" in captured
 
 
@@ -476,10 +482,15 @@ def test_top_level_help_is_friendly(capsys):
 
     captured = capsys.readouterr().out
     assert code == 0
-    assert "Commands" in captured
+    assert "Start & Serve" in captured
+    assert "Models" in captured
+    assert "Control & Diagnostics" in captured
+    assert "Clients & Forge" in captured
     assert "Examples" in captured
-    assert "mtplx quickstart" in captured
+    assert "mtplx serve --port 8000" in captured
     assert "mtplx help <command>" in captured
+    assert "mtplx help commands" in captured
+    assert "mtplx --help" not in captured
     assert "positional arguments" not in captured
 
 
@@ -491,7 +502,10 @@ def test_advanced_help_keeps_lab_tools_discoverable(capsys):
     assert "MTPLX advanced tools" in captured
     assert "mtplx bench" in captured
     assert "profile *" in captured
-    assert "runtime-smoke" in captured
+    assert "quickstart" in captured
+    assert "hardware" in captured
+    assert "debug hotpath" in captured
+    assert "runtime-smoke" not in captured
 
 
 def test_help_with_no_topic_is_verbose_not_compact(capsys):
@@ -523,12 +537,14 @@ def test_help_commands_lists_consumer_and_advanced_surfaces(capsys):
     assert "MTPLX commands" in captured
     assert "Consumer commands" in captured
     # Consumer rows
-    assert "quickstart" in captured
-    assert "setup" in captured
+    assert "start" in captured
+    assert "serve" in captured
     assert "models" in captured
     # Advanced rows
+    assert "quickstart" in captured
+    assert "setup" in captured
     assert "bench *" in captured
-    assert "runtime-smoke" in captured
+    assert "runtime-smoke" not in captured
 
 
 def test_help_flags_lists_every_command_flag(capsys):
@@ -545,22 +561,37 @@ def test_help_flags_lists_every_command_flag(capsys):
     assert "--port" in captured
     assert "--profile" in captured
     assert "--max-tokens" in captured
+    assert "runtime-smoke" not in captured
+    assert "mtp-depth-sweep" not in captured
+    assert "==SUPPRESS==" not in captured
+    assert "froggeric" not in captured
 
 
-def test_main_menu_advertises_help_command(capsys):
-    """`help` must appear in the bare `mtplx` command list as one of the first commands."""
+def test_main_menu_groups_essential_commands_and_footer(capsys):
+    """Bare `mtplx` surfaces grouped front-door commands and hides legacy clutter."""
     code = main([])
 
     captured = capsys.readouterr().out
     assert code == 0
-    # `help` appears in the Commands section, not just as part of the footer.
-    assert "  help " in captured or "help         " in captured
-    # Listed near the top: must come before the lab-only commands.
-    quickstart_pos = captured.find("start")
-    help_pos = captured.find("\n  help")
-    inspect_pos = captured.find("inspect")
-    assert quickstart_pos != -1 and help_pos != -1 and inspect_pos != -1
-    assert quickstart_pos < help_pos < inspect_pos
+    groups = ["Start & Serve", "Models", "Control & Diagnostics", "Clients & Forge"]
+    positions = [captured.find(group) for group in groups]
+    assert all(pos != -1 for pos in positions)
+    assert positions == sorted(positions)
+    for legacy in (
+        "quickstart",
+        "init ",
+        "integrate ",
+        "openwebui ",
+        "hardware ",
+        "profiles ",
+        "thermal ",
+    ):
+        assert legacy not in captured
+    assert "mtplx help <command>" in captured
+    assert "mtplx help commands" in captured
+    assert "mtplx help advanced" in captured
+    assert "mtplx --version" in captured
+    assert "mtplx --help" not in captured
 
 
 def test_start_help_is_a_user_journey(capsys):
@@ -584,6 +615,12 @@ def test_start_help_is_a_user_journey(capsys):
     assert "mtplx start pi" in captured
     assert "mtplx start opencode" in captured
     assert "mtplx start --download" in captured
+    assert "--profile" in captured and "auto" in captured
+    assert "--ssd-session-cache" in captured
+    assert "--paged-kv-quant" in captured
+    assert "--reasoning-effort" in captured
+    assert "--ngram-prewarm" in captured
+    assert "swival" not in captured.lower()
     assert "/speed" in captured
     assert "Aliases:" in captured
     assert "openwebui" in captured
@@ -645,7 +682,7 @@ def test_unknown_command_is_targeted_not_argparse_dump(capsys):
     captured = capsys.readouterr().out
     assert code == 2
     assert "Unknown command: wut" in captured
-    assert "mtplx setup" in captured
+    assert "mtplx start" in captured
     assert "usage: mtplx" not in captured
 
 
@@ -685,7 +722,7 @@ def test_unknown_command_invents_no_suggestion_without_a_close_match(capsys):
     assert code == 2
     assert _did_you_mean_line(captured) is None
     # Still falls back to the curated menu it always printed.
-    assert "mtplx setup" in captured
+    assert "mtplx status" in captured
 
 
 def test_version_prints_the_version_once_when_display_matches_package(capsys):
@@ -719,7 +756,7 @@ def test_curated_help_names_only_real_commands():
 
 
 def test_curated_help_stops_hiding_shipped_commands():
-    """run/chat/serve and the scripting surface shipped undocumented by help."""
+    """Front-door essentials vs advanced/legacy commands are cleanly surfaced."""
     from mtplx.cli import ADVANCED_COMMANDS, PUBLIC_COMMANDS
 
     public_names = {name for name, _ in PUBLIC_COMMANDS}
@@ -727,14 +764,43 @@ def test_curated_help_stops_hiding_shipped_commands():
         command.split()[0] for rows in ADVANCED_COMMANDS.values() for command, _ in rows
     }
 
-    assert {"run", "chat", "serve"} <= public_names
     assert {
-        "list",
+        "start",
+        "serve",
+        "stop",
+        "status",
+        "models",
+        "pull",
         "remove",
+        "inspect",
+        "folders",
+        "settings",
         "config",
-        "env",
+        "doctor",
+        "trace",
+        "tune",
+        "gc",
         "dashboard",
+        "max",
+        "connect",
+        "clients",
+        "forge",
+    } == public_names
+    assert {
+        "quickstart",
+        "setup",
+        "init",
+        "list",
+        "ask",
+        "run",
+        "chat",
+        "env",
         "integrate",
+        "openwebui",
+        "report",
+        "hardware",
+        "profiles",
+        "thermal",
     } <= advanced_names
 
 
@@ -745,7 +811,7 @@ def test_help_renders_the_newly_listed_commands(capsys):
     assert code == 0
     for name in ("run", "chat", "serve", "list", "remove", "env", "dashboard"):
         assert f"\n  {name} " in captured, name
-    assert "Server and scripting" in captured
+    assert "Legacy & Scripting" in captured
 
 
 def _reasoning_options(parser, command: str) -> dict[str, tuple[str, ...] | None]:
@@ -1367,8 +1433,6 @@ def test_start_target_aliases_route_correctly(monkeypatch, tmp_path, capsys):
     assert run("opencode")["target"] == "opencode"
     assert run("open-code")["target"] == "opencode"
     assert run("oc")["target"] == "opencode"
-    assert run("swival")["target"] == "swival"
-    assert run("sv")["target"] == "swival"
     assert run("hermes")["target"] == "hermes"
     assert run("hermes-agent")["target"] == "hermes"
 
@@ -2002,39 +2066,6 @@ def test_start_opencode_dry_run_json_can_expose_adaptive_ev_policy(
     assert "--adaptive-ev-exploration-interval 17" in command
 
 
-def test_start_swival_dry_run_json_emits_generic_provider_command(
-    monkeypatch,
-    tmp_path,
-    capsys,
-):
-    monkeypatch.setenv("MTPLX_CONFIG", str(tmp_path / "missing-config.toml"))
-
-    code = main(
-        [
-            "start",
-            "swival",
-            "--dry-run",
-            "--json",
-            "--model",
-            "models/example",
-            "--yes",
-        ]
-    )
-
-    payload = json.loads(capsys.readouterr().out)
-    assert code == 0
-    assert payload["target"] == "swival"
-    assert payload["swival"]["base_url"] == "http://127.0.0.1:18084"
-    assert payload["swival"]["api_base_url"] == "http://127.0.0.1:18084/v1"
-    assert payload["swival"]["no_hidden_max_tokens"] is True
-    argv = payload["swival"]["command_argv"]
-    assert argv[:3] == ["swival", "--provider", "generic"]
-    assert "--base-url" in argv
-    assert "http://127.0.0.1:18084" in argv
-    assert "--max-context-tokens" in argv
-    assert "maxTokens" not in json.dumps(payload["swival"])
-
-
 def test_start_hermes_dry_run_json_matches_native_agent_lane(
     monkeypatch,
     tmp_path,
@@ -2654,8 +2685,6 @@ def test_start_parser_accepts_target_choices():
         "opencode",
         "open-code",
         "oc",
-        "swival",
-        "sv",
         "hermes",
         "hermes-agent",
         "dashboard",
@@ -3489,7 +3518,6 @@ def test_quickstart_openwebui_dry_run_json(monkeypatch, tmp_path, capsys):
         ("openwebui", "openwebui"),
         ("pi", "pi"),
         ("opencode", "opencode"),
-        ("swival", "swival"),
         ("hermes", "hermes"),
     ],
 )
@@ -5863,32 +5891,6 @@ def test_public_profile_dispatch_without_trace_is_actionable(capsys):
     assert "--trace PATH" in captured or "not included in this installation" in captured
 
 
-def test_reference_vllm_dry_run_includes_ssh_capture_command(capsys):
-    code = main(
-        [
-            "bench",
-            "reference-vllm",
-            "--suite",
-            "flappy",
-            "--max-tokens",
-            "6000",
-            "--capture-dispatch",
-            "--dry-run",
-        ]
-    )
-
-    captured = capsys.readouterr().out
-    assert code == 0
-    assert '"action": "bench reference-vllm"' in captured
-    assert '"remote_capture_kind": "offline"' in captured
-    assert "--capture-range=cudaProfilerApi" in captured
-    assert "--cuda-graph-trace=graph" in captured
-    assert "cuda_api_sum" in captured
-    assert "mtplx-3090" in captured
-    assert '"remote_prompt_override"' in captured
-    assert '"max_tokens": 6000' in captured
-
-
 def test_champion_bakeoff_compare_dry_run_lists_required_tasks(capsys):
     code = main(
         [
@@ -6261,7 +6263,6 @@ def test_product_helper_commands_parse():
     )
     start_openwebui = parser.parse_args(["start", "openwebui", "--port", "18012"])
     start_opencode = parser.parse_args(["start", "opencode", "--port", "18083"])
-    start_swival = parser.parse_args(["start", "swival", "--port", "18084"])
     start_hermes = parser.parse_args(["start", "hermes", "--port", "18085"])
     start_openwebui_strict = parser.parse_args(
         ["start", "openwebui", "--strict-fast-path"]
@@ -6285,7 +6286,6 @@ def test_product_helper_commands_parse():
     )
     connect = parser.parse_args(["connect", "openwebui", "--port", "18012"])
     connect_opencode = parser.parse_args(["connect", "opencode", "--port", "18012"])
-    connect_swival = parser.parse_args(["connect", "swival", "--port", "18084"])
     models = parser.parse_args(["models", "--json"])
     report = parser.parse_args(["report", "--output-dir", "reports"])
     nightly = parser.parse_args(["bench", "nightly", "--out", "out.json"])
@@ -6303,7 +6303,6 @@ def test_product_helper_commands_parse():
     )
     claude = parser.parse_args(["integrate", "claude-code", "--port", "18012"])
     opencode = parser.parse_args(["integrate", "opencode", "--port", "18012"])
-    swival = parser.parse_args(["integrate", "swival", "--port", "18084"])
     architectures = parser.parse_args(["model", "architectures", "--json"])
     qa_architectures = parser.parse_args(["model", "qa-architectures", "--json"])
     publish = parser.parse_args(
@@ -6320,8 +6319,6 @@ def test_product_helper_commands_parse():
     assert start_openwebui.port == 18012
     assert start_opencode.target == "opencode"
     assert start_opencode.port == 18083
-    assert start_swival.target == "swival"
-    assert start_swival.port == 18084
     assert start_hermes.target == "hermes"
     assert start_hermes.port == 18085
     assert start_openwebui.strict_fast_path is False
@@ -6340,8 +6337,9 @@ def test_product_helper_commands_parse():
     assert quickstart_dry_run.port == 18014
     assert setup.command == "setup"
     assert setup.dry_run is True
+    assert setup.model is None
     assert pull_default.command == "pull"
-    assert pull_default.model == "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
+    assert pull_default.model is None
     assert ask.command == "ask"
     assert ask.prompt_arg == "hello"
     assert ask.quiet is True
@@ -6364,7 +6362,6 @@ def test_product_helper_commands_parse():
     assert connect.command == "connect"
     assert connect.integration == "openwebui"
     assert connect_opencode.integration == "opencode"
-    assert connect_swival.integration == "swival"
     assert models.command == "models"
     assert report.command == "report"
     assert report.bundle is True
@@ -6385,7 +6382,6 @@ def test_product_helper_commands_parse():
     assert openwebui_docker.mtplx_port == 18012
     assert claude.integration == "claude-code"
     assert opencode.integration == "opencode"
-    assert swival.integration == "swival"
     assert architectures.model_action == "architectures"
     assert qa_architectures.model_action == "qa-architectures"
     assert publish.model_action == "publish-check"
@@ -6534,39 +6530,6 @@ def test_integrate_opencode_json_uses_mtplx_owned_generation_contract(capsys):
         "medium": {"reasoningEffort": "medium"},
         "xhigh": {"reasoningEffort": "xhigh"},
     }
-
-
-def test_integrate_swival_json_emits_generic_provider_command(capsys):
-    code = main(
-        [
-            "integrate",
-            "swival",
-            "--port",
-            "18084",
-            "--context-window",
-            "131072",
-            "--json",
-        ]
-    )
-
-    payload = json.loads(capsys.readouterr().out)
-    assert code == 0
-    assert payload["integration"] == "swival"
-    assert payload["base_url"] == "http://127.0.0.1:18084"
-    assert payload["api_base_url"] == "http://127.0.0.1:18084/v1"
-    assert payload["context_window"] == 131072
-    assert payload["command_argv"] == [
-        "swival",
-        "--provider",
-        "generic",
-        "--base-url",
-        "http://127.0.0.1:18084",
-        "--model",
-        payload["model_id"],
-        "--max-context-tokens",
-        "131072",
-    ]
-    assert "maxTokens" not in json.dumps(payload)
 
 
 def test_doctor_android_studio_json_reports_openai_compatibility(monkeypatch, capsys):
@@ -10343,8 +10306,9 @@ def test_bare_bench_lists_its_actions_and_runs_nothing(monkeypatch, capsys, tmp_
     assert main(["bench"]) == 0
 
     out = capsys.readouterr().out
-    for action in ("run", "tune", "prefill-ladder", "nightly", "compare", "reference-vllm"):
+    for action in ("run", "tune", "prefill-ladder", "nightly", "compare"):
         assert action in out
+    assert "reference-vllm" not in out
     assert "mtplx bench run --suite flappy" in out
     assert not (tmp_path / "outputs").exists()
 
@@ -10613,4 +10577,215 @@ def test_serve_start_banner_prints_model_switch_tip(monkeypatch, capsys):
     public._print_serve_start_banner(args)
     out = capsys.readouterr().out
     assert "switch models: mtplx start --fresh  (or mtplx start --model <repo-or-id>)" in out
+
+
+def test_python_dash_m_mtplx_entrypoint_works():
+    repo_root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, "-m", "mtplx", "--version"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert f"mtplx {DISPLAY_VERSION}" in proc.stdout
+
+
+def test_swival_and_competitor_harnesses_are_removed():
+    repo_root = Path(__file__).resolve().parents[1]
+    assert not (repo_root / "mtplx" / "swival.py").exists()
+    parser = build_parser()
+    for bad_argv in (
+        ["start", "swival"],
+        ["start", "sv"],
+        ["connect", "swival"],
+        ["integrate", "swival"],
+        ["dflash-mlx-baseline"],
+        ["ddtree-mlx-baseline"],
+        ["bench", "reference-vllm"],
+    ):
+        with pytest.raises(SystemExit):
+            parser.parse_args(bad_argv)
+
+
+def test_help_subcommand_forwards_all_tokens(capsys):
+    code = main(["help", "trace", "sessions"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "usage: mtplx trace sessions" in out
+    assert "--pi-session" in out
+    assert "--hermes-db" in out
+
+    code = main(["help", "config", "set"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "usage: mtplx config set" in out
+
+
+def test_start_and_serve_help_have_grouped_sections_and_clean_scrubbing(capsys):
+    parser = build_parser()
+    for cmd in ("start", "serve"):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args([cmd, "--help"])
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        for group in (
+            "Model & Profile:",
+            "Server & Network:",
+            "Memory & Cache:",
+            "Sampling & Reasoning:",
+            "Clients & Retrieval:",
+        ):
+            assert group in out, (cmd, group)
+        for hidden_flag in (
+            "--strict-fast-path",
+            "--verify-core",
+            "--adaptive-ev-",
+            "--experimental-mtp-cohorts",
+            "--app-launch-id",
+            "--memory-budget",
+        ):
+            assert hidden_flag not in out, (cmd, hidden_flag)
+        assert "froggeric" not in out
+        assert "{local_qwen36,tokenizer}" in out
+        assert "PR #391" not in out
+        assert "#448" not in out
+        assert "#548" not in out
+        assert "swival" not in out.lower()
+        assert "for Open WebUI path" not in out
+
+
+def test_cli_flag_parity_gaps_are_wired():
+    parser = build_parser()
+
+    serve_args = parser.parse_args(
+        [
+            "serve",
+            "--dry-run",
+            "--json",
+            "--max-idle-min",
+            "10",
+            "--memory-budget",
+            "32G",
+            "--mlx-cache-limit",
+            "4GB",
+            "--reasoning-parser",
+            "lfm2",
+        ]
+    )
+    assert serve_args.dry_run is True
+    assert serve_args.json is True
+    assert serve_args.max_idle_min == 10
+    assert serve_args.memory_budget == "32G"
+    assert serve_args.mlx_cache_limit == "4GB"
+    assert serve_args.reasoning_parser == "lfm2"
+
+    serve_defaults = parser.parse_args(["serve"])
+    assert serve_defaults.max_idle_min is None
+    assert serve_defaults.memory_budget is None
+    assert serve_defaults.mlx_cache_limit is None
+
+    qs_args = parser.parse_args(["quickstart", "--reasoning-parser", "lfm2"])
+    assert qs_args.reasoning_parser == "lfm2"
+
+    start_args = parser.parse_args(
+        [
+            "start",
+            "--draft-temperature",
+            "0.2",
+            "--draft-top-p",
+            "0.9",
+            "--draft-top-k",
+            "8",
+            "--context-window",
+            "65536",
+            "--memory-limit",
+            "48G",
+            "--allow-swap",
+            "--embedding-model",
+            "org/emb",
+            "--reranker-model",
+            "org/rerank",
+            "--generation-mode",
+            "ar",
+        ]
+    )
+    assert start_args.draft_temperature == 0.2
+    assert start_args.draft_top_p == 0.9
+    assert start_args.draft_top_k == 8
+    assert start_args.context_window == 65536
+    assert start_args.memory_limit == "48G"
+    assert start_args.allow_swap is True
+    assert start_args.embedding_model == ["org/emb"]
+    assert start_args.reranker_model == ["org/rerank"]
+    assert start_args.generation_mode == "ar"
+    assert parser.parse_args(["start"]).seed is None
+
+    unset_args = parser.parse_args(["config", "unset", "profile", "--json"])
+    assert unset_args.config_action == "unset"
+    assert unset_args.key == "profile"
+    reset_args = parser.parse_args(["config", "reset", "--yes", "--json"])
+    assert reset_args.config_action == "reset"
+    assert reset_args.yes is True
+
+    settings_direct = parser.parse_args(["settings", "depth=2", "reasoning=off", "--api-key", "k"])
+    assert settings_direct.settings_action == "depth=2"
+    assert settings_direct.pairs == ["reasoning=off"]
+    assert settings_direct.port is None
+    assert settings_direct.api_key == "k"
+
+    for argv in (
+        ["dashboard", "--api-key-file", "/tmp/k"],
+        ["metrics", "watch", "--api-key", "k"],
+        ["bench", "aime", "--api-key", "k"],
+        ["trace", "live", "--api-key", "k"],
+        ["trace", "record", "--out", "r.jsonl", "--api-key", "k"],
+    ):
+        parsed = parser.parse_args(argv)
+        assert parsed.port is None
+
+    doctor_args = parser.parse_args(["doctor", "--api-key", "k", "--api-key-file", "/tmp/k"])
+    assert doctor_args.api_key == "k"
+    assert doctor_args.api_key_file == "/tmp/k"
+    assert doctor_args.port == 8008
+
+    autopsy_args = parser.parse_args(
+        ["trace", "autopsy", "--pi-session", "/tmp/p.jsonl", "--hermes-db", "/tmp/h.db"]
+    )
+    assert autopsy_args.pi_session == "/tmp/p.jsonl"
+    assert autopsy_args.hermes_db == "/tmp/h.db"
+
+    assert parser.parse_args(["setup"]).model is None
+    assert parser.parse_args(["init"]).model is None
+    assert parser.parse_args(["pull"]).model is None
+    assert parser.parse_args(["model", "publish-check"]).staging_dir == "."
+
+
+def test_quarantined_lab_commands_still_parse():
+    parser = build_parser()
+    assert parser.parse_args(["runtime-smoke"]).command == "runtime-smoke"
+    assert parser.parse_args(["inspect-model", "models/x"]).command == "inspect-model"
+    assert parser.parse_args(["mtp-depth-sweep"]).command == "mtp-depth-sweep"
+    assert parser.parse_args(["truth-report"]).c3_corrector is None
+
+
+def test_explicit_cli_flags_skips_option_values_and_stops_at_double_dash():
+    from mtplx.cli import _explicit_cli_flags
+
+    assert _explicit_cli_flags(["start", "--prompt", "--profile test"]) == {"prompt"}
+    assert _explicit_cli_flags(["start", "--prompt", "--profile=turbo"]) == {"prompt"}
+    assert _explicit_cli_flags(["start", "--prompt=--profile test"]) == {"prompt"}
+    assert _explicit_cli_flags(["serve", "--default-presence-penalty", "-0.5", "--json"]) == {
+        "default-presence-penalty",
+        "json",
+    }
+    assert _explicit_cli_flags(["ask", "--", "--model", "foo"]) == set()
+    assert _explicit_cli_flags(
+        ["trace", "sessions", "--pi-session", "/tmp/--json", "--limit", "5"]
+    ) == {"pi-session", "limit"}
+
 

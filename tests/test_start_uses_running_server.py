@@ -1,6 +1,6 @@
 """`mtplx start <client>` beside a running MTPLX server uses that server.
 
-OpenCode, Swival and Hermes start their own server on 18083-18085 while the
+OpenCode and Hermes start their own server on 18083 and 18085 while the
 app's daemon sits on 8000 (or the port it persisted), so `mtplx start
 opencode` with the app running loaded a second copy of the model. With no
 ``--port``, a running server now becomes the target's port and the existing
@@ -39,7 +39,7 @@ def _daemon(port, model=None, *, launch_id="app-launch", model_path=None):
 @pytest.fixture
 def probe(monkeypatch):
     monkeypatch.setenv("MTPLX_START_ATTACH_PROBE", "on")
-    monkeypatch.setattr(daemon_client, "default_probe_ports", lambda: (8000, 18083, 18084, 18085))
+    monkeypatch.setattr(daemon_client, "default_probe_ports", lambda: (8000, 18083, 18085))
     calls = []
     running: list[daemon_client.RunningDaemon] = []
 
@@ -55,13 +55,13 @@ def _args(port, *, model=REPO, explicit=False):
     return SimpleNamespace(host="127.0.0.1", port=port, model=model, _model_explicit=explicit)
 
 
-@pytest.mark.parametrize("target,port", [("opencode", 18083), ("swival", 18084), ("hermes", 18085)])
+@pytest.mark.parametrize("target,port", [("opencode", 18083), ("hermes", 18085)])
 def test_a_client_on_its_own_port_uses_the_app_daemon(probe, capsys, target, port):
     probe.running.append(_daemon(8000))
     args = _args(port)
     public._quickstart_use_running_server(args, target=target, cli_flags=set())
     assert args.port == 8000
-    assert probe.calls == [(port, 8000, *(p for p in (18083, 18084, 18085) if p != port))]
+    assert probe.calls == [(port, 8000, *(p for p in (18083, 18085) if p != port))]
     out = capsys.readouterr().out
     assert "MTPLX is already running on port 8000" in out
     assert "started by the MTPLX app" in out
@@ -120,7 +120,7 @@ def test_the_probe_kill_switch_and_non_client_targets_are_respected(probe, monke
 def test_the_app_daemon_on_a_moved_port_is_found_for_pi(probe, monkeypatch):
     """The app persists a port it had to move off 8000; `mtplx start pi` on
     8000 used to start a second server beside it."""
-    monkeypatch.setattr(daemon_client, "default_probe_ports", lambda: (8001, 8000, 18083, 18084, 18085))
+    monkeypatch.setattr(daemon_client, "default_probe_ports", lambda: (8001, 8000, 18083, 18085))
     probe.running.append(_daemon(8001))
     args = _args(8000)
     public._quickstart_use_running_server(args, target="pi", cli_flags=set())

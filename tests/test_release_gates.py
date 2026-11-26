@@ -82,7 +82,7 @@ def test_the_connect_overview_lists_what_2123_listed():
     code, out = _run(["connect", "--json"])
     assert code == 0
     names = [item["name"] for item in json.loads(out)["integrations"]]
-    assert names == ["openwebui", "claude-code", "opencode", "swival"]
+    assert names == ["openwebui", "claude-code", "opencode"]
     code, out = _run(["connect"])
     lowered = out.lower()
     assert "codex" not in lowered and "deepseek" not in lowered
@@ -111,7 +111,7 @@ def test_the_help_names_none_of_them(argv):
     for line in lowered.splitlines():
         if "claude" in line:
             assert ("connect" in line or "copy settings" in line
-                    or "{openwebui,claude-code,opencode,swival}" in line), (argv, line)
+                    or "{openwebui,claude-code,opencode}" in line), (argv, line)
 
 
 @pytest.mark.parametrize("client", ("claude-code", "codex", "deepseek-harness"))

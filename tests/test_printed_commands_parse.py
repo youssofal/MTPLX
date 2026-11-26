@@ -86,14 +86,14 @@ CHOSEN = ["--context-window", "100000"]
 
 
 @pytest.mark.parametrize("window", ([], CHOSEN), ids=("default-window", "chosen-window"))
-@pytest.mark.parametrize("name", ("openwebui", "claude-code", "opencode", "swival"))
+@pytest.mark.parametrize("name", ("openwebui", "claude-code", "opencode"))
 @pytest.mark.parametrize("verb", ("connect", "integrate"))
 def test_every_command_connect_prints_parses(verb, name, window):
     # Port 1: nothing answers, so the live-server probe fails at once and the pack metadata answers.
     assert _check_output([verb, name, "--port", "1", *window]) > 0
 
 
-@pytest.mark.parametrize("target", ("pi", "opencode", "swival", "hermes"))
+@pytest.mark.parametrize("target", ("pi", "opencode", "hermes"))
 def test_every_command_a_start_preview_prints_parses(target):
     assert _check_output(["start", target, "--dry-run", "--model", "models/example", "--yes"]) > 0
 

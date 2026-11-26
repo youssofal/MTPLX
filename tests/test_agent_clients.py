@@ -609,9 +609,7 @@ CLI_TARGET_IN_THE_APP = {
     "claude-code": "claude-code",
     "codex": "codex",
     "deepseek-harness": "deepseek-harness",
-    # Declared CLI-only: Swival is left out of the app at the founder's
-    # request; the app shows its own live dashboard.
-    "swival": None,
+    # Declared CLI-only: the app shows its own live dashboard.
     "dashboard": None,
 }
 
