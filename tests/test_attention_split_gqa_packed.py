@@ -467,3 +467,130 @@ def test_gpu_parity_tensor_offset_kv_cache_live_threshold_override(monkeypatch) 
         mx.max(mx.abs(out_packed.astype(mx.float32) - out_ref.astype(mx.float32))).item()
     )
     assert max_diff <= 2e-2, f"TensorOffsetKVCache packed parity diff={max_diff}"
+
+
+def test_custom_bool_mask_matching_shape_never_dispatches_packed_gqa(monkeypatch) -> None:
+    """A caller-supplied bool mask with matching (q_len, packed_capacity) shape
+    (e.g. excluding prefix positions or sliding window) must NOT be assumed
+    equivalent to tail-causal; packed-GQA must decline and fall back to stock SDPA."""
+    _clear_route_envs(monkeypatch)
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA", "1")
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "0")
+    monkeypatch.setenv("MTPLX_NAX_FLASH_ROUTE", "0")
+
+    dispatched: list[int] = []
+
+    def fake_packed(*, queries, keys, values, offset, scale):
+        dispatched.append(int(queries.shape[2]))
+        return mx.zeros_like(queries)
+
+    monkeypatch.setattr(sdpa_gqa_packed, "sdpa_gqa_packed_tail", fake_packed)
+
+    attn = _TinyGatedAttn()
+    configure_split_full_attention(_wrap_model(attn))
+
+    capacity, prefix, q_len = 64, 32, 4
+    to_cache = TensorOffsetKVCache(
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        prefix,
+    )
+    bails = attention_split.gqa_packed_route_bail_counts
+
+    # 1) Custom caller-supplied bool mask with identical shape (4, 64) excluding col 0.
+    rinds = mx.arange(capacity)
+    linds = mx.array([prefix], dtype=mx.int32) + mx.arange(q_len)
+    custom_mask = (linds[:, None] >= rinds[None, :]) & (rinds[None, :] > 0)
+    assert custom_mask.shape == (q_len, capacity) and custom_mask.dtype == mx.bool_
+    before = dict(bails)
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=custom_mask, cache=to_cache)
+    assert dispatched == []
+    assert _delta(bails, before, "mask_unproven_semantics") == 1
+
+    # 2) Windowed mask from make_mask(..., window_size=8) also has shape (4, 64) and must decline.
+    windowed_mask = to_cache.make_mask(q_len, window_size=8)
+    assert windowed_mask.shape == (q_len, capacity) and windowed_mask.dtype == mx.bool_
+    before = dict(bails)
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=windowed_mask, cache=to_cache)
+    assert dispatched == []
+    assert _delta(bails, before, "mask_unproven_semantics") == 1
+
+    # 3) Proven tail-causal mask from TensorOffsetKVCache.make_mask(q_len) IS accepted.
+    proven_mask = to_cache.make_mask(q_len)
+    assert attention_split.is_proven_tail_causal_mask(proven_mask, q_len=q_len, capacity=capacity)
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=proven_mask, cache=to_cache)
+    assert dispatched == [q_len]
+
+    # 4) Provenance check stays trace-safe inside mx.compile (zero host reads).
+    traced_results: list[tuple[bool, bool]] = []
+
+    @mx.compile
+    def compiled_probe(off):
+        c = TensorOffsetKVCache(
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            off,
+        )
+        m_good = c.make_mask(q_len)
+        m_bad = m_good & (mx.arange(capacity)[None, :] > 0)
+        traced_results.append(
+            (
+                attention_split.is_proven_tail_causal_mask(m_good, q_len=q_len, capacity=capacity),
+                attention_split.is_proven_tail_causal_mask(m_bad, q_len=q_len, capacity=capacity),
+            )
+        )
+        return m_good
+
+    mx.eval(compiled_probe(mx.array([prefix], dtype=mx.int32)))
+    assert traced_results == [(True, False)]
+
+
+@pytest.mark.skipif(not METAL, reason="requires Metal GPU")
+def test_custom_bool_mask_exclusions_are_preserved_numerically(monkeypatch) -> None:
+    """Same-shape custom bool mask excluding a high-norm prefix token must match stock SDPA
+    (never silently routed to packed-GQA which ignores custom mask exclusions)."""
+    _clear_route_envs(monkeypatch)
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA", "1")
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "0")
+    monkeypatch.setenv("MTPLX_NAX_FLASH_ROUTE", "0")
+
+    mx.random.seed(909)
+    dim, hq, hk, d, q_len = 64, 24, 4, 256, 4
+    attn = _SyntheticGatedAttention(
+        dim=dim, num_heads=hq, num_kv_heads=hk, head_dim=d, dtype=mx.bfloat16
+    )
+    attn_ref = _SyntheticGatedAttention(
+        dim=dim, num_heads=hq, num_kv_heads=hk, head_dim=d, dtype=mx.bfloat16
+    )
+    attn_ref.update(attn.parameters())
+    mx.eval(attn.parameters(), attn_ref.parameters())
+
+    configure_split_full_attention(_wrap_model(attn))
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA", "0")
+    monkeypatch.setenv("MTPLX_SPLIT_FULL_ATTN", "1")
+    monkeypatch.setenv("MTPLX_SPLIT_FULL_ATTN_THRESHOLD", "999999")
+    configure_split_full_attention(_wrap_model(attn_ref))
+
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA", "1")
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "0")
+
+    prefix, capacity = 64, 128
+    init_k = (mx.random.normal((1, hk, capacity, d)) * 0.25).astype(mx.bfloat16)
+    init_v = (mx.random.normal((1, hk, capacity, d)) * 0.25).astype(mx.bfloat16)
+    # Plant a massive sentinel value at position 0 that custom_mask excludes.
+    init_v[:, :, 0, :] = mx.array(50.0, dtype=mx.bfloat16)
+    x = (mx.random.normal((1, q_len, dim)) * 0.25).astype(mx.bfloat16)
+    mx.eval(init_k, init_v, x)
+
+    c1 = TensorOffsetKVCache(mx.array(init_k), mx.array(init_v), prefix)
+    c2 = TensorOffsetKVCache(mx.array(init_k), mx.array(init_v), prefix)
+    rinds = mx.arange(capacity)
+    linds = mx.array([prefix], dtype=mx.int32) + mx.arange(q_len)
+    custom_mask = (linds[:, None] >= rinds[None, :]) & (rinds[None, :] > 0)
+
+    out_guarded = attn(x, mask=custom_mask, cache=c1)
+    out_stock = attn_ref(x, mask=custom_mask, cache=c2)
+    mx.eval(out_guarded, out_stock)
+
+    assert attn._mtplx_gqa_packed_sdpa_calls == 0
+    assert bool(mx.array_equal(out_guarded.view(mx.uint16), out_stock.view(mx.uint16)).item())

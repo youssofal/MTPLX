@@ -474,3 +474,29 @@ def test_dense_partial_edits_stay_at_probation_width_without_oscillating_or_lock
     assert widths == [8] * 12
     assert lane.suspensions == 0
     assert "acceptance_backoff" not in lane.declines
+
+
+def test_tile_align_records_telemetry_and_honors_explicit_copy_k_9_to_14(monkeypatch):
+    """Tile alignment records limits['tile_align'] when clipping wide requests,
+    and does not neuter explicit MTPLX_CONTEXT_COPY_K in 9..14 down to 7."""
+    prompt = _rewrite_prompt()
+    history = prompt[:16]
+
+    # Wide default (block_k=24): probation cap 8 snaps to 7 and records tile_align.
+    monkeypatch.delenv("MTPLX_CONTEXT_COPY_K", raising=False)
+    wide = PromptCopy(prompt, session_id=None, verify_rows=32)
+    first = wide.propose(history, 200)
+    assert first is not None and len(first) == 7
+    assert wide.limits["tile_align"] == 1
+
+    # Explicit MTPLX_CONTEXT_COPY_K in 9..14 must NOT be neutered down to 7.
+    for k in (9, 10, 12, 14):
+        monkeypatch.setenv("MTPLX_CONTEXT_COPY_K", str(k))
+        lane = PromptCopy(prompt, session_id=None, verify_rows=32)
+        for step_idx in range(2):
+            prob = lane.propose(history, 200)
+            assert prob is not None and len(prob) == 8
+            lane.observe(len(prob), len(prob), 10 + 9 * step_idx, 0.04)
+        unlocked = lane.propose(history, 200)
+        assert unlocked is not None and len(unlocked) == k
+        assert lane.limits["tile_align"] == 0

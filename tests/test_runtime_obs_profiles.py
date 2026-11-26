@@ -71,7 +71,7 @@ def test_apply_records_and_prints_operator_overrides(capsys) -> None:
     assert profiles.profile_env_overridden == [
         {
             "var": "MTPLX_GQA_PACKED_SDPA_THRESHOLD",
-            "profile_value": "auto",
+            "profile_value": "8192",
             "actual_value": "4096",
         }
     ]
@@ -203,3 +203,19 @@ def test_profile_defaults_emit_no_gated_env_lines(capsys) -> None:
     for name in ("turbo", "sustained", "performance-cold", "stable", "exact"):
         apply_profile_env(name, environ={})
     assert "env gated at runtime:" not in capsys.readouterr().out
+
+
+def test_turbo_profile_keeps_8192_packed_gqa_threshold_above_warmup_ladder() -> None:
+    env = get_profile("turbo").env_dict()
+    assert env["MTPLX_GQA_PACKED_SDPA_THRESHOLD"] == "8192"
+    rungs = [int(part) for part in env["MTPLX_WARMUP_LADDER"].split(",")]
+    assert int(env["MTPLX_GQA_PACKED_SDPA_THRESHOLD"]) > rungs[-1]
+
+
+def test_resolve_profile_name_is_case_insensitive() -> None:
+    assert profiles.resolve_profile_name("Turbo") == "turbo"
+    assert profiles.resolve_profile_name("AUTO") == "sustained"
+    assert profiles.resolve_profile_name("Stable") == "stable"
+    assert profiles.resolve_profile_name("  SUSTAINED-MAX ") == "sustained"
+    assert profiles.resolve_profile_name("Performance-Cold") == "performance-cold"
+    assert get_profile("TURBO").name == "turbo"

@@ -75,6 +75,10 @@ _TERNARY_TOLERANCE = 0.02
 _FLASH_NEXT_ROWS = 32
 _FLASH_NEXT_TOP_K = 10
 _FLASH_NEXT_HIDDEN = 2560
+# Bump when a probe's dtype/geometry contract changes so stale passing entries
+# from an older probe (e.g. a BF16 probe cached under a float16 key) cannot
+# bypass re-validation.
+_SELFCHECK_CACHE_VERSION = 2
 
 _K = 1024  # satisfies every lane's K divisibility contract (%256 for m16)
 _N = 1024  # satisfies N%32 (m16/msg) and N%4 (ksplit)
@@ -675,24 +679,28 @@ def _check_qwen4_gdn_prefill_prework(mx) -> float:
     return max(_bitwise_worst(mx, g, w) for g, w in zip(got, want))
 
 
-def _check_qwen4_moe_prefill_combine(mx) -> float:
+def _check_qwen4_moe_prefill_combine(mx, dtype=None) -> float:
     """Bitwise: the MoE combine against the stock unsort, weight, sum, + shared tail.
 
     32 rows of Flash-Next's top-10 of 2560 in the kernel's production
     256-thread groups, the expert outputs in a shuffled order as the sorted
-    gather leaves them.
+    gather leaves them, probed in the model's actual compute dtype
+    (``bfloat16`` or ``float16``).
     """
     from .kernels import qwen4_moe_prefill_combine as mc
 
+    probe_dtype = mx.bfloat16 if dtype is None else dtype
+    if probe_dtype not in (mx.bfloat16, mx.float16):
+        return float("inf")
     mx.random.seed(41)
     rows, top_k, hidden = _FLASH_NEXT_ROWS, _FLASH_NEXT_TOP_K, _FLASH_NEXT_HIDDEN
-    y_sorted = mx.random.normal((rows * top_k, hidden)).astype(mx.bfloat16)
+    y_sorted = mx.random.normal((rows * top_k, hidden)).astype(probe_dtype)
     inv_order = mx.argsort(mx.random.uniform(shape=(rows * top_k,))).astype(mx.uint32)
     gates = mx.softmax(
-        (mx.random.normal((rows, top_k)) * 3.0).astype(mx.bfloat16), axis=-1, precise=True
+        (mx.random.normal((rows, top_k)) * 3.0).astype(probe_dtype), axis=-1, precise=True
     )
     scores = gates / gates.sum(axis=-1, keepdims=True)
-    shared = mx.random.normal((rows, hidden)).astype(mx.bfloat16)
+    shared = mx.random.normal((rows, hidden)).astype(probe_dtype)
     return _bitwise_worst(
         mx,
         mc._launch(y_sorted, inv_order, scores, shared),
@@ -759,6 +767,7 @@ def run_kernel_selfcheck(
 
     def _lane_dtype_sig(tolerance: float, env_keys: tuple[str, ...] = ()) -> str:
         parts = [
+            f"v={_SELFCHECK_CACHE_VERSION}",
             f"dtype={dtype_tag}",
             f"bits={bits}",
             f"gs={group_size}",
@@ -1313,7 +1322,7 @@ def run_kernel_selfcheck(
         (
             qwen4_moe_prefill_combine.LANE,
             qwen4_moe_prefill_combine.switched_on(),
-            lambda: _check_qwen4_moe_prefill_combine(mx),
+            lambda: _check_qwen4_moe_prefill_combine(mx, dtype=dtype),
             ("mtplx.kernel_selfcheck", "mtplx.kernels.qwen4_moe_prefill_combine"),
             (
                 _check_qwen4_moe_prefill_combine,

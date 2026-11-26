@@ -13,9 +13,11 @@ Exactness, class A by construction:
 * the projection repeats MLX 0.32.2's one-row GEMV for this shape
   (``gemv_bfloat16_bm4_bn1_sm1_sn32_tm4_tn4``): a simdgroup owns four output rows, lane
   ``l`` owns inputs ``128 i + 4 l .. + 3`` for steps ``i = 0 .. 23`` and accumulates them in
-  that order, then a shuffle-down tree (16, 8, 4, 2, 1) sums the lanes. Every panel row
-  gets that exact sequence while each weight is read once per panel, so a verify row
-  equals its one-row decode and both equal RC6's projection;
+  that order, then a shuffle-down tree (16, 8, 4, 2, 1) sums the lanes. Rows are processed in
+  register-bounded chunks of at most ``RCH = min(W, 8)`` rows to avoid register spills, so
+  ``wo`` is read once per chunk (``ceil(W / 8)`` times per panel: 1x for ``W <= 8``, 2x for
+  ``W = 16``, 3x for ``W = 24``, 4x for ``W = 32``), and every verify row equals its one-row
+  decode and RC6's projection;
 * the convolution repeats ``short_conv``'s statements: taps oldest first from the
   committed float32 tail ``(1, 3, 2304)`` and the panel's own rows, ``acc += h * w``,
   ``(h_P + acc) / sqrt(5)`` with the float32 divisor, one cast; the products of two
@@ -48,10 +50,11 @@ _SOURCE = """
     const size_t pitch = wo_strides[0];
     const device T* weights = wo + size_t(first) * pitch;
 
-    // The projection of every panel row at once. A lane holds four consecutive gated values of
-    // each 128-wide span and walks the spans in order; a sum starts at zero and takes one product
-    // a statement, so each row repeats the one-row product's sequence while every weight is read
-    // once for the whole panel.
+    // The projection of the panel in register-bounded chunks of at most RCH = min(W, 8) rows.
+    // A lane holds four consecutive gated values of each 128-wide span and walks the spans in
+    // order; a sum starts at zero and takes one product a statement, so each row repeats the
+    // one-row product's sequence. Chunking avoids register spills for W > 8 at the cost of
+    // reading wo once per chunk (ceil(W / 8) times per panel).
     float prev[4][3];
     if (lane == 0) {
         for (int o = 0; o < 4; ++o) {

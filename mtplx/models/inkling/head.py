@@ -334,26 +334,61 @@ def vocabulary_logits(h, weight, vocab, *, metal=True, pack=None):
     return _logits(h, weight, vocab, metal, pack, None)[0]
 
 
-def head_logits(h, weight, vocab, cap, *, pack=None):
+def head_logits(
+    h,
+    weight,
+    vocab,
+    cap,
+    *,
+    pack=None,
+    allow_stock=True,
+    allow_singleton_fallback=True,
+):
     """``Model.head``'s logits: ``vocabulary_logits`` and then the soft cap ``tanh(logits / cap) * cap``
     (``cap`` 0 or None: none). On the native route the cap is applied inside the vocabulary launch
     (one launch where the head takes four), every value equal to the launch capped by MLX's
     operations (proven per shape on this Mac's first use); elsewhere MLX's operations cap.
     Returns ``(logits, route)``: route "native" (the launch served, cap included), "capped_by_mlx"
-    (the launch served, the capped launch refused) or "stock" (MLX's product)."""
-    logits, route = _logits(h, weight, vocab, True, pack, cap or None)
+    (the launch served, the capped launch refused), "panel_refused" (when ``allow_singleton_fallback``
+    is False and a wide ``head.panel`` declined), or "stock" (MLX's product; ``logits`` is ``None``
+    without computing stock logits when ``allow_stock`` is False)."""
+    logits, route = _logits(
+        h,
+        weight,
+        vocab,
+        True,
+        pack,
+        cap or None,
+        allow_stock=allow_stock,
+        allow_singleton_fallback=allow_singleton_fallback,
+    )
+    if logits is None:
+        return None, route
     if cap and route != "native":
         logits = mx.tanh(logits / cap) * cap
         route = "capped_by_mlx" if route == "uncapped" else route
     return logits, route
 
 
-def _logits(h, weight, vocab, metal, pack, cap):
+def _logits(
+    h,
+    weight,
+    vocab,
+    metal,
+    pack,
+    cap,
+    *,
+    allow_stock=True,
+    allow_singleton_fallback=True,
+):
     """``(logits, route)``: route "native" (the vocabulary launch; capped inside it when ``cap``),
-    "uncapped" (the launch served, its capped form refused: the caller caps) or "stock"."""
+    "uncapped" (the launch served, its capped form refused: the caller caps), "panel_refused"
+    (wide ``head.panel`` declined with ``allow_singleton_fallback=False``), or "stock"."""
     from .precision import AffineWeight
 
     if isinstance(weight, AffineWeight):
+        if not allow_stock:
+            return None, "stock"
         note_route("head", "affine")
         return weight.product(h.astype(mx.float32))[..., :vocab], "stock"
     batch, rows, width = h.shape
@@ -383,6 +418,8 @@ def _logits(h, weight, vocab, metal, pack, cap):
         or h.dtype not in (mx.float16, mx.bfloat16)
         or weight.dtype != h.dtype
     ):
+        if not allow_stock:
+            return None, "stock"
         note_route("head", "stock_shape_or_device")
         return stock(h), "stock"
     one = h[:1, :1]
@@ -396,6 +433,8 @@ def _logits(h, weight, vocab, metal, pack, cap):
         pack=pack,
     )
     if not ok:
+        if not allow_stock:
+            return None, "stock"
         return stock(h), "stock"
 
     def original():
@@ -415,7 +454,24 @@ def _logits(h, weight, vocab, metal, pack, cap):
             trial=setting in ("1", "on"),
             pack=pack,
         )
-        panel = rows if shared else 1
+        if shared:
+            panel = rows
+        elif rows > 8 and not allow_singleton_fallback:
+            return None, "panel_refused"
+        elif rows > 8 and rows % 8 == 0:
+            chunk = h[:, :8]
+            shared_8 = measured_route(
+                "head.panel",
+                (str(h.dtype), batch, 8, width, vocab),
+                lambda: _native(chunk, weight, vocab, 1),
+                lambda: _native(chunk, weight, vocab, 8),
+                work_bytes=16 * batch * 8 * vocab,
+                trial=setting in ("1", "on"),
+                pack=pack,
+            )
+            panel = 8 if shared_8 else 1
+        else:
+            panel = 1
     if cap:
         capped = _capped(h, weight, vocab, panel, cap)
         if capped is not None:

@@ -954,9 +954,21 @@ SIMD_WORK_BUDGET_M1_M2 = 4 * 1024 * 1024
 SIMD_MAX_KEYS_M1_M2 = 8192
 SIMD_WORK_BUDGET_M3_M4 = 16 * 1024 * 1024
 SIMD_MAX_KEYS_M3_M4 = 16384
-MIN_SLICE_KEYS = 1024
 TILE_KEYS = 32
-_ARCH_GEN_RE = re.compile(r"(\d{2})[pgsd]$")
+MIN_SLICE_KEYS = TILE_KEYS
+_ARCH_GEN_RE = re.compile(r"g(\d{2})[a-z]?$")
+
+
+def split_partial_scratch_bytes(rows: int, heads: int = 24) -> int:
+    """Peak fp32 scratch bytes held live simultaneously during ``_flash_attention_split``.
+
+    Merging each slice keeps two live fp32 accumulator/max/sum sets
+    (``acc``/``run_max``/``run_sum`` and ``part_acc``/``part_max``/``part_sum``):
+    ``2 * rows * heads * (HEAD_DIM + 2) * 4`` bytes (48.75 MiB at 2048 x 24).
+    """
+    r = max(0, int(rows))
+    h = max(0, int(heads))
+    return 2 * r * h * (HEAD_DIM + 2) * 4
 
 
 def gpu_generation(architecture: str | None = None) -> int:
@@ -996,6 +1008,8 @@ def key_split_plan(
     Non-tensor (``simd``) full-attention dispatches whose ``rows * keys`` work
     or total ``keys`` exceed the generation's watchdog budget split along the
     key axis so each Metal dispatch and command buffer finishes promptly (#422).
+    Unrecognized non-tensor GPU generations fail closed to the conservative
+    M1/M2 budget.
     """
     total_tiles = max(1, (int(keys) + TILE_KEYS - 1) // TILE_KEYS)
     if int(window) > 0:
@@ -1008,7 +1022,7 @@ def key_split_plan(
         return [(0, total_tiles)]
 
     gen = gpu_generation(architecture)
-    if 0 < gen <= 14:
+    if gen <= 14:
         work_budget, max_keys = SIMD_WORK_BUDGET_M1_M2, SIMD_MAX_KEYS_M1_M2
     else:
         work_budget, max_keys = SIMD_WORK_BUDGET_M3_M4, SIMD_MAX_KEYS_M3_M4
@@ -1024,8 +1038,8 @@ def key_split_plan(
         return [(0, total_tiles)]
 
     by_work = work_budget // max(1, int(rows))
-    slice_keys = min(max_keys, max(MIN_SLICE_KEYS, by_work))
-    slice_tiles = max(MIN_SLICE_KEYS // TILE_KEYS, slice_keys // TILE_KEYS)
+    slice_keys = min(max_keys, by_work)
+    slice_tiles = max(1, slice_keys // TILE_KEYS)
     return [(t0, min(total_tiles, t0 + slice_tiles)) for t0 in range(0, total_tiles, slice_tiles)]
 
 
@@ -1348,26 +1362,33 @@ def _bank_bytes(kv, rows, cfg, dtype):
     return 2 * (-(-total // step) * step) * cfg["num_key_value_heads"] * cfg["head_dim"] * dtype.size
 
 
-def _select(layer, kv, rows, dtype):
+def _select(layer, kv, rows, dtype, *, heads=None):
     """``None`` where the stage reads this chunk, else why the default route does."""
     from ..head import fits_route
 
-    if short_prompt(kv.offset + rows):
+    keys = kv.offset + rows
+    if short_prompt(keys):
         return "short_prompt"
     extra = EXTRA_PEAK_BYTES + (0 if layer.sliding else _bank_bytes(kv, rows, layer.cfg, dtype))
+    if not layer.sliding and len(key_split_plan(rows, keys, 0)) > 1:
+        q_heads = int(layer.cfg.get("num_attention_heads", 24)) if heads is None else int(heads)
+        extra += split_partial_scratch_bytes(rows, heads=q_heads)
     if not fits_route(extra):
         return "memory"
     return None
 
 
-def select_call(keys):
+def select_call(keys, *, rows=None, window=0, heads=24):
     """The same choice for one attention call of a prompt (``attention.attend``'s one-launch route,
     which serves prompt calls the stage did not take): it holds no bank of its own."""
     from ..head import fits_route
 
     if short_prompt(keys):
         return "short_prompt"
-    if not fits_route(EXTRA_PEAK_BYTES):
+    extra = EXTRA_PEAK_BYTES
+    if rows is not None and len(key_split_plan(int(rows), int(keys), int(window))) > 1:
+        extra += split_partial_scratch_bytes(rows, heads=heads)
+    if not fits_route(extra):
         return "memory"
     return None
 
@@ -1398,7 +1419,7 @@ def stage(layer, query, k_rows, v_rows, profiles, sink, kv):
     elif query.ndim != 4 or query.shape[0] != 1 or query.shape[3] != HEAD_DIM or k_rows.shape[3] != HEAD_DIM:
         reason = "geometry"
     if reason is None:
-        reason = _select(layer, kv, query.shape[2], dtype)
+        reason = _select(layer, kv, query.shape[2], dtype, heads=query.shape[1])
     if reason is None:
         reason = A._flash_first_use(dtype, layer.sliding)
     A._note_route(f"prompt_stage.{visit}." + (selected() if reason is None else "stock." + reason))

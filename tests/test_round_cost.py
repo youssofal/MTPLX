@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import gc
 import json
 import math
 import os
+from pathlib import Path
 import stat
-import tracemalloc
+import subprocess
+import sys
 
 import pytest
 
@@ -220,45 +221,73 @@ def test_json_roundtrip_and_atomic_persistence(tmp_path) -> None:
         ro_dir.chmod(stat.S_IRWXU)
 
 
-def test_hot_path_bounded_memory_no_container_growth() -> None:
-    tracker = RoundCostTracker(initial_depths=(1, 2, 3, 4), window_size=32)
-    # Warm up all slots and steady-state call expression before tracing.
-    for d in (1, 2, 3, 4):
-        for _ in range(32):
-            tracker.record(kv_len=1000, depth=d, round_ms=50.0, accepted_tokens=2.5)
-    for i in range(16):
-        tracker.record(
-            kv_len=1000,
-            depth=(i % 4) + 1,
-            round_ms=50.0 + (i % 5) * 0.1,
-            accepted_tokens=2.5,
-        )
+def _run_unfiltered_tracemalloc_probe(*, leak_samples: bool) -> dict[str, object]:
+    repo_root = str(Path(__file__).resolve().parents[1])
+    script = f"""
+import gc, json, sys, tracemalloc
+sys.path.insert(0, {repo_root!r})
+from mtplx.engine.round_cost import RoundCostTracker
 
-    gc.collect()
-    tracemalloc.start()
-    try:
-        round_cost_filters = [
-            tracemalloc.Filter(True, "*round_cost*"),
-            tracemalloc.Filter(False, "*test_round_cost*"),
-        ]
-        before_snap = tracemalloc.take_snapshot().filter_traces(round_cost_filters)
-        for i in range(2000):
-            tracker.record(
-                kv_len=1000,
-                depth=(i % 4) + 1,
-                round_ms=50.0 + (i % 5) * 0.1,
-                accepted_tokens=2.5,
-            )
-        after_snap = tracemalloc.take_snapshot().filter_traces(round_cost_filters)
-    finally:
-        tracemalloc.stop()
+tracker = RoundCostTracker(initial_depths=(1, 2, 3, 4), window_size=32)
+leaked = []
+leak_samples = {bool(leak_samples)!r}
 
-    # Ring buffers are pre-allocated fixed arrays: 2000 records must not grow
-    # retained heap memory inside round_cost (allow tiny overhead < 4 KiB).
-    diff_bytes = sum(
-        stat.size_diff for stat in after_snap.compare_to(before_snap, "lineno")
+def record_one(depth, round_ms):
+    if leak_samples:
+        leaked.append(round_ms)
+    return tracker.record(kv_len=1000, depth=depth, round_ms=round_ms, accepted_tokens=2.5)
+
+for d in (1, 2, 3, 4):
+    for _ in range(32):
+        record_one(d, 50.0)
+for i in range(64):
+    record_one((i % 4) + 1, 50.0 + (i % 5) * 0.1)
+
+gc.collect()
+tracemalloc.start()
+before_cur, _ = tracemalloc.get_traced_memory()
+for i in range(2000):
+    record_one((i % 4) + 1, 50.0 + (i % 5) * 0.1)
+gc.collect()
+after_cur, peak_bytes = tracemalloc.get_traced_memory()
+tracemalloc.stop()
+
+counts = {{
+    d: tracker.estimate(kv_len=1000, depth=d).sample_count
+    for d in (1, 2, 3, 4)
+}}
+print(json.dumps({{
+    "retained_delta_bytes": after_cur - before_cur,
+    "peak_bytes": peak_bytes,
+    "counts": counts,
+    "leaked_len": len(leaked),
+}}))
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else repo_root
     )
-    assert diff_bytes < 4096
-    for d in (1, 2, 3, 4):
-        est = tracker.estimate(kv_len=1000, depth=d)
-        assert est is not None and est.sample_count == 32
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_hot_path_bounded_memory_no_container_growth() -> None:
+    # Run in an isolated single-threaded CPU subprocess with unfiltered
+    # tracemalloc.get_traced_memory() so pytest background threads cannot flake
+    # it while ANY real retention/leak reliably exceeds the 4 KiB bound.
+    clean = _run_unfiltered_tracemalloc_probe(leak_samples=False)
+    assert clean["retained_delta_bytes"] < 4096
+    assert clean["counts"] == {"1": 32, "2": 32, "3": 32, "4": 32}
+
+    # Proof that the unfiltered subprocess probe catches real input retention.
+    leaky = _run_unfiltered_tracemalloc_probe(leak_samples=True)
+    assert leaky["leaked_len"] == 2192
+    assert leaky["retained_delta_bytes"] >= 4096

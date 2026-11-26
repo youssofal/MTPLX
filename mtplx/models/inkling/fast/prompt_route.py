@@ -92,23 +92,24 @@ def asynchronous():
 def visit_handover_policy(rows, *, architecture=None, is_tensor=None):
     """Return ``(every_visits, sync)`` for ``Model.forward`` handover evaluation.
 
-    On M5+ (``tensor`` units) this preserves asynchronous handover every
-    ``HAND_OVER_VISITS`` visits. On M1/M2 (``g13*``/``g14*``) it flushes
-    synchronously every 1–2 visits so multiple MoE/attention visits do not pile
-    into one multi-second Metal command buffer (#422).
+    Explicit ``MTPLX_INKLING_PROMPT_SYNC=1`` restores single end-of-forward
+    evaluation ``(0, False)`` on every GPU. Otherwise, on M5+ (``tensor``
+    units) this preserves asynchronous handover every ``HAND_OVER_VISITS``
+    visits, while on M1/M2 (``g13*``/``g14*``) and unrecognized non-tensor
+    GPUs it fails closed to synchronous flushes every 1–2 visits so multiple
+    MoE/attention visits do not pile into one multi-second Metal command
+    buffer (#422).
     """
-    if int(rows) <= 32:
+    if int(rows) <= 32 or not asynchronous():
         return (0, False)
     from . import prompt_flash
 
     tensor = prompt_flash.tensor_units() if is_tensor is None else bool(is_tensor)
     if tensor:
-        return (HAND_OVER_VISITS, False) if asynchronous() else (0, False)
+        return (HAND_OVER_VISITS, False)
     gen = prompt_flash.gpu_generation(architecture)
-    if 0 < gen <= 14:
+    if gen <= 14:
         return (1 if int(rows) >= 1024 else 2, True)
-    if not asynchronous():
-        return (0, False)
     return (2 if int(rows) >= 1024 else HAND_OVER_VISITS, False)
 
 

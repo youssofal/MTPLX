@@ -137,7 +137,8 @@ def test_row_stable_head_runs_wide_panel_in_single_native_launch(rows, monkeypat
 
 
 def test_row_stable_head_stock_fallback_chunks_without_double_counting(monkeypatch):
-    """If head_logits falls back to 'stock', row_stable_head must chunk at 8 rows cleanly."""
+    """If head_logits falls back to 'stock', row_stable_head must chunk at 8 rows cleanly
+    without running or evaluating a full-width stock projection."""
     dtype = mx.float32
     h = mx.zeros((1, 24, 8), dtype=dtype)
     model = SimpleNamespace(
@@ -148,8 +149,10 @@ def test_row_stable_head_stock_fallback_chunks_without_double_counting(monkeypat
     chunk_widths = []
     counted = []
 
-    def fake_head_logits(hidden, *_a, **_kw):
-        chunk_widths.append(hidden.shape[1])
+    def fake_head_logits(hidden, *_a, allow_stock=True, **_kw):
+        chunk_widths.append((hidden.shape[1], allow_stock))
+        if not allow_stock:
+            return None, "stock"
         return mx.zeros((1, hidden.shape[1], 16), dtype=mx.float32), "stock"
 
     monkeypatch.setattr(head, "head_logits", fake_head_logits)
@@ -158,9 +161,89 @@ def test_row_stable_head_stock_fallback_chunks_without_double_counting(monkeypat
     out = step.row_stable_head(model, h)
     mx.eval(out)
     assert out.shape == (1, 24, 16)
-    # 1 probe + three 8-row chunks (counted once per chunk, never double-counted on probe).
-    assert chunk_widths == [24, 8, 8, 8]
+    # 1 lightweight native-only probe (no stock work) + three 8-row stock chunks.
+    assert chunk_widths == [(24, False), (8, True), (8, True), (8, True)]
     assert counted == ["fallback.head.table_stock"] * 3
+
+
+def test_row_stable_head_never_evaluates_full_width_stock_tiles_on_decline(monkeypatch):
+    """Real head_logits must never call _stock_tiles on 24 rows when head.singleton declines."""
+    dtype = mx.bfloat16
+    width, vocab = 16, 64
+    h = mx.zeros((1, 24, width), dtype=dtype)
+    weight = mx.zeros((vocab, width), dtype=dtype)
+    model = SimpleNamespace(
+        embed_tokens=SimpleNamespace(weight=mx.zeros((1,), dtype=dtype)),
+        unembed=weight,
+        config={"unpadded_vocab_size": vocab, "final_logit_softcapping": 30.0},
+    )
+    tiled_rows = []
+    real_stock_tiles = head._stock_tiles
+
+    def spy_stock_tiles(x, w, v, **kw):
+        tiled_rows.append(int(x.shape[1]))
+        return real_stock_tiles(x, w, v, **kw)
+
+    monkeypatch.setattr(head, "_stock_tiles", spy_stock_tiles)
+    monkeypatch.setattr(head, "fits_route", lambda _extra: False)
+    monkeypatch.setattr(head, "measured_route", lambda *_a, **_kw: False)
+    monkeypatch.setattr(head.mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setattr(head.mx.metal, "is_available", lambda: True)
+
+    with mx.stream(mx.cpu):
+        out = step.row_stable_head(model, h)
+        mx.eval(out)
+    assert out.shape == (1, 24, vocab)
+    # Only 8-row chunks ever reach _stock_tiles; full 24-row tiled eval is never run!
+    assert tiled_rows == [8, 8, 8]
+
+
+def test_tight_ram_head_panel_refusal_falls_back_to_chunked_panel_8(monkeypatch):
+    """When tight RAM refuses 24-row head.panel, row_stable_head must fall back to
+    chunked panel=8 launches rather than panel=1 (24x vocab reads)."""
+    dtype = mx.bfloat16
+    width, vocab = 16, 64
+    h = mx.zeros((1, 24, width), dtype=dtype)
+    weight = mx.zeros((vocab, width), dtype=dtype)
+    model = SimpleNamespace(
+        embed_tokens=SimpleNamespace(weight=mx.zeros((1,), dtype=dtype)),
+        unembed=weight,
+        config={"unpadded_vocab_size": vocab, "final_logit_softcapping": None},
+    )
+    monkeypatch.setenv("MTPLX_INKLING_HEAD_PANEL", "auto")
+    monkeypatch.setattr(head.mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setattr(head.mx.metal, "is_available", lambda: True)
+
+    def fake_measured(name, shape, *_a, **_kw):
+        if name == "head.singleton":
+            return True
+        if name == "head.panel":
+            # Refuse 24-row panel on tight RAM, allow already-warmed 8-row panel.
+            return shape[2] <= 8
+        return False
+
+    native_calls = []
+
+    def fake_native(x, _w, v, panel, cap=None):
+        native_calls.append((int(x.shape[1]), int(panel)))
+        return mx.zeros((1, int(x.shape[1]), v), dtype=mx.float32)
+
+    monkeypatch.setattr(head, "measured_route", fake_measured)
+    monkeypatch.setattr(head, "_native", fake_native)
+
+    with mx.stream(mx.cpu):
+        out = step.row_stable_head(model, h)
+        mx.eval(out)
+    assert out.shape == (1, 24, vocab)
+    assert native_calls == [(8, 8), (8, 8), (8, 8)]
+
+    # Direct head_logits(allow_stock=True) also avoids panel=1 on 24 rows when 8-row panel fits.
+    native_calls.clear()
+    with mx.stream(mx.cpu):
+        direct_out, route = head.head_logits(h, weight, vocab, None)
+        mx.eval(direct_out)
+    assert route == "native"
+    assert native_calls == [(24, 8)]
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal GPU")
@@ -215,9 +298,12 @@ def test_align_verify_proposals_snaps_unwarmed_copy_widths():
     }
     for length, want in expected.items():
         assert PromptCopy.align_verify_proposals(length, 31) == want
-    # Non-wide engines (max_proposals < 8) are left alone
+    # Non-wide engines (max_proposals < 15, where a 16-row tile is unreachable) are left alone,
+    # including explicit MTPLX_CONTEXT_COPY_K in 9..14.
     assert PromptCopy.align_verify_proposals(7, 7) == 7
     assert PromptCopy.align_verify_proposals(5, 7) == 5
+    for explicit_k in (9, 10, 12, 14):
+        assert PromptCopy.align_verify_proposals(explicit_k, explicit_k) == explicit_k
 
 
 def test_prompt_copy_propose_clips_grammar_and_eof_to_tile_widths():
@@ -234,6 +320,7 @@ def test_prompt_copy_propose_clips_grammar_and_eof_to_tile_widths():
     proposals_rem = lane.propose(prompt[:8], 20)
     assert proposals_rem is not None
     assert len(proposals_rem) == 15 and (len(proposals_rem) + 1) % 8 == 0
+    assert lane.limits["tile_align"] == 2
 
 
 def test_inkling_runtime_warms_all_wide_copy_widths(monkeypatch):

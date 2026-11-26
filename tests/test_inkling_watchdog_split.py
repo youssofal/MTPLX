@@ -93,6 +93,27 @@ def test_key_split_plan_honors_env_overrides(monkeypatch):
     plan = F.key_split_plan(512, 16384, 0, launch_form="simd", architecture="applegpu_g14s")
     assert plan == [(0, 128), (128, 256), (256, 384), (384, 512)]
 
+    # Explicit MTPLX_INKLING_FLASH_MAX_KEYS_PER_DISPATCH < 1024 must NEVER be clamped up to 1024.
+    monkeypatch.delenv(F.WORK_BUDGET_ENV, raising=False)
+    monkeypatch.setenv(F.KEY_SPLIT_ENV, "256")
+    plan_256 = F.key_split_plan(512, 1024, 0, launch_form="simd", architecture="applegpu_g14s")
+    assert plan_256 == [(0, 8), (8, 16), (16, 24), (24, 32)]
+
+    monkeypatch.setenv(F.KEY_SPLIT_ENV, "512")
+    plan_512 = F.key_split_plan(512, 2048, 0, launch_form="simd", architecture="applegpu_g14s")
+    assert plan_512 == [(0, 16), (16, 32), (32, 48), (48, 64)]
+
+    # Large rows (e.g. 8192) must NEVER exceed work_budget via MIN_SLICE_KEYS clamp.
+    monkeypatch.delenv(F.KEY_SPLIT_ENV, raising=False)
+    plan_wide_rows = F.key_split_plan(8192, 8192, 0, launch_form="simd", architecture="applegpu_g14s")
+    assert len(plan_wide_rows) == 16
+    for t_lo, t_hi in plan_wide_rows:
+        assert 8192 * (t_hi - t_lo) * F.TILE_KEYS <= F.SIMD_WORK_BUDGET_M1_M2
+
+    # Unrecognized non-tensor GPU fails closed to conservative M1/M2 budget.
+    plan_unknown = F.key_split_plan(512, 16384, 0, launch_form="simd", architecture="unknown")
+    assert plan_unknown == [(0, 256), (256, 512)]
+
 
 def test_visit_handover_policy_flushes_synchronously_on_m1_m2_only(monkeypatch):
     monkeypatch.delenv(PR.SYNC_ENV, raising=False)
@@ -110,20 +131,29 @@ def test_visit_handover_policy_flushes_synchronously_on_m1_m2_only(monkeypatch):
         PR.HAND_OVER_VISITS,
         False,
     )
-    monkeypatch.setenv(PR.SYNC_ENV, "1")
-    assert PR.visit_handover_policy(2048, architecture="applegpu_g17s", is_tensor=True) == (0, False)
 
     # M1/M2 flushes synchronously every 2 visits at <=512 rows and every visit at >=1024 rows.
     assert PR.visit_handover_policy(512, architecture="applegpu_g14s", is_tensor=False) == (2, True)
     assert PR.visit_handover_policy(2048, architecture="applegpu_g13s", is_tensor=False) == (1, True)
 
+    # Unrecognized non-tensor GPU fails closed to conservative M1/M2 sync flushes.
+    assert PR.visit_handover_policy(512, architecture="unknown", is_tensor=False) == (2, True)
+    assert PR.visit_handover_policy(2048, architecture="unknown", is_tensor=False) == (1, True)
+
     # M3/M4 keeps async handover (tighter at >=1024 rows) when async is enabled.
-    monkeypatch.delenv(PR.SYNC_ENV, raising=False)
     assert PR.visit_handover_policy(512, architecture="applegpu_g16s", is_tensor=False) == (
         PR.HAND_OVER_VISITS,
         False,
     )
     assert PR.visit_handover_policy(2048, architecture="applegpu_g16s", is_tensor=False) == (2, False)
+
+    # Explicit MTPLX_INKLING_PROMPT_SYNC=1 is honored on EVERY GPU including M1/M2.
+    monkeypatch.setenv(PR.SYNC_ENV, "1")
+    assert PR.visit_handover_policy(2048, architecture="applegpu_g17s", is_tensor=True) == (0, False)
+    assert PR.visit_handover_policy(512, architecture="applegpu_g14s", is_tensor=False) == (0, False)
+    assert PR.visit_handover_policy(2048, architecture="applegpu_g13s", is_tensor=False) == (0, False)
+    assert PR.visit_handover_policy(2048, architecture="unknown", is_tensor=False) == (0, False)
+    assert PR.visit_handover_policy(2048, architecture="applegpu_g16s", is_tensor=False) == (0, False)
 
 
 # ---- Online-softmax merge math & CPU kernel simulation ---------------------
@@ -330,7 +360,6 @@ def test_flash_attention_routes_split_slices_and_flushes_eval_per_slice(monkeypa
     # Trigger splitting past 64 keys at 40 rows: 40 * 160 = 6400 > 2560, slice = 2 tiles (64 keys).
     monkeypatch.setenv(F.WORK_BUDGET_ENV, "2560")
     monkeypatch.setenv(F.KEY_SPLIT_ENV, "64")
-    monkeypatch.setattr(F, "MIN_SLICE_KEYS", 64)
 
     partial_calls: list[tuple[int, int, int]] = []
 
@@ -474,3 +503,148 @@ def test_model_forward_flushes_sync_on_m1_m2_and_async_on_m5(monkeypatch):
     calls.clear()
     inkling_model.Model.forward(fake, None, cache, embeddings=emb)
     assert calls == ["async_eval"]
+
+
+# ---- First-use partial-kernel warm-up & split scratch pricing --------------
+
+
+def test_flash_first_use_warms_and_proves_simd_partial_kernel(monkeypatch):
+    from mtplx.models.inkling import attention as A
+
+    monkeypatch.setattr(F, "form", lambda: "simd")
+    monkeypatch.setattr(A, "_flash_checks", {})
+
+    unsplit_calls = []
+    partial_calls = []
+
+    def fake_flash(q, k, v, prof, sink, w, *, key_splits=None, **_kw):
+        if key_splits is not None and len(key_splits) > 1:
+            partial_calls.append((w, list(key_splits)))
+            return F.reference(q, k, v, prof, sink, w).astype(q.dtype)
+        unsplit_calls.append(w)
+        return F.reference(q, k, v, prof, sink, w).astype(q.dtype)
+
+    monkeypatch.setattr(F, "flash_attention", fake_flash)
+
+    # Window visit only checks unsplit; full-attention SIMD visit also proves split partial path.
+    assert A._flash_first_use(mx.bfloat16, True) is None
+    assert unsplit_calls == [1024]
+    assert partial_calls == []
+
+    assert A._flash_first_use(mx.bfloat16, False) is None
+    assert unsplit_calls == [1024, 0]
+    assert len(partial_calls) == 1
+    assert partial_calls[0][0] == 0 and len(partial_calls[0][1]) >= 2
+
+    # If the split partial kernel raises a Metal compile error, first-use fails and caches it.
+    monkeypatch.setattr(A, "_flash_checks", {})
+
+    def failing_split_flash(q, k, v, prof, sink, w, *, key_splits=None, **_kw):
+        if key_splits is not None and len(key_splits) > 1:
+            raise RuntimeError("synthetic partial kernel compile error")
+        return F.reference(q, k, v, prof, sink, w).astype(q.dtype)
+
+    monkeypatch.setattr(F, "flash_attention", failing_split_flash)
+    assert A._flash_first_use(mx.bfloat16, False) == "first_use_error"
+    assert A._flash_checks[(str(mx.bfloat16), False, "simd")] == "first_use_error"
+
+    # If the split partial kernel returns bad numbers, first-use rejects it.
+    monkeypatch.setattr(A, "_flash_checks", {})
+
+    def bad_split_flash(q, k, v, prof, sink, w, *, key_splits=None, **_kw):
+        ref = F.reference(q, k, v, prof, sink, w).astype(q.dtype)
+        if key_splits is not None and len(key_splits) > 1:
+            return mx.zeros_like(ref)
+        return ref
+
+    monkeypatch.setattr(F, "flash_attention", bad_split_flash)
+    assert A._flash_first_use(mx.bfloat16, False) == "first_use_split_numbers"
+
+
+def test_split_partial_scratch_bytes_and_conditional_memory_gates(monkeypatch):
+    from types import SimpleNamespace
+
+    from mtplx.models.inkling import attention as A
+    from mtplx.models.inkling import head
+
+    # 2 * 2048 * 24 * (128 + 2) * 4 = 51,118,080 bytes = 48.75 MiB.
+    expected_2048 = 2 * 2048 * 24 * (128 + 2) * 4
+    assert expected_2048 == 51_118_080
+    assert F.split_partial_scratch_bytes(2048) == expected_2048
+    assert F.split_partial_scratch_bytes(2048, heads=24) == expected_2048
+    assert F.split_partial_scratch_bytes(512, heads=24) == expected_2048 // 4
+
+    monkeypatch.delenv(F.KEY_SPLIT_ENV, raising=False)
+    monkeypatch.delenv(F.WORK_BUDGET_ENV, raising=False)
+    monkeypatch.setenv("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", "30000")
+    monkeypatch.setattr(F, "gpu_generation", lambda arch=None: 14)
+    monkeypatch.setattr(F, "_read_width", lambda: 2048)
+
+    asked_extra: list[int] = []
+
+    def record_fits(extra):
+        asked_extra.append(int(extra))
+        return True
+
+    monkeypatch.setattr(head, "fits_route", record_fits)
+
+    # 1) Stage gate (_select): charges split_partial_scratch_bytes on SIMD full split, not on tensor/window.
+    full_layer = SimpleNamespace(
+        sliding=False,
+        cfg={"num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128},
+    )
+    window_layer = SimpleNamespace(
+        sliding=True,
+        cfg={"num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128},
+    )
+    kv = SimpleNamespace(offset=27952, keys=mx.zeros((1, 8, 30208, 128), mx.bfloat16))
+
+    monkeypatch.setattr(F, "form", lambda: "simd")
+    asked_extra.clear()
+    assert F._select(full_layer, kv, 2048, mx.bfloat16, heads=24) is None
+    assert asked_extra == [F.EXTRA_PEAK_BYTES + expected_2048]
+
+    asked_extra.clear()
+    assert F._select(window_layer, kv, 2048, mx.bfloat16, heads=24) is None
+    assert asked_extra == [F.EXTRA_PEAK_BYTES]
+
+    monkeypatch.setattr(F, "form", lambda: "tensor")
+    asked_extra.clear()
+    assert F._select(full_layer, kv, 2048, mx.bfloat16, heads=24) is None
+    assert asked_extra == [F.EXTRA_PEAK_BYTES]
+
+    # 2) Direct attention gate (select_call & _flash_route): charges conditionally on split only.
+    monkeypatch.setattr(F, "form", lambda: "simd")
+    asked_extra.clear()
+    assert F.select_call(30000, rows=2048, window=0, heads=24) is None
+    assert asked_extra == [F.EXTRA_PEAK_BYTES + expected_2048]
+
+    asked_extra.clear()
+    assert F.select_call(30000, rows=2048, window=1024, heads=24) is None
+    assert asked_extra == [F.EXTRA_PEAK_BYTES]
+
+    # Unsplit SIMD call (512 x 4096 <= 4M, <= 8192 keys): no split scratch charged.
+    asked_extra.clear()
+    assert F.select_call(4096, rows=512, window=0, heads=24) is None
+    assert asked_extra == [F.EXTRA_PEAK_BYTES]
+
+    # Tight budget that fits EXTRA_PEAK_BYTES but NOT EXTRA_PEAK_BYTES + split_partial_scratch_bytes
+    # must decline with "memory" through _flash_route.
+    monkeypatch.setattr(head, "fits_route", lambda extra: extra <= F.EXTRA_PEAK_BYTES + 1024)
+    assert F.select_call(30000, rows=2048, window=0, heads=24) == "memory"
+    assert F.select_call(30000, rows=2048, window=1024, heads=24) is None
+
+    # Verify _flash_route passes rows/window/heads into select_call.
+    seen_select: list[tuple] = []
+    monkeypatch.setattr(F, "decline", lambda *_a: None)
+    monkeypatch.setattr(
+        F,
+        "select_call",
+        lambda keys, *, rows=None, window=0, heads=24: (
+            seen_select.append((keys, rows, window, heads)) or "memory"
+        ),
+    )
+    dummy_q = SimpleNamespace(shape=(1, 24, 2048, 128), dtype=mx.bfloat16)
+    dummy_k = SimpleNamespace(shape=(1, 8, 30000, 128), dtype=mx.bfloat16)
+    assert A._flash_route((dummy_q, dummy_k, dummy_k, None, None), 0) is None
+    assert seen_select == [(30000, 2048, 0, 24)]

@@ -228,6 +228,7 @@ class InklingCustomerControls(TestCase):
             markov={"rnn_proj.weight": mx.array([[0,0,0,0], [0,0,0,0], [0,1,0,0]]),
                     "rnn_proj.bias": mx.zeros((3,)), "markov_w1.weight": mx.array([[0.], [2.], [-2.]])},
             fold=lambda _: mx.array([[0.,0.], [1.,0.], [-1.,0.]]),
+            draft_head=lambda t: t.unembed,
         )
         cache = [None, [mx.ones((1,1,1))]]
         self.assertEqual(Drafter.propose(head, target, 1, cache, 3).tolist(), [1, 1, 1])

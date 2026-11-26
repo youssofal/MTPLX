@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import inspect
 import os
+import threading
+import weakref
 from typing import Any
 
 import mlx.core as mx
@@ -37,6 +39,50 @@ def _env_enabled(name: str, *, default: bool = False) -> bool:
 _DEFAULT_GQA_PACKED_SDPA_THRESHOLD = 8192
 _NON_NAX_GQA_PACKED_SDPA_THRESHOLD = 2048
 _INT32_MAX = 0x7FFFFFFF
+_TAIL_CAUSAL_MASK_REGISTRY: dict[int, tuple[weakref.ref[mx.array], int, int]] = {}
+_TAIL_CAUSAL_MASK_LOCK = threading.Lock()
+
+
+def mark_tail_causal_mask(mask: mx.array, *, q_len: int, capacity: int) -> mx.array:
+    """Record provenance for a cache-adapter tail-causal bool mask without host reads.
+
+    Trace-safe under ``mx.compile``: stores only a weak reference keyed by
+    Python object identity plus static ``(q_len, capacity)`` dimensions, so
+    entries vanish automatically on GC and never touch device data.
+    """
+    mask_id = id(mask)
+
+    def _cleanup(_ref, key: int = mask_id) -> None:
+        with _TAIL_CAUSAL_MASK_LOCK:
+            entry = _TAIL_CAUSAL_MASK_REGISTRY.get(key)
+            if entry is not None and entry[0] is _ref:
+                _TAIL_CAUSAL_MASK_REGISTRY.pop(key, None)
+
+    with _TAIL_CAUSAL_MASK_LOCK:
+        _TAIL_CAUSAL_MASK_REGISTRY[mask_id] = (
+            weakref.ref(mask, _cleanup),
+            int(q_len),
+            int(capacity),
+        )
+    return mask
+
+
+def is_proven_tail_causal_mask(mask: Any, *, q_len: int, capacity: int) -> bool:
+    """True iff ``mask`` came from our tail-causal cache-adapter ``make_mask`` helper."""
+    if not isinstance(mask, mx.array) or mask.dtype != mx.bool_ or mask.ndim != 2:
+        return False
+    if int(mask.shape[-2]) != int(q_len) or int(mask.shape[-1]) != int(capacity):
+        return False
+    with _TAIL_CAUSAL_MASK_LOCK:
+        entry = _TAIL_CAUSAL_MASK_REGISTRY.get(id(mask))
+    if entry is None:
+        return False
+    ref, expected_q, expected_cap = entry
+    return (
+        ref() is mask
+        and expected_q == int(q_len)
+        and expected_cap == int(capacity)
+    )
 
 
 def _gqa_packed_nax_available() -> bool:
@@ -650,14 +696,12 @@ def _install_split_attention_hook(attn: Any) -> bool:
             and packed_capacity >= gqa_packed_threshold
         )
         if should_use_gqa_packed and isinstance(mask, mx.array):
-            # Only the capacity-wide tail-causal bool mask our cache
-            # adapters emit is equivalent to the kernel's built-in
-            # semantics; anything else falls back to stock.
-            should_use_gqa_packed = (
-                mask.ndim >= 2
-                and mask.dtype == mx.bool_
-                and int(mask.shape[-2]) == q_len
-                and int(mask.shape[-1]) == packed_capacity
+            # Only the capacity-wide tail-causal bool mask emitted by our cache
+            # adapters' make_mask helper is equivalent to the kernel's built-in
+            # semantics; any caller-supplied or windowed bool mask (even with
+            # matching shape) must fall back to stock SDPA.
+            should_use_gqa_packed = is_proven_tail_causal_mask(
+                mask, q_len=q_len, capacity=packed_capacity
             )
         if (
             gqa_packed_enabled
@@ -679,6 +723,14 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 _count_gqa_packed_route_bail("capacity_below_threshold")
             elif not can_slice_mask:
                 _count_gqa_packed_route_bail("mask_type_unsupported")
+            elif (
+                isinstance(mask, mx.array)
+                and mask.ndim >= 2
+                and mask.dtype == mx.bool_
+                and int(mask.shape[-2]) == q_len
+                and int(mask.shape[-1]) == packed_capacity
+            ):
+                _count_gqa_packed_route_bail("mask_unproven_semantics")
             else:
                 _count_gqa_packed_route_bail("mask_shape_mismatch")
         should_use_vllm_metal_paged = (

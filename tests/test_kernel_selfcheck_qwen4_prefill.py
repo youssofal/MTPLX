@@ -269,3 +269,85 @@ def test_other_models_are_not_mistaken_for_flash_next():
     assert kernel_selfcheck._flash_next_model(qwen4_exp.TextModel.__new__(qwen4_exp.TextModel)) is False
     report = kernel_selfcheck.maybe_run_model_selfcheck(object())
     assert report is None  # no turbo env, not Prism, not Flash-Next
+
+
+def test_moe_prefill_combine_selfcheck_probes_actual_dtype_at_top_k_10(monkeypatch, tmp_path):
+    """FP16 Flash-Next loads must probe qwen4_moe_prefill_combine in float16 at top_k=10
+    and never reuse a BF16 pass or stale v1 cache entry."""
+    from mtplx.engine.selfcheck_cache import (
+        KernelSelfCheckCache,
+        compute_kernel_source_sha256,
+        detect_gpu_arch_or_chip,
+        detect_macos_version,
+        detect_mlx_version,
+        detect_mtplx_version,
+        make_fingerprint,
+    )
+
+    cache_path = tmp_path / "kernel_selfchecks.json"
+    monkeypatch.setenv("MTPLX_KERNEL_SELFCHECK_CACHE", "1")
+    monkeypatch.setenv("MTPLX_KERNEL_SELFCHECK_CACHE_PATH", str(cache_path))
+
+    # Plant a stale v1 cache entry for float16 (without v=2) as pre-fix builds wrote.
+    stale_fp = make_fingerprint(
+        check_id=mc.LANE,
+        dtype_sig="dtype=float16;bits=4;gs=64;layout=affine;tol=0.0",
+        kernel_source_sha256=compute_kernel_source_sha256(
+            module_names=("mtplx.kernel_selfcheck", "mtplx.kernels.qwen4_moe_prefill_combine"),
+            callables=(
+                kernel_selfcheck._check_qwen4_moe_prefill_combine,
+                mc._launch,
+                mc.moe_prefill_combine_reference,
+            ),
+        ),
+        mtplx_version=detect_mtplx_version(),
+        mlx_version=detect_mlx_version(),
+        macos_version=detect_macos_version(),
+        gpu_arch_or_chip=detect_gpu_arch_or_chip(),
+    )
+    assert KernelSelfCheckCache(cache_path).store_pass(stale_fp, dmax=0.0, tolerance=0.0)
+
+    # First run BF16 to populate the v2 BF16 cache entry.
+    bf16_report = run_kernel_selfcheck(mx.bfloat16, 4, 64, flash_next=True)
+    assert bf16_report["lanes"][mc.LANE] == "ok"
+    assert bf16_report["dmax"][mc.LANE] == 0.0
+
+    # Now probe FP16 directly with a spy verifying actual float16 inputs & top_k=10.
+    seen_calls: list[tuple[mx.Dtype, tuple[int, ...], tuple[int, ...]]] = []
+    real_launch = mc._launch
+
+    def spy_launch(y_sorted, inv_order, scores, shared):
+        seen_calls.append((y_sorted.dtype, tuple(y_sorted.shape), tuple(scores.shape)))
+        return real_launch(y_sorted, inv_order, scores, shared)
+
+    monkeypatch.setattr(mc, "_launch", spy_launch)
+    fp16_report = run_kernel_selfcheck(mx.float16, 4, 64, flash_next=True)
+    assert fp16_report["lanes"][mc.LANE] == "ok"
+    assert fp16_report["dmax"][mc.LANE] == 0.0
+    assert mc.LANE not in fp16_report["cache_hits"]
+    assert seen_calls == [
+        (
+            mx.float16,
+            (
+                kernel_selfcheck._FLASH_NEXT_ROWS * kernel_selfcheck._FLASH_NEXT_TOP_K,
+                kernel_selfcheck._FLASH_NEXT_HIDDEN,
+            ),
+            (kernel_selfcheck._FLASH_NEXT_ROWS, kernel_selfcheck._FLASH_NEXT_TOP_K),
+        )
+    ]
+
+    # A float16-only failure must disable the lane on an FP16 load even when BF16 cached ok.
+    monkeypatch.setenv("MTPLX_KERNEL_SELFCHECK_CACHE", "0")
+
+    def fail_on_fp16(y_sorted, inv_order, scores, shared):
+        if y_sorted.dtype == mx.float16:
+            raise RuntimeError("synthetic fp16 Metal failure")
+        return real_launch(y_sorted, inv_order, scores, shared)
+
+    monkeypatch.setattr(mc, "_launch", fail_on_fp16)
+    bf16_ok = run_kernel_selfcheck(mx.bfloat16, 4, 64, flash_next=True)
+    assert bf16_ok["lanes"][mc.LANE] == "ok"
+    fp16_fail = run_kernel_selfcheck(mx.float16, 4, 64, flash_next=True)
+    assert fp16_fail["lanes"][mc.LANE] == "fallback"
+    assert lane_disabled(mc.LANE)
+    assert not mc.enabled()

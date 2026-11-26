@@ -85,11 +85,12 @@ class PromptCopy:
         self.ema, self.seen, self.suspend_until, self.backoff = 0.5, 0, 0, 64
         self.suspensions = 0
         self.width_cap = self.probation_cap
+        effective_max = min(self.max_proposals, self.block_cap)
         self._probation_span = (
             max(
                 1,
                 self.align_verify_proposals(
-                    min(self.probation_cap, self.max_proposals), self.max_proposals
+                    min(self.probation_cap, self.max_proposals), effective_max
                 ),
             )
             if self.max_proposals > 0
@@ -171,8 +172,10 @@ class PromptCopy:
             if legal < len(guesses):
                 guesses = guesses[:legal]
                 self.limits["grammar_prefix"] += 1
-        aligned = self.align_verify_proposals(len(guesses), self.max_proposals)
+        effective_max = min(self.max_proposals, self.block_cap)
+        aligned = self.align_verify_proposals(len(guesses), effective_max)
         if aligned < len(guesses):
+            self.limits["tile_align"] += 1
             guesses = guesses[:aligned]
         return guesses
 
@@ -180,7 +183,7 @@ class PromptCopy:
     def align_verify_proposals(length: int, max_proposals: int, tile: int = 8) -> int:
         if length <= 0:
             return 0
-        if tile <= 1 or max_proposals < tile:
+        if tile <= 1 or max_proposals < 2 * tile - 1:
             return length
         verify_rows = length + 1
         if verify_rows <= tile:

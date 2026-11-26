@@ -130,10 +130,12 @@ def test_the_switch_turns_the_kernel_off(monkeypatch):
     assert not qwen4_exp._moe_prefill_combine_applies(block, x)
 
 
-def test_fp16_block_forward_dispatches_prefill_combine(monkeypatch):
+@pytest.mark.parametrize("top_k", [4, 10], ids=["topk4", "topk10"])
+def test_fp16_block_forward_dispatches_prefill_combine(monkeypatch, top_k):
     import mtplx.kernels.qwen4_moe_prefill_combine as combine
 
-    block = _block()
+    # top_k=10 matches Flash-Next production routing (TY=8 with r % TY wrap on r=8, 9).
+    block = _block(experts=max(16, top_k + 6), top_k=top_k)
     block.set_dtype(mx.float16)
     x = mx.random.normal((1, 64, 256)).astype(mx.float16)
     calls = []

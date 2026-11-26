@@ -780,22 +780,29 @@ def row_stable_head(model, hidden):
     if rows <= ROW_STABLE_ROWS:
         return table_head(model, hidden)
     if rows <= MAX_PANEL_ROWS:
-        logits, route = _table_head_call(model, hidden)
-        if route != "stock":
+        logits, route = _table_head_call(
+            model, hidden, allow_stock=False, allow_singleton_fallback=False
+        )
+        if logits is not None and route != "stock":
             _count_table_head(route)
             return logits
     return mx.concatenate([table_head(model, hidden[:, start:stop]) for start, stop in row_chunks(rows)], axis=1)
 
 
-def _table_head_call(model, hidden):
+def _table_head_call(model, hidden, *, allow_stock=True, allow_singleton_fallback=True):
     from ..head import head_logits
 
+    kwargs = {"pack": getattr(model, "proof_pack", None)}
+    if not allow_stock:
+        kwargs["allow_stock"] = False
+    if not allow_singleton_fallback:
+        kwargs["allow_singleton_fallback"] = False
     return head_logits(
         hidden.astype(model.embed_tokens.weight.dtype),
         model.unembed,
         model.config["unpadded_vocab_size"],
         model.config["final_logit_softcapping"],
-        pack=getattr(model, "proof_pack", None),
+        **kwargs,
     )
 
 

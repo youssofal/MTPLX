@@ -728,8 +728,10 @@ class TensorOffsetKVCache(RotaryOrigin):
         linds = self.cache[2] + mx.arange(N)
         mask = linds[:, None] >= rinds[None, :]
         if window_size is not None:
-            mask = mask & (linds[:, None] < rinds[None, :] + window_size)
-        return mask
+            return mask & (linds[:, None] < rinds[None, :] + window_size)
+        from .attention_split import mark_tail_causal_mask
+
+        return mark_tail_causal_mask(mask, q_len=int(N), capacity=capacity)
 
     def size(self):
         value = self.cache[2]

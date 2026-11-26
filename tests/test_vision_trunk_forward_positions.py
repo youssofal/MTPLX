@@ -395,11 +395,11 @@ def _lane_receipts(
     # The first decode round is the forced copy round: primary + block.
     # Issue #700 caps greedy copy blocks to <= 7 (L_q <= 8) when row-stable
     # verify is active so SDPA stays in MLX's bit-exact sdpa_vector kernel.
-    expected_block = (
-        min(COPY_BLOCK, 7)
-        if sampler.temperature <= 0 and generation.row_stable_verify_enabled()
-        else COPY_BLOCK
-    )
+    if sampler.temperature <= 0:
+        assert generation.row_stable_verify_enabled()
+        expected_block = min(COPY_BLOCK, 7)
+    else:
+        expected_block = COPY_BLOCK
     assert decode[0].rows == 1 + expected_block and decode[0].offset == n
     assert any(call.kind == "target_verify" and call.rows <= 4 for call in decode)
     # The final pending commit: one row, at the last committed index.

@@ -312,11 +312,16 @@ def _note_route(counter):
 
 def _flash_first_use(dtype, window):
     """Once per dtype and visit kind: the launch against the definition in float32 on a synthetic
-    call (200 rows; a history crossing the bias extent). Bounds: twice the rounding the query type
-    itself puts on a result (bf16 1.7e-3, fp16 2.4e-4 relative RMS measured, lanes/p2/fcheck-3)."""
+    call (200 rows; a history crossing the bias extent). On non-tensor (``simd``) full-attention
+    visits this also exercises ``_kernel_simd_partial`` across multiple key slices (including
+    sink, partially masked causal tiles, an empty causal tail slice, and a non-tile-aligned end)
+    so any Metal compile or numerical defect fails early at warm-up rather than on a user's first
+    long prompt. Bounds: twice the rounding the query type itself puts on a result (bf16 1.7e-3,
+    fp16 2.4e-4 relative RMS measured, lanes/p2/fcheck-3)."""
     from .fast import prompt_flash as F
 
-    spec = (str(dtype), bool(window), F.form())      # the form this Mac runs (tensor units or 8 x 8 matrices)
+    launch_form = F.form()
+    spec = (str(dtype), bool(window), launch_form)   # the form this Mac runs (tensor units or 8 x 8 matrices)
     with _lock:
         if spec in _flash_checks:
             return _flash_checks[spec]
@@ -344,6 +349,24 @@ def _flash_first_use(dtype, window):
         reason = None if bool(ok.item()) else "first_use_numbers"
         if reason:
             _log.warning("Inkling prompt flash %s first-use relative RMS %g over %g", spec, rms.item(), bound)
+        elif launch_form == "simd" and not window:
+            # Force a 3-slice split covering sink (slice 0), causal boundary (slice 1),
+            # and empty-causal + non-32-aligned tail (slice 2) to warm & prove _kernel_simd_partial.
+            got_split = F.flash_attention(
+                q, k, v, prof, sink, w, key_splits=[(0, 35), (35, 66), (66, 71)]
+            ).astype(mx.float32)
+            d_split = got_split - ref
+            rms_split = mx.sqrt(mx.mean(d_split * d_split)) / mx.sqrt(mx.mean(ref * ref))
+            ok_split = mx.all(mx.isfinite(got_split)) & (rms_split <= bound)
+            mx.eval(ok_split, rms_split)
+            if not bool(ok_split.item()):
+                reason = "first_use_split_numbers"
+                _log.warning(
+                    "Inkling prompt flash %s split first-use relative RMS %g over %g",
+                    spec,
+                    rms_split.item(),
+                    bound,
+                )
     except (RuntimeError, ValueError, TypeError) as exc:
         _log.warning("Inkling prompt flash %s first use failed: %s", spec, exc)
         reason = "first_use_error"
@@ -366,7 +389,12 @@ def _flash_route(operands, window):
     scope = "window" if window else "full"
     reason = F.decline(*operands, window)
     if reason is None:
-        reason = F.select_call(operands[1].shape[2])
+        reason = F.select_call(
+            operands[1].shape[2],
+            rows=operands[0].shape[2],
+            window=window,
+            heads=operands[0].shape[1],
+        )
     if reason is None:
         reason = _flash_first_use(operands[0].dtype, window)
     _note_route(f"prompt_flash.{scope}." + (F.selected() if reason is None else "stock." + reason))
