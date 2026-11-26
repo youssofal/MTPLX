@@ -68,26 +68,80 @@ def _is_mtp_sidecar_entry(name: str) -> bool:
     return text.rsplit("/", 1)[-1] in {"mtp.safetensors", "model-mtp.safetensors"}
 
 
+_PAIR_TOKENIZER_FILENAMES = frozenset(
+    {
+        "tokenizer.json",
+        "tokenizer.model",
+        "tokenizer_config.json",
+        "spiece.model",
+        "vocab.json",
+    }
+)
+
+_FILE_404_CLASS_NAMES = frozenset(
+    {
+        "HFMissingArtifactFileError",
+        "EntryNotFoundError",
+        "RemoteEntryNotFoundError",
+        "LocalEntryNotFoundError",
+        "FileNotFoundError",
+    }
+)
+
+
 def _is_confirmed_repo_not_found(exc: BaseException) -> bool:
-    """True only when ``exc`` confirms the HF repository is absent (HTTP 404)."""
-    status_code = getattr(getattr(exc, "response", None), "status_code", None)
-    if status_code is None:
-        status_code = getattr(exc, "code", None)
-    if isinstance(status_code, int):
-        return status_code == 404
+    """True only when ``exc`` confirms the HF repository itself is absent (HTTP 404).
+
+    Never treats a file-level 404 (e.g. an existing repo missing ``config.json``)
+    or a transient/server error as an unpublished repository.
+    """
+    from mtplx.artifacts import HFMissingArtifactFileError, HFRepositoryNotFoundError
+
+    if isinstance(exc, HFRepositoryNotFoundError):
+        return True
+    if isinstance(exc, HFMissingArtifactFileError):
+        return False
 
     try:
-        from huggingface_hub.errors import RepositoryNotFoundError
+        from huggingface_hub.errors import (
+            EntryNotFoundError,
+            LocalEntryNotFoundError,
+            RemoteEntryNotFoundError,
+            RepositoryNotFoundError,
+        )
 
+        if isinstance(
+            exc,
+            (EntryNotFoundError, RemoteEntryNotFoundError, LocalEntryNotFoundError),
+        ):
+            return False
         if isinstance(exc, RepositoryNotFoundError):
             return True
     except Exception:
         pass
 
-    if type(exc).__name__ == "RepositoryNotFoundError":
+    exc_type_name = type(exc).__name__
+    if exc_type_name in _FILE_404_CLASS_NAMES:
+        return False
+    if exc_type_name == "RepositoryNotFoundError":
         return True
 
     text = str(exc).lower()
+    # Explicitly reject file-level 404s and transient/server failures first.
+    if any(
+        file_marker in text
+        for file_marker in (
+            "entry not found",
+            "entrynotfounderror",
+            "missing config.json",
+            "config.json unavailable",
+            "config.json not found",
+            "file not found",
+            "not found in existing repository",
+            "in existing repository",
+        )
+    ):
+        return False
     if any(
         non_404 in text
         for non_404 in (
@@ -104,13 +158,29 @@ def _is_confirmed_repo_not_found(exc: BaseException) -> bool:
         )
     ):
         return False
+
+    status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    if status_code is None:
+        status_code = getattr(exc, "code", None)
+    if isinstance(status_code, int):
+        if status_code != 404:
+            return False
+        # Require repo-not-found confirmation rather than an arbitrary file 404.
+        return any(
+            marker in text
+            for marker in (
+                "repository not found",
+                "repo not found",
+                "repositorynotfounderror",
+            )
+        )
+
     return any(
         marker in text
         for marker in (
-            "404",
             "repository not found",
             "repo not found",
-            "404 client error",
+            "repositorynotfounderror",
         )
     )
 
@@ -170,18 +240,71 @@ def validate_official_pack_verdict(
         )
 
     if is_assistant_pair:
-        has_target_weights = any(
-            name.startswith("target/") and name.endswith(".safetensors")
-            for name in (*model_files, *repo_files)
-        )
-        has_assistant_weights = any(
-            name.startswith("assistant/") and name.endswith(".safetensors")
-            for name in (*model_files, *repo_files)
-        )
-        if not has_target_weights:
-            violations.append("assistant-pair pack has no target/*.safetensors weights")
-        if not has_assistant_weights:
-            violations.append("assistant-pair pack has no assistant/*.safetensors weights")
+        gemma4_pair = inspection.get("gemma4_pair")
+        if (
+            isinstance(gemma4_pair, dict)
+            and isinstance(gemma4_pair.get("target"), dict)
+            and isinstance(gemma4_pair.get("assistant"), dict)
+        ):
+            for half_name in ("target", "assistant"):
+                half = gemma4_pair[half_name]
+                if not half.get("config_exists"):
+                    violations.append(
+                        f"assistant-pair pack missing {half_name}/config.json"
+                    )
+                if not half.get("has_tokenizer"):
+                    violations.append(
+                        f"assistant-pair pack missing tokenizer files under {half_name}/"
+                    )
+                half_missing = list(half.get("missing_index_shards") or ())
+                if half_missing:
+                    violations.append(
+                        f"assistant-pair {half_name}/ index references missing shard(s): {half_missing!r}"
+                    )
+                half_shards = [
+                    str(s)
+                    for s in (half.get("weight_shards") or ())
+                    if str(s).endswith(".safetensors")
+                ]
+                if not half_shards:
+                    violations.append(
+                        f"assistant-pair pack has no complete {half_name}/*.safetensors weights"
+                    )
+                if half.get("index_error"):
+                    violations.append(
+                        f"assistant-pair {half_name}/ index error: {half.get('index_error')}"
+                    )
+                if not half.get("complete"):
+                    violations.append(
+                        f"assistant-pair {half_name}/ half is incomplete: {half.get('issues') or half!r}"
+                    )
+            if not gemma4_pair.get("complete"):
+                violations.append("assistant-pair pack gemma4_pair.complete is not True")
+        else:
+            all_names = set((*model_files, *repo_files))
+            for half_name in ("target", "assistant"):
+                prefix = f"{half_name}/"
+                if f"{prefix}config.json" not in all_names:
+                    violations.append(
+                        f"assistant-pair pack missing {prefix}config.json"
+                    )
+                has_tok = any(
+                    name.startswith(prefix)
+                    and name[len(prefix) :] in _PAIR_TOKENIZER_FILENAMES
+                    for name in all_names
+                )
+                if not has_tok:
+                    violations.append(
+                        f"assistant-pair pack missing tokenizer files under {prefix}"
+                    )
+                has_weights = any(
+                    name.startswith(prefix) and name.endswith(".safetensors")
+                    for name in all_names
+                )
+                if not has_weights:
+                    violations.append(
+                        f"assistant-pair pack has no {prefix}*.safetensors weights"
+                    )
     else:
         trunk_shards = [
             name
@@ -203,7 +326,61 @@ def validate_official_pack_verdict(
             )
 
     vision = inspection.get("vision") or {}
-    if bool(vision.get("declared")) and not bool(vision.get("capable")):
+    if entry.vision_required:
+        if not bool(vision.get("declared")):
+            violations.append(
+                f"Law 1 vision violation: {entry.id} must carry a vision tower, "
+                "but config.json stripped/omitted vision_config"
+            )
+        if not bool(vision.get("capable")):
+            violations.append(
+                f"Law 1 vision violation: {entry.id} vision is not capable "
+                f"(tower_tensors={vision.get('tower_tensors')!r}, "
+                f"expected={entry.expected_vision_tensors!r}, "
+                f"missing_expected_count={vision.get('missing_expected_count')!r}, "
+                f"preprocessor_config={vision.get('preprocessor_config')!r}, "
+                f"header_error={vision.get('header_error')!r})"
+            )
+        if not bool(vision.get("header_verified")):
+            violations.append(
+                f"Law 1 vision violation: {entry.id} vision safetensors shard header "
+                f"was not verified (header_error={vision.get('header_error')!r})"
+            )
+        if vision.get("header_error"):
+            violations.append(
+                f"Law 1 vision violation: {entry.id} vision header error: {vision.get('header_error')}"
+            )
+        observed_tensors = int(vision.get("tower_tensors") or 0)
+        if (
+            entry.expected_vision_tensors is not None
+            and observed_tensors < entry.expected_vision_tensors
+        ):
+            violations.append(
+                f"Law 1 vision violation: {entry.id} has {observed_tensors} vision tower "
+                f"tensors (expected at least {entry.expected_vision_tensors})"
+            )
+        if int(vision.get("missing_expected_count") or 0) > 0:
+            violations.append(
+                f"Law 1 vision violation: {entry.id} is missing "
+                f"{vision.get('missing_expected_count')} expected vision tower keys "
+                f"(sample={vision.get('missing_expected_keys')!r})"
+            )
+        if entry.expected_vision_dtypes:
+            observed_dtypes = {
+                str(d).upper() for d in (vision.get("dtypes") or ()) if str(d).strip()
+            }
+            if not observed_dtypes:
+                violations.append(
+                    f"Law 1 vision violation: {entry.id} reported no vision tensor dtypes "
+                    f"(expected subset of {sorted(entry.expected_vision_dtypes)!r})"
+                )
+            elif not observed_dtypes.issubset(entry.expected_vision_dtypes):
+                violations.append(
+                    f"Law 1 vision violation: {entry.id} vision tower dtypes "
+                    f"{sorted(observed_dtypes)!r} outside expected "
+                    f"{sorted(entry.expected_vision_dtypes)!r}"
+                )
+    elif bool(vision.get("declared")) and not bool(vision.get("capable")):
         violations.append(
             "Law 1 vision violation: vision_config declared but vision is not capable "
             f"(tower_tensors={vision.get('tower_tensors')!r}, "

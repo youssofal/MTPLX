@@ -97,6 +97,7 @@ def _install_fake_hub(
     captured: dict[str, object] | None = None,
     blob_ids: dict[str, str] | None = None,
     sha256: dict[str, str] | None = None,
+    sha: str | None = None,
 ) -> _FakeHubSession:
     captured = captured if captured is not None else {}
     session = _FakeHubSession(files)
@@ -107,6 +108,7 @@ def _install_fake_hub(
         def model_info(self, **kwargs):
             captured["model_info_token"] = kwargs.get("token")
             return SimpleNamespace(
+                sha=sha,
                 siblings=[
                     SimpleNamespace(
                         rfilename=name,
@@ -1943,3 +1945,108 @@ def test_laguna_source_marker_rejects_mismatched_resolved_sha(tmp_path: Path):
         )
         is True
     )
+
+
+def test_structured_pull_update_replaces_same_size_changed_shard_after_transfer_marker_removed(
+    tmp_path: Path, monkeypatch
+):
+    """After a completed pull deletes .mtplx-transfer.json, updating to a new commit with a
+    same-size changed shard MUST re-download the shard instead of stamping the new SHA over old bytes.
+    """
+    from mtplx import aria2_downloader, hf_loader
+
+    old_bytes = b"old-shard-123"
+    new_bytes = b"new-shard-456"
+    assert len(old_bytes) == len(new_bytes)
+    sha_a = "1" * 40
+    sha_b = "2" * 40
+    old_digest = hashlib.sha256(old_bytes).hexdigest()
+    new_digest = hashlib.sha256(new_bytes).hexdigest()
+
+    # 1) Python structured pull: pull commit A -> completes & removes .mtplx-transfer.json,
+    #    then update to commit B with same-size changed shard.
+    py_cache = tmp_path / "py_cache"
+    _install_fake_hub(
+        monkeypatch,
+        _remote_pack(old_bytes),
+        blob_ids={_SHARD: "blob-a"},
+        sha256={_SHARD: old_digest},
+        sha=sha_a,
+    )
+    res_a = pull_model(
+        "mtplx/example",
+        cache_dir=py_cache,
+        progress_callback=lambda _e: None,
+        progress_interval_s=0,
+    )
+    cached_py = Path(res_a["path"])
+    assert (cached_py / _SHARD).read_bytes() == old_bytes
+    assert not (cached_py / ".mtplx-transfer.json").exists()
+
+    _install_fake_hub(
+        monkeypatch,
+        _remote_pack(new_bytes),
+        blob_ids={_SHARD: "blob-b"},
+        sha256={_SHARD: new_digest},
+        sha=sha_b,
+    )
+    res_b = pull_model(
+        "mtplx/example",
+        cache_dir=py_cache,
+        progress_callback=lambda _e: None,
+        progress_interval_s=0,
+    )
+    assert res_b["reused_existing"] is False
+    assert (cached_py / _SHARD).read_bytes() == new_bytes
+    marker_py = json.loads((cached_py / ".mtplx-source.json").read_text(encoding="utf-8"))
+    assert marker_py["resolved_sha"] == sha_b
+
+    # 2) Aria2 structured pull: same scenario after completed pull removed .mtplx-transfer.json.
+    a2_cache = tmp_path / "a2_cache"
+    cached_a2 = a2_cache / "mtplx--example"
+    cached_a2.mkdir(parents=True)
+    for name, content in _remote_pack(old_bytes).items():
+        (cached_a2 / name).write_bytes(content)
+    (cached_a2 / ".mtplx-source.json").write_text(
+        json.dumps(
+            {
+                "repo_id": "mtplx/example",
+                "revision": None,
+                "resolved_sha": sha_a,
+                "files": {
+                    _SHARD: {
+                        "size": len(old_bytes),
+                        "blob_id": "blob-a",
+                        "sha256": old_digest,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _install_fake_hub(
+        monkeypatch,
+        _remote_pack(new_bytes),
+        blob_ids={_SHARD: "blob-b"},
+        sha256={_SHARD: new_digest},
+        sha=sha_b,
+    )
+    monkeypatch.setattr(hf_loader, "_resolve_download_backend", lambda _req: ("aria2", "/usr/bin/aria2c"))
+    aria2_fetched: list[str] = []
+
+    def fake_aria2(downloads, **_kw):
+        pack_b = _remote_pack(new_bytes)
+        for dl in downloads:
+            aria2_fetched.append(dl.display_name)
+            dl.output.write_bytes(pack_b[dl.display_name])
+
+    monkeypatch.setattr(aria2_downloader, "run_aria2_downloads", fake_aria2)
+    pull_model(
+        "mtplx/example",
+        cache_dir=a2_cache,
+        download_backend="aria2",
+        progress_callback=lambda _e: None,
+        progress_interval_s=0,
+    )
+    assert _SHARD in aria2_fetched
+    assert (cached_a2 / _SHARD).read_bytes() == new_bytes

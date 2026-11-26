@@ -3360,29 +3360,50 @@ def test_pull_reuse_reports_the_models_bytes_not_the_folders(monkeypatch, tmp_pa
 
 
 def test_inspect_reports_vision_capability_from_metadata(tmp_path):
-    """Capable needs all three: vision_config, tower tensors, the preprocessor."""
+    """Capable needs vision_config, a complete vision tower (not a stub), and processor metadata."""
 
     config = {
         "model_type": "qwen3_5",
         "text_config": {"model_type": "qwen3_5_text", "hidden_size": 8},
-        "vision_config": {"patch_size": 16},
+        "vision_config": {"patch_size": 16, "depth": 2},
     }
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    weight_map = {
+
+    # 1) A 2-tensor stub is NEVER vision-capable, even with preprocessor_config.json.
+    stub_weight_map = {
         "language_model.model.embed_tokens.weight": "model.safetensors",
         "vision_tower.merger.linear_fc2.weight": "model.safetensors",
         "vision_tower.patch_embed.proj.weight": "model.safetensors",
     }
     (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+        json.dumps({"weight_map": stub_weight_map}), encoding="utf-8"
+    )
+    (tmp_path / "preprocessor_config.json").write_text("{}", encoding="utf-8")
+    stub_vision = inspect_model(tmp_path).to_dict()["vision"]
+    assert stub_vision["declared"] is True
+    assert stub_vision["tower_tensors"] == 2
+    assert stub_vision["preprocessor_config"] is True
+    assert stub_vision["capable"] is False
+    (tmp_path / "preprocessor_config.json").unlink()
+
+    # 2) Full expected vision tower without processor/preprocessor is still not capable.
+    from mtplx import artifacts
+
+    expected_keys, _ = artifacts._expected_vision_tower_keys(
+        config, ("vision_tower.patch_embed.proj.weight",)
+    )
+    full_weight_map = {
+        "language_model.model.embed_tokens.weight": "model.safetensors",
+        **{k: "model.safetensors" for k in sorted(expected_keys)},
+    }
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": full_weight_map}), encoding="utf-8"
     )
     vision = inspect_model(tmp_path).to_dict()["vision"]
-    assert vision == {
-        "declared": True,
-        "tower_tensors": 2,
-        "preprocessor_config": False,
-        "capable": False,
-    }
+    assert vision["declared"] is True
+    assert vision["tower_tensors"] == len(expected_keys)
+    assert vision["preprocessor_config"] is False
+    assert vision["capable"] is False
 
     # Newer releases (Inkling 2 Mini) keep the image processor's settings in
     # processor_config.json; either file completes the vision path.
@@ -3400,6 +3421,69 @@ def test_inspect_reports_vision_capability_from_metadata(tmp_path):
     )
     stripped = inspect_model(tmp_path).to_dict()["vision"]
     assert stripped["declared"] is True and stripped["capable"] is False
+
+
+def test_hf_fetch_prefix_strips_auth_on_cross_origin_redirect_and_caps_bytes(monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from mtplx import artifacts
+
+    seen_cdn_auth: list[str | None] = []
+    huge_payload = b"X" * 100_000
+
+    class _CdnHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            return
+
+        def do_GET(self):
+            seen_cdn_auth.append(self.headers.get("Authorization"))
+            # Deliberately ignore Range and return 200 OK with 100 KB payload.
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(huge_payload)))
+            self.end_headers()
+            self.wfile.write(huge_payload)
+
+    cdn_srv = ThreadingHTTPServer(("127.0.0.1", 0), _CdnHandler)
+    cdn_port = cdn_srv.server_address[1]
+    cdn_thread = threading.Thread(target=cdn_srv.serve_forever, daemon=True)
+    cdn_thread.start()
+
+    seen_hub_auth: list[str | None] = []
+
+    class _HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            return
+
+        def do_GET(self):
+            seen_hub_auth.append(self.headers.get("Authorization"))
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{cdn_port}/blob")
+            self.end_headers()
+
+    hub_srv = ThreadingHTTPServer(("127.0.0.1", 0), _HubHandler)
+    hub_port = hub_srv.server_address[1]
+    hub_thread = threading.Thread(target=hub_srv.serve_forever, daemon=True)
+    hub_thread.start()
+
+    try:
+        monkeypatch.setattr(artifacts, "_hf_token", lambda: "hf_secret_token")
+        monkeypatch.setattr(
+            artifacts,
+            "_hf_url",
+            lambda _repo, _fn, **_kw: f"http://127.0.0.1:{hub_port}/file",
+        )
+        data = artifacts._hf_fetch_prefix("owner/repo", "model.safetensors", end=31)
+        assert len(data) == 32
+        assert data == b"X" * 32
+        assert seen_hub_auth == ["Bearer hf_secret_token"]
+        assert seen_cdn_auth == [None], "Authorization leaked across cross-origin redirect!"
+    finally:
+        hub_srv.shutdown()
+        hub_srv.server_close()
+        cdn_srv.shutdown()
+        cdn_srv.server_close()
+        hub_thread.join(timeout=5)
+        cdn_thread.join(timeout=5)
 
 
 def test_inspect_hf_inkling2_loop_repo_passes_verified_gate_offline(monkeypatch):

@@ -279,7 +279,9 @@ def _scope_system_records(
             rec_port = rec.get("port")
             current_port = int(rec_port) if _is_finite_number(rec_port) else None
             current_instance = _record_daemon_instance(rec)
-        if port and current_port is not None and current_port != int(port):
+        rec_port = rec.get("port")
+        effective_port = int(rec_port) if _is_finite_number(rec_port) else current_port
+        if port and effective_port is not None and effective_port != int(port):
             continue
         raw_ts = rec.get("ts")
         if not _is_finite_number(raw_ts):
@@ -1969,15 +1971,11 @@ def _http_get_json(
     from mtplx import daemon_client
 
     url = f"http://{host}:{int(port)}{endpoint}"
-    opener = getattr(daemon_client, "open_daemon_request", None)
+    request = urllib.request.Request(url)
     try:
-        if callable(opener):
-            request = urllib.request.Request(url)
-            response_cm = opener(request, api_key=api_key, timeout=timeout)
-        else:
-            request = urllib.request.Request(url, headers=_http_headers(api_key))
-            response_cm = urllib.request.urlopen(request, timeout=timeout)
-        with response_cm as response:
+        with daemon_client.open_daemon_request(
+            request, api_key=api_key, timeout=timeout
+        ) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:

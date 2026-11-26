@@ -422,9 +422,30 @@ def test_scan_installed_models_orders_catalog_first_and_skips_partials(tmp_path)
     (partial / "config.json").write_text("{}", encoding="utf-8")
     pair = cache / "paired-bundle"
     pair.mkdir()
-    (pair / "mtplx_pair.json").write_text("{}", encoding="utf-8")
-    (pair / "target").mkdir()
-    (pair / "assistant").mkdir()
+    (pair / "mtplx_pair.json").write_text(
+        json.dumps({"layout": {"target": "target", "assistant": "assistant"}}),
+        encoding="utf-8",
+    )
+    _write_complete_model(pair / "target")
+    _write_complete_model(pair / "assistant")
+
+    # An incomplete Gemma pair directory (empty target/assistant or missing assistant weights)
+    # must NEVER be accepted as a complete install.
+    incomplete_pair = cache / "incomplete-paired-bundle"
+    incomplete_pair.mkdir()
+    (incomplete_pair / "mtplx_pair.json").write_text("{}", encoding="utf-8")
+    (incomplete_pair / "target").mkdir()
+    (incomplete_pair / "assistant").mkdir()
+
+    half_missing_pair = cache / "missing-assistant-weights-pair"
+    half_missing_pair.mkdir()
+    (half_missing_pair / "mtplx_pair.json").write_text(
+        json.dumps({"layout": {"target": "target", "assistant": "assistant"}}),
+        encoding="utf-8",
+    )
+    _write_complete_model(half_missing_pair / "target")
+    (half_missing_pair / "assistant").mkdir()
+    (half_missing_pair / "assistant" / "config.json").write_text("{}", encoding="utf-8")
 
     installed = scan_installed_models(cache)
 

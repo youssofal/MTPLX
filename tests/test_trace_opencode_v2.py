@@ -401,3 +401,41 @@ def test_opencode_connect_handles_uri_special_chars_and_readonly_wal_dir(tmp_pat
             ro.close()
     finally:
         special_dir.chmod(0o755)
+
+
+def test_connect_sqlite_readonly_never_falls_back_to_immutable_on_live_lock(
+    tmp_path, monkeypatch
+):
+    """Finding 10: live-writer 'database is locked' / 'busy' must NEVER retry with immutable=1."""
+    import pytest
+    from mtplx.commands import trace_clients
+
+    db_path = tmp_path / "live.db"
+    sqlite3.connect(db_path).close()
+
+    uris_seen: list[str] = []
+
+    def fake_connect(database: str, **_kw):
+        uris_seen.append(database)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(trace_clients.sqlite3, "connect", fake_connect)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        trace_clients.connect_sqlite_readonly(db_path)
+
+    assert len(uris_seen) == 1
+    assert "immutable=1" not in uris_seen[0]
+
+    # Also verify 'busy' error never falls back to immutable=1.
+    uris_seen.clear()
+
+    def fake_connect_busy(database: str, **_kw):
+        uris_seen.append(database)
+        raise sqlite3.OperationalError("database is busy")
+
+    monkeypatch.setattr(trace_clients.sqlite3, "connect", fake_connect_busy)
+    with pytest.raises(sqlite3.OperationalError, match="database is busy"):
+        trace_clients.connect_sqlite_readonly(db_path)
+
+    assert len(uris_seen) == 1
+    assert "immutable=1" not in uris_seen[0]

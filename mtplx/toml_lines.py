@@ -102,10 +102,32 @@ def value_open_depth(text: str, depth: int, quote: str | None) -> tuple[int, str
     i = 0
     while i < len(text):
         if quote is not None:
+            if quote == '"""':
+                # Multiline basic string: honor backslash escapes (\"\"\",
+                # \\\"\"\", line-ending backslash, etc.) and TOML 1.0's up to 2
+                # content quotes immediately before the closing """ delimiter.
+                while i < len(text):
+                    if text[i] == "\\":
+                        i += 2 if i + 1 < len(text) else 1
+                        continue
+                    if text.startswith('"""', i):
+                        j = i
+                        while j < len(text) and text[j] == '"':
+                            j += 1
+                        i += min(j - i, 5)
+                        quote = None
+                        break
+                    i += 1
+                if quote is not None:
+                    return depth, quote
+                continue
             end = text.find(quote, i)
             if end < 0:
                 return depth, quote
-            i = end + len(quote)
+            j = end
+            while j < len(text) and text[j] == "'":
+                j += 1
+            i = end + min(j - end, 5)
             quote = None
             continue
         ch = text[i]

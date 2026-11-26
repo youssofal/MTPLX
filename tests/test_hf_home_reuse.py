@@ -415,3 +415,45 @@ def test_hf_snapshot_missing_tokenizer_rejected_and_count_packs_requires_complet
     assert hf_loader.list_cached_models(cache_dir=primary, search_dirs=[hub]) == []
     assert model_catalog.scan_installed_models(cache_dir=primary, search_dirs=[hub]) == []
     assert model_folders.count_packs(hub) == 0
+
+
+def test_pull_model_offline_rejects_contradictory_source_marker_revision_vs_resolved_sha(
+    tmp_path, monkeypatch
+):
+    """A marker claiming revision=B while resolved_sha=A!=B must NEVER pass offline reuse for pin B."""
+    import sys
+    from types import SimpleNamespace
+
+    mtplx_cache = tmp_path / "mtplx_models"
+    repo = "someone/contradictory-marker"
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    cached = mtplx_cache / "someone--contradictory-marker"
+    cached.mkdir(parents=True)
+    (cached / "config.json").write_text("{}\n", encoding="utf-8")
+    (cached / "model.safetensors").write_bytes(b"commit-a-bytes")
+    (cached / ".mtplx-source.json").write_text(
+        json.dumps({"repo_id": repo, "revision": sha_b, "resolved_sha": sha_a}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "empty-hf"))
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda _r, revision=None: (None, None))
+
+    assert (
+        hf_loader._source_marker_matches(cached, repo_id=repo, revision=sha_b) is False
+    )
+
+    attempted_download: list[str | None] = []
+
+    def fake_snapshot_download(**kwargs):
+        attempted_download.append(kwargs.get("revision"))
+        raise RuntimeError("offline")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=fake_snapshot_download),
+    )
+    with pytest.raises(RuntimeError, match="offline"):
+        hf_loader.pull_model(repo, cache_dir=mtplx_cache, revision=sha_b)
+    assert attempted_download == [sha_b]

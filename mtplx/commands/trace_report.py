@@ -725,6 +725,7 @@ def _sec_inspector(
     scoped_system: list[dict] | None = None,
 ) -> str:
     """One request selector and time scrubber over the original evidence."""
+    effective_system = system if scoped_system is None else scoped_system
     requests = []
     for turn in joined["turns"]:
         if turn["kind"] != "assistant":
@@ -733,7 +734,7 @@ def _sec_inspector(
         message = turn["message"]
         parts = (message["_parts"] if "_parts" in message
                  else _opencode_parts(conn, message.get("_id") or ""))
-        diagnosis = request_diagnostics(receipt, turn.get("flight", []), system)
+        diagnosis = request_diagnostics(receipt, turn.get("flight", []), effective_system)
         requests.append({"turn": turn["turn"], "request_id": receipt.get("request_id"),
                          "kind": message.get("_request_kind", "assistant"),
                          "compaction": message.get("_compaction"),
@@ -994,9 +995,9 @@ def cmd_trace_report(args: argparse.Namespace) -> int:
         page = ('<!doctype html><html><head><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width,initial-scale=1">'
                 f"<title>mtplx trace — {_esc(session_id)}</title><style>" + _CSS + "</style></head><body><main>"
-                + header + pathology + _sec_priority_preemption(rows, scoped_system) + _sec_attribution(joined, system)
+                + header + pathology + _sec_priority_preemption(rows, scoped_system) + _sec_attribution(joined, scoped_system)
                 + _sec_timeline(rows) + _sec_cache(rows) + _sec_tps(rows)
-                + _sec_mtp(rows) + _sec_inspector(joined, conn, getattr(args, "ar_tok_s", None), system, scoped_system=scoped_system)
+                + _sec_mtp(rows) + _sec_inspector(joined, conn, getattr(args, "ar_tok_s", None), scoped_system, scoped_system=scoped_system)
                 + _sec_scatter(receipts, session_ids, port) + _sec_digest(digest)
                 + '</main><div id="tip"></div><script>' + _JS + "</script></body></html>")
 

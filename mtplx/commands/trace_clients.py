@@ -44,13 +44,46 @@ def _to_epoch_s(value: Any) -> float | None:
     return None
 
 
+_SQLITE_READONLY_WAL_ERROR_CODES = frozenset({8, 10, 14})  # READONLY, IOERR, CANTOPEN
+_SQLITE_LOCK_ERROR_CODES = frozenset({5, 6})  # BUSY, LOCKED
+
+
+def _is_readonly_wal_fallback_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True only when ``exc`` indicates a read-only dir / cannot-open-WAL error.
+
+    Never treat live-writer lock/busy errors as immutable-fallback candidates:
+    opening a live database with ``immutable=1`` bypasses locking and WAL and
+    risks reading torn or corrupt pages.
+    """
+    raw_code = getattr(exc, "sqlite_errorcode", None)
+    primary_code = (int(raw_code) & 0xFF) if isinstance(raw_code, int) else None
+    if primary_code in _SQLITE_LOCK_ERROR_CODES:
+        return False
+    msg = str(exc).lower()
+    if "locked" in msg or "busy" in msg:
+        return False
+    if primary_code in _SQLITE_READONLY_WAL_ERROR_CODES:
+        return True
+    return any(
+        marker in msg
+        for marker in (
+            "readonly",
+            "read-only",
+            "unable to open",
+            "cantopen",
+            "attempt to write a readonly database",
+            "disk i/o",
+        )
+    )
+
+
 def connect_sqlite_readonly(db_path: Path, *, timeout: float = 2.0) -> sqlite3.Connection:
     """Open a SQLite database read-only via proper file URI with WAL readonly-dir fallback.
 
     Uses ``?mode=ro`` first so committed WAL frames on writable directories remain visible.
-    If reading fails with ``sqlite3.OperationalError`` (for example, a WAL database inside a
-    read-only directory where SQLite cannot create/mmap ``-shm``), retries with
-    ``?mode=ro&immutable=1``.
+    If reading fails specifically because the directory/file is read-only or WAL/SHM cannot
+    be opened, retries with ``?mode=ro&immutable=1``. Live writer lock/busy errors are
+    re-raised directly without falling back to ``immutable=1``.
     """
     resolved = Path(db_path).expanduser().resolve()
     uri_base = resolved.as_uri()
@@ -66,6 +99,8 @@ def connect_sqlite_readonly(db_path: Path, *, timeout: float = 2.0) -> sqlite3.C
                 conn.close()
             except sqlite3.Error:
                 pass
+        if not _is_readonly_wal_fallback_error(first_exc):
+            raise
         imm_conn: sqlite3.Connection | None = None
         try:
             imm_conn = sqlite3.connect(

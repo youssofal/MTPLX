@@ -1247,3 +1247,77 @@ def test_trace_live_watch_auto_discovered_refreshes_health_on_later_ticks(monkey
     ]
     assert "scheduler prefill preemptions: 1 (0.100s wait)" in out
     assert "scheduler prefill preemptions: 5 (0.750s wait)" in out
+
+
+def test_trace_http_get_json_always_routes_through_open_daemon_request(monkeypatch):
+    """Finding 5: _http_get_json must always use open_daemon_request (no raw urlopen fallback)."""
+    called: list[tuple[str, str | None]] = []
+
+    def fake_open(req, *, api_key=None, timeout=5.0, verify_origin=True):
+        assert req.get_header("Authorization") is None
+        called.append((req.full_url, api_key))
+        return _FakeHTTPResponse({"ok": True})
+
+    monkeypatch.setattr(daemon_client, "open_daemon_request", fake_open)
+    monkeypatch.setattr(
+        trace.urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("raw urlopen must not run")),
+    )
+    data = trace._http_get_json("127.0.0.1", 18083, "/v1/mtplx/flight", api_key="secret")
+    assert data == {"ok": True}
+    assert called == [("http://127.0.0.1:18083/v1/mtplx/flight", "secret")]
+
+
+def test_trace_inspector_and_diagnostics_exclude_foreign_port_system_samples():
+    """Finding 10: foreign-port system.jsonl records must never be attributed to another port's request."""
+    from mtplx.commands import trace_analysis, trace_report
+
+    receipt = {
+        "request_id": "req-8000",
+        "port": 8000,
+        "logged_at_s": 1010.0,
+        "request_elapsed_s": 10.0,
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+    }
+    flight = [
+        {"ev": "s", "ts": 1001.0, "gen": 0, "context_tokens": 100, "active_memory_bytes": 1000},
+        {"ev": "s", "ts": 1005.0, "gen": 10, "context_tokens": 110, "active_memory_bytes": 1000},
+        {"ev": "s", "ts": 1010.0, "gen": 20, "context_tokens": 120, "active_memory_bytes": 1000},
+    ]
+    raw_system = [
+        {"ev": "runtime", "ts": 999.0, "port": 18083, "pid": 9999},
+        {"ev": "system", "ts": 1004.0, "thermal_state": "critical", "swap_used_mb": 9000},
+        {"ev": "system", "ts": 1009.0, "thermal_state": "critical", "swap_used_mb": 9000},
+    ]
+
+    # Direct request_diagnostics call filters out foreign port 18083 samples.
+    diag = trace_analysis.request_diagnostics(receipt, flight, raw_system, port=8000)
+    assert diag["system_sample_count"] == 0
+    assert all("system" not in interval for interval in diag["intervals"])
+
+    # _sec_inspector uses scoped_system (not raw system) for request_diagnostics too.
+    scoped_system = trace._scope_system_records(
+        raw_system, start_s=1000.0, end_s=1010.0, port=8000
+    )
+    assert scoped_system == []
+    joined = {
+        "session": {"id": "ses-1", "title": "t", "directory": "/tmp"},
+        "turns": [
+            {
+                "turn": 1,
+                "kind": "assistant",
+                "receipt": receipt,
+                "flight": flight,
+                "message": {"_id": "m1", "_parts": [], "_request_kind": "assistant"},
+                "join": "exact",
+            }
+        ],
+        "unmatched_receipts": [],
+    }
+    html = trace_report._sec_inspector(
+        joined, None, None, raw_system, scoped_system=scoped_system
+    )
+    assert "9000" not in html
+    assert '"system_sample_count": 0' in html

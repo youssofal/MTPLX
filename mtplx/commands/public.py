@@ -3748,15 +3748,13 @@ def _cmd_bench_aime(args: Any) -> int:
         print("error: no run id returned by the server")
         return 1
 
+    from mtplx.daemon_client import open_daemon_request
+
     stream_url = f"{base}/v1/mtplx/benchmarks/aime/{run_id}/stream"
-    stream_headers: dict[str, str] = {}
-    if api_key:
-        stream_headers["Authorization"] = f"Bearer {api_key}"
-        stream_headers["X-API-Key"] = api_key
-    request = urllib.request.Request(stream_url, headers=stream_headers)
+    request = urllib.request.Request(stream_url)
     summary: dict[str, Any] | None = None
     try:
-        with urllib.request.urlopen(request, timeout=None) as response:
+        with open_daemon_request(request, api_key=api_key, timeout=None) as response:
             for raw_line in response:
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
@@ -15284,7 +15282,11 @@ def _quickstart_autoselect_busy_port(
     args.port = free_port
 
 
-def _attach_api_key(daemon: Any) -> str | None:
+def _attach_api_key(daemon: Any, args: Any | None = None) -> str | None:
+    if args is not None:
+        resolved_key, _err = _resolve_client_api_key(args)
+        if resolved_key:
+            return resolved_key
     env_key = str(os.environ.get("MTPLX_API_KEY") or "").strip()
     if env_key:
         return env_key
@@ -15299,13 +15301,140 @@ def _attach_api_key(daemon: Any) -> str | None:
     return settings.api_key if settings is not None else None
 
 
+def _resolve_terminal_attach_api_key(args: Any) -> tuple[str | None, str | None]:
+    api_key, key_err = _resolve_client_api_key(args)
+    if key_err:
+        return None, key_err
+    if api_key:
+        return api_key, None
+    try:
+        from mtplx.app_settings import read_app_settings
+
+        settings = read_app_settings()
+        if settings is not None and settings.api_key:
+            return str(settings.api_key), None
+    except Exception:
+        pass
+    return None, None
+
+
+def _terminal_attach_probe_ports(args: Any) -> tuple[int, ...]:
+    from mtplx.daemon_client import default_probe_ports
+
+    ports: list[int] = []
+    raw_port = getattr(args, "port", None)
+    if raw_port is not None and not isinstance(raw_port, bool):
+        try:
+            explicit_port = int(raw_port)
+        except (TypeError, ValueError):
+            explicit_port = 0
+        if explicit_port > 0:
+            ports.append(explicit_port)
+    for candidate in default_probe_ports():
+        if candidate not in ports:
+            ports.append(int(candidate))
+    return tuple(ports)
+
+
+def _find_confirmed_keyed_mtplx_ports(
+    host: str,
+    ports: tuple[int, ...],
+    *,
+    api_key: str | None = None,
+) -> list[int]:
+    from mtplx.daemon_client import (
+        PORT_AUTH_REQUIRED,
+        attach_probe_enabled,
+        classify_port_occupant,
+    )
+
+    if not attach_probe_enabled():
+        return []
+    keyed_ports: list[int] = []
+    for candidate in ports:
+        try:
+            occupant = classify_port_occupant(host, candidate, api_key=api_key)
+        except Exception:
+            continue
+        if occupant.kind == PORT_AUTH_REQUIRED and occupant.mtplx_confirmed:
+            keyed_ports.append(int(candidate))
+    return keyed_ports
+
+
+def _refuse_parallel_load_beside_keyed_daemon(ports: list[int]) -> int:
+    primary_port = ports[0]
+    _quickstart_line(
+        f"error: an MTPLX server is already running on port {primary_port} and requires an API key"
+    )
+    _quickstart_line(
+        "Refusing to load a second model in parallel (would double unified memory use)."
+    )
+    _quickstart_line(
+        f"try: mtplx start cli --port {primary_port} --api-key-file <path>   # or set MTPLX_API_KEY"
+    )
+    _quickstart_line(
+        f"try: mtplx stop --port {primary_port} --api-key-file <path>"
+    )
+    return 2
+
+
+def _quickstart_probe_terminal_daemon(
+    args: Any,
+    *,
+    target: str,
+    cli_flags: set[str],
+) -> int | None:
+    """Keyed-daemon pre-check for ``mtplx start cli`` / ``terminal`` (Law 5).
+
+    Runs before model download/selection so ``start cli`` passes the resolved
+    ``api_key`` and explicit ``port`` into the probe, adopts an already-running
+    daemon's model path when ``--model`` was omitted, and refuses to proceed
+    when a confirmed keyed MTPLX daemon is already running without credentials.
+    """
+
+    if target not in {"terminal", "cli"}:
+        return None
+    try:
+        from mtplx.daemon_client import attach_probe_enabled, probe_running_daemons
+
+        if not attach_probe_enabled():
+            return None
+    except Exception:
+        return None
+    api_key, key_err = _resolve_terminal_attach_api_key(args)
+    if key_err:
+        _quickstart_line(f"error: {key_err}")
+        return 2
+    host = str(getattr(args, "host", None) or "127.0.0.1")
+    ports = _terminal_attach_probe_ports(args)
+    try:
+        daemons = probe_running_daemons(host=host, ports=ports, api_key=api_key)
+    except Exception:
+        daemons = []
+    if daemons:
+        daemon = daemons[0]
+        args._attached_running_port = daemon.port
+        explicit = bool(getattr(args, "_model_explicit", False))
+        model_path = str(daemon.model_path or "")
+        if not explicit and model_path and Path(model_path).is_dir():
+            args.model = model_path
+            args._model_explicit = True
+            args._cli_flags = set(getattr(args, "_cli_flags", set()) or set()) | {"model"}
+            args._running_server_model = True
+        return None
+    keyed_ports = _find_confirmed_keyed_mtplx_ports(host, ports, api_key=api_key)
+    if keyed_ports:
+        return _refuse_parallel_load_beside_keyed_daemon(keyed_ports)
+    return None
+
+
 def _run_attach_chat_for_args(daemon: Any, args: Any) -> int:
     from mtplx.daemon_client import run_attach_chat
 
     prompt = getattr(args, "prompt", None)
     return run_attach_chat(
         daemon,
-        api_key=_attach_api_key(daemon),
+        api_key=_attach_api_key(daemon, args),
         prompt=str(prompt) if prompt else None,
     )
 
@@ -15317,7 +15446,15 @@ def _quickstart_attach_to_daemon(info: dict[str, Any], args: Any) -> int:
 
     host = str(info.get("host") or "127.0.0.1")
     port = int(info.get("port") or 8000)
-    daemon = fetch_daemon_health(host, port)
+    api_key, key_err = _resolve_terminal_attach_api_key(args)
+    if key_err:
+        _quickstart_line(f"error: {key_err}")
+        return 2
+    daemon = (
+        fetch_daemon_health(host, port, api_key=api_key)
+        if api_key
+        else fetch_daemon_health(host, port)
+    )
     if daemon is None:
         _quickstart_line(f"error: the running server on port {port} went away")
         _quickstart_line(f"try: {_start_invocation(args)}")
@@ -15348,13 +15485,39 @@ def _terminal_chat_attach_guard(args: Any, *, runtime_model: str) -> int | None:
     proceed (no daemon, or the user chose to stop it).
     """
 
+    api_key, key_err = _resolve_terminal_attach_api_key(args)
+    if key_err:
+        _quickstart_line(f"error: {key_err}")
+        return 2
+    host = str(getattr(args, "host", None) or "127.0.0.1")
     try:
+        import inspect as _inspect
         from mtplx.daemon_client import detect_attachable_daemon
 
-        daemon = detect_attachable_daemon()
+        ports = _terminal_attach_probe_ports(args)
+        params = _inspect.signature(detect_attachable_daemon).parameters
+        accepts_kwargs = any(
+            p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        call_kwargs: dict[str, Any] = {}
+        if accepts_kwargs or "host" in params:
+            call_kwargs["host"] = host
+        if accepts_kwargs or "ports" in params:
+            call_kwargs["ports"] = ports
+        if accepts_kwargs or "api_key" in params:
+            call_kwargs["api_key"] = api_key
+        daemon = detect_attachable_daemon(**call_kwargs)
     except Exception:
         return None
-    if daemon is None or not getattr(daemon, "model", None):
+    if daemon is None:
+        if getattr(detect_attachable_daemon, "__module__", "") == "mtplx.daemon_client":
+            keyed_ports = _find_confirmed_keyed_mtplx_ports(
+                host, ports, api_key=api_key
+            )
+            if keyed_ports:
+                return _refuse_parallel_load_beside_keyed_daemon(keyed_ports)
+        return None
+    if not getattr(daemon, "model", None):
         return None
     same_model = _daemon_runs_model(daemon, runtime_model)
     owner = "the MTPLX app" if daemon.owned_by_app else "another terminal"
@@ -15404,7 +15567,11 @@ def _terminal_chat_attach_guard(args: Any, *, runtime_model: str) -> int | None:
     from mtplx.daemon_client import stop_daemon
 
     _quickstart_line(f"Stopping the server on port {daemon.port}...")
-    result = stop_daemon(daemon.host, daemon.port)
+    result = (
+        stop_daemon(daemon.host, daemon.port, api_key=api_key)
+        if api_key
+        else stop_daemon(daemon.host, daemon.port)
+    )
     if not result.get("ok"):
         _quickstart_line(f"error: could not stop the server ({result.get('reason')})")
         return 1
@@ -16021,6 +16188,11 @@ def cmd_quickstart_public(args: Any) -> int:
     if not getattr(args, "dry_run", False):
         _quickstart_use_running_server(args, target=target, cli_flags=cli_flags)
         _quickstart_autoselect_busy_port(args, target=target, cli_flags=cli_flags)
+        terminal_probe_exit = _quickstart_probe_terminal_daemon(
+            args, target=target, cli_flags=cli_flags
+        )
+        if terminal_probe_exit is not None:
+            return terminal_probe_exit
     depth_error = _validate_public_depth(args, printer=_quickstart_line)
     if depth_error is not None:
         return depth_error

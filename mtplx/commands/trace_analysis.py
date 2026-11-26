@@ -41,7 +41,50 @@ def load_system_log(path: str | None) -> list[dict]:
         return [json.loads(line) for line in handle if line.strip()]
 
 
-def request_diagnostics(receipt: dict, flight: list[dict], system: list[dict] = ()) -> dict:
+def _filter_system_for_window(
+    system: list[dict],
+    *,
+    start: float,
+    end: float,
+    port: int | None = None,
+) -> list[dict]:
+    """Filter ``system.jsonl`` records to ``[start, end]`` and matching daemon port."""
+    filtered: list[dict] = []
+    current_port: int | None = None
+    target_port = int(port) if isinstance(port, (int, float)) and not isinstance(port, bool) and port else None
+    for rec in system:
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("ev") == "runtime":
+            rec_port = rec.get("port")
+            if isinstance(rec_port, (int, float)) and not isinstance(rec_port, bool):
+                current_port = int(rec_port)
+            else:
+                current_port = None
+            continue
+        if rec.get("ev") != "system":
+            continue
+        rec_port = rec.get("port")
+        eff_port = (
+            int(rec_port)
+            if isinstance(rec_port, (int, float)) and not isinstance(rec_port, bool)
+            else current_port
+        )
+        if target_port is not None and eff_port is not None and eff_port != target_port:
+            continue
+        ts = rec.get("ts", 0)
+        if start <= ts <= end:
+            filtered.append(rec)
+    return filtered
+
+
+def request_diagnostics(
+    receipt: dict,
+    flight: list[dict],
+    system: list[dict] = (),
+    *,
+    port: int | None = None,
+) -> dict:
     economics = mtp_economics(receipt)
     samples = [e for e in flight if e.get("ev") == "s"]
     intervals = sample_intervals(flight)
@@ -51,7 +94,8 @@ def request_diagnostics(receipt: dict, flight: list[dict], system: list[dict] = 
                  for i, n in enumerate(drafted)] if cycles else []
     end = receipt.get("logged_at_s") or 0
     start = end - (receipt.get("request_elapsed_s") or 0)
-    system = [s for s in system if s.get("ev") == "system" and start <= s.get("ts", 0) <= end]
+    effective_port = port if port is not None else receipt.get("port")
+    system = _filter_system_for_window(system, start=start, end=end, port=effective_port)
     for interval in intervals:
         recent = [s for s in system if 0 <= interval["end_s"] - s["ts"] <= 5]
         if recent:

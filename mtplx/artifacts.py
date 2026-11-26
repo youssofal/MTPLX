@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
+import re
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -149,7 +152,158 @@ _KNOWN_PUBLIC_MODEL_ALIASES = {
 
 # Checkpoint prefixes the vision tower tensors live under (mlx-vlm layout and
 # the Hugging Face Qwen3.5 MoE layout); mirrors mtplx.vision.qwen3_vl_tower.
-_VISION_TENSOR_PREFIXES = ("vision_tower.", "model.visual.")
+_VISION_TENSOR_PREFIXES = ("vision_tower.", "model.visual.", "visual.")
+_PAIR_TOKENIZER_FILENAMES = (
+    "tokenizer.json",
+    "tokenizer.model",
+    "tokenizer_config.json",
+    "spiece.model",
+    "vocab.json",
+)
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+class HFRepositoryNotFoundError(RuntimeError):
+    """Raised when a Hugging Face repository itself does not exist (HTTP 404)."""
+
+
+class HFMissingArtifactFileError(RuntimeError):
+    """Raised when an existing HF repository is missing a required artifact file."""
+
+
+def _is_commit_sha(value: str | None) -> bool:
+    return bool(isinstance(value, str) and _COMMIT_SHA_RE.fullmatch(value.strip()))
+
+
+def _call_with_optional_revision(fn: Any, *args: Any, revision: str | None) -> Any:
+    if revision is None:
+        return fn(*args)
+    try:
+        params = inspect.signature(fn).parameters
+        accepts_revision = "revision" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_revision = True
+    if accepts_revision:
+        return fn(*args, revision=revision)
+    return fn(*args)
+
+
+def _expected_vision_tower_keys(
+    config: dict[str, Any],
+    vision_keys: Iterable[str] = (),
+) -> tuple[set[str], int | None]:
+    """Return ``(expected_keys, min_tensor_count)`` for a vision-bearing config."""
+
+    vcfg = config.get("vision_config")
+    if not isinstance(vcfg, dict):
+        return set(), None
+
+    key_list = [str(k) for k in vision_keys]
+    model_type = str(config.get("model_type") or "").strip().lower()
+    vision_type = str(vcfg.get("model_type") or "").strip().lower()
+
+    is_inkling = (
+        model_type == "inkling2_loop"
+        or vision_type == "aimv2"
+        or any(k.startswith("vision_tower.backbone.") for k in key_list)
+    )
+    if is_inkling:
+        n_layers = int(vcfg.get("num_hidden_layers") or 23)
+        prefix = "vision_tower."
+        for k in key_list:
+            if ".backbone." in k:
+                prefix = k.split("backbone.", 1)[0]
+                break
+        expected = {
+            f"{prefix}backbone.embeddings.patch_embedding.weight",
+            f"{prefix}backbone.embeddings.position_embedding",
+            f"{prefix}backbone.embeddings.class_embedding",
+            f"{prefix}backbone.embeddings.cls_position_embedding",
+            f"{prefix}backbone.ln_pre.weight",
+            f"{prefix}backbone.ln_pre.bias",
+            f"{prefix}proj_in.weight",
+            f"{prefix}proj_out.weight",
+        }
+        for idx in range(n_layers):
+            base = f"{prefix}backbone.layers.{idx}."
+            for stem in (
+                "ln_1",
+                "ln_2",
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.out_proj",
+                "mlp.c_fc",
+                "mlp.c_proj",
+            ):
+                expected.add(f"{base}{stem}.weight")
+                expected.add(f"{base}{stem}.bias")
+            expected.add(f"{base}ls_1.gamma")
+            expected.add(f"{base}ls_2.gamma")
+        return expected, len(expected)
+
+    is_qwen_vl = (
+        model_type in {
+            "qwen3_5",
+            "qwen3_5_moe",
+            "qwen3_6",
+            "qwen3_8",
+            "qwen4_exp",
+            "prism_hadamard_qwen35",
+            "qwen3_vl",
+            "qwen3_vl_moe",
+        }
+        or vision_type.startswith(("qwen3", "qwen4"))
+        or "depth" in vcfg
+        or any(".patch_embed.proj." in k or ".blocks.0." in k for k in key_list)
+    )
+    if is_qwen_vl:
+        depth = int(vcfg.get("depth") or 27)
+        prefix = "model.visual."
+        for candidate in ("model.visual.", "vision_tower.", "visual."):
+            if any(k.startswith(candidate) for k in key_list):
+                prefix = candidate
+                break
+        expected = {
+            f"{prefix}patch_embed.proj.weight",
+            f"{prefix}patch_embed.proj.bias",
+            f"{prefix}pos_embed.weight",
+            f"{prefix}merger.norm.weight",
+            f"{prefix}merger.norm.bias",
+            f"{prefix}merger.linear_fc1.weight",
+            f"{prefix}merger.linear_fc1.bias",
+            f"{prefix}merger.linear_fc2.weight",
+            f"{prefix}merger.linear_fc2.bias",
+        }
+        for idx in range(depth):
+            base = f"{prefix}blocks.{idx}."
+            for stem in (
+                "norm1",
+                "norm2",
+                "attn.qkv",
+                "attn.proj",
+                "mlp.linear_fc1",
+                "mlp.linear_fc2",
+            ):
+                expected.add(f"{base}{stem}.weight")
+                expected.add(f"{base}{stem}.bias")
+        deepstack = vcfg.get("deepstack_visual_indexes")
+        if isinstance(deepstack, list):
+            for idx in range(len(deepstack)):
+                base = f"{prefix}deepstack_merger_list.{idx}."
+                for stem in ("norm", "linear_fc1", "linear_fc2"):
+                    expected.add(f"{base}{stem}.weight")
+                    expected.add(f"{base}{stem}.bias")
+        return expected, len(expected)
+
+    raw_layers = vcfg.get("depth") or vcfg.get("num_hidden_layers") or 1
+    try:
+        layer_count = max(1, int(raw_layers))
+    except (TypeError, ValueError):
+        layer_count = 1
+    return set(), max(16, layer_count * 4)
 
 
 def normalize_mtp_key(key: str) -> str:
@@ -687,30 +841,59 @@ class ModelInspection:
     vision_declared: bool = False
     missing_index_shards: tuple[str, ...] = ()
     requires_remote_code: bool = False
+    resolved_revision: str | None = None
+    vision_expected_tensors: int | None = None
+    vision_missing_keys: tuple[str, ...] = ()
+    vision_dtypes: tuple[str, ...] = ()
+    vision_header_verified: bool = False
+    vision_header_error: str | None = None
+    vision_header_tensors: int | None = None
 
     @property
     def vision(self) -> dict[str, Any]:
-        """Whether the artifact can take image input, from metadata alone.
+        """Whether the artifact can take image input, from metadata and shard headers.
 
-        Capable means all three pieces the vision path needs are present: a
-        ``vision_config`` in config.json, vision tower tensors in the weight
-        files, and the image processor's settings: ``preprocessor_config.json``,
-        or ``processor_config.json``, the file newer releases (Inkling 2 Mini)
-        keep them in.
+        Capable means all three pieces the vision path needs are present and
+        intact: a ``vision_config`` in config.json, a complete set of vision
+        tower tensors (never a 1-tensor stub), and the image processor's
+        settings (``preprocessor_config.json`` or ``processor_config.json``).
         """
 
-        tensors = sum(
+        index_tensors = sum(
             1 for key in self.weight_keys if key.startswith(_VISION_TENSOR_PREFIXES)
+        )
+        tensors = (
+            int(self.vision_header_tensors)
+            if self.vision_header_verified and self.vision_header_tensors is not None
+            else index_tensors
         )
         preprocessor = bool(
             self.sidecars.get("preprocessor_config.json")
             or self.sidecars.get("processor_config.json")
         )
+        min_required = (
+            int(self.vision_expected_tensors)
+            if isinstance(self.vision_expected_tensors, int)
+            and self.vision_expected_tensors > 0
+            else 16
+        )
+        complete_tower = (
+            tensors >= min_required
+            and not self.vision_missing_keys
+            and self.vision_header_error is None
+        )
         return {
             "declared": bool(self.vision_declared),
             "tower_tensors": tensors,
+            "index_tower_tensors": index_tensors,
+            "expected_tower_tensors": self.vision_expected_tensors,
+            "missing_expected_keys": list(self.vision_missing_keys[:20]),
+            "missing_expected_count": len(self.vision_missing_keys),
+            "dtypes": list(self.vision_dtypes),
+            "header_verified": bool(self.vision_header_verified),
+            "header_error": self.vision_header_error,
             "preprocessor_config": preprocessor,
-            "capable": bool(self.vision_declared and tensors > 0 and preprocessor),
+            "capable": bool(self.vision_declared and complete_tower and preprocessor),
         }
 
     @property
@@ -733,6 +916,7 @@ class ModelInspection:
         return {
             "model_dir": self.model_dir,
             "source": self.source,
+            "resolved_revision": self.resolved_revision,
             "config_exists": self.config_exists,
             "architecture": self.architecture,
             "model_type": self.model_type,
@@ -945,6 +1129,98 @@ def _looks_like_missing_hf_file(error: str | None) -> bool:
     )
 
 
+def _looks_like_repo_not_found_text(error: str | None) -> bool:
+    text = str(error or "").lower()
+    if not text:
+        return False
+    if any(
+        file_marker in text
+        for file_marker in (
+            "entry not found",
+            "entrynotfounderror",
+            "localentrynotfounderror",
+            "remoteentrynotfounderror",
+            "file not found",
+        )
+    ):
+        return False
+    return any(
+        marker in text
+        for marker in (
+            "repository not found",
+            "repo not found",
+            "repositorynotfounderror",
+        )
+    )
+
+
+def _is_hf_repo_not_found_exception(exc: BaseException) -> bool:
+    if isinstance(exc, HFRepositoryNotFoundError):
+        return True
+    if isinstance(exc, HFMissingArtifactFileError):
+        return False
+    try:
+        from huggingface_hub.errors import (
+            EntryNotFoundError,
+            LocalEntryNotFoundError,
+            RemoteEntryNotFoundError,
+            RepositoryNotFoundError,
+        )
+
+        if isinstance(
+            exc,
+            (EntryNotFoundError, RemoteEntryNotFoundError, LocalEntryNotFoundError),
+        ):
+            return False
+        if isinstance(exc, RepositoryNotFoundError):
+            return True
+    except Exception:
+        pass
+    name = type(exc).__name__
+    if name in {
+        "EntryNotFoundError",
+        "RemoteEntryNotFoundError",
+        "LocalEntryNotFoundError",
+    }:
+        return False
+    if name == "RepositoryNotFoundError":
+        return True
+    return _looks_like_repo_not_found_text(str(exc))
+
+
+def _hf_resolve_repo_sha(
+    repo_id: str,
+    *,
+    revision: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve a Hugging Face repo ref once to its immutable 40-hex commit SHA."""
+    try:
+        from huggingface_hub import HfApi
+    except Exception as exc:
+        return None, f"huggingface_hub is required for HF inspection: {exc}"
+    from mtplx.hf_loader import _call_hub_with_anonymous_fallback, hf_token_for_download
+
+    try:
+        info, _token = _call_hub_with_anonymous_fallback(
+            lambda token: HfApi().model_info(
+                repo_id=repo_id,
+                revision=revision,
+                token=token,
+            ),
+            hf_token_for_download(),
+        )
+    except Exception as exc:
+        if _is_hf_repo_not_found_exception(exc):
+            raise HFRepositoryNotFoundError(
+                f"HF repository {repo_id} not found: {exc}"
+            ) from exc
+        return None, str(exc)
+    sha = getattr(info, "sha", None)
+    if isinstance(sha, str) and sha.strip():
+        return sha.strip(), None
+    return None, None
+
+
 def _hf_list_repo_files(
     repo_id: str,
     *,
@@ -968,6 +1244,10 @@ def _hf_list_repo_files(
         )
         return set(files), None
     except Exception as exc:
+        if _is_hf_repo_not_found_exception(exc):
+            raise HFRepositoryNotFoundError(
+                f"HF repository {repo_id} not found: {exc}"
+            ) from exc
         return set(), str(exc)
 
 
@@ -986,6 +1266,68 @@ def _hf_token() -> str | None:
     return token if isinstance(token, str) and token else None
 
 
+def _url_origin_tuple(url: str) -> tuple[str, str, int] | None:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, int(port))
+
+
+class _HFHeaderRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler for HF range fetches that protects bearer tokens.
+
+    HF LFS objects routinely redirect from ``huggingface.co`` to signed CDN/Xet
+    storage URLs. Keep redirects working while stripping ``Authorization``,
+    ``Cookie``, and ``X-API-Key`` on any cross-origin hop and refusing
+    non-HTTP(S) schemes or HTTPS -> HTTP downgrades.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        src_origin = _url_origin_tuple(req.full_url)
+        dst_origin = _url_origin_tuple(resolved)
+        if src_origin is None or dst_origin is None:
+            raise urllib.error.URLError(
+                f"refused unsafe redirect from {req.full_url} to {resolved}"
+            )
+        if src_origin[0] == "https" and dst_origin[0] != "https":
+            raise urllib.error.URLError(
+                f"refused HTTPS downgrade redirect from {req.full_url} to {resolved}"
+            )
+        redirected = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if redirected is None:
+            return None
+        if src_origin != dst_origin:
+            for hdr in ("Authorization", "Cookie", "X-API-Key"):
+                redirected.remove_header(hdr)
+                redirected.unredirected_hdrs.pop(hdr, None)
+                redirected.unredirected_hdrs.pop(hdr.capitalize(), None)
+        return redirected
+
+
+def _read_bounded(response: Any, max_bytes: int) -> bytes:
+    """Read at most ``max_bytes`` bytes even if a server ignores HTTP Range."""
+    remaining = max(0, int(max_bytes))
+    chunks: list[bytes] = []
+    while remaining > 0:
+        chunk = response.read(min(remaining, 65_536))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 def _hf_fetch_prefix(
     repo_id: str,
     filename: str,
@@ -995,8 +1337,10 @@ def _hf_fetch_prefix(
 ) -> bytes:
     from mtplx.hf_loader import _call_hub_with_anonymous_fallback
 
+    max_bytes = max(0, int(end) + 1)
+
     def fetch(token: str | bool) -> bytes:
-        headers = {"Range": f"bytes=0-{end}", "User-Agent": "mtplx-inspect/0.1"}
+        headers = {"Range": f"bytes=0-{int(end)}", "User-Agent": "mtplx-inspect/0.1"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         url = (
@@ -1005,11 +1349,66 @@ def _hf_fetch_prefix(
             else _hf_url(repo_id, filename)
         )
         request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.read()
+        opener = urllib.request.build_opener(_HFHeaderRedirectHandler())
+        with opener.open(request, timeout=30) as response:
+            return _read_bounded(response, max_bytes)
 
     data, _token = _call_hub_with_anonymous_fallback(fetch, _hf_token() or False)
     return data
+
+
+def _parse_safetensors_header_dict(
+    header: dict[str, Any],
+) -> tuple[tuple[TensorInfo, ...], str | None]:
+    tensors: list[TensorInfo] = []
+    for key, payload in sorted(header.items()):
+        if key == "__metadata__":
+            continue
+        if not isinstance(payload, dict):
+            return (), f"safetensors tensor metadata for {key!r} is not an object"
+        shape = payload.get("shape")
+        if not isinstance(shape, list):
+            return (), f"safetensors tensor metadata for {key!r} has no shape"
+        try:
+            tensors.append(
+                TensorInfo(
+                    key=str(key),
+                    dtype=str(payload.get("dtype") or ""),
+                    shape=tuple(int(dim) for dim in shape),
+                )
+            )
+        except Exception as exc:
+            return (), f"safetensors tensor metadata for {key!r} is invalid: {exc}"
+    return tuple(tensors), None
+
+
+def _remote_safetensors_tensor_infos(
+    repo_id: str,
+    filename: str,
+    *,
+    revision: str | None = None,
+) -> tuple[tuple[TensorInfo, ...], str | None]:
+    rev_kwargs = {"revision": revision} if revision is not None else {}
+    try:
+        prefix = _hf_fetch_prefix(repo_id, filename, end=16_383, **rev_kwargs)
+        if len(prefix) < 8:
+            return (), "safetensors header is shorter than 8 bytes"
+        header_len = int.from_bytes(prefix[:8], "little")
+        needed = 8 + header_len
+        if needed > 8_000_000:
+            return (), f"safetensors header too large for metadata-only inspect: {needed} bytes"
+        if len(prefix) < needed:
+            prefix = _hf_fetch_prefix(repo_id, filename, end=needed - 1, **rev_kwargs)
+        if len(prefix) < needed:
+            return (), (
+                f"safetensors header truncated: expected {needed} bytes, got {len(prefix)}"
+            )
+        header = json.loads(prefix[8:needed].decode("utf-8"))
+        if not isinstance(header, dict):
+            return (), "safetensors header is not a JSON object"
+        return _parse_safetensors_header_dict(header)
+    except Exception as exc:
+        return (), str(exc)
 
 
 def _remote_safetensors_keys(
@@ -1025,14 +1424,25 @@ def _remote_safetensors_keys(
             return (), "safetensors header is shorter than 8 bytes"
         header_len = int.from_bytes(prefix[:8], "little")
         needed = 8 + header_len
-        if needed > 1_000_000:
+        if needed > 8_000_000:
             return (), f"safetensors header too large for metadata-only inspect: {needed} bytes"
         if len(prefix) < needed:
             prefix = _hf_fetch_prefix(repo_id, filename, end=needed - 1, **rev_kwargs)
+        if len(prefix) < needed:
+            return (), (
+                f"safetensors header truncated: expected {needed} bytes, got {len(prefix)}"
+            )
         header = json.loads(prefix[8:needed].decode("utf-8"))
         return tuple(sorted(key for key in header if key != "__metadata__")), None
     except Exception as exc:
         return (), str(exc)
+
+
+_DEFAULT_HF_RESOLVE_REPO_SHA = _hf_resolve_repo_sha
+_DEFAULT_HF_LIST_REPO_FILES = _hf_list_repo_files
+_DEFAULT_HF_DOWNLOAD_JSON = _hf_download_json
+_DEFAULT_HF_FETCH_PREFIX = _hf_fetch_prefix
+_DEFAULT_REMOTE_SAFETENSORS_TENSOR_INFOS = _remote_safetensors_tensor_infos
 
 
 def _safetensors_header_keys(path: Path) -> tuple[tuple[str, ...], str | None]:
@@ -1267,38 +1677,156 @@ def _local_repo_files(model_path: Path) -> tuple[str, ...]:
         return ()
 
 
+def _inspect_hf_pair_half(
+    repo_id: str,
+    prefix: str,
+    files: set[str],
+    *,
+    revision: str | None,
+    preloaded_config: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, tuple[str, ...], tuple[str, ...]]:
+    """Inspect one half (``target`` or ``assistant``) of a remote Gemma 4 pair repo."""
+
+    clean_prefix = _strip_leading_relative_path(prefix).rstrip("/")
+    config_file = f"{clean_prefix}/config.json"
+    if preloaded_config is not None:
+        half_config: dict[str, Any] | None = preloaded_config
+    elif config_file in files:
+        half_config, _cfg_path, _cfg_err = _call_with_optional_revision(
+            _hf_download_json, repo_id, config_file, revision=revision
+        )
+    else:
+        half_config = None
+    config_exists = isinstance(half_config, dict) and bool(half_config)
+
+    has_tokenizer = any(
+        f"{clean_prefix}/{tok}" in files for tok in _PAIR_TOKENIZER_FILENAMES
+    )
+
+    index_file = f"{clean_prefix}/model.safetensors.index.json"
+    has_index = index_file in files
+    index_error: str | None = None
+    missing_shards: tuple[str, ...] = ()
+    weight_shards: tuple[str, ...] = ()
+    weight_keys: tuple[str, ...] = ()
+
+    if has_index:
+        index_payload, _idx_path, idx_err = _call_with_optional_revision(
+            _hf_download_json, repo_id, index_file, revision=revision
+        )
+        weight_map = (
+            index_payload.get("weight_map")
+            if isinstance(index_payload, dict)
+            else None
+        )
+        if not isinstance(weight_map, dict) or not weight_map:
+            index_error = idx_err or f"{index_file} has missing or empty weight_map"
+        else:
+            weight_keys = _weight_keys_from_index_payload(index_payload)
+            referenced = sorted(
+                {
+                    _strip_leading_relative_path(f"{clean_prefix}/{shard_name}")
+                    for shard_name in weight_map.values()
+                    if isinstance(shard_name, str) and shard_name.strip()
+                }
+            )
+            missing_shards = tuple(s for s in referenced if s not in files)
+            weight_shards = tuple(
+                s for s in referenced if s in files and s.endswith(".safetensors")
+            )
+    else:
+        weight_shards = tuple(
+            sorted(
+                name
+                for name in files
+                if name.startswith(f"{clean_prefix}/")
+                and name.endswith(".safetensors")
+                and not _is_mtp_sidecar_path(name)
+            )
+        )
+
+    issues: list[str] = []
+    if not config_exists:
+        issues.append(f"missing {config_file}")
+    if not has_tokenizer:
+        issues.append(f"missing tokenizer files under {clean_prefix}/")
+    if index_error:
+        issues.append(index_error)
+    if missing_shards:
+        issues.append(f"missing indexed shards: {list(missing_shards)}")
+    if not weight_shards:
+        issues.append(f"no .safetensors weight shards under {clean_prefix}/")
+
+    half_info = {
+        "prefix": clean_prefix,
+        "config_exists": config_exists,
+        "has_tokenizer": has_tokenizer,
+        "has_index": has_index,
+        "index_error": index_error,
+        "weight_shards": list(weight_shards),
+        "missing_index_shards": list(missing_shards),
+        "issues": issues,
+        "complete": not issues,
+    }
+    return half_info, half_config, weight_keys, missing_shards
+
+
 def _inspect_hf_model(repo_id: str) -> ModelInspection:
-    revision = (
+    pinned_revision = (
         LAGUNA_S_2_1_REVISION
         if repo_id.casefold() == LAGUNA_S_2_1_REPO_ID.casefold()
         else None
     )
-    revision_kwargs = {"revision": revision} if revision is not None else {}
-    raw_files, files_error = _hf_list_repo_files(repo_id, **revision_kwargs)
+    resolved_revision: str | None = pinned_revision
+    should_resolve_sha = (
+        _hf_resolve_repo_sha is not _DEFAULT_HF_RESOLVE_REPO_SHA
+        or (
+            _hf_list_repo_files is _DEFAULT_HF_LIST_REPO_FILES
+            and _hf_download_json is _DEFAULT_HF_DOWNLOAD_JSON
+        )
+    )
+    if should_resolve_sha:
+        sha, sha_error = _call_with_optional_revision(
+            _hf_resolve_repo_sha, repo_id, revision=pinned_revision
+        )
+        if sha:
+            resolved_revision = sha
+        elif sha_error and _looks_like_repo_not_found_text(sha_error):
+            raise HFRepositoryNotFoundError(
+                f"HF repository {repo_id} not found: {sha_error}"
+            )
+    effective_revision = resolved_revision
+
+    raw_files, files_error = _call_with_optional_revision(
+        _hf_list_repo_files, repo_id, revision=effective_revision
+    )
     files = {
         _strip_leading_relative_path(name)
         for name in raw_files
         if str(name).strip()
     }
-    config, config_path, config_error = _hf_download_json(
+    config, config_path, config_error = _call_with_optional_revision(
+        _hf_download_json,
         repo_id,
         "config.json",
-        **revision_kwargs,
+        revision=effective_revision,
     )
     is_pair_bundle = False
     pair_target_prefix = "target"
+    pair_assistant_prefix = "assistant"
+    gemma4_pair: dict[str, Any] | None = None
+    pair_missing_shards: tuple[str, ...] = ()
+    pair_target_weight_keys: tuple[str, ...] = ()
     if config is None and "mtplx_pair.json" in files:
         # Assistant-pair bundles (Gemma 4) have no root config.json by
         # design: weights and configs live under target/ and assistant/
-        # with mtplx_pair.json at the bundle root. The local loader and
-        # the app already understand this layout; classify the remote
-        # repo from the pair manifest plus the target config so the HF
-        # preflight reaches the same verdict instead of refusing what
-        # the engine can run.
-        pair_manifest, _pair_path, _pair_error = _hf_download_json(
+        # with mtplx_pair.json at the bundle root. Inspect BOTH halves
+        # thoroughly so incomplete bundles never pass preflight.
+        pair_manifest, _pair_path, _pair_error = _call_with_optional_revision(
+            _hf_download_json,
             repo_id,
             "mtplx_pair.json",
-            **revision_kwargs,
+            revision=effective_revision,
         )
         layout = (
             pair_manifest.get("layout")
@@ -1308,10 +1836,14 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         pair_target_prefix = _strip_leading_relative_path(
             str(layout.get("target") or "target")
         ).rstrip("/") or "target"
-        target_config, target_path, _target_error = _hf_download_json(
+        pair_assistant_prefix = _strip_leading_relative_path(
+            str(layout.get("assistant") or "assistant")
+        ).rstrip("/") or "assistant"
+        target_config, target_path, _target_error = _call_with_optional_revision(
+            _hf_download_json,
             repo_id,
             f"{pair_target_prefix}/config.json",
-            **revision_kwargs,
+            revision=effective_revision,
         )
         if pair_manifest is not None and target_config is not None:
             config = dict(target_config)
@@ -1319,15 +1851,56 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
             config["mtplx_pair.json"] = True
             config_error = None
             is_pair_bundle = True
+            target_half, _t_cfg, pair_target_weight_keys, target_missing = _inspect_hf_pair_half(
+                repo_id,
+                pair_target_prefix,
+                files,
+                revision=effective_revision,
+                preloaded_config=target_config,
+            )
+            assistant_half, _a_cfg, _a_keys, assistant_missing = _inspect_hf_pair_half(
+                repo_id,
+                pair_assistant_prefix,
+                files,
+                revision=effective_revision,
+            )
+            pair_missing_shards = tuple(sorted(set(target_missing).union(assistant_missing)))
+            gemma4_pair = {
+                "manifest": pair_manifest,
+                "target_prefix": pair_target_prefix,
+                "assistant_prefix": pair_assistant_prefix,
+                "target": target_half,
+                "assistant": assistant_half,
+                "complete": bool(target_half["complete"] and assistant_half["complete"]),
+            }
     if config is None:
+        if files:
+            raise HFMissingArtifactFileError(
+                f"Could not inspect HF model {repo_id}: missing config.json in "
+                f"existing repository ({config_error or 'file not found'})"
+            )
+        if _looks_like_repo_not_found_text(files_error) or _looks_like_repo_not_found_text(
+            config_error
+        ):
+            raise HFRepositoryNotFoundError(
+                f"HF repository {repo_id} not found: {files_error or config_error}"
+            )
+        if _looks_like_missing_hf_file(config_error) and not files_error:
+            raise HFMissingArtifactFileError(
+                f"Could not inspect HF model {repo_id}: "
+                f"config.json unavailable: {config_error}"
+            )
         raise RuntimeError(
             f"Could not inspect HF model {repo_id}: "
             f"config.json unavailable: {config_error or files_error}"
         )
-    runtime_contract_data, runtime_contract_path, runtime_contract_error = _hf_download_json(
-        repo_id,
-        "mtplx_runtime.json",
-        **revision_kwargs,
+    runtime_contract_data, runtime_contract_path, runtime_contract_error = (
+        _call_with_optional_revision(
+            _hf_download_json,
+            repo_id,
+            "mtplx_runtime.json",
+            revision=effective_revision,
+        )
     )
     if runtime_contract_data is None and _looks_like_missing_hf_file(runtime_contract_error):
         runtime_contract_error = None
@@ -1353,8 +1926,10 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         )
     )
     vision_declared = isinstance(config.get("vision_config"), dict)
-    weight_keys: tuple[str, ...] = ()
-    missing_index_shards: tuple[str, ...] = ()
+    weight_keys: tuple[str, ...] = pair_target_weight_keys if is_pair_bundle else ()
+    missing_index_shards: tuple[str, ...] = pair_missing_shards if is_pair_bundle else ()
+    weight_map: dict[str, Any] = {}
+    shard_prefix = f"{pair_target_prefix}/" if is_pair_bundle else ""
     config_declares_mtp = bool(
         tcfg.get("mtp_num_hidden_layers")
         or tcfg.get("num_nextn_predict_layers")
@@ -1373,36 +1948,118 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         else "model.safetensors.index.json"
     )
     if index_filename in files:
-        index_payload, _idx_path, _idx_err = _hf_download_json(
+        index_payload, _idx_path, _idx_err = _call_with_optional_revision(
+            _hf_download_json,
             repo_id,
             index_filename,
-            **revision_kwargs,
+            revision=effective_revision,
         )
         if isinstance(index_payload, dict) and isinstance(index_payload.get("weight_map"), dict):
             weight_map = index_payload["weight_map"]
             weight_keys = _weight_keys_from_index_payload(index_payload)
-            shard_prefix = f"{pair_target_prefix}/" if is_pair_bundle else ""
             referenced_shards = {
                 _strip_leading_relative_path(f"{shard_prefix}{shard_name}")
                 for shard_name in weight_map.values()
                 if isinstance(shard_name, str) and shard_name.strip()
             }
+            target_missing = {shard for shard in referenced_shards if shard not in files}
             missing_index_shards = tuple(
-                sorted(shard for shard in referenced_shards if shard not in files)
+                sorted(set(missing_index_shards).union(target_missing))
             )
     if not weight_keys and (
         vision_declared
         or (not mtp_exists and config_declares_mtp)
         or (bool(model_files) and not is_pair_bundle)
     ):
-        weight_keys, _weight_keys_error = _hf_model_weight_keys(
-            repo_id, files, **revision_kwargs
+        weight_keys, _weight_keys_error = _call_with_optional_revision(
+            _hf_model_weight_keys, repo_id, files, revision=effective_revision
         )
+
+    # Real safetensors shard-header verification for vision tower tensors
+    # (Law 1): fetch actual shard headers at the single pinned commit SHA so
+    # an index cannot spoof or hide stripped/wrong-dtype vision weights.
+    index_vision_keys = {
+        key for key in weight_keys if key.startswith(_VISION_TENSOR_PREFIXES)
+    }
+    vision_shards: tuple[str, ...] = ()
+    if weight_map:
+        vision_shards = tuple(
+            sorted(
+                {
+                    _strip_leading_relative_path(f"{shard_prefix}{shard_name}")
+                    for key, shard_name in weight_map.items()
+                    if str(key).startswith(_VISION_TENSOR_PREFIXES)
+                    and isinstance(shard_name, str)
+                    and shard_name.strip()
+                }
+            )
+        )
+    elif vision_declared and not is_pair_bundle:
+        vision_shards = tuple(
+            name
+            for name in model_files
+            if name.endswith(".safetensors") and not _is_mtp_sidecar_path(name, mtp_file=mtp_file)
+        )
+
+    should_fetch_vision_headers = (
+        _remote_safetensors_tensor_infos is not _DEFAULT_REMOTE_SAFETENSORS_TENSOR_INFOS
+        or _hf_fetch_prefix is not _DEFAULT_HF_FETCH_PREFIX
+        or _hf_list_repo_files is _DEFAULT_HF_LIST_REPO_FILES
+    )
+    vision_expected_tensors: int | None = None
+    vision_missing_keys: tuple[str, ...] = ()
+    vision_dtypes: tuple[str, ...] = ()
+    vision_header_verified = False
+    vision_header_error: str | None = None
+    vision_header_tensors: int | None = None
+
+    if vision_declared or index_vision_keys:
+        if vision_shards and should_fetch_vision_headers:
+            header_vision_infos: list[TensorInfo] = []
+            header_errors: list[str] = []
+            for shard in vision_shards:
+                if shard not in files:
+                    header_errors.append(f"missing vision shard {shard}")
+                    continue
+                shard_infos, shard_err = _call_with_optional_revision(
+                    _remote_safetensors_tensor_infos,
+                    repo_id,
+                    shard,
+                    revision=effective_revision,
+                )
+                if shard_err:
+                    header_errors.append(f"{shard}: {shard_err}")
+                for info in shard_infos:
+                    if info.key.startswith(_VISION_TENSOR_PREFIXES):
+                        header_vision_infos.append(info)
+            if header_errors:
+                vision_header_error = "; ".join(header_errors)
+            else:
+                vision_header_verified = True
+            header_vision_keys = {info.key for info in header_vision_infos}
+            vision_header_tensors = len(header_vision_keys)
+            vision_dtypes = tuple(
+                sorted({info.dtype.upper() for info in header_vision_infos if info.dtype})
+            )
+            expected_keys, min_count = _expected_vision_tower_keys(
+                config, header_vision_keys or index_vision_keys
+            )
+            vision_expected_tensors = min_count
+            if expected_keys:
+                vision_missing_keys = tuple(sorted(expected_keys - header_vision_keys))
+        else:
+            expected_keys, min_count = _expected_vision_tower_keys(
+                config, index_vision_keys
+            )
+            vision_expected_tensors = min_count
+            if expected_keys:
+                vision_missing_keys = tuple(sorted(expected_keys - index_vision_keys))
+
     mtp_keys: tuple[str, ...] = ()
     mtp_error = None
     if mtp_exists and mtp_file.endswith(".safetensors"):
-        mtp_keys, mtp_error = _remote_safetensors_keys(
-            repo_id, mtp_file, **revision_kwargs
+        mtp_keys, mtp_error = _call_with_optional_revision(
+            _remote_safetensors_keys, repo_id, mtp_file, revision=effective_revision
         )
     combined_weight_keys = tuple(sorted(set(weight_keys).union(mtp_keys)))
     if mtp_exists:
@@ -1445,6 +2102,7 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
     inspection = ModelInspection(
         model_dir=repo_id,
         source="hf",
+        resolved_revision=effective_revision,
         config_exists=True,
         architecture=architecture,
         model_type=tcfg.get("model_type") or config.get("model_type"),
@@ -1469,7 +2127,14 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         mtp_pattern=_mtp_pattern_from_config(config),
         quantization=quant,
         sidecars=sidecars,
+        gemma4_pair=gemma4_pair,
         vision_declared=vision_declared,
+        vision_expected_tensors=vision_expected_tensors,
+        vision_missing_keys=vision_missing_keys,
+        vision_dtypes=vision_dtypes,
+        vision_header_verified=vision_header_verified,
+        vision_header_error=vision_header_error,
+        vision_header_tensors=vision_header_tensors,
         missing_index_shards=missing_index_shards,
         requires_remote_code=requires_remote_code,
         model_files=model_files,
@@ -1488,6 +2153,7 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
     return ModelInspection(
         model_dir=inspection.model_dir,
         source=inspection.source,
+        resolved_revision=inspection.resolved_revision,
         config_exists=inspection.config_exists,
         architecture=inspection.architecture,
         model_type=inspection.model_type,
@@ -1502,7 +2168,14 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         mtp_pattern=inspection.mtp_pattern,
         quantization=inspection.quantization,
         sidecars=inspection.sidecars,
+        gemma4_pair=inspection.gemma4_pair,
         vision_declared=inspection.vision_declared,
+        vision_expected_tensors=inspection.vision_expected_tensors,
+        vision_missing_keys=inspection.vision_missing_keys,
+        vision_dtypes=inspection.vision_dtypes,
+        vision_header_verified=inspection.vision_header_verified,
+        vision_header_error=inspection.vision_header_error,
+        vision_header_tensors=inspection.vision_header_tensors,
         missing_index_shards=inspection.missing_index_shards,
         requires_remote_code=inspection.requires_remote_code,
         model_files=inspection.model_files,
@@ -1614,6 +2287,77 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
             )
     else:
         mtp = None
+    vision_declared = isinstance(config.get("vision_config"), dict)
+    local_vision_expected: int | None = None
+    local_vision_missing: tuple[str, ...] = ()
+    local_vision_dtypes: tuple[str, ...] = ()
+    local_vision_header_verified = False
+    local_vision_header_error: str | None = None
+    local_vision_header_tensors: int | None = None
+    local_index_vision_keys = {
+        key for key in weight_keys if key.startswith(_VISION_TENSOR_PREFIXES)
+    }
+    if config_exists and (vision_declared or local_index_vision_keys):
+        local_vision_shards: list[Path] = []
+        index_path = model_path / "model.safetensors.index.json"
+        if index_path.is_file():
+            try:
+                local_wmap = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map")
+            except Exception:
+                local_wmap = None
+            if isinstance(local_wmap, dict):
+                shard_names = sorted(
+                    {
+                        str(shard)
+                        for key, shard in local_wmap.items()
+                        if str(key).startswith(_VISION_TENSOR_PREFIXES)
+                        and isinstance(shard, str)
+                        and shard.strip()
+                    }
+                )
+                local_vision_shards = [model_path / name for name in shard_names]
+        else:
+            local_vision_shards = sorted(model_path.glob("model*.safetensors"))
+        existing_shards = [p for p in local_vision_shards if p.is_file()]
+        if local_vision_shards and len(existing_shards) == len(local_vision_shards):
+            header_infos: list[TensorInfo] = []
+            header_errs: list[str] = []
+            for shard_path in existing_shards:
+                infos, err = _safetensors_header_tensor_infos(shard_path)
+                if err:
+                    header_errs.append(f"{shard_path.name}: {err}")
+                for info in infos:
+                    if info.key.startswith(_VISION_TENSOR_PREFIXES):
+                        header_infos.append(info)
+            if not header_errs:
+                local_vision_header_verified = True
+                header_keys = {info.key for info in header_infos}
+                local_vision_header_tensors = len(header_keys)
+                local_vision_dtypes = tuple(
+                    sorted({info.dtype.upper() for info in header_infos if info.dtype})
+                )
+                expected_keys, min_count = _expected_vision_tower_keys(
+                    config, header_keys or local_index_vision_keys
+                )
+                local_vision_expected = min_count
+                if expected_keys:
+                    local_vision_missing = tuple(sorted(expected_keys - header_keys))
+            else:
+                local_vision_header_error = "; ".join(header_errs)
+                expected_keys, min_count = _expected_vision_tower_keys(
+                    config, local_index_vision_keys
+                )
+                local_vision_expected = min_count
+                if expected_keys:
+                    local_vision_missing = tuple(sorted(expected_keys - local_index_vision_keys))
+        else:
+            expected_keys, min_count = _expected_vision_tower_keys(
+                config, local_index_vision_keys
+            )
+            local_vision_expected = min_count
+            if expected_keys:
+                local_vision_missing = tuple(sorted(expected_keys - local_index_vision_keys))
+
     inspection = ModelInspection(
         model_dir=str(model_path),
         source="local",
@@ -1640,7 +2384,13 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
         mtp_pattern=_mtp_pattern_from_config(config),
         quantization=quant,
         sidecars={name: (model_path / name).exists() for name in MULTIMODAL_SIDECARS},
-        vision_declared=isinstance(config.get("vision_config"), dict),
+        vision_declared=vision_declared,
+        vision_expected_tensors=local_vision_expected,
+        vision_missing_keys=local_vision_missing,
+        vision_dtypes=local_vision_dtypes,
+        vision_header_verified=local_vision_header_verified,
+        vision_header_error=local_vision_header_error,
+        vision_header_tensors=local_vision_header_tensors,
         model_files=tuple(sorted(p.name for p in model_path.glob("model*.safetensors"))),
         repo_files=_local_repo_files(model_path),
         weight_keys=weight_keys,
@@ -1667,6 +2417,12 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
         quantization=inspection.quantization,
         sidecars=inspection.sidecars,
         vision_declared=inspection.vision_declared,
+        vision_expected_tensors=inspection.vision_expected_tensors,
+        vision_missing_keys=inspection.vision_missing_keys,
+        vision_dtypes=inspection.vision_dtypes,
+        vision_header_verified=inspection.vision_header_verified,
+        vision_header_error=inspection.vision_header_error,
+        vision_header_tensors=inspection.vision_header_tensors,
         model_files=inspection.model_files,
         repo_files=inspection.repo_files,
         weight_keys=inspection.weight_keys,

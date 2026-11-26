@@ -127,7 +127,9 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
-def _open_same_origin(request: urllib.request.Request, *, timeout: float) -> Any:
+def _open_same_origin(
+    request: urllib.request.Request, *, timeout: float | None
+) -> Any:
     opener = urllib.request.build_opener(_SameOriginRedirectHandler())
     return opener.open(request, timeout=timeout)
 
@@ -139,7 +141,8 @@ def _is_mtplx_health_payload(payload: Any) -> bool:
         return False
     if isinstance(payload.get("startup"), dict):
         return True
-    if payload.get("jit") is True:
+    jit = payload.get("jit")
+    if jit is True or isinstance(jit, dict):
         return True
     if "model" in payload and any(
         key in payload
@@ -159,15 +162,40 @@ def _is_mtplx_health_payload(payload: Any) -> bool:
     return False
 
 
+def _www_authenticate_has_mtplx_realm(www_auth: str) -> bool:
+    """True when ``WWW-Authenticate`` is a Bearer challenge with ``realm="mtplx"``."""
+
+    lowered = www_auth.strip().lower()
+    if not lowered.startswith("bearer"):
+        return False
+    params = lowered[len("bearer") :].strip()
+    if not params:
+        return False
+    for part in params.split(","):
+        token = part.strip()
+        key, sep, val = token.partition("=")
+        if sep and key.strip() == "realm":
+            cleaned = val.strip().strip('"').strip("'").strip()
+            if cleaned == "mtplx":
+                return True
+    return False
+
+
 def _is_mtplx_auth_challenge(status: int, headers: Any, body: bytes) -> bool:
-    """Confirm whether an HTTP 401/403 response came from an MTPLX auth gate."""
+    """Confirm whether an HTTP 401/403 response came from an MTPLX auth gate.
+
+    Requires MTPLX-specific identity (an ``X-MTPLX-*`` response header,
+    ``WWW-Authenticate: Bearer realm="mtplx"``, or explicit ``"mtplx"`` text in
+    the error payload) — never generic OpenAI-compatible ``authentication_error``
+    or ``invalid_api_key`` strings that third-party proxies also emit.
+    """
 
     if status not in (401, 403):
         return False
     www_auth = ""
     if headers is not None:
         try:
-            www_auth = str(headers.get("WWW-Authenticate") or "").strip().lower()
+            www_auth = str(headers.get("WWW-Authenticate") or "").strip()
         except Exception:
             www_auth = ""
         try:
@@ -176,9 +204,12 @@ def _is_mtplx_auth_challenge(status: int, headers: Any, body: bytes) -> bool:
                     return True
         except Exception:
             pass
-    if www_auth and not www_auth.startswith("bearer"):
-        # Basic / Digest / NTLM / etc. challenges never come from MTPLX.
-        return False
+    if www_auth:
+        if not www_auth.lower().startswith("bearer"):
+            # Basic / Digest / NTLM / etc. challenges never come from MTPLX.
+            return False
+        if _www_authenticate_has_mtplx_realm(www_auth):
+            return True
     if not body:
         return False
     try:
@@ -189,15 +220,12 @@ def _is_mtplx_auth_challenge(status: int, headers: Any, body: bytes) -> bool:
         return False
     err = payload.get("error")
     if isinstance(err, dict):
-        err_type = str(err.get("type") or "").strip().lower()
-        err_code = str(err.get("code") or "").strip().lower()
         err_msg = str(err.get("message") or "").strip().lower()
-        if err_type in {"authentication_error", "invalid_api_key", "origin_error"}:
+        err_detail = str(err.get("detail") or "").strip().lower()
+        if "mtplx" in err_msg or "mtplx" in err_detail:
             return True
-        if err_code == "invalid_api_key":
-            return True
-        if "api key" in err_msg or "mtplx" in err_msg:
-            return True
+    elif isinstance(err, str) and "mtplx" in err.lower():
+        return True
     return False
 
 
@@ -265,7 +293,7 @@ def open_daemon_request(
     request: urllib.request.Request,
     *,
     api_key: str | None = None,
-    timeout: float = 5.0,
+    timeout: float | None = 5.0,
     verify_origin: bool = True,
 ) -> Any:
     """Open an HTTP request against an MTPLX daemon safely.
@@ -286,7 +314,8 @@ def open_daemon_request(
     has_existing_auth = request.has_header("Authorization") or request.has_header("X-api-key")
     has_credentials = bool(api_key) or has_existing_auth
     if has_credentials and verify_origin:
-        if not _verify_mtplx_origin(parsed.scheme.lower(), parsed.netloc, timeout=min(float(timeout), 2.0)):
+        probe_timeout = 2.0 if timeout is None else min(float(timeout), 2.0)
+        if not _verify_mtplx_origin(parsed.scheme.lower(), parsed.netloc, timeout=probe_timeout):
             raise urllib.error.URLError(
                 f"refused to send API key to unverified non-MTPLX server at {parsed.scheme}://{parsed.netloc}"
             )
@@ -326,19 +355,31 @@ class _HealthProbeResult:
 def _daemon_from_health_payload(host: str, port: int, payload: Mapping[str, Any]) -> RunningDaemon:
     startup = payload.get("startup")
     startup = startup if isinstance(startup, dict) else {}
-    launch_id = startup.get("launch_id")
-    raw_pid = startup.get("pid")
-    pid = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+    jit = payload.get("jit")
+    jit_dict = jit if isinstance(jit, dict) else {}
+    launch_id = startup.get("launch_id") or jit_dict.get("launch_id")
+    # When a JIT router fronts a loaded child model, the router owns the public
+    # listening socket while startup.pid belongs to the child worker; stop must
+    # target jit.router_pid.
+    raw_router_pid = jit_dict.get("router_pid")
+    if isinstance(raw_router_pid, int) and not isinstance(raw_router_pid, bool):
+        pid: int | None = int(raw_router_pid)
+    else:
+        raw_pid = startup.get("pid")
+        pid = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+    model_val = payload.get("model") or jit_dict.get("loaded_model")
     return RunningDaemon(
         host=_connect_host(host),
         port=int(port),
-        model=(str(payload.get("model")) if payload.get("model") else None),
+        model=(str(model_val) if model_val else None),
         model_path=(
             str(payload.get("model_path")) if payload.get("model_path") else None
         ),
         launch_id=(str(launch_id) if launch_id else None),
         pid=pid,
-        api_key_required=bool(startup.get("api_key_required")),
+        api_key_required=bool(
+            startup.get("api_key_required") or jit_dict.get("api_key_required")
+        ),
         health=payload,
     )
 
@@ -855,16 +896,18 @@ def _pid_looks_like_local_mtplx(pid: int) -> bool:
 
 
 def _verify_local_pid_owns_port(pid: int, port: int) -> tuple[bool, str]:
-    """Confirm that local ``pid`` owns the TCP listener on ``port`` before signaling."""
+    """Confirm that local ``pid`` owns the TCP listener on ``port`` before signaling.
+
+    Requires verified local socket ownership from ``lsof``; never falls back to
+    command-line text matching when listening-socket discovery is empty or fails.
+    """
 
     listening = listening_process_ids(port)
-    if listening:
-        if pid in listening:
-            return True, "ok"
-        return False, "pid_mismatch"
-    if _pid_looks_like_local_mtplx(pid):
+    if not listening:
+        return False, "pid_unverified"
+    if pid in listening:
         return True, "ok"
-    return False, "pid_unverified"
+    return False, "pid_mismatch"
 
 
 def stop_daemon(
@@ -945,22 +988,33 @@ def stop_daemon(
             return True
         return True
 
+    def _same_process_identity() -> bool:
+        checked = False
+        if pre_launch_id is not None:
+            if process_app_launch_id(daemon.pid) != pre_launch_id:
+                return False
+            checked = True
+        if pre_identity != (None, None):
+            if _process_identity(daemon.pid) != pre_identity:
+                return False
+            checked = True
+        return checked
+
     def still_same_target_before_sigkill() -> bool:
         if verify_pid_owner is not None:
-            return bool(verify_pid_owner(daemon.pid, int(port)))
-        listening = listening_process_ids(int(port))
-        if daemon.pid in listening:
+            if not bool(verify_pid_owner(daemon.pid, int(port))):
+                return False
+            if pre_launch_id is not None or pre_identity != (None, None):
+                return _same_process_identity()
             return True
-        if listening:
+        listening = listening_process_ids(int(port))
+        if listening and daemon.pid not in listening:
             # Another process now owns this port — refuse to SIGKILL old PID.
             return False
-        # Listening socket may already have closed during graceful shutdown;
-        # require an exact identity match so a recycled PID is never SIGKILLed.
-        if pre_launch_id is not None:
-            return process_app_launch_id(daemon.pid) == pre_launch_id
-        if pre_identity != (None, None):
-            return _process_identity(daemon.pid) == pre_identity
-        return False
+        # Always verify the captured pre-SIGTERM process identity (lstart/command
+        # and/or app launch id) before escalating to SIGKILL — even when daemon.pid
+        # still appears in listening_process_ids — so a recycled PID is never killed.
+        return _same_process_identity()
 
     try:
         kill(daemon.pid, signal.SIGTERM)

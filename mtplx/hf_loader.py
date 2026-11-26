@@ -153,6 +153,55 @@ def read_source_marker(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _marker_commit_sha_consistent(
+    path: Path,
+    payload: dict[str, Any] | None,
+) -> tuple[bool, str | None]:
+    """Validate commit-SHA consistency across ``.mtplx-source.json`` and snapshot path.
+
+    Returns ``(is_consistent, local_sha)``. Contradictory metadata (for example
+    ``revision == SHA_B`` while ``resolved_sha == SHA_A != SHA_B``, or a
+    ``snapshots/<SHA_A>`` folder whose marker claims ``SHA_B``) returns
+    ``(False, None)`` so offline reuse never accepts the wrong commit.
+    """
+
+    recorded_sha_raw = payload.get("resolved_sha") if isinstance(payload, dict) else None
+    recorded_sha = (
+        recorded_sha_raw.strip().lower()
+        if isinstance(recorded_sha_raw, str) and recorded_sha_raw.strip()
+        else None
+    )
+    recorded_rev_raw = payload.get("revision") if isinstance(payload, dict) else None
+    recorded_rev = (
+        recorded_rev_raw.strip().lower()
+        if isinstance(recorded_rev_raw, str) and recorded_rev_raw.strip()
+        else None
+    )
+    dir_sha = (
+        path.name.lower()
+        if path.parent.name == "snapshots" and _is_commit_sha(path.name)
+        else None
+    )
+
+    if recorded_sha is not None and dir_sha is not None and recorded_sha != dir_sha:
+        return False, None
+    if (
+        recorded_sha is not None
+        and recorded_rev is not None
+        and _is_commit_sha(recorded_rev)
+        and recorded_rev != recorded_sha
+    ):
+        return False, None
+    if (
+        dir_sha is not None
+        and recorded_rev is not None
+        and _is_commit_sha(recorded_rev)
+        and recorded_rev != dir_sha
+    ):
+        return False, None
+    return True, (recorded_sha or dir_sha)
+
+
 def _source_marker_matches(
     destination: Path,
     *,
@@ -182,19 +231,19 @@ def _source_marker_matches(
             and recorded_repo.casefold() != repo_id.casefold()
         ):
             return False
+    consistent, local_sha = _marker_commit_sha_consistent(destination, payload)
+    if not consistent:
+        return False
     if revision is not None:
         requested = str(revision).strip()
         if _is_commit_sha(requested):
-            local_sha = _snapshot_commit_sha(destination, payload)
+            if local_sha is not None:
+                return local_sha.lower() == requested.lower()
             recorded_rev = (payload or {}).get("revision")
-            if isinstance(local_sha, str) and local_sha.lower() == requested.lower():
-                return True
-            if (
+            return bool(
                 isinstance(recorded_rev, str)
                 and recorded_rev.strip().lower() == requested.lower()
-            ):
-                return True
-            return False
+            )
     return True
 
 
@@ -1291,56 +1340,187 @@ def _repo_files_from_snapshot(
     ]
 
 
-def _recorded_transfer_blobs(destination: Path, repo_id: str) -> dict[str, str]:
-    """Blob ids the transfer marker vouches for, by repo path."""
+def _file_sha256(path: Path) -> str | None:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(DOWNLOAD_CHUNK_SIZE), b""):
+                digest.update(block)
+        return digest.hexdigest().lower()
+    except OSError:
+        return None
+
+
+def _file_git_blob_sha1(path: Path) -> str | None:
+    try:
+        size = path.stat().st_size
+        digest = hashlib.sha1()
+        digest.update(f"blob {size}\0".encode("ascii"))
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(DOWNLOAD_CHUNK_SIZE), b""):
+                digest.update(block)
+        return digest.hexdigest().lower()
+    except OSError:
+        return None
+
+
+def _recorded_marker_file_identities(
+    marker_path: Path,
+    repo_id: str,
+) -> dict[str, tuple[str | None, str | None]]:
+    """Return ``{repo_rel_path: (blob_id, sha256)}`` recorded in a marker file."""
 
     try:
-        recorded = json.loads((destination / TRANSFER_MARKER_FILE).read_text(encoding="utf-8"))
+        recorded = json.loads(marker_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    if not isinstance(recorded, dict) or recorded.get("repo_id") != repo_id:
+    if not isinstance(recorded, dict):
+        return {}
+    recorded_repo = recorded.get("repo_id")
+    if not isinstance(recorded_repo, str) or recorded_repo.casefold() != repo_id.casefold():
         return {}
     files = recorded.get("files")
     if not isinstance(files, dict):
         return {}
+    out: dict[str, tuple[str | None, str | None]] = {}
+    for path, entry in files.items():
+        if not isinstance(entry, dict):
+            continue
+        blob_id = entry.get("blob_id")
+        sha256 = entry.get("sha256")
+        clean_blob = blob_id.strip() if isinstance(blob_id, str) and blob_id.strip() else None
+        clean_sha = sha256.strip().lower() if isinstance(sha256, str) and sha256.strip() else None
+        if clean_blob or clean_sha:
+            out[path] = (clean_blob, clean_sha)
+    return out
+
+
+def _recorded_file_identities(
+    destination: Path,
+    repo_id: str,
+) -> dict[str, tuple[str | None, str | None]]:
+    """Per-file identities vouched by ``.mtplx-source.json`` and ``.mtplx-transfer.json``.
+
+    Completed pulls remove ``.mtplx-transfer.json`` and persist per-file blob/sha256
+    records in ``.mtplx-source.json``. Interrupted resumes write ``.mtplx-transfer.json``
+    after discarding superseded files, so transfer records overlay source records.
+    """
+
+    identities = _recorded_marker_file_identities(destination / SOURCE_MARKER_FILE, repo_id)
+    identities.update(
+        _recorded_marker_file_identities(destination / TRANSFER_MARKER_FILE, repo_id)
+    )
+    return identities
+
+
+def _recorded_transfer_blobs(destination: Path, repo_id: str) -> dict[str, str]:
+    """Blob ids the transfer marker vouches for, by repo path."""
+
     return {
-        path: entry["blob_id"]
-        for path, entry in files.items()
-        if isinstance(entry, dict) and isinstance(entry.get("blob_id"), str) and entry["blob_id"]
+        path: blob_id
+        for path, (blob_id, _sha256) in _recorded_marker_file_identities(
+            destination / TRANSFER_MARKER_FILE, repo_id
+        ).items()
+        if blob_id
     }
 
 
+def _identity_matches_repo_file(
+    recorded: tuple[str | None, str | None] | None,
+    repo_file: RepoFile,
+) -> bool:
+    if recorded is None:
+        return False
+    rec_blob, rec_sha256 = recorded
+    target_sha256 = repo_file.sha256.strip().lower() if repo_file.sha256 else None
+    target_blob = repo_file.blob_id.strip() if repo_file.blob_id else None
+    if target_sha256:
+        if rec_sha256:
+            if rec_sha256 != target_sha256:
+                return False
+            if target_blob and rec_blob and rec_blob != target_blob:
+                return False
+            return True
+        return bool(target_blob and rec_blob and rec_blob == target_blob)
+    if target_blob:
+        return bool(rec_blob and rec_blob == target_blob)
+    return False
+
+
+def _landed_file_matches_repo_file(
+    target: Path,
+    repo_file: RepoFile,
+    *,
+    recorded: tuple[str | None, str | None] | None,
+    allow_unvouched_without_digest: bool = True,
+) -> bool:
+    """Confirm whether an already-landed file matches ``repo_file``'s identity.
+
+    Prevents same-size updated shards from being silently skipped after a
+    previous completed pull removed ``.mtplx-transfer.json``.
+    """
+
+    try:
+        actual_size = target.stat().st_size
+    except OSError:
+        return False
+    if repo_file.size_bytes is not None and actual_size != repo_file.size_bytes:
+        return False
+    if repo_file.size_bytes is None and actual_size <= 0:
+        return False
+
+    has_target_identity = bool(repo_file.sha256 or repo_file.blob_id)
+    if not has_target_identity:
+        return True
+    if recorded is not None:
+        return _identity_matches_repo_file(recorded, repo_file)
+    if repo_file.sha256:
+        actual_sha = _file_sha256(target)
+        return actual_sha is not None and actual_sha == repo_file.sha256.strip().lower()
+    if repo_file.blob_id and _is_commit_sha(repo_file.blob_id):
+        actual_git_sha = _file_git_blob_sha1(target)
+        return (
+            actual_git_sha is not None
+            and actual_git_sha == repo_file.blob_id.strip().lower()
+        )
+    return allow_unvouched_without_digest
+
+
 def _discard_superseded_transfers(
-    destination: Path, *, repo_id: str, repo_files: Iterable[RepoFile]
+    destination: Path,
+    *,
+    repo_id: str,
+    repo_files: Iterable[RepoFile],
+    discard_unvouched: bool = False,
 ) -> None:
     """Drop the partial and landed files that do not belong to this snapshot.
 
-    A resumed download used to append the current commit's tail onto any
-    ``*.incomplete`` partial it found, whichever commit had written it, and
-    accept the result on size alone: a pack repaired in place upstream came
-    back as a corrupt file locally. The transfer marker records which blob
-    each file is being fetched from. A partial whose blob changed is
-    discarded, so is a partial nothing vouches for, and a landed file whose
-    recorded blob changed goes too (a head swap keeps the name and often the
-    size). Landed files without a record are kept; the size check covers
-    them. Idempotent, so it runs before the resume figure is computed and
-    again right before the first byte.
+    Consults both ``.mtplx-transfer.json`` (in-flight resume) and
+    ``.mtplx-source.json`` (previous completed pull), plus content digest checks
+    (SHA-256 / Git blob SHA-1) when a landed file is unvouched, so a same-size
+    shard updated across commits is discarded and re-downloaded instead of
+    getting stamped with the new commit SHA over stale bytes.
     """
 
     if not destination.is_dir():
         return
-    recorded = _recorded_transfer_blobs(destination, repo_id)
+    recorded = _recorded_file_identities(destination, repo_id)
     for repo_file in repo_files:
         try:
             target = _safe_destination_for_repo_file(destination, repo_file)
         except RuntimeError:
             continue
         partial = target.with_name(target.name + ".incomplete")
-        recorded_blob = recorded.get(repo_file.path)
-        same_blob = bool(recorded_blob) and recorded_blob == repo_file.blob_id
-        if partial.is_file() and not same_blob:
+        recorded_id = recorded.get(repo_file.path)
+        same_identity = _identity_matches_repo_file(recorded_id, repo_file)
+        if partial.is_file() and not same_identity:
             partial.unlink()
-        if target.is_file() and recorded_blob and repo_file.blob_id and not same_blob:
+        if target.is_file() and not _landed_file_matches_repo_file(
+            target,
+            repo_file,
+            recorded=recorded_id,
+            allow_unvouched_without_digest=not discard_unvouched,
+        ):
             target.unlink()
 
 
@@ -1351,17 +1531,21 @@ def _record_transfer(
     revision: str | None,
     repo_files: Iterable[RepoFile],
 ) -> None:
-    """Write the transfer marker: which blob every file of this pull comes from.
+    """Write the transfer marker: which blob/sha256 every file of this pull comes from.
 
     Written once the download has created its destination, removed when the
     pull completes, so it is only ever seen by a pull that resumes.
     """
 
-    files = {
-        repo_file.path: {"blob_id": repo_file.blob_id}
-        for repo_file in repo_files
-        if repo_file.blob_id
-    }
+    files: dict[str, dict[str, str]] = {}
+    for repo_file in repo_files:
+        entry: dict[str, str] = {}
+        if repo_file.blob_id:
+            entry["blob_id"] = repo_file.blob_id
+        if repo_file.sha256:
+            entry["sha256"] = repo_file.sha256
+        if entry:
+            files[repo_file.path] = entry
     (destination / TRANSFER_MARKER_FILE).write_text(
         json.dumps({"repo_id": repo_id, "revision": revision, "files": files}, sort_keys=True)
         + "\n",
@@ -1678,15 +1862,19 @@ def _download_repo_file(
     last_emit_size: int,
     measure: Callable[[], int] | None = None,
     token: str | bool | None = None,
+    recorded_identities: dict[str, tuple[str | None, str | None]] | None = None,
 ) -> tuple[float, int]:
     if token is None:
         token = hf_token_for_download()
     target = _safe_destination_for_repo_file(destination, repo_file)
     target.parent.mkdir(parents=True, exist_ok=True)
     expected_size = repo_file.size_bytes
-    if expected_size is not None and target.exists() and target.stat().st_size == expected_size:
-        return last_emit_at, last_emit_size
-    if expected_size is None and target.exists() and target.stat().st_size > 0:
+    if target.exists() and _landed_file_matches_repo_file(
+        target,
+        repo_file,
+        recorded=(recorded_identities or {}).get(repo_file.path),
+        allow_unvouched_without_digest=(recorded_identities is None),
+    ):
         return last_emit_at, last_emit_size
 
     partial = target.with_name(target.name + ".incomplete")
@@ -1820,6 +2008,7 @@ def _download_repo_files_with_aria2(
     progress_interval_s: float,
     last_emit_at: float,
     last_emit_size: int,
+    recorded_identities: dict[str, tuple[str | None, str | None]] | None = None,
 ) -> tuple[float, int]:
     from mtplx.aria2_downloader import Aria2Download, run_aria2_downloads
 
@@ -1832,11 +2021,15 @@ def _download_repo_files_with_aria2(
         target = _safe_destination_for_repo_file(destination, repo_file)
         target.parent.mkdir(parents=True, exist_ok=True)
         expected_size = repo_file.size_bytes
-        if expected_size is not None and target.exists() and target.stat().st_size == expected_size:
-            settled_bytes += expected_size
-            continue
-        if expected_size is None and target.exists() and target.stat().st_size > 0:
-            settled_bytes += target.stat().st_size
+        if target.exists() and _landed_file_matches_repo_file(
+            target,
+            repo_file,
+            recorded=(recorded_identities or {}).get(repo_file.path),
+            allow_unvouched_without_digest=(recorded_identities is None),
+        ):
+            settled_bytes += (
+                expected_size if expected_size is not None else target.stat().st_size
+            )
             continue
 
         partial = target.with_name(target.name + ".incomplete")
@@ -1961,7 +2154,13 @@ def _download_snapshot_with_structured_progress(
         )
     if not repo_files:
         raise RuntimeError(f"Hugging Face repo {repo_id} did not return downloadable files.")
-    _discard_superseded_transfers(destination, repo_id=repo_id, repo_files=repo_files)
+    pre_identities = _recorded_file_identities(destination, repo_id)
+    _discard_superseded_transfers(
+        destination,
+        repo_id=repo_id,
+        repo_files=repo_files,
+        discard_unvouched=True,
+    )
     _record_transfer(destination, repo_id=repo_id, revision=revision, repo_files=repo_files)
 
     total_bytes = sum(
@@ -1996,6 +2195,7 @@ def _download_snapshot_with_structured_progress(
                 progress_interval_s=max(0.1, progress_interval_s),
                 last_emit_at=last_emit_at,
                 last_emit_size=last_emit_size,
+                recorded_identities=pre_identities,
             )
         except (OSError, RuntimeError, ValueError) as exc:
             raise RuntimeError(_classify_pull_error(exc, repo_id)) from exc
@@ -2020,6 +2220,7 @@ def _download_snapshot_with_structured_progress(
                 last_emit_at=last_emit_at,
                 last_emit_size=last_emit_size,
                 measure=measure,
+                recorded_identities=pre_identities,
             )
         except Exception as exc:
             raise RuntimeError(_classify_pull_error(exc, repo_id)) from exc
@@ -2217,16 +2418,19 @@ def pull_model(
             snapshot_resolved = True
 
     def _offline_revision_verified(path: Path, path_marker: dict[str, Any] | None) -> bool:
-        local_sha = _snapshot_commit_sha(path, path_marker)
+        consistent, local_sha = _marker_commit_sha_consistent(path, path_marker)
+        if not consistent:
+            return False
         recorded_rev = (path_marker or {}).get("revision")
         if revision is not None:
             requested = str(revision).strip()
             if _is_commit_sha(requested):
-                if isinstance(local_sha, str) and local_sha.lower() == requested.lower():
-                    return True
-                if isinstance(recorded_rev, str) and recorded_rev.strip().lower() == requested.lower():
-                    return True
-                return False
+                if local_sha is not None:
+                    return local_sha.lower() == requested.lower()
+                return bool(
+                    isinstance(recorded_rev, str)
+                    and recorded_rev.strip().lower() == requested.lower()
+                )
             if _hf_snapshot_matches_ref(path, requested):
                 return True
             if isinstance(recorded_rev, str) and recorded_rev.strip() == requested:
@@ -2366,7 +2570,15 @@ def pull_model(
             # counts only what this pull keeps. Then only what this download
             # ships counts toward the resume/start decision, the disk
             # headroom, and the progress the app shows.
-            _discard_superseded_transfers(destination, repo_id=repo_id, repo_files=manifest)
+            use_structured_pull = (
+                progress_callback is not None or selected_backend == "aria2"
+            )
+            _discard_superseded_transfers(
+                destination,
+                repo_id=repo_id,
+                repo_files=manifest,
+                discard_unvouched=use_structured_pull,
+            )
             started_size = manifest_bytes_on_disk(destination, manifest)
             started_disk_bytes = directory_size_bytes(destination)
         resumed_existing = destination.exists() and started_size > 0

@@ -968,3 +968,380 @@ def test_onboarding_back_navigation_target_port_and_copy(monkeypatch, capsys):
     monkeypatch.setattr(builtins, "input", lambda _p="": "5")
     assert onboarding.screen_interface() == "hermes"
     assert "in Terminal" not in iface_captured["options"][4][2]
+
+
+# ---------------------------------------------------------------------------
+# 10. Round 2 hardening regressions (Findings 5, 6, 7, 8, 9)
+# ---------------------------------------------------------------------------
+
+
+def test_generic_openai_401_rejected_while_mtplx_headers_realm_and_dashboard_accepted():
+    """Finding 5: generic OpenAI-compatible 401 must NOT be treated as MTPLX identity."""
+    generic_body = json.dumps(
+        {
+            "error": {
+                "type": "authentication_error",
+                "code": "invalid_api_key",
+                "message": "Invalid API key provided.",
+            }
+        }
+    ).encode("utf-8")
+
+    # Generic OpenAI 401 with no MTPLX marker -> False!
+    assert daemon_client._is_mtplx_auth_challenge(401, {}, generic_body) is False
+    assert (
+        daemon_client._is_mtplx_auth_challenge(
+            401, {"WWW-Authenticate": 'Bearer realm="openai"'}, generic_body
+        )
+        is False
+    )
+
+    # MTPLX-specific markers -> True!
+    assert (
+        daemon_client._is_mtplx_auth_challenge(401, {"X-MTPLX-Server": "1"}, b"")
+        is True
+    )
+    assert (
+        daemon_client._is_mtplx_auth_challenge(
+            401, {"WWW-Authenticate": 'Bearer realm="mtplx"'}, b""
+        )
+        is True
+    )
+    assert (
+        daemon_client._is_mtplx_auth_challenge(
+            401,
+            {},
+            json.dumps({"error": {"message": "MTPLX server requires an API key"}}).encode(
+                "utf-8"
+            ),
+        )
+        is True
+    )
+
+    # Live HTTP check: generic OpenAI proxy 401 never receives our API key.
+    class GenericOpenAIProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *_a):
+            return
+
+        def do_GET(self):
+            self.server.seen_auth.append(  # type: ignore[attr-defined]
+                (self.path, self.headers.get("Authorization"), self.headers.get("X-API-Key"))
+            )
+            if self.path == "/dashboard":
+                self.send_error(404)
+                return
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(generic_body)))
+            self.end_headers()
+            self.wfile.write(generic_body)
+
+    with _http_server(GenericOpenAIProxyHandler) as (srv, port):
+        occ = daemon_client.classify_port_occupant("127.0.0.1", port, api_key="top-secret")
+        assert occ.kind == daemon_client.PORT_AUTH_REQUIRED
+        assert occ.mtplx_confirmed is False
+        with pytest.raises(urllib.error.URLError):
+            daemon_client.open_daemon_request(
+                urllib.request.Request(f"http://127.0.0.1:{port}/v1/models"),
+                api_key="top-secret",
+                timeout=1.0,
+            )
+        assert all(auth is None and xk is None for _p, auth, xk in srv.seen_auth)  # type: ignore[attr-defined]
+
+    # Legacy MTPLX daemon (no X-MTPLX-Server / realm header, only /dashboard) still verifies!
+    class LegacyMtplxHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *_a):
+            return
+
+        def do_GET(self):
+            if self.path == "/dashboard":
+                body = b"<html><title>MTPLX Dashboard</title></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.headers.get("Authorization") == "Bearer legacy-key":
+                body = json.dumps({"ok": True, "model": "legacy-m", "startup": {"pid": 1}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(generic_body)))
+            self.end_headers()
+            self.wfile.write(generic_body)
+
+    with _http_server(LegacyMtplxHandler) as (_srv, port):
+        occ = daemon_client.classify_port_occupant("127.0.0.1", port, api_key="legacy-key")
+        assert occ.kind == daemon_client.PORT_MTPLX_SERVER
+        assert occ.daemon is not None and occ.daemon.model == "legacy-m"
+
+
+def test_aime_stream_routes_through_open_daemon_request_with_none_timeout(monkeypatch):
+    """Finding 5: AIME SSE stream must route through open_daemon_request(..., timeout=None)."""
+    seen_calls: list[dict] = []
+
+    class _FakeJsonResponse:
+        def __init__(self, payload: dict):
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class _FakeStream:
+        def __enter__(self):
+            return iter([b'data: {"event": "run_done", "score": 1.0, "correct": 1, "total": 1}\n'])
+
+        def __exit__(self, *_a):
+            return False
+
+    def fake_open_daemon_request(req, *, api_key=None, timeout=5.0, verify_origin=True):
+        seen_calls.append(
+            {
+                "url": req.full_url,
+                "api_key": api_key,
+                "timeout": timeout,
+                "pre_auth": req.get_header("Authorization"),
+            }
+        )
+        if req.full_url.endswith("/stream"):
+            return _FakeStream()
+        if req.full_url.endswith("/health"):
+            return _FakeJsonResponse({"ok": True, "model": "m"})
+        return _FakeJsonResponse({"active": None})
+
+    monkeypatch.setattr(daemon_client, "open_daemon_request", fake_open_daemon_request)
+    monkeypatch.setattr(
+        public,
+        "_http_post_json",
+        lambda *_a, **_kw: {"ok": True, "json": {"run_id": "r123", "total": 1}},
+    )
+    monkeypatch.setattr(public, "_print_aime_summary", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("raw urlopen must not be called")),
+    )
+
+    rc = public._cmd_bench_aime(
+        SimpleNamespace(
+            url="http://127.0.0.1:8000",
+            port=8000,
+            quick=True,
+            json=False,
+            api_key="aime-secret",
+            api_key_file=None,
+            _cli_flags={"url"},
+        )
+    )
+    assert rc == 0
+    stream_calls = [c for c in seen_calls if c["url"].endswith("/stream")]
+    assert stream_calls == [
+        {
+            "url": "http://127.0.0.1:8000/v1/mtplx/benchmarks/aime/r123/stream",
+            "api_key": "aime-secret",
+            "timeout": None,
+            "pre_auth": None,
+        }
+    ]
+
+
+def test_stop_daemon_refuses_empty_lsof_and_recycled_pid_even_on_same_port(monkeypatch):
+    """Finding 6: empty lsof must refuse SIGTERM; recycled PID on same port must refuse SIGKILL."""
+    target_pid = os.getpid()
+
+    class _HealthyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *_a):
+            return
+
+        def do_GET(self):
+            body = json.dumps(
+                {"ok": True, "model": "m", "startup": {"pid": target_pid, "launch_id": None}}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    # (a) Empty lsof refuses SIGTERM even if _pid_looks_like_local_mtplx would say True.
+    with _http_server(_HealthyHandler) as (_srv, port):
+        monkeypatch.setattr(daemon_client, "listening_process_ids", lambda _p: [])
+        monkeypatch.setattr(daemon_client, "_pid_looks_like_local_mtplx", lambda _pid: True)
+        signaled: list[tuple[int, int]] = []
+        res = daemon_client.stop_daemon(
+            "127.0.0.1", port, kill=lambda p, s: signaled.append((p, s))
+        )
+        assert res["ok"] is False
+        assert res["reason"] == "pid_unverified"
+        assert signaled == []
+
+    # (b) Recycled PID on the SAME port (daemon.pid still in listening_process_ids!)
+    #     whose process identity changed before SIGKILL MUST be refused.
+    with _http_server(_HealthyHandler) as (_srv, port):
+        monkeypatch.setattr(daemon_client, "listening_process_ids", lambda _p: [target_pid])
+        monkeypatch.setattr(daemon_client, "process_app_launch_id", lambda _pid: None)
+        identities = iter(
+            [
+                ("Mon Nov 26 06:00:00 2026", "python -m mtplx serve"),
+                ("Mon Nov 26 06:00:05 2026", "/usr/bin/other-app"),
+            ]
+        )
+        monkeypatch.setattr(daemon_client, "_process_identity", lambda _pid: next(identities))
+        signaled = []
+        res = daemon_client.stop_daemon(
+            "127.0.0.1",
+            port,
+            grace_s=0.0,
+            kill=lambda p, s: signaled.append((p, s)),
+            sleep=lambda _s: None,
+        )
+        assert res["ok"] is False
+        assert res["reason"] == "pid_changed"
+        assert signal.SIGTERM in [s for _p, s in signaled]
+        assert signal.SIGKILL not in [s for _p, s in signaled]
+
+
+def test_jit_dict_health_discovery_and_router_pid_selection():
+    """Finding 7: recognize cold dict jit health and target jit.router_pid over child startup.pid."""
+    cold_jit = {
+        "ok": True,
+        "model": None,
+        "jit": {"enabled": True, "loaded_model": None, "router_pid": 7777},
+    }
+    assert daemon_client._is_mtplx_health_payload(cold_jit) is True
+    cold_daemon = daemon_client._daemon_from_health_payload("127.0.0.1", 8000, cold_jit)
+    assert cold_daemon.pid == 7777
+
+    warm_jit = {
+        "ok": True,
+        "model": "mtplx-qwen38-27b-optimized-speed",
+        "startup": {"pid": 8888, "launch_id": "app-1"},
+        "jit": {"enabled": True, "loaded_model": "mtplx-qwen38-27b-optimized-speed", "router_pid": 7777},
+    }
+    assert daemon_client._is_mtplx_health_payload(warm_jit) is True
+    warm_daemon = daemon_client._daemon_from_health_payload("127.0.0.1", 8000, warm_jit)
+    assert warm_daemon.pid == 7777
+
+
+def test_start_cli_keyed_daemon_attach_guard_passes_api_key_and_explicit_port(monkeypatch):
+    """Finding 8 (Law 5): start cli must pass api_key & explicit port to attach guard and never double-load."""
+
+    class _KeyedDaemonHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *_a):
+            return
+
+        def do_GET(self):
+            if self.headers.get("Authorization") != "Bearer cli-secret":
+                body = json.dumps({"error": {"message": "unauthorized"}}).encode("utf-8")
+                self.send_response(401)
+                self.send_header("X-MTPLX-Server", "1")
+                self.send_header("WWW-Authenticate", 'Bearer realm="mtplx"')
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = json.dumps(
+                {
+                    "ok": True,
+                    "model": "mtplx-keyed-model",
+                    "model_path": "/models/keyed",
+                    "startup": {"pid": os.getpid(), "launch_id": None, "api_key_required": True},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    monkeypatch.setenv("MTPLX_START_ATTACH_PROBE", "on")
+    monkeypatch.delenv("MTPLX_API_KEY", raising=False)
+    monkeypatch.setattr(daemon_client, "default_probe_ports", lambda: (18999,))
+    monkeypatch.setattr("mtplx.app_settings.read_app_settings", lambda: None)
+
+    with _http_server(_KeyedDaemonHandler) as (_srv, custom_port):
+        # 1) With explicit --port and --api-key, attach guard finds keyed daemon and attaches with key.
+        attached: list[tuple[int, str | None]] = []
+        monkeypatch.setattr(
+            daemon_client,
+            "run_attach_chat",
+            lambda daemon, *, api_key=None, prompt=None: (
+                attached.append((daemon.port, api_key)) or 0
+            ),
+        )
+        args_with_key = SimpleNamespace(
+            host="127.0.0.1",
+            port=custom_port,
+            api_key="cli-secret",
+            api_key_file=None,
+            prompt="hi",
+            yes=True,
+            _model_explicit=False,
+        )
+        code = public._terminal_chat_attach_guard(
+            args_with_key, runtime_model="/models/keyed"
+        )
+        assert code == 0
+        assert attached == [(custom_port, "cli-secret")]
+
+        # 2) Without api_key, confirmed keyed MTPLX daemon on custom_port MUST refuse parallel load (code 2).
+        args_no_key = SimpleNamespace(
+            host="127.0.0.1",
+            port=custom_port,
+            api_key=None,
+            api_key_file=None,
+            prompt="hi",
+            yes=True,
+            _model_explicit=False,
+        )
+        refused_code = public._terminal_chat_attach_guard(
+            args_no_key, runtime_model="/models/keyed"
+        )
+        assert refused_code == 2
+
+        # 3) Early pre-check for target="cli" also refuses before model download/load.
+        early_refused = public._quickstart_probe_terminal_daemon(
+            args_no_key, target="cli", cli_flags={"port"}
+        )
+        assert early_refused == 2
+
+
+def test_toml_lines_handles_escaped_triple_quotes_inside_multiline_basic_string():
+    """Finding 9: escaped quotes/backslashes inside \"\"\"...\"\"\" must not split or corrupt top-level keys."""
+    original = (
+        'note = """first line \\"\\"\\"\n'
+        'profile = "fake-inside-string"\n'
+        'tail with escaped backslash \\\\"""\n'
+        'profile = "sustained"\n'
+        '[other]\n'
+        'value = 1\n'
+    )
+    updated = toml_lines.set_top_level_values(original, {"profile": "turbo"})
+    parsed = tomllib.loads(updated)
+    assert parsed["profile"] == "turbo"
+    assert 'profile = "fake-inside-string"' in parsed["note"]
+    assert parsed["note"].endswith("\\")
+    assert parsed["other"]["value"] == 1
+    assert updated.count('profile = "turbo"') == 1
+    assert 'profile = "sustained"' not in updated

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -49,6 +49,10 @@ class _CatalogFixtureSpec:
     remote_files: tuple[str, ...]
     json_blobs: dict[str, dict[str, Any]]
     mtp_keys_by_file: dict[str, tuple[str, ...]]
+    vision_tensors_by_file: dict[str, tuple[artifacts.TensorInfo, ...]] = field(
+        default_factory=dict
+    )
+    resolved_sha: str = "a" * 40
 
 
 def _qwen3_next_config(*, vision: bool = True) -> dict[str, Any]:
@@ -64,7 +68,7 @@ def _qwen3_next_config(*, vision: bool = True) -> dict[str, Any]:
         },
     }
     if vision:
-        cfg["vision_config"] = {"hidden_size": 1152}
+        cfg["vision_config"] = {"hidden_size": 1152, "depth": 27}
     return cfg
 
 
@@ -72,7 +76,7 @@ def _qwen3_next_moe_config() -> dict[str, Any]:
     return {
         "architectures": ["Qwen3_5MoeForConditionalGeneration"],
         "model_type": "qwen3_5_moe",
-        "vision_config": {"hidden_size": 1152},
+        "vision_config": {"hidden_size": 1152, "depth": 27},
         "text_config": {
             "model_type": "qwen3_5_moe_text",
             "mtp_num_hidden_layers": 1,
@@ -88,7 +92,7 @@ def _flash_next_config() -> dict[str, Any]:
     return {
         "architectures": ["Qwen4ExpForConditionalGeneration"],
         "model_type": "qwen4_exp",
-        "vision_config": {"hidden_size": 1152},
+        "vision_config": {"hidden_size": 1152, "depth": 27},
         "text_config": {
             "model_type": "qwen4_exp_text",
             "mtp_num_hidden_layers": 1,
@@ -102,7 +106,7 @@ def _flash_next_config() -> dict[str, Any]:
 def _bonsai_config() -> dict[str, Any]:
     return {
         "model_type": "prism_hadamard_qwen35",
-        "vision_config": {"hidden_size": 1152},
+        "vision_config": {"hidden_size": 1152, "depth": 27},
         "mtplx_mtp_quantization": {"prequantized": True, "policy": "all"},
         "text_config": {
             "model_type": "qwen3_5_text",
@@ -118,7 +122,7 @@ def _inkling_config() -> dict[str, Any]:
     return {
         "architectures": ["Inkling2LoopForConditionalGeneration"],
         "model_type": "inkling2_loop",
-        "vision_config": {"hidden_size": 1152},
+        "vision_config": {"hidden_size": 1152, "num_hidden_layers": 23},
         "mtp_config": {"num_hidden_layers": 2},
         "text_config": {
             "model_type": "inkling2_loop_text",
@@ -217,7 +221,9 @@ def _standard_spec(
     exactness_status: str = "passed",
     public_model_id: str | None = None,
     extra_files: tuple[str, ...] = (),
+    vision_dtype: str = "BF16",
 ) -> _CatalogFixtureSpec:
+    shard_name = "model-00001-of-00004.safetensors"
     files = tuple(
         sorted(
             {
@@ -225,7 +231,7 @@ def _standard_spec(
                 "chat_template.jinja",
                 "config.json",
                 "generation_config.json",
-                "model-00001-of-00004.safetensors",
+                shard_name,
                 "model.safetensors.index.json",
                 "mtplx_runtime.json",
                 "processor_config.json",
@@ -237,10 +243,18 @@ def _standard_spec(
         )
     )
     weight_map: dict[str, str] = {
-        "model.layers.0.input_layernorm.weight": "model-00001-of-00004.safetensors"
+        "model.layers.0.input_layernorm.weight": shard_name
     }
+    vision_tensors_by_file: dict[str, tuple[artifacts.TensorInfo, ...]] = {}
     if isinstance(config.get("vision_config"), dict):
-        weight_map["vision_tower.patch_embed.weight"] = "model-00001-of-00004.safetensors"
+        expected_vision_keys, _ = artifacts._expected_vision_tower_keys(config)
+        sorted_vkeys = sorted(expected_vision_keys)
+        for vkey in sorted_vkeys:
+            weight_map[vkey] = shard_name
+        vision_tensors_by_file[shard_name] = tuple(
+            artifacts.TensorInfo(key=vkey, dtype=vision_dtype, shape=(1,))
+            for vkey in sorted_vkeys
+        )
     return _CatalogFixtureSpec(
         remote_files=files,
         json_blobs={
@@ -253,6 +267,7 @@ def _standard_spec(
             "model.safetensors.index.json": {"weight_map": weight_map},
         },
         mtp_keys_by_file={mtp_file: mtp_keys},
+        vision_tensors_by_file=vision_tensors_by_file,
     )
 
 
@@ -262,9 +277,15 @@ def _gemma4_pair_spec() -> _CatalogFixtureSpec:
             "README.md",
             "assistant/config.json",
             "assistant/model.safetensors",
+            "assistant/model.safetensors.index.json",
+            "assistant/tokenizer.json",
+            "assistant/tokenizer_config.json",
             "mtplx_pair.json",
             "target/config.json",
             "target/model-00001-of-00002.safetensors",
+            "target/model-00002-of-00002.safetensors",
+            "target/model.safetensors.index.json",
+            "target/tokenizer.json",
         ),
         json_blobs={
             "mtplx_pair.json": {
@@ -283,6 +304,12 @@ def _gemma4_pair_spec() -> _CatalogFixtureSpec:
                     "enable_moe_block": False,
                 },
             },
+            "target/model.safetensors.index.json": {
+                "weight_map": {
+                    "model.layers.0.input_layernorm.weight": "model-00001-of-00002.safetensors",
+                    "model.layers.1.input_layernorm.weight": "model-00002-of-00002.safetensors",
+                }
+            },
             "assistant/config.json": {
                 "architectures": ["Gemma4AssistantForCausalLM"],
                 "model_type": "gemma4_assistant",
@@ -299,6 +326,11 @@ def _gemma4_pair_spec() -> _CatalogFixtureSpec:
                         "full_attention",
                     ],
                 },
+            },
+            "assistant/model.safetensors.index.json": {
+                "weight_map": {
+                    "model.layers.0.input_layernorm.weight": "model.safetensors",
+                }
             },
         },
         mtp_keys_by_file={},
@@ -329,12 +361,12 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
 
     return {
         "qwen35-4b-optimized-speed": _standard_spec(
-            config=_qwen3_next_config(),
+            config=_qwen3_next_config(vision=False),
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_prequant,
         ),
         "qwen35-4b-optimized-quality": _standard_spec(
-            config=_qwen3_next_config(),
+            config=_qwen3_next_config(vision=False),
             arch_id="qwen3-next-mtp",
         ),
         "mimo-v26-qwen-9b-optimized-speed": _standard_spec(
@@ -346,7 +378,7 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             arch_id="qwen3-next-mtp",
         ),
         "qwen35-9b-optimized-speed-fp16": _standard_spec(
-            config=_qwen3_next_config(),
+            config=_qwen3_next_config(vision=False),
             arch_id="qwen3-next-mtp",
         ),
         "qwen38-27b-bare-speed": _standard_spec(
@@ -368,16 +400,19 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             config=_qwen3_next_config(),
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_all_prequant,
+            vision_dtype="BF16",
         ),
         "qwen38-27b-optimized-speed-fp16": _standard_spec(
             config=_qwen3_next_config(),
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_all_prequant,
+            vision_dtype="BF16",
         ),
         "qwen38-27b-optimized-quality-fp16": _standard_spec(
             config=_qwen3_next_config(),
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_all_prequant,
+            vision_dtype="BF16",
         ),
         "flash-next-bare-speed": _standard_spec(
             config=_flash_next_config(),
@@ -401,9 +436,10 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_all_prequant,
             public_model_id="mtplx-bonsai-2-27b-optimized-speed",
+            vision_dtype="F16",
         ),
         "optimized-speed-v2": _standard_spec(
-            config=_qwen3_next_config(),
+            config=_qwen3_next_config(vision=False),
             arch_id="qwen3-next-mtp",
             mtp_file="mtp/weights.safetensors",
             mtp_keys=qwen_prequant,
@@ -415,6 +451,7 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
         "optimized-speed-fp16": _standard_spec(
             config=_qwen3_next_config(),
             arch_id="qwen3-next-mtp",
+            vision_dtype="F16",
         ),
         "qwen36-35b-a3b-optimized-speed": _standard_spec(
             config=_qwen3_next_moe_config(),
@@ -425,6 +462,7 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             config=_qwen3_next_moe_config(),
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_moe,
+            vision_dtype="F16",
         ),
         "qwen36-35b-a3b-optimized-balance": _standard_spec(
             config=_qwen3_next_moe_config(),
@@ -435,6 +473,7 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             config=_qwen3_next_moe_config(),
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_moe,
+            vision_dtype="F16",
         ),
         "gemma4-optimized-speed": _gemma4_pair_spec(),
         "optimized-quality": _standard_spec(
@@ -450,6 +489,7 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             mtp_file="mtp/weights.safetensors",
             mtp_keys=qwen_all_prequant,
             exactness_status="candidate-promoted-by-user-decision",
+            vision_dtype="F16",
         ),
         "laguna-s21-oq4e": _laguna_spec(),
         "inkling2-mini-bare-speed": _standard_spec(
@@ -475,18 +515,21 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             arch_id="inkling2-loop",
             mtp_keys=inkling_mtp,
             extra_files=inkling_extras,
+            vision_dtype="F16",
         ),
         "inkling2-mini-optimized-speed-fp16": _standard_spec(
             config=_inkling_config(),
             arch_id="inkling2-loop",
             mtp_keys=inkling_mtp,
             extra_files=inkling_extras,
+            vision_dtype="F16",
         ),
         "inkling2-mini-optimized-quality-fp16": _standard_spec(
             config=_inkling_config(),
             arch_id="inkling2-loop",
             mtp_keys=inkling_mtp,
             extra_files=inkling_extras,
+            vision_dtype="F16",
         ),
     }
 
@@ -499,6 +542,10 @@ def _install_hf_catalog_mocks(monkeypatch: pytest.MonkeyPatch) -> None:
         entry.hf_model_id: ALL_CATALOG_FIXTURES[entry.id]
         for entry in OFFICIAL_CATALOG
     }
+
+    def fake_resolve_repo_sha(repo_id: str, **_kw: Any) -> tuple[str | None, str | None]:
+        spec = by_repo[repo_id]
+        return spec.resolved_sha, None
 
     def fake_list_repo_files(repo_id: str, **_kw: Any) -> tuple[set[str], str | None]:
         spec = by_repo[repo_id]
@@ -514,22 +561,34 @@ def _install_hf_catalog_mocks(monkeypatch: pytest.MonkeyPatch) -> None:
         return blob, f"/hf-cache/{repo_id}/{filename}", None
 
     def fake_remote_safetensors_keys(
-        repo_id: str, filename: str
+        repo_id: str, filename: str, **_kw: Any
     ) -> tuple[tuple[str, ...], str | None]:
         spec = by_repo[repo_id]
         return spec.mtp_keys_by_file.get(filename, ()), None
 
+    def fake_remote_safetensors_tensor_infos(
+        repo_id: str, filename: str, **_kw: Any
+    ) -> tuple[tuple[artifacts.TensorInfo, ...], str | None]:
+        spec = by_repo[repo_id]
+        return spec.vision_tensors_by_file.get(filename, ()), None
+
     def fake_hf_model_weight_keys(
-        repo_id: str, files: set[str]
+        repo_id: str, files: set[str], **_kw: Any
     ) -> tuple[tuple[str, ...], str | None]:
         spec = by_repo[repo_id]
         index = spec.json_blobs.get("model.safetensors.index.json") or {}
         weight_map = index.get("weight_map") or {}
         return tuple(sorted(weight_map.keys())), None
 
+    monkeypatch.setattr(artifacts, "_hf_resolve_repo_sha", fake_resolve_repo_sha)
     monkeypatch.setattr(artifacts, "_hf_list_repo_files", fake_list_repo_files)
     monkeypatch.setattr(artifacts, "_hf_download_json", fake_download_json)
     monkeypatch.setattr(artifacts, "_remote_safetensors_keys", fake_remote_safetensors_keys)
+    monkeypatch.setattr(
+        artifacts,
+        "_remote_safetensors_tensor_infos",
+        fake_remote_safetensors_tensor_infos,
+    )
     monkeypatch.setattr(artifacts, "_hf_model_weight_keys", fake_hf_model_weight_keys)
 
 
@@ -613,6 +672,23 @@ def test_every_official_catalog_id_and_served_public_id_resolves_to_hf_repo(
         assert artifacts._hf_repo_id_from_ref(runtime_public_id) == entry.hf_model_id
 
 
+def _write_minimal_safetensors(
+    target: Path,
+    tensors: tuple[artifacts.TensorInfo, ...],
+) -> None:
+    header: dict[str, Any] = {}
+    offset = 0
+    for info in tensors:
+        header[info.key] = {
+            "dtype": info.dtype,
+            "shape": list(info.shape),
+            "data_offsets": [offset, offset + 2],
+        }
+        offset += 2
+    header_bytes = json.dumps(header).encode("utf-8")
+    target.write_bytes(len(header_bytes).to_bytes(8, "little") + header_bytes + (b"\x00" * offset))
+
+
 def _materialize_local_pack(
     directory: Path,
     spec: _CatalogFixtureSpec,
@@ -625,7 +701,10 @@ def _materialize_local_pack(
         if rel in spec.json_blobs:
             target.write_text(json.dumps(spec.json_blobs[rel]), encoding="utf-8")
         elif rel.endswith(".safetensors"):
-            target.write_bytes(b"placeholder")
+            if rel in spec.vision_tensors_by_file:
+                _write_minimal_safetensors(target, spec.vision_tensors_by_file[rel])
+            else:
+                target.write_bytes(b"placeholder")
         else:
             target.write_text("", encoding="utf-8")
 
@@ -954,6 +1033,225 @@ def test_not_yet_published_only_tolerates_confirmed_404_not_arbitrary_errors() -
         )
         assert failures_err == 1, type(exc).__name__
         assert rows_err[0][2], rows_err[0]
+
+
+    # Also prove file-level 404 (config.json missing in an existing repo with README.md)
+    # is NOT misclassified as not-yet-published!
+    class _FakeEntry404(Exception):
+        def __init__(self) -> None:
+            super().__init__("404 Client Error: Entry Not Found for url: .../config.json")
+            self.response = SimpleNamespace(status_code=404)
+
+    _FakeEntry404.__name__ = "EntryNotFoundError"
+    for file_exc in (
+        _FakeEntry404(),
+        artifacts.HFMissingArtifactFileError(
+            "Could not inspect HF model Youssofal/Example: missing config.json in existing repository"
+        ),
+    ):
+        rows_file, failures_file = audit_catalog(
+            entries=[entry],
+            not_yet_published={entry.hf_model_id},
+            inspect_fn=lambda _ref, _exc=file_exc: (_ for _ in ()).throw(_exc),
+        )
+        assert failures_file == 1, type(file_exc).__name__
+        assert rows_file[0][2], rows_file[0]
+
+
+def test_stripped_vision_pack_without_vision_config_fails_catalog_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Law 1: stripping vision_config from a required vision pack MUST fail the catalog gate."""
+    for pack_id in ("qwen38-27b-optimized-speed", "inkling2-mini-bare-speed", "bonsai-2-27b-optimized-speed"):
+        entry = next(e for e in OFFICIAL_CATALOG if e.id == pack_id)
+        assert entry.vision_required is True
+        base_spec = ALL_CATALOG_FIXTURES[pack_id]
+        stripped_cfg = {k: v for k, v in base_spec.json_blobs["config.json"].items() if k != "vision_config"}
+        stripped_blobs = {
+            **base_spec.json_blobs,
+            "config.json": stripped_cfg,
+            "model.safetensors.index.json": {
+                "weight_map": {
+                    "model.layers.0.input_layernorm.weight": "model-00001-of-00004.safetensors"
+                }
+            },
+        }
+        _install_hf_catalog_mocks(monkeypatch)
+        monkeypatch.setattr(
+            artifacts,
+            "_hf_download_json",
+            lambda _r, fn, _b=stripped_blobs, **_kw: (_b[fn], f"/hf-cache/{fn}", None)
+            if fn in _b
+            else (None, None, "404 Not Found"),
+        )
+        insp = artifacts.inspect_model(entry.hf_model_id).to_dict()
+        assert insp["vision"]["declared"] is False
+        violations = validate_official_pack_verdict(entry, insp)
+        assert any("Law 1 vision" in v for v in violations), (pack_id, violations)
+
+
+def test_one_tensor_stub_and_wrong_dtype_vision_shard_fail_catalog_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Law 1: 1-tensor vision stub or wrong vision shard dtype MUST fail preflight."""
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "optimized-speed-fp16")
+    base_spec = ALL_CATALOG_FIXTURES[entry.id]
+    _install_hf_catalog_mocks(monkeypatch)
+
+    # 1) 1-tensor stub in index + shard header fails.
+    stub_blobs = {
+        **base_spec.json_blobs,
+        "model.safetensors.index.json": {
+            "weight_map": {
+                "model.layers.0.input_layernorm.weight": "model-00001-of-00004.safetensors",
+                "model.visual.patch_embed.proj.weight": "model-00001-of-00004.safetensors",
+            }
+        },
+    }
+    monkeypatch.setattr(
+        artifacts,
+        "_hf_download_json",
+        lambda _r, fn, **_kw: (stub_blobs[fn], f"/hf-cache/{fn}", None)
+        if fn in stub_blobs
+        else (None, None, "404 Not Found"),
+    )
+    monkeypatch.setattr(
+        artifacts,
+        "_remote_safetensors_tensor_infos",
+        lambda _r, _f, **_kw: (
+            (artifacts.TensorInfo("model.visual.patch_embed.proj.weight", "F16", (1,)),),
+            None,
+        ),
+    )
+    stub_insp = artifacts.inspect_model(entry.hf_model_id).to_dict()
+    assert stub_insp["vision"]["capable"] is False
+    stub_violations = validate_official_pack_verdict(entry, stub_insp)
+    assert any("Law 1 vision" in v for v in stub_violations), stub_violations
+
+    # 2) Full 333-tensor vision tower with WRONG dtype (BF16 in an F16-only sibling, or quantized U32) fails.
+    _install_hf_catalog_mocks(monkeypatch)
+    full_vkeys = sorted(artifacts._expected_vision_tower_keys(base_spec.json_blobs["config.json"])[0])
+    for bad_dtype in ("BF16", "U32"):
+        monkeypatch.setattr(
+            artifacts,
+            "_remote_safetensors_tensor_infos",
+            lambda _r, _f, _dt=bad_dtype, **_kw: (
+                tuple(artifacts.TensorInfo(k, _dt, (1,)) for k in full_vkeys),
+                None,
+            ),
+        )
+        bad_insp = artifacts.inspect_model(entry.hf_model_id).to_dict()
+        bad_violations = validate_official_pack_verdict(entry, bad_insp)
+        assert any("dtype" in v.lower() for v in bad_violations), (bad_dtype, bad_violations)
+
+
+def test_remote_inspection_pins_single_immutable_commit_sha_across_all_fetches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every Hub metadata and safetensors header fetch must be pinned to one resolved commit SHA."""
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "qwen38-27b-optimized-speed")
+    spec = ALL_CATALOG_FIXTURES[entry.id]
+    pinned_sha = "1234567890abcdef1234567890abcdef12345678"
+    seen_revisions: list[tuple[str, str | None]] = []
+
+    def fake_resolve(repo_id: str, *, revision: str | None = None):
+        seen_revisions.append(("resolve", revision))
+        return pinned_sha, None
+
+    def fake_list(repo_id: str, *, revision: str | None = None):
+        seen_revisions.append(("list", revision))
+        return set(spec.remote_files), None
+
+    def fake_json(repo_id: str, filename: str, *, revision: str | None = None):
+        seen_revisions.append((f"json:{filename}", revision))
+        blob = spec.json_blobs.get(filename)
+        if blob is None:
+            return None, None, "404 Not Found"
+        return blob, f"/hf-cache/{filename}", None
+
+    def fake_mtp_keys(repo_id: str, filename: str, *, revision: str | None = None):
+        seen_revisions.append((f"mtp:{filename}", revision))
+        return spec.mtp_keys_by_file.get(filename, ()), None
+
+    def fake_vision_infos(repo_id: str, filename: str, *, revision: str | None = None):
+        seen_revisions.append((f"vision:{filename}", revision))
+        return spec.vision_tensors_by_file.get(filename, ()), None
+
+    monkeypatch.setattr(artifacts, "_hf_resolve_repo_sha", fake_resolve)
+    monkeypatch.setattr(artifacts, "_hf_list_repo_files", fake_list)
+    monkeypatch.setattr(artifacts, "_hf_download_json", fake_json)
+    monkeypatch.setattr(artifacts, "_remote_safetensors_keys", fake_mtp_keys)
+    monkeypatch.setattr(artifacts, "_remote_safetensors_tensor_infos", fake_vision_infos)
+
+    insp = artifacts.inspect_model(entry.hf_model_id)
+    assert insp.resolved_revision == pinned_sha
+    assert seen_revisions[0] == ("resolve", None)
+    post_resolve = seen_revisions[1:]
+    assert post_resolve, "expected Hub metadata calls after SHA resolution"
+    assert all(rev == pinned_sha for _op, rev in post_resolve), seen_revisions
+    assert any(op.startswith("vision:") for op, _ in post_resolve), seen_revisions
+    assert any(op.startswith("mtp:") for op, _ in post_resolve), seen_revisions
+
+
+def test_incomplete_gemma4_pair_halves_fail_preflight_and_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Assistant-pair audit must verify config, tokenizer, and complete indexed shards for BOTH halves."""
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "gemma4-optimized-speed")
+    base = ALL_CATALOG_FIXTURES[entry.id]
+
+    cases = [
+        ("missing assistant/config.json", [f for f in base.remote_files if f != "assistant/config.json"]),
+        (
+            "missing assistant tokenizer",
+            [f for f in base.remote_files if not f.startswith("assistant/tokenizer")],
+        ),
+        (
+            "missing target indexed shard",
+            [f for f in base.remote_files if f != "target/model-00002-of-00002.safetensors"],
+        ),
+        (
+            "missing assistant indexed shard",
+            [f for f in base.remote_files if f != "assistant/model.safetensors"],
+        ),
+    ]
+    for label, broken_files in cases:
+        _install_hf_catalog_mocks(monkeypatch)
+        monkeypatch.setattr(
+            artifacts,
+            "_hf_list_repo_files",
+            lambda _r, _bf=broken_files, **_kw: (set(_bf), None),
+        )
+        insp = artifacts.inspect_model(entry.hf_model_id).to_dict()
+        assert insp["gemma4_pair"]["complete"] is False, label
+        assert insp["compatibility"]["can_run"] is False, label
+        violations = validate_official_pack_verdict(entry, insp)
+        assert violations, f"{label} unexpectedly passed preflight"
+
+
+def test_existing_repo_missing_config_json_raises_missing_file_not_repo_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A published repo containing README.md without config.json must fail even with --not-yet-published."""
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "flash-next-optimized-quality")
+    monkeypatch.setattr(artifacts, "_hf_resolve_repo_sha", lambda _r, **_kw: ("b" * 40, None))
+    monkeypatch.setattr(artifacts, "_hf_list_repo_files", lambda _r, **_kw: ({"README.md"}, None))
+    monkeypatch.setattr(
+        artifacts,
+        "_hf_download_json",
+        lambda _r, _f, **_kw: (None, None, "404 Client Error: Entry Not Found"),
+    )
+
+    with pytest.raises(artifacts.HFMissingArtifactFileError):
+        artifacts.inspect_model(entry.hf_model_id)
+
+    rows, failures = audit_catalog(
+        entries=[entry],
+        not_yet_published={entry.hf_model_id},
+        inspect_fn=artifacts.inspect_model,
+    )
+    assert failures == 1
+    assert rows[0][2], rows[0]
 
 
 def test_laguna_with_remote_auto_map_passes_via_native_loader(

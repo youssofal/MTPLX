@@ -2195,11 +2195,45 @@ def compatibility_for_inspection(inspection: Any) -> CompatibilityVerdict:
         # app runs fine (issue #16).
         pair_model_files = tuple(getattr(inspection, "model_files", ()) or ())
         pair_sidecars = getattr(inspection, "sidecars", {}) or {}
+        pair_meta = getattr(inspection, "gemma4_pair", None)
         has_pair_root = bool(pair_sidecars.get("mtplx_pair.json")) or (
             any(str(name).startswith("target/") for name in pair_model_files)
             and any(str(name).startswith("assistant/") for name in pair_model_files)
         )
         if has_pair_root:
+            if isinstance(pair_meta, dict) and pair_meta.get("complete") is False:
+                missing_details: list[str] = []
+                for half_name in ("target", "assistant"):
+                    half = pair_meta.get(half_name)
+                    if not isinstance(half, dict):
+                        continue
+                    if not half.get("complete"):
+                        reasons = list(half.get("issues") or ())
+                        detail = ", ".join(str(r) for r in reasons) if reasons else "incomplete artifacts"
+                        missing_details.append(f"{half_name}/ ({detail})")
+                detail_text = "; ".join(missing_details) if missing_details else "missing target or assistant files"
+                return CompatibilityVerdict(
+                    tier=TIER_ARCH_COMPATIBLE_UNVERIFIED,
+                    arch_id="gemma4-assistant-mtp",
+                    supported=False,
+                    recognized=True,
+                    can_run=False,
+                    exit_code=EXIT_UNVERIFIED,
+                    message=(
+                        "Gemma 4 assistant-pair bundle is incomplete: "
+                        f"{detail_text}. Both target/ and assistant/ must include "
+                        "config.json, tokenizer files, and complete weight shards."
+                    ),
+                    recommended_backend="gemma4_assistant",
+                    recommended_profile=DEFAULT_PROFILE_NAME,
+                    unverified_model=True,
+                    mtp_supported="no",
+                    runtime_compatibility="missing-model-weights",
+                    support_level="gemma4-pair-incomplete",
+                    support_notes=(
+                        "Both halves of a Gemma 4 assistant-pair bundle must be complete."
+                    ),
+                )
             return CompatibilityVerdict(
                 tier=TIER_VERIFIED,
                 arch_id="gemma4-assistant-mtp",

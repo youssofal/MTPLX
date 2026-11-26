@@ -55,6 +55,12 @@ UNKNOWN_TIER = "unknown"
 _LEGACY_GENERATIONS = frozenset({"m1", "m2"})
 _MODERN_GENERATIONS = frozenset({"m3", "m4", "m5"})
 
+_QWEN3_VL_VISION_TENSORS = 333
+_INKLING2_VISION_TENSORS = 422
+_VISION_BF16 = frozenset({"BF16"})
+_VISION_F16 = frozenset({"F16"})
+_VISION_BF16_OR_F16 = frozenset({"BF16", "F16"})
+
 
 @dataclass(frozen=True)
 class CatalogModel:
@@ -70,6 +76,11 @@ class CatalogModel:
     aliases: tuple[str, ...] = ()
     # Target-only AR model (no native MTP head); serve must use --no-mtp.
     ar_only: bool = False
+    # Law 1 vision contract: whether this official pack must ship an intact
+    # vision tower, plus its expected tensor count and allowed safetensors dtypes.
+    vision_required: bool = False
+    expected_vision_tensors: int | None = None
+    expected_vision_dtypes: frozenset[str] = frozenset()
 
     @property
     def download_gib(self) -> float:
@@ -129,6 +140,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "mtplx-mimo-v26-qwen-9b-optimized-speed",
             "MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="qwen35-9b-optimized-speed",
@@ -146,6 +160,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen 3.5 9B Speed 6-bit",
             "Qwen 3.5 9B Speed",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="qwen35-9b-optimized-speed-fp16",
@@ -183,6 +200,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen 3.8 Bare Speed",
             "Bare Speed",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="qwen38-27b-optimized-speed",
@@ -204,6 +224,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.8 27B Optimized Speed",
             "Qwen 3.8 Optimized Speed",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="qwen38-27b-optimized-quality",
@@ -224,6 +247,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.8 27B Optimized Quality",
             "Qwen 3.8 Optimized Quality",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     # Qwen 3.8 FP16 precision siblings (built 2026-08-15): the same quantized
     # packs byte for byte, every 16-bit tensor cast bf16 -> fp16, so M1 and M2
@@ -249,6 +275,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen 3.8 Bare Speed FP16",
             "Bare Speed FP16",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16_OR_F16,
     ),
     CatalogModel(
         id="qwen38-27b-optimized-speed-fp16",
@@ -269,6 +298,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.8 27B Optimized Speed FP16",
             "Qwen 3.8 Optimized Speed FP16",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16_OR_F16,
     ),
     CatalogModel(
         id="qwen38-27b-optimized-quality-fp16",
@@ -289,6 +321,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.8 27B Optimized Quality FP16",
             "Qwen 3.8 Optimized Quality FP16",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16_OR_F16,
     ),
     # Qwen 3.8 Flash-Next (day-0 native, 2026-08-26): the 125B-A6B
     # Qwen4-generation preview (GDN hybrid MoE + Qwen Sparse Attention +
@@ -314,6 +349,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Flash-Next Bare Speed",
             "Qwen3.8-Flash-Next-MTPLX-Bare-Speed",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="flash-next-optimized-speed",
@@ -336,6 +374,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Flash-Next Optimized Speed",
             "Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="flash-next-optimized-quality",
@@ -352,6 +393,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.8-Flash-Next-MTPLX-Optimized-Quality",
             "Flash-Next Optimized Quality",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="bonsai-2-27b-optimized-speed",
@@ -367,6 +411,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Bonsai-3.8-27B-MTPLX-Optimized-Speed",
             "mtplx-bonsai-38-27b-optimized-speed",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
     ),
     CatalogModel(
         id="optimized-speed-v2",
@@ -399,6 +446,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.6 27B Optimized Speed",
             "Optimized Speed",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="optimized-speed-fp16",
@@ -415,6 +465,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.6 27B Optimized Speed FP16",
             "Optimized Speed FP16",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
     ),
     CatalogModel(
         id="qwen36-35b-a3b-optimized-speed",
@@ -432,6 +485,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.6-35B-A3B-MTPLX-Official4-CyanKiwiMTP-CleanRecipe",
             "Qwen3.6-35B-A3B-MTPLX-Flat4-CyanKiwiMTP-ForgeRepairClean",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="qwen36-35b-a3b-optimized-speed-fp16",
@@ -446,6 +502,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.6 35B-A3B Optimized Speed FP16",
             "Qwen3.6 35B Speed FP16",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
     ),
     CatalogModel(
         id="qwen36-35b-a3b-optimized-balance",
@@ -460,6 +519,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.6 35B-A3B Optimized Balance",
             "Qwen3.6 35B Balance",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="qwen36-35b-a3b-optimized-balance-fp16",
@@ -474,6 +536,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.6 35B-A3B Optimized Balance FP16",
             "Qwen3.6 35B Balance FP16",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
     ),
     CatalogModel(
         id="gemma4-optimized-speed",
@@ -506,6 +571,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.6 27B Optimized Quality",
             "Optimized Quality",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="optimized-quality-fp16",
@@ -522,6 +590,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Qwen3.6 27B Optimized Quality FP16",
             "Optimized Quality FP16",
         ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
     ),
     CatalogModel(
         id="laguna-s21-oq4e",
@@ -548,6 +619,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         peak_memory_gib=18.21,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=("mtplx-inkling-2-mini-bare-speed", "Inkling 2 Mini Bare Speed", "MTPLX-Inkling-2-Mini-Bare-Speed", "Inkling-2-Mini-MTPLX-Bare-Speed"),
+        vision_required=True,
+        expected_vision_tensors=_INKLING2_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="inkling2-mini-optimized-speed",
@@ -558,6 +632,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         peak_memory_gib=19.92,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=("mtplx-inkling-2-mini-optimized-speed", "Inkling 2 Mini Optimized Speed", "MTPLX-Inkling-2-Mini-Optimized-Speed", "Inkling-2-Mini-MTPLX-Optimized-Speed"),
+        vision_required=True,
+        expected_vision_tensors=_INKLING2_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="inkling2-mini-optimized-quality",
@@ -568,6 +645,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         peak_memory_gib=23.52,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=("mtplx-inkling-2-mini-optimized-quality", "Inkling 2 Mini", "MTPLX-Inkling-2-Mini-Optimized-Quality", "Inkling-2-Mini-MTPLX-Optimized-Quality"),
+        vision_required=True,
+        expected_vision_tensors=_INKLING2_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     # FP16 siblings for M1 and M2 Macs, which have no native bfloat16: the same packs with every
     # BF16 tensor cast to FP16 (vision tower and drafter included) and every NVFP4 and 4-bit code
@@ -582,6 +662,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         peak_memory_gib=18.21,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=("mtplx-inkling-2-mini-bare-speed-fp16", "Inkling 2 Mini Bare Speed FP16", "MTPLX-Inkling-2-Mini-Bare-Speed-FP16", "Inkling-2-Mini-MTPLX-Bare-Speed-FP16"),
+        vision_required=True,
+        expected_vision_tensors=_INKLING2_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
     ),
     CatalogModel(
         id="inkling2-mini-optimized-speed-fp16",
@@ -592,6 +675,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         peak_memory_gib=19.92,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=("mtplx-inkling-2-mini-optimized-speed-fp16", "Inkling 2 Mini Optimized Speed FP16", "MTPLX-Inkling-2-Mini-Optimized-Speed-FP16", "Inkling-2-Mini-MTPLX-Optimized-Speed-FP16"),
+        vision_required=True,
+        expected_vision_tensors=_INKLING2_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
     ),
     CatalogModel(
         id="inkling2-mini-optimized-quality-fp16",
@@ -602,6 +688,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         peak_memory_gib=23.52,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=("mtplx-inkling-2-mini-optimized-quality-fp16", "Inkling 2 Mini Optimized Quality FP16", "MTPLX-Inkling-2-Mini-Optimized-Quality-FP16", "Inkling-2-Mini-MTPLX-Optimized-Quality-FP16"),
+        vision_required=True,
+        expected_vision_tensors=_INKLING2_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
     ),
 )
 
@@ -1032,14 +1121,7 @@ def _is_complete_install(path: Path) -> bool:
 
         if not _has_tokenizer_files(path):
             return False
-    if cached_model_is_complete(path):
-        return True
-    # Paired Gemma-style bundles keep weights in target/assistant subtrees.
-    return (
-        (path / "mtplx_pair.json").is_file()
-        and (path / "target").is_dir()
-        and (path / "assistant").is_dir()
-    )
+    return cached_model_is_complete(path)
 
 
 def scan_installed_models(
