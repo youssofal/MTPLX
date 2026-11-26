@@ -700,3 +700,67 @@ def test_split_partial_scratch_bytes_and_conditional_memory_gates(monkeypatch):
     dummy_k = SimpleNamespace(shape=(1, 8, 30000, 128), dtype=mx.bfloat16)
     assert A._flash_route((dummy_q, dummy_k, dummy_k, None, None), 0) is None
     assert seen_select == [(30000, 2048, 0, 24)]
+
+
+def test_flash_first_use_and_explicit_splits_respect_tight_watchdog_budget(monkeypatch):
+    """With MTPLX_INKLING_FLASH_MAX_KEYS_PER_DISPATCH=64 and
+    MTPLX_INKLING_FLASH_WORK_BUDGET=12800, every dispatched slice during
+    _flash_first_use AND explicit key_splits calls must stay within both caps."""
+    from mtplx.models.inkling import attention as A
+
+    monkeypatch.setenv(F.KEY_SPLIT_ENV, "64")
+    monkeypatch.setenv(F.WORK_BUDGET_ENV, "12800")
+    monkeypatch.setattr(F, "form", lambda: "simd")
+    monkeypatch.setattr(F, "gpu_generation", lambda arch=None: 14)
+    monkeypatch.setattr(A, "_flash_checks", {})
+
+    dispatched: list[tuple[int, int, int, int]] = []  # (rows, keys, t_lo, t_hi)
+
+    def cpu_fake_partial_kernel():
+        def launch(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+            q, k, v, prof, sink, meta = inputs
+            rows_i, keys_i, t_lo, t_hi, include_sink = [int(x) for x in meta.tolist()]
+            window = dict(template)["WINDOW"]
+            dispatched.append((rows_i, keys_i, t_lo, t_hi))
+            return _cpu_partial_slice(q, k, v, prof, sink, window, t_lo, t_hi, include_sink)
+
+        return launch
+
+    monkeypatch.setattr(F, "_kernel_simd_partial", cpu_fake_partial_kernel)
+    monkeypatch.setattr(
+        F,
+        "_kernel_simd",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("unsplit _kernel_simd must not run when budget requires splitting")
+        ),
+    )
+
+    reason = A._flash_first_use(mx.bfloat16, False)
+    assert reason is None
+    assert dispatched, "must have dispatched split partial slices during first-use warm-up"
+
+    saw_small_3slice = False
+    for rows_i, keys_i, t_lo, t_hi in dispatched:
+        slice_keys = (t_hi - t_lo) * F.TILE_KEYS
+        assert slice_keys <= 64, (
+            f"dispatch ({t_lo}, {t_hi}) has {slice_keys} keys > max_keys=64"
+        )
+        assert rows_i * slice_keys <= 12800, (
+            f"dispatch rows={rows_i} * {slice_keys} = {rows_i * slice_keys} > work_budget=12800"
+        )
+        if rows_i == 64 and keys_i == 88:
+            saw_small_3slice = True
+    assert saw_small_3slice, "first-use must run the bounded 3-slice split warm-up"
+
+    # Even an explicit oversized key_splits=[(0, 35), (35, 66), (66, 71)] passed
+    # directly to flash_attention must be subdivided to respect max_keys=64 & work_budget=12800.
+    bounded = F._enforce_explicit_key_splits(
+        200, 2248, 0, [(0, 35), (35, 66), (66, 71)], launch_form="simd", architecture="applegpu_g14s"
+    )
+    assert bounded[0][0] == 0 and bounded[-1][1] == 71
+    for prev_s, next_s in zip(bounded, bounded[1:]):
+        assert prev_s[1] == next_s[0]
+    for t_lo, t_hi in bounded:
+        slice_keys = (t_hi - t_lo) * F.TILE_KEYS
+        assert slice_keys <= 64
+        assert 200 * slice_keys <= 12800

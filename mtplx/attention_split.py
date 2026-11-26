@@ -52,7 +52,8 @@ _TAIL_CAUSAL_MASK_REGISTRY: dict[
         int | None,
         int | None,
         weakref.ref[Any] | None,
-        tuple[str, str] | None,
+        int | None,
+        tuple[str, str],
     ],
 ] = {}
 _TAIL_CAUSAL_MASK_LOCK = threading.Lock()
@@ -142,6 +143,25 @@ def _tail_causal_mask_graph_sig(mask: mx.array) -> tuple[str, str] | None:
         return None
 
 
+def _mask_offset_concrete_int(offset_obj: Any) -> int | None:
+    """Return a concrete integer offset without host sync under ``mx.compile``."""
+    if offset_obj is None or isinstance(offset_obj, bool):
+        return None
+    if isinstance(offset_obj, int):
+        return int(offset_obj)
+    if isinstance(offset_obj, mx.array):
+        if in_compiled_step_body() or offset_obj.size != 1:
+            return None
+        try:
+            val = _host_value(offset_obj)
+        except Exception:
+            return None
+        if val is None or isinstance(val, bool):
+            return None
+        return int(val)
+    return None
+
+
 def mark_tail_causal_mask(
     mask: mx.array,
     *,
@@ -153,15 +173,24 @@ def mark_tail_causal_mask(
 
     Trace-safe under ``mx.compile``: binds the mask weakref to static
     ``(q_len, capacity)`` dimensions, the originating ``cache`` weakref (plus
-    sibling group token when linked), its monotonic ``_mtplx_mask_epoch`` and
-    offset-array identity, and a zero-sync graph fingerprint so stale-offset,
-    cross-cache, or in-place mutated masks never pass.
+    sibling group token when linked), its monotonic ``_mtplx_mask_epoch``,
+    offset-array identity and materialized concrete offset, and a zero-sync
+    graph fingerprint so stale-offset, cross-cache, misaligned-sibling, or
+    in-place mutated masks never pass.
+
+    Fails closed when ``_tail_causal_mask_graph_sig`` is unavailable (returns
+    ``None``): the mask is NOT registered and will never pass provenance.
     """
+    graph_sig = _tail_causal_mask_graph_sig(mask)
+    if graph_sig is None:
+        return mask
+
     mask_id = id(mask)
     cache_ref: weakref.ref[Any] | None = None
     group_id: int | None = None
     cache_epoch: int | None = None
     offset_ref: weakref.ref[Any] | None = None
+    recorded_offset_int: int | None = None
     if cache is not None:
         try:
             cache_ref = weakref.ref(cache)
@@ -170,12 +199,12 @@ def mark_tail_causal_mask(
         group_id = getattr(cache, "_mtplx_mask_group_id", None)
         cache_epoch = int(getattr(cache, "_mtplx_mask_epoch", 0))
         offset_obj = getattr(cache, "offset", None)
+        recorded_offset_int = _mask_offset_concrete_int(offset_obj)
         if isinstance(offset_obj, mx.array):
             try:
                 offset_ref = weakref.ref(offset_obj)
             except TypeError:
                 offset_ref = None
-    graph_sig = _tail_causal_mask_graph_sig(mask)
 
     def _cleanup(_ref, key: int = mask_id) -> None:
         with _TAIL_CAUSAL_MASK_LOCK:
@@ -192,6 +221,7 @@ def mark_tail_causal_mask(
             group_id,
             cache_epoch,
             offset_ref,
+            recorded_offset_int,
             graph_sig,
         )
     return mask
@@ -207,8 +237,8 @@ def is_proven_tail_causal_mask(
     expected_offset: Any = _UNSET,
 ) -> bool:
     """True iff ``mask`` came from our tail-causal cache-adapter ``make_mask`` helper
-    for this exact cache (or linked sibling) at its current offset epoch and has not
-    been mutated in-place."""
+    for this exact cache (or linked sibling with matching offset) at its current
+    offset epoch and has not been mutated in-place."""
     if not isinstance(mask, mx.array) or mask.dtype != mx.bool_ or mask.ndim != 2:
         return False
     if int(mask.shape[-2]) != int(q_len) or int(mask.shape[-1]) != int(capacity):
@@ -225,6 +255,7 @@ def is_proven_tail_causal_mask(
         recorded_group_id,
         recorded_epoch,
         offset_ref,
+        recorded_offset_int,
         recorded_graph_sig,
     ) = entry
     if (
@@ -246,13 +277,16 @@ def is_proven_tail_causal_mask(
                 )
                 if live_epoch != recorded_epoch:
                     return False
+                live_offset = (
+                    getattr(cache, "offset", None)
+                    if expected_offset is _UNSET
+                    else expected_offset
+                )
                 if offset_ref is not None:
-                    live_offset = (
-                        getattr(cache, "offset", None)
-                        if expected_offset is _UNSET
-                        else expected_offset
-                    )
                     if offset_ref() is not live_offset:
+                        return False
+                elif recorded_offset_int is not None:
+                    if _mask_offset_concrete_int(live_offset) != recorded_offset_int:
                         return False
             else:
                 cache_group = getattr(cache, "_mtplx_mask_group_id", None)
@@ -265,6 +299,28 @@ def is_proven_tail_causal_mask(
                 )
                 if live_epoch != recorded_epoch:
                     return False
+                # Sibling caches must ALSO prove equal offset (shared offset
+                # array identity or equal materialized concrete integer) —
+                # group + epoch alone allows linked caches initialized at
+                # different offsets (e.g. 16 vs 32) to share a mismatched mask.
+                live_offset = (
+                    getattr(cache, "offset", None)
+                    if expected_offset is _UNSET
+                    else expected_offset
+                )
+                same_offset_obj = (
+                    offset_ref is not None
+                    and live_offset is not None
+                    and offset_ref() is live_offset
+                )
+                if not same_offset_obj:
+                    live_offset_int = _mask_offset_concrete_int(live_offset)
+                    if (
+                        recorded_offset_int is None
+                        or live_offset_int is None
+                        or live_offset_int != recorded_offset_int
+                    ):
+                        return False
         else:
             live_epoch = (
                 int(getattr(origin_cache, "_mtplx_mask_epoch", 0))
@@ -273,19 +329,23 @@ def is_proven_tail_causal_mask(
             )
             if live_epoch != recorded_epoch:
                 return False
+            live_offset = (
+                getattr(origin_cache, "offset", None)
+                if expected_offset is _UNSET
+                else expected_offset
+            )
             if offset_ref is not None:
-                live_offset = (
-                    getattr(origin_cache, "offset", None)
-                    if expected_offset is _UNSET
-                    else expected_offset
-                )
                 if offset_ref() is not live_offset:
+                    return False
+            elif recorded_offset_int is not None:
+                if _mask_offset_concrete_int(live_offset) != recorded_offset_int:
                     return False
     elif cache is not None:
         return False
-    if recorded_graph_sig is not None:
-        if _tail_causal_mask_graph_sig(mask) != recorded_graph_sig:
-            return False
+    if recorded_graph_sig is None:
+        return False
+    if _tail_causal_mask_graph_sig(mask) != recorded_graph_sig:
+        return False
     return True
 
 

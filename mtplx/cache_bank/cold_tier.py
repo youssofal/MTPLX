@@ -1626,8 +1626,39 @@ class SessionBankColdTier:
                         exact_point = exact
                 else:
                     return None
+                row_possible_matched = max(int(candidate_matched), int(exact_point or 0))
+                if exact_point is not None:
+                    # Inspect payload.json metadata (zero tensor reads) so
+                    # ranking uses the row's true achievable exact checkpoint:
+                    # pure-KV block rows cannot use exact_point (they stay at
+                    # safe_block), while hybrid rows carrying a higher exact
+                    # recurrent checkpoint rank ahead of shorter near-matches
+                    # and can never be skipped by an early exit.
+                    try:
+                        entry_dir = self.base_dir / str(row["entry_dir"])
+                        payload_path = entry_dir / "payload.json"
+                        if payload_path.exists():
+                            payload = json.loads(payload_path.read_text(encoding="utf-8"))
+                            payload_spec = payload.get("payload_spec") or {}
+                            if bool(payload_spec.get("has_recurrent", False)):
+                                exact_b = _payload_boundary_at_or_below(
+                                    payload_spec,
+                                    int(exact_point),
+                                    token_ids=tokens,
+                                )
+                                if exact_b is not None:
+                                    row_possible_matched = max(
+                                        int(candidate_matched), int(exact_b)
+                                    )
+                                else:
+                                    row_possible_matched = int(candidate_matched)
+                            else:
+                                row_possible_matched = int(candidate_matched)
+                    except Exception:
+                        # Unreadable metadata: keep conservative upper bound.
+                        pass
                 return (
-                    (candidate_matched, int(matched), len(prefix)),
+                    (row_possible_matched, candidate_matched, int(matched), len(prefix)),
                     row,
                     candidate_matched,
                     restore_kind,
@@ -1636,7 +1667,7 @@ class SessionBankColdTier:
                 )
 
             ranked: list[
-                tuple[tuple[int, int, int], sqlite3.Row, int, str, int, int | None]
+                tuple[tuple[int, int, int, int], sqlite3.Row, int, str, int, int | None]
             ] = []
             for row in rows:
                 item = rank_row(row)
@@ -1668,14 +1699,14 @@ class SessionBankColdTier:
                 return None
             ranked.sort(key=lambda item: item[0], reverse=True)
             best_possible_matched = max(
-                int(ranked[0][2]),
-                int(ranked[0][5] or 0),
+                max(int(item[0][0]), int(item[2]), int(item[5] or 0))
+                for item in ranked
             )
             if int(min_useful_matched_tokens) > 0 and best_possible_matched < int(
                 min_useful_matched_tokens
             ):
                 # The caller's best RAM candidate already restores more
-                # tokens than this row possibly can — the stable sort would
+                # tokens than ANY cold row possibly can — the stable sort would
                 # discard the hydrated result unread. Skip the multi-GB
                 # request-path hydration entirely. Equal-matched rows fall
                 # through to the resident-duplicate shadow (and may still
@@ -1695,20 +1726,21 @@ class SessionBankColdTier:
             # non-shadowed SSD row with a higher achievable boundary is still
             # considered.
             saw_shadowed = False
+            saw_below_ram_bar = False
             tried_unshadowed = False
             rows_tried = 0
-            for _key, row, candidate_matched, restore_kind, prefix_len, exact_point in ranked:
+            for key, row, candidate_matched, restore_kind, prefix_len, exact_point in ranked:
                 if rows_tried >= _PREFIX_BOUNDARY_ROWS_TRIED:
                     break
-                row_possible_matched = max(int(candidate_matched), int(exact_point or 0))
+                row_possible_matched = max(
+                    int(key[0]), int(candidate_matched), int(exact_point or 0)
+                )
                 if row_possible_matched < int(min_useful_matched_tokens):
-                    # Ranked best first: this row and every later one are
-                    # under the caller's RAM match.
-                    if saw_shadowed:
-                        break
-                    self._inc("prefix_lookups_not_better_than_ram")
-                    self._set_last_miss("ssd_prefix_not_better_than_ram")
-                    return None
+                    # Skip rows that cannot beat the caller's RAM match without
+                    # terminating the scan early — a later row may carry a
+                    # higher achievable exact checkpoint.
+                    saw_below_ram_bar = True
+                    continue
                 if resident_duplicates and self._shadowed_by_resident_duplicate(
                     row,
                     prefix_len,
@@ -1744,6 +1776,9 @@ class SessionBankColdTier:
                 self._inc("prefix_lookups_shadowed_by_ram")
                 if not tried_unshadowed:
                     self._set_last_miss("ssd_prefix_shadowed_by_resident_duplicate")
+            elif saw_below_ram_bar and not tried_unshadowed:
+                self._inc("prefix_lookups_not_better_than_ram")
+                self._set_last_miss("ssd_prefix_not_better_than_ram")
             return None
         except Exception as exc:
             self._inc("restore_failures")

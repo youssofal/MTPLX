@@ -677,12 +677,25 @@ def _restorable_boundary(token_ids: Any, boundary: int) -> bool:
     return not inside_image(token_ids or (), int(boundary))
 
 
+def _has_valid_boundary_logits(entry: Any, restore_point: int) -> bool:
+    """Whether ``entry`` carries a non-None boundary_logits payload at ``restore_point``."""
+    bl = getattr(entry, "boundary_logits", None)
+    if bl is None or not isinstance(bl, (tuple, list)) or len(bl) < 2:
+        return False
+    try:
+        pos = int(bl[0])
+    except (TypeError, ValueError):
+        return False
+    return pos == int(restore_point) and bl[1] is not None
+
+
 def _near_candidate_serves(
     entry: Any,
     matched: int,
     *,
     floor: int,
     identity: dict[str, Any],
+    prompt_len: int | None = None,
 ) -> bool:
     """Mirror the restore's gates for one near-prefix candidate
     (generation._restore_near_prefix_prompt_state), reading only RAM."""
@@ -711,8 +724,16 @@ def _near_candidate_serves(
         and int(entry.mtp_snapshot_epoch) != int(entry.snapshot_epoch)
     ):
         return False
-    if entry.has_recurrent and _recurrent_restore_point(entry, matched) <= int(floor):
-        return False
+    if entry.has_recurrent:
+        restore_point = _recurrent_restore_point(entry, matched)
+        if restore_point <= int(floor):
+            return False
+        if (
+            prompt_len is not None
+            and restore_point == int(prompt_len)
+            and not _has_valid_boundary_logits(entry, restore_point)
+        ):
+            return False
     # The restore trims the cache to one slot short of the match (the seed
     # slot); a cache that cannot reach that far fails the trim and the
     # request runs cold, so the plan must not price it warm.
@@ -757,6 +778,21 @@ def _cache_kv_offset(cache: list[Any] | None) -> int | None:
     return None
 
 
+def _concrete_cache_kv_offset(cache: list[Any] | None) -> int | None:
+    """Materialized KV offset across trimmable layers (supports TensorOffset* adapters)."""
+
+    found: int | None = None
+    for entry in cache or ():
+        if entry is None or not _is_trimmable(entry) or not hasattr(entry, "offset"):
+            continue
+        concrete = _concrete_cache_entry_offset(entry)
+        if concrete is None:
+            return None
+        if found is None:
+            found = int(concrete)
+    return found
+
+
 def _lease_advance(entry: Any) -> int | None:
     """Tokens a leased cache ran past its entry: 0, a count, or None if invalid.
 
@@ -773,9 +809,19 @@ def _lease_advance(entry: Any) -> int | None:
 
     recorded = getattr(entry, "lease_kv_offset", None)
     cache = getattr(entry, "cache_ref", None)
-    if recorded is None or cache is None:
+    if cache is None:
         return 0
-    current = _cache_kv_offset(cache)
+    if recorded is None:
+        if bool(getattr(entry, "live_ref_only", False)) and any(
+            layer is not None and _is_trimmable(layer) and hasattr(layer, "offset")
+            for layer in (cache or ())
+        ):
+            return None
+        return 0
+    if bool(getattr(entry, "lease_kv_offset_is_tensor", False)):
+        current = _concrete_cache_kv_offset(cache)
+    else:
+        current = _cache_kv_offset(cache)
     if current is None:
         # The offset was readable when the lease was taken. Reading its
         # rows as the entry's own would resume a recurrent state the answer
@@ -793,7 +839,11 @@ def _mtp_lease_advance(entry: Any) -> int:
     cache = getattr(entry, "mtp_history_cache_ref", None)
     if recorded is None or cache is None:
         return 0
-    current = _cache_kv_offset(cache)
+    current = (
+        _concrete_cache_kv_offset(cache)
+        if bool(getattr(entry, "lease_mtp_offset_is_tensor", False))
+        else _cache_kv_offset(cache)
+    )
     if current is None:
         return 0
     return max(0, current - int(recorded))
@@ -1092,6 +1142,8 @@ class SessionBankEntry:
     # decodes); a restore rewinds to them (``_lease_advance``).
     lease_kv_offset: int | None = None
     lease_mtp_offset: int | None = None
+    lease_kv_offset_is_tensor: bool = False
+    lease_mtp_offset_is_tensor: bool = False
     # A lease a stopped prefill gave back (return_lease): it has no logits for
     # its last position, so it serves only prompts that extend it.
     extension_only: bool = False
@@ -1952,6 +2004,41 @@ class SessionBank:
                 else _clone_tree(mtp_history_snapshot)
             )
             kept_boundary_logits = _valid_boundary_logits(normalized_boundaries)
+            if lease_kv_offset is not None:
+                recorded_kv_offset: int | None = int(lease_kv_offset)
+                recorded_kv_is_tensor = False
+            else:
+                stock_kv_offset = _cache_kv_offset(cache)
+                if stock_kv_offset is not None:
+                    recorded_kv_offset = int(stock_kv_offset)
+                    recorded_kv_is_tensor = False
+                else:
+                    tensor_kv_offset = _concrete_cache_kv_offset(cache)
+                    recorded_kv_offset = (
+                        int(tensor_kv_offset)
+                        if tensor_kv_offset is not None
+                        else None
+                    )
+                    recorded_kv_is_tensor = tensor_kv_offset is not None
+            if lease_mtp_offset is not None:
+                recorded_mtp_offset: int | None = int(lease_mtp_offset)
+                recorded_mtp_is_tensor = False
+            elif mtp_history_cache_ref is not None:
+                stock_mtp_offset = _cache_kv_offset(mtp_history_cache_ref)
+                if stock_mtp_offset is not None:
+                    recorded_mtp_offset = int(stock_mtp_offset)
+                    recorded_mtp_is_tensor = False
+                else:
+                    tensor_mtp_offset = _concrete_cache_kv_offset(mtp_history_cache_ref)
+                    recorded_mtp_offset = (
+                        int(tensor_mtp_offset)
+                        if tensor_mtp_offset is not None
+                        else None
+                    )
+                    recorded_mtp_is_tensor = tensor_mtp_offset is not None
+            else:
+                recorded_mtp_offset = None
+                recorded_mtp_is_tensor = False
             entry = SessionBankEntry(
                 token_ids=tokens,
                 token_hash=token_prefix_hash(tokens),
@@ -2007,18 +2094,10 @@ class SessionBank:
                 restore_floor_tokens=cache_restore_floor,
                 window_nbytes=cache_window_nbytes,
                 gdn_boundaries=list(normalized_boundaries),
-                lease_kv_offset=(
-                    int(lease_kv_offset)
-                    if lease_kv_offset is not None
-                    else _cache_kv_offset(cache)
-                ),
-                lease_mtp_offset=(
-                    int(lease_mtp_offset)
-                    if lease_mtp_offset is not None
-                    else _cache_kv_offset(mtp_history_cache_ref)
-                    if mtp_history_cache_ref is not None
-                    else None
-                ),
+                lease_kv_offset=recorded_kv_offset,
+                lease_mtp_offset=recorded_mtp_offset,
+                lease_kv_offset_is_tensor=recorded_kv_is_tensor,
+                lease_mtp_offset_is_tensor=recorded_mtp_is_tensor,
             )
             if reason != "one_copy_lease":
                 self.eviction_log.append(
@@ -2711,14 +2790,10 @@ class SessionBank:
                     _achievable = int(_boundary[0])
                     _effective = _achievable
                     _boundary_snapshot = _boundary[1]
-                    if _achievable == len(tokens):
-                        _bl = getattr(_entry, "boundary_logits", None)
-                        if _bl is not None and (
-                            not isinstance(_bl, (tuple, list))
-                            or len(_bl) < 2
-                            or (int(_bl[0]) == _achievable and _bl[1] is None)
-                        ):
-                            return False, _effective, _has_mtp, True
+                    if _achievable == len(tokens) and not _has_valid_boundary_logits(
+                        _entry, _achievable
+                    ):
+                        return False, _effective, _has_mtp, True
                 elif (
                     _entry.live_ref_only
                     or _gap > gap_limit
@@ -2774,16 +2849,10 @@ class SessionBank:
                         boundary_runtime, _boundary_snapshot, _effective
                     ):
                         return False, _effective, _has_mtp, False
-                if _effective == len(tokens):
-                    _bl = getattr(_entry, "boundary_logits", None)
-                    if (
-                        _bl is None
-                        or not isinstance(_bl, (tuple, list))
-                        or len(_bl) < 2
-                        or int(_bl[0]) != _effective
-                        or _bl[1] is None
-                    ):
-                        return False, _effective, _has_mtp, False
+                if _effective == len(tokens) and not _has_valid_boundary_logits(
+                    _entry, _effective
+                ):
+                    return False, _effective, _has_mtp, True
                 _mtp_trim = _mtp_trim_tokens_for_entry(_entry, _effective)
                 if _has_mtp and _mtp_trim is None:
                     return False, _effective, _has_mtp, False
@@ -2873,14 +2942,20 @@ class SessionBank:
         if cold_match is not None:
             cold_entry, cold_matched = cold_match
             cold_effective = int(cold_matched)
+            cold_usable = True
             if cold_entry.has_recurrent:
                 cold_probe = getattr(cold_entry, "recurrent_boundary_at_or_below", None)
                 if callable(cold_probe):
                     cold_b = cold_probe(cold_matched)
                     if cold_b is not None:
                         cold_effective = int(cold_b[0])
-            effective_scores[id(cold_entry)] = cold_effective
-            matches.append(cold_match)
+                        if cold_effective == len(tokens) and not _has_valid_boundary_logits(
+                            cold_entry, cold_effective
+                        ):
+                            cold_usable = False
+            if cold_usable:
+                effective_scores[id(cold_entry)] = cold_effective
+                matches.append(cold_match)
         matches.sort(
             key=lambda item: (
                 effective_scores.get(id(item[0]), int(item[1])),
@@ -3684,6 +3759,7 @@ class SessionBank:
                 entry.cache_snapshot,
                 restore_meta_state=cache_factory is None,
                 clone_states=not (entry.lazy_kv or private),
+                paired_boundary_snapshot=boundary_snapshot,
             )
             if private:
                 entry.cache_snapshot = None
@@ -5231,7 +5307,11 @@ class SessionBank:
         for floor in floors:
             for entry, candidate in matches:
                 if _near_candidate_serves(
-                    entry, candidate, floor=floor, identity=identity
+                    entry,
+                    candidate,
+                    floor=floor,
+                    identity=identity,
+                    prompt_len=len(tokens),
                 ):
                     reach = (
                         _recurrent_restore_point(entry, candidate)

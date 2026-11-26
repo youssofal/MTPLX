@@ -489,7 +489,9 @@ def test_live_recurrent_lease_missing_boundary_logits_on_exact_repeat_does_not_s
             mtp_enabled=True,
         )
         assert calls == [], "valid sibling lease matching 41 > SSD block 40 suppresses SSD"
-        assert [m[0] for m in matches_with_sibling] == [entry_50, entry_45]
+        # entry_50 lacks boundary_logits at 41 so it must be dropped BEFORE
+        # candidate selection (never consuming its live lease); only entry_45 survives.
+        assert [m[0] for m in matches_with_sibling] == [entry_45]
         assert not any(
             getattr(m[0], "cache_source", None) == "ssd"
             for m in matches_with_sibling
@@ -1220,3 +1222,174 @@ def test_cheap_model_identity_and_floor_gates_skip_lazy_gdn_boundary_loader(tmp_
         min_restore_tokens=0,
     )
     assert loader_calls == [1]
+
+
+def test_cold_lookup_does_not_early_exit_past_higher_exact_checkpoint_96_90_64_to_99(
+    tmp_path, monkeypatch
+):
+    """Exact 96/90/64->99 regression:
+    - Row A (RAM + SSD): 98-token entry sharing 96 tokens with prompt (shadowed at 96).
+    - Row B (SSD-only): 92-token near-match sharing 90 tokens with prompt (< 96 bar).
+    - Row C (SSD-only): 120-token block-match ranked at safe_block=64 (gap=21 > 8)
+      whose exact recurrent checkpoint reaches 99 (> 96 RAM bar)!
+    lookup_prefix_boundary() MUST NOT stop at Row B (90 < 96) and skip Row C (99)."""
+    import mlx.core as mx
+
+    class _MXKV:
+        def __init__(self, n: int) -> None:
+            self.keys = mx.arange(n, dtype=mx.float32).reshape(1, 1, n, 1)
+            self.values = mx.arange(n, dtype=mx.float32).reshape(1, 1, n, 1)
+            self.offset = int(n)
+
+        @property
+        def state(self):
+            return (self.keys, self.values)
+
+        @state.setter
+        def state(self, v):
+            self.keys, self.values = v
+            self.offset = int(self.keys.shape[2])
+
+        @property
+        def meta_state(self):
+            return (str(self.offset),)
+
+        @meta_state.setter
+        def meta_state(self, v):
+            self.offset = int(v[0])
+
+        def is_trimmable(self) -> bool:
+            return True
+
+        def trim(self, n: int) -> int:
+            n = min(int(self.offset), int(n))
+            self.offset -= n
+            return n
+
+    class _MXRec:
+        def __init__(self, tag: float) -> None:
+            self.cache = [mx.array([tag], dtype=mx.float32)]
+
+        @property
+        def state(self):
+            return self.cache
+
+        @state.setter
+        def state(self, v):
+            self.cache = list(v)
+
+        @property
+        def meta_state(self):
+            return ("owned",)
+
+        @meta_state.setter
+        def meta_state(self, _v):
+            pass
+
+        def is_trimmable(self) -> bool:
+            return False
+
+    cold = _tier(tmp_path)
+    try:
+        bank = SessionBank(
+            max_entries=16,
+            max_bytes=1024 * 1024,
+            per_session_max_bytes=1024 * 1024,
+            cold_tier=cold,
+        )
+        rt = SimpleNamespace(
+            model_path=Path("models/example"),
+            mtp_enabled=True,
+            make_cache=lambda: [_MXKV(0), _MXRec(0.0)],
+        )
+
+        # Prompt has 100 tokens: [1..100].
+        prompt = tuple(range(1, 101))
+
+        # Row A (98 tokens sharing 96 with prompt, boundary at 96): kept in RAM + SSD.
+        tokens_a = list(range(1, 97)) + [701, 702]
+        snap_96 = CacheSnapshot(
+            states=(None, [mx.array([96.0], dtype=mx.float32)]),
+            meta_states=(None, ("owned",)),
+        )
+        entry_a = bank.put(
+            runtime=rt,
+            token_ids=tokens_a,
+            cache=[_MXKV(len(tokens_a)), _MXRec(96.0)],
+            logits=None,
+            hidden=None,
+            snapshot_epoch=len(tokens_a),
+            gdn_boundaries=[(96, snap_96, None)],
+        )
+        assert entry_a is not None
+        assert cold.flush(timeout_s=5.0) is True
+
+        # Row B (92 tokens sharing 90 with prompt, near-match gap=2, boundary at 90): SSD-only.
+        tokens_b = list(range(1, 91)) + [801, 802]
+        snap_90 = CacheSnapshot(
+            states=(None, [mx.array([90.0], dtype=mx.float32)]),
+            meta_states=(None, ("owned",)),
+        )
+        entry_b = bank.put(
+            runtime=rt,
+            token_ids=tokens_b,
+            cache=[_MXKV(len(tokens_b)), _MXRec(90.0)],
+            logits=None,
+            hidden=None,
+            snapshot_epoch=len(tokens_b),
+            gdn_boundaries=[(90, snap_90, None)],
+        )
+        assert entry_b is not None
+        assert cold.flush(timeout_s=5.0) is True
+        bank._entries.pop(tuple(tokens_b), None)
+
+        # Row C (120 tokens sharing 99 with prompt -> gap=21 > 8 -> block_match
+        # with safe_block=64 and exact_point=99, checkpoint at 99): SSD-only.
+        tokens_c = list(range(1, 100)) + list(range(900, 921))
+        snap_99 = CacheSnapshot(
+            states=(None, [mx.array([99.0], dtype=mx.float32)]),
+            meta_states=(None, ("owned",)),
+        )
+        entry_c = bank.put(
+            runtime=rt,
+            token_ids=tokens_c,
+            cache=[_MXKV(len(tokens_c)), _MXRec(99.0)],
+            logits=None,
+            hidden=None,
+            snapshot_epoch=len(tokens_c),
+            gdn_boundaries=[(64, snap_90, None), (99, snap_99, None)],
+        )
+        assert entry_c is not None
+        assert cold.flush(timeout_s=5.0) is True
+        hash_c = entry_c.token_hash
+        bank._entries.pop(tuple(tokens_c), None)
+
+        hydrated_hashes: list[str] = []
+        original_restore = cold._restore_row
+
+        def spy_restore(row, *args, **kwargs):
+            hydrated_hashes.append(str(row["token_hash"]))
+            return original_restore(row, *args, **kwargs)
+
+        monkeypatch.setattr(cold, "_restore_row", spy_restore)
+
+        matches = bank.near_prefix_candidates(
+            prompt,
+            max_token_gap=8,
+            min_matched_tokens=4,
+            block_size=64,
+            block_min_matched_tokens=64,
+            allow_block_prefix=True,
+            model_path=MODEL,
+            mtp_enabled=True,
+        )
+        assert hydrated_hashes == [hash_c], (
+            f"expected Row C ({hash_c}, checkpoint 99) hydrated past shadowed 96 & near 90; got {hydrated_hashes}"
+        )
+        assert matches
+        best_entry, best_matched = matches[0]
+        assert getattr(best_entry, "cache_source", None) == "ssd"
+        assert best_entry.token_hash == hash_c
+        assert best_matched == 99
+    finally:
+        cold.close()

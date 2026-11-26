@@ -51,7 +51,11 @@ MODEL_ROUTED_PATHS = frozenset(
 # uses before its first token.
 KEEPALIVE_INTERVAL_S = 5.0
 CHILD_READY_TIMEOUT_S = 900.0
-CHILD_STOP_GRACE_S = 20.0
+# Keep child SIGTERM grace + SIGKILL reap comfortably under `mtplx stop`'s 10s
+# default shutdown deadline so the router always reaps its worker process group
+# before `mtplx stop` escalates to SIGKILL on the router.
+CHILD_STOP_GRACE_S = 6.0
+_CHILD_SIGKILL_WAIT_S = 2.0
 _CATALOG_TTL_S = 10.0
 _HOP_BY_HOP = frozenset(
     {
@@ -554,6 +558,7 @@ class ModelSupervisor:
         self._current: JitModel | None = None
         self._proc: subprocess.Popen[Any] | None = None
         self._loading_proc: subprocess.Popen[Any] | None = None
+        self._loading_model: JitModel | None = None
         self._port: int | None = None
         self._leases = 0
         # Reserved BEFORE awaiting ``_leases == 0`` so continuous traffic to
@@ -623,6 +628,31 @@ class ModelSupervisor:
 
     def _alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
+
+    def _loading_alive(self) -> bool:
+        return self._loading_proc is not None and self._loading_proc.poll() is None
+
+    def loading_snapshot(self) -> tuple[bool, str | None]:
+        """Whether a child worker is currently starting/loading, and its model id."""
+        with self._cond:
+            if self._loading_alive():
+                model_id = (
+                    self._loading_model.model_id
+                    if self._loading_model is not None
+                    else (
+                        self._swapping_to
+                        if self._swapping_to
+                        and not self._swapping_to.startswith("<")
+                        else None
+                    )
+                )
+                return True, model_id
+            if (
+                self._swapping_to is not None
+                and not self._swapping_to.startswith("<")
+            ):
+                return True, self._swapping_to
+            return False, None
 
     # -- leases -----------------------------------------------------------
 
@@ -781,6 +811,7 @@ class ModelSupervisor:
             proc = self._spawn(argv)
             with self._cond:
                 self._loading_proc = proc
+                self._loading_model = model
         try:
             self._wait_ready(proc, port, tick)
         except BaseException:
@@ -792,6 +823,7 @@ class ModelSupervisor:
                 with self._cond:
                     if self._loading_proc is proc:
                         self._loading_proc = None
+                        self._loading_model = None
             raise
         with self._cond:
             if self._shutting_down:
@@ -799,6 +831,7 @@ class ModelSupervisor:
             else:
                 if self._loading_proc is proc:
                     self._loading_proc = None
+                    self._loading_model = None
                 self._proc, self._port, self._current = proc, port, model
                 self._last_active = time.monotonic()
                 aborted = False
@@ -808,6 +841,7 @@ class ModelSupervisor:
                 with self._cond:
                     if self._loading_proc is proc:
                         self._loading_proc = None
+                        self._loading_model = None
             raise JitError(503, "server_shutting_down", "router is shutting down")
         print(f"[mtplx-jit] {model.model_id} ready", file=sys.stderr, flush=True)
 
@@ -1190,6 +1224,7 @@ class ModelSupervisor:
                         self._current = None
                     elif kind == "loading" and self._loading_proc is handle:
                         self._loading_proc = None
+                        self._loading_model = None
             else:
                 all_exited = False
         if all_exited:
@@ -1212,7 +1247,7 @@ class ModelSupervisor:
         except subprocess.TimeoutExpired:
             self._signal_group(proc, signal.SIGKILL)
             try:
-                proc.wait(timeout=5.0)
+                proc.wait(timeout=_CHILD_SIGKILL_WAIT_S)
                 return True
             except subprocess.TimeoutExpired:
                 return proc.poll() is not None
@@ -1257,6 +1292,7 @@ class ModelSupervisor:
                         self._current = None
                     if self._loading_proc is proc:
                         self._loading_proc = None
+                        self._loading_model = None
 
 
 def _child_healthy(port: int) -> bool:
@@ -1463,14 +1499,21 @@ def make_handler(
 
         def _health(self) -> None:
             loaded, port = supervisor.snapshot()
+            loading, loading_model = supervisor.loading_snapshot()
             payload: dict[str, Any] = {}
             if port is not None:
                 payload = _child_json(port, "/health") or {}
             payload.setdefault("ok", True)
             payload.setdefault("model", loaded.model_id if loaded else None)
+            if loading:
+                payload["loading"] = True
+            else:
+                payload.setdefault("loading", False)
             payload["jit"] = {
                 "enabled": True,
                 "loaded_model": loaded.model_id if loaded else None,
+                "loading": loading,
+                "loading_model": loading_model,
                 "router_pid": os.getpid(),
             }
             self._send_json(200, payload)

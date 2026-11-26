@@ -716,6 +716,7 @@ def run_kernel_selfcheck(
     prism_ternary: bool = False,
     flash_next: bool = False,
     matmul_layout: str = "affine",
+    moe_dtypes: Any = None,
 ) -> dict[str, Any]:
     """Probe every turbo lane that can engage for this model configuration.
 
@@ -765,7 +766,9 @@ def run_kernel_selfcheck(
     lanes: dict[str, str] = {}
     dmax: dict[str, float] = {}
 
-    def _lane_dtype_sig(tolerance: float, env_keys: tuple[str, ...] = ()) -> str:
+    def _lane_dtype_sig(
+        tolerance: float, env_keys: tuple[str, ...] = (), extra_sig: str = ""
+    ) -> str:
         parts = [
             f"v={_SELFCHECK_CACHE_VERSION}",
             f"dtype={dtype_tag}",
@@ -774,6 +777,8 @@ def run_kernel_selfcheck(
             f"layout={matmul_layout}",
             f"tol={tolerance!r}",
         ]
+        if extra_sig:
+            parts.append(extra_sig)
         for key in env_keys:
             parts.append(f"{key}={os.environ.get(key, '')}")
         return ";".join(parts)
@@ -786,6 +791,7 @@ def run_kernel_selfcheck(
         modules: tuple[str, ...] = (),
         callables: tuple[Any, ...] = (),
         env_keys: tuple[str, ...] = (),
+        extra_sig: str = "",
     ) -> None:
         fingerprint = None
         if (
@@ -802,7 +808,7 @@ def run_kernel_selfcheck(
                 )
                 fingerprint = make_fingerprint(
                     check_id=lane,
-                    dtype_sig=_lane_dtype_sig(tolerance, env_keys),
+                    dtype_sig=_lane_dtype_sig(tolerance, env_keys, extra_sig),
                     kernel_source_sha256=src_sha,
                     mtplx_version=mtplx_ver,
                     mlx_version=mlx_ver,
@@ -1297,13 +1303,42 @@ def run_kernel_selfcheck(
         qwen4_moe_prefill_combine,
     )
 
-    for lane, switched_on, probe, lane_mods, lane_fns in (
+    dispatchable_moe_dtypes = (mx.bfloat16, mx.float16)
+    if moe_dtypes:
+        raw_moe_dtypes: list[Any] = []
+        for dt in moe_dtypes:
+            if dt is not None and dt not in raw_moe_dtypes:
+                raw_moe_dtypes.append(dt)
+        filtered_moe = [dt for dt in raw_moe_dtypes if dt in dispatchable_moe_dtypes]
+        qwen4_moe_dtypes = (
+            tuple(filtered_moe)
+            if filtered_moe
+            else (tuple(raw_moe_dtypes) if raw_moe_dtypes else (dtype,))
+        )
+    else:
+        qwen4_moe_dtypes = (dtype,)
+    moe_extra_sig = ""
+    if qwen4_moe_dtypes != (dtype,):
+        moe_tags = ",".join(
+            {mx.bfloat16: "bfloat16", mx.float16: "float16"}.get(dt, str(dt))
+            for dt in qwen4_moe_dtypes
+        )
+        moe_extra_sig = f"moe_dtypes={moe_tags}"
+
+    def _probe_qwen4_moe_all_dtypes() -> float:
+        worst = 0.0
+        for moe_dt in qwen4_moe_dtypes:
+            worst = max(worst, float(_check_qwen4_moe_prefill_combine(mx, dtype=moe_dt)))
+        return worst
+
+    for lane, switched_on, probe, lane_mods, lane_fns, lane_extra_sig in (
         (
             hc_prefill.LANE,
             hc_prefill.switched_on(),
             lambda: _check_qwen4_hc_prefill_read(mx),
             ("mtplx.kernel_selfcheck", "mtplx.kernels.hc_prefill"),
             (_check_qwen4_hc_prefill_read, hc_prefill._normalize, hc_prefill._mix),
+            "",
         ),
         (
             gdn_gated_norm.LANE,
@@ -1311,6 +1346,7 @@ def run_kernel_selfcheck(
             lambda: _check_qwen4_gdn_gated_norm(mx),
             ("mtplx.kernel_selfcheck", "mtplx.kernels.gdn_gated_norm"),
             (_check_qwen4_gdn_gated_norm, gdn_gated_norm.sigmoid_gate),
+            "",
         ),
         (
             gdn_prefill_prework.LANE,
@@ -1318,17 +1354,19 @@ def run_kernel_selfcheck(
             lambda: _check_qwen4_gdn_prefill_prework(mx),
             ("mtplx.kernel_selfcheck", "mtplx.kernels.gdn_prefill_prework"),
             (_check_qwen4_gdn_prefill_prework, gdn_prefill_prework.gdn_prefill_prework),
+            "",
         ),
         (
             qwen4_moe_prefill_combine.LANE,
             qwen4_moe_prefill_combine.switched_on(),
-            lambda: _check_qwen4_moe_prefill_combine(mx, dtype=dtype),
+            _probe_qwen4_moe_all_dtypes,
             ("mtplx.kernel_selfcheck", "mtplx.kernels.qwen4_moe_prefill_combine"),
             (
                 _check_qwen4_moe_prefill_combine,
                 qwen4_moe_prefill_combine._launch,
                 qwen4_moe_prefill_combine.moe_prefill_combine_reference,
             ),
+            moe_extra_sig,
         ),
     ):
         if flash_next and switched_on:
@@ -1338,6 +1376,7 @@ def run_kernel_selfcheck(
                 probe,
                 modules=lane_mods,
                 callables=lane_fns,
+                extra_sig=lane_extra_sig,
             )
         else:
             lanes[lane] = _STATUS_SKIPPED
@@ -1425,6 +1464,25 @@ def _node_array(node: Any, name: str) -> Any:
         return node[name]
     except Exception:
         return getattr(node, name, None)
+
+
+def _model_moe_compute_dtypes(model: Any) -> tuple[Any, ...]:
+    """Collect all distinct floating compute dtypes across every MoE layer in ``model``."""
+    import mlx.core as mx
+
+    text_model = getattr(model, "language_model", model)
+    inner = getattr(text_model, "model", text_model)
+    layers = getattr(inner, "layers", []) or []
+    found: list[Any] = []
+    for layer in layers:
+        for attr_path in _MOE_PROJECTION_PATHS:
+            node = _walk_attr_path(layer, attr_path)
+            if node is None:
+                continue
+            dt = _node_floating_dtype(node, mx)
+            if dt is not None and dt not in found:
+                found.append(dt)
+    return tuple(found)
 
 
 def _model_compute_dtype(model: Any, *, prefer_moe: bool = False):
@@ -1520,31 +1578,49 @@ def maybe_run_model_selfcheck(model: Any) -> dict[str, Any] | None:
     if not selfcheck_enabled(prism_ternary=prism_ternary, flash_next=flash_next):
         return None
     try:
+        import mlx.core as mx
+
         signature = _model_quant_signature(model)
         if signature is None:
             # Unquantized trunk: the qmm lanes never engage; still validate
             # the dtype-generic attention/norm/MoE lanes with the model dtype.
-            import mlx.core as mx
-
             dtype = _model_compute_dtype(model, prefer_moe=flash_next) or mx.bfloat16
             bits = 0
             group_size = 64
         else:
             dtype, bits, group_size = signature
-            if flash_next:
-                # For Flash-Next mixed-layout checkpoints (e.g. dense attention
-                # or mixed dtypes with FP16 quantized MoE experts), ensure the
-                # MoE combine probes the exact dtype the experts execute in.
+
+        moe_dtypes_to_check: tuple[Any, ...] | None = None
+        if flash_next:
+            # For Flash-Next mixed-layout / mixed-dtype checkpoints (e.g. dense
+            # attention or layer 0 BF16 + layer 1 FP16 MoE experts), inspect
+            # ALL MoE layers and qualify EVERY dispatchable compute dtype present.
+            all_moe = _model_moe_compute_dtypes(model)
+            dispatchable_moe = tuple(
+                dt for dt in all_moe if dt in (mx.bfloat16, mx.float16)
+            )
+            selected_moe = dispatchable_moe or all_moe
+            if len(selected_moe) == 1:
+                dtype = selected_moe[0]
+            elif len(selected_moe) > 1:
+                moe_dtypes_to_check = selected_moe
+            else:
                 moe_dtype = _model_compute_dtype(model, prefer_moe=True)
                 if moe_dtype is not None:
                     dtype = moe_dtype
+
+        run_kwargs: dict[str, Any] = {
+            "prism_ternary": prism_ternary,
+            "flash_next": flash_next,
+            "matmul_layout": _model_matmul_layout(model),
+        }
+        if moe_dtypes_to_check is not None:
+            run_kwargs["moe_dtypes"] = moe_dtypes_to_check
         report = run_kernel_selfcheck(
             dtype,
             bits,
             group_size,
-            prism_ternary=prism_ternary,
-            flash_next=flash_next,
-            matmul_layout=_model_matmul_layout(model),
+            **run_kwargs,
         )
         fallbacks = sorted(
             lane for lane, status in report["lanes"].items() if status == _STATUS_FALLBACK

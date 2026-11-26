@@ -40924,6 +40924,10 @@ def create_app(state: ServerState) -> FastAPI:
                             if detached is False:
                                 detach_failed = True
                         if detach_failed:
+                            if getattr(state, "smart_fans", None) is not None and callable(
+                                getattr(state.smart_fans, "restore_now", None)
+                            ):
+                                state.smart_fans.restore_now(wait=False)
                             result = {
                                 "ok": False,
                                 "profile": "performance",
@@ -41022,6 +41026,10 @@ def create_app(state: ServerState) -> FastAPI:
                             else:
                                 smart_fans.restore_now(wait=True)
                         if detach_failed:
+                            if smart_fans is not None and callable(
+                                getattr(smart_fans, "restore_now", None)
+                            ):
+                                smart_fans.restore_now(wait=False)
                             result = {
                                 "ok": False,
                                 "profile": "silent",
@@ -47173,6 +47181,7 @@ def create_app(state: ServerState) -> FastAPI:
                 *,
                 prompt_tokens: int = 0,
                 completion_tokens: int = 0,
+                authoritative_completion_tokens: bool = False,
             ) -> None:
                 nonlocal adapter_error_recorded
                 if adapter_error_recorded:
@@ -47187,9 +47196,12 @@ def create_app(state: ServerState) -> FastAPI:
                         live_completion_tokens = max(0, int(get_streamed_tokens() or 0))
                     except Exception:
                         live_completion_tokens = 0
-                resolved_completion_tokens = max(
-                    0, int(completion_tokens or 0), live_completion_tokens
-                )
+                if authoritative_completion_tokens:
+                    resolved_completion_tokens = max(0, int(completion_tokens or 0))
+                elif live_completion_tokens > 0:
+                    resolved_completion_tokens = live_completion_tokens
+                else:
+                    resolved_completion_tokens = max(0, int(completion_tokens or 0))
                 _record_stream_error_metric(
                     state,
                     response_id=response_id,

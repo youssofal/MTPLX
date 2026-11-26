@@ -3125,3 +3125,92 @@ def test_socket_only_rejects_regular_file_symlink_and_legacy_v1_for_max_hold(
     assert not errs1
     thermal.detect_thermal_control.cache_clear()
 
+
+def test_smart_fan_failed_detach_retains_hw_dirty_and_auto_cleanup_ownership(
+    monkeypatch,
+):
+    """When detach() times out (returns False) with set_fan_rpm(2695) still in
+    flight, SmartFanController must NOT clear _hw_dirty or _cleanup. Once the
+    in-flight write exits, verified Auto recovery MUST run so hardware is never
+    left stuck at 2,695 RPM while Smart reports level 0 and clean."""
+    entered = _threading.Event()
+    release = _threading.Event()
+    auto_restored = _threading.Event()
+    hw_state = {"mode": "auto", "rpm": 1200}
+    cleanup_calls: list[str] = []
+
+    monkeypatch.setattr(thermal, "check_and_recover_stale_max", lambda: None)
+    monkeypatch.setattr(
+        thermal,
+        "soc_temperature_c",
+        lambda: {"ok": True, "celsius": 76.0, "sensor": "TCMb"},
+    )
+    monkeypatch.setattr(
+        thermal,
+        "fan_summary",
+        lambda: {
+            "ok": True,
+            "fans": [
+                {
+                    "mode": hw_state["mode"],
+                    "target_rpm": hw_state["rpm"],
+                    "raw": {"min_rpm": 1200, "max_rpm": 5600},
+                }
+            ],
+        },
+    )
+
+    def fake_cleanup():
+        cleanup_calls.append("verified_auto")
+        hw_state["mode"] = "auto"
+        hw_state["rpm"] = 1200
+        auto_restored.set()
+        return {"ok": True, "profile": "silent"}
+
+    monkeypatch.setattr(
+        thermal, "install_max_lifecycle_hooks", lambda: fake_cleanup
+    )
+    monkeypatch.setattr(
+        thermal,
+        "restore_thermal_profile_verified",
+        lambda **_kw: fake_cleanup(),
+    )
+
+    def slow_set_rpm(rpm):
+        # Hardware actually transitions to manual RPM while detach() times out.
+        hw_state["mode"] = "manual"
+        hw_state["rpm"] = 2695
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return {"ok": True, "rpm": 2695}
+
+    monkeypatch.setattr(thermal, "set_fan_rpm", slow_set_rpm)
+
+    ctrl = thermal.SmartFanController(restore_delay_s=0.0, desktop=False)
+    try:
+        ctrl.begin_request("r-race")
+        assert entered.wait(timeout=5.0)
+
+        # Max handoff attempt times out while manual 2,695 RPM write is in flight.
+        assert ctrl.detach(timeout_s=0.05) is False
+        # Cleanup ownership and dirty flag MUST remain armed!
+        assert ctrl._hw_dirty is True
+        assert ctrl._cleanup is fake_cleanup
+        assert hw_state == {"mode": "manual", "rpm": 2695}
+
+        # Once the in-flight write finishes, Smart MUST recover hardware to Auto.
+        release.set()
+        assert auto_restored.wait(timeout=5.0), (
+            "Smart failed to restore fans to Auto after timed-out detach()"
+        )
+        ctrl.end_request("r-race", wait_for_restore=True)
+        assert cleanup_calls == ["verified_auto"]
+        assert hw_state == {"mode": "auto", "rpm": 1200}
+        assert ctrl._hw_dirty is False
+        assert ctrl._cleanup is None
+    finally:
+        release.set()
+        ctrl._shutdown = True
+        with ctrl._cond:
+            ctrl._cond.notify_all()
+

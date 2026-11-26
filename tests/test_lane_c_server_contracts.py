@@ -227,6 +227,93 @@ def test_fan_mode_detach_timeout_fails_closed_and_max_to_smart_verifies_auto(
         assert state._smart_fan_fenced is False
         assert hw_calls == [], f"detach()=False must fail closed before HW write ({target_mode})"
 
+    # 1b) Real SmartFanController race: POST /fan_mode {"mode":"max"} times out
+    #     in detach() while set_fan_rpm(2695) is in flight -> refuses Max switch,
+    #     retains Auto cleanup ownership, and restores hardware to Auto once the
+    #     in-flight write exits (even with a non-zero restore_delay_s).
+    entered = threading.Event()
+    release = threading.Event()
+    restored_auto = threading.Event()
+    hw = {"mode": "auto", "rpm": 1200}
+    monkeypatch.setattr(thermal_mod, "check_and_recover_stale_max", lambda: None)
+    monkeypatch.setattr(
+        thermal_mod,
+        "soc_temperature_c",
+        lambda: {"ok": True, "celsius": 76.0, "sensor": "TCMb"},
+    )
+    monkeypatch.setattr(
+        thermal_mod,
+        "fan_summary",
+        lambda **_kw: {
+            "ok": True,
+            "fans": [
+                {
+                    "mode": hw["mode"],
+                    "target_rpm": hw["rpm"],
+                    "raw": {"min_rpm": 1200, "max_rpm": 5600},
+                }
+            ],
+        },
+    )
+
+    def _auto_cleanup():
+        hw["mode"] = "auto"
+        hw["rpm"] = 1200
+        restored_auto.set()
+        return {"ok": True, "profile": "silent"}
+
+    monkeypatch.setattr(thermal_mod, "install_max_lifecycle_hooks", lambda: _auto_cleanup)
+    monkeypatch.setattr(
+        thermal_mod, "restore_thermal_profile_verified", lambda **_kw: _auto_cleanup()
+    )
+
+    def _slow_rpm(_rpm):
+        hw["mode"] = "manual"
+        hw["rpm"] = 2695
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return {"ok": True, "rpm": 2695}
+
+    monkeypatch.setattr(thermal_mod, "set_fan_rpm", _slow_rpm)
+    monkeypatch.setattr(
+        thermal_mod,
+        "set_thermal_profile_verified",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("Max hardware write must not run after timed-out detach()")
+        ),
+    )
+
+    ctrl = thermal_mod.SmartFanController(restore_delay_s=30.0, desktop=False)
+    ctrl._DETACH_DRAIN_TIMEOUT_S = 0.05
+    try:
+        state_race = _fake_state()
+        state_race.fan_mode = openai.FAN_MODE_SMART
+        state_race.args.fan_mode = openai.FAN_MODE_SMART
+        state_race.smart_fans = ctrl
+        client_race = TestClient(create_app(state_race))
+
+        ctrl.begin_request("req-race-1")
+        assert entered.wait(timeout=5.0)
+        resp_race = client_race.post(
+            "/v1/mtplx/thermal/fan_mode",
+            json={"mode": "max", "require_actual_ramp": False},
+        )
+        assert resp_race.status_code == 200
+        assert resp_race.json()["verified"] is False
+        assert state_race.fan_mode == openai.FAN_MODE_SMART
+        assert ctrl._hw_dirty is True
+
+        release.set()
+        assert restored_auto.wait(timeout=5.0), (
+            "Failed Max handoff left hardware stuck at manual 2,695 RPM"
+        )
+        assert hw == {"mode": "auto", "rpm": 1200}
+    finally:
+        release.set()
+        ctrl._shutdown = True
+        with ctrl._cond:
+            ctrl._cond.notify_all()
+
     # 2) FAN_MODE_MAX -> FAN_MODE_SMART must call restore_thermal_profile_verified()
     #    to verify Auto before returning verified=True (and fail closed if it fails).
     state = _fake_state()

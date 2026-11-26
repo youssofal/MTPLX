@@ -464,3 +464,86 @@ def test_mixed_layout_fp16_flash_next_dense_attn_quantized_moe_probes_float16(mo
         assert kernel_selfcheck._model_quant_signature(mxfp8_model) == (mx.float16, 8, 32)
     finally:
         mx.set_default_device(prev)
+
+
+def test_mixed_layer_bf16_and_fp16_moe_qualifies_both_dtypes_and_disables_if_either_fails(
+    monkeypatch,
+):
+    """A Flash-Next model with layer 0 BF16 MoE experts and layer 1 FP16 MoE
+    experts must collect BOTH compute dtypes across all layers and run
+    _check_qwen4_moe_prefill_combine for BOTH BF16 and FP16, disabling the lane
+    if either fails."""
+    from mlx_lm.models.switch_layers import QuantizedSwitchLinear
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        monkeypatch.setenv("MTPLX_KERNEL_SELFCHECK_CACHE", "0")
+        monkeypatch.setattr(
+            kernel_selfcheck, "_check_qwen4_hc_prefill_read", lambda _mx: 0.0
+        )
+        monkeypatch.setattr(
+            kernel_selfcheck, "_check_qwen4_gdn_gated_norm", lambda _mx: 0.0
+        )
+        monkeypatch.setattr(
+            kernel_selfcheck, "_check_qwen4_gdn_prefill_prework", lambda _mx: 0.0
+        )
+
+        down_bf16 = QuantizedSwitchLinear(64, 64, 8, bias=False, group_size=32, bits=4)
+        down_bf16.set_dtype(mx.bfloat16)
+        down_fp16 = QuantizedSwitchLinear(64, 64, 8, bias=False, group_size=32, bits=4)
+        down_fp16.set_dtype(mx.float16)
+
+        layer0 = SimpleNamespace(
+            mlp=SimpleNamespace(switch_mlp=SimpleNamespace(down_proj=down_bf16))
+        )
+        layer1 = SimpleNamespace(
+            mlp=SimpleNamespace(switch_mlp=SimpleNamespace(down_proj=down_fp16))
+        )
+        mixed_model = qwen4_exp.Model.__new__(qwen4_exp.Model)
+        mixed_model.language_model = SimpleNamespace(
+            model=SimpleNamespace(layers=[layer0, layer1])
+        )
+
+        assert kernel_selfcheck._model_moe_compute_dtypes(mixed_model) == (
+            mx.bfloat16,
+            mx.float16,
+        )
+
+        # 1) Both BF16 and FP16 are probed; both passing -> ok.
+        probed_dtypes: list[mx.Dtype] = []
+
+        def ok_probe(_mx, dtype=None):
+            probed_dtypes.append(dtype)
+            return 0.0
+
+        monkeypatch.setattr(
+            kernel_selfcheck, "_check_qwen4_moe_prefill_combine", ok_probe
+        )
+        report_ok = kernel_selfcheck.maybe_run_model_selfcheck(mixed_model)
+        assert report_ok is not None
+        assert report_ok["lanes"][mc.LANE] == "ok"
+        assert probed_dtypes == [mx.bfloat16, mx.float16]
+        assert not lane_disabled(mc.LANE)
+
+        # 2) Layer 0 BF16 passes while Layer 1 FP16 fails -> lane MUST disable!
+        probed_dtypes.clear()
+
+        def fail_fp16_only(_mx, dtype=None):
+            probed_dtypes.append(dtype)
+            if dtype == mx.float16:
+                raise RuntimeError("synthetic fp16 layer-1 failure")
+            return 0.0
+
+        monkeypatch.setattr(
+            kernel_selfcheck, "_check_qwen4_moe_prefill_combine", fail_fp16_only
+        )
+        kernel_selfcheck._reset_for_tests()
+        report_fail = kernel_selfcheck.maybe_run_model_selfcheck(mixed_model)
+        assert report_fail is not None
+        assert probed_dtypes == [mx.bfloat16, mx.float16]
+        assert report_fail["lanes"][mc.LANE] == "fallback"
+        assert lane_disabled(mc.LANE)
+        assert not mc.enabled()
+    finally:
+        mx.set_default_device(prev)

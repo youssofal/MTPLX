@@ -5036,48 +5036,107 @@ def _entry_requires_recurrent_snapshot_state(entry: Any) -> bool:
     return hasattr(entry, "state") and getattr(entry, "state", None) is not None
 
 
-def validate_cache_snapshot_for_restore(
-    cache: list[Any],
-    snapshot: CacheSnapshot,
-) -> None:
-    """Validate snapshot structure, layer parity, and recurrent-layer coverage
-    before mutating any layer of ``cache``.
-
-    Rejects unpaired ``states``/``meta_states``, mismatched layer counts
-    (including an empty paired ``CacheSnapshot((), ())`` against a non-empty
-    live cache), and missing (``None``) recurrent layer states upfront so KV
-    layers can never move to a boundary while recurrent layers stay stranded at
-    a later token.
-    """
+def _validate_snapshot_sequences(snapshot: Any, label: str) -> tuple[Any, Any]:
     if snapshot is None:
-        raise ValueError("restore_cache requires a CacheSnapshot, got None")
+        raise ValueError(f"{label} requires a CacheSnapshot, got None")
     states = getattr(snapshot, "states", None)
     meta_states = getattr(snapshot, "meta_states", None)
     if not isinstance(states, (tuple, list)) or not isinstance(
         meta_states, (tuple, list)
     ):
         raise ValueError(
-            "restore_cache snapshot must carry sequence states and meta_states"
+            f"{label} snapshot must carry sequence states and meta_states"
         )
     if len(states) != len(meta_states):
         raise ValueError(
-            "restore_cache snapshot states/meta_states length mismatch "
+            f"{label} snapshot states/meta_states length mismatch "
             f"({len(states)} != {len(meta_states)})"
         )
+    return states, meta_states
+
+
+def _entry_is_cache_layer(entry: Any) -> bool:
+    """True when ``entry`` looks like a real cache layer container (KV or recurrent)."""
+    if entry is None:
+        return False
+    return (
+        callable(getattr(entry, "is_trimmable", None))
+        or hasattr(entry, "state")
+        or hasattr(entry, "replace_state")
+        or hasattr(entry, "offset")
+    )
+
+
+def validate_cache_snapshot_for_restore(
+    cache: list[Any],
+    snapshot: CacheSnapshot,
+    *,
+    paired_boundary_snapshot: CacheSnapshot | None = None,
+    allow_deferred_recurrent_layers: Any = None,
+) -> None:
+    """Validate snapshot structure, layer parity, and recurrent-layer coverage
+    before mutating any layer of ``cache``.
+
+    Rejects unpaired ``states``/``meta_states``, mismatched layer counts
+    (for BOTH hybrid and KV-only caches, including an empty paired
+    ``CacheSnapshot((), ())`` against a non-empty live cache), and missing
+    (``None``) recurrent layer states upfront so KV layers can never move to a
+    boundary while recurrent layers stay stranded at a later token.
+
+    For prefix-decoded hybrid SSD restores where the trunk snapshot deliberately
+    leaves recurrent slots ``None`` and installs them immediately afterward from
+    a paired boundary snapshot (``mtplx/cache_bank/codec.py``), callers pass
+    ``paired_boundary_snapshot`` (or ``allow_deferred_recurrent_layers``) so
+    both snapshots are validated together BEFORE mutating any layer.
+    """
+    states, _meta_states = _validate_snapshot_sequences(snapshot, "restore_cache")
     recurrent_indices = [
         idx
         for idx, entry in enumerate(cache)
         if _entry_requires_recurrent_snapshot_state(entry)
     ]
-    if recurrent_indices:
-        if len(states) != len(cache):
+    has_real_layers = bool(cache) and any(_entry_is_cache_layer(e) for e in cache)
+    if (recurrent_indices or has_real_layers) and len(states) != len(cache):
+        if recurrent_indices:
             raise ValueError(
                 "restore_cache layer count mismatch: snapshot has "
                 f"{len(states)} layer(s) for a {len(cache)}-layer cache "
                 f"with recurrent layer(s) {recurrent_indices}"
             )
+        raise ValueError(
+            "restore_cache layer count mismatch: snapshot has "
+            f"{len(states)} layer(s) for a {len(cache)}-layer cache"
+        )
+    if paired_boundary_snapshot is not None:
+        b_states, _b_meta = _validate_snapshot_sequences(
+            paired_boundary_snapshot, "restore_cache paired boundary"
+        )
+        if (recurrent_indices or has_real_layers) and len(b_states) != len(cache):
+            raise ValueError(
+                "restore_cache paired boundary layer count mismatch: boundary has "
+                f"{len(b_states)} layer(s) for a {len(cache)}-layer cache"
+            )
+        if recurrent_indices:
+            missing_boundary = [
+                idx for idx in recurrent_indices if b_states[idx] is None
+            ]
+            if missing_boundary:
+                raise ValueError(
+                    "restore_cache paired boundary snapshot is missing state for "
+                    f"non-trimmable recurrent layer(s) {missing_boundary} "
+                    f"in a {len(cache)}-layer cache"
+                )
+        return
+    if recurrent_indices:
+        deferred = (
+            frozenset(int(idx) for idx in allow_deferred_recurrent_layers)
+            if allow_deferred_recurrent_layers is not None
+            else frozenset()
+        )
         missing_recurrent = [
-            idx for idx in recurrent_indices if states[idx] is None
+            idx
+            for idx in recurrent_indices
+            if states[idx] is None and idx not in deferred
         ]
         if missing_recurrent:
             raise ValueError(
@@ -5092,8 +5151,15 @@ def restore_cache(
     *,
     restore_meta_state: bool = True,
     clone_states: bool = True,
+    paired_boundary_snapshot: CacheSnapshot | None = None,
+    allow_deferred_recurrent_layers: Any = None,
 ) -> None:
-    validate_cache_snapshot_for_restore(cache, snapshot)
+    validate_cache_snapshot_for_restore(
+        cache,
+        snapshot,
+        paired_boundary_snapshot=paired_boundary_snapshot,
+        allow_deferred_recurrent_layers=allow_deferred_recurrent_layers,
+    )
     for entry, state, meta_state in zip(cache, snapshot.states, snapshot.meta_states):
         if state is not None:
             install_view = not clone_states and _is_trimmable(entry)

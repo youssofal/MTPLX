@@ -749,3 +749,133 @@ def test_custom_bool_mask_exclusions_are_preserved_numerically(monkeypatch) -> N
 
     assert attn._mtplx_gqa_packed_sdpa_calls == 0
     assert bool(mx.array_equal(out_guarded.view(mx.uint16), out_stock.view(mx.uint16)).item())
+
+
+def test_linked_siblings_with_mismatched_offsets_reject_shared_mask(monkeypatch) -> None:
+    """Linked sibling caches with equal group & epoch=0 but DIFFERENT offsets
+    (e.g. 16 vs 32) must NOT share a mask — dispatching packed-GQA on the
+    offset-32 sibling would read up to end offset 34 while the mask was built
+    for offset 16."""
+    _clear_route_envs(monkeypatch)
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA", "1")
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "0")
+    monkeypatch.setenv("MTPLX_NAX_FLASH_ROUTE", "0")
+
+    dispatched: list[int] = []
+
+    def fake_packed(*, queries, keys, values, offset, scale):
+        dispatched.append(int(offset.item()) if isinstance(offset, mx.array) else int(offset))
+        return mx.zeros_like(queries)
+
+    monkeypatch.setattr(sdpa_gqa_packed, "sdpa_gqa_packed_tail", fake_packed)
+
+    attn = _TinyGatedAttn()
+    configure_split_full_attention(_wrap_model(attn))
+    bails = attention_split.gqa_packed_route_bail_counts
+
+    capacity, q_len = 64, 2
+    sib_16 = TensorOffsetKVCache(
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        16,
+    )
+    sib_32 = TensorOffsetKVCache(
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        32,
+    )
+    attention_split.link_cache_mask_group([sib_16, sib_32])
+    assert sib_16._mtplx_mask_epoch == sib_32._mtplx_mask_epoch == 0
+
+    mask_16 = sib_16.make_mask(q_len)
+    assert attention_split.is_proven_tail_causal_mask(
+        mask_16, q_len=q_len, capacity=capacity, cache=sib_16
+    )
+    assert not attention_split.is_proven_tail_causal_mask(
+        mask_16, q_len=q_len, capacity=capacity, cache=sib_32
+    )
+
+    before = dict(bails)
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=mask_16, cache=sib_32)
+    assert dispatched == [], "must never dispatch packed-GQA on misaligned sibling offset 32->34"
+    assert _delta(bails, before, "mask_unproven_semantics") == 1
+
+    # Linked siblings sharing the same traced offset array inside mx.compile still pass.
+    compiled_sibling_ok: list[bool] = []
+
+    @mx.compile
+    def compiled_shared_offset(off):
+        s0 = TensorOffsetKVCache(
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            off,
+        )
+        s1 = TensorOffsetKVCache(
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            off,
+        )
+        attention_split.link_cache_mask_group([s0, s1])
+        mk = s0.make_mask(q_len)
+        compiled_sibling_ok.append(
+            attention_split.is_proven_tail_causal_mask(
+                mk, q_len=q_len, capacity=capacity, cache=s1
+            )
+        )
+        return mk
+
+    with mx.stream(mx.cpu):
+        mx.eval(compiled_shared_offset(mx.array([16], dtype=mx.int32)))
+    assert compiled_sibling_ok == [True]
+
+
+def test_proven_tail_causal_mask_fails_closed_when_export_to_dot_fails(monkeypatch) -> None:
+    """If mx.export_to_dot fails or returns None at registration time,
+    mark_tail_causal_mask must NOT register the mask and
+    is_proven_tail_causal_mask must return False (fail closed)."""
+    _clear_route_envs(monkeypatch)
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA", "1")
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "0")
+    monkeypatch.setenv("MTPLX_NAX_FLASH_ROUTE", "0")
+
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        sdpa_gqa_packed,
+        "sdpa_gqa_packed_tail",
+        lambda **kw: dispatched.append(int(kw["queries"].shape[2])) or mx.zeros_like(kw["queries"]),
+    )
+
+    attn = _TinyGatedAttn()
+    configure_split_full_attention(_wrap_model(attn))
+    bails = attention_split.gqa_packed_route_bail_counts
+
+    capacity, q_len = 64, 4
+    c = TensorOffsetKVCache(
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        32,
+    )
+
+    # 1) export_to_dot raising during registration fails closed.
+    monkeypatch.setattr(
+        mx,
+        "export_to_dot",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("dot unavailable")),
+    )
+    mask_err = c.make_mask(q_len)
+    assert id(mask_err) not in attention_split._TAIL_CAUSAL_MASK_REGISTRY
+    assert not attention_split.is_proven_tail_causal_mask(
+        mask_err, q_len=q_len, capacity=capacity, cache=c
+    )
+    before = dict(bails)
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=mask_err, cache=c)
+    assert dispatched == []
+    assert _delta(bails, before, "mask_unproven_semantics") == 1
+
+    # 2) export_to_dot producing empty graph (fingerprint None) also fails closed.
+    monkeypatch.setattr(mx, "export_to_dot", lambda buf, *_a, **_kw: buf.write(""))
+    mask_empty = c.make_mask(q_len)
+    assert id(mask_empty) not in attention_split._TAIL_CAUSAL_MASK_REGISTRY
+    assert not attention_split.is_proven_tail_causal_mask(
+        mask_empty, q_len=q_len, capacity=capacity, cache=c
+    )

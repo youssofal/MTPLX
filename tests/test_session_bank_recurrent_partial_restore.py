@@ -246,3 +246,186 @@ def test_tensor_offset_kv_cache_materialized_offset_trims_and_unmaterialized_fai
     assert bank.restore_entry_prefix_cache(rt, entry2, 40, mode="reference") is None
     assert bank.last_miss_reason == "no_snapshot_coverage"
     assert entry2.cache_ref is unmat_cache
+
+
+def test_tensor_offset_live_lease_records_materialized_baseline_and_rewinds_both_layers():
+    """Banking a live lease containing a materialized TensorOffsetKVCache at
+    offset 12 must record baseline 12 (not None) so advancing BOTH KV and
+    recurrent to 17 and restoring the 12-token prefix rewinds BOTH to 12."""
+    from mtplx.graphbank import TensorOffsetKVCache
+    from mtplx.session_bank import _lease_advance
+
+    cap = 64
+    kv = TensorOffsetKVCache(
+        mx.zeros((1, 1, cap, 4), dtype=mx.float32),
+        mx.zeros((1, 1, cap, 4), dtype=mx.float32),
+        12,
+    )
+    rec = _FakeRecurrent(12)
+    live_cache = [kv, rec]
+
+    at_12 = [_FakeKV(12), _FakeRecurrent(12)]
+    anchor_12 = snapshot_untrimmable_cache(at_12)
+    rt = _runtime(True)
+    # Force live_ref_only lease banking (oversized relative to per_session_max_bytes).
+    bank = SessionBank(max_bytes=1 << 20, per_session_max_bytes=1)
+    tokens_12 = list(range(1, 13))
+    entry = bank.put(
+        runtime=rt,
+        token_ids=tokens_12,
+        cache=live_cache,
+        logits=mx.zeros((1, 4)),
+        hidden=mx.zeros((1, 1, 2)),
+        hidden_variant="post_norm",
+        keep_live_ref=True,
+        snapshot_epoch=12,
+        gdn_boundaries=[(12, anchor_12, None)],
+    )
+    assert entry is not None
+    assert entry.live_ref_only is True
+    assert entry.lease_kv_offset == 12
+    assert entry.lease_kv_offset_is_tensor is True
+    assert _lease_advance(entry) == 0
+
+    # Advance BOTH KV (12 -> 17) and recurrent (12 -> 17) in place.
+    kv.update_and_fetch(
+        mx.ones((1, 1, 5, 4), dtype=mx.float32),
+        mx.ones((1, 1, 5, 4), dtype=mx.float32),
+    )
+    rec.replace_state([mx.array([17.0]), mx.array([17.0])])
+    assert kv._concrete_offset() == 17
+    assert float(rec.state[1][0]) == 17.0
+    assert _lease_advance(entry) == 5
+
+    # Restoring the 12-token prefix must rewind BOTH KV and recurrent back to 12!
+    restored = bank.restore(
+        rt,
+        tokens_12,
+        hidden_variant="post_norm",
+        mode="reference",
+    )
+    assert restored is not None
+    assert restored.restore_mode == "reference_lease"
+    assert restored.cache is live_cache
+    assert restored.cache[0]._concrete_offset() == 12
+    assert float(restored.cache[1].state[0][0]) == 12.0
+    assert float(restored.cache[1].state[1][0]) == 12.0
+
+    # Without a recurrent anchor at 12, advancing 12 -> 17 must fail closed
+    # without consuming the lease.
+    kv2 = TensorOffsetKVCache(
+        mx.zeros((1, 1, cap, 4), dtype=mx.float32),
+        mx.zeros((1, 1, cap, 4), dtype=mx.float32),
+        12,
+    )
+    rec2 = _FakeRecurrent(12)
+    live_cache2 = [kv2, rec2]
+    entry2 = bank.put(
+        runtime=rt,
+        token_ids=list(range(101, 113)),
+        cache=live_cache2,
+        logits=mx.zeros((1, 4)),
+        hidden=mx.zeros((1, 1, 2)),
+        hidden_variant="post_norm",
+        keep_live_ref=True,
+        snapshot_epoch=12,
+        gdn_boundaries=None,
+    )
+    assert entry2 is not None and entry2.lease_kv_offset == 12
+    kv2.update_and_fetch(
+        mx.ones((1, 1, 5, 4), dtype=mx.float32),
+        mx.ones((1, 1, 5, 4), dtype=mx.float32),
+    )
+    rec2.replace_state([mx.array([17.0]), mx.array([17.0])])
+    assert _lease_advance(entry2) == 5
+    assert (
+        bank.restore(
+            rt,
+            list(range(101, 113)),
+            hidden_variant="post_norm",
+            mode="reference",
+        )
+        is None
+    )
+    assert bank.last_miss_reason == "no_snapshot_coverage"
+    assert entry2.cache_ref is live_cache2
+
+
+def test_missing_boundary_logits_none_does_not_grant_admission_credit_or_consume_lease():
+    """A 42-token recurrent live-lease entry with a boundary at 40 and
+    boundary_logits=None queried with a 40-token prompt must NOT get 40 tokens
+    of admission credit in restore_plan() and must NOT be selected or have its
+    live cache_ref consumed/trimmed."""
+    rt = _runtime(True)
+    bank = SessionBank(max_bytes=1 << 20, per_session_max_bytes=1)
+    tokens_42 = list(range(1, 43))
+    prompt_40 = list(range(1, 41))
+    live_cache = [_FakeKV(42), _FakeRecurrent(42)]
+    at_40 = [_FakeKV(40), _FakeRecurrent(40)]
+    boundary_40 = snapshot_untrimmable_cache(at_40)
+
+    entry = bank.put(
+        runtime=rt,
+        token_ids=tokens_42,
+        cache=live_cache,
+        logits=mx.zeros((1, 4)),
+        hidden=mx.zeros((1, 1, 2)),
+        hidden_variant="post_norm",
+        keep_live_ref=True,
+        snapshot_epoch=42,
+        gdn_boundaries=[(40, boundary_40, mx.zeros((1, 1, 2)))],
+        boundary_logits=None,
+    )
+    assert entry is not None
+    assert entry.live_ref_only is True
+    assert entry.boundary_logits is None
+    assert entry.cache_ref is live_cache
+
+    # 1) restore_plan() must grant 0 tokens of admission credit (NOT 40!).
+    plan = bank.restore_plan(
+        prompt_40,
+        model_path=str(rt.model_path),
+        mtp_enabled=rt.mtp_enabled,
+        hidden_variant="post_norm",
+    )
+    assert plan["reuse_tokens"] == 0
+    assert plan["source"] is None
+    assert plan["keys"] == set()
+
+    # 2) near_prefix_candidates() must drop/skip the entry before selection.
+    candidates = bank.near_prefix_candidates(
+        prompt_40,
+        min_matched_tokens=4,
+        block_size=8,
+        block_min_matched_tokens=8,
+        model_path=str(rt.model_path),
+        mtp_enabled=rt.mtp_enabled,
+        hidden_variant="post_norm",
+    )
+    assert candidates == []
+    # Live lease was NEVER consumed or trimmed.
+    assert entry.cache_ref is live_cache
+    assert live_cache[0].offset == 42
+
+    # 3) Once valid boundary_logits are present at 40, both admission plan and
+    #    candidate selection recognize the 40-token restore cleanly.
+    entry.boundary_logits = (40, mx.zeros((1, 4)))
+    plan_ok = bank.restore_plan(
+        prompt_40,
+        model_path=str(rt.model_path),
+        mtp_enabled=rt.mtp_enabled,
+        hidden_variant="post_norm",
+    )
+    assert plan_ok["reuse_tokens"] == 40
+    assert plan_ok["source"] is entry
+    candidates_ok = bank.near_prefix_candidates(
+        prompt_40,
+        min_matched_tokens=4,
+        block_size=8,
+        block_min_matched_tokens=8,
+        model_path=str(rt.model_path),
+        mtp_enabled=rt.mtp_enabled,
+        hidden_variant="post_norm",
+    )
+    assert len(candidates_ok) == 1
+    assert candidates_ok[0][0] is entry

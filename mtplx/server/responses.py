@@ -1131,11 +1131,12 @@ async def stream_from_chat_sse(
     latest_stats: Mapping[str, Any] | None = None
     latest_completion_tokens: Any = None
     tracked_prompt_tokens = max(0, int(prompt_tokens or 0))
-    observed_completion_tokens = 0
+    observed_completion_tokens: int | None = None
     emitted_delta_chunks = 0
     sequence_number = 0
 
     on_error_accepts_counts = False
+    on_error_accepts_authoritative = False
     if callable(on_error):
         try:
             sig = inspect.signature(on_error)
@@ -1146,8 +1147,12 @@ async def stream_from_chat_sse(
             on_error_accepts_counts = has_var_kw or (
                 "prompt_tokens" in params and "completion_tokens" in params
             )
+            on_error_accepts_authoritative = (
+                has_var_kw or "authoritative_completion_tokens" in params
+            )
         except (TypeError, ValueError):
             on_error_accepts_counts = False
+            on_error_accepts_authoritative = False
 
     def _note_chunk_token_counts(chunk: Mapping[str, Any]) -> None:
         nonlocal tracked_prompt_tokens, observed_completion_tokens
@@ -1163,19 +1168,34 @@ async def stream_from_chat_sse(
             if p_tok is not None and p_tok > 0:
                 tracked_prompt_tokens = p_tok
             c_tok = _safe_non_neg_int(source.get("completion_tokens"))
-            if c_tok is not None and c_tok > observed_completion_tokens:
+            if c_tok is not None and (
+                observed_completion_tokens is None or c_tok > observed_completion_tokens
+            ):
                 observed_completion_tokens = c_tok
 
     def _report_adapter_error(exc: BaseException) -> None:
         if callable(on_error):
-            effective_completion = max(observed_completion_tokens, emitted_delta_chunks)
+            has_authoritative = observed_completion_tokens is not None
+            effective_completion = (
+                observed_completion_tokens
+                if has_authoritative
+                else emitted_delta_chunks
+            )
             with suppress(Exception):
                 if on_error_accepts_counts:
-                    on_error(
-                        exc,
-                        prompt_tokens=tracked_prompt_tokens,
-                        completion_tokens=effective_completion,
-                    )
+                    if on_error_accepts_authoritative:
+                        on_error(
+                            exc,
+                            prompt_tokens=tracked_prompt_tokens,
+                            completion_tokens=effective_completion,
+                            authoritative_completion_tokens=has_authoritative,
+                        )
+                    else:
+                        on_error(
+                            exc,
+                            prompt_tokens=tracked_prompt_tokens,
+                            completion_tokens=effective_completion,
+                        )
                 else:
                     on_error(exc)
 

@@ -1927,3 +1927,115 @@ def test_jit_router_401_emits_mtplx_server_and_www_authenticate_headers(supervis
         server.shutdown()
         server.server_close()
 
+
+def test_jit_child_stop_grace_is_coordinated_below_cli_stop_deadline():
+    """JIT router SIGTERM grace + SIGKILL reap wait must finish cleanly under
+    `mtplx stop`'s 10s default shutdown grace so the router never dies while
+    its worker process group is still alive holding wired model weights."""
+    assert jit_router.CHILD_STOP_GRACE_S <= 8.0
+    assert jit_router.CHILD_STOP_GRACE_S + jit_router._CHILD_SIGKILL_WAIT_S < 10.0
+
+
+def test_jit_health_exposes_loading_state_and_model_while_worker_starts(monkeypatch):
+    """GET /health must report top-level loading=True and jit.loading/loading_model
+    while _loading_proc is alive/starting so `mtplx start cli` attach guard
+    recognizes a live JIT worker mid-load and refuses to load a second model."""
+    loading_started = threading.Event()
+    allow_ready = threading.Event()
+    ready_flag = {"ready": False}
+
+    class _FakeLoadingProc:
+        pid = 777777
+
+        def __init__(self) -> None:
+            self._rc: int | None = None
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._rc = 0
+            return 0
+
+        def send_signal(self, _sig: int) -> None:
+            self._rc = 0
+
+    fake_proc = _FakeLoadingProc()
+
+    def fake_spawn(_argv):
+        return fake_proc
+
+    sup = ModelSupervisor(
+        raw_argv=["serve", "--jit"],
+        discover=_models,
+        spawn=fake_spawn,
+        ready_timeout_s=10.0,
+        ram_gib=128.0,
+    )
+
+    def fake_wait_ready(_proc, _port, _tick):
+        loading_started.set()
+        assert allow_ready.wait(timeout=5.0)
+        ready_flag["ready"] = True
+
+    monkeypatch.setattr(sup, "_wait_ready", fake_wait_ready)
+    monkeypatch.setattr(jit_router, "_child_json", lambda _port, _path: {"ok": True, "model": "/m/alpha"})
+
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), jit_router.make_handler(sup, api_key=None)
+    )
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+
+    acquire_done = threading.Event()
+    acquire_err: list[BaseException] = []
+
+    def _run_acquire():
+        try:
+            sup.acquire(_models()[0])
+            sup.release()
+        except BaseException as exc:  # noqa: BLE001
+            acquire_err.append(exc)
+        finally:
+            acquire_done.set()
+
+    t = threading.Thread(target=_run_acquire, daemon=True)
+    try:
+        # 1) Idle before any load: loading=False, loading_model=None.
+        status0, body0 = _json(port, "GET", "/health")
+        assert status0 == 200
+        assert body0["loading"] is False
+        assert body0["jit"]["loading"] is False
+        assert body0["jit"]["loading_model"] is None
+        assert body0["jit"]["loaded_model"] is None
+
+        # 2) Mid-load while _loading_proc is alive/starting: loading=True + model id.
+        t.start()
+        assert loading_started.wait(timeout=5.0)
+        status1, body1 = _json(port, "GET", "/health")
+        assert status1 == 200
+        assert body1["ok"] is True
+        assert body1["loading"] is True
+        assert body1["jit"]["enabled"] is True
+        assert body1["jit"]["loading"] is True
+        assert body1["jit"]["loading_model"] == "Org/Alpha"
+        assert body1["jit"]["loaded_model"] is None
+
+        # 3) Ready after load finishes: loading=False, loaded_model="Org/Alpha".
+        allow_ready.set()
+        assert acquire_done.wait(timeout=5.0)
+        assert not acquire_err
+        status2, body2 = _json(port, "GET", "/health")
+        assert status2 == 200
+        assert body2["loading"] is False
+        assert body2["jit"]["loading"] is False
+        assert body2["jit"]["loading_model"] is None
+        assert body2["jit"]["loaded_model"] == "Org/Alpha"
+    finally:
+        allow_ready.set()
+        t.join(timeout=5.0)
+        sup.shutdown()
+        server.shutdown()
+        server.server_close()
+

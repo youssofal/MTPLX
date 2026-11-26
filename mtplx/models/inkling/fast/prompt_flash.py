@@ -1195,6 +1195,66 @@ def _flash_attention_split(
     return out.transpose(0, 2, 1, 3)
 
 
+def _enforce_explicit_key_splits(
+    rows: int,
+    keys: int,
+    window: int,
+    key_splits: Any,
+    *,
+    launch_form: str | None = None,
+    architecture: str | None = None,
+) -> list[tuple[int, int]]:
+    """Bound caller-supplied ``key_splits`` by the active watchdog key cap & work budget.
+
+    Ensures explicit ``key_splits`` (such as warm-up checks or tests) can never
+    bypass ``MTPLX_INKLING_FLASH_MAX_KEYS_PER_DISPATCH`` or
+    ``MTPLX_INKLING_FLASH_WORK_BUDGET`` on non-tensor full-attention dispatches.
+    """
+    requested = [(int(t_lo), int(t_hi)) for t_lo, t_hi in key_splits]
+    n_rows = max(1, int(rows))
+    n_keys = max(1, int(keys))
+    if int(window) > 0:
+        return requested
+    effective_form = form() if launch_form is None else launch_form
+    if effective_form == "tensor":
+        return requested
+    raw_split = os.environ.get(KEY_SPLIT_ENV, "").strip().lower()
+    if raw_split in ("0", "off", "false", "no"):
+        return requested
+
+    reason, _planned, detail = _resolve_split_budget(
+        n_rows, n_keys, window, launch_form=effective_form, architecture=architecture
+    )
+    if reason is not None:
+        raise ValueError(detail or f"cannot satisfy flash split budget ({reason})")
+
+    gen = gpu_generation(architecture)
+    if gen <= 14:
+        work_budget, max_keys = SIMD_WORK_BUDGET_M1_M2, SIMD_MAX_KEYS_M1_M2
+    else:
+        work_budget, max_keys = SIMD_WORK_BUDGET_M3_M4, SIMD_MAX_KEYS_M3_M4
+    env_max_keys = _positive_env_int(KEY_SPLIT_ENV)
+    if env_max_keys is not None:
+        max_keys = env_max_keys
+    env_work = _positive_env_int(WORK_BUDGET_ENV)
+    if env_work is not None:
+        work_budget = env_work
+
+    slice_keys = min(max_keys, work_budget // n_rows)
+    slice_tiles = slice_keys // TILE_KEYS
+    if slice_tiles < 1:
+        # Only reachable when n_keys < TILE_KEYS and n_rows * n_keys <= work_budget.
+        return requested
+    bounded: list[tuple[int, int]] = []
+    for t_lo, t_hi in requested:
+        if t_hi - t_lo <= slice_tiles:
+            bounded.append((t_lo, t_hi))
+        else:
+            for t0 in range(t_lo, t_hi, slice_tiles):
+                bounded.append((t0, min(t_hi, t0 + slice_tiles)))
+    return bounded
+
+
 def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgbar=None, gate=None, key_splits=None):
     """The prompt call's attention, ``(1, heads, rows, 128)`` (a view of a ``(1, rows, heads,
     128)`` array), in one launch (or bounded key slices on slow-prefill GPUs for long full-attention
@@ -1213,7 +1273,12 @@ def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgb
         raise ValueError("a threadgroup holds whole sets of the heads a key/value head serves")
     tg_rows = (tg_m // group) * 16
     launch_form = form()
-    splits = key_split_plan(rows, keys, window, launch_form=launch_form) if key_splits is None else list(key_splits)
+    if key_splits is None:
+        splits = key_split_plan(rows, keys, window, launch_form=launch_form)
+    else:
+        splits = _enforce_explicit_key_splits(
+            rows, keys, window, key_splits, launch_form=launch_form
+        )
     if len(splits) > 1 and launch_form != "tensor":
         return _flash_attention_split(
             query,

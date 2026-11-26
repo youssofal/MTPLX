@@ -2455,6 +2455,7 @@ class SmartFanController:
         self._soak_release_reason: str | None = None
         self._worker: threading.Thread | None = None
         self._shutdown = False
+        self._detaching_waiters = 0
 
     @property
     def _hw_op_in_flight(self) -> bool:
@@ -2644,7 +2645,6 @@ class SmartFanController:
             self._commanded_max = False
             self._target_verified = False
             self._actual_ramp_verified = False
-            self._hw_dirty = False
             self._clear_step_failure_locked()
             self._ramp_requested_at = None
             self._actual_poll_deadline = None
@@ -2661,17 +2661,35 @@ class SmartFanController:
             self._soak_last_sensor = None
             self._soak_next_probe_at = None
             self._soak_release_reason = None
-            self._cleanup = None
+            # Retain _hw_dirty and _cleanup until drain actually completes;
+            # pause new worker actions while draining so a completing op is not
+            # immediately followed by a new restore before we observe depth == 0.
+            self._detaching_waiters += 1
             self._cond.notify_all()
-            if drain_s > 0:
-                deadline = time.monotonic() + drain_s
-                my_tid = threading.get_ident()
-                while self._hw_op_depth > 0 and self._hw_op_thread_id != my_tid:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    self._cond.wait(timeout=remaining)
-            return self._hw_op_depth == 0
+            try:
+                if drain_s > 0:
+                    deadline = time.monotonic() + drain_s
+                    my_tid = threading.get_ident()
+                    while self._hw_op_depth > 0 and self._hw_op_thread_id != my_tid:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._cond.wait(timeout=remaining)
+            finally:
+                self._detaching_waiters = max(0, self._detaching_waiters - 1)
+            if self._hw_op_depth == 0:
+                self._hw_dirty = False
+                self._cleanup = None
+                self._cond.notify_all()
+                return True
+            # Drain timed out (or re-entrant call) while a hardware write is
+            # still in flight: handoff failed, so retain Auto cleanup ownership
+            # and keep _hw_dirty armed so verified Auto recovery runs once the
+            # in-flight write exits instead of stranding fans at manual RPM.
+            self._hw_dirty = True
+            self._ensure_worker_locked()
+            self._cond.notify_all()
+            return False
 
     def wait_for_ramp(self, timeout_s: float = 10.0) -> bool:
         """Block until the worker has commanded a fan boost (True) or failed (False)."""
@@ -2788,6 +2806,9 @@ class SmartFanController:
                 while action is None:
                     if self._shutdown:
                         return
+                    if self._detaching_waiters > 0:
+                        self._cond.wait()
+                        continue
                     now = time.monotonic()
                     desired_active = bool(self._active_requests)
                     if (

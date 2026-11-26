@@ -657,3 +657,117 @@ class TestMidStreamLoggingAndTelemetry:
         assert len(resp_error_rows) == 1
         assert resp_error_rows[0]["prompt_tokens"] == 5
         assert resp_error_rows[0]["completion_tokens"] == 4
+
+    def test_responses_adapter_error_prefers_authoritative_completion_tokens_over_delta_count(
+        self, monkeypatch, caplog
+    ):
+        """3 text deltas + malformed prompt_tokens + valid completion_tokens=1
+        must record completion_tokens=1 (NOT inflated to 3 from delta count).
+        Delta count is used ONLY when no authoritative server completion_tokens
+        was observed."""
+        state = _fake_state()
+        rows: list[dict] = []
+        monkeypatch.setattr(
+            srv, "_record_request_metrics", lambda _state, row: rows.append(row)
+        )
+
+        async def three_deltas_one_token_bad_prompt_sse():
+            for piece in ("a", "b", "c"):
+                yield (
+                    f'data: {{"choices":[{{"index":0,"delta":{{"content":"{piece}"}},'
+                    '"finish_reason":null}]}\n\n'
+                )
+            yield (
+                'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+                '"usage":{"prompt_tokens":"oops","completion_tokens":1}}\n\n'
+            )
+            yield "data: [DONE]\n\n"
+
+        app = srv.create_app(state)
+        orig_stream = responses_api.stream_from_chat_sse
+
+        def wrapped_stream(_body_iter, **kwargs):
+            return orig_stream(three_deltas_one_token_bad_prompt_sse(), **kwargs)
+
+        monkeypatch.setattr(responses_api, "stream_from_chat_sse", wrapped_stream)
+        monkeypatch.setattr(srv, "_encode_messages", lambda *_a, **_k: [1, 2, 3, 4])
+        monkeypatch.setattr(
+            srv,
+            "_run_generation",
+            lambda *_a, **_k: {
+                "text": "abc",
+                "tokens": [1],
+                "prompt_tokens": 4,
+                "completion_tokens": 1,
+                "finish_reason": "stop",
+                "stats": {},
+            },
+        )
+        client = TestClient(app)
+        with caplog.at_level(logging.ERROR, logger="mtplx.server"):
+            resp = client.post(
+                "/v1/responses",
+                headers={"x-mtplx-cache-mode": "bypass"},
+                json={"model": "mtplx-test-model", "input": "hello", "stream": True},
+            )
+        assert resp.status_code == 200
+        assert "event: error" in resp.text
+        assert "event: response.failed" in resp.text
+        resp_error_rows = [
+            row
+            for row in rows
+            if row.get("stream_error") is True
+            and row.get("path") == "/v1/responses"
+        ]
+        assert len(resp_error_rows) == 1
+        assert resp_error_rows[0]["prompt_tokens"] == 4
+        assert resp_error_rows[0]["completion_tokens"] == 1
+
+        # Direct stream_from_chat_sse check: without authoritative server
+        # completion_tokens, falls back to delta count (3); with authoritative
+        # completion_tokens=1, prefers 1.
+        recorded_direct: list[tuple[int, int]] = []
+
+        async def _collect(ait):
+            return [chunk async for chunk in ait]
+
+        async def three_deltas_no_usage_eof():
+            for piece in ("x", "y", "z"):
+                yield (
+                    f'data: {{"choices":[{{"index":0,"delta":{{"content":"{piece}"}},'
+                    '"finish_reason":null}]}\n\n'
+                )
+
+        asyncio.run(
+            _collect(
+                orig_stream(
+                    three_deltas_one_token_bad_prompt_sse(),
+                    response_id="resp_auth",
+                    model="m",
+                    response_fields={},
+                    custom_tool_names=set(),
+                    namespace_functions={},
+                    prompt_tokens=4,
+                    on_error=lambda _exc, *, prompt_tokens=0, completion_tokens=0: recorded_direct.append(
+                        (prompt_tokens, completion_tokens)
+                    ),
+                )
+            )
+        )
+        asyncio.run(
+            _collect(
+                orig_stream(
+                    three_deltas_no_usage_eof(),
+                    response_id="resp_fallback",
+                    model="m",
+                    response_fields={},
+                    custom_tool_names=set(),
+                    namespace_functions={},
+                    prompt_tokens=4,
+                    on_error=lambda _exc, *, prompt_tokens=0, completion_tokens=0: recorded_direct.append(
+                        (prompt_tokens, completion_tokens)
+                    ),
+                )
+            )
+        )
+        assert recorded_direct == [(4, 1), (4, 3)]

@@ -350,13 +350,28 @@ def _flash_first_use(dtype, window):
         if reason:
             _log.warning("Inkling prompt flash %s first-use relative RMS %g over %g", spec, rms.item(), bound)
         elif launch_form == "simd" and not window:
-            # Force a 3-slice split covering sink (slice 0), causal boundary (slice 1),
-            # and empty-causal + non-32-aligned tail (slice 2) to warm & prove _kernel_simd_partial.
+            # Force a bounded 3-slice (1-tile = 32 keys each) split covering sink
+            # (tile 0), causal boundary (tiles 0-1), empty causal tail (tiles 1-2
+            # for early rows), and non-32-aligned end (88 % 32 == 24) to warm &
+            # prove _kernel_simd_partial without ever exceeding tight key/work caps.
+            split_rows, split_keys = 64, 88
+            q_s = q[:, :, :split_rows, :]
+            k_s = k[:, :, :split_keys, :]
+            v_s = v[:, :, :split_keys, :]
+            prof_s = prof[:, :split_rows, :, :]
+            sink_s = sink[:, :split_rows, :]
             got_split = F.flash_attention(
-                q, k, v, prof, sink, w, key_splits=[(0, 35), (35, 66), (66, 71)]
+                q_s,
+                k_s,
+                v_s,
+                prof_s,
+                sink_s,
+                w,
+                key_splits=[(0, 1), (1, 2), (2, 3)],
             ).astype(mx.float32)
-            d_split = got_split - ref
-            rms_split = mx.sqrt(mx.mean(d_split * d_split)) / mx.sqrt(mx.mean(ref * ref))
+            ref_split = F.reference(q_s, k_s, v_s, prof_s, sink_s, w)
+            d_split = got_split - ref_split
+            rms_split = mx.sqrt(mx.mean(d_split * d_split)) / mx.sqrt(mx.mean(ref_split * ref_split))
             ok_split = mx.all(mx.isfinite(got_split)) & (rms_split <= bound)
             mx.eval(ok_split, rms_split)
             if not bool(ok_split.item()):

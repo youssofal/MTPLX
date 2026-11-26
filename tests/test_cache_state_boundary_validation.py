@@ -142,3 +142,72 @@ def test_valid_boundary_full_and_trimmable_only_snapshots_restore_cleanly():
 
     # 0-layer cache + 0-layer empty snapshot is valid.
     restore_cache([], CacheSnapshot(states=(), meta_states=()))
+
+
+def test_kv_only_layer_count_mismatch_rejected_before_mutating_any_layer():
+    """A 1-layer snapshot into a 2-layer KV-only cache must raise ValueError
+    BEFORE mutating layer 0, never leaving offsets [40, 50]."""
+    kv0_40 = TailOwnedKVCache()
+    kv0_40.update_and_fetch(
+        mx.full((1, 2, 40, 4), 40.0, dtype=mx.float32),
+        mx.full((1, 2, 40, 4), 41.0, dtype=mx.float32),
+    )
+    snap_1layer = snapshot_cache([kv0_40])
+
+    kv0_50 = TailOwnedKVCache()
+    kv0_50.update_and_fetch(
+        mx.full((1, 2, 50, 4), 50.0, dtype=mx.float32),
+        mx.full((1, 2, 50, 4), 51.0, dtype=mx.float32),
+    )
+    kv1_50 = TailOwnedKVCache()
+    kv1_50.update_and_fetch(
+        mx.full((1, 2, 50, 4), 50.0, dtype=mx.float32),
+        mx.full((1, 2, 50, 4), 51.0, dtype=mx.float32),
+    )
+    kv_only_2layer = [kv0_50, kv1_50]
+
+    with pytest.raises(ValueError, match="layer count mismatch"):
+        restore_cache(kv_only_2layer, snap_1layer)
+
+    # Atomic rejection: neither layer mutated (must stay [50, 50], NOT [40, 50]).
+    assert [c.offset for c in kv_only_2layer] == [50, 50]
+    assert float(kv0_50.keys[0, 0, 0, 0].item()) == 50.0
+
+    # Empty paired snapshot against non-empty KV-only cache is also rejected.
+    with pytest.raises(ValueError, match="layer count mismatch"):
+        restore_cache(kv_only_2layer, CacheSnapshot(states=(), meta_states=()))
+    assert [c.offset for c in kv_only_2layer] == [50, 50]
+
+
+def test_hybrid_ssd_trunk_with_none_recurrent_and_paired_boundary_restores_cleanly():
+    """Prefix-decoded hybrid SSD trunk snapshots deliberately put None in the
+    recurrent slot and supply the recurrent state in a paired boundary snapshot.
+    Validating both together succeeds on valid pairs and rejects invalid pairs
+    atomically before mutating KV."""
+    cache_40 = _live_two_layer_hybrid_cache(40, fill=40.0)
+    full_40 = snapshot_cache(cache_40)
+    boundary_40 = snapshot_untrimmable_cache(cache_40)
+
+    # Trunk snapshot as produced by mtplx/cache_bank/codec.py:865 (None recurrent slot).
+    ssd_trunk_40 = CacheSnapshot(
+        states=(full_40.states[0], None),
+        meta_states=(None, None),
+    )
+
+    # 1) Valid trunk + paired boundary restores BOTH KV and recurrent to 40.
+    live = _live_two_layer_hybrid_cache(50, fill=50.0)
+    restore_cache(live, ssd_trunk_40, paired_boundary_snapshot=boundary_40)
+    restore_cache(live, boundary_40)
+    assert live[0].offset == 40
+    assert float(live[0].keys[0, 0, 0, 0].item()) == 40.0
+    assert float(live[1].state[0][0, 0, 0].item()) == 40.0
+    assert float(live[1].state[1][0, 0, 0, 0].item()) == 42.0
+
+    # 2) Trunk + invalid boundary (missing recurrent) fails BEFORE mutating KV!
+    live2 = _live_two_layer_hybrid_cache(50, fill=50.0)
+    bad_boundary = CacheSnapshot(states=(None, None), meta_states=(None, None))
+    with pytest.raises(ValueError, match="paired boundary snapshot is missing state"):
+        restore_cache(live2, ssd_trunk_40, paired_boundary_snapshot=bad_boundary)
+    assert live2[0].offset == 50
+    assert float(live2[0].keys[0, 0, 0, 0].item()) == 50.0
+    assert float(live2[1].state[0][0, 0, 0].item()) == 50.0
