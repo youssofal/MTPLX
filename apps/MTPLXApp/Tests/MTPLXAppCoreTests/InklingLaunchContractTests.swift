@@ -220,5 +220,33 @@ final class InklingLaunchContractTests: XCTestCase {
         // Names that are not folders on this Mac match as before.
         XCTAssertTrue(quality.matches("/Users/u/.mtplx/models/Inkling-2-Mini-MTPLX-Optimized-Quality"))
         XCTAssertTrue(quality.matches("Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality"))
+
+        // Third-party owner with identical repo basename must NOT match official catalog.
+        XCTAssertFalse(quality.matches("alice/Inkling-2-Mini-MTPLX-Optimized-Quality"))
+        XCTAssertNil(MTPLXModelOption.option(matching: "alice/Inkling-2-Mini-MTPLX-Optimized-Quality"))
+        XCTAssertFalse(MTPLXModelOption.representsOfficialCatalogPack("alice/Inkling-2-Mini-MTPLX-Optimized-Quality"))
+
+        // Corrupted Inkling HF Hub snapshot under models--Youssofal--... fails option(matching:)
+        // yet is still recognized by representsOfficialCatalogPack so launch never emits
+        // --unsafe-force-unverified.
+        let hfBad = root.appendingPathComponent(
+            "hub/models--Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality/snapshots/newbadstamp",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: hfBad, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: [
+            "display_name": "Inkling 2 Mini Research Q8 Experts",
+            "recipe": "research-all-q8",
+            "source": source,
+        ]).write(to: hfBad.appendingPathComponent("mtplx-pack.json"))
+        XCTAssertFalse(quality.matches(hfBad.path))
+        XCTAssertNil(MTPLXModelOption.option(matching: hfBad.path))
+        XCTAssertTrue(MTPLXModelOption.representsOfficialCatalogPack(hfBad.path))
+        let builder = try makeBuilder(home: root)
+        let cmd = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(model: hfBad.path, profile: "auto"),
+            target: .chat
+        )
+        XCTAssertFalse(cmd.arguments.contains("--unsafe-force-unverified"))
     }
 }

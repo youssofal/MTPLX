@@ -738,6 +738,14 @@ struct StreamingAssistantMarkdownView: View {
     /// compact (well under Metal texture limits) and bounds TextKit layout/draw
     /// to O(1) while emitting at most ~1 SwiftUI item per 64 lines of prose.
     static let proseChunkTargetLines = 64
+    /// Conservative wrapped-line and character bounds per plain-text chunk so
+    /// every `StreamingProseNSView` stays safely under Metal's 16,384 px
+    /// (8,192 pt at 2× Retina) backing-layer cap even when logical lines are
+    /// hundreds or thousands of characters wide.
+    static let proseChunkEstimatedCharsPerWrappedLine = 60
+    static let proseChunkMaxWrappedLines = 64
+    static let proseChunkMaxCharacters =
+        proseChunkEstimatedCharsPerWrappedLine * proseChunkMaxWrappedLines
 
     struct DerivedRenderItem {
         let item: StreamingRenderItem
@@ -968,62 +976,228 @@ struct StreamingAssistantMarkdownView: View {
         }
     }
 
-    /// Plain-text (Performance mode) chunking: counts finalized lines across
-    /// single-line blocks, fence lines, and coalesced segments, freezing every
-    /// `proseChunkTargetLines` (64) finalized lines regardless of `isFenceLine`
-    /// or embedded `"\n"`. Aligns cuts to merge-safe boundaries whenever
-    /// coalescing is active (with an unmerged ceiling when coalescing is off)
-    /// so frozen chunks stay immutable, `prefixValid` hits on every non-merge
-    /// tick, and each `StreamingProseNSView` stays well below Metal's 16,384 px
-    /// Retina texture limit.
+    /// Plain-text (Performance mode) chunking: bounds EVERY chunk by logical
+    /// line count (`<= proseChunkTargetLines`), conservative wrapped visual
+    /// line count (`<= proseChunkMaxWrappedLines`), AND UTF-8 byte budget
+    /// (`<= proseChunkMaxCharacters`) regardless of `isFenceLine` or embedded
+    /// `"\n"`. Oversized single lines or coalesced multi-line segments are
+    /// split cleanly on line / character boundaries so no `StreamingProseNSView`
+    /// ever approaches Metal's 16,384 px (8,192 pt at 2× Retina) backing-layer
+    /// cap.
     private static func appendPlainTextChunks(
         _ run: ArraySlice<StreamingDocumentBlock>,
         into derived: inout [DerivedRenderItem]
     ) {
         guard !run.isEmpty else { return }
-        var cursor = run.startIndex
         let end = run.endIndex
-        var scan = cursor
-        var chunkLines = 0
-        var trailingUnmergedNonFenceLines = 0
-        let unmergedWaitCeiling = 40
+        var pending: [StreamingDocumentBlock] = []
+        var pendingLines = 0
+        var pendingWrapped = 0
+        var pendingBytes = 0
 
-        while scan < end, run[scan].finalized {
-            let block = run[scan]
-            chunkLines += block.lineCount
-            if block.text.contains("\n") || StreamingMarkdownBlockSafety.isFenceLine(block.text) {
-                trailingUnmergedNonFenceLines = 0
-            } else {
-                trailingUnmergedNonFenceLines += 1
-            }
-            scan += 1
-            if chunkLines >= proseChunkTargetLines, scan < end {
-                let next = run[scan]
-                let boundaryMergeSafe = trailingUnmergedNonFenceLines == 0
-                    || next.text.contains("\n")
-                    || StreamingMarkdownBlockSafety.isFenceLine(next.text)
-                    || trailingUnmergedNonFenceLines >= unmergedWaitCeiling
-                if boundaryMergeSafe {
-                    let chunk = Array(run[cursor..<scan])
+        func flushPending(blockEndIndex: Int, canFreeze: Bool) {
+            guard !pending.isEmpty else { return }
+            derived.append(DerivedRenderItem(
+                item: .prose(id: pending[0].id, blocks: pending),
+                blockEndIndex: blockEndIndex,
+                canFreeze: canFreeze
+            ))
+            pending.removeAll(keepingCapacity: true)
+            pendingLines = 0
+            pendingWrapped = 0
+            pendingBytes = 0
+        }
+
+        var index = run.startIndex
+        while index < end {
+            let block = run[index]
+            let metrics = plainTextBlockMetrics(block)
+            let blockExceedsBudget = metrics.lines > proseChunkTargetLines
+                || metrics.wrappedLines > proseChunkMaxWrappedLines
+                || metrics.utf8Count > proseChunkMaxCharacters
+
+            if blockExceedsBudget {
+                flushPending(
+                    blockEndIndex: index,
+                    canFreeze: pending.last?.finalized == true
+                )
+                let subChunks = splitOversizedPlainTextBlock(block)
+                // All sub-chunks of `block` share the same `canFreeze` flag so
+                // `advanceFrozenPrefix` either freezes the entire block or none
+                // of it, preserving exact `blocks[0..<frozenBlockCount]` coverage.
+                let canFreezeBlock = block.finalized && (index + 1 < end)
+                for (subOffset, subBlocks) in subChunks.enumerated() {
+                    let isLastSub = subOffset == subChunks.count - 1
                     derived.append(DerivedRenderItem(
-                        item: .prose(id: chunk[0].id, blocks: chunk),
-                        blockEndIndex: scan,
-                        canFreeze: true
+                        item: .prose(id: subBlocks[0].id, blocks: subBlocks),
+                        blockEndIndex: isLastSub ? (index + 1) : index,
+                        canFreeze: canFreezeBlock
                     ))
-                    cursor = scan
-                    chunkLines = 0
-                    trailingUnmergedNonFenceLines = 0
                 }
+                index += 1
+                continue
+            }
+
+            let sepBytes = pending.isEmpty ? 0 : 1
+            let wouldExceedBudget = !pending.isEmpty && (
+                pendingLines + metrics.lines > proseChunkTargetLines
+                    || pendingWrapped + metrics.wrappedLines > proseChunkMaxWrappedLines
+                    || pendingBytes + sepBytes + metrics.utf8Count > proseChunkMaxCharacters
+            )
+            if wouldExceedBudget {
+                flushPending(
+                    blockEndIndex: index,
+                    canFreeze: pending.last?.finalized == true
+                )
+            }
+
+            let addedSep = pending.isEmpty ? 0 : 1
+            pending.append(block)
+            pendingLines += metrics.lines
+            pendingWrapped += metrics.wrappedLines
+            pendingBytes += addedSep + metrics.utf8Count
+            index += 1
+        }
+
+        flushPending(blockEndIndex: end, canFreeze: false)
+    }
+
+    private static func plainTextBlockMetrics(
+        _ block: StreamingDocumentBlock
+    ) -> (lines: Int, wrappedLines: Int, utf8Count: Int) {
+        let bytes = block.text.utf8.count
+        let charsPerLine = proseChunkEstimatedCharsPerWrappedLine
+        if block.lineCount <= 1 {
+            let wrapped = max(1, (bytes + charsPerLine - 1) / charsPerLine)
+            return (1, wrapped, bytes)
+        }
+        var wrapped = 0
+        var currentLineBytes = 0
+        for byte in block.text.utf8 {
+            if byte == 0x0A {
+                wrapped += max(1, (currentLineBytes + charsPerLine - 1) / charsPerLine)
+                currentLineBytes = 0
+            } else {
+                currentLineBytes += 1
+            }
+        }
+        wrapped += max(1, (currentLineBytes + charsPerLine - 1) / charsPerLine)
+        return (block.lineCount, wrapped, bytes)
+    }
+
+    private static func splitLongPlainTextLine(
+        _ line: Substring,
+        maxUTF8Bytes: Int
+    ) -> [String] {
+        guard line.utf8.count > maxUTF8Bytes, maxUTF8Bytes > 0 else {
+            return [String(line)]
+        }
+        var slices: [String] = []
+        var start = line.startIndex
+        let end = line.endIndex
+        let preferredBreakFloor = (maxUTF8Bytes * 3) / 4
+
+        while start < end {
+            var cursor = start
+            var byteCount = 0
+            var lastWhitespaceAfterCursor: String.Index?
+
+            while cursor < end {
+                let next = line.index(after: cursor)
+                let charBytes = line[cursor..<next].utf8.count
+                if byteCount > 0, byteCount + charBytes > maxUTF8Bytes {
+                    break
+                }
+                byteCount += charBytes
+                if line[cursor].isWhitespace, byteCount >= preferredBreakFloor {
+                    lastWhitespaceAfterCursor = next
+                }
+                cursor = next
+                if byteCount >= maxUTF8Bytes {
+                    break
+                }
+            }
+
+            if cursor < end, let breakPoint = lastWhitespaceAfterCursor, breakPoint > start {
+                cursor = breakPoint
+            } else if cursor == start {
+                cursor = line.index(after: start)
+            }
+
+            slices.append(String(line[start..<cursor]))
+            start = cursor
+        }
+        return slices
+    }
+
+    private static func splitOversizedPlainTextBlock(
+        _ block: StreamingDocumentBlock
+    ) -> [[StreamingDocumentBlock]] {
+        let charsPerLine = proseChunkEstimatedCharsPerWrappedLine
+        let rawLines = block.text.split(separator: "\n", omittingEmptySubsequences: false)
+        var segments: [String] = []
+        segments.reserveCapacity(rawLines.count)
+        for rawLine in rawLines {
+            if rawLine.utf8.count > proseChunkMaxCharacters {
+                segments.append(
+                    contentsOf: splitLongPlainTextLine(rawLine, maxUTF8Bytes: proseChunkMaxCharacters)
+                )
+            } else {
+                segments.append(String(rawLine))
             }
         }
 
-        if cursor < end {
-            let remaining = Array(run[cursor..<end])
-            derived.append(DerivedRenderItem(
-                item: .prose(id: remaining[0].id, blocks: remaining),
-                blockEndIndex: end,
-                canFreeze: false
-            ))
+        var chunkTexts: [String] = []
+        var currentLines: [String] = []
+        var currentLineCount = 0
+        var currentWrapped = 0
+        var currentBytes = 0
+
+        func flush() {
+            guard !currentLines.isEmpty else { return }
+            chunkTexts.append(currentLines.joined(separator: "\n"))
+            currentLines.removeAll(keepingCapacity: true)
+            currentLineCount = 0
+            currentWrapped = 0
+            currentBytes = 0
+        }
+
+        for segment in segments {
+            let segBytes = segment.utf8.count
+            let segWrapped = max(1, (segBytes + charsPerLine - 1) / charsPerLine)
+            let sepBytes = currentLines.isEmpty ? 0 : 1
+            if !currentLines.isEmpty,
+               (currentLineCount + 1 > proseChunkTargetLines
+                || currentWrapped + segWrapped > proseChunkMaxWrappedLines
+                || currentBytes + sepBytes + segBytes > proseChunkMaxCharacters)
+            {
+                flush()
+            }
+            let addedSep = currentLines.isEmpty ? 0 : 1
+            currentLines.append(segment)
+            currentLineCount += 1
+            currentWrapped += segWrapped
+            currentBytes += addedSep + segBytes
+        }
+        flush()
+
+        return chunkTexts.enumerated().map { offset, text in
+            let chunkID: Int
+            if offset == 0 {
+                chunkID = block.id
+            } else {
+                // Negative deterministic ID cannot collide with non-negative
+                // `StreamingDocumentBlock.id` values (0, 1, 2, ...).
+                chunkID = -((block.id &+ 1) &* 1_000_000 &+ offset)
+            }
+            return [
+                StreamingDocumentBlock(
+                    id: chunkID,
+                    text: text,
+                    kind: block.kind,
+                    finalized: block.finalized
+                )
+            ]
         }
     }
 
@@ -1077,9 +1251,9 @@ final class StreamingRichRenderModel: ObservableObject {
     private var revisionCancellable: AnyCancellable?
 
     // Incremental frozen-prefix cache: between segment merges (99.7% of
-    // 120 Hz frames), earlier finalized code cards and 64-line prose chunks
+    // 120 Hz frames), earlier finalized code cards and bounded prose chunks
     // stay completely untouched — avoiding O(blocks) re-classification and
-    // closed-code string concatenation on every 8.3 ms tick.
+    // O(chunks^2) per-tick frozen-chunk scans.
     private var frozenItems: [StreamingRenderItem] = []
     private(set) var frozenBlockCount = 0
     private var frozenFirstBlockID = -1
@@ -1087,9 +1261,61 @@ final class StreamingRichRenderModel: ObservableObject {
     private var frozenLastBlockUTF8Count = -1
     private var cachedMergeCount = -1
 
+    private struct ProseSubscriber {
+        weak var owner: AnyObject?
+        let handler: @MainActor ([StreamingDocumentBlock]) -> Void
+    }
+
+    /// O(1) chunk-keyed prose lookup and delivery table so frozen prose chunks
+    /// are never re-visited or scanned on subsequent tail ticks.
+    private var proseBlocksByID: [Int: [StreamingDocumentBlock]] = [:]
+    private var frozenProseIDs: Set<Int> = []
+    private var proseSubscribers: [Int: [ObjectIdentifier: ProseSubscriber]] = [:]
+
     /// Total number of times `@Published items` published a new array
     /// (also forwarded to `UIStreamPerfProbe.noteSwiftUIItemsPublished()`).
     private(set) var itemsPublishCount = 0
+
+    func proseBlocks(for id: Int) -> [StreamingDocumentBlock]? {
+        proseBlocksByID[id]
+    }
+
+    func isProseFrozen(id: Int) -> Bool {
+        frozenProseIDs.contains(id)
+    }
+
+    func registerProseSubscriber(
+        id: Int,
+        owner: AnyObject,
+        handler: @escaping @MainActor ([StreamingDocumentBlock]) -> Void
+    ) {
+        let key = ObjectIdentifier(owner)
+        proseSubscribers[id, default: [:]][key] = ProseSubscriber(owner: owner, handler: handler)
+    }
+
+    func unregisterProseSubscriber(id: Int, owner: AnyObject) {
+        let key = ObjectIdentifier(owner)
+        proseSubscribers[id]?[key] = nil
+        if proseSubscribers[id]?.isEmpty == true {
+            proseSubscribers[id] = nil
+        }
+    }
+
+    private func deliverProse(id: Int, blocks: [StreamingDocumentBlock]) {
+        guard var bucket = proseSubscribers[id] else { return }
+        var pruned = false
+        for (key, subscriber) in bucket {
+            if subscriber.owner == nil {
+                bucket[key] = nil
+                pruned = true
+            } else {
+                subscriber.handler(blocks)
+            }
+        }
+        if pruned {
+            proseSubscribers[id] = bucket.isEmpty ? nil : bucket
+        }
+    }
 
     init(document: StreamingDocumentStore, plainTextOnly: Bool = false) {
         self.document = document
@@ -1111,6 +1337,7 @@ final class StreamingRichRenderModel: ObservableObject {
             && blocks[frozenBlockCount - 1].text.utf8.count == frozenLastBlockUTF8Count
 
         let next: [StreamingRenderItem]
+        var proseUpdates: [(Int, [StreamingDocumentBlock])] = []
         if prefixValid {
             let suffix = blocks[frozenBlockCount...]
             let derivedSuffix = UIStreamPerfProbe.renderTimed(.renderItems, size: suffix.count) {
@@ -1122,12 +1349,18 @@ final class StreamingRichRenderModel: ObservableObject {
             }
             var combined = frozenItems
             combined.reserveCapacity(frozenItems.count + derivedSuffix.count)
+            proseUpdates.reserveCapacity(derivedSuffix.count)
             for entry in derivedSuffix {
                 combined.append(entry.item)
+                if case .prose(let id, let entryBlocks) = entry.item {
+                    proseBlocksByID[id] = entryBlocks
+                    proseUpdates.append((id, entryBlocks))
+                }
             }
             advanceFrozenPrefix(from: derivedSuffix, in: blocks, mergeCount: mergeCount)
             next = combined
         } else {
+            let previousProseBlocks = proseBlocksByID
             resetFrozenPrefix()
             let derivedAll = UIStreamPerfProbe.renderTimed(.renderItems, size: blocks.count) {
                 StreamingAssistantMarkdownView.deriveItems(
@@ -1137,10 +1370,24 @@ final class StreamingRichRenderModel: ObservableObject {
                 )
             }
             advanceFrozenPrefix(from: derivedAll, in: blocks, mergeCount: mergeCount)
+            var rebuiltProseBlocks: [Int: [StreamingDocumentBlock]] = [:]
+            rebuiltProseBlocks.reserveCapacity(derivedAll.count)
+            for entry in derivedAll {
+                if case .prose(let id, let entryBlocks) = entry.item {
+                    rebuiltProseBlocks[id] = entryBlocks
+                    if previousProseBlocks[id] != entryBlocks {
+                        proseUpdates.append((id, entryBlocks))
+                    }
+                }
+            }
+            proseBlocksByID = rebuiltProseBlocks
             next = derivedAll.map(\.item)
         }
 
         latestItems = next
+        for (id, entryBlocks) in proseUpdates {
+            deliverProse(id: id, blocks: entryBlocks)
+        }
         perRevision.send(next)
         let bucket = Self.openFenceLineBucket(for: next)
         if bucket != openFenceLineBucket {
@@ -1157,6 +1404,7 @@ final class StreamingRichRenderModel: ObservableObject {
 
     private func resetFrozenPrefix() {
         frozenItems.removeAll(keepingCapacity: true)
+        frozenProseIDs.removeAll(keepingCapacity: true)
         frozenBlockCount = 0
         frozenFirstBlockID = -1
         frozenLastBlockID = -1
@@ -1173,6 +1421,9 @@ final class StreamingRichRenderModel: ObservableObject {
         for entry in derived {
             guard entry.canFreeze else { break }
             frozenItems.append(entry.item)
+            if case .prose(let id, _) = entry.item {
+                frozenProseIDs.insert(id)
+            }
             frozenBlockCount = entry.blockEndIndex
             advanced = true
             if case .closedCode = entry.item {

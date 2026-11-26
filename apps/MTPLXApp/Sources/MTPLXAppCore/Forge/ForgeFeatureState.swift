@@ -48,9 +48,8 @@ public enum ForgeSubMode: String, CaseIterable, Equatable, Sendable {
 //   conversion; may still need MTP sidecar extraction/calibration.
 // - `mlxAffineWithMtp`: full MLX-affine artifact with the MTP sidecar
 //   already published. Verify-only path.
-// - `compressedTensorsAwq`: cyankiwi-style AWQ-4bit using vLLM's
-//   compressed-tensors layout. Needs the AWQ → MLX-affine converter
-//   the Python agent is writing; non-trivial.
+// - `compressedTensorsAwq`: AWQ-4bit using the compressed-tensors
+//   layout. Needs the AWQ → MLX-affine converter; non-trivial.
 // - `hfSafetensors`: standard Hugging Face safetensors weights. May or
 //   may not have MTP — probe reports separately.
 // - `unknown`: probe completed but couldn't classify; surface as a

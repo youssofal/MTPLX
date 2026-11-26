@@ -557,4 +557,171 @@ final class StreamRenderFlatnessTests: XCTestCase {
             "```python"
         )
     }
+
+    @MainActor
+    func testPlainTextOnlyBoundsWrappedLayoutHeightOn63LongLinesAndSingleGiantLine() {
+        // 1. 63 lines × 1,000 chars at 548 pt width: without a wrapped-height /
+        //    character budget, 63 logical lines stays below 64 and overflows
+        //    Metal's 16,384 px (8,192 pt at 2× Retina) CALayer backing limit.
+        let store = StreamingDocumentStore(mode: .plainLines)
+        let model = StreamingRichRenderModel(document: store, plainTextOnly: true)
+        let width: CGFloat = 548
+        let payload = String(repeating: "W", count: 980)
+
+        for line in 1...63 {
+            let prefix = String(format: "L%02d:", line)
+            let body = prefix + String(repeating: " ", count: 16 - prefix.count) + payload
+            XCTAssertEqual(body.count, 996)
+            store.append(body + "end!\n")
+        }
+
+        XCTAssertGreaterThan(
+            model.items.count,
+            10,
+            "63 × 1,000-char lines must split into bounded chunks, not one giant 63-line chunk"
+        )
+
+        var renderedPieces: [String] = []
+        var maxHeight: CGFloat = 0
+        for item in model.latestItems {
+            guard case let .prose(_, blocks) = item else {
+                XCTFail("expected .prose item in plainTextOnly mode, got \(item)")
+                continue
+            }
+            let surface = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: width, height: 100))
+            surface.layout()
+            let coordinator = StreamingProseTextSurface.Coordinator()
+            StreamingProseTextSurface.apply(
+                blocks: blocks,
+                to: surface,
+                coordinator: coordinator,
+                plainTextOnly: true
+            )
+            let height = surface.fittingHeight(forWidth: width)
+            maxHeight = max(maxHeight, height)
+            XCTAssertLessThan(
+                height,
+                8_192,
+                "TextKit layout height (\(height) pt) must stay safely under 8,192 pt (16,384 px at 2× Retina)"
+            )
+            XCTAssertLessThan(
+                surface.measuredHeight,
+                8_192,
+                "measuredHeight (\(surface.measuredHeight) pt) must stay safely under 8,192 pt"
+            )
+            renderedPieces.append(surface.textStorage.string)
+        }
+        XCTAssertGreaterThan(maxHeight, 0)
+        let combined = renderedPieces.joined(separator: "\n")
+        XCTAssertTrue(combined.contains("L01:"))
+        XCTAssertTrue(combined.contains("L63:"))
+
+        // 2. Single 10,000-char line with no newlines: must also split into
+        //    bounded chunks safely under 8,192 pt at 548 pt width.
+        let giantBlock = StreamingDocumentBlock(
+            id: 0,
+            text: String(repeating: "abcdefghij", count: 1_000),
+            kind: .plain,
+            finalized: true
+        )
+        let giantItems = StreamingAssistantMarkdownView.renderItems(
+            for: [giantBlock],
+            plainTextOnly: true
+        )
+        XCTAssertGreaterThanOrEqual(giantItems.count, 3)
+        var giantRendered = ""
+        for item in giantItems {
+            guard case let .prose(_, blocks) = item else {
+                XCTFail("expected .prose item")
+                continue
+            }
+            let surface = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: width, height: 100))
+            surface.layout()
+            let coordinator = StreamingProseTextSurface.Coordinator()
+            StreamingProseTextSurface.apply(
+                blocks: blocks,
+                to: surface,
+                coordinator: coordinator,
+                plainTextOnly: true
+            )
+            let height = surface.fittingHeight(forWidth: width)
+            XCTAssertLessThan(
+                height,
+                8_192,
+                "single-line split chunk height (\(height) pt) must stay under 8,192 pt"
+            )
+            giantRendered.append(surface.textStorage.string)
+        }
+        XCTAssertEqual(giantRendered.count, 10_000)
+    }
+
+    @MainActor
+    func testFrozenProseChunksAreNotRevisitedWhileTailChunksStreamIn() {
+        let store = StreamingDocumentStore(mode: .plainLines)
+        let model = StreamingRichRenderModel(document: store, plainTextOnly: true)
+
+        var surfaces: [Int: (StreamingProseNSView, StreamingProseTextSurface.Coordinator)] = [:]
+        func syncAttachedSurfaces() {
+            for item in model.items {
+                guard case let .prose(id, _) = item else { continue }
+                if let existing = surfaces[id] {
+                    // Simulate SwiftUI updateNSView calls on existing rows.
+                    existing.1.attach(
+                        renderModel: model,
+                        proseID: id,
+                        plainTextOnly: true,
+                        surface: existing.0
+                    )
+                } else {
+                    let view = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: 548, height: 100))
+                    view.layout()
+                    let coordinator = StreamingProseTextSurface.Coordinator()
+                    coordinator.attach(
+                        renderModel: model,
+                        proseID: id,
+                        plainTextOnly: true,
+                        surface: view
+                    )
+                    surfaces[id] = (view, coordinator)
+                }
+            }
+        }
+
+        // Stream 200 lines so early chunks freeze and coalesce completely.
+        for line in 1...200 {
+            store.append("Frozen verification line \(line) with normal streaming text.\n")
+            syncAttachedSurfaces()
+        }
+
+        let frozenIDsAt200 = model.items.dropLast().map(\.id).filter { model.isProseFrozen(id: $0) }
+        XCTAssertGreaterThanOrEqual(frozenIDsAt200.count, 2, "expected at least 2 frozen prose chunks by line 200")
+        let visitsAt200: [Int: Int] = Dictionary(
+            uniqueKeysWithValues: frozenIDsAt200.compactMap { id in
+                surfaces[id].map { (id, $0.1.refreshCount) }
+            }
+        )
+
+        // Stream 200 more lines (200 revision ticks, multiple new tail chunks and
+        // segment merges): already-frozen early chunks must incur ZERO visits.
+        for line in 201...400 {
+            store.append("Tail streaming line \(line) growing new chunks at 33ms cadence.\n")
+            syncAttachedSurfaces()
+        }
+
+        for id in frozenIDsAt200 {
+            let after = surfaces[id]?.1.refreshCount
+            let before = visitsAt200[id]
+            XCTAssertEqual(
+                after,
+                before,
+                "frozen prose chunk \(id) was re-visited \(String(describing: after)) vs \(String(describing: before)) while tail chunks streamed in"
+            )
+        }
+
+        let tailID = model.items.last?.id
+        XCTAssertNotNil(tailID)
+        if let tailID, let tailSurface = surfaces[tailID]?.0 {
+            XCTAssertTrue(tailSurface.textStorage.string.contains("Tail streaming line 400"))
+        }
+    }
 }

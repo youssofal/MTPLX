@@ -251,7 +251,7 @@
 "avg %@" = "ort. %@";
 "Avg Prefill" = "Ort. ön dolum";
 "Awaiting reasoning..." = "Akıl yürütme bekleniyor...";
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ kaynağı algılandı (vLLM/SGLang biçimi). Forge gövdeyi MLX-affine biçimine dönüştürecek ve MTP yan dosyasını çıkaracak.";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ kaynağı algılandı (compressed-tensors biçimi). Forge gövdeyi MLX-affine biçimine dönüştürecek ve MTP yan dosyasını çıkaracak.";
 "Back" = "Geri";
 "Back to previous step" = "Önceki adıma dön";
 "Bank capacity" = "Banka kapasitesi";
@@ -430,6 +430,7 @@
 "Couldn't add that model. Check the repo and try again." = "Bu model eklenemedi. Depoyu kontrol edip yeniden deneyin.";
 "Couldn't check the latest release, but the installed runtime is usable." = "En son sürüm kontrol edilemedi ama kurulu çalışma ortamı kullanılabilir.";
 "Couldn't fetch config.json." = "config.json alınamadı.";
+"Couldn't inspect repository files to verify published weights." = "Yayımlanan ağırlıkları doğrulamak için depo dosyaları incelenemedi.";
 "Couldn't get your fans to max in time." = "Fanlar zamanında en yükseğe çıkarılamadı.";
 "Couldn't install the mtplx terminal command (%@). The app is unaffected." = "mtplx terminal komutu kurulamadı (%@). Uygulama bundan etkilenmez.";
 "Couldn't load models" = "Modeller yüklenemedi";
@@ -1380,6 +1381,7 @@
 "Source checkout on PATH (%@). The app uses its own runtime." = "PATH üzerinde kaynak kopyası (%@). Uygulama kendi çalışma ortamını kullanır.";
 "Source checkout runtime active. Existing terminal command left unchanged." = "Kaynak kopyası çalışma ortamı etkin. Mevcut terminal komutu değiştirilmedi.";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Kaynak algılandı ama biçim tanıdık değil. Forge BF16 yerel tarifini deneyecek; Plan adımını dikkatle gözden geçirin.";
+"Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge." = "Kaynak yalnızca yapılandırma içeriyor — model ağırlığı (*.safetensors) bulunmadığından Forge ile oluşturulacak bir şey yok.";
 "Spawning the hidden mtplx serve process." = "Gizli mtplx serve işlemi başlatılıyor.";
 "Speed" = "Hız";
 "Speed Truth" = "Hız gerçeği";

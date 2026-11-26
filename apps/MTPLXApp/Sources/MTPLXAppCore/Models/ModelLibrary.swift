@@ -219,6 +219,17 @@ public struct ModelLibrary: Equatable, Sendable {
     }
 
     static func hfRepoID(fromRepoDirectory repoDir: URL, snapshot: URL) -> String? {
+        let name = repoDir.lastPathComponent
+        if name.hasPrefix("models--") {
+            let rest = String(name.dropFirst("models--".count))
+            if let sep = rest.range(of: "--") {
+                let org = String(rest[..<sep.lowerBound])
+                let repo = String(rest[sep.upperBound...])
+                if !org.isEmpty, !repo.isEmpty {
+                    return "\(org)/\(repo)"
+                }
+            }
+        }
         let sourceURL = snapshot.appendingPathComponent(".mtplx-source.json")
         if let data = try? Data(contentsOf: sourceURL),
            let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -226,14 +237,7 @@ public struct ModelLibrary: Equatable, Sendable {
            recorded.contains("/") {
             return recorded
         }
-        let name = repoDir.lastPathComponent
-        guard name.hasPrefix("models--") else { return nil }
-        let rest = String(name.dropFirst("models--".count))
-        guard let sep = rest.range(of: "--") else { return nil }
-        let org = String(rest[..<sep.lowerBound])
-        let repo = String(rest[sep.upperBound...])
-        guard !org.isEmpty, !repo.isEmpty else { return nil }
-        return "\(org)/\(repo)"
+        return nil
     }
 
     /// Discovers complete direct-child and HF-cache snapshot installs in root

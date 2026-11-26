@@ -251,7 +251,7 @@
 "avg %@" = "prom. %@";
 "Avg Prefill" = "Prellenado medio";
 "Awaiting reasoning..." = "Esperando el razonamiento...";
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Fuente AWQ detectada (formato vLLM/SGLang). Forge convertirá el cuerpo a MLX-affine y extraerá el sidecar MTP.";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Fuente AWQ detectada (formato compressed-tensors). Forge convertirá el cuerpo a MLX-affine y extraerá el sidecar MTP.";
 "Back" = "Atrás";
 "Back to previous step" = "Volver al paso anterior";
 "Bank capacity" = "Capacidad del banco";
@@ -428,6 +428,7 @@
 "Couldn't add that model. Check the repo and try again." = "No se pudo añadir ese modelo. Comprueba el repositorio y vuelve a intentarlo.";
 "Couldn't check the latest release, but the installed runtime is usable." = "No se pudo comprobar la última versión, pero el runtime instalado es utilizable.";
 "Couldn't fetch config.json." = "No se pudo obtener config.json.";
+"Couldn't inspect repository files to verify published weights." = "No se pudieron inspeccionar los archivos del repositorio para verificar los pesos publicados.";
 "Couldn't get your fans to max in time." = "No se pudieron llevar los ventiladores al máximo a tiempo.";
 "Couldn't install the mtplx terminal command (%@). The app is unaffected." = "No se pudo instalar el comando de terminal mtplx (%@). La app no se ve afectada.";
 "Couldn't load models" = "No se pudieron cargar los modelos";
@@ -1380,6 +1381,7 @@
 "Source checkout on PATH (%@). The app uses its own runtime." = "Copia de trabajo en el PATH (%@). La app usa su propio runtime.";
 "Source checkout runtime active. Existing terminal command left unchanged." = "Runtime de la copia de trabajo activo. El comando existente del terminal se mantuvo sin cambios.";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Código fuente detectado pero el formato no es reconocido. Forge intentará una receta nativa en BF16; revisa el paso Plan atentamente.";
+"Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge." = "La fuente solo contiene configuración — no hay pesos del modelo (*.safetensors), por lo que no hay nada que forjar.";
 "Spawning the hidden mtplx serve process." = "Generando el proceso oculto mtplx serve.";
 "Speed" = "Velocidad";
 "Speed Truth" = "Velocidad real";

@@ -251,7 +251,7 @@
 "avg %@" = "متوسط %@";
 "Avg Prefill" = "متوسط التعبئة المسبقة";
 "Awaiting reasoning..." = "في انتظار التفكير المنطقي...";
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "تم اكتشاف مصدر AWQ (تنسيق vLLM/SGLang). سيقوم Forge بتحويل الجسم إلى MLX-affine واستخراج ملحق MTP الجانبي.";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "تم اكتشاف مصدر AWQ (تنسيق compressed-tensors). سيقوم Forge بتحويل الجسم إلى MLX-affine واستخراج ملحق MTP الجانبي.";
 "Back" = "رجوع";
 "Back to previous step" = "الرجوع إلى الخطوة السابقة";
 "Bank capacity" = "سعة SessionBank";
@@ -430,6 +430,7 @@
 "Couldn't add that model. Check the repo and try again." = "تعذرت إضافة ذلك النموذج. تحقق من المستودع وحاول مرة أخرى.";
 "Couldn't check the latest release, but the installed runtime is usable." = "تعذر التحقق من أحدث إصدار، ولكن بيئة التشغيل المثبتة قابلة للاستخدام.";
 "Couldn't fetch config.json." = "تعذر جلب config.json.";
+"Couldn't inspect repository files to verify published weights." = "تعذر فحص ملفات المستودع للتحقق من الأوزان المنشورة.";
 "Couldn't get your fans to max in time." = "تعذر رفع سرعة المراوح إلى الحد الأقصى في الوقت المحدد.";
 "Couldn't install the mtplx terminal command (%@). The app is unaffected." = "تعذر تثبيت أمر mtplx لـ Terminal (%@). التطبيق لم يتأثر.";
 "Couldn't load models" = "تعذر تحميل النماذج";
@@ -1380,6 +1381,7 @@
 "Source checkout on PATH (%@). The app uses its own runtime." = "تنزيل المصدر موجود في PATH (%@). يستخدم التطبيق بيئة التشغيل الخاصة به.";
 "Source checkout runtime active. Existing terminal command left unchanged." = "بيئة تشغيل تنزيل المصدر نشطة. تم ترك أمر Terminal الحالي دون تغيير.";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "تم اكتشاف المصدر ولكن التنسيق غير مألوف. سيحاول Forge تطبيق وصفة BF16 أصلية؛ راجع خطوة الخطة بعناية.";
+"Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge." = "المصدر يحتوي على ملفات الإعدادات فقط — لا توجد أوزان نموذج (*.safetensors)، لذا لا يوجد ما يمكن بناؤه بواسطة Forge.";
 "Spawning the hidden mtplx serve process." = "جارٍ تشغيل عملية خادم mtplx المخفية.";
 "Speed" = "السرعة";
 "Speed Truth" = "حقيقة السرعة";

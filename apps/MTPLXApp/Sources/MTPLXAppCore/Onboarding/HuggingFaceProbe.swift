@@ -174,18 +174,46 @@ public struct HuggingFaceProbe: Sendable {
         }
 
         let hasMTP = Self.configDeclaresMTP(config)
+        let treePaths = await fetchRepoTreePaths(repo: repo)
         if !hasMTP {
             return ForgeSourceProbe(
                 verdict: .noMtpHeads,
                 hfRepo: repo,
-                sourceFormat: Self.classifySourceFormat(config: config, hasMTP: false),
+                sourceFormat: Self.classifySourceFormat(
+                    config: config,
+                    hasMTP: false,
+                    files: treePaths ?? []
+                ),
                 hasMtpWeights: false,
                 message: tr("Architecture has no MTP heads. Forge cannot synthesize them — pick a model with `mtp_num_hidden_layers > 0` in config.json.")
             )
         }
 
-        let hasSidecar = await checkSidecarPublished(repo: repo)
-        let format = Self.classifySourceFormat(config: config, hasMTP: true)
+        guard let paths = treePaths else {
+            return ForgeSourceProbe(
+                verdict: .probeFailed,
+                hfRepo: repo,
+                sourceFormat: .unknown,
+                hasMtpWeights: false,
+                message: tr("Couldn't inspect repository files to verify published weights."),
+                diagnostic: "tree_unavailable"
+            )
+        }
+
+        let hasPublishedWeights = Self.treeHasPublishedWeights(paths)
+        let format = Self.classifySourceFormat(config: config, hasMTP: true, files: paths)
+        if !hasPublishedWeights {
+            return ForgeSourceProbe(
+                verdict: .noMtpHeads,
+                hfRepo: repo,
+                sourceFormat: format,
+                hasMtpWeights: false,
+                message: tr("Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge."),
+                diagnostic: "missing_weights"
+            )
+        }
+
+        let hasSidecar = Self.treeHasMTPSidecar(paths)
         let hasMtpWeights = hasSidecar || format == .mlxAffineWithMtp
         return ForgeSourceProbe(
             verdict: .forgeable,
@@ -224,30 +252,36 @@ public struct HuggingFaceProbe: Sendable {
         }
     }
 
-    /// Classify the source artifact's quantization layout from the
-    /// `config.json` we already fetched. Detection priority:
+    /// Classify the source artifact's quantization layout from `config.json`
+    /// and the published file tree (matching `mtplx/commands/forge.py:523`).
+    /// Detection priority:
     ///
-    /// 1. `quantization_config.quant_method == "compressed-tensors"`
-    ///    or weight format hints → compressed-tensors AWQ (vLLM/SGLang
-    ///    target; cyankiwi pattern). Needs the AWQ → MLX-affine path.
-    /// 2. `mlx_lm_extra_tensors.mtp_file` present → already an MLX
-    ///    artifact with packed MTP sidecar. Verify-only.
-    /// 3. `quantization` block with MLX-style fields → mlxAffine.
-    /// 4. Default: BF16 native if MTP, otherwise `.hfSafetensors`.
-    ///
-    /// `unknown` is reserved for genuinely uncategorisable cases —
-    /// PlanStage warns the user and defaults to the BF16-native
-    /// recipe.
-    static func classifySourceFormat(config: [String: Any], hasMTP: Bool) -> ForgeSourceFormat {
-        if let quantConfig = config["quantization_config"] as? [String: Any] {
-            let method = (quantConfig["quant_method"] as? String)?.lowercased() ?? ""
-            let format = (quantConfig["format"] as? String)?.lowercased() ?? ""
-            let isCompressedTensors = method == "compressed-tensors"
-                || method == "compressed_tensors"
-                || format.contains("compressed-tensors")
-                || format.contains("compressed_tensors")
-            let isAWQ = method == "awq" || method.contains("awq")
-            if isCompressedTensors || isAWQ {
+    /// 1. `quantization_config` indicating compressed-tensors NVFP4 / FP4
+    ///    (`nvfp4`/`fp4` hints or `config_groups.*.weights.type == "float"`) →
+    ///    `.unknown` (never misclassified as AWQ).
+    /// 2. `quantization_config.quant_method == "compressed-tensors"` INT4 or
+    ///    AWQ hints → `.compressedTensorsAwq`. Needs the AWQ → MLX-affine path.
+    /// 3. `mlx_lm_extra_tensors.mtp_file` present → already an MLX artifact
+    ///    with packed MTP sidecar. Verify-only.
+    /// 4. `quantization` block with MLX-style fields → `.mlxAffine`.
+    /// 5. Unquantized default: `.bf16Native` when MTP is declared (and weights
+    ///    are present when `files` is supplied), `.hfSafetensors` when
+    ///    published safetensors weights exist, otherwise `.unknown` for
+    ///    config-only repos with no weight files.
+    static func classifySourceFormat(
+        config: [String: Any],
+        hasMTP: Bool,
+        files: [String]? = nil
+    ) -> ForgeSourceFormat {
+        let textConfig = (config["text_config"] as? [String: Any]) ?? [:]
+        let quantConfig = (config["quantization_config"] as? [String: Any])
+            ?? (textConfig["quantization_config"] as? [String: Any])
+        if let quantConfig {
+            let quantText = Self.quantizationText(quantConfig)
+            if Self.isCompressedTensorsNVFP4(quant: quantConfig, quantText: quantText) {
+                return .unknown
+            }
+            if Self.isCompressedTensorsAWQ(quant: quantConfig, quantText: quantText) {
                 return .compressedTensorsAwq
             }
         }
@@ -255,16 +289,87 @@ public struct HuggingFaceProbe: Sendable {
            extras["mtp_file"] != nil {
             return .mlxAffineWithMtp
         }
-        if config["quantization"] is [String: Any] {
+        if config["quantization"] is [String: Any] || textConfig["quantization"] is [String: Any] {
             return .mlxAffine
         }
-        return hasMTP ? .bf16Native : .hfSafetensors
+        if let files {
+            guard Self.treeHasPublishedWeights(files) else {
+                return .unknown
+            }
+            return hasMTP ? .bf16Native : .hfSafetensors
+        }
+        return hasMTP ? .bf16Native : .unknown
+    }
+
+    private static func quantizationText(_ quant: [String: Any]) -> String {
+        var parts: [String] = []
+        for key in ["quant_method", "format", "bits", "group_size", "desc_act", "scheme"] {
+            if let value = quant[key] {
+                parts.append(String(describing: value))
+            }
+        }
+        for value in quant.values {
+            if let str = value as? String {
+                parts.append(str)
+            }
+        }
+        return parts.joined(separator: " ").lowercased()
+    }
+
+    private static func isCompressedTensorsNVFP4(quant: [String: Any], quantText: String) -> Bool {
+        if quantText.contains("nvfp4") || quantText.contains("fp4") {
+            return true
+        }
+        let method = (quant["quant_method"] as? String)?.lowercased() ?? ""
+        guard method == "compressed-tensors" || method == "compressed_tensors" else {
+            return false
+        }
+        guard let groups = quant["config_groups"] as? [String: Any] else {
+            return false
+        }
+        for value in groups.values {
+            guard let group = value as? [String: Any],
+                  let weights = group["weights"] as? [String: Any],
+                  let weightType = (weights["type"] as? String)?.lowercased()
+            else { continue }
+            if weightType == "float" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isCompressedTensorsAWQ(quant: [String: Any], quantText: String) -> Bool {
+        let method = (quant["quant_method"] as? String)?.lowercased() ?? ""
+        let format = (quant["format"] as? String)?.lowercased() ?? ""
+        if method == "awq" || method.contains("awq") || quantText.contains("autoawq") || quantText.contains("awq") {
+            return true
+        }
+        let isCompressedTensors = method == "compressed-tensors"
+            || method == "compressed_tensors"
+            || format.contains("compressed-tensors")
+            || format.contains("compressed_tensors")
+            || quantText.contains("compressed")
+        guard isCompressedTensors else { return false }
+        guard let groups = quant["config_groups"] as? [String: Any] else {
+            return true
+        }
+        for value in groups.values {
+            guard let group = value as? [String: Any],
+                  let weights = group["weights"] as? [String: Any],
+                  let weightType = (weights["type"] as? String)?.lowercased()
+            else { continue }
+            if weightType == "int" {
+                return true
+            }
+        }
+        return false
     }
 
     private static func forgeableMessage(format: ForgeSourceFormat, hasSidecar: Bool) -> String {
         switch format {
         case .compressedTensorsAwq:
-            return tr("AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar.")
+            return tr("AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar.")
         case .mlxAffineWithMtp:
             return tr("MLX-affine artifact with packed MTP sidecar. Forge will requantize the body and re-pack.")
         case .mlxAffine:
@@ -544,21 +649,31 @@ public struct HuggingFaceProbe: Sendable {
 
     // MARK: - Step 2: GET <endpoint>/api/models/<repo>/tree/main
 
-    private func checkSidecarPublished(repo: String) async -> Bool {
+    private func fetchRepoTreePaths(repo: String) async -> [String]? {
         guard let url = URL(string: "\(endpointBase)/api/models/\(repo)/tree/main") else {
-            return false
+            return nil
         }
         guard let (status, body) = try? await runner(url, "GET"), status == 200 else {
-            // On any tree-listing failure we conservatively assume the
-            // sidecar is missing — the user-visible verdict drops to
-            // amber `.missingSidecar` rather than crashing the probe.
-            return false
+            return nil
         }
         guard let entries = try? JSONSerialization.jsonObject(with: body) as? [[String: Any]] else {
-            return false
+            return nil
         }
-        for entry in entries {
-            let path = (entry["path"] as? String)?.lowercased() ?? ""
+        return entries.compactMap { $0["path"] as? String }
+    }
+
+    static func treeHasPublishedWeights(_ paths: [String]) -> Bool {
+        paths.contains { rawPath in
+            let lower = rawPath.lowercased()
+            let basename = (lower as NSString).lastPathComponent
+            return lower.hasSuffix(".safetensors")
+                || basename == "model.safetensors.index.json"
+        }
+    }
+
+    static func treeHasMTPSidecar(_ paths: [String]) -> Bool {
+        for rawPath in paths {
+            let path = rawPath.lowercased()
             if path == "mtp.safetensors"
                 || path == "model-mtp.safetensors"
                 || path == "mtp/weights.safetensors"
@@ -569,6 +684,16 @@ public struct HuggingFaceProbe: Sendable {
             }
         }
         return false
+    }
+
+    private func checkSidecarPublished(repo: String) async -> Bool {
+        guard let paths = await fetchRepoTreePaths(repo: repo) else {
+            // On any tree-listing failure we conservatively assume the
+            // sidecar is missing — the user-visible verdict drops to
+            // amber `.missingSidecar` rather than crashing the probe.
+            return false
+        }
+        return Self.treeHasMTPSidecar(paths)
     }
 
     // MARK: - Architecture detection (config-only, no weight inspection)

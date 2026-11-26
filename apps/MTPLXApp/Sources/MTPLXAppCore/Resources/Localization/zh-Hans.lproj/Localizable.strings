@@ -251,7 +251,7 @@
 "avg %@" = "平均 %@";
 "Avg Prefill" = "平均预填充";
 "Awaiting reasoning..." = "等待推理...";
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "检测到 AWQ 源（vLLM/SGLang 格式）。Forge 会将主体转换为 MLX-affine 并提取 MTP 边车文件。";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "检测到 AWQ 源（compressed-tensors 格式）。Forge 会将主体转换为 MLX-affine 并提取 MTP 边车文件。";
 "Back" = "返回";
 "Back to previous step" = "返回上一步";
 "Bank capacity" = "会话库容量";
@@ -430,6 +430,7 @@
 "Couldn't add that model. Check the repo and try again." = "无法添加该模型。请检查模型仓库并重试。";
 "Couldn't check the latest release, but the installed runtime is usable." = "无法检查最新版本，但已安装的运行时可用。";
 "Couldn't fetch config.json." = "无法获取 config.json。";
+"Couldn't inspect repository files to verify published weights." = "无法检查仓库文件以验证已发布的权重。";
 "Couldn't get your fans to max in time." = "未能及时将风扇转速提升至最大。";
 "Couldn't install the mtplx terminal command (%@). The app is unaffected." = "无法安装 mtplx 终端命令 (%@)。应用不受影响。";
 "Couldn't load models" = "无法加载模型";
@@ -1380,6 +1381,7 @@
 "Source checkout on PATH (%@). The app uses its own runtime." = "PATH 中的源代码检出 (%@)。应用使用自有的运行时。";
 "Source checkout runtime active. Existing terminal command left unchanged." = "源代码检出运行时处于活跃状态。现有终端命令保持不变。";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "检测到源但格式未知。Forge 将尝试采用 BF16 原生方案；请仔细检查“规划”步骤。";
+"Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge." = "该源仅包含配置文件 — 不存在模型权重（*.safetensors），因此没有可供 Forge 构建的内容。";
 "Spawning the hidden mtplx serve process." = "正在启动隐藏的 mtplx serve 进程。";
 "Speed" = "速度";
 "Speed Truth" = "速度实况";

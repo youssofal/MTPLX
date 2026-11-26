@@ -251,7 +251,7 @@
 "avg %@" = "avg %@";
 "Avg Prefill" = "Avg Prefill";
 "Awaiting reasoning..." = "Awaiting reasoning...";
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar.";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar.";
 "Back" = "Back";
 "Back to previous step" = "Back to previous step";
 "Bank capacity" = "Bank capacity";
@@ -430,6 +430,7 @@
 "Couldn't add that model. Check the repo and try again." = "Couldn't add that model. Check the repo and try again.";
 "Couldn't check the latest release, but the installed runtime is usable." = "Couldn't check the latest release, but the installed runtime is usable.";
 "Couldn't fetch config.json." = "Couldn't fetch config.json.";
+"Couldn't inspect repository files to verify published weights." = "Couldn't inspect repository files to verify published weights.";
 "Couldn't get your fans to max in time." = "Couldn't get your fans to max in time.";
 "Couldn't install the mtplx terminal command (%@). The app is unaffected." = "Couldn't install the mtplx terminal command (%@). The app is unaffected.";
 "Couldn't load models" = "Couldn't load models";
@@ -1380,6 +1381,7 @@
 "Source checkout on PATH (%@). The app uses its own runtime." = "Source checkout on PATH (%@). The app uses its own runtime.";
 "Source checkout runtime active. Existing terminal command left unchanged." = "Source checkout runtime active. Existing terminal command left unchanged.";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully.";
+"Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge." = "Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge.";
 "Spawning the hidden mtplx serve process." = "Spawning the hidden mtplx serve process.";
 "Speed" = "Speed";
 "Speed Truth" = "Speed Truth";

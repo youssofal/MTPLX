@@ -251,7 +251,7 @@
 "avg %@" = "平均 %@";
 "Avg Prefill" = "平均プリフィル";
 "Awaiting reasoning..." = "推論を待機中...";
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQソース（vLLM/SGLang形式）を検出しました。Forgeが本体をMLX-affineに変換し、MTPサイドカーを抽出します。";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQソース（compressed-tensors形式）を検出しました。Forgeが本体をMLX-affineに変換し、MTPサイドカーを抽出します。";
 "Back" = "戻る";
 "Back to previous step" = "前のステップに戻る";
 "Bank capacity" = "バンク容量";
@@ -430,6 +430,7 @@
 "Couldn't add that model. Check the repo and try again." = "そのモデルを追加できませんでした。リポジトリを確認してからもう一度お試しください。";
 "Couldn't check the latest release, but the installed runtime is usable." = "最新リリースを確認できませんでしたが、インストール済みのランタイムは使用できます。";
 "Couldn't fetch config.json." = "config.jsonを取得できませんでした。";
+"Couldn't inspect repository files to verify published weights." = "公開されている重みを確認するためにリポジトリファイルを検査できませんでした。";
 "Couldn't get your fans to max in time." = "時間内にファンを最大にできませんでした。";
 "Couldn't install the mtplx terminal command (%@). The app is unaffected." = "mtplxターミナルコマンドをインストールできませんでした（%@）。アプリには影響ありません。";
 "Couldn't load models" = "モデルを読み込めませんでした";
@@ -1380,6 +1381,7 @@
 "Source checkout on PATH (%@). The app uses its own runtime." = "PATH上のソースチェックアウト（%@）。アプリは独自のランタイムを使用します。";
 "Source checkout runtime active. Existing terminal command left unchanged." = "ソースチェックアウトランタイムがアクティブです。既存のターミナルコマンドは変更されません。";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "ソースが検出されましたがフォーマットが不明です。ForgeはBF16ネイティブレシピを試行します。「プラン」ステップを慎重に確認してください。";
+"Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge." = "ソースは設定ファイルのみです — モデルの重み（*.safetensors）が存在しないため、Forgeでビルドできるものがありません。";
 "Spawning the hidden mtplx serve process." = "非表示のmtplx serveプロセスを生成中。";
 "Speed" = "速度";
 "Speed Truth" = "速度の実態";

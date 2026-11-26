@@ -155,6 +155,15 @@ struct FanControlInstaller: Sendable {
         return nil
     }
 
+    /// True when a live ThermalForge v0.2+ daemon socket (`/var/run/thermalforge.sock`,
+    /// root-owned in production) is present and responsive. Used consistently by
+    /// `helperPresent(requireMaxHold: true)`, `ensureReady`, and `install` so a
+    /// socket-only v0.2 install is treated as ready without kicking off a redundant
+    /// reinstall or failing setup solely because no CLI binary is on PATH.
+    var hasLiveV2DaemonSocket: Bool {
+        detectedDaemonSocket()?.supportsMaxHold == true
+    }
+
     /// The CLI can use a running ThermalForge v0.2+ (`/var/run/thermalforge.sock`)
     /// or v0.1 (`/tmp/thermalforge.sock`) daemon socket, `~/.mtplx/bin/thermalforge`,
     /// or an executable on the (expanded) PATH; the ThermalForge app bundle alone is
@@ -245,6 +254,15 @@ struct FanControlInstaller: Sendable {
         status: (String) -> Void
     ) -> FanControlSetupResult {
         status("Checking fan control")
+
+        // Consistent max-hold readiness: if a live root-owned v0.2+ daemon
+        // socket is already present and responsive, fan control is ready
+        // without requiring a CLI binary on PATH or kicking off a redundant
+        // `max --install` (matches `mtplx/thermal.py`'s daemon socket path).
+        if hasLiveV2DaemonSocket {
+            status("Fan control ready")
+            return FanControlSetupResult(ok: true, exitCode: 0, message: tr("Fan control ready"))
+        }
 
         let statusCheck = runCommand(
             executable: executable,

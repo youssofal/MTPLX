@@ -251,7 +251,7 @@
 "avg %@" = "औसत %@";
 "Avg Prefill" = "औसत प्रीफ़िल";
 "Awaiting reasoning..." = "तर्क की प्रतीक्षा की जा रही है...";
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ स्रोत का पता चला (vLLM/SGLang प्रारूप)। Forge बॉडी को MLX-affine में बदलेगा और MTP साइडकार निकालेगा।";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ स्रोत का पता चला (compressed-tensors प्रारूप)। Forge बॉडी को MLX-affine में बदलेगा और MTP साइडकार निकालेगा।";
 "Back" = "वापस";
 "Back to previous step" = "पिछले चरण पर वापस जाएं";
 "Bank capacity" = "बैंक क्षमता";
@@ -430,6 +430,7 @@
 "Couldn't add that model. Check the repo and try again." = "वह मॉडल नहीं जोड़ा जा सका। रेपो जांचें और पुनः प्रयास करें।";
 "Couldn't check the latest release, but the installed runtime is usable." = "नवीनतम रिलीज़ की जांच नहीं की जा सकी, लेकिन स्थापित रनटाइम उपयोग करने योग्य है।";
 "Couldn't fetch config.json." = "config.json प्राप्त नहीं किया जा सका।";
+"Couldn't inspect repository files to verify published weights." = "प्रकाशित वेट्स सत्यापित करने के लिए रिपॉजिटरी फ़ाइलों की जांच नहीं की जा सकी।";
 "Couldn't get your fans to max in time." = "समय पर आपके पंखों को अधिकतम तक नहीं पहुंचाया जा सका।";
 "Couldn't install the mtplx terminal command (%@). The app is unaffected." = "mtplx टर्मिनल कमांड (%@) स्थापित नहीं की जा सकी। ऐप अप्रभावित है।";
 "Couldn't load models" = "मॉडल लोड नहीं किए जा सके";
@@ -1380,6 +1381,7 @@
 "Source checkout on PATH (%@). The app uses its own runtime." = "PATH (%@) पर स्रोत चेकआउट। ऐप अपने रनटाइम का उपयोग करता है।";
 "Source checkout runtime active. Existing terminal command left unchanged." = "स्रोत चेकआउट रनटाइम सक्रिय। मौजूदा टर्मिनल कमांड अपरिवर्तित रही।";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "स्रोत का पता चला लेकिन प्रारूप अपरिचित है। Forge BF16-नेटिव रेसिपी का प्रयास करेगा; योजना चरण की सावधानीपूर्वक समीक्षा करें।";
+"Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge." = "स्रोत केवल कॉन्फ़िगरेशन वाला है — कोई मॉडल वेट्स (*.safetensors) मौजूद नहीं हैं, इसलिए Forge करने के लिए कुछ भी नहीं है।";
 "Spawning the hidden mtplx serve process." = "छिपी हुई mtplx serve प्रक्रिया शुरू की जा रही है।";
 "Speed" = "गति";
 "Speed Truth" = "गति सत्य";

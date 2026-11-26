@@ -4381,6 +4381,8 @@ final class MTPLXAppCoreTests: XCTestCase {
         try "{}".write(to: model.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         try "{}".write(to: model.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
         try "{}".write(to: model.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
+        try #"{"weight_map":{"model.embed_tokens.weight":"model.safetensors"}}"#
+            .write(to: model.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
         try Data([0]).write(to: model.appendingPathComponent("mtp.safetensors"))
         try Data([0]).write(to: model.appendingPathComponent("model.safetensors"))
         let option = MTPLXModelOption(
@@ -4426,6 +4428,8 @@ final class MTPLXAppCoreTests: XCTestCase {
         try "{}".write(to: model.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         try "{}".write(to: model.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
         try "{}".write(to: model.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
+        try #"{"weight_map":{"model.embed_tokens.weight":"model.safetensors"}}"#
+            .write(to: model.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
         try Data([0]).write(to: model.appendingPathComponent("mtp.safetensors"))
         try Data([0]).write(to: model.appendingPathComponent("model.safetensors"))
         let option = MTPLXModelOption(
@@ -12759,6 +12763,58 @@ final class Lane7AppCLIParityTests: XCTestCase {
             "renamed official pack directory must never receive --unsafe-force-unverified"
         )
 
+        // Direct HF Hub cache snapshot path under an official repo whose basename
+        // is `<rev>` and whose manifest is corrupted (`research-all-q8`) MUST
+        // inspect the enclosing `models--<owner>--<repo>` parent directory so it
+        // recognizes the official catalog pack and NEVER emits --unsafe-force-unverified.
+        let hfCorruptedInkling = dir
+            .appendingPathComponent("hub/models--Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality/snapshots/newbadstamp", isDirectory: true)
+        try FileManager.default.createDirectory(at: hfCorruptedInkling, withIntermediateDirectories: true)
+        try #"{"display_name":"Inkling 2 Mini Research Q8 Experts","recipe":"research-all-q8","source":"thinkingmachines/Inkling-2-Mini"}"#
+            .write(to: hfCorruptedInkling.appendingPathComponent("mtplx-pack.json"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(
+            MTPLXModelOption.representsOfficialCatalogPack(hfCorruptedInkling.path),
+            "HF cache snapshot under models--Youssofal--... must be recognized as an official catalog pack"
+        )
+        XCTAssertNil(
+            MTPLXModelOption.option(matching: hfCorruptedInkling.path),
+            "corrupted Inkling HF snapshot must still fail packIdentityProblem on option(matching:)"
+        )
+        let hfCorruptedInklingCmd = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(executablePath: fake.path, model: hfCorruptedInkling.path, profile: "auto"),
+            target: .chat
+        )
+        XCTAssertFalse(
+            hfCorruptedInklingCmd.arguments.contains("--unsafe-force-unverified"),
+            "corrupted official HF cache snapshot must never receive --unsafe-force-unverified"
+        )
+
+        // Third-party remote HF repos sharing an official repo basename MUST NOT
+        // match the official catalog (owner/repo must match in full).
+        let thirdPartyLookalikes = [
+            "alice/Inkling-2-Mini-MTPLX-Optimized-Quality",
+            "https://huggingface.co/alice/Inkling-2-Mini-MTPLX-Optimized-Quality",
+            "alice/Qwen3.8-27B-MTPLX-Optimized-Speed",
+        ]
+        for ref in thirdPartyLookalikes {
+            XCTAssertNil(
+                MTPLXModelOption.option(matching: ref),
+                "third-party remote repo \(ref) must not match an official catalog entry by basename"
+            )
+            XCTAssertFalse(
+                MTPLXModelOption.representsOfficialCatalogPack(ref),
+                "third-party remote repo \(ref) must not be treated as an official catalog pack"
+            )
+            let cmd = try builder.buildServeCommand(
+                configuration: MTPLXAppConfiguration(executablePath: fake.path, model: ref, profile: "auto"),
+                target: .chat
+            )
+            XCTAssertTrue(
+                cmd.arguments.contains("--unsafe-force-unverified"),
+                "third-party remote repo \(ref) should keep --unsafe-force-unverified"
+            )
+        }
+
         let customModels = [
             "mlx-community/Llama-3.3-70B-Instruct-4bit",
             "/models/qwen",
@@ -12896,5 +12952,95 @@ final class Lane7AppCLIParityTests: XCTestCase {
             probe.helperPresent(requireMaxHold: true),
             "legacy v0.1 socket does not support plain max holds"
         )
+    }
+
+    func testFanControlInstallerEnsureReadyAcceptsSocketOnlyV2WithoutReinstall() throws {
+        let root = try temporaryDirectory(prefix: "tf-setup")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socketRoot: URL
+        if root.appendingPathComponent("v2.sock").path.utf8.count < 100 {
+            socketRoot = root
+        } else {
+            let short = URL(fileURLWithPath: "/tmp/mtplx-tfs-\(String(UUID().uuidString.prefix(8)))", isDirectory: true)
+            try FileManager.default.createDirectory(at: short, withIntermediateDirectories: true)
+            socketRoot = short
+        }
+        defer {
+            if socketRoot != root {
+                try? FileManager.default.removeItem(at: socketRoot)
+            }
+        }
+
+        let logFile = root.appendingPathComponent("invocations.log")
+        let fakeCLI = root.appendingPathComponent("mtplx")
+        try """
+        #!/bin/sh
+        echo "$@" >> "\(logFile.path)"
+        if [ "$2" = "--status" ]; then
+          echo '{"ok":true,"detection":{"available":false}}'
+          exit 0
+        fi
+        echo '{"ok":false,"message":"redundant install attempted"}'
+        exit 1
+        """.write(to: fakeCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+
+        let env: [String: String] = [
+            "HOME": root.path,
+            "PATH": "",
+            "MTPLX_APP_DISABLE_STANDARD_PATHS": "1",
+        ]
+        let v2Socket = socketRoot.appendingPathComponent("v2.sock").path
+        let v1Socket = socketRoot.appendingPathComponent("v1.sock").path
+
+        // 1. Live v0.2 socket with NO CLI binary on PATH: setup succeeds without
+        //    failing or kicking off a redundant `max --install`.
+        let v2FD = try bindUnixSocket(at: v2Socket, listen: true)
+        defer { Darwin.close(v2FD) }
+
+        let v2Installer = FanControlInstaller(
+            processEnvironment: env,
+            daemonSocketPaths: [v2Socket],
+            legacyDaemonSocketPaths: [v1Socket],
+            requireRootOwnedSocket: false
+        )
+        XCTAssertTrue(v2Installer.helperPresent(requireMaxHold: true))
+        var v2Statuses: [String] = []
+        let v2Result = v2Installer.ensureReady(
+            executable: fakeCLI,
+            subprocess: SubprocessInterruptBox(),
+            status: { v2Statuses.append($0) }
+        )
+        XCTAssertTrue(v2Result.ok, "live socket-only v0.2 daemon must pass setup: \(v2Result.message)")
+        XCTAssertEqual(v2Result.exitCode, 0)
+        XCTAssertEqual(v2Statuses, ["Checking fan control", "Fan control ready"])
+        let loggedAfterV2 = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
+        XCTAssertFalse(
+            loggedAfterV2.contains("--install"),
+            "socket-only v0.2 setup must not trigger a redundant max --install: \(loggedAfterV2)"
+        )
+
+        // 2. Legacy v0.1 socket ONLY (no v0.2 socket, no CLI binary): does NOT
+        //    satisfy max-hold readiness, so setup falls through to status/install.
+        let v1FD = try bindUnixSocket(at: v1Socket, listen: true)
+        defer { Darwin.close(v1FD) }
+
+        let v1OnlyInstaller = FanControlInstaller(
+            processEnvironment: env,
+            daemonSocketPaths: [],
+            legacyDaemonSocketPaths: [v1Socket],
+            requireRootOwnedSocket: false
+        )
+        XCTAssertFalse(v1OnlyInstaller.helperPresent(requireMaxHold: true))
+        var v1Statuses: [String] = []
+        let v1Result = v1OnlyInstaller.ensureReady(
+            executable: fakeCLI,
+            subprocess: SubprocessInterruptBox(),
+            status: { v1Statuses.append($0) }
+        )
+        XCTAssertFalse(v1Result.ok, "legacy v0.1 socket without CLI binary must not masquerade as max-hold ready")
+        XCTAssertTrue(v1Statuses.contains("Installing fan control"))
+        let loggedAfterV1 = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
+        XCTAssertTrue(loggedAfterV1.contains("max --install --json"))
     }
 }

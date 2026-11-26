@@ -265,7 +265,11 @@ final class LocalFolderModelTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try "{}".write(to: folder.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         try "{}".write(to: folder.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: folder.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
+        try #"{"weight_map":{"model.embed_tokens.weight":"model.safetensors"}}"#
+            .write(to: folder.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
         try Data([0]).write(to: folder.appendingPathComponent("model.safetensors"))
+        try Data([0]).write(to: folder.appendingPathComponent("mtp.safetensors"))
         return folder
     }
 }

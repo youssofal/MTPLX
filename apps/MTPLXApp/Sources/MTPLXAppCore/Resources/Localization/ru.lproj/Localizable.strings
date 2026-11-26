@@ -251,7 +251,7 @@
 "avg %@" = "средн. %@";
 "Avg Prefill" = "Средний префилл";
 "Awaiting reasoning..." = "Ожидание рассуждений...";
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Обнаружен источник AWQ (формат vLLM/SGLang). Forge преобразует тело в MLX-affine и извлечёт сайдкар MTP.";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Обнаружен источник AWQ (формат compressed-tensors). Forge преобразует тело в MLX-affine и извлечёт сайдкар MTP.";
 "Back" = "Назад";
 "Back to previous step" = "К предыдущему шагу";
 "Bank capacity" = "Ёмкость банка";
@@ -428,6 +428,7 @@
 "Couldn't add that model. Check the repo and try again." = "Не удалось добавить эту модель. Проверьте репозиторий и повторите попытку.";
 "Couldn't check the latest release, but the installed runtime is usable." = "Не удалось проверить последний выпуск, но установленная среда выполнения пригодна к работе.";
 "Couldn't fetch config.json." = "Не удалось получить config.json.";
+"Couldn't inspect repository files to verify published weights." = "Не удалось проверить файлы репозитория для подтверждения опубликованных весов.";
 "Couldn't get your fans to max in time." = "Не удалось вовремя разогнать вентиляторы до максимума.";
 "Couldn't install the mtplx terminal command (%@). The app is unaffected." = "Не удалось установить команду терминала mtplx (%@). На приложение это не влияет.";
 "Couldn't load models" = "Не удалось загрузить модели";
@@ -1380,6 +1381,7 @@
 "Source checkout on PATH (%@). The app uses its own runtime." = "Рабочая копия исходного кода в PATH (%@). Приложение использует собственную среду выполнения.";
 "Source checkout runtime active. Existing terminal command left unchanged." = "Среда выполнения рабочей копии активна. Существующая терминальная команда оставлена без изменений.";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Источник обнаружен, но формат неизвестен. Forge попытается применить собственный рецепт BF16; внимательно просмотрите шаг «План».";
+"Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge." = "Источник содержит только конфигурацию — веса модели (*.safetensors) отсутствуют, поэтому собирать в Forge нечего.";
 "Spawning the hidden mtplx serve process." = "Запуск скрытого процесса mtplx serve.";
 "Speed" = "Скорость";
 "Speed Truth" = "Правда о скорости";

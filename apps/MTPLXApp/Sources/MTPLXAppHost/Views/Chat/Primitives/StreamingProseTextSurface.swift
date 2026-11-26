@@ -939,7 +939,9 @@ struct StreamingProseTextSurface: NSViewRepresentable {
         var proseID: Int?
         var plainTextOnly: Bool = false
         var applied: [AppliedBlock] = []
-        var itemsCancellable: AnyCancellable?
+        /// Test-visible count of block-refresh deliveries received by this chunk
+        /// coordinator, used to verify frozen chunks incur zero per-tick visits.
+        private(set) var refreshCount: Int = 0
 
         func attach(
             renderModel: StreamingRichRenderModel,
@@ -953,31 +955,36 @@ struct StreamingProseTextSurface: NSViewRepresentable {
                 && self.proseID == proseID
                 && self.plainTextOnly == plainTextOnly
             if !sameSource || surfaceChanged {
-                itemsCancellable?.cancel()
+                if let oldModel = self.renderModel, let oldID = self.proseID {
+                    oldModel.unregisterProseSubscriber(id: oldID, owner: self)
+                }
                 self.renderModel = renderModel
                 self.proseID = proseID
                 self.plainTextOnly = plainTextOnly
                 applied.removeAll(keepingCapacity: true)
-                itemsCancellable = renderModel.perRevision.sink { [weak self] items in
-                    self?.refresh(items: items)
+                renderModel.registerProseSubscriber(id: proseID, owner: self) { [weak self] blocks in
+                    self?.refresh(blocks: blocks)
                 }
+                if let blocks = renderModel.proseBlocks(for: proseID) {
+                    refresh(blocks: blocks)
+                }
+            } else if !renderModel.isProseFrozen(id: proseID),
+                      let blocks = renderModel.proseBlocks(for: proseID)
+            {
+                refresh(blocks: blocks)
             }
-            refresh(items: renderModel.latestItems)
         }
 
-        private func refresh(items: [StreamingRenderItem]) {
-            guard let surface, let proseID else { return }
-            for item in items {
-                guard case .prose(let id, let blocks) = item, id == proseID else { continue }
-                UIStreamPerfProbe.renderTimed(.applyRender, size: blocks.count) {
-                    StreamingProseTextSurface.apply(
-                        blocks: blocks,
-                        to: surface,
-                        coordinator: self,
-                        plainTextOnly: plainTextOnly
-                    )
-                }
-                return
+        private func refresh(blocks: [StreamingDocumentBlock]) {
+            guard let surface else { return }
+            refreshCount += 1
+            UIStreamPerfProbe.renderTimed(.applyRender, size: blocks.count) {
+                StreamingProseTextSurface.apply(
+                    blocks: blocks,
+                    to: surface,
+                    coordinator: self,
+                    plainTextOnly: plainTextOnly
+                )
             }
         }
     }

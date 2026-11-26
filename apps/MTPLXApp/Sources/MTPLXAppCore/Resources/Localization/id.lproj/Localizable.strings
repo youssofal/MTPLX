@@ -251,7 +251,7 @@
 "avg %@" = "rata-rata %@";
 "Avg Prefill" = "Rata-rata Prefill";
 "Awaiting reasoning..." = "Menunggu penalaran...";
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Sumber AWQ terdeteksi (format vLLM/SGLang). Forge akan mengonversi badan model ke MLX-affine dan mengekstrak sidecar MTP.";
+"AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Sumber AWQ terdeteksi (format compressed-tensors). Forge akan mengonversi badan model ke MLX-affine dan mengekstrak sidecar MTP.";
 "Back" = "Kembali";
 "Back to previous step" = "Kembali ke langkah sebelumnya";
 "Bank capacity" = "Kapasitas bank";
@@ -430,6 +430,7 @@
 "Couldn't add that model. Check the repo and try again." = "Tidak dapat menambahkan model itu. Periksa repo dan coba lagi.";
 "Couldn't check the latest release, but the installed runtime is usable." = "Tidak dapat memeriksa rilis terbaru, tetapi runtime yang terpasang dapat digunakan.";
 "Couldn't fetch config.json." = "Tidak dapat mengambil config.json.";
+"Couldn't inspect repository files to verify published weights." = "Tidak dapat memeriksa file repositori untuk memverifikasi bobot yang dipublikasikan.";
 "Couldn't get your fans to max in time." = "Tidak dapat membawa kipas Anda ke maksimum tepat waktu.";
 "Couldn't install the mtplx terminal command (%@). The app is unaffected." = "Tidak dapat memasang perintah terminal mtplx (%@). Aplikasi tidak terpengaruh.";
 "Couldn't load models" = "Tidak dapat memuat model";
@@ -1380,6 +1381,7 @@
 "Source checkout on PATH (%@). The app uses its own runtime." = "Checkout sumber ada di PATH (%@). Aplikasi menggunakan runtime-nya sendiri.";
 "Source checkout runtime active. Existing terminal command left unchanged." = "Runtime checkout sumber aktif. Perintah terminal yang ada dibiarkan tidak berubah.";
 "Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully." = "Sumber terdeteksi tetapi format tidak dikenali. Forge akan mencoba resep BF16-native; tinjau langkah Rencana dengan cermat.";
+"Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge." = "Sumber hanya berisi konfigurasi — tidak ada bobot model (*.safetensors), sehingga tidak ada yang dapat diproses oleh Forge.";
 "Spawning the hidden mtplx serve process." = "Memunculkan proses mtplx serve tersembunyi.";
 "Speed" = "Kecepatan";
 "Speed Truth" = "Fakta Kecepatan";
