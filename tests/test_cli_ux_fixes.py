@@ -41,7 +41,8 @@ class _AuthStubHandler(BaseHTTPRequestHandler):
                     }
                 ).encode("utf-8")
                 self.send_response(401)
-                self.send_header("WWW-Authenticate", "Bearer")
+                self.send_header("WWW-Authenticate", 'Bearer realm="mtplx"')
+                self.send_header("X-MTPLX-Server", "1")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()

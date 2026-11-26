@@ -48,7 +48,10 @@ class _ParityStubHandler(BaseHTTPRequestHandler):
                 }
             },
             status=401,
-            extra_headers={"WWW-Authenticate": "Bearer"},
+            extra_headers={
+                "WWW-Authenticate": 'Bearer realm="mtplx"',
+                "X-MTPLX-Server": "1",
+            },
         )
         return False
 
