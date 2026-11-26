@@ -70,11 +70,11 @@ def test_claude_codes_connect_stays_and_points_at_a_server_command_this_release_
     code, out = _run(["connect", "claude-code"])
     assert code == 0, out
     assert "MTPLX connect: claude-code" in out
-    assert "start server: mtplx quickstart " in out
+    assert "start server: mtplx serve " in out
     assert "mtplx start claude-code" not in out
     code, out = _run(["connect", "claude-code", "--json"])
     payload = json.loads(out)
-    assert payload["server_command"].startswith("mtplx quickstart ")
+    assert payload["server_command"].startswith("mtplx serve ")
     assert not any("mtplx start claude-code" in note for note in payload["notes"])
 
 

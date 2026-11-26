@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import platform
+import random
 import signal
 import shlex
 import shutil
@@ -10707,7 +10708,7 @@ def cmd_serve_public(args: Any) -> int:
                 )
             except Exception:
                 pass
-            idle_minutes = int(getattr(args, "max_idle_min", 15))
+            idle_minutes = _resolve_max_idle_min(args)
             watchdog = _MaxIdleWatchdog(
                 host=str(getattr(args, "host", "127.0.0.1")),
                 port=int(getattr(args, "port", 8000)),
@@ -12256,7 +12257,12 @@ def _quickstart_generate(
     draft_sampler = _greedy_coupled_draft_spec(
         draft_sampler, args, sampler.temperature
     )
-    seed = int(getattr(args, "seed", 0)) + turn_index
+    raw_seed = getattr(args, "seed", None)
+    seed = (
+        random.SystemRandom().randrange(0, 2**31)
+        if raw_seed is None
+        else int(raw_seed) + turn_index
+    )
     generation_mode = _generation_mode_from_args(args)
     fan_mode = _fan_mode_from_args(args)
     smart_fans = None
@@ -14184,6 +14190,12 @@ def _with_batching_args(target: Any, source: Any) -> Any:
     return target
 
 
+def _resolve_max_idle_min(args: Any, default: int = 15) -> int:
+    """Return the integer idle timeout in minutes when ``--max-idle-min`` is ``None``."""
+    raw = getattr(args, "max_idle_min", None)
+    return int(default if raw is None else raw)
+
+
 def _with_server_policy_args(target: Any, source: Any) -> Any:
     setattr(target, "_cli_flags", getattr(source, "_cli_flags", set()) or set())
     # The config-pin marker must survive the quickstart -> serve handoff or
@@ -14374,7 +14386,7 @@ def _quickstart_run_openwebui(
         enable_thermal_poll=bool(getattr(args, "enable_thermal_poll", False)),
         fan_mode=getattr(args, "fan_mode", "default"),
         max=bool(getattr(args, "max", False)),
-        max_idle_min=int(getattr(args, "max_idle_min", 15)),
+        max_idle_min=_resolve_max_idle_min(args),
     )
     return cmd_serve_public(_with_server_policy_args(serve_args, args))
 
@@ -14427,7 +14439,7 @@ def _quickstart_run_pi(
         enable_thermal_poll=bool(getattr(args, "enable_thermal_poll", False)),
         fan_mode=getattr(args, "fan_mode", "default"),
         max=bool(getattr(args, "max", False)),
-        max_idle_min=int(getattr(args, "max_idle_min", 15)),
+        max_idle_min=_resolve_max_idle_min(args),
     )
     return cmd_serve_public(_with_server_policy_args(serve_args, args))
 
@@ -14493,7 +14505,7 @@ def _quickstart_run_opencode(
         enable_thermal_poll=bool(getattr(args, "enable_thermal_poll", False)),
         fan_mode=getattr(args, "fan_mode", "default"),
         max=bool(getattr(args, "max", False)),
-        max_idle_min=int(getattr(args, "max_idle_min", 15)),
+        max_idle_min=_resolve_max_idle_min(args),
     )
     return cmd_serve_public(_with_server_policy_args(serve_args, args))
 
@@ -14561,7 +14573,7 @@ def _quickstart_run_hermes(
         enable_thermal_poll=bool(getattr(args, "enable_thermal_poll", False)),
         fan_mode=getattr(args, "fan_mode", "default"),
         max=bool(getattr(args, "max", False)),
-        max_idle_min=int(getattr(args, "max_idle_min", 15)),
+        max_idle_min=_resolve_max_idle_min(args),
     )
     return cmd_serve_public(_with_server_policy_args(serve_args, args))
 
@@ -14807,7 +14819,7 @@ def _quickstart_run_agent_client(
         enable_thermal_poll=bool(getattr(args, "enable_thermal_poll", False)),
         fan_mode=getattr(args, "fan_mode", "default"),
         max=bool(getattr(args, "max", False)),
-        max_idle_min=int(getattr(args, "max_idle_min", 15)),
+        max_idle_min=_resolve_max_idle_min(args),
     )
     return cmd_serve_public(_with_server_policy_args(serve_args, args))
 
@@ -14949,7 +14961,7 @@ def _quickstart_run_dashboard(
         enable_thermal_poll=bool(getattr(args, "enable_thermal_poll", False)),
         fan_mode=getattr(args, "fan_mode", "default"),
         max=bool(getattr(args, "max", False)),
-        max_idle_min=int(getattr(args, "max_idle_min", 15)),
+        max_idle_min=_resolve_max_idle_min(args),
     )
     return cmd_serve_public(_with_server_policy_args(serve_args, args))
 

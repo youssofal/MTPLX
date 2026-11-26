@@ -237,7 +237,11 @@ def test_hot_path_bounded_memory_no_container_growth() -> None:
     gc.collect()
     tracemalloc.start()
     try:
-        before_cur, _ = tracemalloc.get_traced_memory()
+        round_cost_filters = [
+            tracemalloc.Filter(True, "*round_cost*"),
+            tracemalloc.Filter(False, "*test_round_cost*"),
+        ]
+        before_snap = tracemalloc.take_snapshot().filter_traces(round_cost_filters)
         for i in range(2000):
             tracker.record(
                 kv_len=1000,
@@ -245,13 +249,16 @@ def test_hot_path_bounded_memory_no_container_growth() -> None:
                 round_ms=50.0 + (i % 5) * 0.1,
                 accepted_tokens=2.5,
             )
-        after_cur, _ = tracemalloc.get_traced_memory()
+        after_snap = tracemalloc.take_snapshot().filter_traces(round_cost_filters)
     finally:
         tracemalloc.stop()
 
     # Ring buffers are pre-allocated fixed arrays: 2000 records must not grow
-    # retained heap memory (allow tiny interpreter overhead < 4 KiB).
-    assert (after_cur - before_cur) < 4096
+    # retained heap memory inside round_cost (allow tiny overhead < 4 KiB).
+    diff_bytes = sum(
+        stat.size_diff for stat in after_snap.compare_to(before_snap, "lineno")
+    )
+    assert diff_bytes < 4096
     for d in (1, 2, 3, 4):
         est = tracker.estimate(kv_len=1000, depth=d)
         assert est is not None and est.sample_count == 32

@@ -797,3 +797,120 @@ def test_research_script_guards_return_exit_2_when_missing(monkeypatch, capsys):
         assert call() == 2
         payload = json.loads(capsys.readouterr().out)
         assert payload["available"] is False
+
+
+# 16. Cross-lane glue fixes (seed=None, max_idle_min=None, init --dry-run)
+
+
+def test_quickstart_generate_handles_unpinned_seed_none(monkeypatch, tmp_path):
+    import types
+
+    seeds: list[int] = []
+
+    class TinyTokenizer:
+        model_max_length = 100
+
+        def apply_chat_template(self, *_args, **_kwargs):
+            return list(range(12))
+
+    fake_generation = types.ModuleType("mtplx.generation")
+
+    def fake_generate_mtpk(*_args, **kwargs):
+        seeds.append(kwargs["seed"])
+        return SimpleNamespace(
+            text="ok",
+            stats=SimpleNamespace(
+                generated_tokens=1,
+                tok_s=1.0,
+                elapsed_s=1.0,
+                prompt_eval_time_s=0.0,
+                verify_time_s=0.0,
+                target_forward_time_s=1.0,
+                repair_time_s=0.0,
+                draft_time_s=0.0,
+                verify_calls=0,
+                accepted_by_depth=[],
+                drafted_by_depth=[],
+                correction_tokens=0,
+                bonus_tokens=0,
+            ),
+        )
+
+    fake_generation.generate_mtpk = fake_generate_mtpk
+    fake_generation.generate_ar = fake_generate_mtpk
+    fake_sampling = types.ModuleType("mtplx.sampling")
+    fake_sampling.SamplerConfig = lambda **kw: SimpleNamespace(**kw)
+
+    monkeypatch.setitem(sys.modules, "mtplx.generation", fake_generation)
+    monkeypatch.setitem(sys.modules, "mtplx.sampling", fake_sampling)
+
+    assert cli.build_parser().parse_args(["start"]).seed is None
+
+    rt = SimpleNamespace(tokenizer=TinyTokenizer(), model_path=tmp_path)
+    base_kwargs = {
+        "rt": rt,
+        "inspection": {},
+        "profile": SimpleNamespace(to_dict=lambda: {"name": "stable"}),
+        "prompt": "hello",
+        "history": [],
+    }
+    public._quickstart_generate(
+        args=SimpleNamespace(
+            system=None,
+            max_tokens=None,
+            temperature=0.6,
+            top_p=0.95,
+            top_k=20,
+            depth=3,
+            seed=None,
+            verify_strategy="capture_commit",
+        ),
+        turn_index=0,
+        **base_kwargs,
+    )
+    public._quickstart_generate(
+        args=SimpleNamespace(
+            system=None,
+            max_tokens=None,
+            temperature=0.6,
+            top_p=0.95,
+            top_k=20,
+            depth=3,
+            seed=7,
+            verify_strategy="capture_commit",
+        ),
+        turn_index=2,
+        **base_kwargs,
+    )
+
+    assert isinstance(seeds[0], int) and 0 <= seeds[0] < 2**31
+    assert seeds[1] == 9
+
+
+def test_max_idle_min_none_and_init_portable_hf_model(monkeypatch, tmp_path, capsys):
+    assert public._resolve_max_idle_min(SimpleNamespace(max_idle_min=None)) == 15
+    assert public._resolve_max_idle_min(SimpleNamespace(max_idle_min=0)) == 0
+    assert public._resolve_max_idle_min(SimpleNamespace()) == 15
+
+    monkeypatch.setattr(
+        "mtplx.default_models.select_default_model",
+        lambda *_a, **_k: SimpleNamespace(
+            model=tmp_path / "cached-model",
+            hf_model="Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
+        ),
+    )
+    rc = cli.main(
+        [
+            "init",
+            "--dry-run",
+            "--json",
+            "--config",
+            str(tmp_path / "config.toml"),
+            "--model-dir",
+            str(tmp_path / "models"),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["model"] == "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
+

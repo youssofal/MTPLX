@@ -189,7 +189,6 @@ ADVANCED_COMMANDS = {
     "Support & Diagnostics": (
         ("doctor --deep", "Deep install and integration checks"),
         ("debug bundle", "Redacted support bundle"),
-        ("debug hotpath", "Next verify-cycle boundary map"),
         ("metrics watch", "Live server metrics view"),
         ("report", "Create a redacted MTPLX support bundle"),
         ("hardware", "Inspect Apple Silicon / MLX acceleration eligibility"),
@@ -349,7 +348,6 @@ Examples:
   mtplx bench nightly --json --dry-run
   mtplx doctor --deep
   mtplx model architectures
-  mtplx debug hotpath
 
 Docs: README.md
 """
@@ -365,7 +363,7 @@ quick choices: model, runtime mode, and where to chat (browser, terminal, Pi, Op
 
 What gets asked:
   1. Model — your configured model, the verified default, custom HF, or local
-  2. Mode  — Auto (recommended; Turbo auto-selects for the quantized flagships), Sustained, Sustained Max, or Burst (Stable remains available via --profile safe)
+  2. Mode  — Auto (recommended; Turbo auto-selects for the quantized flagships), Sustained, or Sustained Max (Stable and Burst remain available via --profile)
   3. Where — Web UI (default), terminal CLI, Pi, OpenCode Desktop, or Hermes
 
 Power-user shortcuts (any of these skip the onboarding wizard):
@@ -1312,7 +1310,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     model_ref = getattr(args, "model", None)
     if not model_ref:
         try:
-            model_ref = str(select_default_model().model)
+            model_ref = str(select_default_model().hf_model)
         except DefaultModelUnavailable:
             model_ref = DEFAULT_HF_MODEL_ID
     config_path = Path(args.config).expanduser()
@@ -1448,7 +1446,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             "config_path": str(config_path),
             "next_steps": [
                 "mtplx status",
-                "mtplx quickstart --port 8000",
+                "mtplx serve --port 8000",
                 "mtplx connect openwebui",
             ],
         }
@@ -1458,7 +1456,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             print("MTPLX setup")
             print(f"config already exists: {config_path}")
             print("next: mtplx status")
-            print("next: mtplx quickstart --port 8000")
+            print("next: mtplx serve --port 8000")
             print("Use --force to rewrite the config.")
         return 0
     args.write = True
@@ -1467,7 +1465,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
 def _cmd_connect(args: argparse.Namespace) -> int:
     if not args.integration:
-        server_command = f"mtplx quickstart --host {args.host} --port {args.port}"
+        server_command = f"mtplx serve --host {args.host} --port {args.port}"
         payload = {
             "action": "connect",
             "integrations": [
@@ -4990,11 +4988,6 @@ def build_parser() -> argparse.ArgumentParser:
     debug_bundle_p.add_argument("--model-cache")
     debug_bundle_p.add_argument("--url", default="http://127.0.0.1:8000")
     debug_bundle_p.set_defaults(func=cmd_debug_public)
-    debug_hotpath_p = debug_sub.add_parser(
-        "hotpath", help="Audit verifier hot-path kernel and sync boundaries"
-    )
-    debug_hotpath_p.add_argument("--output")
-    debug_hotpath_p.set_defaults(func=cmd_debug_public)
 
     metrics_p = sub.add_parser(
         "metrics", help="Inspect a running MTPLX server's metrics"

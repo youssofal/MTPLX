@@ -74,8 +74,8 @@ def test_the_flag_is_declared_once_for_both_flows():
     """Two copies is how one of them silently drifts."""
 
     assert CLI_TEXT.count('"--ngram-prewarm",') == 1
-    assert "_add_ngram_prewarm_args(serve_p)" in CLI_TEXT
-    assert "_add_ngram_prewarm_args(start_flow_p)" in CLI_TEXT
+    assert "_add_ngram_prewarm_args(serve_memory_group)" in CLI_TEXT
+    assert "_add_ngram_prewarm_args(start_memory_group)" in CLI_TEXT
 
 
 def test_the_flag_is_forwarded_to_the_server_child():

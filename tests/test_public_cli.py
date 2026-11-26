@@ -504,7 +504,7 @@ def test_advanced_help_keeps_lab_tools_discoverable(capsys):
     assert "profile *" in captured
     assert "quickstart" in captured
     assert "hardware" in captured
-    assert "debug hotpath" in captured
+    assert "debug hotpath" not in captured
     assert "runtime-smoke" not in captured
 
 
@@ -6293,7 +6293,6 @@ def test_product_helper_commands_parse():
     bench_tune = parser.parse_args(["bench", "tune", "--dry-run"])
     nightly_json = parser.parse_args(["bench", "nightly", "--json", "--dry-run"])
     debug = parser.parse_args(["debug", "bundle", "--run-id", "debug-test"])
-    hotpath = parser.parse_args(["debug", "hotpath"])
     metrics = parser.parse_args(["metrics", "watch", "--count", "1", "--json"])
     openwebui = parser.parse_args(
         ["integrate", "openwebui", "--port", "18012", "--json"]
@@ -6375,7 +6374,6 @@ def test_product_helper_commands_parse():
     assert suite.output == "suite.json"
     assert nightly_json.json is True
     assert debug.debug_action == "bundle"
-    assert hotpath.debug_action == "hotpath"
     assert metrics.metrics_action == "watch"
     assert openwebui.integration == "openwebui"
     assert openwebui_docker.openwebui_action == "docker-command"
@@ -6838,32 +6836,6 @@ def test_config_set_writes_model_directory_array(tmp_path, capsys):
         "/models/archive",
         "/models/external",
     ]
-
-
-def test_debug_hotpath_reports_next_kernel_boundary(capsys):
-    code = main(["debug", "hotpath"])
-
-    payload = json.loads(capsys.readouterr().out)
-    assert code == 0
-    assert payload["action"] == "debug hotpath"
-    names = {row["name"] for row in payload["boundaries"]}
-    assert "verify_output_eval" in names
-    assert "native_rowwise_mlp" in names
-    assert "native_residual_mlp" in names
-    assert "fused_logits_topk_distribution" in names
-    assert "external_vllm_partitioned_fallback" in names
-    assert payload["raw_sync_markers"]["native_mlp_is_mlx_primitive"] is True
-    assert (
-        "native residual MLP layer-boundary fusion" in payload["verdict"]["do_not_loop"]
-    )
-    assert (
-        "standalone dense-logit top-k distribution kernels"
-        in payload["verdict"]["do_not_loop"]
-    )
-    assert (
-        "larger owned verify-layer or verify-cycle primitive"
-        in payload["verdict"]["highest_upside_next"]
-    )
 
 
 def test_serve_dispatches_packaged_openai_server(monkeypatch, capsys):
