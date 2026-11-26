@@ -29,8 +29,22 @@ class _ParityStubHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _check_auth(self) -> bool:
+        config = self.server.config  # type: ignore[attr-defined]
+        expected = config.get("require_api_key")
+        if not expected:
+            return True
+        auth = self.headers.get("Authorization") or ""
+        x_key = self.headers.get("X-API-Key") or ""
+        if auth == f"Bearer {expected}" or x_key == expected:
+            return True
+        self._json({"error": {"message": "unauthorized"}}, status=401)
+        return False
+
     def do_GET(self) -> None:  # noqa: N802 - stdlib signature
         config = self.server.config  # type: ignore[attr-defined]
+        if not self._check_auth():
+            return
         if self.path == "/health":
             self._json(
                 {
@@ -69,6 +83,8 @@ class _ParityStubHandler(BaseHTTPRequestHandler):
         config = self.server.config  # type: ignore[attr-defined]
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        if not self._check_auth():
+            return
         self.server.posts.append({"path": self.path, "body": body})  # type: ignore[attr-defined]
         if self.path == "/v1/mtplx/settings":
             mode = config.get("settings_mode", "ok")
@@ -463,3 +479,110 @@ def test_cli_parses_stop_settings_and_bench_aime():
     bench = parser.parse_args(["bench", "aime", "--quick"])
     assert bench.bench_action == "aime"
     assert bench.quick is True
+
+
+def test_settings_shorthand_action_parses_depth_and_extra_pairs(capsys):
+    with _stub_server() as server:
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=server.server_address[1],
+            settings_action="depth=2",
+            pairs=["reasoning=off"],
+            json=False,
+        )
+        assert cmd_settings_public(args) == 0
+        posts = server.posts  # type: ignore[attr-defined]
+    assert posts and posts[0]["body"] == {"depth": 2, "reasoning": "off"}
+    assert "applied: depth = 2" in capsys.readouterr().out
+
+
+def test_settings_reports_401_and_accepts_api_key_flag_and_file(tmp_path, capsys):
+    secret = "parity-secret-token"
+    key_file = tmp_path / "api.key"
+    key_file.write_text(secret + "\n", encoding="utf-8")
+
+    with _stub_server({"require_api_key": secret}) as server:
+        port = server.server_address[1]
+        unauth = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            settings_action="get",
+            pairs=[],
+            json=False,
+        )
+        assert cmd_settings_public(unauth) == 1
+        assert "Authentication required — pass --api-key or --api-key-file" in capsys.readouterr().out
+
+        with_flag = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            settings_action="depth=2",
+            pairs=[],
+            api_key=secret,
+            json=False,
+        )
+        assert cmd_settings_public(with_flag) == 0
+        assert "applied: depth = 2" in capsys.readouterr().out
+
+        with_file = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            settings_action="get",
+            pairs=[],
+            api_key_file=str(key_file),
+            json=False,
+        )
+        assert cmd_settings_public(with_file) == 0
+        assert "depth = 3" in capsys.readouterr().out
+
+
+def test_settings_port_none_discovers_running_daemon(monkeypatch, capsys):
+    with _stub_server() as server:
+        port = server.server_address[1]
+        monkeypatch.setattr(
+            "mtplx.daemon_client.default_probe_ports", lambda: (port,)
+        )
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=None,
+            settings_action="get",
+            pairs=[],
+            json=False,
+        )
+        assert cmd_settings_public(args) == 0
+    assert "depth = 3" in capsys.readouterr().out
+
+
+def test_bench_aime_reports_401_and_forwards_api_key_and_discovers_port(monkeypatch, capsys):
+    secret = "aime-secret-token"
+    with _stub_server(
+        {
+            "require_api_key": secret,
+            "stream_events": _aime_stream_events(),
+        }
+    ) as server:
+        port = server.server_address[1]
+        monkeypatch.setattr(
+            "mtplx.daemon_client.default_probe_ports", lambda: (port,)
+        )
+        unauth = SimpleNamespace(
+            url="http://127.0.0.1:8000",
+            port=8000,
+            quick=False,
+            json=False,
+            _cli_flags=set(),
+        )
+        assert _cmd_bench_aime(unauth) == 1
+        assert "Authentication required — pass --api-key or --api-key-file" in capsys.readouterr().out
+
+        authed = SimpleNamespace(
+            url="http://127.0.0.1:8000",
+            port=8000,
+            quick=False,
+            json=False,
+            api_key=secret,
+            _cli_flags=set(),
+        )
+        assert _cmd_bench_aime(authed) == 0
+        output = capsys.readouterr().out
+        assert "AIME done: 1/2" in output

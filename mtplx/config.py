@@ -11,8 +11,16 @@ from typing import Any, Callable
 
 from mtplx.constants import DEFAULT_RUNTIME_MODEL_DIR
 from mtplx.default_models import is_verified_default_model_ref
-from mtplx.profiles import DEFAULT_HF_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_PROFILE_NAME, resolve_profile_name
+from mtplx.profiles import (
+    AUTO_PROFILE_ALIAS,
+    DEFAULT_HF_MODEL_ID,
+    DEFAULT_MODEL_ID,
+    DEFAULT_PROFILE_NAME,
+    is_auto_profile_name,
+    resolve_profile_name,
+)
 from mtplx.runtime_options import normalize_paged_kv_quantization
+from mtplx.toml_lines import set_top_level_values, statements
 
 
 DEFAULT_CONFIG_PATH = Path("~/.mtplx/config.toml").expanduser()
@@ -181,13 +189,17 @@ def load_user_config(path: str | Path | None = None) -> UserConfig:
     profile = data.get("profile")
     thermal_control = data.get("thermal_control")
     if profile is not None:
-        try:
-            profile = resolve_profile_name(str(profile))
-        except ValueError:
-            # Config files can outlive profile names. Keep the raw value for
-            # diagnostics, but do not let a stale saved profile break unrelated
-            # commands before they can parse or explicitly choose a profile.
-            profile = str(profile)
+        raw_profile = str(profile).strip()
+        if is_auto_profile_name(raw_profile):
+            profile = AUTO_PROFILE_ALIAS
+        else:
+            try:
+                profile = resolve_profile_name(raw_profile)
+            except ValueError:
+                # Config files can outlive profile names. Keep the raw value for
+                # diagnostics, but do not let a stale saved profile break unrelated
+                # commands before they can parse or explicitly choose a profile.
+                profile = raw_profile
 
     def read(key: str, convert: Callable[[Any], Any], default: Any = None) -> Any:
         # Every typed key is converted inside this try. A badly typed saved
@@ -246,7 +258,43 @@ def load_user_config(path: str | Path | None = None) -> UserConfig:
     )
 
 
+def _raw_argv_profile_is_auto(args: Any) -> bool:
+    raw_argv = list(getattr(args, "_raw_argv", None) or ())
+    selected: str | None = None
+    i = 0
+    while i < len(raw_argv):
+        token = str(raw_argv[i])
+        if token == "--":
+            break
+        if token.startswith("--"):
+            if "=" in token:
+                head, val = token.split("=", 1)
+                flag = head[2:]
+                if len(flag) >= 4 and "profile".startswith(flag):
+                    selected = val
+            else:
+                flag = token[2:]
+                if len(flag) >= 4 and "profile".startswith(flag) and i + 1 < len(raw_argv):
+                    selected = str(raw_argv[i + 1])
+                    i += 2
+                    continue
+        i += 1
+    return is_auto_profile_name(selected)
+
+
+def _normalize_auto_profile_arg(args: Any) -> None:
+    cli_flags = getattr(args, "_cli_flags", set()) or set()
+    raw_profile = getattr(args, "profile", None)
+    if is_auto_profile_name(raw_profile) or (
+        "profile" in cli_flags and _raw_argv_profile_is_auto(args)
+    ):
+        args._profile_auto_requested = True
+        if is_auto_profile_name(raw_profile):
+            args.profile = DEFAULT_PROFILE_NAME
+
+
 def apply_user_config(args: Any, *, config_path: str | Path | None = None) -> UserConfig:
+    _normalize_auto_profile_arg(args)
     config = load_user_config(config_path)
     setattr(args, "mtplx_config", config.to_dict())
     if not config.exists:
@@ -315,6 +363,12 @@ def _apply_profile_default(args: Any, config: UserConfig) -> None:
     if command in {"start", "serve", "quickstart", "quick-start"} and "max" in cli_flags:
         return
     current = getattr(args, "profile", None)
+    if is_auto_profile_name(config.profile):
+        if current in (None, DEFAULT_PROFILE_NAME, AUTO_PROFILE_ALIAS):
+            args._profile_auto_requested = True
+            if is_auto_profile_name(current):
+                args.profile = DEFAULT_PROFILE_NAME
+        return
     if config.profile and current in (None, DEFAULT_PROFILE_NAME):
         try:
             args.profile = resolve_profile_name(config.profile)
@@ -326,6 +380,7 @@ def _apply_profile_default(args: Any, config: UserConfig) -> None:
         # visible (config "stable" silently defeated turbo). The marker is
         # deliberately not ``_cli_flags`` — that set records typed argv
         # only, and the onboarding gates depend on the distinction.
+        args._profile_auto_requested = False
         args._profile_from_config = str(config.path)
         if not getattr(args, "json", False):
             print(f"profile: {args.profile} (from {config.path.name})", flush=True)
@@ -427,3 +482,100 @@ def _bool_or_none(value: Any) -> bool | None:
     if text in {"0", "false", "no", "off"}:
         return False
     raise ValueError(f"expected boolean value, got {value!r}")
+
+
+def validate_config_key(key: str, *, action: str = "config") -> str:
+    cleaned = str(key or "").strip()
+    if cleaned not in CONFIG_VALUE_KEYS:
+        raise ValueError(f"{action} key must be one of: " + ", ".join(CONFIG_VALUE_KEYS))
+    return cleaned
+
+
+def _values_dict_from_config(config: UserConfig) -> dict[str, Any]:
+    return {key: getattr(config, key) for key in CONFIG_VALUE_KEYS}
+
+
+def set_user_config_value(
+    key: str,
+    value: Any,
+    *,
+    path: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    validated_key = validate_config_key(key, action="config set")
+    target = user_config_path(path)
+    existing_text = (
+        target.read_text(encoding="utf-8")
+        if target.exists()
+        else "# MTPLX user configuration\n"
+    )
+    updated_text = set_top_level_values(existing_text, {validated_key: value})
+    if not dry_run:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(updated_text, encoding="utf-8")
+        values = _values_dict_from_config(load_user_config(target))
+    else:
+        values = _values_dict_from_config(load_user_config(target))
+        values[validated_key] = value
+    return {
+        "path": str(target),
+        "dry_run": bool(dry_run),
+        "updated": {validated_key: value},
+        "config": values,
+    }
+
+
+def unset_user_config_key(
+    key: str,
+    *,
+    path: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    validated_key = validate_config_key(key, action="config unset")
+    target = user_config_path(path)
+    exists = target.exists()
+    existing_text = target.read_text(encoding="utf-8") if exists else ""
+    existed = any(
+        stmt.table == "" and stmt.key == validated_key
+        for stmt in statements(existing_text)
+    )
+    updated_text = (
+        set_top_level_values(existing_text, {validated_key: None}) if exists else ""
+    )
+    if not dry_run and exists and existed:
+        target.write_text(updated_text, encoding="utf-8")
+    if not dry_run:
+        values = _values_dict_from_config(load_user_config(target))
+    else:
+        values = _values_dict_from_config(load_user_config(target))
+        values[validated_key] = (
+            ()
+            if validated_key in {"model_dirs", "embedding_models", "reranker_models"}
+            else None
+        )
+    return {
+        "path": str(target),
+        "dry_run": bool(dry_run),
+        "removed": validated_key,
+        "existed": existed,
+        "config": values,
+    }
+
+
+def reset_user_config(
+    *,
+    path: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    target = user_config_path(path)
+    existed = target.exists()
+    if existed and not dry_run:
+        target.unlink()
+    values = _values_dict_from_config(UserConfig(path=target, exists=False))
+    return {
+        "path": str(target),
+        "dry_run": bool(dry_run),
+        "reset": True,
+        "existed": existed,
+        "config": values,
+    }

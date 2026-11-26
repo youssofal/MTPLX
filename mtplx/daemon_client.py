@@ -26,8 +26,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Mapping
 
 # The app daemon's default port plus the per-target defaults `mtplx start`
-# assigns (opencode/swival/hermes).
-DAEMON_PROBE_PORTS: tuple[int, ...] = (8000, 18083, 18084, 18085)
+# assigns (opencode/hermes).
+DAEMON_PROBE_PORTS: tuple[int, ...] = (8000, 18083, 18085)
 ATTACH_PROBE_ENV = "MTPLX_START_ATTACH_PROBE"
 _PROBE_DISABLED_VALUES = frozenset({"0", "off", "no", "false", "disabled"})
 # Attached chat runs against a daemon on this machine, so the TCP connect

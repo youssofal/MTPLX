@@ -14,6 +14,7 @@ from typing import Any, Mapping, MutableMapping
 ProfileName = str
 
 DEFAULT_PROFILE_NAME = "sustained"
+AUTO_PROFILE_ALIAS = "auto"
 PROFILE_CHOICES = (
     "stable",
     "performance-cold",
@@ -347,7 +348,7 @@ MODEL_RUNTIME_ENV_OVERRIDE_KEYS = frozenset(
         "MTPLX_QSA_PREFILL_FLASH_MIN_CONTEXT",
         "MTPLX_QSA_PREFILL_SCORE_MB",
         # Vendored Steel sparse-GQA consumer of the same block selections
-        # (native_extensions/qsa_kernels, oMLX PR #3244). Default on wherever
+        # (native_extensions/qsa_kernels). Default on wherever
         # the native module is built and ABI-probed; "0" kills only this
         # consumer. MTPLX_QSA_PREFILL=0 still kills the whole lane. It is the
         # only fast consumer M3-class GPUs can reach, so it also participates
@@ -899,7 +900,7 @@ TURBO_PROFILE = RuntimeProfile(
         "path unchanged.",
         "Measured 2026-07-02/03 on M5 Max chat lane (app-launch flags, "
         "thinking on): 27B Optimized-Speed 44.7 -> 58-60 tok/s (vk_k "
-        "within ~2% of the retired dflash-port kernel both directions); "
+        "within ~2% of the retired reference kernel both directions); "
         "27B Optimized-Quality 31-36 -> 43-44 tok/s (+22-40%, q8 verify "
         "61-64 ms/call vs stock 81-93).",
         "Runs on stock PyPI MLX; the MTPLX verify kernels are shipped "
@@ -959,6 +960,10 @@ PROFILE_ALIASES = {
     "sustained-max": "sustained",
     "sustained_max": "sustained",
 }
+
+
+def is_auto_profile_name(name: str | None) -> bool:
+    return str(name or "").strip().lower() == AUTO_PROFILE_ALIAS
 
 
 def resolve_profile_name(name: str | None) -> ProfileName:
