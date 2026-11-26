@@ -269,8 +269,13 @@ class TestWiredFloorsAndDeathSignature:
         # 48 GB Mac with the 27B wired: barely above the old 2.5 percent line.
         _shed48, abort48 = sm.system_memory_floors(48 * GIB, wired_bytes=21 * GIB)
         assert abort48 == 21 * GIB // 16
-        # Below 48 GiB (including 16 GB): 512 MiB minimum rules and wired // 16 is omitted.
-        assert sm.system_memory_floors(16 * GIB, wired_bytes=10 * GIB) == (1 * GIB, 512 * MIB)
+        # Below 48 GiB (including 16 GB): smooth curve still accounts for wired bytes
+        # (512 MiB + wired // 48 at <= 16 GiB, never dropping wired to zero).
+        expected_16 = 512 * MIB + 10 * GIB // 48
+        assert sm.system_memory_floors(16 * GIB, wired_bytes=10 * GIB) == (
+            2 * expected_16,
+            expected_16,
+        )
         # No wired reading: the shipped 2.5 percent rule, unchanged.
         assert sm.system_memory_floors(128 * GIB) == (
             2 * int(128 * GIB * 0.025),
@@ -769,22 +774,41 @@ class TestGuardLoop:
 
 
 class TestSmallMacGuardFloors:
-    def test_macs_below_48gb_use_half_gib_min_and_omit_wired_floor(self, monkeypatch):
+    def test_smooth_monotone_floor_curve_across_all_ram_tiers_without_48gb_cliff(self, monkeypatch):
         monkeypatch.delenv("MTPLX_SYSTEM_MEMORY_ABORT_FLOOR_BYTES", raising=False)
         monkeypatch.delenv("MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES", raising=False)
 
-        assert sm.system_memory_floors(8 * GIB, wired_bytes=6 * GIB) == (1 * GIB, 512 * MIB)
-        assert sm.system_memory_floors(16 * GIB, wired_bytes=10 * GIB) == (1 * GIB, 512 * MIB)
+        tiers_gib = (8, 16, 24, 32, 36, 48, 64, 128)
+        prev_unwired = 0
+        prev_wired = 0
+        wired_aborts: dict[int, int] = {}
 
-        abort_24 = int(24 * GIB * 0.025)
-        assert sm.system_memory_floors(24 * GIB, wired_bytes=19 * GIB) == (2 * abort_24, abort_24)
-        assert abort_24 < 19 * GIB // 16
+        for ram in tiers_gib:
+            total = ram * GIB
+            shed0, abort0 = sm.system_memory_floors(total, wired_bytes=0)
+            assert shed0 == 2 * abort0
+            assert abort0 >= prev_unwired, ram
+            prev_unwired = abort0
 
-        abort_32 = int(32 * GIB * 0.025)
-        assert sm.system_memory_floors(32 * GIB, wired_bytes=20 * GIB) == (2 * abort_32, abort_32)
+            wired = int(total * 0.75)
+            shed_w, abort_w = sm.system_memory_floors(total, wired_bytes=wired)
+            assert shed_w == 2 * abort_w
+            assert abort_w > abort0, ram
+            assert abort_w >= prev_wired, ram
+            prev_wired = abort_w
+            wired_aborts[ram] = abort_w
 
-        abort_36 = int(36 * GIB * 0.025)
-        assert sm.system_memory_floors(36 * GIB, wired_bytes=25 * GIB) == (2 * abort_36, abort_36)
+        # No 2.5x step cliff at 48 GiB: 36 -> 48 GiB rises smoothly (~1.55x for 1.33x RAM),
+        # and 47.99 GiB joins 48 GiB continuously.
+        assert wired_aborts[48] / wired_aborts[36] < 1.65
+        near_48 = sm.system_memory_floors(48 * GIB - 64 * MIB, wired_bytes=36 * GIB)[1]
+        exact_48 = sm.system_memory_floors(48 * GIB, wired_bytes=36 * GIB)[1]
+        assert abs(exact_48 - near_48) < 16 * MIB
+
+        # Sub-48 GiB Macs still save meaningful headroom compared to raw wired // 16.
+        assert wired_aborts[24] < (18 * GIB) // 16
+        assert wired_aborts[32] < (24 * GIB) // 16
+        assert wired_aborts[36] < (27 * GIB) // 16
 
     def test_macs_48gb_and_above_keep_wired_divisor_and_1gib_min(self, monkeypatch):
         monkeypatch.delenv("MTPLX_SYSTEM_MEMORY_ABORT_FLOOR_BYTES", raising=False)
@@ -794,33 +818,117 @@ class TestSmallMacGuardFloors:
             3 * GIB,
             24 * GIB // 16,
         )
+        assert sm.system_memory_floors(64 * GIB, wired_bytes=48 * GIB) == (
+            6 * GIB,
+            3 * GIB,
+        )
         assert sm.system_memory_floors(128 * GIB, wired_bytes=88 * GIB) == (11 * GIB, int(5.5 * GIB))
 
-    def test_hard_crash_guards_still_fire_on_24gb_mac_under_swap_or_compressor_pressure(self, monkeypatch):
+    @pytest.mark.parametrize("ram_gib, wired_gib", [(8, 5), (16, 10), (24, 18), (32, 24), (36, 27), (48, 36), (64, 48), (128, 88)])
+    def test_admission_floors_always_reflect_growth_bytes_across_all_tiers(
+        self, monkeypatch, ram_gib, wired_gib
+    ):
         monkeypatch.delenv("MTPLX_SYSTEM_MEMORY_ABORT_FLOOR_BYTES", raising=False)
         monkeypatch.delenv("MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES", raising=False)
 
-        before = sm.SystemMemory(
-            available_bytes=2 * GIB,
+        reading = _machine(
+            free_gib=2.0,
+            file_gib=1.0,
+            wired_gib=wired_gib,
+            total=ram_gib * GIB,
+        )
+        base_shed, base_abort = sm.admission_floors(reading, 0)
+        g1_shed, g1_abort = sm.admission_floors(reading, 1 * GIB)
+        g2_shed, g2_abort = sm.admission_floors(reading, 2 * GIB)
+        assert base_abort < g1_abort < g2_abort, (ram_gib, base_abort, g1_abort, g2_abort)
+        assert base_shed < g1_shed < g2_shed, (ram_gib, base_shed, g1_shed, g2_shed)
+
+    def test_hard_crash_guards_still_fire_above_lowered_abort_floor_on_small_macs(self, monkeypatch):
+        """Decoupled crash-guard ceiling catches swap thrashing and compressor-full states
+        in the danger zone between the lowered sub-48 GiB admission floor and the full
+        ``max(1 GiB, 2.5% RAM, wired // 16)`` safety ceiling."""
+        monkeypatch.delenv("MTPLX_SYSTEM_MEMORY_ABORT_FLOOR_BYTES", raising=False)
+        monkeypatch.delenv("MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES", raising=False)
+
+        # 24 GiB Mac counterexample: 18 GiB wired, 800 MiB free, 3 GiB available, +512 MiB/s swap.
+        # Even when free pages are near/above a lowered small-Mac floor, swap thrashing MUST trip.
+        before_24 = sm.SystemMemory(
+            available_bytes=3 * GIB,
             total_bytes=24 * GIB,
-            level_percent=40,
+            level_percent=25,
             free_bytes=900 * MIB,
-            file_backed_bytes=1 * GIB,
-            wired_bytes=19 * GIB,
+            file_backed_bytes=3 * GIB - 900 * MIB,
+            wired_bytes=18 * GIB,
             compressor_bytes=8 * GIB,
             swap_used_bytes=100 * MIB,
             monotonic_s=100.0,
         )
-        thrashing = sm.SystemMemory(
-            available_bytes=700 * MIB,
+        thrashing_24 = sm.SystemMemory(
+            available_bytes=3 * GIB,
             total_bytes=24 * GIB,
-            level_percent=20,
-            free_bytes=200 * MIB,
-            file_backed_bytes=500 * MIB,
-            wired_bytes=19 * GIB,
+            level_percent=22,
+            free_bytes=800 * MIB,
+            file_backed_bytes=3 * GIB - 800 * MIB,
+            wired_bytes=18 * GIB,
             compressor_bytes=9 * GIB,
-            swap_used_bytes=600 * MIB,
+            swap_used_bytes=612 * MIB,
             monotonic_s=101.0,
         )
-        assert sm.thrashing_base(thrashing, before) is before
-        assert sm.compressor_full(thrashing, before) is True
+        assert sm.thrashing_base(thrashing_24, before_24) is before_24
+        assert sm.compressor_full(thrashing_24, before_24) is True
+        assert sm.system_pressure_level(thrashing_24, before_24) == 4
+
+        # Healthy 24 GiB desktop at the same 800 MiB free + 3 GiB available with flat swap/compressor
+        # must stay normal (level 1).
+        healthy_24 = sm.SystemMemory(
+            available_bytes=3 * GIB,
+            total_bytes=24 * GIB,
+            level_percent=25,
+            free_bytes=800 * MIB,
+            file_backed_bytes=3 * GIB - 800 * MIB,
+            wired_bytes=18 * GIB,
+            compressor_bytes=2 * GIB,
+            swap_used_bytes=100 * MIB,
+            monotonic_s=101.0,
+        )
+        assert sm.thrashing_base(healthy_24, before_24) is None
+        assert sm.compressor_full(healthy_24, before_24) is False
+        assert sm.system_pressure_level(healthy_24, before_24) == 1
+
+        # Verify every small tier (8, 16, 24, 32, 36 GiB) fires BOTH thrashing_base and
+        # compressor_full in the exact band ABOVE admission abort_floor and BELOW crash_guard_floors!
+        for ram_gib, wired_gib in ((8, 6), (16, 10), (24, 19), (32, 24), (36, 27)):
+            total = ram_gib * GIB
+            wired = wired_gib * GIB
+            _shed, abort_floor = sm.system_memory_floors(total, wired)
+            _guard_shed, guard_abort = sm.crash_guard_floors(total, wired)
+            assert guard_abort > abort_floor, ram_gib
+            # Pick free_bytes strictly above admission abort_floor and strictly below crash guard ceiling.
+            danger_free = (abort_floor + guard_abort) // 2
+            assert abort_floor < danger_free < guard_abort, ram_gib
+            comp_full = sm.compressor_full_bytes(total)
+            prev = sm.SystemMemory(
+                available_bytes=danger_free + 2 * GIB,
+                total_bytes=total,
+                level_percent=25,
+                free_bytes=danger_free + 100 * MIB,
+                file_backed_bytes=2 * GIB,
+                wired_bytes=wired,
+                compressor_bytes=comp_full,
+                swap_used_bytes=100 * MIB,
+                monotonic_s=50.0,
+            )
+            now = sm.SystemMemory(
+                available_bytes=danger_free + 2 * GIB,
+                total_bytes=total,
+                level_percent=20,
+                free_bytes=danger_free,
+                file_backed_bytes=2 * GIB,
+                wired_bytes=wired,
+                compressor_bytes=comp_full + 512 * MIB,
+                swap_used_bytes=612 * MIB,
+                monotonic_s=51.0,
+            )
+            assert sm.thrashing_base(now, prev) is prev, ram_gib
+            assert sm.compressor_full(now, prev) is True, ram_gib
+            assert sm.system_pressure_level(now, prev) == 4, ram_gib

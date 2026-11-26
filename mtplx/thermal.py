@@ -662,24 +662,34 @@ def _ok_fans(summary: dict[str, Any]) -> list[dict[str, Any]] | None:
     return summary.get("fans") or []
 
 
+_AUTO_FAN_MODES = frozenset({"auto", "automatic", "default", "system"})
+
+
+def _fan_indicates_max(fan: dict[str, Any]) -> bool:
+    """True iff one fan row proves a max/high-RPM target rather than auto or low manual RPM."""
+
+    mode = str(fan.get("mode") or "").strip().lower()
+    if mode in _AUTO_FAN_MODES:
+        return False
+    if mode == "max":
+        target_int = _int_or_none(fan.get("target_rpm"))
+        return target_int is None or _fan_target_is_ramped(fan)
+    return _fan_target_is_ramped(fan)
+
+
 def _summary_indicates_max(summary: dict[str, Any]) -> bool:
-    """Return True iff the parsed status snapshot says fans are commanded
-    to ramp (mode is manual/max OR target RPM is clearly above idle).
+    """Return True iff every parsed fan row proves fans are commanded to max.
 
     We check ``target_rpm`` rather than ``actual_rpm`` because the daemon
     sets the target instantly when ``thermalforge max`` is accepted, while
     actual RPM only catches up over ~15 seconds (Apple Silicon fans ramp at
-    roughly 400 RPM/sec). Reading actual_rpm too early is what made an
-    earlier verification path falsely report failure.
+    roughly 400 RPM/sec). Manual mode at a low intermediate RPM (e.g. 2500
+    RPM from stepped Smart mode) is explicitly rejected: max requires a
+    ramped target on every controllable fan.
     """
 
-    for fan in _ok_fans(summary) or []:
-        mode = (fan.get("mode") or "").lower()
-        if mode in {"manual", "max"}:
-            return True
-        if _fan_target_is_ramped(fan):
-            return True
-    return False
+    fans = _ok_fans(summary)
+    return bool(fans) and all(_fan_indicates_max(fan) for fan in fans)
 
 
 def _summary_indicates_actual_ramp(
@@ -704,19 +714,26 @@ def _rpm_range(min_value: Any, max_value: Any) -> str:
 
 
 def _summary_indicates_auto(summary: dict[str, Any]) -> bool:
-    """Return True iff all parsed fan rows are back on the automatic curve."""
+    """Return True iff every parsed fan row is back on the automatic curve.
+
+    When ``mode`` is reported by the controller, only explicit auto/system
+    modes are accepted — manual mode at a low intermediate RPM (<4000 RPM)
+    must never pass as restored. Target RPM is used only when a tool omits
+    ``mode`` altogether.
+    """
 
     fans = _ok_fans(summary)
     if not fans:
         return False
     for fan in fans:
-        mode = str(fan.get("mode") or "").lower()
+        mode = str(fan.get("mode") or "").strip().lower()
+        if mode:
+            # ThermalForge may briefly keep reporting the previous max target
+            # while mode has already flipped to auto; mode is authoritative.
+            if mode in _AUTO_FAN_MODES:
+                continue
+            return False
         target_int = _int_or_none(fan.get("target_rpm"))
-        # ThermalForge may briefly keep reporting the previous max target while
-        # mode has already flipped to auto. The mode is the authoritative
-        # restore signal; target only helps when a tool omits mode.
-        if mode in {"auto", "automatic", "default"}:
-            continue
         if target_int is not None and target_int < FAN_RAMP_FALLBACK_THRESHOLD_RPM:
             continue
         return False
@@ -1852,21 +1869,78 @@ def is_desktop_mac() -> bool:
     return has_batt is False
 
 
+# Bounded settle/poll window for manual intermediate RPM verification.
+FAN_RPM_VERIFY_TIMEOUT_S = 0.6
+FAN_RPM_VERIFY_POLL_INTERVAL_S = 0.15
+
+
+def _clamped_fan_target_rpm(fan: dict[str, Any], target_rpm: int) -> int:
+    """Expected setpoint for ``fan`` once ThermalForge clamps to its hardware envelope."""
+    expected = int(target_rpm)
+    raw = fan.get("raw") if isinstance(fan.get("raw"), dict) else {}
+    low = _int_or_none(fan.get("min_capacity_rpm") or raw.get("min_rpm"))
+    high = _fan_max_capacity(fan)
+    if low is not None and low > 0:
+        expected = max(expected, low)
+    if high is not None and high > 0:
+        expected = min(expected, high)
+    return expected
+
+
 def _verify_rpm_target(summary: dict[str, Any], target_rpm: int) -> bool:
+    """Return True iff every controllable fan reports non-auto at its clamped target RPM."""
     fans = _ok_fans(summary)
     if not fans:
         return False
-    tol = max(250, int(0.12 * target_rpm))
     for fan in fans:
-        mode = str(fan.get("mode") or "").lower()
+        mode = str(fan.get("mode") or "").strip().lower()
+        if mode in _AUTO_FAN_MODES:
+            return False
         target = _int_or_none(fan.get("target_rpm"))
-        if mode != "auto" and target is not None and abs(target - target_rpm) <= tol:
-            return True
-    return False
+        if target is None:
+            return False
+        expected = _clamped_fan_target_rpm(fan, target_rpm)
+        tol = max(250, int(0.12 * expected))
+        if abs(target - expected) > tol:
+            return False
+    return True
 
 
-def set_fan_rpm(rpm: int, *, dry_run: bool = False) -> dict[str, Any]:
-    """Set manual target fan RPM via ThermalForge daemon socket or CLI."""
+def wait_for_rpm_target(
+    target_rpm: int,
+    *,
+    timeout_s: float = FAN_RPM_VERIFY_TIMEOUT_S,
+    poll_interval_s: float = FAN_RPM_VERIFY_POLL_INTERVAL_S,
+) -> bool:
+    """Poll fan status until every fan reflects ``target_rpm`` in manual mode."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            if _verify_rpm_target(fan_summary(), target_rpm):
+                return True
+        except Exception:
+            pass
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        time.sleep(min(max(0.05, float(poll_interval_s)), deadline - now))
+
+
+def set_fan_rpm(
+    rpm: int,
+    *,
+    dry_run: bool = False,
+    verify_timeout_s: float = FAN_RPM_VERIFY_TIMEOUT_S,
+    verify_poll_interval_s: float = FAN_RPM_VERIFY_POLL_INTERVAL_S,
+) -> dict[str, Any]:
+    """Set manual target fan RPM via ThermalForge daemon socket or CLI.
+
+    Verifies every controllable fan against its clamped target over a bounded
+    settle window. If a manual write succeeded on the controller but
+    verification fails across all attempts, restores Apple auto cleanly and
+    reports ``hw_mutated`` / ``restore_verified`` so callers never abandon
+    hardware pinned in manual mode.
+    """
     target_rpm = max(1000, int(rpm))
     detection = detect_thermal_control()
     selected = detection.get("selected")
@@ -1876,6 +1950,9 @@ def set_fan_rpm(rpm: int, *, dry_run: bool = False) -> dict[str, Any]:
             "unsupported_controller": True,
             "rpm": target_rpm,
             "dry_run": dry_run,
+            "hw_mutated": False,
+            "restore": None,
+            "restore_verified": True,
             "detection": detection,
             "attempts": [],
             "message": "ThermalForge is required to set intermediate fan RPM.",
@@ -1896,22 +1973,34 @@ def set_fan_rpm(rpm: int, *, dry_run: bool = False) -> dict[str, Any]:
             "ok": True,
             "rpm": target_rpm,
             "dry_run": True,
+            "hw_mutated": False,
+            "restore": None,
+            "restore_verified": True,
             "detection": detection,
             "command": commands[0],
             "attempts": [],
         }
     attempts: list[dict[str, Any]] = []
+    wrote_manual = False
     sock_res = _daemon_socket_send(f"set {target_rpm}")
     if sock_res is not None:
         attempts.append(sock_res)
         if sock_res.get("ok"):
-            verified = _verify_rpm_target(fan_summary(), target_rpm)
+            wrote_manual = True
+            verified = wait_for_rpm_target(
+                target_rpm,
+                timeout_s=verify_timeout_s,
+                poll_interval_s=verify_poll_interval_s,
+            )
             sock_res["verified"] = verified
             if verified:
                 return {
                     "ok": True,
                     "rpm": target_rpm,
                     "dry_run": False,
+                    "hw_mutated": True,
+                    "restore": None,
+                    "restore_verified": False,
                     "detection": detection,
                     "command": sock_res["command"],
                     "attempts": attempts,
@@ -1920,21 +2009,54 @@ def set_fan_rpm(rpm: int, *, dry_run: bool = False) -> dict[str, Any]:
         result = _run_probe(command, timeout_s=15.0)
         attempts.append(result)
         if result.get("ok"):
-            verified = _verify_rpm_target(fan_summary(), target_rpm)
+            wrote_manual = True
+            verified = wait_for_rpm_target(
+                target_rpm,
+                timeout_s=verify_timeout_s,
+                poll_interval_s=verify_poll_interval_s,
+            )
             result["verified"] = verified
             if verified:
                 return {
                     "ok": True,
                     "rpm": target_rpm,
                     "dry_run": False,
+                    "hw_mutated": True,
+                    "restore": None,
+                    "restore_verified": False,
                     "detection": detection,
                     "command": command,
                     "attempts": attempts,
                 }
+    restore_result: dict[str, Any] | None = None
+    restore_verified = not wrote_manual
+    if wrote_manual:
+        # At least one manual write was accepted by the controller, yet
+        # verification failed. Roll back to Apple auto immediately so
+        # hardware is never left stranded in manual mode.
+        try:
+            restore_timeout = min(
+                FAN_RESTORE_VERIFY_TIMEOUT_S,
+                max(0.5, float(verify_timeout_s) * 2.0),
+            )
+            restore_result = restore_thermal_profile_verified(
+                settle_timeout_s=restore_timeout,
+                poll_interval_s=max(0.1, float(verify_poll_interval_s)),
+            )
+        except Exception as exc:
+            restore_result = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "message": "auto rollback raised after failed RPM verification",
+            }
+        restore_verified = bool(restore_result.get("ok"))
     return {
         "ok": False,
         "rpm": target_rpm,
         "dry_run": False,
+        "hw_mutated": wrote_manual,
+        "restore": restore_result,
+        "restore_verified": restore_verified,
         "detection": detection,
         "attempts": attempts,
         "message": f"ThermalForge could not set fan speed to {target_rpm} RPM.",
@@ -1947,17 +2069,28 @@ class SmartFanController:
     Stays on Apple's quiet ``auto`` curve while a turn stays cool or short,
     ramps in smooth RPM steps as SoC temperature rises (with desktop vs laptop
     thresholds and 5C downward hysteresis), and restores ``auto`` cleanly
-    after ``restore_delay_s`` (plus heat-soak drain when ramped).
+    after ``restore_delay_s`` (plus #227 heat-soak drain when ramped).
+
+    Contracts preserved:
+    - #127: ``detach()`` drains in-flight hardware writes and fences stale
+      worker transitions via ``_detach_epoch`` so Smart never overrides Max.
+    - #201: lifecycle hooks/sidecar are armed before any manual fan write,
+      restore retries with backoff until verified on ``auto``, and leaked
+      leases are reconciled when the engine activity probe stays idle.
+    - #227: heat-soak release holds ramped fans until the CPU die cools below
+      ``MTPLX_SMART_FAN_SOAK_RELEASE_C`` or the bounded hold cap expires.
     """
 
     _ACTUAL_RAMP_TIMEOUT_S = 30.0
     _ACTUAL_RAMP_POLL_INTERVAL_S = 1.0
     _WAIT_FOR_RESTORE_TIMEOUT_S = 30.0
+    _DETACH_DRAIN_TIMEOUT_S = 20.0
     _ACTIVITY_POLL_INTERVAL_S = 5.0
     _ACTIVE_TEMP_POLL_S = 2.0
     _STEP_HYSTERESIS_C = 5.0
     _LAPTOP_STEPS = ((70.0, 0.55), (82.0, 0.80), (90.0, 1.0))
     _DESKTOP_STEPS = ((75.0, 0.45), (85.0, 0.70), (92.0, 1.0))
+    _STEP_RETRY_BACKOFF_S = (5.0, 15.0, 30.0, 60.0)
     _RESTORE_RETRY_BACKOFF_S = (5.0, 15.0, 30.0, 60.0)
     _SOAK_PROBE_INTERVAL_S = 5.0
 
@@ -1994,7 +2127,11 @@ class SmartFanController:
         self._cleanup: Any | None = None
         self._generation = 0
         self._detach_epoch = 0
-        self._hw_op_in_flight = False
+        self._hw_op_depth = 0
+        self._hw_op_thread_id: int | None = None
+        self._hw_dirty = False
+        self._intermediate_unsupported = False
+        self._requested_level = 0
         self._current_level = 0
         self._current_target_rpm: int | None = None
         self._active_started_at: float | None = None
@@ -2002,6 +2139,10 @@ class SmartFanController:
         self._last_active_temp_c: float | None = None
         self._last_active_sensor: str | None = None
         self._step_evaluated_generation = 0
+        self._step_failed_generation: int | None = None
+        self._step_failed_level: int | None = None
+        self._step_failure_count = 0
+        self._step_retry_at: float | None = None
         self._commanded_max = False
         self._target_verified = False
         self._actual_ramp_verified = False
@@ -2045,6 +2186,26 @@ class SmartFanController:
         self._worker: threading.Thread | None = None
         self._shutdown = False
 
+    @property
+    def _hw_op_in_flight(self) -> bool:
+        return self._hw_op_depth > 0
+
+    def _enter_hw_op_locked(self) -> None:
+        if self._hw_op_depth == 0:
+            self._hw_op_thread_id = threading.get_ident()
+        self._hw_op_depth += 1
+
+    def _exit_hw_op_locked(self) -> None:
+        self._hw_op_depth = max(0, self._hw_op_depth - 1)
+        if self._hw_op_depth == 0:
+            self._hw_op_thread_id = None
+
+    def _clear_step_failure_locked(self) -> None:
+        self._step_failed_generation = None
+        self._step_failed_level = None
+        self._step_failure_count = 0
+        self._step_retry_at = None
+
     def _emit(self, line: str) -> None:
         if self.log is not None:
             try:
@@ -2083,19 +2244,30 @@ class SmartFanController:
         high_rpm = sum(highs) / len(highs) if highs else 4000.0
         return max(1000, int(round(low_rpm + fraction * max(500.0, high_rpm - low_rpm))))
 
-    def _ensure_lifecycle_hooks(self) -> None:
+    def _ensure_lifecycle_hooks(self, expected_detach_epoch: int | None = None) -> bool:
+        with self._lock:
+            if expected_detach_epoch is not None and self._is_detached_locked(expected_detach_epoch):
+                return False
+            if self._cleanup is not None:
+                return True
         try:
             check_and_recover_stale_max()
         except Exception as exc:
             with self._lock:
-                self._last_error = f"stale_recovery:{type(exc).__name__}: {exc}"
+                if expected_detach_epoch is None or not self._is_detached_locked(expected_detach_epoch):
+                    self._last_error = f"stale_recovery:{type(exc).__name__}: {exc}"
         with self._lock:
+            if expected_detach_epoch is not None and self._is_detached_locked(expected_detach_epoch):
+                return False
             needs_hooks = self._cleanup is None
         if needs_hooks:
             hooks = install_max_lifecycle_hooks()
             with self._lock:
+                if expected_detach_epoch is not None and self._is_detached_locked(expected_detach_epoch):
+                    return False
                 if self._cleanup is None:
                     self._cleanup = hooks
+        return True
 
     # -- public lease API (non-blocking) ---------------------------------
 
@@ -2112,6 +2284,8 @@ class SmartFanController:
             now = time.monotonic()
             if was_idle:
                 self._active_started_at = now
+                self._requested_level = 0
+                self._clear_step_failure_locked()
             self._next_temp_probe_at = 0.0
             self._soak_bypass = False
             self._soak_probe_failed = False
@@ -2145,7 +2319,8 @@ class SmartFanController:
                 not self._commanded_max
                 and self._current_level == 0
                 and self._cleanup is None
-                and not self._hw_op_in_flight
+                and not self._hw_dirty
+                and self._hw_op_depth == 0
             ):
                 return self._status_locked()
         if wait_for_restore:
@@ -2164,12 +2339,19 @@ class SmartFanController:
             self._wait_until_restored()
         return self.status()
 
-    def detach(self) -> dict[str, Any]:
-        """Drop all leases and pending fan work WITHOUT touching hardware."""
+    def detach(self, *, wait_s: float | None = None) -> dict[str, Any]:
+        """Drop all leases and pending fan work WITHOUT issuing new hardware commands.
+
+        Drains any in-flight Smart hardware operation on another thread before
+        returning so a caller switching directly to Max mode cannot be
+        overwritten by a stale Smart write or restore.
+        """
+        drain_s = self._DETACH_DRAIN_TIMEOUT_S if wait_s is None else max(0.0, float(wait_s))
         with self._cond:
             self._active_requests.clear()
             self._generation += 1
             self._detach_epoch += 1
+            self._requested_level = 0
             self._current_level = 0
             self._current_target_rpm = None
             self._active_started_at = None
@@ -2177,6 +2359,8 @@ class SmartFanController:
             self._commanded_max = False
             self._target_verified = False
             self._actual_ramp_verified = False
+            self._hw_dirty = False
+            self._clear_step_failure_locked()
             self._ramp_requested_at = None
             self._actual_poll_deadline = None
             self._next_actual_probe_at = None
@@ -2194,6 +2378,14 @@ class SmartFanController:
             self._soak_release_reason = None
             self._cleanup = None
             self._cond.notify_all()
+            if drain_s > 0:
+                deadline = time.monotonic() + drain_s
+                my_tid = threading.get_ident()
+                while self._hw_op_depth > 0 and self._hw_op_thread_id != my_tid:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._cond.wait(timeout=remaining)
             return self._status_locked()
 
     def wait_for_ramp(self, timeout_s: float = 10.0) -> bool:
@@ -2203,7 +2395,10 @@ class SmartFanController:
             while True:
                 if self._commanded_max or self._current_level > 0:
                     return True
-                if self._ramp_failed_generation == self._generation:
+                if (
+                    self._ramp_failed_generation == self._generation
+                    or self._step_failed_generation == self._generation
+                ):
                     return False
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -2227,10 +2422,14 @@ class SmartFanController:
             return self._status_locked()
 
     def _status_locked(self) -> dict[str, Any]:
+        boost_active = bool(
+            (self._commanded_max or self._current_level > 0) and self._target_verified
+        )
         return {
-            "active": bool(self._active_requests),
+            "active": boost_active,
             "active_count": len(self._active_requests),
             "active_requests": sorted(self._active_requests),
+            "requested_level": self._requested_level,
             "current_level": self._current_level,
             "current_target_rpm": self._current_target_rpm,
             "profile_kind": "desktop" if self._desktop_mac else "laptop",
@@ -2272,11 +2471,16 @@ class SmartFanController:
         deadline = time.monotonic() + self._WAIT_FOR_RESTORE_TIMEOUT_S
         with self._cond:
             while (
-                self._commanded_max
-                or self._current_level > 0
-                or self._cleanup is not None
-                or self._hw_op_in_flight
-            ) and not self._active_requests:
+                (
+                    self._commanded_max
+                    or self._current_level > 0
+                    or self._cleanup is not None
+                    or self._hw_dirty
+                    or self._hw_op_depth > 0
+                )
+                and not self._active_requests
+                and not self._shutdown
+            ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return
@@ -2294,6 +2498,7 @@ class SmartFanController:
     def _worker_loop(self) -> None:
         while True:
             action: str | None = None
+            action_epoch = 0
             with self._cond:
                 while action is None:
                     if self._shutdown:
@@ -2306,6 +2511,7 @@ class SmartFanController:
                         and now >= (self._next_activity_probe_at or 0.0)
                     ):
                         action = "probe_activity"
+                        action_epoch = self._detach_epoch
                     elif desired_active:
                         if self._ramp_failed_generation == self._generation:
                             self._wait_capped_by_activity_probe_locked(None, now)
@@ -2313,6 +2519,7 @@ class SmartFanController:
                         next_temp = self._next_temp_probe_at or 0.0
                         if now >= next_temp:
                             action = "step_active"
+                            action_epoch = self._detach_epoch
                         elif (
                             self._commanded_max
                             and not self._actual_ramp_verified
@@ -2320,6 +2527,7 @@ class SmartFanController:
                             and now >= (self._next_actual_probe_at or 0.0)
                         ):
                             action = "probe_actual"
+                            action_epoch = self._detach_epoch
                         else:
                             waits = [max(0.01, next_temp - now)]
                             if (
@@ -2333,7 +2541,12 @@ class SmartFanController:
                             self._wait_capped_by_activity_probe_locked(min(waits), now)
                     elif (
                         not desired_active
-                        and (self._commanded_max or self._current_level > 0 or self._cleanup is not None)
+                        and (
+                            self._commanded_max
+                            or self._current_level > 0
+                            or self._cleanup is not None
+                            or self._hw_dirty
+                        )
                     ):
                         if self._idle_since is None:
                             self._idle_since = now
@@ -2344,6 +2557,7 @@ class SmartFanController:
                             soak = self._soak_decision_locked(now)
                             if soak == "probe":
                                 action = "probe_soak"
+                                action_epoch = self._detach_epoch
                             elif soak == "hold":
                                 hold_until = min(
                                     self._soak_next_probe_at or now,
@@ -2352,30 +2566,32 @@ class SmartFanController:
                                 self._cond.wait(timeout=max(0.05, hold_until - now))
                             else:
                                 action = "restore"
+                                action_epoch = self._detach_epoch
                     elif not desired_active and self._restore_unverified:
                         retry_in = (self._restore_retry_at or now) - now
                         if retry_in <= 0:
                             action = "restore"
+                            action_epoch = self._detach_epoch
                         else:
                             self._cond.wait(timeout=max(0.05, retry_in))
                     else:
                         self._wait_capped_by_activity_probe_locked(None, now)
             if action == "step_active":
-                self._do_step_active()
+                self._do_step_active(expected_detach_epoch=action_epoch)
             elif action == "ramp":
-                self._do_ramp()
+                self._do_ramp(expected_detach_epoch=action_epoch)
             elif action == "restore":
-                self._do_restore()
+                self._do_restore(expected_detach_epoch=action_epoch)
             elif action == "probe_actual":
-                self._do_probe_actual()
+                self._do_probe_actual(expected_detach_epoch=action_epoch)
             elif action == "probe_activity":
                 self._do_probe_activity()
             elif action == "probe_soak":
-                self._do_probe_soak()
+                self._do_probe_soak(expected_detach_epoch=action_epoch)
 
     def _soak_decision_locked(self, now: float) -> str:
         if not self._commanded_max and self._current_level == 0:
-            return "restore"  # stayed on auto: nothing ramped, nothing soaked
+            return "restore"  # stayed on auto or unverified write: restore immediately
         if (
             self._soak_bypass
             or self._soak_probe_failed
@@ -2406,11 +2622,18 @@ class SmartFanController:
     def _is_detached_locked(self, detach_epoch: int) -> bool:
         return self._detach_epoch != detach_epoch or self._shutdown
 
-    def _do_step_active(self) -> None:
+    def _do_step_active(self, *, expected_detach_epoch: int | None = None) -> None:
         with self._lock:
             generation = self._generation
-            detach_epoch = self._detach_epoch
+            detach_epoch = (
+                self._detach_epoch
+                if expected_detach_epoch is None
+                else expected_detach_epoch
+            )
+            if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
+                return
             current_level = self._current_level
+            intermediate_unsupported = self._intermediate_unsupported
             active_started_at = self._active_started_at or time.monotonic()
             self._active_started_at = active_started_at
         try:
@@ -2419,18 +2642,24 @@ class SmartFanController:
             reading = {"ok": False, "celsius": None, "sensor": None}
         now = time.monotonic()
         with self._lock:
-            if self._is_stale_generation_locked(generation):
+            if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
                 return
         if reading.get("ok") and reading.get("celsius") is not None:
             temp_c = float(reading["celsius"])
             sensor = reading.get("sensor")
-            target_level = self._desired_level_for_temp(temp_c, current_level)
+            desired_level = self._desired_level_for_temp(temp_c, current_level)
+            target_level = (
+                3 if (desired_level > 0 and intermediate_unsupported) else desired_level
+            )
             if target_level == current_level:
                 with self._cond:
-                    if self._is_stale_generation_locked(generation):
+                    if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
                         return
                     self._last_active_temp_c = temp_c
                     self._last_active_sensor = sensor
+                    self._requested_level = desired_level
+                    if desired_level == 0:
+                        self._clear_step_failure_locked()
                     self._step_evaluated_generation = max(
                         self._step_evaluated_generation, generation
                     )
@@ -2439,13 +2668,18 @@ class SmartFanController:
                 return
             if target_level == 3:
                 with self._lock:
-                    if self._is_stale_generation_locked(generation):
+                    if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
                         return
                     self._last_active_temp_c = temp_c
                     self._last_active_sensor = sensor
-                self._do_ramp()
+                    self._requested_level = desired_level
+                    self._clear_step_failure_locked()
+                self._do_ramp(
+                    expected_generation=generation,
+                    expected_detach_epoch=detach_epoch,
+                )
                 with self._cond:
-                    if self._is_stale_generation_locked(generation):
+                    if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
                         return
                     self._step_evaluated_generation = max(
                         self._step_evaluated_generation, generation
@@ -2454,22 +2688,61 @@ class SmartFanController:
                     self._cond.notify_all()
                 return
             if target_level in (1, 2):
+                with self._cond:
+                    if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
+                        return
+                    # Back off retries for the same failed intermediate level
+                    # without stopping temperature polling or blocking escalation
+                    # to a higher level (especially level-3 max).
+                    if (
+                        self._step_failed_level == target_level
+                        and self._step_retry_at is not None
+                        and now < self._step_retry_at
+                    ):
+                        self._last_active_temp_c = temp_c
+                        self._last_active_sensor = sensor
+                        self._requested_level = desired_level
+                        self._step_failed_generation = generation
+                        self._step_evaluated_generation = max(
+                            self._step_evaluated_generation, generation
+                        )
+                        self._next_temp_probe_at = now + self._ACTIVE_TEMP_POLL_S
+                        self._cond.notify_all()
+                        return
+                    initial_try = (
+                        self._step_failed_level != target_level
+                        or self._step_failure_count == 0
+                    )
                 rpm = self._target_rpm_for_level(target_level)
                 res: dict[str, Any] = {"ok": False}
                 err: str | None = None
                 with self._lock:
-                    if self._is_stale_generation_locked(generation):
+                    if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
                         return
-                    self._hw_op_in_flight = True
+                    self._enter_hw_op_locked()
                 try:
-                    for _attempt in range(2):
+                    # Arm lifecycle hooks/sidecar BEFORE issuing any manual fan
+                    # write so SIGKILL or an unverified write can never leave
+                    # hardware pinned in manual mode without a cleanup owner.
+                    if not self._ensure_lifecycle_hooks(detach_epoch):
+                        return
+                    max_attempts = 2 if initial_try else 1
+                    for _attempt in range(max_attempts):
                         with self._lock:
-                            if self._is_stale_generation_locked(generation):
+                            if (
+                                self._is_stale_generation_locked(generation)
+                                or self._is_detached_locked(detach_epoch)
+                            ):
                                 break
                         try:
                             res = set_fan_rpm(rpm)
                         except Exception as exc:
-                            res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                            res = {
+                                "ok": False,
+                                "hw_mutated": True,
+                                "restore_verified": False,
+                                "error": f"{type(exc).__name__}: {exc}",
+                            }
                         if res.get("ok"):
                             err = None
                             break
@@ -2478,13 +2751,25 @@ class SmartFanController:
                             break
                     if res.get("unsupported_controller"):
                         with self._lock:
-                            if self._is_stale_generation_locked(generation):
+                            if (
+                                self._is_stale_generation_locked(generation)
+                                or self._is_detached_locked(detach_epoch)
+                            ):
                                 return
+                            self._intermediate_unsupported = True
                             self._last_active_temp_c = temp_c
                             self._last_active_sensor = sensor
-                        self._do_ramp()
+                            self._requested_level = desired_level
+                            self._clear_step_failure_locked()
+                        self._do_ramp(
+                            expected_generation=generation,
+                            expected_detach_epoch=detach_epoch,
+                        )
                         with self._cond:
-                            if self._is_stale_generation_locked(generation):
+                            if (
+                                self._is_stale_generation_locked(generation)
+                                or self._is_detached_locked(detach_epoch)
+                            ):
                                 return
                             self._step_evaluated_generation = max(
                                 self._step_evaluated_generation, generation
@@ -2494,35 +2779,74 @@ class SmartFanController:
                             )
                             self._cond.notify_all()
                         return
-                    if res.get("ok"):
-                        with self._lock:
-                            if self._is_detached_locked(detach_epoch):
-                                return
-                        self._ensure_lifecycle_hooks()
                     now = time.monotonic()
                     with self._cond:
-                        if res.get("ok"):
-                            if self._is_detached_locked(detach_epoch):
-                                return
-                        elif self._is_stale_generation_locked(generation):
+                        if self._is_detached_locked(detach_epoch):
                             return
-                        self._last_active_temp_c = temp_c
-                        self._last_active_sensor = sensor
-                        self._last_result = res
-                        self._last_transition_at = time.time()
                         if res.get("ok"):
+                            self._last_active_temp_c = temp_c
+                            self._last_active_sensor = sensor
+                            self._requested_level = desired_level
+                            self._last_result = res
+                            self._last_transition_at = time.time()
                             self._current_level = target_level
                             self._current_target_rpm = rpm
                             self._commanded_max = False
                             self._target_verified = True
+                            self._hw_dirty = False
                             self._last_error = None
+                            self._clear_step_failure_locked()
                             self._emit(
                                 f"[smart-fan] stepped to level {target_level} "
                                 f"({rpm} RPM at {temp_c:.1f}C)"
                             )
-                        else:
-                            self._last_error = err
-                            self._ramp_failed_generation = generation
+                            self._step_evaluated_generation = max(
+                                self._step_evaluated_generation, generation
+                            )
+                            self._next_temp_probe_at = now + self._ACTIVE_TEMP_POLL_S
+                            self._cond.notify_all()
+                            return
+                        mutated = res.get("hw_mutated")
+                        restore_verified = bool(res.get("restore_verified"))
+                        if mutated is True and not restore_verified:
+                            # Manual write happened and auto rollback did not verify:
+                            # keep cleanup ownership armed until restore verifies.
+                            self._hw_dirty = True
+                            self._current_level = 0
+                            self._current_target_rpm = None
+                            self._commanded_max = False
+                            self._target_verified = False
+                        elif mutated is True and restore_verified:
+                            # Manual write happened and rollback verified auto.
+                            self._hw_dirty = False
+                            self._current_level = 0
+                            self._current_target_rpm = None
+                            self._commanded_max = False
+                            self._target_verified = False
+                        elif mutated is None and not restore_verified:
+                            # Unknown whether hardware was touched; retain cleanup.
+                            self._hw_dirty = True
+                        if self._is_stale_generation_locked(generation):
+                            self._cond.notify_all()
+                            return
+                        self._last_active_temp_c = temp_c
+                        self._last_active_sensor = sensor
+                        self._requested_level = desired_level
+                        self._last_result = res
+                        self._last_transition_at = time.time()
+                        self._last_error = err
+                        if self._step_failed_level != target_level:
+                            self._step_failure_count = 0
+                        self._step_failed_level = target_level
+                        self._step_failed_generation = generation
+                        self._step_failure_count += 1
+                        backoff = self._STEP_RETRY_BACKOFF_S[
+                            min(
+                                self._step_failure_count - 1,
+                                len(self._STEP_RETRY_BACKOFF_S) - 1,
+                            )
+                        ]
+                        self._step_retry_at = now + backoff
                         self._step_evaluated_generation = max(
                             self._step_evaluated_generation, generation
                         )
@@ -2531,36 +2855,48 @@ class SmartFanController:
                     return
                 finally:
                     with self._cond:
-                        self._hw_op_in_flight = False
+                        self._exit_hw_op_locked()
                         self._cond.notify_all()
             # Step down to quiet auto (target_level == 0 and current_level > 0)
             with self._lock:
-                if self._is_stale_generation_locked(generation):
+                if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
                     return
-                self._hw_op_in_flight = True
+                self._enter_hw_op_locked()
             try:
                 try:
                     res = set_thermal_profile("silent")
                 except Exception as exc:
                     res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                verified_auto = False
+                if res.get("ok"):
+                    verified_auto = wait_for_auto_fans(
+                        timeout_s=FAN_RPM_VERIFY_TIMEOUT_S,
+                        poll_interval_s=FAN_RPM_VERIFY_POLL_INTERVAL_S,
+                    )
                 now = time.monotonic()
                 with self._cond:
                     if self._is_detached_locked(detach_epoch):
                         return
                     self._last_active_temp_c = temp_c
                     self._last_active_sensor = sensor
+                    self._requested_level = desired_level
                     self._last_result = res
                     self._last_transition_at = time.time()
-                    if res.get("ok"):
+                    if res.get("ok") and verified_auto:
                         self._current_level = 0
                         self._current_target_rpm = None
                         self._commanded_max = False
                         self._target_verified = False
                         self._actual_ramp_verified = False
+                        self._hw_dirty = False
                         self._last_error = None
+                        self._clear_step_failure_locked()
                     else:
+                        self._hw_dirty = True
                         self._last_error = str(
-                            res.get("message") or res.get("error") or "step-down auto failed"
+                            res.get("message")
+                            or res.get("error")
+                            or "step-down auto was not verified"
                         )
                     self._step_evaluated_generation = max(
                         self._step_evaluated_generation, generation
@@ -2570,15 +2906,18 @@ class SmartFanController:
                 return
             finally:
                 with self._cond:
-                    self._hw_op_in_flight = False
+                    self._exit_hw_op_locked()
                     self._cond.notify_all()
 
         # Sensorless fallback: stay quiet on short turns, ramp after sensorless_delay_s.
         if now - active_started_at >= self._sensorless_delay_s:
             if current_level < 3:
-                self._do_ramp()
+                self._do_ramp(
+                    expected_generation=generation,
+                    expected_detach_epoch=detach_epoch,
+                )
             with self._cond:
-                if self._is_stale_generation_locked(generation):
+                if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
                     return
                 self._step_evaluated_generation = max(
                     self._step_evaluated_generation, generation
@@ -2587,7 +2926,7 @@ class SmartFanController:
                 self._cond.notify_all()
             return
         with self._cond:
-            if self._is_stale_generation_locked(generation):
+            if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
                 return
             self._step_evaluated_generation = max(
                 self._step_evaluated_generation, generation
@@ -2598,13 +2937,23 @@ class SmartFanController:
             )
             self._cond.notify_all()
 
-    def _do_probe_soak(self) -> None:
+    def _do_probe_soak(self, *, expected_detach_epoch: int | None = None) -> None:
+        with self._lock:
+            detach_epoch = (
+                self._detach_epoch
+                if expected_detach_epoch is None
+                else expected_detach_epoch
+            )
+            if self._is_detached_locked(detach_epoch):
+                return
         try:
             reading = soc_temperature_c()
         except Exception:
             reading = {"ok": False, "celsius": None, "sensor": None}
         now = time.monotonic()
         with self._cond:
+            if self._is_detached_locked(detach_epoch):
+                return
             if reading.get("ok") and reading.get("celsius") is not None:
                 self._soak_last_temp_c = float(reading["celsius"])
                 self._soak_last_sensor = reading.get("sensor")
@@ -2631,23 +2980,39 @@ class SmartFanController:
             self._soak_next_probe_at = now + self._SOAK_PROBE_INTERVAL_S
             self._cond.notify_all()
 
-    def _do_ramp(self) -> None:
+    def _do_ramp(
+        self,
+        *,
+        expected_generation: int | None = None,
+        expected_detach_epoch: int | None = None,
+    ) -> None:
         with self._lock:
-            generation = self._generation
-            detach_epoch = self._detach_epoch
-            if self._is_stale_generation_locked(generation):
+            generation = (
+                self._generation if expected_generation is None else expected_generation
+            )
+            detach_epoch = (
+                self._detach_epoch
+                if expected_detach_epoch is None
+                else expected_detach_epoch
+            )
+            if self._is_stale_generation_locked(generation) or self._is_detached_locked(detach_epoch):
                 return
             requested_at = self._ramp_requested_at or time.monotonic()
-            self._hw_op_in_flight = True
+            self._enter_hw_op_locked()
         try:
-            self._ensure_lifecycle_hooks()
+            if not self._ensure_lifecycle_hooks(detach_epoch):
+                return
             result: dict[str, Any] | None = None
             error: str | None = None
             ok = False
+            wrote_max = False
             attempts = 0
             for _attempt in range(2):
                 with self._lock:
-                    if self._is_stale_generation_locked(generation):
+                    if (
+                        self._is_stale_generation_locked(generation)
+                        or self._is_detached_locked(detach_epoch)
+                    ):
                         break
                 attempts += 1
                 try:
@@ -2657,6 +3022,7 @@ class SmartFanController:
                 if not result.get("ok"):
                     error = str(result.get("message") or result.get("error") or "max command failed")
                     continue
+                wrote_max = True
                 try:
                     summary = fan_summary()
                 except Exception as exc:
@@ -2668,22 +3034,26 @@ class SmartFanController:
                 error = "daemon accepted the command but is not commanding max target RPM"
             now = time.monotonic()
             with self._cond:
-                if ok:
-                    if self._is_detached_locked(detach_epoch):
-                        return
-                elif self._is_stale_generation_locked(generation):
+                if self._is_detached_locked(detach_epoch):
+                    return
+                if not ok and wrote_max:
+                    self._hw_dirty = True
+                if not ok and self._is_stale_generation_locked(generation):
+                    self._cond.notify_all()
                     return
                 if not attempts:
                     return
                 self._ramp_attempts += attempts
                 self._last_result = result
                 self._last_transition_at = time.time()
-                self._commanded_max = ok
-                self._target_verified = ok
                 if ok:
+                    self._commanded_max = True
+                    self._target_verified = True
                     self._current_level = 3
                     self._current_target_rpm = None
+                    self._hw_dirty = False
                     self._last_error = None
+                    self._clear_step_failure_locked()
                     self._ramp_latency_s = now - requested_at
                     self._actual_ramp_verified = False
                     self._actual_poll_deadline = now + self._ACTUAL_RAMP_TIMEOUT_S
@@ -2693,6 +3063,12 @@ class SmartFanController:
                         f"{self._ramp_latency_s:.2f}s (attempt {attempts})"
                     )
                 else:
+                    self._commanded_max = False
+                    if wrote_max or self._current_level in (0, 3):
+                        self._target_verified = False
+                        if wrote_max:
+                            self._current_level = 0
+                            self._current_target_rpm = None
                     self._last_error = error
                     self._ramp_failed_generation = generation
                     self._emit(
@@ -2702,10 +3078,18 @@ class SmartFanController:
                 self._cond.notify_all()
         finally:
             with self._cond:
-                self._hw_op_in_flight = False
+                self._exit_hw_op_locked()
                 self._cond.notify_all()
 
-    def _do_probe_actual(self) -> None:
+    def _do_probe_actual(self, *, expected_detach_epoch: int | None = None) -> None:
+        with self._lock:
+            detach_epoch = (
+                self._detach_epoch
+                if expected_detach_epoch is None
+                else expected_detach_epoch
+            )
+            if self._is_detached_locked(detach_epoch):
+                return
         try:
             summary = fan_summary()
         except Exception:
@@ -2713,6 +3097,8 @@ class SmartFanController:
         ramped = _summary_indicates_actual_ramp(summary)
         now = time.monotonic()
         with self._cond:
+            if self._is_detached_locked(detach_epoch):
+                return
             self._next_actual_probe_at = now + self._ACTUAL_RAMP_POLL_INTERVAL_S
             if not self._commanded_max or self._actual_poll_deadline is None:
                 return
@@ -2773,69 +3159,98 @@ class SmartFanController:
             )
             self._cond.notify_all()
 
-    def _do_restore(self) -> None:
+    def _do_restore(self, *, expected_detach_epoch: int | None = None) -> None:
         with self._lock:
-            if self._active_requests:
+            detach_epoch = (
+                self._detach_epoch
+                if expected_detach_epoch is None
+                else expected_detach_epoch
+            )
+            if self._active_requests or self._is_detached_locked(detach_epoch):
+                return
+            if not (
+                self._commanded_max
+                or self._current_level > 0
+                or self._cleanup is not None
+                or self._hw_dirty
+                or self._restore_unverified
+            ):
                 return
             cleanup = self._cleanup
             self._cleanup = None
+            self._enter_hw_op_locked()
         try:
-            if cleanup is not None:
-                result = cleanup()
-            else:
-                result = restore_thermal_profile_verified(log=self._emit)
+            try:
+                if cleanup is not None:
+                    result = cleanup()
+                else:
+                    result = restore_thermal_profile_verified(log=self._emit)
+                    if result.get("ok"):
+                        with self._lock:
+                            still_owner = not self._is_detached_locked(detach_epoch)
+                        if still_owner:
+                            _clear_max_marker()
+            except Exception as exc:
+                result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            with self._cond:
+                if self._is_detached_locked(detach_epoch):
+                    return
+                self._last_result = result
+                self._last_transition_at = time.time()
                 if result.get("ok"):
-                    _clear_max_marker()
-        except Exception as exc:
-            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        with self._cond:
-            self._last_result = result
-            self._last_transition_at = time.time()
-            if result.get("ok"):
-                self._current_level = 0
-                self._current_target_rpm = None
-                self._active_started_at = None
-                self._next_temp_probe_at = None
-                self._commanded_max = False
-                self._target_verified = False
-                self._actual_ramp_verified = False
-                self._ramp_requested_at = None
-                self._actual_poll_deadline = None
-                self._last_error = None
-                if self._restore_unverified:
-                    self._emit(
-                        "[smart-fan] fans verified back on the Apple auto curve "
-                        f"after {self._restore_failures} failed restore attempt(s)"
+                    self._requested_level = 0
+                    self._current_level = 0
+                    self._current_target_rpm = None
+                    self._active_started_at = None
+                    self._next_temp_probe_at = None
+                    self._commanded_max = False
+                    self._target_verified = False
+                    self._actual_ramp_verified = False
+                    self._hw_dirty = False
+                    self._clear_step_failure_locked()
+                    self._ramp_requested_at = None
+                    self._actual_poll_deadline = None
+                    self._last_error = None
+                    if self._restore_unverified:
+                        self._emit(
+                            "[smart-fan] fans verified back on the Apple auto curve "
+                            f"after {self._restore_failures} failed restore attempt(s)"
+                        )
+                    self._restore_unverified = False
+                    self._restore_retry_at = None
+                    self._restore_failures = 0
+                else:
+                    self._last_error = str(
+                        result.get("message") or result.get("error") or "restore failed"
                     )
-                self._restore_unverified = False
-                self._restore_retry_at = None
-                self._restore_failures = 0
-            else:
-                self._last_error = str(
-                    result.get("message") or result.get("error") or "restore failed"
-                )
-                self._current_level = 0
-                self._current_target_rpm = None
-                self._active_started_at = None
-                self._next_temp_probe_at = None
-                self._commanded_max = False
-                self._target_verified = False
-                self._actual_ramp_verified = False
-                self._ramp_requested_at = None
-                self._actual_poll_deadline = None
-                self._restore_unverified = True
-                self._restore_failures += 1
-                backoff = self._RESTORE_RETRY_BACKOFF_S[
-                    min(self._restore_failures - 1, len(self._RESTORE_RETRY_BACKOFF_S) - 1)
-                ]
-                self._restore_retry_at = time.monotonic() + backoff
-                if self._restore_failures <= 3 or self._restore_failures % 5 == 0:
-                    self._emit(
-                        f"[smart-fan] restore FAILED (attempt {self._restore_failures}): "
-                        f"{self._last_error} — retrying in {backoff:.0f}s; fans may still "
-                        "be ramped, check `mtplx max --status`"
-                    )
-            self._cond.notify_all()
+                    self._requested_level = 0
+                    self._current_level = 0
+                    self._current_target_rpm = None
+                    self._active_started_at = None
+                    self._next_temp_probe_at = None
+                    self._commanded_max = False
+                    self._target_verified = False
+                    self._actual_ramp_verified = False
+                    self._hw_dirty = False
+                    self._ramp_requested_at = None
+                    self._actual_poll_deadline = None
+                    self._restore_unverified = True
+                    self._restore_failures += 1
+                    backoff = self._RESTORE_RETRY_BACKOFF_S[
+                        min(self._restore_failures - 1, len(self._RESTORE_RETRY_BACKOFF_S) - 1)
+                    ]
+                    self._restore_retry_at = time.monotonic() + backoff
+                    if self._restore_failures <= 3 or self._restore_failures % 5 == 0:
+                        self._emit(
+                            f"[smart-fan] restore FAILED (attempt {self._restore_failures}): "
+                            f"{self._last_error} — retrying in {backoff:.0f}s; fans may still "
+                            "be ramped, check `mtplx max --status`"
+                        )
+                self._cond.notify_all()
+        finally:
+            with self._cond:
+                self._exit_hw_op_locked()
+                self._cond.notify_all()
 
 
 def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any]:

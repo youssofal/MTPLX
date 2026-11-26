@@ -297,9 +297,11 @@ def test_smart_fan_controller_begin_does_not_block_on_hardware(monkeypatch):
     elapsed = _time.monotonic() - started
 
     assert elapsed < 0.5, f"begin_request blocked for {elapsed:.2f}s"
-    assert status["active"] is True
+    assert status["active_count"] == 1
+    assert status["active"] is False
     release.set()
     assert controller.wait_for_ramp(5.0) is True
+    assert controller.status()["active"] is True
     controller.end_request("req", wait_for_restore=True)
 
 
@@ -1886,7 +1888,7 @@ def test_smart_fan_step_active_detach_race_never_touches_hardware_or_restores(mo
 
     # Case 1: detach fires while soc_temperature_c() is in flight
     c1 = thermal.SmartFanController(restore_delay_s=0, desktop=False)
-    monkeypatch.setattr(c1, "_ensure_lifecycle_hooks", lambda: calls.append("hooks"))
+    monkeypatch.setattr(c1, "_ensure_lifecycle_hooks", lambda *_a, **_k: calls.append("hooks") or True)
     monkeypatch.setattr(c1, "_ensure_worker_locked", lambda: None)
     c1.begin_request("r1")
     monkeypatch.setattr(
@@ -1899,13 +1901,15 @@ def test_smart_fan_step_active_detach_race_never_touches_hardware_or_restores(mo
     assert calls == []
     status1 = c1.status()
     assert status1["current_level"] == 0
+    assert status1["active"] is False
     assert status1["commanded_max"] is False
     c1._shutdown = True
 
-    # Case 2: detach fires while set_fan_rpm() is in flight
+    # Case 2: detach fires while set_fan_rpm() is in flight (hooks armed before write;
+    # detach clears _cleanup and fences state updates without restoring auto)
     calls.clear()
     c2 = thermal.SmartFanController(restore_delay_s=0, desktop=False)
-    monkeypatch.setattr(c2, "_ensure_lifecycle_hooks", lambda: calls.append("hooks"))
+    monkeypatch.setattr(c2, "_ensure_lifecycle_hooks", lambda *_a, **_k: calls.append("hooks") or True)
     monkeypatch.setattr(c2, "_ensure_worker_locked", lambda: None)
     c2.begin_request("r2")
     monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 76.0, "sensor": "TCMb"})
@@ -1915,14 +1919,16 @@ def test_smart_fan_step_active_detach_race_never_touches_hardware_or_restores(mo
         lambda rpm: (c2.detach(), calls.append(("rpm", rpm)), {"ok": True, "rpm": rpm})[2],
     )
     c2._do_step_active()
-    assert len(calls) == 1 and calls[0][0] == "rpm"
-    assert "hooks" not in calls
+    assert calls[0] == "hooks"
+    assert len(calls) == 2 and calls[1][0] == "rpm"
     assert "auto" not in calls
     status2 = c2.status()
     assert status2["current_level"] == 0
+    assert status2["active"] is False
     assert status2["commanded_max"] is False
     with c2._lock:
         assert c2._cleanup is None
+        assert c2._hw_op_depth == 0
     c2._shutdown = True
 
 
@@ -1931,10 +1937,12 @@ def test_smart_fan_unsupported_and_failed_step_avoid_hook_leak_and_retry_storm(m
     _patch_smart_fan_hardware(monkeypatch, calls)
     hook_calls: list[str] = []
     monkeypatch.setattr(thermal, "install_max_lifecycle_hooks", lambda: hook_calls.append("installed") or (lambda: {"ok": True}))
-    monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 76.0, "sensor": "TCMb"})
+    current_temp = [76.0]
+    monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": current_temp[0], "sensor": "TCMb"})
     monkeypatch.setattr(thermal.SmartFanController, "_ACTIVE_TEMP_POLL_S", 0.02)
 
-    # Unsupported intermediate controller (e.g. TG Pro): falls back once to _do_ramp()
+    # Unsupported intermediate controller (e.g. TG Pro): falls back once to _do_ramp(),
+    # and subsequent steady 76C polls must NOT re-issue performance repeatedly.
     rpm_attempts: list[int] = []
     monkeypatch.setattr(
         thermal,
@@ -1944,27 +1952,42 @@ def test_smart_fan_unsupported_and_failed_step_avoid_hook_leak_and_retry_storm(m
     ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
     ctrl.begin_request("u1")
     assert ctrl.wait_for_ramp(5.0) is True
+    _time.sleep(0.08)  # multiple 20ms temp polls at steady 76C
     assert rpm_attempts == [rpm_attempts[0]]
     assert calls == ["performance"]
     assert hook_calls == ["installed"]
     ctrl.end_request("u1", wait_for_restore=True)
     ctrl._shutdown = True
 
-    # ThermalForge intermediate RPM failure: no hook leak, sets _ramp_failed_generation (no 2s spin)
+    # ThermalForge intermediate RPM failure: hooks armed before write, bounded backoff
+    # prevents a retry storm at 76C, AND temperature polling stays alive so rising to
+    # 96C immediately escalates to level-3 max (`performance`).
     hook_calls.clear()
     calls.clear()
     rpm_attempts.clear()
+    current_temp[0] = 76.0
     monkeypatch.setattr(
         thermal,
         "set_fan_rpm",
-        lambda rpm: (rpm_attempts.append(rpm), {"ok": False, "rpm": rpm, "message": "sudo denied"})[1],
+        lambda rpm: (
+            rpm_attempts.append(rpm),
+            {"ok": False, "rpm": rpm, "hw_mutated": False, "restore_verified": True, "message": "sudo denied"},
+        )[1],
     )
     ctrl2 = thermal.SmartFanController(restore_delay_s=0, desktop=False)
     ctrl2.begin_request("f1")
     assert ctrl2.wait_for_ramp(5.0) is False
     _time.sleep(0.06)
     assert len(rpm_attempts) == 2
-    assert hook_calls == []
+    assert hook_calls == ["installed"]
+    assert ctrl2.status()["active"] is False
+
+    # Die heats up to 96C during the same request -> MUST still escalate to level-3 max!
+    current_temp[0] = 96.0
+    assert _wait_until(lambda: ctrl2.status()["current_level"] == 3 and ctrl2.status()["commanded_max"] is True)
+    assert ctrl2.status()["active"] is True
+    assert calls == ["performance"]
+    ctrl2.end_request("f1", wait_for_restore=True)
     ctrl2._shutdown = True
 
 
@@ -2029,7 +2052,7 @@ def test_smart_fan_end_request_during_in_flight_set_fan_rpm_restores_auto(monkey
         target=lambda: end_result.append(ctrl.end_request("r1", wait_for_restore=True))
     )
     ender.start()
-    assert _wait_until(lambda: ctrl.status()["active"] is False)
+    assert _wait_until(lambda: ctrl.status()["active_count"] == 0)
     release.set()
     ender.join(timeout=5.0)
     assert not ender.is_alive()
@@ -2037,8 +2060,455 @@ def test_smart_fan_end_request_during_in_flight_set_fan_rpm_restores_auto(monkey
     assert fan_mode[0] == "auto"
     assert calls == [("rpm", 3200), "auto"]
     assert ctrl.status()["current_level"] == 0
+    assert ctrl.status()["active"] is False
     assert end_result and end_result[0]["current_level"] == 0
     ctrl._shutdown = True
+
+
+def test_summary_indicates_auto_and_max_verification_predicates():
+    # _summary_indicates_auto: accepts explicit auto/system modes (even with transient high target),
+    # rejects manual/max modes even when target_rpm < 4000, and rejects mixed multi-fan states.
+    for mode in ("auto", "automatic", "default", "system"):
+        assert thermal._summary_indicates_auto(
+            {"ok": True, "fans": [{"mode": mode, "target_rpm": 7826}]}
+        ) is True
+    assert thermal._summary_indicates_auto(
+        {"ok": True, "fans": [{"mode": "manual", "target_rpm": 2500}]}
+    ) is False
+    assert thermal._summary_indicates_auto(
+        {"ok": True, "fans": [{"mode": "manual", "target_rpm": 3000}]}
+    ) is False
+    assert thermal._summary_indicates_auto(
+        {"ok": True, "fans": [{"mode": "max", "target_rpm": 2500}]}
+    ) is False
+    assert thermal._summary_indicates_auto(
+        {
+            "ok": True,
+            "fans": [
+                {"mode": "auto", "target_rpm": 1200},
+                {"mode": "manual", "target_rpm": 2500},
+            ],
+        }
+    ) is False
+    # Omitted mode falls back to target_rpm < 4000.
+    assert thermal._summary_indicates_auto(
+        {"ok": True, "fans": [{"mode": None, "target_rpm": 2200}]}
+    ) is True
+    assert thermal._summary_indicates_auto(
+        {"ok": True, "fans": [{"mode": "", "target_rpm": 4500}]}
+    ) is False
+
+    # _summary_indicates_max: requires max/ramped target on ALL fans, never accepts manual 2500 RPM
+    # or auto mode at high RPM.
+    assert thermal._summary_indicates_max(
+        {
+            "ok": True,
+            "fans": [
+                {"mode": "manual", "target_rpm": 7826, "max_capacity_rpm": 7826},
+                {"mode": "manual", "target_rpm": 7826, "max_capacity_rpm": 7826},
+            ],
+        }
+    ) is True
+    assert thermal._summary_indicates_max(
+        {"ok": True, "fans": [{"mode": "max", "target_rpm": 5000, "max_capacity_rpm": 5000}]}
+    ) is True
+    assert thermal._summary_indicates_max(
+        {"ok": True, "fans": [{"mode": "max", "target_rpm": None}]}
+    ) is True
+    assert thermal._summary_indicates_max(
+        {"ok": True, "fans": [{"mode": "manual", "target_rpm": 2500, "max_capacity_rpm": 5000}]}
+    ) is False
+    assert thermal._summary_indicates_max(
+        {"ok": True, "fans": [{"mode": "manual", "target_rpm": 2500}]}
+    ) is False
+    assert thermal._summary_indicates_max(
+        {"ok": True, "fans": [{"mode": "auto", "target_rpm": 4800, "max_capacity_rpm": 5000}]}
+    ) is False
+    assert thermal._summary_indicates_max(
+        {
+            "ok": True,
+            "fans": [
+                {"mode": "manual", "target_rpm": 7826, "max_capacity_rpm": 7826},
+                {"mode": "manual", "target_rpm": 2500, "max_capacity_rpm": 7826},
+            ],
+        }
+    ) is False
+    assert thermal._summary_indicates_max(
+        {
+            "ok": True,
+            "fans": [
+                {"mode": "manual", "target_rpm": 7826, "max_capacity_rpm": 7826},
+                {"mode": "auto", "target_rpm": 1200, "max_capacity_rpm": 7826},
+            ],
+        }
+    ) is False
+
+
+def test_verify_rpm_target_all_fans_clamped_and_set_fan_rpm_settle_and_rollback(monkeypatch):
+    # Partial manual fan update must fail verification (never accept any()).
+    assert thermal._verify_rpm_target(
+        {
+            "ok": True,
+            "fans": [
+                {"mode": "manual", "target_rpm": 4000, "max_capacity_rpm": 5000, "raw": {"min_rpm": 1000}},
+                {"mode": "auto", "target_rpm": 1100, "max_capacity_rpm": 5000, "raw": {"min_rpm": 1000}},
+            ],
+        },
+        4000,
+    ) is False
+    assert thermal._verify_rpm_target(
+        {
+            "ok": True,
+            "fans": [
+                {"mode": "manual", "target_rpm": 4000, "max_capacity_rpm": 5000, "raw": {"min_rpm": 1000}},
+                {"mode": "manual", "target_rpm": 1100, "max_capacity_rpm": 5000, "raw": {"min_rpm": 1000}},
+            ],
+        },
+        4000,
+    ) is False
+    # Asymmetric dual-fan Mac: each fan verified against its clamped hardware envelope.
+    assert thermal._verify_rpm_target(
+        {
+            "ok": True,
+            "fans": [
+                {"mode": "manual", "target_rpm": 4500, "max_capacity_rpm": 5500, "raw": {"min_rpm": 1000}},
+                {"mode": "manual", "target_rpm": 3800, "max_capacity_rpm": 3800, "raw": {"min_rpm": 1000}},
+            ],
+        },
+        4500,
+    ) is True
+
+    # Bounded settle/retry on CLI set_fan_rpm: lagging status updates verify within the settle window.
+    monkeypatch.setattr(thermal, "detect_thermal_control", lambda: _FAKE_THERMALFORGE_DETECTION)
+    monkeypatch.setattr(thermal, "_daemon_socket_send", lambda *a, **k: None)
+    monkeypatch.setattr(thermal, "time", _FastTime())
+    cli_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        thermal,
+        "_run_probe",
+        lambda cmd, *, timeout_s=3.0: (
+            cli_calls.append(cmd),
+            {"ok": True, "command": cmd, "returncode": 0, "stdout": "", "stderr": ""},
+        )[1],
+    )
+    summaries = iter(
+        [
+            {"ok": True, "fans": [{"mode": "auto", "target_rpm": 1200, "max_capacity_rpm": 5000}]},
+            {"ok": True, "fans": [{"mode": "auto", "target_rpm": 1200, "max_capacity_rpm": 5000}]},
+            {"ok": True, "fans": [{"mode": "manual", "target_rpm": 2800, "max_capacity_rpm": 5000}]},
+        ]
+    )
+    monkeypatch.setattr(thermal, "fan_summary", lambda: next(summaries))
+    res_settled = thermal.set_fan_rpm(2800, verify_timeout_s=5.0, verify_poll_interval_s=0.1)
+    assert res_settled["ok"] is True
+    assert len(cli_calls) == 1
+
+    # Failed verification after manual write MUST roll back to auto so hardware is never pinned.
+    hw_mode = ["auto"]
+    restores: list[str] = []
+
+    def fake_probe_write(cmd, *, timeout_s=3.0):
+        if "set" in cmd:
+            hw_mode[0] = "manual"
+            return {"ok": True, "command": cmd, "returncode": 0, "stdout": "", "stderr": ""}
+        if "auto" in cmd:
+            restores.append("auto")
+            hw_mode[0] = "auto"
+            return {"ok": True, "command": cmd, "returncode": 0, "stdout": "", "stderr": ""}
+        return {"ok": False, "command": cmd, "returncode": 1, "stdout": "", "stderr": ""}
+
+    monkeypatch.setattr(thermal, "_run_probe", fake_probe_write)
+    # Fan0 is manual at 3200, fan1 stays auto at 1200 while manual -> verification fails, rollback runs.
+    monkeypatch.setattr(
+        thermal,
+        "fan_summary",
+        lambda: (
+            {
+                "ok": True,
+                "fans": [
+                    {"mode": "manual", "target_rpm": 3200, "max_capacity_rpm": 5000},
+                    {"mode": "auto", "target_rpm": 1200, "max_capacity_rpm": 5000},
+                ],
+            }
+            if hw_mode[0] == "manual"
+            else {
+                "ok": True,
+                "fans": [
+                    {"mode": "auto", "target_rpm": 1200, "max_capacity_rpm": 5000},
+                    {"mode": "auto", "target_rpm": 1200, "max_capacity_rpm": 5000},
+                ],
+            }
+        ),
+    )
+    res_rolled_back = thermal.set_fan_rpm(3200, verify_timeout_s=1.0, verify_poll_interval_s=0.1)
+    assert res_rolled_back["ok"] is False
+    assert res_rolled_back["hw_mutated"] is True
+    assert res_rolled_back["restore_verified"] is True
+    assert hw_mode[0] == "auto"
+    assert restores == ["auto"]
+
+
+def test_smart_fan_unverified_manual_write_retains_cleanup_until_restore_verifies(monkeypatch):
+    """If set_fan_rpm mutates hardware and rollback fails to verify, SmartFanController
+    keeps cleanup ownership even though current_level == 0 and end_request restores auto."""
+    calls: list[object] = []
+    _patch_smart_fan_hardware(monkeypatch, calls)
+    monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 76.0, "sensor": "TCMb"})
+    monkeypatch.setattr(thermal.SmartFanController, "_ACTIVE_TEMP_POLL_S", 0.02)
+
+    restore_attempts: list[int] = []
+    restore_outcomes = [
+        {"ok": False, "message": "daemon busy"},
+        {"ok": True, "profile": "silent"},
+    ]
+
+    def fake_cleanup():
+        restore_attempts.append(1)
+        return restore_outcomes.pop(0)
+
+    monkeypatch.setattr(thermal, "install_max_lifecycle_hooks", lambda: fake_cleanup)
+    monkeypatch.setattr(thermal, "restore_thermal_profile_verified", lambda **_k: fake_cleanup())
+    monkeypatch.setattr(thermal.SmartFanController, "_RESTORE_RETRY_BACKOFF_S", (0.03, 0.03, 0.03))
+    monkeypatch.setattr(
+        thermal,
+        "set_fan_rpm",
+        lambda rpm: {
+            "ok": False,
+            "rpm": rpm,
+            "hw_mutated": True,
+            "restore_verified": False,
+            "message": "manual write unverified and rollback failed",
+        },
+    )
+
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    try:
+        ctrl.begin_request("r1")
+        assert ctrl.wait_for_ramp(5.0) is False
+        assert ctrl.status()["current_level"] == 0
+        assert ctrl.status()["active"] is False
+
+        ctrl.end_request("r1", wait_for_restore=True)
+        assert _wait_until(lambda: len(restore_attempts) >= 2)
+        assert _wait_until(lambda: ctrl.status()["restore_verified"] is True)
+        assert ctrl.status()["current_level"] == 0
+    finally:
+        ctrl._shutdown = True
+
+
+def test_smart_fan_transient_step_failure_recovers_after_backoff(monkeypatch):
+    calls: list[object] = []
+    _patch_smart_fan_hardware(monkeypatch, calls)
+    monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 76.0, "sensor": "TCMb"})
+    monkeypatch.setattr(thermal.SmartFanController, "_ACTIVE_TEMP_POLL_S", 0.02)
+    monkeypatch.setattr(thermal.SmartFanController, "_STEP_RETRY_BACKOFF_S", (0.05, 0.05))
+
+    attempts = [0]
+
+    def flaky_set_rpm(rpm):
+        attempts[0] += 1
+        if attempts[0] <= 2:
+            return {"ok": False, "rpm": rpm, "hw_mutated": False, "restore_verified": True, "message": "busy"}
+        return {"ok": True, "rpm": rpm, "hw_mutated": True}
+
+    monkeypatch.setattr(thermal, "set_fan_rpm", flaky_set_rpm)
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    try:
+        ctrl.begin_request("transient")
+        assert ctrl.wait_for_ramp(5.0) is False
+        assert attempts[0] == 2
+        # After backoff elapses, worker retries and succeeds at level 1.
+        assert _wait_until(lambda: ctrl.status()["current_level"] == 1 and ctrl.status()["active"] is True)
+        assert attempts[0] == 3
+        ctrl.end_request("transient", wait_for_restore=True)
+    finally:
+        ctrl._shutdown = True
+
+
+def test_smart_fan_detach_drains_in_flight_step_and_restore_before_max_mode(monkeypatch):
+    """Cross-thread serialization: detach() waits for in-flight set_fan_rpm() and
+    _do_restore() to finish and fences stale updates via _detach_epoch so switching
+    from Smart to Max mode can never be overwritten back to 4000 RPM or auto."""
+    # 1) In-flight set_fan_rpm(4000) vs detach() -> Max
+    hw_state = ["auto"]
+    entered = _threading.Event()
+    release = _threading.Event()
+
+    _patch_smart_fan_hardware(monkeypatch, [])
+    monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 76.0, "sensor": "TCMb"})
+
+    def slow_rpm(rpm):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        hw_state[0] = f"manual:{rpm}"
+        return {"ok": True, "rpm": rpm, "hw_mutated": True}
+
+    monkeypatch.setattr(thermal, "set_fan_rpm", slow_rpm)
+
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    try:
+        ctrl.begin_request("r1")
+        assert entered.wait(timeout=5.0)
+
+        detach_done = _threading.Event()
+
+        def switch_to_max():
+            ctrl.detach(wait_s=5.0)
+            hw_state[0] = "max"
+            detach_done.set()
+
+        switcher = _threading.Thread(target=switch_to_max)
+        switcher.start()
+        _time.sleep(0.05)
+        # detach() MUST still be waiting while slow_rpm is in flight!
+        assert not detach_done.is_set()
+        release.set()
+        switcher.join(timeout=5.0)
+        assert detach_done.is_set()
+        assert hw_state[0] == "max"
+        status = ctrl.status()
+        assert status["current_level"] == 0
+        assert status["active"] is False
+        assert status["commanded_max"] is False
+    finally:
+        ctrl._shutdown = True
+
+    # 2) In-flight _do_restore() vs detach() -> Max (must drain, must NOT clear Max marker
+    #    and must NOT re-arm _restore_unverified retries after detach)
+    restore_entered = _threading.Event()
+    restore_release = _threading.Event()
+    marker_clears: list[str] = []
+
+    monkeypatch.setattr(thermal, "_clear_max_marker", lambda: marker_clears.append("cleared"))
+
+    def slow_failed_restore(**_kw):
+        restore_entered.set()
+        assert restore_release.wait(timeout=5.0)
+        hw_state[0] = "auto"
+        return {"ok": False, "message": "failed restore during mode switch"}
+
+    monkeypatch.setattr(thermal, "restore_thermal_profile_verified", slow_failed_restore)
+    monkeypatch.setattr(thermal.SmartFanController, "_RESTORE_RETRY_BACKOFF_S", (0.02, 0.02))
+
+    ctrl2 = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    try:
+        with ctrl2._cond:
+            ctrl2._commanded_max = True
+            ctrl2._current_level = 3
+            ctrl2._target_verified = True
+            ctrl2._idle_since = _time.monotonic() - 1.0
+            ctrl2._soak_bypass = True
+            ctrl2._ensure_worker_locked()
+            ctrl2._cond.notify_all()
+        assert restore_entered.wait(timeout=5.0)
+
+        detach2_done = _threading.Event()
+
+        def switch_to_max_2():
+            ctrl2.detach(wait_s=5.0)
+            hw_state[0] = "max"
+            detach2_done.set()
+
+        t2 = _threading.Thread(target=switch_to_max_2)
+        t2.start()
+        _time.sleep(0.05)
+        assert not detach2_done.is_set()
+        restore_release.set()
+        t2.join(timeout=5.0)
+        assert detach2_done.is_set()
+        _time.sleep(0.08)  # would trigger retry if _restore_unverified leaked past detach!
+        assert hw_state[0] == "max"
+        assert marker_clears == []
+        assert ctrl2.status()["restore_verified"] is True
+        assert ctrl2.status()["active"] is False
+    finally:
+        ctrl2._shutdown = True
+
+
+def test_smart_fan_nested_step_to_ramp_preserves_hw_op_depth(monkeypatch):
+    """Nested _do_step_active -> _do_ramp must use a depth counter so _hw_op_in_flight
+    stays True until the outer _do_step_active finishes."""
+    _patch_smart_fan_hardware(monkeypatch, [])
+    monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 76.0, "sensor": "TCMb"})
+    monkeypatch.setattr(
+        thermal,
+        "set_fan_rpm",
+        lambda rpm: {"ok": False, "unsupported_controller": True, "rpm": rpm},
+    )
+
+    depths_seen: list[int] = []
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    monkeypatch.setattr(ctrl, "_ensure_worker_locked", lambda: None)
+
+    def observe_profile(profile):
+        with ctrl._lock:
+            depths_seen.append(ctrl._hw_op_depth)
+        return {"ok": True, "profile": profile}
+
+    monkeypatch.setattr(thermal, "set_thermal_profile", observe_profile)
+    orig_ramp = ctrl._do_ramp
+
+    def wrapped_ramp(*args, **kwargs):
+        orig_ramp(*args, **kwargs)
+        with ctrl._lock:
+            depths_seen.append(ctrl._hw_op_depth)
+
+    monkeypatch.setattr(ctrl, "_do_ramp", wrapped_ramp)
+    ctrl.begin_request("nested")
+    ctrl._do_step_active()
+    # Inside _do_ramp depth == 2; right after _do_ramp returns depth == 1 (still inside _do_step_active);
+    # after _do_step_active finishes depth == 0.
+    assert depths_seen == [2, 1]
+    assert ctrl._hw_op_depth == 0
+    assert ctrl._hw_op_in_flight is False
+    assert ctrl.status()["active"] is True
+    assert ctrl.status()["current_level"] == 3
+    ctrl._shutdown = True
+
+
+def test_smart_fan_status_active_reflects_verified_boost_only(monkeypatch):
+    """status()['active'] strictly means verified active fan boost (level > 0),
+    never True when idle or during a cool level-0 turn."""
+    calls: list[object] = []
+    _patch_smart_fan_hardware(monkeypatch, calls)
+    current_temp = [60.0]
+    monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": current_temp[0], "sensor": "TCMb"})
+    monkeypatch.setattr(thermal, "set_fan_rpm", lambda rpm: calls.append(("rpm", rpm)) or {"ok": True, "rpm": rpm, "hw_mutated": True})
+    monkeypatch.setattr(thermal.SmartFanController, "_ACTIVE_TEMP_POLL_S", 0.02)
+
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    try:
+        assert ctrl.status()["active"] is False
+        assert ctrl.status()["active_count"] == 0
+
+        # Cool turn: lease is active_count=1, but fans stayed on Apple auto -> active=False.
+        ctrl.begin_request("cool")
+        assert ctrl.wait_for_step(5.0) == 0
+        s = ctrl.status()
+        assert s["active_count"] == 1
+        assert s["current_level"] == 0
+        assert s["active"] is False
+
+        # Warm to level 1 -> verified active boost.
+        current_temp[0] = 74.0
+        assert _wait_until(lambda: ctrl.status()["current_level"] == 1)
+        s = ctrl.status()
+        assert s["active"] is True
+        assert s["active_count"] == 1
+        assert s["commanded_max"] is False
+
+        # Heat to level 3 -> verified max boost.
+        current_temp[0] = 94.0
+        assert _wait_until(lambda: ctrl.status()["current_level"] == 3 and ctrl.status()["commanded_max"] is True)
+        assert ctrl.status()["active"] is True
+
+        # End request -> restored to auto -> active=False.
+        end_status = ctrl.end_request("cool", wait_for_restore=True)
+        assert end_status["active"] is False
+        assert end_status["active_count"] == 0
+        assert end_status["current_level"] == 0
+    finally:
+        ctrl._shutdown = True
 
 
 # -- ThermalForge v0.2+ daemon socket (/var/run/thermalforge.sock) & non-sudo CLI (#587) --

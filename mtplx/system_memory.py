@@ -59,17 +59,23 @@ MIB = 1024**2
 # percent of RAM (the shipped 2026-09-20 rule), and a sixteenth of what is
 # wired system-wide (83 GiB wired did not recover from 3 GiB free, and a
 # sixteenth of it is 5.2 GiB; 48 GB Mac with the 27B: 1.3 GiB; 128 GB Mac
-# with Flash-Next: 5.5 GiB). Macs under 48 GiB omit the wired // 16 term and
-# use a 512 MiB minimum (8/16 GB: 512 MiB, 24 GB: 0.60 GiB instead of 1.2 GiB
-# when Bare Speed wires 18-19 GiB) while keeping every death-signature and
-# compressor crash guard intact. The shed floor is twice that: the engine gives
-# back its own reusable memory (allocator pool, idle session snapshots) before
-# anyone is refused.
+# with Flash-Next: 5.5 GiB). Below 48 GiB the admission/supply floor eases
+# smoothly from ``512 MiB + wired // 48`` (at <= 16 GiB) up to the >= 48 GiB
+# rule at 48 GiB, eliminating any step cliff while keeping ``wired_bytes`` and
+# ``admission_floors(..., growth_bytes)`` strictly responsive at every RAM tier.
+# In-flight crash detectors (``thrashing_base`` and ``compressor_full``) read
+# ``crash_guard_floors``, which keeps the full ``max(1 GiB, 2.5% RAM, wired // 16)``
+# ceiling intact so tightening admission headroom below 48 GiB never blinds
+# swap-thrash or compressor-full aborts. The shed floor is twice the abort
+# floor: the engine gives back its own reusable memory (allocator pool, idle
+# session snapshots) before anyone is refused.
 _ABORT_FLOOR_FRACTION = 0.025
 _ABORT_FLOOR_MIN_BYTES = 1 * GIB
 _ABORT_FLOOR_WIRED_DIVISOR = 16
+_SMALL_MAC_RAM_FLOOR_BYTES = 16 * GIB
 _SMALL_MAC_RAM_CUTOFF_BYTES = 48 * GIB
 _SMALL_MAC_ABORT_FLOOR_MIN_BYTES = 512 * MIB
+_SMALL_MAC_WIRED_DIVISOR = 48
 _SHED_FLOOR_MULTIPLE = 2
 
 # The death signature from the machine's own crash receipts (2026-09-03 and
@@ -439,25 +445,60 @@ def read_system_memory() -> SystemMemory | None:
 
 
 def system_memory_floors(total_bytes: int, wired_bytes: int = 0) -> tuple[int, int]:
-    """(shed_floor_bytes, abort_floor_bytes) for a machine of this size and wiring."""
+    """(shed_floor_bytes, abort_floor_bytes) for a machine of this size and wiring.
+
+    Macs at or above 48 GiB use ``max(1 GiB, 2.5% RAM, wired // 16)``. Smaller
+    Macs ease smoothly from ``512 MiB + wired // 48`` (at <= 16 GiB) up to the
+    48 GiB curve without any step cliff, keeping wired growth strictly reflected
+    on every 8–36 GiB tier.
+    """
 
     abort = _parse_bytes(os.environ.get("MTPLX_SYSTEM_MEMORY_ABORT_FLOOR_BYTES", ""))
     if abort is None or abort <= 0:
-        if total_bytes < _SMALL_MAC_RAM_CUTOFF_BYTES:
-            abort = max(
-                _SMALL_MAC_ABORT_FLOOR_MIN_BYTES,
-                int(total_bytes * _ABORT_FLOOR_FRACTION),
-            )
+        total = max(0, int(total_bytes))
+        wired = max(0, int(wired_bytes))
+        large_abort = max(
+            _ABORT_FLOOR_MIN_BYTES,
+            int(total * _ABORT_FLOOR_FRACTION),
+            wired // _ABORT_FLOOR_WIRED_DIVISOR,
+        )
+        if total >= _SMALL_MAC_RAM_CUTOFF_BYTES:
+            abort = large_abort
         else:
-            abort = max(
-                _ABORT_FLOOR_MIN_BYTES,
-                int(total_bytes * _ABORT_FLOOR_FRACTION),
-                max(0, int(wired_bytes)) // _ABORT_FLOOR_WIRED_DIVISOR,
-            )
+            small_abort = _SMALL_MAC_ABORT_FLOOR_MIN_BYTES + wired // _SMALL_MAC_WIRED_DIVISOR
+            if total <= _SMALL_MAC_RAM_FLOOR_BYTES:
+                abort = small_abort
+            else:
+                span = _SMALL_MAC_RAM_CUTOFF_BYTES - _SMALL_MAC_RAM_FLOOR_BYTES
+                offset = total - _SMALL_MAC_RAM_FLOOR_BYTES
+                abort = small_abort + (large_abort - small_abort) * offset // span
     shed = _parse_bytes(os.environ.get("MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES", ""))
     if shed is None or shed <= 0:
         shed = abort * _SHED_FLOOR_MULTIPLE
     return int(max(shed, abort)), int(abort)
+
+
+def crash_guard_floors(total_bytes: int, wired_bytes: int = 0) -> tuple[int, int]:
+    """(shed_ceiling_bytes, free_ceiling_bytes) for in-flight crash detectors
+    (``thrashing_base`` and ``compressor_full``).
+
+    Decoupled from the lowered sub-48 GiB admission/supply floor so smaller
+    Macs never blind swap-out thrashing or full-compressor aborts in the
+    ``512 MiB .. wired // 16`` danger zone. Always at least as high as both
+    ``system_memory_floors`` and ``max(1 GiB, 2.5% RAM, wired // 16)``.
+    """
+
+    shed_floor, abort_floor = system_memory_floors(total_bytes, wired_bytes)
+    total = max(0, int(total_bytes))
+    wired = max(0, int(wired_bytes))
+    guard_abort = max(
+        abort_floor,
+        _ABORT_FLOOR_MIN_BYTES,
+        int(total * _ABORT_FLOOR_FRACTION),
+        wired // _ABORT_FLOOR_WIRED_DIVISOR,
+    )
+    guard_shed = max(shed_floor, guard_abort * _SHED_FLOOR_MULTIPLE)
+    return int(guard_shed), int(guard_abort)
 
 
 def reading_floors(reading: SystemMemory) -> tuple[int, int]:
@@ -475,10 +516,10 @@ def admission_floors(reading: SystemMemory, growth_bytes: int) -> tuple[int, int
     83.6 GB with the model loaded, swung between 85.9 and 93.2 GB across the
     turns, and fell back to 4.4 GB when the server stopped), and the floors
     grow with what is wired. By the end of a prefill the floor the per-chunk
-    check reads has risen by about the growth over 16, so the admission
-    holds the same line: a request admitted within that distance of the
-    abort floor would otherwise trip late in its own prefill. A reading
-    with no wired figure keeps its RAM-share floors.
+    check reads has risen with the newly wired memory, so the admission holds
+    the same line across every RAM tier: a request admitted within that
+    distance of the abort floor would otherwise trip late in its own prefill.
+    A reading with no wired figure keeps its RAM-share floors.
     """
 
     wired = max(0, int(reading.wired_bytes or 0))
@@ -500,28 +541,31 @@ def thrashing_base(
 ) -> SystemMemory | None:
     """The earlier reading the death signature is measured from, or None.
 
-    The signature: free pages under the abort floor while swap grew fast
-    since one of the ``previous`` readings (one reading, or several from a
-    ``ReadingWindow``), or while the compressor grew fast and either the
-    supply is under the shed floor or free pages are starved; and free pages
-    under the kernel's target while swap grew 64 MiB at any rate. Needs the
-    page counters; anything missing reads as not thrashing.
+    The signature: free pages under the crash-guard free ceiling while swap
+    grew fast since one of the ``previous`` readings (one reading, or several
+    from a ``ReadingWindow``), or while the compressor grew fast and either
+    the supply is under the crash-guard shed ceiling or free pages are
+    starved; and free pages under the kernel's target while swap grew 64 MiB
+    at any rate. Needs the page counters; anything missing reads as not
+    thrashing.
     """
 
     if reading is None or previous is None:
         return None
     if reading.free_bytes is None:
         return None
-    shed, abort = reading_floors(reading)
+    guard_shed, guard_abort = crash_guard_floors(
+        reading.total_bytes, reading.wired_bytes
+    )
     free = int(reading.free_bytes)
-    if free >= abort:
+    if free >= guard_abort:
         return None
     starved = free < starved_free_bytes()
     # Compression counts when the kernel has little else to reclaim or its
     # free pages are under its own target; with a large clean file cache and
     # free pages above the target it is the kernel's own choice (see
     # starved_free_bytes), bounded by the runaway line. Swap always does.
-    compression_counts = int(reading.available_bytes) < shed or starved
+    compression_counts = int(reading.available_bytes) < guard_shed or starved
     earlier = [previous] if isinstance(previous, SystemMemory) else list(previous)
     for base in earlier:
         if base is None or base is reading:
@@ -645,10 +689,10 @@ def compressor_full(
     previous: SystemMemory | Sequence[SystemMemory | None] | None = None,
 ) -> bool:
     """Whether the Mac already holds ``compressor_full_bytes`` compressed,
-    with free pages under the abort floor, and is still losing ground: free
-    pages under the kernel's target, or the compressor (256 MiB) or swap
-    (64 MiB) grew since one of the ``previous`` readings, at any rate. A
-    desktop that holds that much compressed and is steady is not refused (a
+    with free pages under the crash-guard free ceiling, and is still losing
+    ground: free pages under the kernel's target, or the compressor (256 MiB)
+    or swap (64 MiB) grew since one of the ``previous`` readings, at any rate.
+    A desktop that holds that much compressed and is steady is not refused (a
     heavy 64 GB desktop can keep 16 GB compressed); one a request keeps
     compressing is, however slowly it got there. Missing counters read as
     not full."""
@@ -657,9 +701,11 @@ def compressor_full(
         return False
     if reading.compressor_bytes is None:
         return False
-    _shed, abort = reading_floors(reading)
+    _guard_shed, guard_abort = crash_guard_floors(
+        reading.total_bytes, reading.wired_bytes
+    )
     free = int(reading.free_bytes)
-    if free >= abort or int(reading.compressor_bytes) < compressor_full_bytes(
+    if free >= guard_abort or int(reading.compressor_bytes) < compressor_full_bytes(
         reading.total_bytes
     ):
         return False
@@ -781,6 +827,7 @@ __all__ = [
     "compressor_full_bytes",
     "compressor_runaway",
     "compressor_runaway_bytes",
+    "crash_guard_floors",
     "memory_thrashing",
     "read_system_memory",
     "thrashing_base",

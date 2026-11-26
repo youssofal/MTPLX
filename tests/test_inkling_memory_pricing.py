@@ -454,13 +454,14 @@ def test_a_tight_mac_keeps_one_restore_checkpoint_one_whose_window_memory_sets_t
 def test_the_server_plans_with_the_checkpoints_the_reads_keep():
     """The server's plan inputs for Inkling: the forward plus two checkpoints wherever memory sets the window
     (24, 32 and 36 GB with Bare Speed), plus eight from 48 GB; the tight rule always has one. The next turn's
-    reserve follows the same checkpoints: what the conversation keeps is what its next turn is billed again."""
+    reserve follows the same checkpoints and leaves out ``ring_bytes()`` (already credited on warm in-place
+    leases) so rings are never double-billed."""
     from mtplx.server.openai import _family_reserve_inputs
 
     gib = 2**30
     rt = _catalog_runtime()
     forward, record = InklingRuntime.FORWARD_WORKING_BYTES, 179_999_232
-    held = 179_999_232 + 134_217_728 + 4095 * 36864  # rings, banks' rounding, one bank step less a row
+    held = 134_217_728 + 4095 * 36864  # banks' rounding + one bank step less a row (rings not double-billed)
     for ram, kept in ((24, 2), (32, 2), (36, 2), (48, 8), (128, 8)):
         inputs = dict(total_ram_bytes=ram * gib, model_weights_bytes=15_993_374_536, kv_bytes_per_token=32768,
                       aux_bytes_per_token=4096, attention_kv_copy_bytes_per_token=4096,
@@ -480,21 +481,36 @@ def test_the_server_plans_with_the_checkpoints_the_reads_keep():
 
 def test_every_conversation_inside_the_window_can_take_its_next_turn():
     """A turn that continues its conversation in place is billed state the conversation already holds: the
-    windows term (rings, the banks' rounding), a second set of checkpoints, and new rows its last bank step may
-    already hold. On a simulated 24 GB budget (22 November, `mtplx serve`) a 20-token turn after a 32,233-token
-    conversation was 111 MB over the engine limit and refused after its stream opened. The plan now keeps that
-    turn's bill (``turn_reserve_bytes``), so the window is one every conversation in it can take its next turn in."""
+    global banks' rounding, a second set of checkpoints, and new rows its last bank step may already hold,
+    while its already-allocated full rings are credited via ``leased_ring_bytes``. The plan keeps that turn's
+    bill (``turn_reserve_bytes``), so the window is one every conversation in it can take its next turn in."""
     from mtplx.server.openai import _family_reserve_inputs
 
     gib = 2**30
     rt = _catalog_runtime()
+    rings = InklingRuntime.ring_bytes(rt)
     record, live, copy = 179_999_232, 36864, 4096
-    geometry = _AdmissionGeometry(live, live, 0, 3 * gib, 15_993_374_536, resident_bytes_per_token=live,
-                                  resident_fixed_bytes=InklingRuntime.window_cache_bytes(rt),
-                                  prefill_fixed_bytes=InklingRuntime.window_cache_bytes(rt),
-                                  prefill_windows=lambda prompt, new: InklingRuntime.prefill_window_bytes(rt, prompt, new),
-                                  aux_bytes_per_token=4096, attention_kv_copy_bytes_per_token=copy)
-    window = 24576
+    geometry = _AdmissionGeometry(
+        live,
+        live,
+        0,
+        3 * gib,
+        15_993_374_536,
+        resident_bytes_per_token=live,
+        resident_fixed_bytes=InklingRuntime.window_cache_bytes(rt),
+        prefill_fixed_bytes=InklingRuntime.window_cache_bytes(rt),
+        # Conversation is well past the 1,024-token window, so its leased cache holds full rings.
+        prefill_windows=lambda prompt, new, *, leased=False: InklingRuntime.prefill_window_bytes(
+            rt,
+            prompt,
+            new,
+            leased=leased,
+            leased_ring_bytes=rings if leased else None,
+        ),
+        aux_bytes_per_token=4096,
+        attention_kv_copy_bytes_per_token=copy,
+    )
+    window = 28672
     for few, tight in ((True, True), (True, False), (False, False)):
         kept = InklingRuntime.checkpoints_kept(rt, few, tight)
         working = InklingRuntime.prefill_working_bytes(rt, few=few, tight=tight)
@@ -504,7 +520,7 @@ def test_every_conversation_inside_the_window_can_take_its_next_turn():
         def projected(conversation, new):
             # MLX active once the conversation ends (its banks in whole steps, its rings, its checkpoints), plus
             # the admission's bill for a turn that continues it in place.
-            held = -(-conversation // 4096) * 4096 * live + InklingRuntime.ring_bytes(rt) + kept * record
+            held = -(-conversation // 4096) * 4096 * live + rings + kept * record
             growth = _admission_growth(geometry, prompt_tokens=conversation + new, reused_tokens=conversation,
                                        restore_copies_prefix=False, layout="contiguous_dense_decode",
                                        source_layout="contiguous_dense_decode", output_tokens=64, publish=True,
@@ -517,11 +533,10 @@ def test_every_conversation_inside_the_window_can_take_its_next_turn():
         reserve = InklingRuntime.turn_reserve_bytes(rt, few=few, tight=tight)
         assert short < worst > committed, (few, tight)  # the read's reserve alone does not cover the turn
         assert committed + reserve - worst == live + copy, (few, tight)  # the reserve covers it, to one token
-    # The windows this gives the served inputs (the plan's fixed part as served on Bare Speed): 24 GB stops at
-    # 24,576 (32,768 before), 48 and 64 GB a few percent lower, 32, 36, 96 and 128 GB unchanged.
+    # Without double-billing ring_bytes(), 24 GB lifts from 24,576 to 28,672 tokens (and 48/64 GB gain +4,096).
     fixed = 179_999_232 + 322_495_208 + (96 << 20) + 32_996_786 + InklingRuntime.WARMUP_ARRAYS_BYTES
-    expected = {24: (32768, 24576), 32: (163840, 163840), 36: (245760, 245760), 48: (454656, 434176),
-                64: (770048, 749568), 96: (1048576, 1048576), 128: (1048576, 1048576)}
+    expected = {24: (32768, 28672), 32: (163840, 163840), 36: (245760, 245760), 48: (454656, 438272),
+                64: (770048, 753664), 96: (1048576, 1048576), 128: (1048576, 1048576)}
     last = 0
     for ram, (before, after) in expected.items():
         inputs = dict(total_ram_bytes=ram * gib, model_weights_bytes=15_993_374_536, kv_bytes_per_token=32768,
@@ -624,22 +639,146 @@ def test_a_vision_tower_stored_below_its_source_precision_is_never_remapped(tmp_
 
 
 
-def test_prefill_window_bytes_skips_rings_when_leased():
+def test_leased_ring_bytes_measures_actual_resident_capacity_and_caps_per_ring():
+    """Short prompt caches hold fewer than 1,024 ring rows before DecodeState.prepare().
+    leased_ring_bytes() measures actual resident WindowCache + ArraysCache bytes, excludes
+    global KVCache layers, caps each ring at max_size, and returns 0 when absent/unknown."""
+    import mlx.core as mx
+
+    from mtplx.models.inkling.draft import Drafter
+    from mtplx.models.inkling.layout import layer_visits
+    from mtplx.models.inkling.model import Model
+
+    text = {
+        **_CATALOG_TEXT,
+        "num_hidden_layers": 4,
+        "loop_config": {"core_start": 1, "core_end": 3, "num_passes": 2},
+        "local_layer_ids": [0, 1, 3],
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "hidden_size": 16,
+        "sliding_window_size": 8,
+    }
+    draft = {
+        **_CATALOG_DRAFT,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "hidden_size": 16,
+        "sliding_window_size": 8,
+    }
+    local = set(text["local_layer_ids"])
+    rt = _checkpoint_runtime(text, draft)
+    full_rings = InklingRuntime.ring_bytes(rt)
+    assert full_rings == 7712
+
+    def make_caches():
+        target = Model.make_cache(
+            SimpleNamespace(
+                visit_order=layer_visits(text),
+                config=text,
+                layers=[SimpleNamespace(sliding=i in local) for i in range(text["num_hidden_layers"])],
+            )
+        )
+        drafter = Drafter.make_cache(
+            SimpleNamespace(
+                blocks=[
+                    SimpleNamespace(
+                        window=draft["sliding_window_size"] if i in draft["local_layer_ids"] else None
+                    )
+                    for i in range(draft["num_hidden_layers"])
+                ]
+            )
+        )
+        return target, drafter
+
+    heads, dim, hidden, taps = 2, 8, 16, text["sconv_kernel_size"] - 1
+
+    def kv(n):
+        return mx.ones((1, heads, n, dim), dtype=mx.bfloat16)
+
+    # Absent, empty, or unallocated caches earn 0 credit.
+    assert InklingRuntime.leased_ring_bytes(rt, None) == 0
+    assert InklingRuntime.leased_ring_bytes(rt, []) == 0
+    assert InklingRuntime.leased_ring_bytes(rt, "invalid") == 0
+    empty_t, empty_d = make_caches()
+    assert InklingRuntime.leased_ring_bytes(rt, empty_t + empty_d) == 0
+
+    # Short prompt (2 rows < window=8) before DecodeState.prepare() expands rings:
+    # must credit ONLY 2-row rings + tails, NOT full 8-row rings, and must ignore global KVCache!
+    short_t, short_d = make_caches()
+    for attention, conv in zip(short_t[0::2], short_t[1::2]):
+        attention.update_and_fetch(kv(2), kv(2))
+        for slot, width in enumerate((heads * dim, heads * dim, hidden, hidden)):
+            conv[slot] = mx.zeros((1, taps, width), mx.float32)
+    for attention in short_d[:-1]:
+        attention.update_and_fetch(kv(2), kv(2))
+    short_d[-1][0] = mx.zeros((1, 1, hidden), mx.bfloat16)
+    expected_short = rt.target_footprint.bounded_bytes(2) + rt.draft_footprint.bounded_bytes(2)
+    measured_short = InklingRuntime.leased_ring_bytes(rt, short_t + short_d)
+    assert measured_short == expected_short < full_rings
+
+    # Partial cache (target populated at 2 rows, drafter still unallocated): credits ONLY target.
+    _, empty_draft = make_caches()
+    assert InklingRuntime.leased_ring_bytes(rt, short_t + empty_draft) == rt.target_footprint.bounded_bytes(2)
+
+    # Full prepared cache (window=8 rows) -> exact match with ring_bytes().
+    full_t, full_d = make_caches()
+    for attention, conv in zip(full_t[0::2], full_t[1::2]):
+        attention.update_and_fetch(kv(8), kv(8))
+        for slot, width in enumerate((heads * dim, heads * dim, hidden, hidden)):
+            conv[slot] = mx.zeros((1, taps, width), mx.float32)
+    for attention in full_d[:-1]:
+        attention.update_and_fetch(kv(8), kv(8))
+    full_d[-1][0] = mx.zeros((1, 1, hidden), mx.bfloat16)
+    assert InklingRuntime.leased_ring_bytes(rt, full_t + full_d) == full_rings
+
+    # Oversized prefill slab (20 rows > max_size=8) -> capped per ring at max_size=8!
+    wide_t, wide_d = make_caches()
+    for attention, conv in zip(wide_t[0::2], wide_t[1::2]):
+        attention.update_and_fetch(kv(20), kv(20))
+        for slot, width in enumerate((heads * dim, heads * dim, hidden, hidden)):
+            conv[slot] = mx.zeros((1, taps, width), mx.float32)
+    # Leave drafter rings unallocated to prove oversized target rings cannot steal credit for drafter!
+    assert InklingRuntime.leased_ring_bytes(rt, wide_t + wide_d) == rt.target_footprint.bounded_bytes(8)
+
+
+def test_prefill_window_bytes_credits_only_measured_leased_rings():
     rt = _catalog_runtime()
     rings = InklingRuntime.ring_bytes(rt)
-    assert rings > 0
+    assert rings == 179_999_232
 
     unleased = InklingRuntime.prefill_window_bytes(rt, 8192, 64)
-    leased = InklingRuntime.prefill_window_bytes(rt, 8192, 64, leased=True)
-    assert leased == max(0, unleased - rings)
-    assert InklingRuntime.prefill_window_bytes(rt, 8192, 0, leased=True) == 0
+    # Unknown leased ring capacity (leased_ring_bytes=None) gets 0 credit!
+    assert InklingRuntime.prefill_window_bytes(rt, 8192, 64, leased=True) == unleased
+    # Not leased (e.g. cross-session copy) gets 0 credit even if a byte count is supplied.
+    assert InklingRuntime.prefill_window_bytes(rt, 8192, 64, leased=False, leased_ring_bytes=rings) == unleased
+    # Short prompt lease (128 rows < 1,024): deducts ONLY measured short bytes, never ~180 MB!
+    short_credit = rt.target_footprint.bounded_bytes(128) + rt.draft_footprint.bounded_bytes(128)
+    assert short_credit < rings // 4
+    short_billed = InklingRuntime.prefill_window_bytes(
+        rt, 128 + 64, 64, leased=True, leased_ring_bytes=short_credit
+    )
+    assert short_billed == max(0, unleased - short_credit)
+    assert short_billed > unleased - rings
+    # Full prepared ring lease: deducts full ring_bytes().
+    full_billed = InklingRuntime.prefill_window_bytes(
+        rt, 8192, 64, leased=True, leased_ring_bytes=rings
+    )
+    assert full_billed == max(0, unleased - rings)
+    # Credit is capped at ring_bytes().
+    assert (
+        InklingRuntime.prefill_window_bytes(rt, 8192, 64, leased=True, leased_ring_bytes=rings * 3)
+        == full_billed
+    )
+    assert InklingRuntime.prefill_window_bytes(rt, 8192, 0, leased=True, leased_ring_bytes=rings) == 0
 
 
-def test_admission_geometry_and_growth_do_not_double_bill_leased_inkling_rings():
+def test_admission_geometry_and_growth_respect_measured_vs_unknown_inkling_ring_leases():
     from mtplx.server.openai import _admission_geometry
 
     rt = _catalog_runtime()
     rings = InklingRuntime.ring_bytes(rt)
+    short_credit = rt.target_footprint.bounded_bytes(128) + rt.draft_footprint.bounded_bytes(128)
     record = InklingRuntime.checkpoint_record_bytes(rt)
 
     plan = SimpleNamespace(
@@ -653,30 +792,20 @@ def test_admission_geometry_and_growth_do_not_double_bill_leased_inkling_rings()
         model_weights_bytes=15_993_374_536,
         kv_quantization="off",
     )
+    # 1) Unknown lease ring capacity (no measured bytes): conservative 0 credit.
     inkling_runtime = SimpleNamespace(
         resident_kv_bytes_per_token=lambda: 32768,
         prefill_kv_bytes_per_token=lambda: 32768,
         window_cache_bytes=lambda *_a: InklingRuntime.window_cache_bytes(rt),
-        prefill_window_bytes=lambda p, m, w=None, *, leased=False: InklingRuntime.prefill_window_bytes(
-            rt, p, m, w, leased=leased
+        prefill_window_bytes=lambda p, m, w=None, *, leased=False, leased_ring_bytes=None: (
+            InklingRuntime.prefill_window_bytes(
+                rt, p, m, w, leased=leased, leased_ring_bytes=leased_ring_bytes
+            )
         ),
     )
-    geometry = _admission_geometry(SimpleNamespace(memory_plan=plan, runtime=inkling_runtime), 512)
-
-    warm_leased = _admission_growth(
-        geometry,
-        prompt_tokens=8192 + 128,
-        reused_tokens=8192,
-        restore_copies_prefix=False,
-        layout="contiguous_dense_decode",
-        source_layout="contiguous_dense_decode",
-        output_tokens=64,
-        publish=True,
-        scratch_bytes=plan.runtime_transients_bytes,
-        publish_bytes=record,
-    )
+    geometry_unknown = _admission_geometry(SimpleNamespace(memory_plan=plan, runtime=inkling_runtime), 512)
     cold = _admission_growth(
-        geometry,
+        geometry_unknown,
         prompt_tokens=128,
         reused_tokens=0,
         restore_copies_prefix=False,
@@ -687,8 +816,64 @@ def test_admission_geometry_and_growth_do_not_double_bill_leased_inkling_rings()
         scratch_bytes=plan.runtime_transients_bytes,
         publish_bytes=record,
     )
+    warm_unknown = _admission_growth(
+        geometry_unknown,
+        prompt_tokens=8192 + 128,
+        reused_tokens=8192,
+        restore_copies_prefix=False,
+        layout="contiguous_dense_decode",
+        source_layout="contiguous_dense_decode",
+        output_tokens=64,
+        publish=True,
+        scratch_bytes=plan.runtime_transients_bytes,
+        publish_bytes=record,
+    )
+    assert warm_unknown["live_prefill_bytes"] == cold["live_prefill_bytes"]
+
+    # 2) Short vs full measured ring leases through prefill_windows.
+    def _geom_with_credit(credit):
+        return _AdmissionGeometry(
+            36864,
+            36864,
+            0,
+            plan.runtime_transients_bytes,
+            plan.model_weights_bytes,
+            resident_bytes_per_token=36864,
+            resident_fixed_bytes=InklingRuntime.window_cache_bytes(rt),
+            prefill_fixed_bytes=InklingRuntime.window_cache_bytes(rt),
+            prefill_windows=lambda p, m, *, leased=False: InklingRuntime.prefill_window_bytes(
+                rt, p, m, 512, leased=leased, leased_ring_bytes=credit if leased else None
+            ),
+            aux_bytes_per_token=4096,
+            attention_kv_copy_bytes_per_token=4096,
+        )
+
+    short_leased = _admission_growth(
+        _geom_with_credit(short_credit),
+        prompt_tokens=128 + 128,
+        reused_tokens=128,
+        restore_copies_prefix=False,
+        layout="contiguous_dense_decode",
+        source_layout="contiguous_dense_decode",
+        output_tokens=64,
+        publish=True,
+        scratch_bytes=plan.runtime_transients_bytes,
+        publish_bytes=record,
+    )
+    full_leased = _admission_growth(
+        _geom_with_credit(rings),
+        prompt_tokens=8192 + 128,
+        reused_tokens=8192,
+        restore_copies_prefix=False,
+        layout="contiguous_dense_decode",
+        source_layout="contiguous_dense_decode",
+        output_tokens=64,
+        publish=True,
+        scratch_bytes=plan.runtime_transients_bytes,
+        publish_bytes=record,
+    )
     restore_copy = _admission_growth(
-        geometry,
+        _geom_with_credit(rings),
         prompt_tokens=8192 + 128,
         reused_tokens=8192,
         restore_copies_prefix=True,
@@ -700,11 +885,10 @@ def test_admission_geometry_and_growth_do_not_double_bill_leased_inkling_rings()
         publish_bytes=record,
         restore_fixed_bytes=InklingRuntime.window_cache_bytes(rt),
     )
-
-    # A warm lease deducts ring_bytes() compared to unleased fixed windows on the same geometry.
-    assert geometry.prefill_windows(8320, 128) - geometry.prefill_windows(8320, 128, leased=True) == rings
-    assert warm_leased["live_prefill_bytes"] == cold["live_prefill_bytes"] - rings
-    assert restore_copy["live_prefill_bytes"] > warm_leased["live_prefill_bytes"] + rings
+    assert short_leased["live_prefill_bytes"] == cold["live_prefill_bytes"] - short_credit
+    assert full_leased["live_prefill_bytes"] == cold["live_prefill_bytes"] - rings
+    assert short_leased["live_prefill_bytes"] > full_leased["live_prefill_bytes"]
+    assert restore_copy["live_prefill_bytes"] > full_leased["live_prefill_bytes"] + rings
 
     # Backwards-compatibility: 3-arg runtime hooks (without `leased`) keep working cleanly.
     three_arg_runtime = SimpleNamespace(

@@ -4,7 +4,7 @@ from itertools import chain
 from pathlib import Path
 
 import mlx.core as mx
-from mlx_lm.models.cache import RotatingKVCache
+from mlx_lm.models.cache import ArraysCache, RotatingKVCache
 
 from mtplx.mtp_patch import MTPContract
 from mtplx.runtime import MTPLXRuntime, _load_tokenizer_resilient
@@ -361,7 +361,7 @@ class InklingRuntime(MTPLXRuntime):
     #: window is what that reserve leaves, up to 32K tokens, the smallest window an agent session works in (a
     #: client's system prompt and tools are 10K to 15K of it). Only a 24 GB Mac with Bare Speed is that tight:
     #: from 32 GB the floor-funded window is past 100K tokens and the plan is unchanged. The next turn's bill
-    #: (``turn_reserve_bytes``) stops it lower there: 24,576 tokens.
+    #: (``turn_reserve_bytes``) stops it lower there: 28,672 tokens.
     TIGHT_WINDOW_TOKENS = 32_768
 
     def keeps_few_checkpoints(self, plan):
@@ -404,17 +404,13 @@ class InklingRuntime(MTPLXRuntime):
     def turn_reserve_bytes(self, *, few=False, tight=False):
         """What the admission bills the next turn of a conversation that fills the window, beyond the read's
         reserve (``prefill_working_bytes``) and the per-token price: state the conversation already holds,
-        counted again. The bill's windows term (``admission_fixed_bytes``: the rings and the global banks'
-        rounding); the restore checkpoints the conversation kept, beside the set the turn is billed for its own
-        read; and the rows its last bank step already holds that the bill counts as new, up to one step less
-        a row (a conversation just past a step that takes a tool result filling the window). The memory plan
-        stops the window where that turn is still admitted (``memory_plan.plan_memory``).
-
-        Bare Speed on a simulated 24 GB budget (22 November, `mtplx serve`, `m1-rcb-cap`): this arithmetic
-        gives every admission line of the run to the byte. At a 28,672-token window a 20-token turn fitted
-        by 55 MB; by the same bill a conversation of 24,577 tokens taking 4,094 more would be 96 MB over and
-        refused after its stream opened. The reserve stops that window at 24,576. Pricing a turn from the
-        rows it adds (a measured true peak first) gives these tokens back."""
+        counted again. A warm in-place lease already holds its sliding rings and convolution tails (credited
+        by ``prefill_window_bytes`` from ``leased_ring_bytes``), so ``ring_bytes()`` is not double-billed
+        here; the reserve covers the global banks' rounding, the restore checkpoints the conversation kept
+        beside the set the turn is billed for its own read, and the rows its last bank step already holds
+        that the bill counts as new, up to one step less a row (a conversation just past a step that takes a
+        tool result filling the window). The memory plan stops the window where that turn is still admitted
+        (``memory_plan.plan_memory``)."""
         from .fast.state import BANK_STEP
 
         row = sum(
@@ -423,8 +419,7 @@ class InklingRuntime(MTPLXRuntime):
             if part is not None
         )
         return (
-            self.ring_bytes()
-            + self.bank_rounding_bytes()
+            self.bank_rounding_bytes()
             + self.checkpoints_kept(few, tight) * self.checkpoint_record_bytes()
             + (BANK_STEP - 1) * row
         )
@@ -448,7 +443,77 @@ class InklingRuntime(MTPLXRuntime):
         tight = bool(getattr(plan, "tight_machine", False))
         return self.checkpoints_kept(few=True, tight=tight) * record + record // 2
 
-    def prefill_window_bytes(self, prompt_tokens, new_tokens, width=None, *, leased=False):
+    def leased_ring_bytes(self, cache):
+        """Measured sliding-ring and convolution-tail bytes already allocated in a leased live ``cache``.
+
+        Accepts ``entry.cache_ref`` (the combined target/drafter list). Each rotating window ring is
+        capped at its ``max_size`` rows (``DecodeState.prepare`` holds ``window`` rows, never a wider
+        prefill slab), global ``KVCache`` layers are excluded, and KV/tail totals are capped at
+        ``ring_bytes()``'s respective components. Absent, empty, or unreadable caches earn ``0``.
+        """
+        if not isinstance(cache, (list, tuple)) or not cache:
+            return 0
+        parts = [
+            part
+            for part in (
+                getattr(self, "target_footprint", None),
+                getattr(self, "draft_footprint", None),
+            )
+            if part is not None
+        ]
+        if not parts:
+            return 0
+        kv_cap = sum(part.window * part.sliding_bytes_per_token for part in parts)
+        tail_cap = sum(part.tail_bytes for part in parts)
+        kv_bytes = 0
+        tail_bytes = 0
+        for layer in cache:
+            if isinstance(layer, RotatingKVCache):
+                try:
+                    max_rows = int(getattr(layer, "max_size", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if max_rows <= 0:
+                    continue
+                for arr in (getattr(layer, "keys", None), getattr(layer, "values", None)):
+                    if arr is None:
+                        continue
+                    try:
+                        nbytes = int(getattr(arr, "nbytes", 0) or 0)
+                        shape = getattr(arr, "shape", None)
+                        if nbytes <= 0 or not isinstance(shape, tuple) or len(shape) < 3:
+                            continue
+                        rows = int(shape[2] or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if rows <= 0:
+                        continue
+                    if rows > max_rows:
+                        nbytes = nbytes * max_rows // rows
+                    kv_bytes += nbytes
+            elif isinstance(layer, ArraysCache):
+                slots = getattr(layer, "cache", None)
+                if isinstance(slots, (list, tuple)):
+                    for arr in slots:
+                        if arr is None:
+                            continue
+                        try:
+                            nbytes = int(getattr(arr, "nbytes", 0) or 0)
+                        except (TypeError, ValueError):
+                            continue
+                        if nbytes > 0:
+                            tail_bytes += nbytes
+        return min(kv_bytes, kv_cap) + min(tail_bytes, tail_cap)
+
+    def prefill_window_bytes(
+        self,
+        prompt_tokens,
+        new_tokens,
+        width=None,
+        *,
+        leased=False,
+        leased_ring_bytes=None,
+    ):
         if not new_tokens:
             return 0
         chunk = min(new_tokens, width or self.prompt_chunk_rows(prompt_tokens))
@@ -463,10 +528,12 @@ class InklingRuntime(MTPLXRuntime):
         # prompt-sized windows. What the pool and the load already hold is in MLX's active
         # memory, which the admission measures: only the rest is new (admission_fixed_bytes).
         total = max(prefill, self.admission_fixed_bytes())
-        if leased:
-            # A warm turn leasing the live cache continues with the sliding rings and conv
-            # tails already active in MLX; don't double-bill ``ring_bytes()`` against new growth.
-            return max(0, total - self.ring_bytes())
+        if leased and leased_ring_bytes is not None:
+            # Only measured in-place ring/tail capacity already resident in the leased cache
+            # earns credit; absent or unknown capacity earns 0 so unexpanded short prompt
+            # leases never under-bill full-window ring growth.
+            credit = min(max(0, int(leased_ring_bytes)), self.ring_bytes())
+            return max(0, total - credit)
         return total
 
     def embed_tokens(self, input_ids):

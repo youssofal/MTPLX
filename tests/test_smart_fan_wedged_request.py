@@ -129,3 +129,62 @@ def test_the_fan_deadline_is_more_eager_than_the_stream_deadline_by_default():
         openai_mod.FOREGROUND_STALL_DEADLINE_DEFAULT_S
         < openai_mod.STREAM_STALL_DEADLINE_DEFAULT_S
     )
+
+
+def test_a_parked_cool_request_reconciles_lease_without_touching_hardware(monkeypatch):
+    """A request that stalls while the die stays cool (level 0) still clears its
+    stale lease without issuing spurious fan commands."""
+    calls: list[str] = []
+    state = _RegisteredRequest(deadline_s=0.15)
+    _patch_smart_fan_hardware(monkeypatch, calls)
+    monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 60.0, "sensor": "TCMb"})
+    monkeypatch.setattr(thermal.SmartFanController, "_ACTIVITY_POLL_INTERVAL_S", 0.02)
+    monkeypatch.setenv("MTPLX_SMART_FAN_STALE_LEASE_S", "0.15")
+    controller = thermal.SmartFanController(
+        restore_delay_s=0,
+        activity_probe=lambda: openai_mod.ServerState._smart_fan_activity_probe(state),
+    )
+    try:
+        controller.begin_request("parked-cool")
+        assert controller.wait_for_step(5.0) == 0
+        assert controller.status()["active"] is False
+        assert controller.status()["active_count"] == 1
+
+        assert _wait_until(lambda: controller.status()["active_count"] == 0)
+        status = controller.status()
+        assert status["stale_leases_reconciled"] == 1
+        assert status["active"] is False
+        assert calls == []
+    finally:
+        controller._shutdown = True
+
+
+def test_a_parked_hot_request_ramps_and_restores_with_default_sensorless_delay(monkeypatch):
+    """With a hot die sensor (>=90C) and default sensorless_delay_s, a wedged
+    request ramps immediately and restores Apple auto once the stale-lease
+    reconciler fires."""
+    calls: list[str] = []
+    state = _RegisteredRequest(deadline_s=0.15)
+    _patch_smart_fan_hardware(monkeypatch, calls)
+    monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 95.0, "sensor": "TCMb"})
+    monkeypatch.setattr(thermal.SmartFanController, "_ACTIVITY_POLL_INTERVAL_S", 0.02)
+    monkeypatch.setenv("MTPLX_SMART_FAN_STALE_LEASE_S", "0.15")
+    monkeypatch.setenv("MTPLX_SMART_FAN_SOAK_RELEASE_C", "0")
+    controller = thermal.SmartFanController(
+        restore_delay_s=0,
+        desktop=False,
+        activity_probe=lambda: openai_mod.ServerState._smart_fan_activity_probe(state),
+    )
+    try:
+        controller.begin_request("parked-hot")
+        assert controller.wait_for_ramp(5.0) is True
+        assert controller.status()["active"] is True
+
+        assert _wait_until(lambda: controller.status()["active_count"] == 0)
+        assert _wait_until(lambda: "auto" in calls)
+        status = controller.status()
+        assert status["stale_leases_reconciled"] == 1
+        assert status["active"] is False
+        assert status["commanded_max"] is False
+    finally:
+        controller._shutdown = True
