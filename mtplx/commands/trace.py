@@ -21,10 +21,8 @@ import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import statistics
-import subprocess
 import sys
 import time
 import urllib.error
@@ -106,6 +104,26 @@ def _print_kv_block(title: str, pairs: list[tuple[str, Any]]) -> None:
 # priority / inter-chunk prefill preemption telemetry helpers
 
 
+def _safe_session_filename(session_id: Any, *, fallback: str = "session") -> str:
+    """Sanitize a session identifier into a single safe filename component."""
+    raw = str(session_id or "").replace("\x00", "")
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw)
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.strip("._-")
+    if len(cleaned) > 120:
+        cleaned = cleaned[:120].rstrip("._-")
+    return cleaned or fallback
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
 def _format_priority(value: Any) -> str | None:
     """Format an X-MTPLX-Priority value (numeric rank or string label)."""
     if value is None or isinstance(value, bool):
@@ -126,6 +144,8 @@ def _format_priority(value: Any) -> str | None:
         except ValueError:
             return cleaned
     elif isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            return None
         num = int(value)
     else:
         return str(value)
@@ -141,7 +161,7 @@ def _format_priority(value: Any) -> str | None:
 
 
 def _extract_scheduler_preemption(payload: dict | None) -> dict[str, Any]:
-    """Extract scheduler priority & prefill preemption counters from a receipt or health payload."""
+    """Extract scheduler priority, queue, and prefill preemption counters from flight/health payloads."""
     if not isinstance(payload, dict):
         return {}
     sources: list[dict[str, Any]] = [payload]
@@ -160,24 +180,39 @@ def _extract_scheduler_preemption(payload: dict | None) -> dict[str, Any]:
     for src in sources:
         if "active_priority" not in out and src.get("active_priority") is not None:
             prio = src["active_priority"]
-            if not isinstance(prio, bool):
+            if not isinstance(prio, bool) and (
+                not isinstance(prio, float) or math.isfinite(prio)
+            ):
                 out["active_priority"] = prio
                 label = _format_priority(prio)
                 if label is not None:
                     out["active_priority_label"] = label
         if "prefill_preemptions" not in out and src.get("prefill_preemptions") is not None:
             val = src["prefill_preemptions"]
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if _is_finite_number(val):
                 out["prefill_preemptions"] = int(val)
         if "prefill_preemption_wait_s" not in out and src.get("prefill_preemption_wait_s") is not None:
             val = src["prefill_preemption_wait_s"]
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if _is_finite_number(val):
                 out["prefill_preemption_wait_s"] = round(float(val), 6)
+        for int_key in ("foreground_pending", "idle_pending", "persistence_pending"):
+            if int_key not in out and src.get(int_key) is not None:
+                val = src[int_key]
+                if _is_finite_number(val):
+                    out[int_key] = int(val)
+        if "active_queue_wait_s" not in out and src.get("active_queue_wait_s") is not None:
+            val = src["active_queue_wait_s"]
+            if _is_finite_number(val):
+                out["active_queue_wait_s"] = round(float(val), 6)
     return out
 
 
 def _extract_priority_telemetry(receipt: dict | None) -> dict[str, Any]:
-    """Return X-MTPLX-Priority and prefill preemption fields present on a receipt."""
+    """Return per-request X-MTPLX-Priority and per-request preemption fields on a receipt.
+
+    Deliberately reads only top-level per-request receipt fields and never descends into
+    nested ``scheduler`` / ``health`` blocks, which hold cumulative daemon-lifetime counters.
+    """
     if not isinstance(receipt, dict):
         return {}
     out: dict[str, Any] = {}
@@ -185,40 +220,143 @@ def _extract_priority_telemetry(receipt: dict | None) -> dict[str, Any]:
     if raw_priority is None:
         raw_priority = receipt.get("x_mtplx_priority")
     if raw_priority is not None and not isinstance(raw_priority, bool):
-        out["request_priority"] = raw_priority
-        label = _format_priority(raw_priority)
-        if label is not None:
-            out["priority_label"] = label
-    sched = _extract_scheduler_preemption(receipt)
-    for key in (
-        "active_priority",
-        "active_priority_label",
-        "prefill_preemptions",
-        "prefill_preemption_wait_s",
-    ):
-        if key in sched:
-            out[key] = sched[key]
+        if not isinstance(raw_priority, float) or math.isfinite(raw_priority):
+            out["request_priority"] = raw_priority
+            label = _format_priority(raw_priority)
+            if label is not None:
+                out["priority_label"] = label
+    active_prio = receipt.get("active_priority")
+    if active_prio is not None and not isinstance(active_prio, bool):
+        if not isinstance(active_prio, float) or math.isfinite(active_prio):
+            out["active_priority"] = active_prio
+            alabel = _format_priority(active_prio)
+            if alabel is not None:
+                out["active_priority_label"] = alabel
+    raw_preempt = receipt.get("prefill_preemptions")
+    if _is_finite_number(raw_preempt):
+        out["prefill_preemptions"] = int(raw_preempt)
+    raw_wait = receipt.get("prefill_preemption_wait_s")
+    if _is_finite_number(raw_wait):
+        out["prefill_preemption_wait_s"] = round(float(raw_wait), 6)
     return out
 
 
-def _summarize_health_preemptions(records: Iterable[dict]) -> dict[str, Any] | None:
-    """Aggregate scheduler priority and inter-chunk prefill preemption counters from health/system logs."""
-    extracted = [
-        item
-        for rec in records
-        if isinstance(rec, dict) and (item := _extract_scheduler_preemption(rec))
-    ]
-    if not extracted:
+def _record_daemon_instance(record: dict[str, Any]) -> tuple[Any, Any] | None:
+    """Return ``(pid, launch_id)`` when present on a runtime/health record."""
+    if not isinstance(record, dict):
         return None
-    counts = [
-        int(item["prefill_preemptions"])
-        for item in extracted
-        if isinstance(item.get("prefill_preemptions"), (int, float))
+    health = record.get("health") if isinstance(record.get("health"), dict) else record
+    startup = health.get("startup") if isinstance(health.get("startup"), dict) else None
+    if not startup:
+        return None
+    pid = startup.get("pid")
+    launch_id = startup.get("launch_id")
+    if pid is None and not launch_id:
+        return None
+    return (pid, launch_id)
+
+
+def _scope_system_records(
+    records: Iterable[dict],
+    *,
+    start_s: float | None,
+    end_s: float | None,
+    pad_s: float = 5.0,
+    port: int | None = None,
+) -> list[dict]:
+    """Filter ``system.jsonl`` records to a session/request window and matching daemon port."""
+    if start_s is None or end_s is None:
+        return []
+    lo = float(start_s) - float(pad_s)
+    hi = float(end_s) + float(pad_s)
+    scoped: list[dict] = []
+    current_port: int | None = None
+    current_instance: tuple[Any, Any] | None = None
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("ev") == "runtime":
+            rec_port = rec.get("port")
+            current_port = int(rec_port) if _is_finite_number(rec_port) else None
+            current_instance = _record_daemon_instance(rec)
+        if port and current_port is not None and current_port != int(port):
+            continue
+        raw_ts = rec.get("ts")
+        if not _is_finite_number(raw_ts):
+            continue
+        ts = float(raw_ts)
+        if lo <= ts <= hi:
+            if current_instance is not None and "_daemon_instance" not in rec:
+                scoped.append({**rec, "_daemon_instance": current_instance})
+            else:
+                scoped.append(rec)
+    return scoped
+
+
+def _monotonic_delta(
+    samples: list[tuple[float, tuple[Any, Any] | None]],
+) -> tuple[float | None, int]:
+    """Compute a restart-safe cumulative counter delta across ordered ``(value, instance)`` samples.
+
+    Returns ``(delta, restart_count)``. With fewer than 2 samples the delta is unknown (``None``).
+    When a daemon restart occurs (either the daemon instance changes or the counter drops below
+    the previous observation), the post-restart counter value is counted from zero rather than
+    producing a negative or dropped delta.
+    """
+    if len(samples) < 2:
+        return None, 0
+    total = 0.0
+    restarts = 0
+    prev_val, prev_inst = samples[0]
+    for val, inst in samples[1:]:
+        inst_changed = inst is not None and prev_inst is not None and inst != prev_inst
+        if inst_changed or val < prev_val:
+            restarts += 1
+            if val >= 0:
+                total += val
+        else:
+            total += val - prev_val
+        prev_val = val
+        if inst is not None:
+            prev_inst = inst
+    return total, restarts
+
+
+def _summarize_health_preemptions(records: Iterable[dict]) -> dict[str, Any] | None:
+    """Aggregate scheduler priority and restart-safe prefill preemption deltas from system logs."""
+    rows: list[tuple[float | None, int, dict[str, Any], tuple[Any, Any] | None]] = []
+    current_instance: tuple[Any, Any] | None = None
+    for idx, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            continue
+        inst = rec.get("_daemon_instance")
+        if inst is None:
+            detected = _record_daemon_instance(rec)
+            if detected is not None:
+                current_instance = detected
+            inst = current_instance
+        else:
+            current_instance = inst
+        item = _extract_scheduler_preemption(rec)
+        if not item:
+            continue
+        raw_ts = rec.get("ts")
+        ts = float(raw_ts) if _is_finite_number(raw_ts) else None
+        rows.append((ts, idx, item, inst))
+    if not rows:
+        return None
+    if any(ts is not None for ts, _, _, _ in rows):
+        rows.sort(key=lambda r: (r[0] is None, r[0] or 0.0, r[1]))
+    extracted = [r[2] for r in rows]
+    count_samples = [
+        (float(item["prefill_preemptions"]), inst)
+        for _, _, item, inst in rows
+        if _is_finite_number(item.get("prefill_preemptions"))
     ]
-    waits = [
-        float(item["prefill_preemption_wait_s"])
-        for item in extracted
-        if isinstance(item.get("prefill_preemption_wait_s"), (int, float))
+    wait_samples = [
+        (float(item["prefill_preemption_wait_s"]), inst)
+        for _, _, item, inst in rows
+        if _is_finite_number(item.get("prefill_preemption_wait_s"))
     ]
     priorities = [
         item["active_priority"]
@@ -231,21 +369,34 @@ def _summarize_health_preemptions(records: Iterable[dict]) -> dict[str, Any] | N
         if label and label not in observed_labels:
             observed_labels.append(label)
     summary: dict[str, Any] = {"samples": len(extracted)}
-    if counts:
+    restarts = 0
+    if count_samples:
+        counts = [int(v) for v, _ in count_samples]
         summary["prefill_preemptions"] = counts[-1]
         summary["max_prefill_preemptions"] = max(counts)
-        if len(counts) >= 2 and counts[-1] >= counts[0]:
-            summary["prefill_preemptions_delta"] = counts[-1] - counts[0]
-    if waits:
+        delta_c, restarts_c = _monotonic_delta(count_samples)
+        restarts = max(restarts, restarts_c)
+        if delta_c is not None:
+            summary["prefill_preemptions_delta"] = int(round(delta_c))
+    if wait_samples:
+        waits = [v for v, _ in wait_samples]
         summary["prefill_preemption_wait_s"] = round(waits[-1], 6)
         summary["max_prefill_preemption_wait_s"] = round(max(waits), 6)
-        if len(waits) >= 2 and waits[-1] >= waits[0]:
-            summary["prefill_preemption_wait_delta_s"] = round(waits[-1] - waits[0], 6)
+        delta_w, restarts_w = _monotonic_delta(wait_samples)
+        restarts = max(restarts, restarts_w)
+        if delta_w is not None:
+            summary["prefill_preemption_wait_delta_s"] = round(delta_w, 6)
+    if restarts:
+        summary["restarts"] = restarts
     if priorities:
         summary["active_priority"] = priorities[-1]
         summary["active_priority_label"] = _format_priority(priorities[-1])
     if observed_labels:
         summary["observed_priorities"] = observed_labels
+    latest = extracted[-1]
+    for qkey in ("foreground_pending", "idle_pending", "persistence_pending", "active_queue_wait_s"):
+        if qkey in latest:
+            summary[qkey] = latest[qkey]
     return summary
 
 
@@ -334,11 +485,11 @@ def _flight_by_rid(events: Iterable[dict]) -> dict[str, list[dict]]:
 
 
 def _opencode_connect(db_path: Path) -> sqlite3.Connection | None:
-    if not db_path.exists():
+    if not db_path.is_file():
         return None
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+    from .trace_clients import connect_sqlite_readonly
+
+    return connect_sqlite_readonly(db_path, timeout=2.0)
 
 
 def _opencode_tables(conn: sqlite3.Connection) -> set[str]:
@@ -346,6 +497,11 @@ def _opencode_tables(conn: sqlite3.Connection) -> set[str]:
         "SELECT name FROM sqlite_master WHERE type='table'"
     ).fetchall()
     return {row[0] for row in rows}
+
+
+def _opencode_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {row[1] for row in rows}
 
 
 def _inline_parts_from_data(message_id: str, data: dict) -> list[dict]:
@@ -364,26 +520,80 @@ def _inline_parts_from_data(message_id: str, data: dict) -> list[dict]:
     return parts
 
 
-def _opencode_sessions(conn: sqlite3.Connection, limit: int = 15) -> list[dict]:
+def _opencode_session_sort_ts(row: dict) -> float:
+    from .trace_clients import _to_epoch_s
+
+    for key in ("time_updated", "time_created"):
+        val = row.get(key)
+        if _is_finite_number(val):
+            return float(val)
+        parsed = _to_epoch_s(val)
+        if parsed is not None:
+            return parsed * 1000.0
+    return 0.0
+
+
+def _opencode_session_updated_s(row: dict) -> float:
+    from .trace_clients import _to_epoch_s
+
+    for key in ("time_updated", "time_created"):
+        val = row.get(key)
+        if _is_finite_number(val):
+            return float(val) / 1000.0
+        parsed = _to_epoch_s(val)
+        if parsed is not None:
+            return parsed
+    return 0.0
+
+
+_OPENCODE_SESSION_COLS = (
+    "id",
+    "title",
+    "directory",
+    "time_created",
+    "time_updated",
+    "tokens_input",
+    "tokens_output",
+    "tokens_reasoning",
+    "tokens_cache_read",
+)
+
+
+def _opencode_all_sessions(conn: sqlite3.Connection) -> list[dict]:
+    """Union ``session_v2`` and legacy ``session``, preferring ``session_v2`` per id."""
     tables = _opencode_tables(conn)
+    by_id: dict[str, dict] = {}
     for table in ("session_v2", "session"):
         if table not in tables:
             continue
-        rows = conn.execute(
-            f"SELECT id, title, directory, time_created, time_updated,"
-            f" tokens_input, tokens_output, tokens_reasoning, tokens_cache_read"
-            f" FROM {table} ORDER BY time_updated DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        if rows:
-            return [dict(r) for r in rows]
-    return []
+        cols = _opencode_columns(conn, table)
+        if "id" not in cols:
+            continue
+        select_cols = [c for c in _OPENCODE_SESSION_COLS if c in cols]
+        rows = conn.execute(f"SELECT {', '.join(select_cols)} FROM {table}").fetchall()
+        for r in rows:
+            item = dict(r)
+            sid = item.get("id")
+            if sid and sid not in by_id:
+                for col in _OPENCODE_SESSION_COLS:
+                    item.setdefault(col, None)
+                by_id[sid] = item
+    merged = list(by_id.values())
+    merged.sort(key=_opencode_session_sort_ts, reverse=True)
+    return merged
+
+
+def _opencode_sessions(conn: sqlite3.Connection, limit: int = 15) -> list[dict]:
+    return _opencode_all_sessions(conn)[: max(1, int(limit))]
 
 
 def _opencode_session_row(conn: sqlite3.Connection, session_id: str) -> dict | None:
     tables = _opencode_tables(conn)
     for table in ("session_v2", "session"):
         if table not in tables:
+            continue
+        cols = _opencode_columns(conn, table)
+        if "id" not in cols:
             continue
         row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (session_id,)).fetchone()
         if row:
@@ -392,23 +602,18 @@ def _opencode_session_row(conn: sqlite3.Connection, session_id: str) -> dict | N
 
 
 def _latest_opencode_session(conn: sqlite3.Connection) -> str | None:
-    tables = _opencode_tables(conn)
-    for table in ("session_v2", "session"):
-        if table not in tables:
-            continue
-        row = conn.execute(
-            f"SELECT id FROM {table} ORDER BY time_updated DESC LIMIT 1"
-        ).fetchone()
-        if row:
-            return row["id"]
-    return None
+    sessions = _opencode_sessions(conn, limit=1)
+    return sessions[0]["id"] if sessions else None
 
 
 def _opencode_messages(conn: sqlite3.Connection, session_id: str) -> list[dict]:
     tables = _opencode_tables(conn)
     if "session_message" in tables:
+        msg_cols = _opencode_columns(conn, "session_message")
+        has_updated = "time_updated" in msg_cols
+        updated_expr = "time_updated" if has_updated else "NULL AS time_updated"
         rows = conn.execute(
-            "SELECT id, type, seq, time_created, data FROM session_message"
+            f"SELECT id, type, seq, time_created, {updated_expr}, data FROM session_message"
             " WHERE session_id = ? ORDER BY seq ASC, time_created ASC",
             (session_id,),
         ).fetchall()
@@ -428,14 +633,52 @@ def _opencode_messages(conn: sqlite3.Connection, session_id: str) -> list[dict]:
                     data = json.loads(row["data"])
                 except (TypeError, json.JSONDecodeError):
                     continue
-                if row["type"]:
-                    data.setdefault("role", row["type"])
+                if not isinstance(data, dict):
+                    continue
+                msg_type = row["type"]
                 data["_id"] = row["id"]
-                data["_time_created_s"] = (row["time_created"] or 0) / 1000.0
-                if row["id"] not in part_ids:
-                    inline = _inline_parts_from_data(row["id"], data)
-                    if inline:
-                        data.setdefault("_parts", inline)
+                data.setdefault("_client", "opencode")
+                if msg_type == "compaction":
+                    data["_opencode_type"] = "compaction"
+                    data["role"] = "assistant"
+                    data["_request_kind"] = "compaction"
+                    summary = data.get("summary")
+                    data["_compaction"] = {
+                        "status": data.get("status"),
+                        "reason": data.get("reason"),
+                        "summary_chars": len(summary) if isinstance(summary, str) else 0,
+                    }
+                    raw_time = data.get("time") if isinstance(data.get("time"), dict) else {}
+                    created_ms = raw_time.get("created") or row["time_created"] or 0
+                    completed_ms = raw_time.get("completed")
+                    if completed_ms is None and row["time_updated"]:
+                        if (
+                            data.get("status") == "completed"
+                            or row["time_updated"] != row["time_created"]
+                        ):
+                            completed_ms = row["time_updated"]
+                    msg_time = {**raw_time, "created": created_ms}
+                    if completed_ms is not None:
+                        msg_time["completed"] = completed_ms
+                    data["time"] = msg_time
+                    data["_time_created_s"] = (created_ms or 0) / 1000.0
+                    if data.get("status") in {"error", "aborted", "failed", "cancelled"}:
+                        data.setdefault("error", data.get("status"))
+                        data.setdefault("finish", data.get("status"))
+                    if row["id"] not in part_ids:
+                        inline = _inline_parts_from_data(row["id"], data)
+                        if not inline and isinstance(summary, str) and summary:
+                            inline = [{"_id": f"{row['id']}:0", "type": "text", "text": summary}]
+                        if inline:
+                            data.setdefault("_parts", inline)
+                else:
+                    if msg_type:
+                        data.setdefault("role", msg_type)
+                    data["_time_created_s"] = (row["time_created"] or 0) / 1000.0
+                    if row["id"] not in part_ids:
+                        inline = _inline_parts_from_data(row["id"], data)
+                        if inline:
+                            data.setdefault("_parts", inline)
                 messages.append(data)
             return messages
     if "message" not in tables:
@@ -451,7 +694,10 @@ def _opencode_messages(conn: sqlite3.Connection, session_id: str) -> list[dict]:
             data = json.loads(row["data"])
         except (TypeError, json.JSONDecodeError):
             continue
+        if not isinstance(data, dict):
+            continue
         data["_id"] = row["id"]
+        data.setdefault("_client", "opencode")
         data["_time_created_s"] = (row["time_created"] or 0) / 1000.0
         messages.append(data)
     return messages
@@ -557,18 +803,20 @@ def _match_receipt(message: dict, receipts: list[dict], used: set[int]) -> dict 
     tiebreak (completion_tokens ~ output+reasoning) for historical fuzzy joins."""
     if message.get("_request_kind") == "compaction":
         usage = message.get("usage") or {}
-        completed = (message.get("time", {}).get("completed") or 0) / 1000
-        if not completed or usage.get("input") is None or usage.get("output") is None:
-            return None
-        prompt = usage["input"] + (usage.get("cacheRead") or 0)
-        matches = [(i, r) for i, r in enumerate(receipts) if i not in used
-                   and r.get("prompt_tokens") == prompt
-                   and r.get("completion_tokens") == usage["output"]
-                   and abs(float(r.get("logged_at_s") or 0) - completed) <= 3]
-        if len(matches) != 1:
-            return None
-        used.add(matches[0][0])
-        return matches[0][1]
+        has_usage = usage.get("input") is not None and usage.get("output") is not None
+        if message.get("_client") == "pi" or has_usage:
+            completed = (message.get("time", {}).get("completed") or 0) / 1000
+            if not completed or not has_usage:
+                return None
+            prompt = usage["input"] + (usage.get("cacheRead") or 0)
+            matches = [(i, r) for i, r in enumerate(receipts) if i not in used
+                       and r.get("prompt_tokens") == prompt
+                       and r.get("completion_tokens") == usage["output"]
+                       and abs(float(r.get("logged_at_s") or 0) - completed) <= 3]
+            if len(matches) != 1:
+                return None
+            used.add(matches[0][0])
+            return matches[0][1]
     if message.get("_client") == "hermes":
         counts = message.get("_hermes_api_counts")
         if not counts:
@@ -644,27 +892,41 @@ def _join_session(
         if role == "user":
             turns.append({"kind": "user", "message": message})
             continue
+        if role == "compaction":
+            message = {**message, "role": "assistant", "_request_kind": "compaction"}
+            role = "assistant"
         if role != "assistant":
             continue
         turn_no += 1
         receipt = _match_receipt(message, pool, used)
         rid = (receipt or {}).get("request_id")
-        if message.get("_request_kind") == "compaction":
+        if message.get("_request_kind") == "compaction" and (
+            message.get("_client") == "pi"
+            or not (message.get("time") or {}).get("created")
+        ):
             begins = [e["ts"] for e in flight_rids.get(rid, []) if e.get("ev") == "begin" and e.get("ts")]
             elapsed = (receipt or {}).get("request_elapsed_s")
             started = (min(begins) if begins else
                        receipt["logged_at_s"] - elapsed if elapsed is not None else None)
             # Pi persists compaction only when it completes. Its entry clock
             # is not the request start; use engine evidence or leave it unknown.
+            raw_time = message.get("time") if isinstance(message.get("time"), dict) else {}
             message = {**message, "_time_created_s": started,
-                       "time": {**message["time"], "created": started * 1000 if started is not None else None}}
+                       "time": {**raw_time, "created": started * 1000 if started is not None else None}}
+        is_pi_compaction = (
+            message.get("_request_kind") == "compaction" and message.get("_client") == "pi"
+        )
+        is_oc_compaction = (
+            message.get("_request_kind") == "compaction" and message.get("_client") != "pi"
+        )
         turns.append(
             {
                 "kind": "assistant",
                 "turn": turn_no,
                 "message": message,
                 "receipt": receipt,
-                "join": ("Pi compaction input/output tokens and completion clock" if receipt and message.get("_request_kind") == "compaction"
+                "join": ("Pi compaction input/output tokens and completion clock" if receipt and is_pi_compaction
+                         else "OpenCode compaction session/time" if receipt and is_oc_compaction
                          else "Hermes input/output tokens and completion clock" if receipt and message.get("_client") == "hermes"
                          else "exact Pi parent entry" if receipt and message.get("_parent_entry_id")
                          and receipt.get("request_client_entry_id") == message["_parent_entry_id"]
@@ -680,10 +942,105 @@ def _join_session(
             "unmatched_receipts": [r for i, r in enumerate(pool) if i not in used]}
 
 
+def _opencode_session_entries(db_path: Path, *, limit: int = 15) -> list[dict]:
+    if not db_path.is_file():
+        return []
+    conn = _opencode_connect(db_path)
+    if conn is None:
+        return []
+    try:
+        raw_rows = _opencode_sessions(conn, limit=limit)
+    finally:
+        conn.close()
+    return [
+        {
+            "id": row["id"],
+            "title": (row.get("title") or "")[:48],
+            "directory": row.get("directory"),
+            "updated": _opencode_session_updated_s(row),
+            "tokens_output": row.get("tokens_output"),
+            "tokens_reasoning": row.get("tokens_reasoning"),
+            "client": "opencode",
+            "_opencode_db": str(db_path),
+        }
+        for row in raw_rows
+    ]
+
+
+def _find_opencode_session_matches(
+    conn: sqlite3.Connection, ident: str
+) -> tuple[list[dict], list[dict]]:
+    all_rows = _opencode_all_sessions(conn)
+    exact: list[dict] = []
+    partial: list[dict] = []
+    for row in all_rows:
+        sid = str(row.get("id") or "")
+        if not sid:
+            continue
+        item = {
+            "id": sid,
+            "title": (row.get("title") or "")[:48],
+            "directory": row.get("directory"),
+            "updated": _opencode_session_updated_s(row),
+            "client": "opencode",
+        }
+        if sid == ident:
+            exact.append(item)
+        elif ident in sid:
+            partial.append(item)
+    return exact, partial
+
+
+def _open_selected_session(
+    selected: dict,
+    args: argparse.Namespace,
+    *,
+    opencode_db: Path | None = None,
+) -> tuple[sqlite3.Connection | None, dict, list[dict]]:
+    from .trace_clients import load_hermes_session, load_pi_session
+
+    client = selected.get("client")
+    if client == "opencode":
+        db_path = Path(selected.get("_opencode_db") or opencode_db or OPENCODE_DB)
+        conn = _opencode_connect(db_path)
+        if conn is None:
+            raise ValueError(f"OpenCode database not found: {db_path}")
+        try:
+            sid = selected["id"]
+            session = _opencode_session_row(conn, sid)
+            if session is None:
+                conn.close()
+                raise ValueError(f"OpenCode session not found: {sid}")
+            session.setdefault("client", "opencode")
+            messages = _opencode_messages(conn, sid)
+            return conn, session, messages
+        except Exception:
+            conn.close()
+            raise
+    source_path = Path(selected["source_path"])
+    if client == "hermes":
+        log = getattr(args, "hermes_log", None)
+        session, messages = load_hermes_session(
+            source_path,
+            selected["id"],
+            Path(log).expanduser() if log else None,
+        )
+        return None, session, messages
+    session, messages = load_pi_session(source_path, session_id=selected.get("id"))
+    return None, session, messages
+
+
 def _load_client_session(
     args: argparse.Namespace,
 ) -> tuple[sqlite3.Connection | None, dict, list[dict]]:
-    from .trace_clients import discover_local_sessions, load_hermes_session, load_pi_session
+    from .trace_clients import (
+        discover_hermes_dbs,
+        discover_local_sessions,
+        find_hermes_session_matches,
+        find_pi_session_matches,
+        load_hermes_session,
+        load_pi_session,
+    )
 
     session_arg = getattr(args, "session", None) or "latest"
     hermes_db = getattr(args, "hermes_db", None)
@@ -701,55 +1058,96 @@ def _load_client_session(
         return None, session, messages
 
     db_path, is_default_db = _resolve_opencode_db(args)
-    if db_path.exists():
+    if not is_default_db:
+        if not db_path.is_file():
+            raise ValueError(f"OpenCode database not found: {db_path}")
         conn = _opencode_connect(db_path)
         assert conn is not None
-        session_id = _resolve_session_arg(conn, session_arg)
-        if not session_id:
+        try:
+            session_id = _resolve_session_arg(conn, session_arg)
+            if not session_id:
+                if session_arg == "latest":
+                    raise ValueError("no OpenCode sessions found")
+                raise ValueError(f"OpenCode session not found: {session_arg}")
+            session = _opencode_session_row(conn, session_id)
+            if session is None:
+                raise ValueError(f"OpenCode session not found: {session_arg}")
+            session.setdefault("client", "opencode")
+            messages = _opencode_messages(conn, session_id)
+            return conn, session, messages
+        except Exception:
             conn.close()
-            raise ValueError("no OpenCode sessions found")
-        session = _opencode_session_row(conn, session_id) or {"id": session_id}
-        session.setdefault("client", "opencode")
-        messages = _opencode_messages(conn, session_id)
-        return conn, session, messages
+            raise
 
-    if is_default_db:
-        discovered = discover_local_sessions(limit=50)
-        selected: dict | None = None
-        if discovered:
-            if session_arg == "latest":
-                selected = discovered[0]
-            else:
-                for item in discovered:
-                    src_stem = Path(item.get("source_path") or "").stem
-                    if item.get("id") == session_arg or src_stem == session_arg:
-                        selected = item
-                        break
-                if selected is None:
-                    for item in discovered:
-                        src_stem = Path(item.get("source_path") or "").stem
-                        if (item.get("id") and session_arg in str(item["id"])) or (
-                            src_stem and session_arg in src_stem
-                        ):
-                            selected = item
-                            break
-        if selected is not None:
-            source_path = Path(selected["source_path"])
-            if selected.get("client") == "hermes":
-                log = getattr(args, "hermes_log", None)
-                session, messages = load_hermes_session(
-                    source_path,
-                    selected["id"],
-                    Path(log).expanduser() if log else None,
+    # Default auto-discovery: merge OpenCode, Pi, and Hermes by recency.
+    if session_arg == "latest":
+        candidates: list[dict] = []
+        if db_path.is_file():
+            try:
+                candidates.extend(_opencode_session_entries(db_path, limit=5))
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+        candidates.extend(discover_local_sessions(limit=5))
+        if not candidates:
+            if not db_path.is_file():
+                raise ValueError(
+                    f"No local sessions found (OpenCode database not found: {db_path}; "
+                    "pass --pi-session, --hermes-db, or --db)"
                 )
-                return None, session, messages
-            session, messages = load_pi_session(source_path, session_id=selected.get("id"))
-            return None, session, messages
-        raise ValueError(
-            f"No local sessions found (OpenCode database not found: {db_path}; "
-            "pass --pi-session, --hermes-db, or --db)"
+            raise ValueError("No local sessions found across OpenCode, Pi, or Hermes")
+        candidates.sort(key=lambda item: float(item.get("updated") or 0.0), reverse=True)
+        return _open_selected_session(candidates[0], args, opencode_db=db_path)
+
+    exact_matches: list[dict] = []
+    partial_matches: list[dict] = []
+    if db_path.is_file():
+        try:
+            conn = _opencode_connect(db_path)
+            if conn is not None:
+                try:
+                    oc_exact, oc_partial = _find_opencode_session_matches(conn, session_arg)
+                finally:
+                    conn.close()
+                for item in oc_exact:
+                    item["_opencode_db"] = str(db_path)
+                    exact_matches.append(item)
+                for item in oc_partial:
+                    item["_opencode_db"] = str(db_path)
+                    partial_matches.append(item)
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+    for hdb in discover_hermes_dbs():
+        try:
+            h_exact, h_partial = find_hermes_session_matches(hdb, session_arg)
+            exact_matches.extend(h_exact)
+            partial_matches.extend(h_partial)
+        except (OSError, ValueError, sqlite3.Error):
+            continue
+    pi_exact, pi_partial = find_pi_session_matches(session_arg)
+    exact_matches.extend(pi_exact)
+    partial_matches.extend(pi_partial)
+
+    if len(exact_matches) == 1:
+        return _open_selected_session(exact_matches[0], args, opencode_db=db_path)
+    if len(exact_matches) > 1:
+        preview = ", ".join(
+            f"{m.get('client')}:{m.get('id')}" for m in exact_matches[:5]
         )
-    raise ValueError(f"OpenCode database not found: {db_arg}")
+        raise ValueError(
+            f"Ambiguous session ID {session_arg!r} across clients ({preview}); "
+            "pass --db, --pi-session, or --hermes-db"
+        )
+    if len(partial_matches) == 1:
+        return _open_selected_session(partial_matches[0], args, opencode_db=db_path)
+    if len(partial_matches) > 1:
+        preview = ", ".join(
+            f"{m.get('client')}:{m.get('id')}" for m in partial_matches[:5]
+        )
+        raise ValueError(
+            f"Ambiguous session ID {session_arg!r} (matches: {preview}); "
+            "pass a more specific ID or --db / --pi-session / --hermes-db"
+        )
+    raise ValueError(f"Session not found: {session_arg}")
 
 
 def _load_joined(args: argparse.Namespace, receipts: list[dict], flight: list[dict]):
@@ -903,8 +1301,15 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
 
     sessions: list[dict] = []
     source_labels: list[str] = []
+    explicit_sources = bool(hermes_db or pi_path or not is_default_db)
     try:
-        if hermes_db or pi_path:
+        if explicit_sources:
+            if not is_default_db:
+                if not db_path.is_file():
+                    print(f"opencode db not found: {db_path}", file=sys.stderr)
+                    return 1
+                sessions.extend(_opencode_session_entries(db_path, limit=limit))
+                source_labels.append("OpenCode")
             if hermes_db:
                 sessions.extend(list_hermes_sessions(Path(hermes_db).expanduser(), limit=limit))
                 source_labels.append("Hermes")
@@ -913,40 +1318,38 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
                 source_labels.append("Pi")
             sessions.sort(key=lambda item: float(item.get("updated") or 0.0), reverse=True)
             sessions = sessions[:limit]
-        elif db_path.exists():
-            conn = _opencode_connect(db_path)
-            assert conn is not None
-            try:
-                raw_rows = _opencode_sessions(conn, limit=limit)
-            finally:
-                conn.close()
-            for row in raw_rows:
-                sessions.append(
-                    {
-                        "id": row["id"],
-                        "title": (row.get("title") or "")[:48],
-                        "directory": row.get("directory"),
-                        "updated": (row.get("time_updated") or 0) / 1000.0,
-                        "tokens_output": row.get("tokens_output"),
-                        "tokens_reasoning": row.get("tokens_reasoning"),
-                        "client": "opencode",
-                    }
-                )
-            source_labels.append("OpenCode")
-        elif is_default_db:
-            sessions = discover_local_sessions(limit=limit)
-            if not sessions:
-                print(
-                    f"opencode db not found: {db_path}; no local Pi or Hermes sessions discovered "
-                    "(pass --pi-session, --hermes-db, or --db)",
-                    file=sys.stderr,
-                )
-                return 1
-            found_clients = sorted({str(s.get("client") or "local").capitalize() for s in sessions})
-            source_labels.extend(found_clients)
         else:
-            print(f"opencode db not found: {getattr(args, 'db', db_path)}", file=sys.stderr)
-            return 1
+            # Default auto-discovery: merge OpenCode + Pi + Hermes by recency.
+            oc_present = db_path.is_file()
+            oc_err: Exception | None = None
+            if oc_present:
+                try:
+                    sessions.extend(_opencode_session_entries(db_path, limit=limit))
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    oc_err = exc
+            sessions.extend(discover_local_sessions(limit=limit))
+            if not sessions:
+                if oc_err is not None:
+                    print(str(oc_err), file=sys.stderr)
+                    return 1
+                if not oc_present:
+                    print(
+                        f"opencode db not found: {db_path}; no local Pi or Hermes sessions discovered "
+                        "(pass --pi-session, --hermes-db, or --db)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                source_labels.append("OpenCode")
+            else:
+                sessions.sort(key=lambda item: float(item.get("updated") or 0.0), reverse=True)
+                sessions = sessions[:limit]
+                client_display = {"opencode": "OpenCode", "pi": "Pi", "hermes": "Hermes"}
+                seen_clients: list[str] = []
+                for s in sessions:
+                    lbl = client_display.get(str(s.get("client") or "").lower(), str(s.get("client") or "Local").capitalize())
+                    if lbl not in seen_clients:
+                        seen_clients.append(lbl)
+                source_labels.extend(seen_clients)
     except (OSError, ValueError, sqlite3.Error) as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -997,23 +1400,15 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
 def _resolve_session_arg(conn: sqlite3.Connection, ident: str | None) -> str | None:
     if not ident or ident == "latest":
         return _latest_opencode_session(conn)
-    tables = _opencode_tables(conn)
-    for table in ("session_v2", "session"):
-        if table not in tables:
-            continue
-        exact = conn.execute(f"SELECT id FROM {table} WHERE id = ?", (ident,)).fetchone()
-        if exact:
-            return exact["id"]
-    for table in ("session_v2", "session"):
-        if table not in tables:
-            continue
-        row = conn.execute(
-            f"SELECT id FROM {table} WHERE id LIKE ? ORDER BY time_updated DESC LIMIT 1",
-            (f"%{ident}%",),
-        ).fetchone()
-        if row:
-            return row["id"]
-    return ident
+    exact, partial = _find_opencode_session_matches(conn, ident)
+    if exact:
+        return exact[0]["id"]
+    if len(partial) == 1:
+        return partial[0]["id"]
+    if len(partial) > 1:
+        preview = ", ".join(m["id"] for m in partial[:5])
+        raise ValueError(f"Ambiguous OpenCode session ID {ident!r} (matches: {preview})")
+    return None
 
 
 def _think_tokens(row: dict) -> Any:
@@ -1124,7 +1519,7 @@ def _cmd_session(args: argparse.Namespace) -> int:
     conn = None
     try:
         conn, joined = _load_joined(args, receipts, flight)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     try:
@@ -1321,7 +1716,24 @@ def _cmd_request(args: argparse.Namespace) -> int:
         from .trace_analysis import load_system_log
 
         try:
-            health_preemptions = _summarize_health_preemptions(load_system_log(system_log_path))
+            raw_sys = load_system_log(system_log_path)
+            end_s = receipt.get("logged_at_s")
+            if _is_finite_number(end_s):
+                end_f = float(end_s)
+                elapsed_f = (
+                    float(receipt["request_elapsed_s"])
+                    if _is_finite_number(receipt.get("request_elapsed_s"))
+                    else 0.0
+                )
+                scoped_sys = _scope_system_records(
+                    raw_sys,
+                    start_s=end_f - max(0.0, elapsed_f),
+                    end_s=end_f,
+                    port=port,
+                )
+            else:
+                scoped_sys = []
+            health_preemptions = _summarize_health_preemptions(scoped_sys)
         except (OSError, ValueError):
             health_preemptions = None
     if getattr(args, "json", False):
@@ -1442,7 +1854,7 @@ def _cmd_autopsy(args: argparse.Namespace) -> int:
             targets = [(turn_no, message)]
 
         results = []
-        safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(session_id)).strip("_") or "session"
+        safe_sid = _safe_session_filename(session_id)
         for turn_no, message in targets:
             parts = _message_parts(conn, message)
             reasoning = "\n\n".join(p.get("text") or "" for p in parts if p.get("type") == "reasoning")
@@ -1554,10 +1966,18 @@ def _http_get_json(
     api_key: str | None = None,
     timeout: float = 3.0,
 ) -> dict[str, Any]:
+    from mtplx import daemon_client
+
     url = f"http://{host}:{int(port)}{endpoint}"
-    request = urllib.request.Request(url, headers=_http_headers(api_key))
+    opener = getattr(daemon_client, "open_daemon_request", None)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        if callable(opener):
+            request = urllib.request.Request(url)
+            response_cm = opener(request, api_key=api_key, timeout=timeout)
+        else:
+            request = urllib.request.Request(url, headers=_http_headers(api_key))
+            response_cm = urllib.request.urlopen(request, timeout=timeout)
+        with response_cm as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
@@ -1575,7 +1995,12 @@ def _resolve_live_port(
     host: str = "127.0.0.1",
     api_key: str | None = None,
 ) -> tuple[int, Any | None, bool]:
-    """Return ``(port, daemon_or_none, auth_required)`` for live daemon commands."""
+    """Return ``(port, daemon_or_none, auth_required)`` for live daemon commands.
+
+    Probes candidate ports without sending credentials first so an API key is
+    never forwarded to an unrelated listener; only retries with ``api_key`` on
+    ports that explicitly challenge with HTTP 401/403.
+    """
     if explicit_port is not None:
         return int(explicit_port), None, False
 
@@ -1589,11 +2014,16 @@ def _resolve_live_port(
 
     auth_port: int | None = None
     for candidate in default_probe_ports():
-        occupant = classify_port_occupant(host, candidate, api_key=api_key)
+        occupant = classify_port_occupant(host, candidate)
         if occupant.kind in (PORT_APP_DAEMON, PORT_MTPLX_SERVER):
             return int(candidate), occupant.daemon, False
-        if occupant.kind == PORT_AUTH_REQUIRED and auth_port is None:
-            auth_port = int(candidate)
+        if occupant.kind == PORT_AUTH_REQUIRED:
+            if api_key:
+                authed = classify_port_occupant(host, candidate, api_key=api_key)
+                if authed.kind in (PORT_APP_DAEMON, PORT_MTPLX_SERVER):
+                    return int(candidate), authed.daemon, False
+            if auth_port is None:
+                auth_port = int(candidate)
     if auth_port is not None:
         return auth_port, None, True
     return 8000, None, False
@@ -1626,143 +2056,94 @@ def _cmd_live(args: argparse.Namespace) -> int:
             print(f"({url} not reachable: {exc})", file=sys.stderr)
             return None
 
+    def fetch_health() -> dict | None:
+        try:
+            payload = _http_get_json(host, port, "/health", api_key=api_key, timeout=2.0)
+            return payload if isinstance(payload, dict) else None
+        except Exception:  # noqa: BLE001 — optional fallback telemetry
+            return None
+
     as_json = bool(getattr(args, "json", False))
     watch = bool(getattr(args, "watch", False))
     interval = float(getattr(args, "interval", None) or 2.0)
 
-    while True:
-        snapshot = fetch()
-        if snapshot is None:
-            return 1
-        if as_json:
-            print(json.dumps(snapshot, indent=2))
-        else:
-            active = snapshot.get("active") or []
-            if not active:
-                print(f"{_fmt_clock(time.time())}  idle — no request in flight")
-            for req in active:
-                tail = (req.get("tail") or "").replace("\n", " ")[-160:]
-                prio = req.get("request_priority")
-                if prio is None:
-                    prio = req.get("priority")
-                prio_label = _format_priority(prio)
-                prio_part = f"  prio={prio_label}" if prio_label is not None else ""
-                print(
-                    f"{_fmt_clock(time.time())}  rid={req.get('rid')}  session={req.get('session_id')}"
-                    f"  phase={req.get('phase')}  {_fmt_dur(req.get('elapsed_s'))}"
-                    f"  gen={_fmt_tok(req.get('gen_tokens'))}  tps={req.get('tps_now', 0):.1f}"
-                    f"  think={_fmt_tok(req.get('reasoning_chars'))}c{prio_part}"
-                )
-                if tail:
-                    print(f"    ...{tail}")
-            sched = _extract_scheduler_preemption(snapshot) or (
-                _extract_scheduler_preemption(dict(daemon.health))
-                if daemon is not None and isinstance(daemon.health, dict)
-                else {}
-            )
-            if sched.get("prefill_preemptions"):
-                wait_s = sched.get("prefill_preemption_wait_s")
-                wait_str = f" ({wait_s:.3f}s wait)" if isinstance(wait_s, (int, float)) else ""
-                print(
-                    f"  scheduler prefill preemptions: {sched['prefill_preemptions']}{wait_str}"
-                )
-        if not watch:
-            return 0
-        time.sleep(interval)
-
-
-def _cmd_record(args: argparse.Namespace) -> int:
-    from .trace_record import system_sample
-
-    duration = float(getattr(args, "duration", 300.0) if getattr(args, "duration", None) is not None else 300.0)
-    interval = float(getattr(args, "interval", 2.0) if getattr(args, "interval", None) is not None else 2.0)
-    if not all(math.isfinite(n) and n > 0 for n in (duration, interval)) or interval < 0.5:
-        raise ValueError("Use a positive duration and an interval of at least 0.5 seconds")
-    out_arg = getattr(args, "out", None)
-    if not out_arg:
-        raise ValueError("--out is required")
-    path = Path(out_arg).expanduser()
-    if path.exists():
-        raise FileExistsError(f"Output path already exists: {path}")
-
-    api_key = _resolve_trace_api_key(args)
-    host = str(getattr(args, "host", None) or "127.0.0.1")
-    port, daemon, auth_required = _resolve_live_port(
-        getattr(args, "port", None),
-        host=host,
-        api_key=api_key,
-    )
-    if auth_required:
-        print(
-            str(_TraceAuthError(401, f"http://{host}:{port}/health", has_key=bool(api_key))),
-            file=sys.stderr,
-        )
-        return 1
-
+    tick = 0
     try:
-        health = (
-            dict(daemon.health)
-            if daemon is not None and getattr(daemon, "health", None)
-            else _http_get_json(host, port, "/health", api_key=api_key, timeout=5.0)
-        )
-    except _TraceAuthError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        print(f"(http://{host}:{port}/health not reachable: {exc})", file=sys.stderr)
-        return 1
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Evidence is append-only in spirit: refuse to replace an earlier run.
-    with path.open("x", encoding="utf-8") as handle:
-        def write(value: dict[str, Any]) -> None:
-            handle.write(json.dumps(value) + "\n")
-            handle.flush()
-
-        write({"ev": "runtime", "ts": time.time(), "port": port, "health": health})
-        deadline = time.monotonic() + duration
-        captured, errors = 0, 0
-        while time.monotonic() < deadline:
-            started = time.monotonic()
-            try:
-                snapshot = _http_get_json(host, port, "/v1/mtplx/snapshot", api_key=api_key, timeout=5.0)
-                try:
-                    thermal = _http_get_json(
-                        host, port, "/v1/mtplx/thermal/status", api_key=api_key, timeout=5.0
-                    )
-                except _TraceAuthError:
-                    raise
-                except (OSError, ValueError, urllib.error.URLError) as exc:
-                    thermal = {"ok": False, "error": str(exc)}
-                sample = system_sample(snapshot, thermal)
-                sched_preempt = _extract_scheduler_preemption(snapshot)
-                if sched_preempt:
-                    sample["scheduler"] = sched_preempt
-                sysctl = shutil.which("sysctl") if sys.platform == "darwin" else None
-                if sysctl:
-                    swap = subprocess.run(
-                        [sysctl, "-n", "vm.swapusage"],
-                        capture_output=True,
-                        text=True,
-                        timeout=2,
-                        check=False,
-                    )
-                    sample["host_swap"] = {
-                        "raw": swap.stdout.strip(),
-                        "error": swap.stderr.strip(),
-                        "exit_code": swap.returncode,
-                    }
-                write(sample)
-                captured += 1
-            except _TraceAuthError as exc:
-                print(str(exc), file=sys.stderr)
+        while True:
+            snapshot = fetch()
+            if snapshot is None:
                 return 1
-            except (OSError, ValueError, urllib.error.URLError) as exc:
-                errors += 1
-                write({"ev": "observation_error", "ts": time.time(), "error": str(exc)})
-            time.sleep(max(0.0, min(deadline - time.monotonic(), interval - (time.monotonic() - started))))
-    print(f"wrote {path}: {captured} samples, {errors} observation errors")
-    return 0 if captured and not errors else 1
+            sched = _extract_scheduler_preemption(snapshot)
+            health_payload: dict | None = None
+            if not sched:
+                if tick == 0 and daemon is not None and isinstance(daemon.health, dict):
+                    health_payload = dict(daemon.health)
+                else:
+                    health_payload = fetch_health()
+                if health_payload:
+                    sched = _extract_scheduler_preemption(health_payload)
+            if as_json:
+                out_payload = snapshot
+                if (
+                    "scheduler" not in snapshot
+                    and isinstance(health_payload, dict)
+                    and isinstance(health_payload.get("scheduler"), dict)
+                ):
+                    out_payload = {**snapshot, "scheduler": health_payload["scheduler"]}
+                print(json.dumps(out_payload, indent=2))
+            else:
+                active = snapshot.get("active") or []
+                if not active:
+                    print(f"{_fmt_clock(time.time())}  idle — no request in flight")
+                for req in active:
+                    tail = (req.get("tail") or "").replace("\n", " ")[-160:]
+                    prio = req.get("request_priority")
+                    if prio is None:
+                        prio = req.get("priority")
+                    prio_label = _format_priority(prio)
+                    prio_part = f"  prio={prio_label}" if prio_label is not None else ""
+                    print(
+                        f"{_fmt_clock(time.time())}  rid={req.get('rid')}  session={req.get('session_id')}"
+                        f"  phase={req.get('phase')}  {_fmt_dur(req.get('elapsed_s'))}"
+                        f"  gen={_fmt_tok(req.get('gen_tokens'))}  tps={req.get('tps_now', 0):.1f}"
+                        f"  think={_fmt_tok(req.get('reasoning_chars'))}c{prio_part}"
+                    )
+                    if tail:
+                        print(f"    ...{tail}")
+                if sched.get("prefill_preemptions"):
+                    wait_s = sched.get("prefill_preemption_wait_s")
+                    wait_str = f" ({wait_s:.3f}s wait)" if _is_finite_number(wait_s) else ""
+                    print(
+                        f"  scheduler prefill preemptions: {sched['prefill_preemptions']}{wait_str}"
+                    )
+                fg_p = sched.get("foreground_pending")
+                idle_p = sched.get("idle_pending")
+                pers_p = sched.get("persistence_pending")
+                qwait = sched.get("active_queue_wait_s")
+                has_queue_activity = any(
+                    isinstance(v, (int, float)) and v > 0
+                    for v in (fg_p, idle_p, pers_p, qwait)
+                )
+                if has_queue_activity:
+                    qparts = []
+                    if fg_p is not None:
+                        qparts.append(f"fg={fg_p}")
+                    if idle_p is not None:
+                        qparts.append(f"idle={idle_p}")
+                    if pers_p is not None:
+                        qparts.append(f"persist={pers_p}")
+                    if _is_finite_number(qwait) and float(qwait) > 0:
+                        qparts.append(f"queue_wait={float(qwait):.3f}s")
+                    if sched.get("active_priority_label"):
+                        qparts.append(f"active_prio={sched['active_priority_label']}")
+                    if qparts:
+                        print(f"  scheduler queue: {'  '.join(qparts)}")
+            if not watch:
+                return 0
+            tick += 1
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1783,8 +2164,10 @@ def cmd_trace(args: argparse.Namespace) -> int:
 
         return cmd_trace_report(args)
     if action == "record":
+        from .trace_record import cmd_trace_record
+
         try:
-            return _cmd_record(args)
+            return cmd_trace_record(args)
         except (OSError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1

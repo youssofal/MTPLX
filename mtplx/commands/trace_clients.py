@@ -23,7 +23,7 @@ def _to_epoch_s(value: Any) -> float | None:
         num = float(value)
         if not math.isfinite(num):
             return None
-        return num / 1000.0 if num > 1e12 else num
+        return num / 1000.0 if abs(num) > 1e12 else num
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -33,14 +33,54 @@ def _to_epoch_s(value: Any) -> float | None:
         except ValueError:
             pass
         else:
-            if math.isfinite(num):
-                return num / 1000.0 if num > 1e12 else num
+            if not math.isfinite(num):
+                return None
+            return num / 1000.0 if abs(num) > 1e12 else num
         normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
         try:
             return datetime.datetime.fromisoformat(normalized).timestamp()
         except ValueError:
             return None
     return None
+
+
+def connect_sqlite_readonly(db_path: Path, *, timeout: float = 2.0) -> sqlite3.Connection:
+    """Open a SQLite database read-only via proper file URI with WAL readonly-dir fallback.
+
+    Uses ``?mode=ro`` first so committed WAL frames on writable directories remain visible.
+    If reading fails with ``sqlite3.OperationalError`` (for example, a WAL database inside a
+    read-only directory where SQLite cannot create/mmap ``-shm``), retries with
+    ``?mode=ro&immutable=1``.
+    """
+    resolved = Path(db_path).expanduser().resolve()
+    uri_base = resolved.as_uri()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"{uri_base}?mode=ro", uri=True, timeout=timeout)
+        conn.row_factory = sqlite3.Row
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.OperationalError as first_exc:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        imm_conn: sqlite3.Connection | None = None
+        try:
+            imm_conn = sqlite3.connect(
+                f"{uri_base}?mode=ro&immutable=1", uri=True, timeout=timeout
+            )
+            imm_conn.row_factory = sqlite3.Row
+            imm_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return imm_conn
+        except sqlite3.Error:
+            if imm_conn is not None:
+                try:
+                    imm_conn.close()
+                except sqlite3.Error:
+                    pass
+            raise first_exc
 
 
 def _sqlite_tables(conn: sqlite3.Connection) -> set[str]:
@@ -53,59 +93,63 @@ def _sqlite_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in rows}
 
 
-def _hermes_order_expr(columns: set[str]) -> str:
-    ts_cols = [col for col in ("updated_at", "ended_at", "started_at") if col in columns]
-    if len(ts_cols) > 1:
-        return f"COALESCE({', '.join(ts_cols)}) DESC"
-    if len(ts_cols) == 1:
-        return f"{ts_cols[0]} DESC"
-    return "rowid DESC"
+def _hermes_session_rows_with_activity(conn: sqlite3.Connection) -> list[tuple[dict[str, Any], float | None]]:
+    """Return all Hermes session rows ordered by effective last-activity timestamp descending."""
+    tables = _sqlite_tables(conn)
+    if "sessions" not in tables:
+        return []
+    cols = _sqlite_columns(conn, "sessions")
+    if "id" not in cols:
+        return []
+    rows = [dict(r) for r in conn.execute("SELECT * FROM sessions").fetchall()]
+    max_msg_ts: dict[str, float] = {}
+    if rows and "messages" in tables:
+        msg_cols = _sqlite_columns(conn, "messages")
+        if {"session_id", "timestamp"}.issubset(msg_cols):
+            # Group by typeof(timestamp) as well so mixed ISO TEXT and numeric
+            # REAL/INTEGER timestamps never distort SQLite's MAX().
+            for mrow in conn.execute(
+                "SELECT session_id, MAX(timestamp) AS max_ts FROM messages"
+                " WHERE timestamp IS NOT NULL GROUP BY session_id, typeof(timestamp)"
+            ).fetchall():
+                sid = mrow["session_id"]
+                parsed = _to_epoch_s(mrow["max_ts"])
+                if sid and parsed is not None:
+                    prev = max_msg_ts.get(sid)
+                    if prev is None or parsed > prev:
+                        max_msg_ts[sid] = parsed
+    scored: list[tuple[int, float, dict[str, Any], float | None]] = []
+    for idx, row in enumerate(rows):
+        sid = row.get("id")
+        candidates = [
+            ts
+            for ts in (
+                _to_epoch_s(row.get("updated_at")),
+                _to_epoch_s(row.get("ended_at")),
+                max_msg_ts.get(sid) if sid else None,
+                _to_epoch_s(row.get("started_at")),
+            )
+            if ts is not None
+        ]
+        updated_s = max(candidates) if candidates else None
+        scored.append((idx, updated_s if updated_s is not None else float("-inf"), row, updated_s))
+    scored.sort(key=lambda item: (item[1], item[0]), reverse=True)
+    return [(row, updated_s) for _, _, row, updated_s in scored]
 
 
 def list_hermes_sessions(db: Path, limit: int = 15) -> list[dict]:
     """List recent Hermes sessions from ``state.db`` without modifying it."""
-    if not db.exists():
+    if not db.is_file():
         raise ValueError(f"Hermes database not found: {db}")
-    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
-        conn.row_factory = sqlite3.Row
-        tables = _sqlite_tables(conn)
-        if "sessions" not in tables:
-            return []
-        cols = _sqlite_columns(conn, "sessions")
-        if "id" not in cols:
-            return []
-        order_expr = _hermes_order_expr(cols)
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                f"SELECT * FROM sessions ORDER BY {order_expr} LIMIT ?",
-                (max(1, int(limit)),),
-            ).fetchall()
-        ]
-        max_msg_ts: dict[str, float] = {}
-        if rows and "messages" in tables:
-            msg_cols = _sqlite_columns(conn, "messages")
-            if {"session_id", "timestamp"}.issubset(msg_cols):
-                session_ids = [r["id"] for r in rows if r.get("id")]
-                placeholders = ",".join("?" for _ in session_ids)
-                if placeholders:
-                    for mrow in conn.execute(
-                        f"SELECT session_id, MAX(timestamp) AS max_ts FROM messages"
-                        f" WHERE session_id IN ({placeholders}) GROUP BY session_id",
-                        session_ids,
-                    ).fetchall():
-                        parsed = _to_epoch_s(mrow["max_ts"])
-                        if parsed is not None:
-                            max_msg_ts[mrow["session_id"]] = parsed
+    with closing(connect_sqlite_readonly(db, timeout=2.0)) as conn:
+        try:
+            conn.execute("BEGIN")
+        except sqlite3.Error:
+            pass
+        ranked = _hermes_session_rows_with_activity(conn)
     out: list[dict] = []
-    for row in rows:
+    for row, updated_s in ranked[: max(1, int(limit))]:
         sid = row["id"]
-        updated_s = (
-            _to_epoch_s(row.get("updated_at"))
-            or _to_epoch_s(row.get("ended_at"))
-            or max_msg_ts.get(sid)
-            or _to_epoch_s(row.get("started_at"))
-        )
         tokens_output = (
             row.get("tokens_output")
             if row.get("tokens_output") is not None
@@ -128,8 +172,40 @@ def list_hermes_sessions(db: Path, limit: int = 15) -> list[dict]:
                 "source_path": str(db),
             }
         )
-    out.sort(key=lambda item: float(item.get("updated") or 0.0), reverse=True)
-    return out[: max(1, int(limit))]
+    return out
+
+
+def find_hermes_session_matches(
+    db: Path, session_id: str
+) -> tuple[list[dict], list[dict]]:
+    """Return ``(exact_matches, substring_matches)`` for ``session_id`` in a Hermes DB."""
+    if not db.is_file():
+        return [], []
+    with closing(connect_sqlite_readonly(db, timeout=2.0)) as conn:
+        try:
+            conn.execute("BEGIN")
+        except sqlite3.Error:
+            pass
+        ranked = _hermes_session_rows_with_activity(conn)
+    exact: list[dict] = []
+    partial: list[dict] = []
+    for row, updated_s in ranked:
+        sid = str(row.get("id") or "")
+        if not sid:
+            continue
+        item = {
+            "id": sid,
+            "title": (row.get("title") or "")[:48],
+            "directory": row.get("cwd") or row.get("directory"),
+            "updated": updated_s,
+            "client": "hermes",
+            "source_path": str(db),
+        }
+        if sid == session_id:
+            exact.append(item)
+        elif session_id in sid:
+            partial.append(item)
+    return exact, partial
 
 
 def load_hermes_session(
@@ -141,40 +217,64 @@ def load_hermes_session(
     counts and API latency; completion clocks plus both counts identify a request
     even when the engine assigned an anonymous, shared-prefix session id.
     """
-    if not db.exists():
+    if not db.is_file():
         raise ValueError(f"Hermes database not found: {db}")
-    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(connect_sqlite_readonly(db, timeout=2.0)) as conn:
+        try:
+            conn.execute("BEGIN")
+        except sqlite3.Error:
+            pass
         tables = _sqlite_tables(conn)
         if "sessions" not in tables:
             raise ValueError("No Hermes sessions found")
         cols = _sqlite_columns(conn, "sessions")
-        order_expr = _hermes_order_expr(cols)
+        if "id" not in cols:
+            raise ValueError("No Hermes sessions found")
+        ranked = _hermes_session_rows_with_activity(conn)
+        if not ranked:
+            raise ValueError("No Hermes sessions found")
         if not session_id or session_id == "latest":
-            row = conn.execute(f"SELECT * FROM sessions ORDER BY {order_expr} LIMIT 1").fetchone()
-            if row is None:
-                raise ValueError("No Hermes sessions found")
+            session = ranked[0][0]
         else:
-            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-            if row is None:
-                row = conn.execute(
-                    f"SELECT * FROM sessions WHERE id LIKE ? ORDER BY {order_expr} LIMIT 1",
-                    (f"%{session_id}%",),
-                ).fetchone()
-            if row is None:
-                raise ValueError(f"Hermes session not found: {session_id}")
-        session = dict(row)
+            exact = [row for row, _ in ranked if str(row.get("id") or "") == session_id]
+            if exact:
+                session = exact[0]
+            else:
+                partial = [row for row, _ in ranked if session_id in str(row.get("id") or "")]
+                if not partial:
+                    raise ValueError(f"Hermes session not found: {session_id}")
+                if len(partial) > 1:
+                    preview = ", ".join(str(r["id"]) for r in partial[:5])
+                    raise ValueError(
+                        f"Ambiguous Hermes session ID {session_id!r} (matches: {preview})"
+                    )
+                session = partial[0]
         resolved_id = session["id"]
+        records: list[dict] = []
         if "messages" in tables:
-            records = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM messages WHERE session_id = ? ORDER BY timestamp, id",
-                    (resolved_id,),
-                )
-            ]
-        else:
-            records = []
+            msg_cols = _sqlite_columns(conn, "messages")
+            if "session_id" in msg_cols:
+                order_parts = [c for c in ("timestamp", "id") if c in msg_cols]
+                order_sql = ", ".join(order_parts) if order_parts else "rowid"
+                records = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM messages WHERE session_id = ? ORDER BY {order_sql}",
+                        (resolved_id,),
+                    ).fetchall()
+                ]
+                if "timestamp" in msg_cols and len(records) > 1:
+                    # Re-sort in Python so mixed ISO text and numeric epochs stay chronological.
+                    indexed = list(enumerate(records))
+                    if any(_to_epoch_s(r.get("timestamp")) is not None for _, r in indexed):
+                        indexed.sort(
+                            key=lambda pair: (
+                                _to_epoch_s(pair[1].get("timestamp")) is None,
+                                _to_epoch_s(pair[1].get("timestamp")) or 0.0,
+                                pair[0],
+                            )
+                        )
+                        records = [r for _, r in indexed]
     calls = []
     log = log or db.parent / "logs" / "agent.log"
     if log.exists():
@@ -191,7 +291,7 @@ def load_hermes_session(
     results = {r["tool_call_id"]: r for r in records if r.get("role") == "tool" and r.get("tool_call_id")}
     messages = []
     previous = _to_epoch_s(session.get("started_at")) or 0.0
-    for r in records:
+    for idx, r in enumerate(records):
         stamp = _to_epoch_s(r.get("timestamp"))
         if stamp is None:
             stamp = previous
@@ -234,10 +334,11 @@ def load_hermes_session(
         if call and abs(call[0] - stamp) > 2:
             call = None
         created = stamp - call[3] if call else previous
+        msg_id = r.get("id")
         messages.append(
             {
                 **r,
-                "_id": str(r["id"]),
+                "_id": str(msg_id) if msg_id is not None else str(idx),
                 "_parts": parts,
                 "_client": "hermes",
                 "_time_created_s": created,
@@ -277,34 +378,137 @@ def _is_pi_transcript(records: list[dict]) -> bool:
     return any(r.get("type") in {"session", "message", "compaction"} for r in records)
 
 
+def _peek_pi_header(path: Path) -> tuple[bool, str | None]:
+    """Check whether ``path`` is a Pi transcript and read its session header id without full parse."""
+    saw_pi_record = False
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                kind = obj.get("type")
+                if kind == "session":
+                    hid = obj.get("id")
+                    return True, str(hid) if hid is not None and str(hid) else None
+                if kind in {"message", "compaction"}:
+                    saw_pi_record = True
+    except OSError:
+        return False, None
+    return saw_pi_record, None
+
+
+def _pi_active_lineage(records: list[dict]) -> list[dict]:
+    """Return records on Pi's active branch from root to the current leaf."""
+    entries = {r["id"]: r for r in records if r.get("id") and r.get("type") != "session"}
+    if not entries:
+        return [r for r in records if r.get("type") != "session"]
+    lineage: list[dict] = []
+    seen: set[str] = set()
+    current = next((r for r in reversed(records) if r.get("id") in entries), None)
+    while current and current["id"] not in seen:
+        seen.add(current["id"])
+        lineage.append(current)
+        current = entries.get(current.get("parentId"))
+    lineage.reverse()
+    return lineage
+
+
+def _pi_file_matches_id(path: Path, header_id: str | None, session_id: str) -> str | None:
+    """Return ``'exact'``, ``'partial'``, or ``None`` for a Pi transcript against ``session_id``."""
+    stem = path.stem
+    if (header_id is not None and header_id == session_id) or stem == session_id:
+        return "exact"
+    if (header_id is not None and session_id in header_id) or session_id in stem:
+        return "partial"
+    return None
+
+
 def _resolve_pi_file(path: Path, session_id: str | None = None) -> Path:
     if not path.exists():
         raise ValueError(f"Pi session not found: {path}")
     if path.is_file():
+        is_pi, hid = _peek_pi_header(path)
+        if not is_pi:
+            raise ValueError(f"Not a Pi session transcript: {path}")
+        if session_id and session_id != "latest":
+            if _pi_file_matches_id(path, hid, session_id) is None:
+                actual = hid or path.stem
+                raise ValueError(
+                    f"Pi session ID {session_id!r} does not match file {path} (session id: {actual!r})"
+                )
         return path
     candidates = sorted(
         (p for p in path.rglob("*.jsonl") if p.is_file()),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    parsed: list[tuple[Path, str | None]] = []
-    for candidate in candidates:
-        records = _read_pi_records(candidate)
-        if not _is_pi_transcript(records):
-            continue
-        header = next((r for r in records if r.get("type") == "session"), {})
-        parsed.append((candidate, header.get("id")))
-    if not parsed:
-        raise ValueError(f"No Pi sessions found in: {path}")
     if not session_id or session_id == "latest":
-        return parsed[0][0]
-    for candidate, hid in parsed:
-        if hid == session_id or candidate.stem == session_id:
-            return candidate
-    for candidate, hid in parsed:
-        if (hid and session_id in str(hid)) or session_id in candidate.stem:
-            return candidate
+        for candidate in candidates:
+            is_pi, _ = _peek_pi_header(candidate)
+            if is_pi:
+                return candidate
+        raise ValueError(f"No Pi sessions found in: {path}")
+
+    exact: list[tuple[Path, str]] = []
+    partial: list[tuple[Path, str]] = []
+    saw_any = False
+    for candidate in candidates:
+        is_pi, hid = _peek_pi_header(candidate)
+        if not is_pi:
+            continue
+        saw_any = True
+        match_kind = _pi_file_matches_id(candidate, hid, session_id)
+        if match_kind == "exact":
+            exact.append((candidate, hid or candidate.stem))
+        elif match_kind == "partial":
+            partial.append((candidate, hid or candidate.stem))
+    if not saw_any:
+        raise ValueError(f"No Pi sessions found in: {path}")
+    if len(exact) == 1:
+        return exact[0][0]
+    if len(exact) > 1:
+        preview = ", ".join(str(p.name) for p, _ in exact[:5])
+        raise ValueError(f"Ambiguous Pi session ID {session_id!r} in {path} (matches: {preview})")
+    if len(partial) == 1:
+        return partial[0][0]
+    if len(partial) > 1:
+        preview = ", ".join(label for _, label in partial[:5])
+        raise ValueError(f"Ambiguous Pi session ID {session_id!r} in {path} (matches: {preview})")
     raise ValueError(f"Pi session not found: {session_id} in {path}")
+
+
+def find_pi_session_matches(
+    session_id: str, *, pi_dir: Path | None = None
+) -> tuple[list[dict], list[dict]]:
+    """Return ``(exact_matches, substring_matches)`` for ``session_id`` across discovered Pi files."""
+    exact: list[dict] = []
+    partial: list[dict] = []
+    for candidate in discover_pi_session_files(pi_dir, limit=500):
+        is_pi, hid = _peek_pi_header(candidate)
+        if not is_pi:
+            continue
+        match_kind = _pi_file_matches_id(candidate, hid, session_id)
+        if match_kind is None:
+            continue
+        item = {
+            "id": hid or candidate.stem,
+            "title": candidate.stem[:48],
+            "updated": candidate.stat().st_mtime,
+            "client": "pi",
+            "source_path": str(candidate),
+        }
+        if match_kind == "exact":
+            exact.append(item)
+        else:
+            partial.append(item)
+    return exact, partial
 
 
 def list_pi_sessions(path: Path, limit: int = 15) -> list[dict]:
@@ -325,15 +529,22 @@ def list_pi_sessions(path: Path, limit: int = 15) -> list[dict]:
         if not _is_pi_transcript(records):
             continue
         header = next((r for r in records if r.get("type") == "session"), {})
-        ts_values = [
-            ts
-            for r in records
-            if (ts := _to_epoch_s(r.get("timestamp"))) is not None
-        ]
+        lineage = _pi_active_lineage(records)
+        ts_sources = [header, *lineage]
+        ts_values: list[float] = []
+        for rec in ts_sources:
+            ts = _to_epoch_s(rec.get("timestamp"))
+            if ts is not None:
+                ts_values.append(ts)
+            msg = rec.get("message")
+            if isinstance(msg, dict):
+                mts = _to_epoch_s(msg.get("timestamp"))
+                if mts is not None:
+                    ts_values.append(mts)
         updated = max(ts_values) if ts_values else candidate.stat().st_mtime
         out_tokens = 0
         has_output_tokens = False
-        for r in records:
+        for r in lineage:
             kind = r.get("type")
             if kind == "message":
                 msg = r.get("message") or {}
@@ -344,8 +555,13 @@ def list_pi_sessions(path: Path, limit: int = 15) -> list[dict]:
                 usage = r.get("usage") or {}
             else:
                 continue
-            if isinstance(usage.get("output"), (int, float)):
-                out_tokens += int(usage["output"])
+            raw_out = usage.get("output")
+            if (
+                isinstance(raw_out, (int, float))
+                and not isinstance(raw_out, bool)
+                and math.isfinite(float(raw_out))
+            ):
+                out_tokens += int(raw_out)
                 has_output_tokens = True
         sid = header.get("id") or candidate.stem
         title = (header.get("title") or candidate.stem or "")[:48]
@@ -371,21 +587,16 @@ def load_pi_session(path: Path, session_id: str | None = None) -> tuple[dict, li
     header = next((r for r in records if r.get("type") == "session"), {})
     # Pi is an append-only tree. Follow the current leaf's ancestors, so a
     # fork or rewind does not quietly include abandoned turns in the report.
-    entries = {r["id"]: r for r in records if r.get("id") and r.get("type") != "session"}
-    lineage, seen = [], set()
-    current = next((r for r in reversed(records) if r.get("id") in entries), None)
-    while current and current["id"] not in seen:
-        seen.add(current["id"])
-        lineage.append(current)
-        current = entries.get(current.get("parentId"))
+    lineage = _pi_active_lineage(records)
     tool_results = {
         r["message"]["toolCallId"]: r["message"]
         for r in lineage
-        if r.get("message", {}).get("role") == "toolResult"
-        and r.get("message", {}).get("toolCallId")
+        if isinstance(r.get("message"), dict)
+        and r["message"].get("role") == "toolResult"
+        and r["message"].get("toolCallId")
     }
     messages = []
-    for record in reversed(lineage):
+    for idx, record in enumerate(lineage):
         compaction = record.get("type") == "compaction"
         if record.get("type") not in {"message", "compaction"}:
             continue
@@ -401,15 +612,10 @@ def load_pi_session(path: Path, session_id: str | None = None) -> tuple[dict, li
         )
         if message.get("role") not in {"user", "assistant"}:
             continue
-        raw_stamp = message.get("timestamp")
-        if isinstance(raw_stamp, (int, float)):
-            stamp = float(raw_stamp)
-        elif raw_stamp is not None:
-            parsed_ms = _to_epoch_s(raw_stamp)
-            stamp = parsed_ms * 1000.0 if parsed_ms is not None else 0.0
-        else:
-            rec_s = _to_epoch_s(record.get("timestamp"))
-            stamp = rec_s * 1000.0 if rec_s is not None else 0.0
+        stamp_s = _to_epoch_s(message.get("timestamp"))
+        if stamp_s is None:
+            stamp_s = _to_epoch_s(record.get("timestamp"))
+        stamp = stamp_s * 1000.0 if stamp_s is not None else 0.0
         usage = message.get("usage") or {}
         completed_s = _to_epoch_s(record.get("timestamp"))
         completed = (
@@ -451,7 +657,7 @@ def load_pi_session(path: Path, session_id: str | None = None) -> tuple[dict, li
         messages.append(
             {
                 **message,
-                "_id": record["id"],
+                "_id": str(record.get("id") or idx),
                 "_parts": parts,
                 "_client": "pi",
                 "_request_kind": "compaction" if compaction else "assistant",

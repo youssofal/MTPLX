@@ -26,6 +26,7 @@ import datetime as _dt
 import html
 import json
 import math
+import sqlite3
 import subprocess
 import sys
 from itertools import pairwise
@@ -44,6 +45,8 @@ from .trace import (
     _load_joined,
     _load_receipts,
     _opencode_parts,
+    _safe_session_filename,
+    _scope_system_records,
     _source_port,
     _summarize_health_preemptions,
     _think_tokens,
@@ -615,16 +618,24 @@ def _sec_priority_preemption(rows: list[dict], system: list[dict]) -> str:
     ]
     if health_summary:
         items: list[str] = []
+        restarts = int(health_summary.get("restarts") or 0)
+        restart_suffix = ", across restart" if restarts else ""
         if "prefill_preemptions" in health_summary:
             delta = health_summary.get("prefill_preemptions_delta")
-            delta_note = f" (+{delta} observed in window)" if delta is not None else ""
+            if delta is not None:
+                delta_note = f" (+{delta} observed in window{restart_suffix})"
+            else:
+                delta_note = " (window delta unknown — single sample)"
             items.append(
                 f"<tr><th scope=\"row\">Scheduler prefill preemptions (health)</th>"
                 f"<td class=\"n\">{_fmt_tok(health_summary['prefill_preemptions'])}{_esc(delta_note)}</td></tr>"
             )
         if "prefill_preemption_wait_s" in health_summary:
             wdelta = health_summary.get("prefill_preemption_wait_delta_s")
-            wnote = f" (+{wdelta:.3f}s in window)" if wdelta is not None else ""
+            if wdelta is not None:
+                wnote = f" (+{wdelta:.3f}s in window{restart_suffix})"
+            else:
+                wnote = " (window delta unknown — single sample)"
             items.append(
                 f"<tr><th scope=\"row\">Prefill preemption wait (health)</th>"
                 f"<td class=\"n\">{health_summary['prefill_preemption_wait_s']:.3f}s{_esc(wnote)}</td></tr>"
@@ -705,7 +716,14 @@ def _sec_attribution(joined: dict, system: list[dict]) -> str:
         + ''.join(rows) + '</tbody></table></div></details>'))
 
 
-def _sec_inspector(joined: dict, conn: Any, ar_tok_s: float | None, system: list[dict] = ()) -> str:
+def _sec_inspector(
+    joined: dict,
+    conn: Any,
+    ar_tok_s: float | None,
+    system: list[dict] = (),
+    *,
+    scoped_system: list[dict] | None = None,
+) -> str:
     """One request selector and time scrubber over the original evidence."""
     requests = []
     for turn in joined["turns"]:
@@ -730,7 +748,9 @@ def _sec_inspector(joined: dict, conn: Any, ar_tok_s: float | None, system: list
                                    for p in parts if p.get("type") == "tool"]})
     evidence = {"session": joined["session"], "requests": requests,
                 "unmatched_receipts": joined.get("unmatched_receipts", []),
-                "health_preemptions": _summarize_health_preemptions(system)}
+                "health_preemptions": _summarize_health_preemptions(
+                    system if scoped_system is None else scoped_system
+                )}
     payload = json.dumps(evidence, ensure_ascii=False).replace("<", "\\u003c")
     options = ''.join(f'<option value="{i}">Step {r["turn"]} · {_esc(r["kind"])} · {_esc(r["request_id"] or "unmatched")}</option>'
                       for i, r in enumerate(requests))
@@ -861,10 +881,13 @@ def cmd_trace_report(args: argparse.Namespace) -> int:
         return 1
     receipts = _load_receipts(port, path=getattr(args, "request_log", None))
     flight = _load_flight(port, path=getattr(args, "flight_log", None))
+    conn = None
     try:
         conn, joined = _load_joined(args, receipts, flight)
         system = load_system_log(getattr(args, "system_log", None))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        if conn is not None:
+            conn.close()
         print(str(exc), file=sys.stderr)
         return 1
     try:
@@ -881,12 +904,35 @@ def cmd_trace_report(args: argparse.Namespace) -> int:
                if r["completion_tokens"] and r["decode_elapsed_s"]]
         mean_dec = sum(c for c, _ in dec) / sum(s for _, s in dec) if dec else None
         starts = [r["start"] for r in rows if r["start"]]
+        win_starts: list[float] = list(starts)
+        win_ends: list[float] = [r["start"] + _row_dur(r) for r in rows if r["start"]]
+        for turn in a_turns:
+            rec = turn.get("receipt") or {}
+            logged = rec.get("logged_at_s")
+            if isinstance(logged, (int, float)) and not isinstance(logged, bool) and math.isfinite(float(logged)):
+                logged_f = float(logged)
+                elapsed = rec.get("request_elapsed_s")
+                elapsed_f = (
+                    float(elapsed)
+                    if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) and math.isfinite(float(elapsed))
+                    else 0.0
+                )
+                win_starts.append(logged_f - max(0.0, elapsed_f))
+                win_ends.append(logged_f)
+        win_lo = min(win_starts) if win_starts else None
+        win_hi = max(win_ends) if win_ends else None
         span = "-"
         if starts:
             lo = min(starts)
             hi = max(r["start"] + _row_dur(r) for r in rows if r["start"])
             day = _dt.datetime.fromtimestamp(lo, tz=_dt.UTC).astimezone()
             span = f"{day:%Y-%m-%d} {_hms(lo)} → {_hms(hi)} {day:%Z %z}"
+        scoped_system = _scope_system_records(
+            system,
+            start_s=win_lo,
+            end_s=win_hi,
+            port=port,
+        )
         cards = [
             ("Turns", str(len(rows))),
             ("Warm cache reuse", f"{reuse * 100:.1f}%" if reuse is not None else "-"),
@@ -905,7 +951,7 @@ def cmd_trace_report(args: argparse.Namespace) -> int:
                 prio_counts[lbl] = prio_counts.get(lbl, 0) + 1
         if prio_counts:
             cards.append(("X-MTPLX-Priority", " · ".join(f"{n} {lbl}" for lbl, n in prio_counts.items())))
-        health_preemptions = _summarize_health_preemptions(system)
+        health_preemptions = _summarize_health_preemptions(scoped_system)
         req_preemptions = [r for r in rows if r.get("prefill_preemptions") is not None]
         if req_preemptions:
             tot_p = sum(int(r["prefill_preemptions"] or 0) for r in req_preemptions)
@@ -913,9 +959,17 @@ def cmd_trace_report(args: argparse.Namespace) -> int:
             has_w = any(r.get("prefill_preemption_wait_s") is not None for r in req_preemptions)
             cards.append(("Prefill preemptions", f"{_fmt_tok(tot_p)} ({tot_w:.2f}s)" if has_w else _fmt_tok(tot_p)))
         elif health_preemptions and health_preemptions.get("prefill_preemptions") is not None:
-            hp_p = health_preemptions["prefill_preemptions"]
-            hp_w = health_preemptions.get("prefill_preemption_wait_s")
-            cards.append(("Prefill preemptions", f"{_fmt_tok(hp_p)} ({hp_w:.2f}s)" if hp_w is not None else _fmt_tok(hp_p)))
+            hp_delta = health_preemptions.get("prefill_preemptions_delta")
+            hp_wdelta = health_preemptions.get("prefill_preemption_wait_delta_s")
+            if hp_delta is not None:
+                val = (
+                    f"+{_fmt_tok(hp_delta)} ({hp_wdelta:.2f}s)"
+                    if hp_wdelta is not None
+                    else f"+{_fmt_tok(hp_delta)}"
+                )
+            else:
+                val = "unknown (1 sample)"
+            cards.append(("Prefill preemptions (window)", val))
         join_mode = joined["join_mode"]
         session = joined["session"]
         header = (f'<h1>mtplx trace report</h1><p class="meta"><b>{_esc(session_id)}</b>'
@@ -940,13 +994,20 @@ def cmd_trace_report(args: argparse.Namespace) -> int:
         page = ('<!doctype html><html><head><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width,initial-scale=1">'
                 f"<title>mtplx trace — {_esc(session_id)}</title><style>" + _CSS + "</style></head><body><main>"
-                + header + pathology + _sec_priority_preemption(rows, system) + _sec_attribution(joined, system)
+                + header + pathology + _sec_priority_preemption(rows, scoped_system) + _sec_attribution(joined, system)
                 + _sec_timeline(rows) + _sec_cache(rows) + _sec_tps(rows)
-                + _sec_mtp(rows) + _sec_inspector(joined, conn, getattr(args, "ar_tok_s", None), system)
+                + _sec_mtp(rows) + _sec_inspector(joined, conn, getattr(args, "ar_tok_s", None), system, scoped_system=scoped_system)
                 + _sec_scatter(receipts, session_ids, port) + _sec_digest(digest)
                 + '</main><div id="tip"></div><script>' + _JS + "</script></body></html>")
 
-        out_path = Path(args.out).expanduser() if getattr(args, "out", None) else METRICS_DIR / "reports" / f"{session_id}.html"
+        if getattr(args, "out", None):
+            out_path = Path(args.out).expanduser()
+        else:
+            reports_dir = METRICS_DIR / "reports"
+            safe_sid = _safe_session_filename(session_id)
+            out_path = reports_dir / f"{safe_sid}.html"
+            if out_path.resolve().parent != reports_dir.resolve():
+                raise ValueError(f"Unsafe report output path for session_id: {session_id!r}")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(page, encoding="utf-8")
         print(f"wrote {out_path} ({out_path.stat().st_size:,} bytes)")

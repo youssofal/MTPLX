@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 
 from mtplx.commands.trace import (
+    _join_session,
     _latest_opencode_session,
     _opencode_connect,
     _opencode_messages,
@@ -199,3 +200,204 @@ def test_opencode_v2_schema_reads_sessions_messages_and_inline_or_table_parts(tm
         assert parts2[1]["_id"] == "msg_v2_a2_parts:1"
     finally:
         conn.close()
+
+
+def test_mixed_v1_and_v2_opencode_db_unions_deduplicates_and_keeps_newer_legacy(tmp_path):
+    db_path = tmp_path / "mixed.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE session ("
+        "id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER,"
+        " tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE session_v2 ("
+        "id TEXT PRIMARY KEY, project_id TEXT, title TEXT, directory TEXT, time_created INTEGER,"
+        " time_updated INTEGER, tokens_input INTEGER, tokens_output INTEGER,"
+        " tokens_reasoning INTEGER, tokens_cache_read INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE session_message ("
+        "id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,"
+        " time_created INTEGER, time_updated INTEGER, data TEXT)"
+    )
+    # Shared id present in both tables (v2 must win)
+    conn.execute(
+        "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("ses_shared", "Old V1 title", "/tmp/old", 1000, 1500, 10, 5, 0, 0),
+    )
+    conn.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("ses_shared", "p1", "Updated V2 title", "/tmp/new", 1000, 3000, 20, 10, 0, 0),
+    )
+    # V2-only row
+    conn.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("ses_v2_only", "p1", "V2 only", "/tmp/v2", 2000, 2500, 30, 15, 0, 0),
+    )
+    # Legacy-only rows: one NEWER than every v2 row, one older
+    conn.execute(
+        "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("ses_legacy_newest", "Newest Legacy", "/tmp/leg-new", 4000, 6000, 50, 25, 0, 0),
+    )
+    conn.execute(
+        "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("ses_legacy_old", "Old Legacy", "/tmp/leg-old", 100, 200, 5, 2, 0, 0),
+    )
+    conn.execute(
+        "INSERT INTO message VALUES (?, ?, ?, ?)",
+        ("msg_leg_1", "ses_legacy_newest", 4100, json.dumps({"role": "assistant", "time": {"created": 4100, "completed": 4500}})),
+    )
+    conn.commit()
+    conn.close()
+
+    ro = _opencode_connect(db_path)
+    assert ro is not None
+    try:
+        sessions = _opencode_sessions(ro, limit=10)
+        assert [s["id"] for s in sessions] == [
+            "ses_legacy_newest",
+            "ses_shared",
+            "ses_v2_only",
+            "ses_legacy_old",
+        ]
+        assert next(s for s in sessions if s["id"] == "ses_shared")["title"] == "Updated V2 title"
+        assert _latest_opencode_session(ro) == "ses_legacy_newest"
+        assert _resolve_session_arg(ro, "latest") == "ses_legacy_newest"
+        assert _resolve_session_arg(ro, "legacy_newest") == "ses_legacy_newest"
+        # Unknown session ID must return None (never fabricate an empty session)
+        assert _resolve_session_arg(ro, "ses_does_not_exist") is None
+        # Ambiguous abbreviation matching multiple sessions raises ValueError
+        try:
+            _resolve_session_arg(ro, "ses_legacy")
+        except ValueError as exc:
+            assert "Ambiguous" in str(exc)
+        else:
+            raise AssertionError("expected ValueError for ambiguous OpenCode session abbreviation")
+        # Legacy-only session still loads messages from legacy `message` table
+        msgs = _opencode_messages(ro, "ses_legacy_newest")
+        assert len(msgs) == 1 and msgs[0]["_id"] == "msg_leg_1"
+    finally:
+        ro.close()
+
+
+def test_opencode_v2_compaction_message_is_surfaced_and_joined(tmp_path):
+    db_path = tmp_path / "compaction_v2.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE session_v2 ("
+        "id TEXT PRIMARY KEY, project_id TEXT, title TEXT, directory TEXT, time_created INTEGER,"
+        " time_updated INTEGER, tokens_input INTEGER, tokens_output INTEGER,"
+        " tokens_reasoning INTEGER, tokens_cache_read INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE session_message ("
+        "id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,"
+        " time_created INTEGER, time_updated INTEGER, data TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("ses_compact", "p1", "Compaction run", "/tmp/c", 1700000000000, 1700000100000, 500, 100, 0, 0),
+    )
+    conn.execute(
+        "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            "msg_u1",
+            "ses_compact",
+            "user",
+            1,
+            1700000001000,
+            1700000001000,
+            json.dumps({"text": "Long coding session", "time": {"created": 1700000001000}}),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            "msg_c1",
+            "ses_compact",
+            "compaction",
+            2,
+            1700000010000,
+            1700000040000,
+            json.dumps({
+                "status": "completed",
+                "reason": "auto",
+                "summary": "## Objective\nKeep working on trace.",
+                "time": {"created": 1700000010000},
+            }),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    ro = _opencode_connect(db_path)
+    assert ro is not None
+    try:
+        msgs = _opencode_messages(ro, "ses_compact")
+        assert len(msgs) == 2
+        comp = msgs[1]
+        assert comp["role"] == "assistant"
+        assert comp["_request_kind"] == "compaction"
+        assert comp["_opencode_type"] == "compaction"
+        assert comp["_compaction"]["reason"] == "auto"
+        assert comp["_compaction"]["status"] == "completed"
+        assert comp["time"]["created"] == 1700000010000
+        assert comp["time"]["completed"] == 1700000040000
+        assert comp["_parts"][0]["text"].startswith("## Objective")
+
+        receipt = {
+            "request_id": "req_compact_oc",
+            "session_id": "ses_compact",
+            "logged_at_s": 1700000040.5,
+            "request_elapsed_s": 30.0,
+            "prompt_tokens": 12000,
+            "completion_tokens": 400,
+        }
+        joined = _join_session(ro, "ses_compact", [receipt], [])
+        assistant_turns = [t for t in joined["turns"] if t["kind"] == "assistant"]
+        assert len(assistant_turns) == 1
+        assert assistant_turns[0]["receipt"] == receipt
+        assert assistant_turns[0]["message"]["_request_kind"] == "compaction"
+        assert assistant_turns[0]["message"]["time"]["created"] == 1700000010000
+        assert "compaction" in assistant_turns[0]["join"].lower()
+    finally:
+        ro.close()
+
+
+def test_opencode_connect_handles_uri_special_chars_and_readonly_wal_dir(tmp_path):
+    special_dir = tmp_path / "dir #1?q=a%20b"
+    special_dir.mkdir(parents=True)
+    db_path = special_dir / "opencode.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        "CREATE TABLE session_v2 ("
+        "id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER,"
+        " tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER)"
+    )
+    conn.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("ses_wal_1", "WAL test", "/tmp/w", 1000, 2000, 10, 5, 0, 0),
+    )
+    conn.commit()
+    conn.close()
+
+    # Remove -shm if present and lock directory read-only so ?mode=ro fails to mmap -shm
+    shm = Path(f"{db_path}-shm")
+    if shm.exists():
+        shm.unlink()
+    special_dir.chmod(0o555)
+    try:
+        ro = _opencode_connect(db_path)
+        assert ro is not None
+        try:
+            sessions = _opencode_sessions(ro)
+            assert [s["id"] for s in sessions] == ["ses_wal_1"]
+        finally:
+            ro.close()
+    finally:
+        special_dir.chmod(0o755)
