@@ -7,6 +7,7 @@ import difflib
 import json
 import os
 import platform
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -30,15 +31,16 @@ from .release_gates import offered as release_offers, v3_text
 from .runtime_options import canonicalize_flag_tokens, normalize_paged_kv_quantization
 from .version import DISPLAY_VERSION, __version__
 
-# Help/usage advertises only the canonical profiles; the parser itself
-# resolves through resolve_profile_name so historical aliases that
-# shipped app configs still carry ("auto", "sustained-max") keep working.
-_PROFILE_METAVAR = "{" + ",".join(PROFILE_CHOICES) + "}"
+# Help/usage advertises auto plus the canonical profiles; the parser itself
+# resolves through resolve_profile_name so historical aliases that shipped app
+# configs still carry ("auto", "sustained-max") keep working case-insensitively.
+_PROFILE_METAVAR = "{auto," + ",".join(PROFILE_CHOICES) + "}"
 
 
 def _profile_arg(value: str) -> str:
+    cleaned = str(value).strip().lower()
     try:
-        return resolve_profile_name(value)
+        return resolve_profile_name(cleaned)
     except ValueError as error:
         raise argparse.ArgumentTypeError(str(error)) from error
 
@@ -337,7 +339,8 @@ def _format_advanced_help() -> str:
 
 Usage: mtplx <command> [options]
 
-Commands suffixed with * have subcommands. Run `mtplx help <command>` for details.
+Commands suffixed with * have subcommands. Run `mtplx help <command>` for details,
+or `mtplx help flags` for all advanced and diagnostic flags.
 The everyday path is start first. Legacy scripting, servers, integrations, QA, and profiling live here when needed.
 
 """
@@ -348,6 +351,7 @@ Examples:
   mtplx bench nightly --json --dry-run
   mtplx doctor --deep
   mtplx model architectures
+  mtplx help flags
 
 Docs: README.md
 """
@@ -358,20 +362,22 @@ def _format_start_help() -> str:
     return f"""{_heading("MTPLX start")}
 
 Interactive end-to-end setup. On first run MTPLX walks you through three
-quick choices: model, runtime mode, and where to chat (browser, terminal, Pi, OpenCode, or Hermes).
+quick choices (plus an optional dashboard prompt): model, runtime mode, and
+where to chat (browser, terminal, Pi, OpenCode, or Hermes).
 {v3_text(_V3_START_ONE_COMMAND)}On later runs it offers "same as last time?" so the chat is one keypress away.
 
 What gets asked:
   1. Model — your configured model, the verified default, custom HF, or local
   2. Mode  — Auto (recommended; Turbo auto-selects for the quantized flagships), Sustained, or Sustained Max (Stable and Burst remain available via --profile)
   3. Where — Web UI (default), terminal CLI, Pi, OpenCode Desktop, or Hermes
+  + Optional Live Dashboard companion (for server targets)
 
 Power-user shortcuts (any of these skip the onboarding wizard):
   mtplx start --fresh                 Walk the onboarding again from scratch
   mtplx start cli                     Skip onboarding; terminal chat directly
   mtplx start pi                      Configure Pi, then serve MTPLX for Pi
   mtplx start opencode --port 18083   Configure OpenCode Desktop for MTPLX-owned generation
-  mtplx start hermes --port 18085     Serve MTPLX and open Hermes Agent in Terminal
+  mtplx start hermes --port 18085     Serve MTPLX and open Hermes Agent
 {v3_text(_V3_START_SHORTCUTS)}  mtplx start --max                   Sustained Max: long-context mode with ThermalForge fan boost
   mtplx start --profile performance-cold --max
                                       Burst: max-fan lane, max 8K context
@@ -394,8 +400,8 @@ Useful controls:
   --ngram-prewarm BUDGET    Pre-read streamed n-gram table (auto, all, off, or GiB)
   --prompt TEXT             (cli) Ask once and exit instead of opening chat
   --max-tokens N            (cli) Optional response cap; default uses remaining context
-  --no-stats                Hide the TPS footer
   --dry-run                 Preview without loading MLX
+  (for all advanced/internal flags, run `mtplx help flags`)
 
 Inside terminal chat:
   /mtp status      Show whether the next turn uses MTP or AR
@@ -497,6 +503,31 @@ def _format_commands_help() -> str:
     )
 
 
+def _iter_unique_subparsers(
+    sub_action: argparse._SubParsersAction,
+) -> list[tuple[str, argparse.ArgumentParser]]:
+    """Return ``(canonical_name, parser)`` pairs with subcommand aliases deduplicated."""
+
+    primary_names = {
+        str(getattr(choice_action, "dest", ""))
+        for choice_action in getattr(sub_action, "_choices_actions", ()) or ()
+    }
+    ordered = sorted(
+        sub_action.choices.items(),
+        key=lambda item: (item[0] not in primary_names, item[0]),
+    )
+    seen_ids: set[int] = set()
+    unique: list[tuple[str, argparse.ArgumentParser]] = []
+    for name, sub_parser in ordered:
+        parser_id = id(sub_parser)
+        if parser_id in seen_ids:
+            continue
+        seen_ids.add(parser_id)
+        unique.append((name, sub_parser))
+    unique.sort(key=lambda item: item[0])
+    return unique
+
+
 def _format_flags_help() -> str:
     """Walk argparse subparsers and print every flag under every command."""
 
@@ -513,9 +544,7 @@ def _format_flags_help() -> str:
     for sub in parser._actions:
         if not isinstance(sub, argparse._SubParsersAction):
             continue
-        for command_name, sub_parser in sorted(
-            sub.choices.items(), key=lambda item: item[0]
-        ):
+        for command_name, sub_parser in _iter_unique_subparsers(sub):
             if command_name in _HIDDEN_HELP_COMMANDS:
                 continue
             command_section = _flag_section_for_subparser(
@@ -534,8 +563,12 @@ def _format_flags_help() -> str:
 def _flag_entries_for_action(action: argparse.Action) -> list[str]:
     if isinstance(action, (argparse._SubParsersAction, argparse._HelpAction)):
         return []
-    if action.help == argparse.SUPPRESS:
-        return []
+    raw_help = action.help
+    if raw_help == argparse.SUPPRESS:
+        advanced_help = getattr(action, "_advanced_help", None)
+        if advanced_help is None:
+            return []
+        raw_help = str(advanced_help)
     if not action.option_strings:
         return []
     flags = ", ".join(action.option_strings)
@@ -554,7 +587,7 @@ def _flag_entries_for_action(action: argparse.Action) -> list[str]:
             ),
         ):
             metavar = " " + (action.metavar or action.dest.upper())
-    summary = (action.help or "").replace("\n", " ").strip()
+    summary = (raw_help or "").replace("%%", "%").replace("\n", " ").strip()
     line = f"{flags}{metavar}"
     if summary:
         line = f"{line:<28}  {summary}"
@@ -573,9 +606,7 @@ def _flag_section_for_subparser(
     nested_sections: list[list[str]] = []
     for action in sub_parser._actions:
         if isinstance(action, argparse._SubParsersAction):
-            for nested_name, nested_parser in sorted(
-                action.choices.items(), key=lambda item: item[0]
-            ):
+            for nested_name, nested_parser in _iter_unique_subparsers(action):
                 nested = _flag_section_for_subparser(
                     f"{command_name} {nested_name}",
                     nested_parser,
@@ -689,6 +720,31 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
+
+
+def _add_advanced_argument(
+    parser: argparse._ActionsContainer,
+    *option_strings: str,
+    advanced_help: str | None = None,
+    **kwargs: object,
+) -> argparse.Action:
+    """Register a flag hidden from default ``--help`` but listed in ``mtplx help flags``."""
+
+    kwargs["help"] = argparse.SUPPRESS
+    action = parser.add_argument(*option_strings, **kwargs)
+    if advanced_help is not None:
+        setattr(action, "_advanced_help", advanced_help)
+    return action
+
+
 def _kv_quant_arg(value: str) -> str:
     try:
         normalized = normalize_paged_kv_quantization(value)
@@ -705,9 +761,7 @@ def _add_reasoning_arg(
         "--reasoning",
         choices=["auto", "on", "off"],
         default=default,
-        help=(
-            "Reasoning mode. Defaults to auto; use --reasoning off for terse/non-reasoning runs."
-        ),
+        help="Reasoning mode: auto (default), on, or off.",
     )
 
 
@@ -716,22 +770,30 @@ def _add_reasoning_effort_arg(parser: argparse._ActionsContainer) -> None:
         "--reasoning-effort",
         choices=list(REASONING_EFFORT_CHOICES),
         default="auto",
-        help=(
-            "Reasoning effort for models that expose levels; auto uses the "
-            "model's default. Qwen 3.8 27B offers xhigh/medium/low and Bonsai 2 "
-            "xhigh/medium, both defaulting to medium; Flash-Next defaults to "
-            "xhigh in chat and medium in coding-agent configs."
-        ),
+        help="Reasoning effort level (auto uses the model default).",
     )
 
 
-def _add_model_search_dir_args(parser: argparse._ActionsContainer) -> None:
+def _add_model_search_dir_args(
+    parser: argparse._ActionsContainer, *, advanced: bool = False
+) -> None:
+    help_text = "Additional read-only model library root (repeatable)."
+    if advanced:
+        _add_advanced_argument(
+            parser,
+            "--model-search-dir",
+            dest="model_search_dirs",
+            action="append",
+            default=None,
+            advanced_help=help_text,
+        )
+        return
     parser.add_argument(
         "--model-search-dir",
         dest="model_search_dirs",
         action="append",
         default=None,
-        help="Additional read-only model library root; repeat for ordered lookup.",
+        help=help_text,
     )
 
 
@@ -748,19 +810,25 @@ def _add_client_auth_args(parser: argparse._ActionsContainer) -> None:
     )
 
 
-def _add_preserve_thinking_arg(parser: argparse._ActionsContainer) -> None:
-    parser.add_argument(
-        "--preserve-thinking",
-        choices=["auto", "on", "off", "scoped"],
-        default="auto",
-        help=(
-            "Reasoning-history policy for Qwen chat-template history. scoped keeps "
-            "reasoning only inside the active agent round (Qwen 3.6's trained "
-            "contract); on preserves all; off strips all. Default auto resolves to "
-            "scoped for checkpoint-capable templates, except Qwen 3.8, whose "
-            "trained contract preserves thinking by default."
-        ),
-    )
+def _add_preserve_thinking_arg(
+    parser: argparse._ActionsContainer, *, advanced: bool = False
+) -> None:
+    help_text = "Reasoning-history policy (auto, scoped, on, or off)."
+    if advanced:
+        _add_advanced_argument(
+            parser,
+            "--preserve-thinking",
+            choices=["auto", "on", "off", "scoped"],
+            default="auto",
+            advanced_help=help_text,
+        )
+    else:
+        parser.add_argument(
+            "--preserve-thinking",
+            choices=["auto", "on", "off", "scoped"],
+            default="auto",
+            help=help_text,
+        )
     parser.add_argument(
         "--strip-assistant-reasoning-history",
         action="store_true",
@@ -774,35 +842,55 @@ def _add_fan_mode_args(parser: argparse._ActionsContainer, *, max_help: str) -> 
         "--fan-mode",
         choices=FAN_MODE_CHOICES,
         default="default",
-        help=(
-            "Fan policy: default lets Apple manage fans, smart boosts only while "
-            "requests generate, max preserves sustained verified max."
-        ),
+        help="Fan policy: default (macOS), smart (boost during decode), or max.",
     )
     group.add_argument("--max", action="store_true", help=max_help)
 
 
-def _add_bridge_prompt_args(parser: argparse._ActionsContainer) -> None:
+def _add_bridge_prompt_args(
+    parser: argparse._ActionsContainer, *, advanced: bool = False
+) -> None:
+    tool_help = "OpenAI bridge tool-prompt mode: native or hybrid."
+    template_profile_help = "Chat template profile for server and coding-agent paths."
+    template_path_help = "Explicit chat_template.jinja path for diagnostics."
+    if advanced:
+        _add_advanced_argument(
+            parser,
+            "--tool-prompt-mode",
+            choices=["hybrid", "native"],
+            default="hybrid",
+            advanced_help=tool_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--chat-template-profile",
+            choices=["local_qwen36", "froggeric_v19", "froggeric_v21_3", "tokenizer"],
+            metavar="{local_qwen36,tokenizer}",
+            default="local_qwen36",
+            advanced_help=template_profile_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--chat-template-path",
+            advanced_help=template_path_help,
+        )
+        return
     parser.add_argument(
         "--tool-prompt-mode",
         choices=["hybrid", "native"],
         default="hybrid",
-        help=(
-            "OpenAI bridge tool-prompt mode. native uses the model chat "
-            "template's tool rendering only; hybrid preserves the legacy "
-            "MTPLX contract for rollback/diagnostics."
-        ),
+        help=tool_help,
     )
     parser.add_argument(
         "--chat-template-profile",
         choices=["local_qwen36", "froggeric_v19", "froggeric_v21_3", "tokenizer"],
         metavar="{local_qwen36,tokenizer}",
         default="local_qwen36",
-        help="Chat template profile for server and coding-agent paths.",
+        help=template_profile_help,
     )
     parser.add_argument(
         "--chat-template-path",
-        help="Explicit chat_template.jinja path for diagnostics.",
+        help=template_path_help,
     )
 
 
@@ -812,16 +900,13 @@ def _add_mtp_toggle_args(parser: argparse._ActionsContainer) -> None:
         action="store_false",
         dest="no_mtp",
         default=False,
-        help="Use native-MTP speculative generation.",
+        help="Use native-MTP speculative generation (default).",
     )
     parser.add_argument(
         "--no-mtp",
         action="store_true",
         dest="no_mtp",
-        help=(
-            "Use target-only AR generation while keeping the same loaded runtime "
-            "where live switching is supported."
-        ),
+        help="Use target-only AR generation.",
     )
 
 
@@ -832,13 +917,10 @@ BATCHING_PRESET_CHOICES = ("solo", "latency", "agent", "throughput")
 ADAPTIVE_POLICY_CHOICES = ("none", "streak", "expected_value", "cost")
 
 
-def _add_ngram_prewarm_args(parser: argparse._ActionsContainer) -> None:
+def _add_ngram_prewarm_args(
+    parser: argparse._ActionsContainer, *, advanced: bool = False
+) -> None:
     """The n-gram table pre-read, declared once for both flows.
-
-    A VALUE option, not a boolean: on a 128 GB Mac the ~85 GB of wired
-    weights and a 32 GB table do not both fit alongside the KV cache, so the
-    interesting answer is usually "as much as fits", not yes/no.  `auto` is
-    that answer.  `--no-ngram-prewarm` is kept as the spelling for `off`.
 
     `default=None` (not `"auto"`) because the flag has an environment
     counterpart, MTPLX_NGRAM_PREWARM: an argparse default would be
@@ -846,74 +928,131 @@ def _add_ngram_prewarm_args(parser: argparse._ActionsContainer) -> None:
     silently overrule every shell-set value.
     """
 
+    prewarm_help = (
+        "Streamed n-gram table pre-read budget (auto, all, off, or GiB; overrides MTPLX_NGRAM_PREWARM)."
+    )
+    no_prewarm_help = "Alias for --ngram-prewarm off."
+    order_help = "Row-hotness .npy file ordering partial n-gram pre-reads."
+    if advanced:
+        _add_advanced_argument(
+            parser,
+            "--ngram-prewarm",
+            metavar="auto|all|off|GiB",
+            default=None,
+            advanced_help=prewarm_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--no-ngram-prewarm",
+            dest="ngram_prewarm",
+            action="store_const",
+            const="off",
+            advanced_help=no_prewarm_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--ngram-prewarm-order",
+            metavar="PATH",
+            default=None,
+            advanced_help=order_help,
+        )
+        return
     parser.add_argument(
         "--ngram-prewarm",
         metavar="auto|all|off|GiB",
         default=None,
-        help=(
-            "How much of the streamed n-gram table to read into the page "
-            "cache at model load. auto (default) warms as much as fits: "
-            "min(table, free - KV reservation - 6 GiB margin). all reads the "
-            "whole table (~2.5 s at ~12 GiB/s for 30 GiB); a bare number is a "
-            "budget in GiB; off serves at the as-found page-cache rate. Cold "
-            "sidecar rows are demand faults at ~1.4 GiB/s and cost 56 vs 68.8 "
-            "tok/s on decode. Environment: MTPLX_NGRAM_PREWARM, which this "
-            "flag overrides."
-        ),
+        help=prewarm_help,
     )
     parser.add_argument(
         "--no-ngram-prewarm",
         dest="ngram_prewarm",
         action="store_const",
         const="off",
-        help="Alias for --ngram-prewarm off.",
+        help=no_prewarm_help,
     )
     parser.add_argument(
         "--ngram-prewarm-order",
         metavar="PATH",
         default=None,
-        help=(
-            "Row-hotness file (.npy of int64 row ids, most-gathered first) "
-            "deciding WHICH rows a partial pre-read warms. Defaults to "
-            "<model>/ngram-hotness.npy when present, else the file prefix is "
-            "read sequentially."
-        ),
+        help=order_help,
     )
 
 
-def _add_batching_args(parser: argparse._ActionsContainer) -> None:
-    parser.add_argument(
-        "--scheduler-mode",
-        choices=SCHEDULER_MODE_CHOICES,
-        default="serial",
-        help=(
-            "Server scheduler mode. Default serial keeps every request on "
-            "the solo MTP oracle (serialized MTP beats the batched-AR lane "
-            "end to end on prefill-heavy concurrent loads because MTP decode "
-            "is ~4x faster per stream); ar_batch opts concurrent requests "
-            "into the batched AR decode lane, which wins on decode-heavy "
-            "many-client loads. hyper serves ONE request at a time (extra "
-            "requests queue FIFO like serial) and reserves batch width for "
-            "self-speculative rows of that request; at width 1 it rides the "
-            "exact serial path."
-        ),
-    )
-    parser.add_argument(
-        "--batching-preset",
-        choices=BATCHING_PRESET_CHOICES,
-        default="latency",
-        help="Concurrent batching preset for coding-agent/server UX.",
-    )
-    parser.add_argument(
-        "--mtp-batch-numerics",
-        choices=MTP_BATCH_NUMERICS_CHOICES,
-        default="throughput",
-        help="Qwen MTP route: fast B8, balanced B8, or serial B1-exact.",
-    )
-    parser.add_argument("--max-active-requests", type=_positive_int)
-    parser.add_argument("--decode-batch-max", type=_positive_int)
-    parser.add_argument("--batch-wait-ms", type=float)
-    parser.add_argument("--prefill-chunk-tokens", type=_positive_int)
+def _add_batching_args(
+    parser: argparse._ActionsContainer, *, advanced: bool = False
+) -> None:
+    sched_help = "Server scheduler mode: serial (default), ar_batch, or hyper."
+    preset_help = "Concurrent batching preset (solo, latency, agent, throughput)."
+    numerics_help = "Qwen MTP batch numerics route (throughput, balanced, b1-exact)."
+    if advanced:
+        _add_advanced_argument(
+            parser,
+            "--scheduler-mode",
+            choices=SCHEDULER_MODE_CHOICES,
+            default="serial",
+            advanced_help=sched_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--batching-preset",
+            choices=BATCHING_PRESET_CHOICES,
+            default="latency",
+            advanced_help=preset_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--mtp-batch-numerics",
+            choices=MTP_BATCH_NUMERICS_CHOICES,
+            default="throughput",
+            advanced_help=numerics_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--max-active-requests",
+            type=_positive_int,
+            advanced_help="Maximum concurrent active requests.",
+        )
+        _add_advanced_argument(
+            parser,
+            "--decode-batch-max",
+            type=_positive_int,
+            advanced_help="Maximum decode batch size.",
+        )
+        _add_advanced_argument(
+            parser,
+            "--batch-wait-ms",
+            type=float,
+            advanced_help="Batch coalescing wait window in milliseconds.",
+        )
+        _add_advanced_argument(
+            parser,
+            "--prefill-chunk-tokens",
+            type=_positive_int,
+            advanced_help="Prefill chunk size in tokens.",
+        )
+    else:
+        parser.add_argument(
+            "--scheduler-mode",
+            choices=SCHEDULER_MODE_CHOICES,
+            default="serial",
+            help=sched_help,
+        )
+        parser.add_argument(
+            "--batching-preset",
+            choices=BATCHING_PRESET_CHOICES,
+            default="latency",
+            help=preset_help,
+        )
+        parser.add_argument(
+            "--mtp-batch-numerics",
+            choices=MTP_BATCH_NUMERICS_CHOICES,
+            default="throughput",
+            help=numerics_help,
+        )
+        parser.add_argument("--max-active-requests", type=_positive_int)
+        parser.add_argument("--decode-batch-max", type=_positive_int)
+        parser.add_argument("--batch-wait-ms", type=float)
+        parser.add_argument("--prefill-chunk-tokens", type=_positive_int)
     parser.add_argument(
         "--experimental-mtp-cohorts",
         action="store_true",
@@ -921,48 +1060,57 @@ def _add_batching_args(parser: argparse._ActionsContainer) -> None:
     )
 
 
-def _add_ssd_session_cache_args(parser: argparse._ActionsContainer) -> None:
+def _add_ssd_session_cache_args(
+    parser: argparse._ActionsContainer, *, advanced: bool = False
+) -> None:
     parser.add_argument(
         "--ssd-session-cache",
         choices=["off", "on", "write-only"],
         default="on",
-        help=(
-            "Persistent SessionBank SSD cold tier (default on; kvcache-v2). "
-            "Budgeted by the configured cap and free disk: normally a quarter of "
-            "the space it can use, raised to hold two copies of the largest "
-            "conversation, never taking free disk below 10 GiB."
-        ),
+        help="Persistent SessionBank SSD cache: on (default), write-only, or off.",
     )
-    parser.add_argument(
-        "--ssd-session-cache-dir",
-        help="Directory for persistent SessionBank snapshots.",
-    )
+    dir_help = "Directory for persistent SessionBank snapshots."
+    size_help = "Soft maximum SSD SessionBank cache size (e.g. 32GB or auto)."
+    min_prefix_help = "Minimum prefix tokens before writing SSD snapshots."
+    if advanced:
+        _add_advanced_argument(
+            parser, "--ssd-session-cache-dir", advanced_help=dir_help
+        )
+        _add_advanced_argument(
+            parser,
+            "--ssd-session-cache-max-size",
+            default="auto",
+            advanced_help=size_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--ssd-session-cache-min-prefix-tokens",
+            type=_positive_int,
+            default=512,
+            advanced_help=min_prefix_help,
+        )
+        return
+    parser.add_argument("--ssd-session-cache-dir", help=dir_help)
     parser.add_argument(
         "--ssd-session-cache-max-size",
         default="auto",
-        help=(
-            "Soft maximum SSD SessionBank cache size, for example 32GB. "
-            "Default auto: scaled to this Mac's RAM (16 GB to 100 GB)."
-        ),
+        help=size_help,
     )
     parser.add_argument(
         "--ssd-session-cache-min-prefix-tokens",
         type=_positive_int,
         default=512,
-        help="Minimum committed prefix length before writing SSD SessionBank snapshots.",
+        help=min_prefix_help,
     )
 
 
-def _add_paged_kv_quant_args(parser: argparse._ActionsContainer) -> None:
-    parser.add_argument(
-        "--paged-kv-quantization",
-        "--paged-kv-quant",
-        "--kv-quant",
-        dest="paged_kv_quantization",
-        metavar="{off,q8,q4}",
-        type=_kv_quant_arg,
-        default=None,
-        help=(
+def _add_paged_kv_quant_args(
+    parser: argparse._ActionsContainer, *, concise: bool = False
+) -> None:
+    help_text = (
+        "Paged KV cache quantization: off (default), q8, or q4."
+        if concise
+        else (
             "Paged KV cache quantization mode. off is default; q8/q4 opt into "
             "the same runtime switch used by the app when the selected model "
             "supports it. Contract: decode-memory feature routed once per "
@@ -976,17 +1124,39 @@ def _add_paged_kv_quant_args(parser: argparse._ActionsContainer) -> None:
             "memory unchanged). The compiled verify step keeps running on the "
             "quantized pages and dequantizes them in its attention; the dense "
             "two-pass and dense-decode layouts are not used while active."
-        ),
+        )
     )
-
-
-def _add_adaptive_args(parser: argparse._ActionsContainer) -> None:
     parser.add_argument(
-        "--adaptive-policy",
-        choices=ADAPTIVE_POLICY_CHOICES,
-        default="none",
-        help="Optional per-request native-MTP depth policy.",
+        "--paged-kv-quantization",
+        "--paged-kv-quant",
+        "--kv-quant",
+        dest="paged_kv_quantization",
+        metavar="{off,q8,q4}",
+        type=_kv_quant_arg,
+        default=None,
+        help=help_text,
     )
+
+
+def _add_adaptive_args(
+    parser: argparse._ActionsContainer, *, advanced: bool = False
+) -> None:
+    policy_help = "Optional per-request native-MTP depth policy."
+    if advanced:
+        _add_advanced_argument(
+            parser,
+            "--adaptive-policy",
+            choices=ADAPTIVE_POLICY_CHOICES,
+            default="none",
+            advanced_help=policy_help,
+        )
+    else:
+        parser.add_argument(
+            "--adaptive-policy",
+            choices=ADAPTIVE_POLICY_CHOICES,
+            default="none",
+            help=policy_help,
+        )
     parser.add_argument(
         "--adaptive-min-depth", type=_positive_int, default=1, help=argparse.SUPPRESS
     )
@@ -1302,19 +1472,107 @@ def _cmd_inspect_model(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_init(args: argparse.Namespace) -> int:
+def _selected_default_model_ref_for_config(selection: object) -> str:
+    """Choose the config-persisted model ref from a ``DefaultModelSelection``.
+
+    Preserves an explicit offline local-model environment override when it
+    points to an existing local directory; otherwise persists the portable
+    Hugging Face repo id rather than an auto-discovered checkout path.
+    """
+
+    from .default_models import (
+        QWEN38_BARE_SPEED_MODEL_ENV,
+        QWEN38_OPTIMIZED_SPEED_MODEL_ENV,
+        SPEED_MODEL_ENV,
+    )
+
+    selected_model = str(getattr(selection, "model", "") or "").strip()
+    hf_model = str(getattr(selection, "hf_model", "") or "").strip()
+    if selected_model and selected_model != hf_model:
+        try:
+            selected_path = Path(selected_model).expanduser().resolve()
+        except OSError:
+            selected_path = None
+        if selected_path is not None and selected_path.is_dir():
+            for env_name in (
+                SPEED_MODEL_ENV,
+                QWEN38_OPTIMIZED_SPEED_MODEL_ENV,
+                QWEN38_BARE_SPEED_MODEL_ENV,
+            ):
+                raw_env = str(os.environ.get(env_name) or "").strip()
+                if not raw_env or raw_env.lower() in {"0", "off", "false", "no"}:
+                    continue
+                try:
+                    env_path = Path(raw_env).expanduser().resolve()
+                except OSError:
+                    continue
+                if env_path == selected_path and env_path.is_dir():
+                    return selected_model
+    return hf_model or selected_model
+
+
+def _cmd_init(args: argparse.Namespace, *, command_name: str = "init") -> int:
+    from .config import set_user_config_values
     from .default_models import DefaultModelUnavailable, select_default_model
-    from .hf_loader import model_cache_dir, pull_model
+    from .hf_loader import model_cache_dir, pull_model, repo_id_from_model_ref
+    from .profiles import AUTO_PROFILE_ALIAS, is_auto_profile_name
     from .thermal import detect_thermal_control
 
-    model_ref = getattr(args, "model", None)
-    if not model_ref:
-        try:
-            model_ref = str(select_default_model().hf_model)
-        except DefaultModelUnavailable:
-            model_ref = DEFAULT_HF_MODEL_ID
+    json_output = bool(getattr(args, "json", False))
     config_path = Path(args.config).expanduser()
-    model_dir = model_cache_dir(args.model_dir)
+    model_dir = model_cache_dir(getattr(args, "model_dir", None))
+    cli_flags = set(getattr(args, "_cli_flags", set()) or set())
+
+    raw_model = getattr(args, "model", None)
+    if "model" in cli_flags and raw_model:
+        model_ref = str(raw_model).strip()
+    elif raw_model and not getattr(args, "_model_from_config", False) and (
+        not hasattr(args, "_cli_flags") or "model" in cli_flags
+    ):
+        model_ref = str(raw_model).strip()
+    else:
+        try:
+            selection = select_default_model()
+        except DefaultModelUnavailable as exc:
+            error_payload = {
+                "action": command_name,
+                "status": "error",
+                "error": "default_model_unavailable",
+                "detail": str(exc),
+                "config_path": str(config_path),
+            }
+            if json_output:
+                print(json.dumps(error_payload, indent=2, sort_keys=True))
+            else:
+                print(f"MTPLX {command_name}")
+                print(f"error: {exc}")
+            return 2
+        model_ref = _selected_default_model_ref_for_config(selection)
+
+    raw_argv = list(getattr(args, "_raw_argv", ()) or ())
+    explicit_profile_raw = (
+        _explicit_option_value(raw_argv, "profile") if raw_argv else None
+    )
+    requested_profile = getattr(args, "profile", None)
+    if (
+        getattr(args, "_profile_auto_requested", False)
+        or (explicit_profile_raw is not None and is_auto_profile_name(explicit_profile_raw))
+        or ("profile" not in cli_flags and (requested_profile is None or getattr(args, "_profile_from_config", None) is not None))
+        or (requested_profile is None)
+        or is_auto_profile_name(str(requested_profile))
+    ):
+        profile_name = AUTO_PROFILE_ALIAS
+        profile_dict = {
+            **get_profile(DEFAULT_PROFILE_NAME).to_dict(),
+            "name": AUTO_PROFILE_ALIAS,
+            "summary": "Resolves per model (Turbo for quantized flagships, Sustained otherwise)",
+            "resolved_default": DEFAULT_PROFILE_NAME,
+        }
+    else:
+        profile_obj = get_profile(str(requested_profile))
+        profile_name = profile_obj.name
+        profile_dict = profile_obj.to_dict()
+
     thermal_detection = detect_thermal_control()
     selected_thermal = thermal_detection.get("selected") or {}
     thermal_tool = selected_thermal.get("kind", "none")
@@ -1326,22 +1584,26 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "is_apple_silicon": platform.system() == "Darwin"
         and platform.machine() == "arm64",
     }
-    profile = get_profile(args.profile)
+    quoted_model = shlex.quote(model_ref)
     commands = {
         "doctor": "mtplx doctor --json",
-        "pull": f"mtplx pull {model_ref}",
-        "inspect": f"mtplx inspect {model_ref} --json",
-        "run": f'mtplx run "hello" --model {model_ref}',
-        "serve": f"mtplx serve --model {model_ref}",
+        "pull": f"mtplx pull {quoted_model}",
+        "inspect": f"mtplx inspect {quoted_model} --json",
+        "run": f'mtplx run "hello" --model {quoted_model}',
+        "serve": f"mtplx serve --model {quoted_model}",
     }
-    report = {
-        "status": "ready_for_init",
+    model_search_dirs = list(getattr(args, "model_search_dirs", None) or ())
+    report: dict[str, object] = {
+        "action": command_name,
+        "status": "ready_for_init" if command_name == "init" else (
+            "dry_run" if bool(args.dry_run) else "configured"
+        ),
         "config_path": str(config_path),
         "dry_run": bool(args.dry_run),
         "model": model_ref,
         "model_dir": str(model_dir),
-        "model_dirs": list(getattr(args, "model_search_dirs", None) or ()),
-        "profile": profile.to_dict(),
+        "model_dirs": model_search_dirs,
+        "profile": profile_dict,
         "hardware": hardware,
         "thermal_control": {
             "requested": args.thermal_control,
@@ -1354,28 +1616,24 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "commands": commands,
         "next_steps": list(commands.values()),
     }
-    if args.write and not args.dry_run:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_lines = [
-            "# MTPLX user configuration",
-            f"model = {json.dumps(model_ref)}",
-            f"model_dir = {json.dumps(str(model_dir))}",
-        ]
-        model_search_dirs = list(getattr(args, "model_search_dirs", None) or ())
-        if model_search_dirs:
-            config_lines.append(f"model_dirs = {json.dumps(model_search_dirs)}")
-        config_lines.extend(
-            [
-                f"profile = {json.dumps(profile.name)}",
-                f"thermal_control = {json.dumps(args.thermal_control)}",
-            ]
-        )
-        config_path.write_text("\n".join(config_lines) + "\n", encoding="utf-8")
-        report["wrote_config"] = True
+
     if args.download and not args.dry_run:
+        if repo_id_from_model_ref(model_ref) is None:
+            message = (
+                f"Cannot --download local model path {model_ref!r}; "
+                "pass a Hugging Face repo id (namespace/name) or omit --download."
+            )
+            report["status"] = "error"
+            report["download_error"] = message
+            if json_output:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                print(f"MTPLX {command_name}")
+                print(f"error: {message}")
+            return 2
         try:
             progress_callback = None
-            if not args.json:
+            if not json_output:
                 from .commands.public import _download_progress_callback
 
                 progress_callback = _download_progress_callback()
@@ -1385,21 +1643,45 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 progress_callback=progress_callback,
             )
         except Exception as exc:
+            report["status"] = "error"
             report["download_error"] = str(exc)
-            if args.json:
+            if json_output:
                 print(json.dumps(report, indent=2, sort_keys=True))
             else:
-                print("MTPLX init")
+                print(f"MTPLX {command_name}")
                 print(f"download failed: {exc}")
             return 1
         report["downloaded"] = True
-    if args.json:
+
+    if getattr(args, "write", False) and not args.dry_run:
+        updates: dict[str, object] = {
+            "model": model_ref,
+            "model_dir": str(model_dir),
+            "profile": profile_name,
+            "thermal_control": str(args.thermal_control),
+        }
+        if model_search_dirs:
+            updates["model_dirs"] = tuple(model_search_dirs)
+        try:
+            set_user_config_values(updates, path=config_path, dry_run=False)
+        except ValueError as exc:
+            report["status"] = "error"
+            report["config_error"] = str(exc)
+            if json_output:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                print(f"MTPLX {command_name}")
+                print(f"error: {exc}")
+            return 2
+        report["wrote_config"] = True
+
+    if json_output:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
-        print("MTPLX init")
+        print(f"MTPLX {command_name}")
         print(f"config: {config_path}")
         print(f"model: {model_ref}")
-        print(f"profile: {profile.name}")
+        print(f"profile: {profile_name}")
         print(f"model cache: {model_dir}")
         print(
             "hardware: "
@@ -1407,7 +1689,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             f"(apple_silicon={str(hardware['is_apple_silicon']).lower()})"
         )
         print(f"thermal control: {thermal_tool}")
-        if args.write and not args.dry_run:
+        if getattr(args, "write", False) and not args.dry_run:
             print("wrote config")
         else:
             print("dry run: no files written")
@@ -1446,6 +1728,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             "config_path": str(config_path),
             "next_steps": [
                 "mtplx status",
+                "mtplx start --port 8000",
                 "mtplx serve --port 8000",
                 "mtplx connect openwebui",
             ],
@@ -1456,11 +1739,12 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             print("MTPLX setup")
             print(f"config already exists: {config_path}")
             print("next: mtplx status")
+            print("next: mtplx start --port 8000")
             print("next: mtplx serve --port 8000")
             print("Use --force to rewrite the config.")
         return 0
     args.write = True
-    return _cmd_init(args)
+    return _cmd_init(args, command_name="setup")
 
 
 def _cmd_connect(args: argparse.Namespace) -> int:
@@ -2229,7 +2513,7 @@ def _cmd_mtp_adaptive(args: argparse.Namespace) -> int:
 def _cmd_truth_report(args: argparse.Namespace) -> int:
     from .benchmarks.runners.truth import run_truth_report, write_truth_report
 
-    result = run_truth_report(
+    truth_kwargs = dict(
         model_path=args.model,
         prompt_suite=args.prompts,
         modes=args.modes,
@@ -2246,13 +2530,15 @@ def _cmd_truth_report(args: argparse.Namespace) -> int:
         mtp_hidden_variant=args.mtp_hidden_variant,
         mtp_cache_policy=args.mtp_cache_policy,
         mtp_history_policy=args.mtp_history_policy,
-        c3_corrector=args.c3_corrector,
         c3_blend=args.c3_blend,
         project_root=args.project_root,
         min_free_gib=args.min_free_gib,
         cpu_threshold=args.cpu_threshold,
         keep_going=not args.fail_fast,
     )
+    if args.c3_corrector is not None:
+        truth_kwargs["c3_corrector"] = args.c3_corrector
+    result = run_truth_report(**truth_kwargs)
     output_dir = Path(args.output_dir)
     output_json = (
         Path(args.output_json)
@@ -2323,6 +2609,8 @@ class _FlagRecordingArgumentParser(argparse.ArgumentParser):
             parsed._cli_flags = canonicalize_flag_tokens(
                 _explicit_cli_flags(raw, self), self, parsed
             )
+        if not hasattr(parsed, "_raw_argv"):
+            parsed._raw_argv = list(raw)
         return parsed
 
 
@@ -2369,9 +2657,10 @@ def build_parser() -> argparse.ArgumentParser:
         usage="mtplx start [cli|web|pi|opencode|hermes"
         + v3_text("|claude-code|codex|deepseek-harness")
         + "|dashboard] [--cli|--app] [--fresh] [--max] [--profile NAME] [--model PATH_OR_REPO] [--prompt TEXT]",
-        description="Walk through model / mode / surface in three quick steps, then chat. Returning users get a 'same as last time?' prompt. Use --fresh to redo the onboarding, or pass any of --model / --profile / --max / cli|web|pi|opencode|hermes"
+        description="Walk through model / mode / surface in three quick steps (plus an optional dashboard prompt), then chat. Returning users get a 'same as last time?' prompt. Use --fresh to redo the onboarding, or pass any of --model / --profile / --max / cli|web|pi|opencode|hermes"
         + v3_text("|claude-code|codex|deepseek-harness")
         + "|dashboard to skip it entirely.",
+        epilog="For all advanced/internal flags, run: mtplx help flags  or  mtplx help advanced",
     )
     start_flow_p.add_argument(
         "target",
@@ -2405,45 +2694,56 @@ def build_parser() -> argparse.ArgumentParser:
         metavar=v3_text(None, "TARGET") or None,
         help="Web chat, terminal chat, Pi, OpenCode Desktop, Hermes Agent, "
         + v3_text("Claude Code, Codex, DeepSeek Harness, ")
-        + "or the live MTPLX Dashboard. Without this argument, MTPLX runs an interactive onboarding (or the 'same as last time?' prompt) on first run.",
+        + "or Live Dashboard. Omit for interactive setup.",
     )
     start_model_group = start_flow_p.add_argument_group("Model & Profile")
     start_model_group.add_argument(
-        "--model", help="Verified model path or Hugging Face repo id"
+        "--model", help="Local model path or Hugging Face repo id."
     )
-    start_model_group.add_argument("--cache-dir")
-    _add_model_search_dir_args(start_model_group)
+    _add_advanced_argument(
+        start_model_group,
+        "--cache-dir",
+        advanced_help="Override the model cache directory.",
+    )
+    _add_model_search_dir_args(start_model_group, advanced=True)
     start_model_group.add_argument(
         "--profile",
         type=_profile_arg,
         metavar=_PROFILE_METAVAR,
         default=DEFAULT_PROFILE_NAME,
-        help="Runtime profile. Default resolves per model: Turbo for the quantized 27B/9B flagships and the Qwen 3.8 Flash-Next packs (the app's launch rule), Sustained otherwise. An explicit value always wins. Use --profile performance-cold --max for Burst.",
+        help="Runtime profile (default: auto — Turbo for flagships, Sustained otherwise).",
     )
     start_model_group.add_argument(
         "--download",
         action="store_true",
-        help="Download the selected/default model if it is missing",
+        help="Download the selected/default model if missing.",
     )
     start_model_group.add_argument(
         "--yes",
         action="store_true",
-        help="Use defaults without interactive model prompts",
+        help="Use defaults without interactive prompts.",
     )
-    start_model_group.add_argument("--unsafe-force-unverified", action="store_true")
-    start_model_group.add_argument("--depth", type=int, default=3)
+    _add_advanced_argument(
+        start_model_group,
+        "--unsafe-force-unverified",
+        action="store_true",
+        advanced_help="Allow loading an unverified model checkpoint.",
+    )
+    _add_advanced_argument(
+        start_model_group,
+        "--depth",
+        type=int,
+        default=3,
+        advanced_help="Native-MTP speculative draft depth (default: 3).",
+    )
     _add_mtp_toggle_args(start_model_group)
     start_model_group.add_argument(
         "--generation-mode",
         choices=["mtp", "ar", "auto"],
         default=None,
-        help=(
-            "Daemon decode mode. AR is target-only generation; MTP is native "
-            "speculative decode. Omitted or auto honors the pack's "
-            "recommended generation mode, falling back to MTP."
-        ),
+        help="Decode mode: auto (pack default), mtp, or ar.",
     )
-    _add_adaptive_args(start_model_group)
+    _add_adaptive_args(start_model_group, advanced=True)
     start_model_group.add_argument(
         "--strict-fast-path",
         action="store_true",
@@ -2454,74 +2754,78 @@ def build_parser() -> argparse.ArgumentParser:
     start_server_group.add_argument(
         "--host",
         default="127.0.0.1",
-        help="Bind address for local serving (default: 127.0.0.1)",
+        help="Bind address (default: 127.0.0.1).",
     )
     start_server_group.add_argument(
         "--port",
         type=int,
         default=8000,
-        help="Server port for `mtplx start` (OpenCode examples use 18083 to avoid collisions)",
+        help="Server port (default: 8000; OpenCode uses 18083, Hermes uses 18085).",
     )
-    start_server_group.add_argument(
+    _add_advanced_argument(
+        start_server_group,
         "--model-id",
         default=DEFAULT_PUBLIC_MODEL_ID,
-        help="Served OpenAI model id; defaults to the loaded artifact identity",
+        advanced_help="Served OpenAI model id (default: loaded artifact identity).",
     )
     start_server_group.add_argument(
-        "--api-key", help="Optional API key for non-localhost serving"
+        "--api-key", help="Require API key auth (required for non-localhost binds)."
     )
     start_server_group.add_argument(
-        "--api-key-file", help="Read the API key from a local file instead of argv/env"
+        "--api-key-file", help="Read API key from a local file instead of argv/env."
     )
-    start_server_group.add_argument(
+    _add_advanced_argument(
+        start_server_group,
         "--warmup-tokens",
         type=int,
         default=16,
-        help="Startup warmup generation length. Use 0 to disable.",
+        advanced_help="Startup warmup length (0 disables).",
     )
-    start_server_group.add_argument(
+    _add_advanced_argument(
+        start_server_group,
         "--strict-warmup",
         action="store_true",
-        help="Fail server startup if the warmup pass fails.",
+        advanced_help="Fail server startup if warmup fails.",
     )
-    start_server_group.add_argument(
+    _add_advanced_argument(
+        start_server_group,
         "--stream-interval",
         type=int,
         default=1,
-        help="Committed-token batch size per chat SSE chunk.",
+        advanced_help="Committed tokens per chat SSE chunk (default: 1).",
     )
-    start_server_group.add_argument(
+    _add_advanced_argument(
+        start_server_group,
         "--rate-limit",
         type=int,
         default=0,
-        help="Requests per minute per client/API key. Use 0 to disable.",
+        advanced_help="Requests per minute per client/key (0 disables).",
     )
-    _add_batching_args(start_server_group)
+    _add_batching_args(start_server_group, advanced=True)
     _add_fan_mode_args(
         start_server_group,
-        max_help="Compatibility alias for --fan-mode max; combined with the sustained profile this is Sustained Max",
+        max_help="Alias for --fan-mode max (Sustained Max with sustained profile).",
     )
-    start_server_group.add_argument(
+    _add_advanced_argument(
+        start_server_group,
         "--max-idle-min",
-        type=int,
+        type=_non_negative_int,
         default=15,
-        help="Minutes of chat inactivity before --max drops fans back to auto (default: 15; ramps back up on next request)",
+        advanced_help="Idle minutes before --max drops fans to auto (default: 15; 0 disables idle fan drop).",
     )
-    start_server_group.add_argument(
+    _add_advanced_argument(
+        start_server_group,
         "--enable-thermal-poll",
         action="store_true",
-        help=(
-            "Enable a 1 Hz background poll of thermal.fan_summary() so the "
-            "dashboard's fan panel updates live. Off by default."
-        ),
+        advanced_help="Enable 1 Hz background fan telemetry polling for the dashboard.",
     )
     start_server_group.add_argument(
-        "--json", action="store_true", help="Emit machine-readable JSON for --dry-run"
+        "--json", action="store_true", help="Emit JSON for --dry-run."
     )
     start_server_group.add_argument(
         "--dry-run",
         action="store_true",
-        help="Show what start will do without loading MLX",
+        help="Preview what start will do without loading MLX.",
     )
 
     start_memory_group = start_flow_p.add_argument_group("Memory & Cache")
@@ -2529,142 +2833,178 @@ def build_parser() -> argparse.ArgumentParser:
         "--context-window",
         type=_positive_int,
         default=None,
-        help="Override context window. Default reads the model/tokenizer config.",
+        help="Override context window (default: model/tokenizer config).",
     )
     start_memory_group.add_argument(
         "--memory-limit",
         default=None,
         metavar="SIZE|max",
-        help=(
-            "The engine's memory limit, e.g. 90G. Default: 75%% of RAM, and "
-            "on 128 GB Macs and up at most RAM minus 38 GiB so desktop apps "
-            "keep room. 'max' uses everything outside macOS's own reserve."
-        ),
+        help="Engine memory limit, e.g. 90G or max (default: 75%% of RAM).",
     )
     start_memory_group.add_argument(
         "--allow-swap",
         action="store_true",
-        help=(
-            "Serve past this machine's memory fit: the default window is the "
-            "model's own maximum and prompts past the fit are admitted instead "
-            "of refused with 507. Expect swap and slow decode there."
-        ),
+        help="Allow prompts past this Mac's memory fit (may swap and slow decode).",
     )
-    _add_ngram_prewarm_args(start_memory_group)
-    _add_ssd_session_cache_args(start_memory_group)
-    _add_paged_kv_quant_args(start_memory_group)
+    _add_ngram_prewarm_args(start_memory_group, advanced=True)
+    _add_ssd_session_cache_args(start_memory_group, advanced=True)
+    _add_paged_kv_quant_args(start_memory_group, concise=True)
 
     start_sampling_group = start_flow_p.add_argument_group("Sampling & Reasoning")
-    start_sampling_group.add_argument("--temperature", type=float, default=0.6)
-    start_sampling_group.add_argument("--top-p", type=float, default=0.95)
-    start_sampling_group.add_argument("--top-k", type=int, default=20)
     start_sampling_group.add_argument(
+        "--temperature", type=float, default=0.6, help="Sampling temperature (default: 0.6)."
+    )
+    start_sampling_group.add_argument(
+        "--top-p", type=float, default=0.95, help="Top-p nucleus sampling (default: 0.95)."
+    )
+    start_sampling_group.add_argument(
+        "--top-k", type=int, default=20, help="Top-k sampling (default: 20)."
+    )
+    _add_advanced_argument(
+        start_sampling_group,
         "--default-presence-penalty",
         dest="default_presence_penalty",
         type=float,
         default=0.0,
+        advanced_help="Default presence penalty (default: 0.0).",
     )
-    start_sampling_group.add_argument(
+    _add_advanced_argument(
+        start_sampling_group,
         "--default-frequency-penalty",
         dest="default_frequency_penalty",
         type=float,
         default=0.0,
+        advanced_help="Default frequency penalty (default: 0.0).",
     )
-    start_sampling_group.add_argument("--draft-temperature", type=float, default=None)
-    start_sampling_group.add_argument("--draft-top-p", type=float, default=None)
-    start_sampling_group.add_argument("--draft-top-k", type=int, default=None)
-    start_sampling_group.add_argument(
+    _add_advanced_argument(
+        start_sampling_group,
+        "--draft-temperature",
+        type=float,
+        default=None,
+        advanced_help="Draft sampler temperature override.",
+    )
+    _add_advanced_argument(
+        start_sampling_group,
+        "--draft-top-p",
+        type=float,
+        default=None,
+        advanced_help="Draft sampler top-p override.",
+    )
+    _add_advanced_argument(
+        start_sampling_group,
+        "--draft-top-k",
+        type=int,
+        default=None,
+        advanced_help="Draft sampler top-k override.",
+    )
+    _add_advanced_argument(
+        start_sampling_group,
         "--seed",
         type=int,
         default=None,
-        help="Optional deterministic seed. Omit for fresh per-request interactive sampling.",
+        advanced_help="Optional deterministic sampling seed.",
     )
     start_sampling_group.add_argument(
         "--max-tokens",
         type=_positive_int,
         default=None,
-        help="Terminal response-token cap. Omit to use the model's remaining context.",
+        help="Terminal response-token cap (default: remaining context).",
     )
-    start_sampling_group.add_argument(
+    _add_advanced_argument(
+        start_sampling_group,
         "--max-response-tokens",
         type=int,
-        help="Default server-side response-token ceiling.",
+        advanced_help="Default server-side response-token ceiling.",
     )
     _add_reasoning_arg(start_sampling_group)
     _add_reasoning_effort_arg(start_sampling_group)
-    start_sampling_group.add_argument(
+    _add_advanced_argument(
+        start_sampling_group,
         "--reasoning-parser",
         choices=["qwen3", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
         default="qwen3",
-        help="Parser for streamed reasoning tags. Use 'none' to stream all text as content.",
+        advanced_help="Parser for streamed reasoning tags (default: qwen3).",
     )
-    _add_preserve_thinking_arg(start_sampling_group)
-    _add_bridge_prompt_args(start_sampling_group)
+    _add_preserve_thinking_arg(start_sampling_group, advanced=True)
+    _add_bridge_prompt_args(start_sampling_group, advanced=True)
 
     start_clients_group = start_flow_p.add_argument_group("Clients & Retrieval")
     start_clients_group.add_argument(
         "--fresh",
         action="store_true",
-        help="Skip the 'same as last time?' prompt and walk through the full onboarding again",
+        help="Re-run interactive onboarding from scratch.",
     )
     client_surface = start_clients_group.add_mutually_exclusive_group()
     client_surface.add_argument(
         "--cli",
         dest="agent_client_cli",
         action="store_true",
-        help=(
-            "Open the client's CLI in the terminal chosen for it, this once "
-            + v3_text(
-                "(Codex and DeepSeek Harness open their app by default; OpenCode and Hermes too). ",
-                "(OpenCode and Hermes open their app by default). ",
-            )
-            + "`mtplx config set <client>_opens_in` keeps a choice."
-        ),
+        help="Open the coding client's CLI in a terminal for this run.",
     )
     client_surface.add_argument(
         "--app",
         dest="agent_client_app",
         action="store_true",
-        help=(
-            "Open the client's app, this once: the OpenCode and Hermes apps"
-            + v3_text(", MTPLX's own copy of the Codex or Claude app, DeepSeek Harness's browser app")
-            + "."
-        ),
+        help="Open the coding client's desktop/browser app for this run.",
     )
     start_clients_group.add_argument(
-        "--prompt", help="Run one prompt and exit instead of entering the chat loop"
+        "--prompt", help="Run one prompt and exit instead of entering chat."
     )
-    start_clients_group.add_argument("--system", help="Optional system prompt")
-    start_clients_group.add_argument(
+    start_clients_group.add_argument("--system", help="Optional system prompt.")
+    _add_advanced_argument(
+        start_clients_group,
         "--no-stats",
         action="store_false",
         dest="show_stats",
         default=True,
-        help="Hide speed stats after responses",
+        advanced_help="Hide speed stats after terminal responses.",
     )
     start_clients_group.add_argument(
         "--open-dashboard",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help=(
-            "Open the live MTPLX dashboard alongside the chosen client "
-            "(openwebui/pi/opencode/hermes). Skips the wizard's dashboard "
-            "companion prompt when set. Use --no-open-dashboard to force off."
-        ),
+        help="Open (or skip with --no-open-dashboard) the Live Dashboard alongside the client.",
     )
     start_clients_group.add_argument(
         "--embedding-model",
         action="append",
         default=[],
         metavar="REF[=SERVED_ID]",
-        help="Serve REF on /v1/embeddings (repeatable). Loaded on first request.",
+        help="Serve REF on /v1/embeddings (repeatable).",
     )
     start_clients_group.add_argument(
         "--reranker-model",
         action="append",
         default=[],
         metavar="REF[=SERVED_ID]",
-        help="Serve REF on /v1/rerank (repeatable). The same REF in both roles loads once.",
+        help="Serve REF on /v1/rerank (repeatable).",
+    )
+    _add_advanced_argument(
+        start_clients_group,
+        "--retrieval-max-resident",
+        type=int,
+        default=2,
+        advanced_help="Max retrieval models kept in memory (LRU unloaded; default: 2).",
+    )
+    _add_advanced_argument(
+        start_clients_group,
+        "--retrieval-idle-timeout",
+        type=float,
+        default=0.0,
+        advanced_help="Unload retrieval models after idle seconds (0 = never).",
+    )
+    _add_advanced_argument(
+        start_clients_group,
+        "--retrieval-max-tokens",
+        type=int,
+        default=0,
+        advanced_help="Truncate retrieval inputs to N tokens (0 = model default).",
+    )
+    _add_advanced_argument(
+        start_clients_group,
+        "--retrieval-trust-remote-code",
+        action="store_true",
+        advanced_help="Allow retrieval checkpoints to run bundled Python code (off by default).",
     )
     start_flow_p.set_defaults(func=cmd_quickstart_public)
 
@@ -2686,7 +3026,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         type=_profile_arg,
         metavar=_PROFILE_METAVAR,
-        default=DEFAULT_PROFILE_NAME,
+        default=None,
+        help="Runtime profile to save (default: auto, resolves per model)",
     )
     setup_p.add_argument("--thermal-control", choices=("auto", "none"), default="auto")
     setup_p.add_argument(
@@ -3043,9 +3384,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     quickstart_server_p.add_argument(
         "--max-idle-min",
-        type=int,
+        type=_non_negative_int,
         default=15,
-        help="Minutes of chat inactivity before --max drops fans back to auto (default: 15; ramps back up on next request)",
+        help="Minutes of chat inactivity before --max drops fans back to auto (default: 15; 0 disables idle fan drop)",
     )
     quickstart_server_p.add_argument(
         "--warmup-tokens",
@@ -3422,11 +3763,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     trace_p = sub.add_parser(
         "trace",
-        help="Diagnose agent/coding sessions: join serve receipts, flight samples, and OpenCode history",
+        help="Diagnose coding sessions: join serve receipts, flight samples, and OpenCode, Pi, or Hermes history",
     )
     trace_sub = trace_p.add_subparsers(dest="trace_action", required=True)
 
-    def _trace_common(p: argparse.ArgumentParser) -> None:
+    def _trace_offline_common(p: argparse.ArgumentParser) -> None:
         p.add_argument(
             "--port",
             type=int,
@@ -3447,10 +3788,25 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--hermes-log", help="Hermes agent.log for API tokens and completion times")
         p.add_argument("--ar-tok-s", type=float, help="measured AR decode TPS for the same hardware, model and workload; never a default estimate")
 
+    def _trace_live_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--host",
+            default="127.0.0.1",
+            help="MTPLX server host (default: 127.0.0.1)",
+        )
+        p.add_argument(
+            "--port",
+            type=int,
+            default=None,
+            help="serve port (default: auto-discover)",
+        )
+        _add_client_auth_args(p)
+        p.add_argument("--json", action="store_true", help="machine-readable output")
+
     trace_sessions_p = trace_sub.add_parser(
-        "sessions", help="List recent OpenCode sessions with server-request matches"
+        "sessions", help="List recent OpenCode, Pi, or Hermes sessions with server-request matches"
     )
-    _trace_common(trace_sessions_p)
+    _trace_offline_common(trace_sessions_p)
     trace_sessions_p.add_argument("--limit", type=int, default=15)
     trace_sessions_p.set_defaults(func=cmd_trace_public)
 
@@ -3458,7 +3814,7 @@ def build_parser() -> argparse.ArgumentParser:
         "session",
         help="Per-turn timeline for one session (cache, TPS, postcommit, canon, pathology flags)",
     )
-    _trace_common(trace_session_p)
+    _trace_offline_common(trace_session_p)
     trace_session_p.add_argument("--since", help="include requests completed since an ISO timestamp with timezone")
     trace_session_p.add_argument(
         "session", nargs="?", default="latest", help="ses_... id, substring, or 'latest'"
@@ -3468,7 +3824,11 @@ def build_parser() -> argparse.ArgumentParser:
     trace_request_p = trace_sub.add_parser(
         "request", help="Deep-dive one request receipt + per-second flight curve"
     )
-    _trace_common(trace_request_p)
+    _trace_offline_common(trace_request_p)
+    trace_request_p.add_argument(
+        "--system-log",
+        help="JSONL from trace record; only contemporaneous samples are correlated",
+    )
     trace_request_p.add_argument(
         "request",
         nargs="?",
@@ -3484,7 +3844,7 @@ def build_parser() -> argparse.ArgumentParser:
         "autopsy",
         help="Extract + analyze a turn's reasoning (loop metrics, dup paragraphs, dump to file)",
     )
-    _trace_common(trace_autopsy_p)
+    _trace_offline_common(trace_autopsy_p)
     trace_autopsy_p.add_argument("session", nargs="?", default="latest")
     trace_autopsy_p.add_argument(
         "--turn",
@@ -3497,8 +3857,7 @@ def build_parser() -> argparse.ArgumentParser:
     trace_live_p = trace_sub.add_parser(
         "live", help="Live in-flight status from the serve flight endpoint"
     )
-    _trace_common(trace_live_p)
-    _add_client_auth_args(trace_live_p)
+    _trace_live_common(trace_live_p)
     trace_live_p.add_argument(
         "--watch", action="store_true", help="poll continuously"
     )
@@ -3506,8 +3865,7 @@ def build_parser() -> argparse.ArgumentParser:
     trace_live_p.set_defaults(func=cmd_trace_public)
 
     trace_record_p = trace_sub.add_parser("record", help="Record memory, pressure, cache and actual fan/thermal evidence; no generation")
-    trace_record_p.add_argument("--port", type=int, default=None, help="serve port (default: auto-discover)")
-    _add_client_auth_args(trace_record_p)
+    _trace_live_common(trace_record_p)
     trace_record_p.add_argument("--out", required=True, help="new output JSONL path; existing evidence is never overwritten")
     trace_record_p.add_argument("--duration", type=float, default=300.0, help="recording duration in seconds")
     trace_record_p.add_argument("--interval", type=float, default=2.0, help="sample interval in seconds (minimum 0.5)")
@@ -3517,7 +3875,7 @@ def build_parser() -> argparse.ArgumentParser:
         "report",
         help="Self-contained HTML report with historical graphs for a session",
     )
-    _trace_common(trace_report_p)
+    _trace_offline_common(trace_report_p)
     trace_report_p.add_argument("--since", help="include requests completed since an ISO timestamp with timezone")
     trace_report_p.add_argument("--system-log", help="JSONL from trace record; only contemporaneous samples are correlated")
     trace_report_p.add_argument("session", nargs="?", default="latest")
@@ -3756,7 +4114,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         type=_profile_arg,
         metavar=_PROFILE_METAVAR,
-        default=DEFAULT_PROFILE_NAME,
+        default=None,
+        help="Runtime profile to save (default: auto, resolves per model)",
     )
     init_p.add_argument("--thermal-control", choices=("auto", "none"), default="auto")
     init_p.add_argument(
@@ -3974,60 +4333,73 @@ def build_parser() -> argparse.ArgumentParser:
     chat_p.set_defaults(func=cmd_chat_public)
 
     serve_p = sub.add_parser(
-        "serve", help="Choose model/mode, then start the OpenAI-compatible MTPLX server"
+        "serve",
+        help="Choose model/mode, then start the OpenAI-compatible MTPLX server",
+        usage="mtplx serve [--model PATH_OR_REPO] [--profile NAME] [--host HOST] [--port PORT] [--max] [--jit] [options]",
+        epilog="For all advanced/internal flags, run: mtplx help flags  or  mtplx help advanced",
     )
     serve_model_group = serve_p.add_argument_group("Model & Profile")
-    serve_model_group.add_argument("--model", default=default_model)
-    serve_model_group.add_argument("--cache-dir")
-    _add_model_search_dir_args(serve_model_group)
+    serve_model_group.add_argument(
+        "--model",
+        default=default_model,
+        help="Local model folder or Hugging Face repo id.",
+    )
+    _add_advanced_argument(
+        serve_model_group,
+        "--cache-dir",
+        advanced_help="Override the model cache directory.",
+    )
+    _add_model_search_dir_args(serve_model_group, advanced=True)
     serve_model_group.add_argument(
         "--download",
         action="store_true",
-        help="Download a Hugging Face model before starting if it is not cached",
+        help="Download a Hugging Face model if not cached.",
     )
     serve_model_group.add_argument(
         "--profile",
         type=_profile_arg,
         metavar=_PROFILE_METAVAR,
         default=DEFAULT_PROFILE_NAME,
-        help=(
-            "Runtime profile. Default resolves per model: Turbo for the "
-            "quantized 27B and 9B flagships (the app's launch rule), "
-            "Sustained otherwise; use --profile performance-cold "
-            "--max for Burst."
-        ),
+        help="Runtime profile (default: auto — Turbo for flagships, Sustained otherwise).",
     )
-    serve_model_group.add_argument("--unsafe-force-unverified", action="store_true")
+    _add_advanced_argument(
+        serve_model_group,
+        "--unsafe-force-unverified",
+        action="store_true",
+        advanced_help="Allow loading an unverified model checkpoint.",
+    )
     serve_model_group.add_argument(
-        "--yes", action="store_true", help="Confirm unsafe non-interactive actions"
+        "--yes", action="store_true", help="Skip interactive prompts and confirmations."
     )
-    serve_model_group.add_argument("--depth", type=int, default=3)
+    _add_advanced_argument(
+        serve_model_group,
+        "--depth",
+        type=int,
+        default=3,
+        advanced_help="Native-MTP speculative draft depth (default: 3).",
+    )
     _add_mtp_toggle_args(serve_model_group)
     serve_model_group.add_argument(
         "--generation-mode",
         choices=["mtp", "ar", "auto"],
         default=None,
-        help=(
-            "Daemon decode mode. AR is target-only generation; MTP is native "
-            "speculative decode. Omitted or auto honors the pack's "
-            "recommended generation mode, falling back to MTP."
-        ),
+        help="Decode mode: auto (pack default), mtp, or ar.",
     )
-    serve_model_group.add_argument(
+    _add_advanced_argument(
+        serve_model_group,
         "--load-mtp",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help=(
-            "Load the model MTP sidecar. Use --no-load-mtp only for stock AR "
-            "diagnostics or UI fallback checks."
-        ),
+        advanced_help="Load the model MTP sidecar (use --no-load-mtp for stock AR diagnostics).",
     )
-    serve_model_group.add_argument(
+    _add_advanced_argument(
+        serve_model_group,
         "--stock-ar",
         action="store_true",
-        help="Diagnostic only: target AR without loading the MTP sidecar.",
+        advanced_help="Diagnostic: target AR without loading the MTP sidecar.",
     )
-    serve_model_group.add_argument(
+    _add_advanced_argument(
+        serve_model_group,
         "--verify-strategy",
         choices=[
             "batched",
@@ -4040,7 +4412,7 @@ def build_parser() -> argparse.ArgumentParser:
             "target_prefix",
         ],
         default="capture_commit",
-        help="Server MTP verification strategy.",
+        advanced_help="Server MTP verification strategy (default: capture_commit).",
     )
     serve_model_group.add_argument(
         "--verify-core",
@@ -4048,51 +4420,64 @@ def build_parser() -> argparse.ArgumentParser:
         default="linear-gdn-from-conv-tape",
         help=argparse.SUPPRESS,
     )
-    serve_model_group.add_argument(
+    _add_advanced_argument(
+        serve_model_group,
         "--draft-core",
         choices=["stock", "device-d2", "device"],
         default="stock",
-        help=(
-            "Server DraftCore backend. 'device' keeps the whole draft chain "
-            "on device with a single sync per cycle."
-        ),
+        advanced_help="Server DraftCore backend (stock, device-d2, or device).",
     )
-    serve_model_group.add_argument("--mtp-adapter", type=Path)
-    serve_model_group.add_argument(
+    _add_advanced_argument(
+        serve_model_group,
+        "--mtp-adapter",
+        type=Path,
+        advanced_help="Path to an MTP LoRA adapter.",
+    )
+    _add_advanced_argument(
+        serve_model_group,
         "--merge-mtp-adapter",
         action="store_true",
-        help="Merge an installed MTP LoRA adapter into the MTP layers at load time.",
+        advanced_help="Merge an installed MTP LoRA adapter into MTP layers at load.",
     )
-    serve_model_group.add_argument("--mtp-quant-bits", type=int)
-    serve_model_group.add_argument("--mtp-quant-group-size", type=int, default=64)
-    serve_model_group.add_argument(
-        "--mtp-quant-mode", choices=["affine", "symmetric"], default="affine"
+    _add_advanced_argument(
+        serve_model_group,
+        "--mtp-quant-bits",
+        type=int,
+        advanced_help="MTP sidecar quantization bits.",
     )
-    _add_adaptive_args(serve_model_group)
+    _add_advanced_argument(
+        serve_model_group,
+        "--mtp-quant-group-size",
+        type=int,
+        default=64,
+        advanced_help="MTP sidecar quantization group size (default: 64).",
+    )
+    _add_advanced_argument(
+        serve_model_group,
+        "--mtp-quant-mode",
+        choices=["affine", "symmetric"],
+        default="affine",
+        advanced_help="MTP sidecar quantization mode (affine or symmetric).",
+    )
+    _add_adaptive_args(serve_model_group, advanced=True)
     serve_model_group.add_argument(
         "--jit",
         action="store_true",
-        help=(
-            "Load models on demand: serve the installed models and start the "
-            "one a request names in its 'model' field, replacing the one "
-            "that was loaded. See docs/server.md."
-        ),
+        help="Load installed models on demand per request 'model' field.",
     )
-    serve_model_group.add_argument(
+    _add_advanced_argument(
+        serve_model_group,
         "--jit-models",
         metavar="MODEL[,MODEL...]",
-        help="With --jit, limit the switchable models to this list.",
+        advanced_help="With --jit, limit switchable models to this comma-separated list.",
     )
-    serve_model_group.add_argument(
+    _add_advanced_argument(
+        serve_model_group,
         "--jit-idle-unload",
         type=float,
         default=0,
         metavar="SECONDS",
-        help=(
-            "With --jit, stop the loaded model after this many idle seconds "
-            "to free its memory; the next request reloads it. Default 0 keeps "
-            "it loaded."
-        ),
+        advanced_help="With --jit, unload idle model after SECONDS (0 keeps loaded).",
     )
     serve_model_group.add_argument(
         "--strict-fast-path",
@@ -4104,104 +4489,94 @@ def build_parser() -> argparse.ArgumentParser:
     serve_server_group.add_argument(
         "--host",
         default="127.0.0.1",
-        help=(
-            "Bind address. Default 127.0.0.1 is this Mac only; 0.0.0.0 shares "
-            "the API with other devices and VM guests (requires an API key — "
-            "add --api-key-file ~/.mtplx/api-key to generate one)"
-        ),
+        help="Bind address (default: 127.0.0.1; 0.0.0.0 requires an API key).",
     )
-    serve_server_group.add_argument("--port", type=int, default=8000)
     serve_server_group.add_argument(
+        "--port", type=int, default=8000, help="Server port (default: 8000)."
+    )
+    _add_advanced_argument(
+        serve_server_group,
         "--model-id",
         default=DEFAULT_PUBLIC_MODEL_ID,
-        help="Served OpenAI model id; defaults to the loaded artifact identity",
+        advanced_help="Served OpenAI model id (default: loaded artifact identity).",
     )
     serve_server_group.add_argument(
         "--api-key",
         default=None,
-        help="Require Bearer or X-API-Key auth. Required for non-localhost binds.",
+        help="Require Bearer/X-API-Key auth (required for non-localhost binds).",
     )
     serve_server_group.add_argument(
         "--api-key-file",
-        help=(
-            "Read the API key from a local file instead of argv/env. "
-            "A missing file is created with a fresh key (printed once)."
-        ),
+        help="Read API key from a local file (auto-generates if missing).",
     )
     serve_server_group.add_argument(
         "--no-auth",
         action="store_true",
-        help=(
-            "Disable API-key auth. A non-localhost bind also needs "
-            "--trust-network"
-        ),
+        help="Disable API-key auth (non-localhost also requires --trust-network).",
     )
     serve_server_group.add_argument(
         "--trust-network",
         action="store_true",
-        help=(
-            "With --no-auth, serve without an API key on a non-localhost bind "
-            "(--host 0.0.0.0). Anyone who can reach the port can use the "
-            "model: only on a network you trust"
-        ),
+        help="With --no-auth, allow keyless serving on a non-localhost bind.",
     )
-    serve_server_group.add_argument(
+    _add_advanced_argument(
+        serve_server_group,
         "--rate-limit",
         type=int,
         default=0,
-        help="Requests per minute per client/API key. Use 0 to disable.",
+        advanced_help="Requests per minute per client/key (0 disables).",
     )
-    serve_server_group.add_argument(
+    _add_advanced_argument(
+        serve_server_group,
         "--stream-interval",
         type=int,
         default=1,
-        help="Committed-token batch size per chat SSE chunk.",
+        advanced_help="Committed tokens per chat SSE chunk (default: 1).",
     )
-    serve_server_group.add_argument(
+    _add_advanced_argument(
+        serve_server_group,
         "--stream-stall-deadline-s",
         type=float,
         default=None,
         metavar="SECONDS",
-        help=(
-            "Fail a stream whose model owner makes no progress for this many "
-            "seconds; 0 turns the watchdog off. Default: "
-            "$MTPLX_STREAM_STALL_DEADLINE_S or 300."
-        ),
+        advanced_help="Fail stalled streams after SECONDS (0 disables; default 300).",
     )
-    serve_server_group.add_argument(
+    _add_advanced_argument(
+        serve_server_group,
         "--warmup-tokens",
         type=int,
         default=16,
-        help="Startup warmup generation length. Use 0 to disable.",
+        advanced_help="Startup warmup length (0 disables).",
     )
-    serve_server_group.add_argument(
+    _add_advanced_argument(
+        serve_server_group,
         "--strict-warmup",
         action="store_true",
-        help="Fail server startup if the warmup pass fails.",
+        advanced_help="Fail server startup if warmup fails.",
     )
-    _add_batching_args(serve_server_group)
+    _add_batching_args(serve_server_group, advanced=True)
     _add_fan_mode_args(
         serve_server_group,
-        max_help="Compatibility alias for --fan-mode max for the server lifetime",
+        max_help="Alias for --fan-mode max for the server lifetime.",
     )
-    serve_server_group.add_argument(
+    _add_advanced_argument(
+        serve_server_group,
         "--require-max-fans",
         action="store_true",
-        help="Fail startup if --max cannot verify actual fan ramp before model load.",
+        advanced_help="Fail startup if --max cannot verify fan ramp before model load.",
     )
-    serve_server_group.add_argument(
+    _add_advanced_argument(
+        serve_server_group,
         "--max-idle-min",
-        type=int,
+        type=_non_negative_int,
         default=None,
-        help="Minutes of inactivity before --max drops fans back to auto (default: 15)",
+        advanced_help="Idle minutes before --max drops fans to auto (default: 15; 0 disables idle fan drop).",
     )
-    serve_server_group.add_argument(
+    _add_advanced_argument(
+        serve_server_group,
         "--enable-thermal-poll",
         action="store_true",
-        help=(
-            "Enable live fan telemetry polling for the dashboard/native app. "
-            "Off by default because it shells out to ThermalForge."
-        ),
+        advanced_help="Enable live fan telemetry polling for dashboard/app (off by default).",
     )
     serve_server_group.add_argument(
         "--app-launch-id",
@@ -4210,59 +4585,46 @@ def build_parser() -> argparse.ArgumentParser:
     serve_server_group.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview the server launch command without loading MLX",
+        help="Preview the server launch command without loading MLX.",
     )
     serve_server_group.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON for --dry-run and errors",
+        help="Emit JSON for --dry-run and errors.",
     )
 
     serve_memory_group = serve_p.add_argument_group("Memory & Cache")
     serve_memory_group.add_argument(
         "--context-window",
         type=_positive_int,
-        help="Override context window. Default reads the model/tokenizer config.",
+        help="Override context window (default: model/tokenizer config).",
     )
     serve_memory_group.add_argument(
         "--memory-limit",
         default=None,
         metavar="SIZE|max",
-        help=(
-            "The engine's memory limit, e.g. 90G. Default: 75%% of RAM, and "
-            "on 128 GB Macs and up at most RAM minus 38 GiB so a desktop's "
-            "other apps keep room (90 GiB on a 128 GB Mac). 'max' uses "
-            "everything outside macOS's own reserve, for a headless server "
-            "with no desktop. The memory guard's safety floors apply either way."
-        ),
+        help="Engine memory limit, e.g. 90G or max (default: 75%% of RAM).",
     )
     serve_memory_group.add_argument(
         "--memory-budget",
         default=None,
         help=argparse.SUPPRESS,
     )
-    serve_memory_group.add_argument(
+    _add_advanced_argument(
+        serve_memory_group,
         "--mlx-cache-limit",
         default=None,
         metavar="SIZE|off",
-        help=(
-            "MLX allocator cache limit, e.g. 0, 512MB, 1GB, or 'off' to "
-            "leave MLX defaults untouched."
-        ),
+        advanced_help="MLX allocator cache limit (e.g. 0, 512MB, 1GB, or off).",
     )
     serve_memory_group.add_argument(
         "--allow-swap",
         action="store_true",
-        help=(
-            "Serve past this machine's memory fit: the default window is the "
-            "model's own maximum and prompts past the fit are admitted instead "
-            "of refused with 507. Expect swap and slow decode there. "
-            "MTPLX_ALLOW_SWAP=1 does the same for launchers without flags."
-        ),
+        help="Allow prompts past this Mac's memory fit (may swap and slow decode).",
     )
-    _add_ngram_prewarm_args(serve_memory_group)
-    _add_ssd_session_cache_args(serve_memory_group)
-    _add_paged_kv_quant_args(serve_memory_group)
+    _add_ngram_prewarm_args(serve_memory_group, advanced=True)
+    _add_ssd_session_cache_args(serve_memory_group, advanced=True)
+    _add_paged_kv_quant_args(serve_memory_group, concise=True)
 
     serve_sampling_group = serve_p.add_argument_group("Sampling & Reasoning")
     serve_sampling_group.add_argument(
@@ -4277,103 +4639,131 @@ def build_parser() -> argparse.ArgumentParser:
         dest="temperature",
         type=float,
         default=0.6,
+        help="Default sampling temperature (default: 0.6).",
     )
     serve_sampling_group.add_argument(
-        "--default-top-p", "--top-p", dest="top_p", type=float, default=0.95
+        "--default-top-p",
+        "--top-p",
+        dest="top_p",
+        type=float,
+        default=0.95,
+        help="Default top-p nucleus sampling (default: 0.95).",
     )
     serve_sampling_group.add_argument(
-        "--default-top-k", "--top-k", dest="top_k", type=int, default=20
+        "--default-top-k",
+        "--top-k",
+        dest="top_k",
+        type=int,
+        default=20,
+        help="Default top-k sampling (default: 20).",
     )
-    serve_sampling_group.add_argument(
+    _add_advanced_argument(
+        serve_sampling_group,
         "--default-presence-penalty",
         dest="default_presence_penalty",
         type=float,
         default=0.0,
+        advanced_help="Default presence penalty (default: 0.0).",
     )
-    serve_sampling_group.add_argument(
+    _add_advanced_argument(
+        serve_sampling_group,
         "--default-frequency-penalty",
         dest="default_frequency_penalty",
         type=float,
         default=0.0,
+        advanced_help="Default frequency penalty (default: 0.0).",
     )
-    serve_sampling_group.add_argument("--draft-temperature", type=float)
-    serve_sampling_group.add_argument("--draft-top-p", type=float)
-    serve_sampling_group.add_argument("--draft-top-k", type=int)
+    _add_advanced_argument(
+        serve_sampling_group,
+        "--draft-temperature",
+        type=float,
+        advanced_help="Draft sampler temperature override.",
+    )
+    _add_advanced_argument(
+        serve_sampling_group,
+        "--draft-top-p",
+        type=float,
+        advanced_help="Draft sampler top-p override.",
+    )
+    _add_advanced_argument(
+        serve_sampling_group,
+        "--draft-top-k",
+        type=int,
+        advanced_help="Draft sampler top-k override.",
+    )
     _add_reasoning_arg(serve_sampling_group)
     _add_reasoning_effort_arg(serve_sampling_group)
-    serve_sampling_group.add_argument(
+    _add_advanced_argument(
+        serve_sampling_group,
         "--reasoning-parser",
         choices=["qwen3", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
         default="qwen3",
+        advanced_help="Parser for streamed reasoning tags (default: qwen3).",
     )
-    _add_preserve_thinking_arg(serve_sampling_group)
-    _add_bridge_prompt_args(serve_sampling_group)
-    serve_sampling_group.add_argument(
+    _add_preserve_thinking_arg(serve_sampling_group, advanced=True)
+    _add_bridge_prompt_args(serve_sampling_group, advanced=True)
+    _add_advanced_argument(
+        serve_sampling_group,
         "--no-stats-footer",
         action="store_false",
         dest="stats_footer",
         default=True,
-        help="Do not append the visible MTPLX TPS footer to returned text.",
+        advanced_help="Do not append the visible MTPLX TPS footer to returned text.",
     )
 
     serve_clients_group = serve_p.add_argument_group("Clients & Retrieval")
-    serve_clients_group.add_argument(
+    _add_advanced_argument(
+        serve_clients_group,
         "--agent-rewrites",
         choices=["on", "off"],
         default=None,
-        help=(
-            "Agent transcript rewriting. Unset (default) is passthrough: no "
-            "tool-result compaction, no injected steering contracts, no "
-            "heuristic toolset filtering; per-feature MTPLX_*_COMPACT_"
-            "THRESHOLD_CHARS env limits can re-enable individual compactors. "
-            "on restores the full legacy rewrite machinery. off is a hard "
-            "passthrough guarantee that also overrides per-feature env opt-ins."
-        ),
+        advanced_help="Agent transcript rewriting: unset/off = passthrough, on = legacy rewrites.",
     )
     serve_clients_group.add_argument(
         "--open-browser",
         action="store_true",
-        help="Open the local browser chat after the server starts",
+        help="Open the local browser chat after the server starts.",
     )
     serve_clients_group.add_argument(
         "--embedding-model",
         action="append",
         default=[],
         metavar="REF[=SERVED_ID]",
-        help="Serve REF on /v1/embeddings (repeatable). Loaded on first request.",
+        help="Serve REF on /v1/embeddings (repeatable).",
     )
     serve_clients_group.add_argument(
         "--reranker-model",
         action="append",
         default=[],
         metavar="REF[=SERVED_ID]",
-        help="Serve REF on /v1/rerank (repeatable). The same REF in both roles loads once.",
+        help="Serve REF on /v1/rerank (repeatable).",
     )
-    serve_clients_group.add_argument(
+    _add_advanced_argument(
+        serve_clients_group,
         "--retrieval-max-resident",
         type=int,
         default=2,
-        help="How many retrieval models stay in memory; least-recently-used are unloaded",
+        advanced_help="Max retrieval models kept in memory (LRU unloaded; default: 2).",
     )
-    serve_clients_group.add_argument(
+    _add_advanced_argument(
+        serve_clients_group,
         "--retrieval-idle-timeout",
         type=float,
         default=0.0,
-        help="Unload retrieval models after this many idle seconds (0 = never)",
+        advanced_help="Unload retrieval models after idle seconds (0 = never).",
     )
-    serve_clients_group.add_argument(
+    _add_advanced_argument(
+        serve_clients_group,
         "--retrieval-max-tokens",
         type=int,
         default=0,
-        help="Truncate retrieval inputs to this many tokens (0 = per-model default)",
+        advanced_help="Truncate retrieval inputs to N tokens (0 = model default).",
     )
-    serve_clients_group.add_argument(
+    _add_advanced_argument(
+        serve_clients_group,
         "--retrieval-trust-remote-code",
         action="store_true",
-        help=(
-            "Allow retrieval checkpoints that ship their own Python "
-            "(jina-style model.py/rerank.py) to execute it; off by default"
-        ),
+        advanced_help="Allow retrieval checkpoints to run bundled Python code (off by default).",
     )
     serve_p.set_defaults(func=cmd_serve_public)
 
@@ -5114,6 +5504,7 @@ def build_parser() -> argparse.ArgumentParser:
     config_set_p.add_argument("value")
     config_set_p.add_argument("--config")
     config_set_p.add_argument("--dry-run", action="store_true")
+    config_set_p.add_argument("--json", action="store_true")
     config_set_p.set_defaults(func=cmd_config_public)
     config_unset_p = config_sub.add_parser("unset", help="Remove a MTPLX user config key")
     config_unset_p.add_argument("key")
@@ -5122,11 +5513,14 @@ def build_parser() -> argparse.ArgumentParser:
     config_unset_p.add_argument("--json", action="store_true")
     config_unset_p.set_defaults(func=cmd_config_public)
     config_reset_p = config_sub.add_parser(
-        "reset", help="Reset MTPLX user config to defaults"
+        "reset",
+        help="Delete the MTPLX user config file (including custom sections) to restore defaults",
     )
     config_reset_p.add_argument("--config")
     config_reset_p.add_argument(
-        "--yes", action="store_true", help="Confirm resetting the config file"
+        "--yes",
+        action="store_true",
+        help="Confirm deleting the config file without prompting",
     )
     config_reset_p.add_argument("--dry-run", action="store_true")
     config_reset_p.add_argument("--json", action="store_true")
@@ -5718,13 +6112,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
+    parser: argparse.ArgumentParser | None = None
     if "--no-color" in raw_args:
-        os.environ["MTPLX_NO_COLOR"] = "1"
-        raw_args = [arg for arg in raw_args if arg != "--no-color"]
+        parser = build_parser()
+        raw_args, had_no_color = _strip_no_color_flag(raw_args, parser)
+        if had_no_color:
+            os.environ["MTPLX_NO_COLOR"] = "1"
     if not raw_args or raw_args[0] in ("-h", "--help"):
         print(_format_public_help())
         return 0
-    parser = build_parser()
+    if parser is None:
+        parser = build_parser()
     if raw_args[0] == "help":
         return _print_help_topic(raw_args[1:], parser)
     if raw_args[0] == "advanced" and len(raw_args) == 1:
@@ -5734,10 +6132,6 @@ def main(argv: list[str] | None = None) -> int:
     if raw_args[0] not in command_names and not raw_args[0].startswith("-"):
         return _print_unknown_command(raw_args[0], command_names)
     args = parser.parse_args(raw_args)
-    args._cli_flags = canonicalize_flag_tokens(
-        _explicit_cli_flags(raw_args, parser), parser, args
-    )
-    args._raw_argv = raw_args
     from .config import apply_user_config
 
     try:
@@ -5758,6 +6152,189 @@ def main_tune(argv: list[str] | None = None) -> int:
     return main(["tune", *raw_args])
 
 
+def _parser_option_maps(
+    target_parser: argparse.ArgumentParser,
+) -> tuple[dict[str, argparse.Action], argparse._SubParsersAction | None]:
+    option_map: dict[str, argparse.Action] = {}
+    sub_action: argparse._SubParsersAction | None = None
+    for action in getattr(target_parser, "_actions", ()):
+        if isinstance(action, argparse._SubParsersAction):
+            sub_action = action
+            continue
+        for option in getattr(action, "option_strings", ()) or ():
+            option_map[str(option)] = action
+    return option_map, sub_action
+
+
+def _resolve_option_action(
+    head: str, option_map: dict[str, argparse.Action]
+) -> tuple[argparse.Action | None, str | None]:
+    action = option_map.get(head)
+    if action is not None:
+        return action, head
+    if head.startswith("--"):
+        matches = [opt for opt in option_map if opt.startswith(head)]
+        if len(matches) == 1:
+            matched = matches[0]
+            return option_map[matched], matched
+    return None, None
+
+
+def _is_zero_arg_action(action: argparse.Action) -> bool:
+    return action.nargs == 0 or isinstance(
+        action,
+        (
+            argparse._StoreTrueAction,
+            argparse._StoreFalseAction,
+            argparse._StoreConstAction,
+            argparse._AppendConstAction,
+            argparse._CountAction,
+            argparse._HelpAction,
+            argparse._VersionAction,
+        ),
+    )
+
+
+def _consume_option_values(
+    raw_args: list[str],
+    start: int,
+    action: argparse.Action,
+    option_map: dict[str, argparse.Action],
+) -> tuple[list[str], int]:
+    """Return ``(consumed_values, next_index)`` for an option starting at ``start``."""
+
+    n = len(raw_args)
+    i = start
+    values: list[str] = []
+    nargs = action.nargs
+    if nargs is None:
+        if i < n:
+            values.append(raw_args[i])
+            i += 1
+    elif isinstance(nargs, int):
+        end = min(n, i + nargs)
+        values.extend(raw_args[i:end])
+        i = end
+    elif nargs == "?":
+        if (
+            i < n
+            and raw_args[i] != "--"
+            and _resolve_option_action(raw_args[i].split("=", 1)[0], option_map)[0]
+            is None
+        ):
+            values.append(raw_args[i])
+            i += 1
+    elif nargs in ("*", "+"):
+        consumed = 0
+        while i < n and raw_args[i] != "--":
+            candidate = raw_args[i]
+            if (
+                consumed >= (1 if nargs == "+" else 0)
+                and candidate.startswith("-")
+                and candidate != "-"
+                and _resolve_option_action(candidate.split("=", 1)[0], option_map)[0]
+                is not None
+            ):
+                break
+            values.append(candidate)
+            i += 1
+            consumed += 1
+    return values, i
+
+
+def _strip_no_color_flag(
+    raw_args: list[str],
+    parser: argparse.ArgumentParser | None = None,
+) -> tuple[list[str], bool]:
+    """Remove ``--no-color`` only when it appears in flag position.
+
+    Never strips ``--no-color`` after ``--`` or when it is consumed as the
+    argument to another option (for example ``--prompt --no-color``).
+    """
+
+    active_parser = parser if parser is not None else build_parser()
+    option_map, sub_action = _parser_option_maps(active_parser)
+    strip_indices: set[int] = set()
+    i = 0
+    n = len(raw_args)
+    while i < n:
+        token = raw_args[i]
+        if token == "--":
+            break
+        if token == "--no-color":
+            strip_indices.add(i)
+            i += 1
+            continue
+        if not token.startswith("-") or token == "-":
+            if sub_action is not None and token in sub_action.choices:
+                active_parser = sub_action.choices[token]
+                option_map, sub_action = _parser_option_maps(active_parser)
+            i += 1
+            continue
+        has_inline_value = "=" in token
+        head = token.split("=", 1)[0]
+        action, _matched = _resolve_option_action(head, option_map)
+        i += 1
+        if has_inline_value or action is None or _is_zero_arg_action(action):
+            continue
+        _, i = _consume_option_values(raw_args, i, action, option_map)
+    if not strip_indices:
+        return list(raw_args), False
+    cleaned = [tok for idx, tok in enumerate(raw_args) if idx not in strip_indices]
+    return cleaned, True
+
+
+def _explicit_option_value(
+    raw_args: list[str],
+    canonical_flag: str,
+    parser: argparse.ArgumentParser | None = None,
+) -> str | None:
+    """Return the last CLI value explicitly supplied to ``--<canonical_flag>``.
+
+    Walks ``raw_args`` with parser action metadata so values of other options
+    (for example ``--prompt "--profile=auto"``) and tokens after ``--`` are
+    ignored, while unique ``--`` prefixes (such as ``--prof``) are recognized.
+    """
+
+    target = str(canonical_flag).lstrip("-")
+    target_dest = target.replace("-", "_")
+    active_parser = parser if parser is not None else build_parser()
+    option_map, sub_action = _parser_option_maps(active_parser)
+    found: str | None = None
+    i = 0
+    n = len(raw_args)
+    while i < n:
+        token = raw_args[i]
+        if token == "--":
+            break
+        if not token.startswith("-") or token == "-":
+            if sub_action is not None and token in sub_action.choices:
+                active_parser = sub_action.choices[token]
+                option_map, sub_action = _parser_option_maps(active_parser)
+            i += 1
+            continue
+        has_inline_value = "=" in token
+        head, inline_value = token.split("=", 1) if has_inline_value else (token, None)
+        action, matched_opt = _resolve_option_action(head, option_map)
+        i += 1
+        if action is None:
+            continue
+        is_target = (
+            (matched_opt is not None and matched_opt.lstrip("-") == target)
+            or getattr(action, "dest", None) == target_dest
+        )
+        if has_inline_value:
+            if is_target and inline_value is not None:
+                found = inline_value
+            continue
+        if _is_zero_arg_action(action):
+            continue
+        values, i = _consume_option_values(raw_args, i, action, option_map)
+        if is_target and values:
+            found = values[-1]
+    return found
+
+
 def _explicit_cli_flags(
     raw_args: list[str],
     parser: argparse.ArgumentParser | None = None,
@@ -5771,52 +6348,14 @@ def _explicit_cli_flags(
 
     Walks ``raw_args`` using ``parser`` action metadata so option values
     starting with ``-`` or ``--`` (for example ``--prompt "--profile test"``)
-    are consumed rather than misparsed as flags, and stops at ``--``.
+    are consumed rather than misparsed as flags, unique ``--`` prefixes resolve
+    to their canonical option name, unknown single-dash tokens (like negative
+    numbers) are ignored, and scanning stops at ``--``.
     """
 
     active_parser = parser if parser is not None else build_parser()
     flags: set[str] = set()
-
-    def _parser_maps(
-        target_parser: argparse.ArgumentParser,
-    ) -> tuple[dict[str, argparse.Action], argparse._SubParsersAction | None]:
-        option_map: dict[str, argparse.Action] = {}
-        sub_action: argparse._SubParsersAction | None = None
-        for action in getattr(target_parser, "_actions", ()):
-            if isinstance(action, argparse._SubParsersAction):
-                sub_action = action
-                continue
-            for option in getattr(action, "option_strings", ()) or ():
-                option_map[str(option)] = action
-        return option_map, sub_action
-
-    def _resolve_option_action(
-        head: str, option_map: dict[str, argparse.Action]
-    ) -> argparse.Action | None:
-        action = option_map.get(head)
-        if action is not None:
-            return action
-        if head.startswith("--"):
-            matches = [opt for opt in option_map if opt.startswith(head)]
-            if len(matches) == 1:
-                return option_map[matches[0]]
-        return None
-
-    def _is_zero_arg_action(action: argparse.Action) -> bool:
-        return action.nargs == 0 or isinstance(
-            action,
-            (
-                argparse._StoreTrueAction,
-                argparse._StoreFalseAction,
-                argparse._StoreConstAction,
-                argparse._AppendConstAction,
-                argparse._CountAction,
-                argparse._HelpAction,
-                argparse._VersionAction,
-            ),
-        )
-
-    option_map, sub_action = _parser_maps(active_parser)
+    option_map, sub_action = _parser_option_maps(active_parser)
     i = 0
     n = len(raw_args)
     while i < n:
@@ -5826,47 +6365,20 @@ def _explicit_cli_flags(
         if not token.startswith("-") or token == "-":
             if sub_action is not None and token in sub_action.choices:
                 active_parser = sub_action.choices[token]
-                option_map, sub_action = _parser_maps(active_parser)
+                option_map, sub_action = _parser_option_maps(active_parser)
             i += 1
             continue
         has_inline_value = "=" in token
         head = token.split("=", 1)[0]
-        if head.startswith("--"):
+        action, matched_opt = _resolve_option_action(head, option_map)
+        if matched_opt is not None:
+            flags.add(matched_opt.lstrip("-"))
+        elif head.startswith("--") and len(head) > 2:
             flags.add(head[2:])
-        else:
-            flags.add(head[1:])
-        action = _resolve_option_action(head, option_map)
         i += 1
         if has_inline_value or action is None or _is_zero_arg_action(action):
             continue
-        nargs = action.nargs
-        if nargs is None:
-            if i < n:
-                i += 1
-        elif isinstance(nargs, int):
-            i += min(nargs, n - i)
-        elif nargs == "?":
-            if (
-                i < n
-                and raw_args[i] != "--"
-                and _resolve_option_action(raw_args[i].split("=", 1)[0], option_map)
-                is None
-            ):
-                i += 1
-        elif nargs in ("*", "+"):
-            consumed = 0
-            while i < n and raw_args[i] != "--":
-                candidate = raw_args[i]
-                if (
-                    consumed >= (1 if nargs == "+" else 0)
-                    and candidate.startswith("-")
-                    and candidate != "-"
-                    and _resolve_option_action(candidate.split("=", 1)[0], option_map)
-                    is not None
-                ):
-                    break
-                i += 1
-                consumed += 1
+        _, i = _consume_option_values(raw_args, i, action, option_map)
     return flags
 
 

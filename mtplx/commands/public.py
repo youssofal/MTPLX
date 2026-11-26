@@ -1244,13 +1244,15 @@ def _apply_model_default_profile(args: Any, model_id: str) -> bool:
     re-resolve its ``profile`` object). An explicit ``--profile`` flag or an
     interactive wizard choice always wins — both are recorded in
     ``args._cli_flags`` (except ``--profile auto``, which asks MTPLX to
-    choose per model).
+    choose per model, both promoting flagships to turbo and demoting
+    non-flagships back to the default profile).
     """
 
     raw_profile = getattr(args, "profile", None)
     auto_requested = bool(getattr(args, "_profile_auto_requested", False)) or is_auto_profile_name(
         raw_profile
     )
+    auto_promoted = bool(getattr(args, "_profile_auto_promoted", False))
     if auto_requested:
         args._profile_auto_requested = True
         if is_auto_profile_name(raw_profile):
@@ -1265,18 +1267,26 @@ def _apply_model_default_profile(args: Any, model_id: str) -> bool:
             # parser default — config "sustained" used to be silently promoted.
             return False
     model_ref = getattr(args, "model", None)
-    if (
-        model_id not in _TURBO_DEFAULT_PUBLIC_MODEL_IDS
-        and _artifact_recommended_profile(model_ref) != "turbo"
-    ):
-        return bool(is_auto_profile_name(raw_profile))
+    wants_turbo = (
+        model_id in _TURBO_DEFAULT_PUBLIC_MODEL_IDS
+        or _artifact_recommended_profile(model_ref) == "turbo"
+    )
     current = str(getattr(args, "profile", None) or DEFAULT_PROFILE_NAME)
-    if current != DEFAULT_PROFILE_NAME:
+    if not wants_turbo:
+        if auto_requested or auto_promoted:
+            changed = current != DEFAULT_PROFILE_NAME or is_auto_profile_name(raw_profile)
+            args.profile = DEFAULT_PROFILE_NAME
+            args._profile_auto_promoted = False
+            return bool(changed)
+        return bool(is_auto_profile_name(raw_profile))
+    if current != DEFAULT_PROFILE_NAME and not auto_requested and not auto_promoted:
         # A non-default profile that arrived without a CLI flag came from a
         # programmatic caller (app command builder, tests); respect it.
         return bool(is_auto_profile_name(raw_profile))
+    changed = current != "turbo" or is_auto_profile_name(raw_profile)
     args.profile = "turbo"
-    return True
+    args._profile_auto_promoted = True
+    return bool(changed)
 
 
 def _resolved_default_profile_name(args: Any, model: str | None = None) -> str:
@@ -1294,31 +1304,39 @@ def _resolved_default_profile_name(args: Any, model: str | None = None) -> str:
     auto_requested = bool(getattr(args, "_profile_auto_requested", False)) or is_auto_profile_name(
         raw_current
     )
+    auto_promoted = bool(getattr(args, "_profile_auto_promoted", False))
     current = (
         DEFAULT_PROFILE_NAME
         if (not raw_current or is_auto_profile_name(raw_current))
         else str(raw_current)
     )
     cli_flags = getattr(args, "_cli_flags", set()) or set()
-    if not auto_requested and (
-        "profile" in cli_flags
-        or current != DEFAULT_PROFILE_NAME
-        or getattr(args, "_profile_from_config", None)
+    if (
+        not auto_requested
+        and not auto_promoted
+        and (
+            "profile" in cli_flags
+            or current != DEFAULT_PROFILE_NAME
+            or getattr(args, "_profile_from_config", None)
+        )
     ):
         return current
     model_ref = str(model if model is not None else getattr(args, "model", "") or "")
     if not model_ref:
-        return current
+        return DEFAULT_PROFILE_NAME if (auto_requested or auto_promoted) else current
     try:
-        model_id = _public_model_id_for_args(args, model_ref)
+        if model is not None and "model-id" not in cli_flags:
+            model_id = public_model_id_for_ref(model_ref)
+        else:
+            model_id = _public_model_id_for_args(args, model_ref)
     except Exception:
-        return current
+        return DEFAULT_PROFILE_NAME if (auto_requested or auto_promoted) else current
     if (
         model_id in _TURBO_DEFAULT_PUBLIC_MODEL_IDS
         or _artifact_recommended_profile(model_ref) == "turbo"
     ):
         return "turbo"
-    return current
+    return DEFAULT_PROFILE_NAME
 
 
 def resolved_default_profile_name_for_ref(model_ref: str | Path | None) -> str:
@@ -1486,9 +1504,7 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
                 f"{required_tool_prompt_mode}"
             )
         args.tool_prompt_mode = required_tool_prompt_mode
-    elif "tool-prompt-mode" not in cli_flags and not getattr(
-        args, "tool_prompt_mode", None
-    ):
+    elif "tool-prompt-mode" not in cli_flags:
         args.tool_prompt_mode = descriptor.default_tool_prompt_mode
     required_chat_template_profile = descriptor.required_chat_template_profile
     if required_chat_template_profile is not None:
@@ -1957,7 +1973,12 @@ def _deep_doctor_report(args: Any, base: dict[str, Any]) -> dict[str, Any]:
     from mtplx.config import load_user_config
 
     config = load_user_config()
-    default_model = config.model or DEFAULT_CHAMPION
+    default_model = config.model
+    if not default_model:
+        try:
+            default_model = select_default_model().hf_model
+        except Exception:
+            default_model = DEFAULT_CHAMPION
     model_report: dict[str, Any]
     try:
         model_report = _compact_model_summary(inspect_model(default_model).to_dict())
@@ -1988,8 +2009,8 @@ def _deep_doctor_report(args: Any, base: dict[str, Any]) -> dict[str, Any]:
         "server_dependencies": server_deps,
         "launchers": launchers,
         "integrations": {
-            "openwebui": "mtplx integrate openwebui --port 8000",
-            "claude_code": "mtplx integrate claude-code --port 8000",
+            "openwebui": "mtplx connect openwebui --port 8000",
+            "claude_code": "mtplx connect claude-code --port 8000",
             "opencode": "mtplx start opencode --port 18083",
         },
         "product_policy": {
@@ -2115,6 +2136,17 @@ def _opencode_doctor_report(args: Any) -> dict[str, Any]:
         Path(path).name == "mtplx-session-headers.js" for path in plugin_paths
     )
     client_header_ready = headers.get("x-mtplx-client") == "opencode"
+    _SAFE_TRANSPORT_HEADERS = frozenset(
+        {"x-mtplx-client", "content-type", "accept", "user-agent"}
+    )
+    redacted_headers = {
+        str(k): (
+            v
+            if str(k).strip().lower() in _SAFE_TRANSPORT_HEADERS
+            else "[redacted]"
+        )
+        for k, v in headers.items()
+    }
     reasoning_field: str | None = None
     if isinstance(model_config, dict):
         interleaved = model_config.get("interleaved")
@@ -2140,7 +2172,7 @@ def _opencode_doctor_report(args: Any) -> dict[str, Any]:
         "live_model_id": live_model_id,
         "model_matches_live_server": model_matches_live_server,
         "stale_model_warning": stale_model_warning,
-        "transport_headers": headers,
+        "transport_headers": redacted_headers,
         "mtplx_client_header_configured": client_header_ready,
         "reasoning_field": reasoning_field,
         "reasoning_enabled": (
@@ -2638,6 +2670,13 @@ def _compiled_verify_fence_report(args: Any) -> dict[str, Any]:
 
 
 def cmd_doctor(args: Any) -> int:
+    _, key_error = _resolve_client_api_key(args)
+    if key_error is not None:
+        if getattr(args, "json", False):
+            _print({"ok": False, "error": "invalid_api_key", "detail": key_error})
+        else:
+            print(f"error: {key_error}")
+        return 2
     # --json promises machine-parseable stdout. Probes import third-party
     # packages whose lazy loaders print() import errors straight to stdout
     # (huggingface_hub does, and a split/partially broken install makes it
@@ -2659,6 +2698,7 @@ def _build_doctor_report(args: Any) -> dict[str, Any]:
     from mtplx.thermal import detect_thermal_control
     from mtplx.diagnostics import build_diagnostics_payload, write_doctor_bundle
 
+    api_key, key_error = _resolve_client_api_key(args)
     smc_path_raw = getattr(args, "smc_path", None) or shutil.which("smc") or ""
     sovereign_path_raw = (
         getattr(args, "sovereign_path", None) or shutil.which("sovereign") or ""
@@ -2671,7 +2711,7 @@ def _build_doctor_report(args: Any) -> dict[str, Any]:
         for name in ("fastapi", "uvicorn")
     }
 
-    report = {
+    report: dict[str, Any] = {
         "environment": env,
         "huggingface": hf_cache_report(
             cache_dir=getattr(args, "model_cache", None),
@@ -2693,25 +2733,41 @@ def _build_doctor_report(args: Any) -> dict[str, Any]:
         },
         "compiled_verify": _compiled_verify_fence_report(args),
     }
+    if key_error is not None:
+        report["api_key_error"] = key_error
     cli_flags = getattr(args, "_cli_flags", set()) or set()
+    host = str(getattr(args, "host", None) or "127.0.0.1")
     raw_port = getattr(args, "port", None)
+    if "port" in cli_flags and raw_port is not None:
+        diag_port = int(raw_port)
+    elif getattr(args, "deep", False):
+        daemons, auth_ports = _discover_live_server_candidates(
+            host, api_key=api_key
+        )
+        if daemons:
+            diag_port = daemons[0].port
+        elif auth_ports:
+            diag_port = auth_ports[0]
+        else:
+            diag_port = 8000
+    else:
+        diag_port = 8000
     report["diagnostics"] = build_diagnostics_payload(
         model_cache=getattr(args, "model_cache", None),
         model_search_dirs=getattr(args, "model_search_dirs", None),
         include_startup_default_model="model-cache" not in cli_flags,
         deep=bool(getattr(args, "deep", False)),
-        # An explicit --port aims the server checks; the bare default (8008)
-        # exists for the topic bridges and must not move the server probe off
-        # the shipped :8000 default.
-        server_port=(
-            int(raw_port) if ("port" in cli_flags and raw_port is not None) else 8000
-        ),
+        server_host=host,
+        server_port=diag_port,
+        api_key=api_key,
         mlx_info=env.get("mlx") if isinstance(env.get("mlx"), dict) else None,
         thermal_control=thermal_control,
         server_dependencies=server_deps if getattr(args, "deep", False) else None,
     )
     if getattr(args, "explain", False):
-        report["explain"] = _doctor_explain_report(args, cli_flags)
+        report["explain"] = _doctor_explain_report(
+            args, cli_flags, api_key=api_key, key_error=key_error
+        )
     if getattr(args, "topic", None) == "opencode":
         report["opencode"] = _opencode_doctor_report(args)
     if getattr(args, "topic", None) == "pi":
@@ -2729,12 +2785,19 @@ def _build_doctor_report(args: Any) -> dict[str, Any]:
     return report
 
 
-def _doctor_explain_report(args: Any, cli_flags: set[str]) -> dict[str, Any]:
+def _doctor_explain_report(
+    args: Any,
+    cli_flags: set[str],
+    *,
+    api_key: str | None = None,
+    key_error: str | None = None,
+) -> dict[str, Any]:
     """The --explain block: the lane, its sources, and the live demotions."""
 
     from mtplx.lane_explain import build_explain_report
 
-    api_key, _key_error = _resolve_client_api_key(args)
+    if api_key is None and key_error is None:
+        api_key, key_error = _resolve_client_api_key(args)
     base_url = str(getattr(args, "base_url", None) or "").rstrip("/")
     if base_url.endswith("/v1"):
         base_url = base_url[: -len("/v1")]
@@ -2766,6 +2829,8 @@ def _doctor_explain_report(args: Any, cli_flags: set[str]) -> dict[str, Any]:
             family_section.get("family"), detect_total_ram_bytes()
         ),
     )
+    if key_error is not None:
+        report["api_key_error"] = key_error
     if _is_http_auth_error(health):
         report["auth_required"] = True
         report["demotions_note"] = (
@@ -3075,12 +3140,11 @@ def _print_inspect_human(inspection: dict[str, Any]) -> None:
 
 
 def cmd_stop_public(args: Any) -> int:
-    """Stop a running MTPLX server via its health-reported pid."""
+    """Stop a running local MTPLX server via its verified local listener pid."""
 
     from mtplx.daemon_client import (
-        PORT_AUTH_REQUIRED,
-        classify_port_occupant,
-        probe_running_daemons,
+        default_probe_ports,
+        is_loopback_host,
         stop_daemon,
     )
 
@@ -3094,6 +3158,23 @@ def cmd_stop_public(args: Any) -> int:
         else:
             for line in lines:
                 print(line)
+
+    if not is_loopback_host(host):
+        emit(
+            {
+                "ok": False,
+                "reason": "remote_host",
+                "host": host,
+                "error": (
+                    f"Refusing to signal a local PID for non-loopback host {host!r}."
+                ),
+            },
+            lines=[
+                f"Refusing to stop a server on non-loopback host {host!r}; "
+                "mtplx stop only signals local processes on localhost."
+            ],
+        )
+        return 2
 
     try:
         resolved_key = resolve_api_key(
@@ -3112,22 +3193,42 @@ def cmd_stop_public(args: Any) -> int:
         # The app persists its (possibly port-preflight-bumped) port in
         # its settings; without this a bumped daemon is invisible to
         # `mtplx stop` and the user is told nothing is running (QA-121).
-        from mtplx.daemon_client import default_probe_ports
-
         probe_ports = default_probe_ports()
-        daemons = probe_running_daemons(host=host, ports=probe_ports, api_key=api_key)
+        daemons, auth_ports = _discover_live_server_candidates(
+            host, api_key=api_key, ports=probe_ports
+        )
+        candidate_ports = sorted({*(daemon.port for daemon in daemons), *auth_ports})
+        if len(candidate_ports) > 1:
+            daemon_by_port = {daemon.port: daemon for daemon in daemons}
+            lines = ["Multiple MTPLX servers are running:"]
+            for candidate_port in candidate_ports:
+                daemon = daemon_by_port.get(candidate_port)
+                if daemon is not None:
+                    lines.append(
+                        f"  port {daemon.port}  ·  model {daemon.model or '?'}"
+                        f"  ·  started by {daemon.owner_label}"
+                    )
+                else:
+                    lines.append(
+                        f"  port {candidate_port}  ·  authenticated MTPLX server"
+                    )
+            lines.append("Pick one with: mtplx stop --port <port>")
+            emit(
+                {
+                    "ok": False,
+                    "reason": "multiple_servers",
+                    "ports": candidate_ports,
+                },
+                lines=lines,
+            )
+            return 2
         if not daemons:
-            auth_ports = [
-                candidate
-                for candidate in probe_ports
-                if classify_port_occupant(host, candidate, api_key=api_key).kind
-                == PORT_AUTH_REQUIRED
-            ]
             if auth_ports:
                 payload: dict[str, Any] = {
                     "ok": False,
                     "reason": "auth_required",
                     "ports": auth_ports,
+                    "mtplx_confirmed": True,
                 }
                 if len(auth_ports) == 1:
                     payload["port"] = auth_ports[0]
@@ -3162,23 +3263,6 @@ def cmd_stop_public(args: Any) -> int:
                 ],
             )
             return 1
-        if len(daemons) > 1:
-            lines = ["Multiple MTPLX servers are running:"]
-            for daemon in daemons:
-                lines.append(
-                    f"  port {daemon.port}  ·  model {daemon.model or '?'}"
-                    f"  ·  started by {daemon.owner_label}"
-                )
-            lines.append("Pick one with: mtplx stop --port <port>")
-            emit(
-                {
-                    "ok": False,
-                    "reason": "multiple_servers",
-                    "ports": [daemon.port for daemon in daemons],
-                },
-                lines=lines,
-            )
-            return 2
         port = daemons[0].port
 
     grace_s = float(getattr(args, "grace_seconds", 10.0))
@@ -3193,19 +3277,26 @@ def cmd_stop_public(args: Any) -> int:
         )
         return 0
     reason = str(result.get("reason") or "unknown")
-    auth_reason_lines = (
-        [
+    mtplx_confirmed = result.get("mtplx_confirmed", True)
+    if mtplx_confirmed is False:
+        auth_reason_lines = [
+            f"Port {port} returned HTTP {result.get('status') or '401/403'} "
+            "and could not be confirmed as an MTPLX server. Not touching it.",
+            f"If an authenticated MTPLX server runs there, retry with: "
+            f"mtplx stop --port {port} --api-key-file <path>",
+        ]
+    elif api_key:
+        auth_reason_lines = [
             f"Authentication failed for the MTPLX server on port {port} "
             "(HTTP 401/403).",
             "Check --api-key-file, --api-key, or MTPLX_API_KEY.",
         ]
-        if api_key
-        else [
+    else:
+        auth_reason_lines = [
             f"The MTPLX server on port {port} requires an API key.",
             f"Pass --api-key-file <path> or --api-key <key> (or set MTPLX_API_KEY): "
             f"mtplx stop --port {port} --api-key-file <path>",
         ]
-    )
     reason_lines = {
         "no_server": [f"No MTPLX server is listening on port {port}."],
         "auth_required": auth_reason_lines,
@@ -3217,12 +3308,40 @@ def cmd_stop_public(args: Any) -> int:
             "it is likely an older version. Stop it from the terminal "
             "that started it (Ctrl-C)."
         ],
+        "remote_host": [
+            f"Refusing to stop a server on non-loopback host {host!r}; "
+            "mtplx stop only signals local processes on localhost."
+        ],
+        "invalid_pid": [
+            f"Refusing to signal pid {result.get('pid')!r} reported by port {port}: "
+            "invalid process id."
+        ],
+        "pid_mismatch": [
+            f"Refusing to signal pid {result.get('pid')} reported by port {port}: "
+            "that process does not own the listening socket on that port."
+        ],
+        "pid_unverified": [
+            f"Refusing to signal pid {result.get('pid')} reported by port {port}: "
+            "local socket ownership could not be verified."
+        ],
+        "pid_changed": [
+            f"Refusing to send SIGKILL to pid {result.get('pid')}: "
+            "process identity changed after SIGTERM."
+        ],
         "permission_denied": [
             f"No permission to stop the MTPLX server on port {port} "
             f"(pid {result.get('pid')}). It belongs to another user."
         ],
     }
     emit(result, lines=reason_lines.get(reason, [f"Could not stop: {reason}"]))
+    if reason in {
+        "remote_host",
+        "invalid_pid",
+        "pid_mismatch",
+        "pid_unverified",
+        "pid_changed",
+    }:
+        return 2
     return 1
 
 
@@ -3344,15 +3463,6 @@ def cmd_settings_public(args: Any) -> int:
     host = str(getattr(args, "host", "127.0.0.1"))
     raw_port = getattr(args, "port", None)
     cli_flags = getattr(args, "_cli_flags", None)
-    if raw_port is None or (
-        isinstance(cli_flags, (set, frozenset))
-        and "port" not in cli_flags
-        and int(raw_port) == 8000
-    ):
-        port, _, _ = _discover_live_server(host, api_key=api_key)
-    else:
-        port = int(raw_port)
-    base = _server_url(host, port)
     json_output = bool(getattr(args, "json", False))
     action = str(getattr(args, "settings_action", None) or "get")
     pairs = list(getattr(args, "pairs", None) or [])
@@ -3363,6 +3473,46 @@ def cmd_settings_public(args: Any) -> int:
     elif action == "get" and pairs:
         # `mtplx settings depth=2` reads as intent to set.
         action = "set"
+
+    port_unspecified = raw_port is None or (
+        isinstance(cli_flags, (set, frozenset))
+        and "port" not in cli_flags
+        and int(raw_port) == 8000
+    )
+    if port_unspecified:
+        if action == "set":
+            daemons, auth_ports = _discover_live_server_candidates(
+                host, api_key=api_key
+            )
+            candidate_ports = sorted({*(d.port for d in daemons), *auth_ports})
+            if len(candidate_ports) > 1:
+                if json_output:
+                    _print(
+                        {
+                            "ok": False,
+                            "reason": "multiple_servers",
+                            "ports": candidate_ports,
+                            "error": "Multiple MTPLX servers are running; pass --port <port>.",
+                        }
+                    )
+                else:
+                    print(
+                        "Multiple MTPLX servers are running on ports: "
+                        + ", ".join(str(p) for p in candidate_ports)
+                    )
+                    print("Pick one with: mtplx settings set --port <port> ...")
+                return 2
+            if daemons:
+                port = daemons[0].port
+            elif auth_ports:
+                port = auth_ports[0]
+            else:
+                port = 8000
+        else:
+            port, _, _ = _discover_live_server(host, api_key=api_key)
+    else:
+        port = int(raw_port)
+    base = _server_url(host, port)
 
     def fail_unreachable() -> int:
         print(f"No MTPLX server is responding on {base}.")
@@ -3527,7 +3677,23 @@ def _cmd_bench_aime(args: Any) -> int:
     ):
         base = str(raw_url).rstrip("/")
     else:
-        discovered_port, _, _ = _discover_live_server("127.0.0.1", api_key=api_key)
+        daemons, auth_ports = _discover_live_server_candidates(
+            "127.0.0.1", api_key=api_key
+        )
+        candidate_ports = sorted({*(d.port for d in daemons), *auth_ports})
+        if len(candidate_ports) > 1:
+            print(
+                "Multiple MTPLX servers are running on ports: "
+                + ", ".join(str(p) for p in candidate_ports)
+            )
+            print("Pick one with: mtplx bench aime --port <port>")
+            return 2
+        if daemons:
+            discovered_port = daemons[0].port
+        elif auth_ports:
+            discovered_port = auth_ports[0]
+        else:
+            discovered_port, _, _ = _discover_live_server("127.0.0.1", api_key=api_key)
         base = _server_url("127.0.0.1", discovered_port)
     health = _http_json(base + "/health", timeout=3.0, api_key=api_key)
     if not health.get("ok"):
@@ -6309,120 +6475,42 @@ def _pull_failure_hint(exc: BaseException) -> str | None:
     )
 
 
-def cmd_setup_public(args: Any) -> int:
-    """First-time MTPLX setup handler with hardware-aware default model selection."""
-
-    from mtplx.config import DEFAULT_CONFIG_PATH, set_user_config_value
-    from mtplx.default_models import select_default_model
-
-    config_raw = getattr(args, "config", None)
-    config_path = (
-        Path(config_raw).expanduser() if config_raw else DEFAULT_CONFIG_PATH
-    )
-    force = bool(getattr(args, "force", False))
-    dry_run = bool(getattr(args, "dry_run", False))
-    json_mode = bool(getattr(args, "json", False))
-
-    if config_path.exists() and not force and not dry_run:
-        payload = {
-            "action": "setup",
-            "status": "already_configured",
-            "config_path": str(config_path),
-            "next_steps": [
-                "mtplx status",
-                "mtplx start --port 8000",
-                "mtplx connect openwebui",
-            ],
-        }
-        if json_mode:
-            _print(payload)
-        else:
-            print("MTPLX setup")
-            print(f"config already exists: {config_path}")
-            print("next: mtplx status")
-            print("next: mtplx start --port 8000")
-            print("Use --force to rewrite the config.")
-        return 0
-
-    raw_model = getattr(args, "model", None)
-    model = (
-        str(raw_model).strip()
-        if raw_model and str(raw_model).strip()
-        else select_default_model().hf_model
-    )
-    raw_profile = getattr(args, "profile", None)
-    if (
-        bool(getattr(args, "_profile_auto_requested", False))
-        or raw_profile is None
-        or is_auto_profile_name(str(raw_profile))
-    ):
-        config_profile = AUTO_PROFILE_ALIAS
-    else:
-        config_profile = str(raw_profile).strip()
-    cache_dir = getattr(args, "cache_dir", None)
-    thermal_control = getattr(args, "thermal_control", None)
-
-    wrote_config = False
-    if not dry_run and bool(getattr(args, "write", True)):
-        set_user_config_value("model", model, path=config_path)
-        set_user_config_value("profile", config_profile, path=config_path)
-        if cache_dir:
-            set_user_config_value("model_dir", str(cache_dir), path=config_path)
-        if thermal_control:
-            set_user_config_value(
-                "thermal_control", str(thermal_control), path=config_path
-            )
-        wrote_config = True
-
-    downloaded = False
-    if bool(getattr(args, "download", False)) and not dry_run:
-        from mtplx.hf_loader import pull_model
-
-        callback = None
-        if not json_mode:
-            callback = _download_progress_callback()
-        pull_model(model, cache_dir=cache_dir, progress_callback=callback)
-        downloaded = True
-
-    report = {
-        "action": "setup",
-        "status": "dry_run" if dry_run else "configured",
-        "config_path": str(config_path),
-        "model": model,
-        "profile": config_profile,
-        "wrote_config": wrote_config,
-        "downloaded": downloaded,
-        "next_steps": [
-            "mtplx status",
-            "mtplx start --port 8000",
-            "mtplx connect openwebui",
-        ],
-    }
-    if json_mode:
-        _print(report)
-    else:
-        print("MTPLX setup")
-        print(f"config: {config_path}")
-        print(f"model: {model}")
-        print(f"profile: {config_profile}")
-        print("wrote config" if wrote_config else "dry run: no files written")
-        print("next: mtplx status")
-        print("next: mtplx start --port 8000")
-    return 0
-
-
 def cmd_pull_public(args: Any) -> int:
-    from mtplx.default_models import select_default_model
+    from mtplx.default_models import DefaultModelUnavailable, select_default_model
     from mtplx.hf_loader import pull_model, repo_id_from_model_ref
 
-    raw_model = getattr(args, "model", None)
-    model = (
-        str(raw_model).strip()
-        if raw_model and str(raw_model).strip()
-        else select_default_model().hf_model
-    )
     json_mode = bool(getattr(args, "json", False))
     progress_json = bool(getattr(args, "progress_json", False))
+    raw_model = getattr(args, "model", None)
+    if raw_model and str(raw_model).strip():
+        model = str(raw_model).strip()
+    else:
+        try:
+            model = select_default_model().hf_model
+        except DefaultModelUnavailable as exc:
+            if progress_json:
+                print(
+                    json.dumps(
+                        {
+                            "event": "failed",
+                            "error": "default_model_unavailable",
+                            "message": str(exc),
+                            "detail": str(exc),
+                        },
+                        sort_keys=True,
+                    ),
+                    flush=True,
+                )
+            elif json_mode:
+                _print(
+                    {
+                        "error": "default_model_unavailable",
+                        "detail": str(exc),
+                    }
+                )
+            else:
+                print(f"error: {exc}")
+            return 2
     callback = None
 
     def finalize() -> None:
@@ -7106,10 +7194,15 @@ def _cmd_bench_run(args: Any) -> int:
     if (inspection.get("compatibility") or {}).get(
         "runtime_compatibility"
     ) == "native-ar-only":
+        descriptor = descriptor_from_inspection(inspection)
+        model_label = getattr(descriptor, "display_name", None) or "This model"
         _print(
             {
                 "error": "bench run requires an MTP-capable runtime",
-                "detail": "Laguna-S-2.1 is target-only AR; use mtplx run --no-mtp",
+                "detail": (
+                    f"{model_label} is target-only AR; "
+                    "use mtplx serve --generation-mode ar or mtplx run --no-mtp"
+                ),
             }
         )
         return EXIT_UNSUPPORTED_MODEL
@@ -8360,11 +8453,14 @@ def _resolve_client_api_key(args: Any) -> tuple[str | None, str | None]:
     return resolved.value, None
 
 
-def _discover_live_server(
+def _discover_live_server_candidates(
     host: str,
     *,
     api_key: str | None = None,
-) -> tuple[int, bool, dict[str, Any] | None]:
+    ports: Iterable[int] | None = None,
+) -> tuple[list[Any], list[int]]:
+    """Return ``(healthy_daemons, confirmed_auth_ports)`` for ``host``."""
+
     from mtplx.daemon_client import (
         PORT_AUTH_REQUIRED,
         classify_port_occupant,
@@ -8372,14 +8468,35 @@ def _discover_live_server(
         probe_running_daemons,
     )
 
-    probe_ports = default_probe_ports()
+    probe_ports = tuple(ports) if ports is not None else default_probe_ports()
     daemons = probe_running_daemons(host=host, ports=probe_ports, api_key=api_key)
+    healthy_ports = {daemon.port for daemon in daemons}
+    confirmed_auth_ports: list[int] = []
+    for candidate in probe_ports:
+        if candidate in healthy_ports:
+            continue
+        occupant = classify_port_occupant(host, candidate, api_key=api_key)
+        if occupant.kind == PORT_AUTH_REQUIRED and occupant.mtplx_confirmed:
+            confirmed_auth_ports.append(candidate)
+    return daemons, confirmed_auth_ports
+
+
+def _discover_live_server(
+    host: str,
+    *,
+    api_key: str | None = None,
+) -> tuple[int, bool, dict[str, Any] | None]:
+    from mtplx.daemon_client import default_probe_ports
+
+    probe_ports = default_probe_ports()
+    daemons, confirmed_auth_ports = _discover_live_server_candidates(
+        host, api_key=api_key, ports=probe_ports
+    )
     if daemons:
         daemon = daemons[0]
         return daemon.port, False, dict(daemon.health)
-    for candidate in probe_ports:
-        if classify_port_occupant(host, candidate, api_key=api_key).kind == PORT_AUTH_REQUIRED:
-            return candidate, True, None
+    if confirmed_auth_ports:
+        return confirmed_auth_ports[0], True, None
     return (probe_ports[0] if probe_ports else 8000), False, None
 
 
@@ -8389,13 +8506,13 @@ def _http_json(
     timeout: float = 15.0,
     api_key: str | None = None,
 ) -> dict[str, Any]:
+    from mtplx.daemon_client import open_daemon_request
+
     try:
-        headers = {}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-            headers["X-API-Key"] = api_key
-        request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        request = urllib.request.Request(url)
+        with open_daemon_request(
+            request, api_key=api_key, timeout=timeout
+        ) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         with contextlib.suppress(Exception):
@@ -8408,7 +8525,13 @@ def _http_json(
             "error": str(exc),
             "url": url,
         }
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        json.JSONDecodeError,
+        OSError,
+        ValueError,
+    ) as exc:
         return {"ok": False, "error": str(exc), "url": url}
 
 
@@ -8419,19 +8542,19 @@ def _http_post_json(
     timeout: float = 15.0,
     api_key: str | None = None,
 ) -> dict[str, Any]:
+    from mtplx.daemon_client import open_daemon_request
+
     body = json.dumps(payload).encode("utf-8")
-    headers = {"content-type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-        headers["X-API-Key"] = api_key
     request = urllib.request.Request(
         url,
         data=body,
-        headers=headers,
+        headers={"content-type": "application/json"},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_daemon_request(
+            request, api_key=api_key, timeout=timeout
+        ) as response:
             text = response.read().decode("utf-8")
             return {
                 "ok": 200 <= int(response.status) < 300,
@@ -8454,7 +8577,13 @@ def _http_post_json(
             "error": parsed,
             "url": url,
         }
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        json.JSONDecodeError,
+        OSError,
+        ValueError,
+    ) as exc:
         return {"ok": False, "error": str(exc), "url": url}
 
 
@@ -8465,19 +8594,19 @@ def _http_post_text(
     timeout: float = 15.0,
     api_key: str | None = None,
 ) -> dict[str, Any]:
+    from mtplx.daemon_client import open_daemon_request
+
     body = json.dumps(payload).encode("utf-8")
-    headers = {"content-type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-        headers["X-API-Key"] = api_key
     request = urllib.request.Request(
         url,
         data=body,
-        headers=headers,
+        headers={"content-type": "application/json"},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_daemon_request(
+            request, api_key=api_key, timeout=timeout
+        ) as response:
             text = response.read().decode("utf-8", errors="replace")
             return {
                 "ok": 200 <= int(response.status) < 300,
@@ -8496,7 +8625,7 @@ def _http_post_text(
             "error": text[:1200],
             "url": url,
         }
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         return {"ok": False, "error": str(exc), "url": url}
 
 
@@ -9630,11 +9759,27 @@ def _serve_dry_run_payload(
 
 
 def _print_serve_dry_run_human(payload: dict[str, Any]) -> None:
-    _print_serve_start_line("MTPLX quickstart dry run")
+    _print_serve_start_line("MTPLX serve dry run")
     _print_serve_start_line(f"Model: {payload['model']}")
     _print_serve_start_line(f"OpenAI API Base URL: {payload['api_base_url']}")
     _print_serve_start_line("Server command:")
     _print_serve_start_line(f"  {payload['server_command']}")
+
+
+def _call_onboarding_flow(fn: Callable[..., Any], *, explicit_port: bool, **kwargs: Any) -> Any:
+    import inspect
+
+    try:
+        sig = inspect.signature(fn)
+        accepts_explicit = "explicit_port" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_explicit = False
+    if accepts_explicit:
+        kwargs["explicit_port"] = explicit_port
+    return fn(**kwargs)
 
 
 def _serve_should_onboard(args: Any) -> bool:
@@ -9907,13 +10052,6 @@ def cmd_serve_public(args: Any) -> int:
         if dry_run:
             _print_serve_start_line("error: --jit cannot be combined with --dry-run")
             return 2
-        if _port_is_busy(
-            str(getattr(args, "host", "127.0.0.1")), int(getattr(args, "port", 8000))
-        ):
-            _print_serve_start_line(
-                f"error: port {getattr(args, 'port', 8000)} is already in use"
-            )
-            return 2
         from mtplx.server.jit_router import run_jit_router
 
         return run_jit_router(args, list(getattr(args, "_raw_argv", None) or []))
@@ -9925,7 +10063,9 @@ def cmd_serve_public(args: Any) -> int:
     if _serve_should_onboard(args):
         from mtplx.ui.onboarding import PROFILE_AUTO, run_serve_flow
 
-        choice = run_serve_flow(
+        choice = _call_onboarding_flow(
+            run_serve_flow,
+            explicit_port="port" in cli_flags,
             configured_model=getattr(args, "model", None),
             cache_dir=getattr(args, "cache_dir", None),
             search_dirs=getattr(args, "model_search_dirs", None),
@@ -9953,12 +10093,22 @@ def cmd_serve_public(args: Any) -> int:
             except Exception:
                 pass
         chosen_profile = choice.get("profile")
-        if chosen_profile and chosen_profile != PROFILE_AUTO:
+        if chosen_profile == PROFILE_AUTO:
+            # Explicit Auto in the wizard overrides any standing profile pin
+            # from config.toml so per-model resolution decides the launch lane.
+            args.profile = DEFAULT_PROFILE_NAME
+            args._profile_from_config = None
+            args._profile_auto_requested = True
+            args._profile_auto_promoted = False
+            args._cli_flags = set(getattr(args, "_cli_flags", set()) or set())
+            args._cli_flags.discard("profile")
+        elif chosen_profile:
             args.profile = chosen_profile
+            args._profile_from_config = None
+            args._profile_auto_requested = False
+            args._profile_auto_promoted = False
             # An explicit wizard pick is a user decision: record it so
-            # per-model default-profile resolution never overrides it. Auto
-            # is the opposite decision — stamp nothing, so the engine keeps
-            # resolving the launch profile per model.
+            # per-model default-profile resolution never overrides it.
             args._cli_flags = set(getattr(args, "_cli_flags", set()) or set())
             args._cli_flags.add("profile")
         args.max = bool(choice.get("max"))
@@ -10365,13 +10515,19 @@ def cmd_serve_public(args: Any) -> int:
         for reference in getattr(args, attr, None) or []:
             if str(reference).strip():
                 cmd.extend([flag, str(reference)])
-    for flag, attr in (
-        ("--retrieval-max-resident", "retrieval_max_resident"),
-        ("--retrieval-max-tokens", "retrieval_max_tokens"),
-        ("--retrieval-idle-timeout", "retrieval_idle_timeout"),
+    cfg_obj = getattr(args, "mtplx_config", None)
+    for flag, attr, cli_flag in (
+        ("--retrieval-max-resident", "retrieval_max_resident", "retrieval-max-resident"),
+        ("--retrieval-max-tokens", "retrieval_max_tokens", "retrieval-max-tokens"),
+        ("--retrieval-idle-timeout", "retrieval_idle_timeout", "retrieval-idle-timeout"),
     ):
         value = getattr(args, attr, None)
-        if value:
+        if value is None:
+            continue
+        cfg_explicit = (
+            getattr(cfg_obj, attr, None) is not None if cfg_obj is not None else False
+        )
+        if value or cli_flag in cli_flags or cfg_explicit:
             cmd.extend([flag, str(value)])
     if bool(getattr(args, "retrieval_trust_remote_code", False)):
         cmd.append("--retrieval-trust-remote-code")
@@ -10709,13 +10865,15 @@ def cmd_serve_public(args: Any) -> int:
             except Exception:
                 pass
             idle_minutes = _resolve_max_idle_min(args)
-            watchdog = _MaxIdleWatchdog(
-                host=str(getattr(args, "host", "127.0.0.1")),
-                port=int(getattr(args, "port", 8000)),
-                idle_seconds=max(60, idle_minutes * 60),
-                api_key=getattr(args, "api_key", None),
-            )
-            watchdog.start()
+            watchdog: _MaxIdleWatchdog | None = None
+            if idle_minutes > 0:
+                watchdog = _MaxIdleWatchdog(
+                    host=str(getattr(args, "host", "127.0.0.1")),
+                    port=int(getattr(args, "port", 8000)),
+                    idle_seconds=max(60, idle_minutes * 60),
+                    api_key=getattr(args, "api_key", None),
+                )
+                watchdog.start()
             app_parent_pid = _app_parent_pid_from_env(child_env)
             try:
                 return _run_server_child_with_app_parent_watchdog(
@@ -10725,7 +10883,8 @@ def cmd_serve_public(args: Any) -> int:
                     app_parent_pid=app_parent_pid,
                 )
             finally:
-                watchdog.stop()
+                if watchdog is not None:
+                    watchdog.stop()
                 max_session.stop()  # belt-and-suspenders alongside atexit
     app_parent_pid = _app_parent_pid_from_env(child_env_base)
     if app_parent_pid is not None:
@@ -13063,7 +13222,7 @@ def _quickstart_openwebui_payload(
         "context_window": context_window,
         "api_key": "not required for localhost",
         "server_command": (
-            f"mtplx quickstart --host {host} --port {port} "
+            f"mtplx serve --host {host} --port {port} "
             f"--model {shlex.quote(str(getattr(args, 'model', DEFAULT_RUNTIME_MODEL_DIR)))} "
             f"--profile {_resolved_default_profile_name(args)} "
             f"{_fan_mode_command_suffix(args)}"
@@ -13157,7 +13316,7 @@ def _quickstart_pi_payload(
             "/help",
         ],
         "server_command": (
-            f"mtplx quickstart --host {host} --port {port} "
+            f"mtplx serve --host {host} --port {port} "
             f"--model {shlex.quote(str(getattr(args, 'model', DEFAULT_RUNTIME_MODEL_DIR)))} "
             f"--profile {_resolved_default_profile_name(args)} "
             f"{_fan_mode_command_suffix(args)}"
@@ -14176,6 +14335,7 @@ def _with_batching_args(target: Any, source: Any) -> Any:
     for attr, default in (
         ("scheduler_mode", "serial"),
         ("batching_preset", "latency"),
+        ("mtp_batch_numerics", "throughput"),
         ("max_active_requests", None),
         ("decode_batch_max", None),
         ("batch_wait_ms", None),
@@ -14208,6 +14368,11 @@ def _with_server_policy_args(target: Any, source: Any) -> Any:
         "_profile_auto_requested",
         bool(getattr(source, "_profile_auto_requested", False)),
     )
+    setattr(
+        target,
+        "_profile_auto_promoted",
+        bool(getattr(source, "_profile_auto_promoted", False)),
+    )
     # Same contract for the sampler pins: _apply_backend_serve_defaults reads
     # config presence from args.mtplx_config, and these handoffs forward the
     # raw sampler VALUES (a config temperature equal to the 0.6 parser
@@ -14215,6 +14380,7 @@ def _with_server_policy_args(target: Any, source: Any) -> Any:
     setattr(target, "mtplx_config", getattr(source, "mtplx_config", None))
     _with_batching_args(target, source)
     for attr, default in (
+        ("generation_mode", None),
         ("memory_limit", None),
         ("memory_budget", None),
         ("mlx_cache_limit", None),
@@ -15011,8 +15177,9 @@ def _quickstart_use_running_server(
 
         if not attach_probe_enabled():
             return
+        api_key, _ = _resolve_client_api_key(args)
         ports = (own_port, *(port for port in default_probe_ports() if port != own_port))
-        daemons = probe_running_daemons(host=host, ports=ports)
+        daemons = probe_running_daemons(host=host, ports=ports, api_key=api_key)
     except Exception:
         return
     if not daemons:
@@ -15030,6 +15197,7 @@ def _quickstart_use_running_server(
             f"Using it instead of loading a second copy of the model on port {own_port}."
         )
         args.port = daemon.port
+    args._attached_running_port = daemon.port
     model_path = str(daemon.model_path or "")
     if not explicit and model_path and Path(model_path).is_dir():
         args.model = model_path
@@ -15068,6 +15236,8 @@ def _quickstart_autoselect_busy_port(
         return
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
+    if getattr(args, "_attached_running_port", None) == port:
+        return
     try:
         from mtplx.daemon_client import (
             PORT_FOREIGN,
@@ -15080,7 +15250,12 @@ def _quickstart_autoselect_busy_port(
         )
 
         configured = "port" in cli_flags or port == app_configured_port()
-        occupant = classify_port_occupant(host, port)
+        api_key, _ = _resolve_client_api_key(args)
+        occupant = (
+            classify_port_occupant(host, port, api_key=api_key)
+            if api_key
+            else classify_port_occupant(host, port)
+        )
         if occupant.kind == PORT_FOREIGN:
             # Give our own drain the few seconds it needs before treating
             # the listener as a stranger's.
@@ -15687,7 +15862,9 @@ def cmd_quickstart_public(args: Any) -> int:
         # user explicitly skipping the wizard's companion prompt. None
         # means "ask".
         explicit_open_dashboard = getattr(args, "open_dashboard", None)
-        choice = run_quickstart_flow(
+        choice = _call_onboarding_flow(
+            run_quickstart_flow,
+            explicit_port="port" in cli_flags,
             fresh=fresh,
             configured_model=configured_model,
             cache_dir=getattr(args, "cache_dir", None),
@@ -15732,12 +15909,22 @@ def cmd_quickstart_public(args: Any) -> int:
                 # Best-effort: never let an import problem break the wizard.
                 pass
         chosen_profile = choice.get("profile")
-        if chosen_profile and chosen_profile != PROFILE_AUTO:
+        if chosen_profile == PROFILE_AUTO:
+            # Explicit Auto in the wizard overrides any standing profile pin
+            # from config.toml so per-model resolution decides the launch lane.
+            args.profile = DEFAULT_PROFILE_NAME
+            args._profile_from_config = None
+            args._profile_auto_requested = True
+            args._profile_auto_promoted = False
+            args._cli_flags = set(getattr(args, "_cli_flags", set()) or set())
+            args._cli_flags.discard("profile")
+        elif chosen_profile:
             args.profile = chosen_profile
+            args._profile_from_config = None
+            args._profile_auto_requested = False
+            args._profile_auto_promoted = False
             # An explicit wizard pick is a user decision: record it so
-            # per-model default-profile resolution never overrides it. Auto
-            # is the opposite decision — stamp nothing, so the engine keeps
-            # resolving the launch profile per model.
+            # per-model default-profile resolution never overrides it.
             args._cli_flags = set(getattr(args, "_cli_flags", set()) or set())
             args._cli_flags.add("profile")
         if choice.get("max"):
@@ -16282,21 +16469,29 @@ def cmd_metrics_public(args: Any) -> int:
         return 2
     cli_flags = getattr(args, "_cli_flags", None)
     has_cli_flags = isinstance(cli_flags, (set, frozenset))
+    host = str(getattr(args, "host", None) or "127.0.0.1")
     raw_port = getattr(args, "port", None)
     raw_url = getattr(args, "url", None)
+    has_explicit_host = (has_cli_flags and "host" in cli_flags) or (
+        not has_cli_flags and host != "127.0.0.1"
+    )
     if (has_cli_flags and "port" in cli_flags and raw_port is not None) or (
-        not has_cli_flags and raw_port is not None and not raw_url
-    ):
-        base = _server_url("127.0.0.1", int(raw_port))
-    elif raw_url and (
         not has_cli_flags
-        or "url" in cli_flags
-        or str(raw_url).rstrip("/") != "http://127.0.0.1:8000"
+        and raw_port is not None
+        and (not raw_url or str(raw_url).rstrip("/") == "http://127.0.0.1:8000")
+    ):
+        base = _server_url(host, int(raw_port))
+    elif raw_url and (
+        (has_cli_flags and "url" in cli_flags)
+        or (
+            not has_explicit_host
+            and str(raw_url).rstrip("/") != "http://127.0.0.1:8000"
+        )
     ):
         base = str(raw_url).rstrip("/")
     else:
-        discovered_port, _, _ = _discover_live_server("127.0.0.1", api_key=api_key)
-        base = _server_url("127.0.0.1", discovered_port)
+        discovered_port, _, _ = _discover_live_server(host, api_key=api_key)
+        base = _server_url(host, discovered_port)
     count = int(getattr(args, "count", 0) or 0)
     interval = float(getattr(args, "interval", 1.0))
     seen = 0
@@ -16618,7 +16813,7 @@ def cmd_integrate_public(args: Any) -> int:
             "docker_api_base_url": _openwebui_docker_api_base_url(int(args.port)),
             "model_id": model_id,
             "server_command": (
-                f"mtplx serve --profile {_resolved_default_profile_name(args)} --host {args.host} --port {args.port} "
+                f"mtplx serve --profile {_resolved_default_profile_name(args, model=model_id)} --host {args.host} --port {args.port} "
                 "--no-stats-footer"
             ),
             "docker_command": _shell_join(docker_command),
@@ -16714,7 +16909,7 @@ def cmd_integrate_public(args: Any) -> int:
             "server_command": (
                 f"mtplx start {action} --host {args.host} --port {args.port}"
                 if release_gates.offered(action)
-                else f"mtplx serve --profile {_resolved_default_profile_name(args)} "
+                else f"mtplx serve --profile {_resolved_default_profile_name(args, model=model_id)} "
                 f"--host {args.host} --port {args.port} --no-stats-footer"
             ),
             "notes": [
@@ -16783,7 +16978,7 @@ def cmd_integrate_public(args: Any) -> int:
             "live_server": live or None,
             "config_path": str(opencode_config_path()),
             "server_command": (
-                f"mtplx serve --profile {_resolved_default_profile_name(args)} --host {args.host} --port {args.port} "
+                f"mtplx serve --profile {_resolved_default_profile_name(args, model=model_id)} --host {args.host} --port {args.port} "
                 f"{api_key_suffix}--reasoning auto --no-stats-footer"
             ),
             "config": build_opencode_provider_config(
@@ -17584,6 +17779,8 @@ def cmd_model_public(args: Any) -> int:
 
 
 def cmd_config_public(args: Any) -> int:
+    import math
+
     from mtplx.config import (
         CONFIG_VALUE_KEYS,
         load_user_config,
@@ -17596,27 +17793,80 @@ def cmd_config_public(args: Any) -> int:
 
     path = user_config_path(getattr(args, "config", None))
     dry_run = bool(getattr(args, "dry_run", False))
+    json_output = bool(getattr(args, "json", False))
     action = str(getattr(args, "config_action", "") or "")
     if action == "show":
         payload = load_user_config(path).to_dict()
-        if getattr(args, "json", False):
+        if json_output:
             _print(payload)
         else:
             for key, value in payload.items():
                 print(f"{key}: {value}")
         return 0
     if action == "unset":
+        unset_key = str(getattr(args, "key", "")).strip()
         try:
             payload = unset_user_config_key(
-                str(getattr(args, "key", "")), path=path, dry_run=dry_run
+                unset_key, path=path, dry_run=dry_run
             )
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
-        _print(payload)
+        if json_output:
+            _print(payload)
+        elif dry_run:
+            print(f"Would unset {unset_key} in {path}")
+        elif payload.get("removed"):
+            print(f"Removed {unset_key} from {path}")
+        else:
+            print(f"{unset_key} was not set in {path}")
         return 0
     if action == "reset":
+        if not dry_run and not bool(getattr(args, "yes", False)):
+            if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                message = (
+                    f"Refusing to delete {path} without --yes in non-interactive mode. "
+                    "Pass --yes to confirm."
+                )
+                if json_output:
+                    _print(
+                        {
+                            "ok": False,
+                            "error": "confirmation_required",
+                            "config_path": str(path),
+                            "message": message,
+                        }
+                    )
+                else:
+                    print(message, file=sys.stderr)
+                return 2
+            answer = (
+                input(
+                    f"Delete {path} (including any custom sections) and restore defaults? [y/N] "
+                )
+                .strip()
+                .lower()
+            )
+            if answer not in {"y", "yes"}:
+                if json_output:
+                    _print(
+                        {
+                            "ok": False,
+                            "aborted": True,
+                            "config_path": str(path),
+                        }
+                    )
+                else:
+                    print("Aborted; config unchanged.")
+                return 1
         payload = reset_user_config(path=path, dry_run=dry_run)
-        _print(payload)
+        if json_output:
+            _print(payload)
+        elif dry_run:
+            print(f"Would delete {path} to restore defaults")
+        elif payload.get("existed"):
+            print(f"Reset {path} (deleted config file)")
+        else:
+            print(f"Config file already absent: {path}")
         return 0
     if action != "set":
         raise SystemExit(f"unknown config action: {action}")
@@ -17645,7 +17895,7 @@ def cmd_config_public(args: Any) -> int:
             value = AUTO_PROFILE_ALIAS
         else:
             try:
-                value = resolve_profile_name(value)
+                value = resolve_profile_name(value.strip().lower())
             except ValueError as exc:
                 raise SystemExit(str(exc)) from None
     if key == "thermal_control" and value not in {"auto", "none"}:
@@ -17696,6 +17946,7 @@ def cmd_config_public(args: Any) -> int:
         "ram_session_cache_max_entries",
         "context_window",
         "top_k",
+        "retrieval_max_resident",
     }:
         try:
             value = int(value)
@@ -17703,12 +17954,28 @@ def cmd_config_public(args: Any) -> int:
             raise SystemExit(f"{key} must be a whole number, got {value!r}") from None
         if value < 1:
             raise SystemExit(f"{key} must be >= 1")
-    if key in {"batch_wait_ms", "temperature", "top_p"}:
+    if key == "retrieval_max_tokens":
+        try:
+            value = int(value)
+        except ValueError:
+            raise SystemExit(f"{key} must be a whole number, got {value!r}") from None
+        if value < 0:
+            raise SystemExit(f"{key} must be >= 0")
+    if key in {"batch_wait_ms", "temperature", "top_p", "retrieval_idle_timeout"}:
         try:
             value = float(value)
         except ValueError:
             raise SystemExit(f"{key} must be a number, got {value!r}") from None
-    if key in {"experimental_mtp_cohorts", "ram_session_block_prefix_restore"}:
+        if not math.isfinite(value):
+            raise SystemExit(f"{key} must be a finite number")
+        if key == "retrieval_idle_timeout" and value < 0.0:
+            raise SystemExit("retrieval_idle_timeout must be >= 0")
+    if key in {
+        "allow_swap",
+        "experimental_mtp_cohorts",
+        "ram_session_block_prefix_restore",
+        "retrieval_trust_remote_code",
+    }:
         value = _parse_config_bool(value, key=key)
     from mtplx import client_opening
 
@@ -17717,8 +17984,16 @@ def cmd_config_public(args: Any) -> int:
             value = client_opening.validate_choice(client_opening.CONFIG_KEYS[key], value)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
-    payload = set_user_config_value(key, value, path=path, dry_run=dry_run)
-    _print(payload)
+    try:
+        payload = set_user_config_value(key, value, path=path, dry_run=dry_run)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if json_output:
+        _print(payload)
+    elif dry_run:
+        print(f"Would set {key} = {json.dumps(value, default=str)} in {path}")
+    else:
+        print(f"Set {key} = {json.dumps(value, default=str)} in {path}")
     return 0
 
 

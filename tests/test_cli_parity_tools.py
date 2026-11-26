@@ -21,11 +21,13 @@ class _ParityStubHandler(BaseHTTPRequestHandler):
     def log_message(self, *_args) -> None:  # noqa: N802 - stdlib signature
         return
 
-    def _json(self, payload, status: int = 200) -> None:
+    def _json(self, payload, status: int = 200, *, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -38,7 +40,16 @@ class _ParityStubHandler(BaseHTTPRequestHandler):
         x_key = self.headers.get("X-API-Key") or ""
         if auth == f"Bearer {expected}" or x_key == expected:
             return True
-        self._json({"error": {"message": "unauthorized"}}, status=401)
+        self._json(
+            {
+                "error": {
+                    "message": "missing or invalid API key",
+                    "type": "authentication_error",
+                }
+            },
+            status=401,
+            extra_headers={"WWW-Authenticate": "Bearer"},
+        )
         return False
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib signature

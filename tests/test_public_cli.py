@@ -6803,7 +6803,7 @@ def test_config_set_dry_run_uses_selected_path(tmp_path, capsys):
     config = tmp_path / "config.toml"
 
     code = main(
-        ["config", "set", "profile", "exact", "--config", str(config), "--dry-run"]
+        ["config", "set", "profile", "exact", "--config", str(config), "--dry-run", "--json"]
     )
 
     payload = json.loads(capsys.readouterr().out)
@@ -6824,6 +6824,7 @@ def test_config_set_writes_model_directory_array(tmp_path, capsys):
             '["/models/archive", "/models/external"]',
             "--config",
             str(config),
+            "--json",
         ]
     )
 
@@ -10623,12 +10624,19 @@ def test_start_and_serve_help_have_grouped_sections_and_clean_scrubbing(capsys):
         ):
             assert hidden_flag not in out, (cmd, hidden_flag)
         assert "froggeric" not in out
-        assert "{local_qwen36,tokenizer}" in out
+        assert "--chat-template-profile" not in out
+        assert "mtplx help flags" in out
         assert "PR #391" not in out
         assert "#448" not in out
         assert "#548" not in out
         assert "swival" not in out.lower()
         assert "for Open WebUI path" not in out
+
+    # Advanced flags stay documented in `mtplx help flags` with clean metavar.
+    assert main(["help", "flags"]) == 0
+    flags_out = capsys.readouterr().out
+    assert "{local_qwen36,tokenizer}" in flags_out
+    assert "froggeric" not in flags_out
 
 
 def test_cli_flag_parity_gaps_are_wired():

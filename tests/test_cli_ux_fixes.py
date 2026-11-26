@@ -32,8 +32,16 @@ class _AuthStubHandler(BaseHTTPRequestHandler):
             auth = self.headers.get("Authorization") or ""
             x_key = self.headers.get("X-API-Key") or ""
             if auth != f"Bearer {expected}" and x_key != expected:
-                body = json.dumps({"error": "unauthorized"}).encode("utf-8")
+                body = json.dumps(
+                    {
+                        "error": {
+                            "message": "missing or invalid API key",
+                            "type": "authentication_error",
+                        }
+                    }
+                ).encode("utf-8")
                 self.send_response(401)
+                self.send_header("WWW-Authenticate", "Bearer")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -200,7 +208,13 @@ def test_config_set_unset_reset_preserves_comments_and_validates_keys(tmp_path, 
     # Live unset removes only profile, preserving comments, temperature, and table.
     assert (
         public.cmd_config_public(
-            SimpleNamespace(config_action="unset", key="profile", config=str(cfg), dry_run=False)
+            SimpleNamespace(
+                config_action="unset",
+                key="profile",
+                config=str(cfg),
+                dry_run=False,
+                json=True,
+            )
         )
         == 0
     )
@@ -221,10 +235,16 @@ def test_config_set_unset_reset_preserves_comments_and_validates_keys(tmp_path, 
     assert "must be one of:" in str(exc_info.value)
     assert "profile" in str(exc_info.value)
 
-    # Reset deletes config file cleanly.
+    # Reset deletes config file cleanly when confirmed with --yes.
     assert (
         public.cmd_config_public(
-            SimpleNamespace(config_action="reset", config=str(cfg), dry_run=False)
+            SimpleNamespace(
+                config_action="reset",
+                config=str(cfg),
+                dry_run=False,
+                yes=True,
+                json=True,
+            )
         )
         == 0
     )
@@ -408,16 +428,21 @@ def test_setup_and_pull_default_to_selected_model(tmp_path, monkeypatch, capsys)
     )
 
     cfg = tmp_path / "setup.toml"
-    rc = public.cmd_setup_public(
-        SimpleNamespace(config=str(cfg), model=None, force=False, dry_run=False, json=True)
-    )
+    rc = cli.main(["setup", "--config", str(cfg), "--json"])
     assert rc == 0
     setup_out = json.loads(capsys.readouterr().out)
     assert setup_out["model"] == "FakeOrg/Default-27B"
-    assert setup_out["profile"] == "auto"
-    assert "mtplx start --port 8000" in setup_out["next_steps"]
+    assert setup_out["profile"]["name"] == "auto"
     assert all("quickstart" not in step for step in setup_out["next_steps"])
     assert mtplx_config.load_user_config(cfg).profile == "auto"
+
+    # Re-running setup without --force reports already_configured with modern next_steps.
+    rc_again = cli.main(["setup", "--config", str(cfg), "--json"])
+    assert rc_again == 0
+    again_out = json.loads(capsys.readouterr().out)
+    assert again_out["status"] == "already_configured"
+    assert "mtplx start --port 8000" in again_out["next_steps"]
+    assert all("quickstart" not in step for step in again_out["next_steps"])
 
     pull_rc = public.cmd_pull_public(
         SimpleNamespace(model=None, cache_dir=None, revision=None, json=True)

@@ -420,7 +420,11 @@ def test_stop_daemon_terminates_with_sigterm():
                 alive["value"] = False
 
         result = stop_daemon(
-            "127.0.0.1", port, kill=fake_kill, sleep=lambda _s: None
+            "127.0.0.1",
+            port,
+            kill=fake_kill,
+            sleep=lambda _s: None,
+            verify_pid_owner=lambda _p, _pid: True,
         )
 
     assert result["ok"] is True
@@ -443,6 +447,7 @@ def test_stop_daemon_escalates_to_sigkill_after_grace():
             grace_s=0.0,
             kill=fake_kill,
             sleep=lambda _s: None,
+            verify_pid_owner=lambda _p, _pid: True,
         )
 
     assert result["ok"] is True
@@ -998,7 +1003,10 @@ def test_stop_daemon_reports_auth_required_and_stops_when_keyed():
                 raise ProcessLookupError
 
         unauthed = stop_daemon("127.0.0.1", port, kill=fake_kill, sleep=lambda _s: None)
-        assert unauthed == {"ok": False, "reason": "auth_required", "port": port}
+        assert unauthed["ok"] is False
+        assert unauthed["reason"] == "auth_required"
+        assert unauthed["port"] == port
+        assert unauthed["mtplx_confirmed"] is True
         assert kills == []
 
         authed = stop_daemon(
@@ -1008,6 +1016,7 @@ def test_stop_daemon_reports_auth_required_and_stops_when_keyed():
             grace_s=1.0,
             kill=fake_kill,
             sleep=lambda _s: None,
+            verify_pid_owner=lambda _p, _pid: True,
         )
         assert authed["ok"] is True
         assert authed["pid"] == 9876
@@ -1031,13 +1040,16 @@ def test_cli_stop_parser_accepts_api_key_and_api_key_file():
 
 
 def test_cmd_stop_public_handles_keyed_server_and_missing_key(monkeypatch, tmp_path, capsys):
+    import os
+
     monkeypatch.delenv("MTPLX_API_KEY", raising=False)
     monkeypatch.delenv("MTPLX_AUTH", raising=False)
     key_file = tmp_path / "api-key"
     key_file.write_text("file-secret-key\n", encoding="utf-8")
+    real_pid = os.getpid()
 
     with _stub_daemon(
-        {"model": "m", "pid": 5555, "required_api_key": "file-secret-key"}
+        {"model": "m", "pid": real_pid, "required_api_key": "file-secret-key"}
     ) as server:
         port = server.server_address[1]
 
@@ -1059,7 +1071,7 @@ def test_cmd_stop_public_handles_keyed_server_and_missing_key(monkeypatch, tmp_p
         assert "--api-key" in text_out
         assert "not by an MTPLX server" not in text_out
 
-        # (b) Stop with --api-key succeeds.
+        # (b) Stop with --api-key succeeds (real local socket ownership verified against os.getpid()).
         stop_calls: list[tuple[int, str | None]] = []
 
         def fake_stop(host: str, target_port: int, *, grace_s: float = 10.0, api_key: str | None = None):
@@ -1084,7 +1096,7 @@ def test_cmd_stop_public_handles_keyed_server_and_missing_key(monkeypatch, tmp_p
         assert rc_key == 0
         payload_key = json.loads(capsys.readouterr().out)
         assert payload_key["ok"] is True
-        assert payload_key["pid"] == 5555
+        assert payload_key["pid"] == real_pid
 
         # (c) Stop with --api-key-file reads key from file and succeeds.
         rc_file = public.cmd_stop_public(

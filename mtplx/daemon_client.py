@@ -12,14 +12,17 @@ bootstraps.
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import suppress
 from dataclasses import dataclass
@@ -72,6 +75,238 @@ def _connect_host(host: str) -> str:
     return "127.0.0.1" if host in {"0.0.0.0", "::"} else host
 
 
+def is_loopback_host(host: str | None) -> bool:
+    """Return True iff ``host`` names this local machine (loopback or local bind)."""
+
+    raw = str(host or "").strip().lower()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if not raw:
+        return False
+    if raw in {"localhost", "0.0.0.0", "::"}:
+        return True
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return False
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int] | None:
+    parsed = urllib.parse.urlsplit(str(url or ""))
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, hostname, int(port))
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse cross-origin HTTP redirects so credentials never leak to another host/port."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        src_origin = _origin_tuple(req.full_url)
+        dst_origin = _origin_tuple(resolved)
+        if src_origin is None or dst_origin is None or src_origin != dst_origin:
+            raise urllib.error.URLError(
+                f"refused cross-origin redirect from {req.full_url} to {resolved}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _open_same_origin(request: urllib.request.Request, *, timeout: float) -> Any:
+    opener = urllib.request.build_opener(_SameOriginRedirectHandler())
+    return opener.open(request, timeout=timeout)
+
+
+def _is_mtplx_health_payload(payload: Any) -> bool:
+    """Return True iff a ``/health`` JSON document genuinely identifies MTPLX."""
+
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return False
+    if isinstance(payload.get("startup"), dict):
+        return True
+    if payload.get("jit") is True:
+        return True
+    if "model" in payload and any(
+        key in payload
+        for key in (
+            "model_path",
+            "profile",
+            "settings",
+            "scheduler",
+            "backend",
+            "runtime_mode",
+            "execution_window",
+            "mtp_depth",
+            "mtplx_version",
+        )
+    ):
+        return True
+    return False
+
+
+def _is_mtplx_auth_challenge(status: int, headers: Any, body: bytes) -> bool:
+    """Confirm whether an HTTP 401/403 response came from an MTPLX auth gate."""
+
+    if status not in (401, 403):
+        return False
+    www_auth = ""
+    if headers is not None:
+        try:
+            www_auth = str(headers.get("WWW-Authenticate") or "").strip().lower()
+        except Exception:
+            www_auth = ""
+        try:
+            for key in headers.keys():
+                if str(key).lower().startswith("x-mtplx-"):
+                    return True
+        except Exception:
+            pass
+    if www_auth and not www_auth.startswith("bearer"):
+        # Basic / Digest / NTLM / etc. challenges never come from MTPLX.
+        return False
+    if not body:
+        return False
+    try:
+        payload = json.loads(body.decode("utf-8", errors="replace"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    err = payload.get("error")
+    if isinstance(err, dict):
+        err_type = str(err.get("type") or "").strip().lower()
+        err_code = str(err.get("code") or "").strip().lower()
+        err_msg = str(err.get("message") or "").strip().lower()
+        if err_type in {"authentication_error", "invalid_api_key", "origin_error"}:
+            return True
+        if err_code == "invalid_api_key":
+            return True
+        if "api key" in err_msg or "mtplx" in err_msg:
+            return True
+    return False
+
+
+def _probe_mtplx_dashboard_identity(
+    scheme: str,
+    netloc: str,
+    *,
+    timeout: float = 1.0,
+) -> bool:
+    """Credential-free probe of ``/dashboard`` (served unauthenticated by MTPLX)."""
+
+    url = f"{scheme}://{netloc}/dashboard"
+    request = urllib.request.Request(url)
+    try:
+        with _open_same_origin(request, timeout=min(float(timeout), 1.0)) as response:
+            headers = getattr(response, "headers", None)
+            if headers is not None:
+                for key in headers.keys():
+                    if str(key).lower().startswith("x-mtplx-"):
+                        return True
+            snippet = response.read(4096).decode("utf-8", errors="replace")
+            return "mtplx" in snippet.lower()
+    except Exception:
+        return False
+
+
+def _verify_mtplx_origin(
+    scheme: str,
+    netloc: str,
+    *,
+    timeout: float = 1.5,
+) -> bool:
+    """Confirm that ``scheme://netloc`` is an MTPLX server without sending credentials."""
+
+    health_url = f"{scheme}://{netloc}/health"
+    request = urllib.request.Request(health_url)
+    try:
+        with _open_same_origin(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return _is_mtplx_health_payload(payload)
+    except urllib.error.HTTPError as exc:
+        body = b""
+        with suppress(Exception):
+            body = exc.read(4096)
+        headers = getattr(exc, "headers", None)
+        code = int(exc.code)
+        with suppress(Exception):
+            exc.close()
+        if code in (401, 403):
+            return _is_mtplx_auth_challenge(code, headers, body) or _probe_mtplx_dashboard_identity(
+                scheme, netloc, timeout=timeout
+            )
+        return False
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        OSError,
+    ):
+        return False
+
+
+def open_daemon_request(
+    request: urllib.request.Request,
+    *,
+    api_key: str | None = None,
+    timeout: float = 5.0,
+    verify_origin: bool = True,
+) -> Any:
+    """Open an HTTP request against an MTPLX daemon safely.
+
+    - Rejects cross-origin redirects so bearer tokens can never be forwarded to
+      another host or port.
+    - When credentials are present (``api_key`` or an existing Authorization /
+      X-API-Key header) and ``verify_origin`` is True, verifies the target
+      origin speaks MTPLX via a credential-free probe BEFORE attaching or
+      sending credentials.
+    """
+
+    parsed = urllib.parse.urlsplit(request.full_url)
+    origin = _origin_tuple(request.full_url)
+    if origin is None:
+        raise urllib.error.URLError(f"unsupported daemon request URL: {request.full_url}")
+
+    has_existing_auth = request.has_header("Authorization") or request.has_header("X-api-key")
+    has_credentials = bool(api_key) or has_existing_auth
+    if has_credentials and verify_origin:
+        if not _verify_mtplx_origin(parsed.scheme.lower(), parsed.netloc, timeout=min(float(timeout), 2.0)):
+            raise urllib.error.URLError(
+                f"refused to send API key to unverified non-MTPLX server at {parsed.scheme}://{parsed.netloc}"
+            )
+
+    headers = dict(request.header_items())
+    if api_key:
+        if not any(k.lower() == "authorization" for k in headers):
+            headers["Authorization"] = f"Bearer {api_key}"
+        if not any(k.lower() == "x-api-key" for k in headers):
+            headers["X-API-Key"] = api_key
+
+    outgoing = urllib.request.Request(
+        request.full_url,
+        data=request.data,
+        headers=headers,
+        method=request.get_method(),
+    )
+    return _open_same_origin(outgoing, timeout=timeout)
+
+
 def port_is_open(host: str, port: int, *, timeout: float = 0.2) -> bool:
     try:
         with socket.create_connection((_connect_host(host), int(port)), timeout=timeout):
@@ -84,6 +319,28 @@ def port_is_open(host: str, port: int, *, timeout: float = 0.2) -> bool:
 class _HealthProbeResult:
     daemon: RunningDaemon | None = None
     auth_required: bool = False
+    mtplx_confirmed: bool = False
+    auth_status: int | None = None
+
+
+def _daemon_from_health_payload(host: str, port: int, payload: Mapping[str, Any]) -> RunningDaemon:
+    startup = payload.get("startup")
+    startup = startup if isinstance(startup, dict) else {}
+    launch_id = startup.get("launch_id")
+    raw_pid = startup.get("pid")
+    pid = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+    return RunningDaemon(
+        host=_connect_host(host),
+        port=int(port),
+        model=(str(payload.get("model")) if payload.get("model") else None),
+        model_path=(
+            str(payload.get("model_path")) if payload.get("model_path") else None
+        ),
+        launch_id=(str(launch_id) if launch_id else None),
+        pid=pid,
+        api_key_required=bool(startup.get("api_key_required")),
+        health=payload,
+    )
 
 
 def _probe_daemon_health(
@@ -93,20 +350,37 @@ def _probe_daemon_health(
     timeout: float = 1.5,
     api_key: str | None = None,
 ) -> _HealthProbeResult:
-    """Query ``/health`` on ``host:port`` and preserve auth rejections."""
+    """Query ``/health`` on ``host:port`` credential-free first, then authenticate
+    only after confirming MTPLX identity."""
 
-    url = f"http://{_connect_host(host)}:{int(port)}/health"
-    headers: dict[str, str] = {}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    request = urllib.request.Request(url, headers=headers)
+    connect_host = _connect_host(host)
+    netloc = f"{connect_host}:{int(port)}"
+    url = f"http://{netloc}/health"
+
+    # Phase 1: Always probe without credentials so an API key is never sent
+    # to a non-MTPLX listener or across a redirect.
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open_same_origin(urllib.request.Request(url), timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        body = b""
+        with suppress(Exception):
+            body = exc.read(4096)
+        headers = getattr(exc, "headers", None)
+        code = int(exc.code)
         with suppress(Exception):
             exc.close()
-        return _HealthProbeResult(auth_required=exc.code in (401, 403))
+        if code not in (401, 403):
+            return _HealthProbeResult()
+        confirmed = _is_mtplx_auth_challenge(code, headers, body) or _probe_mtplx_dashboard_identity(
+            "http", netloc, timeout=timeout
+        )
+        if not confirmed or not api_key:
+            return _HealthProbeResult(
+                auth_required=True,
+                mtplx_confirmed=confirmed,
+                auth_status=code,
+            )
     except (
         urllib.error.URLError,
         TimeoutError,
@@ -115,25 +389,44 @@ def _probe_daemon_health(
         OSError,
     ):
         return _HealthProbeResult()
-    if not isinstance(payload, dict) or payload.get("ok") is not True:
-        return _HealthProbeResult()
-    startup = payload.get("startup")
-    startup = startup if isinstance(startup, dict) else {}
-    launch_id = startup.get("launch_id")
-    pid = startup.get("pid")
-    return _HealthProbeResult(
-        daemon=RunningDaemon(
-            host=_connect_host(host),
-            port=int(port),
-            model=(str(payload.get("model")) if payload.get("model") else None),
-            model_path=(
-                str(payload.get("model_path")) if payload.get("model_path") else None
-            ),
-            launch_id=(str(launch_id) if launch_id else None),
-            pid=(int(pid) if isinstance(pid, int) else None),
-            api_key_required=bool(startup.get("api_key_required")),
-            health=payload,
+    else:
+        if not _is_mtplx_health_payload(payload):
+            return _HealthProbeResult()
+        return _HealthProbeResult(
+            daemon=_daemon_from_health_payload(host, port, payload),
+            mtplx_confirmed=True,
         )
+
+    # Phase 2: Target confirmed as an authenticated MTPLX server and we have a key.
+    auth_request = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    try:
+        with _open_same_origin(auth_request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        with suppress(Exception):
+            exc.close()
+        return _HealthProbeResult(
+            auth_required=code in (401, 403),
+            mtplx_confirmed=True,
+            auth_status=code if code in (401, 403) else None,
+        )
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        OSError,
+    ):
+        return _HealthProbeResult()
+    if not _is_mtplx_health_payload(payload):
+        return _HealthProbeResult()
+    return _HealthProbeResult(
+        daemon=_daemon_from_health_payload(host, port, payload),
+        mtplx_confirmed=True,
     )
 
 
@@ -228,6 +521,8 @@ PORT_FOREIGN = "foreign"
 class PortOccupant:
     kind: str  # free | app_daemon | mtplx_server | auth_required | foreign
     daemon: RunningDaemon | None = None
+    mtplx_confirmed: bool = False
+    auth_status: int | None = None
 
 
 def classify_port_occupant(
@@ -242,7 +537,8 @@ def classify_port_occupant(
     ``app_daemon``: a healthy MTPLX server launched by the macOS app
     (``startup.launch_id`` present). ``mtplx_server``: a healthy MTPLX
     server without a launch id (an older CLI ``mtplx serve`` terminal).
-    ``auth_required``: a server on the port answered HTTP 401/403 to ``/health``.
+    ``auth_required``: a server on the port answered HTTP 401/403 to ``/health``
+    (check ``mtplx_confirmed`` before naming it MTPLX).
     ``foreign``: something is listening but does not speak MTPLX health.
     """
 
@@ -250,13 +546,17 @@ def classify_port_occupant(
         return PortOccupant(kind=PORT_FREE)
     probe = _probe_daemon_health(host, port, timeout=timeout, api_key=api_key)
     if probe.auth_required:
-        return PortOccupant(kind=PORT_AUTH_REQUIRED)
+        return PortOccupant(
+            kind=PORT_AUTH_REQUIRED,
+            mtplx_confirmed=probe.mtplx_confirmed,
+            auth_status=probe.auth_status,
+        )
     daemon = probe.daemon
     if daemon is None:
         return PortOccupant(kind=PORT_FOREIGN)
     if daemon.owned_by_app:
-        return PortOccupant(kind=PORT_APP_DAEMON, daemon=daemon)
-    return PortOccupant(kind=PORT_MTPLX_SERVER, daemon=daemon)
+        return PortOccupant(kind=PORT_APP_DAEMON, daemon=daemon, mtplx_confirmed=True)
+    return PortOccupant(kind=PORT_MTPLX_SERVER, daemon=daemon, mtplx_confirmed=True)
 
 
 def app_configured_port() -> int | None:
@@ -329,11 +629,14 @@ class ForeignListener:
 
 
 def listening_process_ids(port: int) -> list[int]:
-    """PIDs with a TCP listener on ``port`` (``/usr/sbin/lsof``; empty on failure)."""
+    """PIDs with a TCP listener on ``port`` (``lsof``; empty on failure)."""
 
+    lsof_bin = "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else shutil.which("lsof")
+    if not lsof_bin:
+        return []
     try:
         proc = subprocess.run(
-            ["/usr/sbin/lsof", "-nP", f"-iTCP:{int(port)}", "-sTCP:LISTEN", "-t"],
+            [lsof_bin, "-nP", f"-iTCP:{int(port)}", "-sTCP:LISTEN", "-t"],
             capture_output=True,
             text=True,
             timeout=10.0,
@@ -460,10 +763,18 @@ def port_busy_advice(
             f"mtplx stop --port {port}",
         ]
     if occupant.kind == PORT_AUTH_REQUIRED:
+        if occupant.mtplx_confirmed:
+            return [
+                f"Port {port} is a running MTPLX server that requires an API key.",
+                f"Stop it with: mtplx stop --port {port} --api-key-file <path> "
+                "(or --api-key <key>).",
+            ]
+        status_text = f"HTTP {occupant.auth_status}" if occupant.auth_status else "HTTP 401/403"
         return [
-            f"Port {port} is a running MTPLX server that requires an API key.",
-            f"Stop it with: mtplx stop --port {port} --api-key-file <path> "
-            "(or --api-key <key>).",
+            f"Port {port} returned {status_text} (authentication required), and its "
+            "identity could not be confirmed as MTPLX.",
+            f"If it is an authenticated MTPLX server, pass --api-key-file <path> "
+            f"or --api-key <key> (e.g. mtplx stop --port {port} --api-key-file <path>).",
         ]
     if listener is not None and listener.owned_by_app:
         return [
@@ -508,6 +819,54 @@ def find_free_port(
 # ---------- stopping a daemon -------------------------------------------------
 
 
+def _process_identity(pid: int) -> tuple[str | None, str | None]:
+    """Snapshot ``(start_time, command)`` for ``pid`` to detect PID recycling."""
+
+    try:
+        proc = subprocess.run(
+            ["/bin/ps", "-o", "lstart=,command=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return (None, None)
+    if proc.returncode != 0:
+        return (None, None)
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        return (None, None)
+    line = lines[0]
+    parts = line.split(None, 5)
+    if len(parts) >= 6:
+        return (" ".join(parts[:5]), parts[5])
+    return (line, None)
+
+
+def _pid_looks_like_local_mtplx(pid: int) -> bool:
+    if process_app_launch_id(pid):
+        return True
+    _lstart, command = _process_identity(pid)
+    if command:
+        lowered = command.lower()
+        return "mtplx" in lowered and ("openai" in lowered or "serve" in lowered or "jit_router" in lowered)
+    return False
+
+
+def _verify_local_pid_owns_port(pid: int, port: int) -> tuple[bool, str]:
+    """Confirm that local ``pid`` owns the TCP listener on ``port`` before signaling."""
+
+    listening = listening_process_ids(port)
+    if listening:
+        if pid in listening:
+            return True, "ok"
+        return False, "pid_mismatch"
+    if _pid_looks_like_local_mtplx(pid):
+        return True, "ok"
+    return False, "pid_unverified"
+
+
 def stop_daemon(
     host: str,
     port: int,
@@ -517,24 +876,65 @@ def stop_daemon(
     api_key: str | None = None,
     kill: Callable[[int, int], None] = os.kill,
     sleep: Callable[[float], None] = time.sleep,
+    verify_pid_owner: Callable[[int, int], bool] | None = None,
 ) -> dict[str, Any]:
-    """Stop the MTPLX daemon on ``host:port`` via its health-reported pid.
+    """Stop the local MTPLX daemon on ``host:port`` via its verified local pid.
 
-    SIGTERM first, ``grace_s`` of polling for exit, SIGKILL as a last
-    resort. Refuses (with a reason) when the port has no MTPLX daemon or
-    the daemon does not report a pid.
+    Refuses non-loopback hosts outright (never passes a remote server's PID
+    to local ``os.kill``). On loopback, verifies the PID is ``> 1`` and owns
+    the local listening socket on ``port`` before ``SIGTERM`` and rechecks
+    ownership/identity before escalating to ``SIGKILL``.
     """
+
+    if not is_loopback_host(host):
+        return {
+            "ok": False,
+            "reason": "remote_host",
+            "host": str(host),
+            "port": int(port),
+        }
 
     occupant = classify_port_occupant(host, port, timeout=timeout, api_key=api_key)
     if occupant.kind == PORT_FREE:
         return {"ok": False, "reason": "no_server", "port": int(port)}
     if occupant.kind == PORT_AUTH_REQUIRED:
-        return {"ok": False, "reason": "auth_required", "port": int(port)}
+        result: dict[str, Any] = {
+            "ok": False,
+            "reason": "auth_required",
+            "port": int(port),
+            "mtplx_confirmed": occupant.mtplx_confirmed,
+        }
+        if occupant.auth_status is not None:
+            result["status"] = occupant.auth_status
+        return result
     if occupant.kind == PORT_FOREIGN:
         return {"ok": False, "reason": "not_mtplx", "port": int(port)}
     daemon = occupant.daemon
     if daemon is None or daemon.pid is None:
         return {"ok": False, "reason": "no_pid", "port": int(port)}
+    if isinstance(daemon.pid, bool) or not isinstance(daemon.pid, int) or daemon.pid <= 1:
+        return {
+            "ok": False,
+            "reason": "invalid_pid",
+            "pid": daemon.pid,
+            "port": int(port),
+        }
+
+    if verify_pid_owner is not None:
+        owner_ok = bool(verify_pid_owner(daemon.pid, int(port)))
+        owner_reason = "ok" if owner_ok else "pid_mismatch"
+    else:
+        owner_ok, owner_reason = _verify_local_pid_owns_port(daemon.pid, int(port))
+    if not owner_ok:
+        return {
+            "ok": False,
+            "reason": owner_reason,
+            "pid": daemon.pid,
+            "port": int(port),
+        }
+
+    pre_launch_id = process_app_launch_id(daemon.pid)
+    pre_identity = _process_identity(daemon.pid)
 
     def process_alive() -> bool:
         try:
@@ -544,6 +944,23 @@ def stop_daemon(
         except PermissionError:
             return True
         return True
+
+    def still_same_target_before_sigkill() -> bool:
+        if verify_pid_owner is not None:
+            return bool(verify_pid_owner(daemon.pid, int(port)))
+        listening = listening_process_ids(int(port))
+        if daemon.pid in listening:
+            return True
+        if listening:
+            # Another process now owns this port — refuse to SIGKILL old PID.
+            return False
+        # Listening socket may already have closed during graceful shutdown;
+        # require an exact identity match so a recycled PID is never SIGKILLed.
+        if pre_launch_id is not None:
+            return process_app_launch_id(daemon.pid) == pre_launch_id
+        if pre_identity != (None, None):
+            return _process_identity(daemon.pid) == pre_identity
+        return False
 
     try:
         kill(daemon.pid, signal.SIGTERM)
@@ -572,6 +989,20 @@ def stop_daemon(
                 "signal": "SIGTERM",
             }
         sleep(0.2)
+    if not process_alive():
+        return {
+            "ok": True,
+            "pid": daemon.pid,
+            "port": int(port),
+            "signal": "SIGTERM",
+        }
+    if not still_same_target_before_sigkill():
+        return {
+            "ok": False,
+            "reason": "pid_changed",
+            "pid": daemon.pid,
+            "port": int(port),
+        }
     try:
         kill(daemon.pid, signal.SIGKILL)
     except ProcessLookupError:

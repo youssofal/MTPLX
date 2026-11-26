@@ -175,7 +175,7 @@ def test_the_setting_is_read_from_the_shared_config(tmp_path, monkeypatch):
 def test_config_set_accepts_only_what_this_mac_can_open(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("MTPLX_CONFIG", str(tmp_path / "config.toml"))
     monkeypatch.setattr(co, "installed_terminals", lambda search_dirs=None: list(co.FIXTURE_TERMINALS))
-    assert main(["config", "set", "pi_opens_in", "ghostty"]) == 0
+    assert main(["config", "set", "pi_opens_in", "ghostty", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["updated"] == {"pi_opens_in": "Ghostty"}
     assert co.saved_choice("pi") == "Ghostty"
     with pytest.raises(SystemExit) as refused:

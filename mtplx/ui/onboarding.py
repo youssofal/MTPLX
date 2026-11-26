@@ -32,7 +32,6 @@ from mtplx.default_models import (
     catalog_model_ref,
     DefaultModelSelection,
     DefaultModelUnavailable,
-    OPTIMIZED_QUALITY_DESCRIPTION,
     OPTIMIZED_QUALITY_LABEL,
     is_verified_default_model_ref,
     is_optimized_quality_model_ref,
@@ -132,10 +131,6 @@ def _verified_default_model() -> str:
 
 def _verified_default_label() -> str:
     return _verified_default_selection().label
-
-
-def _optimized_quality_label() -> str:
-    return f"{OPTIMIZED_QUALITY_LABEL}  ·  {OPTIMIZED_QUALITY_DESCRIPTION}"
 
 
 def _model_display(value: str | Path | None) -> str:
@@ -712,11 +707,21 @@ def _choice_panel(
     console.print()
 
 
-def _prompt_choice(prompt: str, choices: list[str], default: str | None = None) -> str:
+BACK_CHOICE = "back"
+
+
+def _prompt_choice(
+    prompt: str,
+    choices: list[str],
+    default: str | None = None,
+    *,
+    allow_back: bool = False,
+) -> str:
     """Read a digit choice from stdin, looping until valid. Raises on Ctrl-C.
 
     The prompt is rendered as ``Type 1-N and press Enter [default 1]:`` so users
-    with no prior CLI familiarity know exactly what action to take.
+    with no prior CLI familiarity know exactly what action to take. When
+    ``allow_back`` is True, typing ``b`` or ``back`` returns ``BACK_CHOICE``.
     """
 
     if choices:
@@ -732,14 +737,19 @@ def _prompt_choice(prompt: str, choices: list[str], default: str | None = None) 
     else:
         hint = "Type your choice and press Enter"
 
+    if allow_back:
+        hint += " (or b for back)"
     suffix = f" [default {default}]" if default else ""
     while True:
         answer = input(f"  {hint}{suffix}: ").strip()
         if not answer and default:
             return default
+        if allow_back and answer.lower() in {"b", "back"}:
+            return BACK_CHOICE
         if answer in choices:
             return answer
-        print(f"  Please type one of: {', '.join(choices)}")
+        valid_text = ", ".join(choices) + (", b" if allow_back else "")
+        print(f"  Please type one of: {valid_text}")
 
 
 def _prompt_text(prompt: str, *, default: str | None = None) -> str:
@@ -762,7 +772,7 @@ def _prompt_yes_no(
     default: bool = True,
     extra_yes: Iterable[str] = (),
 ) -> bool:
-    """Read a yes/no confirmation from stdin.
+    """Read a yes/no confirmation from stdin, re-prompting on unrecognized input.
 
     Renders ``  <prompt> [Y/n] `` when ``default`` is True (empty Enter returns
     True) or ``  <prompt> [y/N] `` when ``default`` is False (empty Enter
@@ -770,11 +780,17 @@ def _prompt_yes_no(
     """
 
     tag = "[Y/n]" if default else "[y/N]"
-    answer = input(f"  {prompt} {tag} ").strip().lower()
-    if not answer:
-        return default
     yes_tokens = {"y", "yes", *(token.lower() for token in extra_yes)}
-    return answer in yes_tokens
+    no_tokens = {"n", "no"}
+    while True:
+        answer = input(f"  {prompt} {tag} ").strip().lower()
+        if not answer:
+            return default
+        if answer in yes_tokens:
+            return True
+        if answer in no_tokens:
+            return False
+        print("  Please answer y or n.")
 
 
 def _normalize_hf_repo_id(value: str) -> str:
@@ -831,37 +847,40 @@ def _prompt_hf_repo_id(*, default: str = DEFAULT_HF_MODEL) -> str:
         print()
 
 
-def _print_welcome(*, total_steps: int = 4) -> None:
-    count_word = "Three" if total_steps <= 3 else "Four"
+def _print_welcome(*, total_steps: int = 3, show_dashboard_note: bool = True) -> None:
+    _ = total_steps  # Kept for signature compatibility; mandatory flow is 3 steps.
     try:
         from rich.panel import Panel
         from rich.text import Text
     except ImportError:
         print()
-        print(f"Welcome to MTPLX. {count_word} quick questions to get you set up.")
-        print("For each step, type the number of your choice and press Enter.")
+        print("Welcome to MTPLX. Three quick questions to get you set up.")
+        print("For each step, type the number of your choice and press Enter (type b to go back).")
         print()
         return
     console = _console()
     if console is None:
         print()
-        print(f"Welcome to MTPLX. {count_word} quick questions to get you set up.")
-        print("For each step, type the number of your choice and press Enter.")
+        print("Welcome to MTPLX. Three quick questions to get you set up.")
+        print("For each step, type the number of your choice and press Enter (type b to go back).")
         print()
         return
     body = Text()
     body.append("Welcome to MTPLX.\n\n", style="bold")
-    body.append(f"{count_word} quick questions to get you set up:\n", style="")
+    body.append("Three quick questions to get you set up:\n", style="")
     body.append("  1. Which model?\n", style="dim")
     body.append("  2. Which runtime mode?\n", style="dim")
     body.append(
         "  3. Browser chat, terminal chat, Pi, OpenCode, Hermes, or Live Dashboard?\n",
         style="dim",
     )
-    if total_steps >= 4:
-        body.append("  4. Also open the Live Dashboard? (server targets)\n", style="dim")
+    if show_dashboard_note:
+        body.append("  + Optional Live Dashboard companion (for server targets)\n", style="dim")
     body.append("\n")
-    body.append("For each step, type the number of your choice and press Enter.", style="italic")
+    body.append(
+        "For each step, type the number of your choice and press Enter (type b to go back).",
+        style="italic",
+    )
     panel = Panel(
         body,
         title=Text("First-time setup", style="bold cyan"),
@@ -875,6 +894,16 @@ def _print_welcome(*, total_steps: int = 4) -> None:
     console.print()
 
 
+def _dashboard_summary_label(state: dict) -> str | None:
+    target = str(state.get("target") or "")
+    open_dashboard = state.get("open_dashboard")
+    if open_dashboard is True:
+        return "Yes  ·  opens Live Dashboard alongside client"
+    if target in DASHBOARD_COMPANION_TARGETS and "open_dashboard" in state:
+        return "No"
+    return None
+
+
 def _print_summary(
     state: dict,
     *,
@@ -882,6 +911,7 @@ def _print_summary(
     plain_heading: str = "Your quickstart configuration:",
 ) -> None:
     model_display = _model_display(state.get("model")) or "?"
+    dashboard_line = _dashboard_summary_label(state)
     try:
         from rich.panel import Panel
         from rich.table import Table
@@ -892,6 +922,8 @@ def _print_summary(
         print(f"    Model:     {model_display}")
         print(f"    Mode:      {mode_label(state)}")
         print(f"    Interface: {interface_label(state.get('target'))}")
+        if dashboard_line is not None:
+            print(f"    Dashboard: {dashboard_line}")
         print()
         return
     console = _console()
@@ -904,6 +936,8 @@ def _print_summary(
         print(f"    Model:     {model_display}")
         print(f"    Mode:      {mode_label(state)}")
         print(f"    Interface: {interface_label(state.get('target'))}")
+        if dashboard_line is not None:
+            print(f"    Dashboard: {dashboard_line}")
         print()
         return
     table = Table.grid(padding=(0, 2))
@@ -914,6 +948,8 @@ def _print_summary(
     table.add_row("Model", model_display)
     table.add_row("Mode", mode_label(state))
     table.add_row("Interface", interface_label(state.get("target")))
+    if dashboard_line is not None:
+        table.add_row("Dashboard", dashboard_line)
     panel = Panel(
         table,
         title=Text(title, style="bold green"),
@@ -986,7 +1022,7 @@ def screen_model(
     installed: list[Any] | None = None,
     app_model: str | None = None,
     step: int = 1,
-    total: int = 4,
+    total: int = 3,
 ) -> str:
     """Render screen 1 and return the user's choice.
 
@@ -1016,7 +1052,7 @@ def _screen_model_choice(
     installed: list[Any] | None = None,
     app_model: str | None = None,
     step: int = 1,
-    total: int = 4,
+    total: int = 3,
 ) -> tuple[str, dict | None]:
     """``screen_model``'s pick and the row it came from.
 
@@ -1084,7 +1120,7 @@ def _screen_model_choice(
     rows.append(
         (
             "Custom Hugging Face repo",
-            "e.g. Qwen/Qwen3-Next-80B-A3B-Instruct",
+            f"e.g. {CUSTOM_HF_MODEL_EXAMPLE}",
             "__hf__",
         )
     )
@@ -1241,7 +1277,9 @@ def _scan_and_pick(root: Path) -> str | None:
     return str(visible[idx].path)
 
 
-def screen_mode(*, step: int = 2, total: int = 4) -> tuple[str, bool]:
+def screen_mode(
+    *, step: int = 2, total: int = 3, allow_back: bool = False
+) -> tuple[str, bool]:
     """Return (profile_name, max_mode_flag).
 
     The default choice is Auto: no profile is pinned and the engine resolves
@@ -1278,7 +1316,12 @@ def screen_mode(*, step: int = 2, total: int = 4) -> tuple[str, bool]:
             ),
         ],
     )
-    choice = _prompt_choice("Select", ["1", "2", "3"], default="1")
+    if allow_back:
+        choice = _prompt_choice("Select", ["1", "2", "3"], default="1", allow_back=True)
+        if choice == BACK_CHOICE:
+            return BACK_CHOICE, False
+    else:
+        choice = _prompt_choice("Select", ["1", "2", "3"], default="1")
     if choice == "2":
         return "sustained", False
     if choice == "3":
@@ -1299,7 +1342,8 @@ def screen_interface(
     host: str = "127.0.0.1",
     port: int = 8000,
     step: int = 3,
-    total: int = 4,
+    total: int = 3,
+    allow_back: bool = False,
 ) -> str:
     """Return the target string (``openwebui``, ``terminal``, ``pi``, ``opencode``, ``hermes``, or ``dashboard``)."""
 
@@ -1333,7 +1377,7 @@ def screen_interface(
             (
                 "5",
                 "Connect to Hermes [coding agent]",
-                "Writes Hermes's MTPLX provider config, starts the server, and opens Hermes Agent in Terminal.",
+                "Writes Hermes's MTPLX provider config, starts the server, and opens Hermes Agent.",
             ),
             (
                 "6",
@@ -1342,7 +1386,14 @@ def screen_interface(
             ),
         ],
     )
-    choice = _prompt_choice("Select", ["1", "2", "3", "4", "5", "6"], default="1")
+    if allow_back:
+        choice = _prompt_choice(
+            "Select", ["1", "2", "3", "4", "5", "6"], default="1", allow_back=True
+        )
+        if choice == BACK_CHOICE:
+            return BACK_CHOICE
+    else:
+        choice = _prompt_choice("Select", ["1", "2", "3", "4", "5", "6"], default="1")
     if choice == "1":
         return "openwebui"
     if choice == "2":
@@ -1363,45 +1414,78 @@ def screen_interface(
 DASHBOARD_COMPANION_TARGETS = ("openwebui", "pi", "opencode", "hermes")
 
 
+def _dashboard_companion_port(
+    target: str, port: int, *, explicit_port: bool = False
+) -> int:
+    resolved = int(port)
+    if not explicit_port and resolved == 8000:
+        if target == "opencode":
+            return 18083
+        if target == "hermes":
+            return 18085
+    return resolved
+
+
 def screen_dashboard_companion(
     target: str,
     *,
     default: bool = False,
     host: str = "127.0.0.1",
     port: int = 8000,
-    step: int = 4,
-    total: int = 4,
-) -> bool:
+    explicit_port: bool = False,
+    step: int | None = None,
+    total: int | None = None,
+    allow_back: bool = False,
+) -> bool | str:
     """Offer to open the live Dashboard alongside the chosen client.
 
-    Returns True iff the user picks "Yes". Only call this for targets in
-    ``DASHBOARD_COMPANION_TARGETS`` — for terminal/cli (no server) and
-    "dashboard" (already opens it) the question is non-sensical.
+    Returns True iff the user picks "Yes" (or ``BACK_CHOICE`` when
+    ``allow_back=True`` and the user types ``b``/``back``). Only call this for
+    targets in ``DASHBOARD_COMPANION_TARGETS`` — for terminal/cli (no server)
+    and "dashboard" (already opens it) the question is non-sensical.
     """
 
     if target not in DASHBOARD_COMPANION_TARGETS:
         return False
-    dashboard_url = _surface_url(host, port, path="/dashboard")
-    _step_panel(
-        step=step,
-        total=total,
-        title="Also open the Live Dashboard in your browser?",
-        options=[
-            (
-                "1",
-                f"Yes [opens {dashboard_url} in a second tab]",
-                "Live TPS gauge, acceptance, cache, memory, fans, request log. "
-                "Updates in real time while your chosen client drives load.",
-            ),
-            (
-                "2",
-                "No, just the chosen client",
-                "Skip the dashboard. You can always run `mtplx dashboard` "
-                "later against the running server.",
-            ),
-        ],
+    display_port = _dashboard_companion_port(
+        target, port, explicit_port=explicit_port
     )
-    choice = _prompt_choice("Select", ["1", "2"], default="1" if default else "2")
+    dashboard_url = _surface_url(host, display_port, path="/dashboard")
+    options = [
+        (
+            "1",
+            f"Yes [opens {dashboard_url} in a second tab]",
+            "Live TPS gauge, acceptance, cache, memory, fans, request log. "
+            "Updates in real time while your chosen client drives load.",
+        ),
+        (
+            "2",
+            "No, just the chosen client",
+            "Skip the dashboard. You can always run `mtplx dashboard` "
+            "later against the running server.",
+        ),
+    ]
+    if step is not None and total is not None:
+        _step_panel(
+            step=step,
+            total=total,
+            title="Also open the Live Dashboard in your browser?",
+            options=options,
+        )
+    else:
+        _choice_panel(
+            heading="Optional  ·  Also open the Live Dashboard in your browser?",
+            options=options,
+            border_style="cyan",
+        )
+    if allow_back:
+        choice = _prompt_choice(
+            "Select", ["1", "2"], default="1" if default else "2", allow_back=True
+        )
+        if choice == BACK_CHOICE:
+            return BACK_CHOICE
+    else:
+        choice = _prompt_choice("Select", ["1", "2"], default="1" if default else "2")
     return choice == "1"
 
 
@@ -1447,8 +1531,9 @@ def screen_server_surface(
     port: int = 8000,
     default_open_browser: bool = False,
     step: int = 3,
-    total: int = 4,
-) -> bool:
+    total: int = 3,
+    allow_back: bool = False,
+) -> bool | str:
     """Return whether the server flow should open the browser chat."""
 
     raw_host = str(host or "").strip()
@@ -1476,7 +1561,12 @@ def screen_server_surface(
         ],
     )
     default = "2" if default_open_browser else "1"
-    choice = _prompt_choice("Select", ["1", "2"], default=default)
+    if allow_back:
+        choice = _prompt_choice("Select", ["1", "2"], default=default, allow_back=True)
+        if choice == BACK_CHOICE:
+            return BACK_CHOICE
+    else:
+        choice = _prompt_choice("Select", ["1", "2"], default=default)
     return choice == "2"
 
 
@@ -1488,6 +1578,7 @@ def run_onboarding_screens(
     open_dashboard_override: bool | None = None,
     host: str = "127.0.0.1",
     port: int = 8000,
+    explicit_port: bool = False,
 ) -> dict:
     """Walk the setup screens and return the chosen state dict.
 
@@ -1498,39 +1589,82 @@ def run_onboarding_screens(
     deliver.
 
     ``open_dashboard_override`` controls the dashboard companion prompt:
-    ``True``/``False`` skip the question; ``None`` (default) asks.
+    ``True``/``False`` skip the question; ``None`` (default) asks as an
+    optional follow-up for server-spawning targets.
     """
 
-    total_steps = 3 if open_dashboard_override is not None else 4
-    model, model_selection = _screen_model_choice(
-        configured=configured_model,
-        installed=_installed_models_for_screen(
-            cache_dir=cache_dir,
-            search_dirs=search_dirs,
-        ),
-        app_model=_app_settings_model(),
-        step=1,
-        total=total_steps,
+    total_steps = 3
+    installed = _installed_models_for_screen(
+        cache_dir=cache_dir,
+        search_dirs=search_dirs,
     )
-    profile, max_mode = screen_mode(step=2, total=total_steps)
-    if max_mode and not ensure_thermal_control_installed():
-        profile = "sustained"
-        max_mode = False
-    target = screen_interface(host=host, port=port, step=3, total=total_steps)
-    # Only ask about the dashboard companion for targets that spawn a
-    # server (openwebui/pi/opencode/hermes). Terminal runs in-process with
-    # no server, "dashboard" already opens the dashboard, so neither
-    # benefits from the companion question.
-    if open_dashboard_override is not None:
-        open_dashboard = bool(open_dashboard_override) and target in DASHBOARD_COMPANION_TARGETS
-    else:
-        open_dashboard = screen_dashboard_companion(
+    app_model = _app_settings_model()
+
+    model = ""
+    model_selection: dict | None = None
+    profile = PROFILE_AUTO
+    max_mode = False
+    target = "openwebui"
+    open_dashboard = False
+
+    step = 1
+    while True:
+        if step == 1:
+            model, model_selection = _screen_model_choice(
+                configured=configured_model,
+                installed=installed,
+                app_model=app_model,
+                step=1,
+                total=total_steps,
+            )
+            step = 2
+            continue
+        if step == 2:
+            profile, max_mode = screen_mode(step=2, total=total_steps, allow_back=True)
+            if profile == BACK_CHOICE:
+                step = 1
+                continue
+            if max_mode and not ensure_thermal_control_installed():
+                profile = "sustained"
+                max_mode = False
+            step = 3
+            continue
+        if step == 3:
+            target = screen_interface(
+                host=host, port=port, step=3, total=total_steps, allow_back=True
+            )
+            if target == BACK_CHOICE:
+                step = 2
+                continue
+            # Only ask about the dashboard companion for targets that spawn a
+            # server (openwebui/pi/opencode/hermes). Terminal runs in-process
+            # with no server, "dashboard" already opens the dashboard.
+            if open_dashboard_override is not None:
+                open_dashboard = (
+                    bool(open_dashboard_override)
+                    and target in DASHBOARD_COMPANION_TARGETS
+                )
+                break
+            if target not in DASHBOARD_COMPANION_TARGETS:
+                open_dashboard = False
+                break
+            step = 4
+            continue
+        dash_choice = screen_dashboard_companion(
             target,
             host=host,
             port=port,
-            step=4,
-            total=total_steps,
+            explicit_port=explicit_port,
+            step=None,
+            total=None,
+            allow_back=True,
         )
+        if dash_choice == BACK_CHOICE:
+            step = 3
+            continue
+        open_dashboard = bool(dash_choice)
+        break
+
     state = {
         "model": model,
         "profile": profile,
@@ -1555,47 +1689,85 @@ def run_serve_onboarding_screens(
     host: str = "127.0.0.1",
     port: int = 8000,
     default_open_browser: bool = False,
+    explicit_port: bool = False,
 ) -> dict:
     """Walk the advanced server setup screens and return the chosen state."""
 
-    total_steps = 4
-    model, model_selection = _screen_model_choice(
-        configured=configured_model,
-        installed=_installed_models_for_screen(
-            cache_dir=cache_dir,
-            search_dirs=search_dirs,
-        ),
-        app_model=_app_settings_model(),
-        step=1,
-        total=total_steps,
+    total_steps = 3
+    installed = _installed_models_for_screen(
+        cache_dir=cache_dir,
+        search_dirs=search_dirs,
     )
-    profile, max_mode = screen_mode(step=2, total=total_steps)
-    if max_mode and not ensure_thermal_control_installed():
-        profile = "sustained"
-        max_mode = False
-    open_browser = screen_server_surface(
-        host=host,
-        port=port,
-        default_open_browser=default_open_browser,
-        step=3,
-        total=total_steps,
-    )
-    target = "openwebui" if open_browser else "server"
-    # The serve flow doesn't spawn a coding-agent client, but it still
-    # spawns a server — so the dashboard companion is meaningful for the
-    # "Open browser chat too" branch. For "API server only" we skip the
-    # question (the user wanted minimal UI).
-    open_dashboard = (
-        screen_dashboard_companion(
+    app_model = _app_settings_model()
+
+    model = ""
+    model_selection: dict | None = None
+    profile = PROFILE_AUTO
+    max_mode = False
+    open_browser = False
+    target = "server"
+    open_dashboard = False
+
+    step = 1
+    while True:
+        if step == 1:
+            model, model_selection = _screen_model_choice(
+                configured=configured_model,
+                installed=installed,
+                app_model=app_model,
+                step=1,
+                total=total_steps,
+            )
+            step = 2
+            continue
+        if step == 2:
+            profile, max_mode = screen_mode(step=2, total=total_steps, allow_back=True)
+            if profile == BACK_CHOICE:
+                step = 1
+                continue
+            if max_mode and not ensure_thermal_control_installed():
+                profile = "sustained"
+                max_mode = False
+            step = 3
+            continue
+        if step == 3:
+            surface_choice = screen_server_surface(
+                host=host,
+                port=port,
+                default_open_browser=default_open_browser,
+                step=3,
+                total=total_steps,
+                allow_back=True,
+            )
+            if surface_choice == BACK_CHOICE:
+                step = 2
+                continue
+            open_browser = bool(surface_choice)
+            target = "openwebui" if open_browser else "server"
+            # The serve flow doesn't spawn a coding-agent client, but it still
+            # spawns a server — so the dashboard companion is meaningful for
+            # the "Open browser chat too" branch. For "API server only" we
+            # skip the question (the user wanted minimal UI).
+            if target != "openwebui":
+                open_dashboard = False
+                break
+            step = 4
+            continue
+        dash_choice = screen_dashboard_companion(
             target,
             host=host,
             port=port,
-            step=4,
-            total=total_steps,
+            explicit_port=explicit_port,
+            step=None,
+            total=None,
+            allow_back=True,
         )
-        if target == "openwebui"
-        else False
-    )
+        if dash_choice == BACK_CHOICE:
+            step = 3
+            continue
+        open_dashboard = bool(dash_choice)
+        break
+
     state = {
         "model": model,
         "profile": profile,
@@ -1882,6 +2054,7 @@ def confirm_same_as_last(last: dict) -> bool:
 
     model_display = _model_display(last.get("model")) or "?"
     moved_note = _default_moved_note(last)
+    dashboard_line = _dashboard_summary_label(last)
     console = None
     rich_types = None
     try:
@@ -1902,6 +2075,8 @@ def confirm_same_as_last(last: dict) -> bool:
             print(f"               {moved_note}")
         print(f"    Mode:      {mode_label(last)}")
         print(f"    Interface: {interface_label(last.get('target'))}")
+        if dashboard_line is not None:
+            print(f"    Dashboard: {dashboard_line}")
         print()
     else:
         Panel, Table, Text = rich_types
@@ -1915,6 +2090,8 @@ def confirm_same_as_last(last: dict) -> bool:
             table.add_row("", Text(moved_note, style="dim"))
         table.add_row("Mode", mode_label(last))
         table.add_row("Interface", interface_label(last.get("target")))
+        if dashboard_line is not None:
+            table.add_row("Dashboard", dashboard_line)
         panel = Panel(
             table,
             title=Text("Welcome back", style="bold cyan"),
@@ -1995,6 +2172,7 @@ def _returning_user_decision(last: dict, *, app_model: str | None) -> str:
     )
     if not show_app_option:
         return "same" if confirm_same_as_last(last) else "fresh"
+    dashboard_suffix = "  ·  + Live Dashboard" if last.get("open_dashboard") is True else ""
     _choice_panel(
         heading="Welcome back",
         options=[
@@ -2002,12 +2180,12 @@ def _returning_user_decision(last: dict, *, app_model: str | None) -> str:
                 "1",
                 "Same as last time",
                 f"{_model_display(last.get('model')) or '?'}  ·  "
-                f"{mode_label(last)}  ·  {interface_label(last.get('target'))}",
+                f"{mode_label(last)}  ·  {interface_label(last.get('target'))}{dashboard_suffix}",
             ),
             (
                 "2",
                 "Same as the MTPLX app",
-                f"{_model_display(app_model)}  ·  keeps your mode and interface",
+                f"{_model_display(app_model)}  ·  keeps your mode and interface{dashboard_suffix}",
             ),
             (
                 "3",
@@ -2055,6 +2233,7 @@ def run_quickstart_flow(
     open_dashboard_override: bool | None = None,
     host: str = "127.0.0.1",
     port: int = 8000,
+    explicit_port: bool = False,
 ) -> dict | None:
     """Decide between attach, 'same as last time', or fresh onboarding.
 
@@ -2130,14 +2309,15 @@ def run_quickstart_flow(
                 "or choose a model now."
             )
         elif last and not fresh:
+            app_model = _app_settings_model()
             decision = _returning_user_decision(
-                last, app_model=_app_settings_model()
+                last, app_model=app_model
             )
             if decision == "same":
                 return reuse_state(last)
             if decision == "app":
                 app_state = dict(last)
-                app_state["model"] = str(_app_settings_model())
+                app_state["model"] = str(app_model)
                 # The app's model is a pick like any other: kept as chosen.
                 app_state["model_selection"] = None
                 save_state(app_state)
@@ -2145,7 +2325,8 @@ def run_quickstart_flow(
                 return reuse_state(app_state)
         else:
             _print_welcome(
-                total_steps=3 if open_dashboard_override is not None else 4
+                total_steps=3,
+                show_dashboard_note=(open_dashboard_override is None),
             )
         choice = run_onboarding_screens(
             configured_model=configured_model,
@@ -2154,6 +2335,7 @@ def run_quickstart_flow(
             open_dashboard_override=open_dashboard_override,
             host=host,
             port=port,
+            explicit_port=explicit_port,
         )
         save_state(choice)
         _print_summary(choice)
@@ -2166,12 +2348,11 @@ def run_quickstart_flow(
         return None
 
 
-def _print_server_welcome(*, total_steps: int = 4) -> None:
-    intro = (
-        "Three quick questions before the server starts."
-        if total_steps <= 3
-        else "Up to four quick questions before the server starts."
-    )
+def _print_server_welcome(
+    *, total_steps: int = 3, show_dashboard_note: bool = True
+) -> None:
+    _ = total_steps  # Kept for signature compatibility; mandatory flow is 3 steps.
+    intro = "Three quick questions before the server starts."
     console = None
     rich_types = None
     try:
@@ -2186,21 +2367,33 @@ def _print_server_welcome(*, total_steps: int = 4) -> None:
     if console is None or rich_types is None:
         print()
         print(f"MTPLX server setup. {intro}")
-        print("For each step, type the number of your choice and press Enter.")
+        print(
+            "For each step, type the number of your choice and press Enter "
+            "(type b to go back)."
+        )
         print()
         return
 
     Panel, Text = rich_types
     body = Text()
     body.append("MTPLX server setup.\n\n", style="bold")
-    body.append("Up to four questions before the OpenAI-compatible server starts:\n", style="")
+    body.append(
+        "Three quick questions before the OpenAI-compatible server starts:\n",
+        style="",
+    )
     body.append("  1. Which model?\n", style="dim")
     body.append("  2. Which runtime mode?\n", style="dim")
     body.append("  3. API only, or also open the browser chat?\n", style="dim")
-    if total_steps >= 4:
-        body.append("  4. Also open the Live Dashboard? (when opening browser chat)\n", style="dim")
+    if show_dashboard_note:
+        body.append(
+            "  + Optional Live Dashboard companion (when opening browser chat)\n",
+            style="dim",
+        )
     body.append("\n")
-    body.append("For each step, type the number of your choice and press Enter.", style="italic")
+    body.append(
+        "For each step, type the number of your choice and press Enter (type b to go back).",
+        style="italic",
+    )
     panel = Panel(
         body,
         title=Text("Server setup", style="bold cyan"),
@@ -2223,6 +2416,7 @@ def run_serve_flow(
     host: str = "127.0.0.1",
     port: int = 8000,
     default_open_browser: bool = False,
+    explicit_port: bool = False,
 ) -> dict | None:
     """Interactive setup for bare ``mtplx serve``.
 
@@ -2242,6 +2436,7 @@ def run_serve_flow(
             host=host,
             port=port,
             default_open_browser=default_open_browser,
+            explicit_port=explicit_port,
         )
         _print_summary(
             choice,

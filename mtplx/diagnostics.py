@@ -169,9 +169,14 @@ def _pmset_report() -> dict[str, Any]:
     }
 
 
-def _http_probe(url: str, *, timeout: float = 1.0) -> dict[str, Any]:
+def _http_probe(
+    url: str, *, timeout: float = 1.0, api_key: str | None = None
+) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        from mtplx.daemon_client import open_daemon_request
+
+        request = urllib.request.Request(url)
+        with open_daemon_request(request, api_key=api_key, timeout=timeout) as response:
             body = response.read(4096).decode("utf-8", errors="replace")
             return {
                 "ok": 200 <= int(response.status) < 300,
@@ -179,7 +184,14 @@ def _http_probe(url: str, *, timeout: float = 1.0) -> dict[str, Any]:
                 "body_prefix": body[:240],
             }
     except urllib.error.HTTPError as exc:
-        return {"ok": False, "status": exc.code, "error": str(exc)}
+        with __import__("contextlib").suppress(Exception):
+            exc.close()
+        return {
+            "ok": False,
+            "status": int(exc.code),
+            "auth_required": int(exc.code) in (401, 403),
+            "error": str(exc),
+        }
     except Exception as exc:
         return {"ok": False, "error": repr(exc)}
 
@@ -429,8 +441,10 @@ def build_diagnostic_checks(
     model_search_dirs: Iterable[str | Path] | None = None,
     include_startup_default_model: bool = True,
     deep: bool = False,
+    server_host: str = "127.0.0.1",
     server_port: int = 8000,
     openwebui_port: int = 3000,
+    api_key: str | None = None,
     mlx_info: dict[str, Any] | None = None,
     thermal_control: dict[str, Any] | None = None,
     server_dependencies: dict[str, bool] | None = None,
@@ -708,19 +722,24 @@ def build_diagnostic_checks(
                     "mtplx openwebui docker-command",
                 )
             )
+    probe_host = "127.0.0.1" if server_host in {"0.0.0.0", "::", ""} else server_host
     checks.append(
         DiagnosticCheck(
             "port.mtplx_server",
-            "warn" if _port_open("127.0.0.1", server_port) else "pass",
+            "warn" if _port_open(probe_host, server_port) else "pass",
             "warning",
-            {"host": "127.0.0.1", "port": server_port, "open": _port_open("127.0.0.1", server_port)},
+            {"host": probe_host, "port": server_port, "open": _port_open(probe_host, server_port)},
             "port free before starting mtplx serve, or already a healthy MTPLX server",
             "A healthy MTPLX server already on this port is fine to keep using; "
             f"if something else holds it, stop that process or use --port {server_port + 1}.",
         )
     )
     if deep:
-        models_probe = _http_probe(f"http://127.0.0.1:{server_port}/v1/models", timeout=1.0)
+        models_probe = _http_probe(
+            f"http://{probe_host}:{server_port}/v1/models",
+            timeout=1.0,
+            api_key=api_key,
+        )
         checks.append(
             DiagnosticCheck(
                 "server.openai_models",
@@ -728,9 +747,13 @@ def build_diagnostic_checks(
                 "warning",
                 models_probe,
                 "running MTPLX server exposes /v1/models",
-                "Start the server or choose the correct port.",
+                (
+                    "Pass --api-key or --api-key-file to probe an authenticated server."
+                    if models_probe.get("auth_required")
+                    else "Start the server or choose the correct port."
+                ),
                 "https://github.com/youssofal/MTPLX/blob/main/docs/server.md",
-                f"curl http://127.0.0.1:{server_port}/v1/models",
+                f"curl http://{probe_host}:{server_port}/v1/models",
             )
         )
     checks.append(
@@ -873,7 +896,9 @@ def build_diagnostics_payload(
     model_search_dirs: Iterable[str | Path] | None = None,
     include_startup_default_model: bool = True,
     deep: bool = False,
+    server_host: str = "127.0.0.1",
     server_port: int = 8000,
+    api_key: str | None = None,
     mlx_info: dict[str, Any] | None = None,
     thermal_control: dict[str, Any] | None = None,
     server_dependencies: dict[str, bool] | None = None,
@@ -883,7 +908,9 @@ def build_diagnostics_payload(
         model_search_dirs=model_search_dirs,
         include_startup_default_model=include_startup_default_model,
         deep=deep,
+        server_host=server_host,
         server_port=server_port,
+        api_key=api_key,
         mlx_info=mlx_info,
         thermal_control=thermal_control,
         server_dependencies=server_dependencies,

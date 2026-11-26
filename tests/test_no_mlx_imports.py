@@ -318,7 +318,7 @@ def test_init_dry_run_without_mlx_does_not_write_config(tmp_path: Path) -> None:
     assert payload["wrote_config"] is False
     assert payload["model"] == "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
     assert payload["model_dir"] == str(model_dir)
-    assert payload["profile"]["name"] == "sustained"
+    assert payload["profile"]["name"] == "auto"
     assert payload["hardware"]["system"]
     assert payload["commands"]["pull"].startswith("mtplx pull ")
     assert not config.exists()

@@ -243,10 +243,10 @@ def test_screen_interface_uses_requested_port(monkeypatch):
 def test_screen_dashboard_companion_uses_requested_port(monkeypatch):
     captured: dict[str, object] = {}
 
-    def fake_step_panel(**kwargs):
+    def fake_choice_panel(**kwargs):
         captured.update(kwargs)
 
-    monkeypatch.setattr(onboarding, "_step_panel", fake_step_panel)
+    monkeypatch.setattr(onboarding, "_choice_panel", fake_choice_panel)
     monkeypatch.setattr(builtins, "input", lambda _prompt="": "1")
 
     assert (
@@ -257,6 +257,7 @@ def test_screen_dashboard_companion_uses_requested_port(monkeypatch):
         )
         is True
     )
+    assert "Optional" in str(captured["heading"])
     options = captured["options"]
     rendered = " ".join(str(item) for option in options for item in option)
     assert "http://127.0.0.1:8765/dashboard" in rendered
@@ -1621,47 +1622,66 @@ def test_run_onboarding_can_select_hermes_with_and_without_dashboard(monkeypatch
 
 def test_step_numbers_consistent_across_onboarding_paths(monkeypatch):
     recorded: list[tuple[int, int]] = []
+    optional_headings: list[str] = []
     real_step_panel = onboarding._step_panel
+    real_choice_panel = onboarding._choice_panel
 
     def spy_step_panel(*, step, total, title, options):
         recorded.append((step, total))
         return real_step_panel(step=step, total=total, title=title, options=options)
 
-    monkeypatch.setattr(onboarding, "_step_panel", spy_step_panel)
+    def spy_choice_panel(*, heading, options, intro=None, border_style="cyan"):
+        if heading.startswith("Optional"):
+            optional_headings.append(heading)
+        return real_choice_panel(
+            heading=heading, options=options, intro=intro, border_style=border_style
+        )
 
-    # Full wizard to a server target (4 steps: model -> mode -> interface -> companion)
+    monkeypatch.setattr(onboarding, "_step_panel", spy_step_panel)
+    monkeypatch.setattr(onboarding, "_choice_panel", spy_choice_panel)
+
+    # Full wizard to a server target (3 numbered steps + Optional dashboard companion)
     answers = iter(["1", "1", "1", "2"])
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
     onboarding.run_onboarding_screens()
-    assert recorded == [(1, 4), (2, 4), (3, 4), (4, 4)]
+    assert recorded == [(1, 3), (2, 3), (3, 3)]
+    assert len(optional_headings) == 1 and "Optional" in optional_headings[0]
 
-    # Wizard with --no-open-dashboard override (3 steps total)
+    # Wizard with --no-open-dashboard override (3 steps, no optional prompt)
     recorded.clear()
+    optional_headings.clear()
     answers = iter(["1", "1", "1"])
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
     onboarding.run_onboarding_screens(open_dashboard_override=False)
     assert recorded == [(1, 3), (2, 3), (3, 3)]
+    assert optional_headings == []
 
-    # Wizard picking terminal skips step 4 while keeping consistent /4 denominator
+    # Wizard picking terminal skips optional dashboard prompt while keeping clean 1..3 of 3
     recorded.clear()
+    optional_headings.clear()
     answers = iter(["1", "1", "2"])
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
     onboarding.run_onboarding_screens()
-    assert recorded == [(1, 4), (2, 4), (3, 4)]
+    assert recorded == [(1, 3), (2, 3), (3, 3)]
+    assert optional_headings == []
 
-    # Serve onboarding opening browser chat (4 steps)
+    # Serve onboarding opening browser chat (3 numbered steps + Optional dashboard)
     recorded.clear()
+    optional_headings.clear()
     answers = iter(["1", "1", "2", "2"])
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
     onboarding.run_serve_onboarding_screens()
-    assert recorded == [(1, 4), (2, 4), (3, 4), (4, 4)]
+    assert recorded == [(1, 3), (2, 3), (3, 3)]
+    assert len(optional_headings) == 1 and "Optional" in optional_headings[0]
 
-    # Serve onboarding API server only (3 steps shown out of 4)
+    # Serve onboarding API server only (3 numbered steps, no optional prompt)
     recorded.clear()
+    optional_headings.clear()
     answers = iter(["1", "1", "1"])
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
     onboarding.run_serve_onboarding_screens()
-    assert recorded == [(1, 4), (2, 4), (3, 4)]
+    assert recorded == [(1, 3), (2, 3), (3, 3)]
+    assert optional_headings == []
 
 
 def test_screen_tuning_offer_defaults_to_skip_and_omits_duplicate_step_number(monkeypatch):

@@ -20,7 +20,7 @@ from mtplx.profiles import (
     resolve_profile_name,
 )
 from mtplx.runtime_options import normalize_paged_kv_quantization
-from mtplx.toml_lines import set_top_level_values, statements
+from mtplx.toml_lines import atomic_write_text, set_top_level_values, statements
 
 
 DEFAULT_CONFIG_PATH = Path("~/.mtplx/config.toml").expanduser()
@@ -63,6 +63,7 @@ CONFIG_VALUE_KEYS = (
     "ram_session_cache_per_session_max_size",
     "ram_session_block_prefix_restore",
     "context_window",
+    "allow_swap",
     "reasoning",
     "reasoning_effort",
     "temperature",
@@ -72,6 +73,8 @@ CONFIG_VALUE_KEYS = (
     "embedding_models",
     "reranker_models",
     "retrieval_max_resident",
+    "retrieval_max_tokens",
+    "retrieval_idle_timeout",
     "retrieval_trust_remote_code",
     # Where each agent client opens (mtplx/client_opening.py), set from the
     # app's Settings or `mtplx config set pi_opens_in Ghostty`.
@@ -112,6 +115,7 @@ class UserConfig:
     ram_session_cache_per_session_max_size: str | None = None
     ram_session_block_prefix_restore: bool | None = None
     context_window: int | None = None
+    allow_swap: bool | None = None
     reasoning: str | None = None
     reasoning_effort: str | None = None
     temperature: float | None = None
@@ -121,6 +125,8 @@ class UserConfig:
     embedding_models: tuple[str, ...] = ()
     reranker_models: tuple[str, ...] = ()
     retrieval_max_resident: int | None = None
+    retrieval_max_tokens: int | None = None
+    retrieval_idle_timeout: float | None = None
     retrieval_trust_remote_code: bool | None = None
     pi_opens_in: str | None = None
     opencode_opens_in: str | None = None
@@ -239,6 +245,7 @@ def load_user_config(path: str | Path | None = None) -> UserConfig:
         ram_session_cache_per_session_max_size=read("ram_session_cache_per_session_max_size", _str_or_none),
         ram_session_block_prefix_restore=read("ram_session_block_prefix_restore", _bool_or_none),
         context_window=read("context_window", _int_or_none),
+        allow_swap=read("allow_swap", _bool_or_none),
         reasoning=read("reasoning", _str_or_none),
         reasoning_effort=read("reasoning_effort", _str_or_none),
         temperature=read("temperature", _float_or_none),
@@ -248,6 +255,8 @@ def load_user_config(path: str | Path | None = None) -> UserConfig:
         embedding_models=read("embedding_models", _str_tuple, ()),
         reranker_models=read("reranker_models", _str_tuple, ()),
         retrieval_max_resident=read("retrieval_max_resident", _int_or_none),
+        retrieval_max_tokens=read("retrieval_max_tokens", _int_or_none),
+        retrieval_idle_timeout=read("retrieval_idle_timeout", _float_or_none),
         retrieval_trust_remote_code=read("retrieval_trust_remote_code", _bool_or_none),
         pi_opens_in=read("pi_opens_in", _str_or_none),
         opencode_opens_in=read("opencode_opens_in", _str_or_none),
@@ -260,26 +269,15 @@ def load_user_config(path: str | Path | None = None) -> UserConfig:
 
 def _raw_argv_profile_is_auto(args: Any) -> bool:
     raw_argv = list(getattr(args, "_raw_argv", None) or ())
-    selected: str | None = None
-    i = 0
-    while i < len(raw_argv):
-        token = str(raw_argv[i])
-        if token == "--":
-            break
-        if token.startswith("--"):
-            if "=" in token:
-                head, val = token.split("=", 1)
-                flag = head[2:]
-                if len(flag) >= 4 and "profile".startswith(flag):
-                    selected = val
-            else:
-                flag = token[2:]
-                if len(flag) >= 4 and "profile".startswith(flag) and i + 1 < len(raw_argv):
-                    selected = str(raw_argv[i + 1])
-                    i += 2
-                    continue
-        i += 1
-    return is_auto_profile_name(selected)
+    if not raw_argv:
+        return False
+    try:
+        from mtplx.cli import _explicit_option_value
+
+        selected = _explicit_option_value(raw_argv, "profile")
+        return is_auto_profile_name(selected)
+    except Exception:
+        return False
 
 
 def _normalize_auto_profile_arg(args: Any) -> None:
@@ -399,7 +397,10 @@ _RUNTIME_DEFAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "embedding_models": ("embedding_model", ("embedding-model",)),
     "reranker_models": ("reranker_model", ("reranker-model",)),
     "retrieval_max_resident": ("retrieval_max_resident", ("retrieval-max-resident",)),
+    "retrieval_max_tokens": ("retrieval_max_tokens", ("retrieval-max-tokens",)),
+    "retrieval_idle_timeout": ("retrieval_idle_timeout", ("retrieval-idle-timeout",)),
     "retrieval_trust_remote_code": ("retrieval_trust_remote_code", ("retrieval-trust-remote-code",)),
+    "allow_swap": ("allow_swap", ("allow-swap",)),
     "ssd_session_cache": ("ssd_session_cache", ("ssd-session-cache",)),
     "ssd_session_cache_dir": ("ssd_session_cache_dir", ("ssd-session-cache-dir",)),
     "ssd_session_cache_max_size": ("ssd_session_cache_max_size", ("ssd-session-cache-max-size",)),
@@ -454,8 +455,10 @@ def _paged_kv_quantization_or_none(value: Any) -> str | None:
 
 
 def _int_or_none(value: Any) -> int | None:
-    if value in (None, ""):
+    if value is None or value == "":
         return None
+    if isinstance(value, bool):
+        raise ValueError(f"expected a whole number, got {value!r}")
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -463,12 +466,19 @@ def _int_or_none(value: Any) -> int | None:
 
 
 def _float_or_none(value: Any) -> float | None:
-    if value in (None, ""):
+    if value is None or value == "":
         return None
+    if isinstance(value, bool):
+        raise ValueError(f"expected a number, got {value!r}")
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         raise ValueError(f"expected a number, got {value!r}") from None
+    import math
+
+    if not math.isfinite(parsed):
+        raise ValueError(f"expected a finite number, got {value!r}")
+    return parsed
 
 
 def _bool_or_none(value: Any) -> bool | None:
@@ -495,6 +505,57 @@ def _values_dict_from_config(config: UserConfig) -> dict[str, Any]:
     return {key: getattr(config, key) for key in CONFIG_VALUE_KEYS}
 
 
+def _validate_toml_text(text: str, *, target: Path, phase: str) -> None:
+    if not text.strip():
+        return
+    try:
+        parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        if phase == "existing":
+            raise ValueError(
+                f"cannot safely edit malformed TOML in {target}: {exc}; "
+                "fix the file manually or run `mtplx config reset --yes`"
+            ) from None
+        raise ValueError(f"refusing to write invalid TOML to {target}: {exc}") from None
+    if not isinstance(parsed, dict):
+        raise ValueError(f"refusing to write non-table TOML to {target}")
+
+
+def set_user_config_values(
+    updates: dict[str, Any],
+    *,
+    path: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    validated: dict[str, Any] = {}
+    for raw_key, value in updates.items():
+        validated[validate_config_key(raw_key, action="config set")] = value
+    target = user_config_path(path)
+    exists = target.exists()
+    existing_text = (
+        target.read_text(encoding="utf-8")
+        if exists
+        else "# MTPLX user configuration\n"
+    )
+    if exists:
+        _validate_toml_text(existing_text, target=target, phase="existing")
+    updated_text = set_top_level_values(existing_text, validated)
+    _validate_toml_text(updated_text, target=target, phase="updated")
+    if not dry_run:
+        atomic_write_text(target, updated_text)
+        values = _values_dict_from_config(load_user_config(target))
+    else:
+        values = _values_dict_from_config(load_user_config(target))
+        for k, v in validated.items():
+            values[k] = v
+    return {
+        "path": str(target),
+        "dry_run": bool(dry_run),
+        "updated": validated,
+        "config": values,
+    }
+
+
 def set_user_config_value(
     key: str,
     value: Any,
@@ -503,26 +564,11 @@ def set_user_config_value(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     validated_key = validate_config_key(key, action="config set")
-    target = user_config_path(path)
-    existing_text = (
-        target.read_text(encoding="utf-8")
-        if target.exists()
-        else "# MTPLX user configuration\n"
+    return set_user_config_values(
+        {validated_key: value},
+        path=path,
+        dry_run=dry_run,
     )
-    updated_text = set_top_level_values(existing_text, {validated_key: value})
-    if not dry_run:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(updated_text, encoding="utf-8")
-        values = _values_dict_from_config(load_user_config(target))
-    else:
-        values = _values_dict_from_config(load_user_config(target))
-        values[validated_key] = value
-    return {
-        "path": str(target),
-        "dry_run": bool(dry_run),
-        "updated": {validated_key: value},
-        "config": values,
-    }
 
 
 def unset_user_config_key(
@@ -535,6 +581,8 @@ def unset_user_config_key(
     target = user_config_path(path)
     exists = target.exists()
     existing_text = target.read_text(encoding="utf-8") if exists else ""
+    if exists:
+        _validate_toml_text(existing_text, target=target, phase="existing")
     existed = any(
         stmt.table == "" and stmt.key == validated_key
         for stmt in statements(existing_text)
@@ -542,8 +590,10 @@ def unset_user_config_key(
     updated_text = (
         set_top_level_values(existing_text, {validated_key: None}) if exists else ""
     )
+    if exists and existed:
+        _validate_toml_text(updated_text, target=target, phase="updated")
     if not dry_run and exists and existed:
-        target.write_text(updated_text, encoding="utf-8")
+        atomic_write_text(target, updated_text)
     if not dry_run:
         values = _values_dict_from_config(load_user_config(target))
     else:
