@@ -290,7 +290,7 @@ private struct ForgeSourceProbeRow: View {
         case .mlxAffine: return tr("MLX-affine")
         case .mlxAffineWithMtp: return tr("MLX-affine + MTP")
         case .compressedTensorsAwq: return tr("compressed-tensors AWQ")
-        case .hfVllm: return tr("HF / vLLM")
+        case .hfSafetensors: return tr("HF Safetensors")
         case .unknown: return tr("Unknown format")
         }
     }

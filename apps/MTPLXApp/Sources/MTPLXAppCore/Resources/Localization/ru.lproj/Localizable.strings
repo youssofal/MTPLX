@@ -683,7 +683,7 @@
 "Hermes RPC failed." = "Ошибка RPC Hermes.";
 "Hermes Terminal did not report its launch receipt." = "Hermes Terminal не сообщил квитанцию о запуске.";
 "HF" = "HF";
-"HF / vLLM" = "HF / vLLM";
+"HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "Зеркало загрузки HF";
 "HF handle (e.g. youssofal)" = "Имя пользователя HF (например, youssofal)";
 "hid %@: %@" = "скрыто %@: %@";

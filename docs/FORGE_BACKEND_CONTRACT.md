@@ -206,7 +206,7 @@ The runtime metadata schema is **additive**. Every existing field stays in place
   "forge_provenance": {
     "source_repo": "cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit",
     "source_sha": "7a1c0c26c56ee56f98bfdb77124acf5b239eabf3",
-    "source_format": "compressed_tensors_awq",  // one of: bf16_native | mlx_affine | mlx_affine_with_mtp | compressed_tensors_awq | hf_vllm | unknown
+    "source_format": "compressed_tensors_awq",  // one of: bf16_native | mlx_affine | mlx_affine_with_mtp | compressed_tensors_awq | hf_safetensors | unknown
     "forge_recipe": {
       "body_bits": 4,
       "body_group_size": 64,

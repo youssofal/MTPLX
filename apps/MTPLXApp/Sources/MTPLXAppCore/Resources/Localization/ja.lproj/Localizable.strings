@@ -683,7 +683,7 @@
 "Hermes RPC failed." = "Hermes RPCが失敗しました。";
 "Hermes Terminal did not report its launch receipt." = "Hermes Terminalから起動レシートが報告されませんでした。";
 "HF" = "HF";
-"HF / vLLM" = "HF / vLLM";
+"HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "HFダウンロードミラー";
 "HF handle (e.g. youssofal)" = "HFハンドル（例: youssofal）";
 "hid %@: %@" = "%@を非表示にしました: %@";

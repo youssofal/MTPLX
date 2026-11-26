@@ -233,7 +233,7 @@ public struct HuggingFaceProbe: Sendable {
     /// 2. `mlx_lm_extra_tensors.mtp_file` present → already an MLX
     ///    artifact with packed MTP sidecar. Verify-only.
     /// 3. `quantization` block with MLX-style fields → mlxAffine.
-    /// 4. Default: BF16 native if MTP, otherwise `.hfVllm`.
+    /// 4. Default: BF16 native if MTP, otherwise `.hfSafetensors`.
     ///
     /// `unknown` is reserved for genuinely uncategorisable cases —
     /// PlanStage warns the user and defaults to the BF16-native
@@ -258,7 +258,7 @@ public struct HuggingFaceProbe: Sendable {
         if config["quantization"] is [String: Any] {
             return .mlxAffine
         }
-        return hasMTP ? .bf16Native : .hfVllm
+        return hasMTP ? .bf16Native : .hfSafetensors
     }
 
     private static func forgeableMessage(format: ForgeSourceFormat, hasSidecar: Bool) -> String {
@@ -271,7 +271,7 @@ public struct HuggingFaceProbe: Sendable {
             return hasSidecar ? tr("MLX-affine source. Forge will package the MTP sidecar from mtp.safetensors.") : tr("MLX-affine source. Forge will package the MTP sidecar from the main shards.")
         case .bf16Native:
             return tr("BF16 source with MTP heads. Forge will quantize the body and keep MTP weights at BF16 (safest).")
-        case .hfVllm:
+        case .hfSafetensors:
             return tr("Hugging Face source. Forge will convert to MLX and pack the MTP sidecar.")
         case .unknown:
             return tr("Source detected but format is unfamiliar. Forge will attempt a BF16-native recipe; review the Plan step carefully.")

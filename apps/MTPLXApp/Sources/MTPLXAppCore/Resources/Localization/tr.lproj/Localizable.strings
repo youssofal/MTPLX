@@ -683,7 +683,7 @@
 "Hermes RPC failed." = "Hermes RPC başarısız oldu.";
 "Hermes Terminal did not report its launch receipt." = "Hermes Terminal başlatma makbuzunu bildirmedi.";
 "HF" = "HF";
-"HF / vLLM" = "HF / vLLM";
+"HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "HF indirme yansısı";
 "HF handle (e.g. youssofal)" = "HF kullanıcı adı (örn. youssofal)";
 "hid %@: %@" = "gizlendi %@: %@";

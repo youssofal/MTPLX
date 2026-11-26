@@ -683,7 +683,7 @@
 "Hermes RPC failed." = "RPC Hermes gagal.";
 "Hermes Terminal did not report its launch receipt." = "Terminal Hermes tidak melaporkan tanda terima peluncurannya.";
 "HF" = "HF";
-"HF / vLLM" = "HF / vLLM";
+"HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "Mirror unduhan HF";
 "HF handle (e.g. youssofal)" = "Handle HF (misalnya youssofal)";
 "hid %@: %@" = "menyembunyikan %@: %@";

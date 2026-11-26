@@ -683,7 +683,7 @@
 "Hermes RPC failed." = "Hermes RPC 失败。";
 "Hermes Terminal did not report its launch receipt." = "Hermes Terminal 未报告启动回执。";
 "HF" = "HF";
-"HF / vLLM" = "HF / vLLM";
+"HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "HF 下载镜像";
 "HF handle (e.g. youssofal)" = "HF 用户名（例如 youssofal）";
 "hid %@: %@" = "已隐藏 %@：%@";

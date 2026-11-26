@@ -681,7 +681,7 @@
 "Hermes RPC failed." = "Falló la RPC de Hermes.";
 "Hermes Terminal did not report its launch receipt." = "Terminal de Hermes no informó de su recibo de lanzamiento.";
 "HF" = "HF";
-"HF / vLLM" = "HF / vLLM";
+"HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "Espejo de descarga de HF";
 "HF handle (e.g. youssofal)" = "Usuario de HF (p. ej. youssofal)";
 "hid %@: %@" = "ocultó %@: %@";

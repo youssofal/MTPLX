@@ -300,10 +300,10 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         )
     }
 
-    func testClassifySourceFormatFallsBackToHfVllmWhenNoMtp() {
+    func testClassifySourceFormatFallsBackToHfSafetensorsWhenNoMtp() {
         XCTAssertEqual(
             HuggingFaceProbe.classifySourceFormat(config: [:], hasMTP: false),
-            .hfVllm
+            .hfSafetensors
         )
     }
 

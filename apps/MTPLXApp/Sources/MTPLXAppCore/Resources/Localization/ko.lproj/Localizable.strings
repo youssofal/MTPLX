@@ -683,7 +683,7 @@
 "Hermes RPC failed." = "Hermes RPC 실패.";
 "Hermes Terminal did not report its launch receipt." = "Hermes Terminal이 실행 영수증을 보고하지 않았습니다.";
 "HF" = "HF";
-"HF / vLLM" = "HF / vLLM";
+"HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "HF 다운로드 미러";
 "HF handle (e.g. youssofal)" = "HF 핸들 (예: youssofal)";
 "hid %@: %@" = "숨김 %@: %@";

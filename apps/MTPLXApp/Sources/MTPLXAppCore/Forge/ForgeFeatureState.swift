@@ -51,7 +51,7 @@ public enum ForgeSubMode: String, CaseIterable, Equatable, Sendable {
 // - `compressedTensorsAwq`: cyankiwi-style AWQ-4bit using vLLM's
 //   compressed-tensors layout. Needs the AWQ → MLX-affine converter
 //   the Python agent is writing; non-trivial.
-// - `hfVllm`: any other HF model that vLLM/SGLang can serve. May or
+// - `hfSafetensors`: standard Hugging Face safetensors weights. May or
 //   may not have MTP — probe reports separately.
 // - `unknown`: probe completed but couldn't classify; surface as a
 //   warning in PlanStage, let the user override or abort.
@@ -61,8 +61,14 @@ public enum ForgeSourceFormat: String, Equatable, Sendable, Codable {
     case mlxAffine = "mlx_affine"
     case mlxAffineWithMtp = "mlx_affine_with_mtp"
     case compressedTensorsAwq = "compressed_tensors_awq"
-    case hfVllm = "hf_vllm"
+    case hfSafetensors = "hf_safetensors"
     case unknown
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = Self(rawValue: raw) ?? .unknown
+    }
 }
 
 // MARK: - ForgeRecipe
@@ -142,7 +148,7 @@ public struct ForgeRecipe: Equatable, Sendable, Codable {
     /// Advanced disclosure.
     public static func defaultFor(format: ForgeSourceFormat) -> ForgeRecipe {
         switch format {
-        case .bf16Native, .hfVllm, .unknown:
+        case .bf16Native, .hfSafetensors, .unknown:
             // 4-bit g64 affine matches the existing
             // Qwen3.6-27B-MTPLX-Flat4 recipe; conservative and known
             // to land speed-equivalent on the existing flagships.

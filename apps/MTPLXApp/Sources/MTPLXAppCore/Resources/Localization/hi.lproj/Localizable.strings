@@ -683,7 +683,7 @@
 "Hermes RPC failed." = "Hermes RPC विफल रहा।";
 "Hermes Terminal did not report its launch receipt." = "Hermes Terminal ने अपनी लॉन्च रसीद की सूचना नहीं दी।";
 "HF" = "HF";
-"HF / vLLM" = "HF / vLLM";
+"HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "HF डाउनलोड मिरर";
 "HF handle (e.g. youssofal)" = "HF हैंडल (उदा. youssofal)";
 "hid %@: %@" = "%@ छिपाया: %@";
