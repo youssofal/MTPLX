@@ -527,6 +527,143 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertTrue(discovered.contains { $0.reference == "Vendor/MixedSnapshots" && $0.path == canonicalOld })
     }
 
+    func testNewerIncompleteOrMismatchedHFSnapshotFallsBackToOlderValidSnapshot() throws {
+        let root = temporaryDirectory()
+        let primary = root.appendingPathComponent("primary", isDirectory: true)
+        let hfHome = root.appendingPathComponent("hf_home", isDirectory: true)
+        let hub = hfHome.appendingPathComponent("hub", isDirectory: true)
+        try FileManager.default.createDirectory(at: primary, withIntermediateDirectories: true)
+
+        // 1. Inkling pack: newer `main` snapshot has wrong mtplx-pack.json (research recipe),
+        //    older snapshot is valid official quality build with MTP sidecar.
+        let inklingRepo = "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality"
+        let inklingDir = hub.appendingPathComponent("models--Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality", isDirectory: true)
+        let inklingOld = inklingDir.appendingPathComponent("snapshots/oldvalid", isDirectory: true)
+        let inklingNew = inklingDir.appendingPathComponent("snapshots/newbadstamp", isDirectory: true)
+        let inklingRefs = inklingDir.appendingPathComponent("refs", isDirectory: true)
+        for dir in [inklingOld, inklingNew, inklingRefs] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try "newbadstamp".write(to: inklingRefs.appendingPathComponent("main"), atomically: true, encoding: .utf8)
+        for snap in [inklingOld, inklingNew] {
+            try "{}".write(to: snap.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+            try "{}".write(to: snap.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+            try Data([0]).write(to: snap.appendingPathComponent("model.safetensors"))
+            try Data([0]).write(to: snap.appendingPathComponent("mtp.safetensors"))
+        }
+        try JSONSerialization.data(withJSONObject: [
+            "source": "thinkingmachines/Inkling-2-Mini",
+            "recipe": "research-all-q8",
+            "display_name": "Inkling 2 Mini Research Q8 Experts",
+        ]).write(to: inklingNew.appendingPathComponent("mtplx-pack.json"))
+        try JSONSerialization.data(withJSONObject: [
+            "source": "thinkingmachines/Inkling-2-Mini",
+            "recipe": "quality",
+            "display_name": "Inkling 2 Mini Optimized Quality",
+        ]).write(to: inklingOld.appendingPathComponent("mtplx-pack.json"))
+
+        // 2. MiMo / Bonsai / Flash-Next MTPLX packs: newer `main` snapshot missing MTP sidecar
+        //    must fall back to older valid snapshot with `mtp.safetensors`.
+        let mtpRepos = [
+            ("Youssofal/MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed", "mimo-v26-qwen-9b-optimized-speed"),
+            ("Youssofal/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed", "bonsai-2-27b-optimized-speed"),
+            ("Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed", "flash-next-bare-speed"),
+        ]
+        var expectedOldPaths: [String: String] = [:]
+        for (repo, optionID) in mtpRepos {
+            let repoDir = hub.appendingPathComponent(
+                "models--\(repo.replacingOccurrences(of: "/", with: "--"))",
+                isDirectory: true
+            )
+            let oldSnap = repoDir.appendingPathComponent("snapshots/oldcomplete", isDirectory: true)
+            let newSnap = repoDir.appendingPathComponent("snapshots/newmissingmtp", isDirectory: true)
+            let refs = repoDir.appendingPathComponent("refs", isDirectory: true)
+            for dir in [oldSnap, newSnap, refs] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            try "newmissingmtp".write(to: refs.appendingPathComponent("main"), atomically: true, encoding: .utf8)
+            for snap in [oldSnap, newSnap] {
+                try "{}".write(to: snap.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+                try "{}".write(to: snap.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+                try Data([0]).write(to: snap.appendingPathComponent("model.safetensors"))
+            }
+            // Only the older snapshot carries the required MTP sidecar.
+            try Data([0]).write(to: oldSnap.appendingPathComponent("mtp.safetensors"))
+            expectedOldPaths[optionID] = ModelLibrary.canonicalURL(for: oldSnap.path).path
+        }
+
+        // 3. Gemma 4 pair pack: newer `main` snapshot missing `assistant/model.safetensors`
+        //    must fall back to older complete pair snapshot.
+        let gemmaDir = hub.appendingPathComponent("models--Youssofal--Gemma4-MTPLX-Optimized-Speed", isDirectory: true)
+        let gemmaOld = gemmaDir.appendingPathComponent("snapshots/oldpair", isDirectory: true)
+        let gemmaNew = gemmaDir.appendingPathComponent("snapshots/newpartialpair", isDirectory: true)
+        let gemmaRefs = gemmaDir.appendingPathComponent("refs", isDirectory: true)
+        try FileManager.default.createDirectory(at: gemmaRefs, withIntermediateDirectories: true)
+        try "newpartialpair".write(to: gemmaRefs.appendingPathComponent("main"), atomically: true, encoding: .utf8)
+        for snap in [gemmaOld, gemmaNew] {
+            for half in ["target", "assistant"] {
+                let halfDir = snap.appendingPathComponent(half, isDirectory: true)
+                try FileManager.default.createDirectory(at: halfDir, withIntermediateDirectories: true)
+                try "{}".write(to: halfDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+                try "{}".write(to: halfDir.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+            }
+            try "{}".write(to: snap.appendingPathComponent("mtplx_pair.json"), atomically: true, encoding: .utf8)
+            try Data([0]).write(to: snap.appendingPathComponent("target/model.safetensors"))
+        }
+        try Data([0]).write(to: gemmaOld.appendingPathComponent("assistant/model.safetensors"))
+
+        // 4. Pack declaring MTP in config.json with 0-byte MTP sidecar in newer snapshot falls back to older.
+        let customMTPDir = hub.appendingPathComponent("models--Vendor--CustomMTP", isDirectory: true)
+        let customOld = customMTPDir.appendingPathComponent("snapshots/oldgood", isDirectory: true)
+        let customNew = customMTPDir.appendingPathComponent("snapshots/newempty", isDirectory: true)
+        let customRefs = customMTPDir.appendingPathComponent("refs", isDirectory: true)
+        for dir in [customOld, customNew, customRefs] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try "newempty".write(to: customRefs.appendingPathComponent("main"), atomically: true, encoding: .utf8)
+        for snap in [customOld, customNew] {
+            try #"{"mlx_lm_extra_tensors": {"mtp_file": "mtp.safetensors"}}"#
+                .write(to: snap.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+            try "{}".write(to: snap.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+            try Data([0]).write(to: snap.appendingPathComponent("model.safetensors"))
+        }
+        try Data().write(to: customNew.appendingPathComponent("mtp.safetensors"))
+        try Data([0]).write(to: customOld.appendingPathComponent("mtp.safetensors"))
+
+        let library = ModelLibrary(
+            primaryDirectory: primary.path,
+            environment: ["HF_HOME": hfHome.path],
+            includeHuggingFaceCache: true
+        )
+
+        let inklingOption = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "inkling2-mini-optimized-quality" })
+        let expectedInklingOld = ModelLibrary.canonicalURL(for: inklingOld.path).path
+        XCTAssertEqual(inklingOption.installedLocalPath(in: library), expectedInklingOld)
+        XCTAssertEqual(
+            ModelLibrary.resolveHFSnapshot(repoID: inklingRepo, in: hub)?.path,
+            inklingOld.standardizedFileURL.path
+        )
+
+        for (_, optionID) in mtpRepos {
+            let option = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == optionID })
+            XCTAssertEqual(option.installedLocalPath(in: library), expectedOldPaths[optionID], optionID)
+        }
+
+        let gemmaOption = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "gemma4-optimized-speed" })
+        XCTAssertEqual(
+            gemmaOption.installedLocalPath(in: library),
+            ModelLibrary.canonicalURL(for: gemmaOld.path).path
+        )
+
+        let discovered = library.discoverCompleteModels()
+        XCTAssertTrue(discovered.contains { $0.reference == inklingRepo && $0.path == expectedInklingOld })
+        XCTAssertTrue(discovered.contains {
+            $0.reference == "Vendor/CustomMTP"
+                && $0.path == ModelLibrary.canonicalURL(for: customOld.path).path
+        })
+        XCTAssertEqual(SharedModelFolders.packCount(in: hub.path), 6)
+    }
+
     /// The provenance block Forge writes into mtplx_runtime.json, complete
     /// enough for MTPLXRuntimeMetadata to decode (a partial block decodes to
     /// nil and would hide the naming path under test).

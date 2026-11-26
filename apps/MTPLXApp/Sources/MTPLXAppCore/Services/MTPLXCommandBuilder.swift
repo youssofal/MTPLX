@@ -221,10 +221,9 @@ public struct MTPLXCommandBuilder: Sendable {
             arguments.append("--no-load-mtp")
         }
         // Target-only AR models (Laguna): the engine hard-rejects MTP loads,
-        // and a persisted/tuned depth would fail the daemon launch. One seam
-        // here covers every app launch path.
-        let arOnlyModel = MTPLXModelOption.isAROnlyReference(configuration.model)
-        if arOnlyModel {
+        // and a persisted/tuned depth or adaptive policy would fail launch.
+        // Resolved once in ResolvedDaemonArgs so every app launch path agrees.
+        if resolved.arOnlyModel {
             arguments.append("--no-mtp")
         }
         arguments.append(contentsOf: ["--scheduler-mode", resolved.schedulerMode])
@@ -246,7 +245,7 @@ public struct MTPLXCommandBuilder: Sendable {
         // when the public control is not a Qwen-style depth knob. Gemma
         // assistant bundles expose the measured block size through the
         // same daemon flag, so the app must not clamp them to Qwen D3.
-        if let depth = resolved.depth, !arOnlyModel {
+        if let depth = resolved.depth, !resolved.arOnlyModel {
             arguments.append(contentsOf: ["--depth", String(depth)])
         }
         if let verifyStrategy = resolved.verifyStrategy {
@@ -265,9 +264,6 @@ public struct MTPLXCommandBuilder: Sendable {
             arguments.append(contentsOf: ["--mtp-quant-bits", String(mtpQuantBits)])
             arguments.append(contentsOf: ["--mtp-quant-group-size", String(resolved.mtpQuantGroupSize)])
             arguments.append(contentsOf: ["--mtp-quant-mode", resolved.mtpQuantMode])
-        }
-        if configuration.experimentalMTPCohorts {
-            arguments.append("--experimental-mtp-cohorts")
         }
         // Retrieval models are additive: no flag means the endpoints answer 404
         // and the chat runtime behaves exactly as before.
@@ -298,7 +294,12 @@ public struct MTPLXCommandBuilder: Sendable {
             if let ssdSessionCacheDir = configuration.ssdSessionCacheDir, !ssdSessionCacheDir.isEmpty {
                 arguments.append(contentsOf: ["--ssd-session-cache-dir", ssdSessionCacheDir])
             }
-            arguments.append(contentsOf: ["--ssd-session-cache-max-size", resolved.ssdSessionCacheMaxSize])
+            let ssdMaxSize = resolved.ssdSessionCacheMaxSize
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            arguments.append(contentsOf: [
+                "--ssd-session-cache-max-size",
+                ssdMaxSize.isEmpty ? "auto" : ssdMaxSize,
+            ])
             arguments.append(contentsOf: [
                 "--ssd-session-cache-min-prefix-tokens",
                 String(resolved.ssdSessionCacheMinPrefixTokens),
@@ -340,11 +341,13 @@ public struct MTPLXCommandBuilder: Sendable {
         if let launchID, !launchID.isEmpty {
             arguments.append(contentsOf: ["--app-launch-id", launchID])
         }
-        // Official catalog packs go through real preflight verification on both
-        // App and CLI. Custom HF repos and unregistered local folders that are
-        // architecture-compatible but not release-verified still attempt the
-        // real start so the app surfaces the loader result.
-        if MTPLXModelOption.option(matching: configuration.model) == nil {
+        // Official catalog packs — including local folders claiming or corrupting
+        // an official pack identity — go through real preflight verification on
+        // both App and CLI and never receive `--unsafe-force-unverified`.
+        // Custom HF repos and unregistered local folders that are architecture-
+        // compatible but not release-verified still attempt the real start so
+        // the app surfaces the loader result.
+        if !MTPLXModelOption.representsOfficialCatalogPack(configuration.model) {
             arguments.append("--unsafe-force-unverified")
         }
         arguments.append("--yes")
@@ -384,12 +387,12 @@ public struct MTPLXCommandBuilder: Sendable {
         if let reasoningEffort = resolved.reasoningEffort {
             arguments.append(contentsOf: ["--reasoning-effort", reasoningEffort])
         }
-        if configuration.adaptiveDepth == false {
+        if configuration.adaptiveDepth == false && !resolved.arOnlyModel {
             // The daemon's own default is no policy. Off is still said
             // explicitly so a launch preset cannot re-enable it.
             arguments.append(contentsOf: ["--adaptive-policy", "none"])
         }
-        if let adaptivePolicy = resolved.adaptivePolicy, adaptivePolicy != "none" {
+        if !resolved.arOnlyModel, let adaptivePolicy = resolved.adaptivePolicy, adaptivePolicy != "none" {
             arguments.append(contentsOf: ["--adaptive-policy", adaptivePolicy])
             if let adaptiveMinDepth = resolved.adaptiveMinDepth {
                 arguments.append(contentsOf: ["--adaptive-min-depth", String(adaptiveMinDepth)])
@@ -831,6 +834,7 @@ public struct MTPLXCommandBuilder: Sendable {
 // experiment.
 
 struct ResolvedDaemonArgs {
+    let arOnlyModel: Bool
     let schedulerMode: String
     let batchingPreset: String
     let profile: String
@@ -879,11 +883,15 @@ struct ResolvedDaemonArgs {
         target: LaunchTarget?,
         processEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) {
+        let launchFamily = ModelLaunchFamily.detect(configuration.model)
+        let isAROnly = launchFamily == .laguna || MTPLXModelOption.isAROnlyReference(configuration.model)
+        arOnlyModel = isAROnly
+
         var preset = TargetPreset.preset(
             for: target,
             processEnvironment: processEnvironment
         ).applyingModelDefaults(
-            for: configuration.model,
+            for: launchFamily,
             processEnvironment: processEnvironment
         )
         // Inkling 2 Mini keeps its SSD session cache on every serving target
@@ -891,7 +899,7 @@ struct ResolvedDaemonArgs {
         // restart resumes from the bank instead of reading the conversation
         // again (Hermes on a restart: 14 of 5,229 tokens in 0.44 s against
         // 1,206 in 3.07 s). Engine twin: launch_lane.FAMILY_SSD_SESSION_CACHE.
-        if ModelLaunchFamily.detect(configuration.model) == .inkling2, target != .benchmark {
+        if launchFamily == .inkling2, target != .benchmark {
             preset.ssdSessionCache = "on"
         }
 
@@ -949,11 +957,13 @@ struct ResolvedDaemonArgs {
         prefillChunkTokens = configuration.prefillChunkTokens
             ?? (scheduling == .targetDefault ? preset.prefillChunkTokens : schedulingDefaults.prefillChunkTokens)
 
-        depth = Self.resolvedDraftControlValue(
-            configuration,
-            presetDepth: preset.depth,
-            target: target
-        )
+        depth = isAROnly
+            ? nil
+            : Self.resolvedDraftControlValue(
+                configuration,
+                presetDepth: preset.depth,
+                target: target
+            )
 
         verifyStrategy = preset.verifyStrategy
         verifyCore = preset.verifyCore
@@ -1013,18 +1023,26 @@ struct ResolvedDaemonArgs {
         // and the switch still turns the policy on explicitly.
         let familyKeepsPresetPolicy =
             MTPLXModelOption.modelFamily(for: configuration.model) != "qwen4_exp"
-        switch configuration.adaptiveDepth {
-        case .some(false):
-            adaptivePolicy = "none"
-        case .some(true):
-            adaptivePolicy = preset.adaptivePolicy ?? "expected_value"
-        case .none:
-            adaptivePolicy = familyKeepsPresetPolicy ? preset.adaptivePolicy : nil
+        if isAROnly {
+            adaptivePolicy = nil
+            adaptiveMinDepth = nil
+            adaptiveEVBaseDepth = nil
+            adaptiveEVWarmupFullDepthCycles = nil
+            adaptiveEVExplorationInterval = nil
+        } else {
+            switch configuration.adaptiveDepth {
+            case .some(false):
+                adaptivePolicy = "none"
+            case .some(true):
+                adaptivePolicy = preset.adaptivePolicy ?? "expected_value"
+            case .none:
+                adaptivePolicy = familyKeepsPresetPolicy ? preset.adaptivePolicy : nil
+            }
+            adaptiveMinDepth = preset.adaptiveMinDepth
+            adaptiveEVBaseDepth = preset.adaptiveEVBaseDepth
+            adaptiveEVWarmupFullDepthCycles = preset.adaptiveEVWarmupFullDepthCycles
+            adaptiveEVExplorationInterval = preset.adaptiveEVExplorationInterval
         }
-        adaptiveMinDepth = preset.adaptiveMinDepth
-        adaptiveEVBaseDepth = preset.adaptiveEVBaseDepth
-        adaptiveEVWarmupFullDepthCycles = preset.adaptiveEVWarmupFullDepthCycles
-        adaptiveEVExplorationInterval = preset.adaptiveEVExplorationInterval
         let requestedPagedKVQuantization = Self.normalizedPagedKVQuantization(
             configuration.pagedKVQuantization
         )
@@ -1378,7 +1396,7 @@ private enum ModelLaunchFamily {
         if FileManager.default.fileExists(atPath: marker) {
             return .gemma4
         }
-        if family == "laguna" || family == "glm" || family == "deepseek" || family == "unknown" {
+        if family == "glm" || family == "deepseek" || family == "unknown" {
             return .genericAROrCustom
         }
         return .qwenDefault
@@ -1418,7 +1436,7 @@ private struct TargetPreset {
     var mtpQuantBits: Int? = nil
     var mtpQuantGroupSize: Int = 64
     var mtpQuantMode: String = "affine"
-    var ssdSessionCache: String = "off"
+    var ssdSessionCache: String = "on"
     var temperature: Double? = nil
     var topP: Double? = nil
     var topK: Int? = nil
@@ -1504,7 +1522,17 @@ private struct TargetPreset {
         for model: String,
         processEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) -> TargetPreset {
-        switch ModelLaunchFamily.detect(model) {
+        applyingModelDefaults(
+            for: ModelLaunchFamily.detect(model),
+            processEnvironment: processEnvironment
+        )
+    }
+
+    func applyingModelDefaults(
+        for launchFamily: ModelLaunchFamily,
+        processEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> TargetPreset {
+        switch launchFamily {
         case .qwen36_35BOptimizedSpeed:
             return applyingQwen36_35BOptimizedSpeedDefaults()
         case .qwen36_27BOptimizedSpeed:
@@ -1537,9 +1565,12 @@ private struct TargetPreset {
     /// Engine-owned non-Qwen / third-party `mlx_lm_ar` defaults: sampler, tool-call format,
     /// and chat template belong to the backend descriptor and model contract rather than a
     /// coding-target preset's Qwen pins (`--tool-prompt-mode hybrid`, `--chat-template-profile
-    /// local_qwen36`, or 0.6/0.95/20). Clearing them here prevents `mtplx serve` from rejecting
-    /// descriptors that require native tool calling and the tokenizer's own chat template.
-    private func applyingEngineOwnedDefaults() -> TargetPreset {
+    /// local_qwen36`, or 0.6/0.95/20). Clearing both the CLI fields and the coding-agent
+    /// environment vars prevents `mlx_lm_ar` daemons from inheriting stale Qwen hybrid
+    /// defaults via `MTPLX_TOOL_PROMPT_MODE` / `MTPLX_CHAT_TEMPLATE_PROFILE`.
+    private func applyingEngineOwnedDefaults(
+        clearCodingAgentToolAndTemplateEnv: Bool = true
+    ) -> TargetPreset {
         var preset = self
         preset.temperature = nil
         preset.topP = nil
@@ -1549,6 +1580,10 @@ private struct TargetPreset {
         preset.draftTopK = nil
         preset.toolPromptMode = nil
         preset.chatTemplateProfile = nil
+        if clearCodingAgentToolAndTemplateEnv {
+            preset.environment.removeValue(forKey: "MTPLX_TOOL_PROMPT_MODE")
+            preset.environment.removeValue(forKey: "MTPLX_CHAT_TEMPLATE_PROFILE")
+        }
         return preset
     }
 
@@ -1563,7 +1598,7 @@ private struct TargetPreset {
     /// engine forwards the descriptor's tool format and template to the daemon as flags, so
     /// the environment's Qwen defaults never reach an Inkling daemon.
     private func applyingInklingDefaults() -> TargetPreset {
-        applyingEngineOwnedDefaults()
+        applyingEngineOwnedDefaults(clearCodingAgentToolAndTemplateEnv: false)
     }
 
     /// Laguna S-2.1 runs target-only AR (`LAGUNA_AR_DESCRIPTOR`): leave sampler, tool prompt
@@ -1729,6 +1764,7 @@ private struct TargetPreset {
         preset.draftTopK = 0
         preset.toolPromptMode = nil
         preset.chatTemplateProfile = "tokenizer"
+        preset.environment.removeValue(forKey: "MTPLX_TOOL_PROMPT_MODE")
         preset.environment["MTPLX_CHAT_TEMPLATE_PROFILE"] = "tokenizer"
         return preset
     }
@@ -1762,6 +1798,7 @@ private struct TargetPreset {
         if preset.reasoning == nil {
             preset.reasoning = "auto"
         }
+        preset.environment.removeValue(forKey: "MTPLX_TOOL_PROMPT_MODE")
         preset.environment["MTPLX_CHAT_TEMPLATE_PROFILE"] = "tokenizer"
         return preset
     }
@@ -1802,6 +1839,7 @@ private struct TargetPreset {
         preset.adaptiveEVBaseDepth = nil
         preset.adaptiveEVWarmupFullDepthCycles = nil
         preset.adaptiveEVExplorationInterval = nil
+        preset.environment.removeValue(forKey: "MTPLX_TOOL_PROMPT_MODE")
         preset.environment["MTPLX_CHAT_TEMPLATE_PROFILE"] = "tokenizer"
         preset.environment.removeValue(forKey: "MTPLX_VLLM_METAL_PAGED_GQA_SDPA_ROUTE")
         preset.environment.removeValue(forKey: "MTPLX_VLLM_METAL_PAGED_GQA_SDPA_MIN_CONTEXT")

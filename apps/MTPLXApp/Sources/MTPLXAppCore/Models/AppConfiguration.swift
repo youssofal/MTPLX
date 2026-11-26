@@ -1145,6 +1145,10 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
             }
             prefillChunkFallbackMigrated = true
         }
+        // Retired experimental cohorts toggle (hidden from Settings UI):
+        // always clear any persisted `true` so users cannot remain trapped
+        // emitting `--experimental-mtp-cohorts`.
+        experimentalMTPCohorts = false
     }
 
     public mutating func applySchedulingPreset(_ raw: String) {

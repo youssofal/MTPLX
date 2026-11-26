@@ -143,6 +143,7 @@ public struct ModelLibrary: Equatable, Sendable {
 
     static func resolveAnyHFSnapshot(
         inRepoDirectory repoDir: URL,
+        expectedRepoID: String? = nil,
         fileManager: FileManager = .default,
         requireComplete: Bool = true
     ) -> URL? {
@@ -193,9 +194,11 @@ public struct ModelLibrary: Equatable, Sendable {
                 }
             }
         }
-        return ordered.first {
-            Self.isAvailable($0, fileManager: fileManager)
-                && (!requireComplete || MTPLXModelOption.hasCompleteInstall(at: $0.path))
+        return ordered.first { candidate in
+            guard Self.isAvailable(candidate, fileManager: fileManager) else { return false }
+            guard requireComplete else { return true }
+            let repoID = expectedRepoID ?? Self.hfRepoID(fromRepoDirectory: repoDir, snapshot: candidate)
+            return MTPLXModelOption.hasCompleteInstall(at: candidate.path, expectedRepoID: repoID)
         }
     }
 
@@ -209,6 +212,7 @@ public struct ModelLibrary: Equatable, Sendable {
         guard Self.isAvailable(repoDir, fileManager: fileManager) else { return nil }
         return Self.resolveAnyHFSnapshot(
             inRepoDirectory: repoDir,
+            expectedRepoID: repoID,
             fileManager: fileManager,
             requireComplete: true
         )
@@ -253,7 +257,7 @@ public struct ModelLibrary: Equatable, Sendable {
                           let repoID = Self.hfRepoID(fromRepoDirectory: child, snapshot: snap) else { continue }
                     let canonical = Self.canonicalURL(for: snap.path, fallback: snap, fileManager: fileManager)
                     guard seen.insert(canonical.path).inserted,
-                          MTPLXModelOption.hasCompleteInstall(at: canonical.path) else { continue }
+                          MTPLXModelOption.hasCompleteInstall(at: canonical.path, expectedRepoID: repoID) else { continue }
                     let runtimePath = canonical.appendingPathComponent("mtplx_runtime.json").path
                     let metadata = MTPLXRuntimeMetadata.read(at: runtimePath)
                     let reference = explicitModelReference(metadata: metadata) ?? repoID

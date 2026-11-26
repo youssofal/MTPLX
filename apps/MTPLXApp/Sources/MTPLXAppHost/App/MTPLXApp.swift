@@ -158,7 +158,12 @@ struct MTPLXApp: App {
                 backend.markDaemonUnreachable(
                     reason: "MTPLX lost contact with the model server. Start it again."
                 )
-            }
+            },
+            performanceLock: backend.configuration.performanceLock,
+            performanceLockPublisher: backend.$configuration
+                .map(\.performanceLock)
+                .removeDuplicates()
+                .eraseToAnyPublisher()
         )
         _backend = State(initialValue: backend)
         _languageStore = StateObject(wrappedValue: languageStore)

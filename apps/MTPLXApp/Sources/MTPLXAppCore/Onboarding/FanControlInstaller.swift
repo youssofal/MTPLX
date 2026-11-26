@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // MARK: - FanControlSetupResult
@@ -71,41 +72,99 @@ final class SubprocessInterruptBox: @unchecked Sendable {
 // auto-tuner (verifies/repairs right before measuring).
 
 struct FanControlInstaller: Sendable {
+    enum DetectedDaemonSocket: Equatable, Sendable {
+        /// ThermalForge v0.2+ (`/var/run/thermalforge.sock`): framed JSON protocol
+        /// supporting full unsupervised `max` holds as well as `set` / `auto`.
+        case v2(path: String)
+        /// Legacy ThermalForge v0.1 (`/tmp/thermalforge.sock`): newline protocol;
+        /// supports `oneshot` / `set` / `auto`, NOT plain `max` holds.
+        case legacyV1(path: String)
+
+        var path: String {
+            switch self {
+            case .v2(let path), .legacyV1(let path):
+                return path
+            }
+        }
+
+        var supportsMaxHold: Bool {
+            if case .v2 = self { return true }
+            return false
+        }
+    }
+
+    static let v2DaemonSocketPath = "/var/run/thermalforge.sock"
+    static let legacyDaemonSocketPath = "/tmp/thermalforge.sock"
     static let defaultDaemonSocketPaths = [
-        "/var/run/thermalforge.sock",
-        "/tmp/thermalforge.sock",
+        v2DaemonSocketPath,
+        legacyDaemonSocketPath,
     ]
 
     let processEnvironment: [String: String]
-    let daemonSocketPaths: [String]?
+    let v2DaemonSocketPaths: [String]?
+    let legacyDaemonSocketPaths: [String]?
+    /// Production checks require the daemon socket to be owned by root (`st_uid == 0`)
+    /// so a non-root file in `/tmp` can never spoof ThermalForge. Unit tests running
+    /// unprivileged may opt out when probing an injected temporary Unix socket.
+    let requireRootOwnedSocket: Bool
 
     init(
         processEnvironment: [String: String] = ProcessInfo.processInfo.environment,
-        daemonSocketPaths: [String]? = nil
+        daemonSocketPaths: [String]? = nil,
+        legacyDaemonSocketPaths: [String]? = nil,
+        requireRootOwnedSocket: Bool = true
     ) {
         self.processEnvironment = processEnvironment
-        self.daemonSocketPaths = daemonSocketPaths
+        if let daemonSocketPaths, legacyDaemonSocketPaths == nil {
+            self.v2DaemonSocketPaths = daemonSocketPaths.filter { $0 != Self.legacyDaemonSocketPath }
+            self.legacyDaemonSocketPaths = daemonSocketPaths.filter { $0 == Self.legacyDaemonSocketPath }
+        } else {
+            self.v2DaemonSocketPaths = daemonSocketPaths
+            self.legacyDaemonSocketPaths = legacyDaemonSocketPaths
+        }
+        self.requireRootOwnedSocket = requireRootOwnedSocket
     }
 
-    private var effectiveDaemonSocketPaths: [String] {
-        if let daemonSocketPaths {
-            return daemonSocketPaths
-        }
-        let disableStandardPaths = processEnvironment["MTPLX_APP_DISABLE_STANDARD_PATHS"]?
+    private var standardPathsDisabled: Bool {
+        let raw = processEnvironment["MTPLX_APP_DISABLE_STANDARD_PATHS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        if disableStandardPaths == "1" || disableStandardPaths == "true" || disableStandardPaths == "yes" {
-            return []
+        return raw == "1" || raw == "true" || raw == "yes"
+    }
+
+    private var effectiveV2DaemonSocketPaths: [String] {
+        if let v2DaemonSocketPaths { return v2DaemonSocketPaths }
+        return standardPathsDisabled ? [] : [Self.v2DaemonSocketPath]
+    }
+
+    private var effectiveLegacyDaemonSocketPaths: [String] {
+        if let legacyDaemonSocketPaths { return legacyDaemonSocketPaths }
+        return standardPathsDisabled ? [] : [Self.legacyDaemonSocketPath]
+    }
+
+    /// Probe for a live ThermalForge daemon Unix socket using `lstat` (`S_ISSOCK`,
+    /// non-symlink, root-owned in production) followed by a non-blocking `connect()`.
+    /// Prefers v0.2+ (`/var/run/thermalforge.sock`) over legacy v0.1 (`/tmp/thermalforge.sock`).
+    func detectedDaemonSocket() -> DetectedDaemonSocket? {
+        for path in effectiveV2DaemonSocketPaths where isLiveDaemonSocket(at: path) {
+            return .v2(path: path)
         }
-        return Self.defaultDaemonSocketPaths
+        for path in effectiveLegacyDaemonSocketPaths where isLiveDaemonSocket(at: path) {
+            return .legacyV1(path: path)
+        }
+        return nil
     }
 
     /// The CLI can use a running ThermalForge v0.2+ (`/var/run/thermalforge.sock`)
     /// or v0.1 (`/tmp/thermalforge.sock`) daemon socket, `~/.mtplx/bin/thermalforge`,
     /// or an executable on the (expanded) PATH; the ThermalForge app bundle alone is
-    /// not enough.
-    func helperPresent() -> Bool {
-        if effectiveDaemonSocketPaths.contains(where: { FileManager.default.fileExists(atPath: $0) }) {
+    /// not enough. When `requireMaxHold` is true (e.g. `mtplx max` / `mtplx tune`),
+    /// legacy v0.1 sockets are not sufficient on their own because `thermal.py` refuses
+    /// plain `max` holds on `/tmp/thermalforge.sock`.
+    func helperPresent(requireMaxHold: Bool = false) -> Bool {
+        if let socket = detectedDaemonSocket(),
+           !requireMaxHold || socket.supportsMaxHold
+        {
             return true
         }
         let home = processEnvironment["HOME"] ?? NSHomeDirectory()
@@ -120,6 +179,60 @@ struct FanControlInstaller: Sendable {
         return executableOnExpandedPath("thermalforge")
             || executableOnExpandedPath("tgpro")
             || executableOnExpandedPath("tgpro-cli")
+    }
+
+    private func isLiveDaemonSocket(at path: String) -> Bool {
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        // `lstat` does not follow symlinks; require an actual Unix socket inode.
+        guard (st.st_mode & S_IFMT) == S_IFSOCK else { return false }
+        if requireRootOwnedSocket && st.st_uid != 0 {
+            return false
+        }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        let currentFlags = Darwin.fcntl(fd, F_GETFL, 0)
+        if currentFlags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, currentFlags | O_NONBLOCK)
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(path.utf8CString)
+        guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+            return false
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuffer in
+            pathBytes.withUnsafeBytes { src in
+                rawBuffer.copyMemory(from: src)
+            }
+        }
+
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if rc == 0 {
+            return true
+        }
+        if errno == EINPROGRESS {
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            if Darwin.poll(&pfd, 1, 200) > 0 {
+                var soError: Int32 = 0
+                var soLen = socklen_t(MemoryLayout<Int32>.size)
+                if Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0,
+                   soError == 0
+                {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// Check for a detected fan tool and install one when missing.
@@ -165,7 +278,7 @@ struct FanControlInstaller: Sendable {
         if result.exitCode == nil {
             return FanControlSetupResult(ok: false, exitCode: nil, message: result.message)
         }
-        if result.exitCode == 0, helperPresent() {
+        if result.exitCode == 0, helperPresent(requireMaxHold: true) {
             return FanControlSetupResult(ok: true, exitCode: 0, message: tr("Fan control ready"))
         }
         return FanControlSetupResult(

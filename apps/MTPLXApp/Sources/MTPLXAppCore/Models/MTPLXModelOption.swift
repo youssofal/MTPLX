@@ -193,7 +193,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             if option.aliases.contains(where: { $0.lowercased() == lower }) { return true }
             let tail = (trimmed as NSString).lastPathComponent.lowercased()
             let hfTail = (option.hfModelID as NSString).lastPathComponent.lowercased()
-            if !tail.isEmpty, tail == hfTail || tail == hfTail.replacingOccurrences(of: "/", with: "--") {
+            let hfSafeDir = option.hfModelID.replacingOccurrences(of: "/", with: "--").lowercased()
+            if !tail.isEmpty, tail == hfTail || tail == hfSafeDir {
                 return true
             }
             if option.localCandidates.contains(where: {
@@ -202,7 +203,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 return true
             }
         }
-        return false
+        return Self.modelFamily(for: trimmed) == "laguna"
     }
 
     public var resolvedReference: String {
@@ -239,7 +240,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             let canonical = ModelLibrary.canonicalURL(for: expanded).path
             guard seen.insert(canonical).inserted else { continue }
             guard FileManager.default.fileExists(atPath: expanded) else { continue }
-            if Self.hasCompleteInstall(at: expanded), packIdentityProblem(at: expanded) == nil {
+            if Self.hasCompleteInstall(at: expanded, expectedRepoID: hfModelID), packIdentityProblem(at: expanded) == nil {
                 return canonical
             }
         }
@@ -350,15 +351,30 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     /// Verify that `directory` contains a fully-downloaded MTPLX
     /// model. The contract mirrors the daemon's
-    /// `REQUIRED_MTPLX_MODEL_FILES` check plus trunk-shard
-    /// verification so partial downloads (HuggingFace uploads
-    /// `model.safetensors.index.json` long before the actual shards
-    /// land) don't masquerade as installed. Symlinked installs
-    /// resolve transparently because `FileManager.fileExists` follows
-    /// symlinks.
-    public static func hasCompleteInstall(at directory: String) -> Bool {
+    /// `REQUIRED_MTPLX_MODEL_FILES` check plus trunk-shard, MTP sidecar,
+    /// and pack-identity verification so partial or mismatched snapshots
+    /// never masquerade as installed or shadow older valid snapshots.
+    /// Symlinked HF blob installs resolve transparently via
+    /// `resolvingSymlinksInPath()` and require non-empty regular files.
+    public static func hasCompleteInstall(
+        at directory: String,
+        expectedRepoID: String? = nil
+    ) -> Bool {
         let fm = FileManager.default
         let url = URL(fileURLWithPath: directory)
+
+        let expectedOfficial: MTPLXModelOption?
+        if let expectedRepoID,
+           !expectedRepoID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            expectedOfficial = Self.officialCatalog.first { $0.nameMatches(expectedRepoID) }
+        } else {
+            expectedOfficial = nil
+        }
+
+        if let expectedOfficial, expectedOfficial.packIdentityProblem(at: directory) != nil {
+            return false
+        }
 
         if fm.fileExists(atPath: url.appendingPathComponent("mtplx_pair.json").path) {
             let target = url.appendingPathComponent("target", isDirectory: true)
@@ -366,20 +382,21 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return Self.hasCompleteModelDirectory(at: target)
                 && Self.hasCompleteModelDirectory(at: assistant)
         }
+        if expectedOfficial?.id == "gemma4-optimized-speed" {
+            return false
+        }
 
         // Core completeness: a runnable checkpoint needs its config, a
         // tokenizer in any standard form, and every trunk shard.
         // mtplx_runtime.json and the MTP sidecar are MTPLX branding, not
-        // load requirements — the engine serves unbranded checkpoints
-        // autoregressive. Requiring them here turned byte-complete
-        // third-party downloads into fake "incomplete download" failures
-        // whose Retry could never succeed (issue #359).
-        if !fm.fileExists(atPath: url.appendingPathComponent("config.json").path) {
+        // load requirements for unbranded third-party checkpoints (issue #359),
+        // unless the pack itself or official catalog contract declares MTP.
+        if !Self.isNonEmptyRegularFile(at: url.appendingPathComponent("config.json")) {
             return false
         }
         let tokenizerForms = ["tokenizer.json", "tokenizer_config.json", "tokenizer.model"]
         let hasTokenizer = tokenizerForms.contains { name in
-            fm.fileExists(atPath: url.appendingPathComponent(name).path)
+            Self.isNonEmptyRegularFile(at: url.appendingPathComponent(name))
         }
         if !hasTokenizer {
             return false
@@ -387,17 +404,36 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
         // True download completeness: every file the source repo is known
         // to ship (recorded in .mtplx-source.json at pull time) must
-        // exist. A curated MTPLX repo therefore still requires its
-        // runtime contract and MTP sidecar — because the repo actually
-        // contains them — while a repo that never shipped them is not
-        // punished for their absence.
+        // exist. Weight files must be non-empty regular files.
         for name in Self.sourceMarkerFileList(at: url) {
-            if !fm.fileExists(atPath: url.appendingPathComponent(name).path) {
+            let fileURL = url.appendingPathComponent(name)
+            let lower = name.lowercased()
+            if lower.hasSuffix(".safetensors") || lower.hasSuffix(".bin") || lower.hasSuffix(".gguf") {
+                if !Self.isNonEmptyRegularFile(at: fileURL) {
+                    return false
+                }
+            } else if !fm.fileExists(atPath: fileURL.path) {
                 return false
             }
         }
 
-        return Self.hasCompleteWeightSet(at: url)
+        guard Self.hasCompleteWeightSet(at: url) else {
+            return false
+        }
+
+        return Self.hasRequiredMTPSidecar(at: url, expectedOfficial: expectedOfficial)
+    }
+
+    private static func isNonEmptyRegularFile(at url: URL) -> Bool {
+        let resolved = url.resolvingSymlinksInPath()
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path),
+              let fileType = attrs[.type] as? FileAttributeType,
+              fileType == .typeRegular,
+              let size = attrs[.size] as? NSNumber
+        else {
+            return false
+        }
+        return size.int64Value > 0
     }
 
     private static func sourceMarkerFileList(at url: URL) -> [String] {
@@ -412,10 +448,86 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return Array(files.keys)
     }
 
+    private static func hasRequiredMTPSidecar(
+        at url: URL,
+        expectedOfficial: MTPLXModelOption?
+    ) -> Bool {
+        // 1. Explicit MTP sidecar or MTP block declared in config.json.
+        if let configured = Self.configuredMTPSidecar(at: url) {
+            return Self.isNonEmptyRegularFile(at: url.appendingPathComponent(configured))
+        }
+        if let config = Self.readJSONObject(at: url.appendingPathComponent("config.json").path),
+           let mtp = config["mtp"] as? [String: Any],
+           !mtp.isEmpty,
+           (mtp["enabled"] as? Bool) != false
+        {
+            return Self.hasMTPSidecar(at: url)
+        }
+
+        // 2. MTPLX pack manifest (`mtplx-pack.json`) declaring MTP / draft tensors
+        //    (covers Inkling, MiMo, Bonsai, Qwen, Flash-Next packs even in HF cache
+        //    without `.mtplx-source.json`).
+        if let stamp = Self.readJSONObject(at: url.appendingPathComponent("mtplx-pack.json").path),
+           (stamp["ar_only"] as? Bool) != true,
+           (stamp["mtp_supported"] as? Bool) != false
+        {
+            if let mtpFile = Self.stringValue(stamp["mtp_file"])?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !mtpFile.isEmpty
+            {
+                return Self.isNonEmptyRegularFile(at: url.appendingPathComponent(mtpFile))
+            }
+            let draftTensors = (stamp["draft_tensors"] as? NSNumber)?.intValue ?? 0
+            let hasRecipeIdentity = !(Self.stringValue(stamp["recipe"]) ?? "").isEmpty
+                && !(Self.stringValue(stamp["source"]) ?? "").isEmpty
+            let declaresMTP = draftTensors > 0
+                || (stamp["mtp_supported"] as? Bool) == true
+                || !(Self.stringValue(stamp["mtp_arch"]) ?? "").isEmpty
+                || hasRecipeIdentity
+            if declaresMTP {
+                return Self.hasMTPSidecar(at: url)
+            }
+        }
+
+        // 3. MTPLX runtime metadata (`mtplx_runtime.json`) declaring MTP.
+        if let runtime = MTPLXRuntimeMetadata.read(
+            at: url.appendingPathComponent("mtplx_runtime.json").path
+        ),
+           (runtime.rawJSON["ar_only"] as? Bool) != true,
+           (runtime.rawJSON["mtp_supported"] as? Bool) != false
+        {
+            if let mtpFile = Self.stringValue(runtime.rawJSON["mtp_file"])?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !mtpFile.isEmpty
+            {
+                return Self.isNonEmptyRegularFile(at: url.appendingPathComponent(mtpFile))
+            }
+            let depthMax = (runtime.rawJSON["mtp_depth_max"] as? NSNumber)?.intValue ?? 0
+            let arch = (runtime.archId ?? "").lowercased()
+            let declaresMTP = (runtime.rawJSON["mtp_supported"] as? Bool) == true
+                || depthMax > 0
+                || !(Self.stringValue(runtime.rawJSON["mtp_arch"]) ?? "").isEmpty
+                || arch.contains("-mtp")
+                || arch.contains("_mtp")
+                || arch.contains("inkling2")
+            if declaresMTP {
+                return Self.hasMTPSidecar(at: url)
+            }
+        }
+
+        // 4. Official non-AR-only catalog repo (e.g. HF hub snapshot without
+        //    `.mtplx-source.json`): every non-AR, non-pair official pack ships
+        //    an MTP sidecar.
+        if let expectedOfficial, !expectedOfficial.arOnly {
+            return Self.hasMTPSidecar(at: url)
+        }
+
+        return true
+    }
+
     private static func hasMTPSidecar(at url: URL) -> Bool {
-        let fm = FileManager.default
         for rel in Self.mtpSidecarCandidates(at: url) {
-            if fm.fileExists(atPath: url.appendingPathComponent(rel).path) {
+            if Self.isNonEmptyRegularFile(at: url.appendingPathComponent(rel)) {
                 return true
             }
         }
@@ -433,24 +545,34 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     }
 
     private static func configuredMTPSidecar(at url: URL) -> String? {
-        let configURL = url.appendingPathComponent("config.json")
-        guard let data = try? Data(contentsOf: configURL),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let extras = json["mlx_lm_extra_tensors"] as? [String: Any],
-              let value = extras["mtp_file"] as? String,
-              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
+        guard let json = Self.readJSONObject(at: url.appendingPathComponent("config.json").path) else {
             return nil
         }
-        return value
+        if let extras = json["mlx_lm_extra_tensors"] as? [String: Any],
+           let value = extras["mtp_file"] as? String,
+           !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return value
+        }
+        if let mtp = json["mtp"] as? [String: Any] {
+            for key in ["mtp_file", "file", "weights_file"] {
+                if let value = mtp[key] as? String,
+                   !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    return value
+                }
+            }
+        }
+        return nil
     }
 
     private static func hasCompleteModelDirectory(at url: URL) -> Bool {
-        let fm = FileManager.default
-        for name in ["config.json", "tokenizer.json"] {
-            if !fm.fileExists(atPath: url.appendingPathComponent(name).path) {
-                return false
-            }
+        if !Self.isNonEmptyRegularFile(at: url.appendingPathComponent("config.json")) {
+            return false
+        }
+        let tokenizerForms = ["tokenizer.json", "tokenizer_config.json", "tokenizer.model"]
+        guard tokenizerForms.contains(where: { Self.isNonEmptyRegularFile(at: url.appendingPathComponent($0)) }) else {
+            return false
         }
         return Self.hasCompleteWeightSet(at: url)
     }
@@ -460,9 +582,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         // Trunk weights: a single-file model lives in `model.safetensors`;
         // every other build is sharded with an index that lists every
         // `model-XXXXX-of-NNNNN.safetensors` shard the loader needs.
-        // Either path is acceptable; missing shards aren't.
-        let singleWeights = url.appendingPathComponent("model.safetensors").path
-        if fm.fileExists(atPath: singleWeights) {
+        // Either path is acceptable; missing or 0-byte shards aren't.
+        let singleWeights = url.appendingPathComponent("model.safetensors")
+        if Self.isNonEmptyRegularFile(at: singleWeights) {
             return true
         }
 
@@ -478,11 +600,73 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let shardNames = Set(weightMap.values)
         guard !shardNames.isEmpty else { return false }
         for name in shardNames {
-            if !fm.fileExists(atPath: url.appendingPathComponent(name).path) {
+            if !Self.isNonEmptyRegularFile(at: url.appendingPathComponent(name)) {
                 return false
             }
         }
         return true
+    }
+
+    /// True when `model` identifies an official catalog pack OR a local directory
+    /// representing/corrupting an official catalog pack (via folder name,
+    /// `.mtplx-source.json`, `mtplx-pack.json`, or `mtplx_runtime.json`), even
+    /// when `packIdentityProblem != nil`. Used to keep official packs on real
+    /// preflight verification rather than emitting `--unsafe-force-unverified`.
+    public static func representsOfficialCatalogPack(_ model: String) -> Bool {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if officialCatalog.contains(where: { $0.nameMatches(trimmed) }) {
+            return true
+        }
+        let expanded = Self.expand(trimmed)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory),
+              isDirectory.boolValue
+        else {
+            return false
+        }
+        let url = URL(fileURLWithPath: expanded, isDirectory: true)
+        if let source = Self.readJSONObject(at: url.appendingPathComponent(".mtplx-source.json").path),
+           let repoID = Self.stringValue(source["repo_id"]),
+           !repoID.isEmpty,
+           officialCatalog.contains(where: { $0.nameMatches(repoID) })
+        {
+            return true
+        }
+        if let stamp = Self.readJSONObject(at: url.appendingPathComponent("mtplx-pack.json").path) {
+            if let displayName = Self.stringValue(stamp["display_name"]),
+               !displayName.isEmpty,
+               officialCatalog.contains(where: { $0.nameMatches(displayName) })
+            {
+                return true
+            }
+            if let source = Self.stringValue(stamp["source"]),
+               let recipe = Self.stringValue(stamp["recipe"])
+            {
+                let precision = Self.stringValue(stamp["precision_variant"])
+                let found = PackIdentity(
+                    source: source,
+                    recipe: recipe,
+                    precisionVariant: precision?.isEmpty == true ? nil : precision
+                )
+                if packIdentities.values.contains(found) {
+                    return true
+                }
+            }
+        }
+        if let runtime = MTPLXRuntimeMetadata.read(
+            at: url.appendingPathComponent("mtplx_runtime.json").path
+        ) {
+            for candidate in [
+                runtime.publicModelID,
+                Self.stringValue(runtime.rawJSON["served_model_id"]),
+            ].compactMap({ $0 }) where !candidate.isEmpty {
+                if officialCatalog.contains(where: { $0.nameMatches(candidate) }) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     public func matches(_ model: String) -> Bool {
@@ -545,6 +729,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen3.5 4B Optimized Speed",
                 "Qwen 3.5 4B",
                 "Small Qwen",
+                "mtplx-qwen35-4b-speed",
             ],
             sizeBytes: 2_567_456_768,
             peakMemoryGiB: 2.86,
@@ -1032,6 +1217,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "gemma4-mtplx-optimized-speed",
                 "mtplx/gemma4-mtplx-optimized-speed",
                 "mtplx-gemma4-optimized-speed",
+                "mtplx-gemma4-31b-assistant-mtp",
             ],
             sizeBytes: 17_715_574_397,
             peakMemoryGiB: 18.0,
@@ -1089,6 +1275,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "mtplx-laguna-s21",
                 "Laguna S-2.1",
                 "Laguna-S-2.1-oQ4e",
+                "mtplx-laguna-s-2-1-4bit",
             ],
             sizeBytes: 64_129_781_104,
             peakMemoryGiB: 74.0,
@@ -1913,7 +2100,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return archFamily
         }
         if let modelType = stringValue(config["model_type"]) {
-            return modelFamilyFromHint(modelType)
+            let family = modelFamilyFromHint(modelType)
+            if family != "unknown" { return family }
         }
         if let architectures = config["architectures"] as? [String] {
             for architecture in architectures {
@@ -1932,12 +2120,24 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return "inkling2"
         }
         if normalized.contains("laguna") { return "laguna" }
-        if normalized.contains("gemma") { return "gemma4" }
+        if normalized.contains("gemma4") || normalized.contains("gemma-4") || normalized.contains("gemma_4") {
+            return "gemma4"
+        }
         if normalized.contains("step") { return "step" }
         if normalized.contains("deepseek") { return "deepseek" }
         if normalized.contains("glm") { return "glm" }
         if normalized.contains("qwen4") { return "qwen4_exp" }
-        if normalized.contains("qwen") { return "qwen3_6" }
+        if normalized.contains("qwen3-next") || normalized.contains("qwen3_next") || normalized.contains("qwen3next")
+            || normalized.contains("qwen3.6") || normalized.contains("qwen3_6")
+            || normalized.contains("qwen3-6") || normalized.contains("qwen36")
+        {
+            return "qwen3_6"
+        }
+        if normalized.contains("qwen3.5") || normalized.contains("qwen3_5")
+            || normalized.contains("qwen3-5") || normalized.contains("qwen35")
+        {
+            return "qwen3_5"
+        }
         return nil
     }
 
@@ -1993,7 +2193,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return "inkling2"
         }
         if normalized.contains("laguna") { return "laguna" }
-        if normalized.contains("gemma") { return "gemma4" }
+        if normalized.contains("gemma4") || normalized.contains("gemma-4") || normalized.contains("gemma_4") {
+            return "gemma4"
+        }
         if normalized.contains("step") { return "step" }
         if normalized.contains("deepseek") { return "deepseek" }
         if normalized.contains("glm") { return "glm" }
@@ -2015,7 +2217,14 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         {
             return "qwen3_5"
         }
-        if normalized.contains("qwen") { return "qwen3_6" }
+        if normalized.contains("qwen3.6") || normalized.contains("qwen3_6")
+            || normalized.contains("qwen3-6") || normalized.contains("qwen36")
+            || normalized.contains("qwen3_next") || normalized.contains("qwen3-next")
+            || normalized.contains("qwen3next")
+            || normalized == "qwen" || normalized.hasSuffix("/qwen")
+        {
+            return "qwen3_6"
+        }
         return "unknown"
     }
 

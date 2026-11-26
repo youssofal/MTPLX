@@ -730,6 +730,22 @@ final class StreamingProseNSView: NSView {
         if frameRect.width > 1 {
             textContainer.containerSize = NSSize(width: frameRect.width, height: .greatestFiniteMagnitude)
         }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+
+    override func accessibilityValue() -> Any? { textStorage.string }
+
+    override func accessibilityNumberOfCharacters() -> Int { textStorage.length }
+
+    override func accessibilityString(for range: NSRange) -> String? {
+        let text = textStorage.string as NSString
+        guard range.location >= 0, NSMaxRange(range) <= text.length else { return nil }
+        return text.substring(with: range)
     }
 
     @available(*, unavailable)
@@ -970,7 +986,6 @@ struct StreamingProseTextSurface: NSViewRepresentable {
 
     func makeNSView(context: Context) -> StreamingProseNSView {
         let surface = StreamingProseNSView(frame: .zero)
-        surface.setAccessibilityElement(false)
         context.coordinator.attach(
             renderModel: renderModel,
             proseID: proseID,

@@ -1125,7 +1125,9 @@ final class MTPLXAppCoreTests: XCTestCase {
                 "--profile", "sustained",
                 "--scheduler-mode", "serial",
                 "--batching-preset", "latency",
-                "--ssd-session-cache", "off",
+                "--ssd-session-cache", "on",
+                "--ssd-session-cache-max-size", "auto",
+                "--ssd-session-cache-min-prefix-tokens", "512",
                 "--api-key-file",
                 home.appendingPathComponent("Library/Application Support/MTPLX/daemon-api-key").path,
                 "--enable-thermal-poll",
@@ -4546,7 +4548,13 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--decode-batch-max", "4"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--batch-wait-ms", "3.0"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--prefill-chunk-tokens", "2048"]))
-        XCTAssertTrue(command.arguments.contains("--experimental-mtp-cohorts"))
+        XCTAssertFalse(
+            command.arguments.contains("--experimental-mtp-cohorts"),
+            "retired experimental cohorts flag must never be emitted even if persisted true"
+        )
+        var sanitized = MTPLXAppConfiguration(experimentalMTPCohorts: true)
+        sanitized.sanitizeLaunchCriticalFields()
+        XCTAssertFalse(sanitized.experimentalMTPCohorts)
     }
 
     func testCommandBuilderEmitsSSDSessionCacheRuntimeSettings() throws {
@@ -6918,8 +6926,8 @@ final class MTPLXAppCoreTests: XCTestCase {
             for file in ["config.json", "tokenizer.json", "mtplx_runtime.json"] {
                 try "{}".data(using: .utf8)!.write(to: modelDir.appendingPathComponent(file))
             }
-            try Data().write(to: modelDir.appendingPathComponent("mtp.safetensors"))
-            try Data().write(to: modelDir.appendingPathComponent("model.safetensors"))
+            try Data([0]).write(to: modelDir.appendingPathComponent("mtp.safetensors"))
+            try Data([0]).write(to: modelDir.appendingPathComponent("model.safetensors"))
             let fake = try makeExecutable(
                 named: "mtplx-slow-start-\(fanMode.rawValue)",
                 body: """
@@ -7009,8 +7017,8 @@ final class MTPLXAppCoreTests: XCTestCase {
         for file in ["config.json", "tokenizer.json", "mtplx_runtime.json"] {
             try "{}".data(using: .utf8)!.write(to: modelDir.appendingPathComponent(file))
         }
-        try Data().write(to: modelDir.appendingPathComponent("mtp.safetensors"))
-        try Data().write(to: modelDir.appendingPathComponent("model.safetensors"))
+        try Data([0]).write(to: modelDir.appendingPathComponent("mtp.safetensors"))
+        try Data([0]).write(to: modelDir.appendingPathComponent("model.safetensors"))
         let fake = try makeExecutable(
             named: "mtplx-slow-start",
             body: """
@@ -7095,8 +7103,8 @@ final class MTPLXAppCoreTests: XCTestCase {
         for file in ["config.json", "tokenizer.json", "mtplx_runtime.json"] {
             try "{}".data(using: .utf8)!.write(to: modelDir.appendingPathComponent(file))
         }
-        try Data().write(to: modelDir.appendingPathComponent("mtp.safetensors"))
-        try Data().write(to: modelDir.appendingPathComponent("model.safetensors"))
+        try Data([0]).write(to: modelDir.appendingPathComponent("mtp.safetensors"))
+        try Data([0]).write(to: modelDir.appendingPathComponent("model.safetensors"))
         let port = try freeTCPPort()
         let healthJSON = Self.healthJSON.replacingOccurrences(of: "/models/test", with: modelDir.path)
         let server = try await startFixtureHealthServer(
@@ -7153,8 +7161,8 @@ final class MTPLXAppCoreTests: XCTestCase {
         for file in ["config.json", "tokenizer.json", "mtplx_runtime.json"] {
             try "{}".data(using: .utf8)!.write(to: modelDir.appendingPathComponent(file))
         }
-        try Data().write(to: modelDir.appendingPathComponent("mtp.safetensors"))
-        try Data().write(to: modelDir.appendingPathComponent("model.safetensors"))
+        try Data([0]).write(to: modelDir.appendingPathComponent("mtp.safetensors"))
+        try Data([0]).write(to: modelDir.appendingPathComponent("model.safetensors"))
         let port = try freeTCPPort()
         let healthJSON = Self.healthJSON.replacingOccurrences(of: "/models/test", with: modelDir.path)
         let server = try await startFixtureHealthServer(
@@ -12458,7 +12466,7 @@ final class Lane7AppCLIParityTests: XCTestCase {
         return (builder, fake)
     }
 
-    private func bindUnixSocket(at path: String) throws -> Int32 {
+    private func bindUnixSocket(at path: String, listen: Bool = false) throws -> Int32 {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOTSUP)
@@ -12487,6 +12495,13 @@ final class Lane7AppCLIParityTests: XCTestCase {
             Darwin.close(fd)
             throw POSIXError(err)
         }
+        if listen {
+            guard Darwin.listen(fd, 4) == 0 else {
+                let err = POSIXErrorCode(rawValue: errno) ?? .EIO
+                Darwin.close(fd)
+                throw POSIXError(err)
+            }
+        }
         return fd
     }
 
@@ -12508,6 +12523,7 @@ final class Lane7AppCLIParityTests: XCTestCase {
         let lagunaRefs = [
             "mlx-community/Laguna-S-2.1-oQ4e",
             "laguna-s21-oq4e",
+            "mtplx-laguna-s-2-1-4bit",
         ]
         let genericRefs = [
             "mlx-community/Llama-3.3-70B-Instruct-4bit",
@@ -12524,7 +12540,8 @@ final class Lane7AppCLIParityTests: XCTestCase {
                     configuration: MTPLXAppConfiguration(
                         executablePath: fake.path,
                         model: model,
-                        profile: "auto"
+                        profile: "auto",
+                        adaptiveDepth: lagunaRefs.contains(model) ? true : nil
                     ),
                     target: target,
                     launchID: "lane7-ar-\(target.rawValue)"
@@ -12535,12 +12552,20 @@ final class Lane7AppCLIParityTests: XCTestCase {
                         "\(model) on \(target.rawValue) must not emit \(flag): \(command.arguments)"
                     )
                 }
+                XCTAssertNil(
+                    command.environment["MTPLX_TOOL_PROMPT_MODE"],
+                    "\(model) on \(target.rawValue) must not inherit MTPLX_TOOL_PROMPT_MODE"
+                )
+                XCTAssertNil(
+                    command.environment["MTPLX_CHAT_TEMPLATE_PROFILE"],
+                    "\(model) on \(target.rawValue) must not inherit MTPLX_CHAT_TEMPLATE_PROFILE"
+                )
                 if lagunaRefs.contains(model) {
                     XCTAssertTrue(command.arguments.contains("--no-mtp"), "\(model) must emit --no-mtp")
                     XCTAssertFalse(command.arguments.contains("--depth"), "\(model) must omit --depth")
                     XCTAssertFalse(
                         command.arguments.contains("--adaptive-policy"),
-                        "\(model) must omit --adaptive-policy"
+                        "\(model) must omit --adaptive-policy even when adaptiveDepth is true"
                     )
                 }
             }
@@ -12612,14 +12637,57 @@ final class Lane7AppCLIParityTests: XCTestCase {
             encoding: .utf8
         )
         XCTAssertEqual(MTPLXModelOption.modelFamily(for: lagunaDir.path), "laguna")
+        XCTAssertTrue(MTPLXModelOption.isAROnlyReference(lagunaDir.path))
         let lagunaCmd = try builder.buildServeCommand(
-            configuration: MTPLXAppConfiguration(executablePath: fake.path, model: lagunaDir.path, profile: "auto"),
+            configuration: MTPLXAppConfiguration(
+                executablePath: fake.path,
+                model: lagunaDir.path,
+                profile: "auto",
+                adaptiveDepth: true
+            ),
             target: .openCode
         )
+        XCTAssertTrue(lagunaCmd.arguments.contains("--no-mtp"))
+        XCTAssertFalse(lagunaCmd.arguments.contains("--depth"))
         XCTAssertFalse(lagunaCmd.arguments.contains("--tool-prompt-mode"))
         XCTAssertFalse(lagunaCmd.arguments.contains("--chat-template-profile"))
         XCTAssertFalse(lagunaCmd.arguments.contains("--temperature"))
         XCTAssertFalse(lagunaCmd.arguments.contains("--adaptive-policy"))
+        XCTAssertNil(lagunaCmd.environment["MTPLX_TOOL_PROMPT_MODE"])
+        XCTAssertNil(lagunaCmd.environment["MTPLX_CHAT_TEMPLATE_PROFILE"])
+
+        // Generic Qwen2/Qwen3 and Gemma/Gemma2/Gemma3 local folders must resolve
+        // to "unknown" (engine-owned mlx_lm_ar), never qwen3_6 or gemma4.
+        let genericLocalConfigs: [(String, String)] = [
+            ("Qwen3-8B", #"{"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}"#),
+            ("Qwen2.5-7B", #"{"model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"]}"#),
+            ("Gemma-2-9B", #"{"model_type": "gemma2", "architectures": ["Gemma2ForCausalLM"]}"#),
+            ("Gemma-3-27B", #"{"model_type": "gemma3", "architectures": ["Gemma3ForConditionalGeneration"]}"#),
+        ]
+        for (folderName, configJSON) in genericLocalConfigs {
+            let folder = root.appendingPathComponent(folderName, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try configJSON.write(
+                to: folder.appendingPathComponent("config.json"),
+                atomically: true,
+                encoding: .utf8
+            )
+            XCTAssertEqual(
+                MTPLXModelOption.modelFamily(for: folder.path),
+                "unknown",
+                "\(folderName) must not be misclassified as qwen3_6 or gemma4"
+            )
+            let cmd = try builder.buildServeCommand(
+                configuration: MTPLXAppConfiguration(executablePath: fake.path, model: folder.path, profile: "auto"),
+                target: .openCode
+            )
+            XCTAssertFalse(cmd.arguments.contains("--tool-prompt-mode"), folderName)
+            XCTAssertFalse(cmd.arguments.contains("--chat-template-profile"), folderName)
+            XCTAssertFalse(cmd.arguments.contains("--temperature"), folderName)
+            XCTAssertFalse(cmd.arguments.contains("--reasoning-parser"), folderName)
+            XCTAssertNil(cmd.environment["MTPLX_TOOL_PROMPT_MODE"], folderName)
+            XCTAssertNil(cmd.environment["MTPLX_CHAT_TEMPLATE_PROFILE"], folderName)
+        }
     }
 
     func testUnsafeForceUnverifiedOnlyEmittedForUnregisteredModels() throws {
@@ -12633,7 +12701,14 @@ final class Lane7AppCLIParityTests: XCTestCase {
             "mlx-community/Laguna-S-2.1-oQ4e",
             "inkling2-mini-bare-speed",
             "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
+            "mtplx-gemma4-31b-assistant-mtp",
+            "mtplx-laguna-s-2-1-4bit",
+            "mtplx-qwen35-4b-speed",
         ]
+        XCTAssertEqual(MTPLXModelOption.option(matching: "mtplx-gemma4-31b-assistant-mtp")?.id, "gemma4-optimized-speed")
+        XCTAssertEqual(MTPLXModelOption.option(matching: "mtplx-laguna-s-2-1-4bit")?.id, "laguna-s21-oq4e")
+        XCTAssertEqual(MTPLXModelOption.option(matching: "mtplx-qwen35-4b-speed")?.id, "qwen35-4b-optimized-speed")
+
         for model in officialModels {
             for target in [LaunchTarget.chat, .openCode, .hermes, .pi] {
                 let command = try builder.buildServeCommand(
@@ -12650,6 +12725,39 @@ final class Lane7AppCLIParityTests: XCTestCase {
                 )
             }
         }
+
+        // Corrupted official Inkling pack (mismatched mtplx-pack.json -> packIdentityProblem != nil)
+        // must fail closed through real preflight, never receiving --unsafe-force-unverified.
+        let corruptedInkling = dir.appendingPathComponent(
+            "Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: corruptedInkling, withIntermediateDirectories: true)
+        try #"{"display_name":"Inkling 2 Mini Research Q8 Experts","recipe":"research-all-q8","source":"thinkingmachines/Inkling-2-Mini"}"#
+            .write(to: corruptedInkling.appendingPathComponent("mtplx-pack.json"), atomically: true, encoding: .utf8)
+        XCTAssertNil(MTPLXModelOption.option(matching: corruptedInkling.path))
+        let corruptedInklingCmd = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(executablePath: fake.path, model: corruptedInkling.path, profile: "auto"),
+            target: .chat
+        )
+        XCTAssertFalse(
+            corruptedInklingCmd.arguments.contains("--unsafe-force-unverified"),
+            "corrupted official Inkling pack must never receive --unsafe-force-unverified"
+        )
+
+        // Renamed directory carrying an official pack's .mtplx-source.json must also stay on preflight.
+        let renamedLaguna = dir.appendingPathComponent("renamed-official-pack", isDirectory: true)
+        try FileManager.default.createDirectory(at: renamedLaguna, withIntermediateDirectories: true)
+        try #"{"repo_id":"mlx-community/Laguna-S-2.1-oQ4e"}"#
+            .write(to: renamedLaguna.appendingPathComponent(".mtplx-source.json"), atomically: true, encoding: .utf8)
+        let renamedLagunaCmd = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(executablePath: fake.path, model: renamedLaguna.path, profile: "auto"),
+            target: .chat
+        )
+        XCTAssertFalse(
+            renamedLagunaCmd.arguments.contains("--unsafe-force-unverified"),
+            "renamed official pack directory must never receive --unsafe-force-unverified"
+        )
 
         let customModels = [
             "mlx-community/Llama-3.3-70B-Instruct-4bit",
@@ -12701,28 +12809,92 @@ final class Lane7AppCLIParityTests: XCTestCase {
         ]
         let v2Socket = socketRoot.appendingPathComponent("v2.sock").path
         let v1Socket = socketRoot.appendingPathComponent("v1.sock").path
+        let regularFile = socketRoot.appendingPathComponent("fake.sock").path
+        let symlinkSocket = socketRoot.appendingPathComponent("link.sock").path
 
-        let noSockets = FanControlInstaller(processEnvironment: env, daemonSocketPaths: [])
+        let noSockets = FanControlInstaller(
+            processEnvironment: env,
+            daemonSocketPaths: [],
+            legacyDaemonSocketPaths: [],
+            requireRootOwnedSocket: false
+        )
         XCTAssertFalse(noSockets.helperPresent())
 
-        let missingSockets = FanControlInstaller(processEnvironment: env, daemonSocketPaths: [v2Socket, v1Socket])
-        XCTAssertFalse(missingSockets.helperPresent())
+        let probe = FanControlInstaller(
+            processEnvironment: env,
+            daemonSocketPaths: [v2Socket],
+            legacyDaemonSocketPaths: [v1Socket],
+            requireRootOwnedSocket: false
+        )
+        XCTAssertFalse(probe.helperPresent())
+        XCTAssertNil(probe.detectedDaemonSocket())
 
-        var v2FD: Int32? = try bindUnixSocket(at: v2Socket)
+        // Regular file at socket path must be rejected.
+        try "not a socket".write(toFile: regularFile, atomically: true, encoding: .utf8)
+        let regularProbe = FanControlInstaller(
+            processEnvironment: env,
+            daemonSocketPaths: [regularFile],
+            legacyDaemonSocketPaths: [],
+            requireRootOwnedSocket: false
+        )
+        XCTAssertFalse(regularProbe.helperPresent(), "regular file must not be accepted as a daemon socket")
+
+        // Bound-only (non-listening) socket must be rejected.
+        let boundOnlyFD = try bindUnixSocket(at: v2Socket, listen: false)
+        XCTAssertFalse(probe.helperPresent(), "bound-only non-listening socket must be rejected")
+        Darwin.close(boundOnlyFD)
+        // Stale unconnected socket file left on disk must also be rejected.
+        XCTAssertFalse(probe.helperPresent(), "stale unconnected socket must be rejected")
+        try? FileManager.default.removeItem(atPath: v2Socket)
+
+        // Live listening v0.2 socket: rejected under production root-owner check when unprivileged,
+        // accepted when ownership check is relaxed for tests.
+        var v2FD: Int32? = try bindUnixSocket(at: v2Socket, listen: true)
         defer {
             if let fd = v2FD { Darwin.close(fd) }
         }
-        XCTAssertTrue(missingSockets.helperPresent(), "v0.2+ daemon socket should count as helperPresent")
+        if geteuid() != 0 {
+            let prodRootCheck = FanControlInstaller(
+                processEnvironment: env,
+                daemonSocketPaths: [v2Socket],
+                legacyDaemonSocketPaths: []
+            )
+            XCTAssertFalse(
+                prodRootCheck.helperPresent(),
+                "production ownership check must reject non-root daemon sockets"
+            )
+        }
+
+        // Symlink pointing to a live listening socket must still be rejected by lstat.
+        try FileManager.default.createSymbolicLink(atPath: symlinkSocket, withDestinationPath: v2Socket)
+        let symlinkProbe = FanControlInstaller(
+            processEnvironment: env,
+            daemonSocketPaths: [symlinkSocket],
+            legacyDaemonSocketPaths: [],
+            requireRootOwnedSocket: false
+        )
+        XCTAssertFalse(symlinkProbe.helperPresent(), "symlink to socket must be rejected by lstat")
+
+        XCTAssertEqual(probe.detectedDaemonSocket(), .v2(path: v2Socket))
+        XCTAssertTrue(probe.helperPresent(), "live v0.2+ daemon socket should count as helperPresent")
+        XCTAssertTrue(probe.helperPresent(requireMaxHold: true), "live v0.2+ socket supports max hold")
 
         if let fd = v2FD {
             Darwin.close(fd)
             v2FD = nil
         }
+        // Stale v2 socket file left on disk must immediately report false.
+        XCTAssertFalse(probe.helperPresent(), "closed v2 socket left on disk must not count as live")
         try? FileManager.default.removeItem(atPath: v2Socket)
-        XCTAssertFalse(missingSockets.helperPresent())
 
-        let v1FD = try bindUnixSocket(at: v1Socket)
+        // Live listening legacy v0.1 socket: detected as .legacyV1, does NOT satisfy requireMaxHold.
+        let v1FD = try bindUnixSocket(at: v1Socket, listen: true)
         defer { Darwin.close(v1FD) }
-        XCTAssertTrue(missingSockets.helperPresent(), "legacy fallback daemon socket should count as helperPresent")
+        XCTAssertEqual(probe.detectedDaemonSocket(), .legacyV1(path: v1Socket))
+        XCTAssertTrue(probe.helperPresent(), "live legacy v0.1 daemon socket should count for general helperPresent")
+        XCTAssertFalse(
+            probe.helperPresent(requireMaxHold: true),
+            "legacy v0.1 socket does not support plain max holds"
+        )
     }
 }

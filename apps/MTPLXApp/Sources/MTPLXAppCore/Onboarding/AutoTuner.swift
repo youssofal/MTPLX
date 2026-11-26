@@ -222,7 +222,7 @@ public struct AutoTuner: Sendable {
     /// executable on PATH. Delegates to the shared `FanControlInstaller`
     /// (also used by the onboarding runtime-setup step).
     public func thermalHelperPresent() -> Bool {
-        FanControlInstaller(processEnvironment: processEnvironment).helperPresent()
+        FanControlInstaller(processEnvironment: processEnvironment).helperPresent(requireMaxHold: true)
     }
 
     public func stream(

@@ -450,11 +450,11 @@ final class StreamRenderFlatnessTests: XCTestCase {
 
         for line in 1...200 {
             if line == 1 {
-                store.append("# Heading `code`\n")
-            } else if line == 10 {
                 store.append("```swift\n")
-            } else if line == 25 {
+            } else if line == 15 {
                 store.append("```\n")
+            } else if line == 16 {
+                store.append("# Heading `code`\n")
             } else {
                 store.append("Line \(line) with **bold** and `inline` literal text\n")
             }
@@ -477,7 +477,16 @@ final class StreamRenderFlatnessTests: XCTestCase {
             }
         }
 
-        XCTAssertFalse(model.latestItems.isEmpty)
+        XCTAssertGreaterThanOrEqual(
+            model.items.count,
+            3,
+            "plainTextOnly must chunk 200 fenced lines into >= 3 bounded .prose surfaces"
+        )
+        XCTAssertGreaterThan(
+            model.frozenBlockCount,
+            0,
+            "plainTextOnly must freeze finalized 64-line prefix chunks even when output starts with a code fence"
+        )
         for item in model.latestItems {
             switch item {
             case .prose:
@@ -492,11 +501,60 @@ final class StreamRenderFlatnessTests: XCTestCase {
             "plainTextOnly AppKit routing must keep SwiftUI items publishes bounded (<= 6 across 200 lines)"
         )
 
-        let combinedRendered = surfaces.keys.sorted()
+        let activeIDs = Set(model.items.map(\.id))
+        for id in activeIDs {
+            if let surface = surfaces[id]?.0 {
+                XCTAssertLessThan(
+                    surface.measuredHeight,
+                    8_000,
+                    "chunked StreamingProseNSView height must stay well below Metal's 16,384 px Retina cap"
+                )
+            }
+        }
+
+        let combinedRendered = model.items.map(\.id)
             .compactMap { surfaces[$0]?.0.textStorage.string }
             .joined(separator: "\n")
         XCTAssertTrue(combinedRendered.contains("# Heading `code`"))
         XCTAssertTrue(combinedRendered.contains("```swift"))
         XCTAssertTrue(combinedRendered.contains("**bold**"))
+    }
+
+    @MainActor
+    func testPlainTextOnlyChunksLongUnclosedCodeFenceAndExposesVoiceOverAccessibility() {
+        let store = StreamingDocumentStore(mode: .plainLines)
+        let model = StreamingRichRenderModel(document: store, plainTextOnly: true)
+        store.append("```python\n")
+        for line in 2...200 {
+            store.append("value_\(line) = \(line)\n")
+        }
+
+        XCTAssertGreaterThanOrEqual(model.items.count, 3)
+        XCTAssertGreaterThan(model.frozenBlockCount, 0)
+
+        let surface = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: 548, height: 1200))
+        surface.layout()
+        let coordinator = StreamingProseTextSurface.Coordinator()
+        if case let .prose(_, blocks) = model.latestItems.first {
+            StreamingProseTextSurface.apply(
+                blocks: blocks,
+                to: surface,
+                coordinator: coordinator,
+                plainTextOnly: true
+            )
+        } else {
+            XCTFail("expected first item to be .prose")
+        }
+
+        XCTAssertTrue(surface.isAccessibilityElement())
+        XCTAssertEqual(surface.accessibilityRole(), .staticText)
+        let accessibleText = surface.accessibilityValue() as? String ?? ""
+        XCTAssertTrue(accessibleText.contains("```python"))
+        XCTAssertTrue(accessibleText.contains("value_2 = 2"))
+        XCTAssertEqual(surface.accessibilityNumberOfCharacters(), surface.textStorage.length)
+        XCTAssertEqual(
+            surface.accessibilityString(for: NSRange(location: 0, length: min(9, surface.textStorage.length))),
+            "```python"
+        )
     }
 }

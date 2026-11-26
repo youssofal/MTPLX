@@ -232,9 +232,11 @@ public final class ChatViewModel: ObservableObject {
     public var performanceLock: Bool = false {
         didSet {
             guard performanceLock != oldValue else { return }
+            ChatRenderPreferences.plainTextOnly = performanceLock
             updateStreamDisplayLinkFrameRate()
         }
     }
+    private var performanceLockCancellable: AnyCancellable?
     private var streamFlushTask: Task<Void, Never>?
     private var streamDisplayLink: CADisplayLink?
     private let streamDisplayLinkTarget = StreamFlushLinkTarget()
@@ -264,7 +266,9 @@ public final class ChatViewModel: ObservableObject {
         reasoningEnabledProvider: @escaping @MainActor () -> Bool? = { nil },
         onDaemonUnreachable: @escaping @MainActor () -> Void = {},
         maxToolRounds: Int = 1,
-        attachmentExtractor: @escaping AttachmentExtractor = ChatViewModel.extractAttachment
+        attachmentExtractor: @escaping AttachmentExtractor = ChatViewModel.extractAttachment,
+        performanceLock: Bool = false,
+        performanceLockPublisher: AnyPublisher<Bool, Never>? = nil
     ) {
         self.container = container
         self.chatClientProvider = chatClientProvider
@@ -274,6 +278,17 @@ public final class ChatViewModel: ObservableObject {
         self.onDaemonUnreachable = onDaemonUnreachable
         self.maxToolRounds = maxToolRounds
         self.attachmentExtractor = attachmentExtractor
+        self.performanceLock = performanceLock
+        if performanceLockPublisher != nil {
+            ChatRenderPreferences.plainTextOnly = performanceLock
+        }
+        if let performanceLockPublisher {
+            self.performanceLockCancellable = performanceLockPublisher
+                .removeDuplicates()
+                .sink { [weak self] locked in
+                    self?.performanceLock = locked
+                }
+        }
         refreshConversations()
         retitlePlaceholderConversations()
         if let first = conversations.first {

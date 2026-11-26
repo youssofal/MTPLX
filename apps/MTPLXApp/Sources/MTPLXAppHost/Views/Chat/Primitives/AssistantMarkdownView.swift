@@ -782,7 +782,7 @@ struct StreamingAssistantMarkdownView: View {
         if plainTextOnly {
             var derived: [DerivedRenderItem] = []
             derived.reserveCapacity(4)
-            appendProseRun(blocks, closedByFinalizedFence: false, into: &derived)
+            appendPlainTextChunks(blocks, into: &derived)
             return derived
         }
         // Consumes the fence counts stamped on the blocks at
@@ -968,6 +968,65 @@ struct StreamingAssistantMarkdownView: View {
         }
     }
 
+    /// Plain-text (Performance mode) chunking: counts finalized lines across
+    /// single-line blocks, fence lines, and coalesced segments, freezing every
+    /// `proseChunkTargetLines` (64) finalized lines regardless of `isFenceLine`
+    /// or embedded `"\n"`. Aligns cuts to merge-safe boundaries whenever
+    /// coalescing is active (with an unmerged ceiling when coalescing is off)
+    /// so frozen chunks stay immutable, `prefixValid` hits on every non-merge
+    /// tick, and each `StreamingProseNSView` stays well below Metal's 16,384 px
+    /// Retina texture limit.
+    private static func appendPlainTextChunks(
+        _ run: ArraySlice<StreamingDocumentBlock>,
+        into derived: inout [DerivedRenderItem]
+    ) {
+        guard !run.isEmpty else { return }
+        var cursor = run.startIndex
+        let end = run.endIndex
+        var scan = cursor
+        var chunkLines = 0
+        var trailingUnmergedNonFenceLines = 0
+        let unmergedWaitCeiling = 40
+
+        while scan < end, run[scan].finalized {
+            let block = run[scan]
+            chunkLines += block.lineCount
+            if block.text.contains("\n") || StreamingMarkdownBlockSafety.isFenceLine(block.text) {
+                trailingUnmergedNonFenceLines = 0
+            } else {
+                trailingUnmergedNonFenceLines += 1
+            }
+            scan += 1
+            if chunkLines >= proseChunkTargetLines, scan < end {
+                let next = run[scan]
+                let boundaryMergeSafe = trailingUnmergedNonFenceLines == 0
+                    || next.text.contains("\n")
+                    || StreamingMarkdownBlockSafety.isFenceLine(next.text)
+                    || trailingUnmergedNonFenceLines >= unmergedWaitCeiling
+                if boundaryMergeSafe {
+                    let chunk = Array(run[cursor..<scan])
+                    derived.append(DerivedRenderItem(
+                        item: .prose(id: chunk[0].id, blocks: chunk),
+                        blockEndIndex: scan,
+                        canFreeze: true
+                    ))
+                    cursor = scan
+                    chunkLines = 0
+                    trailingUnmergedNonFenceLines = 0
+                }
+            }
+        }
+
+        if cursor < end {
+            let remaining = Array(run[cursor..<end])
+            derived.append(DerivedRenderItem(
+                item: .prose(id: remaining[0].id, blocks: remaining),
+                blockEndIndex: end,
+                canFreeze: false
+            ))
+        }
+    }
+
     @MainActor
     static func openCodeFragments(
         in document: StreamingDocumentStore,
@@ -1022,7 +1081,7 @@ final class StreamingRichRenderModel: ObservableObject {
     // stay completely untouched — avoiding O(blocks) re-classification and
     // closed-code string concatenation on every 8.3 ms tick.
     private var frozenItems: [StreamingRenderItem] = []
-    private var frozenBlockCount = 0
+    private(set) var frozenBlockCount = 0
     private var frozenFirstBlockID = -1
     private var frozenLastBlockID = -1
     private var frozenLastBlockUTF8Count = -1

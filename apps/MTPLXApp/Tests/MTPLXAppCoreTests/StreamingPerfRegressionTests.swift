@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MTPLXAppCore
 
@@ -423,6 +424,33 @@ final class StreamingPerfRegressionTests: XCTestCase {
         XCTAssertEqual(unlocked.minimum, 60)
         XCTAssertEqual(unlocked.maximum, 120)
         XCTAssertEqual(unlocked.preferred, 120)
+    }
+
+    @MainActor
+    func testChatViewModelObservesPerformanceLockPublisherWhenChatViewIsUnmounted() throws {
+        let previousPlainText = ChatRenderPreferences.plainTextOnly
+        defer { ChatRenderPreferences.plainTextOnly = previousPlainText }
+
+        let container = try ChatStore.makeInMemoryContainer()
+        let subject = CurrentValueSubject<Bool, Never>(false)
+        let viewModel = ChatViewModel(
+            container: container,
+            chatClientProvider: {
+                MTPLXChatClient(apiClient: MTPLXAPIClient(baseURL: URL(string: "http://127.0.0.1:8000")!))
+            },
+            performanceLock: subject.value,
+            performanceLockPublisher: subject.eraseToAnyPublisher()
+        )
+        XCTAssertFalse(viewModel.performanceLock)
+        XCTAssertFalse(ChatRenderPreferences.plainTextOnly)
+
+        subject.send(true)
+        XCTAssertTrue(viewModel.performanceLock)
+        XCTAssertTrue(ChatRenderPreferences.plainTextOnly)
+
+        subject.send(false)
+        XCTAssertFalse(viewModel.performanceLock)
+        XCTAssertFalse(ChatRenderPreferences.plainTextOnly)
     }
 
     @MainActor
