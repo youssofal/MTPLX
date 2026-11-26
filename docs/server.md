@@ -114,12 +114,11 @@ the explicit header takes precedence):
 
 | Value | Behavior |
 |---|---|
-| `high` | Runs ahead of queued `normal`/`low` requests and cleanly preempts an in-flight lower-priority chunked prefill at chunk boundaries. |
-| `normal` | Default priority; requests within the same priority rank run FIFO. |
-| `low` | Runs behind `high` and `normal` foreground traffic (ideal for background or batch turns). |
+| `high` (or `1`) | Runs ahead of queued `normal`/`low` requests and cleanly preempts an in-flight lower-priority chunked prefill at chunk boundaries. |
+| `normal` (or `0`) | Default priority; requests within the same priority rank run FIFO. |
+| `low` (or `-1`) | Runs behind `high` and `normal` foreground traffic (ideal for background or batch turns). |
 
-Unrecognized priority values log a warning, emit an `X-MTPLX-Priority-Warning`
-response header, and safely fall back to `normal`:
+Unrecognized or out-of-range priority values (numeric values outside `[-1, 1]`) log a warning, emit a pure-ASCII `X-MTPLX-Priority-Warning` response header, and safely fall back to `normal`:
 
 ```bash
 curl -s http://127.0.0.1:8000/v1/chat/completions \

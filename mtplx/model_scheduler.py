@@ -33,21 +33,41 @@ _HIGH_PRIORITY_TOKENS = frozenset({"high", "urgent", "interactive", "1"})
 _LOW_PRIORITY_TOKENS = frozenset({"low", "background", "batch", "-1"})
 _NORMAL_PRIORITY_TOKENS = frozenset({"normal", "default", "standard", "0"})
 _NO_PENDING_PRIORITY = -(1 << 30)
+_MIN_INTERNAL_PRIORITY = -(1 << 29)
+_MAX_INTERNAL_PRIORITY = 1 << 29
 _OWNER_SCHEDULER = local()
 
 
-def _resolve_priority(value: Any, *, source: str) -> tuple[int, str | None]:
+def _ascii_priority_warning(message: str) -> str:
+    """Ensure warning strings are strictly printable ASCII for HTTP headers."""
+    safe = message.replace("\r", "\\r").replace("\n", "\\n")
+    return safe.encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _resolve_priority(
+    value: Any, *, source: str, bounded: bool = True
+) -> tuple[int, str | None]:
     if value is None:
         return PRIORITY_NORMAL, None
     if isinstance(value, bool):
-        warning = (
-            f"unrecognized {source} value {value!r}; "
+        warning = _ascii_priority_warning(
+            f"unrecognized {source} value {ascii(value)}; "
             "expected high, normal, or low (defaulting to normal)"
         )
         LOGGER.warning(warning)
         return PRIORITY_NORMAL, warning
     if isinstance(value, int):
-        return int(value), None
+        rank = int(value)
+        if bounded:
+            if PRIORITY_LOW <= rank <= PRIORITY_HIGH:
+                return rank, None
+            warning = _ascii_priority_warning(
+                f"out-of-range {source} value {rank}; "
+                "expected high (1), normal (0), or low (-1) (defaulting to normal)"
+            )
+            LOGGER.warning(warning)
+            return PRIORITY_NORMAL, warning
+        return max(_MIN_INTERNAL_PRIORITY, min(_MAX_INTERNAL_PRIORITY, rank)), None
     raw_str = str(value).strip()
     text = raw_str.lower()
     if not text:
@@ -59,15 +79,25 @@ def _resolve_priority(value: Any, *, source: str) -> tuple[int, str | None]:
     if text in _NORMAL_PRIORITY_TOKENS:
         return PRIORITY_NORMAL, None
     try:
-        return int(text), None
+        rank = int(text)
     except ValueError:
         preview = raw_str if len(raw_str) <= 64 else raw_str[:61] + "..."
-        warning = (
-            f"unrecognized {source} value {preview!r}; "
+        warning = _ascii_priority_warning(
+            f"unrecognized {source} value {ascii(preview)}; "
             "expected high, normal, or low (defaulting to normal)"
         )
         LOGGER.warning(warning)
         return PRIORITY_NORMAL, warning
+    if bounded:
+        if PRIORITY_LOW <= rank <= PRIORITY_HIGH:
+            return rank, None
+        warning = _ascii_priority_warning(
+            f"out-of-range {source} value {rank}; "
+            "expected high (1), normal (0), or low (-1) (defaulting to normal)"
+        )
+        LOGGER.warning(warning)
+        return PRIORITY_NORMAL, warning
+    return max(_MIN_INTERNAL_PRIORITY, min(_MAX_INTERNAL_PRIORITY, rank)), None
 
 
 def normalize_priority(value: Any) -> int:
@@ -77,7 +107,7 @@ def normalize_priority(value: Any) -> int:
     chunked prefill cleanly at chunk boundaries:
     ``PRIORITY_HIGH`` (1) > ``PRIORITY_NORMAL`` (0) > ``PRIORITY_LOW`` (-1).
     """
-    rank, _warning = _resolve_priority(value, source="priority")
+    rank, _warning = _resolve_priority(value, source="priority", bounded=False)
     return rank
 
 
@@ -86,8 +116,8 @@ def parse_request_priority_with_warning(
 ) -> tuple[int, str | None]:
     """Parse ``X-MTPLX-Priority`` (or ``metadata.priority``) and report warnings.
 
-    Returns ``(priority_rank, warning_message)``. Unrecognized non-empty values
-    log a warning and fall back to ``PRIORITY_NORMAL``.
+    Returns ``(priority_rank, warning_message)``. Unrecognized or out-of-range
+    non-empty values log a warning and fall back to ``PRIORITY_NORMAL``.
     """
     raw: Any = None
     if headers is not None:
@@ -101,11 +131,11 @@ def parse_request_priority_with_warning(
                     raw = value
                     break
     if raw is not None and str(raw).strip() != "":
-        return _resolve_priority(raw, source="X-MTPLX-Priority")
+        return _resolve_priority(raw, source="X-MTPLX-Priority", bounded=True)
     if metadata is not None and hasattr(metadata, "get"):
         meta_raw = metadata.get("priority")
         if meta_raw is not None and str(meta_raw).strip() != "":
-            return _resolve_priority(meta_raw, source="metadata.priority")
+            return _resolve_priority(meta_raw, source="metadata.priority", bounded=True)
     return PRIORITY_NORMAL, None
 
 

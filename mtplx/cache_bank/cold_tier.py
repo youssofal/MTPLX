@@ -1667,10 +1667,14 @@ class SessionBankColdTier:
                 self._set_last_miss("ssd_prefix_miss")
                 return None
             ranked.sort(key=lambda item: item[0], reverse=True)
-            if int(min_useful_matched_tokens) > 0 and ranked[0][2] < int(
+            best_possible_matched = max(
+                int(ranked[0][2]),
+                int(ranked[0][5] or 0),
+            )
+            if int(min_useful_matched_tokens) > 0 and best_possible_matched < int(
                 min_useful_matched_tokens
             ):
-                # The caller's best RAM candidate already matches more
+                # The caller's best RAM candidate already restores more
                 # tokens than this row possibly can — the stable sort would
                 # discard the hydrated result unread. Skip the multi-GB
                 # request-path hydration entirely. Equal-matched rows fall
@@ -1690,14 +1694,20 @@ class SessionBankColdTier:
             for _key, row, candidate_matched, restore_kind, prefix_len, exact_point in ranked[
                 :_PREFIX_BOUNDARY_ROWS_TRIED
             ]:
-                if candidate_matched < int(min_useful_matched_tokens):
+                row_possible_matched = max(int(candidate_matched), int(exact_point or 0))
+                if row_possible_matched < int(min_useful_matched_tokens):
                     # Ranked best first: this row and every later one are
                     # under the caller's RAM match.
                     self._inc("prefix_lookups_not_better_than_ram")
                     self._set_last_miss("ssd_prefix_not_better_than_ram")
                     return None
                 if resident_duplicates and self._shadowed_by_resident_duplicate(
-                    row, prefix_len, resident_duplicates
+                    row,
+                    prefix_len,
+                    resident_duplicates,
+                    tokens=tokens,
+                    candidate_matched=int(candidate_matched),
+                    exact_point=exact_point,
                 ):
                     self._inc("prefix_lookups_shadowed_by_ram")
                     self._set_last_miss("ssd_prefix_shadowed_by_resident_duplicate")
@@ -1728,14 +1738,19 @@ class SessionBankColdTier:
             logger.warning("SessionBank SSD prefix-boundary restore failed: %s: %s", type(exc).__name__, exc)
             return None
 
-    @staticmethod
     def _shadowed_by_resident_duplicate(
+        self,
         row: sqlite3.Row,
         prefix_len: int,
         resident_duplicates: dict[str, dict[str, Any]],
+        *,
+        tokens: tuple[int, ...] | None = None,
+        candidate_matched: int | None = None,
+        exact_point: int | None = None,
     ) -> bool:
         """Whether a RAM entry the caller can serve holds this row's tokens
-        and at least its committed-MTP coverage (``lookup_prefix_boundary``)."""
+        and at least its committed-MTP and boundary coverage
+        (``lookup_prefix_boundary``)."""
 
         dup = resident_duplicates.get(str(row["token_hash"]))
         if dup is None or int(dup.get("prefix_len") or -1) != int(prefix_len):
@@ -1747,7 +1762,51 @@ class SessionBankColdTier:
             # fully-covered resident twin may shadow it.
             row_caps = {"mtp_full"}
         row_has_mtp = "mtp_full" in row_caps or row["mtp_snapshot_epoch"] is not None
-        return (not row_has_mtp) or bool(dup.get("has_mtp_history"))
+        if row_has_mtp and not bool(dup.get("has_mtp_history")):
+            return False
+        dup_achievable = dup.get("achievable_tokens")
+        if dup_achievable is not None and candidate_matched is not None:
+            achievable = int(dup_achievable)
+            max_possible = max(int(candidate_matched), int(exact_point or 0))
+            if achievable < max_possible:
+                # RAM may have shed interior boundaries that SSD still holds.
+                # Inspect payload.json metadata (zero tensor reads) to see
+                # whether the SSD twin actually reaches further than RAM.
+                try:
+                    entry_dir = self.base_dir / str(row["entry_dir"])
+                    payload_path = entry_dir / "payload.json"
+                    if payload_path.exists():
+                        payload = json.loads(payload_path.read_text(encoding="utf-8"))
+                        payload_spec = payload.get("payload_spec") or {}
+                        if bool(payload_spec.get("has_recurrent", False)):
+                            row_tokens = tokens or self._row_token_ids(row)
+                            cold_boundary = _payload_boundary_at_or_below(
+                                payload_spec,
+                                int(candidate_matched),
+                                token_ids=row_tokens,
+                            )
+                            if (
+                                exact_point is not None
+                                and int(exact_point) > int(candidate_matched)
+                            ):
+                                exact_b = _payload_boundary_at_or_below(
+                                    payload_spec,
+                                    int(exact_point),
+                                    token_ids=row_tokens,
+                                )
+                                if exact_b is not None and (
+                                    cold_boundary is None or exact_b > cold_boundary
+                                ):
+                                    cold_boundary = exact_b
+                            if cold_boundary is not None and int(cold_boundary) > achievable:
+                                return False
+                        elif int(candidate_matched) > achievable:
+                            return False
+                except Exception:
+                    # Metadata unreadable: fail open so a potentially better
+                    # cold candidate is not silently suppressed.
+                    return False
+        return True
 
     def _manifest_stats_row(self) -> tuple[Any, ...]:
         """The stats() aggregate, opening the manifest only when it changed.

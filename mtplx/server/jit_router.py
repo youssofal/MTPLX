@@ -233,6 +233,17 @@ def _argv_flag_values(raw_argv: Iterable[str], flag: str) -> list[str]:
     return found
 
 
+def _argv_has_flag(raw_argv: Iterable[str], flag: str) -> bool:
+    return any(token == flag for token in raw_argv)
+
+
+def _allow_swap_enabled(raw_argv: Iterable[str]) -> bool:
+    if _argv_has_flag(raw_argv, "--allow-swap"):
+        return True
+    raw = os.environ.get("MTPLX_ALLOW_SWAP", "")
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def discover_models(
     *,
     cache_dir: str | None = None,
@@ -385,12 +396,30 @@ def child_serve_argv(
     ]
 
 
-def child_serve_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Environment for the internal loopback child, with auth env vars scrubbed."""
+def child_serve_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    raw_argv: Iterable[str] | None = None,
+) -> dict[str, str]:
+    """Environment for the internal loopback child, with auth env vars scrubbed.
+
+    When ``--memory-limit`` is explicitly set without ``--memory-budget``,
+    strip ``MTPLX_MEMORY_BUDGET`` so the child's memory planner enforces the
+    exact same usable budget as the router's fit check.
+    """
 
     env = dict(os.environ if base_env is None else base_env)
     for key in _CHILD_SCRUBBED_ENV_KEYS:
         env.pop(key, None)
+    if raw_argv is not None:
+        cli_limit = _argv_flag_value(raw_argv, "--memory-limit")
+        cli_budget = _argv_flag_value(raw_argv, "--memory-budget")
+        if (
+            cli_limit is not None
+            and str(cli_limit).strip()
+            and not (cli_budget is not None and str(cli_budget).strip())
+        ):
+            env.pop("MTPLX_MEMORY_BUDGET", None)
     return env
 
 
@@ -434,10 +463,14 @@ class ModelSupervisor:
         ram_gib: float | None = None,
         read_memory: Callable[[], Any] | None = None,
         idle_unload_s: float = 0.0,
+        cache_dir: str | None = None,
+        search_dirs: Iterable[str] | None = None,
     ) -> None:
         self._raw_argv = raw_argv
         self._discover = discover
         self._default_ref = default_ref
+        self._cache_dir = cache_dir
+        self._search_dirs = tuple(search_dirs) if search_dirs is not None else ()
         self._spawn = spawn or self._spawn_child
         self._ready_timeout_s = ready_timeout_s
         self._stop_grace_s = stop_grace_s
@@ -668,7 +701,7 @@ class ModelSupervisor:
         with self._cond:
             if self._shutting_down:
                 raise JitError(503, "server_shutting_down", "router is shutting down")
-        self._stop_child()
+        self._stop_child(raise_on_failure=True)
         with self._cond:
             if self._shutting_down:
                 raise JitError(503, "server_shutting_down", "router is shutting down")
@@ -744,21 +777,21 @@ class ModelSupervisor:
                     limit_explicit = True
         return budget_bytes, limit_override, limit_explicit
 
-    def retrieval_models(self, role: str) -> list[dict[str, Any]]:
-        """Configured embedding or reranker models from CLI flags.
+    def _retrieval_registry(self) -> Any | None:
+        """Build a metadata-only RetrievalRegistry matching ``openai.py``."""
+        from types import SimpleNamespace
+        from mtplx.retrieval import registry_from_args
 
-        Used by ``GET /v1/models?capability=embedding|rerank`` before a chat
-        child has loaded so clients can inspect retrieval capability without
-        hitting ``503 no_model_loaded``.
-        """
-        from mtplx.retrieval import DEFAULT_MAX_TOKENS, parse_model_flag
-
-        flag = "--embedding-model" if role == "embedding" else "--reranker-model"
-        raw_specs = _argv_flag_values(self._raw_argv, flag)
-        if not raw_specs:
-            return []
+        embedding_models = _argv_flag_values(self._raw_argv, "--embedding-model")
+        reranker_models = _argv_flag_values(self._raw_argv, "--reranker-model")
+        if not embedding_models and not reranker_models:
+            return None
+        cache_dir = _argv_flag_value(self._raw_argv, "--cache-dir") or self._cache_dir
+        search_dirs = list(_argv_flag_values(self._raw_argv, "--model-search-dir"))
+        if not search_dirs and self._search_dirs:
+            search_dirs = list(self._search_dirs)
         max_tokens_raw = _argv_flag_value(self._raw_argv, "--retrieval-max-tokens")
-        max_tokens = DEFAULT_MAX_TOKENS
+        max_tokens = 0
         if max_tokens_raw is not None:
             try:
                 parsed_tokens = int(str(max_tokens_raw).strip())
@@ -766,24 +799,55 @@ class ModelSupervisor:
                     max_tokens = parsed_tokens
             except ValueError:
                 pass
-        by_id: dict[str, dict[str, Any]] = {}
-        now = int(time.time())
-        for raw_value in raw_specs:
+        idle_raw = _argv_flag_value(self._raw_argv, "--retrieval-idle-timeout")
+        idle_timeout = 0.0
+        if idle_raw is not None:
             try:
-                spec = parse_model_flag(raw_value, role)  # type: ignore[arg-type]
+                idle_timeout = max(0.0, float(str(idle_raw).strip()))
             except ValueError:
+                pass
+        ns = SimpleNamespace(
+            embedding_model=embedding_models,
+            reranker_model=reranker_models,
+            retrieval_max_tokens=max_tokens,
+            retrieval_idle_timeout=idle_timeout,
+            retrieval_trust_remote_code=_argv_has_flag(
+                self._raw_argv, "--retrieval-trust-remote-code"
+            ),
+            cache_dir=cache_dir,
+            model_search_dirs=search_dirs,
+        )
+        return registry_from_args(ns)
+
+    def retrieval_models(self, role: str) -> list[dict[str, Any]]:
+        """Resolvable configured embedding or reranker models from CLI flags.
+
+        Used by ``GET /v1/models?capability=embedding|rerank`` before a chat
+        child has loaded so clients see the exact same schema and resolvability
+        filtering as ``openai.py`` without hitting ``503 no_model_loaded``.
+        """
+        registry = self._retrieval_registry()
+        if registry is None:
+            return []
+        now = int(time.time())
+        entries: list[dict[str, Any]] = []
+        for descriptor in registry.descriptors():
+            if descriptor["role"] != role:
                 continue
-            by_id[spec.served_id] = {
-                "id": spec.served_id,
-                "object": "model",
-                "created": now,
-                "owned_by": "mtplx",
-                "capability": role,
-                "root": spec.model_ref,
-                "max_model_len": max_tokens,
-                "loaded": False,
-            }
-        return [by_id[key] for key in sorted(by_id)]
+            if not descriptor.get("resolved", True):
+                continue
+            entries.append(
+                {
+                    "id": descriptor["id"],
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "mtplx",
+                    "capability": descriptor["role"],
+                    "root": descriptor["model_ref"],
+                    "max_model_len": descriptor["max_tokens"],
+                }
+            )
+        return entries
 
     def _model_footprint_bytes(self, model: JitModel | None) -> int:
         if model is None:
@@ -821,6 +885,8 @@ class ModelSupervisor:
         from mtplx.system_memory import system_memory_floors
 
         if self._ram_gib is None or self._ram_gib <= 0:
+            return
+        if _allow_swap_enabled(self._raw_argv):
             return
         total_ram_bytes = int(self._ram_gib * _GIB)
         budget_bytes, limit_override, limit_explicit = self._memory_overrides(
@@ -902,7 +968,7 @@ class ModelSupervisor:
                 else total_ram_bytes
             )
             usable_bytes = (
-                min(limit_override, total_ram_bytes)
+                min(limit_override, planning_ram)
                 if (limit_explicit and limit_override is not None)
                 else usable_engine_bytes(planning_ram)
             )
@@ -965,7 +1031,7 @@ class ModelSupervisor:
         # module holding the whole model wired.
         return subprocess.Popen(
             argv,
-            env=child_serve_env(),
+            env=child_serve_env(raw_argv=argv),
             start_new_session=True,
         )
 
@@ -1030,23 +1096,41 @@ class ModelSupervisor:
                         self._swapping_to = None
                     self._cond.notify_all()
 
-    def _stop_child(self) -> None:
+    def _stop_child(self, *, raise_on_failure: bool = False) -> bool:
         with self._cond:
-            proc, self._proc, self._port, self._current = self._proc, None, None, None
-        if proc is not None:
-            self._terminate(proc)
+            proc = self._proc
+        if proc is None:
+            return True
+        exited = self._terminate(proc)
+        if exited:
+            with self._cond:
+                if self._proc is proc:
+                    self._proc = None
+                    self._port = None
+                    self._current = None
+            return True
+        if raise_on_failure:
+            raise JitError(
+                503,
+                "model_stop_timeout",
+                "previous model server did not exit; refusing to load a second model",
+            )
+        return False
 
-    def _terminate(self, proc: subprocess.Popen[Any]) -> None:
-        if proc.poll() is None:
-            self._signal_group(proc, signal.SIGTERM)
+    def _terminate(self, proc: subprocess.Popen[Any]) -> bool:
+        if proc.poll() is not None:
+            return True
+        self._signal_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=self._stop_grace_s)
+            return True
+        except subprocess.TimeoutExpired:
+            self._signal_group(proc, signal.SIGKILL)
             try:
-                proc.wait(timeout=self._stop_grace_s)
+                proc.wait(timeout=5.0)
+                return True
             except subprocess.TimeoutExpired:
-                self._signal_group(proc, signal.SIGKILL)
-                try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    pass
+                return proc.poll() is not None
 
     @staticmethod
     def _signal_group(proc: subprocess.Popen[Any], sig: int) -> None:
@@ -1216,7 +1300,7 @@ def make_handler(
         def _models(self) -> None:
             query = self.path.partition("?")[2]
             qs = parse_qs(query, keep_blank_values=True)
-            raw_capability = qs["capability"][0] if "capability" in qs else None
+            raw_capability = qs["capability"][-1] if "capability" in qs else None
             capability = (
                 raw_capability.strip().lower() if raw_capability is not None else None
             )
@@ -1308,6 +1392,15 @@ def make_handler(
                 nonlocal committed
                 if committed:
                     return
+                from mtplx.model_scheduler import (
+                    PRIORITY_WARNING_HEADER,
+                    parse_request_priority_with_warning,
+                )
+
+                _rank, priority_warning = parse_request_priority_with_warning(
+                    self.headers,
+                    parsed.get("metadata") if isinstance(parsed, dict) else None,
+                )
                 # Only open the event stream early when a cold load or model
                 # swap is actually waiting; warm streams forward upstream
                 # status and headers directly.
@@ -1315,6 +1408,8 @@ def make_handler(
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
+                if priority_warning:
+                    self.send_header(PRIORITY_WARNING_HEADER, priority_warning)
                 self.end_headers()
                 self.close_connection = True
                 committed = True
@@ -1472,7 +1567,12 @@ def _child_chat_entry(port: int) -> dict[str, Any]:
 def _format_port_conflict_lines(
     host: str, port: int, *, api_key: str | None = None
 ) -> list[str]:
-    """Return actionable stderr lines when ``host:port`` fails with EADDRINUSE."""
+    """Return actionable stderr lines when ``host:port`` fails with EADDRINUSE.
+
+    Probes strictly without credentials so a configured bearer key is never
+    disclosed to an unidentified process listening on ``host:port``.
+    """
+    _ = api_key  # Never transmit credentials during an unverified bind-conflict probe.
     probe_host = "127.0.0.1" if host in {"", "0.0.0.0", "::", "::0"} else host
     try:
         from mtplx.daemon_client import (
@@ -1485,17 +1585,28 @@ def _format_port_conflict_lines(
             port_busy_advice,
         )
 
-        occupant = classify_port_occupant(probe_host, port, api_key=api_key)
+        occupant = classify_port_occupant(probe_host, port)
         listener = None
         if occupant.kind == PORT_FOREIGN:
             try:
                 listener = describe_foreign_listener(port)
             except Exception:
                 listener = None
-        if occupant.kind in {PORT_APP_DAEMON, PORT_MTPLX_SERVER, PORT_AUTH_REQUIRED}:
+        if occupant.kind in {PORT_APP_DAEMON, PORT_MTPLX_SERVER}:
             return [
                 f"error: MTPLX is already running on port {port}",
                 *port_busy_advice(occupant, port=port, listener=listener),
+            ]
+        if occupant.kind == PORT_AUTH_REQUIRED:
+            if getattr(occupant, "daemon", None) is not None:
+                return [
+                    f"error: MTPLX is already running on port {port}",
+                    *port_busy_advice(occupant, port=port, listener=listener),
+                ]
+            return [
+                f"error: port {port} is already in use by a listener requiring authentication",
+                f"If it is an authenticated MTPLX server, stop it with: mtplx stop --port {port} --api-key <key>",
+                f"Otherwise try another port with: mtplx serve --jit --port {port + 1}",
             ]
         if occupant.kind == PORT_FOREIGN:
             return [
@@ -1539,6 +1650,10 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
         and _argv_flag_value(effective_argv, "--memory-limit") is None
     ):
         effective_argv.extend(["--memory-limit", str(memory_limit_arg).strip()])
+    if bool(getattr(args, "allow_swap", False)) and not _argv_has_flag(
+        effective_argv, "--allow-swap"
+    ):
+        effective_argv.append("--allow-swap")
     for attr_name, flag_name in (
         ("embedding_model", "--embedding-model"),
         ("reranker_model", "--reranker-model"),
@@ -1549,11 +1664,43 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
             if text and text not in existing:
                 effective_argv.extend([flag_name, text])
                 existing.add(text)
+    retrieval_max_tokens = getattr(args, "retrieval_max_tokens", None)
+    if (
+        retrieval_max_tokens is not None
+        and int(retrieval_max_tokens) > 0
+        and _argv_flag_value(effective_argv, "--retrieval-max-tokens") is None
+    ):
+        effective_argv.extend(["--retrieval-max-tokens", str(int(retrieval_max_tokens))])
+    retrieval_idle_timeout = getattr(args, "retrieval_idle_timeout", None)
+    if (
+        retrieval_idle_timeout is not None
+        and _argv_flag_value(effective_argv, "--retrieval-idle-timeout") is None
+    ):
+        timeout_val = float(retrieval_idle_timeout)
+        timeout_str = str(int(timeout_val)) if timeout_val.is_integer() else str(timeout_val)
+        effective_argv.extend(["--retrieval-idle-timeout", timeout_str])
+    if bool(getattr(args, "retrieval_trust_remote_code", False)) and not _argv_has_flag(
+        effective_argv, "--retrieval-trust-remote-code"
+    ):
+        effective_argv.append("--retrieval-trust-remote-code")
     allow = [
         m for m in str(getattr(args, "jit_models", "") or "").split(",") if m.strip()
     ]
     cache_dir = getattr(args, "cache_dir", None)
+    if (
+        cache_dir is not None
+        and str(cache_dir).strip()
+        and _argv_flag_value(effective_argv, "--cache-dir") is None
+    ):
+        effective_argv.extend(["--cache-dir", str(cache_dir).strip()])
     search_dirs = getattr(args, "model_search_dirs", None)
+    if search_dirs:
+        existing_dirs = set(_argv_flag_values(effective_argv, "--model-search-dir"))
+        for item in search_dirs:
+            text = str(item).strip()
+            if text and text not in existing_dirs:
+                effective_argv.extend(["--model-search-dir", text])
+                existing_dirs.add(text)
     cli_flags = getattr(args, "_cli_flags", set()) or set()
     default_ref = str(args.model) if "model" in cli_flags else None
     # The child runs on loopback with --no-auth and auth env vars scrubbed, so
@@ -1565,7 +1712,15 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
         ),
         default_ref=default_ref,
         idle_unload_s=float(getattr(args, "jit_idle_unload", 0) or 0),
+        cache_dir=cache_dir,
+        search_dirs=search_dirs,
     )
+    try:
+        supervisor._retrieval_registry()
+    except ValueError as exc:
+        supervisor.shutdown()
+        print(f"error: {exc}", file=sys.stderr, flush=True)
+        return 2
     try:
         server = ThreadingHTTPServer(
             (host, port), make_handler(supervisor, api_key=api_key)
@@ -1573,7 +1728,7 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
     except OSError as exc:
         supervisor.shutdown()
         if exc.errno == errno.EADDRINUSE:
-            for line in _format_port_conflict_lines(host, port, api_key=api_key):
+            for line in _format_port_conflict_lines(host, port):
                 print(line, file=sys.stderr, flush=True)
             return 2
         raise
@@ -1586,28 +1741,36 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
         stopping.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    installed = supervisor.models(refresh=True)
-    print(
-        f"[mtplx-jit] listening on http://{host}:{port} "
-        f"({len(installed)} installed model(s); loaded on first request)",
-        file=sys.stderr,
-        flush=True,
-    )
-    for model in installed:
-        print(f"[mtplx-jit]   {model.model_id}", file=sys.stderr, flush=True)
-    if bool(getattr(args, "open_browser", False)) or "--open-browser" in raw_argv:
-        connect_host = "127.0.0.1" if host in {"", "0.0.0.0", "::", "::0"} else host
+    prev_sigterm: Any = None
+    prev_sigint: Any = None
+    signals_installed = False
+    try:
+        if threading.current_thread() is threading.main_thread():
+            prev_sigterm = signal.signal(signal.SIGTERM, stop)
+            prev_sigint = signal.signal(signal.SIGINT, stop)
+            signals_installed = True
+        installed = supervisor.models(refresh=True)
         print(
-            f"[mtplx-jit] note: --open-browser is skipped under --jit because no model "
-            f"is loaded at startup; open http://{connect_host}:{port}/ once a model loads",
+            f"[mtplx-jit] listening on http://{host}:{port} "
+            f"({len(installed)} installed model(s); loaded on first request)",
             file=sys.stderr,
             flush=True,
         )
-    try:
+        for model in installed:
+            print(f"[mtplx-jit]   {model.model_id}", file=sys.stderr, flush=True)
+        if bool(getattr(args, "open_browser", False)) or "--open-browser" in raw_argv:
+            connect_host = "127.0.0.1" if host in {"", "0.0.0.0", "::", "::0"} else host
+            print(
+                f"[mtplx-jit] note: --open-browser is skipped under --jit because no model "
+                f"is loaded at startup; open http://{connect_host}:{port}/ once a model loads",
+                file=sys.stderr,
+                flush=True,
+            )
         server.serve_forever()
     finally:
+        if signals_installed:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
         server.server_close()
         supervisor.shutdown()
     return 0

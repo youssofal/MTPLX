@@ -610,3 +610,224 @@ def test_unservable_live_lease_payloads_do_not_shadow_cold(tmp_path, monkeypatch
         assert calls == [1] and any(getattr(m[0], "cache_source", None) == "ssd" for m in matches)
     finally:
         cold.close()
+
+
+def test_sparse_recurrent_live_lease_does_not_shadow_higher_ssd_and_ssd_wins_sort(
+    tmp_path, monkeypatch
+):
+    """A RAM live lease matching 85 raw tokens whose highest recurrent
+    checkpoint is only at 20 must NOT shadow an 80-token SSD candidate, and
+    the 80-token SSD candidate must outrank the 20-achievable RAM lease."""
+    cold = _tier(tmp_path)
+    try:
+        bank = _bank(cold)
+        stored_90 = list(range(1, 91))
+        _put(bank, stored_90)
+        assert cold.flush(timeout_s=5.0) is True
+        bank.clear()
+
+        # Put a distinct-hash RAM lease (92 tokens) sharing the first 85 tokens
+        # of the prompt, but only able to restore at recurrent boundary 20.
+        bank.cold_tier = None
+        ram_entry = _put(bank, list(range(1, 91)) + [501, 502])
+        assert ram_entry is not None
+        ram_entry.live_ref_only = True
+        ram_entry.has_recurrent = True
+        ram_entry.cache_ref = [_DummyTrimmableCache(92)]
+        ram_entry.lease_kv_offset = 92
+        ram_entry.gdn_boundaries = [
+            (20, CacheSnapshot(states=(), meta_states=()), "hidden"),
+        ]
+        ram_entry.boundary_logits = (20, "logits")
+        bank.cold_tier = cold
+
+        calls = _spy_restore_row(cold, monkeypatch)
+        prompt = tuple(list(range(1, 86)) + [999, 998])
+        matches = bank.near_prefix_candidates(
+            prompt,
+            min_matched_tokens=4,
+            block_size=8,
+            block_min_matched_tokens=8,
+            model_path=MODEL,
+            mtp_enabled=True,
+        )
+        assert calls == [1], "sparse 20-achievable RAM lease must not shadow 80-token SSD hit"
+        assert matches
+        assert getattr(matches[0][0], "cache_source", None) == "ssd"
+        assert matches[0][1] >= 80
+    finally:
+        cold.close()
+
+
+def test_runtime_validator_rejecting_malformed_snapshot_unshadows_cold(
+    tmp_path, monkeypatch
+):
+    """When runtime.can_restore_session_boundary rejects a RAM snapshot, the
+    entry must not shadow SSD."""
+    cold = _tier(tmp_path)
+    try:
+        bank = _bank(cold)
+        stored_50 = list(range(1, 51))
+        _put(bank, stored_50)
+        assert cold.flush(timeout_s=5.0) is True
+        entry = next(iter(bank._entries.values()))
+        entry.live_ref_only = True
+        entry.has_recurrent = True
+        entry.cache_ref = [_DummyTrimmableCache(50)]
+        entry.lease_kv_offset = 50
+        entry.gdn_boundaries = [
+            (40, CacheSnapshot(states=(), meta_states=()), "hidden"),
+        ]
+        entry.boundary_logits = (40, "logits")
+
+        validator_runtime = SimpleNamespace(
+            model_path=Path("models/example"),
+            mtp_enabled=True,
+            can_restore_session_boundary=lambda _entry, snap: bool(snap.states),
+            _session_snapshot_matches_prefix=lambda snap, _n: bool(snap.states),
+        )
+        calls = _spy_restore_row(cold, monkeypatch)
+        matches = _candidates(bank, runtime=validator_runtime)
+        assert calls == [1], "runtime-rejected boundary snapshot must not shadow SSD"
+        assert any(getattr(m[0], "cache_source", None) == "ssd" for m in matches)
+    finally:
+        cold.close()
+
+
+def test_live_ref_only_missing_mtp_cache_unshadows_even_when_not_committed(
+    tmp_path, monkeypatch
+):
+    """A live_ref_only entry with mtp_snapshot_epoch set but no MTP cache or
+    snapshot fails restore_entry_prefix_cache regardless of committed_required,
+    so it must not shadow SSD even when mtp_history_policy is None (non-committed)."""
+    cold = _tier(tmp_path)
+    try:
+        bank = _bank(cold)
+        stored_50 = list(range(1, 51))
+        _put(bank, stored_50)
+        assert cold.flush(timeout_s=5.0) is True
+        entry = next(iter(bank._entries.values()))
+        entry.live_ref_only = True
+        entry.has_recurrent = True
+        entry.cache_ref = [_DummyTrimmableCache(50)]
+        entry.lease_kv_offset = 50
+        entry.gdn_boundaries = [
+            (40, CacheSnapshot(states=(), meta_states=()), None),
+        ]
+        entry.boundary_logits = (40, "logits")
+        entry.mtp_snapshot_epoch = 50
+        entry.mtp_history_snapshot = None
+        entry.mtp_history_cache_ref = None
+
+        calls = _spy_restore_row(cold, monkeypatch)
+        matches = _candidates(bank, mtp_history_policy=None)
+        assert calls == [1]
+        assert any(getattr(m[0], "cache_source", None) == "ssd" for m in matches)
+    finally:
+        cold.close()
+
+
+def test_malformed_null_boundary_logits_candidate_excluded_from_matches(
+    tmp_path, monkeypatch
+):
+    """Exact-repeat candidate with boundary_logits=(pos, None) must be dropped
+    from matches so generation never selects it and crashes on None[:, None]."""
+    cold = _tier(tmp_path)
+    try:
+        bank = _bank(cold)
+        stored_50 = list(range(1, 51))
+        _put(bank, stored_50)
+        assert cold.flush(timeout_s=5.0) is True
+        entry = next(iter(bank._entries.values()))
+        entry.live_ref_only = True
+        entry.has_recurrent = True
+        entry.cache_ref = [_DummyTrimmableCache(50)]
+        entry.lease_kv_offset = 50
+        entry.gdn_boundaries = [
+            (40, CacheSnapshot(states=(), meta_states=()), "hidden"),
+        ]
+        entry.boundary_logits = (40, None)
+
+        calls = _spy_restore_row(cold, monkeypatch)
+        matches = bank.near_prefix_candidates(
+            tuple(range(1, 41)),
+            min_matched_tokens=4,
+            block_size=8,
+            block_min_matched_tokens=8,
+            model_path=MODEL,
+            mtp_enabled=True,
+        )
+        assert calls == [1]
+        assert entry not in [m[0] for m in matches]
+        assert matches and getattr(matches[0][0], "cache_source", None) == "ssd"
+    finally:
+        cold.close()
+
+
+def test_mtp_trim_tokens_respects_mtp_history_snapshot_prefix_len(tmp_path, monkeypatch):
+    """mtp_history_snapshot_prefix_len governs MTP trim delta consistently
+    between near_prefix_candidates shadow checks and restore_entry_prefix_cache."""
+    from mtplx.session_bank import _mtp_trim_tokens_for_entry
+
+    cold = _tier(tmp_path)
+    try:
+        bank = _bank(cold)
+        stored_50 = list(range(1, 51))
+        entry = bank.put_snapshot(
+            runtime=_runtime(),
+            token_ids=stored_50,
+            cache_snapshot=CacheSnapshot(states=(), meta_states=()),
+            logits=None,
+            hidden=None,
+            mtp_history_snapshot=CacheSnapshot(states=(), meta_states=()),
+            mtp_history_policy="committed",
+            snapshot_epoch=50,
+            nbytes_override=128,
+        )
+        assert entry is not None
+        assert cold.flush(timeout_s=5.0) is True
+
+        # Snapshot span of 39 covers restore_point=40 (needs 39) with 0 trim.
+        entry.mtp_history_snapshot_prefix_len = 39
+        assert _mtp_trim_tokens_for_entry(entry, 40) == 0
+        # Snapshot span of 35 is too short for restore_point=40 -> None (uncovered).
+        entry.mtp_history_snapshot_prefix_len = 35
+        assert _mtp_trim_tokens_for_entry(entry, 40) is None
+
+        # Because RAM's recorded MTP span is too short for 40, it must not shadow SSD.
+        calls = _spy_restore_row(cold, monkeypatch)
+        matches = _candidates(bank, mtp_history_policy="committed")
+        assert calls == [1]
+        assert any(getattr(m[0], "cache_source", None) == "ssd" for m in matches)
+    finally:
+        cold.close()
+
+
+def test_sparse_ram_twin_same_token_hash_does_not_shadow_richer_cold_twin(
+    tmp_path, monkeypatch
+):
+    """When RAM and SSD hold the SAME token_hash, but RAM has shed interior
+    recurrent checkpoints down to 20 while SSD still covers 40, RAM must NOT
+    shadow the richer SSD twin."""
+    cold = _tier(tmp_path)
+    try:
+        bank = _bank(cold)
+        stored_50 = list(range(1, 51))
+        _put(bank, stored_50)
+        assert cold.flush(timeout_s=5.0) is True
+        entry = next(iter(bank._entries.values()))
+        entry.live_ref_only = True
+        entry.has_recurrent = True
+        entry.cache_ref = [_DummyTrimmableCache(50)]
+        entry.lease_kv_offset = 50
+        entry.gdn_boundaries = [
+            (20, CacheSnapshot(states=(), meta_states=()), "hidden"),
+        ]
+        entry.boundary_logits = (20, "logits")
+
+        calls = _spy_restore_row(cold, monkeypatch)
+        matches = _candidates(bank)
+        assert calls == [1], "sparse RAM twin (achievable 20) must not shadow richer cold twin (40)"
+        assert matches and getattr(matches[0][0], "cache_source", None) == "ssd"
+    finally:
+        cold.close()

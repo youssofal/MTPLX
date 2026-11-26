@@ -527,3 +527,68 @@ class TestMidStreamLoggingAndTelemetry:
         logged_paths = [r.message for r in caplog.records if "unhandled streaming error" in r.message]
         assert sum("path=/v1/messages" in m for m in logged_paths) == 2
         assert sum("path=/v1/responses" in m for m in logged_paths) == 2
+
+    def test_stream_stall_watchdog_exits_capture_stream_error_item(self):
+        src = inspect.getsource(srv)
+        # Both generation-stall and commit-wait stall watchdog exits must bind
+        # stream_error_item so finally records an honest error receipt.
+        assert src.count("stream_error_item = stall_err") == 2
+        commit_cut = src.index("while committing the ")
+        commit_window = src[commit_cut : commit_cut + 700]
+        assert "stream_error_item = stall_err" in commit_window
+        assert "generated = None" in commit_window
+
+    def test_responses_adapter_premature_eof_records_error_metric_via_endpoint(
+        self, monkeypatch, caplog
+    ):
+        from starlette.responses import StreamingResponse
+
+        state = _fake_state()
+        rows: list[dict] = []
+        monkeypatch.setattr(
+            srv, "_record_request_metrics", lambda _state, row: rows.append(row)
+        )
+
+        async def truncated_chat_sse():
+            yield (
+                'data: {"choices":[{"index":0,"delta":{"content":"hi"},'
+                '"finish_reason":null}]}\n\n'
+            )
+
+        app = srv.create_app(state)
+        # Intercept the inner /v1/chat/completions endpoint called by /v1/responses
+        # by returning a truncated StreamingResponse.
+        orig_stream = responses_api.stream_from_chat_sse
+
+        def wrapped_stream(_body_iter, **kwargs):
+            return orig_stream(truncated_chat_sse(), **kwargs)
+
+        monkeypatch.setattr(responses_api, "stream_from_chat_sse", wrapped_stream)
+        monkeypatch.setattr(srv, "_encode_messages", lambda *_a, **_k: [1, 2, 3])
+        monkeypatch.setattr(
+            srv,
+            "_run_generation",
+            lambda *_a, **_k: {
+                "text": "ok",
+                "tokens": [1],
+                "prompt_tokens": 3,
+                "completion_tokens": 1,
+                "finish_reason": "stop",
+                "stats": {},
+            },
+        )
+        client = TestClient(app)
+        with caplog.at_level(logging.ERROR, logger="mtplx.server"):
+            resp = client.post(
+                "/v1/responses",
+                headers={"x-mtplx-cache-mode": "bypass"},
+                json={"model": "mtplx-test-model", "input": "hello", "stream": True},
+            )
+        assert resp.status_code == 200
+        assert "event: response.failed" in resp.text
+        assert "event: response.completed" not in resp.text
+        assert any(
+            row.get("stream_error") is True
+            and row.get("path") == "/v1/responses"
+            for row in rows
+        )

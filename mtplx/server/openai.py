@@ -2703,22 +2703,54 @@ def _open_opencode_later(
     timer.start()
 
 
-def _open_hermes_later(command: str, *, delay_s: float = 1.0) -> None:
+def _open_hermes_later(
+    command: str,
+    *,
+    delay_s: float = 1.0,
+    app_path: str | None = None,
+    surface: str = "terminal",
+    terminal_opening: Any | None = None,
+) -> None:
     def open_hermes() -> None:
         try:
-            from mtplx.pi import launch_pi_in_terminal
+            launched_app = False
+            if surface == "app" and app_path:
+                from mtplx.commands.public import _launch_hermes_app
 
-            result = launch_pi_in_terminal(command, client="hermes")
-            if result.get("ok"):
-                _opened_line("Hermes Agent", result)
-            else:
-                _startup_line(
-                    f"warning: could not open Hermes automatically: {result.get('error')}"
-                )
-                _startup_line(f"run manually: {command}")
+                app_result = _launch_hermes_app(app_path)
+                if app_result.get("ok"):
+                    _startup_line(f"Opened {app_result.get('app') or 'Hermes'}.")
+                    launched_app = True
+                else:
+                    _startup_line(
+                        "warning: could not open Hermes app automatically: "
+                        f"{app_result.get('error')}"
+                    )
+            if not launched_app:
+                if not command:
+                    _startup_line("open Hermes manually with the MTPLX profile.")
+                    return
+                if terminal_opening is not None:
+                    from mtplx import client_opening
+
+                    result = client_opening.open_command(
+                        command, client="hermes", opening=terminal_opening
+                    )
+                else:
+                    from mtplx.pi import launch_pi_in_terminal
+
+                    result = launch_pi_in_terminal(command, client="hermes")
+                if result.get("ok"):
+                    _opened_line("Hermes Agent", result)
+                else:
+                    _startup_line(
+                        f"warning: could not open Hermes automatically: {result.get('error')}"
+                    )
+                    _startup_line(f"run manually: {command}")
         except Exception as exc:
             _startup_line(f"warning: could not open Hermes automatically: {exc}")
-            _startup_line(f"run manually: {command}")
+            if command:
+                _startup_line(f"run manually: {command}")
 
     timer = Timer(delay_s, open_hermes)
     timer.daemon = True
@@ -4385,6 +4417,8 @@ class ServerState:
         self._fan_stall_probe = _OwnerStallProbe(
             deadline_s=FOREGROUND_STALL_DEADLINE_S
         )
+        self._fan_mode_lock = threading.RLock()
+        self._smart_fan_fenced = False
         self.smart_fans = SmartFanController(
             log=lambda line: LOGGER.info("%s", line),
             activity_probe=self._smart_fan_activity_probe,
@@ -20614,6 +20648,27 @@ def _smart_fan_status(state: Any) -> dict[str, Any]:
         }
 
 
+def _smart_fan_boost_active(
+    fan_mode: str, smart_status: Mapping[str, Any] | None
+) -> bool:
+    """Whether Smart fan mode has an active, verified fan boost.
+
+    An idle/quiet Smart lease at level 0 (``active == False`` or
+    ``current_level == 0`` with ``commanded_max == False``) stays on Apple's
+    automatic curve and must NOT report ``fan_boost_active=True``.
+    """
+
+    if fan_mode != FAN_MODE_SMART:
+        return False
+    smart = smart_status or {}
+    if bool(smart.get("commanded_max")):
+        return True
+    level = smart.get("current_level")
+    if level is not None:
+        return int(level or 0) > 0 and bool(smart.get("active", True))
+    return bool(smart.get("active"))
+
+
 def _thermal_health_payload(
     *, fan_mode: str, smart_status: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -20626,11 +20681,7 @@ def _thermal_health_payload(
     )
     actual_ramp_verified = os.environ.get("MTPLX_MAX_ACTUAL_RAMP_VERIFIED") == "1"
     smart = smart_status or {}
-    smart_boost_active = fan_mode == FAN_MODE_SMART and bool(
-        smart.get("commanded_max")
-        or smart.get("active")
-        or int(smart.get("current_level") or 0) > 0
-    )
+    smart_boost_active = _smart_fan_boost_active(fan_mode, smart)
     return {
         "max_requested": fan_mode == FAN_MODE_MAX
         or smart_boost_active
@@ -23549,6 +23600,30 @@ def _family_reserve_inputs(runtime: Any, plan_inputs: dict[str, Any], plan_fn: C
             plan_inputs["turn_reserve_bytes"] = int(turn(few=True))
 
 
+def _prefill_windows_capabilities(fn: Any) -> tuple[bool, bool]:
+    """Inspect ``fn`` once for ``leased_ring_bytes`` and ``leased`` keyword support."""
+
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False, False
+    params = sig.parameters
+    has_var_kw = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    kw_kinds = (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+    accepts_ring_bytes = has_var_kw or (
+        "leased_ring_bytes" in params and params["leased_ring_bytes"].kind in kw_kinds
+    )
+    accepts_leased = has_var_kw or (
+        "leased" in params and params["leased"].kind in kw_kinds
+    )
+    return accepts_ring_bytes, accepts_leased
+
+
 def _admission_geometry(state: Any, prefill_width: int | None = None) -> _AdmissionGeometry:
     """The request's per-token and fixed costs from the memory plan and the
     backend's own answers, for a prefill at ``prefill_width`` rows a forward
@@ -23590,13 +23665,24 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
         prefill_fixed = fixed
         windows_fn = getattr(runtime, "prefill_window_bytes", None)
         if callable(windows_fn):
+            accepts_ring_bytes, accepts_leased = _prefill_windows_capabilities(windows_fn)
 
-            def prefill_windows(prompt: int, new: int, *, leased: bool = False) -> int:
-                if leased:
-                    try:
-                        return int(windows_fn(prompt, new, prefill_width, leased=True) or 0)
-                    except TypeError:
-                        pass
+            def prefill_windows(
+                prompt: int,
+                new: int,
+                *,
+                leased: bool = False,
+                leased_ring_bytes: int | None = None,
+            ) -> int:
+                if leased and accepts_ring_bytes and leased_ring_bytes is not None:
+                    kwargs: dict[str, Any] = {
+                        "leased_ring_bytes": int(leased_ring_bytes),
+                    }
+                    if accepts_leased:
+                        kwargs["leased"] = True
+                    return int(windows_fn(prompt, new, prefill_width, **kwargs) or 0)
+                if leased and accepts_leased:
+                    return int(windows_fn(prompt, new, prefill_width, leased=True) or 0)
                 return int(windows_fn(prompt, new, prefill_width) or 0)
     return _AdmissionGeometry(
         live_bytes_per_token=kv_live + aux,
@@ -24287,12 +24373,22 @@ def _admission_quant_working(
     }
 
 
-def _call_prefill_windows(fn: Any, prompt: int, new: int, *, leased: bool = False) -> int:
-    if leased:
-        try:
-            return int(fn(prompt, new, leased=True) or 0)
-        except TypeError:
-            pass
+def _call_prefill_windows(
+    fn: Any,
+    prompt: int,
+    new: int,
+    *,
+    leased: bool = False,
+    leased_ring_bytes: int | None = None,
+) -> int:
+    accepts_ring_bytes, accepts_leased = _prefill_windows_capabilities(fn)
+    if leased and accepts_ring_bytes and leased_ring_bytes is not None:
+        kwargs: dict[str, Any] = {"leased_ring_bytes": int(leased_ring_bytes)}
+        if accepts_leased:
+            kwargs["leased"] = True
+        return int(fn(prompt, new, **kwargs) or 0)
+    if leased and accepts_leased:
+        return int(fn(prompt, new, leased=True) or 0)
     return int(fn(prompt, new) or 0)
 
 
@@ -24314,6 +24410,7 @@ def _admission_growth(
     restore_fixed_bytes: int | None = None,
     publish_bytes: int | None = None,
     slack_rows: int = 0,
+    leased_ring_bytes: int | None = None,
 ) -> dict[str, Any]:
     """New memory one request needs at its peak, on top of what is measured.
 
@@ -24422,7 +24519,13 @@ def _admission_growth(
         own_windows = geometry.prefill_windows is not None
         leased_in_place = bool(R > 0 and not restore_copies_prefix)
         new_fixed = (
-            _call_prefill_windows(geometry.prefill_windows, P, M, leased=leased_in_place)
+            _call_prefill_windows(
+                geometry.prefill_windows,
+                P,
+                M,
+                leased=leased_in_place,
+                leased_ring_bytes=leased_ring_bytes if leased_in_place else None,
+            )
             if own_windows and M
             else 0
         )
@@ -25281,6 +25384,7 @@ def _run_prefill_admission(
         width: int | None,
         lease: Mapping[str, Any] | None = None,
         source: Any | None = None,
+        reused_mode: str = "none",
     ) -> dict[str, Any]:
         if prompt_scoring:
             return prompt_scoring_growth(state, prompt_tokens=prompt_tokens, width=width)
@@ -25297,6 +25401,26 @@ def _run_prefill_admission(
         # What the restore copies of the source entry's windows: the entry's
         # own, which a wider chunk than this request's left larger.
         source_windows = getattr(source, "window_nbytes", None) if copies else None
+        leased_ring_fn = getattr(runtime, "leased_ring_bytes", None)
+        measured_leased_ring_bytes: int | None = None
+        if int(reused) > 0 and not copies and callable(leased_ring_fn):
+            source_cache = (
+                getattr(source, "cache_ref", None) if source is not None else None
+            )
+            replacing_checkpoint = bool(
+                source is not None
+                and getattr(source, "has_recurrent", False)
+                and (
+                    reused_mode != "exact"
+                    or int(reused) < int(getattr(source, "prefix_len", 0) or 0)
+                )
+            )
+            if source_cache is None or replacing_checkpoint:
+                measured_leased_ring_bytes = 0
+            else:
+                measured_leased_ring_bytes = max(
+                    0, int(leased_ring_fn(source_cache) or 0)
+                )
         model = _admission_growth(
             at_width,
             prompt_tokens=prompt_tokens,
@@ -25316,6 +25440,7 @@ def _run_prefill_admission(
             ),
             publish_bytes=anchor_bytes,
             slack_rows=slack_rows,
+            leased_ring_bytes=measured_leased_ring_bytes,
         )
         model["scratch_source"] = scratch_source
         calibration = getattr(runtime, "prefill_scratch_calibration", None)
@@ -25496,6 +25621,7 @@ def _run_prefill_admission(
                 w,
                 lease=restore["lease"],
                 source=restore["source_entry"],
+                reused_mode=restore["reused_mode"],
             )
             for w in widths
         }
@@ -33111,6 +33237,24 @@ def _smart_fan_request_id(response_id: str | None, fallback_prefix: str) -> str:
     return response_id or f"{fallback_prefix}-{uuid.uuid4().hex}"
 
 
+_FALLBACK_FAN_MODE_LOCK = threading.RLock()
+
+
+def _fan_mode_lock(state: Any) -> threading.RLock:
+    lock = getattr(state, "_fan_mode_lock", None)
+    if lock is not None:
+        return lock
+    with _FALLBACK_FAN_MODE_LOCK:
+        lock = getattr(state, "_fan_mode_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            try:
+                setattr(state, "_fan_mode_lock", lock)
+            except Exception:
+                return _FALLBACK_FAN_MODE_LOCK
+        return lock
+
+
 def _begin_smart_fan_request(
     state: Any,
     *,
@@ -33122,21 +33266,24 @@ def _begin_smart_fan_request(
         return None
     if bool((request_observability or {}).get("warmup")):
         return None
-    try:
-        mode = normalize_fan_mode(getattr(state, "fan_mode", FAN_MODE_DEFAULT))
-    except ValueError:
-        mode = FAN_MODE_DEFAULT
-    if mode != FAN_MODE_SMART:
-        return None
-    controller = getattr(state, "smart_fans", None)
-    if controller is None:
-        return None
-    lease_id = request_id or f"request-{uuid.uuid4().hex}"
-    try:
-        controller.begin_request(lease_id)
-    except Exception as exc:
-        LOGGER.warning("Smart fan begin failed: %s", exc)
-    return lease_id
+    with _fan_mode_lock(state):
+        if bool(getattr(state, "_smart_fan_fenced", False)):
+            return None
+        try:
+            mode = normalize_fan_mode(getattr(state, "fan_mode", FAN_MODE_DEFAULT))
+        except ValueError:
+            mode = FAN_MODE_DEFAULT
+        if mode != FAN_MODE_SMART:
+            return None
+        controller = getattr(state, "smart_fans", None)
+        if controller is None:
+            return None
+        lease_id = request_id or f"request-{uuid.uuid4().hex}"
+        try:
+            controller.begin_request(lease_id)
+        except Exception as exc:
+            LOGGER.warning("Smart fan begin failed: %s", exc)
+        return lease_id
 
 
 def _end_smart_fan_request(
@@ -40281,13 +40428,8 @@ def create_app(state: ServerState) -> FastAPI:
         active_requests = max(foreground_active, dashboard_active, scheduler_active)
         fan_mode = _server_fan_mode(state)
         smart_status = _smart_fan_status(state)
-        fan_boost_active = fan_mode == FAN_MODE_MAX or (
-            fan_mode == FAN_MODE_SMART
-            and bool(
-                smart_status.get("commanded_max")
-                or smart_status.get("active")
-                or int(smart_status.get("current_level") or 0) > 0
-            )
+        fan_boost_active = fan_mode == FAN_MODE_MAX or _smart_fan_boost_active(
+            fan_mode, smart_status
         )
         runtime_mode = _health_runtime_mode_label(
             state.profile.name,
@@ -40634,9 +40776,19 @@ def create_app(state: ServerState) -> FastAPI:
     @app.get("/v1/mtplx/flight")
     def mtplx_flight() -> dict[str, Any]:
         # Live in-flight status: phase, tokens, instantaneous TPS, live MTP
-        # acceptance, stall age, and a tail preview of the generated text —
-        # the one-curl answer to "is it hung or thinking?".
-        return _flight(state).snapshot()
+        # acceptance, stall age, a tail preview of the generated text,
+        # per-request priority, and live scheduler telemetry matching /health.
+        payload = _flight(state).snapshot()
+        try:
+            payload["scheduler"] = _mtplx_scheduler_state(state)
+        except Exception:
+            scheduler = getattr(state, "model_scheduler", None)
+            if scheduler is not None and hasattr(scheduler, "stats"):
+                try:
+                    payload["scheduler"] = {"telemetry": dict(scheduler.stats())}
+                except Exception:
+                    pass
+        return payload
 
     @app.post("/v1/mtplx/cancel/{request_id}")
     def mtplx_cancel(request_id: str) -> dict[str, Any]:
@@ -40680,25 +40832,41 @@ def create_app(state: ServerState) -> FastAPI:
 
         try:
             mode = normalize_fan_mode(request.mode)
+            mode_lock = _fan_mode_lock(state)
             if mode == FAN_MODE_MAX:
-                if getattr(state, "smart_fans", None) is not None:
-                    # detach(), NOT restore_now(): a scheduled smart restore
-                    # would fire AFTER the max pin below and silently drop
-                    # fans back to auto while the UI shows Max (#127's
-                    # "max released early" report).
-                    state.smart_fans.detach()
-                kwargs: dict[str, Any] = {
-                    "require_actual_ramp": bool(request.require_actual_ramp)
-                }
-                if request.timeout_s is not None:
-                    kwargs["actual_ramp_timeout_s"] = float(request.timeout_s)
-                result = set_thermal_profile_verified("performance", **kwargs)
-                if result.get("ok"):
-                    state.fan_mode = FAN_MODE_MAX
-                    state.args.fan_mode = FAN_MODE_MAX
+                # Fence new Smart lease registration BEFORE detaching and keep
+                # the fence closed until state.fan_mode = FAN_MODE_MAX is
+                # published so concurrent requests cannot start a new Smart
+                # lease in the gap across detach() + set_thermal_profile_verified().
+                with mode_lock:
+                    state._smart_fan_fenced = True
+                try:
+                    if getattr(state, "smart_fans", None) is not None:
+                        # detach(), NOT restore_now(): a scheduled smart restore
+                        # would fire AFTER the max pin below and silently drop
+                        # fans back to auto while the UI shows Max (#127's
+                        # "max released early" report).
+                        state.smart_fans.detach()
+                    kwargs: dict[str, Any] = {
+                        "require_actual_ramp": bool(request.require_actual_ramp)
+                    }
+                    if request.timeout_s is not None:
+                        kwargs["actual_ramp_timeout_s"] = float(request.timeout_s)
+                    result = set_thermal_profile_verified("performance", **kwargs)
+                    with mode_lock:
+                        if result.get("ok"):
+                            state.fan_mode = FAN_MODE_MAX
+                            state.args.fan_mode = FAN_MODE_MAX
+                        state._smart_fan_fenced = False
+                except BaseException:
+                    with mode_lock:
+                        state._smart_fan_fenced = False
+                    raise
             elif mode == FAN_MODE_SMART:
-                state.fan_mode = FAN_MODE_SMART
-                state.args.fan_mode = FAN_MODE_SMART
+                with mode_lock:
+                    state.fan_mode = FAN_MODE_SMART
+                    state.args.fan_mode = FAN_MODE_SMART
+                    state._smart_fan_fenced = False
                 smart_status = (
                     state.smart_fans.restore_now(wait=False)
                     if getattr(state, "smart_fans", None) is not None
@@ -40711,14 +40879,23 @@ def create_app(state: ServerState) -> FastAPI:
                     "smart": smart_status,
                 }
             else:
-                # Synchronously drain any smart lease/restore first so the
-                # verified restore below is the last word on fan state.
-                if getattr(state, "smart_fans", None) is not None:
-                    state.smart_fans.restore_now(wait=True)
-                result = restore_thermal_profile_verified()
-                if result.get("ok"):
-                    state.fan_mode = FAN_MODE_DEFAULT
-                    state.args.fan_mode = FAN_MODE_DEFAULT
+                with mode_lock:
+                    state._smart_fan_fenced = True
+                try:
+                    # Synchronously drain any smart lease/restore first so the
+                    # verified restore below is the last word on fan state.
+                    if getattr(state, "smart_fans", None) is not None:
+                        state.smart_fans.restore_now(wait=True)
+                    result = restore_thermal_profile_verified()
+                    with mode_lock:
+                        if result.get("ok"):
+                            state.fan_mode = FAN_MODE_DEFAULT
+                            state.args.fan_mode = FAN_MODE_DEFAULT
+                        state._smart_fan_fenced = False
+                except BaseException:
+                    with mode_lock:
+                        state._smart_fan_fenced = False
+                    raise
         except Exception as exc:
             return {
                 "verified": False,
@@ -43151,6 +43328,7 @@ def create_app(state: ServerState) -> FastAPI:
                     model=model,
                     prompt_tokens=len(prompt_ids),
                     stream=True,
+                    request_priority=request_priority,
                 )
                 decoder = _IncrementalTokenDecoder(state.runtime.tokenizer)
 
@@ -45115,17 +45293,15 @@ def create_app(state: ServerState) -> FastAPI:
                                     session.abort_pending_postcommit(
                                         "stream_stall_watchdog"
                                     )
-                                yield mark_sse_sent(
-                                    error_chunk(
-                                        TimeoutError(
-                                            "model owner made no progress for "
-                                            f"{frozen_for_s:.0f}s; request "
-                                            "aborted by the stream stall "
-                                            "watchdog "
-                                            "(MTPLX_STREAM_STALL_DEADLINE_S)"
-                                        )
-                                    )
+                                stall_err = TimeoutError(
+                                    "model owner made no progress for "
+                                    f"{frozen_for_s:.0f}s; request "
+                                    "aborted by the stream stall "
+                                    "watchdog "
+                                    "(MTPLX_STREAM_STALL_DEADLINE_S)"
                                 )
+                                stream_error_item = stall_err
+                                yield mark_sse_sent(error_chunk(stall_err))
                                 yield mark_sse_sent("data: [DONE]\n\n")
                                 return
                             if (
@@ -45868,21 +46044,20 @@ def create_app(state: ServerState) -> FastAPI:
                                                 session.abort_pending_postcommit(
                                                     "stream_stall_watchdog"
                                                 )
-                                            yield mark_sse_sent(
-                                                error_chunk(
-                                                    TimeoutError(
-                                                        "model owner made no "
-                                                        "progress for "
-                                                        f"{frozen_for_s:.0f}s "
-                                                        "while committing the "
-                                                        "session after "
-                                                        "generation; request "
-                                                        "aborted by the stream "
-                                                        "stall watchdog "
-                                                        "(MTPLX_STREAM_STALL_DEADLINE_S)"
-                                                    )
-                                                )
+                                            stall_err = TimeoutError(
+                                                "model owner made no "
+                                                "progress for "
+                                                f"{frozen_for_s:.0f}s "
+                                                "while committing the "
+                                                "session after "
+                                                "generation; request "
+                                                "aborted by the stream "
+                                                "stall watchdog "
+                                                "(MTPLX_STREAM_STALL_DEADLINE_S)"
                                             )
+                                            stream_error_item = stall_err
+                                            generated = None
+                                            yield mark_sse_sent(error_chunk(stall_err))
                                             yield mark_sse_sent(
                                                 "data: [DONE]\n\n"
                                             )
@@ -46331,16 +46506,24 @@ def create_app(state: ServerState) -> FastAPI:
                     state.dashboard.in_flight.deregister(response_id)
                     _flight(state).sweep(response_id)
                     state.dashboard.progress_events.forget(response_id)
-                    # Every delta but the terminal frame is out: the row
-                    # gets when the reader saw the model think and answer.
+                    # Every delta but the terminal frame is out: record when
+                    # the reader saw the model think and answer on the held
+                    # request-log row, and mirror first_visible_kind onto
+                    # generated["stats"] before the terminal SSE mtplx_stats
+                    # frame is emitted so stream and non-stream envelopes match.
+                    vis_fields = visibility.fields(
+                        (generated.get("stats") or {}).get("reasoning_tokens")
+                        if generated is not None
+                        else None
+                    )
+                    if generated is not None:
+                        generated.setdefault("stats", {})["first_visible_kind"] = (
+                            visibility.first_visible_kind
+                        )
                     _release_stream_row(
                         state,
                         response_id,
-                        visibility.fields(
-                            (generated.get("stats") or {}).get("reasoning_tokens")
-                            if generated is not None
-                            else None
-                        ),
+                        vis_fields,
                     )
 
                 if generated is None:
@@ -46420,6 +46603,7 @@ def create_app(state: ServerState) -> FastAPI:
             model=model,
             prompt_tokens=len(prompt_ids),
             stream=False,
+            request_priority=request_priority,
         )
         nonstream_started_s = time.perf_counter()
 
@@ -46458,6 +46642,9 @@ def create_app(state: ServerState) -> FastAPI:
                 stats_extra={
                     "stop_sequence_hit": True,
                     "stop_sequence_matched": (nonstream_stop_monitor.matched_stop),
+                    "first_visible_kind": (
+                        "text" if nonstream_stop_monitor.emitted_text else None
+                    ),
                     "openai_bridge_mode": "omlx_style",
                     "legacy_bridge_used": False,
                     "hidden_generation_repair_used": False,
@@ -46813,6 +47000,25 @@ def create_app(state: ServerState) -> FastAPI:
         if request.stream:
             if not isinstance(chat_response, StreamingResponse):
                 return chat_response
+            adapter_started_s = time.perf_counter()
+            adapter_error_recorded = False
+
+            def _record_responses_adapter_error(exc: BaseException) -> None:
+                nonlocal adapter_error_recorded
+                if adapter_error_recorded:
+                    return
+                adapter_error_recorded = True
+                _record_stream_error_metric(
+                    state,
+                    response_id=response_id,
+                    session_id=None,
+                    prompt_tokens=0,
+                    streamed_completion_tokens=0,
+                    stream_started_s=adapter_started_s,
+                    error=exc,
+                    request_observability={"request_id": response_id, "path": "/v1/responses"},
+                )
+
             return StreamingResponse(
                 responses_api.stream_from_chat_sse(
                     chat_response.body_iterator,
@@ -46821,6 +47027,7 @@ def create_app(state: ServerState) -> FastAPI:
                     response_fields=conversion.response_fields,
                     custom_tool_names=conversion.custom_tool_names,
                     namespace_functions=conversion.namespace_functions,
+                    on_error=_record_responses_adapter_error,
                 ),
                 media_type="text/event-stream",
                 headers=passthrough_headers,
@@ -47080,6 +47287,7 @@ def create_app(state: ServerState) -> FastAPI:
                 model=model,
                 prompt_tokens=len(prompt_ids),
                 stream=stream,
+                request_priority=request_priority,
             )
 
         ttft_clock.mark("prologue")
@@ -49275,12 +49483,49 @@ def main(argv: list[str] | None = None) -> None:
         )
         _open_opencode_later(model_id=str(args.model_id), surface=surface)
     if args.launch_hermes:
+        from mtplx.commands.public import _resolve_hermes_opening
+
         command = str(args.hermes_launch_command or "").strip()
-        if command:
+        hermes_opening = _resolve_hermes_opening(args)
+        if hermes_opening["surface"] == "app":
+            app_path = hermes_opening.get("app_path")
+            if app_path:
+                _startup_line(
+                    f"Opening {hermes_opening.get('opens_in') or 'Hermes'}..."
+                )
+                _open_hermes_later(
+                    command,
+                    app_path=str(app_path),
+                    surface="app",
+                    terminal_opening=hermes_opening.get("terminal_opening"),
+                )
+            else:
+                _startup_line(
+                    "warning: Hermes app was requested (--app) but Hermes.app is not "
+                    "installed; falling back to Terminal."
+                )
+                if command:
+                    _startup_line(
+                        f"Opening Hermes Agent in {hermes_opening.get('opens_in') or _client_opens_in('hermes', terminal=True)}..."
+                    )
+                    _open_hermes_later(
+                        command,
+                        surface="terminal",
+                        terminal_opening=hermes_opening.get("terminal_opening"),
+                    )
+                else:
+                    _startup_line(
+                        "warning: --launch-hermes was set but no Hermes command was provided."
+                    )
+        elif command:
             _startup_line(
-                f"Opening Hermes Agent in {_client_opens_in('hermes', terminal=True)}..."
+                f"Opening Hermes Agent in {hermes_opening.get('opens_in') or _client_opens_in('hermes', terminal=True)}..."
             )
-            _open_hermes_later(command)
+            _open_hermes_later(
+                command,
+                surface="terminal",
+                terminal_opening=hermes_opening.get("terminal_opening"),
+            )
         else:
             _startup_line(
                 "warning: --launch-hermes was set but no Hermes command was provided."

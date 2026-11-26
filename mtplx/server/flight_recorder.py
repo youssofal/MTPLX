@@ -97,6 +97,7 @@ class FlightRecord:
         "live_depth",
         "last_sample_s",
         "samples",
+        "request_priority",
     )
 
     def __init__(
@@ -108,6 +109,7 @@ class FlightRecord:
         prompt_tokens: int | None,
         stream: bool,
         capture_text: bool,
+        request_priority: int = 0,
     ) -> None:
         self.request_id = request_id
         self.session_id = session_id
@@ -128,6 +130,7 @@ class FlightRecord:
         self.live_depth: dict[str, Any] | None = None
         self.last_sample_s = 0.0
         self.samples = 0
+        self.request_priority = int(request_priority)
 
     def tps_window(self) -> float:
         times = list(self.token_times)
@@ -245,9 +248,11 @@ class FlightRecorder:
         model: str | None,
         prompt_tokens: int | None,
         stream: bool,
+        request_priority: int = 0,
     ) -> None:
         if not self.enabled or not request_id:
             return
+        prio = int(request_priority)
         record = FlightRecord(
             request_id,
             session_id=session_id,
@@ -255,20 +260,22 @@ class FlightRecorder:
             prompt_tokens=prompt_tokens,
             stream=stream,
             capture_text=self.text_mode != "off",
+            request_priority=prio,
         )
         with self._lock:
             self._records[request_id] = record
-        self._emit(
-            {
-                "ev": "begin",
-                "ts": record.started_s,
-                "rid": request_id,
-                "session_id": session_id,
-                "model": model,
-                "prompt_tokens": prompt_tokens,
-                "stream": stream,
-            }
-        )
+        event: dict[str, Any] = {
+            "ev": "begin",
+            "ts": record.started_s,
+            "rid": request_id,
+            "session_id": session_id,
+            "model": model,
+            "prompt_tokens": prompt_tokens,
+            "stream": stream,
+        }
+        if prio != 0:
+            event["request_priority"] = prio
+        self._emit(event)
 
     def note_decode_started(self, request_id: str, prefill_state: Any) -> None:
         record = self._records.get(request_id)
@@ -532,6 +539,7 @@ class FlightRecorder:
                     "rid": record.request_id,
                     "session_id": record.session_id,
                     "model": record.model,
+                    "request_priority": int(record.request_priority),
                     "phase": "decode" if record.decode_started_s is not None else "prefill",
                     "started_at": record.started_s,
                     "elapsed_s": round(now - record.started_s, 1),

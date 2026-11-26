@@ -126,7 +126,6 @@ def _fake_generation(text: str = "OK"):
         ({"x-mtplx-priority": "background"}, None, PRIORITY_LOW),
         ({"x-mtplx-priority": "batch"}, None, PRIORITY_LOW),
         ({"x-mtplx-priority": "-1"}, None, PRIORITY_LOW),
-        ({"x-mtplx-priority": "2"}, None, 2),
         ({}, {"priority": "high"}, PRIORITY_HIGH),
         ({}, {"priority": "normal"}, PRIORITY_NORMAL),
         ({}, {"priority": "low"}, PRIORITY_LOW),
@@ -269,3 +268,94 @@ def test_endpoints_surface_priority_warning_header_on_invalid_priority(monkeypat
         assert "request_priority" not in captured[-1]
         assert captured[-1]["request_priority_warning"] == warning_hdr
         assert len(caplog.records) == 1
+
+
+@pytest.mark.parametrize(
+    "out_of_range",
+    ["2", "-2", "999999", "-2000000000", 2, -2, 999_999, -2_000_000_000],
+)
+def test_out_of_range_numeric_priorities_warn_and_default_normal(caplog, out_of_range):
+    with caplog.at_level(logging.WARNING, logger="mtplx.model_scheduler"):
+        hdr_rank, hdr_warn = parse_request_priority_with_warning(
+            {"X-MTPLX-Priority": str(out_of_range)}
+        )
+        meta_rank, meta_warn = parse_request_priority_with_warning(
+            {}, {"priority": out_of_range}
+        )
+
+    assert hdr_rank == PRIORITY_NORMAL
+    assert meta_rank == PRIORITY_NORMAL
+    assert hdr_warn is not None and "out-of-range" in hdr_warn and hdr_warn.isascii()
+    assert meta_warn is not None and "out-of-range" in meta_warn and meta_warn.isascii()
+    assert len(caplog.records) == 2
+
+
+def test_internal_normalize_priority_clamps_away_from_no_pending_sentinel():
+    from mtplx.model_scheduler import ModelWorkScheduler, _NO_PENDING_PRIORITY
+
+    clamped_low = normalize_priority(-2_000_000_000)
+    clamped_high = normalize_priority(2_000_000_000)
+    assert clamped_low > _NO_PENDING_PRIORITY
+    assert clamped_high < (1 << 30)
+
+    sched = ModelWorkScheduler(name="test-priority-clamp")
+    try:
+        # Simulate an active task running at the clamped low priority with no
+        # pending foreground work: _highest_pending_fg_priority == _NO_PENDING_PRIORITY
+        # must stay strictly below clamped_low so has_higher_priority_pending() is False.
+        sched._active_priority = clamped_low
+        assert sched.has_higher_priority_pending() is False
+    finally:
+        sched.shutdown()
+
+
+@pytest.mark.parametrize("bad_unicode", ["🚀", "高", "high\u2028bad"])
+def test_non_latin1_unicode_priority_returns_200_with_ascii_warning_header(
+    monkeypatch, caplog, bad_unicode
+):
+    state = _fake_openai_state()
+    monkeypatch.setattr(openai, "_encode_messages", lambda *_args, **_kwargs: [1, 2, 3])
+    monkeypatch.setattr(openai, "_run_generation", _fake_generation("OK"))
+    client = TestClient(openai.create_app(state))
+
+    for path, body in (
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 4,
+                "metadata": {"priority": bad_unicode},
+            },
+        ),
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 4,
+                "stream": True,
+                "metadata": {"priority": bad_unicode},
+            },
+        ),
+        (
+            "/v1/responses",
+            {
+                "input": "hi",
+                "max_output_tokens": 4,
+                "metadata": {"priority": bad_unicode},
+            },
+        ),
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="mtplx.model_scheduler"):
+            resp = client.post(
+                path,
+                headers={"x-mtplx-cache-mode": "bypass"},
+                json=body,
+            )
+        assert resp.status_code == 200, (path, bad_unicode, resp.text)
+        warning_hdr = resp.headers.get(PRIORITY_WARNING_HEADER)
+        assert warning_hdr is not None
+        assert warning_hdr.isascii(), f"non-ASCII warning header: {warning_hdr!r}"
+        assert "metadata.priority" in warning_hdr
+        assert len(caplog.records) == 1
+

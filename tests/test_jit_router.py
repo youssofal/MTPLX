@@ -1273,15 +1273,26 @@ def test_run_jit_router_eaddrinuse_reports_occupant_advice(monkeypatch, capsys):
     from http.server import BaseHTTPRequestHandler
     from types import SimpleNamespace
 
+    seen_auth_headers: list[str | None] = []
+
     def start_occupant(mode: str):
         class OccupantHandler(BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
 
             def do_GET(self):
+                seen_auth_headers.append(self.headers.get("Authorization"))
                 if mode == "mtplx" and self.path == "/health":
                     body = json.dumps(
-                        {"ok": True, "model": "Org/Loaded", "startup": {"pid": os.getpid()}}
+                        {
+                            "ok": True,
+                            "model": "Org/Loaded",
+                            "startup": {
+                                "pid": os.getpid(),
+                                "launch_id": "test-launch-1",
+                                "api_key_required": False,
+                            },
+                        }
                     ).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -1303,11 +1314,24 @@ def test_run_jit_router_eaddrinuse_reports_occupant_advice(monkeypatch, capsys):
 
     monkeypatch.setattr(jit_router, "discover_models", lambda **_kw: [])
 
-    for mode, expected_fragments in (
-        ("mtplx", ("MTPLX is already running on port", "mtplx stop --port")),
-        ("auth", ("MTPLX is already running on port", "mtplx stop --port")),
-        ("foreign", ("already in use", "another app")),
+    for mode, expected_fragments, forbidden_fragments in (
+        (
+            "mtplx",
+            ("MTPLX is already running on port", "mtplx stop --port"),
+            (),
+        ),
+        (
+            "auth",
+            ("already in use by a listener requiring authentication", "mtplx stop --port"),
+            ("MTPLX is already running on port",),
+        ),
+        (
+            "foreign",
+            ("already in use", "another app"),
+            ("MTPLX is already running on port",),
+        ),
     ):
+        seen_auth_headers.clear()
         occ = start_occupant(mode)
         port = occ.server_address[1]
         try:
@@ -1316,7 +1340,7 @@ def test_run_jit_router_eaddrinuse_reports_occupant_advice(monkeypatch, capsys):
                 port=port,
                 no_auth=False,
                 trust_network=False,
-                api_key=None,
+                api_key="secret-router-bearer-token",
                 jit_models="",
                 cache_dir=None,
                 model_search_dirs=None,
@@ -1329,6 +1353,11 @@ def test_run_jit_router_eaddrinuse_reports_occupant_advice(monkeypatch, capsys):
             err = capsys.readouterr().err
             for fragment in expected_fragments:
                 assert fragment in err, f"missing {fragment!r} for mode={mode}: {err!r}"
+            for forbidden in forbidden_fragments:
+                assert forbidden not in err, f"unexpected {forbidden!r} for mode={mode}: {err!r}"
+            assert all(h is None for h in seen_auth_headers), (
+                f"bind-conflict probe leaked Authorization header for mode={mode}: {seen_auth_headers!r}"
+            )
         finally:
             occ.shutdown()
             occ.server_close()
@@ -1365,7 +1394,7 @@ def test_run_jit_router_open_browser_emits_clear_notice_and_strips_child_flag(
     assert "--open-browser" not in child_serve_argv(raw_argv, model_ref="/m/a", port=1)
 
 
-def test_models_capability_embedding_and_rerank_before_chat_model_loads(fake_script):
+def test_models_capability_embedding_and_rerank_before_chat_model_loads(tmp_path):
     sup_empty = ModelSupervisor(
         raw_argv=["serve", "--jit"],
         discover=_models,
@@ -1393,15 +1422,27 @@ def test_models_capability_embedding_and_rerank_before_chat_model_loads(fake_scr
         srv_empty.server_close()
         sup_empty.shutdown()
 
+    # Create real resolvable local directories for retrieval models, plus one
+    # unresolved reference that must be filtered out identically to openai.py.
+    embed_base = tmp_path / "Embed-Base"
+    embed_alt = tmp_path / "Embed-Alt"
+    rerank_v1 = tmp_path / "Rerank-V1"
+    for model_dir in (embed_base, embed_alt, rerank_v1):
+        model_dir.mkdir(parents=True)
+        (model_dir / "config.json").write_text('{"model_type": "bert"}', encoding="utf-8")
+        (model_dir / "model.safetensors").write_bytes(b"weights")
+
     sup_configured = ModelSupervisor(
         raw_argv=[
             "serve",
             "--jit",
             "--embedding-model",
-            "Org/Embed-Base",
-            "--embedding-model=Org/Embed-Alt=custom-embed",
+            str(embed_base),
+            f"--embedding-model={embed_alt}=custom-embed",
+            "--embedding-model",
+            "Org/Unresolved-Embed-Does-Not-Exist",
             "--reranker-model",
-            "Org/Rerank-V1",
+            str(rerank_v1),
             "--retrieval-max-tokens",
             "4096",
         ],
@@ -1416,18 +1457,245 @@ def test_models_capability_embedding_and_rerank_before_chat_model_loads(fake_scr
     try:
         status, body = _json(port_conf, "GET", "/v1/models?capability=embedding")
         assert status == 200
-        assert [(m["id"], m["capability"], m["root"], m["max_model_len"], m["loaded"]) for m in body["data"]] == [
-            ("Embed-Base", "embedding", "Org/Embed-Base", 4096, False),
-            ("custom-embed", "embedding", "Org/Embed-Alt", 4096, False),
+        assert [(m["id"], m["capability"], m["root"], m["max_model_len"]) for m in body["data"]] == [
+            ("Embed-Base", "embedding", str(embed_base), 4096),
+            ("custom-embed", "embedding", str(embed_alt), 4096),
         ]
+        # Schema matches openai.py: no fabricated "loaded" field.
+        assert all("loaded" not in m for m in body["data"])
+
+        # Repeated capability query param selects the last value (matching FastAPI).
+        status_last, body_last = _json(
+            port_conf, "GET", "/v1/models?capability=chat&capability=embedding"
+        )
+        assert status_last == 200
+        assert [m["id"] for m in body_last["data"]] == ["Embed-Base", "custom-embed"]
 
         status_r, body_r = _json(port_conf, "GET", "/v1/models?capability=rerank")
         assert status_r == 200
         assert [(m["id"], m["capability"], m["root"]) for m in body_r["data"]] == [
-            ("Rerank-V1", "rerank", "Org/Rerank-V1"),
+            ("Rerank-V1", "rerank", str(rerank_v1)),
         ]
+        assert all("loaded" not in m for m in body_r["data"])
     finally:
         srv_conf.shutdown()
         srv_conf.server_close()
         sup_configured.shutdown()
+
+
+def test_child_serve_env_strips_mtplx_memory_budget_when_memory_limit_set():
+    base = {
+        "MTPLX_API_KEY": "secret",
+        "MTPLX_MEMORY_BUDGET": "40G",
+        "KEEP_ME": "1",
+    }
+    stripped = child_serve_env(
+        base, raw_argv=["serve", "--jit", "--memory-limit", "20G"]
+    )
+    assert "MTPLX_API_KEY" not in stripped
+    assert "MTPLX_MEMORY_BUDGET" not in stripped
+    assert stripped["KEEP_ME"] == "1"
+
+    kept = child_serve_env(
+        base,
+        raw_argv=["serve", "--jit", "--memory-limit", "20G", "--memory-budget", "18G"],
+    )
+    assert kept["MTPLX_MEMORY_BUDGET"] == "40G"
+
+
+def test_check_fits_honors_allow_swap_flag_and_env(monkeypatch):
+    huge = JitModel("Org/Huge", "/m/huge", 900.0, frozenset({"org/huge"}))
+    sup_flag = ModelSupervisor(
+        raw_argv=["serve", "--jit", "--allow-swap"],
+        discover=lambda: [huge],
+        ram_gib=32.0,
+    )
+    try:
+        sup_flag._check_fits(huge)  # Must not raise with --allow-swap
+    finally:
+        sup_flag.shutdown()
+
+    monkeypatch.setenv("MTPLX_ALLOW_SWAP", "1")
+    sup_env = ModelSupervisor(
+        raw_argv=["serve", "--jit"],
+        discover=lambda: [huge],
+        ram_gib=32.0,
+    )
+    try:
+        sup_env._check_fits(huge)  # Must not raise with MTPLX_ALLOW_SWAP=1
+    finally:
+        sup_env.shutdown()
+
+
+def test_swap_refuses_double_load_when_old_child_fails_to_exit(monkeypatch):
+    spawn_calls: list[list[str]] = []
+
+    class _UnkillableProc:
+        pid = 999999
+
+        def poll(self):
+            return None
+
+    sup = ModelSupervisor(
+        raw_argv=["serve", "--jit"],
+        discover=_models,
+        spawn=lambda argv: (spawn_calls.append(argv) or _UnkillableProc()),
+        ram_gib=128.0,
+    )
+    old_proc = _UnkillableProc()
+    sup._proc = old_proc
+    sup._current = _models()[0]
+    sup._port = 12345
+    monkeypatch.setattr(sup, "_terminate", lambda _proc: False)
+    try:
+        with pytest.raises(JitError) as exc_info:
+            sup._swap_to(_models()[1], None)
+        assert exc_info.value.status == 503
+        assert exc_info.value.code == "model_stop_timeout"
+        assert spawn_calls == [], "must never spawn second model while old child is alive"
+        assert sup._proc is old_proc, "must retain _proc ownership on stop timeout"
+    finally:
+        sup._proc = None
+        sup.shutdown()
+
+
+def test_run_jit_router_forwards_allow_swap_and_retrieval_flags_and_validates_specs(
+    monkeypatch, capsys
+):
+    from types import SimpleNamespace
+
+    captured_supervisors: list[ModelSupervisor] = []
+    orig_init = ModelSupervisor.__init__
+
+    def spy_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        captured_supervisors.append(self)
+
+    monkeypatch.setattr(ModelSupervisor, "__init__", spy_init)
+    monkeypatch.setattr(jit_router, "discover_models", lambda **_kw: [])
+    monkeypatch.setattr(jit_router.ThreadingHTTPServer, "serve_forever", lambda self: None)
+
+    port = jit_router._free_port()
+    args = SimpleNamespace(
+        host="127.0.0.1",
+        port=port,
+        no_auth=False,
+        trust_network=False,
+        api_key=None,
+        jit_models="",
+        cache_dir="/tmp/mtplx-cache",
+        model_search_dirs=["/tmp/models-a"],
+        allow_swap=True,
+        retrieval_max_tokens=2048,
+        retrieval_idle_timeout=0,
+        retrieval_trust_remote_code=True,
+        _cli_flags=set(),
+        jit_idle_unload=0.0,
+        open_browser=False,
+    )
+    rc = jit_router.run_jit_router(args, ["serve", "--jit", "--port", str(port)])
+    assert rc == 0
+    argv = captured_supervisors[-1]._raw_argv
+    assert "--allow-swap" in argv
+    assert "--retrieval-max-tokens" in argv and "2048" in argv
+    assert "--retrieval-idle-timeout" in argv and "0" in argv
+    assert "--retrieval-trust-remote-code" in argv
+    assert "--cache-dir" in argv and "/tmp/mtplx-cache" in argv
+    assert "--model-search-dir" in argv and "/tmp/models-a" in argv
+
+    # Invalid retrieval spec fails fast with exit code 2 before binding.
+    bad_args = SimpleNamespace(
+        host="127.0.0.1",
+        port=jit_router._free_port(),
+        no_auth=False,
+        trust_network=False,
+        api_key=None,
+        jit_models="",
+        cache_dir=None,
+        model_search_dirs=None,
+        embedding_model=["=missing-ref"],
+        _cli_flags=set(),
+        jit_idle_unload=0.0,
+        open_browser=False,
+    )
+    bad_rc = jit_router.run_jit_router(bad_args, ["serve", "--jit"])
+    assert bad_rc == 2
+    assert "error:" in capsys.readouterr().err
+
+
+def test_run_jit_router_restores_signal_handlers_when_discovery_raises(monkeypatch):
+    from types import SimpleNamespace
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    closed = {"server": False, "supervisor": False}
+
+    orig_close = ThreadingHTTPServer.server_close
+    orig_shutdown = ModelSupervisor.shutdown
+
+    def spy_close(self):
+        closed["server"] = True
+        return orig_close(self)
+
+    def spy_shutdown(self):
+        closed["supervisor"] = True
+        return orig_shutdown(self)
+
+    monkeypatch.setattr(ThreadingHTTPServer, "server_close", spy_close)
+    monkeypatch.setattr(ModelSupervisor, "shutdown", spy_shutdown)
+    monkeypatch.setattr(
+        jit_router,
+        "discover_models",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("discovery boom")),
+    )
+
+    port = jit_router._free_port()
+    args = SimpleNamespace(
+        host="127.0.0.1",
+        port=port,
+        no_auth=False,
+        trust_network=False,
+        api_key=None,
+        jit_models="",
+        cache_dir=None,
+        model_search_dirs=None,
+        _cli_flags=set(),
+        jit_idle_unload=0.0,
+        open_browser=False,
+    )
+    with pytest.raises(RuntimeError, match="discovery boom"):
+        jit_router.run_jit_router(args, ["serve", "--jit", "--port", str(port)])
+
+    assert signal.getsignal(signal.SIGTERM) == prev_sigterm
+    assert signal.getsignal(signal.SIGINT) == prev_sigint
+    assert closed == {"server": True, "supervisor": True}
+
+
+def test_cold_jit_stream_emits_ascii_priority_warning_header(router):
+    conn = http.client.HTTPConnection("127.0.0.1", router, timeout=60)
+    try:
+        body = json.dumps(
+            {
+                "model": "Org/Alpha",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+                "metadata": {"priority": "🚀"},
+            }
+        ).encode()
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        raw = resp.read()
+        warning_hdr = resp.getheader("X-MTPLX-Priority-Warning")
+    finally:
+        conn.close()
+
+    assert resp.status == 200
+    assert warning_hdr is not None and warning_hdr.isascii()
+    assert "metadata.priority" in warning_hdr
+    assert b"data: [DONE]" in raw
 

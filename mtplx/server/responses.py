@@ -23,7 +23,7 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Mapping
+from typing import Any, AsyncIterator, Callable, Mapping
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
@@ -1107,14 +1107,23 @@ async def stream_from_chat_sse(
     response_fields: Mapping[str, Any],
     custom_tool_names: set[str],
     namespace_functions: Mapping[str, NamespaceFunction],
+    on_error: Callable[[BaseException], None] | None = None,
 ) -> AsyncIterator[str]:
     created = int(time.time())
     output: list[dict[str, Any]] = []
     text_item: dict[str, Any] | None = None
     text_chunks: list[str] = []
     tool_items: dict[int, dict[str, Any]] = {}
-    final_chat: dict[str, Any] | None = None
+    terminal_chat: dict[str, Any] | None = None
+    latest_usage: Mapping[str, Any] | None = None
+    latest_stats: Mapping[str, Any] | None = None
+    latest_completion_tokens: Any = None
     sequence_number = 0
+
+    def _report_adapter_error(exc: BaseException) -> None:
+        if callable(on_error):
+            with suppress(Exception):
+                on_error(exc)
 
     def event_payload(event_type: str, **payload: Any) -> dict[str, Any]:
         nonlocal sequence_number
@@ -1175,6 +1184,7 @@ async def stream_from_chat_sse(
                     exc,
                     exc_info=(type(exc), exc, exc.__traceback__),
                 )
+                _report_adapter_error(exc)
                 message = f"failed to parse MTPLX SSE: {exc}"
                 yield _sse(
                     "error",
@@ -1195,6 +1205,12 @@ async def stream_from_chat_sse(
                     raw_error = {"message": str(raw_error)}
                 message = str(raw_error.get("message") or raw_error)
                 code = str(raw_error.get("code") or "server_error")
+                logging.getLogger("mtplx.server").error(
+                    "upstream streaming error response_id=%s path=/v1/responses code=%s: %s",
+                    response_id,
+                    code,
+                    message,
+                )
                 yield _sse(
                     "error",
                     event_payload(
@@ -1205,14 +1221,25 @@ async def stream_from_chat_sse(
                     ),
                 )
                 failed = base("failed")
-                failed["error"] = {"code": "server_error", "message": message}
+                failed["error"] = {"code": code, "message": message}
                 yield _sse(
                     "response.failed",
                     event_payload("response.failed", response=failed),
                 )
                 return
-            final_chat = chat_chunk
-            choice = (chat_chunk.get("choices") or [{}])[0]
+            if isinstance(chat_chunk.get("usage"), Mapping):
+                latest_usage = chat_chunk["usage"]
+            if isinstance(chat_chunk.get("mtplx_stats"), Mapping):
+                latest_stats = chat_chunk["mtplx_stats"]
+            if chat_chunk.get("completion_tokens") is not None:
+                latest_completion_tokens = chat_chunk["completion_tokens"]
+            choices = chat_chunk.get("choices") or []
+            choice = choices[0] if choices else {}
+            if isinstance(choice, Mapping) and choice.get("finish_reason") is not None:
+                # Retain the terminal choice chunk separately so a trailing
+                # usage-only packet (choices=[]) never clobbers finish_reason
+                # and an abnormal EOF after partial deltas never completes.
+                terminal_chat = dict(chat_chunk)
             delta = choice.get("delta") if isinstance(choice, Mapping) else {}
             delta = delta if isinstance(delta, Mapping) else {}
             text = delta.get("content")
@@ -1355,6 +1382,7 @@ async def stream_from_chat_sse(
             exc,
             exc_info=(type(exc), exc, exc.__traceback__),
         )
+        _report_adapter_error(exc)
         message = str(exc)
         yield _sse(
             "error",
@@ -1369,13 +1397,14 @@ async def stream_from_chat_sse(
             with suppress(Exception):
                 await body_iterator.aclose()
 
-    if final_chat is None:
+    if terminal_chat is None:
         message = "MTPLX stream ended without a terminal chat chunk"
         logging.getLogger("mtplx.server").error(
             "unhandled streaming error request_id=%s path=/v1/responses: %s",
             response_id,
             message,
         )
+        _report_adapter_error(RuntimeError(message))
         yield _sse(
             "error",
             event_payload("error", code="server_error", message=message, param=None),
@@ -1384,6 +1413,14 @@ async def stream_from_chat_sse(
         failed["error"] = {"code": "server_error", "message": message}
         yield _sse("response.failed", event_payload("response.failed", response=failed))
         return
+
+    final_chat = dict(terminal_chat)
+    if latest_usage is not None:
+        final_chat["usage"] = dict(latest_usage)
+    if latest_stats is not None:
+        final_chat["mtplx_stats"] = dict(latest_stats)
+    if latest_completion_tokens is not None and "completion_tokens" not in final_chat:
+        final_chat["completion_tokens"] = latest_completion_tokens
 
     final_choice = (final_chat.get("choices") or [{}])[0]
     finish_reason = (

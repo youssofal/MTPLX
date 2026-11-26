@@ -973,3 +973,116 @@ def test_unsupported_or_stateful_requests_fail_precisely(body, message):
 
     assert response.status_code == 400
     assert message in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("emit_done", [False, True], ids=["eof", "done_without_finish"])
+def test_stream_partial_deltas_without_terminal_finish_reason_fails_closed(emit_done):
+    errors: list[BaseException] = []
+
+    async def chat_sse():
+        yield (
+            'data: {"choices":[{"index":0,"delta":{"content":"partial"},'
+            '"finish_reason":null}]}\n\n'
+        )
+        if emit_done:
+            yield "data: [DONE]\n\n"
+
+    async def collect() -> list[str]:
+        return [
+            frame
+            async for frame in responses_api.stream_from_chat_sse(
+                chat_sse(),
+                response_id="resp_truncated",
+                model="mtplx",
+                response_fields={},
+                custom_tool_names=set(),
+                namespace_functions={},
+                on_error=errors.append,
+            )
+        ]
+
+    events = _responses_events("".join(asyncio.run(collect())))
+    names = [name for name, _ in events]
+    assert "response.completed" not in names
+    assert names[-2:] == ["error", "response.failed"]
+    assert events[-1][1]["response"]["status"] == "failed"
+    assert len(errors) == 1
+
+
+def test_stream_trailing_usage_only_chunk_preserves_finish_reason_and_usage():
+    errors: list[BaseException] = []
+
+    async def chat_sse():
+        yield (
+            'data: {"choices":[{"index":0,"delta":{"content":"cut"},'
+            '"finish_reason":null}]}\n\n'
+        )
+        yield (
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n'
+        )
+        yield (
+            'data: {"choices":[],"usage":{"prompt_tokens":5,'
+            '"completion_tokens":2,"total_tokens":7}}\n\n'
+        )
+        yield "data: [DONE]\n\n"
+
+    async def collect() -> list[str]:
+        return [
+            frame
+            async for frame in responses_api.stream_from_chat_sse(
+                chat_sse(),
+                response_id="resp_trailing_usage",
+                model="mtplx",
+                response_fields={},
+                custom_tool_names=set(),
+                namespace_functions={},
+                on_error=errors.append,
+            )
+        ]
+
+    events = _responses_events("".join(asyncio.run(collect())))
+    assert errors == []
+    assert events[-1][0] == "response.incomplete"
+    final_resp = events[-1][1]["response"]
+    assert final_resp["incomplete_details"] == {"reason": "max_output_tokens"}
+    assert final_resp["usage"]["input_tokens"] == 5
+    assert final_resp["usage"]["output_tokens"] == 2
+    assert final_resp["usage"]["total_tokens"] == 7
+
+
+def test_stream_upstream_error_propagates_code_and_logs_response_id(caplog):
+    import logging
+
+    async def chat_sse():
+        yield (
+            'data: {"error":{"code":"rate_limit_exceeded",'
+            '"message":"too many requests"}}\n\n'
+        )
+
+    async def collect() -> list[str]:
+        return [
+            frame
+            async for frame in responses_api.stream_from_chat_sse(
+                chat_sse(),
+                response_id="resp_custom_code",
+                model="mtplx",
+                response_fields={},
+                custom_tool_names=set(),
+                namespace_functions={},
+            )
+        ]
+
+    with caplog.at_level(logging.ERROR, logger="mtplx.server"):
+        events = _responses_events("".join(asyncio.run(collect())))
+
+    assert [name for name, _ in events[-2:]] == ["error", "response.failed"]
+    assert events[-2][1]["code"] == "rate_limit_exceeded"
+    assert events[-1][1]["response"]["error"] == {
+        "code": "rate_limit_exceeded",
+        "message": "too many requests",
+    }
+    assert any(
+        "response_id=resp_custom_code" in r.getMessage()
+        and "rate_limit_exceeded" in r.getMessage()
+        for r in caplog.records
+    )

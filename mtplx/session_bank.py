@@ -886,6 +886,39 @@ def _session_snapshot_matches_prefix(runtime, snapshot, tokens: int) -> bool:
     return snapshot is None or check is None or check(snapshot, tokens)
 
 
+def _snapshot_structurally_valid(snapshot: Any) -> bool:
+    """Whether ``snapshot`` carries paired ``states`` and ``meta_states`` sequences."""
+
+    if snapshot is None:
+        return False
+    states = getattr(snapshot, "states", None)
+    meta_states = getattr(snapshot, "meta_states", None)
+    if not isinstance(states, (tuple, list)) or not isinstance(
+        meta_states, (tuple, list)
+    ):
+        return False
+    return len(states) == len(meta_states)
+
+
+def _mtp_trim_tokens_for_entry(entry: Any, restore_point: int) -> int | None:
+    """Tokens to trim from an entry's MTP history to reach ``restore_point``.
+
+    Single source of truth shared by ``near_prefix_candidates`` and
+    ``restore_entry_prefix_cache``. Returns ``None`` when a recorded
+    ``mtp_history_snapshot_prefix_len`` cannot cover ``max(0, restore_point - 1)``.
+    """
+
+    target = max(0, int(restore_point))
+    mtp_prefix_recorded = getattr(entry, "mtp_history_snapshot_prefix_len", None)
+    if mtp_prefix_recorded is None:
+        return max(0, int(entry.prefix_len) - target)
+    mtp_snapshot_prefix_len = int(mtp_prefix_recorded)
+    needed = max(0, target - 1)
+    if mtp_snapshot_prefix_len < needed:
+        return None
+    return max(0, mtp_snapshot_prefix_len - needed)
+
+
 def _cache_ref_trimmable_to(cache: list[Any] | None, target_offset: int) -> bool:
     """Whether every offset-bearing entry of ``cache`` can trim to ``target_offset``.
 
@@ -898,7 +931,12 @@ def _cache_ref_trimmable_to(cache: list[Any] | None, target_offset: int) -> bool
         return False
     target_offset = max(0, int(target_offset))
     for entry in cache:
-        current = int(getattr(entry, "offset", target_offset) or 0)
+        if not hasattr(entry, "offset"):
+            continue
+        raw_offset = getattr(entry, "offset", None)
+        if raw_offset is None or not isinstance(raw_offset, (int, np.integer)):
+            return False
+        current = int(raw_offset)
         if current < target_offset:
             return False
         if current > target_offset and not callable(getattr(entry, "trim", None)):
@@ -1282,6 +1320,7 @@ class SessionBank:
         idle_ttl_s: float = DEFAULT_IDLE_TTL_S,
         cold_tier: Any | None = None,
         checkpoint_budget_bytes: int | None = None,
+        runtime: Any | None = None,
     ) -> None:
         if max_entries < 1:
             raise ValueError("max_entries must be >= 1")
@@ -1332,6 +1371,9 @@ class SessionBank:
         self.per_session_max_entries = _per_session_max_entries()
         self._maintenance = threading.local()
         self.cold_tier = cold_tier
+        self._runtime_validators: dict[str, Any] = {}
+        if runtime is not None:
+            self._remember_runtime_validator(runtime)
         # Optional idle-lane dispatcher for SSD cold-tier enqueues. Post-#169
         # put_entry encodes the full-KV payload at enqueue time, so calling it
         # synchronously from a request/stream tail pays the byte conversion
@@ -1389,6 +1431,25 @@ class SessionBank:
     # min_restore_tokens so resident-duplicate eligibility mirrors the
     # caller's serve gates. Explicit attribute; no signature inspection.
     SUPPORTS_NEAR_PREFIX_MIN_RESTORE = True
+
+    def _remember_runtime_validator(self, runtime: Any) -> None:
+        if runtime is None:
+            return
+        if callable(getattr(runtime, "can_restore_session_boundary", None)) or callable(
+            getattr(runtime, "session_snapshot_matches_prefix", None)
+        ):
+            model_path = getattr(runtime, "model_path", None)
+            if model_path is not None:
+                self._runtime_validators[str(model_path)] = runtime
+
+    def _resolve_boundary_runtime(
+        self, runtime: Any | None, model_path: str | None
+    ) -> Any | None:
+        if runtime is not None:
+            return runtime
+        if model_path is not None:
+            return self._runtime_validators.get(str(model_path))
+        return None
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -1650,6 +1711,7 @@ class SessionBank:
             raise ValueError("cannot store an empty prefix")
         if mtp_snapshot_epoch is not None and int(mtp_snapshot_epoch) != int(snapshot_epoch):
             raise ValueError("trunk and MTP snapshots must share the same commit boundary")
+        self._remember_runtime_validator(runtime)
         self.last_put_nbytes = 0
         self.last_put_skipped_oversized_snapshot = False
         self._touch_session(session_id)
@@ -2131,6 +2193,7 @@ class SessionBank:
             raise ValueError("cannot store an empty prefix")
         if mtp_snapshot_epoch is not None and int(mtp_snapshot_epoch) != int(snapshot_epoch):
             raise ValueError("trunk and MTP snapshots must share the same commit boundary")
+        self._remember_runtime_validator(runtime)
         self.last_put_nbytes = 0
         self.last_put_skipped_oversized_snapshot = False
         self._touch_session(session_id)
@@ -2386,6 +2449,7 @@ class SessionBank:
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
         min_restore_tokens: int = 0,
+        runtime: Any | None = None,
     ) -> list[tuple[SessionBankEntry, int]]:
         """Return entries whose divergence can be restored from a safe boundary.
 
@@ -2470,28 +2534,73 @@ class SessionBank:
         # twin exists the cold lookup runs exactly as before.
         committed_required = _policy_uses_committed_history(mtp_history_policy)
         floor = int(min_restore_tokens)
+        boundary_runtime = self._resolve_boundary_runtime(runtime, model_path)
         resident_duplicates: dict[str, dict[str, Any]] | None = None
         serve_compatible_best_matched = 0
-        for _entry, _candidate_len in matches:
+        kept_matches: list[tuple[SessionBankEntry, int]] = []
+        effective_scores: dict[int, int] = {}
+
+        def _evaluate_ram_candidate(
+            _entry: SessionBankEntry, _candidate_len: int
+        ) -> tuple[bool, int, bool, bool]:
+            """Mirror restore_entry_prefix_cache + generation gates without mutation.
+
+            Returns ``(servable, effective_matched, has_mtp, drop_malformed)``.
+            ``drop_malformed`` is True for exact-length repeats carrying a
+            null-payload ``boundary_logits=(pos, None)`` tuple that would crash
+            generation on ``None[:, None]`` if allowed to win candidate selection.
+            """
             _cand = int(_candidate_len)
-            if _cand <= floor:
-                continue
-            if _cand < 2 or _cand >= int(_entry.prefix_len):
-                continue
+            _effective = _cand
+            _has_mtp = (
+                _entry.mtp_history_snapshot is not None
+                or getattr(_entry, "mtp_history_cache_ref", None) is not None
+            )
+            _drop_malformed = False
+
+            # Resolve recurrent boundary first so effective_scores reflects the
+            # real achievable restore point even when a gate below fails.
+            _boundary_snapshot: Any = None
+            _boundary_checked = False
+            if _entry.has_recurrent:
+                _gap = int(_entry.prefix_len) - _cand
+                if (
+                    _entry.live_ref_only
+                    or _gap > gap_limit
+                    or _boundary_true_restore_enabled()
+                ):
+                    _boundary_checked = True
+                    _probe = getattr(_entry, "recurrent_boundary_at_or_below", None)
+                    _boundary = _probe(_cand) if callable(_probe) else None
+                    if _boundary is None:
+                        return False, 0, _has_mtp, False
+                    _achievable = int(_boundary[0])
+                    _effective = _achievable
+                    _boundary_snapshot = _boundary[1]
+                    if _achievable == len(tokens):
+                        _bl = getattr(_entry, "boundary_logits", None)
+                        if (
+                            _bl is not None
+                            and int(_bl[0]) == _achievable
+                            and _bl[1] is None
+                        ):
+                            _drop_malformed = True
+                            return False, _effective, _has_mtp, True
+
+            if _cand <= floor or _cand < 2 or _cand >= int(_entry.prefix_len):
+                return False, _effective, _has_mtp, _drop_malformed
             if _entry.live_ref_only:
-                # One-copy recurrent leases serve their own session in place
-                # and other sessions via read-only prefix views
-                # (_lease_view_snapshot), so a live, rewindable,
-                # boundary-backed lease is serve-equivalent to its cold twin.
-                # Non-recurrent leases cannot be cross-session copied without
-                # a boundary snapshot (restore_entry_prefix_cache), so keep
-                # them fail-open to cold recovery.
                 if (
                     _entry.cache_ref is None
                     or not _entry.has_recurrent
                     or _lease_rewind_anchor(_entry) is None
                 ):
-                    continue
+                    return False, _effective, _has_mtp, _drop_malformed
+                # Mirror restore_entry_prefix_cache: a live-ref lease stamped
+                # with mtp_snapshot_epoch requires an MTP cache/snapshot even
+                # when committed_required is False.
+                if _entry.mtp_snapshot_epoch is not None and not _has_mtp:
+                    return False, _effective, _has_mtp, _drop_malformed
             if not _restore_identity_compatible(
                 _entry,
                 model_path=model_path,
@@ -2502,84 +2611,100 @@ class SessionBank:
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
             ):
-                continue
-            _has_mtp = (
-                _entry.mtp_history_snapshot is not None
-                or getattr(_entry, "mtp_history_cache_ref", None) is not None
-            )
+                return False, _effective, _has_mtp, _drop_malformed
             if committed_required and not _has_mtp:
-                continue
+                return False, _effective, _has_mtp, _drop_malformed
             if (
                 _entry.mtp_snapshot_epoch is not None
                 and int(_entry.mtp_snapshot_epoch) != int(_entry.snapshot_epoch)
             ):
-                continue
-            if _entry.has_recurrent:
-                _gap = int(_entry.prefix_len) - _cand
-                if _entry.live_ref_only or _gap > gap_limit:
-                    _probe = getattr(
-                        _entry, "recurrent_boundary_at_or_below", None
+                return False, _effective, _has_mtp, _drop_malformed
+
+            if _boundary_checked:
+                if not _snapshot_structurally_valid(_boundary_snapshot):
+                    return False, _effective, _has_mtp, _drop_malformed
+                _probe = getattr(_entry, "recurrent_boundary_at_or_below", None)
+                _boundary = _probe(_cand) if callable(_probe) else None
+                if committed_required and not (
+                    _boundary is not None and len(_boundary) > 2 and _boundary[2] is not None
+                ):
+                    return False, _effective, _has_mtp, _drop_malformed
+                if _effective <= floor or _effective < 1:
+                    return False, _effective, _has_mtp, _drop_malformed
+                if _effective < int(getattr(_entry, "restore_floor_tokens", 0) or 0):
+                    return False, _effective, _has_mtp, _drop_malformed
+                _cache_snap_len = int(
+                    getattr(_entry, "cache_snapshot_prefix_len", None)
+                    or _entry.prefix_len
+                )
+                if _cache_snap_len < _effective:
+                    return False, _effective, _has_mtp, _drop_malformed
+                if boundary_runtime is not None:
+                    _check_boundary = getattr(
+                        boundary_runtime, "can_restore_session_boundary", None
                     )
-                    _achievable = 0
-                    if callable(_probe):
-                        _boundary = _probe(_cand)
-                        if (
-                            _boundary is not None
-                            and _boundary[1] is not None
-                            and (
-                                not committed_required
-                                or (len(_boundary) > 2 and _boundary[2] is not None)
-                            )
-                        ):
-                            _achievable = int(_boundary[0])
-                    if _achievable <= floor or _achievable < 1:
-                        continue
-                    if _achievable < int(
-                        getattr(_entry, "restore_floor_tokens", 0) or 0
+                    if callable(_check_boundary) and not _check_boundary(
+                        _entry, _boundary_snapshot
                     ):
-                        continue
-                    if _achievable == len(tokens):
-                        # An exact-length boundary restore leaves an empty
-                        # suffix, so generation requires boundary_logits at
-                        # restore_point (missing_boundary_logits otherwise).
-                        _bl = getattr(_entry, "boundary_logits", None)
-                        if _bl is None or int(_bl[0]) != _achievable or _bl[1] is None:
-                            continue
-                    if _entry.live_ref_only:
-                        if not _cache_ref_trimmable_to(
-                            _entry.cache_ref, _achievable
-                        ):
-                            continue
-                        _mtp_ref = getattr(
-                            _entry, "mtp_history_cache_ref", None
-                        )
-                        if _mtp_ref is not None and not _cache_ref_trimmable_by(
+                        return False, _effective, _has_mtp, _drop_malformed
+                    if not _session_snapshot_matches_prefix(
+                        boundary_runtime, _boundary_snapshot, _effective
+                    ):
+                        return False, _effective, _has_mtp, _drop_malformed
+                if _effective == len(tokens):
+                    _bl = getattr(_entry, "boundary_logits", None)
+                    if _bl is None or int(_bl[0]) != _effective or _bl[1] is None:
+                        return False, _effective, _has_mtp, _drop_malformed
+                _mtp_trim = _mtp_trim_tokens_for_entry(_entry, _effective)
+                if _has_mtp and _mtp_trim is None:
+                    return False, _effective, _has_mtp, _drop_malformed
+                if _entry.live_ref_only:
+                    if not _cache_ref_trimmable_to(_entry.cache_ref, _effective):
+                        return False, _effective, _has_mtp, _drop_malformed
+                    _mtp_ref = getattr(_entry, "mtp_history_cache_ref", None)
+                    if _mtp_ref is not None:
+                        if _mtp_trim is None or not _cache_ref_trimmable_by(
                             _mtp_ref,
-                            _mtp_lease_advance(_entry)
-                            + max(0, int(_entry.prefix_len) - _achievable),
+                            _mtp_lease_advance(_entry) + _mtp_trim,
                         ):
-                            continue
+                            return False, _effective, _has_mtp, _drop_malformed
+            else:
+                _mtp_trim = _mtp_trim_tokens_for_entry(_entry, _cand)
+                if _has_mtp and _mtp_trim is None:
+                    return False, _effective, _has_mtp, _drop_malformed
+
+            return True, _effective, _has_mtp, False
+
+        for _entry, _candidate_len in matches:
+            _servable, _effective_matched, _has_mtp, _drop_malformed = (
+                _evaluate_ram_candidate(_entry, _candidate_len)
+            )
+            if _drop_malformed:
+                continue
+            kept_matches.append((_entry, _candidate_len))
+            effective_scores[id(_entry)] = _effective_matched
+            if not _servable:
+                continue
             if resident_duplicates is None:
                 resident_duplicates = {}
             resident_duplicates[str(_entry.token_hash)] = {
                 "prefix_len": int(_entry.prefix_len),
                 "has_mtp_history": _has_mtp,
+                "achievable_tokens": int(_effective_matched),
             }
             # Entries surviving every gate above are serve-usable for THIS
-            # request; only they may raise the bar a cold candidate must
-            # beat. A raw-higher but identity-incompatible RAM match must
-            # never suppress a valid cold hydration
-            # (test_identity_incompatible_higher_ram_match_does_not_shadow_valid_cold).
+            # request; only they may raise the bar a cold candidate must beat,
+            # and recurrent entries only raise it to their achievable boundary
+            # (never raw prefix overlap).
             serve_compatible_best_matched = max(
-                serve_compatible_best_matched, _cand
+                serve_compatible_best_matched, _effective_matched
             )
-        # The best SERVE-COMPATIBLE RAM match is the bar a cold candidate
-        # must beat: the stable sort below picks max (matched, prefix_len),
-        # so a cold row with strictly smaller matched can never win against
-        # an entry that can actually serve this request — hydrating it (a
-        # multi-GB disk read + decode on the request thread) is pure waste.
-        # The bar deliberately ignores incompatible or unservable RAM entries
-        # (they cannot serve, so they must not shadow a valid cold row).
+        matches = kept_matches
+        # The best SERVE-COMPATIBLE RAM achievable match is the bar a cold
+        # candidate must beat: a cold row with strictly smaller achievable
+        # tokens can never win against an entry that can actually serve this
+        # request, while a cold row with a strictly higher boundary beats a
+        # sparse-checkpoint RAM lease.
         ram_best_matched = int(serve_compatible_best_matched)
         if floor > 0:
             # The caller's own gate discards every near/block candidate with
@@ -2617,8 +2742,23 @@ class SessionBank:
             policy_fingerprint=policy_fingerprint,
         )
         if cold_match is not None:
+            cold_entry, cold_matched = cold_match
+            cold_effective = int(cold_matched)
+            if cold_entry.has_recurrent:
+                cold_probe = getattr(cold_entry, "recurrent_boundary_at_or_below", None)
+                if callable(cold_probe):
+                    cold_b = cold_probe(cold_matched)
+                    if cold_b is not None:
+                        cold_effective = int(cold_b[0])
+            effective_scores[id(cold_entry)] = cold_effective
             matches.append(cold_match)
-        matches.sort(key=lambda item: (item[1], item[0].prefix_len), reverse=True)
+        matches.sort(
+            key=lambda item: (
+                effective_scores.get(id(item[0]), int(item[1])),
+                item[0].prefix_len,
+            ),
+            reverse=True,
+        )
         if matches:
             entry, matched = matches[0]
             cache_source = str(getattr(entry, "cache_source", "ram") or "ram")
@@ -2907,6 +3047,7 @@ class SessionBank:
         if mode not in {"clone", "reference"}:
             raise ValueError("mode must be 'clone', 'reference', or 'reference_lease'")
         self.last_miss_reason = None
+        self._remember_runtime_validator(runtime)
         self._purge_expired()
         self._touch_session(session_id)
         if isinstance(self.last_prefix_diagnostic, dict):
@@ -3164,6 +3305,7 @@ class SessionBank:
             mode = "reference"
         if mode not in {"clone", "reference"}:
             raise ValueError("mode must be 'clone', 'reference', or 'reference_lease'")
+        self._remember_runtime_validator(runtime)
         matched = int(prefix_len)
         if matched < 1 or matched > int(entry.prefix_len):
             return None
@@ -3223,14 +3365,6 @@ class SessionBank:
             getattr(entry, "cache_snapshot_prefix_len", None)
             or entry.prefix_len
         )
-        mtp_prefix_recorded = getattr(
-            entry, "mtp_history_snapshot_prefix_len", None
-        )
-        mtp_snapshot_prefix_len = (
-            int(mtp_prefix_recorded)
-            if mtp_prefix_recorded is not None
-            else int(entry.prefix_len)
-        )
         required_cache_prefix_len = (
             restore_point if boundary_snapshot is not None else restore_point - 1
         )
@@ -3256,28 +3390,17 @@ class SessionBank:
             # the restore copies the snapshot or takes the entry's lease.
             self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
             return None
-        if (
+        mtp_trim_opt = _mtp_trim_tokens_for_entry(entry, restore_point)
+        has_mtp_state = (
             entry.mtp_history_snapshot is not None
-            and mtp_snapshot_prefix_len < max(0, restore_point - 1)
-        ):
+            or entry.mtp_history_cache_ref is not None
+        )
+        if has_mtp_state and mtp_trim_opt is None:
             self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
             return None
 
         actual_restore_mode = "clone"
-        if mtp_prefix_recorded is None:
-            # Legacy full and live-reference snapshots are trimmed by the
-            # prompt-prefix gap.  Their physical MTP offset may be windowed,
-            # so it cannot be treated as an absolute token position.
-            mtp_history_trim_tokens = max(
-                0, int(entry.prefix_len) - restore_point
-            )
-        else:
-            # Prefix-decoded committed MTP history records its physical span.
-            # It is built from prompt_ids[1:], so a boundary at N retains N-1
-            # history rows and needs no further trim when decoded to that size.
-            mtp_history_trim_tokens = max(
-                0, mtp_snapshot_prefix_len - max(0, restore_point - 1)
-            )
+        mtp_history_trim_tokens = 0 if mtp_trim_opt is None else int(mtp_trim_opt)
         # Boundary restores land the KV at the full boundary (no seed forward
         # will run — it would advance recurrent state past the captured
         # boundary a second time). Non-boundary restores keep the seed-forward

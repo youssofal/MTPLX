@@ -96,6 +96,7 @@
  "finish_reason": "tool_calls",
  "first_primary_sample_time_s": "<float>",
  "first_round": {},
+ "first_visible_kind": "text",
  "forward_ar_hidden_calls": 0,
  "forward_ar_plain_calls": 0,
  "full_logits_tokens_emitted": 0,
