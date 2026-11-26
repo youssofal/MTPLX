@@ -378,6 +378,8 @@
 "Completed requests will appear here as the daemon serves traffic." = "Permintaan yang selesai akan muncul di sini saat daemon melayani lalu lintas.";
 "Compress for size" = "Kompres agar lebih kecil";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
+"compressed-tensors NVFP4" = "compressed-tensors NVFP4";
+"Compressed-tensors NVFP4 MTP source detected. Forge will convert FP4 weights to MLX-affine and verify." = "Sumber MTP NVFP4 compressed-tensors terdeteksi. Forge akan mengonversi bobot FP4 ke MLX-affine dan memverifikasinya.";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "Mengompresi bobot prediksi kecepatan menurunkan akurasi dari ~80% menjadi ~10%. Model yang dibangun tidak akan benar-benar berjalan lebih cepat daripada baseline yang lambat.";
 "config.json is unavailable (HTTP %@)." = "config.json tidak tersedia (HTTP %@).";
 "config.json was malformed." = "Format config.json tidak valid.";
@@ -955,6 +957,7 @@
 "No matching languages." = "Tidak ada bahasa yang cocok.";
 "no miss" = "tanpa miss";
 "No model selected to tune." = "Tidak ada model yang dipilih untuk disetel.";
+"No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights." = "Tidak ada bobot kepala MTP yang ditemukan dalam file yang diterbitkan. Forge tidak dapat menyintesis bobot MTP yang hilang.";
 "No MTPLX models on Hugging Face yet" = "Belum ada model MTPLX di Hugging Face";
 "No Pi handoff yet." = "Belum ada serah terima Pi.";
 "No picker registration was made." = "Tidak ada registrasi pemilih yang dibuat.";

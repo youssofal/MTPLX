@@ -378,6 +378,8 @@
 "Completed requests will appear here as the daemon serves traffic." = "Completed requests will appear here as the daemon serves traffic.";
 "Compress for size" = "Compress for size";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
+"compressed-tensors NVFP4" = "compressed-tensors NVFP4";
+"Compressed-tensors NVFP4 MTP source detected. Forge will convert FP4 weights to MLX-affine and verify." = "Compressed-tensors NVFP4 MTP source detected. Forge will convert FP4 weights to MLX-affine and verify.";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline.";
 "config.json is unavailable (HTTP %@)." = "config.json is unavailable (HTTP %@).";
 "config.json was malformed." = "config.json was malformed.";
@@ -955,6 +957,7 @@
 "No matching languages." = "No matching languages.";
 "no miss" = "no miss";
 "No model selected to tune." = "No model selected to tune.";
+"No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights." = "No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights.";
 "No MTPLX models on Hugging Face yet" = "No MTPLX models on Hugging Face yet";
 "No Pi handoff yet." = "No Pi handoff yet.";
 "No picker registration was made." = "No picker registration was made.";

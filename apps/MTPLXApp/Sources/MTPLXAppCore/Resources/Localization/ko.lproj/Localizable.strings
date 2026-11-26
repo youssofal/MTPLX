@@ -378,6 +378,8 @@
 "Completed requests will appear here as the daemon serves traffic." = "데몬이 트래픽을 처리함에 따라 완료된 요청이 여기에 표시됩니다.";
 "Compress for size" = "크기를 위해 압축";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
+"compressed-tensors NVFP4" = "compressed-tensors NVFP4";
+"Compressed-tensors NVFP4 MTP source detected. Forge will convert FP4 weights to MLX-affine and verify." = "compressed-tensors NVFP4 MTP 소스가 감지되었습니다. Forge가 FP4 가중치를 MLX-affine으로 변환하고 검증합니다.";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "속도 예측 가중치를 압축하면 정확도가 약 80%에서 약 10%로 떨어집니다. 빌드된 모델은 실제 느린 베이스라인보다 빨라지지 않습니다.";
 "config.json is unavailable (HTTP %@)." = "config.json을 사용할 수 없습니다 (HTTP %@).";
 "config.json was malformed." = "config.json 형식이 올바르지 않습니다.";
@@ -955,6 +957,7 @@
 "No matching languages." = "일치하는 언어가 없습니다.";
 "no miss" = "누락 없음";
 "No model selected to tune." = "튜닝할 모델이 선택되지 않았습니다.";
+"No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights." = "게시된 파일에서 MTP 헤드 가중치를 찾을 수 없습니다. Forge는 누락된 MTP 가중치를 합성할 수 없습니다.";
 "No MTPLX models on Hugging Face yet" = "Hugging Face에 아직 MTPLX 모델이 없습니다";
 "No Pi handoff yet." = "아직 Pi 핸드오프가 없습니다.";
 "No picker registration was made." = "선택기 등록이 이루어지지 않았습니다.";

@@ -378,6 +378,8 @@
 "Completed requests will appear here as the daemon serves traffic." = "守护进程处理请求时，已完成的请求将显示在此处。";
 "Compress for size" = "压缩以减小体积";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
+"compressed-tensors NVFP4" = "compressed-tensors NVFP4";
+"Compressed-tensors NVFP4 MTP source detected. Forge will convert FP4 weights to MLX-affine and verify." = "检测到 compressed-tensors NVFP4 格式的 MTP 源。Forge 会将 FP4 权重转换为 MLX-affine 并进行验证。";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "压缩速度预测权重会导致准确率从约 80% 下降至约 10%。构建出的模型实际运行速度不会快于较慢的基线。";
 "config.json is unavailable (HTTP %@)." = "config.json 不可用（HTTP %@）。";
 "config.json was malformed." = "config.json 格式错误。";
@@ -955,6 +957,7 @@
 "No matching languages." = "没有匹配的语言。";
 "no miss" = "无未命中";
 "No model selected to tune." = "未选择要调优的模型。";
+"No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights." = "在已发布的文件中未找到 MTP 头权重。Forge 无法合成缺失的 MTP 权重。";
 "No MTPLX models on Hugging Face yet" = "Hugging Face 上尚无 MTPLX 模型";
 "No Pi handoff yet." = "尚无 Pi 交接。";
 "No picker registration was made." = "未进行选择器注册。";

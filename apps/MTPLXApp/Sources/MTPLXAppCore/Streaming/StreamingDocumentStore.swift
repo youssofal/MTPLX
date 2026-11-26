@@ -208,15 +208,20 @@ public final class StreamingDocumentStore: ObservableObject {
 
     private func appendLineDelta(_ delta: String) {
         tailText.append(delta)
-        while let newline = tailText.firstIndex(of: "\n") {
-            var line = String(tailText[..<newline])
-            if line.last == "\r" {
-                line.removeLast()
+        while let newline = tailText.unicodeScalars.firstIndex(where: { $0.value == 0x0A }) {
+            var lineEnd = newline
+            if lineEnd > tailText.unicodeScalars.startIndex {
+                let before = tailText.unicodeScalars.index(before: lineEnd)
+                if tailText.unicodeScalars[before].value == 0x0D {
+                    lineEnd = before
+                }
             }
+            let line = String(tailText.unicodeScalars[..<lineEnd])
             upsertTail(text: line, finalized: true)
             noteFinalizedLineCandidate(line)
             allocateNewTail()
-            tailText = String(tailText[tailText.index(after: newline)...])
+            let afterNewline = tailText.unicodeScalars.index(after: newline)
+            tailText = String(tailText.unicodeScalars[afterNewline...])
         }
         while tailText.count > Self.maxLiveLineCharacters {
             let split = tailText.index(
@@ -971,6 +976,112 @@ public final class StreamingDocumentStore: ObservableObject {
     }
 }
 
+/// Shared TextKit line-break recognition used by both block line counting
+/// (`StreamingDocumentBlock.lineCount`) and Performance-mode chunk splitting.
+/// Handles every hard break TextKit lays out as a new line: `\r\n` (as a
+/// single break), `\n`, `\r`, `\u{0085}`, `\u{2028}`, and `\u{2029}`.
+public enum StreamingLineBreak {
+    /// Counts logical lines separated by any TextKit hard line break.
+    /// Always returns at least 1, and agrees exactly with `splitLines(_:).count`.
+    public static func lineCount(in text: String) -> Int {
+        let scalars = text.unicodeScalars
+        var count = 1
+        var index = scalars.startIndex
+        let end = scalars.endIndex
+        while index < end {
+            let v = scalars[index].value
+            if v == 0x0D {
+                count += 1
+                let next = scalars.index(after: index)
+                if next < end, scalars[next].value == 0x0A {
+                    index = scalars.index(after: next)
+                } else {
+                    index = next
+                }
+            } else if v == 0x0A || v == 0x0085 || v == 0x2028 || v == 0x2029 {
+                count += 1
+                index = scalars.index(after: index)
+            } else {
+                index = scalars.index(after: index)
+            }
+        }
+        return count
+    }
+
+    /// Computes logical lines, conservatively estimated wrapped visual lines,
+    /// and total UTF-8 bytes in a single pass using the same TextKit break set.
+    public static func metrics(
+        in text: String,
+        charsPerWrappedLine: Int
+    ) -> (lines: Int, wrappedLines: Int, utf8Count: Int) {
+        let bytes = text.utf8.count
+        let width = max(1, charsPerWrappedLine)
+        let scalars = text.unicodeScalars
+        var lines = 1
+        var wrapped = 0
+        var currentLineBytes = 0
+        var index = scalars.startIndex
+        let end = scalars.endIndex
+        while index < end {
+            let scalar = scalars[index]
+            let v = scalar.value
+            if v == 0x0D {
+                wrapped += max(1, (currentLineBytes + width - 1) / width)
+                currentLineBytes = 0
+                lines += 1
+                let next = scalars.index(after: index)
+                if next < end, scalars[next].value == 0x0A {
+                    index = scalars.index(after: next)
+                } else {
+                    index = next
+                }
+            } else if v == 0x0A || v == 0x0085 || v == 0x2028 || v == 0x2029 {
+                wrapped += max(1, (currentLineBytes + width - 1) / width)
+                currentLineBytes = 0
+                lines += 1
+                index = scalars.index(after: index)
+            } else {
+                currentLineBytes += scalar.utf8.count
+                index = scalars.index(after: index)
+            }
+        }
+        wrapped += max(1, (currentLineBytes + width - 1) / width)
+        return (lines, wrapped, bytes)
+    }
+
+    /// Splits `text` on every TextKit hard line break (`\r\n`, `\n`, `\r`,
+    /// `\u{0085}`, `\u{2028}`, `\u{2029}`), preserving empty lines so the
+    /// returned count always equals `lineCount(in: text)`.
+    public static func splitLines(_ text: String) -> [Substring] {
+        let scalars = text.unicodeScalars
+        var lines: [Substring] = []
+        var lineStart = scalars.startIndex
+        var index = scalars.startIndex
+        let end = scalars.endIndex
+        while index < end {
+            let v = scalars[index].value
+            if v == 0x0D {
+                lines.append(text[lineStart..<index])
+                let next = scalars.index(after: index)
+                if next < end, scalars[next].value == 0x0A {
+                    index = scalars.index(after: next)
+                } else {
+                    index = next
+                }
+                lineStart = index
+            } else if v == 0x0A || v == 0x0085 || v == 0x2028 || v == 0x2029 {
+                lines.append(text[lineStart..<index])
+                index = scalars.index(after: index)
+                lineStart = index
+            } else {
+                index = scalars.index(after: index)
+            }
+        }
+        lines.append(text[lineStart..<end])
+        return lines
+    }
+}
+
 public struct StreamingDocumentBlock: Identifiable, Equatable, Sendable {
     public let id: Int
     public var text: String
@@ -999,9 +1110,7 @@ public struct StreamingDocumentBlock: Identifiable, Equatable, Sendable {
         self.kind = kind
         self.finalized = finalized
         self.fenceMarkerCount = StreamingMarkdownBlockSafety.fenceCount(in: text)
-        self.lineCount = text.utf8.reduce(into: 1) { count, byte in
-            if byte == 0x0A { count += 1 }
-        }
+        self.lineCount = StreamingLineBreak.lineCount(in: text)
     }
 }
 

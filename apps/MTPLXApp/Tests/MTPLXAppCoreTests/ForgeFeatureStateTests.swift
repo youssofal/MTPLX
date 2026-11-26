@@ -130,6 +130,21 @@ final class ForgeFeatureStateTests: XCTestCase {
                        "AWQ source: MTP comes from the embedded sidecar; we extract, never requant by default")
     }
 
+    func testRecipeDefaultAndCodableForCompressedTensorsNvfp4() throws {
+        let r = ForgeRecipe.defaultFor(format: .compressedTensorsNvfp4)
+        XCTAssertEqual(r.bodyBits, 4)
+        XCTAssertEqual(r.bodyGroupSize, 64)
+        XCTAssertEqual(r.bodyMode, .affine)
+        XCTAssertEqual(r.mtpPolicy, .keepBf16)
+        XCTAssertFalse(r.degradesMtp)
+
+        XCTAssertEqual(ForgeSourceFormat.compressedTensorsNvfp4.rawValue, "compressed_tensors_nvfp4")
+        let encoded = try JSONEncoder().encode(ForgeSourceFormat.compressedTensorsNvfp4)
+        XCTAssertEqual(String(data: encoded, encoding: .utf8), "\"compressed_tensors_nvfp4\"")
+        let decoded = try JSONDecoder().decode(ForgeSourceFormat.self, from: encoded)
+        XCTAssertEqual(decoded, .compressedTensorsNvfp4)
+    }
+
     func testRecipeDefaultForBf16NativePicksKeepBf16() {
         let r = ForgeRecipe.defaultFor(format: .bf16Native)
         XCTAssertEqual(r.mtpPolicy, .keepBf16,

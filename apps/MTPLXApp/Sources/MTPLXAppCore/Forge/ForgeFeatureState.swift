@@ -50,6 +50,8 @@ public enum ForgeSubMode: String, CaseIterable, Equatable, Sendable {
 //   already published. Verify-only path.
 // - `compressedTensorsAwq`: AWQ-4bit using the compressed-tensors
 //   layout. Needs the AWQ → MLX-affine converter; non-trivial.
+// - `compressedTensorsNvfp4`: NVFP4 / FP4 using the compressed-tensors
+//   layout. Needs the FP4 → MLX-affine converter; never routed as AWQ.
 // - `hfSafetensors`: standard Hugging Face safetensors weights. May or
 //   may not have MTP — probe reports separately.
 // - `unknown`: probe completed but couldn't classify; surface as a
@@ -60,6 +62,7 @@ public enum ForgeSourceFormat: String, Equatable, Sendable, Codable {
     case mlxAffine = "mlx_affine"
     case mlxAffineWithMtp = "mlx_affine_with_mtp"
     case compressedTensorsAwq = "compressed_tensors_awq"
+    case compressedTensorsNvfp4 = "compressed_tensors_nvfp4"
     case hfSafetensors = "hf_safetensors"
     case unknown
 
@@ -167,6 +170,11 @@ public struct ForgeRecipe: Equatable, Sendable, Codable {
             // body to MLX-affine 4-bit g64 to match the runtime path.
             // The MTP sidecar is extracted as-is.
             return ForgeRecipe(bodyBits: 4, bodyGroupSize: 64, bodyMode: .affine, mtpPolicy: .extractFromSidecar)
+        case .compressedTensorsNvfp4:
+            // Compressed-tensors NVFP4 converts FP4 weights to MLX-affine
+            // 4-bit g64 while keeping MTP weights at BF16 (never routed
+            // through the AWQ converter).
+            return ForgeRecipe(bodyBits: 4, bodyGroupSize: 64, bodyMode: .affine, mtpPolicy: .keepBf16)
         }
     }
 

@@ -378,6 +378,8 @@
 "Completed requests will appear here as the daemon serves traffic." = "Arka plan servisi trafiği karşıladıkça tamamlanan istekler burada görünür.";
 "Compress for size" = "Boyut için sıkıştır";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
+"compressed-tensors NVFP4" = "compressed-tensors NVFP4";
+"Compressed-tensors NVFP4 MTP source detected. Forge will convert FP4 weights to MLX-affine and verify." = "compressed-tensors NVFP4 MTP kaynağı algılandı. Forge, FP4 ağırlıklarını MLX-affine biçimine dönüştürüp doğrulayacak.";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "Hız tahmini ağırlıklarını sıkıştırmak doğruluğu ~%80 düzeyinden ~%10 düzeyine düşürür. Derlenen model, yavaş referanstan gerçekte daha hızlı çalışmaz.";
 "config.json is unavailable (HTTP %@)." = "config.json kullanılamıyor (HTTP %@).";
 "config.json was malformed." = "config.json hatalı biçimlendirilmiş.";
@@ -955,6 +957,7 @@
 "No matching languages." = "Eşleşen dil yok.";
 "no miss" = "ıska yok";
 "No model selected to tune." = "Ayarlanacak model seçilmedi.";
+"No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights." = "Yayımlanan dosyalarda MTP başlık ağırlıkları bulunamadı. Forge eksik MTP ağırlıklarını üretemez.";
 "No MTPLX models on Hugging Face yet" = "Hugging Face'te henüz MTPLX modeli yok";
 "No Pi handoff yet." = "Henüz Pi devri yok.";
 "No picker registration was made." = "Hiçbir seçici kaydı yapılmadı.";

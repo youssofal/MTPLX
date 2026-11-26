@@ -155,13 +155,29 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         fake.install(
             url: "https://huggingface.co/api/models/Qwen/Qwen3.6-27B/tree/main",
             body: """
-            [ { "path": "model.safetensors.index.json" } ]
+            [
+              { "path": "model.safetensors.index.json" },
+              { "path": "model-00001-of-00002.safetensors" },
+              { "path": "model-00002-of-00002.safetensors" }
+            ]
+            """
+        )
+        fake.install(
+            url: "https://huggingface.co/Qwen/Qwen3.6-27B/resolve/main/model.safetensors.index.json",
+            body: """
+            {
+              "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "mtp.fc.weight": "model-00002-of-00002.safetensors"
+              }
+            }
             """
         )
         let probe = HuggingFaceProbe(runner: fake.runner())
         let result = await probe.forgeProbe(repo: "Qwen/Qwen3.6-27B")
         XCTAssertEqual(result.verdict, .forgeable)
         XCTAssertEqual(result.sourceFormat, .bf16Native)
+        XCTAssertTrue(result.hasMtpWeights)
         XCTAssertTrue(result.message.contains("BF16"))
     }
 
@@ -322,7 +338,7 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         XCTAssertEqual(result.sourceFormat, .unknown)
     }
 
-    func testForgeProbeDoesNotClassifyCompressedTensorsNVFP4AsAwq() async {
+    func testForgeProbeClassifiesCompressedTensorsNVFP4DistinctFromAwq() async {
         let fake = FakeRunner()
         let repo = "someone/Qwen3.6-NVFP4-MTP"
         fake.install(
@@ -346,15 +362,205 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         fake.install(
             url: "https://huggingface.co/api/models/\(repo)/tree/main",
             body: """
-            [ { "path": "model.safetensors" } ]
+            [
+              { "path": "model.safetensors.index.json" },
+              { "path": "model-00001-of-00001.safetensors" }
+            ]
+            """
+        )
+        fake.install(
+            url: "https://huggingface.co/\(repo)/resolve/main/model.safetensors.index.json",
+            body: """
+            {
+              "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00001.safetensors",
+                "mtp.fc.weight": "model-00001-of-00001.safetensors"
+              }
+            }
             """
         )
 
         let probe = HuggingFaceProbe(runner: fake.runner())
         let result = await probe.forgeProbe(repo: repo)
 
+        XCTAssertEqual(result.verdict, .forgeable)
         XCTAssertNotEqual(result.sourceFormat, .compressedTensorsAwq)
+        XCTAssertEqual(result.sourceFormat, .compressedTensorsNvfp4)
+        XCTAssertTrue(result.hasMtpWeights)
+        XCTAssertTrue(result.message.contains("NVFP4"))
+    }
+
+    func testForgeProbeRefusesIndexOnlyRepoWithZeroSafetensorsShards() async {
+        let fake = FakeRunner()
+        let repo = "someone/index-only-no-shards"
+        fake.install(
+            url: "https://huggingface.co/\(repo)/resolve/main/config.json",
+            body: """
+            {
+              "architectures": ["Qwen3NextForCausalLM"],
+              "num_nextn_predict_layers": 1
+            }
+            """
+        )
+        fake.install(
+            url: "https://huggingface.co/api/models/\(repo)/tree/main",
+            body: """
+            [
+              { "path": "config.json" },
+              { "path": "model.safetensors.index.json" }
+            ]
+            """
+        )
+        fake.install(
+            url: "https://huggingface.co/\(repo)/resolve/main/model.safetensors.index.json",
+            body: """
+            {
+              "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00001.safetensors",
+                "mtp.fc.weight": "model-00001-of-00001.safetensors"
+              }
+            }
+            """
+        )
+
+        let probe = HuggingFaceProbe(runner: fake.runner())
+        let result = await probe.forgeProbe(repo: repo)
+
+        XCTAssertNotEqual(result.verdict, .forgeable)
+        XCTAssertEqual(result.verdict, .noMtpHeads)
         XCTAssertEqual(result.sourceFormat, .unknown)
+        XCTAssertFalse(result.hasMtpWeights)
+        XCTAssertEqual(result.diagnostic, "missing_weights")
+    }
+
+    func testForgeProbeRefusesIndexedRepoWithTrunkOnlyTensors() async {
+        let fake = FakeRunner()
+        let repo = "someone/trunk-only-mtp-config"
+        fake.install(
+            url: "https://huggingface.co/\(repo)/resolve/main/config.json",
+            body: """
+            {
+              "architectures": ["Qwen3NextForCausalLM"],
+              "num_hidden_layers": 24,
+              "num_nextn_predict_layers": 1
+            }
+            """
+        )
+        fake.install(
+            url: "https://huggingface.co/api/models/\(repo)/tree/main",
+            body: """
+            [
+              { "path": "config.json" },
+              { "path": "model.safetensors.index.json" },
+              { "path": "model-00001-of-00001.safetensors" }
+            ]
+            """
+        )
+        fake.install(
+            url: "https://huggingface.co/\(repo)/resolve/main/model.safetensors.index.json",
+            body: """
+            {
+              "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00001.safetensors",
+                "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00001.safetensors",
+                "model.layers.23.mlp.down_proj.weight": "model-00001-of-00001.safetensors",
+                "lm_head.weight": "model-00001-of-00001.safetensors"
+              }
+            }
+            """
+        )
+
+        let probe = HuggingFaceProbe(runner: fake.runner())
+        let result = await probe.forgeProbe(repo: repo)
+
+        XCTAssertNotEqual(result.verdict, .forgeable)
+        XCTAssertEqual(result.verdict, .noMtpHeads)
+        XCTAssertFalse(result.hasMtpWeights)
+        XCTAssertEqual(result.diagnostic, "missing_mtp_weights")
+    }
+
+    func testForgeProbeRefusesIndexedRepoWhenReferencedMtpShardIsMissing() async {
+        let fake = FakeRunner()
+        let repo = "someone/missing-mtp-shard"
+        fake.install(
+            url: "https://huggingface.co/\(repo)/resolve/main/config.json",
+            body: """
+            {
+              "architectures": ["Qwen3NextForCausalLM"],
+              "num_nextn_predict_layers": 1
+            }
+            """
+        )
+        fake.install(
+            url: "https://huggingface.co/api/models/\(repo)/tree/main",
+            body: """
+            [
+              { "path": "model.safetensors.index.json" },
+              { "path": "model-00001-of-00002.safetensors" }
+            ]
+            """
+        )
+        fake.install(
+            url: "https://huggingface.co/\(repo)/resolve/main/model.safetensors.index.json",
+            body: """
+            {
+              "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "mtp.fc.weight": "model-00002-of-00002.safetensors"
+              }
+            }
+            """
+        )
+
+        let probe = HuggingFaceProbe(runner: fake.runner())
+        let result = await probe.forgeProbe(repo: repo)
+
+        XCTAssertEqual(result.verdict, .noMtpHeads)
+        XCTAssertFalse(result.hasMtpWeights)
+        XCTAssertEqual(result.diagnostic, "missing_mtp_weights")
+    }
+
+    func testForgeProbeAcceptsIndexedRepoWithAppendedLayerMtpTensors() async {
+        let fake = FakeRunner()
+        let repo = "someone/glm-appended-mtp"
+        fake.install(
+            url: "https://huggingface.co/\(repo)/resolve/main/config.json",
+            body: """
+            {
+              "architectures": ["Glm4MoeForCausalLM"],
+              "num_hidden_layers": 47,
+              "num_nextn_predict_layers": 1
+            }
+            """
+        )
+        fake.install(
+            url: "https://huggingface.co/api/models/\(repo)/tree/main",
+            body: """
+            [
+              { "path": "model.safetensors.index.json" },
+              { "path": "model-00001-of-00002.safetensors" },
+              { "path": "model-00002-of-00002.safetensors" }
+            ]
+            """
+        )
+        fake.install(
+            url: "https://huggingface.co/\(repo)/resolve/main/model.safetensors.index.json",
+            body: """
+            {
+              "weight_map": {
+                "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
+                "model.layers.47.self_attn.q_proj.weight": "model-00002-of-00002.safetensors"
+              }
+            }
+            """
+        )
+
+        let probe = HuggingFaceProbe(runner: fake.runner())
+        let result = await probe.forgeProbe(repo: repo)
+
+        XCTAssertEqual(result.verdict, .forgeable)
+        XCTAssertEqual(result.sourceFormat, .bf16Native)
+        XCTAssertTrue(result.hasMtpWeights)
     }
 
     func testForgeProbePreservesRawFetchDiagnosticWhenAPIFallbackAlsoFails() async {
@@ -437,7 +643,7 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         )
     }
 
-    func testClassifySourceFormatRejectsCompressedTensorsNVFP4AndFloatGroupsFromAwq() {
+    func testClassifySourceFormatClassifiesCompressedTensorsNVFP4AndFloatGroups() {
         let nvfp4Format: [String: Any] = [
             "quantization_config": [
                 "quant_method": "compressed-tensors",
@@ -446,7 +652,7 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         ]
         XCTAssertEqual(
             HuggingFaceProbe.classifySourceFormat(config: nvfp4Format, hasMTP: true, files: ["model.safetensors"]),
-            .unknown
+            .compressedTensorsNvfp4
         )
 
         let fp4Method: [String: Any] = [
@@ -457,7 +663,7 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         ]
         XCTAssertEqual(
             HuggingFaceProbe.classifySourceFormat(config: fp4Method, hasMTP: true, files: ["model.safetensors"]),
-            .unknown
+            .compressedTensorsNvfp4
         )
 
         let floatGroup: [String: Any] = [
@@ -473,7 +679,7 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         ]
         XCTAssertEqual(
             HuggingFaceProbe.classifySourceFormat(config: floatGroup, hasMTP: true, files: ["model.safetensors"]),
-            .unknown
+            .compressedTensorsNvfp4
         )
 
         let intGroup: [String: Any] = [

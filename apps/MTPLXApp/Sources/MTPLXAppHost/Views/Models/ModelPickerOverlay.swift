@@ -752,7 +752,7 @@ struct ModelPickerOverlay: View, Equatable {
             errorMessage = tr("That folder doesn't exist on this Mac.")
             return
         }
-        guard MTPLXModelOption.hasCompleteInstall(at: folder) else {
+        guard Self.isValidLocalFolderInstall(at: folder) else {
             errorMessage = tr("That folder is not a complete MTPLX model yet.")
             return
         }
@@ -803,6 +803,17 @@ struct ModelPickerOverlay: View, Equatable {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         customRepoInput = url.path
         addLocalFolderModel(input: url.path)
+    }
+
+    /// Validates a user-selected local folder against MTPLX completeness rules.
+    /// Resolves official repo identity from `.mtplx-source.json`, `mtplx-pack.json`,
+    /// `mtplx_runtime.json`, enclosing `models--<owner>--<repo>` cache layout, or
+    /// matching catalog folder name so partial official packs (e.g. Flash-Next
+    /// missing `mtplx_runtime.json` or its shard index) are rejected.
+    static func isValidLocalFolderInstall(at folder: String) -> Bool {
+        let inferred = MTPLXModelOption.inferredRepoID(at: folder)
+        let expectedRepoID = inferred ?? MTPLXModelOption.option(matching: folder)?.hfModelID
+        return MTPLXModelOption.hasCompleteInstall(at: folder, expectedRepoID: expectedRepoID)
     }
 
     static func normalizeModelScopedDefaults(
@@ -1018,26 +1029,7 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
         model: String,
         resolvedReference: String
     ) -> Bool {
-        let normalizedModel = normalized(model)
-        let basename = normalized(URL(fileURLWithPath: model).lastPathComponent)
-        if normalizedModel == normalized(option.id) { return true }
-        if normalizedModel == normalized(option.displayName) { return true }
-        if normalizedModel == normalized(option.shortName) { return true }
-        if normalizedModel == normalized(option.hfModelID) { return true }
-        if normalizedModel == normalized(resolvedReference) { return true }
-        if option.aliases.contains(where: { normalized($0) == normalizedModel }) { return true }
-        return option.localCandidates.contains { candidate in
-            let expanded = (candidate as NSString).expandingTildeInPath
-            return normalized(expanded) == normalizedModel
-                || normalized(URL(fileURLWithPath: expanded).lastPathComponent) == basename
-        }
-    }
-
-    private static func normalized(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "\\", with: "/")
-            .replacingOccurrences(of: "--", with: "/")
+        option.matches(model, resolvedReference: resolvedReference)
     }
 }
 

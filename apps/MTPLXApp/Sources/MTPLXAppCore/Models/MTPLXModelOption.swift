@@ -235,13 +235,17 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     public func installedLocalPath(in library: ModelLibrary) -> String? {
         guard Self.localModelScanEnabled else { return nil }
         var seen: Set<String> = []
-        let candidates = library.candidatePaths(for: hfModelID) + localCandidates
+        let expectedRepoID = Self.normalizedHuggingFaceRepoID(hfModelID)
+        let libraryCandidates = Self.canonicalFolderPath(hfModelID) == nil
+            ? library.candidatePaths(for: hfModelID)
+            : []
+        let candidates = libraryCandidates + localCandidates
         for candidate in candidates {
             let expanded = Self.expand(candidate)
             let canonical = ModelLibrary.canonicalURL(for: expanded).path
             guard seen.insert(canonical).inserted else { continue }
             guard FileManager.default.fileExists(atPath: expanded) else { continue }
-            if Self.hasCompleteInstall(at: expanded, expectedRepoID: hfModelID), packIdentityProblem(at: expanded) == nil {
+            if Self.hasCompleteInstall(at: expanded, expectedRepoID: expectedRepoID), packIdentityProblem(at: expanded) == nil {
                 return canonical
             }
         }
@@ -534,6 +538,98 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return true
     }
 
+    /// Infers a Hugging Face `owner/repo` identity for a local model directory
+    /// from its enclosing HF cache `models--<owner>--<repo>` parent, or from
+    /// on-disk metadata (`.mtplx-source.json`, `mtplx-pack.json`,
+    /// `mtplx_runtime.json`). Returns `nil` for unbranded local folders.
+    public static func inferredRepoID(at directory: String) -> String? {
+        let expanded = Self.expand(directory)
+        let url = URL(fileURLWithPath: expanded, isDirectory: true)
+        let sourceMarker = Self.readJSONObject(at: url.appendingPathComponent(".mtplx-source.json").path)
+        return Self.inferredRepoID(at: url, directory: expanded, sourceMarker: sourceMarker)
+    }
+
+    private static func inferredRepoID(
+        at url: URL,
+        directory: String,
+        sourceMarker: [String: Any]?
+    ) -> String? {
+        if let cacheRepoID = Self.hfCacheRepoID(fromPath: directory) {
+            return cacheRepoID
+        }
+        if let recordedRepo = Self.stringValue(sourceMarker?["repo_id"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           let normalized = Self.normalizedHuggingFaceRepoID(recordedRepo)
+        {
+            return normalized
+        }
+        if let stamp = Self.readJSONObject(at: url.appendingPathComponent("mtplx-pack.json").path) {
+            for key in ["repo_id", "public_model_id", "id", "pack_id", "display_name", "name"] {
+                guard let candidate = Self.stringValue(stamp[key])?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !candidate.isEmpty
+                else { continue }
+                if let normalized = Self.normalizedHuggingFaceRepoID(candidate) {
+                    return normalized
+                }
+                if let official = Self.officialCatalog.first(where: { $0.nameMatches(candidate) }) {
+                    return official.hfModelID
+                }
+            }
+            if let source = Self.stringValue(stamp["source"]),
+               let recipe = Self.stringValue(stamp["recipe"])
+            {
+                let precision = Self.stringValue(stamp["precision_variant"])
+                let found = PackIdentity(
+                    source: source,
+                    recipe: recipe,
+                    precisionVariant: precision?.isEmpty == true ? nil : precision
+                )
+                if let matchID = Self.packIdentities.first(where: { $0.value == found })?.key,
+                   let official = Self.officialCatalog.first(where: { $0.id == matchID })
+                {
+                    return official.hfModelID
+                }
+            }
+        }
+        if let runtime = MTPLXRuntimeMetadata.read(
+            at: url.appendingPathComponent("mtplx_runtime.json").path
+        ) {
+            var candidates: [String] = []
+            for key in ["repo_id", "public_model_id", "served_model_id", "model_id"] {
+                if let value = Self.stringValue(runtime.rawJSON[key])?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !value.isEmpty
+                {
+                    candidates.append(value)
+                }
+            }
+            if let qualityPack = runtime.rawJSON["quality_pack"] as? [String: Any],
+               let servedID = Self.stringValue(qualityPack["served_id"])?
+                   .trimmingCharacters(in: .whitespacesAndNewlines),
+               !servedID.isEmpty
+            {
+                candidates.append(servedID)
+            }
+            if let verifiedOn = runtime.rawJSON["verified_on"] as? [String: Any],
+               let modelName = Self.stringValue(verifiedOn["model"])?
+                   .trimmingCharacters(in: .whitespacesAndNewlines),
+               !modelName.isEmpty
+            {
+                candidates.append(modelName)
+            }
+            for candidate in candidates {
+                if let normalized = Self.normalizedHuggingFaceRepoID(candidate) {
+                    return normalized
+                }
+                if let official = Self.officialCatalog.first(where: { $0.nameMatches(candidate) }) {
+                    return official.hfModelID
+                }
+            }
+        }
+        return nil
+    }
+
     /// Verify that `directory` contains a fully-downloaded MTPLX
     /// model. The contract mirrors the daemon's
     /// `REQUIRED_MTPLX_MODEL_FILES` check plus trunk-shard, MTP sidecar,
@@ -548,14 +644,20 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     ) -> Bool {
         let fm = FileManager.default
         let url = URL(fileURLWithPath: directory)
+        let sourceMarker = Self.readJSONObject(at: url.appendingPathComponent(".mtplx-source.json").path)
 
-        let effectiveRepoID: String? = {
-            if let expectedRepoID {
-                let trimmed = expectedRepoID.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
-            }
-            return Self.hfCacheRepoID(fromPath: directory)
+        let explicitExpectedRepoID: String? = {
+            guard let expectedRepoID else { return nil }
+            let trimmed = expectedRepoID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, Self.canonicalFolderPath(trimmed) == nil else { return nil }
+            return Self.normalizedHuggingFaceRepoID(trimmed)
         }()
+
+        let effectiveRepoID = explicitExpectedRepoID ?? Self.inferredRepoID(
+            at: url,
+            directory: directory,
+            sourceMarker: sourceMarker
+        )
 
         let expectedOfficial: MTPLXModelOption?
         if let effectiveRepoID {
@@ -568,7 +670,6 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return false
         }
 
-        let sourceMarker = Self.readJSONObject(at: url.appendingPathComponent(".mtplx-source.json").path)
         if let effectiveRepoID,
            let recordedRepo = Self.stringValue(sourceMarker?["repo_id"])?
                .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1007,6 +1108,49 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return packIdentityProblem(at: path) == nil
     }
 
+    public func matches(_ model: String, resolvedReference: String) -> Bool {
+        if matches(model) {
+            return true
+        }
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalizedModel: String
+        let canonicalModel: String?
+        if let folderPath = Self.canonicalFolderPath(trimmed) {
+            normalizedModel = Self.normalized(folderPath)
+            canonicalModel = Self.normalized(ModelLibrary.canonicalURL(for: folderPath).path)
+        } else if let urlRepo = Self.canonicalHFURLRepo(trimmed) {
+            normalizedModel = Self.normalized(urlRepo)
+            canonicalModel = nil
+        } else {
+            normalizedModel = Self.normalized(trimmed)
+            canonicalModel = nil
+        }
+
+        let trimmedResolved = resolvedReference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedResolved.isEmpty else { return false }
+        let normalizedResolved: String
+        let canonicalResolved: String?
+        if let folderResolved = Self.canonicalFolderPath(trimmedResolved) {
+            normalizedResolved = Self.normalized(folderResolved)
+            canonicalResolved = Self.normalized(ModelLibrary.canonicalURL(for: folderResolved).path)
+        } else if let urlResolved = Self.canonicalHFURLRepo(trimmedResolved) {
+            normalizedResolved = Self.normalized(urlResolved)
+            canonicalResolved = nil
+        } else {
+            normalizedResolved = Self.normalized(trimmedResolved)
+            canonicalResolved = nil
+        }
+
+        if normalizedModel == normalizedResolved {
+            return true
+        }
+        if let canonicalModel, let canonicalResolved, canonicalModel == canonicalResolved {
+            return true
+        }
+        return false
+    }
+
     private func nameMatches(_ model: String) -> Bool {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -1024,17 +1168,41 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 return false
             }
         } else {
-            if let cacheRepoID = Self.hfCacheRepoID(fromPath: trimmed) {
-                // Enclosing HF Hub cache `models--<owner>--<repo>` parent is
-                // authoritative: match strictly by full `owner/repo` so
-                // `models--Youssofal--.../snapshots/<rev>` resolves to the
-                // official repo despite basename `<rev>`, while
-                // `models--alice--.../snapshots/<rev>` never spoofs official.
-                return Self.normalized(cacheRepoID) == Self.normalized(hfModelID)
-            }
             let expanded = Self.expand(trimmed)
             effectiveText = trimmed
             qualifiedRepo = Self.isQualifiedRepoRef(trimmed, expandedPath: expanded)
+        }
+
+        if !qualifiedRepo, let cacheRepoID = Self.hfCacheRepoID(fromPath: effectiveText) {
+            // Enclosing HF Hub cache `models--<owner>--<repo>` parent is
+            // authoritative: match strictly by full `owner/repo` so
+            // `models--Youssofal--.../snapshots/<rev>` resolves to the
+            // official repo despite basename `<rev>`, while
+            // `models--alice--.../snapshots/<rev>` never spoofs official.
+            // A local/custom row storing an explicit snapshot path in
+            // `hfModelID` or `localCandidates` still matches its own path.
+            if Self.normalized(cacheRepoID) == Self.normalized(hfModelID) {
+                return true
+            }
+            let inputPath = Self.canonicalFolderPath(effectiveText) ?? Self.expand(effectiveText)
+            let normalizedInput = Self.normalized(inputPath)
+            let canonicalInput = Self.normalized(ModelLibrary.canonicalURL(for: inputPath).path)
+            if let ownPath = Self.canonicalFolderPath(hfModelID) {
+                let normalizedOwn = Self.normalized(ownPath)
+                let canonicalOwn = Self.normalized(ModelLibrary.canonicalURL(for: ownPath).path)
+                if normalizedInput == normalizedOwn || canonicalInput == canonicalOwn {
+                    return true
+                }
+            }
+            return localCandidates.contains { candidate in
+                let expandedCandidate = Self.canonicalFolderPath(candidate) ?? Self.expand(candidate)
+                let normalizedCandidate = Self.normalized(expandedCandidate)
+                if normalizedCandidate == normalizedInput {
+                    return true
+                }
+                let canonicalCandidate = Self.normalized(ModelLibrary.canonicalURL(for: expandedCandidate).path)
+                return canonicalCandidate == canonicalInput
+            }
         }
 
         let normalized = Self.normalized(effectiveText)

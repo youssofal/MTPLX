@@ -378,6 +378,8 @@
 "Completed requests will appear here as the daemon serves traffic." = "जैसे ही डेमन ट्रैफ़िक को पूरा करेगा, पूरे किए गए अनुरोध यहां दिखाई देंगे।";
 "Compress for size" = "आकार के लिए कंप्रेस करें";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
+"compressed-tensors NVFP4" = "compressed-tensors NVFP4";
+"Compressed-tensors NVFP4 MTP source detected. Forge will convert FP4 weights to MLX-affine and verify." = "compressed-tensors NVFP4 MTP स्रोत पहचाना गया। Forge FP4 वेट्स को MLX-affine में बदलेगा और सत्यापित करेगा।";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "गति-अनुमान वज़न को कंप्रेस करने से सटीकता ~80% से गिरकर ~10% हो जाती है। बनाया गया मॉडल वास्तव में धीमी बेसलाइन से तेज़ नहीं चलेगा।";
 "config.json is unavailable (HTTP %@)." = "config.json अनुपलब्ध है (HTTP %@)।";
 "config.json was malformed." = "config.json विकृत था।";
@@ -955,6 +957,7 @@
 "No matching languages." = "कोई मेल खाती भाषा नहीं।";
 "no miss" = "कोई मिस नहीं";
 "No model selected to tune." = "ट्यून करने के लिए कोई मॉडल नहीं चुना गया।";
+"No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights." = "प्रकाशित फ़ाइलों में कोई MTP हेड वेट्स नहीं मिले। Forge अनुपस्थित MTP वेट्स को संश्लेषित नहीं कर सकता।";
 "No MTPLX models on Hugging Face yet" = "Hugging Face पर अभी तक कोई MTPLX मॉडल नहीं है";
 "No Pi handoff yet." = "अभी तक कोई Pi हैंडऑफ़ नहीं।";
 "No picker registration was made." = "कोई पिकर पंजीकरण नहीं किया गया था।";

@@ -1065,24 +1065,16 @@ struct StreamingAssistantMarkdownView: View {
     private static func plainTextBlockMetrics(
         _ block: StreamingDocumentBlock
     ) -> (lines: Int, wrappedLines: Int, utf8Count: Int) {
-        let bytes = block.text.utf8.count
         let charsPerLine = proseChunkEstimatedCharsPerWrappedLine
         if block.lineCount <= 1 {
+            let bytes = block.text.utf8.count
             let wrapped = max(1, (bytes + charsPerLine - 1) / charsPerLine)
             return (1, wrapped, bytes)
         }
-        var wrapped = 0
-        var currentLineBytes = 0
-        for byte in block.text.utf8 {
-            if byte == 0x0A {
-                wrapped += max(1, (currentLineBytes + charsPerLine - 1) / charsPerLine)
-                currentLineBytes = 0
-            } else {
-                currentLineBytes += 1
-            }
-        }
-        wrapped += max(1, (currentLineBytes + charsPerLine - 1) / charsPerLine)
-        return (block.lineCount, wrapped, bytes)
+        return StreamingLineBreak.metrics(
+            in: block.text,
+            charsPerWrappedLine: charsPerLine
+        )
     }
 
     private static func splitLongPlainTextLine(
@@ -1134,7 +1126,7 @@ struct StreamingAssistantMarkdownView: View {
         _ block: StreamingDocumentBlock
     ) -> [[StreamingDocumentBlock]] {
         let charsPerLine = proseChunkEstimatedCharsPerWrappedLine
-        let rawLines = block.text.split(separator: "\n", omittingEmptySubsequences: false)
+        let rawLines = StreamingLineBreak.splitLines(block.text)
         var segments: [String] = []
         segments.reserveCapacity(rawLines.count)
         for rawLine in rawLines {

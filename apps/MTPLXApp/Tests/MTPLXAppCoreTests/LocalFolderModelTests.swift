@@ -254,6 +254,117 @@ final class LocalFolderModelTests: XCTestCase {
         XCTAssertFalse(command.arguments.contains("--no-mtp"))
     }
 
+    // MARK: Installed-state, official repo inference, and custom HF snapshot matching
+
+    func testLocalFolderWithSourceMarkerRepoIDAppearsInstalled() throws {
+        let parent = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-local-source-marker-\(UUID().uuidString)", isDirectory: true)
+        let folder = parent.appendingPathComponent("My-Downloaded-Pack", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+
+        try "{}".write(to: folder.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: folder.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        try Data([1]).write(to: folder.appendingPathComponent("model.safetensors"))
+        try #"{"repo_id":"Acme/My-Downloaded-Pack"}"#
+            .write(to: folder.appendingPathComponent(".mtplx-source.json"), atomically: true, encoding: .utf8)
+
+        let option = try XCTUnwrap(MTPLXModelOption.localFolderModel(path: folder.path))
+        XCTAssertEqual(option.hfModelID, folder.path)
+        XCTAssertTrue(
+            option.isInstalled,
+            "local folder row storing filesystem path in hfModelID must not fail .mtplx-source.json repo_id check"
+        )
+        XCTAssertEqual(
+            option.installedLocalPath,
+            ModelLibrary.canonicalURL(for: folder.path).path
+        )
+    }
+
+    func testOrdinaryFolderOutsideModelsCacheInfersOfficialRepoIdentityForCompleteness() throws {
+        let parent = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-ordinary-flash-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+
+        // 1. `.mtplx-source.json` identifies Flash-Next; missing `mtplx_runtime.json` must fail.
+        let bySource = parent.appendingPathComponent("plain-folder-a", isDirectory: true)
+        try FileManager.default.createDirectory(at: bySource, withIntermediateDirectories: true)
+        try "{}".write(to: bySource.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: bySource.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        try #"{"weight_map":{"a":"model.safetensors"}}"#
+            .write(to: bySource.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
+        try Data([1]).write(to: bySource.appendingPathComponent("model.safetensors"))
+        try Data([2]).write(to: bySource.appendingPathComponent("mtp.safetensors"))
+        try #"{"repo_id":"Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed"}"#
+            .write(to: bySource.appendingPathComponent(".mtplx-source.json"), atomically: true, encoding: .utf8)
+
+        XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: bySource.path))
+        XCTAssertFalse(try XCTUnwrap(MTPLXModelOption.localFolderModel(path: bySource.path)).isInstalled)
+
+        // Adding `mtplx_runtime.json` makes it complete.
+        try #"{"arch_id":"qwen4-next"}"#
+            .write(to: bySource.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: bySource.path))
+        XCTAssertTrue(try XCTUnwrap(MTPLXModelOption.localFolderModel(path: bySource.path)).isInstalled)
+
+        // 2. `mtplx-pack.json` identifies Flash-Next; missing `mtplx_runtime.json` must fail.
+        let byPack = parent.appendingPathComponent("plain-folder-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: byPack, withIntermediateDirectories: true)
+        try "{}".write(to: byPack.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: byPack.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        try #"{"weight_map":{"a":"model.safetensors"}}"#
+            .write(to: byPack.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
+        try Data([1]).write(to: byPack.appendingPathComponent("model.safetensors"))
+        try Data([2]).write(to: byPack.appendingPathComponent("mtp.safetensors"))
+        try #"{"display_name":"Qwen 3.8 Flash-Next Optimized Quality"}"#
+            .write(to: byPack.appendingPathComponent("mtplx-pack.json"), atomically: true, encoding: .utf8)
+        XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: byPack.path))
+
+        // 3. `mtplx_runtime.json` identifies Flash-Next; missing shard index must fail.
+        let byRuntime = parent.appendingPathComponent("plain-folder-c", isDirectory: true)
+        try FileManager.default.createDirectory(at: byRuntime, withIntermediateDirectories: true)
+        try "{}".write(to: byRuntime.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: byRuntime.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        try #"{"served_model_id":"mtplx-flash-next-optimized-speed"}"#
+            .write(to: byRuntime.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
+        try Data([1]).write(to: byRuntime.appendingPathComponent("model.safetensors"))
+        try Data([2]).write(to: byRuntime.appendingPathComponent("mtp.safetensors"))
+        XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: byRuntime.path))
+    }
+
+    func testCustomHFSnapshotRowMatchesOwnPathWithoutDuplicatePickerIDs() throws {
+        let parent = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-hf-snap-dedupe-\(UUID().uuidString)", isDirectory: true)
+        let repoDir = parent.appendingPathComponent("models--alice--Custom-MTP-Model", isDirectory: true)
+        let snapA = repoDir.appendingPathComponent("snapshots/abc123def", isDirectory: true)
+        let snapB = repoDir.appendingPathComponent("snapshots/999888777", isDirectory: true)
+        try FileManager.default.createDirectory(at: snapA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: snapB, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+
+        for snap in [snapA, snapB] {
+            try "{}".write(to: snap.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+            try "{}".write(to: snap.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+            try Data([1]).write(to: snap.appendingPathComponent("model.safetensors"))
+        }
+
+        let remembered = try XCTUnwrap(MTPLXModelOption.localFolderModel(path: snapA.path))
+        XCTAssertTrue(remembered.matches(snapA.path))
+        XCTAssertTrue(remembered.matches(snapA.path + "/"))
+        XCTAssertTrue(remembered.matches("file://" + snapA.path))
+        XCTAssertFalse(remembered.matches(snapB.path))
+        XCTAssertNil(MTPLXModelOption.option(matching: snapA.path))
+
+        let catalog = MTPLXModelOption.pickerCatalog(
+            customModels: [remembered],
+            currentModel: snapA.path
+        )
+        let ids = catalog.map(\.id)
+        XCTAssertEqual(Set(ids).count, ids.count, "remembered + current custom HF snapshot must never produce duplicate picker IDs")
+        XCTAssertEqual(catalog.filter { $0.id == remembered.id }.count, 1)
+        XCTAssertEqual(catalog.filter { $0.matches(snapA.path) }.count, 1)
+    }
+
     // MARK: Helpers
 
     /// A directory that passes `hasCompleteInstall`: config, tokenizer and

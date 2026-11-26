@@ -213,8 +213,43 @@ public struct HuggingFaceProbe: Sendable {
             )
         }
 
-        let hasSidecar = Self.treeHasMTPSidecar(paths)
-        let hasMtpWeights = hasSidecar || format == .mlxAffineWithMtp
+        let hasSidecar = Self.treeHasMTPSidecar(paths, config: config)
+        var hasIndexMTPWeights = false
+        if !hasSidecar {
+            if let indexPath = Self.safetensorsIndexPath(in: paths) {
+                let indexJSON = await fetchRepoJSON(repo: repo, path: indexPath)
+                let indexEvidence = indexJSON.map {
+                    Self.indexHasPublishedMTPWeights(
+                        $0,
+                        indexPath: indexPath,
+                        config: config,
+                        publishedPaths: paths
+                    )
+                } ?? false
+                if !indexEvidence {
+                    return ForgeSourceProbe(
+                        verdict: .noMtpHeads,
+                        hfRepo: repo,
+                        sourceFormat: format,
+                        hasMtpWeights: false,
+                        message: tr("No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights."),
+                        diagnostic: "missing_mtp_weights"
+                    )
+                }
+                hasIndexMTPWeights = true
+            } else if Self.configuredMTPSidecarPath(in: config) != nil {
+                return ForgeSourceProbe(
+                    verdict: .noMtpHeads,
+                    hfRepo: repo,
+                    sourceFormat: format,
+                    hasMtpWeights: false,
+                    message: tr("No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights."),
+                    diagnostic: "missing_mtp_weights"
+                )
+            }
+        }
+
+        let hasMtpWeights = hasSidecar || hasIndexMTPWeights
         return ForgeSourceProbe(
             verdict: .forgeable,
             hfRepo: repo,
@@ -258,7 +293,7 @@ public struct HuggingFaceProbe: Sendable {
     ///
     /// 1. `quantization_config` indicating compressed-tensors NVFP4 / FP4
     ///    (`nvfp4`/`fp4` hints or `config_groups.*.weights.type == "float"`) →
-    ///    `.unknown` (never misclassified as AWQ).
+    ///    `.compressedTensorsNvfp4` (never misclassified as AWQ).
     /// 2. `quantization_config.quant_method == "compressed-tensors"` INT4 or
     ///    AWQ hints → `.compressedTensorsAwq`. Needs the AWQ → MLX-affine path.
     /// 3. `mlx_lm_extra_tensors.mtp_file` present → already an MLX artifact
@@ -279,7 +314,7 @@ public struct HuggingFaceProbe: Sendable {
         if let quantConfig {
             let quantText = Self.quantizationText(quantConfig)
             if Self.isCompressedTensorsNVFP4(quant: quantConfig, quantText: quantText) {
-                return .unknown
+                return .compressedTensorsNvfp4
             }
             if Self.isCompressedTensorsAWQ(quant: quantConfig, quantText: quantText) {
                 return .compressedTensorsAwq
@@ -370,6 +405,8 @@ public struct HuggingFaceProbe: Sendable {
         switch format {
         case .compressedTensorsAwq:
             return tr("AWQ source detected (compressed-tensors format). Forge will convert the body to MLX-affine and extract the MTP sidecar.")
+        case .compressedTensorsNvfp4:
+            return tr("Compressed-tensors NVFP4 MTP source detected. Forge will convert FP4 weights to MLX-affine and verify.")
         case .mlxAffineWithMtp:
             return tr("MLX-affine artifact with packed MTP sidecar. Forge will requantize the body and re-pack.")
         case .mlxAffine:
@@ -662,18 +699,51 @@ public struct HuggingFaceProbe: Sendable {
         return entries.compactMap { $0["path"] as? String }
     }
 
+    /// Requires at least one published `.safetensors` weight shard. An index
+    /// filename (`model.safetensors.index.json`) alone is not weight evidence.
     static func treeHasPublishedWeights(_ paths: [String]) -> Bool {
-        paths.contains { rawPath in
-            let lower = rawPath.lowercased()
-            let basename = (lower as NSString).lastPathComponent
-            return lower.hasSuffix(".safetensors")
-                || basename == "model.safetensors.index.json"
-        }
+        paths.contains { $0.lowercased().hasSuffix(".safetensors") }
     }
 
-    static func treeHasMTPSidecar(_ paths: [String]) -> Bool {
+    private static func normalizedRepoRelativePath(_ rawPath: String) -> String {
+        var value = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        while value.hasPrefix("./") {
+            value.removeFirst(2)
+        }
+        while value.hasPrefix("/") {
+            value.removeFirst()
+        }
+        return value.lowercased()
+    }
+
+    static func configuredMTPSidecarPath(in config: [String: Any]) -> String? {
+        if let extras = config["mlx_lm_extra_tensors"] as? [String: Any],
+           let mtpFile = extras["mtp_file"] as? String
+        {
+            let trimmed = mtpFile.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let mtp = config["mtp"] as? [String: Any] {
+            for key in ["mtp_file", "file", "weights_file"] {
+                if let value = mtp[key] as? String {
+                    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return trimmed }
+                }
+            }
+        }
+        return nil
+    }
+
+    static func treeHasMTPSidecar(_ paths: [String], config: [String: Any]? = nil) -> Bool {
+        let configured = config.flatMap { Self.configuredMTPSidecarPath(in: $0) }
+            .map(Self.normalizedRepoRelativePath)
         for rawPath in paths {
-            let path = rawPath.lowercased()
+            let path = Self.normalizedRepoRelativePath(rawPath)
+            guard path.hasSuffix(".safetensors") else { continue }
+            if let configured, path == configured {
+                return true
+            }
             if path == "mtp.safetensors"
                 || path == "model-mtp.safetensors"
                 || path == "mtp/weights.safetensors"
@@ -684,6 +754,107 @@ public struct HuggingFaceProbe: Sendable {
             }
         }
         return false
+    }
+
+    static func safetensorsIndexPath(in paths: [String]) -> String? {
+        if let root = paths.first(where: { Self.normalizedRepoRelativePath($0) == "model.safetensors.index.json" }) {
+            return root
+        }
+        return paths.first { Self.normalizedRepoRelativePath($0).hasSuffix(".safetensors.index.json") }
+    }
+
+    static func indexHasPublishedMTPWeights(
+        _ index: [String: Any],
+        indexPath: String = "model.safetensors.index.json",
+        config: [String: Any],
+        publishedPaths: [String]
+    ) -> Bool {
+        guard let weightMap = index["weight_map"] as? [String: Any], !weightMap.isEmpty else {
+            return false
+        }
+        let publishedShards = Set(
+            publishedPaths
+                .map(Self.normalizedRepoRelativePath)
+                .filter { $0.hasSuffix(".safetensors") }
+        )
+        guard !publishedShards.isEmpty else { return false }
+
+        let normalizedIndexPath = Self.normalizedRepoRelativePath(indexPath)
+        let indexDir: String
+        if let slash = normalizedIndexPath.lastIndex(of: "/") {
+            indexDir = String(normalizedIndexPath[..<slash]) + "/"
+        } else {
+            indexDir = ""
+        }
+
+        for (key, value) in weightMap {
+            guard Self.isMTPTensorKey(key, config: config),
+                  let rawShard = value as? String
+            else { continue }
+            let shard = Self.normalizedRepoRelativePath(rawShard)
+            guard !shard.isEmpty else { continue }
+            if publishedShards.contains(shard)
+                || (!indexDir.isEmpty && publishedShards.contains(indexDir + shard))
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isMTPTensorKey(_ key: String, config: [String: Any]) -> Bool {
+        let lower = key.lowercased()
+        if lower.hasPrefix("mtp.")
+            || lower.hasPrefix("language_model.mtp.")
+            || lower.hasPrefix("model.mtp.")
+            || lower.hasPrefix("model.mtp_layers.")
+            || lower.hasPrefix("mtp_layers.")
+            || lower.hasPrefix("model.nextn.")
+            || lower.hasPrefix("nextn.")
+        {
+            return true
+        }
+        let mtpLayers = Self.declaredMTPLayerCount(config)
+        let hiddenLayers = Self.declaredHiddenLayerCount(config)
+        guard mtpLayers > 0, hiddenLayers > 0 else { return false }
+        for offset in 0..<mtpLayers {
+            let layerIdx = hiddenLayers + offset
+            if lower.hasPrefix("model.layers.\(layerIdx).")
+                || lower.hasPrefix("language_model.model.layers.\(layerIdx).")
+                || lower.hasPrefix("backbone.layers.\(layerIdx).")
+                || lower.hasPrefix("layers.\(layerIdx).")
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func declaredMTPLayerCount(_ config: [String: Any]) -> Int {
+        let keyPaths: [[String]] = [
+            ["mtp_config", "num_hidden_layers"],
+            ["text_config", "mtp_num_hidden_layers"],
+            ["mtp_num_hidden_layers"],
+            ["text_config", "num_nextn_predict_layers"],
+            ["num_nextn_predict_layers"],
+            ["text_config", "num_mtp_modules"],
+            ["num_mtp_modules"],
+        ]
+        for path in keyPaths {
+            if let value = Self.configInt(config, path), value > 0 {
+                return value
+            }
+        }
+        return 0
+    }
+
+    private static func declaredHiddenLayerCount(_ config: [String: Any]) -> Int {
+        for path in [["text_config", "num_hidden_layers"], ["num_hidden_layers"]] {
+            if let value = Self.configInt(config, path), value > 0 {
+                return value
+            }
+        }
+        return 0
     }
 
     private func checkSidecarPublished(repo: String) async -> Bool {

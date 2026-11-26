@@ -4362,9 +4362,12 @@ final class MTPLXAppCoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
         try "{}".write(to: model.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         try "{}".write(to: model.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        try #"{"weight_map":{"model.embed_tokens.weight":"model.safetensors"}}"#
+            .write(to: model.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
         try Data([0]).write(to: model.appendingPathComponent("model.safetensors"))
+        try Data([0]).write(to: model.appendingPathComponent("mtp.safetensors"))
         try """
-        {"repo_id": "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed", "files": {"config.json": {}, "tokenizer.json": {}, "model.safetensors": {}, "mtplx_runtime.json": {}}}
+        {"repo_id": "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed", "files": {"config.json": {}, "tokenizer.json": {}, "model.safetensors": {}, "model.safetensors.index.json": {}, "mtp.safetensors": {}, "mtplx_runtime.json": {}}}
         """.write(to: model.appendingPathComponent(".mtplx-source.json"), atomically: true, encoding: .utf8)
 
         XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: model.path))
@@ -12470,6 +12473,133 @@ final class Lane7AppCLIParityTests: XCTestCase {
         return (builder, fake)
     }
 
+    private final class MockThermalSocketServer: @unchecked Sendable {
+        enum Mode: Sendable {
+            case framedJSON(@Sendable ([String: Any]) -> [String: Any]?)
+            case rawBytes(Data)
+        }
+
+        private let listenFD: Int32
+        private let stopLock = NSLock()
+        private var stopped = false
+        private let finished = DispatchSemaphore(value: 0)
+
+        init(listenFD: Int32, mode: Mode) {
+            self.listenFD = listenFD
+            let thread = Thread { [weak self] in
+                self?.serve(mode: mode)
+            }
+            thread.start()
+        }
+
+        private var isStopped: Bool {
+            stopLock.lock()
+            defer { stopLock.unlock() }
+            return stopped
+        }
+
+        func stop() {
+            stopLock.lock()
+            let alreadyStopped = stopped
+            stopped = true
+            stopLock.unlock()
+            guard !alreadyStopped else { return }
+            _ = Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+            _ = finished.wait(timeout: .now() + 2.0)
+        }
+
+        deinit {
+            stop()
+        }
+
+        private func serve(mode: Mode) {
+            defer { finished.signal() }
+            while !isStopped {
+                var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+                let polled = Darwin.poll(&pfd, 1, 50)
+                if polled <= 0 {
+                    continue
+                }
+                if (pfd.revents & Int16(POLLERR | POLLNVAL | POLLHUP)) != 0 && (pfd.revents & Int16(POLLIN)) == 0 {
+                    break
+                }
+                let clientFD = Darwin.accept(listenFD, nil, nil)
+                guard clientFD >= 0 else {
+                    if isStopped { break }
+                    continue
+                }
+                handleClient(clientFD, mode: mode)
+                Darwin.close(clientFD)
+            }
+        }
+
+        private func handleClient(_ clientFD: Int32, mode: Mode) {
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(
+                clientFD,
+                SOL_SOCKET,
+                SO_NOSIGPIPE,
+                &noSigPipe,
+                socklen_t(MemoryLayout<Int32>.size)
+            )
+            switch mode {
+            case .rawBytes(let bytes):
+                _ = Self.readExact(4, from: clientFD)
+                Self.writeAll(bytes, to: clientFD)
+            case .framedJSON(let handler):
+                guard let header = Self.readExact(4, from: clientFD) else { return }
+                let b0 = UInt32(header[0]) << 24
+                let b1 = UInt32(header[1]) << 16
+                let b2 = UInt32(header[2]) << 8
+                let b3 = UInt32(header[3])
+                let length: UInt32 = b0 | b1 | b2 | b3
+                guard length > 0, length <= 4096,
+                      let body = Self.readExact(Int(length), from: clientFD),
+                      let request = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+                      let responseObj = handler(request),
+                      let responseBody = try? JSONSerialization.data(withJSONObject: responseObj)
+                else {
+                    return
+                }
+                var frame = Data(capacity: 4 + responseBody.count)
+                var lenBE = UInt32(responseBody.count).bigEndian
+                withUnsafeBytes(of: &lenBE) { frame.append(contentsOf: $0) }
+                frame.append(responseBody)
+                Self.writeAll(frame, to: clientFD)
+            }
+        }
+
+        private static func readExact(_ count: Int, from fd: Int32) -> Data? {
+            var buffer = Data(count: count)
+            var offset = 0
+            let ok = buffer.withUnsafeMutableBytes { rawBuffer -> Bool in
+                guard let base = rawBuffer.baseAddress else { return false }
+                while offset < count {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    guard Darwin.poll(&pfd, 1, 500) > 0 else { return false }
+                    let n = Darwin.recv(fd, base.advanced(by: offset), count - offset, 0)
+                    if n <= 0 { return false }
+                    offset += n
+                }
+                return true
+            }
+            return ok ? buffer : nil
+        }
+
+        private static func writeAll(_ data: Data, to fd: Int32) {
+            var offset = 0
+            data.withUnsafeBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return }
+                while offset < data.count {
+                    let n = Darwin.send(fd, base.advanced(by: offset), data.count - offset, 0)
+                    if n <= 0 { break }
+                    offset += n
+                }
+            }
+        }
+    }
+
     private func bindUnixSocket(at path: String, listen: Bool = false) throws -> Int32 {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -12903,11 +13033,24 @@ final class Lane7AppCLIParityTests: XCTestCase {
         XCTAssertFalse(probe.helperPresent(), "stale unconnected socket must be rejected")
         try? FileManager.default.removeItem(atPath: v2Socket)
 
-        // Live listening v0.2 socket: rejected under production root-owner check when unprivileged,
-        // accepted when ownership check is relaxed for tests.
-        var v2FD: Int32? = try bindUnixSocket(at: v2Socket, listen: true)
+        // Live listening v0.2 socket with framed_v1 responder: rejected under
+        // production root-owner check when unprivileged, accepted when ownership
+        // check is relaxed for tests.
+        let v2FD = try bindUnixSocket(at: v2Socket, listen: true)
+        var v2Server: MockThermalSocketServer? = MockThermalSocketServer(
+            listenFD: v2FD,
+            mode: .framedJSON { req in
+                guard (req["v"] as? Int) == 1,
+                      (req["oneshot"] as? Bool) == false,
+                      (req["verb"] as? String) == "version"
+                else {
+                    return ["ok": false, "error": "unexpected request"]
+                }
+                return ["ok": true, "version": "0.2.0"]
+            }
+        )
         defer {
-            if let fd = v2FD { Darwin.close(fd) }
+            v2Server?.stop()
         }
         if geteuid() != 0 {
             let prodRootCheck = FanControlInstaller(
@@ -12935,10 +13078,8 @@ final class Lane7AppCLIParityTests: XCTestCase {
         XCTAssertTrue(probe.helperPresent(), "live v0.2+ daemon socket should count as helperPresent")
         XCTAssertTrue(probe.helperPresent(requireMaxHold: true), "live v0.2+ socket supports max hold")
 
-        if let fd = v2FD {
-            Darwin.close(fd)
-            v2FD = nil
-        }
+        v2Server?.stop()
+        v2Server = nil
         // Stale v2 socket file left on disk must immediately report false.
         XCTAssertFalse(probe.helperPresent(), "closed v2 socket left on disk must not count as live")
         try? FileManager.default.removeItem(atPath: v2Socket)
@@ -12993,10 +13134,21 @@ final class Lane7AppCLIParityTests: XCTestCase {
         let v2Socket = socketRoot.appendingPathComponent("v2.sock").path
         let v1Socket = socketRoot.appendingPathComponent("v1.sock").path
 
-        // 1. Live v0.2 socket with NO CLI binary on PATH: setup succeeds without
-        //    failing or kicking off a redundant `max --install`.
+        // 1. Live v0.2 framed socket with NO CLI binary on PATH: setup succeeds
+        //    without failing or kicking off a redundant `max --install`.
         let v2FD = try bindUnixSocket(at: v2Socket, listen: true)
-        defer { Darwin.close(v2FD) }
+        let v2Server = MockThermalSocketServer(
+            listenFD: v2FD,
+            mode: .framedJSON { req in
+                guard (req["v"] as? Int) == 1,
+                      (req["verb"] as? String) == "version"
+                else {
+                    return ["ok": false]
+                }
+                return ["ok": true, "version": "0.2.1"]
+            }
+        )
+        defer { v2Server.stop() }
 
         let v2Installer = FanControlInstaller(
             processEnvironment: env,
@@ -13042,5 +13194,109 @@ final class Lane7AppCLIParityTests: XCTestCase {
         XCTAssertTrue(v1Statuses.contains("Installing fan control"))
         let loggedAfterV1 = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
         XCTAssertTrue(loggedAfterV1.contains("max --install --json"))
+    }
+
+    func testFanControlInstallerRejectsSilentListenOnlyV2SocketAndSupportsStatusFallback() throws {
+        let root = try temporaryDirectory(prefix: "tf-silent")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socketRoot: URL
+        if root.appendingPathComponent("silent.sock").path.utf8.count < 100 {
+            socketRoot = root
+        } else {
+            let short = URL(fileURLWithPath: "/tmp/mtplx-tfw-\(String(UUID().uuidString.prefix(8)))", isDirectory: true)
+            try FileManager.default.createDirectory(at: short, withIntermediateDirectories: true)
+            socketRoot = short
+        }
+        defer {
+            if socketRoot != root {
+                try? FileManager.default.removeItem(at: socketRoot)
+            }
+        }
+
+        let fakeCLI = root.appendingPathComponent("mtplx")
+        try """
+        #!/bin/sh
+        if [ "$2" = "--status" ]; then
+          echo '{"ok":true,"detection":{"available":false}}'
+          exit 0
+        fi
+        echo '{"ok":false,"message":"daemon wedged"}'
+        exit 1
+        """.write(to: fakeCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+
+        let env: [String: String] = [
+            "HOME": root.path,
+            "PATH": "",
+            "MTPLX_APP_DISABLE_STANDARD_PATHS": "1",
+        ]
+
+        // 1. Silent listen-only socket (never accepts/replies): must fail readiness cleanly.
+        let silentSocket = socketRoot.appendingPathComponent("silent.sock").path
+        let silentFD = try bindUnixSocket(at: silentSocket, listen: true)
+        defer { Darwin.close(silentFD) }
+
+        let silentInstaller = FanControlInstaller(
+            processEnvironment: env,
+            daemonSocketPaths: [silentSocket],
+            legacyDaemonSocketPaths: [],
+            requireRootOwnedSocket: false,
+            socketProbeTimeoutSeconds: 0.2
+        )
+        XCTAssertNil(silentInstaller.detectedDaemonSocket(), "wedged silent listen-only socket must fail handshake")
+        XCTAssertFalse(silentInstaller.helperPresent(), "wedged listen-only v2 socket must not count as helperPresent")
+        XCTAssertFalse(silentInstaller.helperPresent(requireMaxHold: true))
+        var silentStatuses: [String] = []
+        let silentResult = silentInstaller.ensureReady(
+            executable: fakeCLI,
+            subprocess: SubprocessInterruptBox(),
+            status: { silentStatuses.append($0) }
+        )
+        XCTAssertFalse(silentResult.ok, "wedged listen-only v2 socket must not pass ensureReady")
+        XCTAssertTrue(silentStatuses.contains("Installing fan control"))
+
+        // 2. Non-framed legacy ASCII responder on v2 socket path: must be rejected.
+        let legacyAsciiSocket = socketRoot.appendingPathComponent("ascii.sock").path
+        let asciiFD = try bindUnixSocket(at: legacyAsciiSocket, listen: true)
+        let asciiServer = MockThermalSocketServer(
+            listenFD: asciiFD,
+            mode: .rawBytes(Data("error: unknown command\n".utf8))
+        )
+        defer { asciiServer.stop() }
+        let asciiInstaller = FanControlInstaller(
+            processEnvironment: env,
+            daemonSocketPaths: [legacyAsciiSocket],
+            legacyDaemonSocketPaths: [],
+            requireRootOwnedSocket: false,
+            socketProbeTimeoutSeconds: 0.2
+        )
+        XCTAssertFalse(asciiInstaller.helperPresent(requireMaxHold: true))
+
+        // 3. Framed v0.2 daemon rejecting `version` but answering `status` with `ok: true` succeeds.
+        let statusFallbackSocket = socketRoot.appendingPathComponent("status.sock").path
+        let statusFD = try bindUnixSocket(at: statusFallbackSocket, listen: true)
+        let statusServer = MockThermalSocketServer(
+            listenFD: statusFD,
+            mode: .framedJSON { req in
+                guard (req["v"] as? Int) == 1 else { return ["ok": false] }
+                if (req["verb"] as? String) == "version" {
+                    return ["ok": false, "error": "unsupported verb"]
+                }
+                if (req["verb"] as? String) == "status" {
+                    return ["ok": true, "statusJSON": "{\"mode\":\"auto\"}"]
+                }
+                return ["ok": false]
+            }
+        )
+        defer { statusServer.stop() }
+        let statusInstaller = FanControlInstaller(
+            processEnvironment: env,
+            daemonSocketPaths: [statusFallbackSocket],
+            legacyDaemonSocketPaths: [],
+            requireRootOwnedSocket: false,
+            socketProbeTimeoutSeconds: 0.5
+        )
+        XCTAssertEqual(statusInstaller.detectedDaemonSocket(), .v2(path: statusFallbackSocket))
+        XCTAssertTrue(statusInstaller.helperPresent(requireMaxHold: true))
     }
 }

@@ -99,6 +99,10 @@ struct FanControlInstaller: Sendable {
         v2DaemonSocketPath,
         legacyDaemonSocketPath,
     ]
+    static let framedProtocolVersion = 1
+    static let maxFramedRequestBytes = 4 * 1024
+    static let maxFramedResponseBytes = 64 * 1024
+    static let defaultSocketProbeTimeoutSeconds: TimeInterval = 1.0
 
     let processEnvironment: [String: String]
     let v2DaemonSocketPaths: [String]?
@@ -107,12 +111,16 @@ struct FanControlInstaller: Sendable {
     /// so a non-root file in `/tmp` can never spoof ThermalForge. Unit tests running
     /// unprivileged may opt out when probing an injected temporary Unix socket.
     let requireRootOwnedSocket: Bool
+    /// Bounded timeout for the v0.2 framed protocol handshake (`version`/`status`)
+    /// and legacy connect check so a wedged listen-only daemon fails quickly.
+    let socketProbeTimeoutSeconds: TimeInterval
 
     init(
         processEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         daemonSocketPaths: [String]? = nil,
         legacyDaemonSocketPaths: [String]? = nil,
-        requireRootOwnedSocket: Bool = true
+        requireRootOwnedSocket: Bool = true,
+        socketProbeTimeoutSeconds: TimeInterval = FanControlInstaller.defaultSocketProbeTimeoutSeconds
     ) {
         self.processEnvironment = processEnvironment
         if let daemonSocketPaths, legacyDaemonSocketPaths == nil {
@@ -123,6 +131,7 @@ struct FanControlInstaller: Sendable {
             self.legacyDaemonSocketPaths = legacyDaemonSocketPaths
         }
         self.requireRootOwnedSocket = requireRootOwnedSocket
+        self.socketProbeTimeoutSeconds = max(0.05, socketProbeTimeoutSeconds)
     }
 
     private var standardPathsDisabled: Bool {
@@ -143,13 +152,15 @@ struct FanControlInstaller: Sendable {
     }
 
     /// Probe for a live ThermalForge daemon Unix socket using `lstat` (`S_ISSOCK`,
-    /// non-symlink, root-owned in production) followed by a non-blocking `connect()`.
-    /// Prefers v0.2+ (`/var/run/thermalforge.sock`) over legacy v0.1 (`/tmp/thermalforge.sock`).
+    /// non-symlink, root-owned in production). For v0.2+ (`/var/run/thermalforge.sock`),
+    /// performs a bounded framed_v1 `version` / `status` request-reply handshake
+    /// matching `mtplx/thermal.py`'s `_detect_v2_daemon_socket` so a wedged
+    /// listen-only daemon never passes readiness. Prefers v0.2+ over legacy v0.1.
     func detectedDaemonSocket() -> DetectedDaemonSocket? {
-        for path in effectiveV2DaemonSocketPaths where isLiveDaemonSocket(at: path) {
+        for path in effectiveV2DaemonSocketPaths where isLiveV2FramedDaemonSocket(at: path) {
             return .v2(path: path)
         }
-        for path in effectiveLegacyDaemonSocketPaths where isLiveDaemonSocket(at: path) {
+        for path in effectiveLegacyDaemonSocketPaths where isLiveLegacyDaemonSocket(at: path) {
             return .legacyV1(path: path)
         }
         return nil
@@ -190,7 +201,19 @@ struct FanControlInstaller: Sendable {
             || executableOnExpandedPath("tgpro-cli")
     }
 
-    private func isLiveDaemonSocket(at path: String) -> Bool {
+    private enum FramedHandshakeOutcome {
+        case ok
+        case rejected
+        case failed
+    }
+
+    private enum SocketReadOutcome {
+        case data(Data)
+        case eof
+        case failed
+    }
+
+    private func isValidSocketInode(at path: String) -> Bool {
         var st = stat()
         guard Darwin.lstat(path, &st) == 0 else { return false }
         // `lstat` does not follow symlinks; require an actual Unix socket inode.
@@ -198,10 +221,111 @@ struct FanControlInstaller: Sendable {
         if requireRootOwnedSocket && st.st_uid != 0 {
             return false
         }
+        return true
+    }
 
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+    private func isLiveLegacyDaemonSocket(at path: String) -> Bool {
+        guard isValidSocketInode(at: path) else { return false }
+        let deadline = ProcessInfo.processInfo.systemUptime + min(socketProbeTimeoutSeconds, 0.2)
+        guard let fd = connectUnixSocket(at: path, deadline: deadline) else {
+            return false
+        }
+        Darwin.close(fd)
+        return true
+    }
+
+    private func isLiveV2FramedDaemonSocket(at path: String) -> Bool {
+        switch probeFramedV2Daemon(at: path, verb: "version") {
+        case .ok:
+            return true
+        case .rejected:
+            return probeFramedV2Daemon(at: path, verb: "status") == .ok
+        case .failed:
+            return false
+        }
+    }
+
+    private func probeFramedV2Daemon(at path: String, verb: String) -> FramedHandshakeOutcome {
+        guard isValidSocketInode(at: path) else { return .failed }
+
+        let requestObject: [String: Any] = [
+            "v": Self.framedProtocolVersion,
+            "verb": verb,
+            "oneshot": false,
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: requestObject, options: []),
+              !body.isEmpty,
+              body.count <= Self.maxFramedRequestBytes
+        else {
+            return .failed
+        }
+
+        var frame = Data(capacity: 4 + body.count)
+        var bigEndianLength = UInt32(body.count).bigEndian
+        withUnsafeBytes(of: &bigEndianLength) { frame.append(contentsOf: $0) }
+        frame.append(body)
+
+        let deadline = ProcessInfo.processInfo.systemUptime + socketProbeTimeoutSeconds
+        guard let fd = connectUnixSocket(at: path, deadline: deadline) else {
+            return .failed
+        }
         defer { Darwin.close(fd) }
+
+        guard writeAll(frame, to: fd, deadline: deadline) else {
+            return .failed
+        }
+
+        let header: Data
+        switch readExact(4, from: fd, deadline: deadline) {
+        case .data(let bytes):
+            header = bytes
+        case .eof:
+            return .rejected
+        case .failed:
+            return .failed
+        }
+
+        let b0 = UInt32(header[0]) << 24
+        let b1 = UInt32(header[1]) << 16
+        let b2 = UInt32(header[2]) << 8
+        let b3 = UInt32(header[3])
+        let responseLength: UInt32 = b0 | b1 | b2 | b3
+        guard responseLength > 0, Int(responseLength) <= Self.maxFramedResponseBytes else {
+            return .failed
+        }
+
+        let rawBody: Data
+        switch readExact(Int(responseLength), from: fd, deadline: deadline) {
+        case .data(let bytes):
+            rawBody = bytes
+        case .eof, .failed:
+            return .failed
+        }
+
+        guard let payload = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any] else {
+            return .failed
+        }
+        return (payload["ok"] as? Bool) == true ? .ok : .rejected
+    }
+
+    private func remainingMilliseconds(until deadline: TimeInterval) -> Int32 {
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { return 0 }
+        return Int32(min(ceil(remaining * 1000.0), Double(Int32.max)))
+    }
+
+    private func connectUnixSocket(at path: String, deadline: TimeInterval) -> Int32? {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            &noSigPipe,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
 
         let currentFlags = Darwin.fcntl(fd, F_GETFL, 0)
         if currentFlags >= 0 {
@@ -213,7 +337,8 @@ struct FanControlInstaller: Sendable {
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(path.utf8CString)
         guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
-            return false
+            Darwin.close(fd)
+            return nil
         }
         withUnsafeMutableBytes(of: &addr.sun_path) { rawBuffer in
             pathBytes.withUnsafeBytes { src in
@@ -227,21 +352,109 @@ struct FanControlInstaller: Sendable {
             }
         }
         if rc == 0 {
-            return true
+            return fd
         }
         if errno == EINPROGRESS {
-            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            if Darwin.poll(&pfd, 1, 200) > 0 {
-                var soError: Int32 = 0
-                var soLen = socklen_t(MemoryLayout<Int32>.size)
-                if Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0,
-                   soError == 0
-                {
-                    return true
+            while true {
+                let waitMs = remainingMilliseconds(until: deadline)
+                guard waitMs > 0 else { break }
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let polled = Darwin.poll(&pfd, 1, waitMs)
+                if polled < 0 && errno == EINTR {
+                    continue
                 }
+                if polled > 0 {
+                    var soError: Int32 = 0
+                    var soLen = socklen_t(MemoryLayout<Int32>.size)
+                    if Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0,
+                       soError == 0
+                    {
+                        return fd
+                    }
+                }
+                break
             }
         }
-        return false
+        Darwin.close(fd)
+        return nil
+    }
+
+    private func writeAll(_ data: Data, to fd: Int32, deadline: TimeInterval) -> Bool {
+        var offset = 0
+        let total = data.count
+        return data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return total == 0 }
+            while offset < total {
+                let written = Darwin.send(fd, base.advanced(by: offset), total - offset, 0)
+                if written > 0 {
+                    offset += written
+                    continue
+                }
+                if written == -1 && errno == EINTR {
+                    continue
+                }
+                if written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    let waitMs = remainingMilliseconds(until: deadline)
+                    guard waitMs > 0 else { return false }
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let polled = Darwin.poll(&pfd, 1, waitMs)
+                    if polled < 0 && errno == EINTR {
+                        continue
+                    }
+                    guard polled > 0, (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) == 0 else {
+                        return false
+                    }
+                    continue
+                }
+                return false
+            }
+            return true
+        }
+    }
+
+    private func readExact(_ count: Int, from fd: Int32, deadline: TimeInterval) -> SocketReadOutcome {
+        var buffer = Data(count: count)
+        var offset = 0
+        let outcome: SocketReadOutcome = buffer.withUnsafeMutableBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return .failed }
+            while offset < count {
+                let received = Darwin.recv(fd, base.advanced(by: offset), count - offset, 0)
+                if received > 0 {
+                    offset += received
+                    continue
+                }
+                if received == 0 {
+                    return .eof
+                }
+                if received == -1 && errno == EINTR {
+                    continue
+                }
+                if received == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    let waitMs = remainingMilliseconds(until: deadline)
+                    guard waitMs > 0 else { return .failed }
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    let polled = Darwin.poll(&pfd, 1, waitMs)
+                    if polled < 0 && errno == EINTR {
+                        continue
+                    }
+                    guard polled > 0 else { return .failed }
+                    if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                        return .failed
+                    }
+                    continue
+                }
+                return .failed
+            }
+            return .data(Data())
+        }
+        switch outcome {
+        case .data:
+            return .data(buffer)
+        case .eof:
+            return .eof
+        case .failed:
+            return .failed
+        }
     }
 
     /// Check for a detected fan tool and install one when missing.

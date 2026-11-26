@@ -213,6 +213,66 @@ final class ModelPickerOverlayTests: XCTestCase {
         XCTAssertEqual(MTPLXModelOption.modelFamily(for: "inkling2_loop"), "inkling2")
     }
 
+    func testThirdPartyRepoWithSameBasenameDoesNotMatchOfficialPickerRow() throws {
+        let official = try XCTUnwrap(
+            MTPLXModelOption.officialCatalog.first { $0.id == "inkling2-mini-optimized-quality" }
+        )
+        let row = ModelPickerPreparedOption(
+            option: official,
+            currentModel: "alice/Inkling-2-Mini-MTPLX-Optimized-Quality",
+            customModels: []
+        )
+
+        XCTAssertFalse(row.selected, "third-party repo sharing only basename must not select official row")
+        XCTAssertFalse(
+            row.matches("alice/Inkling-2-Mini-MTPLX-Optimized-Quality"),
+            "owner-aware picker matcher must never fold alice/... into Youssofal/..."
+        )
+        XCTAssertFalse(
+            row.matches("https://huggingface.co/alice/Inkling-2-Mini-MTPLX-Optimized-Quality")
+        )
+        XCTAssertTrue(row.matches("Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality"))
+        XCTAssertTrue(row.matches("https://huggingface.co/Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality"))
+    }
+
+    func testAddLocalFolderValidationRejectsPartialFlashNextOutsideModelsCache() throws {
+        let root = temporaryDirectory()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Case 1: Ordinary folder with `.mtplx-source.json` naming Flash-Next,
+        // missing `mtplx_runtime.json`. Must be rejected.
+        let missingRuntime = root.appendingPathComponent("downloaded-flash-copy", isDirectory: true)
+        try makeCompleteModelFolder(at: missingRuntime)
+        try Data([1]).write(to: missingRuntime.appendingPathComponent("mtp.safetensors"))
+        try #"{"weight_map":{"model.embed_tokens.weight":"model.safetensors"}}"#
+            .write(to: missingRuntime.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
+        try #"{"repo_id":"Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed"}"#
+            .write(to: missingRuntime.appendingPathComponent(".mtplx-source.json"), atomically: true, encoding: .utf8)
+        XCTAssertFalse(
+            ModelPickerOverlay.isValidLocalFolderInstall(at: missingRuntime.path),
+            "partial Flash-Next folder missing mtplx_runtime.json must be rejected in Add Folder"
+        )
+
+        // Case 2: Ordinary folder with `mtplx_runtime.json` naming Flash-Next,
+        // single `model.safetensors`, missing `model.safetensors.index.json`. Must be rejected.
+        let missingIndex = root.appendingPathComponent("flash-runtime-no-index", isDirectory: true)
+        try makeCompleteModelFolder(at: missingIndex)
+        try Data([1]).write(to: missingIndex.appendingPathComponent("mtp.safetensors"))
+        try #"{"public_model_id":"Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed"}"#
+            .write(to: missingIndex.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
+        XCTAssertFalse(
+            ModelPickerOverlay.isValidLocalFolderInstall(at: missingIndex.path),
+            "partial Flash-Next folder missing model.safetensors.index.json must be rejected in Add Folder"
+        )
+
+        // Case 3: Once both `mtplx_runtime.json` and `model.safetensors.index.json`
+        // exist with referenced shards and MTP sidecar, Add Folder accepts it.
+        try #"{"arch_id":"qwen4-next"}"#
+            .write(to: missingRuntime.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(ModelPickerOverlay.isValidLocalFolderInstall(at: missingRuntime.path))
+    }
+
     private func temporaryDirectory() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("mtplx-model-picker-tests-\(UUID().uuidString)", isDirectory: true)

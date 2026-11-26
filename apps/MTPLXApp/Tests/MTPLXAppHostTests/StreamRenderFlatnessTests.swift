@@ -724,4 +724,95 @@ final class StreamRenderFlatnessTests: XCTestCase {
             XCTAssertTrue(tailSurface.textStorage.string.contains("Tail streaming line 400"))
         }
     }
+
+    @MainActor
+    func testPlainTextOnlyBoundsCRLFAndUnicodeLineSeparatorsBelowRetinaLimit() {
+        let width: CGFloat = 548
+        let cases: [(label: String, separator: String)] = [
+            ("CRLF (\\r\\n)", "\r\n"),
+            ("Unicode LS (U+2028)", "\u{2028}"),
+            ("Unicode PS (U+2029)", "\u{2029}"),
+            ("CR (\\r)", "\r"),
+        ]
+
+        for (label, sep) in cases {
+            let text = String(repeating: "x\(sep)", count: 900)
+            let block = StreamingDocumentBlock(id: 0, text: text, kind: .plain, finalized: true)
+            XCTAssertEqual(block.lineCount, 901, "\(label): block.lineCount must count all 900 line breaks")
+            XCTAssertEqual(
+                StreamingLineBreak.splitLines(text).count,
+                block.lineCount,
+                "\(label): splitLines count must agree with block.lineCount"
+            )
+
+            // 1. Direct oversized single block through renderItems(..., plainTextOnly: true).
+            let items = StreamingAssistantMarkdownView.renderItems(for: [block], plainTextOnly: true)
+            XCTAssertGreaterThanOrEqual(
+                items.count,
+                14,
+                "\(label): 900 lines must split into bounded chunks, got \(items.count)"
+            )
+            var totalXCount = 0
+            for item in items {
+                guard case let .prose(_, blocks) = item else {
+                    XCTFail("\(label): expected .prose item in plainTextOnly mode, got \(item)")
+                    continue
+                }
+                let surface = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: width, height: 100))
+                surface.layout()
+                let coordinator = StreamingProseTextSurface.Coordinator()
+                StreamingProseTextSurface.apply(
+                    blocks: blocks,
+                    to: surface,
+                    coordinator: coordinator,
+                    plainTextOnly: true
+                )
+                let height = surface.fittingHeight(forWidth: width)
+                XCTAssertGreaterThan(height, 0, "\(label): laid-out chunk height must be positive")
+                XCTAssertLessThan(
+                    height,
+                    8_192,
+                    "\(label): TextKit fittingHeight (\(height) pt) must stay strictly below 8,192 pt Retina limit"
+                )
+                XCTAssertLessThan(
+                    surface.measuredHeight,
+                    8_192,
+                    "\(label): measuredHeight (\(surface.measuredHeight) pt) must stay strictly below 8,192 pt"
+                )
+                totalXCount += surface.textStorage.string.filter { $0 == "x" }.count
+            }
+            XCTAssertEqual(totalXCount, 900, "\(label): all 900 lines must remain intact across chunks")
+
+            // 2. End-to-end streaming store in `.plainLines` + `StreamingRichRenderModel(plainTextOnly: true)`.
+            let store = StreamingDocumentStore(mode: .plainLines)
+            let model = StreamingRichRenderModel(document: store, plainTextOnly: true)
+            store.append(text)
+            XCTAssertGreaterThanOrEqual(
+                model.latestItems.count,
+                14,
+                "\(label) streamed: 900 lines must split into bounded chunks, got \(model.latestItems.count)"
+            )
+            for item in model.latestItems {
+                guard case let .prose(_, blocks) = item else {
+                    XCTFail("\(label) streamed: expected .prose item")
+                    continue
+                }
+                let surface = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: width, height: 100))
+                surface.layout()
+                let coordinator = StreamingProseTextSurface.Coordinator()
+                StreamingProseTextSurface.apply(
+                    blocks: blocks,
+                    to: surface,
+                    coordinator: coordinator,
+                    plainTextOnly: true
+                )
+                let height = surface.fittingHeight(forWidth: width)
+                XCTAssertLessThan(
+                    height,
+                    8_192,
+                    "\(label) streamed: TextKit fittingHeight (\(height) pt) must stay strictly below 8,192 pt"
+                )
+            }
+        }
+    }
 }

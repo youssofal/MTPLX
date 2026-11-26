@@ -378,6 +378,8 @@
 "Completed requests will appear here as the daemon serves traffic." = "Les requêtes terminées apparaîtront ici à mesure que le démon traite le trafic.";
 "Compress for size" = "Compresser pour réduire la taille";
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
+"compressed-tensors NVFP4" = "compressed-tensors NVFP4";
+"Compressed-tensors NVFP4 MTP source detected. Forge will convert FP4 weights to MLX-affine and verify." = "Source MTP NVFP4 compressed-tensors détectée. Forge convertira les poids FP4 en MLX-affine et procédera à la vérification.";
 "Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "La compression des poids de prédiction de vitesse fait chuter la précision de ~80% à ~10%. Le modèle construit ne sera pas plus rapide que la référence lente.";
 "config.json is unavailable (HTTP %@)." = "config.json est indisponible (HTTP %@).";
 "config.json was malformed." = "config.json est malformé.";
@@ -955,6 +957,7 @@
 "No matching languages." = "Aucune langue correspondante.";
 "no miss" = "aucun échec";
 "No model selected to tune." = "Aucun modèle sélectionné à optimiser.";
+"No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights." = "Aucun poids de tête MTP n'a été trouvé dans les fichiers publiés. Forge ne peut pas synthétiser les poids MTP manquants.";
 "No MTPLX models on Hugging Face yet" = "Aucun modèle MTPLX sur Hugging Face pour l'instant";
 "No Pi handoff yet." = "Aucun relais Pi pour l'instant.";
 "No picker registration was made." = "Aucun enregistrement dans le sélecteur n'a été effectué.";
