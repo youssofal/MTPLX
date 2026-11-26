@@ -545,6 +545,161 @@ def test_custom_bool_mask_matching_shape_never_dispatches_packed_gqa(monkeypatch
     assert traced_results == [(True, False)]
 
 
+def test_proven_tail_causal_mask_rejects_wrong_offset_cross_cache_and_inplace_mutation(
+    monkeypatch,
+) -> None:
+    """Provenance must bind each mask to its cache (or linked sibling group),
+    exact pre-update offset epoch, and unmutated graph:
+    - stale mask reused after cache update / trim / offset change is rejected;
+    - mask created on a different cache with matching dimensions & offset is rejected;
+    - linked sibling layers in one promoted model cache share a mask at the same epoch;
+    - in-place mutation (`mask[:, 0] = False`) is detected zero-sync (eager & compiled)."""
+    _clear_route_envs(monkeypatch)
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA", "1")
+    monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "0")
+    monkeypatch.setenv("MTPLX_NAX_FLASH_ROUTE", "0")
+
+    dispatched: list[int] = []
+
+    def fake_packed(*, queries, keys, values, offset, scale):
+        dispatched.append(int(queries.shape[2]))
+        return mx.zeros_like(queries)
+
+    monkeypatch.setattr(sdpa_gqa_packed, "sdpa_gqa_packed_tail", fake_packed)
+
+    attn = _TinyGatedAttn()
+    configure_split_full_attention(_wrap_model(attn))
+
+    capacity, prefix, q_len = 64, 32, 4
+    bails = attention_split.gqa_packed_route_bail_counts
+
+    def _make_cache(off: int) -> TensorOffsetKVCache:
+        return TensorOffsetKVCache(
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            off,
+        )
+
+    # 1) Wrong-offset / stale mask after cache advances via forward or offset setter or trim.
+    c1 = _make_cache(prefix)
+    stale_mask = c1.make_mask(q_len)
+    # First call at matching offset epoch succeeds.
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=stale_mask, cache=c1)
+    assert dispatched == [q_len]
+    # Reusing the same mask after c1 advanced to prefix + q_len MUST fail provenance.
+    dispatched.clear()
+    before = dict(bails)
+    assert not attention_split.is_proven_tail_causal_mask(
+        stale_mask, q_len=q_len, capacity=capacity, cache=c1
+    )
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=stale_mask, cache=c1)
+    assert dispatched == []
+    assert _delta(bails, before, "mask_unproven_semantics") == 1
+
+    # Changing offset via setter or trim or direct cache[2] swap invalidates an existing mask.
+    c_off = _make_cache(prefix)
+    m_off = c_off.make_mask(q_len)
+    c_off.offset = prefix + 8
+    assert not attention_split.is_proven_tail_causal_mask(
+        m_off, q_len=q_len, capacity=capacity, cache=c_off
+    )
+    before = dict(bails)
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=m_off, cache=c_off)
+    assert dispatched == []
+    assert _delta(bails, before, "mask_unproven_semantics") == 1
+
+    c_trim = _make_cache(prefix)
+    m_trim = c_trim.make_mask(q_len)
+    c_trim.trim(4)
+    assert not attention_split.is_proven_tail_causal_mask(
+        m_trim, q_len=q_len, capacity=capacity, cache=c_trim
+    )
+
+    c_direct = _make_cache(prefix)
+    m_direct = c_direct.make_mask(q_len)
+    c_direct.cache[2] = mx.array(prefix + 4, dtype=mx.int32)
+    assert not attention_split.is_proven_tail_causal_mask(
+        m_direct, q_len=q_len, capacity=capacity, cache=c_direct
+    )
+
+    # 2) Cross-cache mask with identical dimensions AND identical offset MUST fail provenance.
+    c_a = _make_cache(prefix)
+    c_b = _make_cache(prefix)
+    m_from_a = c_a.make_mask(q_len)
+    assert attention_split.is_proven_tail_causal_mask(
+        m_from_a, q_len=q_len, capacity=capacity, cache=c_a
+    )
+    assert not attention_split.is_proven_tail_causal_mask(
+        m_from_a, q_len=q_len, capacity=capacity, cache=c_b
+    )
+    before = dict(bails)
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=m_from_a, cache=c_b)
+    assert dispatched == []
+    assert _delta(bails, before, "mask_unproven_semantics") == 1
+
+    # 3) Linked sibling layers in one promoted model cache share fa_mask at matching epoch.
+    sib_0 = _make_cache(prefix)
+    sib_1 = _make_cache(prefix)
+    attention_split.link_cache_mask_group([sib_0, sib_1])
+    shared_mask = sib_0.make_mask(q_len)
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=shared_mask, cache=sib_0)
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=shared_mask, cache=sib_1)
+    assert dispatched == [q_len, q_len]
+    # Reusing shared_mask on sib_1 after it already advanced MUST fail.
+    dispatched.clear()
+    before = dict(bails)
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=shared_mask, cache=sib_1)
+    assert dispatched == []
+    assert _delta(bails, before, "mask_unproven_semantics") == 1
+
+    # 4) In-place mutation (mask[:, 0] = False) is rejected zero-sync (eager & compiled).
+    c_mut = _make_cache(prefix)
+    m_mut = c_mut.make_mask(q_len)
+    assert attention_split.is_proven_tail_causal_mask(
+        m_mut, q_len=q_len, capacity=capacity, cache=c_mut
+    )
+    m_mut[:, 0] = False
+    assert not attention_split.is_proven_tail_causal_mask(
+        m_mut, q_len=q_len, capacity=capacity, cache=c_mut
+    )
+    before = dict(bails)
+    attn(mx.zeros((1, q_len, 8), dtype=mx.float32), mask=m_mut, cache=c_mut)
+    assert dispatched == []
+    assert _delta(bails, before, "mask_unproven_semantics") == 1
+
+    compiled_seen: list[tuple[bool, bool, bool]] = []
+
+    @mx.compile
+    def compiled_mutation_check(off):
+        cc = TensorOffsetKVCache(
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            off,
+        )
+        other = TensorOffsetKVCache(
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+            off,
+        )
+        mk = cc.make_mask(q_len)
+        ok_before = attention_split.is_proven_tail_causal_mask(
+            mk, q_len=q_len, capacity=capacity, cache=cc
+        )
+        ok_other = attention_split.is_proven_tail_causal_mask(
+            mk, q_len=q_len, capacity=capacity, cache=other
+        )
+        mk[:, 0] = False
+        ok_after = attention_split.is_proven_tail_causal_mask(
+            mk, q_len=q_len, capacity=capacity, cache=cc
+        )
+        compiled_seen.append((ok_before, ok_other, ok_after))
+        return mk
+
+    with mx.stream(mx.cpu):
+        mx.eval(compiled_mutation_check(mx.array([prefix], dtype=mx.int32)))
+    assert compiled_seen == [(True, False, False)]
+
+
 @pytest.mark.skipif(not METAL, reason="requires Metal GPU")
 def test_custom_bool_mask_exclusions_are_preserved_numerically(monkeypatch) -> None:
     """Same-shape custom bool mask excluding a high-norm prefix token must match stock SDPA

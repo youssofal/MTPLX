@@ -514,8 +514,9 @@ def _kernel(name):
 def wide_decision_enabled():
     """Whether prompt-copy panels of 9 to 32 rows are decided on the GPU (``decide`` with the
     point-mass law the 2- to 8-row copy rounds already use) instead of by the host's seed-match
-    draw. Class B against the host route (each is exact; per-seed tokens differ); on by default,
-    opt out with ``MTPLX_INKLING_WIDE_DECISION=0``."""
+    draw. Class B against the host route (each is exact; per-seed tokens differ); on by default
+    for both unfiltered and filtered (``top_p``/``top_k``) requests, opt out uniformly with
+    ``MTPLX_INKLING_WIDE_DECISION=0``."""
     import os
 
     setting = os.environ.get("MTPLX_INKLING_WIDE_DECISION")

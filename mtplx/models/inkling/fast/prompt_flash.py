@@ -941,6 +941,9 @@ def decline(query, key, value, profiles, sink, window):
         return "geometry"
     if heads // kv_heads > 16 or TG_M % (heads // kv_heads):
         return "geometry"
+    split_reason = split_budget_decline(rows, keys, window)
+    if split_reason is not None:
+        return split_reason
     return None
 
 
@@ -994,6 +997,93 @@ def _positive_env_int(name: str) -> int | None:
     return value if value > 0 else None
 
 
+def _resolve_split_budget(
+    rows: int,
+    keys: int,
+    window: int,
+    *,
+    launch_form: str | None = None,
+    architecture: str | None = None,
+) -> tuple[str | None, list[tuple[int, int]] | None, str | None]:
+    """Compute ``(decline_reason, splits, error_detail)`` for one attention call.
+
+    Never silently bumps an explicit sub-tile key cap (``0 < max_keys < TILE_KEYS``)
+    up to ``TILE_KEYS`` and never emits a 32-key tile whose ``rows * TILE_KEYS``
+    exceeds ``work_budget``.
+    """
+    n_rows = max(1, int(rows))
+    n_keys = max(1, int(keys))
+    total_tiles = max(1, (n_keys + TILE_KEYS - 1) // TILE_KEYS)
+    if int(window) > 0:
+        return None, [(0, total_tiles)], None
+    effective_form = form() if launch_form is None else launch_form
+    if effective_form == "tensor":
+        return None, [(0, total_tiles)], None
+    raw_split = os.environ.get(KEY_SPLIT_ENV, "").strip().lower()
+    if raw_split in ("0", "off", "false", "no"):
+        return None, [(0, total_tiles)], None
+
+    gen = gpu_generation(architecture)
+    if gen <= 14:
+        work_budget, max_keys = SIMD_WORK_BUDGET_M1_M2, SIMD_MAX_KEYS_M1_M2
+    else:
+        work_budget, max_keys = SIMD_WORK_BUDGET_M3_M4, SIMD_MAX_KEYS_M3_M4
+
+    env_max_keys = _positive_env_int(KEY_SPLIT_ENV)
+    if env_max_keys is not None:
+        if env_max_keys < TILE_KEYS:
+            return (
+                "split_sub_tile_max_keys",
+                None,
+                (
+                    f"{KEY_SPLIT_ENV}={env_max_keys} is below the minimum "
+                    f"{TILE_KEYS}-key tile size"
+                ),
+            )
+        max_keys = env_max_keys
+    env_work = _positive_env_int(WORK_BUDGET_ENV)
+    if env_work is not None:
+        work_budget = env_work
+
+    if n_rows * n_keys <= work_budget and n_keys <= max_keys:
+        return None, [(0, total_tiles)], None
+
+    by_work = work_budget // n_rows
+    slice_keys = min(max_keys, by_work)
+    slice_tiles = slice_keys // TILE_KEYS
+    if slice_tiles < 1:
+        min_tile_work = n_rows * TILE_KEYS
+        return (
+            "split_work_budget",
+            None,
+            (
+                f"a single {TILE_KEYS}-key tile at rows={n_rows} requires "
+                f"{min_tile_work} pairs, exceeding work_budget={work_budget} "
+                f"(max_keys={max_keys})"
+            ),
+        )
+    splits = [
+        (t0, min(total_tiles, t0 + slice_tiles))
+        for t0 in range(0, total_tiles, slice_tiles)
+    ]
+    return None, splits, None
+
+
+def split_budget_decline(
+    rows: int,
+    keys: int,
+    window: int,
+    *,
+    launch_form: str | None = None,
+    architecture: str | None = None,
+) -> str | None:
+    """Return a short decline reason when explicit split budgets cannot be met by 32-key tiles."""
+    reason, _splits, _detail = _resolve_split_budget(
+        rows, keys, window, launch_form=launch_form, architecture=architecture
+    )
+    return reason
+
+
 def key_split_plan(
     rows: int,
     keys: int,
@@ -1009,38 +1099,15 @@ def key_split_plan(
     or total ``keys`` exceed the generation's watchdog budget split along the
     key axis so each Metal dispatch and command buffer finishes promptly (#422).
     Unrecognized non-tensor GPU generations fail closed to the conservative
-    M1/M2 budget.
+    M1/M2 budget. Raises ``ValueError`` when explicit sub-tile key limits or
+    tight work budgets cannot be satisfied without violating the requested cap.
     """
-    total_tiles = max(1, (int(keys) + TILE_KEYS - 1) // TILE_KEYS)
-    if int(window) > 0:
-        return [(0, total_tiles)]
-    effective_form = form() if launch_form is None else launch_form
-    if effective_form == "tensor":
-        return [(0, total_tiles)]
-    raw_split = os.environ.get(KEY_SPLIT_ENV, "").strip().lower()
-    if raw_split in ("0", "off", "false", "no"):
-        return [(0, total_tiles)]
-
-    gen = gpu_generation(architecture)
-    if gen <= 14:
-        work_budget, max_keys = SIMD_WORK_BUDGET_M1_M2, SIMD_MAX_KEYS_M1_M2
-    else:
-        work_budget, max_keys = SIMD_WORK_BUDGET_M3_M4, SIMD_MAX_KEYS_M3_M4
-
-    env_max_keys = _positive_env_int(KEY_SPLIT_ENV)
-    if env_max_keys is not None:
-        max_keys = env_max_keys
-    env_work = _positive_env_int(WORK_BUDGET_ENV)
-    if env_work is not None:
-        work_budget = env_work
-
-    if int(rows) * int(keys) <= work_budget and int(keys) <= max_keys:
-        return [(0, total_tiles)]
-
-    by_work = work_budget // max(1, int(rows))
-    slice_keys = min(max_keys, by_work)
-    slice_tiles = max(1, slice_keys // TILE_KEYS)
-    return [(t0, min(total_tiles, t0 + slice_tiles)) for t0 in range(0, total_tiles, slice_tiles)]
+    reason, splits, detail = _resolve_split_budget(
+        rows, keys, window, launch_form=launch_form, architecture=architecture
+    )
+    if reason is not None or splits is None:
+        raise ValueError(detail or f"cannot satisfy flash split budget ({reason})")
+    return splits
 
 
 _LN2 = 0.6931471805599453
@@ -1370,9 +1437,13 @@ def _select(layer, kv, rows, dtype, *, heads=None):
     if short_prompt(keys):
         return "short_prompt"
     extra = EXTRA_PEAK_BYTES + (0 if layer.sliding else _bank_bytes(kv, rows, layer.cfg, dtype))
-    if not layer.sliding and len(key_split_plan(rows, keys, 0)) > 1:
-        q_heads = int(layer.cfg.get("num_attention_heads", 24)) if heads is None else int(heads)
-        extra += split_partial_scratch_bytes(rows, heads=q_heads)
+    if not layer.sliding:
+        split_reason, splits, _detail = _resolve_split_budget(rows, keys, 0)
+        if split_reason is not None:
+            return split_reason
+        if splits is not None and len(splits) > 1:
+            q_heads = int(layer.cfg.get("num_attention_heads", 24)) if heads is None else int(heads)
+            extra += split_partial_scratch_bytes(rows, heads=q_heads)
     if not fits_route(extra):
         return "memory"
     return None
@@ -1386,8 +1457,12 @@ def select_call(keys, *, rows=None, window=0, heads=24):
     if short_prompt(keys):
         return "short_prompt"
     extra = EXTRA_PEAK_BYTES
-    if rows is not None and len(key_split_plan(int(rows), int(keys), int(window))) > 1:
-        extra += split_partial_scratch_bytes(rows, heads=heads)
+    if rows is not None:
+        split_reason, splits, _detail = _resolve_split_budget(int(rows), int(keys), int(window))
+        if split_reason is not None:
+            return split_reason
+        if splits is not None and len(splits) > 1:
+            extra += split_partial_scratch_bytes(rows, heads=heads)
     if not fits_route(extra):
         return "memory"
     return None

@@ -3088,6 +3088,9 @@ def link_paged_window_group(cache: Any) -> None:
     group = tuple(weakref.ref(entry) for entry in members)
     for entry in members:
         entry._window_group = group
+    from .attention_split import link_cache_mask_group
+
+    link_cache_mask_group(members)
 
 
 def _read_paged_offsets(members: list[Any]) -> list[int] | None:
@@ -3291,6 +3294,8 @@ class TensorOffsetVllmMetalPagedKVCache(RotaryOrigin):
         # Weak references to the adapters promoted from the same cache list
         # (link_paged_window_group); make_mask reserves the window for all.
         self._window_group: tuple[Any, ...] = ()
+        self._mtplx_mask_epoch = 0
+        self._mtplx_mask_group_id: int | None = None
 
     @classmethod
     def from_paged_cache(cls, entry: VllmMetalPagedKVCache) -> "TensorOffsetVllmMetalPagedKVCache":
@@ -3329,6 +3334,7 @@ class TensorOffsetVllmMetalPagedKVCache(RotaryOrigin):
         import mlx.core as mx
 
         self.cache[2] = value if isinstance(value, mx.array) else mx.array(value, dtype=mx.int32)
+        self._mtplx_mask_epoch += 1
 
     @property
     def capacity(self) -> int:
@@ -3379,6 +3385,7 @@ class TensorOffsetVllmMetalPagedKVCache(RotaryOrigin):
         self._append_zero_blocks(int(grown_blocks) - current_blocks)
         self.num_blocks = int(grown_blocks)
         self.grow_events += 1
+        self._mtplx_mask_epoch += 1
 
     def _leaf_slots(self) -> tuple[int, ...]:
         """The ``cache`` slots that hold per-row buffers."""
@@ -3479,6 +3486,7 @@ class TensorOffsetVllmMetalPagedKVCache(RotaryOrigin):
         self.cache[0] = flat_k.reshape(self.cache[0].shape)
         self.cache[1] = flat_v.reshape(self.cache[1].shape)
         self.cache[2] = self.cache[2] + steps
+        self._mtplx_mask_epoch += 1
         self.update_calls += 1
         self.cache_write_time_s += time.perf_counter() - started
 
@@ -3502,7 +3510,9 @@ class TensorOffsetVllmMetalPagedKVCache(RotaryOrigin):
             return mask & (linds[:, None] < rinds[None, :] + window_size)
         from .attention_split import mark_tail_causal_mask
 
-        return mark_tail_causal_mask(mask, q_len=int(N), capacity=int(self.capacity))
+        return mark_tail_causal_mask(
+            mask, q_len=int(N), capacity=int(self.capacity), cache=self
+        )
 
     def paged_attention(
         self,
@@ -3591,6 +3601,7 @@ class TensorOffsetVllmMetalPagedKVCache(RotaryOrigin):
             paged.value_cache,
             self.offset,
         ]
+        self._mtplx_mask_epoch += 1
 
     def size(self) -> int:
         import mlx.core as mx
@@ -3633,6 +3644,7 @@ class TensorOffsetVllmMetalPagedKVCache(RotaryOrigin):
                 self.cache[2] - n,
                 mx.array(0, dtype=self.cache[2].dtype),
             )
+        self._mtplx_mask_epoch += 1
         return n
 
     def empty(self) -> bool:
@@ -3910,6 +3922,7 @@ class TensorOffsetQuantizedPagedKVCache(TensorOffsetVllmMetalPagedKVCache):
                 self.cache[buf_idx], update, offset, axes=(2,)
             )
         self.cache[2] = offset + steps
+        self._mtplx_mask_epoch += 1
         self.update_calls += 1
         self.cache_write_time_s += time.perf_counter() - started
 
@@ -3989,6 +4002,7 @@ class TensorOffsetQuantizedPagedKVCache(TensorOffsetVllmMetalPagedKVCache):
         self.num_blocks = int(promoted.num_blocks)
         self.source_dtypes = promoted.source_dtypes
         self.head_dims = promoted.head_dims
+        self._mtplx_mask_epoch += 1
 
     def trim(self, n: int) -> int:
         import mlx.core as mx
@@ -4012,6 +4026,7 @@ class TensorOffsetQuantizedPagedKVCache(TensorOffsetVllmMetalPagedKVCache):
                 self.cache[2] - n,
                 mx.array(0, dtype=self.cache[2].dtype),
             )
+        self._mtplx_mask_epoch += 1
         return n
 
     def to_paged_cache(self) -> "VllmMetalPagedKVCache":
@@ -5010,6 +5025,67 @@ def snapshot_untrimmable_cache_lazy(cache: list[Any]) -> CacheSnapshot:
     return CacheSnapshot(states=tuple(states), meta_states=tuple(meta_states))
 
 
+def _entry_requires_recurrent_snapshot_state(entry: Any) -> bool:
+    """True iff ``entry`` is a non-trimmable (recurrent) cache layer whose state
+    cannot be rewound by trimming and therefore must be present in a restore
+    snapshot."""
+    if _is_trimmable(entry):
+        return False
+    if callable(getattr(entry, "is_trimmable", None)):
+        return True
+    return hasattr(entry, "state") and getattr(entry, "state", None) is not None
+
+
+def validate_cache_snapshot_for_restore(
+    cache: list[Any],
+    snapshot: CacheSnapshot,
+) -> None:
+    """Validate snapshot structure, layer parity, and recurrent-layer coverage
+    before mutating any layer of ``cache``.
+
+    Rejects unpaired ``states``/``meta_states``, mismatched layer counts
+    (including an empty paired ``CacheSnapshot((), ())`` against a non-empty
+    live cache), and missing (``None``) recurrent layer states upfront so KV
+    layers can never move to a boundary while recurrent layers stay stranded at
+    a later token.
+    """
+    if snapshot is None:
+        raise ValueError("restore_cache requires a CacheSnapshot, got None")
+    states = getattr(snapshot, "states", None)
+    meta_states = getattr(snapshot, "meta_states", None)
+    if not isinstance(states, (tuple, list)) or not isinstance(
+        meta_states, (tuple, list)
+    ):
+        raise ValueError(
+            "restore_cache snapshot must carry sequence states and meta_states"
+        )
+    if len(states) != len(meta_states):
+        raise ValueError(
+            "restore_cache snapshot states/meta_states length mismatch "
+            f"({len(states)} != {len(meta_states)})"
+        )
+    recurrent_indices = [
+        idx
+        for idx, entry in enumerate(cache)
+        if _entry_requires_recurrent_snapshot_state(entry)
+    ]
+    if recurrent_indices:
+        if len(states) != len(cache):
+            raise ValueError(
+                "restore_cache layer count mismatch: snapshot has "
+                f"{len(states)} layer(s) for a {len(cache)}-layer cache "
+                f"with recurrent layer(s) {recurrent_indices}"
+            )
+        missing_recurrent = [
+            idx for idx in recurrent_indices if states[idx] is None
+        ]
+        if missing_recurrent:
+            raise ValueError(
+                "restore_cache snapshot is missing state for non-trimmable "
+                f"recurrent layer(s) {missing_recurrent} in a {len(cache)}-layer cache"
+            )
+
+
 def restore_cache(
     cache: list[Any],
     snapshot: CacheSnapshot,
@@ -5017,6 +5093,7 @@ def restore_cache(
     restore_meta_state: bool = True,
     clone_states: bool = True,
 ) -> None:
+    validate_cache_snapshot_for_restore(cache, snapshot)
     for entry, state, meta_state in zip(cache, snapshot.states, snapshot.meta_states):
         if state is not None:
             install_view = not clone_states and _is_trimmable(entry)
@@ -5054,6 +5131,7 @@ def _restore_state_preserving_container(entry: Any, state: Any, *, clone: bool =
 
 def rollback_after_verify(cache: list[Any], snapshot: CacheSnapshot, verified_tokens: int) -> None:
     """Undo a speculative target verify pass."""
+    validate_cache_snapshot_for_restore(cache, snapshot)
     for entry in cache:
         if _is_trimmable(entry) and hasattr(entry, "trim"):
             entry.trim(verified_tokens)
@@ -5083,6 +5161,7 @@ def restore_untrimmable_cache_masked(
     (e.g. the CPU test fake) falls back to a generic per-row selection so the same
     loop drives both.
     """
+    validate_cache_snapshot_for_restore(cache, snapshot)
     for entry, state in zip(cache, snapshot.states):
         if state is None:
             continue

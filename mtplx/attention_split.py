@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import inspect
+import io
 import os
+import re
 import threading
 import weakref
 from typing import Any
@@ -39,18 +41,141 @@ def _env_enabled(name: str, *, default: bool = False) -> bool:
 _DEFAULT_GQA_PACKED_SDPA_THRESHOLD = 8192
 _NON_NAX_GQA_PACKED_SDPA_THRESHOLD = 2048
 _INT32_MAX = 0x7FFFFFFF
-_TAIL_CAUSAL_MASK_REGISTRY: dict[int, tuple[weakref.ref[mx.array], int, int]] = {}
+_UNSET = object()
+_TAIL_CAUSAL_MASK_REGISTRY: dict[
+    int,
+    tuple[
+        weakref.ref[mx.array],
+        int,
+        int,
+        weakref.ref[Any] | None,
+        int | None,
+        int | None,
+        weakref.ref[Any] | None,
+        tuple[str, str] | None,
+    ],
+] = {}
 _TAIL_CAUSAL_MASK_LOCK = threading.Lock()
+_CACHE_MASK_GROUP_COUNTER = 0
+_DOT_SINK_PRODUCER_RE = re.compile(
+    r'\{ rank=sink; "([^"]+)"; \}\s*\n(\d+) -> "\1"'
+)
+_DOT_PRIMITIVE_LABEL_RE = re.compile(r'\{ (\d+) \[label ="([^"]+)",')
 
 
-def mark_tail_causal_mask(mask: mx.array, *, q_len: int, capacity: int) -> mx.array:
+def bump_cache_mask_epoch(cache: Any) -> int:
+    """Increment ``cache._mtplx_mask_epoch`` whenever offset or buffer state changes.
+
+    Pure Python integer counter — zero host/device sync and trace-safe under
+    ``mx.compile``.
+    """
+    if cache is None:
+        return 0
+    epoch = int(getattr(cache, "_mtplx_mask_epoch", 0)) + 1
+    try:
+        cache._mtplx_mask_epoch = epoch
+    except Exception:
+        pass
+    return epoch
+
+
+def link_cache_mask_group(caches: Any) -> None:
+    """Link sibling tensor-offset caches from one model cache list for shared mask reuse.
+
+    Multi-layer models (e.g. Qwen3-Next / Qwen4) build one full-attention mask
+    via ``cache[fa_idx].make_mask(N)`` and pass it to every full-attention layer
+    in the same forward pass. Sharing a group token lets sibling layers accept
+    that mask ONLY while their own pre-update epoch matches the mask's epoch,
+    while unrelated caches (even with identical dimensions) never match.
+    """
+    global _CACHE_MASK_GROUP_COUNTER
+    if not caches:
+        return
+    members = [
+        entry
+        for entry in caches
+        if entry is not None and hasattr(entry, "_mtplx_mask_epoch")
+    ]
+    if len(members) < 2:
+        return
+    existing = getattr(members[0], "_mtplx_mask_group_id", None)
+    if existing is not None and all(
+        getattr(entry, "_mtplx_mask_group_id", None) == existing for entry in members
+    ):
+        return
+    with _TAIL_CAUSAL_MASK_LOCK:
+        _CACHE_MASK_GROUP_COUNTER += 1
+        group_id = _CACHE_MASK_GROUP_COUNTER
+    for entry in members:
+        try:
+            entry._mtplx_mask_group_id = group_id
+        except Exception:
+            pass
+
+
+def _tail_causal_mask_graph_sig(mask: mx.array) -> tuple[str, str] | None:
+    """Zero-sync sink-primitive fingerprint for a bool mask (trace-safe under ``mx.compile``).
+
+    ``mx.export_to_dot`` inspects MLX's in-memory C++ computation graph without
+    calling ``mx.eval()`` or touching device memory. Recording ONLY the mask's
+    own sink producer ``(primitive_id, label)`` (e.g. ``GreaterEqual``) stays
+    invariant when an ancestor such as ``cache.offset`` is later evaluated, while
+    immediately changing on in-place mutations like ``mask[:, 0] = False`` (which
+    replace the sink producer with a new ``SliceUpdate`` node) or materialization
+    (which drops the producer node entirely -> ``None``).
+    """
+    try:
+        buf = io.StringIO()
+        mx.export_to_dot(buf, mask)
+        text = buf.getvalue()
+        sink_match = _DOT_SINK_PRODUCER_RE.search(text)
+        if sink_match is None:
+            return None
+        node_id = sink_match.group(2)
+        label = ""
+        for node_match in _DOT_PRIMITIVE_LABEL_RE.finditer(text):
+            if node_match.group(1) == node_id:
+                label = node_match.group(2)
+                break
+        return (node_id, label)
+    except Exception:
+        return None
+
+
+def mark_tail_causal_mask(
+    mask: mx.array,
+    *,
+    q_len: int,
+    capacity: int,
+    cache: Any = None,
+) -> mx.array:
     """Record provenance for a cache-adapter tail-causal bool mask without host reads.
 
-    Trace-safe under ``mx.compile``: stores only a weak reference keyed by
-    Python object identity plus static ``(q_len, capacity)`` dimensions, so
-    entries vanish automatically on GC and never touch device data.
+    Trace-safe under ``mx.compile``: binds the mask weakref to static
+    ``(q_len, capacity)`` dimensions, the originating ``cache`` weakref (plus
+    sibling group token when linked), its monotonic ``_mtplx_mask_epoch`` and
+    offset-array identity, and a zero-sync graph fingerprint so stale-offset,
+    cross-cache, or in-place mutated masks never pass.
     """
     mask_id = id(mask)
+    cache_ref: weakref.ref[Any] | None = None
+    group_id: int | None = None
+    cache_epoch: int | None = None
+    offset_ref: weakref.ref[Any] | None = None
+    if cache is not None:
+        try:
+            cache_ref = weakref.ref(cache)
+        except TypeError:
+            cache_ref = None
+        group_id = getattr(cache, "_mtplx_mask_group_id", None)
+        cache_epoch = int(getattr(cache, "_mtplx_mask_epoch", 0))
+        offset_obj = getattr(cache, "offset", None)
+        if isinstance(offset_obj, mx.array):
+            try:
+                offset_ref = weakref.ref(offset_obj)
+            except TypeError:
+                offset_ref = None
+    graph_sig = _tail_causal_mask_graph_sig(mask)
 
     def _cleanup(_ref, key: int = mask_id) -> None:
         with _TAIL_CAUSAL_MASK_LOCK:
@@ -63,12 +188,27 @@ def mark_tail_causal_mask(mask: mx.array, *, q_len: int, capacity: int) -> mx.ar
             weakref.ref(mask, _cleanup),
             int(q_len),
             int(capacity),
+            cache_ref,
+            group_id,
+            cache_epoch,
+            offset_ref,
+            graph_sig,
         )
     return mask
 
 
-def is_proven_tail_causal_mask(mask: Any, *, q_len: int, capacity: int) -> bool:
-    """True iff ``mask`` came from our tail-causal cache-adapter ``make_mask`` helper."""
+def is_proven_tail_causal_mask(
+    mask: Any,
+    *,
+    q_len: int,
+    capacity: int,
+    cache: Any = None,
+    expected_epoch: int | None = None,
+    expected_offset: Any = _UNSET,
+) -> bool:
+    """True iff ``mask`` came from our tail-causal cache-adapter ``make_mask`` helper
+    for this exact cache (or linked sibling) at its current offset epoch and has not
+    been mutated in-place."""
     if not isinstance(mask, mx.array) or mask.dtype != mx.bool_ or mask.ndim != 2:
         return False
     if int(mask.shape[-2]) != int(q_len) or int(mask.shape[-1]) != int(capacity):
@@ -77,12 +217,76 @@ def is_proven_tail_causal_mask(mask: Any, *, q_len: int, capacity: int) -> bool:
         entry = _TAIL_CAUSAL_MASK_REGISTRY.get(id(mask))
     if entry is None:
         return False
-    ref, expected_q, expected_cap = entry
-    return (
-        ref() is mask
-        and expected_q == int(q_len)
-        and expected_cap == int(capacity)
-    )
+    (
+        ref,
+        expected_q,
+        expected_cap,
+        cache_ref,
+        recorded_group_id,
+        recorded_epoch,
+        offset_ref,
+        recorded_graph_sig,
+    ) = entry
+    if (
+        ref() is not mask
+        or expected_q != int(q_len)
+        or expected_cap != int(capacity)
+    ):
+        return False
+    if cache_ref is not None:
+        origin_cache = cache_ref()
+        if origin_cache is None:
+            return False
+        if cache is not None:
+            if origin_cache is cache:
+                live_epoch = (
+                    int(getattr(cache, "_mtplx_mask_epoch", 0))
+                    if expected_epoch is None
+                    else int(expected_epoch)
+                )
+                if live_epoch != recorded_epoch:
+                    return False
+                if offset_ref is not None:
+                    live_offset = (
+                        getattr(cache, "offset", None)
+                        if expected_offset is _UNSET
+                        else expected_offset
+                    )
+                    if offset_ref() is not live_offset:
+                        return False
+            else:
+                cache_group = getattr(cache, "_mtplx_mask_group_id", None)
+                if recorded_group_id is None or cache_group != recorded_group_id:
+                    return False
+                live_epoch = (
+                    int(getattr(cache, "_mtplx_mask_epoch", 0))
+                    if expected_epoch is None
+                    else int(expected_epoch)
+                )
+                if live_epoch != recorded_epoch:
+                    return False
+        else:
+            live_epoch = (
+                int(getattr(origin_cache, "_mtplx_mask_epoch", 0))
+                if expected_epoch is None
+                else int(expected_epoch)
+            )
+            if live_epoch != recorded_epoch:
+                return False
+            if offset_ref is not None:
+                live_offset = (
+                    getattr(origin_cache, "offset", None)
+                    if expected_offset is _UNSET
+                    else expected_offset
+                )
+                if offset_ref() is not live_offset:
+                    return False
+    elif cache is not None:
+        return False
+    if recorded_graph_sig is not None:
+        if _tail_causal_mask_graph_sig(mask) != recorded_graph_sig:
+            return False
+    return True
 
 
 def _gqa_packed_nax_available() -> bool:
@@ -568,6 +772,12 @@ def _install_split_attention_hook(attn: Any) -> bool:
         )
 
         cached_prefix_len = _cache_offset_static_int(cache)
+        pre_update_mask_epoch = (
+            int(getattr(cache, "_mtplx_mask_epoch", 0)) if cache is not None else None
+        )
+        pre_update_offset_obj = (
+            getattr(cache, "offset", None) if cache is not None else _UNSET
+        )
         blockwise_threshold = int(
             getattr(self, "_mtplx_blockwise_full_attention_threshold", 1024)
         )
@@ -697,11 +907,17 @@ def _install_split_attention_hook(attn: Any) -> bool:
         )
         if should_use_gqa_packed and isinstance(mask, mx.array):
             # Only the capacity-wide tail-causal bool mask emitted by our cache
-            # adapters' make_mask helper is equivalent to the kernel's built-in
-            # semantics; any caller-supplied or windowed bool mask (even with
-            # matching shape) must fall back to stock SDPA.
+            # adapters' make_mask helper for this exact cache & pre-update offset
+            # epoch (and not mutated in-place) is equivalent to the kernel's
+            # built-in semantics; any caller-supplied, windowed, stale-offset,
+            # cross-cache, or mutated bool mask must fall back to stock SDPA.
             should_use_gqa_packed = is_proven_tail_causal_mask(
-                mask, q_len=q_len, capacity=packed_capacity
+                mask,
+                q_len=q_len,
+                capacity=packed_capacity,
+                cache=cache,
+                expected_epoch=pre_update_mask_epoch,
+                expected_offset=pre_update_offset_obj,
             )
         if (
             gqa_packed_enabled

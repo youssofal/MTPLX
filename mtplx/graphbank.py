@@ -562,6 +562,8 @@ class TensorOffsetKVCache(RotaryOrigin):
         # adds extra offset evals.
         self._granted = False
         self.growth_after_grant = False
+        self._mtplx_mask_epoch = 0
+        self._mtplx_mask_group_id: int | None = None
 
     @classmethod
     def from_kv_cache(cls, entry: Any, *, reserve_tokens: int) -> "TensorOffsetKVCache":
@@ -601,6 +603,7 @@ class TensorOffsetKVCache(RotaryOrigin):
             if isinstance(value, mx.array)
             else mx.array(value, dtype=mx.int32)
         )
+        self._mtplx_mask_epoch += 1
 
     @property
     def state(self):
@@ -609,6 +612,7 @@ class TensorOffsetKVCache(RotaryOrigin):
     @state.setter
     def state(self, value):
         self.cache = value
+        self._mtplx_mask_epoch += 1
 
     @property
     def compile_state(self):
@@ -639,6 +643,7 @@ class TensorOffsetKVCache(RotaryOrigin):
             axis=2,
         )
         self._granted = True
+        self._mtplx_mask_epoch += 1
 
     def _concrete_offset(self):
         """The host-int offset when it is a materialized value, else None.
@@ -687,6 +692,7 @@ class TensorOffsetKVCache(RotaryOrigin):
             self.cache[0][:, :, off_i:end, :] = keys
             self.cache[1][:, :, off_i:end, :] = values
             self.cache[2] = self.cache[2] + steps
+            self._mtplx_mask_epoch += 1
             return self.cache[0], self.cache[1]
         # Compiled trace: keep the compile-visible functional path so
         # mx.compile(inputs=..., outputs=...) can donate the buffers in the
@@ -717,6 +723,7 @@ class TensorOffsetKVCache(RotaryOrigin):
             axes=(2,),
         )
         self.cache[2] = self.cache[2] + steps
+        self._mtplx_mask_epoch += 1
         return self.cache[0], self.cache[1]
 
     def make_mask(self, N: int, window_size=None, return_array: bool = False):
@@ -731,7 +738,7 @@ class TensorOffsetKVCache(RotaryOrigin):
             return mask & (linds[:, None] < rinds[None, :] + window_size)
         from .attention_split import mark_tail_causal_mask
 
-        return mark_tail_causal_mask(mask, q_len=int(N), capacity=capacity)
+        return mark_tail_causal_mask(mask, q_len=int(N), capacity=capacity, cache=self)
 
     def size(self):
         value = self.cache[2]
@@ -779,6 +786,7 @@ class TensorOffsetKVCache(RotaryOrigin):
                 self.cache[2] - n,
                 mx.array(0, dtype=self.cache[2].dtype),
             )
+        self._mtplx_mask_epoch += 1
         return n
 
     def empty(self):
@@ -1556,9 +1564,11 @@ def promote_kv_cache_offsets(
             ),
         )
         promoted += 1
+    from .attention_split import link_cache_mask_group
     from .cache_state import link_paged_window_group
 
     link_paged_window_group(cache)
+    link_cache_mask_group(cache)
     return promoted, failures
 
 
@@ -5398,6 +5408,9 @@ class CompiledVerifyBank:
                 for slot, leaf in enumerate(entry.cache):
                     twin[slot] = leaf
             shadow[idx] = twin
+        from .attention_split import link_cache_mask_group
+
+        link_cache_mask_group(shadow)
         self._shadow = shadow
         self._shadow_signature = signature
         # New shadow objects invalidate closures compiled over the old ones.
@@ -6050,6 +6063,9 @@ class CompiledVerifyBank:
                 for slot, leaf in enumerate(entry.cache[:_n]):
                     twin[slot] = _copy_state_leaf(leaf)
             clone[idx] = twin
+        from .attention_split import link_cache_mask_group
+
+        link_cache_mask_group(clone)
         return clone
 
     def _parity2_record(self) -> dict[str, Any]:

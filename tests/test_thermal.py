@@ -359,8 +359,10 @@ def test_smart_fan_controller_detach_never_touches_hardware(monkeypatch):
     controller.begin_request("req")
     assert controller.wait_for_ramp(5.0) is True
 
-    status = controller.detach()
+    drained = controller.detach()
 
+    assert drained is True
+    status = controller.status()
     assert status["active"] is False
     assert status["commanded_max"] is False
     # detach() must NOT issue `thermalforge auto` — an external owner (Max
@@ -2353,7 +2355,7 @@ def test_smart_fan_detach_drains_in_flight_step_and_restore_before_max_mode(monk
         detach_done = _threading.Event()
 
         def switch_to_max():
-            ctrl.detach(wait_s=5.0)
+            assert ctrl.detach(wait_s=5.0) is True
             hw_state[0] = "max"
             detach_done.set()
 
@@ -2405,7 +2407,7 @@ def test_smart_fan_detach_drains_in_flight_step_and_restore_before_max_mode(monk
         detach2_done = _threading.Event()
 
         def switch_to_max_2():
-            ctrl2.detach(wait_s=5.0)
+            assert ctrl2.detach(wait_s=5.0) is True
             hw_state[0] = "max"
             detach2_done.set()
 
@@ -2792,4 +2794,334 @@ def test_set_thermal_profile_max_uses_v2_daemon_socket_without_sudo(monkeypatch)
     assert result["ok"] is True
     assert sent == ["max"]
     assert result["command"] == ["<thermalforge-daemon-socket>", "max"]
+
+
+def test_smart_fan_detach_timeout_returns_false_and_fences_stale_writes(monkeypatch):
+    """detach(timeout_s=...) MUST return False when an in-flight hardware write
+    has not drained before timeout, True once drained, and fence all subsequent
+    retries or fallback auto-restores after _detach_epoch increments."""
+    entered = _threading.Event()
+    release = _threading.Event()
+    rpm_calls: list[int] = []
+    restore_calls: list[str] = []
+
+    _patch_smart_fan_hardware(monkeypatch, [])
+    monkeypatch.setattr(
+        thermal,
+        "soc_temperature_c",
+        lambda: {"ok": True, "celsius": 76.0, "sensor": "TCMb"},
+    )
+    monkeypatch.setattr(
+        thermal,
+        "restore_thermal_profile_verified",
+        lambda **_kw: restore_calls.append("restore") or {"ok": True},
+    )
+
+    def wedged_set_rpm(rpm):
+        rpm_calls.append(rpm)
+        entered.set()
+        assert release.wait(timeout=5.0)
+        # Return failure so an unfenced worker would attempt retry #2!
+        return {"ok": False, "rpm": rpm, "hw_mutated": True, "restore_verified": False}
+
+    monkeypatch.setattr(thermal, "set_fan_rpm", wedged_set_rpm)
+
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    try:
+        ctrl.begin_request("r1")
+        assert entered.wait(timeout=5.0)
+
+        # Short timeout while wedged_set_rpm is still in flight MUST return False!
+        assert ctrl.detach(timeout_s=0.05) is False
+
+        # Release the in-flight write: worker must NOT retry and must NOT restore.
+        release.set()
+        assert ctrl.detach(timeout_s=2.0) is True
+        _time.sleep(0.05)
+        assert len(rpm_calls) == 1
+        assert restore_calls == []
+        status = ctrl.status()
+        assert status["active"] is False
+        assert status["commanded_max"] is False
+        assert status["current_level"] == 0
+    finally:
+        release.set()
+        ctrl._shutdown = True
+
+
+def test_smart_fan_detach_fences_in_flight_set_fan_rpm_cli_retry_and_fallback_restore(
+    monkeypatch,
+):
+    """If detach() fires while real set_fan_rpm() is waiting on socket RPM
+    verification, neither CLI fallback retries nor the automatic rollback to
+    Apple auto may fire after _detach_epoch increments."""
+    monkeypatch.setattr(
+        thermal, "detect_thermal_control", lambda: _FAKE_THERMALFORGE_DETECTION
+    )
+    monkeypatch.setattr(thermal, "check_and_recover_stale_max", lambda: None)
+    monkeypatch.setattr(
+        thermal, "install_max_lifecycle_hooks", lambda: (lambda: {"ok": True})
+    )
+    monkeypatch.setattr(
+        thermal,
+        "soc_temperature_c",
+        lambda: {"ok": True, "celsius": 76.0, "sensor": "TCMb"},
+    )
+
+    entered_verify = _threading.Event()
+    release_verify = _threading.Event()
+    cli_calls: list[list[str]] = []
+    rollback_calls: list[str] = []
+
+    def fake_socket(cmd, *, timeout_s=3.0):
+        return {
+            "ok": True,
+            "response": "ok",
+            "command": ["<thermalforge-daemon-socket>", cmd],
+            "protocol": "framed_v1",
+        }
+
+    def slow_verify_target(target_rpm, *, timeout_s=0.6, poll_interval_s=0.15):
+        entered_verify.set()
+        release_verify.wait(timeout=5.0)
+        return False
+
+    monkeypatch.setattr(thermal, "_daemon_socket_send", fake_socket)
+    monkeypatch.setattr(thermal, "wait_for_rpm_target", slow_verify_target)
+    monkeypatch.setattr(
+        thermal,
+        "fan_summary",
+        lambda: {
+            "ok": True,
+            "fans": [{"mode": "auto", "target_rpm": 1200, "raw": {"min_rpm": 1200, "max_rpm": 6000}}],
+        },
+    )
+    monkeypatch.setattr(
+        thermal,
+        "_run_probe",
+        lambda cmd, **_kw: cli_calls.append(list(cmd)) or {"ok": False, "stderr": "blocked"},
+    )
+    monkeypatch.setattr(
+        thermal,
+        "restore_thermal_profile_verified",
+        lambda **_kw: rollback_calls.append("auto") or {"ok": True},
+    )
+
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    try:
+        ctrl.begin_request("r-fence")
+        assert entered_verify.wait(timeout=5.0)
+        # Timed out while verify callback is still blocked -> False
+        assert ctrl.detach(timeout_s=0.05) is False
+        release_verify.set()
+        assert ctrl.detach(timeout_s=2.0) is True
+        _time.sleep(0.05)
+        # Zero CLI retries and zero fallback auto restores after detach!
+        assert cli_calls == []
+        assert rollback_calls == []
+    finally:
+        release_verify.set()
+        ctrl._shutdown = True
+
+
+def test_socket_only_v2_daemon_supports_detection_status_and_max_control_without_cli(
+    monkeypatch, _short_sock_dir
+):
+    """When no thermalforge/tgpro CLI binary is present on PATH or ~/.mtplx/bin,
+    a live verified v0.2 framed daemon socket still enables detect_thermal_control,
+    thermal_status / fan_summary (max --status), set_thermal_profile (max & auto),
+    and set_fan_rpm — matching Swift FanControlInstaller's max-hold contract."""
+    import json as _json
+    import socket as _socket
+
+    thermal.detect_thermal_control.cache_clear()
+    monkeypatch.setattr(thermal, "_find_thermalforge", lambda: None)
+    monkeypatch.setattr(thermal.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(thermal, "_daemon_socket_send", _REAL_DAEMON_SOCKET_SEND)
+    monkeypatch.setattr(
+        thermal,
+        "_run_probe",
+        lambda cmd, **_kw: (_ for _ in ()).throw(
+            AssertionError(f"CLI subprocess must not run in socket-only mode: {cmd}")
+        ),
+    )
+
+    sock_path = str(_short_sock_dir / "v2.sock")
+    monkeypatch.setattr(thermal, "THERMALFORGE_DAEMON_SOCKET", sock_path)
+    monkeypatch.setattr(
+        thermal, "THERMALFORGE_LEGACY_DAEMON_SOCKET", str(_short_sock_dir / "no-v1.sock")
+    )
+
+    fan_state = {"mode": "auto", "target_rpm": 1800, "actual_rpm": 1800}
+    seen_verbs: list[str] = []
+    stop_event = _threading.Event()
+    server = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    server.bind(sock_path)
+    server.listen(16)
+    server.settimeout(0.05)
+
+    def _serve():
+        while not stop_event.is_set():
+            try:
+                conn, _ = server.accept()
+            except _socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                req = _read_framed_json(conn)
+                verb = req["verb"]
+                seen_verbs.append(verb)
+                if verb == "version":
+                    _write_framed_json(conn, {"v": 1, "ok": True, "version": "0.2.1"})
+                elif verb == "status":
+                    payload_json = _json.dumps(
+                        {
+                            "fans": [
+                                {
+                                    "index": 0,
+                                    "mode": fan_state["mode"],
+                                    "actual_rpm": fan_state["actual_rpm"],
+                                    "target_rpm": fan_state["target_rpm"],
+                                    "min_rpm": 1500,
+                                    "max_rpm": 6000,
+                                }
+                            ],
+                            "temperatures": {"TC0P": 62.5},
+                        }
+                    )
+                    _write_framed_json(
+                        conn, {"v": 1, "ok": True, "statusJSON": payload_json}
+                    )
+                elif verb == "max":
+                    assert req["oneshot"] is True
+                    fan_state.update({"mode": "max", "target_rpm": 6000, "actual_rpm": 5900})
+                    _write_framed_json(conn, {"v": 1, "ok": True})
+                elif verb == "set":
+                    assert req["oneshot"] is True
+                    rpm = int(req["rpm"])
+                    fan_state.update({"mode": "manual", "target_rpm": rpm, "actual_rpm": rpm})
+                    _write_framed_json(conn, {"v": 1, "ok": True, "appliedRPM": rpm})
+                elif verb == "auto":
+                    fan_state.update({"mode": "auto", "target_rpm": 1800, "actual_rpm": 1800})
+                    _write_framed_json(conn, {"v": 1, "ok": True})
+
+    srv_thread = _threading.Thread(target=_serve, daemon=True)
+    srv_thread.start()
+    try:
+        # 1) Detection finds live verified v0.2 daemon socket without any CLI binary.
+        detected = thermal.detect_thermal_control()
+        assert detected["available"] is True
+        assert detected["selected"]["kind"] == "thermalforge"
+        assert detected["selected"]["path"] is None
+        assert detected["selected"]["transport"] == "daemon_socket"
+        assert detected["selected"]["supports_max_hold"] is True
+
+        # 2) max --status / thermal_status() + fan_summary() succeed via socket.
+        st = thermal.thermal_status()
+        assert st["ok"] is True
+        assert st["detection"]["available"] is True
+        summary = thermal.fan_summary()
+        assert summary["ok"] is True
+        assert summary["fans"][0]["mode"] == "auto"
+
+        # 3) Even if detect_thermal_control had cached unavailable earlier,
+        #    set_thermal_profile("performance") does NOT bail before trying v0.2 socket.
+        monkeypatch.setattr(
+            thermal,
+            "detect_thermal_control",
+            lambda: {
+                "available": False,
+                "selected": None,
+                "tools": [],
+                "instructions": thermal.INSTALL_INSTRUCTIONS["none"],
+            },
+        )
+        res_max = thermal.set_thermal_profile("performance")
+        assert res_max["ok"] is True
+        assert res_max["command"] == ["<thermalforge-daemon-socket>", "max"]
+        assert thermal.fan_summary()["fans"][0]["mode"] == "max"
+
+        # 4) Intermediate RPM set + restore to auto work socket-only too.
+        res_rpm = thermal.set_fan_rpm(3600, verify_timeout_s=0.5, verify_poll_interval_s=0.05)
+        assert res_rpm["ok"] is True
+        assert res_rpm["command"] == ["<thermalforge-daemon-socket>", "set 3600"]
+
+        res_auto = thermal.set_thermal_profile("silent")
+        assert res_auto["ok"] is True
+        assert res_auto["command"] == ["<thermalforge-daemon-socket>", "auto"]
+        assert res_auto["attempts"][0]["verified"] is True
+
+        # 5) Root ownership gate matches Swift FanControlInstaller: non-root socket
+        #    is rejected when _REQUIRE_ROOT_DAEMON_SOCKET=True.
+        monkeypatch.setattr(thermal, "_REQUIRE_ROOT_DAEMON_SOCKET", True)
+        assert thermal._detect_v2_daemon_socket() is None
+        assert thermal.set_thermal_profile("performance")["ok"] is False
+    finally:
+        stop_event.set()
+        srv_thread.join(timeout=2.0)
+        server.close()
+        clear = getattr(thermal.detect_thermal_control, "cache_clear", None)
+        if callable(clear):
+            clear()
+
+
+def test_socket_only_rejects_regular_file_symlink_and_legacy_v1_for_max_hold(
+    monkeypatch, _short_sock_dir
+):
+    """Matches Swift FanControlInstaller: symlinks, regular files, and legacy
+    v0.1 sockets without a CLI binary must NOT count as usable max-hold support."""
+    thermal.detect_thermal_control.cache_clear()
+    monkeypatch.setattr(thermal, "_find_thermalforge", lambda: None)
+    monkeypatch.setattr(thermal.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(thermal, "_daemon_socket_send", _REAL_DAEMON_SOCKET_SEND)
+
+    # Regular file at v2 socket path -> rejected.
+    reg_file = _short_sock_dir / "reg.sock"
+    reg_file.write_text("not a socket")
+    monkeypatch.setattr(thermal, "THERMALFORGE_DAEMON_SOCKET", str(reg_file))
+    monkeypatch.setattr(
+        thermal, "THERMALFORGE_LEGACY_DAEMON_SOCKET", str(_short_sock_dir / "no-v1.sock")
+    )
+    assert thermal.detect_thermal_control()["available"] is False
+    thermal.detect_thermal_control.cache_clear()
+
+    # Symlink to a real v2 socket -> rejected by lstat (non-symlink requirement).
+    real_sock = str(_short_sock_dir / "real.sock")
+    link_sock = _short_sock_dir / "link.sock"
+    link_sock.symlink_to(real_sock)
+    thread, errors = _start_unix_socket_server(
+        real_sock,
+        lambda conn: (_read_framed_json(conn), _write_framed_json(conn, {"v": 1, "ok": True, "version": "0.2.1"})),
+    )
+    try:
+        monkeypatch.setattr(thermal, "THERMALFORGE_DAEMON_SOCKET", str(link_sock))
+        assert thermal._is_v2_socket_inode_valid(str(link_sock)) is False
+        assert thermal.detect_thermal_control()["available"] is False
+    finally:
+        # Connect once so the single-accept test server exits cleanly.
+        import socket as _socket
+
+        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as c:
+            c.connect(real_sock)
+            _write_framed_json(c, {"v": 1, "verb": "version", "oneshot": False})
+            _read_framed_json(c)
+        thread.join(timeout=2.0)
+        assert not errors
+        thermal.detect_thermal_control.cache_clear()
+
+    # Legacy v0.1 socket alone (no CLI, no v0.2 socket) -> NOT valid for max hold.
+    v1_path = str(_short_sock_dir / "v1.sock")
+    monkeypatch.setattr(
+        thermal, "THERMALFORGE_DAEMON_SOCKET", str(_short_sock_dir / "absent-v2.sock")
+    )
+    monkeypatch.setattr(thermal, "THERMALFORGE_LEGACY_DAEMON_SOCKET", v1_path)
+    t1, errs1 = _start_unix_socket_server(
+        v1_path, lambda conn: (conn.recv(1024), conn.sendall(b"0.1.4\n"))
+    )
+    # Wait until the server is bound, then verify max-hold detection refuses v0.1.
+    assert thermal._detect_v2_daemon_socket(timeout_s=1.0) is None
+    t1.join(timeout=2.0)
+    assert not errs1
+    thermal.detect_thermal_control.cache_clear()
 

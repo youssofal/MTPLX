@@ -13,6 +13,7 @@ import pwd
 import re
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -83,12 +84,79 @@ def _run_probe(command: list[str], *, timeout_s: float = 3.0) -> dict[str, Any]:
 # the menu bar app.
 THERMALFORGE_DAEMON_SOCKET = "/var/run/thermalforge.sock"
 THERMALFORGE_LEGACY_DAEMON_SOCKET = "/tmp/thermalforge.sock"
+_PROD_DAEMON_SOCKET_PATHS = frozenset(
+    {THERMALFORGE_DAEMON_SOCKET, THERMALFORGE_LEGACY_DAEMON_SOCKET}
+)
+# Production checks require the daemon Unix socket at /var/run/thermalforge.sock
+# to be a non-symlink S_ISSOCK inode owned by root (st_uid == 0), matching
+# Swift's FanControlInstaller.isLiveDaemonSocket(at:). Unit tests pointing
+# THERMALFORGE_DAEMON_SOCKET at a temporary socket skip the root-uid check
+# unless _REQUIRE_ROOT_DAEMON_SOCKET is explicitly set to True.
+_REQUIRE_ROOT_DAEMON_SOCKET: bool | None = None
 THERMALFORGE_PROTOCOL_VERSION = 1
 THERMALFORGE_MAX_REQUEST_BYTES = 4 * 1024
 THERMALFORGE_MAX_RESPONSE_BYTES = 64 * 1024
 _THERMALFORGE_HOLD_VERBS = frozenset({"max", "set", "setfan"})
 _THERMALFORGE_NON_HOLD_VERBS = frozenset({"auto", "status", "state", "heartbeat", "version"})
 _THERMALFORGE_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)(?:\.(\d+))?")
+
+# Thread-local detach fence set by SmartFanController worker threads around
+# hardware operations. Any retry or fallback auto-restore inside set_fan_rpm /
+# set_thermal_profile / restore_thermal_profile_verified checks _hw_op_fenced()
+# so once detach() increments _detach_epoch, no subsequent hardware write or
+# fallback restore can fire on that worker thread.
+_THERMAL_OP_FENCE = threading.local()
+
+
+@contextmanager
+def _hw_fence(predicate: Any) -> Iterator[None]:
+    prev = getattr(_THERMAL_OP_FENCE, "predicate", None)
+    _THERMAL_OP_FENCE.predicate = predicate
+    try:
+        yield
+    finally:
+        _THERMAL_OP_FENCE.predicate = prev
+
+
+def _hw_op_fenced() -> bool:
+    pred = getattr(_THERMAL_OP_FENCE, "predicate", None)
+    if pred is None:
+        return False
+    try:
+        return bool(pred())
+    except Exception:
+        return False
+
+
+def _is_v2_socket_inode_valid(
+    socket_path: str | None,
+    *,
+    require_root: bool | None = None,
+) -> bool:
+    """Validate a ThermalForge v0.2+ daemon Unix socket inode via ``lstat``.
+
+    Mirrors Swift's ``FanControlInstaller.isLiveDaemonSocket(at:)``: refuses
+    symlinks, regular files, missing paths, and (for production paths or when
+    explicitly enabled) non-root-owned sockets so an unprivileged file can
+    never spoof ThermalForge.
+    """
+    if not socket_path:
+        return False
+    try:
+        st = os.lstat(socket_path)
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(st.st_mode):
+        return False
+    if require_root is not None:
+        must_be_root = bool(require_root)
+    elif _REQUIRE_ROOT_DAEMON_SOCKET is not None:
+        must_be_root = bool(_REQUIRE_ROOT_DAEMON_SOCKET)
+    else:
+        must_be_root = socket_path in _PROD_DAEMON_SOCKET_PATHS
+    if must_be_root and st.st_uid != 0:
+        return False
+    return True
 
 
 def _recv_exact(sock: socket.socket, count: int) -> bytes | None:
@@ -158,7 +226,7 @@ def _daemon_socket_send_legacy(
     timeout_s: float = 3.0,
 ) -> dict[str, Any] | None:
     """Send one newline-terminated command to a v0.1.x ThermalForge daemon socket."""
-    if not os.path.exists(socket_path):
+    if not _is_v2_socket_inode_valid(socket_path):
         return None
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -186,7 +254,7 @@ def _daemon_socket_send_framed(
     """Send one length-prefixed JSON frame to a v0.2+ ThermalForge daemon socket."""
     import json as _local_json
 
-    if not os.path.exists(socket_path):
+    if not _is_v2_socket_inode_valid(socket_path):
         return None
     req = _build_framed_request(command)
     if req is None:
@@ -354,6 +422,67 @@ def _bundled_thermalforge_path() -> str | None:
     return None
 
 
+def _detect_v2_daemon_socket(*, timeout_s: float = 1.0) -> dict[str, Any] | None:
+    """Detect a live, protocol-verified ThermalForge v0.2+ daemon socket.
+
+    Unifies socket-only max-hold detection with Swift's
+    ``FanControlInstaller.helperPresent(requireMaxHold: true)``: a live v0.2+
+    framed socket (``/var/run/thermalforge.sock``) supports unsupervised
+    ``max`` holds even when no standalone CLI executable is on PATH, whereas
+    legacy v0.1 newline sockets (``/tmp/thermalforge.sock``) never qualify on
+    their own.
+    """
+    socket_path = THERMALFORGE_DAEMON_SOCKET
+    if (
+        socket_path
+        and os.path.lexists(socket_path)
+        and not _is_v2_socket_inode_valid(socket_path)
+    ):
+        return None
+    probe = _daemon_socket_send("version", timeout_s=timeout_s)
+    version_text: str | None = None
+    if probe is not None and probe.get("protocol") == "framed_v1" and probe.get("ok"):
+        version_text = str(probe.get("response") or "0.2+")
+    else:
+        probe = _daemon_socket_send("status", timeout_s=timeout_s)
+        if probe is not None and probe.get("protocol") == "framed_v1" and probe.get("ok"):
+            payload = probe.get("payload") if isinstance(probe.get("payload"), dict) else {}
+            version_text = str(payload.get("version") or "0.2+")
+        else:
+            return None
+    return {
+        "kind": "thermalforge",
+        "path": None,
+        "transport": "daemon_socket",
+        "socket_path": probe.get("socket_path") or socket_path,
+        "protocol": "framed_v1",
+        "supports_max_hold": True,
+        "version": {
+            "ok": True,
+            "command": probe.get("command") or ["<thermalforge-daemon-socket>", "version"],
+            "returncode": 0,
+            "stdout": version_text or "0.2+",
+            "stderr": "",
+        },
+    }
+
+
+def _resolve_live_detection(detection: dict[str, Any]) -> dict[str, Any]:
+    """If cached/initial detection found no CLI tool, still probe for a live
+    verified v0.2 daemon socket before bailing out."""
+    if detection.get("selected"):
+        return detection
+    v2_daemon = _detect_v2_daemon_socket()
+    if v2_daemon is None:
+        return detection
+    updated = dict(detection)
+    updated["available"] = True
+    updated["selected"] = v2_daemon
+    updated["tools"] = [v2_daemon]
+    updated["instructions"] = INSTALL_INSTRUCTIONS["thermalforge"]
+    return updated
+
+
 @lru_cache(maxsize=1)
 def detect_thermal_control() -> dict[str, Any]:
     thermalforge = _find_thermalforge()
@@ -364,14 +493,20 @@ def detect_thermal_control() -> dict[str, Any]:
             {
                 "kind": "thermalforge",
                 "path": thermalforge,
+                "supports_max_hold": True,
                 "version": _version(thermalforge),
             }
         )
+    else:
+        v2_daemon = _detect_v2_daemon_socket()
+        if v2_daemon is not None:
+            tools.append(v2_daemon)
     if tgpro:
         tools.append(
             {
                 "kind": "tgpro",
                 "path": tgpro,
+                "supports_max_hold": True,
                 "version": _version(tgpro),
             }
         )
@@ -388,7 +523,9 @@ def detect_thermal_control() -> dict[str, Any]:
 
 
 def _profile_command_candidates(tool: dict[str, Any], profile: str) -> list[list[str]]:
-    path = str(tool["path"])
+    path = str(tool.get("path") or "").strip()
+    if not path:
+        return []
     kind = str(tool["kind"])
     if kind == "thermalforge":
         # ThermalForge v0.1.5+ / v0.2+ routes `max` / `auto` / `set` through
@@ -431,7 +568,9 @@ def _profile_command_candidates(tool: dict[str, Any], profile: str) -> list[list
 
 
 def _status_command_candidates(tool: dict[str, Any]) -> list[list[str]]:
-    path = str(tool["path"])
+    path = str(tool.get("path") or "").strip()
+    if not path:
+        return []
     kind = str(tool["kind"])
     if kind == "thermalforge":
         # ThermalForge `status` already emits JSON.
@@ -445,11 +584,49 @@ def _status_command_candidates(tool: dict[str, Any]) -> list[list[str]]:
 
 
 def thermal_status() -> dict[str, Any]:
-    detection = detect_thermal_control()
+    detection = _resolve_live_detection(detect_thermal_control())
     selected = detection.get("selected")
     if not selected:
         return {"ok": False, "detection": detection, "status": None}
-    attempts = [_run_probe(command) for command in _status_command_candidates(selected)]
+    attempts: list[dict[str, Any]] = []
+    if str(selected.get("kind")) == "thermalforge":
+        sock_res = _daemon_socket_send("status")
+        if sock_res is not None:
+            payload = (
+                sock_res.get("payload")
+                if isinstance(sock_res.get("payload"), dict)
+                else {}
+            )
+            status_json = payload.get("statusJSON")
+            if (
+                status_json is None
+                and sock_res.get("ok")
+                and str(sock_res.get("response") or "").lstrip().startswith("{")
+            ):
+                status_json = str(sock_res["response"])
+            sock_ok = (
+                bool(sock_res.get("ok"))
+                and sock_res.get("protocol") == "framed_v1"
+                and status_json is not None
+            )
+            sock_attempt = {
+                "command": sock_res["command"],
+                "returncode": 0 if sock_ok else 1,
+                "stdout": str(status_json) if status_json is not None else "",
+                "stderr": "" if sock_ok else str(sock_res.get("response") or ""),
+                "ok": sock_ok,
+                "protocol": sock_res.get("protocol"),
+                "socket_path": sock_res.get("socket_path"),
+            }
+            attempts.append(sock_attempt)
+            if sock_ok:
+                return {
+                    "ok": True,
+                    "detection": detection,
+                    "status": sock_attempt,
+                    "attempts": attempts,
+                }
+    attempts.extend(_run_probe(command) for command in _status_command_candidates(selected))
     first_ok = next((attempt for attempt in attempts if attempt["ok"]), None)
     return {
         "ok": first_ok is not None,
@@ -761,12 +938,14 @@ def wait_for_auto_fans(
 
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     while True:
+        if _hw_op_fenced():
+            return False
         try:
             if _summary_indicates_auto(fan_summary()):
                 return True
         except Exception:
             pass
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= deadline or _hw_op_fenced():
             return False
         time.sleep(max(0.05, float(poll_interval_s)))
 
@@ -804,7 +983,7 @@ def set_thermal_profile_verified(
             except Exception:
                 pass
 
-    detection = detect_thermal_control()
+    detection = _resolve_live_detection(detect_thermal_control())
     if not detection.get("available"):
         return {
             "ok": False,
@@ -818,7 +997,7 @@ def set_thermal_profile_verified(
 
     selected = detection["selected"]
     tool_kind = selected.get("kind")
-    tool_path = selected.get("path")
+    tool_path = selected.get("path") or selected.get("socket_path") or "<daemon-socket>"
     _emit(f"[max] fan tool: {tool_kind} ({tool_path})")
 
     baseline = fan_summary()
@@ -971,12 +1150,30 @@ def restore_thermal_profile_verified(
             except Exception:
                 pass
 
+    if _hw_op_fenced():
+        return {
+            "ok": False,
+            "cancelled": True,
+            "profile": "silent",
+            "set_result": None,
+            "after": None,
+            "message": "fan restore cancelled after detach",
+        }
     _emit("[max] restoring fans to Apple auto curve...")
     set_result = set_thermal_profile("silent")
+    if _hw_op_fenced():
+        return {
+            "ok": False,
+            "cancelled": True,
+            "profile": "silent",
+            "set_result": set_result,
+            "after": None,
+            "message": "fan restore cancelled after detach",
+        }
     deadline = time.monotonic() + max(0.0, float(settle_timeout_s))
     after = fan_summary()
     while bool(set_result.get("ok")) and not _summary_indicates_auto(after):
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= deadline or _hw_op_fenced():
             break
         time.sleep(max(0.1, float(poll_interval_s)))
         after = fan_summary()
@@ -1712,7 +1909,7 @@ class MaxSession:
                 "could not be verified; leaving the marker for the next status check"
             )
 
-        detection = detect_thermal_control()
+        detection = _resolve_live_detection(detect_thermal_control())
         if not detection.get("available"):
             verified = set_thermal_profile_verified("performance", log=self._emit)
             self.thermal["verified"] = verified
@@ -1915,13 +2112,15 @@ def wait_for_rpm_target(
     """Poll fan status until every fan reflects ``target_rpm`` in manual mode."""
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     while True:
+        if _hw_op_fenced():
+            return False
         try:
             if _verify_rpm_target(fan_summary(), target_rpm):
                 return True
         except Exception:
             pass
         now = time.monotonic()
-        if now >= deadline:
+        if now >= deadline or _hw_op_fenced():
             return False
         time.sleep(min(max(0.05, float(poll_interval_s)), deadline - now))
 
@@ -1942,7 +2141,7 @@ def set_fan_rpm(
     hardware pinned in manual mode.
     """
     target_rpm = max(1000, int(rpm))
-    detection = detect_thermal_control()
+    detection = _resolve_live_detection(detect_thermal_control())
     selected = detection.get("selected")
     if not selected or str(selected.get("kind")) != "thermalforge":
         return {
@@ -1957,8 +2156,10 @@ def set_fan_rpm(
             "attempts": [],
             "message": "ThermalForge is required to set intermediate fan RPM.",
         }
-    path = str(selected["path"])
-    if _prefer_non_sudo_thermalforge_cli(selected):
+    path = str(selected.get("path") or "").strip()
+    if not path:
+        commands: list[list[str]] = []
+    elif _prefer_non_sudo_thermalforge_cli(selected):
         commands = [
             [path, "set", str(target_rpm)],
             ["sudo", "-n", path, "set", str(target_rpm)],
@@ -1977,16 +2178,46 @@ def set_fan_rpm(
             "restore": None,
             "restore_verified": True,
             "detection": detection,
-            "command": commands[0],
+            "command": (
+                commands[0]
+                if commands
+                else ["<thermalforge-daemon-socket>", f"set {target_rpm}"]
+            ),
             "attempts": [],
         }
     attempts: list[dict[str, Any]] = []
     wrote_manual = False
+    if _hw_op_fenced():
+        return {
+            "ok": False,
+            "cancelled": True,
+            "rpm": target_rpm,
+            "dry_run": False,
+            "hw_mutated": False,
+            "restore": None,
+            "restore_verified": False,
+            "detection": detection,
+            "attempts": attempts,
+            "message": "fan RPM write cancelled after detach",
+        }
     sock_res = _daemon_socket_send(f"set {target_rpm}")
     if sock_res is not None:
         attempts.append(sock_res)
         if sock_res.get("ok"):
             wrote_manual = True
+            if _hw_op_fenced():
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "rpm": target_rpm,
+                    "dry_run": False,
+                    "hw_mutated": wrote_manual,
+                    "restore": None,
+                    "restore_verified": False,
+                    "detection": detection,
+                    "attempts": attempts,
+                    "message": "fan RPM verification cancelled after detach",
+                }
             verified = wait_for_rpm_target(
                 target_rpm,
                 timeout_s=verify_timeout_s,
@@ -2006,10 +2237,36 @@ def set_fan_rpm(
                     "attempts": attempts,
                 }
     for command in commands:
+        if _hw_op_fenced():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "rpm": target_rpm,
+                "dry_run": False,
+                "hw_mutated": wrote_manual,
+                "restore": None,
+                "restore_verified": False,
+                "detection": detection,
+                "attempts": attempts,
+                "message": "fan RPM retry cancelled after detach",
+            }
         result = _run_probe(command, timeout_s=15.0)
         attempts.append(result)
         if result.get("ok"):
             wrote_manual = True
+            if _hw_op_fenced():
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "rpm": target_rpm,
+                    "dry_run": False,
+                    "hw_mutated": wrote_manual,
+                    "restore": None,
+                    "restore_verified": False,
+                    "detection": detection,
+                    "attempts": attempts,
+                    "message": "fan RPM verification cancelled after detach",
+                }
             verified = wait_for_rpm_target(
                 target_rpm,
                 timeout_s=verify_timeout_s,
@@ -2031,6 +2288,19 @@ def set_fan_rpm(
     restore_result: dict[str, Any] | None = None
     restore_verified = not wrote_manual
     if wrote_manual:
+        if _hw_op_fenced():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "rpm": target_rpm,
+                "dry_run": False,
+                "hw_mutated": wrote_manual,
+                "restore": None,
+                "restore_verified": False,
+                "detection": detection,
+                "attempts": attempts,
+                "message": "fan RPM fallback auto restore cancelled after detach",
+            }
         # At least one manual write was accepted by the controller, yet
         # verification failed. Roll back to Apple auto immediately so
         # hardware is never left stranded in manual mode.
@@ -2339,14 +2609,29 @@ class SmartFanController:
             self._wait_until_restored()
         return self.status()
 
-    def detach(self, *, wait_s: float | None = None) -> dict[str, Any]:
+    def detach(
+        self,
+        timeout_s: float | None = None,
+        *,
+        wait_s: float | None = None,
+    ) -> bool:
         """Drop all leases and pending fan work WITHOUT issuing new hardware commands.
 
         Drains any in-flight Smart hardware operation on another thread before
         returning so a caller switching directly to Max mode cannot be
         overwritten by a stale Smart write or restore.
+
+        Returns ``True`` ONLY if every in-flight hardware operation drained
+        cleanly before returning; returns ``False`` if ``timeout_s`` elapsed
+        while a hardware write is still in flight (or if invoked re-entrantly
+        from an active hardware operation thread).
         """
-        drain_s = self._DETACH_DRAIN_TIMEOUT_S if wait_s is None else max(0.0, float(wait_s))
+        if timeout_s is not None:
+            drain_s = max(0.0, float(timeout_s))
+        elif wait_s is not None:
+            drain_s = max(0.0, float(wait_s))
+        else:
+            drain_s = self._DETACH_DRAIN_TIMEOUT_S
         with self._cond:
             self._active_requests.clear()
             self._generation += 1
@@ -2386,7 +2671,7 @@ class SmartFanController:
                     if remaining <= 0:
                         break
                     self._cond.wait(timeout=remaining)
-            return self._status_locked()
+            return self._hw_op_depth == 0
 
     def wait_for_ramp(self, timeout_s: float = 10.0) -> bool:
         """Block until the worker has commanded a fan boost (True) or failed (False)."""
@@ -2585,7 +2870,7 @@ class SmartFanController:
             elif action == "probe_actual":
                 self._do_probe_actual(expected_detach_epoch=action_epoch)
             elif action == "probe_activity":
-                self._do_probe_activity()
+                self._do_probe_activity(expected_detach_epoch=action_epoch)
             elif action == "probe_soak":
                 self._do_probe_soak(expected_detach_epoch=action_epoch)
 
@@ -2621,6 +2906,10 @@ class SmartFanController:
 
     def _is_detached_locked(self, detach_epoch: int) -> bool:
         return self._detach_epoch != detach_epoch or self._shutdown
+
+    def _is_detached(self, detach_epoch: int) -> bool:
+        with self._lock:
+            return self._is_detached_locked(detach_epoch)
 
     def _do_step_active(self, *, expected_detach_epoch: int | None = None) -> None:
         with self._lock:
@@ -2721,64 +3010,65 @@ class SmartFanController:
                         return
                     self._enter_hw_op_locked()
                 try:
-                    # Arm lifecycle hooks/sidecar BEFORE issuing any manual fan
-                    # write so SIGKILL or an unverified write can never leave
-                    # hardware pinned in manual mode without a cleanup owner.
-                    if not self._ensure_lifecycle_hooks(detach_epoch):
-                        return
-                    max_attempts = 2 if initial_try else 1
-                    for _attempt in range(max_attempts):
-                        with self._lock:
-                            if (
-                                self._is_stale_generation_locked(generation)
-                                or self._is_detached_locked(detach_epoch)
-                            ):
+                    with _hw_fence(lambda: self._is_detached(detach_epoch)):
+                        # Arm lifecycle hooks/sidecar BEFORE issuing any manual fan
+                        # write so SIGKILL or an unverified write can never leave
+                        # hardware pinned in manual mode without a cleanup owner.
+                        if not self._ensure_lifecycle_hooks(detach_epoch):
+                            return
+                        max_attempts = 2 if initial_try else 1
+                        for _attempt in range(max_attempts):
+                            with self._lock:
+                                if (
+                                    self._is_stale_generation_locked(generation)
+                                    or self._is_detached_locked(detach_epoch)
+                                ):
+                                    break
+                            try:
+                                res = set_fan_rpm(rpm)
+                            except Exception as exc:
+                                res = {
+                                    "ok": False,
+                                    "hw_mutated": True,
+                                    "restore_verified": False,
+                                    "error": f"{type(exc).__name__}: {exc}",
+                                }
+                            if res.get("ok"):
+                                err = None
                                 break
-                        try:
-                            res = set_fan_rpm(rpm)
-                        except Exception as exc:
-                            res = {
-                                "ok": False,
-                                "hw_mutated": True,
-                                "restore_verified": False,
-                                "error": f"{type(exc).__name__}: {exc}",
-                            }
-                        if res.get("ok"):
-                            err = None
-                            break
-                        err = str(res.get("message") or res.get("error") or "set_fan_rpm failed")
+                            err = str(res.get("message") or res.get("error") or "set_fan_rpm failed")
+                            if res.get("unsupported_controller") or res.get("cancelled"):
+                                break
                         if res.get("unsupported_controller"):
-                            break
-                    if res.get("unsupported_controller"):
-                        with self._lock:
-                            if (
-                                self._is_stale_generation_locked(generation)
-                                or self._is_detached_locked(detach_epoch)
-                            ):
-                                return
-                            self._intermediate_unsupported = True
-                            self._last_active_temp_c = temp_c
-                            self._last_active_sensor = sensor
-                            self._requested_level = desired_level
-                            self._clear_step_failure_locked()
-                        self._do_ramp(
-                            expected_generation=generation,
-                            expected_detach_epoch=detach_epoch,
-                        )
-                        with self._cond:
-                            if (
-                                self._is_stale_generation_locked(generation)
-                                or self._is_detached_locked(detach_epoch)
-                            ):
-                                return
-                            self._step_evaluated_generation = max(
-                                self._step_evaluated_generation, generation
+                            with self._lock:
+                                if (
+                                    self._is_stale_generation_locked(generation)
+                                    or self._is_detached_locked(detach_epoch)
+                                ):
+                                    return
+                                self._intermediate_unsupported = True
+                                self._last_active_temp_c = temp_c
+                                self._last_active_sensor = sensor
+                                self._requested_level = desired_level
+                                self._clear_step_failure_locked()
+                            self._do_ramp(
+                                expected_generation=generation,
+                                expected_detach_epoch=detach_epoch,
                             )
-                            self._next_temp_probe_at = (
-                                time.monotonic() + self._ACTIVE_TEMP_POLL_S
-                            )
-                            self._cond.notify_all()
-                        return
+                            with self._cond:
+                                if (
+                                    self._is_stale_generation_locked(generation)
+                                    or self._is_detached_locked(detach_epoch)
+                                ):
+                                    return
+                                self._step_evaluated_generation = max(
+                                    self._step_evaluated_generation, generation
+                                )
+                                self._next_temp_probe_at = (
+                                    time.monotonic() + self._ACTIVE_TEMP_POLL_S
+                                )
+                                self._cond.notify_all()
+                            return
                     now = time.monotonic()
                     with self._cond:
                         if self._is_detached_locked(detach_epoch):
@@ -2863,16 +3153,17 @@ class SmartFanController:
                     return
                 self._enter_hw_op_locked()
             try:
-                try:
-                    res = set_thermal_profile("silent")
-                except Exception as exc:
-                    res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                verified_auto = False
-                if res.get("ok"):
-                    verified_auto = wait_for_auto_fans(
-                        timeout_s=FAN_RPM_VERIFY_TIMEOUT_S,
-                        poll_interval_s=FAN_RPM_VERIFY_POLL_INTERVAL_S,
-                    )
+                with _hw_fence(lambda: self._is_detached(detach_epoch)):
+                    try:
+                        res = set_thermal_profile("silent")
+                    except Exception as exc:
+                        res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                    verified_auto = False
+                    if res.get("ok") and not self._is_detached(detach_epoch):
+                        verified_auto = wait_for_auto_fans(
+                            timeout_s=FAN_RPM_VERIFY_TIMEOUT_S,
+                            poll_interval_s=FAN_RPM_VERIFY_POLL_INTERVAL_S,
+                        )
                 now = time.monotonic()
                 with self._cond:
                     if self._is_detached_locked(detach_epoch):
@@ -3000,38 +3291,41 @@ class SmartFanController:
             requested_at = self._ramp_requested_at or time.monotonic()
             self._enter_hw_op_locked()
         try:
-            if not self._ensure_lifecycle_hooks(detach_epoch):
-                return
-            result: dict[str, Any] | None = None
-            error: str | None = None
-            ok = False
-            wrote_max = False
-            attempts = 0
-            for _attempt in range(2):
-                with self._lock:
-                    if (
-                        self._is_stale_generation_locked(generation)
-                        or self._is_detached_locked(detach_epoch)
-                    ):
+            with _hw_fence(lambda: self._is_detached(detach_epoch)):
+                if not self._ensure_lifecycle_hooks(detach_epoch):
+                    return
+                result: dict[str, Any] | None = None
+                error: str | None = None
+                ok = False
+                wrote_max = False
+                attempts = 0
+                for _attempt in range(2):
+                    with self._lock:
+                        if (
+                            self._is_stale_generation_locked(generation)
+                            or self._is_detached_locked(detach_epoch)
+                        ):
+                            break
+                    attempts += 1
+                    try:
+                        result = set_thermal_profile("performance")
+                    except Exception as exc:
+                        result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                    if result.get("cancelled") or self._is_detached(detach_epoch):
                         break
-                attempts += 1
-                try:
-                    result = set_thermal_profile("performance")
-                except Exception as exc:
-                    result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                if not result.get("ok"):
-                    error = str(result.get("message") or result.get("error") or "max command failed")
-                    continue
-                wrote_max = True
-                try:
-                    summary = fan_summary()
-                except Exception as exc:
-                    summary = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                if _summary_indicates_max(summary):
-                    ok = True
-                    error = None
-                    break
-                error = "daemon accepted the command but is not commanding max target RPM"
+                    if not result.get("ok"):
+                        error = str(result.get("message") or result.get("error") or "max command failed")
+                        continue
+                    wrote_max = True
+                    try:
+                        summary = fan_summary()
+                    except Exception as exc:
+                        summary = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                    if _summary_indicates_max(summary):
+                        ok = True
+                        error = None
+                        break
+                    error = "daemon accepted the command but is not commanding max target RPM"
             now = time.monotonic()
             with self._cond:
                 if self._is_detached_locked(detach_epoch):
@@ -3123,7 +3417,15 @@ class SmartFanController:
                 )
             self._cond.notify_all()
 
-    def _do_probe_activity(self) -> None:
+    def _do_probe_activity(self, *, expected_detach_epoch: int | None = None) -> None:
+        with self._lock:
+            detach_epoch = (
+                self._detach_epoch
+                if expected_detach_epoch is None
+                else expected_detach_epoch
+            )
+            if self._is_detached_locked(detach_epoch):
+                return
         busy = True
         probe = self._activity_probe
         if probe is not None:
@@ -3133,6 +3435,8 @@ class SmartFanController:
                 busy = True
         now = time.monotonic()
         with self._cond:
+            if self._is_detached_locked(detach_epoch):
+                return
             self._next_activity_probe_at = now + self._ACTIVITY_POLL_INTERVAL_S
             if not self._active_requests:
                 self._engine_idle_since = None
@@ -3180,18 +3484,21 @@ class SmartFanController:
             self._cleanup = None
             self._enter_hw_op_locked()
         try:
-            try:
-                if cleanup is not None:
-                    result = cleanup()
-                else:
-                    result = restore_thermal_profile_verified(log=self._emit)
-                    if result.get("ok"):
-                        with self._lock:
-                            still_owner = not self._is_detached_locked(detach_epoch)
-                        if still_owner:
-                            _clear_max_marker()
-            except Exception as exc:
-                result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            with _hw_fence(lambda: self._is_detached(detach_epoch)):
+                try:
+                    if self._is_detached(detach_epoch):
+                        return
+                    if cleanup is not None:
+                        result = cleanup()
+                    else:
+                        result = restore_thermal_profile_verified(log=self._emit)
+                        if result.get("ok"):
+                            with self._lock:
+                                still_owner = not self._is_detached_locked(detach_epoch)
+                            if still_owner:
+                                _clear_max_marker()
+                except Exception as exc:
+                    result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             with self._cond:
                 if self._is_detached_locked(detach_epoch):
                     return
@@ -3256,7 +3563,7 @@ class SmartFanController:
 def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any]:
     if profile not in PROFILE_LABELS:
         raise ValueError(f"unknown thermal profile: {profile}")
-    detection = detect_thermal_control()
+    detection = _resolve_live_detection(detect_thermal_control())
     selected = detection.get("selected")
     if not selected:
         return {
@@ -3269,15 +3576,34 @@ def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any
         }
     commands = _profile_command_candidates(selected, profile)
     if dry_run:
+        if commands:
+            dry_command: list[str] | None = commands[0]
+        elif str(selected.get("kind")) == "thermalforge":
+            dry_command = [
+                "<thermalforge-daemon-socket>",
+                "max" if profile in ("performance", "max") else "auto",
+            ]
+        else:
+            dry_command = None
         return {
             "ok": True,
             "profile": profile,
             "dry_run": True,
             "detection": detection,
-            "command": commands[0] if commands else None,
+            "command": dry_command,
             "attempts": [],
         }
     attempts: list[dict[str, Any]] = []
+    if _hw_op_fenced():
+        return {
+            "ok": False,
+            "cancelled": True,
+            "profile": profile,
+            "dry_run": False,
+            "detection": detection,
+            "attempts": attempts,
+            "message": "thermal profile change cancelled after detach",
+        }
 
     # ThermalForge exposes a privileged daemon socket that resets fans as root
     # (no sudo) and, unlike the `auto` CLI, never quits the menu bar app. Prefer
@@ -3309,6 +3635,16 @@ def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any
         if reset is not None:
             attempts.append(reset)
             if reset["ok"]:
+                if _hw_op_fenced():
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "profile": profile,
+                        "dry_run": False,
+                        "detection": detection,
+                        "attempts": attempts,
+                        "message": "thermal profile verification cancelled after detach",
+                    }
                 verified = wait_for_auto_fans()
                 reset["verified"] = verified
                 if verified:
@@ -3322,6 +3658,16 @@ def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any
                     }
 
     for command in commands:
+        if _hw_op_fenced():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "profile": profile,
+                "dry_run": False,
+                "detection": detection,
+                "attempts": attempts,
+                "message": "thermal profile retry cancelled after detach",
+            }
         result = _run_probe(command, timeout_s=15.0)
         attempts.append(result)
         if result["ok"]:
@@ -3341,7 +3687,7 @@ def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any
         "attempts": attempts,
         "message": (
             "Thermal tool was detected, but MTPLX could not switch profiles "
-            "through its CLI. Check the tool's CLI syntax or run mtplx max --status."
+            "through its daemon socket or CLI. Check `mtplx max --status`."
         ),
     }
 
@@ -3798,7 +4144,7 @@ def _install_from_homebrew(
         }
 
     selected = detection["selected"]
-    daemon_path = str(selected["path"]) if selected else "thermalforge"
+    daemon_path = str(selected.get("path") or "thermalforge") if selected else "thermalforge"
     daemon_result = runner(["sudo", daemon_path, "install"], timeout_s=120.0)
     daemon_result["step"] = "sudo_thermalforge_install"
     steps.append(daemon_result)

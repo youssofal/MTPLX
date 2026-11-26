@@ -193,15 +193,13 @@ def generate(
     # MTPLX_INKLING_ROUND_COMMIT=0 keeps the deciding round and the stock commit (diagnostic).
     round_commit_on = round_commit_enabled()
     # Copy rounds of 9 to 32 rows decided on the GPU by the point-mass law the 2- to 8-row copy
-    # rounds use, instead of the host's seed-match draw (class B: off until the lead decides).
+    # rounds use, instead of the host's seed-match draw (default on for unfiltered and filtered
+    # requests alike; explicit MTPLX_INKLING_WIDE_DECISION=0 opts out uniformly).
     wide_decision = fast_round.wide_decision_enabled()
     round_seed = int(seed) if seed is not None else secrets.randbits(64)
     target_temperature = float(sampler.temperature or 0.0)
     draft_temperature = float(draft_sampler.temperature) if draft_sampler is not None else target_temperature
     filters = nucleus.request_words(sampler) if device_ok else None
-    # The old wide-copy policy applies to unfiltered requests. A filtered copy
-    # panel uses the same certified point-mass decision at every panel width.
-    wide_decision = wide_decision or filters is not None
     draft_config = draft_sampler if draft_sampler is not None else sampler
     draft_filters = (nucleus.request_words(draft_config, min_p=draft_config.min_p or sampler.min_p)
                      if device_ok else None)

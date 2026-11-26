@@ -179,7 +179,7 @@ class SystemMemory:
     level_percent: int
     free_bytes: int | None = None
     file_backed_bytes: int | None = None
-    wired_bytes: int = 0
+    wired_bytes: int | None = 0
     compressor_bytes: int | None = None
     swap_used_bytes: int | None = None
     monotonic_s: float = 0.0
@@ -191,7 +191,7 @@ class SystemMemory:
             "file_backed_bytes": (
                 None if self.file_backed_bytes is None else int(self.file_backed_bytes)
             ),
-            "wired_bytes": int(self.wired_bytes),
+            "wired_bytes": None if self.wired_bytes is None else int(self.wired_bytes),
             "compressor_bytes": (
                 None if self.compressor_bytes is None else int(self.compressor_bytes)
             ),
@@ -444,7 +444,7 @@ def read_system_memory() -> SystemMemory | None:
     return reading
 
 
-def system_memory_floors(total_bytes: int, wired_bytes: int = 0) -> tuple[int, int]:
+def system_memory_floors(total_bytes: int, wired_bytes: int | None = 0) -> tuple[int, int]:
     """(shed_floor_bytes, abort_floor_bytes) for a machine of this size and wiring.
 
     Macs at or above 48 GiB use ``max(1 GiB, 2.5% RAM, wired // 16)``. Smaller
@@ -456,7 +456,7 @@ def system_memory_floors(total_bytes: int, wired_bytes: int = 0) -> tuple[int, i
     abort = _parse_bytes(os.environ.get("MTPLX_SYSTEM_MEMORY_ABORT_FLOOR_BYTES", ""))
     if abort is None or abort <= 0:
         total = max(0, int(total_bytes))
-        wired = max(0, int(wired_bytes))
+        wired = max(0, int(wired_bytes or 0))
         large_abort = max(
             _ABORT_FLOOR_MIN_BYTES,
             int(total * _ABORT_FLOOR_FRACTION),
@@ -478,7 +478,7 @@ def system_memory_floors(total_bytes: int, wired_bytes: int = 0) -> tuple[int, i
     return int(max(shed, abort)), int(abort)
 
 
-def crash_guard_floors(total_bytes: int, wired_bytes: int = 0) -> tuple[int, int]:
+def crash_guard_floors(total_bytes: int, wired_bytes: int | None = 0) -> tuple[int, int]:
     """(shed_ceiling_bytes, free_ceiling_bytes) for in-flight crash detectors
     (``thrashing_base`` and ``compressor_full``).
 
@@ -490,7 +490,7 @@ def crash_guard_floors(total_bytes: int, wired_bytes: int = 0) -> tuple[int, int
 
     shed_floor, abort_floor = system_memory_floors(total_bytes, wired_bytes)
     total = max(0, int(total_bytes))
-    wired = max(0, int(wired_bytes))
+    wired = max(0, int(wired_bytes or 0))
     guard_abort = max(
         abort_floor,
         _ABORT_FLOOR_MIN_BYTES,
@@ -519,12 +519,13 @@ def admission_floors(reading: SystemMemory, growth_bytes: int) -> tuple[int, int
     check reads has risen with the newly wired memory, so the admission holds
     the same line across every RAM tier: a request admitted within that
     distance of the abort floor would otherwise trip late in its own prefill.
-    A reading with no wired figure keeps its RAM-share floors.
+    Even when the reading omits a baseline wired figure (``None`` or ``0``),
+    the request's own ``growth_bytes`` will become wired memory and must still
+    be counted against the floor (especially on sub-48 GiB Macs where wired
+    growth always raises the abort floor).
     """
 
-    wired = max(0, int(reading.wired_bytes or 0))
-    if wired > 0:
-        wired += max(0, int(growth_bytes))
+    wired = max(0, int(reading.wired_bytes or 0)) + max(0, int(growth_bytes))
     return system_memory_floors(reading.total_bytes, wired)
 
 

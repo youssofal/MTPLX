@@ -1367,21 +1367,55 @@ def run_kernel_selfcheck(
     return report
 
 
+_TRUNK_PROJECTION_PATHS: tuple[tuple[str, ...], ...] = (
+    ("self_attn", "q_proj"),
+    ("mlp", "gate_proj"),
+    ("mlp", "switch_mlp", "down_proj"),
+    ("mlp", "switch_mlp", "gate_proj"),
+    ("mlp", "switch_mlp"),
+    ("mlp", "shared_expert", "gate_proj"),
+    ("mlp", "shared_expert", "down_proj"),
+    ("mlp", "shared_expert"),
+    ("linear_attn", "in_proj_qkvz"),
+    ("linear_attn", "in_proj_qkv"),
+)
+
+_MOE_PROJECTION_PATHS: tuple[tuple[str, ...], ...] = (
+    ("mlp", "switch_mlp", "down_proj"),
+    ("mlp", "switch_mlp", "gate_proj"),
+    ("mlp", "switch_mlp"),
+    ("mlp", "shared_expert", "down_proj"),
+    ("mlp", "shared_expert", "gate_proj"),
+    ("mlp", "shared_expert"),
+    ("mlp", "gate_proj"),
+)
+
+
+def _walk_attr_path(root: Any, attr_path: tuple[str, ...]) -> Any | None:
+    node = root
+    for name in attr_path:
+        node = getattr(node, name, None)
+        if node is None:
+            return None
+    return node
+
+
+def _node_floating_dtype(node: Any, mx) -> Any | None:
+    for field in ("scales", "gu_scales", "gate_up_scales", "weight", "gu_weight"):
+        arr = _node_array(node, field)
+        dt = getattr(arr, "dtype", None)
+        if dt is not None and mx.issubdtype(dt, mx.floating):
+            return dt
+    return None
+
+
 def _first_quantized_trunk_projection(model: Any) -> Any | None:
     text_model = getattr(model, "language_model", model)
     inner = getattr(text_model, "model", text_model)
     for layer in getattr(inner, "layers", []) or []:
-        for attr_path in (
-            ("self_attn", "q_proj"),
-            ("mlp", "gate_proj"),
-            ("linear_attn", "in_proj_qkvz"),
-        ):
-            node = layer
-            for name in attr_path:
-                node = getattr(node, name, None)
-                if node is None:
-                    break
-            if getattr(node, "bits", None) is not None:
+        for attr_path in _TRUNK_PROJECTION_PATHS:
+            node = _walk_attr_path(layer, attr_path)
+            if node is not None and getattr(node, "bits", None) is not None:
                 return node
     return None
 
@@ -1393,13 +1427,44 @@ def _node_array(node: Any, name: str) -> Any:
         return getattr(node, name, None)
 
 
+def _model_compute_dtype(model: Any, *, prefer_moe: bool = False):
+    """Best-effort floating compute dtype of ``model`` (None when no weights are inspectable)."""
+    import mlx.core as mx
+
+    text_model = getattr(model, "language_model", model)
+    inner = getattr(text_model, "model", text_model)
+    layers = getattr(inner, "layers", []) or []
+    paths = (
+        (*_MOE_PROJECTION_PATHS, *_TRUNK_PROJECTION_PATHS)
+        if prefer_moe
+        else _TRUNK_PROJECTION_PATHS
+    )
+    for layer in layers:
+        for attr_path in paths:
+            node = _walk_attr_path(layer, attr_path)
+            if node is None:
+                continue
+            dt = _node_floating_dtype(node, mx)
+            if dt is not None:
+                return dt
+    for root in (inner, text_model, model):
+        embed = getattr(root, "embed_tokens", None)
+        if embed is not None:
+            dt = _node_floating_dtype(embed, mx)
+            if dt is not None:
+                return dt
+    return None
+
+
 def _model_quant_signature(model: Any):
     """(dtype, bits, group_size) of the first quantized trunk projection.
 
     ``dtype`` is the compute dtype the probe fixtures are built in: an affine
-    layer's scales carry it. A layout whose scales are not floating point
-    (mxfp8 keeps E8M0 exponents as uint8) computes in bfloat16; a uint8
-    fixture made every probe fail before reaching a kernel (#677).
+    layer's scales carry it (including quantized MoE experts when attention
+    projections remain dense). A layout whose scales are not floating point
+    (mxfp8 keeps E8M0 exponents as uint8) falls back to the model's dense
+    floating compute dtype (or ``bfloat16`` if unknown); a uint8 fixture made
+    every probe fail before reaching a kernel (#677).
     """
     import mlx.core as mx
 
@@ -1407,9 +1472,9 @@ def _model_quant_signature(model: Any):
     if node is None:
         return None
     group_size = int(getattr(node, "group_size", 64) or 64)
-    dtype = getattr(_node_array(node, "scales"), "dtype", None)
-    if dtype is None or not mx.issubdtype(dtype, mx.floating):
-        dtype = mx.bfloat16
+    dtype = _node_floating_dtype(node, mx)
+    if dtype is None:
+        dtype = _model_compute_dtype(model) or mx.bfloat16
     return dtype, int(node.bits), group_size
 
 
@@ -1458,14 +1523,21 @@ def maybe_run_model_selfcheck(model: Any) -> dict[str, Any] | None:
         signature = _model_quant_signature(model)
         if signature is None:
             # Unquantized trunk: the qmm lanes never engage; still validate
-            # the dtype-generic attention/norm lanes with the model dtype.
+            # the dtype-generic attention/norm/MoE lanes with the model dtype.
             import mlx.core as mx
 
-            dtype = mx.bfloat16
+            dtype = _model_compute_dtype(model, prefer_moe=flash_next) or mx.bfloat16
             bits = 0
             group_size = 64
         else:
             dtype, bits, group_size = signature
+            if flash_next:
+                # For Flash-Next mixed-layout checkpoints (e.g. dense attention
+                # or mixed dtypes with FP16 quantized MoE experts), ensure the
+                # MoE combine probes the exact dtype the experts execute in.
+                moe_dtype = _model_compute_dtype(model, prefer_moe=True)
+                if moe_dtype is not None:
+                    dtype = moe_dtype
         report = run_kernel_selfcheck(
             dtype,
             bits,

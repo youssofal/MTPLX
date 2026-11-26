@@ -843,6 +843,36 @@ class TestSmallMacGuardFloors:
         assert base_abort < g1_abort < g2_abort, (ram_gib, base_abort, g1_abort, g2_abort)
         assert base_shed < g1_shed < g2_shed, (ram_gib, base_shed, g1_shed, g2_shed)
 
+    @pytest.mark.parametrize("wired_missing", [None, 0])
+    def test_admission_floors_24gib_unavailable_wired_reflects_growth_bytes(
+        self, monkeypatch, wired_missing
+    ):
+        """Regression: on a 24 GiB Mac when wired_bytes is None/unavailable,
+        growth_bytes (e.g. 4 GiB) MUST increase the abort and shed floors
+        rather than being silently ignored."""
+        monkeypatch.delenv("MTPLX_SYSTEM_MEMORY_ABORT_FLOOR_BYTES", raising=False)
+        monkeypatch.delenv("MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES", raising=False)
+
+        reading = sm.SystemMemory(
+            available_bytes=8 * GIB,
+            total_bytes=24 * GIB,
+            level_percent=50,
+            free_bytes=4 * GIB,
+            file_backed_bytes=4 * GIB,
+            wired_bytes=wired_missing,
+        )
+        base_shed, base_abort = sm.reading_floors(reading)
+        zero_shed, zero_abort = sm.admission_floors(reading, 0)
+        grow_shed, grow_abort = sm.admission_floors(reading, 4 * GIB)
+
+        assert (zero_shed, zero_abort) == (base_shed, base_abort)
+        assert grow_abort > base_abort, (base_abort, grow_abort)
+        assert grow_shed > base_shed, (base_shed, grow_shed)
+        assert (grow_shed, grow_abort) == sm.system_memory_floors(24 * GIB, 4 * GIB)
+        # Crash-guard floors and to_dict must also tolerate wired_bytes=None cleanly.
+        assert sm.crash_guard_floors(24 * GIB, wired_missing)[1] >= 1 * GIB
+        assert reading.to_dict()["wired_bytes"] == wired_missing
+
     def test_hard_crash_guards_still_fire_above_lowered_abort_floor_on_small_macs(self, monkeypatch):
         """Decoupled crash-guard ceiling catches swap thrashing and compressor-full states
         in the danger zone between the lowered sub-48 GiB admission floor and the full

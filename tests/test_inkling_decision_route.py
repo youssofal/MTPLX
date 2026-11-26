@@ -60,6 +60,141 @@ def test_wide_copy_decision_is_on_by_default(monkeypatch):
         assert loop.fast_round.wide_decision_enabled() is on
 
 
+@pytest.mark.parametrize(
+    ("env_val", "expect_device_wide"),
+    [(None, True), ("0", False)],
+    ids=["default_on", "opt_out_zero"],
+)
+def test_wide_decision_opt_out_honored_for_filtered_requests(
+    device_round, monkeypatch, env_val, expect_device_wide
+):
+    """Filtered requests (top_p / top_k) must honor explicit MTPLX_INKLING_WIDE_DECISION=0
+    instead of overriding the opt-out, while keeping wide GPU decisions on by default."""
+    from mtplx.models.inkling.fast import routes
+
+    if env_val is None:
+        monkeypatch.delenv("MTPLX_INKLING_WIDE_DECISION", raising=False)
+    else:
+        monkeypatch.setenv("MTPLX_INKLING_WIDE_DECISION", env_val)
+    monkeypatch.setenv("MTPLX_INKLING_ROUND_PROGRAM", "0")
+
+    vocab = 16
+    first_logits = mx.full((1, 1, vocab), -10.0, dtype=mx.float32)
+    first_logits[:, :, 2] = 10.0
+    # 16-row wide copy panel (anchor + 15 copied tokens), each row strongly prefers token 3.
+    panel_rows = mx.full((16, vocab), -10.0, dtype=mx.float32)
+    panel_rows[:, 3] = 10.0
+
+    prompt_state = SimpleNamespace(
+        trunk_cache=[],
+        logits=first_logits,
+        hidden=None,
+        suffix_tokens=0,
+        cached_tokens=0,
+        cache_source="cold",
+        prompt_eval_time_s=0.001,
+        cache_hit=False,
+        ssd_cache_hit=False,
+        ssd_cached_tokens=0,
+        ssd_restore_s=0.0,
+        cache_restore_time_s=0.0,
+        cache_miss_reason=None,
+        restore_mode=None,
+        prefill_store_snapshot={},
+        restore_served=None,
+        gdn_boundaries=(),
+    )
+
+    monkeypatch.setattr(
+        loop, "restore_or_prefill_prompt_state", lambda *a, **k: prompt_state
+    )
+    monkeypatch.setattr(loop, "fast_enabled", lambda: True)
+    monkeypatch.setattr(loop, "wide_rows_exact", lambda *a, **k: True)
+    monkeypatch.setattr(loop, "settle_owner_work", lambda *a, **k: None)
+    monkeypatch.setattr(loop, "completion_text", lambda *a, **k: "")
+    monkeypatch.setattr(
+        loop, "checked_device_draw", lambda *a, **k: (2, True)
+    )
+
+    # Stub PromptCopy so round 1 immediately proposes a 15-token (16-row) wide copy panel.
+    class _FakePromptCopy:
+        declines = {}
+        drafted = 0
+
+        def __init__(self, *a, **k):
+            self._used = False
+
+        def propose(self, tokens, remaining, constraint=None):
+            if not self._used and remaining >= 15:
+                self._used = True
+                return [3] * 15
+            return None
+
+        def observe(self, *a, **k):
+            pass
+
+        def finish(self, *a, **k):
+            return {}
+
+    monkeypatch.setattr(loop, "PromptCopy", _FakePromptCopy)
+
+    decide_widths: list[int] = []
+
+    def fake_decide(rows, proposed, **kw):
+        decide_widths.append(int(rows.shape[0]))
+        # Accept all 15 proposals + 1 bonus token (status=0).
+        return mx.array([15, 0, *([3] * 16)], dtype=mx.int32)
+
+    monkeypatch.setattr(loop.fast_round, "decide", fake_decide)
+
+    rt = SimpleNamespace(
+        fast=object(),
+        model=object(),
+        drafter=SimpleNamespace(width=8),
+        tokenizer=SimpleNamespace(eos_token_ids=set()),
+        trunk_entries=0,
+        verify=lambda block, cache: (panel_rows[: len(block)], [], []),
+        commit=lambda *a, **k: None,
+    )
+
+    filtered_sampler = SamplerConfig(temperature=0.8, top_p=0.9, top_k=10)
+    with routes.capture_counts() as seen:
+        out = loop.generate(
+            rt,
+            [1, 2, 3],
+            max_tokens=17,
+            sampler=filtered_sampler,
+            depth=3,
+            seed=7,
+            stop_token_ids=set(),
+            token_callback=None,
+            prefill_callback=None,
+            session_bank=None,
+            session_id=None,
+            session_restore_mode="clone",
+            session_template_hash=None,
+            session_draft_head_identity=None,
+            session_policy_fingerprint=None,
+            capture_final_state=False,
+            commit_prompt_state_to_bank=False,
+            vision_splice=None,
+            constraint=None,
+            abort_check=None,
+            first_token_logprobs_top_k=None,
+            store_prefix_snapshot=False,
+        )
+
+    assert len(out.tokens) == 17
+    if expect_device_wide:
+        assert seen.get("decision.device.wide_copy", 0) == 1
+        assert seen.get("decision.host.wide_copy", 0) == 0
+        assert decide_widths == [16]
+    else:
+        assert seen.get("decision.host.wide_copy", 0) == 1
+        assert seen.get("decision.device.wide_copy", 0) == 0
+        assert decide_widths == []
+
+
 def test_client_controls_shape_the_first_token_row(monkeypatch):
     # The device draw reads the shaped row; the error census would read the model's row.
     seen = {}

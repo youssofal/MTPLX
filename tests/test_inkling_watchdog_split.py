@@ -115,6 +115,58 @@ def test_key_split_plan_honors_env_overrides(monkeypatch):
     assert plan_unknown == [(0, 256), (256, 512)]
 
 
+def test_key_split_plan_rejects_sub_tile_max_keys_and_over_budget_single_tile(monkeypatch):
+    """Explicit sub-tile key limits (< TILE_KEYS=32, e.g. 16) and tight work budgets
+    where even a single 32-key tile exceeds max_work (e.g. 128 rows * 32 = 4096 > 1024)
+    must NEVER be silently clamped up; key_split_plan rejects them explicitly and
+    the flash route selectors decline cleanly to stock."""
+    from types import SimpleNamespace
+
+    from mtplx.models.inkling import head
+
+    monkeypatch.setattr(F, "form", lambda: "simd")
+    monkeypatch.setattr(F, "gpu_generation", lambda arch=None: 14)
+    monkeypatch.setattr(F, "_read_width", lambda: 2048)
+    monkeypatch.setenv("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", "16384")
+    monkeypatch.setattr(head, "fits_route", lambda _extra: True)
+
+    full_layer = SimpleNamespace(
+        sliding=False,
+        cfg={"num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128},
+    )
+    kv = SimpleNamespace(offset=1024, keys=mx.zeros((1, 8, 2048, 128), mx.bfloat16))
+
+    # Case 1: explicit sub-tile max_keys=16 (< TILE_KEYS=32) must NOT bump 16 -> 32.
+    monkeypatch.delenv(F.WORK_BUDGET_ENV, raising=False)
+    monkeypatch.setenv(F.KEY_SPLIT_ENV, "16")
+    assert (
+        F.split_budget_decline(512, 1024, 0, launch_form="simd", architecture="applegpu_g14s")
+        == "split_sub_tile_max_keys"
+    )
+    with pytest.raises(ValueError, match="minimum 32-key tile"):
+        F.key_split_plan(512, 1024, 0, launch_form="simd", architecture="applegpu_g14s")
+    assert F._select(full_layer, kv, 128, mx.bfloat16, heads=24) == "split_sub_tile_max_keys"
+    assert F.select_call(1024, rows=128, window=0, heads=24) == "split_sub_tile_max_keys"
+
+    # Case 2: 128 query rows with max_work=1024 -> single 32-key tile is 4096 > 1024.
+    monkeypatch.delenv(F.KEY_SPLIT_ENV, raising=False)
+    monkeypatch.setenv(F.WORK_BUDGET_ENV, "1024")
+    assert (
+        F.split_budget_decline(128, 256, 0, launch_form="simd", architecture="applegpu_g14s")
+        == "split_work_budget"
+    )
+    with pytest.raises(ValueError, match="exceeding work_budget=1024"):
+        F.key_split_plan(128, 256, 0, launch_form="simd", architecture="applegpu_g14s")
+    assert F._select(full_layer, kv, 128, mx.bfloat16, heads=24) == "split_work_budget"
+    assert F.select_call(256, rows=128, window=0, heads=24) == "split_work_budget"
+
+    # A tiny unsplit call whose rows * keys <= 1024 (128 * 8 = 1024) still fits cleanly.
+    assert (
+        F.key_split_plan(128, 8, 0, launch_form="simd", architecture="applegpu_g14s")
+        == [(0, 1)]
+    )
+
+
 def test_visit_handover_policy_flushes_synchronously_on_m1_m2_only(monkeypatch):
     monkeypatch.delenv(PR.SYNC_ENV, raising=False)
 

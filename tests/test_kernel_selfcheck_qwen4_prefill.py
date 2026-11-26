@@ -351,3 +351,116 @@ def test_moe_prefill_combine_selfcheck_probes_actual_dtype_at_top_k_10(monkeypat
     assert fp16_fail["lanes"][mc.LANE] == "fallback"
     assert lane_disabled(mc.LANE)
     assert not mc.enabled()
+
+
+def test_mixed_layout_fp16_flash_next_dense_attn_quantized_moe_probes_float16(monkeypatch):
+    """FP16 Flash-Next with dense (non-quantized) attention projections and
+    FP16 quantized MoE experts must resolve float16 (not fall back to bfloat16)
+    and probe qwen4_moe_prefill_combine in float16."""
+    import mlx.nn as nn
+    from mlx_lm.models.switch_layers import QuantizedSwitchLinear
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        # Build a Flash-Next model stub: dense FP16 attention + quantized FP16 MoE experts.
+        dense_q_proj = nn.Linear(64, 64, bias=False)
+        dense_q_proj.set_dtype(mx.float16)
+        assert getattr(dense_q_proj, "bits", None) is None
+
+        dense_in_qkv = nn.Linear(64, 64, bias=False)
+        dense_in_qkv.set_dtype(mx.float16)
+
+        gu = mx.zeros((8, 128, 64), dtype=mx.float16)
+        gu_w, gu_s, gu_b = mx.quantize(gu, group_size=32, bits=4)
+        assert gu_s.dtype == mx.float16
+        down = QuantizedSwitchLinear(64, 64, 8, bias=False, group_size=32, bits=4)
+        down.set_dtype(mx.float16)
+        assert down.scales.dtype == mx.float16
+
+        fused_switch = qwen4_exp._FusedGateUpSwitchGLU(
+            down, gu_w, gu_s, gu_b, 32, 4, "affine"
+        )
+        layer0 = SimpleNamespace(
+            linear_attn=SimpleNamespace(in_proj_qkv=dense_in_qkv),
+            mlp=SimpleNamespace(switch_mlp=fused_switch),
+        )
+        layer1 = SimpleNamespace(
+            self_attn=SimpleNamespace(q_proj=dense_q_proj),
+            mlp=SimpleNamespace(switch_mlp=fused_switch),
+        )
+        fake_model = qwen4_exp.Model.__new__(qwen4_exp.Model)
+        fake_model.language_model = SimpleNamespace(
+            model=SimpleNamespace(layers=[layer0, layer1])
+        )
+
+        # 1) _model_quant_signature finds the FP16 quantized MoE experts instead of None.
+        assert kernel_selfcheck._model_quant_signature(fake_model) == (mx.float16, 4, 32)
+        assert kernel_selfcheck._model_matmul_layout(fake_model) == "affine"
+
+        # 2) maybe_run_model_selfcheck passes mx.float16 to run_kernel_selfcheck.
+        recorded: list[tuple] = []
+
+        def spy_run(dtype, bits, group_size, **kwargs):
+            recorded.append((dtype, bits, group_size, kwargs))
+            return {
+                "lanes": {mc.LANE: "ok"},
+                "dmax": {mc.LANE: 0.0},
+                "dtype": str(dtype),
+                "bits": bits,
+                "group_size": group_size,
+                "elapsed_ms": 1.0,
+                "cache_hits": [],
+            }
+
+        monkeypatch.setattr(kernel_selfcheck, "run_kernel_selfcheck", spy_run)
+        report = kernel_selfcheck.maybe_run_model_selfcheck(fake_model)
+        assert report is not None
+        assert recorded == [
+            (
+                mx.float16,
+                4,
+                32,
+                {
+                    "prism_ternary": False,
+                    "flash_next": True,
+                    "matmul_layout": "affine",
+                },
+            )
+        ]
+
+        # 3) Fully dense FP16 Flash-Next (no quantized projections at all) also
+        #    resolves float16 rather than hardcoding bfloat16.
+        dense_layer = SimpleNamespace(
+            self_attn=SimpleNamespace(q_proj=dense_q_proj),
+            mlp=SimpleNamespace(shared_expert=SimpleNamespace(down_proj=dense_q_proj)),
+        )
+        dense_model = qwen4_exp.Model.__new__(qwen4_exp.Model)
+        dense_model.language_model = SimpleNamespace(
+            model=SimpleNamespace(layers=[dense_layer])
+        )
+        recorded.clear()
+        assert kernel_selfcheck._model_quant_signature(dense_model) is None
+        kernel_selfcheck.maybe_run_model_selfcheck(dense_model)
+        assert recorded[0][0] == mx.float16
+        assert recorded[0][1] == 0
+
+        # 4) Non-floating scales (e.g. mxfp8 uint8 scales) on MoE experts with
+        #    dense FP16 attention still resolve float16 compute dtype.
+        mxfp8_down = SimpleNamespace(
+            bits=8,
+            group_size=32,
+            mode="mxfp8",
+            scales=mx.zeros((8, 64, 2), dtype=mx.uint8),
+        )
+        mxfp8_layer = SimpleNamespace(
+            self_attn=SimpleNamespace(q_proj=dense_q_proj),
+            mlp=SimpleNamespace(switch_mlp=SimpleNamespace(down_proj=mxfp8_down)),
+        )
+        mxfp8_model = qwen4_exp.Model.__new__(qwen4_exp.Model)
+        mxfp8_model.language_model = SimpleNamespace(
+            model=SimpleNamespace(layers=[mxfp8_layer])
+        )
+        assert kernel_selfcheck._model_quant_signature(mxfp8_model) == (mx.float16, 8, 32)
+    finally:
+        mx.set_default_device(prev)
