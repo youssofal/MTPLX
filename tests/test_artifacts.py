@@ -2190,7 +2190,12 @@ def test_hf_qwen_mtp_without_runtime_contract_is_family_runnable(monkeypatch):
 
     def fake_files(repo_id):
         assert repo_id == "Qwen/Qwen3-Next-80B-A3B-Instruct"
-        return {"config.json", "mtp.safetensors", "model.safetensors.index.json"}, None
+        return {
+            "config.json",
+            "mtp.safetensors",
+            "model.safetensors.index.json",
+            "model-00001-of-00001.safetensors",
+        }, None
 
     def fake_json(repo_id, filename):
         if filename == "config.json":
@@ -2201,6 +2206,16 @@ def test_hf_qwen_mtp_without_runtime_contract_is_family_runnable(monkeypatch):
                     "mtp_num_hidden_layers": 1,
                 },
                 "/tmp/config.json",
+                None,
+            )
+        if filename == "model.safetensors.index.json":
+            return (
+                {
+                    "weight_map": {
+                        "model.layers.0.input_layernorm.weight": "model-00001-of-00001.safetensors"
+                    }
+                },
+                "/tmp/model.safetensors.index.json",
                 None,
             )
         if filename == "mtplx_runtime.json":
@@ -2305,7 +2320,7 @@ def test_qwen_runtime_loader_reads_embedded_mtp_weights(tmp_path):
 
 
 def test_qwen_runtime_loader_reads_bf16_embedded_mtp_weights(tmp_path):
-    import mlx.core as mx
+    mx = pytest.importorskip("mlx.core")
     from mtplx.mtp_patch import _load_embedded_mtp_weights
 
     mx.save_safetensors(
@@ -2331,7 +2346,13 @@ def test_hf_verified_contract_passes_metadata_gate(monkeypatch):
     from mtplx import artifacts
 
     def fake_files(_repo_id):
-        return {"config.json", "mtplx_runtime.json", "mtp.safetensors"}, None
+        return {
+            "config.json",
+            "mtplx_runtime.json",
+            "mtp.safetensors",
+            "model.safetensors.index.json",
+            "model-00001-of-00001.safetensors",
+        }, None
 
     def fake_json(_repo_id, filename):
         if filename == "config.json":
@@ -2348,6 +2369,16 @@ def test_hf_verified_contract_passes_metadata_gate(monkeypatch):
                     },
                 },
                 "/tmp/config.json",
+                None,
+            )
+        if filename == "model.safetensors.index.json":
+            return (
+                {
+                    "weight_map": {
+                        "model.layers.0.input_layernorm.weight": "model-00001-of-00001.safetensors"
+                    }
+                },
+                "/tmp/model.safetensors.index.json",
                 None,
             )
         if filename == "mtplx_runtime.json":
@@ -2408,6 +2439,16 @@ def test_hf_qwen_declared_mtp_without_head_distinguishes_trunk(monkeypatch, has_
     def fake_json(_repo_id, filename):
         if filename == "config.json":
             return config, "/tmp/config.json", None
+        if filename == "model.safetensors.index.json":
+            return (
+                {
+                    "weight_map": {
+                        "model.language_model.layers.39.self_attn.q_proj.weight": "model-00001-of-00016.safetensors"
+                    }
+                },
+                "/tmp/model.safetensors.index.json",
+                None,
+            )
         assert filename == "mtplx_runtime.json"
         return None, None, "404 Client Error: not found"
 
@@ -2442,6 +2483,12 @@ def test_hf_llama_without_mtp_is_no_mtp(monkeypatch):
             return (
                 {"architectures": ["LlamaForCausalLM"], "model_type": "llama"},
                 "/tmp/config.json",
+                None,
+            )
+        if filename == "model.safetensors.index.json":
+            return (
+                {"weight_map": {"model.layers.0.self_attn.q_proj.weight": "model.safetensors"}},
+                "/tmp/model.safetensors.index.json",
                 None,
             )
         if filename == "mtplx_runtime.json":
@@ -3447,5 +3494,93 @@ def test_inkling2_loop_text_is_recognized_as_intree_constructable():
     )
     path = _native_construction_path(insp)
     assert path is not None and "inkling2_loop_text" in path
+
+
+def test_hf_repo_id_from_ref_local_precedence_url_canonicalization_and_third_party_isolation(
+    tmp_path: Path, monkeypatch
+):
+    from mtplx.artifacts import _hf_repo_id_from_ref
+
+    # Third-party repos whose name matches an official alias must NEVER be hijacked.
+    assert _hf_repo_id_from_ref("alice/mtplx-laguna-s-2-1-4bit") == "alice/mtplx-laguna-s-2-1-4bit"
+    assert (
+        _hf_repo_id_from_ref("https://huggingface.co/alice/mtplx-laguna-s-2-1-4bit")
+        == "alice/mtplx-laguna-s-2-1-4bit"
+    )
+
+    # Official HF URLs canonicalize to exact catalog case.
+    assert (
+        _hf_repo_id_from_ref(
+            "https://huggingface.co/youssofal/gemma4-mtplx-optimized-speed/tree/main"
+        )
+        == "Youssofal/Gemma4-MTPLX-Optimized-Speed"
+    )
+
+    # Local folders in CWD take precedence over alias lookup (even bare or owner/repo-shaped).
+    (tmp_path / "mtplx-laguna-s-2-1-4bit").mkdir()
+    (tmp_path / "mtplx" / "gemma4-mtplx-optimized-speed").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    assert _hf_repo_id_from_ref("mtplx-laguna-s-2-1-4bit") is None
+    assert _hf_repo_id_from_ref("mtplx/gemma4-mtplx-optimized-speed") is None
+
+
+def test_local_laguna_source_marker_rejects_mismatched_resolved_sha(tmp_path: Path, monkeypatch):
+    from mtplx import artifacts
+    from mtplx.models.laguna_config import (
+        LAGUNA_S_2_1_REPO_ID,
+        LAGUNA_S_2_1_REVISION,
+        LAGUNA_S_2_1_WEIGHT_SHARDS,
+    )
+
+    monkeypatch.setattr(artifacts, "laguna_s_2_1_artifact_integrity_errors", lambda _p: ())
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    f"layer.{idx}": shard
+                    for idx, shard in enumerate(LAGUNA_S_2_1_WEIGHT_SHARDS)
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Mismatched resolved_sha must fail even if repo_id and revision match.
+    (tmp_path / ".mtplx-source.json").write_text(
+        json.dumps(
+            {
+                "repo_id": LAGUNA_S_2_1_REPO_ID,
+                "revision": LAGUNA_S_2_1_REVISION,
+                "resolved_sha": "f" * 40,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert artifacts._local_laguna_artifacts_complete(tmp_path) is False
+
+    # Matching resolved_sha passes.
+    (tmp_path / ".mtplx-source.json").write_text(
+        json.dumps(
+            {
+                "repo_id": LAGUNA_S_2_1_REPO_ID,
+                "revision": LAGUNA_S_2_1_REVISION,
+                "resolved_sha": LAGUNA_S_2_1_REVISION,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert artifacts._local_laguna_artifacts_complete(tmp_path) is True
+
+    # Legacy two-key marker without resolved_sha also passes.
+    (tmp_path / ".mtplx-source.json").write_text(
+        json.dumps(
+            {
+                "repo_id": LAGUNA_S_2_1_REPO_ID,
+                "revision": LAGUNA_S_2_1_REVISION,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert artifacts._local_laguna_artifacts_complete(tmp_path) is True
 
 

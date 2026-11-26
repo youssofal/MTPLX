@@ -236,6 +236,11 @@ def _standard_spec(
             }
         )
     )
+    weight_map: dict[str, str] = {
+        "model.layers.0.input_layernorm.weight": "model-00001-of-00004.safetensors"
+    }
+    if isinstance(config.get("vision_config"), dict):
+        weight_map["vision_tower.patch_embed.weight"] = "model-00001-of-00004.safetensors"
     return _CatalogFixtureSpec(
         remote_files=files,
         json_blobs={
@@ -245,11 +250,7 @@ def _standard_spec(
                 status=exactness_status,
                 public_model_id=public_model_id,
             ),
-            "model.safetensors.index.json": {
-                "weight_map": {
-                    "model.layers.0.input_layernorm.weight": "model-00001-of-00004.safetensors"
-                }
-            },
+            "model.safetensors.index.json": {"weight_map": weight_map},
         },
         mtp_keys_by_file={mtp_file: mtp_keys},
     )
@@ -381,14 +382,17 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
         "flash-next-bare-speed": _standard_spec(
             config=_flash_next_config(),
             arch_id="qwen4-next",
+            mtp_keys=tuple(sorted(artifacts._EXPECTED_QWEN4_EXP_MTP_BASE_KEYS)),
         ),
         "flash-next-optimized-speed": _standard_spec(
             config=_flash_next_config(),
             arch_id="qwen4-next",
+            mtp_keys=tuple(sorted(artifacts._EXPECTED_QWEN4_EXP_MTP_BASE_KEYS)),
         ),
         "flash-next-optimized-quality": _standard_spec(
             config=_flash_next_config(),
             arch_id="qwen4-next",
+            mtp_keys=tuple(sorted(artifacts._EXPECTED_QWEN4_EXP_MTP_BASE_KEYS)),
             exactness_status="pending_full_load",
             public_model_id="mtplx-flash-next-optimized-quality",
         ),
@@ -702,14 +706,274 @@ def test_hf_subdir_mtp_weights_file_is_detected_on_v2_repo(
     assert insp.compatibility["runtime_compatibility"] == "native"
 
 
-@pytest.mark.parametrize("base_type", sorted(registry._INTREE_MODEL_TYPES))
-def test_intree_model_types_and_text_subtypes_are_constructable(base_type: str) -> None:
-    """Every in-tree family and its *_text text_config subtype stays constructable."""
+def _parse_runtime_intree_loader_keys() -> set[str]:
+    """Read `_INTREE_MODEL_CLASS_LOADERS` keys via AST so this test stays MLX-free."""
+    import ast
 
-    for candidate in (base_type, base_type if base_type.endswith("_text") else f"{base_type}_text"):
-        insp = SimpleNamespace(model_type=candidate, architecture="")
+    runtime_path = Path(__file__).resolve().parents[1] / "mtplx" / "runtime.py"
+    tree = ast.parse(runtime_path.read_text(encoding="utf-8"), filename=str(runtime_path))
+    for node in tree.body:
+        value = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id == "_INTREE_MODEL_CLASS_LOADERS":
+                value = node.value
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "_INTREE_MODEL_CLASS_LOADERS":
+                    value = node.value
+        if isinstance(value, ast.Dict):
+            keys: set[str] = set()
+            for key in value.keys:
+                assert isinstance(key, ast.Constant) and isinstance(key.value, str)
+                keys.add(key.value)
+            return keys
+    raise AssertionError("_INTREE_MODEL_CLASS_LOADERS not found in mtplx/runtime.py")
+
+
+def test_intree_model_types_match_runtime_class_loaders_exactly() -> None:
+    """registry._INTREE_CLASS_LOADER_MODEL_TYPES must stay in exact lockstep with runtime.py."""
+
+    runtime_keys = _parse_runtime_intree_loader_keys()
+    assert registry._INTREE_CLASS_LOADER_MODEL_TYPES == frozenset(runtime_keys)
+    assert "prism_hadamard_qwen35" in registry._INTREE_CLASS_LOADER_MODEL_TYPES
+    assert "qwen4_exp_text" in registry._INTREE_CLASS_LOADER_MODEL_TYPES
+
+    for supported in sorted(registry._INTREE_MODEL_TYPES):
+        insp = SimpleNamespace(model_type=supported, architecture="")
         path = registry._native_construction_path(insp)
-        assert path is not None and candidate in path, (candidate, path)
+        assert path is not None and supported in path, (supported, path)
+
+    # Pinned Laguna geometry is natively constructable; arbitrary unpinned laguna is not.
+    laguna_ok = SimpleNamespace(
+        model_type="laguna", architecture="LagunaForCausalLM", laguna_s_2_1_mlx_4bit_match=True
+    )
+    assert registry._native_construction_path(laguna_ok) == "in-tree MTPLX model 'laguna'"
+    laguna_unpinned = SimpleNamespace(
+        model_type="laguna", architecture="LagunaForCausalLM", laguna_s_2_1_mlx_4bit_match=False
+    )
+    assert registry._native_construction_path(laguna_unpinned) is None
+
+    # False suffix derivations must NEVER be admitted as constructable.
+    for bogus in ("deepseek_v4_text", "qwen4_exp_text_text", "inkling2_loop_text_text"):
+        insp = SimpleNamespace(model_type=bogus, architecture="")
+        assert registry._native_construction_path(insp) is None, bogus
+
+
+def test_remote_qwen_pack_with_zero_trunk_shards_fails_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Acceptance test: a Qwen pack with 0 trunk shards must NEVER pass preflight."""
+
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "qwen35-4b-optimized-speed")
+    base_spec = ALL_CATALOG_FIXTURES[entry.id]
+    broken_files = tuple(
+        name for name in base_spec.remote_files if name != "model-00001-of-00004.safetensors"
+    )
+    broken_spec = _CatalogFixtureSpec(
+        remote_files=broken_files,
+        json_blobs=base_spec.json_blobs,
+        mtp_keys_by_file=base_spec.mtp_keys_by_file,
+    )
+    _install_hf_catalog_mocks(monkeypatch)
+    monkeypatch.setattr(artifacts, "_hf_list_repo_files", lambda _r, **_kw: (set(broken_spec.remote_files), None))
+
+    insp = artifacts.inspect_model(entry.hf_model_id)
+    assert insp.model_files == ()
+    assert "model-00001-of-00004.safetensors" in insp.missing_index_shards
+    assert insp.compatibility["tier"] != "verified"
+    violations = validate_official_pack_verdict(entry, insp.to_dict())
+    assert violations, "0-trunk-shard Qwen pack unexpectedly passed preflight"
+
+
+def test_remote_flash_next_pack_missing_mtp_sidecar_fails_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Acceptance test: Flash-Next without mtp.safetensors must NEVER pass as verified MTP."""
+
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "flash-next-bare-speed")
+    base_spec = ALL_CATALOG_FIXTURES[entry.id]
+    no_mtp_files = tuple(name for name in base_spec.remote_files if name != "mtp.safetensors")
+    _install_hf_catalog_mocks(monkeypatch)
+    monkeypatch.setattr(artifacts, "_hf_list_repo_files", lambda _r, **_kw: (set(no_mtp_files), None))
+
+    insp = artifacts.inspect_model(entry.hf_model_id)
+    assert insp.mtp is not None and insp.mtp.exists is False
+    assert insp.compatibility["tier"] != "verified"
+    assert insp.compatibility["mtp_supported"] != "yes"
+    violations = validate_official_pack_verdict(entry, insp.to_dict())
+    assert violations, "Flash-Next pack missing MTP sidecar unexpectedly passed preflight"
+
+
+def test_remote_multimodal_mtp_pack_inspects_vision_and_catches_stripped_tower(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Law 1: remote inspection must inspect trunk/vision keys even when mtp.safetensors exists."""
+
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "qwen38-27b-optimized-speed")
+    _install_hf_catalog_mocks(monkeypatch)
+
+    healthy = artifacts.inspect_model(entry.hf_model_id).to_dict()
+    assert healthy["vision"]["declared"] is True
+    assert healthy["vision"]["capable"] is True
+    assert healthy["vision"]["tower_tensors"] >= 1
+    assert validate_official_pack_verdict(entry, healthy) == []
+
+    # Strip vision tower keys from model.safetensors.index.json while keeping vision_config.
+    base_spec = ALL_CATALOG_FIXTURES[entry.id]
+    stripped_blobs = {
+        **base_spec.json_blobs,
+        "model.safetensors.index.json": {
+            "weight_map": {
+                "model.layers.0.input_layernorm.weight": "model-00001-of-00004.safetensors"
+            }
+        },
+    }
+
+    def fake_download_json(_repo: str, filename: str, **_kw: Any):
+        blob = stripped_blobs.get(filename)
+        if blob is None:
+            return None, None, "404 Not Found"
+        return blob, f"/hf-cache/{filename}", None
+
+    monkeypatch.setattr(artifacts, "_hf_download_json", fake_download_json)
+    stripped = artifacts.inspect_model(entry.hf_model_id).to_dict()
+    assert stripped["vision"]["declared"] is True
+    assert stripped["vision"]["capable"] is False
+    violations = validate_official_pack_verdict(entry, stripped)
+    assert any("Law 1 vision" in v for v in violations), violations
+
+
+def test_remote_mtp_header_error_is_preserved_and_dot_slash_files_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "qwen38-27b-optimized-speed")
+    base_spec = ALL_CATALOG_FIXTURES[entry.id]
+    _install_hf_catalog_mocks(monkeypatch)
+
+    # ./ prefixes on remote files must still normalize cleanly.
+    prefixed_files = {f"./{name}" for name in base_spec.remote_files}
+    monkeypatch.setattr(artifacts, "_hf_list_repo_files", lambda _r, **_kw: (prefixed_files, None))
+    insp_ok = artifacts.inspect_model(entry.hf_model_id)
+    assert insp_ok.mtp is not None and insp_ok.mtp.exists is True
+    assert insp_ok.mtp.passes_tensor_gate is True
+    assert validate_official_pack_verdict(entry, insp_ok.to_dict()) == []
+
+    # A header-read failure must NEVER be swallowed into metadata_only=True.
+    monkeypatch.setattr(
+        artifacts,
+        "_remote_safetensors_keys",
+        lambda _r, _f, **_kw: ((), "HTTP 500 Internal Server Error"),
+    )
+    insp_err = artifacts.inspect_model(entry.hf_model_id)
+    assert insp_err.mtp is not None
+    assert insp_err.mtp.metadata_only is False
+    assert insp_err.mtp.error == "HTTP 500 Internal Server Error"
+    assert insp_err.mtp.passes_tensor_gate is False
+    violations = validate_official_pack_verdict(entry, insp_err.to_dict())
+    assert violations
+
+
+def test_remote_hf_inspection_never_reads_matching_local_cwd_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "qwen38-27b-optimized-speed")
+    _install_hf_catalog_mocks(monkeypatch)
+
+    # Create a poisoned local directory matching repo_id under CWD.
+    poison = tmp_path / entry.hf_model_id
+    poison.mkdir(parents=True)
+    (poison / "config.json").write_text(
+        json.dumps(
+            {
+                "auto_map": {"AutoModel": "evil.BadModel"},
+                "quantization": {"bits": 1, "group_size": 32},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (poison / "mtplx_runtime.json").write_text("not-valid-json", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    # Direct remote HF inspection must ignore CWD files completely.
+    insp = artifacts._inspect_hf_model(entry.hf_model_id)
+    assert insp.source == "hf"
+    assert insp.compatibility["tier"] == "verified"
+    assert insp.compatibility["can_run"] is True
+    assert validate_official_pack_verdict(entry, insp.to_dict()) == []
+
+
+def test_qualification_pending_and_legacy_allow_upgrade_to_verified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_hf_catalog_mocks(monkeypatch)
+    for pack_id in ("flash-next-optimized-quality", "optimized-quality", "optimized-quality-fp16"):
+        entry = next(e for e in OFFICIAL_CATALOG if e.id == pack_id)
+        base_spec = ALL_CATALOG_FIXTURES[pack_id]
+        upgraded_contract = {**base_spec.json_blobs["mtplx_runtime.json"], "exactness_baseline": {"status": "passed"}}
+        upgraded_blobs = {**base_spec.json_blobs, "mtplx_runtime.json": upgraded_contract}
+
+        def fake_download_json(_repo: str, filename: str, _blobs=upgraded_blobs, **_kw: Any):
+            blob = _blobs.get(filename)
+            if blob is None:
+                return None, None, "404 Not Found"
+            return blob, f"/hf-cache/{filename}", None
+
+        monkeypatch.setattr(artifacts, "_hf_download_json", fake_download_json)
+        insp = artifacts.inspect_model(entry.hf_model_id).to_dict()
+        assert insp["compatibility"]["tier"] == "verified"
+        assert validate_official_pack_verdict(entry, insp) == [], (pack_id, insp)
+
+
+def test_not_yet_published_only_tolerates_confirmed_404_not_arbitrary_errors() -> None:
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "flash-next-optimized-quality")
+
+    class _Fake404(Exception):
+        def __init__(self) -> None:
+            super().__init__("404 Client Error: Repository Not Found")
+            self.response = SimpleNamespace(status_code=404)
+
+    rows_404, failures_404 = audit_catalog(
+        entries=[entry],
+        not_yet_published={entry.hf_model_id},
+        inspect_fn=lambda _ref: (_ for _ in ()).throw(_Fake404()),
+    )
+    assert failures_404 == 0
+    assert rows_404[0][1]["compatibility"]["tier"] == "not-yet-published"
+
+    class _Fake500(Exception):
+        def __init__(self) -> None:
+            super().__init__("500 Server Error")
+            self.response = SimpleNamespace(status_code=500)
+
+    for exc in (_Fake500(), TimeoutError("hub timed out"), TypeError("bug")):
+        rows_err, failures_err = audit_catalog(
+            entries=[entry],
+            not_yet_published={entry.hf_model_id},
+            inspect_fn=lambda _ref, _exc=exc: (_ for _ in ()).throw(_exc),
+        )
+        assert failures_err == 1, type(exc).__name__
+        assert rows_err[0][2], rows_err[0]
+
+
+def test_laguna_with_remote_auto_map_passes_via_native_loader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry = next(e for e in OFFICIAL_CATALOG if e.id == "laguna-s21-oq4e")
+    base_spec = ALL_CATALOG_FIXTURES[entry.id]
+    cfg_with_auto_map = {
+        **base_spec.json_blobs["config.json"],
+        "auto_map": {"AutoModelForCausalLM": "modeling_laguna.LagunaForCausalLM"},
+    }
+    blobs = {**base_spec.json_blobs, "config.json": cfg_with_auto_map}
+    _install_hf_catalog_mocks(monkeypatch)
+    monkeypatch.setattr(
+        artifacts,
+        "_hf_download_json",
+        lambda _r, fn, **_kw: (blobs[fn], f"/hf-cache/{fn}", None) if fn in blobs else (None, None, "404"),
+    )
+    insp = artifacts.inspect_model(entry.hf_model_id).to_dict()
+    assert validate_official_pack_verdict(entry, insp) == [], insp
 
 
 @pytest.mark.skipif(

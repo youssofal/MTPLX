@@ -44,7 +44,7 @@ SOURCE_AUTOAWQ = "autoawq"
 SOURCE_COMPRESSED_TENSORS_AWQ = "compressed_tensors_awq"
 SOURCE_COMPRESSED_TENSORS_NVFP4 = "compressed_tensors_nvfp4"
 SOURCE_GEMMA4_ASSISTANT_PAIR = "gemma4_assistant_pair"
-SOURCE_HF_VLLM = "hf_vllm"
+SOURCE_HF_SAFETENSORS = "hf_safetensors"
 SOURCE_UNKNOWN = "unknown"
 
 SUPPORTED_SOURCE_FORMATS = {
@@ -55,7 +55,7 @@ SUPPORTED_SOURCE_FORMATS = {
     SOURCE_COMPRESSED_TENSORS_AWQ,
     SOURCE_COMPRESSED_TENSORS_NVFP4,
     SOURCE_GEMMA4_ASSISTANT_PAIR,
-    SOURCE_HF_VLLM,
+    SOURCE_HF_SAFETENSORS,
     SOURCE_UNKNOWN,
 }
 UNSUPPORTED_MTP_SOURCE_FORMATS = {
@@ -548,7 +548,12 @@ def _source_format_from_config(
         return SOURCE_MLX_AFFINE
     if _declares_mtp(config):
         return SOURCE_BF16_NATIVE
-    return SOURCE_HF_VLLM if file_set else SOURCE_UNKNOWN
+    has_safetensors = any(
+        str(name).endswith(".safetensors")
+        or Path(str(name)).name == "model.safetensors.index.json"
+        for name in file_set
+    )
+    return SOURCE_HF_SAFETENSORS if has_safetensors else SOURCE_UNKNOWN
 
 
 def _is_autoawq_quantization(quant: dict[str, Any], quant_text: str) -> bool:
@@ -877,7 +882,7 @@ def probe_source(source: str) -> dict[str, Any]:
         SOURCE_AUTOAWQ: "AutoAWQ MTP source detected; Forge will convert packed INT4 weights to MLX affine.",
         SOURCE_COMPRESSED_TENSORS_AWQ: "Compressed-tensors/AWQ source detected; Forge will attempt MLX conversion.",
         SOURCE_COMPRESSED_TENSORS_NVFP4: "Compressed-tensors NVFP4 MTP source detected; Forge will convert FP4 weights to MLX affine and verify.",
-        SOURCE_HF_VLLM: "Hugging Face safetensors MTP source detected; Forge will attempt MLX conversion.",
+        SOURCE_HF_SAFETENSORS: "Hugging Face safetensors MTP source detected; Forge will attempt MLX conversion.",
         SOURCE_UNKNOWN: "MTP source detected but format is unfamiliar; Forge will attempt the conservative path.",
     }
     return {
@@ -969,8 +974,9 @@ def discover_models(*, query: str, limit: int, offset: int = 0) -> list[dict[str
     # never surface. huggingface_hub versions differ on offset support,
     # so offset still pages locally over the matching rows.
     tokens = _discover_query_tokens(query)
+    filter_tokens = [tok for tok in tokens if tok != "mtplx"]
     list_kwargs = {
-        "search": "MTPLX" if len(tokens) > 1 else (query or "MTPLX"),
+        "search": "MTPLX",
         "sort": "downloads",
         "direction": -1,
         "limit": _DISCOVER_SCAN_LIMIT,
@@ -992,7 +998,7 @@ def discover_models(*, query: str, limit: int, offset: int = 0) -> list[dict[str
             or ""
         )
         if not is_discoverable_repo(repo) or (
-            len(tokens) > 1 and not _matches_discover_query(repo, query)
+            filter_tokens and not _matches_discover_query(repo, query)
         ):
             continue
         matched += 1

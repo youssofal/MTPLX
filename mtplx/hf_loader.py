@@ -42,6 +42,81 @@ DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 SOURCE_MARKER_FILE = ".mtplx-source.json"
 #: Written for the duration of a pull: which blob each file is fetched from.
 TRANSFER_MARKER_FILE = ".mtplx-transfer.json"
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_TOKENIZER_FILENAMES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "spiece.model",
+    "sentencepiece.bpe.model",
+    "vocab.json",
+)
+
+
+def _is_commit_sha(value: str | None) -> bool:
+    return isinstance(value, str) and bool(_COMMIT_SHA_RE.fullmatch(value.strip()))
+
+
+def _is_nonzero_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _snapshot_commit_sha(
+    path: Path, path_marker: dict[str, Any] | None = None
+) -> str | None:
+    recorded = (path_marker or {}).get("resolved_sha")
+    if isinstance(recorded, str) and recorded.strip():
+        return recorded.strip()
+    if path.parent.name == "snapshots" and _is_commit_sha(path.name):
+        return path.name.lower()
+    return None
+
+
+def _hf_snapshot_matches_ref(snapshot: Path, ref_name: str) -> bool:
+    if snapshot.parent.name != "snapshots":
+        return False
+    name = str(ref_name or "").strip()
+    if not name or "/" in name or "\\" in name or name in {".", ".."}:
+        return False
+    ref_file = snapshot.parent.parent / "refs" / name
+    if not ref_file.is_file():
+        return False
+    try:
+        target = ref_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return bool(target) and target.lower() == snapshot.name.lower()
+
+
+def _has_tokenizer_files(path: Path) -> bool:
+    if (path / "mtplx_pair.json").is_file():
+        try:
+            from mtplx.gemma4_pair import resolve_gemma4_pair_paths
+        except Exception:
+            return False
+        resolved = resolve_gemma4_pair_paths(path)
+        if not resolved:
+            return False
+        target = resolved.get("target_model")
+        assistant = resolved.get("assistant_model")
+        return bool(
+            target
+            and assistant
+            and _has_tokenizer_files(Path(target))
+            and _has_tokenizer_files(Path(assistant))
+        )
+    return any(_is_nonzero_file(path / name) for name in _TOKENIZER_FILENAMES)
 
 
 @dataclass(frozen=True)
@@ -84,14 +159,43 @@ def _source_marker_matches(
     repo_id: str,
     revision: str | None,
 ) -> bool:
-    if repo_id.casefold() != LAGUNA_S_2_1_REPO_ID.casefold():
-        return True
     payload = read_source_marker(destination)
-    if payload is None:
-        return False
-    # Subset compare: 2.9.0 markers carry provenance fields (resolved_sha,
-    # pulled_at, files) on top of the original two-key pin payload.
-    return payload.get("repo_id") == repo_id and payload.get("revision") == revision
+    if repo_id.casefold() == LAGUNA_S_2_1_REPO_ID.casefold():
+        if payload is None:
+            return False
+        # Subset compare: 2.9.0 markers carry provenance fields (resolved_sha,
+        # pulled_at, files) on top of the original two-key pin payload.
+        if payload.get("repo_id") != repo_id or payload.get("revision") != revision:
+            return False
+        recorded_sha = payload.get("resolved_sha")
+        if recorded_sha is not None and (
+            not isinstance(recorded_sha, str)
+            or recorded_sha.strip().lower() != LAGUNA_S_2_1_REVISION.lower()
+        ):
+            return False
+        return True
+    if payload is not None:
+        recorded_repo = payload.get("repo_id")
+        if (
+            isinstance(recorded_repo, str)
+            and recorded_repo.strip()
+            and recorded_repo.casefold() != repo_id.casefold()
+        ):
+            return False
+    if revision is not None:
+        requested = str(revision).strip()
+        if _is_commit_sha(requested):
+            local_sha = _snapshot_commit_sha(destination, payload)
+            recorded_rev = (payload or {}).get("revision")
+            if isinstance(local_sha, str) and local_sha.lower() == requested.lower():
+                return True
+            if (
+                isinstance(recorded_rev, str)
+                and recorded_rev.strip().lower() == requested.lower()
+            ):
+                return True
+            return False
+    return True
 
 
 def _write_source_marker(
@@ -455,7 +559,7 @@ def _model_info_with_anonymous_fallback(
 
 def _complete_indexed_weights(path: Path, index_name: str) -> bool:
     index = path / index_name
-    if not index.is_file():
+    if not _is_nonzero_file(index):
         return False
     try:
         data = json.loads(index.read_text(encoding="utf-8"))
@@ -473,10 +577,7 @@ def _complete_indexed_weights(path: Path, index_name: str) -> bool:
         return False
     for name in filenames:
         shard = path / name
-        try:
-            if not shard.is_file() or shard.stat().st_size <= 0:
-                return False
-        except OSError:
+        if not _is_nonzero_file(shard):
             return False
     return True
 
@@ -544,13 +645,54 @@ def _has_incomplete_transfers(path: Path) -> bool:
     return False
 
 
+def _is_mtp_sidecar_filename(
+    name: str, config: dict[str, Any] | None = None
+) -> bool:
+    lower = name.lower()
+    if lower in {"mtp.safetensors", "model-mtp.safetensors"}:
+        return True
+    configured = _configured_mtp_file(None, config)
+    if configured and Path(configured).name.lower() == lower:
+        return True
+    return False
+
+
+def _index_contains_embedded_mtp(path: Path) -> bool:
+    index = path / "model.safetensors.index.json"
+    data = _read_json_dict(index) if index.is_file() else None
+    weight_map = data.get("weight_map") if isinstance(data, dict) else None
+    if not isinstance(weight_map, dict):
+        return False
+    return any(
+        isinstance(key, str)
+        and key.startswith(("mtp.", "language_model.mtp.", "model.mtp_layers."))
+        for key in weight_map
+    )
+
+
+def _pack_declares_mtp_sidecar(path: Path) -> bool:
+    config = _read_json_dict(path / "config.json")
+    contract = _read_json_dict(path / "mtplx_runtime.json")
+    if _configured_mtp_file(contract, config):
+        return True
+    if isinstance(config, dict) and config.get("model_type") == "inkling2_loop":
+        mtp_cfg = config.get("mtp_config")
+        if isinstance(mtp_cfg, dict) and int(mtp_cfg.get("num_hidden_layers") or 0) > 0:
+            return True
+    if isinstance(contract, dict):
+        arch_id = str(contract.get("arch_id") or "").strip().lower()
+        if arch_id in {"qwen3-next-mtp", "qwen4-next", "inkling2-loop"}:
+            return True
+    return False
+
+
 def _complete_unindexed_weights(path: Path) -> bool:
+    config = _read_json_dict(path / "config.json")
     for pattern in ("*.safetensors", "*.bin", "*.gguf"):
         for candidate in path.glob(pattern):
-            try:
-                if not candidate.is_file() or candidate.stat().st_size <= 0:
-                    continue
-            except OSError:
+            if _is_mtp_sidecar_filename(candidate.name, config):
+                continue
+            if not _is_nonzero_file(candidate):
                 continue
             # A shard-named file implies a weight index the download has not
             # reached yet; shard names can sort before the index (e.g.
@@ -580,12 +722,20 @@ def cached_model_is_complete(path: Path) -> bool:
     # marker. Require both halves to be complete (QA-112).
     if (path / "mtplx_pair.json").is_file():
         return _pair_bundle_is_complete(path)
-    if not (path / "config.json").is_file():
+    if not _is_nonzero_file(path / "config.json"):
         return False
     index_names = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
     if any((path / name).is_file() for name in index_names):
-        return any(_complete_indexed_weights(path, name) for name in index_names)
-    return _complete_unindexed_weights(path)
+        trunk_ok = any(_complete_indexed_weights(path, name) for name in index_names)
+    else:
+        trunk_ok = _complete_unindexed_weights(path)
+    if not trunk_ok:
+        return False
+    if _pack_declares_mtp_sidecar(path) and not _index_contains_embedded_mtp(path):
+        contract = _read_json_dict(path / "mtplx_runtime.json")
+        if not _mtp_sidecar_exists(path, contract):
+            return False
+    return True
 
 
 def _pair_bundle_is_complete(path: Path) -> bool:
@@ -614,9 +764,34 @@ def _repo_requires_qwen_mtplx_payload(repo_id: str) -> bool:
     return lower.startswith("youssofal/qwen3.") and "mtplx" in lower
 
 
-def _cached_model_ready_for_repo(path: Path, repo_id: str) -> bool:
+def _repo_requires_mtplx_mtp_sidecar(repo_id: str) -> bool:
+    if _repo_requires_qwen_mtplx_payload(repo_id):
+        return True
+    try:
+        from mtplx.model_catalog import catalog_model_for_repo
+    except Exception:
+        return False
+    entry = catalog_model_for_repo(repo_id)
+    if entry is None:
+        return False
+    return (not entry.ar_only) and entry.id != "gemma4-optimized-speed"
+
+
+def _cached_model_ready_for_repo(
+    path: Path,
+    repo_id: str,
+    *,
+    revision: str | None = None,
+) -> bool:
     if not cached_model_is_complete(path):
         return False
+    if path.parent.name == "snapshots":
+        if not _has_tokenizer_files(path):
+            return False
+        if _repo_requires_mtplx_mtp_sidecar(repo_id) and not _index_contains_embedded_mtp(path):
+            contract = _read_json_dict(path / "mtplx_runtime.json")
+            if not _mtp_sidecar_exists(path, contract):
+                return False
     if repo_id.casefold() == LAGUNA_S_2_1_REPO_ID.casefold():
         if not _source_marker_matches(
             path,
@@ -627,6 +802,9 @@ def _cached_model_ready_for_repo(path: Path, repo_id: str) -> bool:
         try:
             _validate_pinned_laguna_files(path, repo_id)
         except RuntimeError:
+            return False
+    elif revision is not None:
+        if not _source_marker_matches(path, repo_id=repo_id, revision=revision):
             return False
     if _repo_requires_qwen_mtplx_payload(repo_id) and not validate_mtplx_model_files(path).get("ok"):
         return False
@@ -715,6 +893,7 @@ def _resolve_hf_dir_snapshot(
     *,
     require_complete: bool = True,
     revision: str | None = None,
+    complete_fn: Callable[[Path], bool] | None = None,
 ) -> Path | None:
     if not repo_root.is_dir():
         return None
@@ -785,10 +964,41 @@ def _resolve_hf_dir_snapshot(
             continue
         if not require_complete:
             return snap
+        if complete_fn is not None:
+            if not complete_fn(snap):
+                continue
+            if repo_id is not None:
+                if _repo_requires_mtplx_mtp_sidecar(repo_id) and not _index_contains_embedded_mtp(snap):
+                    contract = _read_json_dict(snap / "mtplx_runtime.json")
+                    if not _mtp_sidecar_exists(snap, contract):
+                        continue
+                if repo_id.casefold() == LAGUNA_S_2_1_REPO_ID.casefold():
+                    if not _source_marker_matches(
+                        snap, repo_id=repo_id, revision=LAGUNA_S_2_1_REVISION
+                    ):
+                        continue
+                    try:
+                        _validate_pinned_laguna_files(snap, repo_id)
+                    except RuntimeError:
+                        continue
+                elif revision is not None and not _source_marker_matches(
+                    snap, repo_id=repo_id, revision=revision
+                ):
+                    continue
+                if _repo_requires_qwen_mtplx_payload(repo_id) and not validate_mtplx_model_files(snap).get("ok"):
+                    continue
+                if _repo_folder_identity_problem(snap, repo_id) is not None:
+                    continue
+            return snap
         if repo_id is not None:
-            if _cached_model_ready_for_repo(snap, repo_id):
+            ready = (
+                _cached_model_ready_for_repo(snap, repo_id)
+                if revision is None
+                else _cached_model_ready_for_repo(snap, repo_id, revision=revision)
+            )
+            if ready:
                 return snap
-        elif cached_model_is_complete(snap):
+        elif cached_model_is_complete(snap) and _has_tokenizer_files(snap):
             return snap
     return None
 
@@ -868,7 +1078,8 @@ def huggingface_cache_path(repo_id: str, *, revision: str | None = None) -> Path
 
     if _hf_home_reuse_disabled():
         return None
-    direct = resolve_hf_repo_snapshot(repo_id, revision=revision)
+    hub_cache = hf_hub_cache_dir()
+    direct = resolve_hf_repo_snapshot(repo_id, hub_cache=hub_cache, revision=revision)
     if direct is not None:
         return direct
     try:
@@ -877,11 +1088,23 @@ def huggingface_cache_path(repo_id: str, *, revision: str | None = None) -> Path
         return None
     try:
         resolved = Path(
-            snapshot_download(repo_id, revision=revision, local_files_only=True)
+            snapshot_download(
+                repo_id,
+                revision=revision,
+                local_files_only=True,
+                cache_dir=str(hub_cache),
+            )
         )
     except Exception:
         return None
-    return resolved if resolved.is_dir() else None
+    if not resolved.is_dir():
+        return None
+    ready = (
+        _cached_model_ready_for_repo(resolved, repo_id)
+        if revision is None
+        else _cached_model_ready_for_repo(resolved, repo_id, revision=revision)
+    )
+    return resolved if ready else None
 
 
 def resolve_model_path(
@@ -969,16 +1192,13 @@ def _mtp_sidecar_candidates(path: Path, contract: dict[str, Any] | None = None) 
 
 def _mtp_sidecar_exists(path: Path, contract: dict[str, Any] | None = None) -> bool:
     for rel in _mtp_sidecar_candidates(path, contract):
-        try:
-            if (path / rel).is_file():
-                return True
-        except OSError:
-            continue
+        if _is_nonzero_file(path / rel):
+            return True
     return False
 
 
 def validate_mtplx_model_files(path: Path) -> dict[str, Any]:
-    missing = [name for name in REQUIRED_MTPLX_MODEL_FILES if not (path / name).exists()]
+    missing = [name for name in REQUIRED_MTPLX_MODEL_FILES if not _is_nonzero_file(path / name)]
     contract: dict[str, Any] | None = None
     contract_error: str | None = None
     contract_path = path / "mtplx_runtime.json"
@@ -1861,11 +2081,14 @@ def list_cached_models(
             if not child.is_dir() or child.name.startswith("."):
                 continue
             if child.name.startswith("models--"):
-                snap = _resolve_hf_dir_snapshot(child, require_complete=True)
+                inferred_repo = hf_repo_id_from_cache_dir(child)
+                snap = _resolve_hf_dir_snapshot(child, inferred_repo, require_complete=True)
                 if snap is None:
                     continue
                 repo_id = hf_repo_id_from_cache_dir(child, snap)
                 if not repo_id:
+                    continue
+                if not _cached_model_ready_for_repo(snap, repo_id):
                     continue
                 target = snap
             else:
@@ -1993,24 +2216,55 @@ def pull_model(
             remote_sha, remote_files = _query_repo_snapshot(repo_id, revision=revision)
             snapshot_resolved = True
 
+    def _offline_revision_verified(path: Path, path_marker: dict[str, Any] | None) -> bool:
+        local_sha = _snapshot_commit_sha(path, path_marker)
+        recorded_rev = (path_marker or {}).get("revision")
+        if revision is not None:
+            requested = str(revision).strip()
+            if _is_commit_sha(requested):
+                if isinstance(local_sha, str) and local_sha.lower() == requested.lower():
+                    return True
+                if isinstance(recorded_rev, str) and recorded_rev.strip().lower() == requested.lower():
+                    return True
+                return False
+            if _hf_snapshot_matches_ref(path, requested):
+                return True
+            if isinstance(recorded_rev, str) and recorded_rev.strip() == requested:
+                return True
+            if requested == "main" and path_marker is not None and recorded_rev is None:
+                return True
+            return False
+        if path.parent.name == "snapshots":
+            return _hf_snapshot_matches_ref(path, "main")
+        if recorded_rev not in (None, "main"):
+            return False
+        return True
+
     def _fresh_against_remote(path: Path, path_marker: dict[str, Any] | None) -> bool:
         # A pull is a stated intent to sync. Prefer the exact commit-sha
         # compare against the pull marker — it sees every changed file,
         # including sidecars the weight index never lists (mtp.safetensors
         # head swaps were invisible to the index-only check). Legacy caches
-        # without a sha marker keep the index-byte compare. Network failures
-        # err on reuse so offline pulls keep working.
-        local_sha = (path_marker or {}).get("resolved_sha")
-        if (
-            not (isinstance(local_sha, str) and local_sha)
-            and path.parent.name == "snapshots"
-            and len(path.name) == 40
-            and all(ch in "0123456789abcdefABCDEF" for ch in path.name)
-        ):
-            local_sha = path.name.lower()
+        # without a sha marker keep the index-byte compare. Offline pulls
+        # require an explicit pin or verified ref match and never silently
+        # substitute commit A for commit B or a non-main branch for main.
+        local_sha = _snapshot_commit_sha(path, path_marker)
         if isinstance(local_sha, str) and local_sha:
             _resolve_remote_snapshot()
-            return remote_sha is None or remote_sha.lower() == local_sha.lower()
+            if remote_sha is not None:
+                return remote_sha.lower() == local_sha.lower()
+            return _offline_revision_verified(path, path_marker)
+        if revision is not None:
+            _resolve_remote_snapshot()
+            if remote_sha is None:
+                return _offline_revision_verified(path, path_marker)
+            recorded_rev = (path_marker or {}).get("revision")
+            if recorded_rev is not None and recorded_rev != revision:
+                return False
+        elif path.parent.name == "snapshots" and not _hf_snapshot_matches_ref(path, "main"):
+            _resolve_remote_snapshot()
+            if remote_sha is None:
+                return False
         return _local_matches_remote_index(path, repo_id, revision)
 
     def _try_reuse(candidate: Path, path_marker: dict[str, Any] | None, *, writable: bool) -> dict[str, Any] | None:
@@ -2104,7 +2358,9 @@ def pull_model(
         # from the same snapshot even if the repo is pushed to mid-download.
         _resolve_remote_snapshot()
         manifest = _repo_files_from_snapshot(remote_files)
-        download_revision = revision if revision is not None else remote_sha
+        download_revision = (
+            revision if _is_commit_sha(revision) else (remote_sha or revision)
+        )
         if manifest:
             # Files from a superseded snapshot go first, so the resume figure
             # counts only what this pull keeps. Then only what this download
@@ -2252,7 +2508,7 @@ def pull_model(
         "cache_dir": str(root),
         "revision": revision,
         "resolved_sha": (
-            (marker or {}).get("resolved_sha") if reused_existing else remote_sha
+            _snapshot_commit_sha(resolved, marker) if reused_existing else remote_sha
         ),
         "reused_existing": reused_existing,
         "resumed_existing": resumed_existing,

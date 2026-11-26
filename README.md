@@ -254,13 +254,13 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 Sessions survive: a warm-prefix session bank keeps multi-turn chats fast, and a default-on SSD session cache restores sessions near-instantly across restarts (disable with `--ssd-session-cache off`). A restored turn decodes as if it had never been paused: on 2.11.3 a seeded warm turn and the same turn recomputed cold were measured to part only on a literal coin toss, and a 96,760-token conversation restored in 8 ms in the app.
 
-For multi-model setups, `mtplx serve --jit --port 8000` loads the model named in each request's `model` field on demand and swaps models cleanly as requests arrive (see [Server guide](docs/server.md)). Interactive requests can also pass `X-MTPLX-Priority: high` (`high`, `normal`, or `low`) to jump ahead in the foreground queue and preempt lower-priority chunked prefills cleanly at chunk boundaries without altering KV or recurrent state:
+For multi-model setups, `mtplx serve --jit --port 8000` loads the model named in each request's `model` field on demand (use any installed model ID or alias listed by `GET /v1/models`) and swaps models cleanly as requests arrive (see [Server guide](docs/server.md)). Interactive requests can also pass `X-MTPLX-Priority: high` (`high`, `normal`, or `low`) to jump ahead in the foreground queue and preempt lower-priority chunked prefills cleanly at chunk boundaries without altering KV or recurrent state:
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -H 'X-MTPLX-Priority: high' \
-  -d '{"model":"mtplx","messages":[{"role":"user","content":"hi"}],"stream":true}'
+  -d '{"model":"mtplx-qwen38-27b-optimized-speed","messages":[{"role":"user","content":"hi"}],"stream":true}'
 ```
 
 ### Embeddings and reranking

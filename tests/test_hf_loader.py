@@ -168,12 +168,17 @@ def test_repo_id_from_model_ref_maps_known_public_aliases():
     assert repo_id_from_model_ref("Qwen3.6-27B-MTPLX-Optimized") == LEGACY_OPTIMIZED_HF_MODEL_ID
 
 
-def test_known_public_alias_wins_over_bare_cwd_folder(tmp_path: Path, monkeypatch):
+def test_existing_local_cwd_folder_wins_over_public_alias(tmp_path: Path, monkeypatch):
     (tmp_path / "Qwen3.6-27B-MTPLX-Optimized-Quality").mkdir()
+    (tmp_path / "mtplx" / "gemma4-mtplx-optimized-speed").mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
 
-    assert repo_id_from_model_ref("Qwen3.6-27B-MTPLX-Optimized-Quality") == QUALITY_HF_MODEL_ID
+    # Local existing paths always take precedence over alias lookup.
+    assert repo_id_from_model_ref("Qwen3.6-27B-MTPLX-Optimized-Quality") is None
     assert repo_id_from_model_ref("./Qwen3.6-27B-MTPLX-Optimized-Quality") is None
+    assert repo_id_from_model_ref("mtplx/gemma4-mtplx-optimized-speed") is None
+    # Non-existent bare alias still maps to its canonical HF repo.
+    assert repo_id_from_model_ref("Qwen3.6-27B-MTPLX-Optimized-Speed-V2") == OPTIMIZED_SPEED_V2_HF_MODEL_ID
 
 
 def test_safe_model_name_and_cache_path(tmp_path: Path):
@@ -1770,6 +1775,7 @@ def _hf_cache_snapshot(root: Path, repo_id: str, sha: str = "0123456789abcdef") 
     snapshot = repo_root / "snapshots" / sha
     snapshot.mkdir(parents=True)
     (snapshot / "config.json").write_text("{}\n", encoding="utf-8")
+    (snapshot / "tokenizer.json").write_text("{}\n", encoding="utf-8")
     (snapshot / "model.safetensors").write_bytes(b"weights")
     refs = repo_root / "refs"
     refs.mkdir(parents=True, exist_ok=True)
@@ -1783,6 +1789,9 @@ def hf_hub_cache(tmp_path: Path, monkeypatch) -> Path:
     constants = pytest.importorskip("huggingface_hub.constants")
     root = tmp_path / "hf-hub"
     root.mkdir()
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
     monkeypatch.setattr(constants, "HF_HUB_CACHE", str(root))
     return root
 
@@ -1855,3 +1864,82 @@ def test_resolve_model_path_survives_a_hub_lookup_that_raises(
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", explode)
     assert resolve_model_path("mtplx/example", cache_dir=tmp_path) == private
+
+
+def test_cached_model_is_complete_rejects_standalone_mtp_sidecar_zero_byte_and_dangling_symlink(
+    tmp_path: Path,
+):
+    # 1) Standalone mtp.safetensors without trunk weights must NOT satisfy completeness.
+    sidecar_only = tmp_path / "sidecar-only"
+    sidecar_only.mkdir()
+    (sidecar_only / "config.json").write_text("{}\n", encoding="utf-8")
+    (sidecar_only / "mtp.safetensors").write_bytes(b"mtp")
+    assert cached_model_is_complete(sidecar_only) is False
+
+    # 2) Zero-byte symlink target must fail.
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    empty_blob = blobs / "empty"
+    empty_blob.write_bytes(b"")
+    zero_dir = tmp_path / "zero-symlink"
+    zero_dir.mkdir()
+    (zero_dir / "config.json").write_text("{}\n", encoding="utf-8")
+    (zero_dir / "model.safetensors").symlink_to(empty_blob)
+    assert cached_model_is_complete(zero_dir) is False
+
+    # 3) Dangling symlink must fail.
+    dangling_dir = tmp_path / "dangling-symlink"
+    dangling_dir.mkdir()
+    (dangling_dir / "config.json").write_text("{}\n", encoding="utf-8")
+    (dangling_dir / "model.safetensors").symlink_to(blobs / "does-not-exist")
+    assert cached_model_is_complete(dangling_dir) is False
+
+    # 4) Valid symlink to non-zero blob passes.
+    good_blob = blobs / "good"
+    good_blob.write_bytes(b"weights")
+    good_dir = tmp_path / "good-symlink"
+    good_dir.mkdir()
+    (good_dir / "config.json").write_text("{}\n", encoding="utf-8")
+    (good_dir / "model.safetensors").symlink_to(good_blob)
+    assert cached_model_is_complete(good_dir) is True
+
+
+def test_laguna_source_marker_rejects_mismatched_resolved_sha(tmp_path: Path):
+    from mtplx.hf_loader import _source_marker_matches
+    from mtplx.models.laguna_config import LAGUNA_S_2_1_REPO_ID, LAGUNA_S_2_1_REVISION
+
+    model_dir = tmp_path / "laguna"
+    model_dir.mkdir()
+    (model_dir / ".mtplx-source.json").write_text(
+        json.dumps(
+            {
+                "repo_id": LAGUNA_S_2_1_REPO_ID,
+                "revision": LAGUNA_S_2_1_REVISION,
+                "resolved_sha": "0" * 40,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        _source_marker_matches(
+            model_dir, repo_id=LAGUNA_S_2_1_REPO_ID, revision=LAGUNA_S_2_1_REVISION
+        )
+        is False
+    )
+
+    (model_dir / ".mtplx-source.json").write_text(
+        json.dumps(
+            {
+                "repo_id": LAGUNA_S_2_1_REPO_ID,
+                "revision": LAGUNA_S_2_1_REVISION,
+                "resolved_sha": LAGUNA_S_2_1_REVISION,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        _source_marker_matches(
+            model_dir, repo_id=LAGUNA_S_2_1_REPO_ID, revision=LAGUNA_S_2_1_REVISION
+        )
+        is True
+    )

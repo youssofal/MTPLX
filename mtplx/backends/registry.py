@@ -1266,19 +1266,32 @@ _DECLARED_MODULES_LOWERED = {
 }
 
 # model_types constructed by MTPLX-owned in-tree model classes
-# (mtplx/models/); mirrors mtplx.runtime._model_classes_for_config. A new
-# in-tree architecture (e.g. the Qwen3.8-Flash-Next backend) registers its
-# model_type here alongside its runtime dispatch entry. Laguna is
-# deliberately absent: its runnability is decided by the pinned-artifact
-# geometry/sidecar gate on its catalog row (supply-chain fence), never by
-# model_type alone.
-_INTREE_MODEL_TYPES = {
-    "deepseek_v4",
-    "inkling2_loop",
-    "inkling2_loop_text",
-    "qwen4_exp",
-    "qwen4_exp_text",
-}
+# (mtplx/models/): kept in exact lockstep with
+# mtplx.runtime._INTREE_MODEL_CLASS_LOADERS. Laguna is deliberately absent:
+# its runnability is decided by the pinned-artifact geometry/sidecar gate on
+# its catalog row (supply-chain fence), never by model_type alone.
+_INTREE_CLASS_LOADER_MODEL_TYPES = frozenset(
+    {
+        "deepseek_v4",
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "prism_hadamard_qwen35",
+    }
+)
+
+# Dedicated in-tree runtimes handled before _load_base_model in mtplx.runtime.load
+# (Inkling carries "inkling2_loop" at top level and "inkling2_loop_text" under
+# text_config, which ModelInspection surfaces as inspection.model_type).
+_INTREE_DEDICATED_RUNTIME_MODEL_TYPES = frozenset(
+    {
+        "inkling2_loop",
+        "inkling2_loop_text",
+    }
+)
+
+_INTREE_MODEL_TYPES = (
+    _INTREE_CLASS_LOADER_MODEL_TYPES | _INTREE_DEDICATED_RUNTIME_MODEL_TYPES
+)
 
 # Families whose catalog family_gate is an artifact-integrity fence (pinned
 # geometry + pinned sidecars). A gate failure here refuses outright and is
@@ -1286,15 +1299,20 @@ _INTREE_MODEL_TYPES = {
 _PINNED_INTEGRITY_ARCH_IDS = {"laguna-s-2.1-ar"}
 
 
+def _is_remote_hf_inspection(inspection: Any) -> bool:
+    return getattr(inspection, "source", "local") == "hf"
+
+
 def _file_present(inspection: Any, name: str) -> bool:
     """File exists in the local dir or the remote repo listing."""
-    model_dir = getattr(inspection, "model_dir", None)
-    if model_dir:
-        try:
-            if (Path(str(model_dir)) / name).exists():
-                return True
-        except OSError:
-            pass
+    if not _is_remote_hf_inspection(inspection):
+        model_dir = getattr(inspection, "model_dir", None)
+        if model_dir:
+            try:
+                if (Path(str(model_dir)) / name).exists():
+                    return True
+            except OSError:
+                pass
     for attr in ("repo_files", "model_files"):
         files = getattr(inspection, attr, None) or ()
         if any(str(entry).rsplit("/", 1)[-1] == name for entry in files):
@@ -1302,22 +1320,35 @@ def _file_present(inspection: Any, name: str) -> bool:
     return False
 
 
+def _is_mtp_sidecar_filename(entry: str) -> bool:
+    text = str(entry).strip()
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    if text == "mtp/weights.safetensors":
+        return True
+    return text.rsplit("/", 1)[-1] in {"mtp.safetensors", "model-mtp.safetensors"}
+
+
 def _trunk_weights_present(inspection: Any) -> bool:
     """Trunk shards exist locally or in the remote repo listing."""
-    model_dir = getattr(inspection, "model_dir", None)
-    if model_dir:
-        try:
-            if any(
-                path.name != "mtp.safetensors"
-                for path in Path(str(model_dir)).glob("*.safetensors")
-            ):
-                return True
-        except OSError:
-            pass
+    if _is_remote_hf_inspection(inspection):
+        if getattr(inspection, "missing_index_shards", ()):
+            return False
+    else:
+        model_dir = getattr(inspection, "model_dir", None)
+        if model_dir:
+            try:
+                if any(
+                    not _is_mtp_sidecar_filename(path.name)
+                    for path in Path(str(model_dir)).glob("*.safetensors")
+                ):
+                    return True
+            except OSError:
+                pass
     files = getattr(inspection, "model_files", None) or ()
     return any(
-        str(entry).endswith(".safetensors")
-        and str(entry).rsplit("/", 1)[-1] != "mtp.safetensors"
+        str(entry).endswith(".safetensors") and not _is_mtp_sidecar_filename(str(entry))
         for entry in files
     )
 
@@ -1346,11 +1377,10 @@ def _native_construction_path(inspection: Any) -> str | None:
     not a verification policy.
     """
     model_type = _text(getattr(inspection, "model_type", None))
-    if model_type in _INTREE_MODEL_TYPES or (
-        model_type.endswith("_text")
-        and model_type[: -len("_text")] in _INTREE_MODEL_TYPES
-    ):
+    if model_type in _INTREE_MODEL_TYPES:
         return f"in-tree MTPLX model '{model_type}'"
+    if bool(getattr(inspection, "laguna_s_2_1_mlx_4bit_match", False)):
+        return "in-tree MTPLX model 'laguna'"
 
     _spec_exists = _mlx_lm_module_exists
 
@@ -1381,6 +1411,8 @@ def _passes_mlx_lm_ar_gate(inspection: Any) -> bool:
     """Trunk weights exist and the declared quantization is constructible."""
     if not _trunk_weights_present(inspection):
         return False
+    if _is_remote_hf_inspection(inspection):
+        return _unsupported_quant_bits_from_mapping(getattr(inspection, "quantization", None)) is None
     model_dir = getattr(inspection, "model_dir", None)
     return _unsupported_quant_bits(model_dir) is None if model_dir else True
 
@@ -1391,15 +1423,7 @@ def _passes_mlx_lm_ar_gate(inspection: Any) -> bool:
 _MLX_SUPPORTED_QUANT_BITS = frozenset({2, 3, 4, 5, 6, 8})
 
 
-def _unsupported_quant_bits(model_dir: Any) -> int | None:
-    """Return the declared quant bit width when this MLX build cannot load it."""
-    try:
-        config = json.loads(
-            (Path(str(model_dir)) / "config.json").read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return None
-    quantization = config.get("quantization")
+def _unsupported_quant_bits_from_mapping(quantization: Any) -> int | None:
     if not isinstance(quantization, dict):
         return None
     candidates = [quantization.get("bits")]
@@ -1411,6 +1435,17 @@ def _unsupported_quant_bits(model_dir: Any) -> int | None:
             if bits not in _MLX_SUPPORTED_QUANT_BITS:
                 return bits
     return None
+
+
+def _unsupported_quant_bits(model_dir: Any) -> int | None:
+    """Return the declared quant bit width when this MLX build cannot load it."""
+    try:
+        config = json.loads(
+            (Path(str(model_dir)) / "config.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    return _unsupported_quant_bits_from_mapping(config.get("quantization"))
 
 
 def _requires_remote_code(model_dir: Any) -> bool:
@@ -1435,16 +1470,30 @@ def _requires_remote_code(model_dir: Any) -> bool:
 
 
 def _passes_family_runtime_gate(arch_id: str, inspection: Any, tensor_gate: bool) -> bool:
+    is_remote = _is_remote_hf_inspection(inspection)
     if arch_id == "inkling2-loop":
-        return bool(tensor_gate and all(_file_present(inspection, name) for name in (
-            "model.safetensors.index.json", "hf_quant_config.json", "processor_config.json",
-            "tokenizer.json", "chat_template.jinja", "mtp.safetensors")))
+        return bool(
+            tensor_gate
+            and (not is_remote or _trunk_weights_present(inspection))
+            and all(
+                _file_present(inspection, name)
+                for name in (
+                    "model.safetensors.index.json",
+                    "hf_quant_config.json",
+                    "processor_config.json",
+                    "tokenizer.json",
+                    "chat_template.jinja",
+                    "mtp.safetensors",
+                )
+            )
+        )
     if arch_id == "qwen4-next":
-        # Preview family: serve AR only when this build actually ships an
-        # implementation for the trunk — otherwise the honest capability-gap
-        # verdict below beats an unknown-model_type crash deep in the loader.
+        # Preview family: require constructable trunk AND verified MTP head
+        # tensors when evaluating the MTP family/verified gate (trunk-only
+        # checkpoints without MTP markers take the AR-only path separately).
         return (
-            _passes_mlx_lm_ar_gate(inspection)
+            tensor_gate
+            and _passes_mlx_lm_ar_gate(inspection)
             and _native_construction_path(inspection) is not None
         )
     if arch_id in {"lfm2-moe-ar", "iquestcoder-ar", "llama-ar"}:
@@ -1464,6 +1513,7 @@ def _passes_family_runtime_gate(arch_id: str, inspection: Any, tensor_gate: bool
         return bool(
             tensor_gate
             and int(getattr(inspection, "mtp_num_hidden_layers", 0) or 0) > 0
+            and (not is_remote or _trunk_weights_present(inspection))
         )
     if arch_id == "hy-v3-mtp":
         return _passes_hy_v3_gate(inspection)
@@ -1488,6 +1538,7 @@ def _passes_family_runtime_gate(arch_id: str, inspection: Any, tensor_gate: bool
 
 
 def compatibility_for_inspection(inspection: Any) -> CompatibilityVerdict:
+    is_remote = _is_remote_hf_inspection(inspection)
     model_dir = Path(getattr(inspection, "model_dir", ".") or ".")
     contract_data = getattr(inspection, "runtime_contract_data", None)
     contract_error = getattr(inspection, "runtime_contract_error", None)
@@ -1498,6 +1549,8 @@ def compatibility_for_inspection(inspection: Any) -> CompatibilityVerdict:
         except Exception as exc:
             contract = None
             contract_error = str(exc)
+    elif is_remote:
+        contract = None
     else:
         contract, local_contract_error = load_runtime_contract(model_dir)
         contract_error = contract_error or local_contract_error
@@ -1507,7 +1560,7 @@ def compatibility_for_inspection(inspection: Any) -> CompatibilityVerdict:
     tensor_gate = bool(getattr(mtp_artifact, "passes_tensor_gate", False))
     mtp_artifact_exists = bool(getattr(mtp_artifact, "exists", False))
     contract_path = getattr(inspection, "runtime_contract_path", None)
-    if not contract_path:
+    if not contract_path and not is_remote:
         contract_path = str(_contract_path(model_dir)) if _contract_path(model_dir).exists() else None
     engine_blocker = engine_version_blocker(
         contract_data if contract_data is not None else getattr(contract, "raw", None)
@@ -1537,7 +1590,12 @@ def compatibility_for_inspection(inspection: Any) -> CompatibilityVerdict:
     # refuse).
     native_path = _native_construction_path(inspection)
     constructable = native_path is not None and _passes_mlx_lm_ar_gate(inspection)
-    if _requires_remote_code(model_dir) and not (
+    needs_remote_code = (
+        bool(getattr(inspection, "requires_remote_code", False))
+        if is_remote
+        else _requires_remote_code(model_dir)
+    )
+    if needs_remote_code and not (
         native_path is not None and _file_present(inspection, "tokenizer.json")
     ):
         # auto_map alone is not a refusal: MTPLX never executes repository
@@ -1569,7 +1627,11 @@ def compatibility_for_inspection(inspection: Any) -> CompatibilityVerdict:
             support_level="trust-remote-code-refused",
             support_notes=(support.notes if support else None),
         )
-    bad_bits = _unsupported_quant_bits(model_dir)
+    bad_bits = (
+        _unsupported_quant_bits_from_mapping(getattr(inspection, "quantization", None))
+        if is_remote
+        else _unsupported_quant_bits(model_dir)
+    )
     if bad_bits is not None:
         support = architecture_support_for(detected_arch_id)
         return CompatibilityVerdict(

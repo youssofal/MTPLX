@@ -107,17 +107,38 @@ def test_non_mtplx_names_stay_out():
 
 
 def test_discover_fills_limit_after_filtering(monkeypatch):
-    # 35 non-matching rows ranked ABOVE every matching one (a user
-    # --query makes this shape real). The old slice-then-filter shape
-    # fetched `limit` rows, filtered them all away, and returned [].
+    # 35 non-matching rows ranked ABOVE every matching one. The old
+    # slice-then-filter shape fetched `limit` rows, filtered them all away,
+    # and returned [].
     noise = [_row(f"Qwen/Popular-Model-{i}", 100_000 - i) for i in range(35)]
     matching = [_row(repo, downloads) for repo, downloads in CAPTURED_LIVE_ROWS]
-    api = _FakeApi(noise + matching, expected_search="qwen")
+    api = _FakeApi(noise + matching, expected_search="MTPLX")
     monkeypatch.setattr(forge, "_make_hf_api", lambda: api)
 
     cards = forge.discover_models(query="qwen", limit=10, offset=0)
 
-    assert [card["repo"] for card in cards] == [repo for repo, _ in CAPTURED_LIVE_ROWS[:10]]
+    expected = [repo for repo, _ in CAPTURED_LIVE_ROWS if "qwen" in repo.lower()][:10]
+    assert [card["repo"] for card in cards] == expected
+
+
+def test_discover_single_token_collapsed_queries_match_swift_parity(monkeypatch):
+    rows = [
+        _row("Youssofal/MTPLX-Inkling-2-Mini-Bare-Speed", 420),
+        _row("Youssofal/MTPLX-Qwen3.8-27B-Optimized-Speed", 9000),
+        _row("community/SomeOther-Inkling-Repo", 5000),  # lacks MTPLX in repo name
+    ]
+    api = _FakeApi(rows, expected_search="MTPLX")
+    monkeypatch.setattr(forge, "_make_hf_api", lambda: api)
+
+    assert [c["repo"] for c in forge.discover_models(query="inkling2mini", limit=50)] == [
+        "Youssofal/MTPLX-Inkling-2-Mini-Bare-Speed"
+    ]
+    assert [c["repo"] for c in forge.discover_models(query="inkling2", limit=50)] == [
+        "Youssofal/MTPLX-Inkling-2-Mini-Bare-Speed"
+    ]
+    assert [c["repo"] for c in forge.discover_models(query="qwen38", limit=50)] == [
+        "Youssofal/MTPLX-Qwen3.8-27B-Optimized-Speed"
+    ]
 
 
 def test_discover_default_query_and_full_result_set(monkeypatch):

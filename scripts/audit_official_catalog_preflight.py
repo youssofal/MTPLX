@@ -58,6 +58,63 @@ _FORBIDDEN_MESSAGE_PHRASES = (
 )
 
 
+def _is_mtp_sidecar_entry(name: str) -> bool:
+    text = str(name).strip()
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    if text == "mtp/weights.safetensors":
+        return True
+    return text.rsplit("/", 1)[-1] in {"mtp.safetensors", "model-mtp.safetensors"}
+
+
+def _is_confirmed_repo_not_found(exc: BaseException) -> bool:
+    """True only when ``exc`` confirms the HF repository is absent (HTTP 404)."""
+    status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    if status_code is None:
+        status_code = getattr(exc, "code", None)
+    if isinstance(status_code, int):
+        return status_code == 404
+
+    try:
+        from huggingface_hub.errors import RepositoryNotFoundError
+
+        if isinstance(exc, RepositoryNotFoundError):
+            return True
+    except Exception:
+        pass
+
+    if type(exc).__name__ == "RepositoryNotFoundError":
+        return True
+
+    text = str(exc).lower()
+    if any(
+        non_404 in text
+        for non_404 in (
+            "500",
+            "502",
+            "503",
+            "504",
+            "429",
+            "timeout",
+            "timed out",
+            "connection",
+            "temporary failure",
+            "rate limit",
+        )
+    ):
+        return False
+    return any(
+        marker in text
+        for marker in (
+            "404",
+            "repository not found",
+            "repo not found",
+            "404 client error",
+        )
+    )
+
+
 def validate_official_pack_verdict(
     entry: CatalogModel,
     inspection: dict[str, Any],
@@ -94,44 +151,109 @@ def validate_official_pack_verdict(
         if phrase in lowered_message:
             violations.append(f"message contains forbidden phrase {phrase!r}: {message}")
 
+    # Artifact completeness invariants: every official pack must carry
+    # non-empty trunk weight shards, no missing indexed shards, actual MTP
+    # head evidence (or assistant-pair weights) when non-AR, and intact vision
+    # tower + processor metadata whenever vision_config is declared (Law 1).
+    model_files = [str(name) for name in (inspection.get("model_files") or ())]
+    repo_files = [str(name) for name in (inspection.get("repo_files") or ())]
+    sidecars = inspection.get("sidecars") or {}
+    is_assistant_pair = (
+        runtime_compat == "assistant-pair-native"
+        or bool(sidecars.get("mtplx_pair.json"))
+        or "mtplx_pair.json" in repo_files
+    )
+    missing_index_shards = list(inspection.get("missing_index_shards") or ())
+    if missing_index_shards:
+        violations.append(
+            f"weight index references missing shard(s): {missing_index_shards!r}"
+        )
+
+    if is_assistant_pair:
+        has_target_weights = any(
+            name.startswith("target/") and name.endswith(".safetensors")
+            for name in (*model_files, *repo_files)
+        )
+        has_assistant_weights = any(
+            name.startswith("assistant/") and name.endswith(".safetensors")
+            for name in (*model_files, *repo_files)
+        )
+        if not has_target_weights:
+            violations.append("assistant-pair pack has no target/*.safetensors weights")
+        if not has_assistant_weights:
+            violations.append("assistant-pair pack has no assistant/*.safetensors weights")
+    else:
+        trunk_shards = [
+            name
+            for name in model_files
+            if name.endswith(".safetensors") and not _is_mtp_sidecar_entry(name)
+        ]
+        if not trunk_shards:
+            violations.append("pack has zero trunk weight shards (model_files is empty)")
+
+    if not entry.ar_only and not is_assistant_pair:
+        mtp_info = inspection.get("mtp") or {}
+        if mtp_info.get("error"):
+            violations.append(f"MTP sidecar inspection error: {mtp_info['error']}")
+        if not bool(mtp_info.get("exists")):
+            violations.append(f"missing required MTP head/sidecar: {mtp_info!r}")
+        elif not bool(mtp_info.get("passes_tensor_gate")) or int(mtp_info.get("tensor_count") or 0) <= 0:
+            violations.append(
+                f"MTP head failed tensor gate: {mtp_info!r}"
+            )
+
+    vision = inspection.get("vision") or {}
+    if bool(vision.get("declared")) and not bool(vision.get("capable")):
+        violations.append(
+            "Law 1 vision violation: vision_config declared but vision is not capable "
+            f"(tower_tensors={vision.get('tower_tensors')!r}, "
+            f"preprocessor_config={vision.get('preprocessor_config')!r})"
+        )
+
+    is_verified = (
+        tier == TIER_VERIFIED
+        and supported is True
+        and exit_code == EXIT_VERIFIED
+        and mtp_supported == "yes"
+    )
+
     if entry.ar_only:
         if tier != TIER_AR_ONLY:
             violations.append(f"tier={tier!r} (expected {TIER_AR_ONLY!r})")
         if exit_code != EXIT_VERIFIED:
             violations.append(f"exit_code={exit_code!r} (expected {EXIT_VERIFIED})")
     elif entry.id in QUALIFICATION_PENDING_OFFICIAL_IDS:
-        if tier != TIER_FAMILY_COMPATIBLE_UNVERIFIED:
-            violations.append(
-                f"tier={tier!r} (expected {TIER_FAMILY_COMPATIBLE_UNVERIFIED!r})"
-            )
-        if support_level != SUPPORT_QUALIFICATION_PENDING:
-            violations.append(
-                f"support_level={support_level!r} "
-                f"(expected {SUPPORT_QUALIFICATION_PENDING!r})"
-            )
-        if exit_code != EXIT_VERIFIED:
-            violations.append(f"exit_code={exit_code!r} (expected {EXIT_VERIFIED})")
-        if mtp_supported != "yes":
-            violations.append(f"mtp_supported={mtp_supported!r} (expected 'yes')")
+        # Minimum floor: qualification-pending OR upgraded to verified passes.
+        if not is_verified:
+            if tier != TIER_FAMILY_COMPATIBLE_UNVERIFIED:
+                violations.append(
+                    f"tier={tier!r} (expected {TIER_FAMILY_COMPATIBLE_UNVERIFIED!r} or {TIER_VERIFIED!r})"
+                )
+            if support_level != SUPPORT_QUALIFICATION_PENDING:
+                violations.append(
+                    f"support_level={support_level!r} "
+                    f"(expected {SUPPORT_QUALIFICATION_PENDING!r})"
+                )
+            if exit_code != EXIT_VERIFIED:
+                violations.append(f"exit_code={exit_code!r} (expected {EXIT_VERIFIED})")
+            if mtp_supported != "yes":
+                violations.append(f"mtp_supported={mtp_supported!r} (expected 'yes')")
     elif entry.id in USER_PROMOTED_LEGACY_OFFICIAL_IDS:
-        if tier != TIER_ARCH_COMPATIBLE_UNVERIFIED:
-            violations.append(
-                f"tier={tier!r} (expected {TIER_ARCH_COMPATIBLE_UNVERIFIED!r})"
-            )
-        if runtime_compat != "runtime-contract-unverified":
-            violations.append(
-                f"runtime_compatibility={runtime_compat!r} "
-                "(expected 'runtime-contract-unverified')"
-            )
-        if unsafe_force_required is not False:
-            violations.append(
-                f"unsafe_force_required={unsafe_force_required!r} (expected False)"
-            )
-        mtp_info = inspection.get("mtp") or {}
-        if not bool(mtp_info.get("exists")) or not bool(mtp_info.get("passes_tensor_gate")):
-            violations.append(
-                f"legacy promoted pack failed MTP inspection: {mtp_info!r}"
-            )
+        # Minimum floor: user-promoted legacy OR upgraded to verified passes.
+        if not is_verified:
+            if tier != TIER_ARCH_COMPATIBLE_UNVERIFIED:
+                violations.append(
+                    f"tier={tier!r} (expected {TIER_ARCH_COMPATIBLE_UNVERIFIED!r} or {TIER_VERIFIED!r})"
+                )
+            if runtime_compat != "runtime-contract-unverified":
+                violations.append(
+                    f"runtime_compatibility={runtime_compat!r} "
+                    "(expected 'runtime-contract-unverified')"
+                )
+            if unsafe_force_required is not False:
+                violations.append(
+                    f"unsafe_force_required={unsafe_force_required!r} (expected False)"
+                )
     else:
         if tier != TIER_VERIFIED:
             violations.append(f"tier={tier!r} (expected {TIER_VERIFIED!r})")
@@ -147,6 +269,7 @@ def validate_official_pack_verdict(
 
 def audit_catalog(
     *,
+    entries: Iterable[CatalogModel] | None = None,
     not_yet_published: Iterable[str] = (),
     inspect_fn: Callable[[str], Any] | None = None,
 ) -> tuple[list[tuple[CatalogModel, dict[str, Any], list[str]]], int]:
@@ -157,17 +280,18 @@ def audit_catalog(
 
         inspect_fn = inspect_model
 
+    catalog_entries = list(OFFICIAL_CATALOG if entries is None else entries)
     unpublished = set(not_yet_published)
     rows: list[tuple[CatalogModel, dict[str, Any], list[str]]] = []
     failures = 0
 
-    for entry in OFFICIAL_CATALOG:
+    for entry in catalog_entries:
         repo = entry.hf_model_id
         try:
             raw = inspect_fn(repo)
             payload = raw.to_dict() if hasattr(raw, "to_dict") else dict(raw)
         except Exception as exc:
-            if repo in unpublished:
+            if (repo in unpublished or entry.id in unpublished) and _is_confirmed_repo_not_found(exc):
                 rows.append(
                     (
                         entry,

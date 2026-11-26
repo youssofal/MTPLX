@@ -213,3 +213,205 @@ def test_iter_hf_cache_models_skips_incomplete_sidecar_snapshot_for_older_comple
     assert len(found) == 1
     assert found[0][0] == repo
     assert found[0][1].resolve() == old_snap.resolve()
+
+
+def test_huggingface_cache_path_passes_cache_dir_and_rejects_incomplete_fallback(
+    tmp_path, monkeypatch
+):
+    import sys
+    from types import SimpleNamespace
+
+    hf_home = tmp_path / "runtime_hf_home"
+    hub = hf_home / "hub"
+    repo = "someone/fallback-check"
+    # Create a partial snapshot (no weights) inside runtime HF_HOME.
+    partial = _write_hf_snapshot(hub, repo, complete=False)
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+
+    seen_calls: list[dict] = []
+
+    def fake_snapshot_download(repo_id, **kwargs):
+        seen_calls.append({"repo_id": repo_id, **kwargs})
+        return str(partial)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=fake_snapshot_download),
+    )
+
+    assert hf_loader.huggingface_cache_path(repo) is None
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["cache_dir"] == str(hub)
+    assert seen_calls[0]["local_files_only"] is True
+
+
+def test_pull_model_offline_rejects_mismatched_commit_pin_and_non_main_snapshot(
+    tmp_path, monkeypatch
+):
+    import sys
+    from types import SimpleNamespace
+
+    hf_home = tmp_path / "hf_home"
+    hub = hf_home / "hub"
+    mtplx_cache = tmp_path / "mtplx_models"
+    mtplx_cache.mkdir()
+    repo = "someone/pin-test"
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+
+    # Local writable cache recorded at commit A.
+    cached = mtplx_cache / "someone--pin-test"
+    cached.mkdir()
+    (cached / "config.json").write_text("{}\n", encoding="utf-8")
+    (cached / "model.safetensors").write_bytes(b"weights")
+    (cached / ".mtplx-source.json").write_text(
+        json.dumps({"repo_id": repo, "revision": None, "resolved_sha": sha_a}),
+        encoding="utf-8",
+    )
+
+    download_attempts: list[dict] = []
+
+    def fail_download(**kwargs):
+        download_attempts.append(kwargs)
+        raise RuntimeError("offline-no-download")
+
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda _r, revision=None: (None, None))
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=fail_download),
+    )
+
+    # 1) Offline pull pinned to commit B must NEVER reuse commit A.
+    with pytest.raises(RuntimeError, match="offline-no-download"):
+        hf_loader.pull_model(repo, cache_dir=mtplx_cache, revision=sha_b)
+    assert download_attempts and download_attempts[-1]["revision"] == sha_b
+
+    # 2) Offline pull for named branch "v2" must NOT reuse a "main" cache.
+    download_attempts.clear()
+    with pytest.raises(RuntimeError, match="offline-no-download"):
+        hf_loader.pull_model(repo, cache_dir=mtplx_cache, revision="v2")
+    assert download_attempts and download_attempts[-1]["revision"] == "v2"
+
+    # 3) Offline pull for default main (revision=None) must NOT silently treat a
+    #    non-main HF_HOME snapshot (refs/main absent, only refs/v2) as fresh main.
+    repo2 = "someone/non-main-only"
+    _write_hf_snapshot(hub, repo2, sha=sha_b, write_ref=False)
+    refs_dir = hub / "models--someone--non-main-only" / "refs"
+    refs_dir.mkdir(parents=True, exist_ok=True)
+    (refs_dir / "v2").write_text(sha_b, encoding="utf-8")
+    download_attempts.clear()
+    with pytest.raises(RuntimeError, match="offline-no-download"):
+        hf_loader.pull_model(repo2, cache_dir=mtplx_cache)
+    assert len(download_attempts) == 1
+
+
+def test_pull_model_online_branch_prefers_resolved_sha(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    mtplx_cache = tmp_path / "mtplx_models"
+    mtplx_cache.mkdir()
+    repo = "someone/branch-pin"
+    resolved_sha = "c" * 40
+    captured: dict = {}
+
+    def fake_snapshot_download(**kwargs):
+        captured.update(kwargs)
+        dest = Path(kwargs["local_dir"])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "config.json").write_text("{}\n", encoding="utf-8")
+        (dest / "model.safetensors").write_bytes(b"weights")
+        return str(dest)
+
+    monkeypatch.setattr(
+        hf_loader,
+        "_query_repo_snapshot",
+        lambda _r, revision=None: (resolved_sha, None),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=fake_snapshot_download),
+    )
+
+    result = hf_loader.pull_model(repo, cache_dir=mtplx_cache, revision="v2")
+    assert result["reused_existing"] is False
+    assert captured["revision"] == resolved_sha
+
+
+def test_mtp_sidecar_required_for_inkling_mimo_bonsai_and_flash_next_hf_snapshots(
+    tmp_path, monkeypatch
+):
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+    monkeypatch.setattr(hf_loader, "huggingface_cache_path", lambda _r, **_kw: None)
+
+    packs = [
+        (
+            "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed",
+            {"source": "thinkingmachines/Inkling-2-Mini", "recipe": "bare-speed"},
+        ),
+        ("Youssofal/MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed", None),
+        ("Youssofal/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed", None),
+        ("Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed", None),
+    ]
+    for idx, (repo, pack_meta) in enumerate(packs):
+        hub = tmp_path / f"hub_{idx}"
+        snap = _write_hf_snapshot(hub, repo, sha=f"{idx + 1}" * 40, pack_meta=pack_meta)
+        if repo.lower().startswith("youssofal/qwen3."):
+            (snap / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"w": "model.safetensors"}}),
+                encoding="utf-8",
+            )
+            (snap / "mtplx_runtime.json").write_text(
+                json.dumps({"arch_id": "qwen4-next"}),
+                encoding="utf-8",
+            )
+        # Missing mtp.safetensors -> must be rejected EVERYWHERE even with valid mtplx-pack.json.
+        assert hf_loader.resolve_hf_repo_snapshot(repo, hub_cache=hub) is None, repo
+        assert hf_loader.iter_hf_cache_models(hub, require_complete=True) == [], repo
+        assert hf_loader.list_cached_models(cache_dir=primary, search_dirs=[hub]) == [], repo
+        assert model_catalog.scan_installed_models(cache_dir=primary, search_dirs=[hub]) == [], repo
+        assert model_folders.count_packs(hub) == 0, repo
+
+        # Adding non-zero mtp.safetensors makes the snapshot ready across all surfaces.
+        (snap / "mtp.safetensors").write_bytes(b"mtp")
+        assert hf_loader.resolve_hf_repo_snapshot(repo, hub_cache=hub) == snap, repo
+        assert len(hf_loader.iter_hf_cache_models(hub, require_complete=True)) == 1, repo
+        assert len(hf_loader.list_cached_models(cache_dir=primary, search_dirs=[hub])) == 1, repo
+        assert len(model_catalog.scan_installed_models(cache_dir=primary, search_dirs=[hub])) == 1, repo
+        assert model_folders.count_packs(hub) == 1, repo
+
+
+def test_hf_snapshot_missing_tokenizer_rejected_and_count_packs_requires_complete(
+    tmp_path, monkeypatch
+):
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    hub = tmp_path / "hub"
+    repo_no_tok = "someone/no-tokenizer"
+    snap = _write_hf_snapshot(hub, repo_no_tok)
+    (snap / "tokenizer.json").unlink()
+
+    repo_partial = "someone/config-only"
+    _write_hf_snapshot(hub, repo_partial, complete=False)
+
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+    monkeypatch.setattr(hf_loader, "huggingface_cache_path", lambda _r, **_kw: None)
+
+    assert hf_loader.resolve_hf_repo_snapshot(repo_no_tok, hub_cache=hub) is None
+    assert hf_loader.list_cached_models(cache_dir=primary, search_dirs=[hub]) == []
+    assert model_catalog.scan_installed_models(cache_dir=primary, search_dirs=[hub]) == []
+    assert model_folders.count_packs(hub) == 0

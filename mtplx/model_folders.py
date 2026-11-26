@@ -25,6 +25,7 @@ from mtplx.hf_loader import (
     _hf_home_reuse_disabled,
     _resolve_hf_dir_snapshot,
     hf_hub_cache_dir,
+    hf_repo_id_from_cache_dir,
     model_cache_dir,
     model_library_roots,
 )
@@ -86,7 +87,8 @@ def count_packs(root: str | Path) -> int:
         if not child.is_dir() or child.name.startswith("."):
             continue
         if child.name.startswith("models--"):
-            snap = _resolve_hf_dir_snapshot(child, require_complete=False)
+            inferred_repo = hf_repo_id_from_cache_dir(child)
+            snap = _resolve_hf_dir_snapshot(child, inferred_repo, require_complete=True)
             if snap is not None and _has_pack_marker(snap):
                 total += 1
         elif _has_pack_marker(child):

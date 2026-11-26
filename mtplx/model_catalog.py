@@ -87,6 +87,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-qwen35-4b-optimized-speed",
+            "mtplx-qwen35-4b-speed",
             "qwen3.5-4b-mtplx-optimized-speed",
             "Qwen3.5 4B Optimized Speed",
             "Qwen 3.5 4B",
@@ -489,6 +490,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "gemma4-mtplx-optimized-speed",
             "mtplx/gemma4-mtplx-optimized-speed",
             "mtplx-gemma4-optimized-speed",
+            "mtplx-gemma4-31b-assistant-mtp",
         ),
     ),
     CatalogModel(
@@ -531,6 +533,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-laguna-s21",
+            "mtplx-laguna-s-2-1-4bit",
             "Laguna S-2.1",
             "Laguna-S-2.1-oQ4e",
         ),
@@ -737,33 +740,61 @@ def _normalized(value: str) -> str:
     return value.strip().lower().replace("\\", "/").replace("--", "/")
 
 
-# Extra CLI / served public model IDs kept outside OFFICIAL_CATALOG.aliases
-# so OFFICIAL_CATALOG stays in strict parity with MTPLXModelOption.swift.
-_EXTRA_CATALOG_ALIASES: dict[str, str] = {
-    "mtplx-gemma4-31b-assistant-mtp": "gemma4-optimized-speed",
-    "mtplx-laguna-s-2-1-4bit": "laguna-s21-oq4e",
-    "mtplx-qwen35-4b-speed": "qwen35-4b-optimized-speed",
-}
+def _canonical_hf_url_repo(text: str) -> str | None:
+    import urllib.parse
+
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    if parsed.netloc.lower() not in {"huggingface.co", "www.huggingface.co"}:
+        return None
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) < 2:
+        return None
+    repo = parts[1][:-4] if parts[1].endswith(".git") else parts[1]
+    if not parts[0] or not repo:
+        return None
+    return f"{parts[0]}/{repo}"
+
+
+_LOCAL_PATH_PREFIXES = frozenset({"models", "outputs", "RESEARCH:PLANS", "REFERENCES:TOOLS"})
+
+
+def _is_qualified_repo_ref(text: str, folder: Path) -> bool:
+    if folder.exists():
+        return False
+    if text.startswith(("/", "./", "../", "~")) or "\\" in text:
+        return False
+    if len(text) >= 2 and text[1] == ":" and text[0].isalpha():
+        return False
+    parts = [part for part in text.split("/") if part]
+    if len(parts) != 2:
+        return False
+    owner, repo = parts
+    if owner in {".", ".."} or repo in {".", ".."} or owner in _LOCAL_PATH_PREFIXES:
+        return False
+    return True
 
 
 def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
-    """Match a model reference (id, HF repo, path, alias) to the catalog."""
+    """Match a model reference (id, HF repo, HF URL, path, alias) to the catalog."""
 
     if ref is None:
         return None
     text = str(ref).strip()
     if not text:
         return None
+    folder = Path(text).expanduser()
+    url_repo = _canonical_hf_url_repo(text)
+    if url_repo is not None:
+        text = url_repo
+        qualified_repo = True
+    else:
+        if "://" in text:
+            return None
+        qualified_repo = _is_qualified_repo_ref(text, folder)
     normalized = _normalized(text)
     basename = _normalized(Path(text).name)
-    folder = Path(text).expanduser()
-    extra_id = _EXTRA_CATALOG_ALIASES.get(normalized) or _EXTRA_CATALOG_ALIASES.get(basename)
-    if extra_id is not None:
-        matched = catalog_model_with_id(extra_id)
-        if matched is not None and not (
-            matched.id in PACK_IDENTITIES and folder.is_dir() and pack_identity_problem(folder, matched)
-        ):
-            return matched
     for model in OFFICIAL_CATALOG:
         candidates = {
             _normalized(model.id),
@@ -771,7 +802,10 @@ def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
             _normalized(model.hf_model_id),
             *(_normalized(alias) for alias in model.aliases),
         }
-        if normalized in candidates or basename in candidates:
+        matched = normalized in candidates if qualified_repo else (
+            normalized in candidates or basename in candidates
+        )
+        if matched:
             # A folder under a pack's name is that pack only if it says so (PACK_IDENTITIES).
             if model.id in PACK_IDENTITIES and folder.is_dir() and pack_identity_problem(folder, model):
                 continue
@@ -993,6 +1027,11 @@ def _directory_size_bytes(path: Path) -> int:
 
 
 def _is_complete_install(path: Path) -> bool:
+    if path.parent.name == "snapshots":
+        from mtplx.hf_loader import _has_tokenizer_files
+
+        if not _has_tokenizer_files(path):
+            return False
     if cached_model_is_complete(path):
         return True
     # Paired Gemma-style bundles keep weights in target/assistant subtrees.
@@ -1045,7 +1084,13 @@ def scan_installed_models(
             target = child
             display_name = child.name
             if child.name.startswith("models--"):
-                snap = _resolve_hf_dir_snapshot(child, require_complete=True)
+                inferred_repo = hf_repo_id_from_cache_dir(child)
+                snap = _resolve_hf_dir_snapshot(
+                    child,
+                    inferred_repo,
+                    require_complete=True,
+                    complete_fn=_is_complete_install,
+                )
                 if snap is None:
                     continue
                 target = snap

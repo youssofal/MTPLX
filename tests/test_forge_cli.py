@@ -427,6 +427,7 @@ def test_probe_hf_safetensors_message_has_accurate_cli_guidance_and_clean_wordin
         tmp_path / "config.json",
         {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"},
     )
+    (tmp_path / "model.safetensors").write_bytes(b"weights")
     monkeypatch.setattr(
         forge,
         "_probe_runtime_mtp_evidence",
@@ -434,9 +435,19 @@ def test_probe_hf_safetensors_message_has_accurate_cli_guidance_and_clean_wordin
     )
     payload = forge.probe_source(str(tmp_path))
     assert payload["verdict"] == "forgeable"
-    assert payload["source_format"] == forge.SOURCE_HF_VLLM
-    assert "vllm" not in payload["message"].lower()
-    assert "Hugging Face safetensors MTP source detected" in payload["message"]
+    assert payload["source_format"] == forge.SOURCE_HF_SAFETENSORS
+    assert payload["source_format"] == "hf_safetensors"
+    assert payload["source_format"] in forge.SUPPORTED_SOURCE_FORMATS
+    assert payload["message"] == "Hugging Face safetensors MTP source detected; Forge will attempt MLX conversion."
+
+    # Config-only listings without safetensors weights or index must not claim hf_safetensors.
+    assert (
+        forge._source_format_from_config(
+            {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"},
+            files={"config.json", "README.md"},
+        )
+        == forge.SOURCE_UNKNOWN
+    )
 
 
 def test_probe_refuses_config_only_mtp_sources(tmp_path):

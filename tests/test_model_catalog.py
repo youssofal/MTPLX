@@ -703,3 +703,29 @@ def test_every_inkling_folder_serves_one_id():
                                                             "mtplx-inkling-2-mini-optimized-quality"}, derivative
         assert catalog_model_matching(derivative) is None
 
+
+def test_extra_catalog_aliases_removed_and_moved_into_official_catalog():
+    import mtplx.model_catalog as catalog
+
+    assert not hasattr(catalog, "_EXTRA_CATALOG_ALIASES")
+    expected = {
+        "gemma4-optimized-speed": "mtplx-gemma4-31b-assistant-mtp",
+        "laguna-s21-oq4e": "mtplx-laguna-s-2-1-4bit",
+        "qwen35-4b-optimized-speed": "mtplx-qwen35-4b-speed",
+    }
+    for model_id, alias in expected.items():
+        entry = catalog_model_with_id(model_id)
+        assert entry is not None
+        assert alias in entry.aliases
+        assert catalog_model_matching(alias) is entry
+
+
+def test_catalog_model_matching_does_not_hijack_third_party_repos_and_handles_hf_urls():
+    assert catalog_model_matching("alice/mtplx-laguna-s-2-1-4bit") is None
+    assert catalog_model_matching("https://huggingface.co/alice/mtplx-laguna-s-2-1-4bit") is None
+    assert catalog_model_matching("https://example.com/Youssofal/Gemma4-MTPLX-Optimized-Speed") is None
+    matched = catalog_model_matching(
+        "https://huggingface.co/Youssofal/Gemma4-MTPLX-Optimized-Speed/tree/main"
+    )
+    assert matched is not None and matched.id == "gemma4-optimized-speed"
+

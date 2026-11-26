@@ -25,8 +25,27 @@ permissions:
   contents: read
 
 jobs:
+  official-catalog-preflight:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -U pip
+      - run: python -m pip install -e ".[dev]"
+      - name: Run offline official catalog preflight suite
+        run: python -m pytest tests/test_official_catalog_preflight.py
+      - name: Audit official Hugging Face catalog preflight
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: PYTHONPATH=. python scripts/audit_official_catalog_preflight.py
+
   build-artifacts:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_release_wheels) }}
+    needs: official-catalog-preflight
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7.0.1
@@ -51,10 +70,6 @@ jobs:
       - run: python -m build
       - run: python -m twine check dist/*
       - run: scripts/fresh_venv_smoke.sh
-      - name: Audit official Hugging Face catalog preflight
-        run: |
-          python -m pip install -q "huggingface-hub>=0.36"
-          PYTHONPATH=. python scripts/audit_official_catalog_preflight.py
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: dist
@@ -62,7 +77,7 @@ jobs:
 
   publish-pypi:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_to_pypi }}
-    needs: build-artifacts
+    needs: [official-catalog-preflight, build-artifacts]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -84,6 +99,7 @@ jobs:
   # this publishes those files to PyPI under the same trusted publisher.
   publish-release-wheels:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release_wheels }}
+    needs: official-catalog-preflight
     runs-on: ubuntu-latest
     environment:
       name: pypi
