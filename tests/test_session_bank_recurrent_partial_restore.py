@@ -155,3 +155,94 @@ def test_attention_only_partial_restore_keeps_the_exact_trim(gap):
     cache, _mtp, _mode, restore_point, _hidden = result
     assert restore_point == P
     assert cache[0].offset == P - 1  # seed-forward slot: the caller re-runs token P-1
+
+
+def test_tensor_offset_kv_cache_materialized_offset_trims_and_unmaterialized_fails_closed():
+    """Materialized TensorOffsetKVCache carries an mx.array scalar offset; lease
+    trim validation and trimming must support it while keeping unmaterialized /
+    short offsets fail-closed without consuming the lease."""
+    from mtplx.graphbank import TensorOffsetKVCache
+    from mtplx.session_bank import (
+        _cache_kv_offset,
+        _cache_ref_trimmable_by,
+        _cache_ref_trimmable_to,
+    )
+
+    def _make_tensor_kv(offset: int, cls=TensorOffsetKVCache):
+        cap = max(int(offset), 64)
+        return cls(
+            mx.zeros((1, 1, cap, 4), dtype=mx.float32),
+            mx.zeros((1, 1, cap, 4), dtype=mx.float32),
+            int(offset),
+        )
+
+    kv_live = _make_tensor_kv(50)
+    assert isinstance(kv_live.offset, mx.array)
+    assert kv_live._concrete_offset() == 50
+    rec_live = _FakeRecurrent(50)
+    live_cache = [kv_live, rec_live]
+    # _cache_kv_offset intentionally stays None for TensorOffset* adapters.
+    assert _cache_kv_offset(live_cache) is None
+    assert _cache_ref_trimmable_to(live_cache, 40) is True
+    assert _cache_ref_trimmable_to(live_cache, 60) is False
+    assert _cache_ref_trimmable_by([kv_live], 10) is True
+    assert _cache_ref_trimmable_by([kv_live], 60) is False
+
+    rt = _runtime(True)
+    bank = SessionBank()
+    at_40 = [_FakeKV(40), _FakeRecurrent(40)]
+    boundary_40 = snapshot_untrimmable_cache(at_40)
+    entry = bank.put(
+        runtime=rt,
+        token_ids=list(range(50)),
+        cache=live_cache,
+        logits=mx.zeros((1, 4)),
+        hidden=mx.zeros((1, 1, 2)),
+        hidden_variant="post_norm",
+        snapshot_epoch=50,
+        gdn_boundaries=[(40, boundary_40, None)],
+    )
+    assert entry is not None
+    assert entry.lease_kv_offset is None
+    entry.cache_ref = live_cache
+    entry.mtp_snapshot_epoch = None
+    entry.mtp_history_snapshot = None
+    entry.mtp_history_cache_ref = None
+
+    restored = bank.restore_entry_prefix_cache(rt, entry, 40, mode="reference")
+    assert restored is not None
+    restored_cache, _mtp, restore_mode, restore_point, _hidden = restored
+    assert restore_mode == "reference_lease"
+    assert restore_point == 40
+    assert restored_cache is live_cache
+    assert restored_cache[0]._concrete_offset() == 40
+    assert float(restored_cache[1].state[1][0]) == 40.0
+
+    # Unmaterialized tracer-like offset (_concrete_offset() -> None) must fail
+    # closed with no_snapshot_coverage and leave cache_ref intact.
+    class _UnmaterializedTensorKV(TensorOffsetKVCache):
+        def _concrete_offset(self):
+            return None
+
+    unmat_kv = _make_tensor_kv(50, cls=_UnmaterializedTensorKV)
+    unmat_cache = [unmat_kv, _FakeRecurrent(50)]
+    assert _cache_ref_trimmable_to(unmat_cache, 40) is False
+    entry2 = bank.put(
+        runtime=rt,
+        token_ids=list(range(100, 150)),
+        cache=[_FakeKV(50), _FakeRecurrent(50)],
+        logits=mx.zeros((1, 4)),
+        hidden=mx.zeros((1, 1, 2)),
+        hidden_variant="post_norm",
+        snapshot_epoch=50,
+        gdn_boundaries=[(40, boundary_40, None)],
+    )
+    assert entry2 is not None
+    entry2.cache_ref = unmat_cache
+    entry2.lease_kv_offset = None
+    entry2.mtp_snapshot_epoch = None
+    entry2.mtp_history_snapshot = None
+    entry2.mtp_history_cache_ref = None
+    assert bank.restore_entry_prefix_cache(rt, entry2, 40, mode="reference") is None
+    assert bank.last_miss_reason == "no_snapshot_coverage"
+    assert entry2.cache_ref is unmat_cache

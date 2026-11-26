@@ -18,6 +18,7 @@ every install flavor and must never import MLX.
 from __future__ import annotations
 
 import errno
+import functools
 import http.client
 import json
 import os
@@ -91,6 +92,7 @@ _JIT_VALUELESS_FLAGS = frozenset(
     # loopback ports and swap on demand, so they must not launch browser tabs.
     {"--jit", "--open-browser", "--dry-run", "--no-auth", "--trust-network"}
 )
+_JIT_ALL_ROUTER_FLAGS = _JIT_STRIPPED_VALUE_FLAGS | _JIT_VALUELESS_FLAGS
 _GIB = 1024**3
 _LOCALHOST_BINDS = frozenset({"", "127.0.0.1", "::1", "localhost"})
 
@@ -201,6 +203,49 @@ def _parse_byte_size(raw: str | None) -> int | None:
     return value if value > 0 else None
 
 
+@functools.lru_cache(maxsize=1)
+def _serve_option_strings() -> frozenset[str]:
+    """All ``--long`` option names registered on ``mtplx serve`` (no MLX import)."""
+    try:
+        from mtplx.cli import build_parser
+
+        parser = build_parser()
+        for action in parser._actions:
+            choices = getattr(action, "choices", None)
+            if isinstance(choices, dict) and "serve" in choices:
+                serve_parser = choices["serve"]
+                return frozenset(
+                    opt
+                    for act in serve_parser._actions
+                    for opt in act.option_strings
+                    if opt.startswith("--")
+                )
+    except Exception:
+        pass
+    return _JIT_ALL_ROUTER_FLAGS
+
+
+def _canonicalize_serve_flag(
+    flag: str, *, candidates: Iterable[str] | None = None
+) -> str:
+    """Resolve an unambiguous ``argparse`` prefix (e.g. ``--por`` -> ``--port``)."""
+    if not flag.startswith("--") or flag == "--":
+        return flag
+    candidate_set = tuple(candidates) if candidates is not None else None
+    if candidate_set is not None:
+        if flag in candidate_set:
+            return flag
+        if not any(target.startswith(flag) for target in candidate_set):
+            return flag
+    known = _serve_option_strings()
+    if flag in known:
+        return flag
+    matches = [opt for opt in known if opt.startswith(flag)]
+    if len(matches) == 1:
+        return matches[0]
+    return flag
+
+
 def _argv_flag_value(raw_argv: Iterable[str], flag: str) -> str | None:
     tokens = list(raw_argv)
     found: str | None = None
@@ -208,12 +253,16 @@ def _argv_flag_value(raw_argv: Iterable[str], flag: str) -> str | None:
     while index < len(tokens):
         token = tokens[index]
         index += 1
-        if token == flag:
-            if index < len(tokens):
+        if token == "--":
+            break
+        head, sep, value = token.partition("=")
+        canonical = _canonicalize_serve_flag(head, candidates=(flag,))
+        if canonical == flag:
+            if sep:
+                found = value
+            elif index < len(tokens):
                 found = tokens[index]
                 index += 1
-        elif token.startswith(flag + "="):
-            found = token.split("=", 1)[1]
     return found
 
 
@@ -224,17 +273,28 @@ def _argv_flag_values(raw_argv: Iterable[str], flag: str) -> list[str]:
     while index < len(tokens):
         token = tokens[index]
         index += 1
-        if token == flag:
-            if index < len(tokens):
+        if token == "--":
+            break
+        head, sep, value = token.partition("=")
+        canonical = _canonicalize_serve_flag(head, candidates=(flag,))
+        if canonical == flag:
+            if sep:
+                found.append(value)
+            elif index < len(tokens):
                 found.append(tokens[index])
                 index += 1
-        elif token.startswith(flag + "="):
-            found.append(token.split("=", 1)[1])
     return found
 
 
 def _argv_has_flag(raw_argv: Iterable[str], flag: str) -> bool:
-    return any(token == flag for token in raw_argv)
+    for token in raw_argv:
+        if token == "--":
+            break
+        if "=" in token:
+            continue
+        if _canonicalize_serve_flag(token, candidates=(flag,)) == flag:
+            return True
+    return False
 
 
 def _allow_swap_enabled(raw_argv: Iterable[str]) -> bool:
@@ -369,12 +429,16 @@ def child_serve_argv(
     while index < len(tokens):
         token = tokens[index]
         index += 1
-        head = token.split("=", 1)[0]
-        if head in _JIT_STRIPPED_VALUE_FLAGS:
-            if "=" not in token:
+        if token == "--":
+            passthrough.extend(tokens[index - 1 :])
+            break
+        head, sep, _val = token.partition("=")
+        canonical = _canonicalize_serve_flag(head, candidates=_JIT_ALL_ROUTER_FLAGS)
+        if canonical in _JIT_STRIPPED_VALUE_FLAGS:
+            if not sep:
                 index += 1
             continue
-        if token in _JIT_VALUELESS_FLAGS:
+        if not sep and canonical in _JIT_VALUELESS_FLAGS:
             continue
         passthrough.append(token)
     if passthrough and passthrough[0] == "serve":
@@ -720,22 +784,30 @@ class ModelSupervisor:
         try:
             self._wait_ready(proc, port, tick)
         except BaseException:
-            with self._cond:
-                if self._loading_proc is proc:
-                    self._loading_proc = None
-            self._terminate(proc)
+            # Never clear _loading_proc before confirming termination: if a
+            # timed-out or failed child refuses to exit, retain its handle so a
+            # subsequent acquire() cannot spawn a second model (Law 5).
+            exited = self._terminate(proc)
+            if exited:
+                with self._cond:
+                    if self._loading_proc is proc:
+                        self._loading_proc = None
             raise
         with self._cond:
-            if self._loading_proc is proc:
-                self._loading_proc = None
             if self._shutting_down:
                 aborted = True
             else:
+                if self._loading_proc is proc:
+                    self._loading_proc = None
                 self._proc, self._port, self._current = proc, port, model
                 self._last_active = time.monotonic()
                 aborted = False
         if aborted:
-            self._terminate(proc)
+            exited = self._terminate(proc)
+            if exited:
+                with self._cond:
+                    if self._loading_proc is proc:
+                        self._loading_proc = None
             raise JitError(503, "server_shutting_down", "router is shutting down")
         print(f"[mtplx-jit] {model.model_id} ready", file=sys.stderr, flush=True)
 
@@ -1099,15 +1171,28 @@ class ModelSupervisor:
     def _stop_child(self, *, raise_on_failure: bool = False) -> bool:
         with self._cond:
             proc = self._proc
-        if proc is None:
+            loading_proc = self._loading_proc
+        handles: list[tuple[str, subprocess.Popen[Any]]] = []
+        if proc is not None:
+            handles.append(("proc", proc))
+        if loading_proc is not None and loading_proc is not proc:
+            handles.append(("loading", loading_proc))
+        if not handles:
             return True
-        exited = self._terminate(proc)
-        if exited:
-            with self._cond:
-                if self._proc is proc:
-                    self._proc = None
-                    self._port = None
-                    self._current = None
+        all_exited = True
+        for kind, handle in handles:
+            exited = self._terminate(handle)
+            if exited:
+                with self._cond:
+                    if kind == "proc" and self._proc is handle:
+                        self._proc = None
+                        self._port = None
+                        self._current = None
+                    elif kind == "loading" and self._loading_proc is handle:
+                        self._loading_proc = None
+            else:
+                all_exited = False
+        if all_exited:
             return True
         if raise_on_failure:
             raise JitError(
@@ -1159,16 +1244,19 @@ class ModelSupervisor:
                 procs: list[subprocess.Popen[Any]] = []
                 if self._proc is not None:
                     procs.append(self._proc)
-                    self._proc = None
-                    self._port = None
-                    self._current = None
-                if self._loading_proc is not None:
-                    if self._loading_proc not in procs:
-                        procs.append(self._loading_proc)
-                    self._loading_proc = None
+                if self._loading_proc is not None and self._loading_proc not in procs:
+                    procs.append(self._loading_proc)
                 self._cond.notify_all()
         for proc in procs:
-            self._terminate(proc)
+            exited = self._terminate(proc)
+            if exited:
+                with self._cond:
+                    if self._proc is proc:
+                        self._proc = None
+                        self._port = None
+                        self._current = None
+                    if self._loading_proc is proc:
+                        self._loading_proc = None
 
 
 def _child_healthy(port: int) -> bool:
@@ -1246,11 +1334,27 @@ def make_handler(
                 return False
             return secrets.compare_digest(supplied.encode("utf-8"), expected_key_bytes)
 
-        def _send_json(self, status: int, payload: Any) -> None:
+        def _send_json(
+            self,
+            status: int,
+            payload: Any,
+            *,
+            headers: Mapping[str, str] | None = None,
+        ) -> None:
             body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if status in (401, 403):
+                self.send_header("X-MTPLX-Server", "1")
+                if status == 401 and (
+                    not headers
+                    or not any(k.lower() == "www-authenticate" for k in headers)
+                ):
+                    self.send_header("WWW-Authenticate", 'Bearer realm="mtplx"')
+            if headers:
+                for key, value in headers.items():
+                    self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -1598,7 +1702,9 @@ def _format_port_conflict_lines(
                 *port_busy_advice(occupant, port=port, listener=listener),
             ]
         if occupant.kind == PORT_AUTH_REQUIRED:
-            if getattr(occupant, "daemon", None) is not None:
+            if getattr(occupant, "mtplx_confirmed", False) or bool(
+                getattr(occupant, "daemon", None)
+            ):
                 return [
                     f"error: MTPLX is already running on port {port}",
                     *port_busy_advice(occupant, port=port, listener=listener),
@@ -1716,11 +1822,29 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
         search_dirs=search_dirs,
     )
     try:
-        supervisor._retrieval_registry()
+        retrieval_registry = supervisor._retrieval_registry()
     except ValueError as exc:
         supervisor.shutdown()
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 2
+    if retrieval_registry is not None:
+        failures = retrieval_registry.unresolved()
+        if failures:
+            from mtplx.hf_loader import repo_id_from_model_ref
+
+            flags = {"embedding": "--embedding-model", "rerank": "--reranker-model"}
+            for spec, reason in failures:
+                print(f"error: {reason}", file=sys.stderr, flush=True)
+                print(
+                    f"flag: {flags.get(spec.role, spec.role)} {spec.model_ref}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                repo_id = repo_id_from_model_ref(spec.model_ref)
+                if repo_id:
+                    print(f"try: mtplx pull {repo_id}", file=sys.stderr, flush=True)
+            supervisor.shutdown()
+            return 1
     try:
         server = ThreadingHTTPServer(
             (host, port), make_handler(supervisor, api_key=api_key)
@@ -1758,7 +1882,9 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
         )
         for model in installed:
             print(f"[mtplx-jit]   {model.model_id}", file=sys.stderr, flush=True)
-        if bool(getattr(args, "open_browser", False)) or "--open-browser" in raw_argv:
+        if bool(getattr(args, "open_browser", False)) or _argv_has_flag(
+            raw_argv, "--open-browser"
+        ):
             connect_host = "127.0.0.1" if host in {"", "0.0.0.0", "::", "::0"} else host
             print(
                 f"[mtplx-jit] note: --open-browser is skipped under --jit because no model "

@@ -587,8 +587,73 @@ class TestMidStreamLoggingAndTelemetry:
         assert resp.status_code == 200
         assert "event: response.failed" in resp.text
         assert "event: response.completed" not in resp.text
-        assert any(
-            row.get("stream_error") is True
-            and row.get("path") == "/v1/responses"
+        resp_error_rows = [
+            row
             for row in rows
+            if row.get("stream_error") is True
+            and row.get("path") == "/v1/responses"
+        ]
+        assert len(resp_error_rows) == 1
+        assert resp_error_rows[0]["prompt_tokens"] == 3
+        assert resp_error_rows[0]["completion_tokens"] >= 1
+
+    def test_responses_adapter_malformed_trailing_usage_records_error_metric_via_endpoint(
+        self, monkeypatch, caplog
+    ):
+        state = _fake_state()
+        rows: list[dict] = []
+        monkeypatch.setattr(
+            srv, "_record_request_metrics", lambda _state, row: rows.append(row)
         )
+
+        async def bad_usage_chat_sse():
+            yield (
+                'data: {"choices":[{"index":0,"delta":{"content":"hi"},'
+                '"finish_reason":"stop"}]}\n\n'
+            )
+            yield (
+                'data: {"choices":[],"usage":{"prompt_tokens":"oops",'
+                '"completion_tokens":4}}\n\n'
+            )
+            yield "data: [DONE]\n\n"
+
+        app = srv.create_app(state)
+        orig_stream = responses_api.stream_from_chat_sse
+
+        def wrapped_stream(_body_iter, **kwargs):
+            return orig_stream(bad_usage_chat_sse(), **kwargs)
+
+        monkeypatch.setattr(responses_api, "stream_from_chat_sse", wrapped_stream)
+        monkeypatch.setattr(srv, "_encode_messages", lambda *_a, **_k: [1, 2, 3, 4, 5])
+        monkeypatch.setattr(
+            srv,
+            "_run_generation",
+            lambda *_a, **_k: {
+                "text": "hi",
+                "tokens": [1],
+                "prompt_tokens": 5,
+                "completion_tokens": 1,
+                "finish_reason": "stop",
+                "stats": {},
+            },
+        )
+        client = TestClient(app)
+        with caplog.at_level(logging.ERROR, logger="mtplx.server"):
+            resp = client.post(
+                "/v1/responses",
+                headers={"x-mtplx-cache-mode": "bypass"},
+                json={"model": "mtplx-test-model", "input": "hello", "stream": True},
+            )
+        assert resp.status_code == 200
+        assert "event: error" in resp.text
+        assert "event: response.failed" in resp.text
+        assert "event: response.completed" not in resp.text
+        resp_error_rows = [
+            row
+            for row in rows
+            if row.get("stream_error") is True
+            and row.get("path") == "/v1/responses"
+        ]
+        assert len(resp_error_rows) == 1
+        assert resp_error_rows[0]["prompt_tokens"] == 5
+        assert resp_error_rows[0]["completion_tokens"] == 4

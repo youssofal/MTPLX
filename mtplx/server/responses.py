@@ -16,6 +16,7 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -1099,6 +1100,16 @@ async def _iter_sse_data(body_iterator: Any) -> AsyncIterator[str]:
             yield pending
 
 
+def _safe_non_neg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
 async def stream_from_chat_sse(
     body_iterator: Any,
     *,
@@ -1107,7 +1118,8 @@ async def stream_from_chat_sse(
     response_fields: Mapping[str, Any],
     custom_tool_names: set[str],
     namespace_functions: Mapping[str, NamespaceFunction],
-    on_error: Callable[[BaseException], None] | None = None,
+    prompt_tokens: int = 0,
+    on_error: Callable[..., None] | None = None,
 ) -> AsyncIterator[str]:
     created = int(time.time())
     output: list[dict[str, Any]] = []
@@ -1118,12 +1130,54 @@ async def stream_from_chat_sse(
     latest_usage: Mapping[str, Any] | None = None
     latest_stats: Mapping[str, Any] | None = None
     latest_completion_tokens: Any = None
+    tracked_prompt_tokens = max(0, int(prompt_tokens or 0))
+    observed_completion_tokens = 0
+    emitted_delta_chunks = 0
     sequence_number = 0
+
+    on_error_accepts_counts = False
+    if callable(on_error):
+        try:
+            sig = inspect.signature(on_error)
+            params = sig.parameters
+            has_var_kw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            on_error_accepts_counts = has_var_kw or (
+                "prompt_tokens" in params and "completion_tokens" in params
+            )
+        except (TypeError, ValueError):
+            on_error_accepts_counts = False
+
+    def _note_chunk_token_counts(chunk: Mapping[str, Any]) -> None:
+        nonlocal tracked_prompt_tokens, observed_completion_tokens
+        for source in (
+            chunk,
+            chunk.get("usage"),
+            chunk.get("mtplx_stats"),
+            chunk.get("mtplx_progress"),
+        ):
+            if not isinstance(source, Mapping):
+                continue
+            p_tok = _safe_non_neg_int(source.get("prompt_tokens"))
+            if p_tok is not None and p_tok > 0:
+                tracked_prompt_tokens = p_tok
+            c_tok = _safe_non_neg_int(source.get("completion_tokens"))
+            if c_tok is not None and c_tok > observed_completion_tokens:
+                observed_completion_tokens = c_tok
 
     def _report_adapter_error(exc: BaseException) -> None:
         if callable(on_error):
+            effective_completion = max(observed_completion_tokens, emitted_delta_chunks)
             with suppress(Exception):
-                on_error(exc)
+                if on_error_accepts_counts:
+                    on_error(
+                        exc,
+                        prompt_tokens=tracked_prompt_tokens,
+                        completion_tokens=effective_completion,
+                    )
+                else:
+                    on_error(exc)
 
     def event_payload(event_type: str, **payload: Any) -> dict[str, Any]:
         nonlocal sequence_number
@@ -1227,6 +1281,8 @@ async def stream_from_chat_sse(
                     event_payload("response.failed", response=failed),
                 )
                 return
+            if isinstance(chat_chunk, Mapping):
+                _note_chunk_token_counts(chat_chunk)
             if isinstance(chat_chunk.get("usage"), Mapping):
                 latest_usage = chat_chunk["usage"]
             if isinstance(chat_chunk.get("mtplx_stats"), Mapping):
@@ -1276,6 +1332,7 @@ async def stream_from_chat_sse(
                     )
                 text_chunks.append(text)
                 text_item["content"][0]["text"] = "".join(text_chunks)
+                emitted_delta_chunks += 1
                 yield _sse(
                     "response.output_text.delta",
                     event_payload(
@@ -1360,6 +1417,7 @@ async def stream_from_chat_sse(
                     and not item["custom"]
                 ):
                     output[item["output_index"]]["arguments"] += item["arguments"]
+                    emitted_delta_chunks += 1
                     yield _sse(
                         "response.function_call_arguments.delta",
                         event_payload(
@@ -1371,6 +1429,8 @@ async def stream_from_chat_sse(
                     )
                     item["arguments"] = ""
                 elif item["custom"]:
+                    if item["arguments"]:
+                        emitted_delta_chunks += 1
                     item["arguments"] = ""
     except (asyncio.CancelledError, GeneratorExit):
         raise
@@ -1414,76 +1474,106 @@ async def stream_from_chat_sse(
         yield _sse("response.failed", event_payload("response.failed", response=failed))
         return
 
-    final_chat = dict(terminal_chat)
-    if latest_usage is not None:
-        final_chat["usage"] = dict(latest_usage)
-    if latest_stats is not None:
-        final_chat["mtplx_stats"] = dict(latest_stats)
-    if latest_completion_tokens is not None and "completion_tokens" not in final_chat:
-        final_chat["completion_tokens"] = latest_completion_tokens
+    try:
+        final_chat = dict(terminal_chat)
+        if latest_usage is not None:
+            final_chat["usage"] = dict(latest_usage)
+        if latest_stats is not None:
+            final_chat["mtplx_stats"] = dict(latest_stats)
+        if latest_completion_tokens is not None and "completion_tokens" not in final_chat:
+            final_chat["completion_tokens"] = latest_completion_tokens
 
-    final_choice = (final_chat.get("choices") or [{}])[0]
-    finish_reason = (
-        final_choice.get("finish_reason") if isinstance(final_choice, Mapping) else None
-    )
-    terminal_status = "incomplete" if finish_reason == "length" else "completed"
-    if text_item is not None:
-        output_index = output.index(text_item)
-        yield _sse(
-            "response.output_text.done",
-            event_payload(
-                "response.output_text.done",
-                item_id=text_item["id"],
-                output_index=output_index,
-                content_index=0,
-                text=text_item["content"][0]["text"],
-                logprobs=[],
-            ),
+        # Validate usage/finalization payload BEFORE emitting item `.done` events
+        # so malformed trailing chunks (e.g. prompt_tokens="oops") fail cleanly
+        # into `error` + `response.failed` + `on_error` instead of escaping.
+        _usage(final_chat.get("usage"))
+
+        final_choice = (final_chat.get("choices") or [{}])[0]
+        finish_reason = (
+            final_choice.get("finish_reason")
+            if isinstance(final_choice, Mapping)
+            else None
         )
-        yield _sse(
-            "response.content_part.done",
-            event_payload(
-                "response.content_part.done",
-                item_id=text_item["id"],
-                output_index=output_index,
-                content_index=0,
-                part=text_item["content"][0],
-            ),
-        )
-        text_item["status"] = terminal_status
-        yield _sse(
-            "response.output_item.done",
-            event_payload(
-                "response.output_item.done", output_index=output_index, item=text_item
-            ),
-        )
-    for item in tool_items.values():
-        output_index = item.get("output_index")
-        if output_index is None:
-            continue
-        output_item = output[int(output_index)]
-        if item["custom"]:
-            custom_input = _custom_input(item["raw_arguments"])
-            if custom_input:
-                yield _sse(
-                    "response.custom_tool_call_input.delta",
-                    event_payload(
-                        "response.custom_tool_call_input.delta",
-                        item_id=item["id"],
-                        output_index=output_index,
-                        delta=custom_input,
-                    ),
-                )
-            output_item["input"] = custom_input
+        terminal_status = "incomplete" if finish_reason == "length" else "completed"
+        if text_item is not None:
+            output_index = output.index(text_item)
             yield _sse(
-                "response.custom_tool_call_input.done",
+                "response.output_text.done",
                 event_payload(
-                    "response.custom_tool_call_input.done",
-                    item_id=item["id"],
+                    "response.output_text.done",
+                    item_id=text_item["id"],
                     output_index=output_index,
-                    input=custom_input,
+                    content_index=0,
+                    text=text_item["content"][0]["text"],
+                    logprobs=[],
                 ),
             )
+            yield _sse(
+                "response.content_part.done",
+                event_payload(
+                    "response.content_part.done",
+                    item_id=text_item["id"],
+                    output_index=output_index,
+                    content_index=0,
+                    part=text_item["content"][0],
+                ),
+            )
+            text_item["status"] = terminal_status
+            yield _sse(
+                "response.output_item.done",
+                event_payload(
+                    "response.output_item.done",
+                    output_index=output_index,
+                    item=text_item,
+                ),
+            )
+        for item in tool_items.values():
+            output_index = item.get("output_index")
+            if output_index is None:
+                continue
+            output_item = output[int(output_index)]
+            if item["custom"]:
+                custom_input = _custom_input(item["raw_arguments"])
+                if custom_input:
+                    yield _sse(
+                        "response.custom_tool_call_input.delta",
+                        event_payload(
+                            "response.custom_tool_call_input.delta",
+                            item_id=item["id"],
+                            output_index=output_index,
+                            delta=custom_input,
+                        ),
+                    )
+                output_item["input"] = custom_input
+                yield _sse(
+                    "response.custom_tool_call_input.done",
+                    event_payload(
+                        "response.custom_tool_call_input.done",
+                        item_id=item["id"],
+                        output_index=output_index,
+                        input=custom_input,
+                    ),
+                )
+                yield _sse(
+                    "response.output_item.done",
+                    event_payload(
+                        "response.output_item.done",
+                        output_index=output_index,
+                        item=output_item,
+                    ),
+                )
+                continue
+            yield _sse(
+                "response.function_call_arguments.done",
+                event_payload(
+                    "response.function_call_arguments.done",
+                    item_id=item["id"],
+                    output_index=output_index,
+                    name=item["name"],
+                    arguments=output_item["arguments"],
+                ),
+            )
+            output_item["status"] = terminal_status
             yield _sse(
                 "response.output_item.done",
                 event_payload(
@@ -1492,38 +1582,38 @@ async def stream_from_chat_sse(
                     item=output_item,
                 ),
             )
-            continue
-        yield _sse(
-            "response.function_call_arguments.done",
-            event_payload(
-                "response.function_call_arguments.done",
-                item_id=item["id"],
-                output_index=output_index,
-                name=item["name"],
-                arguments=output_item["arguments"],
-            ),
+        final = payload_from_chat(
+            final_chat,
+            response_id=response_id,
+            created_at=created,
+            output=output,
+            response_fields=response_fields,
+            custom_tool_names=custom_tool_names,
+            namespace_functions=namespace_functions,
         )
-        output_item["status"] = terminal_status
-        yield _sse(
-            "response.output_item.done",
-            event_payload(
-                "response.output_item.done",
-                output_index=output_index,
-                item=output_item,
-            ),
+        terminal_event = (
+            "response.incomplete"
+            if final["status"] == "incomplete"
+            else "response.completed"
         )
-    final = payload_from_chat(
-        final_chat,
-        response_id=response_id,
-        created_at=created,
-        output=output,
-        response_fields=response_fields,
-        custom_tool_names=custom_tool_names,
-        namespace_functions=namespace_functions,
-    )
-    terminal_event = (
-        "response.incomplete"
-        if final["status"] == "incomplete"
-        else "response.completed"
-    )
-    yield _sse(terminal_event, event_payload(terminal_event, response=final))
+        yield _sse(terminal_event, event_payload(terminal_event, response=final))
+    except (asyncio.CancelledError, GeneratorExit):
+        raise
+    except Exception as exc:
+        logging.getLogger("mtplx.server").error(
+            "unhandled streaming error request_id=%s path=/v1/responses: %s: %s",
+            response_id,
+            type(exc).__name__,
+            exc,
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
+        _report_adapter_error(exc)
+        message = str(exc)
+        yield _sse(
+            "error",
+            event_payload("error", code="server_error", message=message, param=None),
+        )
+        failed = base("failed")
+        failed["error"] = {"code": "server_error", "message": message}
+        yield _sse("response.failed", event_payload("response.failed", response=failed))
+        return

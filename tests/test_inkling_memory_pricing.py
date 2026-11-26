@@ -910,3 +910,131 @@ def test_admission_geometry_and_growth_respect_measured_vs_unknown_inkling_ring_
         scratch_bytes=0,
     )
     assert three_arg_warm["live_prefill_bytes"] == 123_456 + 128 * 36864
+
+
+def test_inkling_exact_repeat_with_output_prices_missing_ring_capacity():
+    """Exact prompt repeat (128/128 cached, M=0) with output_tokens > 0 must
+    still charge missing ring capacity when an unexpanded short ring was banked
+    before its first verify, while crediting full rings and keeping 3-arg
+    (non-ring-pricing) runtimes at 0."""
+    from mtplx.server.openai import _admission_geometry
+
+    rt = _catalog_runtime()
+    rings = InklingRuntime.ring_bytes(rt)
+    short_credit = (
+        rt.target_footprint.bounded_bytes(128) + rt.draft_footprint.bounded_bytes(128)
+    )
+    assert short_credit < rings // 4
+    expected_fixed = InklingRuntime.admission_fixed_bytes(rt)
+
+    plan = SimpleNamespace(
+        runtime_transients_bytes=InklingRuntime.prefill_working_bytes(
+            rt, 512, few=True, tight=True
+        ),
+        kv_bytes_per_token_effective=32768,
+        kv_bytes_per_token=32768,
+        aux_bytes_per_token=4096,
+        mtp_history_bytes_per_token=0,
+        prefill_transient_bytes_per_token=0,
+        attention_kv_copy_bytes_per_token=4096,
+        model_weights_bytes=15_993_374_536,
+        kv_quantization="off",
+    )
+    inkling_runtime = SimpleNamespace(
+        resident_kv_bytes_per_token=lambda: 32768,
+        prefill_kv_bytes_per_token=lambda: 32768,
+        window_cache_bytes=lambda *_a: InklingRuntime.window_cache_bytes(rt),
+        prefill_window_bytes=lambda p, m, w=None, *, leased=False, leased_ring_bytes=None: (
+            InklingRuntime.prefill_window_bytes(
+                rt, p, m, w, leased=leased, leased_ring_bytes=leased_ring_bytes
+            )
+        ),
+    )
+    geom = _admission_geometry(SimpleNamespace(memory_plan=plan, runtime=inkling_runtime), 512)
+
+    # 1) Unexpanded short ring (128/128 exact repeat, output_tokens=64): charges missing ring growth!
+    short_repeat = _admission_growth(
+        geom,
+        prompt_tokens=128,
+        reused_tokens=128,
+        restore_copies_prefix=False,
+        layout="contiguous_dense_decode",
+        source_layout="contiguous_dense_decode",
+        output_tokens=64,
+        publish=False,
+        scratch_bytes=0,
+        leased_ring_bytes=short_credit,
+    )
+    assert short_repeat["live_prefill_bytes"] == max(0, expected_fixed - short_credit)
+    assert short_repeat["live_prefill_bytes"] > 0
+
+    # 2) Unknown ring capacity (leased_ring_bytes=None): conservative full decode fixed bytes.
+    unknown_repeat = _admission_growth(
+        geom,
+        prompt_tokens=128,
+        reused_tokens=128,
+        restore_copies_prefix=False,
+        layout="contiguous_dense_decode",
+        source_layout="contiguous_dense_decode",
+        output_tokens=64,
+        publish=False,
+        scratch_bytes=0,
+        leased_ring_bytes=None,
+    )
+    assert unknown_repeat["live_prefill_bytes"] == expected_fixed
+    assert unknown_repeat["live_prefill_bytes"] > short_repeat["live_prefill_bytes"]
+
+    # 3) Already-expanded full ring: credits full ring_bytes().
+    full_repeat = _admission_growth(
+        geom,
+        prompt_tokens=128,
+        reused_tokens=128,
+        restore_copies_prefix=False,
+        layout="contiguous_dense_decode",
+        source_layout="contiguous_dense_decode",
+        output_tokens=64,
+        publish=False,
+        scratch_bytes=0,
+        leased_ring_bytes=rings,
+    )
+    assert full_repeat["live_prefill_bytes"] == max(0, expected_fixed - rings)
+    assert full_repeat["live_prefill_bytes"] < short_repeat["live_prefill_bytes"]
+
+    # 4) No decode output requested (output_tokens=0): 0 ring growth charged.
+    no_output_repeat = _admission_growth(
+        geom,
+        prompt_tokens=128,
+        reused_tokens=128,
+        restore_copies_prefix=False,
+        layout="contiguous_dense_decode",
+        source_layout="contiguous_dense_decode",
+        output_tokens=0,
+        publish=False,
+        scratch_bytes=0,
+        leased_ring_bytes=short_credit,
+    )
+    assert no_output_repeat["live_prefill_bytes"] == 0
+
+    # 5) Legacy 3-arg runtime hook (non-ring-pricing, e.g. Gemma 4): stays 0 on M=0.
+    three_arg_runtime = SimpleNamespace(
+        resident_kv_bytes_per_token=lambda: 32768,
+        prefill_kv_bytes_per_token=lambda: 32768,
+        window_cache_bytes=lambda *_a: 123_456,
+        prefill_window_bytes=lambda p, m, w=None: 123_456 if m else 0,
+    )
+    three_arg_geom = _admission_geometry(
+        SimpleNamespace(memory_plan=plan, runtime=three_arg_runtime), 512
+    )
+    three_arg_repeat = _admission_growth(
+        three_arg_geom,
+        prompt_tokens=128,
+        reused_tokens=128,
+        restore_copies_prefix=False,
+        layout="contiguous_dense_decode",
+        source_layout="contiguous_dense_decode",
+        output_tokens=64,
+        publish=False,
+        scratch_bytes=0,
+        leased_ring_bytes=short_credit,
+    )
+    assert three_arg_repeat["live_prefill_bytes"] == 0

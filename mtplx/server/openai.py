@@ -4418,6 +4418,7 @@ class ServerState:
             deadline_s=FOREGROUND_STALL_DEADLINE_S
         )
         self._fan_mode_lock = threading.RLock()
+        self._fan_transition_lock = threading.Lock()
         self._smart_fan_fenced = False
         self.smart_fans = SmartFanController(
             log=lambda line: LOGGER.info("%s", line),
@@ -23624,6 +23625,16 @@ def _prefill_windows_capabilities(fn: Any) -> tuple[bool, bool]:
     return accepts_ring_bytes, accepts_leased
 
 
+def _prefill_windows_supports_ring_pricing(fn: Any) -> bool:
+    """Whether ``fn`` (or the backend hook it wraps) prices leased ring growth."""
+
+    marker = getattr(fn, "_supports_ring_pricing", None)
+    if marker is not None:
+        return bool(marker)
+    accepts_ring_bytes, accepts_leased = _prefill_windows_capabilities(fn)
+    return bool(accepts_ring_bytes or accepts_leased)
+
+
 def _admission_geometry(state: Any, prefill_width: int | None = None) -> _AdmissionGeometry:
     """The request's per-token and fixed costs from the memory plan and the
     backend's own answers, for a prefill at ``prefill_width`` rows a forward
@@ -23684,6 +23695,12 @@ def _admission_geometry(state: Any, prefill_width: int | None = None) -> _Admiss
                 if leased and accepts_leased:
                     return int(windows_fn(prompt, new, prefill_width, leased=True) or 0)
                 return int(windows_fn(prompt, new, prefill_width) or 0)
+
+            setattr(
+                prefill_windows,
+                "_supports_ring_pricing",
+                bool(accepts_ring_bytes or accepts_leased),
+            )
     return _AdmissionGeometry(
         live_bytes_per_token=kv_live + aux,
         paged_bytes_per_token=kv_paged + aux,
@@ -24518,17 +24535,35 @@ def _admission_growth(
         row_width = geometry.resident_width
         own_windows = geometry.prefill_windows is not None
         leased_in_place = bool(R > 0 and not restore_copies_prefix)
-        new_fixed = (
-            _call_prefill_windows(
+        decode_fixed_needed = bool(
+            own_windows
+            and output_tokens > 0
+            and _prefill_windows_supports_ring_pricing(geometry.prefill_windows)
+        )
+        if own_windows and (M or decode_fixed_needed):
+            new_fixed = _call_prefill_windows(
                 geometry.prefill_windows,
                 P,
                 M,
                 leased=leased_in_place,
                 leased_ring_bytes=leased_ring_bytes if leased_in_place else None,
             )
-            if own_windows and M
-            else 0
-        )
+            if not M and new_fixed == 0 and decode_fixed_needed:
+                # Exact prompt repeat (M == 0) with decode output requested:
+                # backends whose ring hook short-circuits new_tokens == 0 still
+                # expand an unexpanded short ring (e.g. 128/128 cached before
+                # its first verify) to the full decode window during prepare().
+                # Probe one decode step so missing ring capacity is charged
+                # while already-expanded leased rings stay credited.
+                new_fixed = _call_prefill_windows(
+                    geometry.prefill_windows,
+                    P,
+                    1,
+                    leased=leased_in_place,
+                    leased_ring_bytes=leased_ring_bytes if leased_in_place else None,
+                )
+        else:
+            new_fixed = 0
         restore_fixed = 0
         if restore_rows:
             restore_fixed = int(geometry.resident_fixed_bytes)
@@ -33238,6 +33273,7 @@ def _smart_fan_request_id(response_id: str | None, fallback_prefix: str) -> str:
 
 
 _FALLBACK_FAN_MODE_LOCK = threading.RLock()
+_FALLBACK_FAN_TRANSITION_LOCK = threading.Lock()
 
 
 def _fan_mode_lock(state: Any) -> threading.RLock:
@@ -33252,6 +33288,21 @@ def _fan_mode_lock(state: Any) -> threading.RLock:
                 setattr(state, "_fan_mode_lock", lock)
             except Exception:
                 return _FALLBACK_FAN_MODE_LOCK
+        return lock
+
+
+def _fan_transition_lock(state: Any) -> threading.Lock:
+    lock = getattr(state, "_fan_transition_lock", None)
+    if lock is not None:
+        return lock
+    with _FALLBACK_FAN_MODE_LOCK:
+        lock = getattr(state, "_fan_transition_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            try:
+                setattr(state, "_fan_transition_lock", lock)
+            except Exception:
+                return _FALLBACK_FAN_TRANSITION_LOCK
         return lock
 
 
@@ -33392,7 +33443,10 @@ class _AuthRateLimitMiddleware:
                         "type": "authentication_error",
                     }
                 },
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={
+                    "WWW-Authenticate": 'Bearer realm="mtplx"',
+                    "X-MTPLX-Server": "1",
+                },
             )
             await response(scope, receive, send)
             return
@@ -33470,6 +33524,7 @@ class _OriginPolicyMiddleware:
                         "type": "origin_error",
                     }
                 },
+                headers={"X-MTPLX-Server": "1"},
             )
             await response(scope, receive, send)
             return
@@ -40281,7 +40336,10 @@ def create_app(state: ServerState) -> FastAPI:
                     "type": "authentication_error",
                 }
             },
-            headers={"WWW-Authenticate": "Bearer"},
+            headers={
+                "WWW-Authenticate": 'Bearer realm="mtplx"',
+                "X-MTPLX-Server": "1",
+            },
         )
 
     @app.get(_BROWSER_AUTH_PATH)
@@ -40322,6 +40380,10 @@ def create_app(state: ServerState) -> FastAPI:
                 return JSONResponse(
                     status_code=401,
                     content={"error": {"message": "missing or invalid API key", "type": "auth"}},
+                    headers={
+                        "WWW-Authenticate": 'Bearer realm="mtplx"',
+                        "X-MTPLX-Server": "1",
+                    },
                 )
         response = JSONResponse(status_code=200, content={"ok": True, "next": next_path})
         if configured_api_key:
@@ -40832,70 +40894,153 @@ def create_app(state: ServerState) -> FastAPI:
 
         try:
             mode = normalize_fan_mode(request.mode)
+            transition_lock = _fan_transition_lock(state)
             mode_lock = _fan_mode_lock(state)
-            if mode == FAN_MODE_MAX:
-                # Fence new Smart lease registration BEFORE detaching and keep
-                # the fence closed until state.fan_mode = FAN_MODE_MAX is
-                # published so concurrent requests cannot start a new Smart
-                # lease in the gap across detach() + set_thermal_profile_verified().
+            with transition_lock:
                 with mode_lock:
-                    state._smart_fan_fenced = True
-                try:
-                    if getattr(state, "smart_fans", None) is not None:
-                        # detach(), NOT restore_now(): a scheduled smart restore
-                        # would fire AFTER the max pin below and silently drop
-                        # fans back to auto while the UI shows Max (#127's
-                        # "max released early" report).
-                        state.smart_fans.detach()
-                    kwargs: dict[str, Any] = {
-                        "require_actual_ramp": bool(request.require_actual_ramp)
-                    }
-                    if request.timeout_s is not None:
-                        kwargs["actual_ramp_timeout_s"] = float(request.timeout_s)
-                    result = set_thermal_profile_verified("performance", **kwargs)
+                    try:
+                        prev_mode = normalize_fan_mode(
+                            getattr(state, "fan_mode", FAN_MODE_DEFAULT)
+                        )
+                    except ValueError:
+                        prev_mode = FAN_MODE_DEFAULT
+                if mode == FAN_MODE_MAX:
+                    # Fence new Smart lease registration BEFORE detaching and keep
+                    # the fence closed until state.fan_mode = FAN_MODE_MAX is
+                    # published so concurrent requests cannot start a new Smart
+                    # lease in the gap across detach() + set_thermal_profile_verified().
                     with mode_lock:
-                        if result.get("ok"):
-                            state.fan_mode = FAN_MODE_MAX
-                            state.args.fan_mode = FAN_MODE_MAX
-                        state._smart_fan_fenced = False
-                except BaseException:
+                        state._smart_fan_fenced = True
+                    try:
+                        detach_failed = False
+                        if getattr(state, "smart_fans", None) is not None:
+                            # detach(), NOT restore_now(): a scheduled smart restore
+                            # would fire AFTER the max pin below and silently drop
+                            # fans back to auto while the UI shows Max (#127's
+                            # "max released early" report). If detach() returns False
+                            # (timed out waiting on an in-flight hardware op), fail
+                            # closed instead of issuing a contradicting Max write.
+                            detached = state.smart_fans.detach()
+                            if detached is False:
+                                detach_failed = True
+                        if detach_failed:
+                            result = {
+                                "ok": False,
+                                "profile": "performance",
+                                "message": (
+                                    "timed out draining in-flight smart fan hardware "
+                                    "operation; refusing to switch to max fan mode"
+                                ),
+                            }
+                        else:
+                            kwargs: dict[str, Any] = {
+                                "require_actual_ramp": bool(request.require_actual_ramp)
+                            }
+                            if request.timeout_s is not None:
+                                kwargs["actual_ramp_timeout_s"] = float(request.timeout_s)
+                            result = set_thermal_profile_verified("performance", **kwargs)
+                        with mode_lock:
+                            if result.get("ok"):
+                                state.fan_mode = FAN_MODE_MAX
+                                state.args.fan_mode = FAN_MODE_MAX
+                            state._smart_fan_fenced = False
+                    except BaseException:
+                        with mode_lock:
+                            state._smart_fan_fenced = False
+                        raise
+                elif mode == FAN_MODE_SMART:
+                    if prev_mode == FAN_MODE_MAX:
+                        # Hardware is pinned at Max while Smart was detached;
+                        # explicitly restore and verify Apple Auto before
+                        # enabling idle Smart mode so fans are never left stuck
+                        # at Max with zero Auto commands.
+                        with mode_lock:
+                            state._smart_fan_fenced = True
+                        try:
+                            restore_result = restore_thermal_profile_verified()
+                            if restore_result.get("ok"):
+                                with mode_lock:
+                                    state.fan_mode = FAN_MODE_SMART
+                                    state.args.fan_mode = FAN_MODE_SMART
+                                    state._smart_fan_fenced = False
+                                smart_status = _smart_fan_status(state)
+                                result = {
+                                    "ok": True,
+                                    "profile": FAN_MODE_SMART,
+                                    "message": "smart fan mode enabled",
+                                    "restore": restore_result,
+                                    "smart": smart_status,
+                                }
+                            else:
+                                with mode_lock:
+                                    state._smart_fan_fenced = False
+                                result = {
+                                    "ok": False,
+                                    "profile": FAN_MODE_SMART,
+                                    "message": str(
+                                        restore_result.get("message")
+                                        or "failed to restore fans to auto before enabling smart mode"
+                                    ),
+                                    "restore": restore_result,
+                                }
+                        except BaseException:
+                            with mode_lock:
+                                state._smart_fan_fenced = False
+                            raise
+                    else:
+                        with mode_lock:
+                            state.fan_mode = FAN_MODE_SMART
+                            state.args.fan_mode = FAN_MODE_SMART
+                            state._smart_fan_fenced = False
+                        smart_status = (
+                            state.smart_fans.restore_now(wait=False)
+                            if getattr(state, "smart_fans", None) is not None
+                            else {}
+                        )
+                        result = {
+                            "ok": True,
+                            "profile": FAN_MODE_SMART,
+                            "message": "smart fan mode enabled",
+                            "smart": smart_status,
+                        }
+                else:
                     with mode_lock:
-                        state._smart_fan_fenced = False
-                    raise
-            elif mode == FAN_MODE_SMART:
-                with mode_lock:
-                    state.fan_mode = FAN_MODE_SMART
-                    state.args.fan_mode = FAN_MODE_SMART
-                    state._smart_fan_fenced = False
-                smart_status = (
-                    state.smart_fans.restore_now(wait=False)
-                    if getattr(state, "smart_fans", None) is not None
-                    else {}
-                )
-                result = {
-                    "ok": True,
-                    "profile": FAN_MODE_SMART,
-                    "message": "smart fan mode enabled",
-                    "smart": smart_status,
-                }
-            else:
-                with mode_lock:
-                    state._smart_fan_fenced = True
-                try:
-                    # Synchronously drain any smart lease/restore first so the
-                    # verified restore below is the last word on fan state.
-                    if getattr(state, "smart_fans", None) is not None:
-                        state.smart_fans.restore_now(wait=True)
-                    result = restore_thermal_profile_verified()
-                    with mode_lock:
-                        if result.get("ok"):
-                            state.fan_mode = FAN_MODE_DEFAULT
-                            state.args.fan_mode = FAN_MODE_DEFAULT
-                        state._smart_fan_fenced = False
-                except BaseException:
-                    with mode_lock:
-                        state._smart_fan_fenced = False
-                    raise
+                        state._smart_fan_fenced = True
+                    try:
+                        # Synchronously drain/detach any smart lease/write first
+                        # so the verified restore below is the last word on fan
+                        # state; fail closed if detach() timed out with a write
+                        # still in flight.
+                        detach_failed = False
+                        smart_fans = getattr(state, "smart_fans", None)
+                        if smart_fans is not None:
+                            detach_fn = getattr(smart_fans, "detach", None)
+                            if callable(detach_fn):
+                                detached = detach_fn()
+                                if detached is False:
+                                    detach_failed = True
+                            else:
+                                smart_fans.restore_now(wait=True)
+                        if detach_failed:
+                            result = {
+                                "ok": False,
+                                "profile": "silent",
+                                "message": (
+                                    "timed out draining in-flight smart fan hardware "
+                                    "operation; refusing to switch to default fan mode"
+                                ),
+                            }
+                        else:
+                            result = restore_thermal_profile_verified()
+                        with mode_lock:
+                            if result.get("ok"):
+                                state.fan_mode = FAN_MODE_DEFAULT
+                                state.args.fan_mode = FAN_MODE_DEFAULT
+                            state._smart_fan_fenced = False
+                    except BaseException:
+                        with mode_lock:
+                            state._smart_fan_fenced = False
+                        raise
         except Exception as exc:
             return {
                 "verified": False,
@@ -43239,6 +43384,7 @@ def create_app(state: ServerState) -> FastAPI:
         _reject_memory_short_before_stream(state, len(prompt_ids))
         ttft_clock.mark("prologue")
         if request.stream:
+            stream_token_state = {"completion_tokens": 0}
 
             async def event_stream():
                 stream_started_s = time.perf_counter()
@@ -45360,6 +45506,9 @@ def create_app(state: ServerState) -> FastAPI:
                                 if streamed_decode_started_s is None:
                                     streamed_decode_started_s = token_timestamp_s
                                 streamed_progress_tokens += len(stream_tokens)
+                                stream_token_state["completion_tokens"] = (
+                                    streamed_progress_tokens
+                                )
                                 published_progress = stream_progress.on_tokens(
                                     len(stream_tokens),
                                     token_timestamp_s,
@@ -46578,11 +46727,23 @@ def create_app(state: ServerState) -> FastAPI:
                 yield mark_sse_sent(f"data: {json.dumps(done)}\n\n")
                 yield mark_sse_sent("data: [DONE]\n\n")
 
-            return StreamingResponse(
+            stream_response = StreamingResponse(
                 event_stream(),
                 media_type="text/event-stream",
                 headers=priority_response_headers,
             )
+            setattr(
+                stream_response,
+                "_mtplx_stream_context",
+                {
+                    "prompt_tokens": len(prompt_ids),
+                    "session_id": session_id,
+                    "get_streamed_completion_tokens": lambda: int(
+                        stream_token_state["completion_tokens"]
+                    ),
+                },
+            )
+            return stream_response
 
         def run_nonstream_generation() -> dict[str, Any]:
             return run_generation_for_response()
@@ -47002,18 +47163,39 @@ def create_app(state: ServerState) -> FastAPI:
                 return chat_response
             adapter_started_s = time.perf_counter()
             adapter_error_recorded = False
+            stream_ctx = getattr(chat_response, "_mtplx_stream_context", None) or {}
+            initial_prompt_tokens = max(0, int(stream_ctx.get("prompt_tokens") or 0))
+            stream_session_id = stream_ctx.get("session_id")
+            get_streamed_tokens = stream_ctx.get("get_streamed_completion_tokens")
 
-            def _record_responses_adapter_error(exc: BaseException) -> None:
+            def _record_responses_adapter_error(
+                exc: BaseException,
+                *,
+                prompt_tokens: int = 0,
+                completion_tokens: int = 0,
+            ) -> None:
                 nonlocal adapter_error_recorded
                 if adapter_error_recorded:
                     return
                 adapter_error_recorded = True
+                resolved_prompt_tokens = max(0, int(prompt_tokens or 0))
+                if resolved_prompt_tokens <= 0:
+                    resolved_prompt_tokens = initial_prompt_tokens
+                live_completion_tokens = 0
+                if callable(get_streamed_tokens):
+                    try:
+                        live_completion_tokens = max(0, int(get_streamed_tokens() or 0))
+                    except Exception:
+                        live_completion_tokens = 0
+                resolved_completion_tokens = max(
+                    0, int(completion_tokens or 0), live_completion_tokens
+                )
                 _record_stream_error_metric(
                     state,
                     response_id=response_id,
-                    session_id=None,
-                    prompt_tokens=0,
-                    streamed_completion_tokens=0,
+                    session_id=stream_session_id,
+                    prompt_tokens=resolved_prompt_tokens,
+                    streamed_completion_tokens=resolved_completion_tokens,
                     stream_started_s=adapter_started_s,
                     error=exc,
                     request_observability={"request_id": response_id, "path": "/v1/responses"},
@@ -47027,6 +47209,7 @@ def create_app(state: ServerState) -> FastAPI:
                     response_fields=conversion.response_fields,
                     custom_tool_names=conversion.custom_tool_names,
                     namespace_functions=conversion.namespace_functions,
+                    prompt_tokens=initial_prompt_tokens,
                     on_error=_record_responses_adapter_error,
                 ),
                 media_type="text/event-stream",
@@ -47969,9 +48152,16 @@ def create_app(state: ServerState) -> FastAPI:
             detail_code = detail_payload.get("code")
             if isinstance(detail_code, str) and detail_code:
                 code = detail_code
+        response_headers = dict(getattr(exc, "headers", None) or {})
+        if exc.status_code in (401, 403):
+            response_headers.setdefault("X-MTPLX-Server", "1")
+            if exc.status_code == 401 and not any(
+                key.lower() == "www-authenticate" for key in response_headers
+            ):
+                response_headers["WWW-Authenticate"] = 'Bearer realm="mtplx"'
         return JSONResponse(
             status_code=exc.status_code,
-            headers=getattr(exc, "headers", None),
+            headers=response_headers or None,
             content=_openai_error_content(
                 message,
                 status_code=exc.status_code,

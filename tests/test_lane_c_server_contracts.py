@@ -183,6 +183,210 @@ def test_http_max_fan_mode_switch_clears_fence_on_failure(monkeypatch):
     assert begins == ["after-fail"]
 
 
+def test_fan_mode_detach_timeout_fails_closed_and_max_to_smart_verifies_auto(
+    monkeypatch,
+):
+    import threading
+    import mtplx.thermal as thermal_mod
+
+    # 1) detach() returning False fails closed on BOTH max and default without
+    #    calling set/restore hardware helpers or flipping state.fan_mode.
+    for target_mode in ("max", "default"):
+        state = _fake_state()
+        state.fan_mode = openai.FAN_MODE_SMART
+        state.args.fan_mode = openai.FAN_MODE_SMART
+        hw_calls: list[str] = []
+        state.smart_fans = SimpleNamespace(
+            begin_request=lambda _lid: None,
+            detach=lambda: False,
+            restore_now=lambda **_kw: {"active": False},
+            status=lambda: {"active": False, "active_count": 0, "current_level": 0},
+        )
+        monkeypatch.setattr(
+            thermal_mod,
+            "set_thermal_profile_verified",
+            lambda p, **_kw: (hw_calls.append(f"set:{p}") or {"ok": True}),
+        )
+        monkeypatch.setattr(
+            thermal_mod,
+            "restore_thermal_profile_verified",
+            lambda **_kw: (hw_calls.append("restore") or {"ok": True}),
+        )
+        monkeypatch.setattr(thermal_mod, "fan_summary", lambda **_kw: {"ok": True})
+        client = TestClient(create_app(state))
+
+        resp = client.post(
+            "/v1/mtplx/thermal/fan_mode",
+            json={"mode": target_mode, "require_actual_ramp": False},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["verified"] is False
+        assert body["current_mode"] is None
+        assert state.fan_mode == openai.FAN_MODE_SMART
+        assert state._smart_fan_fenced is False
+        assert hw_calls == [], f"detach()=False must fail closed before HW write ({target_mode})"
+
+    # 2) FAN_MODE_MAX -> FAN_MODE_SMART must call restore_thermal_profile_verified()
+    #    to verify Auto before returning verified=True (and fail closed if it fails).
+    state = _fake_state()
+    state.fan_mode = openai.FAN_MODE_MAX
+    state.args.fan_mode = openai.FAN_MODE_MAX
+    restore_calls: list[str] = []
+    state.smart_fans = SimpleNamespace(
+        begin_request=lambda _lid: None,
+        detach=lambda: True,
+        restore_now=lambda **_kw: (restore_calls.append("async_restore") or {"active": False}),
+        status=lambda: {"active": False, "active_count": 0, "current_level": 0},
+    )
+    monkeypatch.setattr(
+        thermal_mod,
+        "restore_thermal_profile_verified",
+        lambda **_kw: (restore_calls.append("verified_auto_fail") or {"ok": False, "message": "auto failed"}),
+    )
+    monkeypatch.setattr(thermal_mod, "fan_summary", lambda **_kw: {"ok": True})
+    client = TestClient(create_app(state))
+
+    fail_resp = client.post("/v1/mtplx/thermal/fan_mode", json={"mode": "smart"})
+    assert fail_resp.status_code == 200
+    assert fail_resp.json()["verified"] is False
+    assert state.fan_mode == openai.FAN_MODE_MAX
+    assert state._smart_fan_fenced is False
+    assert restore_calls == ["verified_auto_fail"]
+
+    restore_calls.clear()
+    monkeypatch.setattr(
+        thermal_mod,
+        "restore_thermal_profile_verified",
+        lambda **_kw: (restore_calls.append("verified_auto_ok") or {"ok": True, "profile": "auto"}),
+    )
+    ok_resp = client.post("/v1/mtplx/thermal/fan_mode", json={"mode": "smart"})
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["verified"] is True
+    assert ok_resp.json()["current_mode"] == "smart"
+    assert state.fan_mode == openai.FAN_MODE_SMART
+    assert state._smart_fan_fenced is False
+    assert restore_calls == ["verified_auto_ok"]
+
+    # 3) Concurrent transitions serialize cleanly under _fan_transition_lock.
+    state = _fake_state()
+    state.fan_mode = openai.FAN_MODE_SMART
+    state.args.fan_mode = openai.FAN_MODE_SMART
+    state.smart_fans = SimpleNamespace(
+        begin_request=lambda _lid: None,
+        detach=lambda: True,
+        restore_now=lambda **_kw: {"active": False},
+        status=lambda: {"active": False, "active_count": 0, "current_level": 0},
+    )
+    entered_max = threading.Event()
+    release_max = threading.Event()
+    trace: list[str] = []
+
+    def slow_set_max(profile: str, **_kw):
+        trace.append(f"enter:set:{profile}")
+        entered_max.set()
+        assert release_max.wait(timeout=5.0)
+        trace.append(f"exit:set:{profile}")
+        return {"ok": True, "profile": profile, "verified": True}
+
+    def traced_restore(**_kw):
+        trace.append("enter:restore")
+        trace.append("exit:restore")
+        return {"ok": True, "profile": "auto"}
+
+    monkeypatch.setattr(thermal_mod, "set_thermal_profile_verified", slow_set_max)
+    monkeypatch.setattr(thermal_mod, "restore_thermal_profile_verified", traced_restore)
+    monkeypatch.setattr(thermal_mod, "fan_summary", lambda **_kw: {"ok": True})
+    app = create_app(state)
+    results: dict[str, dict] = {}
+
+    def run_max():
+        results["max"] = TestClient(app).post(
+            "/v1/mtplx/thermal/fan_mode",
+            json={"mode": "max", "require_actual_ramp": False},
+        ).json()
+
+    def run_smart():
+        results["smart"] = TestClient(app).post(
+            "/v1/mtplx/thermal/fan_mode",
+            json={"mode": "smart"},
+        ).json()
+
+    t1 = threading.Thread(target=run_max)
+    t2 = threading.Thread(target=run_smart)
+    t1.start()
+    assert entered_max.wait(timeout=5.0)
+    t2.start()
+    # Give t2 a moment to queue behind the transition lock; it must NOT run
+    # restore_thermal_profile_verified before t1 finishes setting max.
+    threading.Event().wait(0.05)
+    assert trace == ["enter:set:performance"]
+    release_max.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert trace == [
+        "enter:set:performance",
+        "exit:set:performance",
+        "enter:restore",
+        "exit:restore",
+    ]
+    assert results["max"]["verified"] is True
+    assert results["smart"]["verified"] is True
+    assert state.fan_mode == openai.FAN_MODE_SMART
+
+
+def test_openai_401_and_403_responses_emit_mtplx_server_identity_header():
+    from fastapi import HTTPException
+
+    state = _fake_state()
+    state.args.api_key = "top-secret-key"
+    app = create_app(state)
+
+    @app.get("/_test/http-403")
+    def _raise_403():
+        raise HTTPException(status_code=403, detail="forbidden model")
+
+    client = TestClient(app)
+
+    # 1) _AuthRateLimitMiddleware 401
+    r_auth = client.get("/v1/models")
+    assert r_auth.status_code == 401
+    assert r_auth.headers.get("x-mtplx-server") == "1"
+    assert r_auth.headers.get("www-authenticate") == 'Bearer realm="mtplx"'
+
+    # 2) _OriginPolicyMiddleware 403 (must carry X-MTPLX-Server: 1 and NO WWW-Authenticate)
+    r_origin = client.get(
+        "/v1/models",
+        headers={
+            "Authorization": "Bearer top-secret-key",
+            "Origin": "https://evil.example",
+        },
+    )
+    assert r_origin.status_code == 403
+    assert r_origin.headers.get("x-mtplx-server") == "1"
+    assert "www-authenticate" not in r_origin.headers
+
+    # 3) browser_auth_sign_in 401
+    r_signin = client.post("/_mtplx/auth", json={"api_key": "wrong-key"})
+    assert r_signin.status_code == 401
+    assert r_signin.headers.get("x-mtplx-server") == "1"
+    assert r_signin.headers.get("www-authenticate") == 'Bearer realm="mtplx"'
+
+    # 4) _browser_auth_rejection 401 (GET /_mtplx/auth with bad key)
+    r_browser_get = client.get("/_mtplx/auth", params={"api_key": "wrong-key"})
+    assert r_browser_get.status_code == 401
+    assert r_browser_get.headers.get("x-mtplx-server") == "1"
+    assert r_browser_get.headers.get("www-authenticate") == 'Bearer realm="mtplx"'
+
+    # 5) HTTPException 403 handler
+    r_403 = client.get(
+        "/_test/http-403", headers={"Authorization": "Bearer top-secret-key"}
+    )
+    assert r_403.status_code == 403
+    assert r_403.headers.get("x-mtplx-server") == "1"
+    assert "www-authenticate" not in r_403.headers
+
+
 # ---------------------------------------------------------------------------
 # 3. prefill_window_bytes TypeError safety & leased_ring_bytes plumbing
 # ---------------------------------------------------------------------------

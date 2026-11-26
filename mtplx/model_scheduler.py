@@ -44,6 +44,22 @@ def _ascii_priority_warning(message: str) -> str:
     return safe.encode("ascii", "backslashreplace").decode("ascii")
 
 
+def _bounded_priority_int_preview(
+    rank: int, *, raw: str | None = None, max_len: int = 64
+) -> str:
+    """Bound numeric previews in priority warning headers (matches string cap)."""
+    if raw is not None and len(raw) > max_len:
+        return raw[: max_len - 3] + "..."
+    try:
+        text = str(rank)
+    except ValueError:
+        sign = "-" if rank < 0 else ""
+        return f"{sign}<{rank.bit_length()}-bit int>"
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 3] + "..."
+
+
 def _resolve_priority(
     value: Any, *, source: str, bounded: bool = True
 ) -> tuple[int, str | None]:
@@ -61,8 +77,9 @@ def _resolve_priority(
         if bounded:
             if PRIORITY_LOW <= rank <= PRIORITY_HIGH:
                 return rank, None
+            preview = _bounded_priority_int_preview(rank)
             warning = _ascii_priority_warning(
-                f"out-of-range {source} value {rank}; "
+                f"out-of-range {source} value {preview}; "
                 "expected high (1), normal (0), or low (-1) (defaulting to normal)"
             )
             LOGGER.warning(warning)
@@ -91,8 +108,9 @@ def _resolve_priority(
     if bounded:
         if PRIORITY_LOW <= rank <= PRIORITY_HIGH:
             return rank, None
+        preview = _bounded_priority_int_preview(rank, raw=raw_str)
         warning = _ascii_priority_warning(
-            f"out-of-range {source} value {rank}; "
+            f"out-of-range {source} value {preview}; "
             "expected high (1), normal (0), or low (-1) (defaulting to normal)"
         )
         LOGGER.warning(warning)
@@ -109,6 +127,17 @@ def normalize_priority(value: Any) -> int:
     """
     rank, _warning = _resolve_priority(value, source="priority", bounded=False)
     return rank
+
+
+def _has_priority_value(value: Any) -> bool:
+    """Return whether ``value`` is a non-empty priority input without str() on huge ints."""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip() != ""
+    if isinstance(value, int):
+        return True
+    return str(value).strip() != ""
 
 
 def parse_request_priority_with_warning(
@@ -130,11 +159,11 @@ def parse_request_priority_with_warning(
                 if str(key).strip().lower() == REQUEST_PRIORITY_HEADER:
                     raw = value
                     break
-    if raw is not None and str(raw).strip() != "":
+    if _has_priority_value(raw):
         return _resolve_priority(raw, source="X-MTPLX-Priority", bounded=True)
     if metadata is not None and hasattr(metadata, "get"):
         meta_raw = metadata.get("priority")
-        if meta_raw is not None and str(meta_raw).strip() != "":
+        if _has_priority_value(meta_raw):
             return _resolve_priority(meta_raw, source="metadata.priority", bounded=True)
     return PRIORITY_NORMAL, None
 

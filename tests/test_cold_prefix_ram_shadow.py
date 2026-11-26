@@ -340,6 +340,26 @@ class _DummyTrimmableCache:
         return n
 
 
+class _DummyRecurrentCache:
+    def __init__(self, state: object = "rec") -> None:
+        self.state = state
+        self.meta_state = None
+
+    def is_trimmable(self) -> bool:
+        return False
+
+    def replace_state(self, value: object) -> None:
+        self.state = value
+
+
+def _hybrid_cache(offset: int) -> list[object]:
+    return [_DummyTrimmableCache(offset), _DummyRecurrentCache()]
+
+
+def _boundary_snap(rec_state: object = "rec") -> CacheSnapshot:
+    return CacheSnapshot(states=(None, rec_state), meta_states=(None, None))
+
+
 def test_live_recurrent_lease_shadows_cold_on_exact_length_repeat(
     tmp_path, monkeypatch
 ):
@@ -354,10 +374,10 @@ def test_live_recurrent_lease_shadows_cold_on_exact_length_repeat(
         entry = next(iter(bank._entries.values()))
         entry.live_ref_only = True
         entry.has_recurrent = True
-        entry.cache_ref = [_DummyTrimmableCache(len(stored))]
+        entry.cache_ref = _hybrid_cache(len(stored))
         entry.lease_kv_offset = len(stored)
         entry.gdn_boundaries = [
-            (40, CacheSnapshot(states=(), meta_states=()), None)
+            (40, _boundary_snap(), None)
         ]
         entry.boundary_logits = (40, "logits")
         calls = _spy_restore_row(cold, monkeypatch)
@@ -391,10 +411,10 @@ def test_live_recurrent_lease_shadows_cold_on_followup_with_nonempty_suffix(
         entry = next(iter(bank._entries.values()))
         entry.live_ref_only = True
         entry.has_recurrent = True
-        entry.cache_ref = [_DummyTrimmableCache(len(stored))]
+        entry.cache_ref = _hybrid_cache(len(stored))
         entry.lease_kv_offset = len(stored)
         entry.gdn_boundaries = [
-            (40, CacheSnapshot(states=(), meta_states=()), None)
+            (40, _boundary_snap(), None)
         ]
         entry.boundary_logits = None
         calls = _spy_restore_row(cold, monkeypatch)
@@ -422,10 +442,10 @@ def test_live_recurrent_lease_missing_boundary_logits_on_exact_repeat_does_not_s
         entry_50 = next(iter(bank._entries.values()))
         entry_50.live_ref_only = True
         entry_50.has_recurrent = True
-        entry_50.cache_ref = [_DummyTrimmableCache(len(stored_50))]
+        entry_50.cache_ref = _hybrid_cache(len(stored_50))
         entry_50.lease_kv_offset = len(stored_50)
         entry_50.gdn_boundaries = [
-            (40, CacheSnapshot(states=(), meta_states=()), None)
+            (40, _boundary_snap(), None)
         ]
         entry_50.boundary_logits = None
         calls = _spy_restore_row(cold, monkeypatch)
@@ -449,14 +469,14 @@ def test_live_recurrent_lease_missing_boundary_logits_on_exact_repeat_does_not_s
         assert entry_45 is not None
         entry_45.live_ref_only = True
         entry_45.has_recurrent = True
-        entry_45.cache_ref = [_DummyTrimmableCache(len(stored_45))]
+        entry_45.cache_ref = _hybrid_cache(len(stored_45))
         entry_45.lease_kv_offset = len(stored_45)
         entry_45.gdn_boundaries = [
-            (41, CacheSnapshot(states=(), meta_states=()), None)
+            (41, _boundary_snap(), None)
         ]
         entry_45.boundary_logits = (41, "logits")
         entry_50.gdn_boundaries = [
-            (41, CacheSnapshot(states=(), meta_states=()), None)
+            (41, _boundary_snap(), None)
         ]
         bank.cold_tier = cold
         calls.clear()
@@ -673,21 +693,28 @@ def test_runtime_validator_rejecting_malformed_snapshot_unshadows_cold(
         entry = next(iter(bank._entries.values()))
         entry.live_ref_only = True
         entry.has_recurrent = True
-        entry.cache_ref = [_DummyTrimmableCache(50)]
+        entry.cache_ref = _hybrid_cache(50)
         entry.lease_kv_offset = 50
         entry.gdn_boundaries = [
-            (40, CacheSnapshot(states=(), meta_states=()), "hidden"),
+            (40, _boundary_snap(), "hidden"),
         ]
         entry.boundary_logits = (40, "logits")
+
+        validator_calls: list[object] = []
+
+        def reject_boundary(_entry, snap):
+            validator_calls.append(snap)
+            return False
 
         validator_runtime = SimpleNamespace(
             model_path=Path("models/example"),
             mtp_enabled=True,
-            can_restore_session_boundary=lambda _entry, snap: bool(snap.states),
-            _session_snapshot_matches_prefix=lambda snap, _n: bool(snap.states),
+            can_restore_session_boundary=reject_boundary,
+            _session_snapshot_matches_prefix=lambda _snap, _n: True,
         )
         calls = _spy_restore_row(cold, monkeypatch)
         matches = _candidates(bank, runtime=validator_runtime)
+        assert len(validator_calls) == 1, "validator_runtime must actually be consulted"
         assert calls == [1], "runtime-rejected boundary snapshot must not shadow SSD"
         assert any(getattr(m[0], "cache_source", None) == "ssd" for m in matches)
     finally:
@@ -831,3 +858,365 @@ def test_sparse_ram_twin_same_token_hash_does_not_shadow_richer_cold_twin(
         assert matches and getattr(matches[0][0], "cache_source", None) == "ssd"
     finally:
         cold.close()
+
+
+def test_recurrent_boundary_layer_mismatch_and_null_state_rejected_before_consuming_lease(
+    tmp_path, monkeypatch
+):
+    """Paired boundary snapshots whose layer count disagrees with the target
+    cache or whose recurrent layer state is None must fail closed BEFORE
+    consuming entry.cache_ref, mutating KV offsets, or shadowing SSD."""
+    cold = _tier(tmp_path)
+    try:
+        bank = _bank(cold)
+        rt = _runtime()
+        stored_50 = list(range(1, 51))
+        _put(bank, stored_50)
+        assert cold.flush(timeout_s=5.0) is True
+        entry = next(iter(bank._entries.values()))
+        entry.live_ref_only = True
+        entry.has_recurrent = True
+
+        # 1) Layer-count mismatch (1-layer snapshot for 2-layer hybrid cache):
+        cache_ref = _hybrid_cache(50)
+        entry.cache_ref = cache_ref
+        entry.lease_kv_offset = 50
+        entry.gdn_boundaries = [
+            (40, CacheSnapshot(states=("only-one",), meta_states=(None,)), None),
+        ]
+        entry.boundary_logits = (40, "logits")
+        calls = _spy_restore_row(cold, monkeypatch)
+        matches = _candidates(bank)
+        assert calls == [1], "mismatched-layer boundary snapshot must not shadow SSD"
+        assert any(getattr(m[0], "cache_source", None) == "ssd" for m in matches)
+        assert bank.restore_entry_prefix_cache(rt, entry, 40, mode="reference") is None
+        assert bank.last_miss_reason == "no_snapshot_coverage"
+        assert entry.cache_ref is cache_ref, "lease must stay intact on layer mismatch"
+        assert cache_ref[0].offset == 50, "KV offset must not be mutated on layer mismatch"
+
+        # 2) Recurrent layer has None state:
+        calls.clear()
+        entry.gdn_boundaries = [
+            (40, CacheSnapshot(states=(None, None), meta_states=(None, None)), None),
+        ]
+        matches = _candidates(bank)
+        assert calls == [1], "null recurrent layer state must not shadow SSD"
+        assert bank.restore_entry_prefix_cache(rt, entry, 40, mode="reference") is None
+        assert bank.last_miss_reason == "no_snapshot_coverage"
+        assert entry.cache_ref is cache_ref
+        assert cache_ref[0].offset == 50
+
+        # 3) Exact restore() on an advanced lease whose rewind anchor has null recurrent state:
+        advanced_cache = _hybrid_cache(55)
+        entry.cache_ref = advanced_cache
+        entry.lease_kv_offset = 50
+        entry.gdn_boundaries = [
+            (50, CacheSnapshot(states=(None, None), meta_states=(None, None)), None),
+        ]
+        bank.cold_tier = None
+        assert bank.restore(rt, stored_50, mode="reference") is None
+        assert bank.last_miss_reason == "no_snapshot_coverage"
+        assert entry.cache_ref is advanced_cache
+        assert advanced_cache[0].offset == 55
+    finally:
+        cold.close()
+
+
+def test_live_entry_missing_mtp_state_filtered_before_matching_and_lease_consumption(
+    tmp_path, monkeypatch
+):
+    """A live_ref_only entry stamped with mtp_snapshot_epoch but carrying no
+    MTP cache/snapshot must be filtered out BEFORE matching and rejected BEFORE
+    lazy boundary loading, clearing cache_ref, or trimming KV."""
+    cold = _tier(tmp_path)
+    try:
+        bank = _bank(cold)
+        rt = _runtime()
+        stored_50 = list(range(1, 51))
+        _put(bank, stored_50)
+        assert cold.flush(timeout_s=5.0) is True
+        entry = next(iter(bank._entries.values()))
+        cache_ref = _hybrid_cache(50)
+        entry.live_ref_only = True
+        entry.has_recurrent = True
+        entry.cache_ref = cache_ref
+        entry.lease_kv_offset = 50
+        entry.mtp_snapshot_epoch = 50
+        entry.mtp_history_snapshot = None
+        entry.mtp_history_cache_ref = None
+        loader_calls: list[int] = []
+        entry.gdn_boundaries = []
+        entry.gdn_boundary_loader = lambda: (
+            loader_calls.append(1) or [(40, _boundary_snap(), None)]
+        )
+
+        # Filtered out BEFORE matching in near_prefix_candidates (and does not shadow SSD).
+        calls = _spy_restore_row(cold, monkeypatch)
+        matches = _candidates(bank, mtp_history_policy=None)
+        assert entry not in [m[0] for m in matches]
+        assert calls == [1]
+        assert loader_calls == []
+
+        # Rejected BEFORE clearing cache_ref, calling loader, or trimming KV in restore_entry_prefix_cache.
+        assert bank.restore_entry_prefix_cache(rt, entry, 40, mode="reference") is None
+        assert bank.last_miss_reason == "no_snapshot_coverage"
+        assert entry.cache_ref is cache_ref
+        assert cache_ref[0].offset == 50
+        assert loader_calls == []
+
+        # Rejected BEFORE clearing cache_ref or trimming KV in exact restore().
+        bank.cold_tier = None
+        assert bank.restore(rt, stored_50, mode="reference") is None
+        assert bank.last_miss_reason == "no_snapshot_coverage"
+        assert entry.cache_ref is cache_ref
+        assert cache_ref[0].offset == 50
+    finally:
+        cold.close()
+
+
+def test_malformed_null_boundary_logits_filtered_even_with_legacy_boundary_switch_off(
+    tmp_path, monkeypatch
+):
+    """Even with MTPLX_SESSION_BOUNDARY_TRUE_RESTORE=0, a 42-token snapshot
+    entry with boundary_logits=(40, None) must be dropped on a 40-token repeat
+    so it NEVER wins selection and reaches None[:, None]."""
+    monkeypatch.setenv("MTPLX_SESSION_BOUNDARY_TRUE_RESTORE", "0")
+    cold = _tier(tmp_path)
+    try:
+        bank = _bank(cold)
+        stored_42 = list(range(1, 43))
+        entry = _put(bank, stored_42)
+        assert entry is not None
+        assert cold.flush(timeout_s=5.0) is True
+        entry.live_ref_only = False
+        entry.has_recurrent = True
+        entry.gdn_boundaries = [(40, _boundary_snap(), "hidden")]
+        entry.boundary_logits = (40, None)
+
+        calls = _spy_restore_row(cold, monkeypatch)
+        matches = bank.near_prefix_candidates(
+            tuple(range(1, 41)),
+            max_token_gap=8,
+            min_matched_tokens=4,
+            block_size=8,
+            block_min_matched_tokens=8,
+            model_path=MODEL,
+            mtp_enabled=True,
+        )
+        assert entry not in [m[0] for m in matches], (
+            "42-token entry with boundary_logits=(40, None) must be dropped even when legacy switch is OFF"
+        )
+        assert calls == [1]
+        assert matches and getattr(matches[0][0], "cache_source", None) == "ssd"
+    finally:
+        cold.close()
+
+
+def test_cold_tier_skips_only_shadowed_ssd_row_and_hydrates_better_ssd_row(
+    tmp_path, monkeypatch
+):
+    """When a RAM and SSD twin share a 96-token raw match that only restores at
+    32, ColdTier must skip ONLY the shadowed SSD row and continue to hydrate a
+    second SSD row that restores at 80."""
+    import mlx.core as mx
+
+    class _MXKV:
+        def __init__(self, n: int) -> None:
+            self.keys = mx.zeros((1, 1, n, 1), dtype=mx.float32)
+            self.offset = int(n)
+
+        @property
+        def state(self):
+            return (self.keys,)
+
+        @state.setter
+        def state(self, v):
+            (self.keys,) = v
+            self.offset = int(self.keys.shape[2])
+
+        @property
+        def meta_state(self):
+            return (str(self.offset),)
+
+        @meta_state.setter
+        def meta_state(self, v):
+            self.offset = int(v[0])
+
+        def is_trimmable(self) -> bool:
+            return True
+
+        def trim(self, n: int) -> int:
+            n = min(int(n), self.offset)
+            self.offset -= n
+            return n
+
+    class _MXRec:
+        def __init__(self, tag: float) -> None:
+            self.cache = [mx.array([tag], dtype=mx.float32)]
+
+        @property
+        def state(self):
+            return self.cache
+
+        @state.setter
+        def state(self, v):
+            self.cache = list(v)
+
+        @property
+        def meta_state(self):
+            return ("owned",)
+
+        @meta_state.setter
+        def meta_state(self, _v):
+            pass
+
+        def is_trimmable(self) -> bool:
+            return False
+
+    cold = _tier(tmp_path)
+    try:
+        bank = SessionBank(
+            max_entries=8,
+            max_bytes=1024 * 1024,
+            per_session_max_bytes=1024 * 1024,
+            cold_tier=cold,
+        )
+        rt = SimpleNamespace(
+            model_path=Path("models/example"),
+            mtp_enabled=True,
+            make_cache=lambda: [_MXKV(0), _MXRec(0.0)],
+        )
+        # Row 1 (98 tokens sharing 96 raw tokens with prompt, recurrent boundary
+        # ONLY at 32): stored in RAM + SSD.
+        tokens_96 = list(range(1, 97)) + [777, 778]
+        snap_32 = CacheSnapshot(
+            states=(None, [mx.array([32.0], dtype=mx.float32)]),
+            meta_states=(None, ("owned",)),
+        )
+        entry_96 = bank.put(
+            runtime=rt,
+            token_ids=tokens_96,
+            cache=[_MXKV(len(tokens_96)), _MXRec(96.0)],
+            logits=None,
+            hidden=None,
+            snapshot_epoch=len(tokens_96),
+            gdn_boundaries=[(32, snap_32, None)],
+        )
+        assert entry_96 is not None
+        assert cold.flush(timeout_s=5.0) is True
+
+        # Row 2 (88 tokens sharing 80 with prompt, recurrent boundary at 80):
+        # flushed to SSD, then removed from RAM so only SSD holds it.
+        tokens_88 = list(range(1, 81)) + list(range(500, 508))
+        snap_80 = CacheSnapshot(
+            states=(None, [mx.array([80.0], dtype=mx.float32)]),
+            meta_states=(None, ("owned",)),
+        )
+        entry_88 = bank.put(
+            runtime=rt,
+            token_ids=tokens_88,
+            cache=[_MXKV(88), _MXRec(88.0)],
+            logits=None,
+            hidden=None,
+            snapshot_epoch=88,
+            gdn_boundaries=[(80, snap_80, None)],
+        )
+        assert entry_88 is not None
+        assert cold.flush(timeout_s=5.0) is True
+        hash_96 = entry_96.token_hash
+        hash_88 = entry_88.token_hash
+        bank._entries.pop(tuple(tokens_88), None)
+
+        hydrated_hashes: list[str] = []
+        original_restore = cold._restore_row
+
+        def spy_restore(row, *args, **kwargs):
+            hydrated_hashes.append(str(row["token_hash"]))
+            return original_restore(row, *args, **kwargs)
+
+        monkeypatch.setattr(cold, "_restore_row", spy_restore)
+
+        prompt = tuple(list(range(1, 97)) + [999, 998])
+        matches = bank.near_prefix_candidates(
+            prompt,
+            min_matched_tokens=4,
+            block_size=8,
+            block_min_matched_tokens=8,
+            model_path=MODEL,
+            mtp_enabled=True,
+        )
+        assert hydrated_hashes == [hash_88], (
+            f"expected shadowed {hash_96} skipped and {hash_88} hydrated, got {hydrated_hashes}"
+        )
+        assert matches
+        best_entry, best_matched = matches[0]
+        assert getattr(best_entry, "cache_source", None) == "ssd"
+        assert best_entry.token_hash == hash_88
+        assert best_matched == 80
+    finally:
+        cold.close()
+
+
+def test_cheap_model_identity_and_floor_gates_skip_lazy_gdn_boundary_loader(tmp_path):
+    """Cheap model-identity, committed-MTP, and caller-floor rejection gates
+    must short-circuit BEFORE invoking the lazy gdn_boundary_loader."""
+    bank = SessionBank(max_entries=8, max_bytes=4096, per_session_max_bytes=4096)
+    stored_50 = list(range(1, 51))
+    entry = _put(bank, stored_50)
+    assert entry is not None
+    entry.has_recurrent = True
+    entry.gdn_boundaries = []
+    loader_calls: list[int] = []
+
+    def spy_loader():
+        loader_calls.append(1)
+        return [(40, _boundary_snap(), "hidden")]
+
+    entry.gdn_boundary_loader = spy_loader
+
+    # 1) Wrong model_path -> rejected before invoking lazy loader.
+    bank.near_prefix_candidates(
+        PROMPT,
+        min_matched_tokens=4,
+        block_size=8,
+        block_min_matched_tokens=8,
+        model_path="models/different-model",
+        mtp_enabled=True,
+    )
+    assert loader_calls == []
+
+    # 2) Caller floor >= candidate_len (40 <= 40) -> rejected before invoking lazy loader.
+    bank.near_prefix_candidates(
+        PROMPT,
+        min_matched_tokens=4,
+        block_size=8,
+        block_min_matched_tokens=8,
+        model_path=MODEL,
+        mtp_enabled=True,
+        min_restore_tokens=40,
+    )
+    assert loader_calls == []
+
+    # 3) Committed MTP required while entry has no MTP state -> rejected before lazy loader.
+    bank.near_prefix_candidates(
+        PROMPT,
+        min_matched_tokens=4,
+        block_size=8,
+        block_min_matched_tokens=8,
+        model_path=MODEL,
+        mtp_enabled=True,
+        mtp_history_policy="committed",
+    )
+    assert loader_calls == []
+
+    # 4) Valid identity + floor=0 -> lazy loader IS invoked once.
+    bank.near_prefix_candidates(
+        PROMPT,
+        min_matched_tokens=4,
+        block_size=8,
+        block_min_matched_tokens=8,
+        model_path=MODEL,
+        mtp_enabled=True,
+        min_restore_tokens=0,
+    )
+    assert loader_calls == [1]

@@ -1699,3 +1699,231 @@ def test_cold_jit_stream_emits_ascii_priority_warning_header(router):
     assert "metadata.priority" in warning_hdr
     assert b"data: [DONE]" in raw
 
+
+def test_startup_timeout_retains_loading_proc_when_terminate_fails_preventing_dual_child(
+    monkeypatch,
+):
+    """Law 5: if _wait_ready times out AND _terminate(proc) fails (returns False),
+    _loading_proc MUST stay retained so a subsequent acquire() refuses with
+    model_stop_timeout instead of spawning a second child model."""
+    spawn_calls: list[list[str]] = []
+
+    class _StuckLoadingProc:
+        pid = 888888
+
+        def poll(self):
+            return None
+
+    stuck = _StuckLoadingProc()
+
+    def fake_spawn(argv):
+        spawn_calls.append(list(argv))
+        return stuck
+
+    sup = ModelSupervisor(
+        raw_argv=["serve", "--jit"],
+        discover=_models,
+        spawn=fake_spawn,
+        ready_timeout_s=0.1,
+        ram_gib=128.0,
+    )
+    monkeypatch.setattr(
+        sup,
+        "_wait_ready",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            JitError(503, "model_start_timeout", "child timed out")
+        ),
+    )
+    monkeypatch.setattr(sup, "_terminate", lambda _proc: False)
+
+    try:
+        with pytest.raises(JitError) as first_exc:
+            sup.acquire(_models()[0])
+        assert first_exc.value.code == "model_start_timeout"
+        assert len(spawn_calls) == 1
+        assert sup._loading_proc is stuck, (
+            "must retain live _loading_proc when _terminate returns False"
+        )
+
+        # A second acquire() must NOT spawn a second model while stuck is alive!
+        with pytest.raises(JitError) as second_exc:
+            sup.acquire(_models()[1])
+        assert second_exc.value.status == 503
+        assert second_exc.value.code == "model_stop_timeout"
+        assert len(spawn_calls) == 1, "must never spawn a second child while loading proc is alive"
+        assert sup._loading_proc is stuck
+    finally:
+        monkeypatch.setattr(sup, "_terminate", lambda _proc: True)
+        sup.shutdown()
+        assert sup._loading_proc is None
+
+
+def test_child_serve_argv_strips_abbreviated_router_owned_flags():
+    """Unambiguous argparse prefixes of router-owned flags (e.g. --por 8111 ->
+    --port) must be stripped so they cannot leak into child serve argv and
+    override the router's assigned child port or host."""
+    from mtplx.cli import build_parser
+
+    # Confirm argparse itself accepts --por as an unambiguous prefix of --port.
+    parsed = build_parser().parse_args(["serve", "--jit", "--por", "8111"])
+    assert parsed.port == 8111
+
+    raw = [
+        "serve",
+        "--jit",
+        "--por",
+        "8111",
+        "--por=9222",
+        "--hos",
+        "0.0.0.0",
+        "--api-key-f",
+        "/tmp/secret.key",
+        "--no-au",
+        "--open-b",
+        "--jit-i",
+        "60",
+        "--jit-m",
+        "Org/Alpha,Org/Beta",
+        "--trust-n",
+        "--dry",
+        "--model-i",
+        "custom-id",
+        "--max-tokens",
+        "256",
+    ]
+    child = child_serve_argv(raw, model_ref="/m/alpha", port=54321)
+    assert "--por" not in child
+    assert "8111" not in child
+    assert "--por=9222" not in child
+    assert "--hos" not in child
+    assert "0.0.0.0" not in child
+    assert "--api-key-f" not in child
+    assert "/tmp/secret.key" not in child
+    assert "--no-au" not in child
+    assert "--open-b" not in child
+    assert "--jit-i" not in child
+    assert "--jit-m" not in child
+    assert "--trust-n" not in child
+    assert "--dry" not in child
+    assert "--model-i" not in child
+    assert "custom-id" not in child
+    # Router's own child port/host and unrelated flags are preserved cleanly.
+    port_indices = [i for i, tok in enumerate(child) if tok == "--port"]
+    assert len(port_indices) == 1
+    assert child[port_indices[0] + 1] == "54321"
+    host_indices = [i for i, tok in enumerate(child) if tok == "--host"]
+    assert len(host_indices) == 1
+    assert child[host_indices[0] + 1] == "127.0.0.1"
+    assert "--max-tokens" in child and "256" in child
+
+
+def test_run_jit_router_rejects_unresolved_retrieval_models_before_binding(
+    tmp_path, monkeypatch, capsys
+):
+    """Cold retrieval resolvability check must fail fast with exit code 1 BEFORE
+    binding the HTTP socket or announcing readiness."""
+    from types import SimpleNamespace
+
+    bound_called = {"value": False}
+
+    def fail_if_bound(*_args, **_kwargs):
+        bound_called["value"] = True
+        raise AssertionError("HTTP server must not bind when retrieval models are unresolved")
+
+    monkeypatch.setattr(jit_router, "ThreadingHTTPServer", fail_if_bound)
+    monkeypatch.setattr(jit_router, "discover_models", lambda **_kw: [])
+
+    # 1) Missing local path fails fast with exit code 1 before binding.
+    missing_local = str(tmp_path / "does-not-exist-embed")
+    args = SimpleNamespace(
+        host="127.0.0.1",
+        port=jit_router._free_port(),
+        no_auth=False,
+        trust_network=False,
+        api_key=None,
+        jit_models="",
+        cache_dir=str(tmp_path / "cache"),
+        model_search_dirs=None,
+        embedding_model=[missing_local],
+        _cli_flags=set(),
+        jit_idle_unload=0.0,
+        open_browser=False,
+    )
+    rc = jit_router.run_jit_router(
+        args, ["serve", "--jit", "--embedding-model", missing_local]
+    )
+    assert rc == 1
+    assert bound_called["value"] is False
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "--embedding-model" in err
+
+    # 2) Unpulled HF repo id prints pull hint and fails fast with exit code 1.
+    args.embedding_model = ["Org/Missing-Embed"]
+    rc_repo = jit_router.run_jit_router(
+        args, ["serve", "--jit", "--embedding-model", "Org/Missing-Embed"]
+    )
+    assert rc_repo == 1
+    assert bound_called["value"] is False
+    err_repo = capsys.readouterr().err
+    assert "error:" in err_repo
+    assert "--embedding-model" in err_repo
+    assert "try: mtplx pull Org/Missing-Embed" in err_repo
+
+
+def test_format_port_conflict_lines_confirmed_authenticated_mtplx_listener(monkeypatch):
+    from types import SimpleNamespace
+    import mtplx.daemon_client as dc
+
+    confirmed = SimpleNamespace(
+        kind=dc.PORT_AUTH_REQUIRED,
+        daemon=None,
+        mtplx_confirmed=True,
+    )
+    monkeypatch.setattr(dc, "classify_port_occupant", lambda *_a, **_kw: confirmed)
+    lines = jit_router._format_port_conflict_lines("127.0.0.1", 8000)
+    joined = "\n".join(lines)
+    assert "MTPLX is already running on port 8000" in joined
+    assert "mtplx stop --port 8000" in joined
+
+    # Unconfirmed auth-required listener keeps generic non-MTPLX-assumed advice.
+    unconfirmed = SimpleNamespace(
+        kind=dc.PORT_AUTH_REQUIRED,
+        daemon=None,
+        mtplx_confirmed=False,
+    )
+    monkeypatch.setattr(dc, "classify_port_occupant", lambda *_a, **_kw: unconfirmed)
+    lines_generic = jit_router._format_port_conflict_lines("127.0.0.1", 8000)
+    joined_generic = "\n".join(lines_generic)
+    assert "already in use by a listener requiring authentication" in joined_generic
+    assert "MTPLX is already running on port 8000" not in joined_generic
+
+
+def test_jit_router_401_emits_mtplx_server_and_www_authenticate_headers(supervisor):
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), jit_router.make_handler(supervisor, api_key="s3cret")
+    )
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    try:
+        for method, path in (("GET", "/v1/models"), ("POST", "/v1/chat/completions")):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.request(
+                    method,
+                    path,
+                    body=b'{"model":"Org/Alpha"}' if method == "POST" else b"",
+                    headers={"Authorization": "Bearer wrong"},
+                )
+                resp = conn.getresponse()
+                resp.read()
+                assert resp.status == 401
+                assert resp.getheader("X-MTPLX-Server") == "1"
+                assert resp.getheader("WWW-Authenticate") == 'Bearer realm="mtplx"'
+            finally:
+                conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+

@@ -1690,14 +1690,22 @@ class SessionBankColdTier:
             # mismatch) is refused by _restore_row before any tensor is read,
             # and the next one is tried: a new conversation shares its system
             # prompt with every older one, and the longest of them is often a
-            # conversation without a boundary there.
-            for _key, row, candidate_matched, restore_kind, prefix_len, exact_point in ranked[
-                :_PREFIX_BOUNDARY_ROWS_TRIED
-            ]:
+            # conversation without a boundary there. Likewise, a row shadowed
+            # by a serve-equivalent RAM twin is skipped individually so a
+            # non-shadowed SSD row with a higher achievable boundary is still
+            # considered.
+            saw_shadowed = False
+            tried_unshadowed = False
+            rows_tried = 0
+            for _key, row, candidate_matched, restore_kind, prefix_len, exact_point in ranked:
+                if rows_tried >= _PREFIX_BOUNDARY_ROWS_TRIED:
+                    break
                 row_possible_matched = max(int(candidate_matched), int(exact_point or 0))
                 if row_possible_matched < int(min_useful_matched_tokens):
                     # Ranked best first: this row and every later one are
                     # under the caller's RAM match.
+                    if saw_shadowed:
+                        break
                     self._inc("prefix_lookups_not_better_than_ram")
                     self._set_last_miss("ssd_prefix_not_better_than_ram")
                     return None
@@ -1709,9 +1717,10 @@ class SessionBankColdTier:
                     candidate_matched=int(candidate_matched),
                     exact_point=exact_point,
                 ):
-                    self._inc("prefix_lookups_shadowed_by_ram")
-                    self._set_last_miss("ssd_prefix_shadowed_by_resident_duplicate")
-                    return None
+                    saw_shadowed = True
+                    continue
+                rows_tried += 1
+                tried_unshadowed = True
                 record = self._restore_row(
                     row,
                     tokens,
@@ -1731,6 +1740,10 @@ class SessionBankColdTier:
                         ),
                         restore_kind=str(restore_kind),
                     )
+            if saw_shadowed:
+                self._inc("prefix_lookups_shadowed_by_ram")
+                if not tried_unshadowed:
+                    self._set_last_miss("ssd_prefix_shadowed_by_resident_duplicate")
             return None
         except Exception as exc:
             self._inc("restore_failures")

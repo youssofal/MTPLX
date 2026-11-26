@@ -1086,3 +1086,96 @@ def test_stream_upstream_error_propagates_code_and_logs_response_id(caplog):
         and "rate_limit_exceeded" in r.getMessage()
         for r in caplog.records
     )
+
+
+def test_stream_malformed_trailing_usage_emits_error_and_failed_and_invokes_on_error():
+    """Malformed trailing usage chunk (e.g. prompt_tokens='oops') must never
+    escape finalization as an unhandled ValueError: it must emit error +
+    response.failed and invoke on_error with tracked token counts."""
+    recorded: list[tuple[BaseException, int, int]] = []
+
+    def on_error(exc: BaseException, *, prompt_tokens: int = 0, completion_tokens: int = 0):
+        recorded.append((exc, prompt_tokens, completion_tokens))
+
+    async def chat_sse():
+        yield (
+            'data: {"choices":[{"index":0,"delta":{"content":"hello"},'
+            '"finish_reason":null}]}\n\n'
+        )
+        yield (
+            'data: {"choices":[{"index":0,"delta":{"content":" world"},'
+            '"finish_reason":"stop"}]}\n\n'
+        )
+        yield (
+            'data: {"choices":[],"usage":{"prompt_tokens":"oops",'
+            '"completion_tokens":2,"total_tokens":7}}\n\n'
+        )
+        yield "data: [DONE]\n\n"
+
+    async def collect() -> list[str]:
+        return [
+            frame
+            async for frame in responses_api.stream_from_chat_sse(
+                chat_sse(),
+                response_id="resp_bad_usage",
+                model="mtplx",
+                response_fields={},
+                custom_tool_names=set(),
+                namespace_functions={},
+                prompt_tokens=19,
+                on_error=on_error,
+            )
+        ]
+
+    events = _responses_events("".join(asyncio.run(collect())))
+    names = [name for name, _ in events]
+    assert "response.completed" not in names
+    assert "response.output_item.done" not in names
+    assert names[-2:] == ["error", "response.failed"]
+    assert events[-1][1]["response"]["status"] == "failed"
+    assert len(recorded) == 1
+    exc, pt, ct = recorded[0]
+    assert isinstance(exc, ValueError)
+    assert pt == 19
+    assert ct == 2
+
+
+def test_stream_premature_eof_reports_tracked_prompt_and_completion_tokens():
+    """Premature EOF must pass real tracked prompt and completion token counts
+    to on_error rather than hardcoding 0."""
+    recorded: list[tuple[BaseException, int, int]] = []
+
+    def on_error(exc: BaseException, *, prompt_tokens: int = 0, completion_tokens: int = 0):
+        recorded.append((exc, prompt_tokens, completion_tokens))
+
+    async def chat_sse():
+        yield (
+            'data: {"choices":[{"index":0,"delta":{"content":"one"},'
+            '"finish_reason":null}]}\n\n'
+        )
+        yield (
+            'data: {"choices":[{"index":0,"delta":{"content":" two"},'
+            '"finish_reason":null}],"mtplx_progress":{"completion_tokens":5}}\n\n'
+        )
+
+    async def collect() -> list[str]:
+        return [
+            frame
+            async for frame in responses_api.stream_from_chat_sse(
+                chat_sse(),
+                response_id="resp_eof_tokens",
+                model="mtplx",
+                response_fields={},
+                custom_tool_names=set(),
+                namespace_functions={},
+                prompt_tokens=42,
+                on_error=on_error,
+            )
+        ]
+
+    events = _responses_events("".join(asyncio.run(collect())))
+    assert [name for name, _ in events[-2:]] == ["error", "response.failed"]
+    assert len(recorded) == 1
+    _exc, pt, ct = recorded[0]
+    assert pt == 42
+    assert ct == 5

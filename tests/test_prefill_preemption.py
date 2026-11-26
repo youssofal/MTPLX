@@ -359,3 +359,34 @@ def test_non_latin1_unicode_priority_returns_200_with_ascii_warning_header(
         assert "metadata.priority" in warning_hdr
         assert len(caplog.records) == 1
 
+
+def test_huge_out_of_range_numeric_priority_warning_header_is_bounded(caplog):
+    huge_digits = "9" * 4200
+    huge_neg_digits = "-" + ("9" * 4200)
+    # Also exceed Python's default 4,300-digit int_max_str_digits threshold!
+    huge_python_int = (10**4500) - 1
+
+    with caplog.at_level(logging.WARNING, logger="mtplx.model_scheduler"):
+        r1, w1 = parse_request_priority_with_warning({"X-MTPLX-Priority": huge_digits})
+        r2, w2 = parse_request_priority_with_warning(
+            {"X-MTPLX-Priority": huge_neg_digits}
+        )
+        r3, w3 = parse_request_priority_with_warning({}, {"priority": huge_python_int})
+        r4, w4 = parse_request_priority_with_warning({}, {"priority": -huge_python_int})
+
+    for rank, warn in ((r1, w1), (r2, w2)):
+        assert rank == PRIORITY_NORMAL
+        assert warn is not None
+        assert warn.isascii()
+        assert "out-of-range" in warn
+        assert "..." in warn
+        assert len(warn) <= 200, f"unbounded warning header ({len(warn)} bytes): {warn!r}"
+    for rank, warn in ((r3, w3), (r4, w4)):
+        assert rank == PRIORITY_NORMAL
+        assert warn is not None
+        assert warn.isascii()
+        assert "out-of-range" in warn
+        assert "-bit int>" in warn
+        assert len(warn) <= 200, f"unbounded warning header ({len(warn)} bytes): {warn!r}"
+    assert len(caplog.records) == 4
+
