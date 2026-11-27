@@ -240,7 +240,9 @@ public final class UIStreamPerfProbe: ObservableObject {
         renderTrace = []
         paintGaps = []
         paintGapTrace = []
+        lastPaintTick = 0
         startPaintWatchdog()
+        paintLink?.isPaused = false
         AIMEDiagnostics.record("ui_turn_started", fields: [:], force: true)
     }
 
@@ -488,6 +490,7 @@ public final class UIStreamPerfProbe: ObservableObject {
         link.preferredFrameRateRange = CAFrameRateRange(
             minimum: 60, maximum: maxFPS, preferred: maxFPS
         )
+        link.isPaused = !turnActive
         link.add(to: .main, forMode: .common)
         paintLink = link
     }
@@ -545,6 +548,8 @@ public final class UIStreamPerfProbe: ObservableObject {
     public func turnEnded(requestId: String?) {
         guard enabled, turnActive else { return }
         turnActive = false
+        paintLink?.isPaused = true
+        lastPaintTick = 0
         let now = ProcessInfo.processInfo.systemUptime
         let wallS = now - turnStartedAt
         let flushGaps = flushes.dropFirst().map(\.gapMs)

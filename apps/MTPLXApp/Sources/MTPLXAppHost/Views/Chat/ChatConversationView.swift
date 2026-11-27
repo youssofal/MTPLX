@@ -119,6 +119,7 @@ struct ChatConversationView: View {
             .background(
                 ChatConversationScrollObserverView(
                     userScroll: userScroll,
+                    scrollDriver: scrollDriver,
                     onScrollViewResolved: { scrollView in
                         scrollDriver.updateScrollView(scrollView)
                         scrollDriver.userScroll = userScroll
@@ -221,18 +222,17 @@ struct ChatConversationView: View {
 
     /// Lightweight per-revision scroll guard: mid-line character appends
     /// don't grow document height, and vertical growth already triggers
-    /// `synchronousBottomPinIfNeeded()` inside AppKit's layout pass. Skip
-    /// spawning async scroll tasks unless the document actually grew or
-    /// drifted off the bottom.
+    /// `synchronousBottomPinIfNeeded()` inside AppKit's layout pass. Only
+    /// spawn the async safety-net task if the clip view actually drifted off
+    /// the bottom (skipping transcripts that still fit in the viewport or
+    /// were already synchronously pinned).
     private func handleStreamingRevisionScroll() {
         guard scroll.policy.shouldAutoScrollForStreamingUpdate else { return }
         let currentHeight = scrollDriver.documentHeight
-        let heightGrew = currentHeight > scroll.lastObservedDocumentHeight + 0.5
-        if heightGrew {
+        if currentHeight > scroll.lastObservedDocumentHeight + 0.5 {
             scroll.lastObservedDocumentHeight = currentHeight
-        } else if !scrollDriver.needsBottomScroll {
-            return
         }
+        guard scrollDriver.needsBottomScroll else { return }
         scrollToBottom()
     }
 
@@ -706,6 +706,7 @@ private struct HiddenTranscriptSummaryView: View {
 
 private struct ChatConversationScrollObserverView: NSViewRepresentable {
     let userScroll: ChatConversationUserScrollState
+    let scrollDriver: ChatConversationScrollDriver
     let onScrollViewResolved: @MainActor (NSScrollView?) -> Void
     let onScroll: @MainActor (CGFloat, Bool) -> Void
     let onDocumentFrameChanged: @MainActor () -> Void
@@ -713,6 +714,7 @@ private struct ChatConversationScrollObserverView: NSViewRepresentable {
     func makeCoordinator() -> Coordinator {
         Coordinator(
             userScroll: userScroll,
+            scrollDriver: scrollDriver,
             onScrollViewResolved: onScrollViewResolved,
             onScroll: onScroll,
             onDocumentFrameChanged: onDocumentFrameChanged
@@ -742,6 +744,7 @@ private struct ChatConversationScrollObserverView: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject {
         let userScroll: ChatConversationUserScrollState
+        weak var scrollDriver: ChatConversationScrollDriver?
         var onScrollViewResolved: @MainActor (NSScrollView?) -> Void
         var onScroll: @MainActor (CGFloat, Bool) -> Void
         var onDocumentFrameChanged: @MainActor () -> Void
@@ -754,11 +757,13 @@ private struct ChatConversationScrollObserverView: NSViewRepresentable {
 
         init(
             userScroll: ChatConversationUserScrollState,
+            scrollDriver: ChatConversationScrollDriver,
             onScrollViewResolved: @escaping @MainActor (NSScrollView?) -> Void,
             onScroll: @escaping @MainActor (CGFloat, Bool) -> Void,
             onDocumentFrameChanged: @escaping @MainActor () -> Void
         ) {
             self.userScroll = userScroll
+            self.scrollDriver = scrollDriver
             self.onScrollViewResolved = onScrollViewResolved
             self.onScroll = onScroll
             self.onDocumentFrameChanged = onDocumentFrameChanged
@@ -829,8 +834,17 @@ private struct ChatConversationScrollObserverView: NSViewRepresentable {
                 object: resolvedScrollView.contentView,
                 queue: .main
             ) { [weak hostView, weak resolvedScrollView] _ in
-                Task { @MainActor [weak hostView, weak resolvedScrollView] in
-                    guard let hostView, let resolvedScrollView, let coordinator = hostView.coordinator else { return }
+                MainActor.assumeIsolated {
+                    guard let coordinator = hostView?.coordinator,
+                          let resolvedScrollView else { return }
+                    // Programmatic bottom pins during newline growth already
+                    // keep the viewport glued at distance 0; skipping the async
+                    // bounce avoids spawning a Task per newline on the main thread.
+                    if coordinator.scrollDriver?.isApplyingProgrammaticScroll == true,
+                       !coordinator.userScroll.isActive
+                    {
+                        return
+                    }
                     // isActive (not just live-scrolling) so momentum and
                     // classic-wheel scrolls count as user-initiated and
                     // the policy can detach past 120pt.
@@ -974,6 +988,7 @@ final class ChatConversationUserScrollState {
 private final class ChatConversationScrollDriver {
     weak var scrollView: NSScrollView?
     var userScroll: ChatConversationUserScrollState?
+    private(set) var isApplyingProgrammaticScroll = false
 
     func updateScrollView(_ scrollView: NSScrollView?) {
         self.scrollView = scrollView
@@ -1011,7 +1026,6 @@ private final class ChatConversationScrollDriver {
         // policy detaches past 120pt, and streaming follows resume only
         // when they return to the bottom.
         if userScroll?.isActive == true { return false }
-        _ = clampToValidOffset()
         guard let scrollView,
               let documentView = scrollView.documentView else { return false }
 
@@ -1022,17 +1036,19 @@ private final class ChatConversationScrollDriver {
         } else {
             targetY = documentView.bounds.minY
         }
-        let targetRect = clipView.constrainBoundsRect(
+        // `constrainBoundsRect` clamps both X and Y to valid document bounds in
+        // one pass — avoids a redundant second scroll + reflectScrolledClipView.
+        let targetPoint = clipView.constrainBoundsRect(
             NSRect(
                 x: clipView.bounds.origin.x,
                 y: targetY,
                 width: clipView.bounds.width,
                 height: clipView.bounds.height
             )
-        )
-        let targetPoint = targetRect.origin
+        ).origin
 
-        if abs(clipView.bounds.origin.y - targetPoint.y) < 0.5 {
+        if abs(clipView.bounds.origin.x - targetPoint.x) < 0.5,
+           abs(clipView.bounds.origin.y - targetPoint.y) < 0.5 {
             return true
         }
 
@@ -1047,6 +1063,13 @@ private final class ChatConversationScrollDriver {
                 }
             }
         } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            isApplyingProgrammaticScroll = true
+            defer {
+                isApplyingProgrammaticScroll = false
+                CATransaction.commit()
+            }
             clipView.scroll(to: targetPoint)
             scrollView.reflectScrolledClipView(clipView)
         }
@@ -1073,6 +1096,13 @@ private final class ChatConversationScrollDriver {
             return true
         }
 
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        isApplyingProgrammaticScroll = true
+        defer {
+            isApplyingProgrammaticScroll = false
+            CATransaction.commit()
+        }
         clipView.scroll(to: constrainedPoint)
         scrollView.reflectScrolledClipView(clipView)
         return true

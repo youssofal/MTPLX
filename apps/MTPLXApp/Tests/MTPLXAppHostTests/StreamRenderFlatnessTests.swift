@@ -815,4 +815,326 @@ final class StreamRenderFlatnessTests: XCTestCase {
             }
         }
     }
+
+    // MARK: 120 Hz newline smoothness — band-tiled incremental draw, zero layout repeats, prefix lock, no implicit CA actions
+
+    @MainActor
+    func test500LinesWithNewlinesDoesIncrementalTailUpdatesWithoutBandThrashOrLayoutRepeats() {
+        let store = StreamingDocumentStore(mode: .plainLines)
+        let model = StreamingRichRenderModel(document: store)
+
+        // 1. Stream 520 mixed Markdown lines with sub-line deltas and prove
+        //    bounded SwiftUI item publishes & zero block-identity churn.
+        var surfaces: [Int: (StreamingProseNSView, StreamingProseTextSurface.Coordinator)] = [:]
+        var tailDeltaAppends = 0
+        for line in 1...520 {
+            if line == 180 || line == 360 {
+                store.append("```swift\n")
+                for c in 1...10 {
+                    store.append("let item\(c) = compute(\(c))\n")
+                }
+                store.append("```\n")
+                continue
+            }
+            let text: String
+            switch line % 6 {
+            case 0: text = "## Heading section \(line)"
+            case 1: text = "Plain streaming sentence number \(line) flowing steadily across the bubble."
+            case 2: text = "- Bullet point **\(line)** with `symbol_\(line)` inline"
+            case 3: text = "\(line). Ordered explanation item with clear prose"
+            case 4: text = "> Quoted insight on line \(line)"
+            default: text = "Another plain body sentence continuing smoothly on line \(line)."
+            }
+            let mid = text.index(text.startIndex, offsetBy: text.count / 2)
+            store.append(String(text[..<mid]))
+            if case let .prose(id, blocks)? = model.latestItems.last {
+                let pair = surfaces[id] ?? {
+                    let v = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: 548, height: 100))
+                    v.layout()
+                    let c = StreamingProseTextSurface.Coordinator()
+                    surfaces[id] = (v, c)
+                    return (v, c)
+                }()
+                StreamingProseTextSurface.apply(blocks: blocks, to: pair.0, coordinator: pair.1)
+            }
+            store.append(String(text[mid...]) + "\n")
+            if case let .prose(id, blocks)? = model.latestItems.last {
+                let pair = surfaces[id] ?? {
+                    let v = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: 548, height: 100))
+                    v.layout()
+                    let c = StreamingProseTextSurface.Coordinator()
+                    surfaces[id] = (v, c)
+                    return (v, c)
+                }()
+                StreamingProseTextSurface.apply(blocks: blocks, to: pair.0, coordinator: pair.1)
+            }
+        }
+        for (_, pair) in surfaces {
+            tailDeltaAppends += pair.1.tailDeltaAppendCount
+        }
+        XCTAssertLessThanOrEqual(
+            model.itemsPublishCount, 24,
+            "520 mixed markdown lines churned SwiftUI @Published items \(model.itemsPublishCount) times"
+        )
+        XCTAssertGreaterThan(
+            tailDeltaAppends, 100,
+            "plain mid-line ticks must use incremental tail-only NSTextStorage appends"
+        )
+
+        // 2. Band-layer isolation & zero repeated layout passes per newline on a
+        //    60-line prose surface spanning 4+ 256pt bands.
+        let surface = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: 548, height: 100))
+        surface.layout()
+        let coordinator = StreamingProseTextSurface.Coordinator()
+        var blocks: [StreamingDocumentBlock] = []
+
+        for line in 0..<45 {
+            blocks.append(StreamingDocumentBlock(
+                id: line,
+                text: "Accumulated paragraph line \(line) filling early vertical bands cleanly.",
+                kind: .plain,
+                finalized: true
+            ))
+        }
+        StreamingProseTextSurface.apply(blocks: blocks, to: surface, coordinator: coordinator)
+        XCTAssertGreaterThanOrEqual(surface.bandCount, 4, "45 lines must span >= 4 fixed-height 256pt bands")
+
+        let band0Before = surface.bandInvalidationCounts[0] ?? 0
+        let band1Before = surface.bandInvalidationCounts[1] ?? 0
+        let band2Before = surface.bandInvalidationCounts[2] ?? 0
+
+        // Append 15 more lines one newline at a time (lines 45..59), simulating
+        // SwiftUI calling fittingHeight + layout on every height change.
+        for line in 45..<60 {
+            let measuresBefore = surface.layoutMeasurementCount
+            blocks.append(StreamingDocumentBlock(
+                id: line,
+                text: "Trailing line \(line) arriving on a new line at 120 Hz.",
+                kind: .unfinished,
+                finalized: false
+            ))
+            StreamingProseTextSurface.apply(blocks: blocks, to: surface, coordinator: coordinator)
+            let measuresAfterApply = surface.layoutMeasurementCount
+            XCTAssertEqual(
+                measuresAfterApply,
+                measuresBefore + 1,
+                "each newline apply should run TextKit height measurement exactly once"
+            )
+
+            // SwiftUI sizeThatFits + AppKit layout at unchanged width MUST hit
+            // the cached height with ZERO extra TextKit layout measurements.
+            let fitted = surface.fittingHeight(forWidth: 548)
+            XCTAssertEqual(fitted, surface.measuredHeight)
+            surface.frame = NSRect(x: 0, y: 0, width: 548, height: fitted)
+            surface.layout()
+            XCTAssertEqual(
+                surface.layoutMeasurementCount,
+                measuresAfterApply,
+                "fittingHeight + layout at unchanged width must incur ZERO redundant TextKit layout measurements"
+            )
+            blocks[line] = StreamingDocumentBlock(
+                id: line,
+                text: blocks[line].text,
+                kind: .plain,
+                finalized: true
+            )
+        }
+
+        // Earlier bands (0, 1, 2) MUST NEVER be invalidated or redrawn when new
+        // lines enter at the bottom of the chunk!
+        XCTAssertEqual(
+            surface.bandInvalidationCounts[0] ?? 0, band0Before,
+            "newlines at lines 45..59 must NOT redraw band 0"
+        )
+        XCTAssertEqual(
+            surface.bandInvalidationCounts[1] ?? 0, band1Before,
+            "newlines at lines 45..59 must NOT redraw band 1"
+        )
+        XCTAssertEqual(
+            surface.bandInvalidationCounts[2] ?? 0, band2Before,
+            "newlines at lines 45..59 must NOT redraw band 2"
+        )
+    }
+
+    @MainActor
+    func testMarkdownBlockPrefixesLockFinalGeometryImmediatelyWithoutSnapFlicker() {
+        let surface = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: 548, height: 100))
+        surface.layout()
+        let coordinator = StreamingProseTextSurface.Coordinator()
+
+        // 1. Heading "## " locks heading font + height BEFORE the first title
+        //    letter arrives — zero second intrinsic-size jump on "## T".
+        StreamingProseTextSurface.apply(
+            blocks: [StreamingDocumentBlock(id: 0, text: "## ", kind: .unfinished, finalized: false)],
+            to: surface,
+            coordinator: coordinator
+        )
+        let headingHeightEmpty = surface.measuredHeight
+        let invalidationsAfterPrefix = surface.intrinsicSizeInvalidationCount
+        let prefixFont = surface.textStorage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        XCTAssertGreaterThanOrEqual(prefixFont?.pointSize ?? 0, 16.5, "'## ' must immediately use heading font")
+
+        StreamingProseTextSurface.apply(
+            blocks: [StreamingDocumentBlock(id: 0, text: "## Title arrives", kind: .unfinished, finalized: false)],
+            to: surface,
+            coordinator: coordinator
+        )
+        XCTAssertEqual(
+            surface.measuredHeight, headingHeightEmpty,
+            "heading height must not jump when title letters follow '## '"
+        )
+        XCTAssertEqual(
+            surface.intrinsicSizeInvalidationCount, invalidationsAfterPrefix,
+            "heading text following '## ' must trigger zero extra intrinsic-size invalidations"
+        )
+
+        // 2. Bullet "- " and ordered "1. " immediately format their markers &
+        //    indents before body letters arrive.
+        let bulletPrefix = StreamingProseMarkdownFormatter.formatLine("- ", finalized: false)
+        XCTAssertEqual(bulletPrefix.string, "•\t")
+        let orderedPrefix = StreamingProseMarkdownFormatter.formatLine("1. ", finalized: false)
+        XCTAssertEqual(orderedPrefix.string, "1.\t")
+
+        // 3. Unfinalized opening code fence line ("```" / "```sw") must not
+        //    publish a premature .generic code card before '\n' arrives; once
+        //    finalized ("```swift\n"), .openCode(.swift) publishes ONCE.
+        let store = StreamingDocumentStore(mode: .plainLines)
+        let model = StreamingRichRenderModel(document: store)
+        store.append("Intro line\n")
+        let publishesAfterIntro = model.itemsPublishCount
+        store.append("```")
+        XCTAssertEqual(model.itemsPublishCount, publishesAfterIntro, "partial '```' must not mount a premature code card")
+        store.append("sw")
+        XCTAssertEqual(model.itemsPublishCount, publishesAfterIntro, "partial '```sw' must not mount a premature code card")
+        store.append("ift\n")
+        XCTAssertEqual(model.itemsPublishCount, publishesAfterIntro + 1, "finalized '```swift\\n' must publish .openCode exactly once")
+        guard case let .openCode(_, lang, _)? = model.items.last else {
+            return XCTFail("expected .openCode(.swift) after finalized fence line")
+        }
+        XCTAssertEqual(lang, .swift)
+    }
+
+    @MainActor
+    func testStreamingLayersDisableImplicitAnimationsAnchorTopLeftAndRenderUprightBand() {
+        let proseView = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: 548, height: 100))
+        proseView.layout()
+        XCTAssertTrue(proseView.wantsUpdateLayer)
+        XCTAssertEqual(proseView.layerContentsPlacement, .topLeft)
+        XCTAssertTrue(proseView.layer is StreamingStaticLayer)
+        for key in ["bounds", "position", "contents", "sublayers", "frame"] {
+            XCTAssertTrue(
+                proseView.layer?.action(forKey: key) is NSNull,
+                "StreamingProseNSView backing layer must disable implicit CA action for '\(key)'"
+            )
+        }
+
+        let tailView = LiveTailTextSurface(frame: NSRect(x: 0, y: 0, width: 420, height: 120))
+        XCTAssertEqual(tailView.layerContentsPlacement, .topLeft)
+        XCTAssertTrue(tailView.layer is StreamingStaticLayer)
+        XCTAssertTrue(tailView.layer?.action(forKey: "bounds") is NSNull)
+
+        // Render through real AppKit + Core Animation (`cacheDisplay`) inside
+        // BOTH an unflipped parent NSView and a flipped parent NSView (such as
+        // SwiftUI's NSHostingView / NSScrollView) and prove upright glyphs land
+        // at the TOP of Band 0 (`# FFFFFFFF` top bar denser than lower stem)
+        // with zero upside-down rendering or double-flip corruption.
+        final class FlippedHostParent: NSView { override var isFlipped: Bool { true } }
+        final class UnflippedHostParent: NSView { override var isFlipped: Bool { false } }
+
+        for (label, parent) in [
+            ("unflipped-parent", UnflippedHostParent(frame: NSRect(x: 0, y: 0, width: 400, height: 256)) as NSView),
+            ("flipped-parent", FlippedHostParent(frame: NSRect(x: 0, y: 0, width: 400, height: 256)) as NSView),
+        ] {
+            parent.wantsLayer = true
+            let hostedProse = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: 400, height: 256))
+            parent.addSubview(hostedProse)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 400, height: 256),
+                styleMask: .borderless,
+                backing: .buffered,
+                defer: false
+            )
+            window.contentView = parent
+            window.layoutIfNeeded()
+
+            let coordinator = StreamingProseTextSurface.Coordinator()
+            StreamingProseTextSurface.apply(
+                blocks: [StreamingDocumentBlock(id: 0, text: "# FFFFFFFFFFFF", kind: .plain, finalized: true)],
+                to: hostedProse,
+                coordinator: coordinator
+            )
+            XCTAssertEqual(hostedProse.bandCount, 1, "\(label): expected 1 band")
+            CATransaction.flush()
+            hostedProse.displayAllBandsForTesting()
+
+            // Verify band sublayer inherits flipped contents parity.
+            let firstBand = hostedProse.layer?.sublayers?.first
+            XCTAssertEqual(firstBand?.contentsAreFlipped(), true, "\(label): band contents must be flipped upright")
+
+            guard let rep = parent.bitmapImageRepForCachingDisplay(in: parent.bounds) else {
+                return XCTFail("\(label): failed to allocate NSBitmapImageRep")
+            }
+            parent.cacheDisplay(in: parent.bounds, to: rep)
+            let scale = max(1, rep.pixelsHigh / 256)
+            // Heading 1 has 10pt paragraphSpacingBefore + ~26pt line height -> y=10..36pt.
+            // Bottom quarter of the 256pt band (y=192..256pt) must have zero ink.
+            var topInk = 0
+            for yPt in 0..<64 {
+                for xPt in 0..<260 {
+                    if (rep.colorAt(x: xPt * scale, y: yPt * scale)?.alphaComponent ?? 0) > 0.1 {
+                        topInk += 1
+                    }
+                }
+            }
+            var bottomInk = 0
+            for yPt in 192..<256 {
+                for xPt in 0..<260 {
+                    if (rep.colorAt(x: xPt * scale, y: yPt * scale)?.alphaComponent ?? 0) > 0.1 {
+                        bottomInk += 1
+                    }
+                }
+            }
+            // Verify upright 'F' orientation: upper glyph half has denser ink
+            // (top crossbar + middle bar) than lower glyph half (vertical stem only).
+            var firstInkRow: Int?
+            var lastInkRow: Int?
+            for row in 0..<(64 * scale) {
+                var rowHasInk = false
+                for col in 0..<(260 * scale) {
+                    if (rep.colorAt(x: col, y: row)?.alphaComponent ?? 0) > 0.25 {
+                        rowHasInk = true
+                        break
+                    }
+                }
+                if rowHasInk {
+                    if firstInkRow == nil { firstInkRow = row }
+                    lastInkRow = row
+                }
+            }
+            XCTAssertGreaterThan(topInk, 80, "\(label): Band 0 must paint visible glyphs near top")
+            XCTAssertEqual(bottomInk, 0, "\(label): single-line Band 0 must not paint upside-down glyphs at bottom")
+            if let first = firstInkRow, let last = lastInkRow, last > first + 4 {
+                let mid = (first + last) / 2
+                var upperPixels = 0
+                var lowerPixels = 0
+                for row in first...mid {
+                    for col in 0..<(260 * scale) where (rep.colorAt(x: col, y: row)?.alphaComponent ?? 0) > 0.25 {
+                        upperPixels += 1
+                    }
+                }
+                for row in (mid + 1)...last {
+                    for col in 0..<(260 * scale) where (rep.colorAt(x: col, y: row)?.alphaComponent ?? 0) > 0.25 {
+                        lowerPixels += 1
+                    }
+                }
+                XCTAssertGreaterThan(
+                    upperPixels,
+                    lowerPixels,
+                    "\(label): upright 'F' glyphs must have denser upper half (\(upperPixels)) than lower stem (\(lowerPixels))"
+                )
+            } else {
+                XCTFail("\(label): could not measure glyph vertical span")
+            }
+        }
+    }
 }

@@ -730,6 +730,7 @@ struct StreamingAssistantMarkdownView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .transaction { tx in
             tx.animation = nil
+            tx.disablesAnimations = true
         }
     }
 
@@ -805,6 +806,16 @@ struct StreamingAssistantMarkdownView: View {
             let blockIndex = base + offset
             switch classification.fenceRoles[offset] {
             case .open(let label):
+                // Do not pop in a premature `.openCode` card while the opening
+                // ```lang header line itself is still mid-token (`!finalized`
+                // and trailing with no interior yet): waiting until `\n`
+                // finalizes the fence header prevents a `.generic` -> `.swift`
+                // double publish and avoids flashing a code card for inline
+                // triple-backtick spans (` ```foo``` `).
+                if offset == count - 1, !blocks[blockIndex].finalized {
+                    offset += 1
+                    continue
+                }
                 let language = MTPLXCodeHighlighter.Language.detect(fromFenceLabel: label)
                 var interior: [StreamingDocumentBlock] = []
                 var closed = false

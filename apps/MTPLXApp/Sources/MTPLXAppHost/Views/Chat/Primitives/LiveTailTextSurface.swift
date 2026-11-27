@@ -1,5 +1,20 @@
 import AppKit
+import QuartzCore
 import MTPLXAppCore
+
+/// CALayer subclass that suppresses every implicit Core Animation action
+/// (`bounds`, `position`, `contents`, `sublayers`) so streaming text surfaces
+/// grow and repaint instantaneously on vsync without frame-resize bitmap
+/// stretch or crossfade flicker.
+class StreamingStaticLayer: CALayer {
+    override class func defaultAction(forKey event: String) -> (any CAAction)? {
+        NSNull()
+    }
+
+    override func action(forKey event: String) -> (any CAAction)? {
+        NSNull()
+    }
+}
 
 /// A fixed-size TextKit surface that draws the bottom of bounded text storage.
 ///
@@ -30,6 +45,10 @@ final class LiveTailTextSurface: NSView {
 
     override var isFlipped: Bool { true }
 
+    override func makeBackingLayer() -> CALayer {
+        StreamingStaticLayer()
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         // Isolate token repaints to this fixed viewport. A non-layer-backed
@@ -40,6 +59,7 @@ final class LiveTailTextSurface: NSView {
         wantsLayer = true
         layer?.masksToBounds = true
         layer?.drawsAsynchronously = false
+        layerContentsPlacement = .topLeft
         layerContentsRedrawPolicy = .onSetNeedsDisplay
         textContainer.lineFragmentPadding = 0
         textContainer.lineBreakMode = .byCharWrapping

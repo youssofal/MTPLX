@@ -464,7 +464,9 @@ public final class StreamingDocumentStore: ObservableObject {
         finalized: Bool
     ) {
         if text.isEmpty, !finalized {
-            blocks.removeAll { $0.id == tailBlockID && !$0.finalized }
+            if let last = blocks.last, last.id == tailBlockID, !last.finalized {
+                blocks.removeLast()
+            }
             return
         }
 

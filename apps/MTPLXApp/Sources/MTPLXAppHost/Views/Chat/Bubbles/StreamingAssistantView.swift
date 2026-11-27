@@ -84,6 +84,15 @@ struct StreamingAssistantView: View {
                     .background(assistantBubbleBackground)
                     Spacer(minLength: 60)
                 }
+                // Strictly disable implicit animations on the growing answer
+                // bubble frame + background shape so newline height growth
+                // never inherits spring/bounds animations from TurnActivityStrip
+                // collapsing or other sibling transitions, while keeping
+                // TurnActivityStrip and SourcesFooterView animations intact.
+                .transaction { tx in
+                    tx.animation = nil
+                    tx.disablesAnimations = true
+                }
 
                 SourcesFooterView(sources: viewModel.liveTurnSources)
                     .frame(maxWidth: 576, alignment: .leading)

@@ -682,4 +682,89 @@ final class StreamingPerfRegressionTests: XCTestCase {
         // No trailing blank line: nothing may be emitted early.
         XCTAssertTrue(messages(from: "event: x\ndata: 1\n").isEmpty)
     }
+
+    // MARK: Newline & Markdown prefix alignment + zero idle 120 Hz spin
+
+    @MainActor
+    func testPacedCutAlignsNewlinesAndMarkdownPrefixesWithoutDeadTicksOrSplitTokens() {
+        // Paragraph break into heading: coalesces "\n\n## S" so no dead
+        // newline tick, blank-line twitch, or raw "##" flash occurs.
+        let headingBuf = "Hello.\n\n## Section\nBody"
+        let headingCut = ChatViewModel.pacedCut(headingBuf, budget: 7)
+        XCTAssertEqual(headingCut.reveal, "Hello.\n\n## S")
+        XCTAssertEqual(headingCut.reveal + headingCut.rest, headingBuf)
+
+        // Bullet prefix after newline stays intact with first content char.
+        let bulletBuf = "End.\n- First item"
+        let bulletCut = ChatViewModel.pacedCut(bulletBuf, budget: 6)
+        XCTAssertEqual(bulletCut.reveal, "End.\n- F")
+        XCTAssertEqual(bulletCut.reveal + bulletCut.rest, bulletBuf)
+
+        // Ordered list prefix after newline stays intact with first content char.
+        let orderedBuf = "End.\n1. Step one"
+        let orderedCut = ChatViewModel.pacedCut(orderedBuf, budget: 7)
+        XCTAssertEqual(orderedCut.reveal, "End.\n1. S")
+        XCTAssertEqual(orderedCut.reveal + orderedCut.rest, orderedBuf)
+
+        // Opening code fence line arrives atomically so the code card mounts
+        // directly with its final language instead of flashing backticks or
+        // remounting .generic -> .swift.
+        let fenceBuf = "Code:\n```swift\nlet x = 1\n"
+        let fenceCut = ChatViewModel.pacedCut(fenceBuf, budget: 8)
+        XCTAssertEqual(fenceCut.reveal, "Code:\n```swift\n")
+        XCTAssertEqual(fenceCut.reveal + fenceCut.rest, fenceBuf)
+
+        // Plain newline pulls the first visible char of the next line so the
+        // newline never causes a dead visual tick.
+        let plainBuf = "Line 1\nLine 2\nLine 3"
+        let plainCut = ChatViewModel.pacedCut(plainBuf, budget: 7)
+        XCTAssertEqual(plainCut.reveal, "Line 1\nL")
+        XCTAssertEqual(plainCut.reveal + plainCut.rest, plainBuf)
+
+        // Ceiling still strictly respected even when newlines appear near the cap.
+        let huge = String(repeating: "a", count: ChatViewModel.typewriterMaxRevealCharacters - 1) + "\n## Heading"
+        let capped = ChatViewModel.pacedCut(huge, budget: ChatViewModel.typewriterMaxRevealCharacters)
+        XCTAssertLessThanOrEqual(capped.reveal.count, ChatViewModel.typewriterMaxRevealCharacters)
+        XCTAssertEqual(capped.reveal + capped.rest, huge)
+    }
+
+    @MainActor
+    func testDisplayLinkDemandPauseAndIdleResumeAvoidsSpinAndCatchUpPaste() throws {
+        // Demand-pause policy: idle buffers (prefill, tool call, inter-round gap)
+        // must pause the display link; any pending text wakes it.
+        XCTAssertTrue(ChatViewModel.shouldPauseDisplayLink(hasPendingReasoning: false, hasPendingContent: false))
+        XCTAssertFalse(ChatViewModel.shouldPauseDisplayLink(hasPendingReasoning: true, hasPendingContent: false))
+        XCTAssertFalse(ChatViewModel.shouldPauseDisplayLink(hasPendingReasoning: false, hasPendingContent: true))
+
+        // Real ChatViewModel starts with zero active display link / paused state.
+        let container = try ChatStore.makeInMemoryContainer()
+        let viewModel = ChatViewModel(
+            container: container,
+            chatClientProvider: {
+                MTPLXChatClient(apiClient: MTPLXAPIClient(baseURL: URL(string: "http://127.0.0.1:8000")!))
+            }
+        )
+        XCTAssertFalse(viewModel.hasPendingStreamBuffer)
+        XCTAssertTrue(viewModel.isStreamDisplayLinkPaused)
+
+        // Resuming from a 5-second idle pause (e.g. after a tool call or slow
+        // round) must budget a single frame, NEVER a clamped 100 ms catch-up burst.
+        var pacer = StreamTypewriterPacer()
+        let frame120 = 1.0 / 120.0
+        pacer.recordArrival(chars: 40, now: 1.0)
+        pacer.recordArrival(chars: 40, now: 1.1)
+        _ = pacer.tickBudget(backlog: 80, now: 1.1 + frame120)
+        pacer.noteDrainedAll()
+
+        // 5 seconds of idle pause (display link paused -> zero ticks during 1.11..6.11).
+        let wakeArrival = 6.11
+        pacer.recordArrival(chars: 110, now: wakeArrival)
+        pacer.noteResumeFromIdle(now: wakeArrival, frameInterval: frame120)
+        let firstTickAfterWake = pacer.tickBudget(backlog: 110, now: wakeArrival + frame120 * 0.5)
+        XCTAssertLessThanOrEqual(
+            firstTickAfterWake,
+            18,
+            "first tick after waking a demand-paused 120 Hz link must stay single-frame smooth, got \(firstTickAfterWake)"
+        )
+    }
 }

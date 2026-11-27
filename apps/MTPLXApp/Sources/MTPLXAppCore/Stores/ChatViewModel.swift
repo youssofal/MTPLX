@@ -1125,6 +1125,9 @@ public final class ChatViewModel: ObservableObject {
             // than ~1KB behind the stream even if that task stalls.
             flushStreamingBuffers(of: stream, drainCompletely: false)
         }
+        if !stream.reasoningBuffer.isEmpty {
+            resumeStreamFlushLoopIfNeeded(for: stream, now: ProcessInfo.processInfo.systemUptime)
+        }
         if !stream.hasContent, stream.phase != .thinking {
             publishTurnState(stream)
             stream.phase = .thinking
@@ -1134,10 +1137,11 @@ public final class ChatViewModel: ObservableObject {
     private func appendStreamingContent(_ fragment: String, to stream: ChatTurnStream) {
         guard !fragment.isEmpty else { return }
         let wasEmpty = !stream.hasContent
+        let now = ProcessInfo.processInfo.systemUptime
         stream.contentBuffer.append(fragment)
         stream.typewriterPacer.recordArrival(
             chars: fragment.count,
-            now: ProcessInfo.processInfo.systemUptime
+            now: now
         )
         if !wasEmpty, stream.contentBuffer.count > Self.streamBufferFlushBackstop {
             flushStreamingBuffers(of: stream, drainCompletely: false)
@@ -1159,6 +1163,9 @@ public final class ChatViewModel: ObservableObject {
             // the answer with a two-line block, and pasting it would be
             // the very burst the typewriter exists to smooth.
             flushStreamingBuffers(of: stream, drainCompletely: false)
+        }
+        if !stream.contentBuffer.isEmpty {
+            resumeStreamFlushLoopIfNeeded(for: stream, now: now)
         }
     }
 
@@ -1390,17 +1397,58 @@ public final class ChatViewModel: ObservableObject {
         )
     }
 
+    /// True while at least one active turn has buffered reasoning or content
+    /// characters waiting to be revealed on the next vsync tick.
+    var hasPendingStreamBuffer: Bool {
+        turnStreams.values.contains { !$0.reasoningBuffer.isEmpty || !$0.contentBuffer.isEmpty }
+    }
+
+    /// Test-visible pause state of the demand-driven streaming display link.
+    var isStreamDisplayLinkPaused: Bool {
+        streamDisplayLink?.isPaused ?? true
+    }
+
+    /// Pure policy helper: pause the display link whenever no turn has pending
+    /// buffered bytes so prefill, tool calls, and inter-round idle gaps incur
+    /// zero 120 Hz main-thread wakeups or WindowServer compositing overhead.
+    static func shouldPauseDisplayLink(hasPendingReasoning: Bool, hasPendingContent: Bool) -> Bool {
+        !hasPendingReasoning && !hasPendingContent
+    }
+
+    private var nominalDisplayLinkFrameInterval: Double {
+        if performanceLock { return 1.0 / 30.0 }
+        let maxFPS = (NSScreen.main ?? NSScreen.screens.first)?.maximumFramesPerSecond ?? 60
+        return 1.0 / Double(max(60, maxFPS))
+    }
+
+    private func resumeStreamFlushLoopIfNeeded(for stream: ChatTurnStream, now: Double) {
+        guard let link = streamDisplayLink else { return }
+        if link.isPaused {
+            let interval = nominalDisplayLinkFrameInterval
+            stream.typewriterPacer.noteResumeFromIdle(now: now, frameInterval: interval)
+            link.isPaused = false
+        }
+    }
+
+    private func pauseStreamFlushLoopIfBuffersEmpty() {
+        guard let link = streamDisplayLink, !link.isPaused else { return }
+        if !hasPendingStreamBuffer {
+            link.isPaused = true
+        }
+    }
+
     /// One shared reveal loop drives EVERY in-flight turn stream (the
     /// pacing state itself is per-stream). Started with the first live
-    /// turn, stopped when the last one settles.
+    /// turn, demand-paused whenever all buffers are empty (prefill, tool
+    /// rounds, inter-round idle gaps), and invalidated when the last turn
+    /// settles.
     private func ensureStreamFlushLoop() {
         guard streamDisplayLink == nil, streamFlushTask == nil else { return }
         // Reveal on the DISPLAY clock at the screen's native refresh rate
         // (120 Hz on ProMotion Macs, 60 Hz on standard displays, or 30 Hz
-        // when Performance mode is active). A display link in .common modes
-        // wakes once per target frame so reveal cadence and paint cadence
-        // stay locked without coalescing under SoC load or starving during
-        // scroll-tracking runloop modes.
+        // when Performance mode is active). Demand-pausing when buffers are
+        // empty keeps ProMotion from locking at 120 Hz with zero new bytes,
+        // freeing GPU/WindowServer budget for model prefill and decode.
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             streamDisplayLinkTarget.onTick = { [weak self] in
                 self?.flushLiveTurnStreams()
@@ -1413,6 +1461,7 @@ public final class ChatViewModel: ObservableObject {
                 maximumFramesPerSecond: screen.maximumFramesPerSecond,
                 performanceLock: performanceLock
             )
+            link.isPaused = !hasPendingStreamBuffer
             link.add(to: .main, forMode: .common)
             streamDisplayLink = link
             return
@@ -1448,8 +1497,12 @@ public final class ChatViewModel: ObservableObject {
 
     private func flushLiveTurnStreams() {
         for stream in turnStreams.values {
+            guard !stream.reasoningBuffer.isEmpty || !stream.contentBuffer.isEmpty else {
+                continue
+            }
             flushStreamingBuffers(of: stream, drainCompletely: false)
         }
+        pauseStreamFlushLoopIfBuffersEmpty()
     }
 
     // MARK: Typewriter pacing (2026-07-31 founder: "I like it when I can
@@ -1507,8 +1560,226 @@ public final class ChatViewModel: ObservableObject {
             typewriterMaxRevealCharacters
         )
         guard reveal < count else { return (buffer, "") }
-        let cut = buffer.index(buffer.startIndex, offsetBy: reveal)
+        let rawCut = buffer.index(buffer.startIndex, offsetBy: reveal)
+        let cut = alignedMarkdownBoundaryCut(
+            in: buffer,
+            from: rawCut,
+            currentLength: reveal,
+            maxLength: min(count, typewriterMaxRevealCharacters)
+        )
+        if cut >= buffer.endIndex {
+            return (buffer, "")
+        }
         return (String(buffer[..<cut]), String(buffer[cut...]))
+    }
+
+    /// Prevents `pacedCut` from slicing across already-buffered newline breaks
+    /// (`\n`, `\n\n`) or Markdown line prefixes (`## `, `- `, `1. `, `> `,
+    /// ```` ```lang\n ````). Only looks ahead inside characters ALREADY in
+    /// `buffer` (never holds back pending bytes, bounded by `maxLookahead` and
+    /// `maxLength`) so paragraph breaks and formatted lines enter cleanly on
+    /// one frame with zero dead newline tick and zero raw-syntax prefix flash.
+    private static func alignedMarkdownBoundaryCut(
+        in buffer: String,
+        from rawCut: String.Index,
+        currentLength: Int,
+        maxLength: Int
+    ) -> String.Index {
+        let maxLookahead = 12
+        let remainingAllowance = min(maxLookahead, max(0, maxLength - currentLength))
+        guard remainingAllowance > 0 else { return rawCut }
+
+        // Fast path: scan backward at most 16 chars from `rawCut` for '\n'.
+        // Non-newline mid-line reveals exit immediately with zero extra work.
+        var scan = rawCut
+        var lookedBack = 0
+        var lastNewline: String.Index?
+        while scan > buffer.startIndex, lookedBack < 16 {
+            scan = buffer.index(before: scan)
+            lookedBack += 1
+            if buffer[scan] == "\n" {
+                lastNewline = scan
+                break
+            }
+        }
+        guard let newlineIdx = lastNewline else { return rawCut }
+
+        let lineStart = buffer.index(after: newlineIdx)
+        let partialLine = buffer[lineStart..<rawCut]
+        var cursor = rawCut
+        var extra = 0
+
+        func canAdvance() -> Bool {
+            cursor < buffer.endIndex && extra < remainingAllowance
+        }
+
+        func step() {
+            cursor = buffer.index(after: cursor)
+            extra += 1
+        }
+
+        // Case 1: reveal ended right on '\n' — coalesce consecutive newlines
+        // (`\n\n`) and include any already-buffered Markdown prefix + first
+        // visible character so no dead tick or blank-line twitch occurs.
+        if partialLine.isEmpty {
+            while canAdvance(), buffer[cursor] == "\n" || buffer[cursor] == "\r" {
+                step()
+            }
+            guard canAdvance() else { return cursor }
+            let nextLineStart = cursor
+            if let aligned = advancePastBufferedLinePrefix(
+                in: buffer,
+                lineStart: nextLineStart,
+                from: cursor,
+                extraBudget: remainingAllowance - extra
+            ) {
+                return aligned
+            }
+            // Plain next line: pull its first visible character into this tick
+            // so the new line paints immediately instead of pausing a frame.
+            if canAdvance(), buffer[cursor] != "\n", buffer[cursor] != "\r" {
+                step()
+            }
+            return cursor
+        }
+
+        // Case 2: reveal landed inside an incomplete Markdown line prefix right
+        // after '\n' (e.g. "\n#", "\n-", "\n1.", "\n``", "\n```sw") — advance
+        // past the already-buffered completion so the line lands styled at once.
+        if let aligned = advancePastBufferedLinePrefix(
+            in: buffer,
+            lineStart: lineStart,
+            from: rawCut,
+            extraBudget: remainingAllowance
+        ) {
+            return aligned
+        }
+        return rawCut
+    }
+
+    /// If `buffer[lineStart...]` begins with a Markdown block prefix whose
+    /// completion lies within `extraBudget` characters past `from`, returns
+    /// the index just past that prefix (plus 1 body char when appropriate).
+    private static func advancePastBufferedLinePrefix(
+        in buffer: String,
+        lineStart: String.Index,
+        from rawCut: String.Index,
+        extraBudget: Int
+    ) -> String.Index? {
+        guard extraBudget > 0 else { return nil }
+        let limitIndex = buffer.index(
+            rawCut,
+            offsetBy: extraBudget,
+            limitedBy: buffer.endIndex
+        ) ?? buffer.endIndex
+
+        var p = lineStart
+        while p < limitIndex, buffer[p] == " " || buffer[p] == "\t" {
+            p = buffer.index(after: p)
+        }
+        guard p < limitIndex else { return nil }
+        let first = buffer[p]
+
+        // Heading: 1..6 '#' followed by ' '
+        if first == "#" {
+            var q = p
+            var hashes = 0
+            while q < limitIndex, buffer[q] == "#", hashes < 6 {
+                hashes += 1
+                q = buffer.index(after: q)
+            }
+            if hashes > 0, q < limitIndex, buffer[q] == " " {
+                var end = buffer.index(after: q)
+                if end < limitIndex, buffer[end] != "\n", buffer[end] != "\r" {
+                    end = buffer.index(after: end)
+                }
+                return end > rawCut ? end : nil
+            }
+            return nil
+        }
+
+        // Code fence line: "```...(\n)" — include full fence line atomically.
+        if first == "`" {
+            var q = p
+            var ticks = 0
+            while q < limitIndex, buffer[q] == "`", ticks < 3 {
+                ticks += 1
+                q = buffer.index(after: q)
+            }
+            if ticks == 3 {
+                while q < limitIndex, buffer[q] != "\n" {
+                    q = buffer.index(after: q)
+                }
+                if q < limitIndex, buffer[q] == "\n" {
+                    let end = buffer.index(after: q)
+                    return end > rawCut ? end : nil
+                }
+            }
+            return nil
+        }
+
+        // Bullet (`- `, `* `, `+ `) or horizontal rule (`---`, `***`, `___`)
+        if first == "-" || first == "*" || first == "_" || first == "+" {
+            let afterFirst = buffer.index(after: p)
+            if first != "_", afterFirst < limitIndex, buffer[afterFirst] == " " {
+                var end = buffer.index(after: afterFirst)
+                if end < limitIndex, buffer[end] != "\n", buffer[end] != "\r" {
+                    end = buffer.index(after: end)
+                }
+                return end > rawCut ? end : nil
+            }
+            if first != "+" {
+                var q = p
+                var count = 0
+                while q < limitIndex, buffer[q] == first {
+                    count += 1
+                    q = buffer.index(after: q)
+                }
+                if count >= 3, q > rawCut {
+                    return q
+                }
+            }
+            return nil
+        }
+
+        // Blockquote: `> ` (up to 3 levels)
+        if first == ">" {
+            var q = p
+            var depth = 0
+            while q < limitIndex, buffer[q] == ">", depth < 3 {
+                depth += 1
+                q = buffer.index(after: q)
+                while q < limitIndex, buffer[q] == " " {
+                    q = buffer.index(after: q)
+                }
+            }
+            if q < limitIndex, buffer[q] != "\n", buffer[q] != "\r" {
+                q = buffer.index(after: q)
+            }
+            return q > rawCut ? q : nil
+        }
+
+        // Ordered list: 1..3 digits + '.' or ')' + ' '
+        if first.isASCII && first.isNumber {
+            var q = p
+            var digits = 0
+            while q < limitIndex, buffer[q].isASCII && buffer[q].isNumber, digits < 3 {
+                digits += 1
+                q = buffer.index(after: q)
+            }
+            if digits > 0, q < limitIndex, buffer[q] == "." || buffer[q] == ")" {
+                let afterDelim = buffer.index(after: q)
+                if afterDelim < limitIndex, buffer[afterDelim] == " " {
+                    var end = buffer.index(after: afterDelim)
+                    if end < limitIndex, buffer[end] != "\n", buffer[end] != "\r" {
+                        end = buffer.index(after: end)
+                    }
+                    return end > rawCut ? end : nil
+                }
+            }
+        }
+
+        return nil
     }
 
     private func flushStreamingBuffers(of stream: ChatTurnStream, drainCompletely: Bool = true) {
@@ -1557,6 +1828,9 @@ public final class ChatViewModel: ObservableObject {
             stream.contentDocument.append(delta)
         } else if paced {
             stream.typewriterPacer.noteIdleTick(now: applyStarted)
+        }
+        if drainCompletely {
+            pauseStreamFlushLoopIfBuffersEmpty()
         }
         if probeEnabled, drainedBytes > 0 {
             let finishedAt = ProcessInfo.processInfo.systemUptime

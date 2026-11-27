@@ -262,4 +262,57 @@ final class ClientOpeningTests: XCTestCase {
         XCTAssertEqual(found.map(\.bundleID), ["com.mitchellh.ghostty"])
         XCTAssertEqual(found.map(\.name), ["Ghostty"])
     }
+
+    func testMalformedInfoPlistIsSkippedWithoutBreakingGhosttyOrTerminalDiscovery() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("client-opening-malformed-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func writeRawPlist(_ name: String, data: Data) throws {
+            let contents = root.appendingPathComponent("\(name).app/Contents", isDirectory: true)
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+        }
+
+        // Corrupted XML, binary garbage, and non-dictionary plist root (#718).
+        try writeRawPlist("BrokenXML", data: Data("<plist><dict><key>CFBundleIdentifier</key>".utf8))
+        try writeRawPlist("BinaryGarbage", data: Data([0x00, 0xFF, 0xFE, 0x01, 0x02, 0x03]))
+        try writeRawPlist(
+            "ArrayRoot",
+            data: try PropertyListSerialization.data(fromPropertyList: ["not", "a", "dict"], format: .xml, options: 0)
+        )
+
+        // Valid Terminal and Ghostty alongside broken bundles must still be discovered.
+        try writeRawPlist(
+            "Terminal",
+            data: try PropertyListSerialization.data(
+                fromPropertyList: [
+                    "CFBundleIdentifier": "com.apple.Terminal",
+                    "CFBundleName": "Terminal",
+                    "CFBundleDocumentTypes": [
+                        ["CFBundleTypeRole": "Shell", "LSItemContentTypes": [ClientOpenings.shellScriptType]],
+                    ],
+                ],
+                format: .xml,
+                options: 0
+            )
+        )
+        try writeRawPlist(
+            "Ghostty",
+            data: try PropertyListSerialization.data(
+                fromPropertyList: [
+                    "CFBundleIdentifier": "com.mitchellh.ghostty",
+                    "CFBundleDisplayName": "Ghostty",
+                    "CFBundleDocumentTypes": [
+                        ["CFBundleTypeRole": "Shell", "LSItemContentTypes": [ClientOpenings.unixExecutableType]],
+                    ],
+                ],
+                format: .xml,
+                options: 0
+            )
+        )
+
+        let found = ClientOpenings.installedTerminals(in: [root])
+        XCTAssertEqual(found.map(\.bundleID), ["com.apple.Terminal", "com.mitchellh.ghostty"])
+    }
 }

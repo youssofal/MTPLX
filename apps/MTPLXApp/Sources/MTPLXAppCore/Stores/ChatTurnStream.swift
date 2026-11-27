@@ -279,6 +279,19 @@ struct StreamTypewriterPacer {
         noteDrainedAll()
     }
 
+    /// Called right before resuming a demand-paused display link when fresh
+    /// characters arrive after an idle span (prefill, tool call, or inter-round
+    /// gap). Advances a stale `lastTickUptime` to one frame before `now` so the
+    /// first tick after wake gets a single frame's reveal budget instead of a
+    /// clamped 100 ms catch-up burst.
+    mutating func noteResumeFromIdle(now: Double, frameInterval: Double) {
+        guard let previous = lastTickUptime else { return }
+        let step = max(1.0 / 240.0, min(frameInterval, 1.0 / 15.0))
+        if now - previous > step {
+            lastTickUptime = now - step
+        }
+    }
+
     /// Characters to reveal on this tick given `backlog` unrevealed
     /// characters. Unclamped: the caller applies the per-tick floor and
     /// ceiling.

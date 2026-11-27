@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import QuartzCore
 import SwiftUI
 import MTPLXAppCore
 
@@ -59,6 +60,10 @@ enum StreamingProseMarkdownFormatter {
         NSFont.systemFont(ofSize: 14, weight: .bold),
     ]
 
+    private static let headingItalicFonts: [NSFont] = headingFonts.map {
+        NSFontManager.shared.convert($0, toHaveTrait: .italicFontMask)
+    }
+
     static let separatorNewline = NSAttributedString(
         string: "\n",
         attributes: [
@@ -73,6 +78,12 @@ enum StreamingProseMarkdownFormatter {
         style.paragraphSpacing = 3
         return style
     }()
+
+    static let bodyBaseAttributes: [NSAttributedString.Key: Any] = [
+        .font: bodyFont,
+        .foregroundColor: typeHiColor,
+        .paragraphStyle: bodyParagraphStyle,
+    ]
 
     private static let blankParagraphStyle: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
@@ -94,6 +105,18 @@ enum StreamingProseMarkdownFormatter {
         makeHeadingStyle(before: 6, after: 2),
         makeHeadingStyle(before: 5, after: 2),
     ]
+
+    private static let cachedBulletListStyles: [NSParagraphStyle] = (0...4).map {
+        makeListStyle(indentDepth: $0, markerWidth: 16)
+    }
+
+    private static let cachedShortOrderedListStyles: [NSParagraphStyle] = (0...4).map {
+        makeListStyle(indentDepth: $0, markerWidth: 26)
+    }
+
+    private static let cachedQuoteStyles: [NSParagraphStyle] = (1...3).map {
+        makeQuoteStyle(depth: $0)
+    }
 
     nonisolated(unsafe) private static let finalizedLineCache: NSCache<NSString, NSAttributedString> = {
         let cache = NSCache<NSString, NSAttributedString>()
@@ -204,6 +227,36 @@ enum StreamingProseMarkdownFormatter {
         return formatted
     }
 
+    /// True when `rawLine` is guaranteed to format identically to
+    /// `NSAttributedString(string: rawLine, attributes: bodyBaseAttributes)`
+    /// (single line, no block-level Markdown prefix, no inline Markdown/math
+    /// delimiters). Enables true tail-only `NSTextStorage` delta appends on
+    /// mid-line 120 Hz ticks without re-formatting or replacing the line.
+    static func isSimplePlainBodyLine(_ rawLine: String) -> Bool {
+        guard !rawLine.isEmpty else { return false }
+        var sawNonSpace = false
+        for byte in rawLine.utf8 {
+            if byte == 0x0A || byte == 0x0D { return false }
+            if !sawNonSpace {
+                if byte == 0x20 || byte == 0x09 { continue }
+                sawNonSpace = true
+                // Reject block-level line starters: '#', '>', '-', '*', '+', '_', '0'...'9'
+                if byte == 0x23 || byte == 0x3E || byte == 0x2D || byte == 0x2A
+                    || byte == 0x2B || byte == 0x5F || (byte >= 0x30 && byte <= 0x39)
+                {
+                    return false
+                }
+            }
+            // Reject inline Markdown / math triggers: '*', '_', '`', '~', '[', '\\', '$'
+            if byte == 0x2A || byte == 0x5F || byte == 0x60 || byte == 0x7E
+                || byte == 0x5B || byte == 0x5C || byte == 0x24
+            {
+                return false
+            }
+        }
+        return sawNonSpace
+    }
+
     private static func buildLine(_ rawLine: String) -> NSAttributedString {
         let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty {
@@ -229,16 +282,33 @@ enum StreamingProseMarkdownFormatter {
             )
         }
 
-        if let heading = parseHeading(trimmed) {
+        // Preserve trailing whitespace after leading-indent trim so live
+        // prefixes like "## ", "- ", and "1. " immediately lock into their
+        // final heading/list font, indent, and height before the first body
+        // letter arrives (eliminating the two-stage prefix snap flicker).
+        let leadingTrimmed = String(rawLine.drop(while: { $0 == " " || $0 == "\t" }))
+
+        if let heading = parseHeading(leadingTrimmed) {
             let levelIdx = min(max(heading.level - 1, 0), headingFonts.count - 1)
             let font = headingFonts[levelIdx]
+            let italicFont = headingItalicFonts[levelIdx]
             let style = headingParagraphStyles[levelIdx]
+            if heading.text.isEmpty {
+                return NSAttributedString(
+                    string: " ",
+                    attributes: [
+                        .font: font,
+                        .foregroundColor: typeHiColor,
+                        .paragraphStyle: style,
+                    ]
+                )
+            }
             return formatInline(
                 heading.text,
                 baseFont: font,
                 boldFont: font,
-                italicFont: NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask),
-                boldItalicFont: NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask),
+                italicFont: italicFont,
+                boldItalicFont: italicFont,
                 foreground: typeHiColor,
                 paragraphStyle: style,
                 extraAttributes: [:]
@@ -246,7 +316,7 @@ enum StreamingProseMarkdownFormatter {
         }
 
         if let quote = parseBlockquote(trimmed) {
-            let style = makeQuoteStyle(depth: quote.depth)
+            let style = cachedQuoteStyles[min(max(quote.depth - 1, 0), cachedQuoteStyles.count - 1)]
             let extra: [NSAttributedString.Key: Any] = [.mtplxBlockquoteDepth: quote.depth]
             if quote.text.isEmpty {
                 var attrs: [NSAttributedString.Key: Any] = [
@@ -272,8 +342,8 @@ enum StreamingProseMarkdownFormatter {
         let leadingSpaces = countLeadingSpaces(in: rawLine)
         let indentDepth = min(leadingSpaces / 2, 4)
 
-        if let bulletText = parseBullet(trimmed) {
-            let style = makeListStyle(indentDepth: indentDepth, markerWidth: 16)
+        if let bulletText = parseBullet(leadingTrimmed) {
+            let style = cachedBulletListStyles[indentDepth]
             let output = NSMutableAttributedString(
                 string: "•\t",
                 attributes: [
@@ -282,22 +352,29 @@ enum StreamingProseMarkdownFormatter {
                     .paragraphStyle: style,
                 ]
             )
-            output.append(formatInline(
-                bulletText,
-                baseFont: bodyFont,
-                boldFont: bodyBoldFont,
-                italicFont: bodyItalicFont,
-                boldItalicFont: bodyBoldItalicFont,
-                foreground: typeHiColor,
-                paragraphStyle: style,
-                extraAttributes: [:]
-            ))
+            if !bulletText.isEmpty {
+                output.append(formatInline(
+                    bulletText,
+                    baseFont: bodyFont,
+                    boldFont: bodyBoldFont,
+                    italicFont: bodyItalicFont,
+                    boldItalicFont: bodyBoldItalicFont,
+                    foreground: typeHiColor,
+                    paragraphStyle: style,
+                    extraAttributes: [:]
+                ))
+            }
             return output
         }
 
-        if let ordered = parseOrdered(trimmed) {
-            let markerWidth: CGFloat = ordered.marker.count <= 2 ? 26 : CGFloat(ordered.marker.count * 9 + 10)
-            let style = makeListStyle(indentDepth: indentDepth, markerWidth: markerWidth)
+        if let ordered = parseOrdered(leadingTrimmed) {
+            let style: NSParagraphStyle
+            if ordered.marker.count <= 2 {
+                style = cachedShortOrderedListStyles[indentDepth]
+            } else {
+                let markerWidth = CGFloat(ordered.marker.count * 9 + 10)
+                style = makeListStyle(indentDepth: indentDepth, markerWidth: markerWidth)
+            }
             let output = NSMutableAttributedString(
                 string: "\(ordered.marker)\t",
                 attributes: [
@@ -306,16 +383,18 @@ enum StreamingProseMarkdownFormatter {
                     .paragraphStyle: style,
                 ]
             )
-            output.append(formatInline(
-                ordered.text,
-                baseFont: bodyFont,
-                boldFont: bodyBoldFont,
-                italicFont: bodyItalicFont,
-                boldItalicFont: bodyBoldItalicFont,
-                foreground: typeHiColor,
-                paragraphStyle: style,
-                extraAttributes: [:]
-            ))
+            if !ordered.text.isEmpty {
+                output.append(formatInline(
+                    ordered.text,
+                    baseFont: bodyFont,
+                    boldFont: bodyBoldFont,
+                    italicFont: bodyItalicFont,
+                    boldItalicFont: bodyBoldItalicFont,
+                    foreground: typeHiColor,
+                    paragraphStyle: style,
+                    extraAttributes: [:]
+                ))
+            }
             return output
         }
 
@@ -360,19 +439,21 @@ enum StreamingProseMarkdownFormatter {
         return markerCount >= 3
     }
 
-    private static func parseHeading(_ trimmed: String) -> (level: Int, text: String)? {
-        var cursor = trimmed.startIndex
+    private static func parseHeading(_ leadingTrimmed: String) -> (level: Int, text: String)? {
+        var cursor = leadingTrimmed.startIndex
         var level = 0
-        while cursor < trimmed.endIndex, trimmed[cursor] == "#", level < 6 {
+        while cursor < leadingTrimmed.endIndex, leadingTrimmed[cursor] == "#", level < 6 {
             level += 1
-            cursor = trimmed.index(after: cursor)
+            cursor = leadingTrimmed.index(after: cursor)
         }
-        guard level > 0, cursor < trimmed.endIndex, trimmed[cursor].isWhitespace else {
+        guard level > 0, cursor < leadingTrimmed.endIndex, leadingTrimmed[cursor].isWhitespace else {
             return nil
         }
-        let body = trimmed[cursor...]
-            .trimmingCharacters(in: .whitespaces)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "#").union(.whitespaces))
+        let rest = leadingTrimmed[cursor...].trimmingCharacters(in: .whitespaces)
+        if rest.isEmpty {
+            return (level, "")
+        }
+        let body = rest.trimmingCharacters(in: CharacterSet(charactersIn: "#").union(.whitespaces))
         return body.isEmpty ? nil : (level, body)
     }
 
@@ -391,29 +472,29 @@ enum StreamingProseMarkdownFormatter {
         return (depth, rest)
     }
 
-    private static func parseBullet(_ trimmed: String) -> String? {
-        guard let first = trimmed.first,
+    private static func parseBullet(_ leadingTrimmed: String) -> String? {
+        guard let first = leadingTrimmed.first,
               first == "-" || first == "*" || first == "+",
-              trimmed.count >= 2 else { return nil }
-        let after = trimmed.index(after: trimmed.startIndex)
-        guard trimmed[after].isWhitespace else { return nil }
-        let body = trimmed[after...].trimmingCharacters(in: .whitespaces)
-        return body.isEmpty ? nil : body
+              leadingTrimmed.count >= 2 else { return nil }
+        let after = leadingTrimmed.index(after: leadingTrimmed.startIndex)
+        guard leadingTrimmed[after].isWhitespace else { return nil }
+        let body = leadingTrimmed[after...].trimmingCharacters(in: .whitespaces)
+        return body
     }
 
-    private static func parseOrdered(_ trimmed: String) -> (marker: String, text: String)? {
-        var cursor = trimmed.startIndex
-        while cursor < trimmed.endIndex, trimmed[cursor].isNumber {
-            cursor = trimmed.index(after: cursor)
+    private static func parseOrdered(_ leadingTrimmed: String) -> (marker: String, text: String)? {
+        var cursor = leadingTrimmed.startIndex
+        while cursor < leadingTrimmed.endIndex, leadingTrimmed[cursor].isNumber {
+            cursor = leadingTrimmed.index(after: cursor)
         }
-        guard cursor > trimmed.startIndex,
-              cursor < trimmed.endIndex,
-              trimmed[cursor] == "." || trimmed[cursor] == ")" else { return nil }
-        let after = trimmed.index(after: cursor)
-        guard after < trimmed.endIndex, trimmed[after].isWhitespace else { return nil }
-        let marker = String(trimmed[trimmed.startIndex...cursor])
-        let body = trimmed[after...].trimmingCharacters(in: .whitespaces)
-        return body.isEmpty ? nil : (marker, body)
+        guard cursor > leadingTrimmed.startIndex,
+              cursor < leadingTrimmed.endIndex,
+              leadingTrimmed[cursor] == "." || leadingTrimmed[cursor] == ")" else { return nil }
+        let after = leadingTrimmed.index(after: cursor)
+        guard after < leadingTrimmed.endIndex, leadingTrimmed[after].isWhitespace else { return nil }
+        let marker = String(leadingTrimmed[leadingTrimmed.startIndex...cursor])
+        let body = leadingTrimmed[after...].trimmingCharacters(in: .whitespaces)
+        return (marker, body)
     }
 
     // MARK: Inline Markdown scanner
@@ -695,31 +776,85 @@ enum StreamingProseMarkdownFormatter {
 
 // MARK: - StreamingProseNSView
 
+/// Synchronous fixed-height horizontal band layer owned by `StreamingProseNSView`.
+///
+/// Growing a single full-chunk `NSView` backing layer on every newline forces
+/// Core Animation to discard and reallocate a multi-megabyte Retina IOSurface
+/// and re-rasterize all 1..64 lines on the CPU main thread (blowing past the
+/// 8.33 ms 120 Hz frame budget). Tiling the chunk into fixed 256 pt bands means
+/// earlier bands keep the exact same frame and GPU texture untouched while a
+/// newline only repaints the active tail band.
+private final class StreamingProseBandLayer: StreamingStaticLayer {
+    weak var owner: StreamingProseNSView?
+    var bandIndex: Int = 0
+
+    override func draw(in ctx: CGContext) {
+        guard let owner else { return }
+        let localBounds = bounds
+        guard localBounds.width > 0, localBounds.height > 0 else { return }
+        let index = bandIndex
+        nonisolated(unsafe) let context = ctx
+        MainActor.assumeIsolated {
+            owner.drawBand(index: index, localBounds: localBounds, in: context)
+        }
+    }
+}
+
 /// Auto-sizing AppKit TextKit surface for one bounded prose chunk.
-/// Invalidates intrinsic content size ONLY when wrapped line height changes,
-/// keeping mid-line character appends completely invisible to SwiftUI layout.
+///
+/// Key smoothness invariants:
+///   - `wantsUpdateLayer == true` with `StreamingStaticLayer` backing layer:
+///     the container allocates ZERO backing IOSurface of its own and suppresses
+///     all implicit Core Animation `bounds`/`position`/`contents` actions.
+///   - Fixed-height 256 pt synchronous `StreamingProseBandLayer` sublayers:
+///     growing on `\n` NEVER reallocates or redraws earlier bands.
+///   - Cached `(measuredWidth, layoutHeightDirty)`: `sizeThatFits` and `layout`
+///     read `measuredHeight` in O(1) without repeating TextKit layout passes.
+///   - Invalidates intrinsic content size ONLY when wrapped height changes.
 @MainActor
 final class StreamingProseNSView: NSView {
+    static let bandHeight: CGFloat = 256
+
     let textStorage = NSTextStorage()
     private let layoutManager = NSLayoutManager()
     private let textContainer = NSTextContainer(size: NSSize(width: 1, height: CGFloat.greatestFiniteMagnitude))
+    private var bandLayers: [StreamingProseBandLayer] = []
+    private var measuredWidth: CGFloat = 0
+    private var layoutHeightDirty: Bool = true
+    private var needsFullBandSync: Bool = true
 
     private(set) var measuredHeight: CGFloat = 1
     /// Test-visible counter of `invalidateIntrinsicContentSize()` calls so
     /// regression tests can prove zero SwiftUI relayouts mid-line.
     private(set) var intrinsicSizeInvalidationCount = 0
+    /// Test-visible counter of TextKit `computeLaidOutHeight()` executions so
+    /// tests verify `sizeThatFits` + `layout` do not repeat layout per newline.
+    private(set) var layoutMeasurementCount = 0
+    /// Test-visible per-band invalidation counts so tests prove newlines at
+    /// line 50+ never dirty or re-upload earlier bands (bands 0..2).
+    private(set) var bandInvalidationCounts: [Int: Int] = [:]
+
+    var bandCount: Int { bandLayers.count }
 
     override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: NSView.noIntrinsicMetric, height: max(1, measuredHeight))
     }
 
+    override func makeBackingLayer() -> CALayer {
+        let layer = StreamingStaticLayer()
+        layer.masksToBounds = false
+        return layer
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.masksToBounds = false
+        layerContentsPlacement = .topLeft
         layerContentsRedrawPolicy = .onSetNeedsDisplay
+        layer?.masksToBounds = false
         textContainer.lineFragmentPadding = 0
         textContainer.lineBreakMode = .byWordWrapping
         textContainer.widthTracksTextView = false
@@ -729,6 +864,7 @@ final class StreamingProseNSView: NSView {
         textStorage.addLayoutManager(layoutManager)
         if frameRect.width > 1 {
             textContainer.containerSize = NSSize(width: frameRect.width, height: .greatestFiniteMagnitude)
+            measuredWidth = frameRect.width
         }
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
@@ -753,9 +889,24 @@ final class StreamingProseNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func updateLayer() {
+        // Container layer hosts fixed-height band sublayers and owns no
+        // backing texture of its own.
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateBandBackingScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateBandBackingScale()
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+        invalidateAllBands()
     }
 
     override func layout() {
@@ -772,50 +923,113 @@ final class StreamingProseNSView: NSView {
     }
 
     func textDidChange(editedCharacterLocation: Int) {
-        guard textContainer.containerSize.width > 1 else {
-            needsDisplay = true
+        layoutHeightDirty = true
+        let activeWidth = effectiveContainerWidth
+        guard activeWidth > 1 else {
+            needsFullBandSync = true
             return
         }
+        if abs(textContainer.containerSize.width - activeWidth) >= 0.5 {
+            textContainer.containerSize = NSSize(width: activeWidth, height: .greatestFiniteMagnitude)
+            if textStorage.length > 0 {
+                layoutManager.invalidateLayout(
+                    forCharacterRange: NSRange(location: 0, length: textStorage.length),
+                    actualCharacterRange: nil
+                )
+            }
+            needsFullBandSync = true
+        }
+
+        let previousHeight = measuredHeight
         let nextHeight = computeLaidOutHeight()
-        if abs(nextHeight - measuredHeight) >= 0.5 {
+        measuredWidth = activeWidth
+        layoutHeightDirty = false
+
+        let dirtyTopY: CGFloat
+        let forceAll = needsFullBandSync || editedCharacterLocation <= 0 || textStorage.length == 0
+        if forceAll {
+            dirtyTopY = 0
+        } else {
+            dirtyTopY = dirtyTopYForCharacterLocation(editedCharacterLocation)
+        }
+        needsFullBandSync = false
+
+        syncBandLayers(
+            width: activeWidth,
+            height: nextHeight,
+            dirtyFromY: dirtyTopY,
+            forceRedrawAll: forceAll
+        )
+
+        if abs(nextHeight - previousHeight) >= 0.5 {
             measuredHeight = nextHeight
             intrinsicSizeInvalidationCount += 1
             invalidateIntrinsicContentSize()
-            needsDisplay = true
-            return
-        }
-        // Height unchanged (mid-line append): zero SwiftUI relayout; only
-        // dirty the vertical band from the edited line to the bottom.
-        if let dirty = dirtyBand(fromCharacterLocation: editedCharacterLocation) {
-            setNeedsDisplay(dirty)
-        } else {
-            needsDisplay = true
         }
     }
 
+    /// Direct AppKit draw entry point (used by headless unit tests that call
+    /// `surface.draw(...)` into an `NSImage`). Live display cycles use the
+    /// tiled `StreamingProseBandLayer` sublayers via `wantsUpdateLayer == true`.
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard textStorage.length > 0 else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current?.cgContext.clip(to: bounds)
+        renderDocumentRect(dirtyRect, viewWidth: bounds.width)
+        NSGraphicsContext.restoreGraphicsState()
+    }
 
+    fileprivate func drawBand(index: Int, localBounds: CGRect, in ctx: CGContext) {
+        guard textStorage.length > 0 else { return }
+        let bandOriginY = CGFloat(index) * Self.bandHeight
+        let clipRect = ctx.boundingBoxOfClipPath.intersection(localBounds)
+        let drawLocalRect = (clipRect.isNull || clipRect.isEmpty) ? localBounds : clipRect
+        let docDirtyRect = NSRect(
+            x: drawLocalRect.origin.x,
+            y: bandOriginY + drawLocalRect.origin.y,
+            width: drawLocalRect.width,
+            height: drawLocalRect.height
+        )
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let previous = NSGraphicsContext.current
+            let nsContext = NSGraphicsContext(cgContext: ctx, flipped: true)
+            NSGraphicsContext.current = nsContext
+            defer { NSGraphicsContext.current = previous }
+
+            ctx.saveGState()
+            ctx.clip(to: drawLocalRect)
+            ctx.translateBy(x: 0, y: -bandOriginY)
+            renderDocumentRect(docDirtyRect, viewWidth: localBounds.width)
+            ctx.restoreGState()
+        }
+    }
+
+    /// Test helper: flushes every band layer's Core Animation backing store
+    /// synchronously through the real `CALayer.display()` pipeline.
+    func displayAllBandsForTesting() {
+        for band in bandLayers {
+            band.display()
+        }
+    }
+
+    private func renderDocumentRect(_ docDirtyRect: NSRect, viewWidth: CGFloat) {
         UIStreamPerfProbe.renderTimed(.draw, size: textStorage.length) {
             if layoutManager.firstUnlaidCharacterIndex() < textStorage.length {
                 layoutManager.ensureLayout(for: textContainer)
             }
             let glyphRange = layoutManager.glyphRange(
-                forBoundingRect: dirtyRect,
+                forBoundingRect: docDirtyRect,
                 in: textContainer
             )
             guard glyphRange.length > 0 else { return }
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current?.cgContext.clip(to: bounds)
             layoutManager.drawBackground(forGlyphRange: glyphRange, at: .zero)
             layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: .zero)
-            drawDecorations(forGlyphRange: glyphRange)
-            NSGraphicsContext.restoreGraphicsState()
+            drawDecorations(forGlyphRange: glyphRange, viewWidth: viewWidth)
         }
     }
 
-    private func drawDecorations(forGlyphRange glyphRange: NSRange) {
+    private func drawDecorations(forGlyphRange glyphRange: NSRange, viewWidth: CGFloat) {
         let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
         guard charRange.length > 0 else { return }
 
@@ -838,7 +1052,6 @@ final class StreamingProseNSView: NSView {
         }
 
         // Horizontal rules.
-        let viewWidth = bounds.width
         textStorage.enumerateAttribute(.mtplxHorizontalRule, in: charRange, options: []) { value, range, _ in
             guard (value as? Bool) == true else { return }
             let attrGlyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
@@ -855,9 +1068,137 @@ final class StreamingProseNSView: NSView {
         }
     }
 
+    private var effectiveContainerWidth: CGFloat {
+        if bounds.width > 1 { return bounds.width }
+        if textContainer.containerSize.width > 1 { return textContainer.containerSize.width }
+        return measuredWidth
+    }
+
+    private var currentBackingScale: CGFloat {
+        window?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? 2.0
+    }
+
+    private func updateBandBackingScale() {
+        let scale = currentBackingScale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for band in bandLayers where abs(band.contentsScale - scale) >= 0.01 {
+            band.contentsScale = scale
+            band.setNeedsDisplay()
+            bandInvalidationCounts[band.bandIndex, default: 0] += 1
+        }
+    }
+
+    private func invalidateAllBands() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for band in bandLayers {
+            band.setNeedsDisplay()
+            bandInvalidationCounts[band.bandIndex, default: 0] += 1
+        }
+    }
+
+    private func syncBandLayers(
+        width: CGFloat,
+        height: CGFloat,
+        dirtyFromY: CGFloat,
+        forceRedrawAll: Bool
+    ) {
+        guard width > 1, let hostLayer = layer else { return }
+        let neededCount = textStorage.length == 0
+            ? 0
+            : max(1, Int(ceil(max(1, height) / Self.bandHeight)))
+        let scale = currentBackingScale
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        // Remove excess trailing bands if chunk shrank (e.g. 64-line split).
+        if bandLayers.count > neededCount {
+            for index in neededCount..<bandLayers.count {
+                bandLayers[index].removeFromSuperlayer()
+            }
+            bandLayers.removeSubrange(neededCount..<bandLayers.count)
+        }
+
+        // Update existing bands — untouched prefix bands keep their exact
+        // frame and GPU backing texture without reallocation or redraw.
+        let existingCount = bandLayers.count
+        for index in 0..<existingCount {
+            let band = bandLayers[index]
+            let bandTopY = CGFloat(index) * Self.bandHeight
+            let bandBottomY = bandTopY + Self.bandHeight
+            let widthChanged = abs(band.frame.width - width) >= 0.5
+            let scaleChanged = abs(band.contentsScale - scale) >= 0.01
+            if widthChanged {
+                band.frame = CGRect(x: 0, y: bandTopY, width: width, height: Self.bandHeight)
+            }
+            if scaleChanged {
+                band.contentsScale = scale
+            }
+            if forceRedrawAll || widthChanged || scaleChanged {
+                band.setNeedsDisplay()
+                bandInvalidationCounts[index, default: 0] += 1
+            } else if bandBottomY > dirtyFromY {
+                let localTop = max(0, dirtyFromY - bandTopY)
+                if localTop <= 0.5 {
+                    band.setNeedsDisplay()
+                } else {
+                    band.setNeedsDisplay(CGRect(
+                        x: 0,
+                        y: localTop,
+                        width: width,
+                        height: max(1, Self.bandHeight - localTop)
+                    ))
+                }
+                bandInvalidationCounts[index, default: 0] += 1
+            }
+        }
+
+        // Append newly uncovered trailing bands.
+        if existingCount < neededCount {
+            for index in existingCount..<neededCount {
+                let band = StreamingProseBandLayer()
+                band.owner = self
+                band.bandIndex = index
+                // Leave `isGeometryFlipped = false` so the band inherits
+                // AppKit's flipped host coordinate system without double-flipping
+                // (`band.contentsAreFlipped() == true` in both flipped and
+                // unflipped superviews).
+                band.isOpaque = false
+                band.drawsAsynchronously = false
+                band.needsDisplayOnBoundsChange = false
+                band.contentsScale = scale
+                band.contentsGravity = .topLeft
+                band.frame = CGRect(
+                    x: 0,
+                    y: CGFloat(index) * Self.bandHeight,
+                    width: width,
+                    height: Self.bandHeight
+                )
+                hostLayer.addSublayer(band)
+                band.setNeedsDisplay()
+                bandLayers.append(band)
+                bandInvalidationCounts[index, default: 0] += 1
+            }
+        }
+    }
+
     private func updateWidthAndMeasureIfNeeded(_ width: CGFloat, notifyIntrinsicSize: Bool) {
         let targetSize = NSSize(width: width, height: .greatestFiniteMagnitude)
         let widthChanged = abs(textContainer.containerSize.width - targetSize.width) >= 0.5
+        if !widthChanged && !layoutHeightDirty && abs(measuredWidth - width) < 0.5 {
+            if needsFullBandSync || (textStorage.length > 0 && bandLayers.isEmpty) {
+                needsFullBandSync = false
+                syncBandLayers(width: width, height: measuredHeight, dirtyFromY: 0, forceRedrawAll: true)
+            }
+            return
+        }
         if widthChanged {
             textContainer.containerSize = targetSize
             if textStorage.length > 0 {
@@ -868,19 +1209,29 @@ final class StreamingProseNSView: NSView {
             }
         }
         let nextHeight = computeLaidOutHeight()
-        if abs(nextHeight - measuredHeight) >= 0.5 {
+        measuredWidth = width
+        layoutHeightDirty = false
+        let heightChanged = abs(nextHeight - measuredHeight) >= 0.5
+        if heightChanged {
             measuredHeight = nextHeight
             if notifyIntrinsicSize {
                 intrinsicSizeInvalidationCount += 1
                 invalidateIntrinsicContentSize()
             }
-            needsDisplay = true
-        } else if widthChanged {
-            needsDisplay = true
+        }
+        if widthChanged || heightChanged || needsFullBandSync || (textStorage.length > 0 && bandLayers.isEmpty) {
+            needsFullBandSync = false
+            syncBandLayers(
+                width: width,
+                height: measuredHeight,
+                dirtyFromY: 0,
+                forceRedrawAll: widthChanged || bandLayers.isEmpty
+            )
         }
     }
 
     private func computeLaidOutHeight() -> CGFloat {
+        layoutMeasurementCount += 1
         guard textStorage.length > 0 else { return 1 }
         let lastRange = NSRange(location: textStorage.length - 1, length: 1)
         layoutManager.ensureLayout(forCharacterRange: lastRange)
@@ -899,22 +1250,15 @@ final class StreamingProseNSView: NSView {
         return max(1, ceil(height))
     }
 
-    private func dirtyBand(fromCharacterLocation location: Int) -> NSRect? {
-        guard textStorage.length > 0, location > 0, location < textStorage.length,
-              bounds.width > 0, bounds.height > 0 else { return nil }
+    private func dirtyTopYForCharacterLocation(_ location: Int) -> CGFloat {
+        guard textStorage.length > 0, location > 0 else { return 0 }
         let safeLoc = min(location, textStorage.length - 1)
         let charRange = NSRange(location: safeLoc, length: 1)
         layoutManager.ensureLayout(forCharacterRange: charRange)
         let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
-        guard glyphRange.length > 0 else { return nil }
+        guard glyphRange.length > 0 else { return 0 }
         let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
-        let topY = max(0, floor(lineRect.minY) - 4)
-        return NSRect(
-            x: 0,
-            y: topY,
-            width: bounds.width,
-            height: max(1, bounds.height - topY)
-        )
+        return max(0, floor(lineRect.minY) - 4)
     }
 }
 
@@ -932,6 +1276,9 @@ struct StreamingProseTextSurface: NSViewRepresentable {
             let text: String
             let finalized: Bool
             let renderedUTF16Length: Int
+            /// Cumulative UTF-16 offset immediately after this block in `textStorage`
+            /// so prefix-offset lookups stay O(1) per 120 Hz tick.
+            let endUTF16: Int
         }
 
         weak var surface: StreamingProseNSView?
@@ -942,6 +1289,9 @@ struct StreamingProseTextSurface: NSViewRepresentable {
         /// Test-visible count of block-refresh deliveries received by this chunk
         /// coordinator, used to verify frozen chunks incur zero per-tick visits.
         private(set) var refreshCount: Int = 0
+        /// Test-visible count of pure tail-delta appends that avoided replacing
+        /// the whole active line in `NSTextStorage`.
+        fileprivate(set) var tailDeltaAppendCount: Int = 0
 
         func attach(
             renderModel: StreamingRichRenderModel,
@@ -1026,7 +1376,8 @@ struct StreamingProseTextSurface: NSViewRepresentable {
 
     /// Incrementally applies `blocks` into `surface.textStorage`. Frozen
     /// prefix blocks and coalesced line-segment merges skip formatting and
-    /// TextKit mutation entirely; only the changed tail formats and updates.
+    /// TextKit mutation entirely; pure tail-character appends append ONLY the
+    /// delta at the end of `NSTextStorage`; only changed trailing lines format.
     @MainActor
     static func apply(
         blocks: [StreamingDocumentBlock],
@@ -1050,13 +1401,59 @@ struct StreamingProseTextSurface: NSViewRepresentable {
         }
 
         let storage = surface.textStorage
-        let unchangedUTF16 = coordinator.applied
-            .prefix(common)
-            .reduce(0) { $0 + $1.renderedUTF16Length }
+
+        // Fast path: mid-line tail-only character append on a simple plain body
+        // line (or any non-empty single line in plainTextOnly mode). Appends
+        // ONLY the newly arrived UTF-16 delta at `storage.length` without
+        // re-formatting or invalidating existing glyphs of the active line.
+        if blocks.count == coordinator.applied.count,
+           common == blocks.count - 1
+        {
+            let oldTail = coordinator.applied[common]
+            let newTail = blocks[common]
+            if oldTail.id == newTail.id,
+               !oldTail.text.isEmpty,
+               newTail.text.count > oldTail.text.count,
+               newTail.text.hasPrefix(oldTail.text),
+               oldTail.endUTF16 == storage.length,
+               !oldTail.text.contains("\n"),
+               !newTail.text.contains("\n"),
+               (plainTextOnly || (
+                   StreamingProseMarkdownFormatter.isSimplePlainBodyLine(oldTail.text)
+                       && StreamingProseMarkdownFormatter.isSimplePlainBodyLine(newTail.text)
+               ))
+            {
+                let delta = String(newTail.text.dropFirst(oldTail.text.count))
+                let attrDelta = NSAttributedString(
+                    string: delta,
+                    attributes: StreamingProseMarkdownFormatter.bodyBaseAttributes
+                )
+                let editLocation = storage.length
+                storage.beginEditing()
+                storage.replaceCharacters(
+                    in: NSRange(location: editLocation, length: 0),
+                    with: attrDelta
+                )
+                storage.endEditing()
+                coordinator.applied[common] = Coordinator.AppliedBlock(
+                    id: newTail.id,
+                    text: newTail.text,
+                    finalized: newTail.finalized,
+                    renderedUTF16Length: oldTail.renderedUTF16Length + attrDelta.length,
+                    endUTF16: oldTail.endUTF16 + attrDelta.length
+                )
+                coordinator.tailDeltaAppendCount += 1
+                surface.textDidChange(editedCharacterLocation: editLocation)
+                return
+            }
+        }
+
+        let unchangedUTF16 = common > 0 ? coordinator.applied[common - 1].endUTF16 : 0
 
         let suffix = NSMutableAttributedString()
         var nextApplied = Array(coordinator.applied.prefix(common))
         nextApplied.reserveCapacity(blocks.count)
+        var runningEndUTF16 = unchangedUTF16
 
         for index in common..<blocks.count {
             let block = blocks[index]
@@ -1071,11 +1468,14 @@ struct StreamingProseTextSurface: NSViewRepresentable {
                     finalized: block.finalized
                 )
             suffix.append(formatted)
+            let blockUTF16 = (hasSeparator ? 1 : 0) + formatted.length
+            runningEndUTF16 += blockUTF16
             nextApplied.append(Coordinator.AppliedBlock(
                 id: block.id,
                 text: block.text,
                 finalized: block.finalized,
-                renderedUTF16Length: (hasSeparator ? 1 : 0) + formatted.length
+                renderedUTF16Length: blockUTF16,
+                endUTF16: runningEndUTF16
             ))
         }
 
@@ -1137,7 +1537,8 @@ struct StreamingProseTextSurface: NSViewRepresentable {
                         id: current.id,
                         text: current.text,
                         finalized: current.finalized,
-                        renderedUTF16Length: mergedUTF16Length
+                        renderedUTF16Length: mergedUTF16Length,
+                        endUTF16: old[scan].endUTF16
                     ))
                     oldIndex = scan + 1
                     newIndex += 1
