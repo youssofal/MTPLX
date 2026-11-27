@@ -936,6 +936,9 @@ def _u32(value):
 #: Bank capacity (rows) from which ``MTPLX_INKLING_ATTEND_C=1`` takes the class C order: a bank
 #: grows in 4,096-row steps, so this is about 28K tokens of history and up.
 ATTEND_C_FROM = 32768
+#: Maximum global bank capacity served by the single-pass atomic-merge split-K kernel (40 sliding
+#: visits + short global visits up to 8,192 keys; global visits >= ATTEND_C_FROM keep attend_c).
+ATOMIC_GLOBAL_MAX_KEYS = 8192
 
 
 def attend_c_enabled():
@@ -943,6 +946,229 @@ def attend_c_enabled():
     >= ``ATTEND_C_FROM`` (32K–200K+): on by default for both BF16 and FP16 streams.
     ``MTPLX_INKLING_ATTEND_C=0`` restores the class A exact order."""
     return os.environ.get("MTPLX_INKLING_ATTEND_C", "1").strip().lower() not in {"0", "off", "false", "no"}
+
+
+def attend_atomic_enabled():
+    """Single-pass atomic-merge split-K attention for sliding visits and short global visits
+    (``<= ATOMIC_GLOBAL_MAX_KEYS``): ON by default, cutting attention from 2 core launches to 1
+    while keeping full split-K parallelism and Class A bit-exactness.
+    ``MTPLX_INKLING_ATTEND_ATOMIC=0`` restores the two-launch partials + merge path."""
+    return os.environ.get("MTPLX_INKLING_ATTEND_ATOMIC", "1").strip().lower() not in {"0", "off", "false", "no", ""}
+
+
+def _native_launch_atomic():
+    try:
+        import mtplx._engine as native
+
+        return getattr(native, "launch_atomic", None)
+    except ImportError:
+        return None
+
+
+@lru_cache(maxsize=None)
+def _attend_atomic_source(dtype_c, window, blocks, threshold, scale_bits, rows, long_mode, wide, rg, ng):
+    """Build complete MSL source for single-pass atomic-merge split-K attention.
+
+    Reproduces ``_PARTIALS`` + ``_MERGE`` bit-for-bit in a single Metal dispatch:
+    every split-K threadgroup writes its partial ``(po, pm, ps)`` to pooled temporary scratch,
+    issues a device fence + ``atomic_fetch_add_explicit(&done[r * 8 + g], 1, acq_rel)``, and
+    the last finishing simdgroup per ``(row, kv_head)`` immediately reduces all ``span`` splits
+    for its 3 query heads, folds the sink, applies inline ``sigmoid(gate)``, writes ``hg``,
+    and resets its counter to 0.
+    """
+    kname = (
+        f"custom_kernel_mtplx_inkling_fast_attend_atomic_{dtype_c}_"
+        f"{'win' if window else 'glb'}_b{blocks}_th{threshold}_r{rows}_l{long_mode}"
+        + (f"_w{rg}x{ng}" if wide else "")
+    )
+    partials_body = _PARTIALS_WIDE if wide else _PARTIALS
+    # Rewrite array shape/stride lookups to read from the packed Meta struct (slot 17):
+    # inputs order: 0:q, 1:kc, 2:vc, 3:kr, 4:vr, 5:prof, 6:sink, 7:gate, 8:pos, 9:count, 10:newest
+    partials_body = (
+        partials_body
+        .replace("kc_shape[2]", "meta[1].shapes[2]")
+        .replace("q_strides[", "meta[0].strides[")
+        .replace("kc_strides[", "meta[1].strides[")
+        .replace("vc_strides[", "meta[2].strides[")
+        .replace("kr_strides[", "meta[3].strides[")
+        .replace("vr_strides[", "meta[4].strides[")
+        .replace("sink_strides[", "meta[6].strides[")
+    )
+    defines = (
+        f"#include <metal_stdlib>\n"
+        f"#include <metal_atomic>\n"
+        f"using namespace metal;\n"
+        f"typedef bfloat bfloat16_t;\n"
+        f"typedef {dtype_c} T;\n"
+        f"constexpr constant bool WINDOW = {'true' if window else 'false'};\n"
+        f"constexpr constant int BLOCKS = {int(blocks)};\n"
+        f"constexpr constant int THRESH = {int(threshold)};\n"
+        f"constexpr constant uint SCALE = {int(scale_bits)}u;\n"
+        f"constexpr constant int ROWS = {int(rows)};\n"
+        f"constexpr constant int LONG = {int(long_mode)};\n"
+    )
+    if wide:
+        defines += f"constexpr constant int RG = {int(rg)};\nconstexpr constant int NG = {int(ng)};\n"
+    meta_struct = """
+struct PackedInputMeta {
+    long strides[4];
+    uint shapes[4];
+};
+"""
+    merge_tail = """
+    // ---- Single-pass atomic-counter merge (Class A bit-identical to _MERGE) ----
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    const uint cnt_idx = uint(r) * 8u + uint(g);
+    const uint sentinel_idx = uint(ROWS) * 8u;
+    uint is_last = 0u;
+    if (lane == 0) {
+        const uint zero_guard = done_seed[sentinel_idx];
+        const uint prev = atomic_fetch_add_explicit(&done[cnt_idx], 1u, memory_order_relaxed);
+        is_last = (prev == uint(span - 1) + zero_guard) ? 1u : 0u;
+    }
+    is_last = simd_broadcast_first(is_last);
+    if (is_last == 0u) {
+        return;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    constexpr int B32 = BLOCKS / 32;
+    for (int h3 = 0; h3 < 3; ++h3) {
+        const int h = 3 * g + h3;
+        const size_t base = (size_t(r) * 24 + size_t(h)) * size_t(BLOCKS);
+        float mass = 0.0f;
+        float rescale = 1.0f;
+        float keeps[B32];
+        if (two) {
+            float peak = -FLT_MAX;
+            for (int b = 0; b < B32; ++b) {
+                peak = max(peak, pm[base + size_t(lane + 32 * b)]);
+            }
+            peak = simd_max(peak);
+            for (int b = 0; b < B32; ++b) {
+                const float kp = metal::fast::exp(pm[base + size_t(lane + 32 * b)] - peak);
+                keeps[b] = kp;
+                mass += kp * ps[base + size_t(lane + 32 * b)];
+            }
+            mass = simd_sum(mass);
+        } else {
+            const float own = pm[base + size_t(lane)];
+            rescale = metal::fast::exp(own - simd_max(own));
+            mass = simd_sum(ps[base + size_t(lane)] * rescale);
+        }
+        // Reduce 128 head dimensions in 4 SIMD blocks of 32 dims; each lane writes 1 dim/block.
+        for (int dblk = 0; dblk < 4; ++dblk) {
+            const int d0 = dblk * 32;
+            float my_val = 0.0f;
+            for (int k4 = 0; k4 < 32; k4 += 4) {
+                float p4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (two) {
+                    for (int b = 0; b < B32; ++b) {
+                        const size_t c = base + size_t(lane + 32 * b);
+                        const float kp = keeps[b];
+                        const float4 v = *(const device float4*)(po + c * 128u + size_t(d0 + k4));
+                        p4[0] += kp * v.x;
+                        p4[1] += kp * v.y;
+                        p4[2] += kp * v.z;
+                        p4[3] += kp * v.w;
+                    }
+                    for (int i = 0; i < 4; ++i) {
+                        const float total = simd_sum(p4[i]);
+                        if (lane == k4 + i) {
+                            my_val = mass == 0.0f ? total : (total / mass);
+                        }
+                    }
+                } else {
+                    const size_t c = base + size_t(lane);
+                    const float4 v = *(const device float4*)(po + c * 128u + size_t(d0 + k4));
+                    p4[0] = v.x; p4[1] = v.y; p4[2] = v.z; p4[3] = v.w;
+                    for (int i = 0; i < 4; ++i) {
+                        const float total = simd_sum(p4[i] * rescale);
+                        if (lane == k4 + i) {
+                            my_val = mass == 0.0f ? total : (total / mass);
+                        }
+                    }
+                }
+            }
+            const int dim = d0 + lane;
+            const size_t at = size_t(r) * 3072u + size_t(h) * 128u + size_t(dim);
+            const float hv = static_cast<float>(static_cast<T>(my_val));
+            const float gx = static_cast<float>(
+                gate[size_t(r) * size_t(meta[7].strides[1]) + size_t(h * 128 + dim) * size_t(meta[7].strides[2])]);
+            const float gy = 1.0f / (1.0f + metal::precise::exp(metal::abs(gx)));
+            const float gv = (gx < 0.0f) ? gy : (1.0f - gy);
+            hg[at] = static_cast<T>(hv * gv);
+        }
+    }
+    if (lane == 0) {
+        atomic_store_explicit(&done[cnt_idx], 0u, memory_order_relaxed);
+    }
+"""
+    src = (
+        defines
+        + meta_struct
+        + _HEADER
+        + f"""
+kernel void {kname}(
+    const device T* q [[buffer(0)]],
+    const device T* kc [[buffer(1)]],
+    const device T* vc [[buffer(2)]],
+    const device T* kr [[buffer(3)]],
+    const device T* vr [[buffer(4)]],
+    const device T* prof [[buffer(5)]],
+    const device T* sink [[buffer(6)]],
+    const device T* gate [[buffer(7)]],
+    const device uint* pos [[buffer(8)]],
+    const device uint* count [[buffer(9)]],
+    const device uint* newest [[buffer(10)]],
+    device T* hg [[buffer(11)]],
+    device float* po [[buffer(12)]],
+    device float* pm [[buffer(13)]],
+    device float* ps [[buffer(14)]],
+    const device uint* done_seed [[buffer(15)]],
+    device atomic_uint* done [[buffer(16)]],
+    constant PackedInputMeta* meta [[buffer(17)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{
+"""
+        + partials_body
+        + merge_tail
+        + "\n}\n"
+    )
+    return kname, src
+
+
+def _attend_atomic(q, prof, sink, gate_logits, k_rows, v_rows, keys, values, pos_a, count_a, newest_a,
+                   *, window, blocks, threshold, rows, long_mode):
+    """Execute single-pass atomic-merge split-K attention via native ``launch_atomic``."""
+    launch_atomic = _native_launch_atomic()
+    if launch_atomic is None:
+        return None
+    dtype = q.dtype
+    dtype_c = "bfloat16_t" if dtype == mx.bfloat16 else "half"
+    wide = rows > WIDE_GROUP
+    groups = -(-rows // WIDE_GROUP) if wide else 1
+    tg_rows = WIDE_GROUP if wide else rows
+    kname, ksrc = _attend_atomic_source(
+        dtype_c, bool(window), int(blocks), int(threshold), int(SCALE_BITS),
+        int(rows), int(long_mode), bool(wide), WIDE_GROUP, groups,
+    )
+    chains = rows * HEADS * blocks
+    (hg,) = launch_atomic(
+        kname,
+        ksrc,
+        [q, keys, values, k_rows, v_rows, prof, sink, gate_logits, pos_a, count_a, newest_a],
+        [(1, rows, HEADS * HEAD_DIM)],
+        [dtype],
+        [chains * HEAD_DIM * 4, chains * 4, chains * 4],
+        rows * KV_HEADS + 1,  # per-(row, kv_head) atomic counters + untouched zero sentinel
+        (blocks * groups, KV_HEADS, 1),
+        (32 * tg_rows, 1, 1),
+        False,
+        True,
+    )
+    return hg
 
 
 def profiles(rel, rel_basis):
@@ -1008,6 +1234,24 @@ def _attend(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, newe
         long = long_order(rows)
     prof = profiles(rel, rel_basis)
     pos_a, count_a, newest_a = _u32(pos), _u32(count), _u32(newest)
+    # Single-pass atomic-merge split-K attention for sliding visits and short global visits
+    # (<= ATOMIC_GLOBAL_MAX_KEYS): full split-K GPU parallelism in 1 launch (Class A bit-exact).
+    if (
+        attend_atomic_enabled()
+        and not one_launch_window
+        and grouped is None
+        and blocks >= 32
+        and blocks % 32 == 0
+        and dtype in (mx.bfloat16, mx.float16)
+        and (window or int(keys.shape[2]) <= ATOMIC_GLOBAL_MAX_KEYS)
+    ):
+        long_mode = int(long) if (long and not window and dtype == mx.bfloat16 and lane_tree_ok()) else 0
+        hg = _attend_atomic(
+            q, prof, sink, gate_logits, k_rows, v_rows, keys, values, pos_a, count_a, newest_a,
+            window=window, blocks=blocks, threshold=threshold, rows=rows, long_mode=long_mode,
+        )
+        if hg is not None:
+            return hg
     # Global visits of a panel wider than WIDE_GROUP rows take the row-grouped partials, which
     # hold the long-history order at every width (the same bits as the per-key order).
     wide = (not window and rows > WIDE_GROUP) if grouped is None else bool(grouped)
