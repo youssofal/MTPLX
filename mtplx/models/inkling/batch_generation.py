@@ -12,12 +12,15 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import Future
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+import os
 from threading import Condition, Event
 import time
 from typing import Any, Callable, Sequence
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 from mtplx.generation import (
@@ -66,15 +69,54 @@ _FP32_TOP_P_BOUNDARY_EPS = 1e-5
 _MAX_SPARSE_TOPK = 512
 from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import RepetitionOutput
+from .dflash2.config import configured_tree_width_cap, dflash2_mode
+from .dflash2.kernels import selector_edge_scores, topk_logits_sharded
+from .dflash2.tree import (
+    CandidateLattice,
+    DraftTree,
+    TreeCalib,
+    build_draft_tree,
+    max_tree_width_for_context,
+    splice_copy_chain,
+    verify_tree,
+    verify_tree_greedy,
+)
 from .fast.batch_kernels import (
     MAX_FAST_BATCH_ROWS,
     batch_commit_step,
     batch_fast_verify_enabled,
     batch_fast_verify_forced,
+    batch_tree_commit_step,
+    batch_tree_verify_step,
     batch_verify_step,
     pregrow_fast_batch_kv,
 )
 from .protocol import completion_text
+from .runtime import observe_dflash2_prefill
+
+BATCH_DFLASH2_ENV = "MTPLX_INKLING_BATCH_DFLASH2"
+BATCH_DFLASH2_WIDTH_ENV = "MTPLX_INKLING_BATCH_DFLASH2_WIDTH"
+MAX_BATCH_DFLASH2_SLOTS = 8
+MIN_DFLASH2_RESTORED_CTX = 64
+_BATCH_DFLASH2_OFF_VALUES = ("0", "off", "false", "no")
+
+
+def batch_dflash2_enabled() -> bool:
+    """Whether batched DFlash2 tree speculative decoding is enabled (default ON)."""
+    if os.environ.get(BATCH_DFLASH2_ENV, "1").strip().lower() in _BATCH_DFLASH2_OFF_VALUES:
+        return False
+    return dflash2_mode() != "off"
+
+
+def _batch_dflash2_width_override() -> int | None:
+    raw = os.environ.get(BATCH_DFLASH2_WIDTH_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return max(2, min(val, 32))
 
 
 @dataclass
@@ -223,6 +265,9 @@ class _BatchSlot:
         self.defer_prompt_commit: bool = False
         self.prefill_chunk_size: int | None = None
         self._pending_prompt_commit: Any = None
+        self.dflash_ctx: Any = None
+        self.dflash_calib: TreeCalib | None = None
+        self.dflash2_rounds_run: int = 0
 
     @property
     def remaining(self) -> int:
@@ -416,16 +461,26 @@ class _BatchSlot:
         elapsed_s = max(0.0, completed_s - self.created_s)
         decode_start = self.decode_started_s or completed_s
         decode_s = max(0.0, completed_s - decode_start)
+        has_spec = rt.drafter is not None or self.dflash2_rounds_run > 0
+        spec_depth = (
+            effective_depth
+            if (rt.drafter is not None and effective_depth > 0)
+            else (
+                max(1, int(getattr(getattr(rt, "dflash2", None), "max_tree_width", 2)) - 1)
+                if self.dflash2_rounds_run > 0
+                else 0
+            )
+        )
         stats = GenerationStats(
-            mode="mtp" if rt.drafter is not None else "ar",
+            mode="mtp" if has_spec else "ar",
             generated_tokens=len(self.tokens),
             elapsed_s=elapsed_s,
             tok_s=len(self.tokens) / max(elapsed_s, 1e-9),
             decode_elapsed_s=decode_s,
             decode_tok_s=len(self.tokens) / max(decode_s, 1e-9),
             end_to_end_tok_s=len(self.tokens) / max(elapsed_s, 1e-9),
-            runtime_mtp_enabled=rt.drafter is not None,
-            draft_head_installed=rt.drafter is not None,
+            runtime_mtp_enabled=has_spec,
+            draft_head_installed=has_spec,
             drafted_tokens=self.drafted,
             accepted_drafts=self.accepted,
             rejected_drafts=self.rejects,
@@ -433,7 +488,7 @@ class _BatchSlot:
             verify_time_s=self.verify_s,
             verify_forward_time_s=self.verify_forward_s,
             verify_calls=self.rounds,
-            speculative_depth=effective_depth if rt.drafter is not None else 0,
+            speculative_depth=spec_depth,
             prompt_eval_time_s=self.prompt_eval_time_s,
             prompt_tps=self.suffix_tokens / max(self.prompt_eval_time_s, 1e-9),
             cached_tokens=self.cached_tokens,
@@ -482,6 +537,134 @@ class _BatchSlot:
         )
 
 
+def _slot_dflash2_eligible(slot: _BatchSlot) -> bool:
+    """Whether ``slot`` supports exact lossless batched DFlash2 tree decode."""
+    return (
+        slot.request.constraint is None
+        and not slot.has_penalties
+        and not slot.steer_active
+        and slot.request.draft_sampler is None
+        and (slot.controls is None or slot.controls.names == ("min_p",))
+    )
+
+
+def _batch_can_use_dflash2(rt: Any, active: Sequence[_BatchSlot]) -> bool:
+    """Whether the current active batch should run on batched DFlash2 tree decode."""
+    if not active or len(active) > MAX_BATCH_DFLASH2_SLOTS:
+        return False
+    if not batch_dflash2_enabled():
+        return False
+    dflash2 = getattr(rt, "dflash2", None)
+    if dflash2 is None or getattr(dflash2, "drafter", None) is None:
+        return False
+    model = getattr(rt, "model", None)
+    if (
+        model is None
+        or not hasattr(model, "visit_order")
+        or not hasattr(model, "layers")
+        or not hasattr(model, "embed_tokens")
+        or not hasattr(model, "unembed")
+    ):
+        return False
+    return all(
+        slot.dflash_ctx is not None and _slot_dflash2_eligible(slot)
+        for slot in active
+    )
+
+
+def _choose_batch_dflash2_width(
+    dflash2: Any,
+    active: Sequence[_BatchSlot],
+    *,
+    copy_active: bool = False,
+) -> int:
+    """Select per-slot DFlash2 tree width ``W_slot`` keeping ``B * W_slot <= 32``."""
+    B = max(1, len(active))
+    max_rem = max((slot.remaining for slot in active), default=0)
+    if max_rem <= 1:
+        return 1
+
+    dflash2_cap = max(2, min(int(getattr(dflash2, "max_tree_width", 16)), 32))
+    override = _batch_dflash2_width_override()
+    if override is not None:
+        base_w = override
+    elif B == 1:
+        base_w = min(dflash2_cap, 8)
+    elif B == 2:
+        base_w = 8
+    elif B == 3:
+        base_w = 6
+    elif B == 4:
+        base_w = 6
+    elif B <= 8:
+        base_w = 4
+    else:
+        base_w = max(2, min(32, MAX_FAST_BATCH_ROWS) // B)
+
+    max_rows_w = max(1, min(32, MAX_FAST_BATCH_ROWS) // B)
+    env_cap = configured_tree_width_cap()
+    max_ctx = max((len(slot.prompt_ids) + len(slot.tokens) for slot in active), default=0)
+    budget = getattr(dflash2, "budget", None)
+    ctx_cap = max_tree_width_for_context(
+        max_ctx,
+        max_width=dflash2_cap,
+        nax=bool(getattr(budget, "nax", True)),
+        copy_active=bool(copy_active),
+        long_global_tiled=bool(getattr(budget, "long_global_tiled", False)),
+    )
+    cap = min(base_w, max_rows_w, dflash2_cap, ctx_cap)
+    if env_cap is not None:
+        cap = min(cap, int(env_cap))
+    return max(2, cap) if max_rows_w >= 2 else 1
+
+
+def _seed_slot_dflash_ctx_from_hidden(
+    rt: Any,
+    dflash2: Any,
+    slot: _BatchSlot,
+    hidden: mx.array | None,
+    *,
+    restored_len: int = 0,
+    suffix_len: int = 0,
+) -> None:
+    """Populate or gracefully disable ``slot.dflash_ctx`` after prefill/restore."""
+    dflash_ctx = slot.dflash_ctx
+    if dflash_ctx is None:
+        return
+    if dflash_ctx.stored == 0:
+        seeded = False
+        if hidden is not None and hidden.ndim >= 2:
+            n_taps = len(dflash2.capture_ids)
+            h_dim = int(rt.model.config["hidden_size"])
+            if int(hidden.shape[-1]) == n_taps * h_dim:
+                h3 = hidden.reshape(1, -1, n_taps * h_dim)
+                taps = [h3[..., i * h_dim : (i + 1) * h_dim] for i in range(n_taps)]
+                t_rows = int(h3.shape[1])
+                start_pos = max(0, len(slot.prompt_ids) - t_rows)
+                if start_pos > dflash_ctx.logical_len:
+                    dflash_ctx.advance_empty(start_pos)
+                dflash2.observe_committed(
+                    taps, dflash_ctx, first_pos=dflash_ctx.logical_len, record_undo=False
+                )
+                seeded = True
+        if not seeded:
+            if rt.drafter is not None:
+                slot.dflash_ctx = None
+                return
+            dflash_ctx.advance_empty(len(slot.prompt_ids))
+
+    missing_window_rows = int(getattr(dflash_ctx, "missing_window_rows", 0) or 0)
+    if (restored_len > 0 or missing_window_rows > 0) and rt.drafter is not None:
+        total_prompt_len = max(len(slot.prompt_ids), restored_len + suffix_len)
+        min_ctx = min(total_prompt_len, dflash_ctx.window, MIN_DFLASH2_RESTORED_CTX)
+        if total_prompt_len >= MIN_DFLASH2_RESTORED_CTX:
+            starved = dflash_ctx.stored < min_ctx
+        else:
+            starved = (suffix_len > 0 or missing_window_rows > 0) and dflash_ctx.stored < min_ctx
+        if starved:
+            slot.dflash_ctx = None
+
+
 def _prefill_slot(
     rt: Any,
     slot: _BatchSlot,
@@ -506,11 +689,28 @@ def _prefill_slot(
     )
     slot.prefill_chunk_size = int(admitted_width)
 
+    dflash2 = getattr(rt, "dflash2", None)
+    want_dflash2 = (
+        dflash2 is not None
+        and getattr(dflash2, "drafter", None) is not None
+        and batch_dflash2_enabled()
+        and _slot_dflash2_eligible(slot)
+    )
+    if want_dflash2:
+        slot.dflash_ctx = dflash2.make_context()
+        slot.dflash_calib = TreeCalib()
+
     if getattr(rt, "tokenizer", None) is not None and hasattr(rt, "forward_ar"):
         try:
+            prefill_obs = (
+                observe_dflash2_prefill(slot.dflash_ctx, total_tokens=len(slot.prompt_ids))
+                if slot.dflash_ctx is not None
+                else nullcontext()
+            )
             with (
                 prompt_rows(len(slot.prompt_ids)),
                 prefill_chunk_size_override(admitted_width, explicit=explicit_width),
+                prefill_obs,
             ):
                 prompt = restore_or_prefill_prompt_state(
                     rt,
@@ -523,7 +723,7 @@ def _prefill_slot(
                     draft_head_identity=req.session_draft_head_identity,
                     policy_fingerprint=req.session_policy_fingerprint,
                     prefill_callback=req.prefill_callback,
-                    capture_hidden=(req.session_bank is not None),
+                    capture_hidden=(req.session_bank is not None or slot.dflash_ctx is not None),
                     store_prefix_snapshot=False,
                     vision_splice=req.vision_splice,
                     abort_check=_slot_abort_check,
@@ -533,6 +733,7 @@ def _prefill_slot(
                 slot.cancelled = True
                 slot.finished = True
                 slot.cache = None
+                slot.dflash_ctx = None
                 return
             raise
         if (
@@ -550,8 +751,8 @@ def _prefill_slot(
             # Re-bank the restored/prefilled prompt boundary. When batching
             # multiple slots together (``defer_prompt_commit=True``), defer
             # publishing the live cache until ``merge_inkling_caches`` has
-            # captured each slot's independent state so a same-session sibling
-            # in the same batch cannot lease and advance this slot's cache first.
+            # captured each slot's independent state (and past active multi-slot
+            # decode to avoid postcommit contention).
             slot._pending_prompt_commit = prompt
             if not slot.defer_prompt_commit:
                 slot.flush_prompt_commit(rt)
@@ -568,17 +769,47 @@ def _prefill_slot(
         slot.cache_restore_time_s = float(prompt.cache_restore_time_s)
         slot.cache_miss_reason = prompt.cache_miss_reason
         slot.restore_mode = str(prompt.restore_mode or "cold")
+        if slot.dflash_ctx is not None:
+            _seed_slot_dflash_ctx_from_hidden(
+                rt,
+                dflash2,
+                slot,
+                prompt.hidden,
+                restored_len=slot.cached_tokens,
+                suffix_len=slot.suffix_tokens,
+            )
     else:
         t0 = time.perf_counter()
         cache = rt.make_cache()
-        logits = rt.forward_ar(
-            mx.array([slot.prompt_ids], dtype=mx.int32),
-            cache=cache,
-            logits_keep=1,
+        prefill_obs = (
+            observe_dflash2_prefill(slot.dflash_ctx, total_tokens=len(slot.prompt_ids))
+            if slot.dflash_ctx is not None
+            else nullcontext()
         )
+        with prompt_rows(len(slot.prompt_ids)), prefill_obs:
+            if slot.dflash_ctx is not None:
+                res = rt.forward_ar(
+                    mx.array([slot.prompt_ids], dtype=mx.int32),
+                    cache=cache,
+                    return_hidden=True,
+                    logits_keep=1,
+                )
+                if isinstance(res, tuple) and len(res) == 2:
+                    logits, hidden = res
+                else:
+                    logits, hidden = res, None
+            else:
+                logits = rt.forward_ar(
+                    mx.array([slot.prompt_ids], dtype=mx.int32),
+                    cache=cache,
+                    logits_keep=1,
+                )
+                hidden = None
         settle_owner_work(logits)
         slot.cache = cache
         slot.prompt_eval_time_s = time.perf_counter() - t0
+        if slot.dflash_ctx is not None:
+            _seed_slot_dflash_ctx_from_hidden(rt, dflash2, slot, hidden)
     slot.decode_started_s = time.perf_counter()
     if req.max_tokens > 0 and not req.cancel_requested():
         row = logits.reshape(-1, logits.shape[-1])[-1]
@@ -1145,6 +1376,693 @@ def _build_lazy_gpu_draft_selector(
     return select_fn, state
 
 
+def _make_root_only_tree(anchor_id: int) -> DraftTree:
+    return DraftTree(
+        tokens=np.array([int(anchor_id)], dtype=np.int32),
+        parents=np.array([-1], dtype=np.int32),
+        depths=np.array([0], dtype=np.int32),
+        ancestor_masks=np.array([1], dtype=np.uint32),
+        children_of=[[]],
+        node_q_cond=np.array([1.0], dtype=np.float32),
+        node_cal_prob=np.array([1.0], dtype=np.float32),
+        node_is_copy=np.array([False], dtype=bool),
+        is_stochastic=False,
+    )
+
+
+def _build_batch_ring_block_mask(
+    layer_type: str,
+    eff_cap: int,
+    window: int,
+    q_len: int,
+    anchor_positions: Sequence[int],
+    ctxs: Sequence[Any],
+    dtype: mx.Dtype,
+) -> mx.array | None:
+    """Build exact ``[B, 1, q_len, eff_cap + q_len]`` per-slot ring attention mask.
+
+    Matches solo ``DFlash2Layer._build_ring_block_mask`` / ``_build_block_mask`` identically
+    for every slot whether empty, partially filled, or wrapped around ``ctx.capacity``.
+    """
+    B = len(ctxs)
+    if eff_cap == 0:
+        if layer_type != "sliding_attention" or window <= 0 or q_len <= window:
+            return None
+        blk = np.arange(q_len, dtype=np.int32)
+        allowed = np.abs(blk[:, None] - blk[None, :]) < window
+        mask_np = np.where(allowed, 0.0, -np.inf).astype(np.float32)
+        return mx.broadcast_to(mx.array(mask_np, dtype=dtype)[None, None, :, :], (B, 1, q_len, q_len))
+
+    slots = np.arange(eff_cap, dtype=np.int32)
+    q_rel = np.arange(q_len, dtype=np.int32)
+    mask_np = np.full((B, 1, q_len, eff_cap + q_len), -np.inf, dtype=np.float32)
+    sliding = layer_type == "sliding_attention" and window > 0
+
+    for b, ctx in enumerate(ctxs):
+        stored_n = int(ctx.stored)
+        cap_b = int(ctx.capacity)
+        write_p = int(ctx.write_idx)
+        base_p = int(ctx.base_pos)
+        is_full = stored_n >= cap_b and eff_cap == cap_b
+        if is_full:
+            chrono = (slots - write_p + eff_cap) % eff_cap
+            valid_slot = np.ones((eff_cap,), dtype=bool)
+        else:
+            chrono = slots
+            valid_slot = slots < stored_n
+        if window > 0:
+            min_chrono = max(stored_n - (window - 1), 0)
+            valid_slot = valid_slot & (chrono >= min_chrono)
+
+        blk_pos = int(anchor_positions[b]) + q_rel
+        q_pos = blk_pos[:, None]
+        if sliding:
+            slot_pos = base_p + chrono
+            ctx_allowed = valid_slot[None, :] & (np.abs(q_pos - slot_pos[None, :]) < window)
+            blk_allowed = np.abs(q_pos - blk_pos[None, :]) < window
+        else:
+            ctx_allowed = np.broadcast_to(valid_slot[None, :], (q_len, eff_cap))
+            blk_allowed = np.ones((q_len, q_len), dtype=bool)
+        mask_np[b, 0, :, :eff_cap] = np.where(ctx_allowed, 0.0, -np.inf)
+        mask_np[b, 0, :, eff_cap:] = np.where(blk_allowed, 0.0, -np.inf)
+
+    return mx.array(mask_np, dtype=dtype)
+
+
+def _coerce_batch_lattices(raw_batch: Any, anchor_ids: Sequence[int]) -> list[CandidateLattice]:
+    """Normalize return values from an optional ``drafter.draft_lattice_batch`` hook."""
+    B = len(anchor_ids)
+    if isinstance(raw_batch, dict):
+        cands = raw_batch["candidates"]
+        unary = raw_batch["unary"]
+        s0 = raw_batch["scores0"]
+        se = raw_batch["scores_edges"]
+        mx.eval(cands, unary, s0, se)
+        c_np = np.asarray(cands, dtype=np.int32)
+        u_np = np.asarray(unary, dtype=np.float32)
+        s0_np = np.asarray(s0, dtype=np.float32)
+        se_np = np.asarray(se, dtype=np.float32)
+        return [
+            CandidateLattice(
+                candidates=c_np[b],
+                unary=u_np[b],
+                scores0=s0_np[b],
+                scores_edges=se_np[b],
+                anchor_id=int(anchor_ids[b]),
+            )
+            for b in range(B)
+        ]
+    items = list(raw_batch)
+    if len(items) != B:
+        raise ValueError(f"draft_lattice_batch returned {len(items)} lattices for batch size {B}")
+    if all(isinstance(x, CandidateLattice) for x in items):
+        return items
+    to_eval: list[mx.array] = []
+    for d in items:
+        for key in ("candidates", "unary", "scores0", "scores_edges"):
+            if isinstance(d[key], mx.array):
+                to_eval.append(d[key])
+    if to_eval:
+        settle_owner_work(*to_eval)
+    return [
+        CandidateLattice(
+            candidates=np.asarray(items[b]["candidates"], dtype=np.int32),
+            unary=np.asarray(items[b]["unary"], dtype=np.float32),
+            scores0=np.asarray(items[b]["scores0"], dtype=np.float32),
+            scores_edges=np.asarray(items[b]["scores_edges"], dtype=np.float32),
+            anchor_id=int(anchor_ids[b]),
+        )
+        for b in range(B)
+    ]
+
+
+def _draft_lattices_batch(
+    dflash2: Any,
+    embed_fn: Callable[[mx.array], mx.array],
+    target_unembed: Any,
+    anchor_ids: Sequence[int],
+    ctxs: Sequence[Any],
+    *,
+    max_positions: int | None = None,
+    edge_weight: float = 1.0,
+    use_metal: bool = True,
+) -> list[CandidateLattice]:
+    """Run ONE shared 5-layer DFlash2 forward + LM head + selector across all ``B`` slots.
+
+    Automatically delegates to W8-3's ``drafter.draft_lattice_batch`` once available, and
+    otherwise shares every draft layer weight read, LM-head read, and top-K launch across
+    all ``B`` slots directly with 100% bit parity against ``B`` independent solo calls.
+    """
+    drafter = getattr(dflash2, "drafter", dflash2)
+    B = len(anchor_ids)
+    if B == 0:
+        return []
+    if len(ctxs) != B:
+        raise ValueError(f"Expected {B} ContextKv objects, got {len(ctxs)}")
+
+    batch_hook = getattr(drafter, "draft_lattice_batch", None)
+    if callable(batch_hook):
+        try:
+            raw = batch_hook(
+                embed_fn,
+                target_unembed,
+                [int(a) for a in anchor_ids],
+                list(ctxs),
+                edge_weight=edge_weight,
+                use_metal=use_metal,
+            )
+            return _coerce_batch_lattices(raw, anchor_ids)
+        except (TypeError, NotImplementedError):
+            pass
+
+    bs = int(drafter.cfg.block_size)
+    m_full = max(1, bs - 1)
+    m_used = m_full if max_positions is None else max(1, min(m_full, int(max_positions)))
+    aids = [int(a) for a in anchor_ids]
+
+    selector = getattr(drafter, "selector", None)
+    if selector is not None:
+        pred_rows = int(selector.pred_codebook.shape[0])
+        succ_rows = int(selector.succ_codebook.shape[0])
+        if drafter.cfg.effective_vocab_size > pred_rows or drafter.cfg.effective_vocab_size > succ_rows:
+            raise ValueError(
+                f"Selector codebooks ({pred_rows}, {succ_rows}) do not cover logits vocab ({drafter.cfg.effective_vocab_size})"
+            )
+        for aid in aids:
+            if aid < 0 or aid >= pred_rows:
+                raise ValueError(
+                    f"anchor_id ({aid}) out of bounds for predecessor_codebook ({pred_rows} rows)"
+                )
+
+    block_ids = mx.array(
+        [[aid] + [int(drafter.mask_token_id)] * (bs - 1) for aid in aids],
+        dtype=mx.int32,
+    )
+    x = embed_fn(block_ids).astype(drafter.hidden_norm.dtype)
+    anchor_positions = [int(ctx.logical_len) for ctx in ctxs]
+    anchor_pos_mx = mx.array(anchor_positions, dtype=mx.int32)
+
+    caps = [int(ctx.capacity) for ctx in ctxs]
+    same_cap = len(set(caps)) == 1
+    max_stored = max((int(ctx.stored) for ctx in ctxs), default=0)
+    all_unwrapped = all(
+        int(ctx.stored) < int(ctx.capacity) and int(ctx.write_idx) == int(ctx.stored)
+        for ctx in ctxs
+    )
+    if max_stored == 0:
+        eff_cap = 0
+    elif all_unwrapped:
+        eff_cap = max_stored
+    elif same_cap:
+        eff_cap = caps[0]
+    else:
+        eff_cap = max_stored
+
+    masks_by_type: dict[tuple[str, int], mx.array | None] = {}
+    for li, layer in enumerate(drafter.layers):
+        normed = mx.fast.rms_norm(x, layer.input_norm, layer.eps)
+        attn_finish_dyn = None
+        if layer.attention_conv is not None:
+            attn_in, attn_finish_dyn = layer.attention_conv.prepare(normed, use_metal=use_metal)
+        else:
+            attn_in = normed
+
+        q = layer._project_q(attn_in, anchor_pos_mx)
+        bk = layer._project_k(attn_in, anchor_pos_mx)
+        bv = layer._project_v(attn_in)
+
+        if eff_cap == 0:
+            kv_k = bk
+            kv_v = bv
+            mkey = (layer.layer_type, layer.window)
+            if mkey not in masks_by_type:
+                masks_by_type[mkey] = _build_batch_ring_block_mask(
+                    layer.layer_type, 0, layer.window, bs, anchor_positions, ctxs, x.dtype
+                )
+            mask = masks_by_type[mkey]
+        else:
+            if all_unwrapped or not same_cap:
+                k_parts = []
+                v_parts = []
+                for ctx in ctxs:
+                    if all_unwrapped and ctx._keys[li] is not None and int(ctx._keys[li].shape[2]) >= eff_cap:
+                        k_parts.append(ctx._keys[li][:, :, :eff_cap, :])
+                        v_parts.append(ctx._values[li][:, :, :eff_cap, :])
+                    else:
+                        ok, ov, _ = ctx.ordered_kv(li)
+                        s_len = int(ok.shape[2])
+                        if s_len < eff_cap:
+                            pad_shape = (1, layer.n_kv_heads, eff_cap - s_len, layer.head_dim)
+                            ok = mx.concatenate([ok, mx.zeros(pad_shape, dtype=bk.dtype)], axis=2)
+                            ov = mx.concatenate([ov, mx.zeros(pad_shape, dtype=bv.dtype)], axis=2)
+                        elif s_len > eff_cap:
+                            ok = ok[:, :, -eff_cap:, :]
+                            ov = ov[:, :, -eff_cap:, :]
+                        k_parts.append(ok.astype(bk.dtype))
+                        v_parts.append(ov.astype(bv.dtype))
+                ctx_k = mx.concatenate(k_parts, axis=0)
+                ctx_v = mx.concatenate(v_parts, axis=0)
+            else:
+                ctx_k = mx.concatenate([ctx._keys[li] for ctx in ctxs], axis=0)
+                ctx_v = mx.concatenate([ctx._values[li] for ctx in ctxs], axis=0)
+            kv_k = mx.concatenate([ctx_k, bk], axis=2)
+            kv_v = mx.concatenate([ctx_v, bv], axis=2)
+            mkey = (layer.layer_type, layer.window)
+            if mkey not in masks_by_type:
+                masks_by_type[mkey] = _build_batch_ring_block_mask(
+                    layer.layer_type, eff_cap, layer.window, bs, anchor_positions, ctxs, x.dtype
+                )
+            mask = masks_by_type[mkey]
+
+        attn = mx.fast.scaled_dot_product_attention(
+            q, kv_k, kv_v, scale=layer.head_dim**-0.5, mask=mask
+        )
+        attn_flat = attn.transpose(0, 2, 1, 3).reshape(B, bs, layer.n_heads * layer.head_dim)
+        o_out = layer.o_proj(attn_flat)
+        if layer.attention_conv is not None and attn_finish_dyn is not None:
+            o_out = layer.attention_conv.finish(o_out, attn_finish_dyn, use_metal=use_metal)
+        x = x + o_out
+
+        ff_normed = mx.fast.rms_norm(x, layer.post_attn_norm, layer.eps)
+        mlp_finish_dyn = None
+        if layer.mlp_conv is not None:
+            mlp_in, mlp_finish_dyn = layer.mlp_conv.prepare(ff_normed, use_metal=use_metal)
+        else:
+            mlp_in = ff_normed
+        gate = layer.gate_proj(mlp_in)
+        up = layer.up_proj(mlp_in)
+        mlp_out = layer.down_proj(nn.silu(gate) * up)
+        if layer.mlp_conv is not None and mlp_finish_dyn is not None:
+            mlp_out = layer.mlp_conv.finish(mlp_out, mlp_finish_dyn, use_metal=use_metal)
+        x = x + mlp_out
+
+    blk_hidden = mx.fast.rms_norm(x, drafter.norm, drafter.cfg.rms_norm_eps)
+    draft_hidden = blk_hidden[:, 1 : 1 + m_used, :]  # [B, m_used, H]
+    logits = drafter.draft_logits(draft_hidden, target_unembed)  # [B, m_used, V]
+    vocab = int(logits.shape[-1])
+
+    if selector is not None:
+        k_top = min(int(selector.top_k), vocab)
+        cands_2d, unary_2d = topk_logits_sharded(
+            logits.reshape(B * m_used, vocab), k_top, use_metal=use_metal
+        )
+        cands_3d = cands_2d.reshape(B, m_used, k_top).astype(mx.int32)
+        unary_3d = unary_2d.reshape(B, m_used, k_top).astype(mx.float32)
+        h_proj = selector.hidden_projection(draft_hidden)  # [B, m_used, rank]
+        s0_list: list[mx.array] = []
+        se_list: list[mx.array] = []
+        for b in range(B):
+            s0_b, se_b = selector_edge_scores(
+                cands_3d[b],
+                unary_3d[b],
+                h_proj[b],
+                selector.pred_codebook,
+                selector.succ_codebook,
+                aids[b],
+                softcap=selector.softcap,
+                softcap_mode=selector.softcap_mode,
+                edge_weight=edge_weight,
+                use_metal=use_metal,
+            )
+            s0_list.append(s0_b)
+            se_list.append(se_b)
+        # ONE single host sync for all B lattices combined!
+        settle_owner_work(cands_3d, unary_3d, *s0_list, *se_list)
+        c_np = np.asarray(cands_3d, dtype=np.int32)
+        u_np = np.asarray(unary_3d, dtype=np.float32)
+        return [
+            CandidateLattice(
+                candidates=c_np[b],
+                unary=u_np[b],
+                scores0=np.asarray(s0_list[b], dtype=np.float32),
+                scores_edges=np.asarray(se_list[b], dtype=np.float32),
+                anchor_id=aids[b],
+            )
+            for b in range(B)
+        ]
+
+    k_top = min(16, vocab)
+    cands_2d, unary_2d = topk_logits_sharded(
+        logits.reshape(B * m_used, vocab), k_top, use_metal=use_metal
+    )
+    cands_3d = cands_2d.reshape(B, m_used, k_top).astype(mx.int32)
+    unary_3d = unary_2d.reshape(B, m_used, k_top).astype(mx.float32)
+    settle_owner_work(cands_3d, unary_3d)
+    c_np = np.asarray(cands_3d, dtype=np.int32)
+    u_np = np.asarray(unary_3d, dtype=np.float32)
+    out_lattices: list[CandidateLattice] = []
+    for b in range(B):
+        s0_b = u_np[b, 0]
+        se_b = (
+            np.broadcast_to(u_np[b, 1:, None, :], (m_used - 1, k_top, k_top)).copy()
+            if m_used > 1
+            else np.zeros((0, k_top, k_top), dtype=np.float32)
+        )
+        out_lattices.append(
+            CandidateLattice(
+                candidates=c_np[b],
+                unary=u_np[b],
+                scores0=s0_b,
+                scores_edges=se_b,
+                anchor_id=aids[b],
+            )
+        )
+    return out_lattices
+
+
+def _walk_greedy_tree_from_argmax(
+    tree: DraftTree,
+    row_argmax: Sequence[int],
+    *,
+    stop_token_ids: frozenset[int],
+    remaining: int,
+):
+    """Exact greedy tree verification walk using pre-synced ``argmax`` IDs."""
+    from .dflash2.tree import TreeVerificationResult, _apply_stop_and_budget
+
+    cur = 0
+    path_rows = [0]
+    emitted: list[int] = []
+    outcomes: list[tuple[int, int, float, bool, bool]] = []
+    while True:
+        target_tok = int(row_argmax[cur])
+        emitted.append(target_tok)
+        matched_child = None
+        for child in tree.children_of[cur]:
+            if int(tree.tokens[child]) == target_tok:
+                matched_child = child
+                outcomes.append(
+                    (
+                        child,
+                        int(tree.depths[child]),
+                        float(tree.node_q_cond[child]),
+                        True,
+                        bool(tree.node_is_copy[child]),
+                    )
+                )
+                break
+            outcomes.append(
+                (
+                    child,
+                    int(tree.depths[child]),
+                    float(tree.node_q_cond[child]),
+                    False,
+                    bool(tree.node_is_copy[child]),
+                )
+            )
+        if matched_child is None:
+            break
+        cur = matched_child
+        path_rows.append(cur)
+
+    kept_path, final_tokens, stopped, acc_count = _apply_stop_and_budget(
+        path_rows, emitted, stop_token_ids=stop_token_ids, remaining=remaining
+    )
+    return TreeVerificationResult(
+        accepted_count=acc_count,
+        path_rows=kept_path,
+        emitted_tokens=final_tokens,
+        stopped=stopped,
+        kept_rows=len(kept_path),
+        node_outcomes=outcomes,
+    )
+
+
+def _step_batch_dflash2_round(
+    rt: Any,
+    active: list[_BatchSlot],
+    batch_cache: list[Any],
+    *,
+    isolate_slot_errors: bool = False,
+) -> tuple[list[_BatchSlot], list[_BatchSlot]]:
+    """Run one shared-weight batched DFlash2 tree speculative decode round across ``active``.
+
+    Shares every DFlash2 draft weight read, target trunk weight read (via ``PANEL_V2`` /
+    ``PANEL`` MoE on ``B * W`` rows), target LM head read, and ``ContextKv`` context
+    projection across all active slots, while preserving 100% lossless per-slot tree
+    verification and zero cross-slot contamination.
+    """
+    round_started = time.perf_counter()
+    B = len(active)
+    for slot in active:
+        slot.max_batch_size_observed = max(slot.max_batch_size_observed, B)
+
+    dflash2 = rt.dflash2
+    anchors = [slot.tokens[-1] for slot in active]
+    copied_by_row: list[list[int] | None] = [
+        None
+        if slot.steer_active
+        else slot.copy.propose(slot.tokens, slot.remaining, slot.request.constraint)
+        for slot in active
+    ]
+    any_copy = any(bool(c) for c in copied_by_row)
+    w_round = _choose_batch_dflash2_width(dflash2, active, copy_active=any_copy)
+    use_metal = bool(mx.default_device() == mx.gpu and mx.metal.is_available())
+
+    # 1. Batched 5-layer DFlash2 draft forward + per-slot tree construction.
+    trees: list[DraftTree] = []
+    copy_spliced: list[bool] = [False] * B
+    if w_round <= 1:
+        trees = [_make_root_only_tree(a) for a in anchors]
+    else:
+        lattices = _draft_lattices_batch(
+            dflash2,
+            rt.model.embed_tokens,
+            rt.model.unembed,
+            anchors,
+            [slot.dflash_ctx for slot in active],
+            max_positions=w_round - 1,
+            use_metal=use_metal,
+        )
+        max_children = int(getattr(dflash2, "max_children", 4))
+        for b, slot in enumerate(active):
+            slot_w = 1 if slot.remaining <= 1 else w_round
+            if slot_w <= 1:
+                trees.append(_make_root_only_tree(anchors[b]))
+                continue
+            temp = float(slot.sampler.temperature or 0.0)
+            cal = slot.dflash_calib if slot.dflash_calib is not None else dflash2.calib
+            copy_ids = copied_by_row[b]
+            if temp <= 0.0:
+                tree = build_draft_tree(
+                    lattices[b],
+                    max_width=slot_w,
+                    max_children=max_children,
+                    temperature=0.0,
+                    calib=cal,
+                )
+                if copy_ids:
+                    splice_cap = min(32, tree.width + len(copy_ids))
+                    tree = splice_copy_chain(tree, copy_ids, max_width=splice_cap, calib=cal)
+                    tree = tree.best_first_prune(slot_w)
+            else:
+                copy_reserve = (
+                    min(len(copy_ids), max(1, slot_w // 2))
+                    if (copy_ids and slot_w > 1)
+                    else 0
+                )
+                tree = build_draft_tree(
+                    lattices[b],
+                    max_width=max(1, slot_w - copy_reserve),
+                    max_children=max_children,
+                    temperature=temp,
+                    calib=cal,
+                    rng=slot.draft_rng,
+                    seed=None,
+                )
+                if copy_ids:
+                    tree = splice_copy_chain(tree, copy_ids, max_width=slot_w, calib=cal)
+            copy_spliced[b] = tree.has_copy_nodes
+            trees.append(tree)
+    draft_s = max(0.0, time.perf_counter() - round_started)
+
+    # 2. ONE shared target tree verify forward across all B slots (B * W_pad <= 32 rows).
+    verify_started = time.perf_counter()
+    capture_ids = tuple(
+        getattr(dflash2, "capture_ids", ()) or getattr(rt.model, "capture_ids", ())
+    )
+    logits, features, pending = batch_tree_verify_step(
+        rt.model,
+        trees,
+        batch_cache,
+        capture_ids=capture_ids,
+    )
+    V = int(logits.shape[-1])
+
+    # 3. 100% mathematically lossless per-slot tree verification.
+    ver_by_row: list[Any] = [None] * B
+    batch_ver_hook = getattr(dflash2, "verify_trees_batch", None)
+    used_batch_ver_hook = False
+    if callable(batch_ver_hook) and not any(slot.request.cancel_requested() for slot in active):
+        try:
+            hook_out = batch_ver_hook(
+                trees,
+                logits,
+                temperatures=[float(s.sampler.temperature or 0.0) for s in active],
+                top_ps=[float(s.sampler.top_p) for s in active],
+                top_ks=[int(s.sampler.top_k or 0) for s in active],
+                min_ps=[float(getattr(s.sampler, "min_p", 0.0) or 0.0) for s in active],
+                stop_token_ids=[s.stop for s in active],
+                remainings=[s.remaining for s in active],
+                rngs=[s.rng for s in active],
+            )
+            if hook_out is not None and len(hook_out) == B:
+                ver_by_row = list(hook_out)
+                used_batch_ver_hook = True
+        except (TypeError, NotImplementedError):
+            used_batch_ver_hook = False
+
+    greedy_mask = [bool(slot.is_greedy and not slot.steer_active) for slot in active]
+    greedy_argmax_grid: list[list[int]] | None = None
+    greedy_finite_list: list[bool] | None = None
+    if not used_batch_ver_hook and any(greedy_mask):
+        finite_b = mx.all(mx.isfinite(logits), axis=(1, 2))
+        argmax_bxw = mx.argmax(logits, axis=-1)
+        settle_owner_work(finite_b, argmax_bxw)
+        greedy_finite_list = [bool(x) for x in finite_b.tolist()]
+        greedy_argmax_grid = [[int(t) for t in row] for row in argmax_bxw.tolist()]
+
+    verify_forward_s = max(0.0, time.perf_counter() - verify_started)
+
+    emitted_by_row: list[list[int]] = [[] for _ in range(B)]
+    path_rows_by_row: list[list[int]] = [[0] for _ in range(B)]
+    accepted_by_row: list[int] = [0] * B
+    rejected_by_row: list[int] = [0] * B
+    outcomes_by_row: list[list[tuple[int, int, float, bool, bool]]] = [[] for _ in range(B)]
+
+    for b, slot in enumerate(active):
+        if slot.request.cancel_requested():
+            slot.cancelled = True
+            continue
+        tree_b = trees[b]
+        try:
+            ver = ver_by_row[b]
+            if ver is None:
+                if greedy_mask[b] and greedy_argmax_grid is not None and greedy_finite_list is not None:
+                    if not greedy_finite_list[b]:
+                        raise NonFiniteLogitsError(
+                            "Target logits contain non-finite values",
+                            vocab_size=V,
+                        )
+                    ver = _walk_greedy_tree_from_argmax(
+                        tree_b,
+                        greedy_argmax_grid[b][: tree_b.width],
+                        stop_token_ids=slot.stop,
+                        remaining=slot.remaining,
+                    )
+                else:
+                    try:
+                        ver = verify_tree(
+                            tree_b,
+                            logits[b, : tree_b.width],
+                            temperature=float(slot.sampler.temperature or 0.0),
+                            top_p=float(slot.sampler.top_p),
+                            top_k=int(slot.sampler.top_k or 0),
+                            min_p=float(getattr(slot.sampler, "min_p", 0.0) or 0.0),
+                            stop_token_ids=slot.stop,
+                            remaining=slot.remaining,
+                            rng=slot.rng,
+                            seed=None,
+                        )
+                    except ValueError as val_exc:
+                        if "non-finite" in str(val_exc).lower():
+                            raise NonFiniteLogitsError(str(val_exc), vocab_size=V) from val_exc
+                        raise
+
+            raw_emitted = [int(t) for t in ver.emitted_tokens]
+            raw_path = [int(r) for r in ver.path_rows]
+            kept_emitted: list[int] = []
+            for idx_tok, tok in enumerate(raw_emitted):
+                slot.observe_emitted(tok)
+                kept_emitted.append(tok)
+                repeated = (
+                    slot.repetition is not None
+                    and slot.repetition.observe(slot.tokens, kept_emitted) is not None
+                )
+                engaged_now = False
+                if slot.guard is not None:
+                    slot.guard.observe([*slot.tokens, *kept_emitted])
+                    engaged_now = slot.guard.steering_active
+                stopping = (
+                    repeated
+                    or tok in slot.stop
+                    or len(slot.tokens) + len(kept_emitted) >= slot.request.max_tokens
+                )
+                if stopping or (engaged_now and idx_tok + 1 < len(raw_emitted)):
+                    break
+
+            kept_n = min(len(raw_path), max(1, len(kept_emitted)))
+            final_path = raw_path[:kept_n]
+            acc_b = max(0, kept_n - 1)
+            rej_b = sum(1 for o in ver.node_outcomes if not o[3])
+            emitted_by_row[b] = kept_emitted
+            path_rows_by_row[b] = final_path
+            accepted_by_row[b] = acc_b
+            rejected_by_row[b] = rej_b
+            outcomes_by_row[b] = list(ver.node_outcomes)
+        except Exception as slot_exc:
+            if not (isolate_slot_errors or slot.isolate_errors):
+                raise
+            slot.slot_error = slot_exc
+            slot.finished = True
+            emitted_by_row[b] = []
+            path_rows_by_row[b] = [0]
+            accepted_by_row[b] = 0
+            rejected_by_row[b] = 0
+            outcomes_by_row[b] = []
+
+    # 4. Batched tree commit: KV + 4 short-conv tails + shared batched ContextKv update.
+    batch_tree_commit_step(
+        batch_cache,
+        features,
+        pending,
+        path_rows_by_row,
+        dflash2=dflash2,
+        dflash_ctxs=[slot.dflash_ctx for slot in active],
+    )
+
+    round_s = max(0.0, time.perf_counter() - round_started)
+    verify_s = max(0.0, time.perf_counter() - verify_started)
+    still_active: list[_BatchSlot] = []
+    finished: list[_BatchSlot] = []
+    keep_indices: list[int] = []
+
+    for b, slot in enumerate(active):
+        if slot.slot_error is not None:
+            slot.finished = True
+            finished.append(slot)
+            continue
+        cal = slot.dflash_calib if slot.dflash_calib is not None else dflash2.calib
+        for _node_idx, depth_n, q_prob, acc_flag, is_cp in outcomes_by_row[b]:
+            cal.observe(q_prob, depth_n, acc_flag, is_copy=is_cp)
+        emitted = emitted_by_row[b]
+        slot.tokens.extend(emitted)
+        slot.rounds += 1
+        slot.dflash2_rounds_run += 1
+        proposed_b = max(0, trees[b].width - 1)
+        slot.drafted += proposed_b
+        slot.accepted += accepted_by_row[b]
+        slot.rejects += rejected_by_row[b]
+        slot.draft_s += draft_s
+        slot.verify_forward_s += verify_forward_s
+        slot.verify_s += verify_s
+        copy_nodes = int(np.sum(trees[b].node_is_copy)) if copy_spliced[b] else 0
+        copy_acc = sum(1 for o in outcomes_by_row[b] if o[3] and o[4])
+        slot.copy.observe(copy_nodes, copy_acc, len(slot.tokens), round_s)
+        if emitted:
+            slot.stream(emitted)
+        if slot.should_stop():
+            slot.finished = True
+            finished.append(slot)
+        else:
+            still_active.append(slot)
+            keep_indices.append(b)
+
+    if still_active and len(still_active) < B:
+        filter_inkling_batch_cache(batch_cache, keep_indices)
+    return still_active, finished
+
+
 def _step_batch_round(
     rt: Any,
     active: list[_BatchSlot],
@@ -1161,6 +2079,18 @@ def _step_batch_round(
     are captured onto ``slot.slot_error`` and that slot is retired cleanly without
     terminating healthy sibling slots.
     """
+    if _batch_can_use_dflash2(rt, active):
+        return _step_batch_dflash2_round(
+            rt,
+            active,
+            batch_cache,
+            isolate_slot_errors=isolate_slot_errors,
+        )
+    if any(slot.dflash2_rounds_run > 0 for slot in active):
+        # Earlier rounds ran on DFlash2 without updating bundled DSpark caches;
+        # fall back to exact W=1 batched AR instead of reading stale DSpark state.
+        effective_depth = 0
+
     round_started = time.perf_counter()
     B = len(active)
     for slot in active:
@@ -2071,7 +3001,12 @@ def generate_batch(
         if tokenizer is not None
         else frozenset()
     )
-    verify_rows = rt.drafter.width if rt.drafter is not None else 1
+    dflash2_rt = getattr(rt, "dflash2", None)
+    verify_rows = (
+        int(dflash2_rt.max_tree_width)
+        if dflash2_rt is not None and batch_dflash2_enabled()
+        else (rt.drafter.width if rt.drafter is not None else 1)
+    )
     prompt_indexes = SessionPromptIndexes.for_runtime(rt)
 
     slots: list[_BatchSlot] = []
@@ -2103,27 +3038,35 @@ def generate_batch(
                 else:
                     slot._pending_prompt_commit = None
                 slot.cache = None
+                slot.dflash_ctx = None
                 results[idx] = slot.finalize(rt, effective_depth=effective_depth)
             else:
                 active.append(slot)
 
         if active:
             batch_cache = merge_inkling_caches([slot.cache for slot in active])
+            defer_active_commit = len(active) >= 2
             for slot in active:
-                try:
-                    slot.flush_prompt_commit(rt)
-                finally:
-                    slot._pending_prompt_commit = None
-                    slot.cache = None
-            next_step = (
+                slot.cache = None
+                if not defer_active_commit:
+                    try:
+                        slot.flush_prompt_commit(rt)
+                    finally:
+                        slot._pending_prompt_commit = None
+            base_next_step = (
                 1 + effective_depth
                 if (rt.drafter is not None and effective_depth > 0)
                 else 1
             )
             while active:
+                round_next_step = (
+                    _choose_batch_dflash2_width(rt.dflash2, active)
+                    if _batch_can_use_dflash2(rt, active)
+                    else base_next_step
+                )
                 _prepare_decode_round_memory(
                     batch_cache,
-                    next_step,
+                    round_next_step,
                     max_remaining_tokens=max(slot.remaining for slot in active),
                     pressure_abort_check=pressure_abort_check,
                     decode_growth_check=decode_growth_check,
@@ -2132,6 +3075,15 @@ def generate_batch(
                     rt, active, batch_cache, effective_depth=effective_depth
                 )
                 for done_slot in newly_finished:
+                    if (
+                        not done_slot.cancelled
+                        and done_slot.callback_error is None
+                        and done_slot.slot_error is None
+                    ):
+                        done_slot.flush_prompt_commit(rt)
+                    else:
+                        done_slot._pending_prompt_commit = None
+                    done_slot.dflash_ctx = None
                     results[slot_index[id(done_slot)]] = done_slot.finalize(
                         rt, effective_depth=effective_depth
                     )
@@ -2139,6 +3091,7 @@ def generate_batch(
         for slot in slots:
             slot._pending_prompt_commit = None
             slot.cache = None
+            slot.dflash_ctx = None
 
     return [res for res in results if res is not None]
 
@@ -2461,7 +3414,12 @@ class InklingMTPBatchService:
                 if tokenizer is not None
                 else frozenset()
             )
-            verify_rows = rt.drafter.width if rt.drafter is not None else 1
+            dflash2_rt = getattr(rt, "dflash2", None)
+            verify_rows = (
+                int(dflash2_rt.max_tree_width)
+                if dflash2_rt is not None and batch_dflash2_enabled()
+                else (rt.drafter.width if rt.drafter is not None else 1)
+            )
             prompt_indexes = SessionPromptIndexes.for_runtime(rt)
 
             def build_slots(jobs: list[_ServiceJob]) -> list[tuple[_ServiceJob, _BatchSlot]]:
@@ -2541,15 +3499,17 @@ class InklingMTPBatchService:
             with self._condition:
                 self._batched_runs += 1
             batch_cache = merge_inkling_caches([slot.cache for _, slot in active_pairs])
+            defer_active_commit = len(active_pairs) >= 2
             for _, merged_slot in active_pairs:
-                try:
-                    merged_slot.flush_prompt_commit(rt)
-                finally:
-                    merged_slot._pending_prompt_commit = None
-                    merged_slot.cache = None
+                merged_slot.cache = None
+                if not defer_active_commit:
+                    try:
+                        merged_slot.flush_prompt_commit(rt)
+                    finally:
+                        merged_slot._pending_prompt_commit = None
             merged_slot = None
 
-            next_step = (
+            base_next_step = (
                 1 + effective_depth
                 if (rt.drafter is not None and effective_depth > 0)
                 else 1
@@ -2593,11 +3553,7 @@ class InklingMTPBatchService:
                                 )
                                 try:
                                     for _pair_job, pair_slot in new_pairs:
-                                        try:
-                                            pair_slot.flush_prompt_commit(rt)
-                                        finally:
-                                            pair_slot._pending_prompt_commit = None
-                                            pair_slot.cache = None
+                                        pair_slot.cache = None
                                     extend_inkling_batch_cache(batch_cache, new_cache)
                                 finally:
                                     new_cache = None
@@ -2615,10 +3571,16 @@ class InklingMTPBatchService:
 
                 # Honor sustained-pressure abort, reprice global KV bank growth, and
                 # pre-grow global banks BEFORE dispatching the next decode round.
+                slots_peek = [slot for _, slot in active_pairs]
+                round_next_step = (
+                    _choose_batch_dflash2_width(rt.dflash2, slots_peek)
+                    if _batch_can_use_dflash2(rt, slots_peek)
+                    else base_next_step
+                )
                 try:
                     _prepare_decode_round_memory(
                         batch_cache,
-                        next_step,
+                        round_next_step,
                         max_remaining_tokens=max(
                             (slot.remaining for _, slot in active_pairs),
                             default=0,
@@ -2642,7 +3604,7 @@ class InklingMTPBatchService:
                     self._batch_histogram[B] += 1
 
                 job_by_slot = {id(slot): job for job, slot in active_pairs}
-                slots_in = [slot for _, slot in active_pairs]
+                slots_in = slots_peek
                 still_active, newly_finished = _step_batch_round(
                     rt,
                     slots_in,
@@ -2655,11 +3617,20 @@ class InklingMTPBatchService:
                     done_job = job_by_slot[id(done_slot)]
                     try:
                         if done_slot.slot_error is not None:
+                            done_slot._pending_prompt_commit = None
+                            done_slot.dflash_ctx = None
                             _fail_job(done_job, done_slot.slot_error)
                             continue
                         if done_slot.callback_error is not None:
+                            done_slot._pending_prompt_commit = None
+                            done_slot.dflash_ctx = None
                             _fail_job(done_job, done_slot.callback_error)
                             continue
+                        if not done_slot.cancelled and not done_job.request.cancel_requested():
+                            done_slot.flush_prompt_commit(rt)
+                        else:
+                            done_slot._pending_prompt_commit = None
+                        done_slot.dflash_ctx = None
                         res = done_slot.finalize(rt, effective_depth=effective_depth)
                         with self._condition:
                             self._accepted_drafts += int(done_slot.accepted)
@@ -2670,6 +3641,8 @@ class InklingMTPBatchService:
                             self._publish_result(done_job, res)
                             _release_owned(done_job)
                     except BaseException as done_exc:
+                        done_slot._pending_prompt_commit = None
+                        done_slot.dflash_ctx = None
                         _fail_job(done_job, done_exc)
                 active_pairs = [(job_by_slot[id(s)], s) for s in still_active]
                 done_slot = None
@@ -2677,6 +3650,7 @@ class InklingMTPBatchService:
                 newly_finished = None
                 job_by_slot = None
                 slots_in = None
+                slots_peek = None
                 still_active = None
         except BaseException as exc:
             with self._condition:
@@ -2690,6 +3664,7 @@ class InklingMTPBatchService:
             for _, slot in active_pairs:
                 slot._pending_prompt_commit = None
                 slot.cache = None
+                slot.dflash_ctx = None
             for job in list(owned_jobs.values()):
                 if not job.future.done():
                     if job.request.cancel_requested():

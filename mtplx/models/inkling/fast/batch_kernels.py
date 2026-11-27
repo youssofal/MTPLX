@@ -66,6 +66,11 @@ from ..model import clip_heads, norm, read_blocks, stock_linear, temporal_order_
 from ..precision import AffineWeight
 from ..projection import stock_messages
 
+try:
+    from . import attend_nax as _attend_nax
+except ImportError:
+    _attend_nax = None
+
 BATCH_FAST_VERIFY_ENV = "MTPLX_INKLING_BATCH_FAST_VERIFY"
 BATCH_NATIVE_REPLAY_ENV = "MTPLX_INKLING_BATCH_NATIVE_REPLAY"
 BATCH_SKINNY_LINEAR_ENV = "MTPLX_INKLING_BATCH_SKINNY_LINEAR"
@@ -73,6 +78,8 @@ BATCH_FUSED_STAGE_A_ENV = "MTPLX_INKLING_BATCH_FUSED_STAGE_A"
 BATCH_FUSED_STAGE_C_ENV = "MTPLX_INKLING_BATCH_FUSED_STAGE_C"
 BATCH_VERIFY_SITE_NAME = "inkling.batch_verify"
 _BATCH_VERIFY_SITE_ATTR = "_mtplx_inkling_batch_verify_site"
+BATCH_TREE_VERIFY_SITE_NAME = "inkling.batch_tree_verify"
+_BATCH_TREE_VERIFY_SITE_ATTR = "_mtplx_inkling_batch_tree_verify_site"
 MAX_FAST_BATCH_ROWS = 64
 _SKINNY_LINEAR_MIN_M = 13
 _SKINNY_LINEAR_MAX_M = 32
@@ -375,6 +382,189 @@ def batch_short_conv(
     return out, tail_out, tape_out
 
 
+_BATCH_TREE_SHORT_CONV_BODY = """
+    // Per-slot tree-aware static or dynamic short convolution across [B, W, C].
+    // Uses independent 3D hist_idx[b, r, lag] (values < keep read prev[b, idx, c],
+    // values >= keep read x[b, idx - keep, c]) so every batch slot has its own tree.
+    const uint c = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint b = thread_position_in_grid.z;
+    const uint width = uint(x_shape[2]);
+    const uint W = uint(x_shape[1]);
+    if (c >= width || r >= W || b >= uint(x_shape[0])) return;
+
+    constexpr uint keep = uint(SIZE - 1);
+    const float xval = static_cast<float>(
+        x[size_t(b) * x_strides[0] + size_t(r) * x_strides[1] + size_t(c) * x_strides[2]]
+    );
+
+    float acc = 0.0f;
+    if (DYNAMIC) {
+        const uint head = c / (width / uint(HEADS));
+        for (uint lag = 0u; lag < uint(SIZE); ++lag) {
+            const int idx = hist_idx[
+                size_t(b) * hist_idx_strides[0]
+                + size_t(r) * hist_idx_strides[1]
+                + size_t(lag) * hist_idx_strides[2]
+            ];
+            float hv;
+            if (idx < int(keep)) {
+                hv = HAS_PREV
+                    ? prev[size_t(b) * prev_strides[0] + size_t(idx) * prev_strides[1] + size_t(c) * prev_strides[2]]
+                    : 0.0f;
+            } else {
+                hv = static_cast<float>(
+                    x[size_t(b) * x_strides[0] + size_t(idx - int(keep)) * x_strides[1] + size_t(c) * x_strides[2]]
+                );
+            }
+            const float offset = static_cast<float>(
+                change[size_t(b) * change_strides[0] + size_t(r) * change_strides[1]
+                       + size_t(head * uint(SIZE) + lag) * change_strides[2]]
+            );
+            const float coeff = weight[size_t(lag) * weight_strides[0] + size_t(c) * weight_strides[1]] + offset;
+            const float prod = hv * coeff;
+            acc = acc + prod;
+        }
+    } else {
+        for (uint j = 0u; j < uint(SIZE); ++j) {
+            const uint lag = uint(SIZE - 1) - j;
+            const int idx = hist_idx[
+                size_t(b) * hist_idx_strides[0]
+                + size_t(r) * hist_idx_strides[1]
+                + size_t(lag) * hist_idx_strides[2]
+            ];
+            float hv;
+            if (idx < int(keep)) {
+                hv = HAS_PREV
+                    ? prev[size_t(b) * prev_strides[0] + size_t(idx) * prev_strides[1] + size_t(c) * prev_strides[2]]
+                    : 0.0f;
+            } else {
+                hv = static_cast<float>(
+                    x[size_t(b) * x_strides[0] + size_t(idx - int(keep)) * x_strides[1] + size_t(c) * x_strides[2]]
+                );
+            }
+            acc += hv * weight[size_t(j) * weight_strides[0] + size_t(c) * weight_strides[1]];
+        }
+    }
+
+    const float value = (xval + acc) / as_type<float>(uint(DIVISOR));
+    const size_t out_idx = (size_t(b) * size_t(W) + size_t(r)) * size_t(width) + size_t(c);
+#if HAS_RESIDUAL
+    float joined = static_cast<float>(static_cast<T>(value));
+    if (HAS_ADD) {
+        joined = joined + static_cast<float>(
+            add[size_t(b) * add_strides[0] + size_t(r) * add_strides[1] + size_t(c) * add_strides[2]]
+        );
+    }
+    out[out_idx] = static_cast<U>(joined);
+#else
+    out[out_idx] = static_cast<T>(value);
+#endif
+"""
+
+
+@lru_cache(maxsize=4)
+def _batch_tree_short_conv_kernel(has_residual: bool):
+    in_names = ["x", "prev", "weight", "change", "hist_idx"] + (["add"] if has_residual else [])
+    return launch_limits.kernel(
+        name=f"mtplx_inkling_batch_tree_short_conv{'_res' if has_residual else ''}",
+        input_names=in_names,
+        output_names=["out"],
+        header=f"#define HAS_RESIDUAL {int(has_residual)}\n",
+        source=_BATCH_TREE_SHORT_CONV_BODY,
+        ensure_row_contiguous=False,
+    )
+
+
+def batch_tree_short_conv(
+    x: mx.array,
+    prev: mx.array | None,
+    weight: mx.array,
+    hist_idx: mx.array,
+    change: mx.array | None = None,
+    *,
+    add: mx.array | None = None,
+    out_dtype=None,
+    use_metal: bool | None = None,
+) -> mx.array:
+    """Batched per-slot tree-aware static or dynamic short convolution across ``[B, W, C]``."""
+    B, W, C = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+    size = int(weight.shape[0])
+    keep = size - 1
+    dynamic = change is not None
+    heads = int(change.shape[-1]) // size if dynamic else 1
+    has_residual = out_dtype is not None
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    h_idx = hist_idx if hist_idx.dtype == mx.int32 else hist_idx.astype(mx.int32)
+
+    if (
+        gpu
+        and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
+        and weight.dtype == mx.float32
+        and size >= 2
+        and W >= 1
+        and h_idx.shape == (B, W, size)
+        and (prev is None or (prev.dtype == mx.float32 and prev.shape == (B, keep, C)))
+    ):
+        prev_in = prev if prev is not None else _dummy_f32_3d()
+        change_in = change if dynamic else x
+        inputs = [x, prev_in, weight, change_in, h_idx]
+        if has_residual:
+            inputs.append(add if add is not None else x)
+        (out,) = _batch_tree_short_conv_kernel(has_residual)(
+            inputs=inputs,
+            template=[
+                ("T", x.dtype),
+                ("U", out_dtype if has_residual else x.dtype),
+                ("SIZE", size),
+                ("HEADS", heads),
+                ("DYNAMIC", dynamic),
+                ("HAS_PREV", prev is not None),
+                ("HAS_ADD", add is not None),
+                ("DIVISOR", _conv_divisor_bits(size, dynamic)),
+            ],
+            grid=(C, W, B),
+            threadgroup=(min(256, max(1, C)), 1, 1),
+            output_shapes=[(B, W, C)],
+            output_dtypes=[out_dtype if has_residual else x.dtype],
+        )
+        return out
+
+    # Exact CPU / fallback path matching dflash2.bridge.tree_short_conv per slot b.
+    xf = x.astype(mx.float32)
+    prev_f = mx.zeros((B, keep, C), dtype=mx.float32) if prev is None else prev.astype(mx.float32)
+    history = mx.concatenate([prev_f, xf], axis=1)  # [B, keep + W, C]
+    if not dynamic:
+        weighted = mx.zeros((B, W, C), dtype=mx.float32)
+        for j in range(size):
+            lag = size - 1 - j
+            idx_lag = h_idx[:, :, lag]  # [B, W]
+            rows_lag = mx.take_along_axis(history, idx_lag[:, :, None], axis=1)
+            coeff = weight[j].astype(mx.float32)
+            weighted = weighted + rows_lag * coeff[None, None, :]
+        divisor = math.sqrt(size + 1)
+    else:
+        offsets = change.astype(mx.float32).reshape(B, W, heads, size)
+        head_ch = C // heads
+        weighted = mx.zeros((B, W, heads, head_ch), dtype=mx.float32)
+        for lag in range(size):
+            idx_lag = h_idx[:, :, lag]  # [B, W]
+            rows_lag = mx.take_along_axis(history, idx_lag[:, :, None], axis=1).reshape(
+                B, W, heads, head_ch
+            )
+            coeff = weight[lag].astype(mx.float32).reshape(heads, head_ch) + offsets[..., lag, None]
+            weighted = weighted + rows_lag * coeff
+        weighted = weighted.reshape(B, W, C)
+        divisor = math.sqrt(2 * size + 1)
+    out = ((xf + weighted) / divisor).astype(x.dtype)
+    if has_residual:
+        joined = out.astype(mx.float32)
+        if add is not None:
+            joined = joined + add.astype(mx.float32)
+        out = joined.astype(out_dtype)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 2. Compiled Metal Batched Heads (Clip + Value Norm + Global Log Scaling)
 # ---------------------------------------------------------------------------
@@ -399,7 +589,12 @@ _BATCH_HEADS_BODY = """
     float tau = 1.0f;
     if (GLOBAL) {
         const int off_b = offsets[size_t(b) * offsets_strides[0]];
+#if TREE_MODE
+        const int dep_bw = depths[size_t(b) * uint(W) + w];
+        const float place = static_cast<float>(off_b + dep_bw + 1);
+#else
         const float place = static_cast<float>(off_b + int(w) + 1);
+#endif
         const float over = place / as_type<float>(uint(LOG_FLOOR));
         const float kept = metal::isnan(over) ? over : (over > 1.0f ? over : 1.0f);
         tau = 1.0f + as_type<float>(uint(LOG_ALPHA)) * metal::precise::log(kept);
@@ -499,12 +694,16 @@ _BATCH_HEADS_BODY = """
 """
 
 
-@lru_cache(maxsize=1)
-def _batch_heads_kernel():
+@lru_cache(maxsize=2)
+def _batch_heads_kernel(tree_mode: bool = False):
+    in_names = ["qlin", "rlin", "kc", "vc", "qscale", "rscale", "offsets"] + (
+        ["depths"] if tree_mode else []
+    )
     return launch_limits.kernel(
-        name="mtplx_inkling_batch_heads",
-        input_names=["qlin", "rlin", "kc", "vc", "qscale", "rscale", "offsets"],
+        name="mtplx_inkling_batch_tree_heads" if tree_mode else "mtplx_inkling_batch_heads",
+        input_names=in_names,
         output_names=["q_out", "rel_out", "k_out", "v_out"],
+        header=f"#define TREE_MODE {int(tree_mode)}\n",
         source=_BATCH_HEADS_BODY,
         ensure_row_contiguous=False,
     )
@@ -595,6 +794,111 @@ def batch_heads(
             else mx.array([int(x) for x in offsets_b], dtype=mx.int32)
         )
         pos = mx.arange(W, dtype=mx.int32)[None, :] + off_arr[:, None] + 1
+        tau = 1 + cfg["log_scaling_alpha"] * mx.log(mx.maximum(pos / cfg["log_scaling_n_floor"], 1))
+        q = (q.astype(mx.float32) * tau[:, :, None, None]).astype(q.dtype)
+        rel = (rel.astype(mx.float32) * tau[:, :, None, None]).astype(rel.dtype)
+    return q, rel, k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3)
+
+
+def batch_tree_heads(
+    layer,
+    q_lin: mx.array,
+    r_lin: mx.array,
+    k_conv: mx.array,
+    v_conv: mx.array,
+    offsets_b: mx.array,
+    depths_bxw: mx.array,
+    *,
+    use_metal: bool | None = None,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Tree-aware ``batch_heads`` applying global ``tau(offsets[b] + depths[b, w] + 1)``."""
+    B, W = int(q_lin.shape[0]), int(q_lin.shape[1])
+    cfg = layer.cfg
+    q_heads, head_dim = int(layer.q_scale.shape[0]), int(layer.q_scale.shape[1])
+    rel_dim = int(layer.r_scale.shape[1])
+    kv_heads = int(k_conv.shape[-1]) // head_dim
+    glob = not layer.sliding
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    dep_i32 = (
+        mx.contiguous(depths_bxw)
+        if depths_bxw.dtype == mx.int32 and depths_bxw.shape == (B, W)
+        else mx.contiguous(depths_bxw.astype(mx.int32).reshape(B, W))
+    )
+
+    if (
+        gpu
+        and q_lin.dtype in (mx.bfloat16, mx.float16, mx.float32)
+        and r_lin.dtype == q_lin.dtype
+        and k_conv.dtype == q_lin.dtype
+        and v_conv.dtype == q_lin.dtype
+        and head_dim <= 128
+        and rel_dim <= 64
+    ):
+        slots = q_heads + 2 * kv_heads
+        per_group = 8
+        groups = -(-(B * W * slots) // per_group)
+        if isinstance(offsets_b, mx.array):
+            offsets_i32 = (
+                offsets_b
+                if offsets_b.dtype == mx.int32 and offsets_b.shape == (B,)
+                else offsets_b.astype(mx.int32).reshape(B)
+            )
+        else:
+            offsets_i32 = mx.array([int(x) for x in offsets_b], dtype=mx.int32)
+        return tuple(
+            _batch_heads_kernel(True)(
+                inputs=[
+                    q_lin,
+                    r_lin,
+                    k_conv,
+                    v_conv,
+                    layer.q_scale,
+                    layer.r_scale,
+                    offsets_i32,
+                    dep_i32,
+                ],
+                template=[
+                    ("T", q_lin.dtype),
+                    ("B", B),
+                    ("W", W),
+                    ("QH", q_heads),
+                    ("KH", kv_heads),
+                    ("HD", head_dim),
+                    ("RD", rel_dim),
+                    ("GLOBAL", glob),
+                    ("VNORM", bool(cfg["use_value_norm_no_gamma"])),
+                    ("QK_LIMIT", _f32_bits(cfg["qk_l2_clip_threshold"])),
+                    ("REL_LIMIT", _f32_bits(cfg["rel_l2_clip_threshold"])),
+                    ("CLIP_EPS", _f32_bits(1e-6)),
+                    ("NORM_EPS", _f32_bits(layer.eps)),
+                    ("LOG_FLOOR", _f32_bits(cfg["log_scaling_n_floor"])),
+                    ("LOG_ALPHA", _f32_bits(cfg["log_scaling_alpha"])),
+                ],
+                grid=(groups * per_group * 32, 1, 1),
+                threadgroup=(per_group * 32, 1, 1),
+                output_shapes=[
+                    (B, W, q_heads, head_dim),
+                    (B, W, q_heads, rel_dim),
+                    (B, kv_heads, W, head_dim),
+                    (B, kv_heads, W, head_dim),
+                ],
+                output_dtypes=[q_lin.dtype] * 4,
+            )
+        )
+
+    q = clip_heads(q_lin.reshape(B, W, q_heads, head_dim), cfg["qk_l2_clip_threshold"], layer.q_scale)
+    rel = clip_heads(r_lin.reshape(B, W, q_heads, rel_dim), cfg["rel_l2_clip_threshold"], layer.r_scale)
+    k = clip_heads(k_conv.reshape(B, W, kv_heads, head_dim), cfg["qk_l2_clip_threshold"])
+    v = v_conv.reshape(B, W, kv_heads, head_dim)
+    if cfg["use_value_norm_no_gamma"]:
+        v = norm(v, None, layer.eps).astype(v_conv.dtype)
+    if glob:
+        off_arr = (
+            offsets_b.astype(mx.int32).reshape(B)
+            if isinstance(offsets_b, mx.array)
+            else mx.array([int(x) for x in offsets_b], dtype=mx.int32)
+        )
+        pos = dep_i32 + off_arr[:, None] + 1
         tau = 1 + cfg["log_scaling_alpha"] * mx.log(mx.maximum(pos / cfg["log_scaling_n_floor"], 1))
         q = (q.astype(mx.float32) * tau[:, :, None, None]).astype(q.dtype)
         rel = (rel.astype(mx.float32) * tau[:, :, None, None]).astype(rel.dtype)
@@ -1237,6 +1541,585 @@ def batch_rel_attend(
     return outs[0] if B == 1 else mx.concatenate(outs, axis=0)
 
 
+_BATCH_TREE_REL_ATTEND_PARTIALS_BODY = """
+    // Zero-copy batched tree relative attention (single-pass or split-K partials):
+    // Shares TILE_K=16 historical KV rows in threadgroup memory across RG query rows and GROUP
+    // query heads, applies per-slot tree depths[b, w] and ancestor bitmasks anc_masks[b, w],
+    // folds query-dependent sink and inline sigmoid(gate) (single-pass) or emits split-K partials
+    // compatible with mtplx_inkling_batch_rel_attend_merge.
+    const uint split = threadgroup_position_in_grid.x;
+    const uint bkh = threadgroup_position_in_grid.y;
+    const uint rgrp = threadgroup_position_in_grid.z;
+    const uint b = bkh / uint(KH);
+    const uint kh = bkh % uint(KH);
+    const uint r0 = rgrp * uint(RG);
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint w = r0 + sg;
+    const bool active_row = (w < uint(W));
+
+    constexpr uint DPL = (uint(HD) + 31u) / 32u;
+    constexpr bool FAST_SMEM4 = (DPL == 4u) && ((uint(HD) % 32u) == 0u);
+    constexpr uint TILE_K = 16u;
+    constexpr uint NT = uint(RG) * 32u;
+
+    const float scale = as_type<float>(uint(SCALE));
+    const int cap = int(kc_shape[2]);
+    const int raw_h_start = hist_start[b];
+    const int h_start = (WINDOW > 0 && cap > 0) ? (raw_h_start % cap) : raw_h_start;
+    const int h_count = hist_count[b];
+    const int depth_w = active_row ? depths[size_t(b) * uint(W) + w] : 0;
+    const uint anc_w = active_row ? anc_masks[size_t(b) * uint(W) + w] : 0u;
+
+    float qs[GROUP][DPL];
+    float peak[GROUP];
+    float mass[GROUP];
+    float acc[GROUP][DPL];
+    size_t prof_base[GROUP];
+    const size_t prof_bw = (size_t(b) * uint(W) + w) * uint(QH);
+    for (uint g = 0u; g < uint(GROUP); ++g) {
+        peak[g] = -FLT_MAX;
+        mass[g] = 0.0f;
+        const uint qh = kh * uint(GROUP) + g;
+        prof_base[g] = (prof_bw + size_t(qh)) * uint(EXTENT);
+        for (uint j = 0u; j < DPL; ++j) {
+            acc[g][j] = 0.0f;
+            const uint d = lane * DPL + j;
+            if (active_row && (HD % 32 == 0 || d < uint(HD))) {
+                const size_t q_off = (((size_t(b) * uint(W) + w) * uint(QH) + qh) * uint(HD) + d);
+                qs[g][j] = scale * static_cast<float>(q[q_off]);
+            } else {
+                qs[g][j] = 0.0f;
+            }
+        }
+    }
+
+    // Tree nodes at any row index w can have depth >= 0 (including depth 0 on padded rows),
+    // so cover all historical keys visible to depth 0 within WINDOW.
+    const int tg_c0 = (WINDOW > 0) ? max(0, h_count - WINDOW + 1) : 0;
+    const int tg_n = max(0, h_count - tg_c0);
+    const int chunk = (tg_n + NSPLITS - 1) / NSPLITS;
+    const int s_begin = tg_c0 + int(split) * chunk;
+    const int s_end = min(h_count, s_begin + chunk);
+
+    alignas(16) threadgroup T k_smem[TILE_K * HD];
+    alignas(16) threadgroup T v_smem[TILE_K * HD];
+
+    const size_t k_base = size_t(b) * kc_strides[0] + size_t(kh) * kc_strides[1];
+    const size_t v_base = size_t(b) * vc_strides[0] + size_t(kh) * vc_strides[1];
+    const size_t ks2 = size_t(kc_strides[2]);
+    const size_t ks3 = size_t(kc_strides[3]);
+    const size_t vs2 = size_t(vc_strides[2]);
+    const size_t vs3 = size_t(vc_strides[3]);
+
+    constexpr uint EPV = 16u / uint(sizeof(T));
+    constexpr uint VECS_PER_K = (uint(HD) >= EPV) ? (uint(HD) / EPV) : 1u;
+    const bool vec16_ok = (uint(HD) >= EPV) && ((uint(HD) % EPV) == 0u)
+                          && (ks3 == 1u) && (vs3 == 1u)
+                          && ((ks2 & size_t(EPV - 1u)) == 0u)
+                          && ((vs2 & size_t(EPV - 1u)) == 0u)
+                          && (((reinterpret_cast<uintptr_t>(kc + k_base)
+                                | reinterpret_cast<uintptr_t>(vc + v_base)) & 15u) == 0u);
+
+    for (int tile_c = s_begin; tile_c < s_end; tile_c += int(TILE_K)) {
+        const uint tile_len = uint(min(int(TILE_K), s_end - tile_c));
+        if (vec16_ok) {
+            const uint total_vecs = tile_len * VECS_PER_K;
+            threadgroup uint4* k_smem_v = reinterpret_cast<threadgroup uint4*>(k_smem);
+            threadgroup uint4* v_smem_v = reinterpret_cast<threadgroup uint4*>(v_smem);
+            for (uint vidx = tid; vidx < total_vecs; vidx += NT) {
+                const uint tk = vidx / VECS_PER_K;
+                const uint dv = vidx % VECS_PER_K;
+                const int raw_p = h_start + tile_c + int(tk);
+                const int phys = (WINDOW > 0) ? (raw_p >= cap ? (raw_p - cap) : raw_p) : raw_p;
+                const device uint4* k_row = reinterpret_cast<const device uint4*>(kc + k_base + size_t(phys) * ks2);
+                const device uint4* v_row = reinterpret_cast<const device uint4*>(vc + v_base + size_t(phys) * vs2);
+                k_smem_v[vidx] = k_row[dv];
+                v_smem_v[vidx] = v_row[dv];
+            }
+        } else {
+            const uint total_elems = tile_len * uint(HD);
+            for (uint idx = tid; idx < total_elems; idx += NT) {
+                const uint tk = idx / uint(HD);
+                const uint dd = idx % uint(HD);
+                const int raw_p = h_start + tile_c + int(tk);
+                const int phys = (WINDOW > 0) ? (raw_p >= cap ? (raw_p - cap) : raw_p) : raw_p;
+                k_smem[idx] = kc[k_base + size_t(phys) * ks2 + size_t(dd) * ks3];
+                v_smem[idx] = vc[v_base + size_t(phys) * vs2 + size_t(dd) * vs3];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active_row) {
+            const int min_dist_tile = (h_count - (tile_c + int(tile_len) - 1)) + depth_w;
+            const bool tile_skip = (WINDOW > 0 && min_dist_tile >= WINDOW);
+            const bool tile_has_bias = (min_dist_tile < EXTENT);
+            if (!tile_skip) {
+                for (uint tk = 0u; tk < tile_len; ++tk) {
+                    const int c = tile_c + int(tk);
+                    const int dist = (h_count - c) + depth_w;
+                    if (WINDOW > 0 && dist >= WINDOW) {
+                        continue;
+                    }
+                    float kv[DPL];
+                    float vv[DPL];
+                    BrelSmemLoad<DPL, FAST_SMEM4, T>::load(k_smem + tk * uint(HD), lane, uint(HD), kv);
+                    BrelSmemLoad<DPL, FAST_SMEM4, T>::load(v_smem + tk * uint(HD), lane, uint(HD), vv);
+                    for (uint g = 0u; g < uint(GROUP); ++g) {
+                        float dot_p = 0.0f;
+                        for (uint j = 0u; j < DPL; ++j) {
+                            if (HD % 32 == 0 || lane * DPL + j < uint(HD)) {
+                                dot_p = metal::fma(qs[g][j], kv[j], dot_p);
+                            }
+                        }
+                        const float bias = (tile_has_bias && dist < EXTENT)
+                            ? static_cast<float>(prof[prof_base[g] + size_t(dist)])
+                            : 0.0f;
+                        const float logit = simd_sum(dot_p) + bias;
+                        if (mass[g] > 0.0f && logit <= peak[g]) {
+                            const float wt = metal::fast::exp(logit - peak[g]);
+                            for (uint j = 0u; j < DPL; ++j) {
+                                acc[g][j] = metal::fma(wt, vv[j], acc[g][j]);
+                            }
+                            mass[g] += wt;
+                        } else {
+                            const float keep = (mass[g] > 0.0f) ? metal::fast::exp(peak[g] - logit) : 0.0f;
+                            for (uint j = 0u; j < DPL; ++j) {
+                                acc[g][j] = metal::fma(acc[g][j], keep, vv[j]);
+                            }
+                            mass[g] = mass[g] * keep + 1.0f;
+                            peak[g] = logit;
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Current-panel tree ancestor keys (bitmask anc_w) are folded by the last split.
+    if (active_row && int(split) == NSPLITS - 1) {
+        const size_t kr_base = (size_t(b) * uint(KH) + kh) * uint(W) * uint(HD);
+        uint rem_mask = anc_w;
+        while (rem_mask != 0u) {
+            const uint jj = metal::ctz(rem_mask);
+            rem_mask &= (rem_mask - 1u);
+            if (jj >= uint(W)) break;
+            const int dist = depth_w - depths[size_t(b) * uint(W) + jj];
+            if (dist < 0 || (WINDOW > 0 && dist >= WINDOW)) {
+                continue;
+            }
+            float kv[DPL];
+            float vv[DPL];
+            const size_t krow = kr_base + size_t(jj) * uint(HD);
+            for (uint j = 0u; j < DPL; ++j) {
+                const uint d = lane * DPL + j;
+                if (HD % 32 == 0 || d < uint(HD)) {
+                    kv[j] = static_cast<float>(kr[krow + d]);
+                    vv[j] = static_cast<float>(vr[krow + d]);
+                } else {
+                    kv[j] = 0.0f;
+                    vv[j] = 0.0f;
+                }
+            }
+            for (uint g = 0u; g < uint(GROUP); ++g) {
+                float dot_p = 0.0f;
+                for (uint j = 0u; j < DPL; ++j) {
+                    if (HD % 32 == 0 || lane * DPL + j < uint(HD)) {
+                        dot_p = metal::fma(qs[g][j], kv[j], dot_p);
+                    }
+                }
+                const float bias = (dist < EXTENT)
+                    ? static_cast<float>(prof[prof_base[g] + size_t(dist)])
+                    : 0.0f;
+                const float logit = simd_sum(dot_p) + bias;
+                if (mass[g] > 0.0f && logit <= peak[g]) {
+                    const float wt = metal::fast::exp(logit - peak[g]);
+                    for (uint j = 0u; j < DPL; ++j) {
+                        acc[g][j] = metal::fma(wt, vv[j], acc[g][j]);
+                    }
+                    mass[g] += wt;
+                } else {
+                    const float keep = (mass[g] > 0.0f) ? metal::fast::exp(peak[g] - logit) : 0.0f;
+                    for (uint j = 0u; j < DPL; ++j) {
+                        acc[g][j] = metal::fma(acc[g][j], keep, vv[j]);
+                    }
+                    mass[g] = mass[g] * keep + 1.0f;
+                    peak[g] = logit;
+                }
+            }
+        }
+    }
+
+    if (!active_row) return;
+
+#if SINGLE_PASS
+    for (uint g = 0u; g < uint(GROUP); ++g) {
+        const uint qh = kh * uint(GROUP) + g;
+        const size_t sk_off = size_t(b) * sink_strides[0] + size_t(w) * sink_strides[1]
+                              + size_t(qh) * sink_strides[2];
+        const float s_logit = static_cast<float>(sink[sk_off]);
+        const float new_peak = (mass[g] > 0.0f) ? max(peak[g], s_logit) : s_logit;
+        const float keep = (mass[g] > 0.0f) ? metal::fast::exp(peak[g] - new_peak) : 0.0f;
+        const float sw = metal::fast::exp(s_logit - new_peak);
+        const float denom = mass[g] * keep + sw;
+        const float inv_denom = denom > 0.0f ? (keep / denom) : 0.0f;
+        for (uint j = 0u; j < DPL; ++j) {
+            const uint d = lane * DPL + j;
+            if (HD % 32 == 0 || d < uint(HD)) {
+                const float hv = static_cast<float>(static_cast<T>(acc[g][j] * inv_denom));
+                const size_t g_off = size_t(b) * gate_strides[0] + size_t(w) * gate_strides[1]
+                                     + size_t(qh * uint(HD) + d) * gate_strides[2];
+                const float gv = batch_fast_sigmoid(static_cast<float>(gate[g_off]));
+                hg[((size_t(b) * uint(W) + w) * uint(QH) + qh) * uint(HD) + d] = static_cast<T>(hv * gv);
+            }
+        }
+    }
+#else
+    for (uint g = 0u; g < uint(GROUP); ++g) {
+        const uint qh = kh * uint(GROUP) + g;
+        const size_t meta_idx = (((size_t(b) * uint(W) + w) * uint(QH) + qh) * uint(NSPLITS) + split);
+        if (lane == 0u) {
+            pm[meta_idx] = peak[g];
+            pl[meta_idx] = mass[g];
+        }
+        const size_t vec_base = meta_idx * uint(HD);
+        for (uint j = 0u; j < DPL; ++j) {
+            const uint d = lane * DPL + j;
+            if (HD % 32 == 0 || d < uint(HD)) {
+                po[vec_base + d] = acc[g][j];
+            }
+        }
+    }
+#endif
+"""
+
+
+@lru_cache(maxsize=4)
+def _batch_tree_rel_attend_kernel(single_pass: bool):
+    hdr = _BATCH_REL_ATTEND_HEADER + f"#define SINGLE_PASS {int(single_pass)}\n"
+    if single_pass:
+        return launch_limits.kernel(
+            name="mtplx_inkling_batch_tree_rel_attend_single",
+            input_names=[
+                "q", "kc", "vc", "kr", "vr", "prof", "sink", "gate",
+                "hist_start", "hist_count", "anc_masks", "depths",
+            ],
+            output_names=["hg"],
+            header=hdr,
+            source=_BATCH_TREE_REL_ATTEND_PARTIALS_BODY,
+            ensure_row_contiguous=False,
+        )
+    return launch_limits.kernel(
+        name="mtplx_inkling_batch_tree_rel_attend_partials",
+        input_names=[
+            "q", "kc", "vc", "kr", "vr", "prof",
+            "hist_start", "hist_count", "anc_masks", "depths",
+        ],
+        output_names=["po", "pm", "pl"],
+        header=hdr,
+        source=_BATCH_TREE_REL_ATTEND_PARTIALS_BODY,
+        ensure_row_contiguous=False,
+    )
+
+
+def _attend_nax_multi_slot_ready(batch_size: int, *, gpu: bool) -> bool:
+    """Whether W8-2's ``attend_nax.attend_nax_multi_slot`` is present and available."""
+    return bool(
+        gpu
+        and 1 <= int(batch_size) <= 4
+        and _attend_nax is not None
+        and hasattr(_attend_nax, "attend_nax_multi_slot")
+        and callable(getattr(_attend_nax, "available", None))
+        and _attend_nax.available()
+    )
+
+
+def _try_attend_nax_multi_slot(
+    q: mx.array,
+    kc: mx.array,
+    vc: mx.array,
+    kr: mx.array,
+    vr: mx.array,
+    prof: mx.array,
+    sink: mx.array,
+    gate: mx.array,
+    hist_start: mx.array,
+    hist_count: mx.array,
+    anc_masks: mx.array,
+    depths: mx.array,
+    *,
+    window: int,
+    gpu: bool,
+) -> mx.array | None:
+    """Try W8-2 multi-slot NAX tree attention when available for ``B <= 4``."""
+    B = int(q.shape[0])
+    if not _attend_nax_multi_slot_ready(B, gpu=gpu):
+        return None
+    try:
+        out = _attend_nax.attend_nax_multi_slot(
+            q,
+            kc,
+            vc,
+            kr,
+            vr,
+            prof,
+            sink,
+            gate,
+            hist_start,
+            hist_count,
+            anc_masks=anc_masks,
+            depths=depths,
+            window=int(window),
+            tree=True,
+        )
+        if out is not None:
+            return out
+    except (NotImplementedError, launch_limits.GroupRefused, RuntimeError):
+        return None
+    return None
+
+
+def batch_tree_rel_attend(
+    q: mx.array,
+    kc: mx.array,
+    vc: mx.array,
+    kr: mx.array,
+    vr: mx.array,
+    prof: mx.array,
+    sink: mx.array,
+    gate: mx.array,
+    hist_start: mx.array | list[int],
+    hist_count: mx.array | list[int],
+    anc_masks: mx.array,
+    depths: mx.array,
+    *,
+    window: int,
+    max_hist: int | None = None,
+    nsplits: int | None = None,
+    use_metal: bool | None = None,
+) -> mx.array:
+    """Zero-copy batched tree relative attention + sink + inline ``sigmoid(gate)``.
+
+    Dispatches ``attend_nax.attend_nax_multi_slot(..., tree=True)`` when available
+    for ``B <= 4``, otherwise runs the compiled-Metal single-pass / split-K batched
+    tree kernel on GPU or exact per-slot ``tree_relative_bias`` attention on CPU.
+    """
+    B, W, q_heads, head_dim = (
+        int(q.shape[0]),
+        int(q.shape[1]),
+        int(q.shape[2]),
+        int(q.shape[3]),
+    )
+    kv_heads = int(kr.shape[1])
+    group = q_heads // kv_heads
+    extent = int(prof.shape[3])
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+
+    if isinstance(hist_start, mx.array):
+        hs_arr = mx.contiguous(
+            hist_start
+            if hist_start.dtype == mx.int32 and hist_start.shape == (B,)
+            else hist_start.astype(mx.int32).reshape(B)
+        )
+    else:
+        hs_arr = mx.array([int(x) for x in hist_start], dtype=mx.int32)
+    if isinstance(hist_count, mx.array):
+        hc_arr = mx.contiguous(
+            hist_count
+            if hist_count.dtype == mx.int32 and hist_count.shape == (B,)
+            else hist_count.astype(mx.int32).reshape(B)
+        )
+        if gpu and nsplits is None and max_hist is None:
+            max_hist = int(mx.max(hc_arr).item()) if B > 0 else 0
+    else:
+        hc_list = [int(x) for x in hist_count]
+        hc_arr = mx.array(hc_list, dtype=mx.int32)
+        if max_hist is None:
+            max_hist = max(hc_list) if hc_list else 0
+
+    anc_arr = mx.contiguous(
+        anc_masks
+        if anc_masks.dtype == mx.uint32 and anc_masks.shape == (B, W)
+        else anc_masks.astype(mx.uint32).reshape(B, W)
+    )
+    dep_arr = mx.contiguous(
+        depths
+        if depths.dtype == mx.int32 and depths.shape == (B, W)
+        else depths.astype(mx.int32).reshape(B, W)
+    )
+    kc_in = kc if int(kc.shape[2]) > 0 else kr
+    vc_in = vc if int(vc.shape[2]) > 0 else vr
+
+    nax_out = _try_attend_nax_multi_slot(
+        q,
+        kc_in,
+        vc_in,
+        kr,
+        vr,
+        prof,
+        sink,
+        gate,
+        hs_arr,
+        hc_arr,
+        anc_arr,
+        dep_arr,
+        window=int(window),
+        gpu=gpu,
+    )
+    if nax_out is not None:
+        return nax_out
+
+    if (
+        gpu
+        and q.dtype in (mx.bfloat16, mx.float16, mx.float32)
+        and head_dim <= 128
+        and q_heads % kv_heads == 0
+    ):
+        splits = (
+            int(nsplits)
+            if nsplits is not None
+            else _choose_attention_splits(max_hist or 0, int(window), batch_size=B)
+        )
+        splits = max(1, splits)
+        rg = max(1, min(W, 8))
+        r_groups = -(-W // rg)
+        q_c = mx.contiguous(q)
+        kr_c = mx.contiguous(kr)
+        vr_c = mx.contiguous(vr)
+        prof_c = mx.contiguous(prof)
+        single_pass = splits == 1
+        template = [
+            ("T", q_c.dtype),
+            ("B", B),
+            ("W", W),
+            ("QH", q_heads),
+            ("KH", kv_heads),
+            ("GROUP", group),
+            ("HD", head_dim),
+            ("EXTENT", extent),
+            ("WINDOW", int(window)),
+            ("NSPLITS", splits),
+            ("RG", rg),
+            ("SCALE", _f32_bits(head_dim**-0.5)),
+        ]
+        if single_pass:
+            (hg,) = _batch_tree_rel_attend_kernel(True)(
+                inputs=[
+                    q_c, kc_in, vc_in, kr_c, vr_c, prof_c, sink, gate,
+                    hs_arr, hc_arr, anc_arr, dep_arr,
+                ],
+                template=template,
+                grid=(rg * 32, B * kv_heads, r_groups),
+                threadgroup=(rg * 32, 1, 1),
+                output_shapes=[(B, W, q_heads * head_dim)],
+                output_dtypes=[q_c.dtype],
+            )
+            return hg
+
+        po, pm, pl = _batch_tree_rel_attend_kernel(False)(
+            inputs=[
+                q_c, kc_in, vc_in, kr_c, vr_c, prof_c,
+                hs_arr, hc_arr, anc_arr, dep_arr,
+            ],
+            template=template,
+            grid=(splits * rg * 32, B * kv_heads, r_groups),
+            threadgroup=(rg * 32, 1, 1),
+            output_shapes=[
+                (B, W, q_heads, splits, head_dim),
+                (B, W, q_heads, splits),
+                (B, W, q_heads, splits),
+            ],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+        per_group = 4
+        merge_groups = -(-(B * W * q_heads) // per_group)
+        (hg,) = _batch_rel_attend_merge_kernel()(
+            inputs=[po, pm, pl, sink, gate],
+            template=[
+                ("T", q_c.dtype),
+                ("B", B),
+                ("W", W),
+                ("QH", q_heads),
+                ("HD", head_dim),
+                ("NSPLITS", splits),
+            ],
+            grid=(merge_groups * per_group * 32, 1, 1),
+            threadgroup=(per_group * 32, 1, 1),
+            output_shapes=[(B, W, q_heads * head_dim)],
+            output_dtypes=[q_c.dtype],
+        )
+        return hg
+
+    # Exact CPU / reference path matching dflash2.bridge.tree_relative_bias per slot b.
+    import numpy as np
+
+    hs_list = [int(x) for x in hs_arr.tolist()]
+    hc_list = [int(x) for x in hc_arr.tolist()]
+    anc_np = np.asarray(anc_arr, dtype=np.uint32)
+    dep_np = np.asarray(dep_arr, dtype=np.int32)
+    cap = int(kc.shape[2])
+    outs = []
+    scale = head_dim**-0.5
+    dtype = q.dtype
+    neg_inf = mx.array(-float("inf"), dtype=dtype)
+    zero_s = mx.array(0.0, dtype=dtype)
+    win = int(window)
+    for b in range(B):
+        cnt = hc_list[b]
+        if cnt > 0:
+            if win > 0:
+                slots = (mx.arange(cnt, dtype=mx.int32) + hs_list[b]) % cap
+                kb = mx.take(kc[b : b + 1], slots, axis=2)
+                vb = mx.take(vc[b : b + 1], slots, axis=2)
+            else:
+                kb = kc[b : b + 1, :, hs_list[b] : hs_list[b] + cnt, :]
+                vb = vc[b : b + 1, :, hs_list[b] : hs_list[b] + cnt, :]
+            k_full = mx.concatenate([kb, kr[b : b + 1]], axis=2)
+            v_full = mx.concatenate([vb, vr[b : b + 1]], axis=2)
+        else:
+            k_full = kr[b : b + 1]
+            v_full = vr[b : b + 1]
+
+        total_k = cnt + W
+        dist_np = np.full((W, total_k), -1, dtype=np.int32)
+        valid_np = np.zeros((W, total_k), dtype=bool)
+        if cnt > 0:
+            c_idx = np.arange(cnt, dtype=np.int32)[None, :]
+            d_ctx = (cnt - c_idx) + dep_np[b][:, None]
+            dist_np[:, :cnt] = d_ctx
+            valid_np[:, :cnt] = (d_ctx < win) if win > 0 else True
+        for r in range(W):
+            bits = int(anc_np[b, r])
+            dr = int(dep_np[b, r])
+            for j in range(W):
+                if (bits >> j) & 1:
+                    dj = dr - int(dep_np[b, j])
+                    dist_np[r, cnt + j] = dj
+                    if dj >= 0 and (win <= 0 or dj < win):
+                        valid_np[r, cnt + j] = True
+        dist_mx = mx.array(dist_np, dtype=mx.int32)
+        valid_mx = mx.array(valid_np, dtype=mx.bool_)
+        clipped = mx.clip(dist_mx, 0, extent - 1)[None, None, :, :]
+        vals = mx.take_along_axis(prof[b : b + 1].transpose(0, 2, 1, 3), clipped, axis=-1)
+        vals = mx.where(dist_mx[None, None, :, :] >= extent, zero_s, vals)
+        key_bias = mx.where(valid_mx[None, None, :, :], vals, neg_inf)
+        sink_col = sink[b : b + 1].transpose(0, 2, 1)[..., None]
+        bias = mx.concatenate([key_bias, sink_col], axis=-1)
+
+        zero_kv = mx.zeros((1, kv_heads, 1, head_dim), dtype=k_full.dtype)
+        k_aug = mx.concatenate([k_full, zero_kv], axis=2)
+        v_aug = mx.concatenate([v_full, zero_kv], axis=2)
+        qb = q[b : b + 1].transpose(0, 2, 1, 3)
+        part = mx.fast.scaled_dot_product_attention(qb, k_aug, v_aug, scale=scale, mask=bias)
+        hb = part.transpose(0, 2, 1, 3).reshape(1, W, q_heads * head_dim)
+        gb = mx.sigmoid(gate[b : b + 1].astype(mx.float32))
+        outs.append((hb.astype(mx.float32) * gb).astype(dtype))
+    return outs[0] if B == 1 else mx.concatenate(outs, axis=0)
+
+
 # ---------------------------------------------------------------------------
 # 4. Compiled Metal Batched Expert Combine + MLP Short Conv + Residual
 # ---------------------------------------------------------------------------
@@ -1260,6 +2143,46 @@ _BATCH_EXPERT_COMBINE_CONV_BODY = """
     const float w3 = conv_w[size_t(3) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
     const float divisor = as_type<float>(uint(DIVISOR));
 
+#if TREE_MODE
+    float xrow[W];
+    for (uint ww = 0u; ww < uint(W); ++ww) {
+        const uint r = b * uint(W) + ww;
+        float acc = 0.0f;
+        for (uint k = 0u; k < uint(K); ++k) {
+            const uint p = r * uint(K) + k;
+            const float v = raw[size_t(p) * uint(H) + c];
+            T qv;
+#if FP4
+            const float scale = mid_outer[p] * expert_outer[experts[p]];
+            qv = static_cast<T>(v * scale);
+#else
+            qv = static_cast<T>(v);
+#endif
+            const float term = static_cast<float>(qv) * prob[p];
+            const float u = term + 0.0f;
+            acc = u + acc;
+        }
+        const T routed = static_cast<T>(acc);
+        const float x3 = static_cast<float>(routed);
+        xrow[ww] = x3;
+        taps[size_t(r) * uint(H) + c] = x3;
+    }
+    const float tprev[3] = {h0, h1, h2};
+    const float cw_arr[4] = {w0, w1, w2, w3};
+    for (uint ww = 0u; ww < uint(W); ++ww) {
+        float cacc = 0.0f;
+        for (uint t = 0u; t < 4u; ++t) {
+            const uint lag = 3u - t;
+            const int hidx = hist_idx[(size_t(b) * uint(W) + ww) * 4u + lag];
+            const float hv = (hidx < 3) ? tprev[hidx] : xrow[hidx - 3];
+            cacc += hv * cw_arr[t];
+        }
+        const T conv = static_cast<T>((xrow[ww] + cacc) / divisor);
+        const float pval = partial[size_t(b) * partial_strides[0] + size_t(ww) * partial_strides[1]
+                                   + size_t(c) * partial_strides[2]];
+        out[size_t(b * uint(W) + ww) * uint(H) + c] = static_cast<T>(pval + static_cast<float>(conv));
+    }
+#else
     for (uint ww = 0u; ww < uint(W); ++ww) {
         const uint r = b * uint(W) + ww;
         float acc = 0.0f;
@@ -1295,6 +2218,7 @@ _BATCH_EXPERT_COMBINE_CONV_BODY = """
         h1 = h2;
         h2 = x3;
     }
+#endif
 """
 
 
@@ -1302,8 +2226,8 @@ _BATCH_EXPERT_COMBINE_CONV_ROWS_BODY = """
     // Row-parallel fused 8-way NVFP4/MXFP8 expert combine + 4-tap mlp_sconv + residual add.
     // Threadgroup handles 32 contiguous channels x W rows (32*W <= 256 threads; 288 TGs at
     // H=2304, B=4, W=4 -> 8x TG concurrency and 4x parallel expert combine):
-    // Phase 1 computes all W rows' expert combine in parallel and stages x3 into 512 B TG mem;
-    // Phase 2 computes all W rows' 4-tap static conv + residual add in parallel.
+    // Phase 1 computes all W rows' expert combine in parallel and stages x3 into TG mem;
+    // Phase 2 computes all W rows' 4-tap static conv (linear or per-slot tree) + residual add.
     const uint tid = thread_position_in_threadgroup.x;
     const uint c_local = tid & 31u;
     const uint ww = tid >> 5;
@@ -1339,6 +2263,29 @@ _BATCH_EXPERT_COMBINE_CONV_ROWS_BODY = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!valid) return;
 
+    const float w0 = conv_w[size_t(0) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
+    const float w1 = conv_w[size_t(1) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
+    const float w2 = conv_w[size_t(2) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
+    const float w3 = conv_w[size_t(3) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
+    const float divisor = as_type<float>(uint(DIVISOR));
+
+    float cacc = 0.0f;
+#if TREE_MODE
+    const float cw_arr[4] = {w0, w1, w2, w3};
+    for (uint t = 0u; t < 4u; ++t) {
+        const uint lag = 3u - t;
+        const int hidx = hist_idx[(size_t(b) * uint(W) + ww) * 4u + lag];
+        float hv;
+        if (hidx < 3) {
+            hv = HAS_PREV
+                ? tail[size_t(b) * tail_strides[0] + size_t(hidx) * tail_strides[1] + size_t(c) * tail_strides[2]]
+                : 0.0f;
+        } else {
+            hv = xs[uint(hidx - 3)][c_local];
+        }
+        cacc += hv * cw_arr[t];
+    }
+#else
     float h[3];
     for (uint t = 0u; t < 3u; ++t) {
         const uint idx = ww + t;
@@ -1350,17 +2297,11 @@ _BATCH_EXPERT_COMBINE_CONV_ROWS_BODY = """
             h[t] = xs[idx - 3u][c_local];
         }
     }
-    const float w0 = conv_w[size_t(0) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
-    const float w1 = conv_w[size_t(1) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
-    const float w2 = conv_w[size_t(2) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
-    const float w3 = conv_w[size_t(3) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
-    const float divisor = as_type<float>(uint(DIVISOR));
-
-    float cacc = 0.0f;
     cacc += h[0] * w0;
     cacc += h[1] * w1;
     cacc += h[2] * w2;
     cacc += x3 * w3;
+#endif
     const T conv = static_cast<T>((x3 + cacc) / divisor);
     const float pval = partial[size_t(b) * partial_strides[0] + size_t(ww) * partial_strides[1]
                                + size_t(c) * partial_strides[2]];
@@ -1369,8 +2310,8 @@ _BATCH_EXPERT_COMBINE_CONV_ROWS_BODY = """
 """
 
 
-@lru_cache(maxsize=4)
-def _batch_expert_combine_conv_kernel(fp4: bool):
+@lru_cache(maxsize=8)
+def _batch_expert_combine_conv_kernel(fp4: bool, tree_mode: bool = False):
     inputs = [
         "raw",
         *(["mid_outer", "expert_outer"] if fp4 else []),
@@ -1379,19 +2320,20 @@ def _batch_expert_combine_conv_kernel(fp4: bool):
         "conv_w",
         "tail",
         "partial",
+        *(["hist_idx"] if tree_mode else []),
     ]
     return launch_limits.kernel(
-        name=f"mtplx_inkling_batch_expert_combine_conv_{'nvfp4' if fp4 else 'mxfp8'}",
+        name=f"mtplx_inkling_batch_{'tree_' if tree_mode else ''}expert_combine_conv_{'nvfp4' if fp4 else 'mxfp8'}",
         input_names=inputs,
         output_names=["out", "taps"],
-        header=f"#define FP4 {int(fp4)}\n",
+        header=f"#define FP4 {int(fp4)}\n#define TREE_MODE {int(tree_mode)}\n",
         source=_BATCH_EXPERT_COMBINE_CONV_BODY,
         ensure_row_contiguous=False,
     )
 
 
-@lru_cache(maxsize=4)
-def _batch_expert_combine_conv_rows_kernel(fp4: bool):
+@lru_cache(maxsize=8)
+def _batch_expert_combine_conv_rows_kernel(fp4: bool, tree_mode: bool = False):
     inputs = [
         "raw",
         *(["mid_outer", "expert_outer"] if fp4 else []),
@@ -1400,12 +2342,13 @@ def _batch_expert_combine_conv_rows_kernel(fp4: bool):
         "conv_w",
         "tail",
         "partial",
+        *(["hist_idx"] if tree_mode else []),
     ]
     return launch_limits.kernel(
-        name=f"mtplx_inkling_batch_expert_combine_conv_rows_{'nvfp4' if fp4 else 'mxfp8'}",
+        name=f"mtplx_inkling_batch_{'tree_' if tree_mode else ''}expert_combine_conv_rows_{'nvfp4' if fp4 else 'mxfp8'}",
         input_names=inputs,
         output_names=["out", "taps"],
-        header=f"#define FP4 {int(fp4)}\n",
+        header=f"#define FP4 {int(fp4)}\n#define TREE_MODE {int(tree_mode)}\n",
         source=_BATCH_EXPERT_COMBINE_CONV_ROWS_BODY,
         ensure_row_contiguous=False,
     )
@@ -1495,6 +2438,95 @@ def batch_expert_combine_conv(
     return out, taps
 
 
+def batch_tree_expert_combine_conv(
+    raw: mx.array,
+    mid_outer: mx.array | None,
+    expert_outer: mx.array | None,
+    experts: mx.array,
+    prob: mx.array,
+    conv_w: mx.array,
+    tail: mx.array | None,
+    partial: mx.array,
+    hist_idx: mx.array,
+    *,
+    fp4: bool,
+    top_k: int,
+    dtype,
+    use_metal: bool | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Fused batched expert combine + tree-aware ``mlp_sconv`` + residual add."""
+    B, W, H = int(partial.shape[0]), int(partial.shape[1]), int(partial.shape[2])
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    has_prev = tail is not None
+    h_idx = mx.contiguous(
+        hist_idx if hist_idx.dtype == mx.int32 else hist_idx.astype(mx.int32)
+    )
+    if gpu:
+        tail_in = tail if has_prev else _dummy_f32_3d()
+        inputs = [
+            raw,
+            *([mid_outer, expert_outer] if fp4 else []),
+            experts,
+            prob,
+            conv_w,
+            tail_in,
+            partial,
+            h_idx,
+        ]
+        template = [
+            ("T", dtype),
+            ("B", B),
+            ("W", W),
+            ("H", H),
+            ("K", int(top_k)),
+            ("HAS_PREV", has_prev),
+            ("DIVISOR", _conv_divisor_bits(int(conv_w.shape[0]), False)),
+        ]
+        if 1 <= W <= 8:
+            cols = 32
+            col_groups = -(-H // cols)
+            tpg = cols * W
+            out, taps = _batch_expert_combine_conv_rows_kernel(bool(fp4), True)(
+                inputs=inputs,
+                template=template,
+                grid=(col_groups * tpg, B, 1),
+                threadgroup=(tpg, 1, 1),
+                output_shapes=[(B, W, H), (B, W, H)],
+                output_dtypes=[dtype, mx.float32],
+            )
+            return out, taps
+        out, taps = _batch_expert_combine_conv_kernel(bool(fp4), True)(
+            inputs=inputs,
+            template=template,
+            grid=(H, B, 1),
+            threadgroup=(min(64, H), 1, 1),
+            output_shapes=[(B, W, H), (B, W, H)],
+            output_dtypes=[dtype, mx.float32],
+        )
+        return out, taps
+
+    M = B * W
+    raw_k = raw.reshape(M, int(top_k), H)
+    if fp4:
+        scales = (mid_outer.reshape(M, int(top_k)) * expert_outer[experts.reshape(M, int(top_k))])[:, :, None]
+        qv = (raw_k * scales).astype(dtype).astype(mx.float32)
+    else:
+        qv = raw_k.astype(dtype).astype(mx.float32)
+    routed = mx.sum(qv * prob.reshape(M, int(top_k), 1), axis=1).astype(dtype).reshape(B, W, H)
+    taps = routed.astype(mx.float32)
+    out = batch_tree_short_conv(
+        routed,
+        tail,
+        conv_w,
+        h_idx,
+        None,
+        add=partial,
+        out_dtype=dtype,
+        use_metal=False,
+    )
+    return out, taps
+
+
 # ---------------------------------------------------------------------------
 # 5. Compiled Metal Batched Ragged Conv Rollback (All 4 Slots in 1 Dispatch)
 # ---------------------------------------------------------------------------
@@ -1510,8 +2542,12 @@ _BATCH_ROLLBACK_CONV_BODY = """
 
     const uint r = gid / total_cols;
     const uint col_all = gid % total_cols;
+#if TREE_MODE
+    const uint pos = uint(tail_src[size_t(b) * uint(KEEP) + r]);
+#else
     const uint k = uint(kept[size_t(b) * kept_strides[0]]);
     const uint pos = k + r;
+#endif
 
     if (col_all < uint(W0)) {
         const uint c = col_all;
@@ -1554,8 +2590,12 @@ _BATCH_ROLLBACK_CONV_PAIR_BODY = """
 
     const uint r = gid / total_cols;
     const uint col_all = gid % total_cols;
+#if TREE_MODE
+    const uint pos = uint(tail_src[size_t(b) * uint(KEEP) + r]);
+#else
     const uint k = uint(kept[size_t(b) * kept_strides[0]]);
     const uint pos = k + r;
+#endif
 
     if (col_all < a_cols) {
         if (col_all < uint(AW0)) {
@@ -1614,27 +2654,32 @@ _BATCH_ROLLBACK_CONV_PAIR_BODY = """
 """
 
 
-@lru_cache(maxsize=1)
-def _batch_rollback_conv_kernel():
+@lru_cache(maxsize=2)
+def _batch_rollback_conv_kernel(tree_mode: bool = False):
     return launch_limits.kernel(
-        name="mtplx_inkling_batch_rollback_conv",
-        input_names=["p0", "p1", "p2", "p3", "x0", "x1", "x2", "x3", "kept"],
+        name="mtplx_inkling_batch_tree_rollback_conv" if tree_mode else "mtplx_inkling_batch_rollback_conv",
+        input_names=[
+            "p0", "p1", "p2", "p3", "x0", "x1", "x2", "x3",
+            "tail_src" if tree_mode else "kept",
+        ],
         output_names=["o0", "o1", "o2", "o3"],
+        header=f"#define TREE_MODE {int(tree_mode)}\n",
         source=_BATCH_ROLLBACK_CONV_BODY,
         ensure_row_contiguous=False,
     )
 
 
-@lru_cache(maxsize=1)
-def _batch_rollback_conv_pair_kernel():
+@lru_cache(maxsize=2)
+def _batch_rollback_conv_pair_kernel(tree_mode: bool = False):
     return launch_limits.kernel(
-        name="mtplx_inkling_batch_rollback_conv_pair",
+        name="mtplx_inkling_batch_tree_rollback_conv_pair" if tree_mode else "mtplx_inkling_batch_rollback_conv_pair",
         input_names=[
             "ap0", "ap1", "ap2", "ap3", "ax0", "ax1", "ax2", "ax3",
             "bp0", "bp1", "bp2", "bp3", "bx0", "bx1", "bx2", "bx3",
-            "kept",
+            "tail_src" if tree_mode else "kept",
         ],
         output_names=["ao0", "ao1", "ao2", "ao3", "bo0", "bo1", "bo2", "bo3"],
+        header=f"#define TREE_MODE {int(tree_mode)}\n",
         source=_BATCH_ROLLBACK_CONV_PAIR_BODY,
         ensure_row_contiguous=False,
     )
@@ -1749,6 +2794,116 @@ def batch_rollback_conv_pair(
     return (
         batch_rollback_conv(prevs_a, taps_a, kept_arr, keep, use_metal=gpu),
         batch_rollback_conv(prevs_b, taps_b, kept_arr, keep, use_metal=gpu),
+    )
+
+
+def batch_tree_rollback_conv(
+    prevs: list[mx.array | None],
+    taps: tuple[mx.array, mx.array, mx.array, mx.array],
+    tail_src: mx.array,
+    keep: int,
+    *,
+    use_metal: bool | None = None,
+) -> list[mx.array]:
+    """Commit/roll back all 4 short-conv tails along arbitrary tree paths in 1 dispatch.
+
+    ``tail_src`` has shape ``[B, keep]`` (int32) with indices into
+    ``[prev[b, 0..keep-1], tap[b, 0..W-1]]``.
+    """
+    B = int(taps[0].shape[0])
+    widths = [int(t.shape[2]) for t in taps]
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    idx_mx = mx.contiguous(
+        tail_src if tail_src.dtype == mx.int32 else tail_src.astype(mx.int32)
+    )
+    if gpu and len(prevs) == 4 and len(taps) == 4:
+        p_in = [p if p is not None else _dummy_f32_3d() for p in prevs]
+        total_work = keep * sum(widths)
+        tpg = min(256, total_work)
+        outs = _batch_rollback_conv_kernel(True)(
+            inputs=[*p_in, *taps, idx_mx],
+            template=[
+                ("B", B),
+                ("KEEP", int(keep)),
+                ("W0", widths[0]),
+                ("W1", widths[1]),
+                ("W2", widths[2]),
+                ("W3", widths[3]),
+                ("HAS_P0", prevs[0] is not None),
+                ("HAS_P1", prevs[1] is not None),
+                ("HAS_P2", prevs[2] is not None),
+                ("HAS_P3", prevs[3] is not None),
+            ],
+            grid=(total_work, B, 1),
+            threadgroup=(tpg, 1, 1),
+            output_shapes=[(B, keep, w) for w in widths],
+            output_dtypes=[mx.float32] * 4,
+        )
+        return list(outs)
+
+    result = []
+    for p, x, w in zip(prevs, taps, widths):
+        pf = mx.zeros((B, keep, w), dtype=mx.float32) if p is None else p.astype(mx.float32)
+        hist = mx.concatenate([pf, x.astype(mx.float32)], axis=1)
+        result.append(mx.take_along_axis(hist, idx_mx[:, :, None], axis=1))
+    return result
+
+
+def batch_tree_rollback_conv_pair(
+    prevs_a: list[mx.array],
+    taps_a: tuple[mx.array, mx.array, mx.array, mx.array],
+    prevs_b: list[mx.array],
+    taps_b: tuple[mx.array, mx.array, mx.array, mx.array],
+    tail_src: mx.array,
+    keep: int,
+    *,
+    use_metal: bool | None = None,
+) -> tuple[list[mx.array], list[mx.array]]:
+    """Commit/roll back 2 visits' 4 tree short-conv tails in 1 Metal dispatch (29 buffers <= 31)."""
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    idx_mx = mx.contiguous(
+        tail_src if tail_src.dtype == mx.int32 else tail_src.astype(mx.int32)
+    )
+    if (
+        gpu
+        and len(prevs_a) == 4
+        and len(taps_a) == 4
+        and len(prevs_b) == 4
+        and len(taps_b) == 4
+        and all(p is not None for p in prevs_a)
+        and all(p is not None for p in prevs_b)
+    ):
+        B = int(taps_a[0].shape[0])
+        W = int(taps_a[0].shape[1])
+        aw = [int(t.shape[2]) for t in taps_a]
+        bw = [int(t.shape[2]) for t in taps_b]
+        total_work = int(keep) * (sum(aw) + sum(bw))
+        tpg = min(256, total_work)
+        outs = _batch_rollback_conv_pair_kernel(True)(
+            inputs=[*prevs_a, *taps_a, *prevs_b, *taps_b, idx_mx],
+            template=[
+                ("B", B),
+                ("W", W),
+                ("KEEP", int(keep)),
+                ("AW0", aw[0]),
+                ("AW1", aw[1]),
+                ("AW2", aw[2]),
+                ("AW3", aw[3]),
+                ("BW0", bw[0]),
+                ("BW1", bw[1]),
+                ("BW2", bw[2]),
+                ("BW3", bw[3]),
+            ],
+            grid=(total_work, B, 1),
+            threadgroup=(tpg, 1, 1),
+            output_shapes=[*[(B, keep, w) for w in aw], *[(B, keep, w) for w in bw]],
+            output_dtypes=[mx.float32] * 8,
+        )
+        return list(outs[:4]), list(outs[4:])
+
+    return (
+        batch_tree_rollback_conv(prevs_a, taps_a, idx_mx, keep, use_metal=gpu),
+        batch_tree_rollback_conv(prevs_b, taps_b, idx_mx, keep, use_metal=gpu),
     )
 
 
@@ -2429,7 +3584,11 @@ _BATCH_PROJECT_BODY = """
         const uint w = r % uint(W);
         float tau = 1.0f;
         if (GLOBAL) {
+#if TREE_MODE
+            const float place = static_cast<float>(offsets[b] + depths[size_t(b) * uint(W) + w] + 1);
+#else
             const float place = static_cast<float>(offsets[b] + int(w) + 1);
+#endif
             const float over = place / as_type<float>(uint(LOG_FLOOR));
             const float kept = metal::isnan(over) ? over : (over > 1.0f ? over : 1.0f);
             tau = 1.0f + as_type<float>(uint(LOG_ALPHA)) * metal::precise::log(kept);
@@ -2487,12 +3646,21 @@ _BATCH_PROJECT_BODY = """
                 conv_in[size_t(r) * uint(KN) + ch] = static_cast<T16>(xval);
                 float hh[4];
                 for (uint t = 0u; t < 4u; ++t) {
+#if TREE_MODE
+                    const int idx = hist_idx[(size_t(b) * uint(W) + w) * 4u + (3u - t)];
+                    if (idx < 3) {
+                        hh[t] = HAS_TAIL ? tail[(size_t(b) * 3u + uint(idx)) * uint(KN) + ch] : 0.0f;
+                    } else {
+                        hh[t] = outs[(b * uint(W) + uint(idx - 3)) * OK + c];
+                    }
+#else
                     const uint idx = w + t;
                     if (idx < 3u) {
                         hh[t] = HAS_TAIL ? tail[(size_t(b) * 3u + idx) * uint(KN) + ch] : 0.0f;
                     } else {
                         hh[t] = outs[(b * uint(W) + (idx - 3u)) * OK + c];
                     }
+#endif
                 }
                 float acc = 0.0f;
                 if (TAPS > 0) {
@@ -2546,35 +3714,38 @@ _BATCH_PROJECT_BODY = """
 """
 
 
-def _batch_project_header(affine: bool) -> str:
+def _batch_project_header(affine: bool, tree_mode: bool = False) -> str:
+    tdef = f"#define TREE_MODE {int(tree_mode)}\n"
     if affine:
         from .affine_lane import AFFINE_LANE
 
         return (
             "#define AFFINE 1\n"
+            + tdef
             + AFFINE_LANE
             + _BATCH_PROJECT_BASE_HEADER
             + _BATCH_PROJECT_AFFINE_HELPERS
         )
-    return "#define AFFINE 0\n" + _BATCH_PROJECT_BASE_HEADER
+    return "#define AFFINE 0\n" + tdef + _BATCH_PROJECT_BASE_HEADER
 
 
-@lru_cache(maxsize=4)
-def _batch_project_kernel(affine: bool):
+@lru_cache(maxsize=8)
+def _batch_project_kernel(affine: bool, tree_mode: bool = False):
     in_names = [
         "xq", "xk", "xv",
         "wq", "wr", "wsink", "wg", "wk", "wv", "wkt", "wvt",
         *(["sb"] if affine else []),
         "q_scale", "r_scale", "k_conv", "v_conv", "k_tail", "v_tail", "offsets",
+        *(["hist_idx", "depths"] if tree_mode else []),
     ]
     return launch_limits.kernel(
-        name=f"mtplx_inkling_batch_project_{'affine' if affine else 'dense'}",
+        name=f"mtplx_inkling_batch_{'tree_' if tree_mode else ''}project_{'affine' if affine else 'dense'}",
         input_names=in_names,
         output_names=[
             "q_out", "rel_out", "sink_out", "gate_out",
             "k_rows", "v_rows", "k_conv_in", "v_conv_in",
         ],
-        header=_batch_project_header(affine),
+        header=_batch_project_header(affine, tree_mode),
         source=_BATCH_PROJECT_BODY,
         ensure_row_contiguous=True,
     )
@@ -2832,6 +4003,245 @@ def batch_project(
     )
 
 
+def batch_tree_project(
+    layer,
+    q_in: mx.array,
+    k_in: mx.array,
+    v_in: mx.array,
+    k_tail: mx.array | None,
+    v_tail: mx.array | None,
+    offsets_b: mx.array,
+    hist_idx: mx.array,
+    depths: mx.array,
+    *,
+    B: int,
+    W: int,
+    use_metal: bool | None = None,
+    allow_cpu_fallback: bool = False,
+):
+    """Single-dispatch fused tree-aware Stage A2+A3+A4 for ``[B, W, D]`` (<= 29 Metal buffers)."""
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    h_idx = mx.contiguous(hist_idx if hist_idx.dtype == mx.int32 else hist_idx.astype(mx.int32))
+    dep_arr = mx.contiguous(depths if depths.dtype == mx.int32 else depths.astype(mx.int32))
+    if not gpu:
+        if not allow_cpu_fallback:
+            return None
+        q_lin, gate_lin, r_lin, sink_lin, k_lin, v_lin = _batch_project_qkv(
+            layer, q_in, k_in, v_in, gpu=False
+        )
+        k_lin_bxw = k_lin.reshape(B, W, -1)
+        v_lin_bxw = v_lin.reshape(B, W, -1)
+        change_k = (
+            None
+            if layer.convs[0].dynamic is None
+            else stock_linear(k_in, layer.convs[0].dynamic).reshape(B, W, -1)
+        )
+        change_v = (
+            None
+            if layer.convs[1].dynamic is None
+            else stock_linear(v_in, layer.convs[1].dynamic).reshape(B, W, -1)
+        )
+        k_conv = batch_tree_short_conv(
+            k_lin_bxw, k_tail, layer.convs[0].weight, h_idx, change_k, use_metal=False
+        )
+        v_conv = batch_tree_short_conv(
+            v_lin_bxw, v_tail, layer.convs[1].weight, h_idx, change_v, use_metal=False
+        )
+        q_heads, rel, k_rows, v_rows = batch_tree_heads(
+            layer,
+            q_lin.reshape(B, W, -1),
+            r_lin.reshape(B, W, -1),
+            k_conv,
+            v_conv,
+            offsets_b,
+            dep_arr,
+            use_metal=False,
+        )
+        return (
+            q_heads,
+            rel,
+            sink_lin.reshape(B, W, -1),
+            gate_lin.reshape(B, W, -1),
+            k_rows,
+            v_rows,
+            k_lin_bxw,
+            v_lin_bxw,
+        )
+
+    if not batch_fused_stage_a_enabled():
+        return None
+    dtype = q_in.dtype
+    if dtype not in _STREAM_DTYPES or k_in.dtype != dtype or v_in.dtype != dtype:
+        return None
+    M = int(B) * int(W)
+    if B < 1 or W < 1 or M > _FUSED_STAGE_A_MAX_M:
+        return None
+    if int(layer.convs[0].size) != 4 or int(layer.convs[1].size) != 4:
+        return None
+    if h_idx.shape != (B, W, 4) or dep_arr.shape != (B, W):
+        return None
+    if layer.q_scale.dtype != dtype or layer.r_scale.dtype != dtype:
+        return None
+    if layer.convs[0].weight.dtype != mx.float32 or layer.convs[1].weight.dtype != mx.float32:
+        return None
+
+    from .attn_input import joined_scales, matrix
+
+    mq, mr, mg, mk, mv = (
+        matrix(w) for w in (layer.q, layer.r, layer.gate, layer.k, layer.v)
+    )
+    D = int(mq.cols)
+    if D < 128 or (D % 128) != 0 or int(q_in.shape[-1]) != D:
+        return None
+    q_heads, head_dim = int(layer.q_scale.shape[0]), int(layer.q_scale.shape[1])
+    rel_dim = int(layer.r_scale.shape[1])
+    kv_width = int(mk.rows)
+    if head_dim > 128 or (head_dim % 32) != 0 or (kv_width % head_dim) != 0:
+        return None
+    kv_heads = kv_width // head_dim
+    if rel_dim < 2 or rel_dim > 64 or (rel_dim % 2) != 0:
+        return None
+    gate_rows = int(mg.rows)
+    grows = 0
+    for cand in (64, 32, 16):
+        if gate_rows % cand == 0:
+            grows = cand
+            break
+    if grows == 0:
+        return None
+
+    if any(
+        isinstance(w, AffineWeight) or not isinstance(w, mx.array) or w.dtype != dtype
+        for w in (layer.sink, layer.convs[0].dynamic, layer.convs[1].dynamic)
+        if w is not None
+    ):
+        return None
+    if not all(_bp_affine_eligible(m, dtype) for m in (mq, mr, mg, mk, mv)):
+        return None
+
+    global_visit = not layer.sliding
+    taps = 0
+    if layer.convs[0].dynamic is not None:
+        if layer.convs[1].dynamic is None:
+            return None
+        taps = int(layer.convs[0].dynamic.shape[0]) // kv_heads
+        if taps != 4 or int(layer.convs[1].dynamic.shape[0]) != kv_heads * taps:
+            return None
+    elif layer.convs[1].dynamic is not None:
+        return None
+
+    out_bytes = max(head_dim + rel_dim + 1, head_dim + taps) * M * 4
+    if out_bytes > 30 * 1024:
+        return None
+
+    has_tail = k_tail is not None and v_tail is not None
+    if (k_tail is None) != (v_tail is None):
+        return None
+    if has_tail and (
+        k_tail.dtype != mx.float32
+        or v_tail.dtype != mx.float32
+        or k_tail.shape != (B, 3, kv_width)
+        or v_tail.shape != (B, 3, kv_width)
+    ):
+        return None
+
+    affine = any(m.bits != 16 for m in (mq, mr, mg, mk, mv))
+    if affine:
+        rch = min(M, 8)
+        sb, (qso, rso, gso, kso, vso) = joined_scales(layer, (mq, mr, mg, mk, mv))
+        if sb is None:
+            sb = layer.sink
+    else:
+        rch = M if M <= 16 else ((M + 1) // 2)
+        sb = None
+        qso = rso = gso = kso = vso = 0
+
+    conv_cm = layer.convs[0].dynamic is None
+    k_conv = layer.convs[0].weight.T if conv_cm else layer.convs[0].weight
+    v_conv = layer.convs[1].weight.T if conv_cm else layer.convs[1].weight
+    wkt = layer.convs[0].dynamic if taps else layer.sink
+    wvt = layer.convs[1].dynamic if taps else layer.sink
+    k_tail_in = k_tail if has_tail else k_conv
+    v_tail_in = v_tail if has_tail else v_conv
+    if isinstance(offsets_b, mx.array):
+        offsets_i32 = (
+            offsets_b
+            if offsets_b.dtype == mx.int32 and offsets_b.shape == (B,)
+            else offsets_b.astype(mx.int32).reshape(B)
+        )
+    else:
+        offsets_i32 = mx.array([int(x) for x in offsets_b], dtype=mx.int32)
+
+    xq = q_in.reshape(M, D)
+    xk = xq if k_in is q_in else k_in.reshape(M, D)
+    xv = xq if v_in is q_in else (xk if v_in is k_in else v_in.reshape(M, D))
+    cfg = layer.cfg
+    groups = q_heads + 2 * kv_heads + gate_rows // grows
+    inputs = [
+        xq, xk, xv,
+        mq.data, mr.data, layer.sink, mg.data, mk.data, mv.data, wkt, wvt,
+        *([sb] if affine else []),
+        layer.q_scale, layer.r_scale, k_conv, v_conv, k_tail_in, v_tail_in, offsets_i32,
+        h_idx, dep_arr,
+    ]
+    template: list[tuple[str, Any]] = [
+        ("T16", dtype),
+        ("B", B),
+        ("W", W),
+        ("M", M),
+        ("RCH", rch),
+        ("FULL_CHUNK", (M % rch) == 0),
+        ("GLOBAL", global_visit),
+        ("D", D),
+        ("QH", q_heads),
+        ("HD", head_dim),
+        ("RD", rel_dim),
+        ("KH", kv_heads),
+        ("KN", kv_width),
+        ("GN", gate_rows),
+        ("GROWS", grows),
+        ("TAPS", taps),
+        ("HAS_TAIL", has_tail),
+        ("CONV_CM", conv_cm),
+        ("VNORM", bool(cfg["use_value_norm_no_gamma"])),
+        ("QK_CLIP", _f32_bits(cfg["qk_l2_clip_threshold"])),
+        ("REL_CLIP", _f32_bits(cfg["rel_l2_clip_threshold"])),
+        ("CLIP_EPS", _f32_bits(1e-6)),
+        ("NORM_EPS", _f32_bits(layer.eps)),
+        ("DIVISOR", _conv_divisor_bits(4, taps > 0)),
+        ("LOG_FLOOR", _f32_bits(float(cfg["log_scaling_n_floor"]))),
+        ("LOG_ALPHA", _f32_bits(cfg["log_scaling_alpha"])),
+    ]
+    if affine:
+        template.extend([
+            ("QB", mq.bits), ("QG", mq.group),
+            ("RB", mr.bits), ("RG", mr.group),
+            ("GB", mg.bits), ("GG", mg.group),
+            ("KB", mk.bits), ("KG", mk.group),
+            ("VB", mv.bits), ("VG", mv.group),
+            ("QSO", qso), ("RSO", rso), ("GSO", gso), ("KSO", kso), ("VSO", vso),
+        ])
+    return tuple(
+        _batch_project_kernel(affine, True)(
+            inputs=inputs,
+            template=template,
+            grid=(groups * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[
+                (B, W, q_heads, head_dim),
+                (B, W, q_heads, rel_dim),
+                (B, W, q_heads),
+                (B, W, gate_rows),
+                (B, kv_heads, W, head_dim),
+                (B, kv_heads, W, head_dim),
+                (B, W, kv_width),
+                (B, W, kv_width),
+            ],
+            output_dtypes=[dtype] * 8,
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # 6d. Compiled Metal Single-Dispatch Fused Stage C (Out Proj + Attn Conv + Add)
 # ---------------------------------------------------------------------------
@@ -2905,6 +4315,53 @@ _BATCH_ATTN_OUTPUT_BODY = """
             for (uint bo = 0u; bo < uint(B_CHUNK); ++bo) {
                 const uint b = b0 + bo;
                 if (!FULL_B && b >= uint(B)) break;
+#if TREE_MODE
+                for (uint w = 0u; w < uint(W); ++w) {
+                    const uint r = bo * uint(W) + w;
+                    const T attn_t = static_cast<T>(sum0[r]);
+                    sum0[r] = static_cast<float>(attn_t);
+                    taps[(size_t(b) * uint(W) + w) * uint(N) + first] = attn_t;
+                }
+                for (uint w = 0u; w < uint(W); ++w) {
+                    const size_t hbase = (size_t(b) * uint(W) + w) * 4u;
+                    float cacc = 0.0f;
+                    for (uint t = 0u; t < 4u; ++t) {
+                        const int hidx = hist_idx[hbase + (3u - t)];
+                        const float hv = (hidx < 3)
+                            ? (HAS_TAIL ? tail[(size_t(b) * 3u + uint(hidx)) * uint(N) + first] : 0.0f)
+                            : sum0[bo * uint(W) + uint(hidx - 3)];
+                        cacc += hv * cw_a[t];
+                    }
+                    const float xval = sum0[bo * uint(W) + w];
+                    const float conv = static_cast<float>(static_cast<T>((xval + cacc) / divisor));
+                    const size_t idx = (size_t(b) * uint(W) + w) * uint(N) + first;
+                    partial[idx] = BOUNDARY ? conv : (conv + static_cast<float>(x[idx]));
+                }
+                if (has_second) {
+                    const uint c1 = first + 1u;
+                    for (uint w = 0u; w < uint(W); ++w) {
+                        const uint r = bo * uint(W) + w;
+                        const T attn_t = static_cast<T>(sum1[r]);
+                        sum1[r] = static_cast<float>(attn_t);
+                        taps[(size_t(b) * uint(W) + w) * uint(N) + c1] = attn_t;
+                    }
+                    for (uint w = 0u; w < uint(W); ++w) {
+                        const size_t hbase = (size_t(b) * uint(W) + w) * 4u;
+                        float cacc = 0.0f;
+                        for (uint t = 0u; t < 4u; ++t) {
+                            const int hidx = hist_idx[hbase + (3u - t)];
+                            const float hv = (hidx < 3)
+                                ? (HAS_TAIL ? tail[(size_t(b) * 3u + uint(hidx)) * uint(N) + c1] : 0.0f)
+                                : sum1[bo * uint(W) + uint(hidx - 3)];
+                            cacc += hv * cw_b[t];
+                        }
+                        const float xval = sum1[bo * uint(W) + w];
+                        const float conv = static_cast<float>(static_cast<T>((xval + cacc) / divisor));
+                        const size_t idx = (size_t(b) * uint(W) + w) * uint(N) + c1;
+                        partial[idx] = BOUNDARY ? conv : (conv + static_cast<float>(x[idx]));
+                    }
+                }
+#else
                 float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
                 if (HAS_TAIL) {
                     const size_t tb = size_t(b) * 3u * uint(N) + first;
@@ -2952,19 +4409,21 @@ _BATCH_ATTN_OUTPUT_BODY = """
                         g0 = g1; g1 = g2; g2 = xval;
                     }
                 }
+#endif
             }
         }
     }
 """
 
 
-@lru_cache(maxsize=1)
-def _batch_attn_output_kernel():
+@lru_cache(maxsize=2)
+def _batch_attn_output_kernel(tree_mode: bool = False):
+    in_names = ["hg", "wo", "cw", "tail", "x"] + (["hist_idx"] if tree_mode else [])
     return launch_limits.kernel(
-        name="mtplx_inkling_batch_attn_output",
-        input_names=["hg", "wo", "cw", "tail", "x"],
+        name="mtplx_inkling_batch_tree_attn_output" if tree_mode else "mtplx_inkling_batch_attn_output",
+        input_names=in_names,
         output_names=["partial", "taps"],
-        header=_BATCH_SKINNY_LINEAR_HEADER,
+        header=f"#define TREE_MODE {int(tree_mode)}\n" + _BATCH_SKINNY_LINEAR_HEADER,
         source=_BATCH_ATTN_OUTPUT_BODY,
         ensure_row_contiguous=True,
     )
@@ -3034,6 +4493,92 @@ def batch_attn_output(
     tail_in = tail if has_tail else _dummy_f32_3d()
     partial, taps = _batch_attn_output_kernel()(
         inputs=[hg.reshape(B * W, K), out_weight, cw_cm, tail_in, x.reshape(B * W, N)],
+        template=[
+            ("T", dtype),
+            ("B", B),
+            ("W", W),
+            ("N", N),
+            ("K", K),
+            ("B_CHUNK", b_chunk),
+            ("FULL_B", (B % b_chunk) == 0),
+            ("HAS_TAIL", has_tail),
+            ("BOUNDARY", bool(boundary)),
+            ("CONV_CM", True),
+            ("DIVISOR", _conv_divisor_bits(4, False)),
+        ],
+        grid=(groups * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(B, W, N), (B, W, N)],
+        output_dtypes=[mx.float32, dtype],
+    )
+    return partial, taps
+
+
+def batch_tree_attn_output(
+    hg: mx.array,
+    out_weight,
+    conv_weight: mx.array,
+    tail: mx.array | None,
+    x: mx.array,
+    hist_idx: mx.array,
+    *,
+    boundary: bool,
+    use_metal: bool | None = None,
+    allow_cpu_fallback: bool = False,
+) -> tuple[mx.array, mx.array] | None:
+    """Single-dispatch fused tree-aware Stage C: ``hg @ wo.T`` + tree ``attn_sconv`` + residual."""
+    B, W, K = int(hg.shape[0]), int(hg.shape[1]), int(hg.shape[2])
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    h_idx = mx.contiguous(hist_idx if hist_idx.dtype == mx.int32 else hist_idx.astype(mx.int32))
+    if not gpu:
+        if not allow_cpu_fallback:
+            return None
+        attn_taps = stock_linear(hg, out_weight)
+        partial = batch_tree_short_conv(
+            attn_taps,
+            tail,
+            conv_weight,
+            h_idx,
+            None,
+            add=None if boundary else x,
+            out_dtype=mx.float32,
+            use_metal=False,
+        )
+        return partial, attn_taps
+
+    if not batch_fused_stage_c_enabled():
+        return None
+    if isinstance(out_weight, AffineWeight) or not isinstance(out_weight, mx.array) or out_weight.ndim != 2:
+        return None
+    dtype = hg.dtype
+    if dtype not in _STREAM_DTYPES or out_weight.dtype != dtype or x.dtype != dtype:
+        return None
+    N = int(out_weight.shape[0])
+    if (
+        int(out_weight.shape[1]) != K
+        or K < 128
+        or (K % 128) != 0
+        or N < 8
+        or B < 1
+        or not (1 <= W <= 16)
+        or conv_weight.dtype != mx.float32
+        or conv_weight.shape != (4, N)
+        or x.shape != (B, W, N)
+        or h_idx.shape != (B, W, 4)
+    ):
+        return None
+    has_tail = tail is not None
+    if has_tail and (tail.dtype != mx.float32 or tail.shape != (B, 3, N)):
+        return None
+
+    max_bc = max(1, 16 // W)
+    n_passes = -(-B // max_bc)
+    b_chunk = -(-B // n_passes)
+    groups = -(-N // 8)
+    cw_cm = conv_weight.T
+    tail_in = tail if has_tail else _dummy_f32_3d()
+    partial, taps = _batch_attn_output_kernel(True)(
+        inputs=[hg.reshape(B * W, K), out_weight, cw_cm, tail_in, x.reshape(B * W, N), h_idx],
         template=[
             ("T", dtype),
             ("B", B),
@@ -3386,6 +4931,59 @@ def _batch_ffn_source(
     return ffn
 
 
+def _batch_expert_products(
+    layer,
+    ffn_source_flat: mx.array,
+    M: int,
+    D: int,
+    stream_dtype,
+):
+    """Run shared-expert MoE products across ``M = B * W`` stacked rows via ``fast.experts``.
+
+    Consults ``fast_experts.products_for(M)`` and prefers ``_collapsed_panel_visit`` when
+    available so W8-1's ``PANEL_V2`` (``BM=8`` for ``M <= 32``) engages automatically once
+    merged while standing cleanly on the base ``PANEL`` / ``PANEL_WIDE`` / ``mlx`` paths.
+    """
+    from . import experts as fast_experts
+
+    if fast_experts.unserved(layer.experts, M, dtype=stream_dtype) is not None:
+        return None
+    block = layer.experts
+    fp4 = block.gate_up.mode == "nvfp4"
+    src = ffn_source_flat.reshape(M, D)
+    prod = fast_experts.products_for(M)
+    if prod != "mlx" and hasattr(fast_experts, "_collapsed_panel_visit"):
+        collapsed = fast_experts._collapsed_panel_visit(
+            block, layer.ffn_norm, src, fp4, M, float(layer.eps), None, stream_dtype
+        )
+        if collapsed is not None:
+            _logits, _vals, _outer, raw2, mid_outer_m, experts_idx, prob, _h, _peaks = collapsed
+            return fp4, raw2, mid_outer_m, experts_idx, prob
+
+    rows_form = fast_experts.inputs_rows_at(M)
+    half_values = fp4 and fast_experts.HALF_ACTIVATIONS and prod != "mlx"
+    logits, values, *outer = fast_experts._kernel(
+        "inputs_rows" if rows_form else "inputs", fp4
+    )(
+        inputs=[src, layer.ffn_norm, block.router, fast_experts._consts(float(layer.eps))],
+        template=[("W", M), ("T", stream_dtype)],
+        grid=(32 * 256, 1 if rows_form else M, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(M, fast_experts.EXPERTS), (M, D), *([(M,)] if fp4 else [])],
+        output_dtypes=[mx.float32, mx.float16 if half_values else mx.float32]
+        + ([mx.float32] if fp4 else []),
+    )
+    if prod == "mlx" and hasattr(fast_experts, "_mlx_products"):
+        raw2, mid_outer_m, experts_idx, prob = fast_experts._mlx_products(
+            block, fp4, M, logits, values, outer[0] if fp4 else None, dtype=stream_dtype
+        )
+    else:
+        raw2, mid_outer_m, experts_idx, prob = fast_experts._panel_products(
+            block, fp4, M, logits, values, outer[0] if fp4 else None, dtype=stream_dtype
+        )
+    return fp4, raw2, mid_outer_m, experts_idx, prob
+
+
 def _batch_experts_and_conv(
     layer,
     ffn_source_flat: mx.array,
@@ -3407,35 +5005,11 @@ def _batch_experts_and_conv(
             or (prev_tail_3.dtype == mx.float32 and prev_tail_3.shape == (B, 3, D))
         )
     ):
-        from . import experts as fast_experts
-
-        if fast_experts.unserved(layer.experts, M, dtype=stream_dtype) is None:
-            try:
+        try:
+            res = _batch_expert_products(layer, ffn_source_flat, M, D, stream_dtype)
+            if res is not None:
+                fp4, raw2, mid_outer_m, experts_idx, prob = res
                 block = layer.experts
-                fp4 = block.gate_up.mode == "nvfp4"
-                src = ffn_source_flat.reshape(M, D)
-                rows_form = fast_experts.inputs_rows_at(M)
-                half_values = fp4 and fast_experts.HALF_ACTIVATIONS
-                logits, values, *outer = fast_experts._kernel(
-                    "inputs_rows" if rows_form else "inputs", fp4
-                )(
-                    inputs=[src, layer.ffn_norm, block.router, fast_experts._consts(float(layer.eps))],
-                    template=[("W", M), ("T", stream_dtype)],
-                    grid=(32 * 256, 1 if rows_form else M, 1),
-                    threadgroup=(256, 1, 1),
-                    output_shapes=[(M, fast_experts.EXPERTS), (M, D), *([(M,)] if fp4 else [])],
-                    output_dtypes=[mx.float32, mx.float16 if half_values else mx.float32]
-                    + ([mx.float32] if fp4 else []),
-                )
-                raw2, mid_outer_m, experts_idx, prob = fast_experts._panel_products(
-                    block,
-                    fp4,
-                    M,
-                    logits,
-                    values,
-                    outer[0] if fp4 else None,
-                    dtype=stream_dtype,
-                )
                 return batch_expert_combine_conv(
                     raw2,
                     mid_outer_m if fp4 else None,
@@ -3450,8 +5024,8 @@ def _batch_experts_and_conv(
                     dtype=stream_dtype,
                     use_metal=gpu,
                 )
-            except (launch_limits.GroupRefused, RuntimeError):
-                pass
+        except (launch_limits.GroupRefused, RuntimeError):
+            pass
 
     ffn_in = norm(ffn_source_flat, layer.ffn_norm, layer.eps).astype(stream_dtype)
     routed_flat = layer.experts(ffn_in, prompt=False)
@@ -3460,6 +5034,67 @@ def _batch_experts_and_conv(
         routed_bxw,
         prev_tail_3,
         layer.convs[3].weight,
+        None,
+        add=residual_bxw,
+        out_dtype=stream_dtype,
+        use_metal=gpu,
+    )
+    return out, routed_bxw
+
+
+def _batch_tree_experts_and_conv(
+    layer,
+    ffn_source_flat: mx.array,
+    residual_bxw: mx.array,
+    prev_tail_3: mx.array | None,
+    hist_idx: mx.array,
+    stream_dtype,
+    *,
+    gpu: bool,
+) -> tuple[mx.array, mx.array]:
+    """Routed MoE block + tree-aware batched ``mlp_sconv`` + residual."""
+    B, W, D = int(residual_bxw.shape[0]), int(residual_bxw.shape[1]), int(residual_bxw.shape[2])
+    M = B * W
+
+    if (
+        gpu
+        and int(layer.convs[3].weight.shape[0]) == 4
+        and (
+            prev_tail_3 is None
+            or (prev_tail_3.dtype == mx.float32 and prev_tail_3.shape == (B, 3, D))
+        )
+    ):
+        try:
+            res = _batch_expert_products(layer, ffn_source_flat, M, D, stream_dtype)
+            if res is not None:
+                fp4, raw2, mid_outer_m, experts_idx, prob = res
+                block = layer.experts
+                return batch_tree_expert_combine_conv(
+                    raw2,
+                    mid_outer_m if fp4 else None,
+                    block.down.outer if fp4 else None,
+                    experts_idx,
+                    prob,
+                    layer.convs[3].weight,
+                    prev_tail_3,
+                    residual_bxw,
+                    hist_idx,
+                    fp4=fp4,
+                    top_k=block.count,
+                    dtype=stream_dtype,
+                    use_metal=gpu,
+                )
+        except (launch_limits.GroupRefused, RuntimeError):
+            pass
+
+    ffn_in = norm(ffn_source_flat, layer.ffn_norm, layer.eps).astype(stream_dtype)
+    routed_flat = layer.experts(ffn_in, prompt=False)
+    routed_bxw = routed_flat.reshape(B, W, D)
+    out = batch_tree_short_conv(
+        routed_bxw,
+        prev_tail_3,
+        layer.convs[3].weight,
+        hist_idx,
         None,
         add=residual_bxw,
         out_dtype=stream_dtype,
@@ -4386,6 +6021,985 @@ def batch_commit_step(
 
 
 # ---------------------------------------------------------------------------
+# 7b. Batched DFlash2 Tree Verify Forward & Deferred Ragged Tree Commit
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BatchTreeVerifyPending:
+    """Deferred KV & short-convolution panel data emitted by ``batch_tree_verify_step``."""
+
+    k_rows: list[mx.array]
+    v_rows: list[mx.array]
+    conv_taps: list[tuple[mx.array, mx.array, mx.array, mx.array]]
+    total_width: int
+    batch_size: int
+    tree_widths: tuple[int, ...]
+    conv_keep: int = 3
+    taps_23_contiguous: bool = False
+
+
+@dataclass
+class BatchTreeVerifyPrepared:
+    """Host-prepared pure-array inputs and static replay key for ``batch_tree_verify_step``."""
+
+    flat_inputs: list[mx.array]
+    geometry: tuple[Any, ...]
+    family: tuple[Any, ...]
+    kin: tuple[Any, ...]
+    kv_caps: tuple[int, ...]
+    nsplits_per_visit: tuple[int, ...]
+    capture_tuple: tuple[int, ...]
+    batch_size: int
+    total_width: int
+    tree_widths: tuple[int, ...]
+    n_visits: int
+    conv_keep: int
+
+
+def _pack_batch_trees(
+    trees: Sequence[Any],
+    conv_size: int,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, int, tuple[int, ...]]:
+    """Pack ``B`` heterogeneous ``DraftTree`` objects into padded ``[B, W]`` arrays.
+
+    Padded tail rows ``w >= tree.width`` are isolated (depth 0, self-only ancestor mask,
+    valid root token) so they never influence any real node ``0 .. tree.width - 1``.
+    """
+    import numpy as np
+
+    if not trees:
+        raise ValueError("batch_tree_verify_step requires at least one DraftTree")
+    B = len(trees)
+    tree_widths = tuple(int(t.width) for t in trees)
+    W = max(tree_widths)
+    if W < 1 or W > 32:
+        raise ValueError(f"Batched tree verify width must be in 1..32; got {W}")
+    ksize = int(conv_size)
+    keep = ksize - 1
+
+    ids_np = np.zeros((B, W), dtype=np.int32)
+    anc_np = np.zeros((B, W), dtype=np.uint32)
+    dep_np = np.zeros((B, W), dtype=np.int32)
+    hidx_np = np.zeros((B, W, ksize), dtype=np.int32)
+
+    for b, tree in enumerate(trees):
+        tw = tree_widths[b]
+        ids_np[b, :tw] = np.asarray(tree.tokens[:tw], dtype=np.int32)
+        anc_np[b, :tw] = np.asarray(tree.ancestor_masks[:tw], dtype=np.uint32)
+        dep_np[b, :tw] = np.asarray(tree.depths[:tw], dtype=np.int32)
+        anc_conv = tree.conv_ancestor_indices(ksize)
+        hidx_np[b, :tw, :] = np.clip(keep + anc_conv[:tw], 0, keep + tw - 1).astype(np.int32)
+        if tw < W:
+            ids_np[b, tw:] = ids_np[b, 0]
+            dep_np[b, tw:] = 0
+            for w in range(tw, W):
+                anc_np[b, w] = np.uint32(1 << w)
+                hidx_np[b, w, :] = hidx_np[b, 0, :]
+
+    return (
+        mx.array(ids_np, dtype=mx.int32),
+        mx.array(anc_np, dtype=mx.uint32),
+        mx.array(dep_np, dtype=mx.int32),
+        mx.array(hidx_np, dtype=mx.int32),
+        W,
+        tree_widths,
+    )
+
+
+def batch_tree_verify_site(model: Any):
+    """The process's native ``ReplaySite`` for ``batch_tree_verify_step`` attached to ``model``."""
+    replay = getattr(model, _BATCH_TREE_VERIFY_SITE_ATTR, None)
+    if replay is None:
+        from mtplx.engine import sites
+
+        n_captures = len(getattr(model, "capture_ids", ()))
+        replay = sites.site_for(
+            model,
+            _BATCH_TREE_VERIFY_SITE_ATTR,
+            BATCH_TREE_VERIFY_SITE_NAME,
+            weights=_batch_verify_weights,
+            pin_operands=True,
+            names=_batch_verify_named_weights,
+            output_names=_make_batch_output_namer(n_captures),
+            fence_strided=False,
+            split=0,
+        )
+        replay.pin_before_each_recording(_batch_verify_extra_tables)
+    return replay
+
+
+def batch_tree_verify_program_key(
+    batch_size: int,
+    total_width: int,
+    stream_dtype,
+    kv_caps: tuple[int, ...],
+    nsplits_per_visit: tuple[int, ...],
+    capture_ids: tuple[int, ...] = (),
+) -> tuple[Any, ...]:
+    """Stable ``ReplaySite`` geometry key for ``batch_tree_verify_step``."""
+    return (
+        "tree",
+        int(batch_size),
+        int(total_width),
+        str(stream_dtype),
+        tuple(int(c) for c in kv_caps),
+        tuple(int(s) for s in nsplits_per_visit),
+        tuple(int(c) for c in capture_ids),
+    )
+
+
+def prepare_batch_tree_verify_inputs(
+    model,
+    trees: Sequence[Any],
+    batch_cache: list[Any],
+    *,
+    capture_ids=(),
+) -> BatchTreeVerifyPrepared:
+    """Prepare pure-array flat inputs and static ``ReplaySite`` keys for batched tree verify.
+
+    Flat input order (``7 + 6 * n_visits`` arrays):
+      ``[ids, anc_masks, depths, hist_idx, off_all, hs_all, hc_all, kv0.k, kv0.v, c0_0..c0_3, ...]``
+    """
+    n_visits = len(model.visit_order)
+    if len(batch_cache) < 2 * n_visits:
+        raise ValueError("Inkling batch_tree_verify_step requires attention and conv state per visit")
+
+    cfg = model.config
+    first_layer = model.layers[0]
+    head_dim = int(cfg.get("head_dim") or first_layer.q_scale.shape[1])
+    kv_heads = int(
+        cfg.get("num_key_value_heads")
+        or (int(first_layer.convs[0].weight.shape[1]) // head_dim)
+    )
+    window_size = int(cfg["sliding_window_size"])
+    stream_dtype = model.embed_tokens.weight.dtype
+    conv_size = int(first_layer.convs[0].size) if model.layers else 4
+    conv_keep = conv_size - 1
+    capture_tuple = tuple(int(c) for c in capture_ids)
+
+    ids, anc_masks, depths, hist_idx, W, tree_widths = _pack_batch_trees(trees, conv_size)
+    B = len(trees)
+
+    hs_rows: list[list[int]] = []
+    hc_rows: list[list[int]] = []
+    off_rows: list[list[int]] = []
+    kv_caps: list[int] = []
+    nsplits_list: list[int] = []
+    visit_arrays: list[mx.array] = []
+
+    for visit, index in enumerate(model.visit_order):
+        layer = model.layers[index]
+        kv = batch_cache[2 * visit]
+        conv = batch_cache[2 * visit + 1]
+
+        hs_list, hc_list, off_list = ensure_fast_batch_kv(
+            kv, B, kv_heads, head_dim, stream_dtype
+        )
+        hs_rows.append(hs_list)
+        hc_rows.append(hc_list)
+        off_rows.append(off_list)
+        kv_caps.append(int(kv.keys.shape[2]))
+        max_hist = max(hc_list) if hc_list else 0
+        win = window_size if layer.sliding else 0
+        nsplits_list.append(_choose_attention_splits(max_hist, win, batch_size=B))
+
+        visit_arrays.append(kv.keys)
+        visit_arrays.append(kv.values)
+        for s in range(4):
+            tail = conv[s]
+            if tail is None:
+                width = int(layer.convs[s].weight.shape[1])
+                tail = mx.zeros((B, conv_keep, width), dtype=mx.float32)
+            visit_arrays.append(tail)
+
+    off_all = mx.array(off_rows, dtype=mx.int32)
+    hs_all = mx.array(hs_rows, dtype=mx.int32)
+    hc_all = mx.array(hc_rows, dtype=mx.int32)
+    flat_inputs = [ids, anc_masks, depths, hist_idx, off_all, hs_all, hc_all, *visit_arrays]
+
+    kv_caps_tuple = tuple(kv_caps)
+    nsplits_tuple = tuple(nsplits_list)
+    geometry = batch_tree_verify_program_key(
+        B, W, stream_dtype, kv_caps_tuple, nsplits_tuple, capture_tuple
+    )
+    family = ("tree", B, W, str(stream_dtype), capture_tuple)
+    kin = ("tree", B, W, str(stream_dtype), nsplits_tuple, capture_tuple)
+    return BatchTreeVerifyPrepared(
+        flat_inputs=flat_inputs,
+        geometry=geometry,
+        family=family,
+        kin=kin,
+        kv_caps=kv_caps_tuple,
+        nsplits_per_visit=nsplits_tuple,
+        capture_tuple=capture_tuple,
+        batch_size=B,
+        total_width=W,
+        tree_widths=tree_widths,
+        n_visits=n_visits,
+        conv_keep=conv_keep,
+    )
+
+
+def flatten_batch_tree_verify_outputs(
+    logits: mx.array,
+    features: list[mx.array],
+    pending: BatchTreeVerifyPending,
+) -> list[mx.array]:
+    """Pack ``(logits, features, pending)`` into the flat output list for ``ReplaySite``."""
+    out: list[mx.array] = [logits, *features]
+    for k_row, v_row, taps in zip(pending.k_rows, pending.v_rows, pending.conv_taps):
+        out.extend((k_row, v_row, taps[0], taps[1], taps[2], taps[3]))
+    return out
+
+
+def unflatten_batch_tree_verify_outputs(
+    flat_outputs: list[mx.array],
+    n_captures: int,
+    n_visits: int,
+    batch_size: int,
+    total_width: int,
+    tree_widths: tuple[int, ...],
+    conv_keep: int,
+) -> tuple[mx.array, list[mx.array], BatchTreeVerifyPending]:
+    """Unpack ``ReplaySite`` flat outputs back into ``(logits, features, BatchTreeVerifyPending)``."""
+    logits = flat_outputs[0]
+    features = list(flat_outputs[1 : 1 + n_captures])
+    rest = flat_outputs[1 + n_captures :]
+    expected = 6 * n_visits
+    if len(rest) != expected:
+        raise ValueError(
+            f"batch_tree_verify_step flat outputs length mismatch: got {len(rest)}, expected {expected}"
+        )
+    pending_k: list[mx.array] = []
+    pending_v: list[mx.array] = []
+    pending_taps: list[tuple[mx.array, mx.array, mx.array, mx.array]] = []
+    for base in range(0, expected, 6):
+        k_row, v_row, k_tap, v_tap, attn_tap, mlp_tap = rest[base : base + 6]
+        pending_k.append(k_row)
+        pending_v.append(v_row)
+        pending_taps.append((k_tap, v_tap, attn_tap, mlp_tap))
+    pending = BatchTreeVerifyPending(
+        k_rows=pending_k,
+        v_rows=pending_v,
+        conv_taps=pending_taps,
+        total_width=total_width,
+        batch_size=batch_size,
+        tree_widths=tree_widths,
+        conv_keep=conv_keep,
+        taps_23_contiguous=True,
+    )
+    return logits, features, pending
+
+
+def _batch_tree_verify_flat_forward(
+    model,
+    flat_inputs: list[mx.array],
+    *,
+    B: int,
+    W: int,
+    capture_tuple: tuple[int, ...],
+    nsplits_per_visit: tuple[int, ...],
+    gpu: bool,
+) -> list[mx.array]:
+    """Pure-array batched tree verify forward recorded & replayed by ``ReplaySite``."""
+    M = B * W
+    n_visits = len(model.visit_order)
+    cfg = model.config
+    window_size = int(cfg["sliding_window_size"])
+
+    ids = flat_inputs[0]
+    anc_masks = flat_inputs[1]
+    depths = flat_inputs[2]
+    hist_idx = flat_inputs[3]
+    off_all = flat_inputs[4]
+    hs_all = flat_inputs[5]
+    hc_all = flat_inputs[6]
+
+    x_bxw = model.embed_tokens(ids)
+    stream_dtype = x_bxw.dtype
+    D = int(x_bxw.shape[2])
+    x_flat = x_bxw.reshape(1, M, D)
+
+    closed_flat: list[mx.array] = []
+    captured: dict[int, mx.array] = {}
+    capture_set = set(capture_tuple)
+
+    entry = None
+    entry_blocks: list[mx.array] = []
+    pass_msgs: list[mx.array] | None = None
+
+    pending_k: list[mx.array] = []
+    pending_v: list[mx.array] = []
+    pending_taps: list[tuple[mx.array, mx.array, mx.array, mx.array]] = []
+
+    for visit, index in enumerate(model.visit_order):
+        if index == model.start:
+            if visit == model.start:
+                entry = x_flat
+                entry_blocks = list(closed_flat)
+                pass_msgs = None
+            else:
+                prior = [*closed_flat[len(entry_blocks) + 1 :], x_flat]
+                messages_stack = None
+                if (
+                    gpu
+                    and stream_dtype in _STREAM_DTYPES
+                    and len(prior) <= 5
+                    and D % 128 == 0
+                    and D <= 4096
+                ):
+                    from . import read as fast_read
+
+                    try:
+                        dummy_q = model.final_query.reshape(-1)[:D].reshape(1, D)
+                        messages_stack = fast_read.depth_keys(
+                            prior[-1], list(prior[:-1]), dummy_q, model.eps
+                        )
+                    except (launch_limits.GroupRefused, RuntimeError):
+                        messages_stack = None
+                if messages_stack is None:
+                    messages_stack = mx.fast.rms_norm(
+                        mx.stack(prior, axis=-2).astype(mx.float32), None, model.eps
+                    )
+                if gpu and int(messages_stack.shape[2]) <= 128:
+                    from . import pass_messages as fast_pass_messages
+
+                    try:
+                        pass_msgs = fast_pass_messages.batched_rows(
+                            messages_stack, model.message_queries
+                        )
+                    except (launch_limits.GroupRefused, RuntimeError):
+                        pass_msgs = [
+                            stock_messages(model.message_queries[k], messages_stack, D**-0.5)
+                            for k in range(int(model.message_queries.shape[0]))
+                        ]
+                else:
+                    pass_msgs = [
+                        stock_messages(model.message_queries[k], messages_stack, D**-0.5)
+                        for k in range(int(model.message_queries.shape[0]))
+                    ]
+                x_flat = entry
+                x_bxw = x_flat.reshape(B, W, D)
+                closed_flat = list(entry_blocks)
+
+        if visit in capture_set:
+            captured[visit] = x_bxw
+
+        msg_flat = (
+            pass_msgs[index - model.start]
+            if (model.start <= index < model.end and pass_msgs is not None)
+            else None
+        )
+
+        layer = model.layers[index]
+        base = 7 + 6 * visit
+        kv_keys = flat_inputs[base]
+        kv_values = flat_inputs[base + 1]
+        conv0 = flat_inputs[base + 2]
+        conv1 = flat_inputs[base + 3]
+        conv2 = flat_inputs[base + 4]
+        conv3 = flat_inputs[base + 5]
+
+        off_arr = off_all[visit : visit + 1].reshape(B)
+        hs_arr = hs_all[visit : visit + 1].reshape(B)
+        hc_arr = hc_all[visit : visit + 1].reshape(B)
+
+        # Stage A: Pre-attention depth read + controllers + input norms (flattened [1, M, D]).
+        q_in, k_in, v_in = _batch_attn_inputs(layer, x_flat, closed_flat, msg_flat, gpu=gpu)
+
+        # Stage A2+A3+A4: Single-dispatch fused tree-aware projections + K/V tree conv + heads.
+        proj_fused = batch_tree_project(
+            layer,
+            q_in,
+            k_in,
+            v_in,
+            conv0,
+            conv1,
+            off_arr,
+            hist_idx,
+            depths,
+            B=B,
+            W=W,
+            use_metal=gpu,
+        )
+        if proj_fused is not None:
+            (
+                q_heads_bxw,
+                rel_bxw,
+                sink_bxw,
+                gate_bxw,
+                k_rows,
+                v_rows,
+                k_lin_bxw,
+                v_lin_bxw,
+            ) = proj_fused
+        else:
+            q_lin, gate_lin, r_lin, sink_lin, k_lin, v_lin = _batch_project_qkv(
+                layer, q_in, k_in, v_in, gpu=gpu
+            )
+            k_lin_bxw = k_lin.reshape(B, W, -1)
+            v_lin_bxw = v_lin.reshape(B, W, -1)
+            change_k = (
+                None
+                if layer.convs[0].dynamic is None
+                else stock_linear(k_in, layer.convs[0].dynamic).reshape(B, W, -1)
+            )
+            change_v = (
+                None
+                if layer.convs[1].dynamic is None
+                else stock_linear(v_in, layer.convs[1].dynamic).reshape(B, W, -1)
+            )
+            k_conv = batch_tree_short_conv(
+                k_lin_bxw, conv0, layer.convs[0].weight, hist_idx, change_k, use_metal=gpu
+            )
+            v_conv = batch_tree_short_conv(
+                v_lin_bxw, conv1, layer.convs[1].weight, hist_idx, change_v, use_metal=gpu
+            )
+            q_heads_bxw, rel_bxw, k_rows, v_rows = batch_tree_heads(
+                layer,
+                q_lin.reshape(B, W, -1),
+                r_lin.reshape(B, W, -1),
+                k_conv,
+                v_conv,
+                off_arr,
+                depths,
+                use_metal=gpu,
+            )
+            sink_bxw = sink_lin.reshape(B, W, -1)
+            gate_bxw = gate_lin.reshape(B, W, -1)
+
+        # Stage B1: Relative profile projection.
+        if gpu and rel_bxw.dtype == mx.bfloat16:
+            from . import nax_profile
+
+            prof_bxw = nax_profile.profile(
+                rel_bxw.reshape(1, M, int(rel_bxw.shape[2]), int(rel_bxw.shape[3])),
+                layer.rel_basis,
+                lambda: rel_bxw @ layer.rel_basis.astype(rel_bxw.dtype),
+            ).reshape(B, W, int(rel_bxw.shape[2]), -1)
+        else:
+            prof_bxw = rel_bxw @ layer.rel_basis.astype(rel_bxw.dtype)
+
+        # Stage B2: Zero-copy in-place batched tree attention + sink + inline sigmoid(gate).
+        hg_bxw = batch_tree_rel_attend(
+            q_heads_bxw,
+            kv_keys,
+            kv_values,
+            k_rows,
+            v_rows,
+            prof_bxw,
+            sink_bxw,
+            gate_bxw,
+            hs_arr,
+            hc_arr,
+            anc_masks,
+            depths,
+            window=window_size if layer.sliding else 0,
+            nsplits=nsplits_per_visit[visit],
+            use_metal=gpu,
+        )
+
+        # Stage C: Single-dispatch fused output projection + tree attn_sconv + residual.
+        stage_c = batch_tree_attn_output(
+            hg_bxw,
+            layer.out,
+            layer.convs[2].weight,
+            conv2,
+            x_bxw,
+            hist_idx,
+            boundary=bool(layer.boundary),
+            use_metal=gpu,
+        )
+        if stage_c is not None:
+            residual_bxw, attn_bxw = stage_c
+        else:
+            attn_bxw = batch_skinny_linear(
+                hg_bxw.reshape(1, M, -1), layer.out, use_metal=gpu
+            ).reshape(B, W, D)
+            residual_bxw = batch_tree_short_conv(
+                attn_bxw,
+                conv2,
+                layer.convs[2].weight,
+                hist_idx,
+                None,
+                add=None if layer.boundary else x_bxw,
+                out_dtype=mx.float32,
+                use_metal=gpu,
+            )
+        if layer.boundary:
+            closed_flat.append(x_flat)
+
+        # Stage D: Pre-FFN depth read + MLP controller (flattened [1, M, D]).
+        ffn_source_flat = _batch_ffn_source(
+            layer, residual_bxw.reshape(1, M, D), closed_flat, msg_flat, stream_dtype, gpu=gpu
+        )
+
+        # Stage E: Shared-expert MoE (BM=8 PANEL_V2 ready) + tree mlp_sconv + residual.
+        x_bxw, mlp_taps = _batch_tree_experts_and_conv(
+            layer, ffn_source_flat, residual_bxw, conv3, hist_idx, stream_dtype, gpu=gpu
+        )
+        x_flat = x_bxw.reshape(1, M, D)
+
+        pending_k.append(k_rows)
+        pending_v.append(v_rows)
+        pending_taps.append((k_lin_bxw, v_lin_bxw, attn_bxw, mlp_taps))
+
+    # Final depth read + final norm.
+    hidden_flat = None
+    if (
+        gpu
+        and bool(cfg["attn_res_normalize_values"])
+        and _can_use_fast_read(x_flat, closed_flat, model.final_norm, gpu=True)
+    ):
+        from . import read as fast_read
+
+        try:
+            (out,) = fast_read.read(
+                x_flat.reshape(M, D),
+                [c.reshape(M, D) for c in closed_flat],
+                model.final_query,
+                model.eps,
+                mode=0,
+                gains=[model.final_norm],
+            )
+            hidden_flat = out.reshape(1, M, D)
+        except (launch_limits.GroupRefused, RuntimeError):
+            hidden_flat = None
+    if hidden_flat is None:
+        last = read_blocks(
+            closed_flat,
+            x_flat,
+            model.final_query,
+            model.eps,
+            cfg["attn_res_normalize_values"],
+        )[..., 0, :]
+        hidden_flat = norm(last, model.final_norm, model.eps).astype(stream_dtype)
+    hidden_bxw = hidden_flat.reshape(B, W, D)
+
+    if n_visits in capture_set:
+        captured[n_visits] = hidden_bxw
+
+    logits = _batch_head_logits(model, hidden_bxw, gpu=gpu)
+    features = [captured[i] for i in capture_tuple]
+    out: list[mx.array] = [logits, *features]
+    for k_row, v_row, taps in zip(pending_k, pending_v, pending_taps):
+        out.extend((k_row, v_row, taps[0], taps[1], taps[2], taps[3]))
+    return out
+
+
+def batch_tree_verify_step(
+    model,
+    trees: Sequence[Any],
+    batch_cache: list[Any],
+    *,
+    capture_ids=(),
+    use_metal: bool | None = None,
+    _replay_site=None,
+) -> tuple[mx.array, list[mx.array], BatchTreeVerifyPending]:
+    """Compiled-Metal batched DFlash2 tree verify forward across all Inkling visits.
+
+    Reads committed KV caches and short-convolution tails **in-place without mutating
+    them**; call ``batch_tree_commit_step`` afterwards to commit each slot's arbitrary
+    accepted ``path_rows``.
+    """
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    prepared = prepare_batch_tree_verify_inputs(
+        model, trees, batch_cache, capture_ids=capture_ids
+    )
+    B = prepared.batch_size
+    W = prepared.total_width
+    n_visits = prepared.n_visits
+    n_captures = len(prepared.capture_tuple)
+    conv_keep = prepared.conv_keep
+
+    replay = _replay_site
+    if replay is None and gpu and B >= 2 and batch_native_replay_enabled():
+        from mtplx.engine import runtime as engine_runtime
+
+        if engine_runtime.enabled():
+            replay = batch_tree_verify_site(model)
+
+    if replay is not None and not replay.declined():
+        started = time.perf_counter()
+        if replay.plan(prepared.geometry, family=prepared.family):
+            flat_inputs = prepared.flat_inputs
+            ticket = replay.begin(
+                prepared.geometry,
+                flat_inputs,
+                planned=True,
+                started=started,
+                kin=prepared.kin,
+            )
+            if ticket.native:
+                outputs = ticket.outputs
+                ticket.finish(outputs)
+                del flat_inputs
+                return unflatten_batch_tree_verify_outputs(
+                    outputs, n_captures, n_visits, B, W, prepared.tree_widths, conv_keep
+                )
+            cursor_keep = flat_inputs[:7]
+            try:
+                flat_outputs = _batch_tree_verify_flat_forward(
+                    model,
+                    flat_inputs,
+                    B=B,
+                    W=W,
+                    capture_tuple=prepared.capture_tuple,
+                    nsplits_per_visit=prepared.nsplits_per_visit,
+                    gpu=gpu,
+                )
+                del flat_inputs
+                ticket.finish(flat_outputs)
+            except BaseException as exc:
+                ticket.abandon("forward_error", repr(exc))
+                raise
+            finally:
+                del cursor_keep
+            return unflatten_batch_tree_verify_outputs(
+                flat_outputs, n_captures, n_visits, B, W, prepared.tree_widths, conv_keep
+            )
+
+    flat_outputs = _batch_tree_verify_flat_forward(
+        model,
+        prepared.flat_inputs,
+        B=B,
+        W=W,
+        capture_tuple=prepared.capture_tuple,
+        nsplits_per_visit=prepared.nsplits_per_visit,
+        gpu=gpu,
+    )
+    return unflatten_batch_tree_verify_outputs(
+        flat_outputs, n_captures, n_visits, B, W, prepared.tree_widths, conv_keep
+    )
+
+
+def _build_tree_scatter_indices(
+    batch_slots: list[tuple[int, int, int]],
+    kv_heads: int,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Build 3D scatter index arrays ``(b_idx, h_idx, dst_pos, src_row)`` for ``(B, H, CAP, D)``."""
+    n = len(batch_slots)
+    b_arr = mx.array([x[0] for x in batch_slots], dtype=mx.int32)
+    p_arr = mx.array([x[1] for x in batch_slots], dtype=mx.int32)
+    t_arr = mx.array([x[2] for x in batch_slots], dtype=mx.int32)
+    b_e = mx.repeat(b_arr, kv_heads)
+    h_e = mx.tile(mx.arange(kv_heads, dtype=mx.int32), (n,))
+    p_e = mx.repeat(p_arr, kv_heads)
+    t_e = mx.repeat(t_arr, kv_heads)
+    return b_e, h_e, p_e, t_e
+
+
+def _commit_fast_batch_tree_kv_step(
+    kv,
+    k_rows: mx.array,
+    v_rows: mx.array,
+    path_rows_by_row: list[list[int]],
+    *,
+    scatter_cache: dict,
+    offset_cache: dict,
+    bank_step: int = 512,
+) -> None:
+    """Zero-sync O(sum(kept_b)) KV commit along arbitrary per-slot tree ``path_rows``."""
+    B = len(path_rows_by_row)
+    all_prefix = all(rows == list(range(len(rows))) for rows in path_rows_by_row)
+    if all_prefix:
+        _commit_fast_batch_kv_step(
+            kv,
+            k_rows,
+            v_rows,
+            [len(rows) for rows in path_rows_by_row],
+            scatter_cache=scatter_cache,
+            offset_cache=offset_cache,
+            bank_step=bank_step,
+        )
+        return
+
+    kv_heads = int(k_rows.shape[1])
+    path_key = tuple(tuple(rows) for rows in path_rows_by_row)
+
+    if isinstance(kv, BatchRotatingKVCache) and hasattr(kv, "_mtplx_ring_write"):
+        max_size = int(kv.max_size)
+        rw = kv._mtplx_ring_write
+        rc = kv._mtplx_ring_count
+        offs = kv._mtplx_offset_list
+        key = ("tree_rot", max_size, kv_heads, tuple(rw), path_key)
+        indices = scatter_cache.get(key)
+        if indices is None:
+            slots: list[tuple[int, int, int]] = []
+            for b, rows in enumerate(path_rows_by_row):
+                k = len(rows)
+                t0 = max(0, k - max_size)
+                w0 = rw[b]
+                for t in range(t0, k):
+                    slots.append((b, (w0 + t) % max_size, rows[t]))
+            indices = _build_tree_scatter_indices(slots, kv_heads)
+            scatter_cache[key] = indices
+        b_e, h_e, p_e, t_e = indices
+        kv.keys[b_e, h_e, p_e] = k_rows[b_e, h_e, t_e]
+        kv.values[b_e, h_e, p_e] = v_rows[b_e, h_e, t_e]
+        for b, rows in enumerate(path_rows_by_row):
+            k = len(rows)
+            rw[b] = (rw[b] + k) % max_size
+            rc[b] = min(max_size, rc[b] + k)
+            offs[b] += k
+        off_key = (tuple(offs), kv.offset.dtype)
+        off_arr = offset_cache.get(off_key)
+        if off_arr is None:
+            off_arr = offset_cache[off_key] = mx.array(offs, dtype=kv.offset.dtype)
+        kv.offset = off_arr
+        return
+
+    if isinstance(kv, BatchKVCache) and hasattr(kv, "_mtplx_bank_start"):
+        be = kv._mtplx_bank_end
+        offs = kv._mtplx_offset_list
+        need = max(e + len(rows) for e, rows in zip(be, path_rows_by_row))
+        cap = int(kv.keys.shape[2])
+        if need > cap:
+            new_cap = -(-need // bank_step) * bank_step
+            pad_shape = (B, kv_heads, new_cap - cap, int(kv.keys.shape[3]))
+            kv.keys = mx.concatenate([kv.keys, mx.zeros(pad_shape, kv.keys.dtype)], axis=2)
+            kv.values = mx.concatenate([kv.values, mx.zeros(pad_shape, kv.values.dtype)], axis=2)
+        key = ("tree_bank", kv_heads, tuple(be), path_key)
+        indices = scatter_cache.get(key)
+        if indices is None:
+            slots = []
+            for b, rows in enumerate(path_rows_by_row):
+                e0 = be[b]
+                for t, src_r in enumerate(rows):
+                    slots.append((b, e0 + t, src_r))
+            indices = _build_tree_scatter_indices(slots, kv_heads)
+            scatter_cache[key] = indices
+        b_e, h_e, p_e, t_e = indices
+        kv.keys[b_e, h_e, p_e] = k_rows[b_e, h_e, t_e]
+        kv.values[b_e, h_e, p_e] = v_rows[b_e, h_e, t_e]
+        for b, rows in enumerate(path_rows_by_row):
+            k = len(rows)
+            be[b] += k
+            offs[b] += k
+        off_key = (tuple(offs), kv.offset.dtype)
+        off_arr = offset_cache.get(off_key)
+        if off_arr is None:
+            off_arr = offset_cache[off_key] = mx.array(offs, dtype=kv.offset.dtype)
+        kv.offset = off_arr
+        kv._idx = max(be)
+        return
+
+    # Fallback if cache was not in fast cursor mode: pack per-row accepted prefixes.
+    max_k = max(len(rows) for rows in path_rows_by_row)
+    padded_k = []
+    padded_v = []
+    for b, rows in enumerate(path_rows_by_row):
+        idx = mx.array(rows + [rows[-1]] * (max_k - len(rows)), dtype=mx.int32)
+        padded_k.append(k_rows[b : b + 1, :, idx, :])
+        padded_v.append(v_rows[b : b + 1, :, idx, :])
+    commit_fast_batch_kv(
+        kv,
+        mx.concatenate(padded_k, axis=0),
+        mx.concatenate(padded_v, axis=0),
+        [len(rows) for rows in path_rows_by_row],
+        scatter_cache=scatter_cache,
+        bank_step=bank_step,
+    )
+
+
+def _observe_dflash2_batch_committed(
+    dflash2,
+    captures: list[mx.array],
+    dflash_ctxs: Sequence[Any],
+    path_rows_by_row: list[list[int]],
+) -> list[mx.array]:
+    """Project all ``B`` slots' accepted target taps in ONE shared ``fc`` + ``k_proj`` + ``v_proj`` pass.
+
+    Applies each slot's exact absolute RoPE offset ``ctx.logical_len`` and appends into
+    each slot's independent ``ContextKv`` ring (zero cross-slot contamination).
+    Returns updated ``ContextKv`` buffers for optional ``mx.async_eval``.
+    """
+    drafter = getattr(dflash2, "drafter", dflash2)
+    B = len(dflash_ctxs)
+    if B == 0 or not captures:
+        return []
+
+    b_idx: list[int] = []
+    r_idx: list[int] = []
+    slices: list[tuple[int, int]] = []
+    cursor = 0
+    for b, rows in enumerate(path_rows_by_row):
+        start = cursor
+        for r in rows:
+            b_idx.append(b)
+            r_idx.append(int(r))
+            cursor += 1
+        slices.append((start, cursor))
+
+    total_kept = cursor
+    if total_kept <= 0:
+        return []
+
+    b_arr = mx.array(b_idx, dtype=mx.int32)
+    r_arr = mx.array(r_idx, dtype=mx.int32)
+    packed_taps = [cap[b_arr, r_arr, :][None, :, :] for cap in captures]
+    enc = drafter.encode_context(packed_taps)  # [1, total_kept, H]
+
+    slot_layer_kvs: list[list[tuple[mx.array, mx.array]]] = [[] for _ in range(B)]
+    for layer in drafter.layers:
+        k_raw = layer.k_proj(enc).reshape(1, total_kept, layer.n_kv_heads, layer.head_dim)
+        k_normed = mx.fast.rms_norm(k_raw, layer.k_norm, layer.eps).transpose(0, 2, 1, 3)
+        v_all = layer._project_v(enc)
+        for b, (start, end) in enumerate(slices):
+            if end <= start:
+                continue
+            pos_b = int(dflash_ctxs[b].logical_len)
+            k_b = mx.fast.rope(
+                k_normed[:, :, start:end, :],
+                layer.head_dim,
+                traditional=False,
+                base=layer.rope_theta,
+                scale=1.0,
+                offset=pos_b,
+            )
+            v_b = v_all[:, :, start:end, :]
+            slot_layer_kvs[b].append((k_b, v_b))
+
+    updated_bufs: list[mx.array] = []
+    for b, ctx in enumerate(dflash_ctxs):
+        start, end = slices[b]
+        if end > start:
+            ctx.append(slot_layer_kvs[b], record_undo=False)
+            for k_buf, v_buf in zip(ctx._keys, ctx._values):
+                if k_buf is not None:
+                    updated_bufs.append(k_buf)
+                if v_buf is not None:
+                    updated_bufs.append(v_buf)
+    return updated_bufs
+
+
+def batch_tree_commit_step(
+    batch_cache: list[Any],
+    features: list[mx.array],
+    pending: BatchTreeVerifyPending,
+    path_rows_by_row: Sequence[Sequence[int]],
+    *,
+    dflash2=None,
+    dflash_ctxs: Sequence[Any] | None = None,
+    use_metal: bool | None = None,
+) -> None:
+    """Commit per-slot arbitrary accepted tree ``path_rows`` from ``batch_tree_verify_step``.
+
+    Updates every visit's KV cache (prefix fast path or O(sum(kept)) scatter), updates
+    every visit's 4 short-conv tails along the exact winning tree paths (paired 2 visits
+    per Metal dispatch), projects all slots' accepted DFlash2 taps in ONE shared pass
+    into per-slot ``ContextKv`` rings, and triggers asynchronous GPU evaluation.
+    """
+    paths = [[int(r) for r in rows] for rows in path_rows_by_row]
+    total = int(pending.total_width)
+    if (
+        not paths
+        or len(paths) != pending.batch_size
+        or any(
+            not (1 <= len(rows) <= total) or any(not (0 <= r < total) for r in rows)
+            for rows in paths
+        )
+    ):
+        raise ValueError(
+            f"batch_tree_commit_step requires {pending.batch_size} valid paths in 0..{total - 1}; got {paths}"
+        )
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    scatter_cache: dict = {}
+    offset_cache: dict = {}
+    n_visits = len(pending.k_rows)
+    async_arrays: list[mx.array] = []
+    want_async = gpu and _batch_commit_async_enabled()
+
+    for visit in range(n_visits):
+        kv = batch_cache[2 * visit]
+        _commit_fast_batch_tree_kv_step(
+            kv,
+            pending.k_rows[visit],
+            pending.v_rows[visit],
+            paths,
+            scatter_cache=scatter_cache,
+            offset_cache=offset_cache,
+        )
+        if want_async and kv.keys is not None and kv.values is not None:
+            async_arrays.append(kv.keys)
+            async_arrays.append(kv.values)
+
+    tail_src_cache: dict[int, mx.array] = {}
+
+    def _tail_src_for_keep(keep_n: int) -> mx.array:
+        arr = tail_src_cache.get(keep_n)
+        if arr is None:
+            rows_idx = [
+                (list(range(keep_n)) + [keep_n + r for r in rows])[-keep_n:]
+                for rows in paths
+            ]
+            arr = tail_src_cache[keep_n] = mx.array(rows_idx, dtype=mx.int32)
+        return arr
+
+    can_pair = gpu and bool(pending.taps_23_contiguous)
+    visit = 0
+    while visit < n_visits:
+        conv_a = batch_cache[2 * visit + 1]
+        prevs_a = [conv_a[s] for s in range(4)]
+        keep_a = int(prevs_a[0].shape[1]) if prevs_a[0] is not None else int(pending.conv_keep)
+        tail_src_a = _tail_src_for_keep(keep_a)
+        a_contig = (
+            can_pair
+            and keep_a >= 1
+            and all(p is not None for p in prevs_a)
+            and getattr(conv_a, "_mtplx_contiguous_tail_ids", None) == tuple(id(p) for p in prevs_a)
+        )
+        if a_contig and visit + 1 < n_visits:
+            conv_b = batch_cache[2 * (visit + 1) + 1]
+            prevs_b = [conv_b[s] for s in range(4)]
+            keep_b = int(prevs_b[0].shape[1]) if prevs_b[0] is not None else int(pending.conv_keep)
+            b_contig = (
+                keep_b == keep_a
+                and all(p is not None for p in prevs_b)
+                and getattr(conv_b, "_mtplx_contiguous_tail_ids", None) == tuple(id(p) for p in prevs_b)
+            )
+            if b_contig:
+                new_a, new_b = batch_tree_rollback_conv_pair(
+                    prevs_a,
+                    pending.conv_taps[visit],
+                    prevs_b,
+                    pending.conv_taps[visit + 1],
+                    tail_src_a,
+                    keep_a,
+                    use_metal=True,
+                )
+                for s in range(4):
+                    conv_a[s] = new_a[s]
+                    conv_b[s] = new_b[s]
+                object.__setattr__(conv_a, "_mtplx_contiguous_tail_ids", tuple(id(x) for x in new_a))
+                object.__setattr__(conv_b, "_mtplx_contiguous_tail_ids", tuple(id(x) for x in new_b))
+                if want_async:
+                    async_arrays.extend(new_a)
+                    async_arrays.extend(new_b)
+                visit += 2
+                continue
+
+        new_tails = batch_tree_rollback_conv(
+            prevs_a, pending.conv_taps[visit], tail_src_a, keep_a, use_metal=gpu
+        )
+        for s in range(4):
+            conv_a[s] = new_tails[s]
+        if gpu:
+            object.__setattr__(conv_a, "_mtplx_contiguous_tail_ids", tuple(id(x) for x in new_tails))
+        if want_async:
+            async_arrays.extend(new_tails)
+        visit += 1
+
+    if dflash2 is not None and dflash_ctxs is not None:
+        ctx_bufs = _observe_dflash2_batch_committed(dflash2, features, dflash_ctxs, paths)
+        if want_async and ctx_bufs:
+            async_arrays.extend(ctx_bufs)
+
+    if want_async and async_arrays:
+        mx.async_eval(*async_arrays)
+
+
+# ---------------------------------------------------------------------------
 # 8. Offline Metal Shader Syntax Validation Export
 # ---------------------------------------------------------------------------
 
@@ -4476,7 +7090,7 @@ template [[host_name("sconv_dynamic_res_fp16")]] kernel void mtplx_inkling_batch
     # 2. mtplx_inkling_batch_heads
     shaders.append((
         "mtplx_inkling_batch_heads",
-        preamble + f"""
+        preamble + "#define TREE_MODE 0\n" + f"""
 template <typename T, int B, int W, int QH, int KH, int HD, int RD, bool GLOBAL, bool VNORM,
           uint QK_LIMIT, uint REL_LIMIT, uint CLIP_EPS, uint NORM_EPS, uint LOG_FLOOR, uint LOG_ALPHA>
 kernel void mtplx_inkling_batch_heads_impl(
@@ -4637,7 +7251,7 @@ template [[host_name("brel_merge_bf16_s64")]] kernel void mtplx_inkling_batch_re
     # 4a. mtplx_inkling_batch_expert_combine_conv (NVFP4)
     shaders.append((
         "mtplx_inkling_batch_expert_combine_conv_nvfp4",
-        preamble + "#define FP4 1\n" + f"""
+        preamble + "#define FP4 1\n#define TREE_MODE 0\n" + f"""
 template <typename T, int B, int W, int H, int K, bool HAS_PREV, uint DIVISOR>
 kernel void mtplx_inkling_batch_expert_combine_conv_nvfp4_impl(
     const device float* raw [[buffer(0)]],
@@ -4664,7 +7278,7 @@ template [[host_name("bexp_combine_nvfp4")]] kernel void mtplx_inkling_batch_exp
     # 4b. mtplx_inkling_batch_expert_combine_conv (MXFP8)
     shaders.append((
         "mtplx_inkling_batch_expert_combine_conv_mxfp8",
-        preamble + "#define FP4 0\n" + f"""
+        preamble + "#define FP4 0\n#define TREE_MODE 0\n" + f"""
 template <typename T, int B, int W, int H, int K, bool HAS_PREV, uint DIVISOR>
 kernel void mtplx_inkling_batch_expert_combine_conv_mxfp8_impl(
     const device float* raw [[buffer(0)]],
@@ -4689,7 +7303,7 @@ template [[host_name("bexp_combine_mxfp8")]] kernel void mtplx_inkling_batch_exp
     # 5. mtplx_inkling_batch_rollback_conv
     shaders.append((
         "mtplx_inkling_batch_rollback_conv",
-        preamble + f"""
+        preamble + "#define TREE_MODE 0\n" + f"""
 template <int B, int KEEP, int W0, int W1, int W2, int W3,
           bool HAS_P0, bool HAS_P1, bool HAS_P2, bool HAS_P3>
 kernel void mtplx_inkling_batch_rollback_conv_impl(
@@ -4720,7 +7334,7 @@ template [[host_name("brollback_conv")]] kernel void mtplx_inkling_batch_rollbac
     # 5b. mtplx_inkling_batch_rollback_conv_pair
     shaders.append((
         "mtplx_inkling_batch_rollback_conv_pair",
-        preamble + f"""
+        preamble + "#define TREE_MODE 0\n" + f"""
 template <int B, int W, int KEEP, int AW0, int AW1, int AW2, int AW3,
           int BW0, int BW1, int BW2, int BW3>
 kernel void mtplx_inkling_batch_rollback_conv_pair_impl(
@@ -4839,7 +7453,7 @@ template [[host_name("bskinny_linear_bf16_m19")]] kernel void mtplx_inkling_batc
     # 4c. mtplx_inkling_batch_expert_combine_conv_rows (NVFP4 & MXFP8)
     shaders.append((
         "mtplx_inkling_batch_expert_combine_conv_rows_nvfp4",
-        preamble + "#define FP4 1\n" + f"""
+        preamble + "#define FP4 1\n#define TREE_MODE 0\n" + f"""
 template <typename T, int B, int W, int H, int K, bool HAS_PREV, uint DIVISOR>
 kernel void mtplx_inkling_batch_expert_combine_conv_rows_nvfp4_impl(
     const device float* raw [[buffer(0)]],
@@ -4866,7 +7480,7 @@ template [[host_name("bexp_combine_rows_nvfp4")]] kernel void mtplx_inkling_batc
 
     shaders.append((
         "mtplx_inkling_batch_expert_combine_conv_rows_mxfp8",
-        preamble + "#define FP4 0\n" + f"""
+        preamble + "#define FP4 0\n#define TREE_MODE 0\n" + f"""
 template <typename T, int B, int W, int H, int K, bool HAS_PREV, uint DIVISOR>
 kernel void mtplx_inkling_batch_expert_combine_conv_rows_mxfp8_impl(
     const device float* raw [[buffer(0)]],
@@ -5035,7 +7649,7 @@ template [[host_name("bproj_affine8_fp16_slide_m16")]] kernel void mtplx_inkling
     # 10. mtplx_inkling_batch_attn_output
     shaders.append((
         "mtplx_inkling_batch_attn_output",
-        preamble + _BATCH_SKINNY_LINEAR_HEADER + f"""
+        preamble + "#define TREE_MODE 0\n" + _BATCH_SKINNY_LINEAR_HEADER + f"""
 template <typename T, int B, int W, int N, int K, int B_CHUNK, bool FULL_B,
           bool HAS_TAIL, bool BOUNDARY, bool CONV_CM, uint DIVISOR>
 kernel void mtplx_inkling_batch_attn_output_impl(
@@ -5065,6 +7679,515 @@ template [[host_name("battn_out_fp16_b5w4_bnd")]] kernel void mtplx_inkling_batc
 """,
     ))
 
+    # 11. mtplx_inkling_batch_tree_short_conv (plain & residual)
+    shaders.append((
+        "mtplx_inkling_batch_tree_short_conv",
+        preamble + "#define HAS_RESIDUAL 0\n" + f"""
+template <typename T, typename U, int SIZE, int HEADS, bool DYNAMIC, bool HAS_PREV,
+          bool HAS_ADD, uint DIVISOR>
+kernel void mtplx_inkling_batch_tree_short_conv_impl(
+    const device T* x [[buffer(0)]], const constant int* x_shape [[buffer(1)]], const constant int64_t* x_strides [[buffer(2)]],
+    const device float* prev [[buffer(3)]], const constant int64_t* prev_strides [[buffer(4)]],
+    const device float* weight [[buffer(5)]], const constant int64_t* weight_strides [[buffer(6)]],
+    const device T* change [[buffer(7)]], const constant int64_t* change_strides [[buffer(8)]],
+    const device int* hist_idx [[buffer(9)]], const constant int64_t* hist_idx_strides [[buffer(10)]],
+    device T* out [[buffer(11)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]])
+{{
+{_BATCH_TREE_SHORT_CONV_BODY}
+}}
+template [[host_name("bt_sconv_static_bf16")]] kernel void mtplx_inkling_batch_tree_short_conv_impl<bfloat16_t, bfloat16_t, 4, 1, false, true, false, 0x400f34d6u>(
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device float*, const constant int64_t*,
+    const device float*, const constant int64_t*,
+    const device bfloat16_t*, const constant int64_t*,
+    const device int*, const constant int64_t*,
+    device bfloat16_t*, uint3);
+template [[host_name("bt_sconv_dyn_fp16")]] kernel void mtplx_inkling_batch_tree_short_conv_impl<half, half, 4, 8, true, true, false, 0x40400000u>(
+    const device half*, const constant int*, const constant int64_t*,
+    const device float*, const constant int64_t*,
+    const device float*, const constant int64_t*,
+    const device half*, const constant int64_t*,
+    const device int*, const constant int64_t*,
+    device half*, uint3);
+""",
+    ))
+
+    shaders.append((
+        "mtplx_inkling_batch_tree_short_conv_res",
+        preamble + "#define HAS_RESIDUAL 1\n" + f"""
+template <typename T, typename U, int SIZE, int HEADS, bool DYNAMIC, bool HAS_PREV,
+          bool HAS_ADD, uint DIVISOR>
+kernel void mtplx_inkling_batch_tree_short_conv_res_impl(
+    const device T* x [[buffer(0)]], const constant int* x_shape [[buffer(1)]], const constant int64_t* x_strides [[buffer(2)]],
+    const device float* prev [[buffer(3)]], const constant int64_t* prev_strides [[buffer(4)]],
+    const device float* weight [[buffer(5)]], const constant int64_t* weight_strides [[buffer(6)]],
+    const device T* change [[buffer(7)]], const constant int64_t* change_strides [[buffer(8)]],
+    const device int* hist_idx [[buffer(9)]], const constant int64_t* hist_idx_strides [[buffer(10)]],
+    const device float* add [[buffer(11)]], const constant int64_t* add_strides [[buffer(12)]],
+    device U* out [[buffer(13)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]])
+{{
+{_BATCH_TREE_SHORT_CONV_BODY}
+}}
+template [[host_name("bt_sconv_res_bf16")]] kernel void mtplx_inkling_batch_tree_short_conv_res_impl<bfloat16_t, float, 4, 1, false, true, true, 0x400f34d6u>(
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device float*, const constant int64_t*,
+    const device float*, const constant int64_t*,
+    const device bfloat16_t*, const constant int64_t*,
+    const device int*, const constant int64_t*,
+    const device float*, const constant int64_t*,
+    device float*, uint3);
+""",
+    ))
+
+    # 12. mtplx_inkling_batch_tree_heads
+    shaders.append((
+        "mtplx_inkling_batch_tree_heads",
+        preamble + "#define TREE_MODE 1\n" + f"""
+template <typename T, int B, int W, int QH, int KH, int HD, int RD, bool GLOBAL, bool VNORM,
+          uint QK_LIMIT, uint REL_LIMIT, uint CLIP_EPS, uint NORM_EPS, uint LOG_FLOOR, uint LOG_ALPHA>
+kernel void mtplx_inkling_batch_tree_heads_impl(
+    const device T* qlin [[buffer(0)]], const constant int64_t* qlin_strides [[buffer(1)]],
+    const device T* rlin [[buffer(2)]], const constant int64_t* rlin_strides [[buffer(3)]],
+    const device T* kc [[buffer(4)]], const constant int64_t* kc_strides [[buffer(5)]],
+    const device T* vc [[buffer(6)]], const constant int64_t* vc_strides [[buffer(7)]],
+    const device T* qscale [[buffer(8)]], const constant int64_t* qscale_strides [[buffer(9)]],
+    const device T* rscale [[buffer(10)]], const constant int64_t* rscale_strides [[buffer(11)]],
+    const device int* offsets [[buffer(12)]], const constant int64_t* offsets_strides [[buffer(13)]],
+    const device int* depths [[buffer(14)]],
+    device T* q_out [[buffer(15)]], device T* rel_out [[buffer(16)]], device T* k_out [[buffer(17)]], device T* v_out [[buffer(18)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]])
+{{
+{_BATCH_HEADS_BODY}
+}}
+template [[host_name("bt_heads_bf16_global")]] kernel void mtplx_inkling_batch_tree_heads_impl<bfloat16_t, 4, 6, 24, 8, 128, 16, true, true, 0x41b4cccd, 0x41000000, 0x358637bd, 0x358637bd, 0x44800000, 0x3e19999a>(
+    const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const constant int64_t*,
+    const device int*, const constant int64_t*,
+    const device int*,
+    device bfloat16_t*, device bfloat16_t*, device bfloat16_t*, device bfloat16_t*,
+    uint3, uint3, uint, uint);
+""",
+    ))
+
+    # 13a. mtplx_inkling_batch_tree_rel_attend_single (18 buffers <= 31)
+    shaders.append((
+        "mtplx_inkling_batch_tree_rel_attend_single",
+        preamble + _BATCH_REL_ATTEND_HEADER + "#define SINGLE_PASS 1\n" + f"""
+template <typename T, int B, int W, int QH, int KH, int GROUP, int HD, int EXTENT,
+          int WINDOW, int NSPLITS, int RG, uint SCALE>
+kernel void mtplx_inkling_batch_tree_rel_attend_single_impl(
+    const device T* q [[buffer(0)]],
+    const device T* kc [[buffer(1)]], const constant int* kc_shape [[buffer(2)]], const constant int64_t* kc_strides [[buffer(3)]],
+    const device T* vc [[buffer(4)]], const constant int64_t* vc_strides [[buffer(5)]],
+    const device T* kr [[buffer(6)]],
+    const device T* vr [[buffer(7)]],
+    const device T* prof [[buffer(8)]],
+    const device T* sink [[buffer(9)]], const constant int64_t* sink_strides [[buffer(10)]],
+    const device T* gate [[buffer(11)]], const constant int64_t* gate_strides [[buffer(12)]],
+    const device int* hist_start [[buffer(13)]],
+    const device int* hist_count [[buffer(14)]],
+    const device uint* anc_masks [[buffer(15)]],
+    const device int* depths [[buffer(16)]],
+    device T* hg [[buffer(17)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]])
+{{
+{_BATCH_TREE_REL_ATTEND_PARTIALS_BODY}
+}}
+template [[host_name("bt_rel_single_b4w6")]] kernel void mtplx_inkling_batch_tree_rel_attend_single_impl<bfloat16_t, 4, 6, 24, 8, 3, 128, 1024, 1024, 1, 6, 0x3db504f3u>(
+    const device bfloat16_t*,
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const constant int64_t*,
+    const device int*, const device int*, const device uint*, const device int*,
+    device bfloat16_t*, uint3, uint3, uint, uint);
+""",
+    ))
+
+    # 13b. mtplx_inkling_batch_tree_rel_attend_splitk (16 buffers <= 31)
+    shaders.append((
+        "mtplx_inkling_batch_tree_rel_attend_splitk",
+        preamble + _BATCH_REL_ATTEND_HEADER + "#define SINGLE_PASS 0\n" + f"""
+template <typename T, int B, int W, int QH, int KH, int GROUP, int HD, int EXTENT,
+          int WINDOW, int NSPLITS, int RG, uint SCALE>
+kernel void mtplx_inkling_batch_tree_rel_attend_partials_impl(
+    const device T* q [[buffer(0)]],
+    const device T* kc [[buffer(1)]], const constant int* kc_shape [[buffer(2)]], const constant int64_t* kc_strides [[buffer(3)]],
+    const device T* vc [[buffer(4)]], const constant int64_t* vc_strides [[buffer(5)]],
+    const device T* kr [[buffer(6)]],
+    const device T* vr [[buffer(7)]],
+    const device T* prof [[buffer(8)]],
+    const device int* hist_start [[buffer(9)]],
+    const device int* hist_count [[buffer(10)]],
+    const device uint* anc_masks [[buffer(11)]],
+    const device int* depths [[buffer(12)]],
+    device float* po [[buffer(13)]], device float* pm [[buffer(14)]], device float* pl [[buffer(15)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]])
+{{
+{_BATCH_TREE_REL_ATTEND_PARTIALS_BODY}
+}}
+template [[host_name("bt_rel_partials_global_b4w6")]] kernel void mtplx_inkling_batch_tree_rel_attend_partials_impl<half, 4, 6, 24, 8, 3, 128, 1024, 0, 16, 6, 0x3db504f3u>(
+    const device half*,
+    const device half*, const constant int*, const constant int64_t*,
+    const device half*, const constant int64_t*,
+    const device half*, const device half*, const device half*,
+    const device int*, const device int*, const device uint*, const device int*,
+    device float*, device float*, device float*, uint3, uint3, uint, uint);
+""",
+    ))
+
+    # 14. mtplx_inkling_batch_tree_expert_combine_conv (column & rows, NVFP4 & MXFP8)
+    shaders.append((
+        "mtplx_inkling_batch_tree_expert_combine_conv_nvfp4",
+        preamble + "#define FP4 1\n#define TREE_MODE 1\n" + f"""
+template <typename T, int B, int W, int H, int K, bool HAS_PREV, uint DIVISOR>
+kernel void mtplx_inkling_batch_tree_expert_combine_conv_nvfp4_impl(
+    const device float* raw [[buffer(0)]],
+    const device float* mid_outer [[buffer(1)]],
+    const device float* expert_outer [[buffer(2)]],
+    const device uint* experts [[buffer(3)]],
+    const device float* prob [[buffer(4)]],
+    const device float* conv_w [[buffer(5)]], const constant int64_t* conv_w_strides [[buffer(6)]],
+    const device float* tail [[buffer(7)]], const constant int64_t* tail_strides [[buffer(8)]],
+    const device float* partial [[buffer(9)]], const constant int64_t* partial_strides [[buffer(10)]],
+    const device int* hist_idx [[buffer(11)]],
+    device T* out [[buffer(12)]],
+    device float* taps [[buffer(13)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]])
+{{
+{_BATCH_EXPERT_COMBINE_CONV_BODY}
+}}
+template [[host_name("bt_exp_combine_nvfp4")]] kernel void mtplx_inkling_batch_tree_expert_combine_conv_nvfp4_impl<bfloat16_t, 4, 6, 2304, 8, true, 0x400f34d6u>(
+    const device float*, const device float*, const device float*, const device uint*, const device float*,
+    const device float*, const constant int64_t*, const device float*, const constant int64_t*,
+    const device float*, const constant int64_t*, const device int*, device bfloat16_t*, device float*, uint3);
+""",
+    ))
+
+    shaders.append((
+        "mtplx_inkling_batch_tree_expert_combine_conv_mxfp8",
+        preamble + "#define FP4 0\n#define TREE_MODE 1\n" + f"""
+template <typename T, int B, int W, int H, int K, bool HAS_PREV, uint DIVISOR>
+kernel void mtplx_inkling_batch_tree_expert_combine_conv_mxfp8_impl(
+    const device float* raw [[buffer(0)]],
+    const device uint* experts [[buffer(1)]],
+    const device float* prob [[buffer(2)]],
+    const device float* conv_w [[buffer(3)]], const constant int64_t* conv_w_strides [[buffer(4)]],
+    const device float* tail [[buffer(5)]], const constant int64_t* tail_strides [[buffer(6)]],
+    const device float* partial [[buffer(7)]], const constant int64_t* partial_strides [[buffer(8)]],
+    const device int* hist_idx [[buffer(9)]],
+    device T* out [[buffer(10)]],
+    device float* taps [[buffer(11)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]])
+{{
+{_BATCH_EXPERT_COMBINE_CONV_BODY}
+}}
+template [[host_name("bt_exp_combine_mxfp8")]] kernel void mtplx_inkling_batch_tree_expert_combine_conv_mxfp8_impl<half, 4, 6, 2304, 8, true, 0x400f34d6u>(
+    const device float*, const device uint*, const device float*,
+    const device float*, const constant int64_t*, const device float*, const constant int64_t*,
+    const device float*, const constant int64_t*, const device int*, device half*, device float*, uint3);
+""",
+    ))
+
+    shaders.append((
+        "mtplx_inkling_batch_tree_expert_combine_conv_rows_nvfp4",
+        preamble + "#define FP4 1\n#define TREE_MODE 1\n" + f"""
+template <typename T, int B, int W, int H, int K, bool HAS_PREV, uint DIVISOR>
+kernel void mtplx_inkling_batch_tree_expert_combine_conv_rows_nvfp4_impl(
+    const device float* raw [[buffer(0)]],
+    const device float* mid_outer [[buffer(1)]],
+    const device float* expert_outer [[buffer(2)]],
+    const device uint* experts [[buffer(3)]],
+    const device float* prob [[buffer(4)]],
+    const device float* conv_w [[buffer(5)]], const constant int64_t* conv_w_strides [[buffer(6)]],
+    const device float* tail [[buffer(7)]], const constant int64_t* tail_strides [[buffer(8)]],
+    const device float* partial [[buffer(9)]], const constant int64_t* partial_strides [[buffer(10)]],
+    const device int* hist_idx [[buffer(11)]],
+    device T* out [[buffer(12)]],
+    device float* taps [[buffer(13)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]])
+{{
+{_BATCH_EXPERT_COMBINE_CONV_ROWS_BODY}
+}}
+template [[host_name("bt_exp_combine_rows_nvfp4")]] kernel void mtplx_inkling_batch_tree_expert_combine_conv_rows_nvfp4_impl<bfloat16_t, 4, 6, 2304, 8, true, 0x400f34d6u>(
+    const device float*, const device float*, const device float*, const device uint*, const device float*,
+    const device float*, const constant int64_t*, const device float*, const constant int64_t*,
+    const device float*, const constant int64_t*, const device int*, device bfloat16_t*, device float*, uint3, uint3);
+""",
+    ))
+
+    shaders.append((
+        "mtplx_inkling_batch_tree_expert_combine_conv_rows_mxfp8",
+        preamble + "#define FP4 0\n#define TREE_MODE 1\n" + f"""
+template <typename T, int B, int W, int H, int K, bool HAS_PREV, uint DIVISOR>
+kernel void mtplx_inkling_batch_tree_expert_combine_conv_rows_mxfp8_impl(
+    const device float* raw [[buffer(0)]],
+    const device uint* experts [[buffer(1)]],
+    const device float* prob [[buffer(2)]],
+    const device float* conv_w [[buffer(3)]], const constant int64_t* conv_w_strides [[buffer(4)]],
+    const device float* tail [[buffer(5)]], const constant int64_t* tail_strides [[buffer(6)]],
+    const device float* partial [[buffer(7)]], const constant int64_t* partial_strides [[buffer(8)]],
+    const device int* hist_idx [[buffer(9)]],
+    device T* out [[buffer(10)]],
+    device float* taps [[buffer(11)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]])
+{{
+{_BATCH_EXPERT_COMBINE_CONV_ROWS_BODY}
+}}
+template [[host_name("bt_exp_combine_rows_mxfp8")]] kernel void mtplx_inkling_batch_tree_expert_combine_conv_rows_mxfp8_impl<half, 4, 6, 2304, 8, true, 0x400f34d6u>(
+    const device float*, const device uint*, const device float*,
+    const device float*, const constant int64_t*, const device float*, const constant int64_t*,
+    const device float*, const constant int64_t*, const device int*, device half*, device float*, uint3, uint3);
+""",
+    ))
+
+    # 15a. mtplx_inkling_batch_tree_rollback_conv
+    shaders.append((
+        "mtplx_inkling_batch_tree_rollback_conv",
+        preamble + "#define TREE_MODE 1\n" + f"""
+template <int B, int KEEP, int W0, int W1, int W2, int W3,
+          bool HAS_P0, bool HAS_P1, bool HAS_P2, bool HAS_P3>
+kernel void mtplx_inkling_batch_tree_rollback_conv_impl(
+    const device float* p0 [[buffer(0)]], const constant int64_t* p0_strides [[buffer(1)]],
+    const device float* p1 [[buffer(2)]], const constant int64_t* p1_strides [[buffer(3)]],
+    const device float* p2 [[buffer(4)]], const constant int64_t* p2_strides [[buffer(5)]],
+    const device float* p3 [[buffer(6)]], const constant int64_t* p3_strides [[buffer(7)]],
+    const device bfloat16_t* x0 [[buffer(8)]], const constant int64_t* x0_strides [[buffer(9)]],
+    const device bfloat16_t* x1 [[buffer(10)]], const constant int64_t* x1_strides [[buffer(11)]],
+    const device bfloat16_t* x2 [[buffer(12)]], const constant int64_t* x2_strides [[buffer(13)]],
+    const device float* x3 [[buffer(14)]], const constant int64_t* x3_strides [[buffer(15)]],
+    const device int* tail_src [[buffer(16)]],
+    device float* o0 [[buffer(17)]], device float* o1 [[buffer(18)]],
+    device float* o2 [[buffer(19)]], device float* o3 [[buffer(20)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]])
+{{
+{_BATCH_ROLLBACK_CONV_BODY}
+}}
+template [[host_name("bt_rollback_conv")]] kernel void mtplx_inkling_batch_tree_rollback_conv_impl<4, 3, 1024, 1024, 2304, 2304, true, true, true, true>(
+    const device float*, const constant int64_t*, const device float*, const constant int64_t*,
+    const device float*, const constant int64_t*, const device float*, const constant int64_t*,
+    const device bfloat16_t*, const constant int64_t*, const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const constant int64_t*, const device float*, const constant int64_t*,
+    const device int*, device float*, device float*, device float*, device float*, uint3);
+""",
+    ))
+
+    # 15b. mtplx_inkling_batch_tree_rollback_conv_pair (29 buffers <= 31)
+    shaders.append((
+        "mtplx_inkling_batch_tree_rollback_conv_pair",
+        preamble + "#define TREE_MODE 1\n" + f"""
+template <int B, int W, int KEEP, int AW0, int AW1, int AW2, int AW3,
+          int BW0, int BW1, int BW2, int BW3>
+kernel void mtplx_inkling_batch_tree_rollback_conv_pair_impl(
+    const device float* ap0 [[buffer(0)]],
+    const device float* ap1 [[buffer(1)]],
+    const device float* ap2 [[buffer(2)]],
+    const device float* ap3 [[buffer(3)]],
+    const device bfloat16_t* ax0 [[buffer(4)]], const constant int64_t* ax0_strides [[buffer(5)]],
+    const device bfloat16_t* ax1 [[buffer(6)]], const constant int64_t* ax1_strides [[buffer(7)]],
+    const device bfloat16_t* ax2 [[buffer(8)]],
+    const device float* ax3 [[buffer(9)]],
+    const device float* bp0 [[buffer(10)]],
+    const device float* bp1 [[buffer(11)]],
+    const device float* bp2 [[buffer(12)]],
+    const device float* bp3 [[buffer(13)]],
+    const device bfloat16_t* bx0 [[buffer(14)]], const constant int64_t* bx0_strides [[buffer(15)]],
+    const device bfloat16_t* bx1 [[buffer(16)]], const constant int64_t* bx1_strides [[buffer(17)]],
+    const device bfloat16_t* bx2 [[buffer(18)]],
+    const device float* bx3 [[buffer(19)]],
+    const device int* tail_src [[buffer(20)]],
+    device float* ao0 [[buffer(21)]], device float* ao1 [[buffer(22)]],
+    device float* ao2 [[buffer(23)]], device float* ao3 [[buffer(24)]],
+    device float* bo0 [[buffer(25)]], device float* bo1 [[buffer(26)]],
+    device float* bo2 [[buffer(27)]], device float* bo3 [[buffer(28)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]])
+{{
+{_BATCH_ROLLBACK_CONV_PAIR_BODY}
+}}
+template [[host_name("bt_rollback_conv_pair")]] kernel void mtplx_inkling_batch_tree_rollback_conv_pair_impl<4, 6, 3, 1024, 1024, 2304, 2304, 1024, 1024, 2304, 2304>(
+    const device float*, const device float*, const device float*, const device float*,
+    const device bfloat16_t*, const constant int64_t*, const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const device float*,
+    const device float*, const device float*, const device float*, const device float*,
+    const device bfloat16_t*, const constant int64_t*, const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const device float*,
+    const device int*,
+    device float*, device float*, device float*, device float*,
+    device float*, device float*, device float*, device float*, uint3);
+""",
+    ))
+
+    # 16a. mtplx_inkling_batch_tree_project_dense (28 buffers <= 31)
+    shaders.append((
+        "mtplx_inkling_batch_tree_project_dense",
+        preamble + _batch_project_header(False, True) + f"""
+template <typename T16, int B, int W, int M, int RCH, bool FULL_CHUNK, bool GLOBAL,
+          int D, int QH, int HD, int RD, int KH, int KN, int GN, int GROWS, int TAPS,
+          bool HAS_TAIL, bool CONV_CM, bool VNORM,
+          uint QK_CLIP, uint REL_CLIP, uint CLIP_EPS, uint NORM_EPS, uint DIVISOR,
+          uint LOG_FLOOR, uint LOG_ALPHA>
+kernel void mtplx_inkling_batch_tree_project_dense_impl(
+    const device T16* xq [[buffer(0)]],
+    const device T16* xk [[buffer(1)]],
+    const device T16* xv [[buffer(2)]],
+    const device T16* wq [[buffer(3)]],
+    const device T16* wr [[buffer(4)]],
+    const device T16* wsink [[buffer(5)]],
+    const device T16* wg [[buffer(6)]],
+    const device T16* wk [[buffer(7)]],
+    const device T16* wv [[buffer(8)]],
+    const device T16* wkt [[buffer(9)]],
+    const device T16* wvt [[buffer(10)]],
+    const device T16* q_scale [[buffer(11)]],
+    const device T16* r_scale [[buffer(12)]],
+    const device float* k_conv [[buffer(13)]],
+    const device float* v_conv [[buffer(14)]],
+    const device float* k_tail [[buffer(15)]],
+    const device float* v_tail [[buffer(16)]],
+    const device int* offsets [[buffer(17)]],
+    const device int* hist_idx [[buffer(18)]],
+    const device int* depths [[buffer(19)]],
+    device T16* q_out [[buffer(20)]],
+    device T16* rel_out [[buffer(21)]],
+    device T16* sink_out [[buffer(22)]],
+    device T16* gate_out [[buffer(23)]],
+    device T16* k_rows [[buffer(24)]],
+    device T16* v_rows [[buffer(25)]],
+    device T16* k_conv_in [[buffer(26)]],
+    device T16* v_conv_in [[buffer(27)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]])
+{{
+{_BATCH_PROJECT_BODY}
+}}
+template [[host_name("bt_proj_dense_bf16_global_m24")]] kernel void mtplx_inkling_batch_tree_project_dense_impl<
+    bfloat16_t, 4, 6, 24, 12, true, true, 2304, 24, 128, 16, 8, 1024, 3072, 64, 4, true, false, true,
+    0x41a00000u, 0x41000000u, 0x358637bdu, 0x358637bdu, 0x40400000u, 0x44800000u, 0x3e19999au>(
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device float*, const device float*,
+    const device float*, const device float*, const device int*,
+    const device int*, const device int*,
+    device bfloat16_t*, device bfloat16_t*, device bfloat16_t*, device bfloat16_t*,
+    device bfloat16_t*, device bfloat16_t*, device bfloat16_t*, device bfloat16_t*,
+    uint3, uint, uint);
+""",
+    ))
+
+    # 16b. mtplx_inkling_batch_tree_project_affine (29 buffers <= 31)
+    shaders.append((
+        "mtplx_inkling_batch_tree_project_affine",
+        preamble + _batch_project_header(True, True) + f"""
+template <typename T16, int B, int W, int M, int RCH, bool FULL_CHUNK, bool GLOBAL,
+          int D, int QH, int HD, int RD, int KH, int KN, int GN, int GROWS, int TAPS,
+          bool HAS_TAIL, bool CONV_CM, bool VNORM,
+          uint QK_CLIP, uint REL_CLIP, uint CLIP_EPS, uint NORM_EPS, uint DIVISOR,
+          uint LOG_FLOOR, uint LOG_ALPHA,
+          int QB, int QG, int RB, int RG, int GB, int GG, int KB, int KG, int VB, int VG,
+          int QSO, int RSO, int GSO, int KSO, int VSO>
+kernel void mtplx_inkling_batch_tree_project_affine_impl(
+    const device T16* xq [[buffer(0)]],
+    const device T16* xk [[buffer(1)]],
+    const device T16* xv [[buffer(2)]],
+    const device uint32_t* wq [[buffer(3)]],
+    const device uint32_t* wr [[buffer(4)]],
+    const device T16* wsink [[buffer(5)]],
+    const device uint32_t* wg [[buffer(6)]],
+    const device uint32_t* wk [[buffer(7)]],
+    const device uint32_t* wv [[buffer(8)]],
+    const device T16* wkt [[buffer(9)]],
+    const device T16* wvt [[buffer(10)]],
+    const device T16* sb [[buffer(11)]],
+    const device T16* q_scale [[buffer(12)]],
+    const device T16* r_scale [[buffer(13)]],
+    const device float* k_conv [[buffer(14)]],
+    const device float* v_conv [[buffer(15)]],
+    const device float* k_tail [[buffer(16)]],
+    const device float* v_tail [[buffer(17)]],
+    const device int* offsets [[buffer(18)]],
+    const device int* hist_idx [[buffer(19)]],
+    const device int* depths [[buffer(20)]],
+    device T16* q_out [[buffer(21)]],
+    device T16* rel_out [[buffer(22)]],
+    device T16* sink_out [[buffer(23)]],
+    device T16* gate_out [[buffer(24)]],
+    device T16* k_rows [[buffer(25)]],
+    device T16* v_rows [[buffer(26)]],
+    device T16* k_conv_in [[buffer(27)]],
+    device T16* v_conv_in [[buffer(28)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]])
+{{
+{_BATCH_PROJECT_BODY}
+}}
+template [[host_name("bt_proj_affine4_bf16_slide_m24")]] kernel void mtplx_inkling_batch_tree_project_affine_impl<
+    bfloat16_t, 4, 6, 24, 8, true, false, 2304, 24, 128, 16, 8, 1024, 3072, 64, 0, true, true, true,
+    0x41a00000u, 0x41000000u, 0x358637bdu, 0x358637bdu, 0x400f34d6u, 0x44800000u, 0x3e19999au,
+    4, 64, 4, 64, 4, 64, 4, 64, 4, 64, 0, 221184, 248832, 470016, 543744>(
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device uint32_t*, const device uint32_t*, const device bfloat16_t*,
+    const device uint32_t*, const device uint32_t*, const device uint32_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device float*, const device float*,
+    const device float*, const device float*, const device int*,
+    const device int*, const device int*,
+    device bfloat16_t*, device bfloat16_t*, device bfloat16_t*, device bfloat16_t*,
+    device bfloat16_t*, device bfloat16_t*, device bfloat16_t*, device bfloat16_t*,
+    uint3, uint, uint);
+""",
+    ))
+
+    # 17. mtplx_inkling_batch_tree_attn_output
+    shaders.append((
+        "mtplx_inkling_batch_tree_attn_output",
+        preamble + "#define TREE_MODE 1\n" + _BATCH_SKINNY_LINEAR_HEADER + f"""
+template <typename T, int B, int W, int N, int K, int B_CHUNK, bool FULL_B,
+          bool HAS_TAIL, bool BOUNDARY, bool CONV_CM, uint DIVISOR>
+kernel void mtplx_inkling_batch_tree_attn_output_impl(
+    const device T* hg [[buffer(0)]],
+    const device T* wo [[buffer(1)]],
+    const device float* cw [[buffer(2)]],
+    const device float* tail [[buffer(3)]],
+    const device T* x [[buffer(4)]],
+    const device int* hist_idx [[buffer(5)]],
+    device float* partial [[buffer(6)]],
+    device T* taps [[buffer(7)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]])
+{{
+{_BATCH_ATTN_OUTPUT_BODY}
+}}
+template [[host_name("bt_attn_out_bf16_b4w6")]] kernel void mtplx_inkling_batch_tree_attn_output_impl<
+    bfloat16_t, 4, 6, 2304, 3072, 2, true, true, false, true, 0x400f34d6u>(
+    const device bfloat16_t*, const device bfloat16_t*, const device float*,
+    const device float*, const device bfloat16_t*, const device int*,
+    device float*, device bfloat16_t*, uint3, uint, uint);
+""",
+    ))
+
     return shaders
 
 
@@ -5074,7 +8197,10 @@ __all__ = [
     "BATCH_FUSED_STAGE_C_ENV",
     "BATCH_NATIVE_REPLAY_ENV",
     "BATCH_SKINNY_LINEAR_ENV",
+    "BATCH_TREE_VERIFY_SITE_NAME",
     "BATCH_VERIFY_SITE_NAME",
+    "BatchTreeVerifyPending",
+    "BatchTreeVerifyPrepared",
     "BatchVerifyPending",
     "BatchVerifyPrepared",
     "MAX_FAST_BATCH_ROWS",
@@ -5097,11 +8223,26 @@ __all__ = [
     "batch_short_conv",
     "batch_skinny_linear",
     "batch_skinny_linear_enabled",
+    "batch_tree_attn_output",
+    "batch_tree_commit_step",
+    "batch_tree_expert_combine_conv",
+    "batch_tree_heads",
+    "batch_tree_project",
+    "batch_tree_rel_attend",
+    "batch_tree_rollback_conv",
+    "batch_tree_rollback_conv_pair",
+    "batch_tree_short_conv",
+    "batch_tree_verify_program_key",
+    "batch_tree_verify_site",
+    "batch_tree_verify_step",
     "batch_verify_program_key",
     "batch_verify_site",
     "batch_verify_step",
+    "flatten_batch_tree_verify_outputs",
     "flatten_batch_verify_outputs",
     "pregrow_fast_batch_kv",
+    "prepare_batch_tree_verify_inputs",
     "prepare_batch_verify_inputs",
+    "unflatten_batch_tree_verify_outputs",
     "unflatten_batch_verify_outputs",
 ]
