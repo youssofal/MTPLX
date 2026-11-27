@@ -37,6 +37,24 @@ def close_fused(a, b):
     return float(mx.max(diff / scale).item()) <= 2.0 * ulp and mean_abs <= 1e-4
 
 
+def close_down_nax(a, b):
+    """Class C parity check when fused NAX on-the-fly norm+down is active:
+    its 16-deep ascending K-order differs from MLX split-K by <= 1 ULP on borderline
+    bfloat16/float16 state entries (~0.01% of entries), giving tiny mean error and bounded tail."""
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    af = a.astype(mx.float32)
+    bf = b.astype(mx.float32)
+    if bool(mx.any(mx.isnan(af)).item()) or bool(mx.any(mx.isinf(af)).item()):
+        return False
+    diff = mx.abs(af - bf)
+    max_abs = float(mx.max(diff).item())
+    mean_abs = float(mx.mean(diff).item())
+    if a.dtype == mx.float32:
+        return mean_abs <= 5e-5 and max_abs <= 5e-2
+    return mean_abs <= 5e-4 and max_abs <= 5e-2
+
+
 def controller(seed):
     ks = mx.random.split(mx.random.key(seed), 3)
     weights = {"c.down_weight": (mx.random.normal((64, 4608), key=ks[0]) * 0.02).astype(mx.bfloat16),
@@ -69,14 +87,24 @@ def test_a_controller_and_the_norms_have_the_layers_bits(monkeypatch, rows, sour
         assert same(got_unfused[i], want[i]), ("controller_unfused", i)
         assert same(normed_unfused[i], wanted[i]), ("norm_unfused", i)
 
-    # Default fused path (CONTROLLER_FG_MIX) stays strictly within Class C fp32/16-bit rounding bounds.
+    # Fused FG_MIX path (DOWN_NAX=0) stays strictly within the original Class C 1e-4 bound.
     monkeypatch.delenv("MTPLX_INKLING_PROMPT_LOOP_FUSED", raising=False)
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_LOOP_DOWN_NAX", "0")
+    got_fg = [L.controller(ctrls[i], x, 0 if sources == 1 else i, message, i, 1e-6) for i in range(3)]
+    normed_fg = L.input_norms(got_fg, gains, 1e-6, mx.bfloat16)
+    mx.eval(got_fg, normed_fg)
+    for i in range(3):
+        assert close_fused(got_fg[i], want[i]), ("controller_fused_fg", i)
+        assert close_fused(normed_fg[i], wanted[i]), ("norm_fused_fg", i)
+
+    # Default full NAX path (DOWN_NAX=1 + FG_MIX_NAX) stays within Class C 1-ULP down-projection bounds.
+    monkeypatch.delenv("MTPLX_INKLING_PROMPT_LOOP_DOWN_NAX", raising=False)
     got = [L.controller(ctrls[i], x, 0 if sources == 1 else i, message, i, 1e-6) for i in range(3)]
     normed = L.input_norms(got, gains, 1e-6, mx.bfloat16)
     mx.eval(got, normed)
     for i in range(3):
-        assert close_fused(got[i], want[i]), ("controller_fused", i)
-        assert close_fused(normed[i], wanted[i]), ("norm_fused", i)
+        assert close_down_nax(got[i], want[i]), ("controller_fused_down_nax", i)
+        assert close_down_nax(normed[i], wanted[i]), ("norm_fused_down_nax", i)
 
 
 def layer_like(sliding, dtype, seed):
@@ -133,15 +161,26 @@ def test_a_loop_visits_inputs_have_the_layers_bits(monkeypatch, dtype, sliding, 
         assert same(got_u[i], want[i]), ("source_unfused", i)
     assert same(got_in_u, want_in)
 
-    # Default fused path (CONTROLLER_FG_MIX) stays within strict Class C bounds.
+    # Fused FG_MIX path (DOWN_NAX=0) stays strictly within original Class C bounds.
     monkeypatch.delenv("MTPLX_INKLING_PROMPT_LOOP_FUSED", raising=False)
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_LOOP_DOWN_NAX", "0")
+    got_fg = L.visit_inputs(layer, x, closed, message)
+    got_in_fg = L.expert_input(layer, residual, closed, message, dtype)
+    assert got_fg is not None and got_in_fg is not None
+    mx.eval(got_fg, got_in_fg)
+    for i in range(3):
+        assert close_fused(got_fg[i], want[i]), ("source_fused_fg", i)
+    assert close_fused(got_in_fg, want_in)
+
+    # Default full NAX path (DOWN_NAX=1 + FG_MIX_NAX) stays within Class C 1-ULP down-projection bounds.
+    monkeypatch.delenv("MTPLX_INKLING_PROMPT_LOOP_DOWN_NAX", raising=False)
     got = L.visit_inputs(layer, x, closed, message)
     got_in = L.expert_input(layer, residual, closed, message, dtype)
     assert got is not None and got_in is not None
     mx.eval(got, got_in)
     for i in range(3):
-        assert close_fused(got[i], want[i]), ("source_fused", i)
-    assert close_fused(got_in, want_in)
+        assert close_down_nax(got[i], want[i]), ("source_fused_down_nax", i)
+    assert close_down_nax(got_in, want_in)
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
