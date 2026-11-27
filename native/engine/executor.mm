@@ -26,6 +26,10 @@
 }
 - (void)setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
 }
+- (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained[])buffers
+           offsets:(const NSUInteger[])offsets
+         withRange:(NSRange)range {
+}
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
 }
 - (void)setBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
@@ -93,10 +97,13 @@ inline mx::array::Flags unpack_flags(uint8_t bits) {
 
 typedef void (*SetPipelineFn)(id, SEL, id<MTLComputePipelineState>);
 typedef void (*SetBufferFn)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger);
+typedef void (*SetBuffersFn)(
+    id, SEL, const id<MTLBuffer> __unsafe_unretained*, const NSUInteger*, NSRange);
 typedef void (*SetBufferOffsetFn)(id, SEL, NSUInteger, NSUInteger);
 typedef void (*SetBytesFn)(id, SEL, const void*, NSUInteger, NSUInteger);
 typedef void (*SetTgMemoryFn)(id, SEL, NSUInteger, NSUInteger);
 typedef void (*DispatchFn)(id, SEL, MTLSize, MTLSize);
+typedef void (*DispatchIndirectFn)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize);
 typedef void (*BarrierScopeFn)(id, SEL, MTLBarrierScope);
 typedef void (*BarrierResourcesFn)(
     id, SEL, const id<MTLResource> __unsafe_unretained*, NSUInteger);
@@ -923,11 +930,14 @@ void Engine::encode(
   const int barriers = options.barriers;
   static const SEL sel_pipeline = @selector(setComputePipelineState:);
   static const SEL sel_buffer = @selector(setBuffer:offset:atIndex:);
+  static const SEL sel_buffers = @selector(setBuffers:offsets:withRange:);
   static const SEL sel_offset = @selector(setBufferOffset:atIndex:);
   static const SEL sel_bytes = @selector(setBytes:length:atIndex:);
   static const SEL sel_tg = @selector(setThreadgroupMemoryLength:atIndex:);
   static const SEL sel_groups = @selector(dispatchThreadgroups:threadsPerThreadgroup:);
   static const SEL sel_threads = @selector(dispatchThreads:threadsPerThreadgroup:);
+  static const SEL sel_indirect =
+      @selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:);
   static const SEL sel_barrier = @selector(memoryBarrierWithScope:);
   static const SEL sel_barrier_named = @selector(memoryBarrierWithResources:count:);
 
@@ -940,6 +950,8 @@ void Engine::encode(
       direct ? known.set_pipeline : class_getMethodImplementation(cls, sel_pipeline));
   auto set_buffer =
       (SetBufferFn)(direct ? known.set_buffer : class_getMethodImplementation(cls, sel_buffer));
+  auto set_buffers = (SetBuffersFn)(
+      direct ? known.set_buffers : class_getMethodImplementation(cls, sel_buffers));
   auto set_offset = (SetBufferOffsetFn)(
       direct ? known.set_buffer_offset : class_getMethodImplementation(cls, sel_offset));
   auto set_bytes =
@@ -950,6 +962,8 @@ void Engine::encode(
       direct ? known.dispatch_groups : class_getMethodImplementation(cls, sel_groups));
   auto dispatch_threads = (DispatchFn)(
       direct ? known.dispatch_threads : class_getMethodImplementation(cls, sel_threads));
+  auto dispatch_indirect = (DispatchIndirectFn)(
+      direct ? known.dispatch_indirect : class_getMethodImplementation(cls, sel_indirect));
   auto barrier = (BarrierScopeFn)(
       direct ? known.barrier_scope : class_getMethodImplementation(cls, sel_barrier));
   auto barrier_named = (BarrierResourcesFn)(
@@ -1013,6 +1027,25 @@ void Engine::encode(
       pipeline = step.pso;
       set_pipeline(encoder, sel_pipeline, pipeline);
     }
+    // Batch consecutive newly-bound buffer slots into one setBuffers:offsets:withRange: call
+    // to cut driver bind entry overhead across long decode/round programs.
+    __unsafe_unretained id<MTLBuffer> run_bufs[kMaxSlots];
+    NSUInteger run_offs[kMaxSlots];
+    uint8_t run_start = 0;
+    uint8_t run_len = 0;
+    auto flush_run = [&]() {
+      if (run_len == 0) {
+        return;
+      }
+      if (run_len == 1 || set_buffers == nullptr) {
+        for (uint8_t i = 0; i < run_len; ++i) {
+          set_buffer(encoder, sel_buffer, run_bufs[i], run_offs[i], (NSUInteger)(run_start + i));
+        }
+      } else {
+        set_buffers(encoder, sel_buffers, run_bufs, run_offs, NSMakeRange(run_start, run_len));
+      }
+      run_len = 0;
+    };
     const ExecBind* bind = binds + step.bind_pos;
     for (uint16_t k = 0; k < step.bind_len; ++k, ++bind) {
       __unsafe_unretained id<MTLBuffer> buffer = table[bind->buffer];
@@ -1023,9 +1056,18 @@ void Engine::encode(
           ++skipped;
           continue;
         }
+        flush_run();
         set_offset(encoder, sel_offset, offset, slot);
       } else {
-        set_buffer(encoder, sel_buffer, buffer, offset, slot);
+        if (run_len > 0 && slot != (uint8_t)(run_start + run_len)) {
+          flush_run();
+        }
+        if (run_len == 0) {
+          run_start = slot;
+        }
+        run_bufs[run_len] = buffer;
+        run_offs[run_len] = (NSUInteger)offset;
+        ++run_len;
         bound[slot] = buffer;
         bound_inline[slot] = 0;
       }
@@ -1042,16 +1084,27 @@ void Engine::encode(
             ++skipped;
             continue;
           }
+          flush_run();
           set_offset(encoder, sel_offset, inl->pos, slot);
         } else {
-          set_buffer(encoder, sel_buffer, constants, inl->pos, slot);
+          if (run_len > 0 && slot != (uint8_t)(run_start + run_len)) {
+            flush_run();
+          }
+          if (run_len == 0) {
+            run_start = slot;
+          }
+          run_bufs[run_len] = constants;
+          run_offs[run_len] = (NSUInteger)inl->pos;
+          ++run_len;
           bound[slot] = constants;
           bound_inline[slot] = 0;
         }
         bound_offset[slot] = inl->pos;
         ++sent;
       }
+      flush_run();
     } else {
+      flush_run();
       for (uint16_t k = 0; k < step.inline_len; ++k, ++inl) {
         const uint8_t slot = inl->slot;
         if (bound_inline[slot] == inl->intern) {
@@ -1074,9 +1127,14 @@ void Engine::encode(
     }
     if (step.indirect_buffer >= 0) {
       const int b = step.indirect_buffer;
-      [encoder dispatchThreadgroupsWithIndirectBuffer:table[b]
-                                indirectBufferOffset:(NSUInteger)((int64_t)step.indirect_offset + delta[b])
-                               threadsPerThreadgroup:step.group];
+      const NSUInteger off = (NSUInteger)((int64_t)step.indirect_offset + delta[b]);
+      if (dispatch_indirect != nullptr) {
+        dispatch_indirect(encoder, sel_indirect, table[b], off, step.group);
+      } else {
+        [encoder dispatchThreadgroupsWithIndirectBuffer:table[b]
+                                  indirectBufferOffset:off
+                                 threadsPerThreadgroup:step.group];
+      }
     } else if (step.threads) {
       dispatch_threads(encoder, sel_threads, step.grid, step.group);
     } else {

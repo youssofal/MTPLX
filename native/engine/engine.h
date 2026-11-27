@@ -150,11 +150,13 @@ struct EncoderImps {
   Class cls = Nil;
   IMP set_pipeline = nullptr;
   IMP set_buffer = nullptr;
+  IMP set_buffers = nullptr;
   IMP set_buffer_offset = nullptr;
   IMP set_bytes = nullptr;
   IMP set_tg_memory = nullptr;
   IMP dispatch_groups = nullptr;
   IMP dispatch_threads = nullptr;
+  IMP dispatch_indirect = nullptr;
   IMP barrier_scope = nullptr;
   IMP barrier_resources = nullptr;
 };

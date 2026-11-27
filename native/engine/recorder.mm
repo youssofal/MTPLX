@@ -592,11 +592,13 @@ std::string install_encoder_hooks(Class cls) {
   g_imps.cls = cls;
   g_imps.set_pipeline = (IMP)o_set_pipeline;
   g_imps.set_buffer = (IMP)o_set_buffer;
+  g_imps.set_buffers = (IMP)o_set_buffers;
   g_imps.set_buffer_offset = (IMP)o_set_buffer_offset;
   g_imps.set_bytes = (IMP)o_set_bytes;
   g_imps.set_tg_memory = (IMP)o_set_tg_memory;
   g_imps.dispatch_groups = (IMP)o_dispatch_groups;
   g_imps.dispatch_threads = (IMP)o_dispatch_threads;
+  g_imps.dispatch_indirect = (IMP)o_indirect_dispatch;
   g_imps.barrier_scope = (IMP)o_barrier_scope;
   g_imps.barrier_resources = (IMP)o_barrier_resources;
   return "";
