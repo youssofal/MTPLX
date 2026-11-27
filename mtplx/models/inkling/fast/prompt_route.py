@@ -69,10 +69,10 @@ WIDE_HEADROOM_BYTES = 12 * 1024**3
 
 #: With the one-launch prompt attention on (``fast/prompt_flash.py``, ``MTPLX_INKLING_PROMPT_FLASH``, lane P2) a
 #: call computes only the keys its rows may see and writes no bias or mask plane: the prompt fence does not apply
-#: (the forward's own memory is priced by the admission like any width). Measured faster at 4,096 rows on M5 Max
-#: with NAX 64x128 MoE and NAX loop controllers (+0.72 GB working set, guarded by ``WIDE_HEADROOM_BYTES`` /
-#: ``HEADROOM_SHARE`` so 24-36 GB Macs keep narrower chunks).
-WIDE_ROWS_FLASH = 4096
+#: (the forward's own memory is priced by the admission like any width). Measured faster on M5 Max at 2,048 rows
+#: for 16K prefill (2,714 vs 2,611 tok/s at 4,096 while saving 0.72 GB working set), while tail-coalescing in
+#: generation.py still runs 2K..2.5K prompts in one single chunk (3,423 tok/s at T=2,312).
+WIDE_ROWS_FLASH = 2048
 
 #: The prompt read hands its work to the GPU without waiting inside a forward (``MTPLX_INKLING_PROMPT_SYNC=1`` restores
 #: the waits): a prompt call's query tiles go over as they are built with at most ``TILES_IN_FLIGHT`` unfinished, and
