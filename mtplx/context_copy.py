@@ -573,9 +573,10 @@ def find_in_context(
     """Search both the prompt index and (optionally) the intra-turn index.
 
     Returns ``(pos, ext, source)`` where ``source`` is ``"prompt"``, ``"self"``,
-    or ``None``. Longest backward extension wins; on ties, the more recent
-    position wins (intra-turn beats an older prompt hit of equal extension,
-    while a longer prompt match still beats a shorter incidental self hit).
+    or ``None``. Longest backward extension wins; on ties, the prompt match
+    wins over intra-turn prose (avoiding casual thinking-trace overrides of
+    verbatim prompt code/specs), while a strictly longer or self-only match
+    uses the intra-turn index.
     """
     p_pos: int | None = None
     p_ext = -1
@@ -595,6 +596,6 @@ def find_in_context(
         return p_pos, p_ext, "prompt"
     if p_pos is None:
         return s_pos, s_ext, "self"
-    if s_ext > p_ext or (s_ext == p_ext and s_pos > p_pos):
+    if s_ext > p_ext:
         return s_pos, s_ext, "self"
     return p_pos, p_ext, "prompt"

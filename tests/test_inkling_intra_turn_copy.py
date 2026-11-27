@@ -107,7 +107,8 @@ def test_find_in_context_prefers_longer_match_and_most_recent_on_tie():
     assert ext == 1  # 4-token match = ng_min (3) + 1 backward extension
     assert [corpus[pos + i] for i in range(4)] == [70, 71, 72, 73]
 
-    # When both have equal 3-token match length, intra-turn is more recent -> wins tie.
+    # When both have equal 3-token match length, prompt wins the tie to avoid
+    # casual intra-turn prose overriding verbatim prompt code/specs.
     gen_tie = [80, 1, 2, 3, 75, 76, 77, 81, 82, 1, 2, 3]
     t_idx_tie = IntraTurnIndex(prompt_len=len(prompt), ng_min=3, ng_max=8)
     t_idx_tie.sync(prompt, gen_tie)
@@ -115,9 +116,9 @@ def test_find_in_context_prefers_longer_match_and_most_recent_on_tie():
     pos_t, ext_t, src_t = find_in_context(
         p_idx, t_idx_tie, corpus_tie, prompt_len=len(prompt), allow_self=True
     )
-    assert src_t == "self"
+    assert src_t == "prompt"
     assert ext_t == 0
-    assert [corpus_tie[pos_t + i] for i in range(3)] == [75, 76, 77]
+    assert [corpus_tie[pos_t + i] for i in range(3)] == [40, 41, 42]
 
     # When allow_self=False, falls back to prompt match.
     pos_p, ext_p, src_p = find_in_context(
