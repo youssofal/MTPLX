@@ -238,6 +238,26 @@ def sort_rows(x: mx.array, indices: mx.array):
     return tokens, row_map, flat[order], inv_order
 
 
+def sort_rows_weighted(x: mx.array, indices: mx.array, scores: mx.array):
+    """Expert-sort the routed rows of ``x`` and their routing ``scores``
+    without copying token rows.
+
+    Returns ``(tokens, row_map, sorted_indices, inv_order, sorted_scores)``
+    where ``sorted_scores`` is ``[rows]`` aligned to the expert-sorted order so
+    a weighted SwiGLU epilogue can apply routing weights before ``down_proj``
+    using the same ``argsort`` permutation.
+    """
+
+    top_k = int(indices.shape[-1])
+    flat = indices.flatten()
+    order = mx.argsort(flat)
+    inv_order = mx.argsort(order)
+    row_map = (order // top_k).astype(mx.uint32)
+    tokens = x.reshape(-1, 1, x.shape[-1])
+    sorted_scores = scores.flatten()[order]
+    return tokens, row_map, flat[order], inv_order, sorted_scores
+
+
 def gather_qmm_rows(
     tokens: mx.array,
     row_map: mx.array,
@@ -296,14 +316,17 @@ def swiglu_rows(
     group_size: int,
     bits: int,
     mode: str = "affine",
+    row_weights: mx.array | None = None,
 ) -> mx.array:
     """``nn.silu(gate) * up`` of the fused ``[gate | up]`` sorted gather
     ``gather_qmm(tokens[row_map], w, ...)``, as ``[rows, 1, N / 2]``.
 
-    On a tensor-unit GPU one kernel computes it without the row copy or the
-    full-width gate/up output (bit-identical to the chain below).  Elsewhere,
-    and whenever that kernel declines, the chain runs: :func:`gather_qmm_rows`,
-    the split and ``nn.silu(gate) * up``.
+    When ``row_weights`` (``[rows]`` in ``tokens.dtype`` or ``float32``) is
+    passed, each output row is scaled before storing ``tokens.dtype`` (fused
+    into the tensor-unit epilogue on M5 NAX, or applied to the fallback output
+    with identical rounding).  Elsewhere, and whenever the tensor-unit kernel
+    declines, the chain runs: :func:`gather_qmm_rows`, the split and
+    ``nn.silu(gate) * up``.
     """
 
     from mtplx.kernels import moe_sorted_gather_nax as kernel
@@ -311,10 +334,12 @@ def swiglu_rows(
     if kernel.applies(
         tokens, row_map, w, scales, biases, rhs_indices,
         group_size=group_size, bits=bits, mode=mode,
+        row_weights=row_weights,
     ):
         y = kernel.gather_rows_qmm(
             tokens, row_map, w, scales, biases, rhs_indices,
             group_size=int(group_size), bits=int(bits), swiglu=True,
+            row_weights=row_weights,
         )
         if y is not None:
             return y
@@ -325,7 +350,14 @@ def swiglu_rows(
         group_size=group_size, bits=bits, mode=mode,
     )
     gate, up = mx.split(gu, 2, axis=-1)
-    return nn.silu(gate) * up
+    y = nn.silu(gate) * up
+    if row_weights is not None:
+        rw = row_weights.reshape(-1, 1, 1)
+        if row_weights.dtype == mx.float32:
+            y = (y.astype(mx.float32) * rw).astype(tokens.dtype)
+        else:
+            y = y * rw
+    return y
 
 
 def _module_mode(module: Any) -> Any:
@@ -451,7 +483,7 @@ def switch_glu_rows(module: Any, x: mx.array, indices: mx.array, original) -> mx
         return original(module, x, indices)
     from mlx_lm.models.switch_layers import _scatter_unsort
 
-    y = module.down_proj(h, idx, sorted_indices=True)
+    y = switch_linear(module.down_proj, h, idx, sorted_indices=True)
     return _scatter_unsort(y, inv_order, indices.shape).squeeze(-2)
 
 

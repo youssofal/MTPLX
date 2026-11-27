@@ -729,7 +729,11 @@ def _gdn_gated_norm_fused_applies(hidden_states, x, gate) -> bool:
 
     if not gdn_gated_norm.enabled():
         return False
-    if hidden_states.dtype != mx.bfloat16 or hidden_states.ndim < 3:
+    if (
+        hidden_states.dtype not in (mx.bfloat16, mx.float16)
+        or gate.dtype != hidden_states.dtype
+        or hidden_states.ndim < 3
+    ):
         return False
     rows = 1
     for dim in hidden_states.shape[:-2]:
@@ -783,8 +787,10 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             qkv, z, b, a = fused_in(inputs)
             z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
         else:
-            qkv = self.in_proj_qkv(inputs)
-            z = self.in_proj_z(inputs).reshape(B, S, self.num_v_heads, self.head_v_dim)
+            qkv = _linear(self.in_proj_qkv, inputs)
+            z = _linear(self.in_proj_z, inputs).reshape(
+                B, S, self.num_v_heads, self.head_v_dim
+            )
             b = self.in_proj_b(inputs)
             a = self.in_proj_a(inputs)
 
@@ -1457,9 +1463,12 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
         """The parent's forward with the combine tail as one kernel.
 
         Routing, experts and the shared expert are the parent's own ops
-        (mlx_lm Qwen3NextSparseMoeBlock); only the unsort -> weight -> sum
-        -> + shared tail runs fused, bit-identical to the stock tail
-        (mtplx.kernels.qwen4_moe_prefill_combine).
+        (mlx_lm Qwen3NextSparseMoeBlock).  When pre-weighted MoE applies on
+        tensor-unit GPUs (``MTPLX_QWEN4_PREWEIGHTED_MOE``, default on), routing
+        weights fold into the NAX SwiGLU epilogue before ``down_proj`` and
+        ``qwen4_moe_prefill_combine`` runs in its pre-weighted (``scores=None``)
+        mode; otherwise ``qwen4_moe_prefill_combine`` multiplies by ``scores``
+        during the combine tail.
         """
 
         from mtplx.kernels.qwen4_moe_prefill_combine import moe_prefill_combine
@@ -1470,11 +1479,17 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
         scores = mx.take_along_axis(gates, inds, axis=-1)
         if self.norm_topk_prob:
             scores = scores / scores.sum(axis=-1, keepdims=True)
-        y_sorted, inv_order = self.switch_mlp.sorted_experts(x, inds)
+        preweighted = _preweighted_moe_applies(self, x, inds, scores)
+        y_sorted, inv_order = self.switch_mlp.sorted_experts(
+            x, inds, scores=scores if preweighted else None
+        )
         shared = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
         rows = inds.size // k
         out = moe_prefill_combine(
-            y_sorted, inv_order, scores.reshape(rows, k), shared.reshape(rows, -1)
+            y_sorted,
+            inv_order,
+            None if preweighted else scores.reshape(rows, k),
+            shared.reshape(rows, -1),
         )
         return out.reshape(x.shape)
 
@@ -1490,6 +1505,70 @@ def _moe_prefill_combine_enabled() -> bool:
     from mtplx.kernels import qwen4_moe_prefill_combine
 
     return qwen4_moe_prefill_combine.enabled()
+
+
+def _preweighted_moe_enabled() -> bool:
+    """Fold routing weights into the NAX SwiGLU epilogue before ``down_proj``.
+
+    Default ON; ``MTPLX_QWEN4_PREWEIGHTED_MOE=0`` restores post-down weighting
+    inside ``qwen4_moe_prefill_combine``.
+    """
+
+    raw = (os.environ.get("MTPLX_QWEN4_PREWEIGHTED_MOE") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _preweighted_moe_applies(
+    block, x: mx.array, inds: mx.array, scores: mx.array
+) -> bool:
+    """Whether prefill MoE can apply routing weights in the NAX SwiGLU epilogue
+    and run ``moe_prefill_combine(..., scores=None)``.
+
+    Linearity of ``down_proj`` (when bias-free) commutes with per-row scalar
+    routing weights: ``(SwiGLU(x) * w) @ W_down`` equals
+    ``(SwiGLU(x) @ W_down) * w`` up to 16-bit rounding.  Because ``scores`` are
+    softmax probabilities in ``[0, 1]``, scaling before ``down_proj`` shrinks
+    activation magnitude and cannot overflow BF16 or FP16.  Engages only where
+    the NAX sorted-gather hardware, header, dtype, and row-count contract holds,
+    so M1-M4 and narrow chunks never pay a standalone multiply dispatch.
+    """
+
+    if not _preweighted_moe_enabled():
+        return False
+    sw = getattr(block, "switch_mlp", None)
+    if not isinstance(sw, _FusedGateUpSwitchGLU):
+        return False
+    if "bias" in sw.down_proj:
+        return False
+    if sw.mode != "affine" or sw.bits not in (4, 8) or sw.group_size not in (32, 64, 128):
+        return False
+    if x.dtype not in (mx.bfloat16, mx.float16):
+        return False
+    if scores.dtype not in (x.dtype, mx.float32):
+        return False
+    if (
+        sw.gu_scales.dtype != x.dtype
+        or sw.gu_biases is None
+        or sw.gu_biases.dtype != x.dtype
+    ):
+        return False
+    if sw.gu_weight.ndim != 3 or sw.gu_weight.dtype != mx.uint32:
+        return False
+    top_k = int(getattr(block, "top_k", 0))
+    if not 0 < top_k <= 32:
+        return False
+    from mtplx.kernels import moe_sorted_gather_nax as nax_gather
+
+    routed_rows = int(inds.size)
+    if routed_rows < nax_gather.min_rows() or int(scores.size) != routed_rows:
+        return False
+    n = int(sw.gu_weight.shape[1])
+    k = int(sw.gu_weight.shape[2]) * 32 // int(sw.bits)
+    if n % nax_gather.BN or k % nax_gather.BK or int(x.shape[-1]) != k or k % int(sw.group_size):
+        return False
+    if not nax_detect.nax_available() or nax_gather._mlx_headers() is None:
+        return False
+    return True
 
 
 def _moe_prefill_combine_applies(block, x: mx.array) -> bool:
@@ -1567,15 +1646,21 @@ class _FusedGateUpSwitchGLU(nn.Module):
         y, inv_order = self._sorted(x, indices)
         return _scatter_unsort(y, inv_order, indices.shape).squeeze(-2)
 
-    def _sorted(self, x, indices):
+    def _sorted(self, x, indices, *, scores: Optional[mx.array] = None):
         """Expert outputs ``[rows * top_k, 1, hidden]`` in expert-sorted order and
         the permutation that unsorts them.  The rows are sorted the way mlx-lm's
         gather-sort sorts them; on a tensor-unit GPU one kernel reads each token
         row in place through the sort's row map and writes ``silu(gate) * up``
-        (mtplx.moe_sorted_gather.swiglu_rows, bit-identical to the gather, split
-        and ``nn.silu(gate) * up`` chain it replaces)."""
+        (optionally pre-weighted by ``scores`` in the same epilogue).
+        """
 
-        tokens, row_map, idx, inv_order = moe_sorted_gather.sort_rows(x, indices)
+        if scores is not None:
+            tokens, row_map, idx, inv_order, sorted_scores = (
+                moe_sorted_gather.sort_rows_weighted(x, indices, scores)
+            )
+        else:
+            tokens, row_map, idx, inv_order = moe_sorted_gather.sort_rows(x, indices)
+            sorted_scores = None
         h = moe_sorted_gather.swiglu_rows(
             tokens,
             row_map,
@@ -1586,16 +1671,17 @@ class _FusedGateUpSwitchGLU(nn.Module):
             group_size=self.group_size,
             bits=self.bits,
             mode=self.mode,
+            row_weights=sorted_scores,
         )
         y = moe_sorted_gather.switch_linear(self.down_proj, h, idx, sorted_indices=True)
         return y, inv_order
 
-    def sorted_experts(self, x, indices):
+    def sorted_experts(self, x, indices, *, scores: Optional[mx.array] = None):
         """The expert outputs in expert-sorted order, ``[rows * top_k, hidden]``,
         with the inverse permutation that unsorts them: ``__call__`` for the
         sorted regime (64 or more routed rows) minus its final unsort."""
 
-        y, inv_order = self._sorted(x, indices)
+        y, inv_order = self._sorted(x, indices, scores=scores)
         return y.reshape(y.shape[0], -1), inv_order
 
 
@@ -4891,9 +4977,9 @@ class Attention(nn.Module):
             sel_mask = None
             if self.indexer is not None:
                 sel_mask = self.indexer(x, pos_start, cache)
-            q = self.q_proj(x)
-            k = self.k_proj(x)
-            v = self.v_proj(x)
+            q = _linear(self.q_proj, x)
+            k = _linear(self.k_proj, x)
+            v = _linear(self.v_proj, x)
 
         q, gate = mx.split(q.reshape(B, S, self.n_heads, -1), 2, axis=-1)
         gate = gate.reshape(B, S, -1)
