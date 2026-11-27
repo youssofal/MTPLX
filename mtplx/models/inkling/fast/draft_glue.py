@@ -59,7 +59,7 @@ def markov_fused_enabled() -> bool:
     return os.environ.get("MTPLX_INKLING_MARKOV_FUSED", "1").strip().lower() not in ("0", "off", "false", "no", "")
 
 
-def _close(a, b, tol: float = 2e-2) -> bool:
+def _close(a, b, tol: float = 2e-2, ref_scale=None) -> bool:
     if a.shape != b.shape or a.dtype != b.dtype:
         return False
     af, bf = a.astype(mx.float32), b.astype(mx.float32)
@@ -68,17 +68,19 @@ def _close(a, b, tol: float = 2e-2) -> bool:
     if not finite:
         return False
     if a.dtype in (mx.bfloat16, mx.float16):
-        # Allow <= 2 ULPs relative to operand magnitude (1 BF16 ULP at |x|=8 is 0.0625)
-        # while keeping mean error tightly bounded.
+        # Allow <= 2 ULPs relative to operand magnitude (including pre-cancellation base_row
+        # magnitude when adding two large opposite-sign BF16 values) with tight mean error.
         ulp = 2.0 ** -7 if a.dtype == mx.bfloat16 else 2.0 ** -10
         scale = mx.maximum(mx.abs(bf), mx.array(1.0, dtype=mx.float32))
+        if ref_scale is not None:
+            scale = mx.maximum(scale, mx.abs(ref_scale.astype(mx.float32)).reshape(scale.shape))
         max_rel = float(mx.max(diff / scale).item())
         mean_abs = float(mx.mean(diff).item())
         return max_rel <= max(2.0 * ulp, tol * 0.5) and mean_abs <= tol
     return float(mx.max(diff).item()) <= tol
 
 
-def _decided_close(key, ours, stock, tol: float = 2e-2):
+def _decided_close(key, ours, stock, tol: float = 2e-2, ref_scale=None):
     """First-use admission for Class B drafter kernels whose reduction order differs by ULP."""
     verdict = _VERDICT.get(key)
     if verdict is None:
@@ -87,7 +89,9 @@ def _decided_close(key, ours, stock, tol: float = 2e-2):
             got_t = tuple(got) if isinstance(got, (tuple, list)) else (got,)
             want_t = tuple(want) if isinstance(want, (tuple, list)) else (want,)
             mx.eval(*got_t, *want_t)
-            verdict = len(got_t) == len(want_t) and all(_close(a, b, tol=tol) for a, b in zip(got_t, want_t))
+            verdict = len(got_t) == len(want_t) and all(
+                _close(a, b, tol=tol, ref_scale=ref_scale) for a, b in zip(got_t, want_t)
+            )
         except (RuntimeError, ValueError):
             verdict = False
         _VERDICT[key] = verdict
@@ -459,8 +463,9 @@ _MARKOV_FOLD_Q8_ADD = """
         }
         const float total = simd_sum(acc);
         if (lane == 0u) {
-            const float bval = static_cast<float>(fbias[v]) + total;
-            out[v] = static_cast<OT>(static_cast<float>(base_row[v]) + bval);
+            const OT qval = static_cast<OT>(total);
+            const OT bval = static_cast<OT>(static_cast<float>(qval) + static_cast<float>(fbias[v]));
+            out[v] = static_cast<OT>(static_cast<float>(base_row[v]) + static_cast<float>(bval));
         }
     }
 """
@@ -490,8 +495,8 @@ _MARKOV_FOLD_DENSE_ADD = """
         }
         const float total = simd_sum(acc);
         if (lane == 0u) {
-            const float bval = static_cast<float>(frow[R]) + total;
-            out[v] = static_cast<OT>(static_cast<float>(base_row[v]) + bval);
+            const OT bval = static_cast<OT>(static_cast<float>(frow[R]) + total);
+            out[v] = static_cast<OT>(static_cast<float>(base_row[v]) + static_cast<float>(bval));
         }
     }
 """
@@ -620,7 +625,10 @@ def markov_fold_scores(signal, base_row, *, folded=None, packed_fold=None):
             )[0]
 
         return _decided_close(
-            ("markov_fold_q8", vocab, rank, str(signal.dtype), str(out_dtype)), ours_q8, stock
+            ("markov_fold_q8", vocab, rank, str(signal.dtype), str(out_dtype)),
+            ours_q8,
+            stock,
+            ref_scale=mx.maximum(mx.abs(base_row.reshape(vocab)), mx.abs(fb)),
         )
 
     if folded is None or folded.dtype not in _TYPES or folded.shape != (vocab, rank + 1):
@@ -637,7 +645,10 @@ def markov_fold_scores(signal, base_row, *, folded=None, packed_fold=None):
         )[0]
 
     return _decided_close(
-        ("markov_fold_dense", vocab, rank, str(signal.dtype), str(out_dtype)), ours_dense, stock
+        ("markov_fold_dense", vocab, rank, str(signal.dtype), str(out_dtype)),
+        ours_dense,
+        stock,
+        ref_scale=mx.maximum(mx.abs(base_row.reshape(vocab)), mx.abs(folded[:, -1])),
     )
 
 
