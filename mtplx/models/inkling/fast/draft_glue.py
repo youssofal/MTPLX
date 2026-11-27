@@ -724,7 +724,10 @@ def attention(q, keys, values, own_k, own_v_rows, count_rows, newest, *, ring: b
         )
         return out
 
-    return _decided(("attention", hq, hk, rows, dim, slots, bool(ring), str(q.dtype)), ours, stock)
+    # Key admission independent of global KV buffer capacity (`slots`), which grows across
+    # prompt lengths (2K/16K/150K); keying on `slots` caused first-round dual-execution
+    # inside native round recordings (`recordings differ in length`), evicting 1-CB replay.
+    return _decided(("attention", hq, hk, rows, dim, bool(ring), str(q.dtype)), ours, stock)
 
 
 # ------------------------------------------------------------------------------ block, propose

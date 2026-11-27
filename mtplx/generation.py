@@ -5725,7 +5725,13 @@ def _restore_near_prefix_prompt_state(
             suffix = list(prompt_ids[restore_point:])
             if boundary_restore and not suffix:
                 boundary_logits = getattr(entry, "boundary_logits", None)
-                if boundary_logits is None or int(boundary_logits[0]) != restore_point:
+                if (
+                    boundary_logits is None
+                    or not isinstance(boundary_logits, (tuple, list))
+                    or len(boundary_logits) < 2
+                    or boundary_logits[1] is None
+                    or int(boundary_logits[0]) != restore_point
+                ):
                     # A boundary restore has no seed logits; decode cannot start from
                     # an empty suffix. (Only reachable when a boundary coincides with
                     # a fully-contained prompt — fall through to other candidates.)

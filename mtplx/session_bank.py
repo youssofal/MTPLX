@@ -2904,7 +2904,13 @@ class SessionBank:
                     if _achievable == len(tokens) and not _has_valid_boundary_logits(
                         _entry, _achievable
                     ):
-                        return False, _effective, _has_mtp, True
+                        _bl = getattr(_entry, "boundary_logits", None)
+                        _is_malformed_bl = _bl is not None and (
+                            not isinstance(_bl, (tuple, list))
+                            or len(_bl) < 2
+                            or _bl[1] is None
+                        )
+                        return False, _effective, _has_mtp, _is_malformed_bl
                 elif (
                     _entry.live_ref_only
                     or _gap > gap_limit
