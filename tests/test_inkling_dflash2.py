@@ -757,13 +757,33 @@ def test_context_aware_adaptive_tree_budget_shrinks_gracefully_at_long_context()
     w_150k = budget.choose_width(tree, context_len=150_000)
     w_200k = budget.choose_width(tree, context_len=200_000)
 
-    # Short context exploits wide tree (12-16); long context shrinks smoothly and NEVER stays stuck at 16!
-    assert w_2k >= 12
+    # Short context selects a profitable multi-row tree (W=8 on moderate confidence rather than
+    # blindly inflating to W=16 against realistic MoE scaling); long context shrinks monotonically!
+    assert 6 <= w_2k <= 12
     assert w_16k <= 8
     assert w_64k <= 5
     assert w_150k <= 4
     assert w_200k <= 3
     assert w_2k >= w_8k >= w_16k >= w_64k >= w_150k >= w_200k
+
+    # High-confidence branching tree still expands to >= 12 at short context and shrinks at long context.
+    strong_probs = np.array(
+        [1.0, 0.50, 0.96, 0.95, 0.94, 0.93, 0.92, 0.49, 0.96, 0.95, 0.94, 0.93, 0.92, 0.08, 0.85, 0.08],
+        dtype=np.float32,
+    )
+    strong_tree = DraftTree(
+        tokens=tree.tokens,
+        parents=tree.parents,
+        depths=tree.depths,
+        ancestor_masks=tree.ancestor_masks,
+        children_of=tree.children_of,
+        node_cal_prob=strong_probs,
+        node_is_copy=np.zeros(16, dtype=bool),
+    )
+    strong_budget = AdaptiveTreeBudget(max_width=16, nax=True)
+    assert strong_budget.choose_width(strong_tree, context_len=2_048) >= 12
+    assert strong_budget.choose_width(strong_tree, context_len=16_384) <= 8
+    assert strong_budget.choose_width(strong_tree, context_len=200_000) <= 3
 
     # Prove adaptive W* at 16K strictly beats fixed W=16 in expected tokens/ms!
     rate_adaptive_16k = budget.expected_tokens(tree, w_16k) / budget.round_cost_ms(w_16k, 16_384)
@@ -802,6 +822,103 @@ def test_context_aware_adaptive_tree_budget_shrinks_gracefully_at_long_context()
         node_is_copy=np.zeros(16, dtype=bool),
     )
     assert AdaptiveTreeBudget(max_width=16, nax=True).choose_width(uncertain_tree, context_len=16_384) == 1
+
+
+def test_adaptive_tree_budget_calibrate_from_buckets():
+    """Verify realistic default ladder and self-calibration from measured native replay bucket times."""
+    # 1. Default NAX ladder reflects realistic MoE scaling (~2.2 ms/row) and 5.5 ms draft cost.
+    b_def = AdaptiveTreeBudget(max_width=16, nax=True)
+    assert b_def.draft_cost_ms == pytest.approx(5.5)
+    assert b_def._base_ms[1] == pytest.approx(19.0)
+    assert b_def._base_ms[4] == pytest.approx(26.6)
+    assert b_def._base_ms[8] == pytest.approx(35.4)
+    assert b_def._base_ms[12] == pytest.approx(44.2)
+    assert b_def._base_ms[16] == pytest.approx(53.0)
+
+    # 2. calibrate_from_buckets maps every width 2..32 to its actual replay bucket cost.
+    b = AdaptiveTreeBudget(max_width=16, nax=True)
+    measured = {4: 26.0, 8: 36.0, 12: 52.0, 16: 76.25}
+    b.calibrate_from_buckets(measured)
+    assert b.calibrated_buckets == measured
+    assert b._base_ms[1] == pytest.approx(min(26.0 * 0.78, 20.0))
+    for w in range(2, 5):
+        assert b._base_ms[w] == pytest.approx(26.0)
+    for w in range(5, 9):
+        assert b._base_ms[w] == pytest.approx(36.0)
+    for w in range(9, 13):
+        assert b._base_ms[w] == pytest.approx(52.0)
+    for w in range(13, 17):
+        assert b._base_ms[w] == pytest.approx(76.25)
+    # Extrapolation past widest measured bucket (16 -> 32) is strictly larger and constant on 17..32.
+    slope = (76.25 - 52.0) / 4.0
+    expected_32 = 76.25 + slope * 16.0
+    for w in range(17, 33):
+        assert b._base_ms[w] == pytest.approx(expected_32)
+
+    # Smaller t4 yields t4 * 0.78 < 20.0; explicit w1_ms & draft_cost_ms override cleanly.
+    b_fast = AdaptiveTreeBudget(max_width=16, nax=True)
+    b_fast.calibrate_from_buckets({4: 22.0, 8: 30.0, 12: 40.0, 16: 50.0}, draft_cost_ms=6.25)
+    assert b_fast._base_ms[1] == pytest.approx(22.0 * 0.78)
+    assert b_fast.draft_cost_ms == pytest.approx(6.25)
+    b_fast.calibrate_from_buckets({4: 22.0, 8: 30.0}, w1_ms=17.5)
+    assert b_fast._base_ms[1] == pytest.approx(17.5)
+
+    # 3. Bucket-stepped costs naturally prefer filling W=8 over W=5 (same verify cost t8!),
+    #    while refusing steep bucket jumps (W=16 at 76.25 ms) unless E[tokens] beats t16/t8!
+    parents = np.array([-1, 0, 1, 2, 3, 4, 5, 0, 7, 8, 9, 10, 11, 1, 13, 7], dtype=np.int32)
+    depths = np.zeros(16, dtype=np.int32)
+    children_of: list[list[int]] = [[] for _ in range(16)]
+    masks = np.zeros(16, dtype=np.uint32)
+    for i in range(16):
+        p = int(parents[i])
+        if i > 0:
+            depths[i] = depths[p] + 1
+            children_of[p].append(i)
+        masks[i] = np.uint32(1 << i) | (masks[p] if p >= 0 else np.uint32(0))
+    mod_tree = DraftTree(
+        tokens=np.arange(16, dtype=np.int32),
+        parents=parents,
+        depths=depths,
+        ancestor_masks=masks,
+        children_of=children_of,
+        node_cal_prob=np.array(
+            [1.0, 0.48, 0.80, 0.78, 0.76, 0.75, 0.74, 0.38, 0.80, 0.78, 0.76, 0.75, 0.74, 0.16, 0.75, 0.16],
+            dtype=np.float32,
+        ),
+        node_is_copy=np.zeros(16, dtype=bool),
+    )
+    # Steep real-world bucket jump: W=8 (36 ms) wins over both W=5 (same 36 ms!) and W=16 (76.25 ms!).
+    w_steep = b.choose_width(mod_tree, context_len=2_048)
+    assert w_steep == 8
+
+    # Shallow bucket jump (t12=42 vs t8=36) on strong branching tree cleanly upgrades to W=12!
+    b_shallow = AdaptiveTreeBudget(max_width=16, nax=True)
+    b_shallow.calibrate_from_buckets({4: 26.0, 8: 36.0, 12: 42.0, 16: 65.0})
+    strong_tree = DraftTree(
+        tokens=mod_tree.tokens,
+        parents=mod_tree.parents,
+        depths=mod_tree.depths,
+        ancestor_masks=mod_tree.ancestor_masks,
+        children_of=mod_tree.children_of,
+        node_cal_prob=np.array(
+            [1.0, 0.50, 0.90, 0.88, 0.86, 0.85, 0.84, 0.46, 0.90, 0.88, 0.86, 0.85, 0.84, 0.08, 0.80, 0.08],
+            dtype=np.float32,
+        ),
+        node_is_copy=np.zeros(16, dtype=bool),
+    )
+    assert b_shallow.choose_width(strong_tree, context_len=2_048) == 12
+
+    # 4. Robustness: empty/invalid inputs are no-ops; partial & non-monotonic dicts stay monotonic.
+    prev_ladder = list(b._base_ms)
+    b.calibrate_from_buckets({})
+    b.calibrate_from_buckets({4: float("nan"), 8: -5.0})
+    assert b._base_ms == prev_ladder
+
+    b_part = AdaptiveTreeBudget(max_width=16, nax=True)
+    b_part.calibrate_from_buckets({4: 30.0, 8: 28.0, 16: 54.0})
+    assert b_part._base_ms[8] == pytest.approx(30.0)
+    assert b_part._base_ms[12] == pytest.approx(42.0)  # linearly interpolated between 8 (30) and 16 (54)
+    assert all(b_part._base_ms[i] <= b_part._base_ms[i + 1] for i in range(1, 32))
 
 
 # ---------------------------------------------------------------------------
@@ -1158,7 +1275,15 @@ def test_dflash2_bridge_step_seed_uses_independent_rng_for_draft_and_verify(monk
     fixed_target_logits = rng_data.normal(0.0, 1.2, size=(32, cfg.vocab_size)).astype(np.float32)
 
     def _run_once(*, use_seed_only: bool, capture_rngs: list | None = None):
-        bridge = DFlash2Bridge(drafter, max_tree_width=10, max_children=3, nax=True)
+        # Use a flat synthetic cost ladder so an untrained random-weight drafter always builds a
+        # multi-node stochastic tree (exercising both build_draft_tree and verify_tree RNG draws).
+        flat_budget = AdaptiveTreeBudget(
+            max_width=10,
+            nax=True,
+            draft_cost_ms=0.0,
+            base_verify_ms=[0.0] + [16.0] * 32,
+        )
+        bridge = DFlash2Bridge(drafter, max_tree_width=10, max_children=3, nax=True, budget=flat_budget)
         ctx = bridge.make_context()
         bridge.observe_committed(prompt_taps, ctx)
 

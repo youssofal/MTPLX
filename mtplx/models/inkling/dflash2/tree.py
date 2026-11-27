@@ -732,7 +732,7 @@ class AdaptiveTreeBudget:
         max_width: int = 16,
         nax: bool = True,
         kv_tile_width: int = 8,
-        draft_cost_ms: float = 2.0,
+        draft_cost_ms: float = 5.5,
         base_verify_ms: Sequence[float] | None = None,
         kv_tile_ms_per_1k: float = 0.55,
         kv_row_ms_per_1k: float = 0.08,
@@ -745,27 +745,133 @@ class AdaptiveTreeBudget:
         self.kv_tile_ms_per_1k = float(kv_tile_ms_per_1k)
         self.kv_row_ms_per_1k = float(kv_row_ms_per_1k)
         self.tie_margin = float(tie_margin)
+        self.calibrated_buckets: dict[int, float] = {}
         if base_verify_ms is not None:
             self._base_ms = [float(x) for x in base_verify_ms]
         else:
-            # Roofline-calibrated Inkling 2 Mini short-context target forward ladder (ms), W=1..32.
-            # On M5 NAX, dense projections amortize up to M=16 in one tensor tile (~0.18 ms/row
-            # incremental MoE/routing), while long-context global KV attention steps sharply past
-            # each 8-row KV-sharing tile (kv_tile_ms_per_1k). Non-NAX Macs step more steeply past 8.
+            # Realistic Inkling 2 Mini short-context target forward ladder (ms), W=1..32.
+            # MoE (PANEL_WIDE NVFP4 QMV) + projections scale ~2.2 ms/row on NAX Macs past W=1;
+            # non-NAX Macs step more steeply. Replaced at load by calibrate_from_buckets()
+            # with real measured native replay bucket times.
             ladder = [0.0]
             for w in range(1, 33):
                 if w == 1:
-                    cost = 16.0 if self.nax else 22.0
+                    cost = 19.0 if self.nax else 24.0
                 elif self.nax:
-                    cost = 16.0 + 0.18 * (w - 1) + (0.4 if w > 8 else 0.0) + (2.0 if w > 16 else 0.0)
+                    cost = 20.0 + 2.2 * (w - 1)
                 else:
-                    cost = 22.0 + 1.10 * (w - 1) + (6.5 if w > 8 else 0.0) + (10.0 if w > 16 else 0.0)
+                    cost = 25.0 + 3.2 * (w - 1) + (4.0 if w > 8 else 0.0) + (8.0 if w > 16 else 0.0)
                 ladder.append(cost)
             self._base_ms = ladder
 
         self._stall_period = 1
         self._stall_cooldown = 0
         self.choices: list[int] = []
+
+    def calibrate_from_buckets(
+        self,
+        bucket_ms: dict[int, float],
+        *,
+        draft_cost_ms: float | None = None,
+        w1_ms: float | None = None,
+        buckets: Sequence[int] = (4, 8, 12, 16, 32),
+    ) -> None:
+        """Calibrate ``_base_ms[1..32]`` directly from real measured native replay bucket times.
+
+        Maps every width ``w in 2..32`` to the measured GPU cost of its padded replay bucket
+        (``bucket_ms[_replay_bucket(w)]``), interpolating any unmeasured interior buckets and
+        extrapolating linearly past the widest measured bucket. Because widths inside the same
+        bucket share the exact same replay cost, the budget controller naturally fills a bucket
+        for free extra expected tokens and only crosses to a wider bucket when the extra
+        expected tokens genuinely beat the real measured bucket cost ratio.
+        """
+        cleaned: dict[int, float] = {}
+        measured_w1: float | None = None
+        for k, v in (bucket_ms or {}).items():
+            try:
+                ki = int(k)
+                vf = float(v)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(vf) or vf <= 0.0:
+                continue
+            if ki == 1:
+                measured_w1 = vf
+            elif ki >= 2:
+                cleaned[ki] = vf
+        if not cleaned:
+            return
+
+        # Enforce non-decreasing measured costs across ascending buckets despite timing jitter.
+        measured: list[tuple[int, float]] = []
+        for b in sorted(cleaned):
+            val = cleaned[b]
+            if measured and val < measured[-1][1]:
+                val = measured[-1][1]
+            measured.append((b, val))
+        measured_map = dict(measured)
+
+        b_min, t_min = measured[0]
+        b_max, t_max = measured[-1]
+        if len(measured) >= 2:
+            b_prev, t_prev = measured[-2]
+            extrap_slope = max(0.5, (t_max - t_prev) / max(1, b_max - b_prev))
+        else:
+            extrap_slope = max(0.5, t_max / max(1, b_max))
+
+        # Estimate w==1 cost (prefer explicit w1_ms / measured bucket 1, else min(t4 * 0.78, 20.0)).
+        ref_t4 = measured_map.get(4, t_min)
+        if w1_ms is not None and math.isfinite(float(w1_ms)) and float(w1_ms) > 0.0:
+            cost_1 = float(w1_ms)
+        elif measured_w1 is not None:
+            cost_1 = measured_w1
+        else:
+            cost_1 = min(ref_t4 * 0.78, 20.0)
+
+        sorted_buckets = tuple(sorted({int(b) for b in buckets if int(b) >= 2} | set(measured_map.keys())))
+        bucket_cost: dict[int, float] = {}
+        for b in sorted_buckets:
+            if b in measured_map:
+                bucket_cost[b] = measured_map[b]
+            elif b < b_min:
+                frac = (b - 1) / max(1, b_min - 1)
+                bucket_cost[b] = cost_1 + frac * max(0.0, t_min - cost_1)
+            elif b > b_max:
+                bucket_cost[b] = t_max + extrap_slope * (b - b_max)
+            else:
+                # Interior unmeasured bucket: linear interpolation between bracketing measured buckets.
+                lo_b, lo_t = b_min, t_min
+                hi_b, hi_t = b_max, t_max
+                for mb, mt in measured:
+                    if mb <= b:
+                        lo_b, lo_t = mb, mt
+                    if mb >= b:
+                        hi_b, hi_t = mb, mt
+                        break
+                frac = (b - lo_b) / max(1, hi_b - lo_b)
+                bucket_cost[b] = lo_t + frac * (hi_t - lo_t)
+
+        # If bucket 4 was synthesized via interpolation above and w1_ms was unspecified, honor t4 * 0.78.
+        if (
+            w1_ms is None
+            and measured_w1 is None
+            and 4 in bucket_cost
+            and 4 not in measured_map
+        ):
+            cost_1 = min(bucket_cost[4] * 0.78, 20.0)
+
+        ladder = [0.0, cost_1]
+        for w in range(2, 33):
+            target_b = sorted_buckets[-1]
+            for b in sorted_buckets:
+                if w <= b:
+                    target_b = b
+                    break
+            ladder.append(bucket_cost[target_b])
+        self._base_ms = ladder
+        self.calibrated_buckets = dict(measured_map)
+        if draft_cost_ms is not None and math.isfinite(float(draft_cost_ms)) and float(draft_cost_ms) >= 0.0:
+            self.draft_cost_ms = float(draft_cost_ms)
 
     def round_cost_ms(self, width: int, context_len: int) -> float:
         """Estimated total round wall time in ms for verify width ``width`` at ``context_len``."""

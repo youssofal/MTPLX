@@ -64,10 +64,11 @@ FAST_VERIFY_ENV = "MTPLX_INKLING_DFLASH2_FAST_VERIFY"
 NATIVE_REPLAY_ENV = "MTPLX_INKLING_DFLASH2_NATIVE_REPLAY"
 NAME = "inkling.dflash2_verify"
 _ATTRIBUTE = "_mtplx_inkling_dflash2_verify_site"
-_REPLAY_BUCKETS = (8, 16, 32)
+_REPLAY_BUCKETS = (4, 8, 12, 16, 32)
 _WARM_TRIES = 10
 _OFF_VALUES = ("0", "off", "false", "no")
 _METAL_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
+_SPLIT_K_FROM = 256
 _LONG_GLOBAL_SPLIT_FROM = 2048
 
 
@@ -98,11 +99,26 @@ def _replay_bucket(rows: int) -> int:
     return int(_REPLAY_BUCKETS[-1])
 
 
-def _global_n_splits(ctx_len: int, split_threshold: int = _LONG_GLOBAL_SPLIT_FROM) -> int:
+def _row_group_layout(rows: int) -> tuple[int, int]:
+    """Return balanced ``(RG, NG)`` row-sharing layout with ``RG <= 8`` and minimal ``NG = ceil(rows / 8)``."""
+    r = max(1, int(rows))
+    ng = (r + 7) // 8
+    rg = (r + ng - 1) // ng
+    return rg, ng
+
+
+def _window_n_splits(valid_count: int, split_threshold: int = _SPLIT_K_FROM) -> int:
+    """Bucket sliding-window split-K count so row-shared attention saturates all GPU cores at >= 256 keys."""
+    return 1 if int(valid_count) < int(split_threshold) else 8
+
+
+def _global_n_splits(ctx_len: int, split_threshold: int = _SPLIT_K_FROM) -> int:
     """Bucket global split-K count so native replay grids stay constant across wide context bands."""
     n = int(ctx_len)
-    if n <= int(split_threshold):
+    if n < int(split_threshold):
         return 1
+    if n <= _LONG_GLOBAL_SPLIT_FROM:
+        return 8
     if n <= 16384:
         return 16
     if n <= 65536:
@@ -249,7 +265,7 @@ _TREE_SHORT_CONV_SOURCE = r"""
     if (DYNAMIC) {
         const uint head = c / (C / uint(HEADS));
         for (uint lag = 0; lag < uint(SIZE); ++lag) {
-            const int idx = hist_idx[r * uint(SIZE) + lag];
+            const int idx = hist_idx[r * hist_idx_strides[0] + lag * hist_idx_strides[1]];
             float h_val;
             if (idx < int(keep)) {
                 if (HAS_PREV) {
@@ -273,7 +289,7 @@ _TREE_SHORT_CONV_SOURCE = r"""
         // Static: oldest tap first (j = 0 .. SIZE - 1, lag = SIZE - 1 - j), exact match to short_conv.
         for (uint j = 0; j < uint(SIZE); ++j) {
             const uint lag = uint(SIZE - 1) - j;
-            const int idx = hist_idx[r * uint(SIZE) + lag];
+            const int idx = hist_idx[r * hist_idx_strides[0] + lag * hist_idx_strides[1]];
             float h_val;
             if (idx < int(keep)) {
                 if (HAS_PREV) {
@@ -397,7 +413,7 @@ def tree_short_conv_fast(
         heads = int(change.shape[-1]) // size if dynamic else 1
         if not dynamic or (heads > 0 and int(change.shape[-1]) == heads * size and channels % heads == 0):
             h_idx = tree_conv_hist_indices(tree, size) if hist_idx is None else hist_idx
-            h_idx_c = mx.contiguous(h_idx if h_idx.dtype == mx.int32 else h_idx.astype(mx.int32))
+            h_idx_c = h_idx if h_idx.dtype == mx.int32 else h_idx.astype(mx.int32)
             prev_in = (
                 mx.zeros((1, 1, 1), dtype=mx.float32)
                 if prev_tail is None
@@ -453,7 +469,8 @@ def tree_short_conv_fast(
 
 _TREE_HEADS_PREP_SOURCE = r"""
     // Grid: x = (QH + 2 * KH) * 32, y = W; Threadgroup = (32, 1, 1).
-    // One simdgroup per (head_unit, tree_row).
+    // One simdgroup per (head_unit, tree_row). Reads 3D strided (1, W, C) inputs and native-dtype
+    // q_scale/r_scale directly with zero copy or cast launches!
     const uint unit = threadgroup_position_in_grid.x;
     const uint r = threadgroup_position_in_grid.y;
     const uint lane = thread_index_in_simdgroup;
@@ -463,7 +480,7 @@ _TREE_HEADS_PREP_SOURCE = r"""
     constexpr uint DPT = uint(HD) / 32u;
     float tau = 1.0f;
     if (GLOBAL) {
-        const float p = static_cast<float>(int(pos[0]) + depths[r] + 1);
+        const float p = static_cast<float>(int(pos[0]) + depths[r * depths_strides[0]] + 1);
         const float d = p / as_type<float>(uint(LOG_FLOOR));
         const float m = (d > 1.0f) ? d : 1.0f;
         tau = 1.0f + as_type<float>(uint(LOG_ALPHA)) * metal::precise::log(m);
@@ -475,8 +492,12 @@ _TREE_HEADS_PREP_SOURCE = r"""
         float sq = 0.0f;
         for (uint j = 0; j < DPT; ++j) {
             const uint d = lane * DPT + j;
-            const float x = static_cast<float>(q_in[(size_t(r) * uint(QH) + h) * uint(HD) + d]);
-            const float sc = static_cast<float>(q_scale[h * uint(HD) + d]);
+            const float x = static_cast<float>(
+                q_in[r * q_in_strides[1] + (h * uint(HD) + d) * q_in_strides[2]]
+            );
+            const float sc = static_cast<float>(
+                q_scale[h * q_scale_strides[0] + d * q_scale_strides[1]]
+            );
             val[j] = x * sc;
             sq += val[j] * val[j];
         }
@@ -495,8 +516,12 @@ _TREE_HEADS_PREP_SOURCE = r"""
             float rv[RD];
             float rsq = 0.0f;
             for (uint j = 0; j < uint(RD); ++j) {
-                const float x = static_cast<float>(r_in[(size_t(r) * uint(QH) + h) * uint(RD) + j]);
-                const float sc = static_cast<float>(r_scale[h * uint(RD) + j]);
+                const float x = static_cast<float>(
+                    r_in[r * r_in_strides[1] + (h * uint(RD) + j) * r_in_strides[2]]
+                );
+                const float sc = static_cast<float>(
+                    r_scale[h * r_scale_strides[0] + j * r_scale_strides[1]]
+                );
                 rv[j] = x * sc;
                 rsq += rv[j] * rv[j];
             }
@@ -517,7 +542,9 @@ _TREE_HEADS_PREP_SOURCE = r"""
         float sq = 0.0f;
         for (uint j = 0; j < DPT; ++j) {
             const uint d = lane * DPT + j;
-            kv[j] = static_cast<float>(k_in[(size_t(r) * uint(KH) + g) * uint(HD) + d]);
+            kv[j] = static_cast<float>(
+                k_in[r * k_in_strides[1] + (g * uint(HD) + d) * k_in_strides[2]]
+            );
             sq += kv[j] * kv[j];
         }
         const float norm = metal::precise::sqrt(simd_sum(sq));
@@ -533,7 +560,9 @@ _TREE_HEADS_PREP_SOURCE = r"""
         float sq = 0.0f;
         for (uint j = 0; j < DPT; ++j) {
             const uint d = lane * DPT + j;
-            vv[j] = static_cast<float>(v_in[(size_t(r) * uint(KH) + g) * uint(HD) + d]);
+            vv[j] = static_cast<float>(
+                v_in[r * v_in_strides[1] + (g * uint(HD) + d) * v_in_strides[2]]
+            );
             sq += vv[j] * vv[j];
         }
         float inv = 1.0f;
@@ -556,6 +585,7 @@ def _tree_heads_prep_kernel():
         input_names=["q_in", "r_in", "k_in", "v_in", "q_scale", "r_scale", "depths", "pos"],
         output_names=["q_out", "rel_out", "k_out", "v_out"],
         source=_TREE_HEADS_PREP_SOURCE,
+        ensure_row_contiguous=False,
     )
 
 
@@ -581,8 +611,21 @@ def tree_heads_prep_fast(
 
     if (
         _gpu_ready(use_metal)
+        and q_lin.ndim == 3
+        and r_lin.ndim == 3
+        and k_conv.ndim == 3
+        and v_conv.ndim == 3
         and int(q_lin.shape[0]) == 1
+        and int(q_lin.shape[2]) == qh * hd
+        and int(r_lin.shape[2]) == qh * rd
+        and int(k_conv.shape[2]) == kh * hd
+        and int(v_conv.shape[2]) == kh * hd
         and dtype in _METAL_DTYPES
+        and r_lin.dtype == dtype
+        and k_conv.dtype == dtype
+        and v_conv.dtype == dtype
+        and layer.q_scale.dtype in _METAL_DTYPES
+        and layer.r_scale.dtype in _METAL_DTYPES
         and hd % 32 == 0
         and 32 <= hd <= 256
         and 1 <= rd <= 64
@@ -590,17 +633,19 @@ def tree_heads_prep_fast(
         try:
             q_out, rel_out, k_out, v_out = _tree_heads_prep_kernel()(
                 inputs=[
-                    q_lin.reshape(1, rows, qh, hd),
-                    r_lin.reshape(1, rows, qh, rd),
-                    k_conv.reshape(1, rows, kh, hd),
-                    v_conv.reshape(1, rows, kh, hd),
-                    layer.q_scale if layer.q_scale.dtype == mx.float32 else layer.q_scale.astype(mx.float32),
-                    layer.r_scale if layer.r_scale.dtype == mx.float32 else layer.r_scale.astype(mx.float32),
+                    q_lin,
+                    r_lin,
+                    k_conv,
+                    v_conv,
+                    layer.q_scale,
+                    layer.r_scale,
                     depths_mx if depths_mx.dtype == mx.int32 else depths_mx.astype(mx.int32),
                     (pos_u32 if pos_u32.dtype == mx.uint32 else pos_u32.astype(mx.uint32)).reshape(1),
                 ],
                 template=[
                     ("T", dtype),
+                    ("SQ", layer.q_scale.dtype),
+                    ("SR", layer.r_scale.dtype),
                     ("QH", qh),
                     ("KH", kh),
                     ("HD", hd),
@@ -681,15 +726,16 @@ inline float tree_precise_sigmoid(float x) {
 """
 
 _TREE_REL_ATTEND_SINGLE_SOURCE = r"""
-    // Single-dispatch mask-free tree relative attention over in-place committed KV + tree KV.
-    // Grid: x = KH * 256 (8 simdgroups per KV head), y = W (one TG per (kv_head, tree_row)).
-    constexpr int NSG = 8;
+    // Single-dispatch mask-free row-shared tree relative attention over in-place committed KV + tree KV.
+    // Shares each committed KV row across RG <= 8 tree rows and GROUP query heads in lockstep!
+    // Grid: x = NG * (32 * RG), y = KH; Threadgroup = (32 * RG, 1, 1).
     constexpr int DPT = HD / 32;
-    const int g = int(threadgroup_position_in_grid.x);
-    const int r = int(threadgroup_position_in_grid.y);
-    const int sg = int(simdgroup_index_in_threadgroup);
+    const int rgroup = int(threadgroup_position_in_grid.x);
+    const int g = int(threadgroup_position_in_grid.y);
+    const int rl = int(simdgroup_index_in_threadgroup);
     const int lane = int(thread_index_in_simdgroup);
     const int rows = int(q_shape[1]);
+    const int r = rgroup * RG + rl;
     if (r >= rows) return;
 
     const int ctx_len = int(params[0]);
@@ -718,39 +764,52 @@ _TREE_REL_ATTEND_SINGLE_SOURCE = r"""
         l_run[h3] = 0.0f;
     }
 
-    int nc = valid_cnt;
-    if (WINDOW) {
-        nc = metal::min(valid_cnt, win - 1 - depth_r);
-        if (nc < 0) nc = 0;
-    }
+    const device T* kc_g = kc + g * kc_strides[1];
+    const device T* vc_g = vc + g * vc_strides[1];
+    const int64_t kc_s2 = kc_strides[2];
+    const int64_t vc_s2 = vc_strides[2];
+    const bool kv_unit = (kc_strides[3] == 1 && vc_strides[3] == 1);
+    const device T* prof_r = prof + r * prof_strides[1] + h0 * prof_strides[2];
+    const int64_t prof_s2 = prof_strides[2];
+    const int64_t prof_s3 = prof_strides[3];
 
-    // 1. Committed history read in place in chronological oldest-to-newest order
-    //    (matching serial 1-token AR key order and simdgroup assignment).
-    for (int k = sg; k < nc; k += NSG) {
+    // 1. Committed history read in place in chronological oldest-to-newest order,
+    //    shared in lockstep across all RG tree rows in this threadgroup!
+    const int n_keys = WINDOW ? valid_cnt : ctx_len;
+    for (int p = 0; p < n_keys; ++p) {
         int slot;
         int dist;
         if (WINDOW) {
-            // k = 0 is oldest visible committed key (age = nc - 1); k = nc - 1 is newest (age = 0).
-            const int age = (nc - 1) - k;
+            const int age = (valid_cnt - 1) - p;
+            dist = (age + 1) + depth_r;
+            if (dist >= win) continue;
             slot = newest - age;
             if (slot < 0) slot += cap;
-            dist = (age + 1) + depth_r;
         } else {
-            slot = k;
-            dist = (ctx_len - k) + depth_r;
+            slot = p;
+            dist = (ctx_len - p) + depth_r;
         }
         float kv[DPT], vv[DPT];
-        for (int d = 0; d < DPT; ++d) {
-            const int dim = lane * DPT + d;
-            kv[d] = static_cast<float>(kc[g * kc_strides[1] + slot * kc_strides[2] + dim * kc_strides[3]]);
-            vv[d] = static_cast<float>(vc[g * vc_strides[1] + slot * vc_strides[2] + dim * vc_strides[3]]);
+        if (kv_unit) {
+            const device T* kp = kc_g + slot * kc_s2 + lane * DPT;
+            const device T* vp = vc_g + slot * vc_s2 + lane * DPT;
+            for (int d = 0; d < DPT; ++d) {
+                kv[d] = static_cast<float>(kp[d]);
+                vv[d] = static_cast<float>(vp[d]);
+            }
+        } else {
+            const device T* kp = kc_g + slot * kc_s2;
+            const device T* vp = vc_g + slot * vc_s2;
+            for (int d = 0; d < DPT; ++d) {
+                const int dim = lane * DPT + d;
+                kv[d] = static_cast<float>(kp[dim * kc_strides[3]]);
+                vv[d] = static_cast<float>(vp[dim * vc_strides[3]]);
+            }
         }
         for (int h3 = 0; h3 < GROUP; ++h3) {
             float bias = 0.0f;
             if (dist < EXTENT) {
-                bias = static_cast<float>(
-                    prof[r * prof_strides[1] + (h0 + h3) * prof_strides[2] + dist * prof_strides[3]]
-                );
+                bias = static_cast<float>(prof_r[h3 * prof_s2 + dist * prof_s3]);
             }
             const float logit = tree_qk_dot<DPT>(qs[h3], kv, bias);
             tree_softmax_take<DPT>(m_run[h3], l_run[h3], acc[h3], logit, vv);
@@ -759,10 +818,8 @@ _TREE_REL_ATTEND_SINGLE_SOURCE = r"""
 
     // 2. Visible tree ancestor keys in chronological root-to-node depth order (0 .. depth_r).
     //    Because tree rows are in preorder (parent < child), ascending set bits of mask_r
-    //    are strictly ascending by depth. Assigning each visible ancestor by chronological
-    //    key ordinal k_pos (continuing from nc) makes the FP32 accumulation order invariant
-    //    to masked sibling rows and bit-identical to serial 1-token AR!
-    int k_pos = nc;
+    //    are strictly ascending by depth; masked siblings are skipped so FP32 accumulation
+    //    order is invariant to siblings and bit-identical to serial 1-token AR!
     uint rem_mask = mask_r;
     while (rem_mask != 0u) {
         const int j = int(metal::ctz(rem_mask));
@@ -770,8 +827,6 @@ _TREE_REL_ATTEND_SINGLE_SOURCE = r"""
         if (j >= rows) break;
         const int dist = depth_r - depths[j];
         if (WINDOW && (dist < 0 || dist >= win)) continue;
-        const int key_ord = k_pos++;
-        if ((key_ord % NSG) != sg) continue;
         float kv[DPT], vv[DPT];
         for (int d = 0; d < DPT; ++d) {
             const int dim = lane * DPT + d;
@@ -781,81 +836,43 @@ _TREE_REL_ATTEND_SINGLE_SOURCE = r"""
         for (int h3 = 0; h3 < GROUP; ++h3) {
             float bias = 0.0f;
             if (dist >= 0 && dist < EXTENT) {
-                bias = static_cast<float>(
-                    prof[r * prof_strides[1] + (h0 + h3) * prof_strides[2] + dist * prof_strides[3]]
-                );
+                bias = static_cast<float>(prof_r[h3 * prof_s2 + dist * prof_s3]);
             }
             const float logit = tree_qk_dot<DPT>(qs[h3], kv, bias);
             tree_softmax_take<DPT>(m_run[h3], l_run[h3], acc[h3], logit, vv);
         }
     }
 
-    // 3. Fold per-(row, head) attention sink logit (value = 0) on simdgroup 0.
-    if (sg == 0) {
-        float zero_v[DPT];
-        for (int d = 0; d < DPT; ++d) zero_v[d] = 0.0f;
-        for (int h3 = 0; h3 < GROUP; ++h3) {
-            const float sink_l = static_cast<float>(
-                sink[r * sink_strides[1] + (h0 + h3) * sink_strides[2]]
-            );
-            tree_softmax_take<DPT>(m_run[h3], l_run[h3], acc[h3], sink_l, zero_v);
-        }
-    }
-
-    // 4. Cross-simdgroup online softmax reduction + optional exact inline sigmoid(gate).
-    threadgroup float tg_m[GROUP][NSG];
-    threadgroup float tg_l[GROUP][NSG];
-    threadgroup float tg_o[NSG][HD];
-    if (lane == 0) {
-        for (int h3 = 0; h3 < GROUP; ++h3) {
-            tg_m[h3][sg] = m_run[h3];
-            tg_l[h3][sg] = l_run[h3];
-        }
-    }
+    // 3. Fold per-(row, head) attention sink logit (value = 0) + optional exact inline sigmoid(gate).
+    float zero_v[DPT];
+    for (int d = 0; d < DPT; ++d) zero_v[d] = 0.0f;
     for (int h3 = 0; h3 < GROUP; ++h3) {
+        const int h = h0 + h3;
+        const float sink_l = static_cast<float>(
+            sink[r * sink_strides[1] + h * sink_strides[2]]
+        );
+        tree_softmax_take<DPT>(m_run[h3], l_run[h3], acc[h3], sink_l, zero_v);
         for (int d = 0; d < DPT; ++d) {
-            tg_o[sg][lane * DPT + d] = acc[h3][d];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            float m_all = tg_m[h3][0];
-            for (int s = 1; s < NSG; ++s) {
-                m_all = metal::max(m_all, tg_m[h3][s]);
-            }
-            float l_all = 0.0f;
-            float o_all[DPT];
-            for (int d = 0; d < DPT; ++d) o_all[d] = 0.0f;
-            for (int s = 0; s < NSG; ++s) {
-                const float ms = tg_m[h3][s];
-                const float sc = (ms == -INFINITY) ? 0.0f : metal::exp(ms - m_all);
-                l_all += tg_l[h3][s] * sc;
-                for (int d = 0; d < DPT; ++d) {
-                    o_all[d] += tg_o[s][lane * DPT + d] * sc;
-                }
-            }
-            const int h = h0 + h3;
-            for (int d = 0; d < DPT; ++d) {
-                const int dim = lane * DPT + d;
-                const float raw_o = (l_all > 0.0f) ? (o_all[d] / l_all) : 0.0f;
-                const size_t at = (size_t(r) * size_t(QH) + size_t(h)) * size_t(HD) + size_t(dim);
-                if (HAS_GATE) {
-                    const float hv = static_cast<float>(static_cast<T>(raw_o));
-                    const float gx = static_cast<float>(
-                        gate[r * gate_strides[1] + (h * HD + dim) * gate_strides[2]]
-                    );
-                    out[at] = static_cast<T>(hv * tree_precise_sigmoid(gx));
-                } else {
-                    out[at] = static_cast<T>(raw_o);
-                }
+            const int dim = lane * DPT + d;
+            const float raw_o = (l_run[h3] > 0.0f) ? (acc[h3][d] / l_run[h3]) : 0.0f;
+            const size_t at = (size_t(r) * size_t(QH) + size_t(h)) * size_t(HD) + size_t(dim);
+            if (HAS_GATE) {
+                const float hv = static_cast<float>(static_cast<T>(raw_o));
+                const float gx = static_cast<float>(
+                    gate[r * gate_strides[1] + (h * HD + dim) * gate_strides[2]]
+                );
+                out[at] = static_cast<T>(hv * tree_precise_sigmoid(gx));
+            } else {
+                out[at] = static_cast<T>(raw_o);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
 
 _TREE_REL_ATTEND_SPLIT_PARTIALS_SOURCE = r"""
-    // Split-K long-context global tree relative attention partials.
-    // Shares each committed KV row across RG <= 8 tree rows and GROUP query heads in lockstep!
+    // Split-K row-shared tree relative attention partials (both sliding-window rings & global banks!).
+    // Shares each committed KV row across RG <= 8 tree rows and GROUP query heads in lockstep
+    // while splitting committed keys across n_splits threadgroups to saturate all GPU cores!
     // Grid: x = n_splits * NG * (32 * RG), y = KH; Threadgroup = (32 * RG, 1, 1).
     constexpr int DPT = HD / 32;
     const int tg_x = int(threadgroup_position_in_grid.x);
@@ -869,7 +886,11 @@ _TREE_REL_ATTEND_SPLIT_PARTIALS_SOURCE = r"""
     if (r >= rows) return;
 
     const int ctx_len = int(params[0]);
+    const int valid_cnt = int(params[1]);
+    const int newest = int(params[2]);
+    const int win = int(params[3]);
     const int n_splits = int(params[4]);
+    const int cap = int(kc_shape[2]);
     const int depth_r = depths[r];
     const uint mask_r = anc_masks[r];
     const int h0 = g * GROUP;
@@ -891,24 +912,54 @@ _TREE_REL_ATTEND_SPLIT_PARTIALS_SOURCE = r"""
         l_run[h3] = 0.0f;
     }
 
-    const int chunk = (ctx_len + n_splits - 1) / n_splits;
+    const device T* kc_g = kc + g * kc_strides[1];
+    const device T* vc_g = vc + g * vc_strides[1];
+    const int64_t kc_s2 = kc_strides[2];
+    const int64_t vc_s2 = vc_strides[2];
+    const bool kv_unit = (kc_strides[3] == 1 && vc_strides[3] == 1);
+    const device T* prof_r = prof + r * prof_strides[1] + h0 * prof_strides[2];
+    const int64_t prof_s2 = prof_strides[2];
+    const int64_t prof_s3 = prof_strides[3];
+
+    const int n_keys = WINDOW ? valid_cnt : ctx_len;
+    const int chunk = (n_keys + n_splits - 1) / n_splits;
     const int p_beg = split * chunk;
-    const int p_end = metal::min(p_beg + chunk, ctx_len);
+    const int p_end = metal::min(p_beg + chunk, n_keys);
 
     for (int p = p_beg; p < p_end; ++p) {
-        float kv[DPT], vv[DPT];
-        for (int d = 0; d < DPT; ++d) {
-            const int dim = lane * DPT + d;
-            kv[d] = static_cast<float>(kc[g * kc_strides[1] + p * kc_strides[2] + dim * kc_strides[3]]);
-            vv[d] = static_cast<float>(vc[g * vc_strides[1] + p * vc_strides[2] + dim * vc_strides[3]]);
+        int slot;
+        int dist;
+        if (WINDOW) {
+            const int age = (valid_cnt - 1) - p;
+            dist = (age + 1) + depth_r;
+            if (dist >= win) continue;
+            slot = newest - age;
+            if (slot < 0) slot += cap;
+        } else {
+            slot = p;
+            dist = (ctx_len - p) + depth_r;
         }
-        const int dist = (ctx_len - p) + depth_r;
+        float kv[DPT], vv[DPT];
+        if (kv_unit) {
+            const device T* kp = kc_g + slot * kc_s2 + lane * DPT;
+            const device T* vp = vc_g + slot * vc_s2 + lane * DPT;
+            for (int d = 0; d < DPT; ++d) {
+                kv[d] = static_cast<float>(kp[d]);
+                vv[d] = static_cast<float>(vp[d]);
+            }
+        } else {
+            const device T* kp = kc_g + slot * kc_s2;
+            const device T* vp = vc_g + slot * vc_s2;
+            for (int d = 0; d < DPT; ++d) {
+                const int dim = lane * DPT + d;
+                kv[d] = static_cast<float>(kp[dim * kc_strides[3]]);
+                vv[d] = static_cast<float>(vp[dim * vc_strides[3]]);
+            }
+        }
         for (int h3 = 0; h3 < GROUP; ++h3) {
             float bias = 0.0f;
             if (dist < EXTENT) {
-                bias = static_cast<float>(
-                    prof[r * prof_strides[1] + (h0 + h3) * prof_strides[2] + dist * prof_strides[3]]
-                );
+                bias = static_cast<float>(prof_r[h3 * prof_s2 + dist * prof_s3]);
             }
             const float logit = tree_qk_dot<DPT>(qs[h3], kv, bias);
             tree_softmax_take<DPT>(m_run[h3], l_run[h3], acc[h3], logit, vv);
@@ -922,6 +973,7 @@ _TREE_REL_ATTEND_SPLIT_PARTIALS_SOURCE = r"""
             rem_mask &= (rem_mask - 1u);
             if (j >= rows) break;
             const int dist = depth_r - depths[j];
+            if (WINDOW && (dist < 0 || dist >= win)) continue;
             float kv[DPT], vv[DPT];
             for (int d = 0; d < DPT; ++d) {
                 const int dim = lane * DPT + d;
@@ -931,9 +983,7 @@ _TREE_REL_ATTEND_SPLIT_PARTIALS_SOURCE = r"""
             for (int h3 = 0; h3 < GROUP; ++h3) {
                 float bias = 0.0f;
                 if (dist >= 0 && dist < EXTENT) {
-                    bias = static_cast<float>(
-                        prof[r * prof_strides[1] + (h0 + h3) * prof_strides[2] + dist * prof_strides[3]]
-                    );
+                    bias = static_cast<float>(prof_r[h3 * prof_s2 + dist * prof_s3]);
                 }
                 const float logit = tree_qk_dot<DPT>(qs[h3], kv, bias);
                 tree_softmax_take<DPT>(m_run[h3], l_run[h3], acc[h3], logit, vv);
@@ -1045,7 +1095,7 @@ def tree_rel_attend_fast(
     params_mx: mx.array | None = None,
     n_splits_override: int | None = None,
     use_metal: bool = True,
-    split_threshold: int = _LONG_GLOBAL_SPLIT_FROM,
+    split_threshold: int = _SPLIT_K_FROM,
 ) -> mx.array:
     """Mask-free compiled Metal relative tree attention over committed KV + tree KV.
 
@@ -1058,8 +1108,8 @@ def tree_rel_attend_fast(
         gate_logits: optional ``(1, W, QH * HD)`` for inline ``sigmoid(gate)`` fusion.
         params_mx: optional prebuilt ``uint32[5]`` ``[ctx_len, valid_count, newest, window, n_splits]``
             input array so traced native replay graphs bake zero host scalars.
-        n_splits_override: optional fixed split-K count (``1`` forces single-dispatch; ``> 1``
-            forces split-K with fixed grid).
+        n_splits_override: optional fixed split-K count (``1`` forces single-dispatch row-shared;
+            ``> 1`` forces split-K row-shared with fixed grid for either sliding or global).
     Returns:
         ``(1, W, QH * HD)`` in ``q.dtype``.
     """
@@ -1095,21 +1145,24 @@ def tree_rel_attend_fast(
         )
         gate_in = q.reshape(1, rows, qh * hd) if gate_logits is None else gate_logits
         scale_bits = _f32_bits(hd ** -0.5)
+        rg, ng = _row_group_layout(rows)
 
         if n_splits_override is not None:
-            use_split = (not is_window) and int(n_splits_override) > 1
-            n_splits = int(n_splits_override)
+            n_splits = max(1, int(n_splits_override))
+        elif is_window:
+            n_splits = _window_n_splits(valid_count, split_threshold=split_threshold)
         else:
-            use_split = (not is_window) and int(ctx_len) > int(split_threshold)
-            n_splits = max(4, min(64, (int(ctx_len) + 511) // 512)) if use_split else 1
+            n_splits = _global_n_splits(ctx_len, split_threshold=split_threshold)
+        use_split = n_splits > 1
 
         if use_split:
-            rg = min(rows, 8)
-            ng = (rows + rg - 1) // rg
             params = (
                 params_mx
                 if params_mx is not None
-                else mx.array([int(ctx_len), int(valid_count), int(newest), 0, n_splits], dtype=mx.uint32)
+                else mx.array(
+                    [int(ctx_len), int(valid_count), int(newest), int(window), n_splits],
+                    dtype=mx.uint32,
+                )
             )
             chains = rows * qh * n_splits
             try:
@@ -1121,6 +1174,7 @@ def tree_rel_attend_fast(
                         ("GROUP", group),
                         ("HD", hd),
                         ("EXTENT", extent),
+                        ("WINDOW", is_window),
                         ("RG", rg),
                         ("NG", ng),
                         ("SCALE", scale_bits),
@@ -1165,10 +1219,11 @@ def tree_rel_attend_fast(
                         ("EXTENT", extent),
                         ("WINDOW", is_window),
                         ("HAS_GATE", has_gate),
+                        ("RG", rg),
                         ("SCALE", scale_bits),
                     ],
-                    grid=(kh * 256, rows, 1),
-                    threadgroup=(256, 1, 1),
+                    grid=(ng * (32 * rg), kh, 1),
+                    threadgroup=(32 * rg, 1, 1),
                     output_shapes=[(1, rows, qh * hd)],
                     output_dtypes=[dtype],
                 )
@@ -1256,7 +1311,7 @@ _TREE_MOE_COMBINE_CONV_SOURCE = r"""
         float cacc = 0.0f;
         for (uint j = 0; j < 4u; ++j) {
             const uint lag = 3u - j;
-            const int idx = hist_idx[r * 4u + lag];
+            const int idx = hist_idx[r * hist_idx_strides[0] + lag * hist_idx_strides[1]];
             const float h_val = (idx < 3) ? tprev[idx] : xrow[idx - 3];
             if (CONV_FORM == 0) {
                 cacc += h_val * cw[j];
@@ -1316,7 +1371,7 @@ def tree_moe_combine_conv_fast(
             conv_w,
             tail.reshape(3, hidden),
             partial.reshape(rows, hidden),
-            mx.contiguous(hist_idx if hist_idx.dtype == mx.int32 else hist_idx.astype(mx.int32)),
+            hist_idx if hist_idx.dtype == mx.int32 else hist_idx.astype(mx.int32),
         ],
         template=[
             ("T", dtype),
@@ -1943,7 +1998,8 @@ def _run_verify_body(
     cap_ids: tuple[int, ...],
     *,
     ctx_len: int,
-    n_splits: int | None,
+    n_splits_win: int | None = None,
+    n_splits_glob: int | None = None,
     metal_on: bool,
 ) -> tuple[mx.array, list[mx.array], list[TreeVisitDelta]]:
     """Pure read-only 48-visit tree verify body (suitable for native ReplaySite recording)."""
@@ -2031,13 +2087,13 @@ def _run_verify_body(
             newest = (kv._idx - 1) % state.window if valid_cnt > 0 else 0
             win_sz = state.window
             p_mx = params_win
-            ns_ov = None
+            ns_ov = n_splits_win
         else:
             valid_cnt = ctx_len
             newest = 0
             win_sz = 0
             p_mx = params_glob
-            ns_ov = n_splits
+            ns_ov = n_splits_glob
 
         hg = tree_rel_attend_fast(
             q_h,
@@ -2109,7 +2165,7 @@ class FastTreeVerifier:
     Runs all 48 visits over ``tree`` (``W = 1..32``) reading committed KV rings/banks
     and conv tails in place, returning ``(target_logits [W, V], captures, commit_fn)``.
     Supports native ``ReplaySite`` acceleration (``inkling.dflash2_verify``, ``split=0``)
-    over fixed width buckets ``(8, 16, 32)``, with ``MTPLX_INKLING_DFLASH2_NATIVE_REPLAY=0``
+    over fixed width buckets ``(4, 8, 12, 16, 32)``, with ``MTPLX_INKLING_DFLASH2_NATIVE_REPLAY=0``
     rollback to eager ``fast_metal`` and ``MTPLX_INKLING_DFLASH2_FAST_VERIFY=0`` rollback to
     ``bridge.py`` reference.
     """
@@ -2225,21 +2281,27 @@ class FastTreeVerifier:
                 if (first_local is not None and valid_cnt_win > 0)
                 else 0
             )
-            n_splits = _global_n_splits(ctx_len)
-            params_win = mx.array([ctx_len, valid_cnt_win, newest_win, state.window, 1], dtype=mx.uint32)
-            params_glob = mx.array([ctx_len, ctx_len, 0, 0, n_splits], dtype=mx.uint32)
+            n_splits_win = _window_n_splits(valid_cnt_win)
+            n_splits_glob = _global_n_splits(ctx_len)
+            params_win = mx.array(
+                [ctx_len, valid_cnt_win, newest_win, state.window, n_splits_win], dtype=mx.uint32
+            )
+            params_glob = mx.array([ctx_len, ctx_len, 0, 0, n_splits_glob], dtype=mx.uint32)
 
-            inputs = [
-                ids_pad,
-                hist_idx_pad,
-                anc_masks_pad,
-                depths_pad,
-                params_win,
-                params_glob,
-                *state_in,
-            ]
+            # state_in is [pos, newest_a, count_a, kv0.k, kv0.v, t0..t3, ...].
+            # _run_verify_body passes params_win / params_glob instead of newest_a / count_a;
+            # omitting unused scalars keeps every ir.inputs[i].buffer >= 0 (fixing site._dump KeyError(-1)).
+            has_sliding = any(state.local)
+            has_global = any(not loc for loc in state.local)
+            inputs = [ids_pad, hist_idx_pad, anc_masks_pad, depths_pad]
+            if has_sliding:
+                inputs.append(params_win)
+            if has_global:
+                inputs.append(params_glob)
+                inputs.append(state_in[0])
+            inputs.extend(state_in[3:])
             del state_in
-            geometry = (w_pad, n_splits, cap_ids, engine_site.identity(self.rt))
+            geometry = (w_pad, n_splits_win, n_splits_glob, cap_ids, engine_site.identity(self.rt))
             started = time.perf_counter()
             if not replay.plan(geometry, family=geometry):
                 reason = replay.last_decline or "declined"
@@ -2256,7 +2318,8 @@ class FastTreeVerifier:
                     padded_tree,
                     cap_ids,
                     ctx_len=ctx_len,
-                    n_splits=n_splits,
+                    n_splits_win=n_splits_win,
+                    n_splits_glob=n_splits_glob,
                     metal_on=metal_on,
                 )
                 self.mlx_replay_rounds += 1
@@ -2285,7 +2348,8 @@ class FastTreeVerifier:
                         padded_tree,
                         cap_ids,
                         ctx_len=ctx_len,
-                        n_splits=n_splits,
+                        n_splits_win=n_splits_win,
+                        n_splits_glob=n_splits_glob,
                         metal_on=metal_on,
                     )
                     ticket.finish(_flatten_outputs(logits, captures, deltas))
@@ -2318,7 +2382,8 @@ class FastTreeVerifier:
             tree,
             cap_ids,
             ctx_len=ctx_len,
-            n_splits=None,
+            n_splits_win=None,
+            n_splits_glob=None,
             metal_on=metal_on,
         )
 
@@ -2402,20 +2467,22 @@ class FastTreeVerifier:
 
 def warm(
     rt: Any,
-    widths: Sequence[int] = (8, 16),
+    widths: Sequence[int] = (4, 8, 12, 16),
     *,
     length: int = 1100,
     seed: int = 20261121,
 ) -> dict[str, Any]:
-    """Record and bit-check native ReplaySite programs for DFlash2 verify buckets before first request.
+    """Record, bit-check, and time native ReplaySite programs for DFlash2 verify buckets before first request.
 
     Runs on a synthetic state (random contents, ``length`` committed tokens: past the window,
-    inside the first capacity step). Nothing of any request is touched.
+    inside the first capacity step). Nothing of any request is touched. After each bucket goes
+    live, executes 2 timed native replays and records ``report["verify_ms"][width]`` (in ms) so
+    ``AdaptiveTreeBudget.calibrate_from_buckets`` can calibrate with real measured GPU costs.
     """
     from ..fast.step import set_activation_dtype
 
     set_activation_dtype(rt.model.embed_tokens.weight.dtype)
-    report: dict[str, Any] = {"widths": {}, "mode": engine_runtime.mode()}
+    report: dict[str, Any] = {"widths": {}, "verify_ms": {}, "mode": engine_runtime.mode()}
     if not fast_tree_verify_enabled() or not native_replay_enabled() or engine_runtime.mode() == "0":
         report["skipped"] = "disabled"
         return report
@@ -2434,12 +2501,16 @@ def warm(
     dflash2 = getattr(rt, "dflash2", None)
     cap_ids = tuple(dflash2.capture_ids) if dflash2 is not None else None
     rng = np.random.default_rng(seed + 1)
+    verify_ms: dict[int, float] = {}
 
     for raw_width in widths:
         width = _replay_bucket(int(raw_width))
+        if width in report["widths"]:
+            continue
         entry_started = time.perf_counter()
         native = 0
         tries = 0
+        last_tree: DraftTree | None = None
         while tries < _WARM_TRIES and native < 1:
             tries += 1
             toks = rng.integers(0, vocab, size=width, dtype=np.int32)
@@ -2464,6 +2535,7 @@ def warm(
                 node_cal_prob=np.full(width, 0.5, dtype=np.float32),
                 node_is_copy=np.zeros(width, dtype=bool),
             )
+            last_tree = tree
             before = replay.counters["native"]
             logits, captures, _commit = verifier.verify_decode_state(
                 tree, cache, capture_ids=cap_ids, use_metal=True
@@ -2471,12 +2543,34 @@ def warm(
             mx.eval(logits, *captures)
             native += replay.counters["native"] - before
             del logits, captures, _commit
+
+        measured_ms: float | None = None
+        if native > 0 and last_tree is not None:
+            samples_ms: list[float] = []
+            for _ in range(2):
+                before_t = replay.counters["native"]
+                t0 = time.perf_counter()
+                logits, captures, _commit = verifier.verify_decode_state(
+                    last_tree, cache, capture_ids=cap_ids, use_metal=True
+                )
+                mx.eval(logits, *captures)
+                dt_ms = (time.perf_counter() - t0) * 1e3
+                was_native = (replay.counters["native"] - before_t) > 0
+                del logits, captures, _commit
+                if was_native and math.isfinite(dt_ms) and dt_ms > 0.0:
+                    samples_ms.append(dt_ms)
+            if samples_ms:
+                measured_ms = round(min(samples_ms), 3)
+                verify_ms[width] = measured_ms
+
         report["widths"][width] = {
             "calls": tries,
             "live": native > 0,
+            "verify_ms": measured_ms,
             "seconds": round(time.perf_counter() - entry_started, 3),
         }
     del cache, verifier
+    report["verify_ms"] = verify_ms
     report["context_tokens"] = length
     report["seconds"] = round(time.perf_counter() - started, 3)
     report["site"] = replay.report()

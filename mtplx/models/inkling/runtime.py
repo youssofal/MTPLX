@@ -172,6 +172,7 @@ class InklingRuntime(MTPLXRuntime):
         # the first request neither compiles nor records.
         self.engine_warm, self.engine_pool_bytes = {"skipped": "fast path off"}, 0
         self.round_warm = {"skipped": "fast path off"}
+        self.dflash2_warm = {"skipped": "fast path off"}
         # The depth controller's round costs on this Mac and pack (None: RC6's table).
         self.round_cost_ms, self.round_cost_detail = None, "fast path off"
         if fast_enabled() and mx.default_device() == mx.gpu and mx.metal.is_available():
@@ -194,6 +195,21 @@ class InklingRuntime(MTPLXRuntime):
             # served loop runs: the committing round unless MTPLX_INKLING_ROUND_COMMIT=0.
             self.round_warm = (round_program.warm(self, commit=round_commit_enabled())
                                if self.drafter is not None else {"skipped": "no drafter"})
+            # Pre-warm DFlash2 native tree-verify replay buckets and self-calibrate AdaptiveTreeBudget
+            # with real measured replay latencies before ready (never blocks model load on failure).
+            if self.dflash2 is not None:
+                try:
+                    from .dflash2 import fast_verify
+
+                    self.dflash2_warm = fast_verify.warm(self, widths=(4, 8, 12, 16))
+                    verify_ms = self.dflash2_warm.get("verify_ms") or {}
+                    if verify_ms:
+                        self.dflash2.budget.calibrate_from_buckets(verify_ms)
+                except Exception as exc:  # noqa: BLE001 - a warm/calibration pass must not stop the load
+                    self.dflash2_warm = {"error": f"{type(exc).__name__}: {exc}"}
+                    print(f"[mtplx] inkling: dflash2 warm failed: {type(exc).__name__}: {exc}", flush=True)
+            else:
+                self.dflash2_warm = {"skipped": "no dflash2"}
             # The executor's pool after warm-up (one pool serves every width's temporaries).
             executor = engine_site.health().get("executor") or {}
             self.engine_pool_bytes = int(executor.get("pool_bytes") or 0)

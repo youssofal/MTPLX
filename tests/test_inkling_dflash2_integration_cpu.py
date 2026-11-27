@@ -452,15 +452,19 @@ def test_fast_verify_metal_shaders_compile_offline():
             ("f32_static", "using T = float; using U = float; constant constexpr int SIZE = 4; constant constexpr int HEADS = 1; constant constexpr bool DYNAMIC = false; constant constexpr bool HAS_PREV = true; constant constexpr bool OUT_RESIDUAL = false; constant constexpr bool HAS_ADD = false; constant constexpr bool WRITE_HIST = false; constant constexpr int FORM = 0; constant constexpr uint DIVISOR = 0x400f5c29u;"),
         ],
         "tree_heads_prep": [
-            ("bf16_global", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int KH = 8; constant constexpr int HD = 128; constant constexpr int RD = 16; constant constexpr bool GLOBAL = true; constant constexpr bool VNORM = true; constant constexpr uint QK_CLIP = 0x41200000u; constant constexpr uint REL_CLIP = 0x41200000u; constant constexpr uint CLIP_EPS = 0x358637bdu; constant constexpr uint NORM_EPS = 0x358637bdu; constant constexpr uint LOG_FLOOR = 0x44000000u; constant constexpr uint LOG_ALPHA = 0x3dcccccd;"),
-            ("fp16_sliding", "using T = half; constant constexpr int QH = 24; constant constexpr int KH = 8; constant constexpr int HD = 128; constant constexpr int RD = 16; constant constexpr bool GLOBAL = false; constant constexpr bool VNORM = false; constant constexpr uint QK_CLIP = 0x41200000u; constant constexpr uint REL_CLIP = 0x41200000u; constant constexpr uint CLIP_EPS = 0x358637bdu; constant constexpr uint NORM_EPS = 0x358637bdu; constant constexpr uint LOG_FLOOR = 0x44000000u; constant constexpr uint LOG_ALPHA = 0x3dcccccd;"),
+            ("bf16_global", "using T = bfloat16_t; using SQ = bfloat16_t; using SR = bfloat16_t; constant constexpr int QH = 24; constant constexpr int KH = 8; constant constexpr int HD = 128; constant constexpr int RD = 16; constant constexpr bool GLOBAL = true; constant constexpr bool VNORM = true; constant constexpr uint QK_CLIP = 0x41200000u; constant constexpr uint REL_CLIP = 0x41200000u; constant constexpr uint CLIP_EPS = 0x358637bdu; constant constexpr uint NORM_EPS = 0x358637bdu; constant constexpr uint LOG_FLOOR = 0x44000000u; constant constexpr uint LOG_ALPHA = 0x3dcccccd;"),
+            ("fp16_sliding", "using T = half; using SQ = half; using SR = half; constant constexpr int QH = 24; constant constexpr int KH = 8; constant constexpr int HD = 128; constant constexpr int RD = 16; constant constexpr bool GLOBAL = false; constant constexpr bool VNORM = false; constant constexpr uint QK_CLIP = 0x41200000u; constant constexpr uint REL_CLIP = 0x41200000u; constant constexpr uint CLIP_EPS = 0x358637bdu; constant constexpr uint NORM_EPS = 0x358637bdu; constant constexpr uint LOG_FLOOR = 0x44000000u; constant constexpr uint LOG_ALPHA = 0x3dcccccd;"),
+            ("mixed_scale_dtypes", "using T = bfloat16_t; using SQ = bfloat16_t; using SR = float; constant constexpr int QH = 24; constant constexpr int KH = 8; constant constexpr int HD = 128; constant constexpr int RD = 16; constant constexpr bool GLOBAL = true; constant constexpr bool VNORM = true; constant constexpr uint QK_CLIP = 0x41200000u; constant constexpr uint REL_CLIP = 0x41200000u; constant constexpr uint CLIP_EPS = 0x358637bdu; constant constexpr uint NORM_EPS = 0x358637bdu; constant constexpr uint LOG_FLOOR = 0x44000000u; constant constexpr uint LOG_ALPHA = 0x3dcccccd;"),
         ],
         "tree_rel_attend_single": [
-            ("bf16_window_gated", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = true; constant constexpr bool HAS_GATE = true; constant constexpr uint SCALE = 0x3db504f3u;"),
-            ("fp16_global_nogate", "using T = half; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = false; constant constexpr bool HAS_GATE = false; constant constexpr uint SCALE = 0x3db504f3u;"),
+            ("bf16_window_gated_rg8", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = true; constant constexpr bool HAS_GATE = true; constant constexpr int RG = 8; constant constexpr uint SCALE = 0x3db504f3u;"),
+            ("bf16_window_gated_rg6", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = true; constant constexpr bool HAS_GATE = true; constant constexpr int RG = 6; constant constexpr uint SCALE = 0x3db504f3u;"),
+            ("fp16_global_nogate_rg4", "using T = half; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = false; constant constexpr bool HAS_GATE = false; constant constexpr int RG = 4; constant constexpr uint SCALE = 0x3db504f3u;"),
         ],
         "tree_rel_attend_split_partials": [
-            ("bf16_split", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr int RG = 8; constant constexpr int NG = 2; constant constexpr uint SCALE = 0x3db504f3u;"),
+            ("bf16_split_global", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = false; constant constexpr int RG = 8; constant constexpr int NG = 2; constant constexpr uint SCALE = 0x3db504f3u;"),
+            ("bf16_split_window_rg8", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = true; constant constexpr int RG = 8; constant constexpr int NG = 1; constant constexpr uint SCALE = 0x3db504f3u;"),
+            ("fp16_split_window_rg6", "using T = half; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = true; constant constexpr int RG = 6; constant constexpr int NG = 2; constant constexpr uint SCALE = 0x3db504f3u;"),
         ],
         "tree_rel_attend_split_merge": [
             ("bf16_gated", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int HD = 128; constant constexpr bool HAS_GATE = true;"),
@@ -483,16 +487,20 @@ def test_fast_verify_metal_shaders_compile_offline():
             device U* out [[buffer(6)]], device float* hist [[buffer(7)]],
             constant const int* x_shape [[buffer(8)]], constant const int64_t* x_strides [[buffer(9)]],
             constant const int64_t* prev_strides [[buffer(10)]], constant const int64_t* weight_strides [[buffer(11)]],
-            constant const int64_t* change_strides [[buffer(12)]], constant const int64_t* add_strides [[buffer(13)]],
+            constant const int64_t* change_strides [[buffer(12)]], constant const int64_t* hist_idx_strides [[buffer(13)]],
+            constant const int64_t* add_strides [[buffer(14)]],
             uint3 thread_position_in_grid [[thread_position_in_grid]]) {""",
         "tree_heads_prep": """kernel void k_main(
             const device T* q_in [[buffer(0)]], const device T* r_in [[buffer(1)]],
             const device T* k_in [[buffer(2)]], const device T* v_in [[buffer(3)]],
-            const device float* q_scale [[buffer(4)]], const device float* r_scale [[buffer(5)]],
+            const device SQ* q_scale [[buffer(4)]], const device SR* r_scale [[buffer(5)]],
             const device int* depths [[buffer(6)]], const device uint* pos [[buffer(7)]],
             device T* q_out [[buffer(8)]], device T* rel_out [[buffer(9)]],
             device T* k_out [[buffer(10)]], device T* v_out [[buffer(11)]],
-            constant const int* q_in_shape [[buffer(12)]],
+            constant const int* q_in_shape [[buffer(12)]], constant const int64_t* q_in_strides [[buffer(13)]],
+            constant const int64_t* r_in_strides [[buffer(14)]], constant const int64_t* k_in_strides [[buffer(15)]],
+            constant const int64_t* v_in_strides [[buffer(16)]], constant const int64_t* q_scale_strides [[buffer(17)]],
+            constant const int64_t* r_scale_strides [[buffer(18)]], constant const int64_t* depths_strides [[buffer(19)]],
             uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
             uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {""",
         "tree_rel_attend_single": """kernel void k_main(
@@ -518,9 +526,9 @@ def test_fast_verify_metal_shaders_compile_offline():
             const device uint* params [[buffer(8)]], device float* po [[buffer(9)]],
             device float* pm [[buffer(10)]], device float* pl [[buffer(11)]],
             constant const int* q_shape [[buffer(12)]], constant const int64_t* q_strides [[buffer(13)]],
-            constant const int64_t* kc_strides [[buffer(14)]], constant const int64_t* vc_strides [[buffer(15)]],
-            constant const int64_t* kr_strides [[buffer(16)]], constant const int64_t* vr_strides [[buffer(17)]],
-            constant const int64_t* prof_strides [[buffer(18)]],
+            constant const int* kc_shape [[buffer(14)]], constant const int64_t* kc_strides [[buffer(15)]],
+            constant const int64_t* vc_strides [[buffer(16)]], constant const int64_t* kr_strides [[buffer(17)]],
+            constant const int64_t* vr_strides [[buffer(18)]], constant const int64_t* prof_strides [[buffer(19)]],
             uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
             uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
             uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {""",
@@ -540,7 +548,7 @@ def test_fast_verify_metal_shaders_compile_offline():
             const device int* hist_idx [[buffer(8)]], device T* out [[buffer(9)]],
             device float* taps [[buffer(10)]], constant const int* partial_shape [[buffer(11)]],
             constant const int64_t* partial_strides [[buffer(12)]], constant const int64_t* tail_strides [[buffer(13)]],
-            constant const int64_t* conv_w_strides [[buffer(14)]],
+            constant const int64_t* conv_w_strides [[buffer(14)]], constant const int64_t* hist_idx_strides [[buffer(15)]],
             uint3 thread_position_in_grid [[thread_position_in_grid]]) {""",
         "tree_compact_kv_conv": """kernel void k_main(
             const device T* k_rows [[buffer(0)]], const device T* v_rows [[buffer(1)]],
@@ -1074,21 +1082,21 @@ def test_generation_dflash2_declines_presence_and_frequency_penalties():
 
 @pytest.mark.parametrize("window_mode", [False, True])
 def test_tree_rel_attend_fp32_order_invariant_to_masked_siblings(window_mode: bool):
-    """Verify mtplx_inkling_tree_rel_attend assigns visible keys in exact chronological path order
-    (committed keys oldest->newest, then root-to-node ancestors in depth order 0..depth_r), so
-    masked siblings NEVER alter FP32 online-softmax accumulation order and every path node is
-    bit-identical to serial 1-token AR."""
+    """Verify row-shared mtplx_inkling_tree_rel_attend (both single-pass and generalized split-K)
+    processes committed keys oldest->newest and tree ancestors in strict ascending depth order
+    via metal::ctz(rem_mask), so masked siblings NEVER perturb FP32 online-softmax accumulation
+    order and single-pass matches serial 1-token AR bit-for-bit across wrapped sliding rings."""
     sources = fast_verify_metal_sources_for_syntax_check()
     single_src = sources["tree_rel_attend_single"][1]
     split_src = sources["tree_rel_attend_split_partials"][1]
+    assert "rgroup * RG + rl" in single_src
     assert "metal::ctz(rem_mask)" in single_src
-    assert "if ((key_ord % NSG) != sg) continue;" in single_src
     assert "for (int j = sg; j < rows; j += NSG)" not in single_src
+    assert "rgroup * RG + rl" in split_src
     assert "metal::ctz(rem_mask)" in split_src
+    assert "if (WINDOW)" in split_src
 
-    # Exact FP32 simulation of _TREE_REL_ATTEND_SINGLE_SOURCE on NSG=8 simdgroups.
     rng = np.random.default_rng(31415 + int(window_mode))
-    nsg = 8
     hd = 8
     ctx_len = 25
     win = 16 if window_mode else 0
@@ -1098,7 +1106,6 @@ def test_tree_rel_attend_fp32_order_invariant_to_masked_siblings(window_mode: bo
 
     kc = rng.normal(0.0, 0.5, size=(cap, hd)).astype(np.float32)
     vc = rng.normal(0.0, 0.5, size=(cap, hd)).astype(np.float32)
-    # Path tokens: anchor (depth 0), child (depth 1), grandchild (depth 2).
     k_path = rng.normal(0.0, 0.5, size=(3, hd)).astype(np.float32)
     v_path = rng.normal(0.0, 0.5, size=(3, hd)).astype(np.float32)
     k_sib = rng.normal(0.0, 0.5, size=(2, hd)).astype(np.float32)
@@ -1107,43 +1114,42 @@ def test_tree_rel_attend_fp32_order_invariant_to_masked_siblings(window_mode: bo
     prof_node = rng.normal(0.0, 0.2, size=(64,)).astype(np.float32)
     sink_node = np.float32(0.17)
 
-    def _sim_kernel(kc_in, vc_in, kr_in, vr_in, r, mask_r, depths_in, ctx_l, v_cnt, nw):
+    def _take_step(m_old, l_old, acc_old, kv, vv, dist):
+        dot = np.float32(0.0)
+        for d in range(hd):
+            dot = np.float32(dot + np.float32(q_node[d] * kv[d]))
+        bias = prof_node[dist] if 0 <= dist < len(prof_node) else np.float32(0.0)
+        logit = np.float32(dot + bias)
+        m_new = np.float32(max(float(m_old), float(logit)))
+        keep = np.float32(0.0) if np.isneginf(m_old) else np.float32(math.exp(float(np.float32(m_old - m_new))))
+        w = np.float32(math.exp(float(np.float32(logit - m_new))))
+        acc_new = np.array(
+            [np.float32(np.float32(acc_old[d] * keep) + np.float32(w * vv[d])) for d in range(hd)],
+            dtype=np.float32,
+        )
+        l_new = np.float32(np.float32(l_old * keep) + w)
+        return m_new, l_new, acc_new
+
+    def _sim_single(kc_in, vc_in, kr_in, vr_in, r, mask_r, depths_in, ctx_l, v_cnt, nw):
         depth_r = int(depths_in[r])
-        nc = min(v_cnt, win - 1 - depth_r) if window_mode else v_cnt
-        nc = max(nc, 0)
-        m_sg = np.full(nsg, -np.inf, dtype=np.float32)
-        l_sg = np.zeros(nsg, dtype=np.float32)
-        acc_sg = np.zeros((nsg, hd), dtype=np.float32)
-
-        def _take(sg_i, kv, vv, dist):
-            dot = np.float32(0.0)
-            for d in range(hd):
-                dot = np.float32(dot + np.float32(q_node[d] * kv[d]))
-            bias = prof_node[dist] if 0 <= dist < len(prof_node) else np.float32(0.0)
-            logit = np.float32(dot + bias)
-            m_old = m_sg[sg_i]
-            m_new = np.float32(max(float(m_old), float(logit)))
-            keep = np.float32(0.0) if np.isneginf(m_old) else np.float32(math.exp(float(np.float32(m_old - m_new))))
-            w = np.float32(math.exp(float(np.float32(logit - m_new))))
-            for d in range(hd):
-                acc_sg[sg_i, d] = np.float32(np.float32(acc_sg[sg_i, d] * keep) + np.float32(w * vv[d]))
-            l_sg[sg_i] = np.float32(np.float32(l_sg[sg_i] * keep) + w)
-            m_sg[sg_i] = m_new
-
-        for k in range(nc):
-            sg_i = k % nsg
+        m_run = np.float32(-np.inf)
+        l_run = np.float32(0.0)
+        acc = np.zeros(hd, dtype=np.float32)
+        n_keys = v_cnt if window_mode else ctx_l
+        for p in range(n_keys):
             if window_mode:
-                age = (nc - 1) - k
+                age = (v_cnt - 1) - p
+                dist = (age + 1) + depth_r
+                if dist >= win:
+                    continue
                 slot = nw - age
                 if slot < 0:
                     slot += cap
-                dist = (age + 1) + depth_r
             else:
-                slot = k
-                dist = (ctx_l - k) + depth_r
-            _take(sg_i, kc_in[slot], vc_in[slot], dist)
+                slot = p
+                dist = (ctx_l - p) + depth_r
+            m_run, l_run, acc = _take_step(m_run, l_run, acc, kc_in[slot], vc_in[slot], dist)
 
-        k_pos = nc
         rem = int(mask_r)
         while rem:
             lsb = rem & -rem
@@ -1152,39 +1158,74 @@ def test_tree_rel_attend_fp32_order_invariant_to_masked_siblings(window_mode: bo
             dist = depth_r - int(depths_in[j])
             if window_mode and (dist < 0 or dist >= win):
                 continue
-            key_ord = k_pos
-            k_pos += 1
-            _take(key_ord % nsg, kr_in[j], vr_in[j], dist)
+            m_run, l_run, acc = _take_step(m_run, l_run, acc, kr_in[j], vr_in[j], dist)
 
-        # Sink on sg 0
-        m_old = m_sg[0]
+        m_old = m_run
         m_new = np.float32(max(float(m_old), float(sink_node)))
         keep = np.float32(0.0) if np.isneginf(m_old) else np.float32(math.exp(float(np.float32(m_old - m_new))))
         w = np.float32(math.exp(float(np.float32(sink_node - m_new))))
-        for d in range(hd):
-            acc_sg[0, d] = np.float32(acc_sg[0, d] * keep)
-        l_sg[0] = np.float32(np.float32(l_sg[0] * keep) + w)
-        m_sg[0] = m_new
+        acc = np.array([np.float32(acc[d] * keep) for d in range(hd)], dtype=np.float32)
+        l_run = np.float32(np.float32(l_run * keep) + w)
+        return np.array([np.float32(acc[d] / l_run) for d in range(hd)], dtype=np.float32)
 
-        # Cross-sg merge in order s = 0..NSG-1
-        m_all = np.float32(np.max(m_sg))
-        l_all = np.float32(0.0)
-        o_all = np.zeros(hd, dtype=np.float32)
-        for s in range(nsg):
-            sc = np.float32(0.0) if np.isneginf(m_sg[s]) else np.float32(math.exp(float(np.float32(m_sg[s] - m_all))))
-            l_all = np.float32(l_all + np.float32(l_sg[s] * sc))
+    def _sim_split(kc_in, vc_in, kr_in, vr_in, r, mask_r, depths_in, ctx_l, v_cnt, nw, n_splits=4):
+        depth_r = int(depths_in[r])
+        n_keys = v_cnt if window_mode else ctx_l
+        chunk = (n_keys + n_splits - 1) // n_splits
+        pm = np.full(n_splits, -np.inf, dtype=np.float32)
+        pl = np.zeros(n_splits, dtype=np.float32)
+        po = np.zeros((n_splits, hd), dtype=np.float32)
+        for sp in range(n_splits):
+            m_run = np.float32(-np.inf)
+            l_run = np.float32(0.0)
+            acc = np.zeros(hd, dtype=np.float32)
+            p_beg = sp * chunk
+            p_end = min(p_beg + chunk, n_keys)
+            for p in range(p_beg, p_end):
+                if window_mode:
+                    age = (v_cnt - 1) - p
+                    dist = (age + 1) + depth_r
+                    if dist >= win:
+                        continue
+                    slot = nw - age
+                    if slot < 0:
+                        slot += cap
+                else:
+                    slot = p
+                    dist = (ctx_l - p) + depth_r
+                m_run, l_run, acc = _take_step(m_run, l_run, acc, kc_in[slot], vc_in[slot], dist)
+            if sp == n_splits - 1:
+                rem = int(mask_r)
+                while rem:
+                    lsb = rem & -rem
+                    j = lsb.bit_length() - 1
+                    rem ^= lsb
+                    dist = depth_r - int(depths_in[j])
+                    if window_mode and (dist < 0 or dist >= win):
+                        continue
+                    m_run, l_run, acc = _take_step(m_run, l_run, acc, kr_in[j], vr_in[j], dist)
+            pm[sp] = m_run
+            pl[sp] = l_run
+            po[sp] = acc
+        big = np.float32(max(float(sink_node), float(np.max(pm))))
+        denom = np.float32(math.exp(float(np.float32(sink_node - big))))
+        out_acc = np.zeros(hd, dtype=np.float32)
+        for sp in range(n_splits):
+            w = np.float32(0.0) if np.isneginf(pm[sp]) else np.float32(math.exp(float(np.float32(pm[sp] - big))))
+            denom = np.float32(denom + np.float32(pl[sp] * w))
             for d in range(hd):
-                o_all[d] = np.float32(o_all[d] + np.float32(acc_sg[s, d] * sc))
-        return np.array([np.float32(o_all[d] / l_all) for d in range(hd)], dtype=np.float32)
+                out_acc[d] = np.float32(out_acc[d] + np.float32(po[sp, d] * w))
+        return np.array([np.float32(out_acc[d] / denom) for d in range(hd)], dtype=np.float32)
 
     # 1. Clean 3-node chain: 0 -> 1 -> 2 (query row r=2, mask=0b111)
-    out_chain = _sim_kernel(kc, vc, k_path, v_path, 2, 0b111, [0, 1, 2], ctx_len, valid_cnt, newest)
+    out_chain = _sim_single(kc, vc, k_path, v_path, 2, 0b111, [0, 1, 2], ctx_len, valid_cnt, newest)
+    out_chain_sp = _sim_split(kc, vc, k_path, v_path, 2, 0b111, [0, 1, 2], ctx_len, valid_cnt, newest, n_splits=8)
 
     # 2. Branching tree with 2 masked siblings BEFORE our path:
-    #    row 0 = path[0], row 1 = sib0, row 2 = sib1, row 3 = path[1], row 4 = path[2] (mask=0b11001)
     kr_branch = np.stack([k_path[0], k_sib[0], k_sib[1], k_path[1], k_path[2]])
     vr_branch = np.stack([v_path[0], v_sib[0], v_sib[1], v_path[1], v_path[2]])
-    out_branch = _sim_kernel(kc, vc, kr_branch, vr_branch, 4, 0b11001, [0, 1, 1, 1, 2], ctx_len, valid_cnt, newest)
+    out_branch = _sim_single(kc, vc, kr_branch, vr_branch, 4, 0b11001, [0, 1, 1, 1, 2], ctx_len, valid_cnt, newest)
+    out_branch_sp = _sim_split(kc, vc, kr_branch, vr_branch, 4, 0b11001, [0, 1, 1, 1, 2], ctx_len, valid_cnt, newest, n_splits=8)
 
     # 3. Serial 1-token AR after committing path[0] and path[1] into kc/vc!
     kc_ser = kc.copy()
@@ -1195,7 +1236,7 @@ def test_tree_rel_attend_fp32_order_invariant_to_masked_siblings(window_mode: bo
             nw_ser = (nw_ser + 1) % cap
             kc_ser[nw_ser] = k_path[step_i]
             vc_ser[nw_ser] = v_path[step_i]
-        out_serial = _sim_kernel(
+        out_serial = _sim_single(
             kc_ser, vc_ser, k_path[2:3], v_path[2:3], 0, 0b1, [0], ctx_len + 2, min(ctx_len + 2, win), nw_ser
         )
     else:
@@ -1203,13 +1244,16 @@ def test_tree_rel_attend_fp32_order_invariant_to_masked_siblings(window_mode: bo
         vc_ser[ctx_len] = v_path[0]
         kc_ser[ctx_len + 1] = k_path[1]
         vc_ser[ctx_len + 1] = v_path[1]
-        out_serial = _sim_kernel(
+        out_serial = _sim_single(
             kc_ser, vc_ser, k_path[2:3], v_path[2:3], 0, 0b1, [0], ctx_len + 2, ctx_len + 2, 0
         )
 
-    # All three MUST be bit-identical in FP32!
+    # Row-shared single-pass is 0-ULP bit-identical across chain, masked siblings, AND serial 1-token AR!
     np.testing.assert_array_equal(out_branch.view(np.uint32), out_chain.view(np.uint32))
     np.testing.assert_array_equal(out_branch.view(np.uint32), out_serial.view(np.uint32))
+    # Row-shared split-K (sliding AND global) is 0-ULP sibling-invariant & FP32-exact vs serial AR!
+    np.testing.assert_array_equal(out_branch_sp.view(np.uint32), out_chain_sp.view(np.uint32))
+    assert float(np.max(np.abs(out_branch_sp - out_serial))) < 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -1218,29 +1262,45 @@ def test_tree_rel_attend_fp32_order_invariant_to_masked_siblings(window_mode: bo
 
 
 def test_dflash2_native_replay_bucket_selection_and_padding():
-    """Verify _replay_bucket(1..32), _pad_tree_inputs safety invariants, and ReplaySite config."""
+    """Verify _replay_bucket(1..32), _row_group_layout, _pad_tree_inputs safety invariants, and ReplaySite config."""
     from mtplx.models.inkling.dflash2 import fast_verify as fv
     from mtplx.models.inkling.fast import engine_site
 
-    # 1. Fixed bucket selection for every width 1..32.
-    assert fv._REPLAY_BUCKETS == (8, 16, 32)
+    # 1. Fixed bucket selection for every width 1..32: (4, 8, 12, 16, 32).
+    assert fv._REPLAY_BUCKETS == (4, 8, 12, 16, 32)
     for r in range(1, 33):
         got = fv._replay_bucket(r)
-        if r <= 8:
+        if r <= 4:
+            assert got == 4
+        elif r <= 8:
             assert got == 8
+        elif r <= 12:
+            assert got == 12
         elif r <= 16:
             assert got == 16
         else:
             assert got == 32
 
+    # Balanced row-sharing layouts (RG <= 8, minimal NG = ceil(rows / 8))
+    assert fv._row_group_layout(1) == (1, 1)
+    assert fv._row_group_layout(4) == (4, 1)
+    assert fv._row_group_layout(8) == (8, 1)
+    assert fv._row_group_layout(12) == (6, 2)
+    assert fv._row_group_layout(16) == (8, 2)
+    assert fv._row_group_layout(32) == (8, 4)
+
     # 2. Padded tree array builder safety invariants across non-power-of-two and exact widths.
     conv_size = 4
     keep = conv_size - 1
     cases = [
+        (2, [-1, 0]),
         (3, [-1, 0, 0]),
+        (4, [-1, 0, 0, 1]),
         (6, [-1, 0, 0, 1, 1, 2]),
         (8, [-1, 0, 0, 1, 1, 2, 3, 5]),
+        (9, [-1, 0, 0, 1, 1, 2, 2, 3, 4]),
         (11, [-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 7]),
+        (12, [-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 7, 8]),
         (15, [-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 9, 10]),
         (16, [-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 9, 10, 12]),
         (20, [-1] + [i // 2 for i in range(19)]),
@@ -1287,9 +1347,9 @@ def test_dflash2_native_replay_bucket_selection_and_padding():
     assert fv.site(rt) is replay
 
 
-@pytest.mark.parametrize("rows", [3, 5, 6, 7, 11, 13, 15])
+@pytest.mark.parametrize("rows", [2, 3, 5, 7, 9, 11, 13, 15])
 def test_dflash2_padded_verify_exact_parity_vs_unpadded_and_reference_cpu(rows: int):
-    """Padded verify_decode_state (W_pad = 8 or 16) matches unpadded verify_decode_state AND
+    """Padded verify_decode_state (W_pad in 4/8/12/16) matches unpadded verify_decode_state AND
     verify_reference on CPU for logits, captures, and committed KV/conv state across ring wrap."""
     from mtplx.models.inkling.dflash2 import fast_verify as fv
     from mtplx.models.inkling.fast.state import DecodeState
@@ -1305,7 +1365,7 @@ def test_dflash2_padded_verify_exact_parity_vs_unpadded_and_reference_cpu(rows: 
         h, _ = model.forward(mx.array([prompt], dtype=mx.int32), cache, capture_ids=())
         mx.eval(h)
 
-    # Build a branching preorder tree of exact width `rows` with depth >= 2.
+    # Build a branching preorder tree of exact width `rows` with depth >= 1 (>= 2 when rows >= 3).
     parents = [-1]
     for i in range(1, rows):
         if i <= 3:
@@ -1316,13 +1376,12 @@ def test_dflash2_padded_verify_exact_parity_vs_unpadded_and_reference_cpu(rows: 
             parents.append(1)
     tokens = [10 + ((i * 7) % 80) for i in range(rows)]
     tree = _make_branching_tree(tokens, parents)
-    # Pick a non-contiguous winning path ending at the deepest node >= 2.
     deep_node = int(np.argmax(tree.depths))
     win_path = tree.path_to_root(deep_node)
     assert len(win_path) >= 2
 
     w_pad = fv._replay_bucket(rows)
-    assert w_pad in (8, 16) and w_pad > rows
+    assert w_pad in (4, 8, 12, 16) and w_pad > rows
 
     # 1. Padded run through _run_verify_body + full-W_pad delta commit.
     state_pad = DecodeState(model, cache_pad[: 2 * len(model.visit_order)])
@@ -1330,12 +1389,13 @@ def test_dflash2_padded_verify_exact_parity_vs_unpadded_and_reference_cpu(rows: 
     conv_size = int(model.config["sconv_kernel_size"])
     ids_pad, hist_pad, anc_pad, depths_pad, padded_tree = fv._pad_tree_inputs(tree, w_pad, conv_size)
     ctx_len = int(state_pad.length)
-    n_splits = fv._global_n_splits(ctx_len)
     valid_win = min(ctx_len, state_pad.window)
+    n_splits_win = fv._window_n_splits(valid_win)
+    n_splits_glob = fv._global_n_splits(ctx_len)
     first_local = next(v for v, loc in enumerate(state_pad.local) if loc)
     newest_win = (state_pad.cache[2 * first_local]._idx - 1) % state_pad.window if valid_win > 0 else 0
-    params_win = mx.array([ctx_len, valid_win, newest_win, state_pad.window, 1], dtype=mx.uint32)
-    params_glob = mx.array([ctx_len, ctx_len, 0, 0, n_splits], dtype=mx.uint32)
+    params_win = mx.array([ctx_len, valid_win, newest_win, state_pad.window, n_splits_win], dtype=mx.uint32)
+    params_glob = mx.array([ctx_len, ctx_len, 0, 0, n_splits_glob], dtype=mx.uint32)
 
     logits_full, caps_full, deltas_pad = fv._run_verify_body(
         model,
@@ -1349,7 +1409,8 @@ def test_dflash2_padded_verify_exact_parity_vs_unpadded_and_reference_cpu(rows: 
         padded_tree,
         tuple(model.capture_ids),
         ctx_len=ctx_len,
-        n_splits=n_splits,
+        n_splits_win=n_splits_win,
+        n_splits_glob=n_splits_glob,
         metal_on=False,
     )
     logits_pad = logits_full[0, :rows, :]
@@ -1366,12 +1427,18 @@ def test_dflash2_padded_verify_exact_parity_vs_unpadded_and_reference_cpu(rows: 
         *[a for d in deltas_pad for a in d.arrays()],
     )
 
-    # 1. Dummy rows [rows..w_pad-1] MUST be bit-identical to root row 0 (zero extra MoE experts!).
+    # 1. Dummy rows [rows..w_pad-1] mirror root row 0 (identical argmax + FP32 parity; 0-ULP on
+    #    8-row-aligned AMX tiles M in {8, 16} while M in {4, 12} can differ by ~1e-7 in CPU sgemm
+    #    between the 8-row tile and 4-row tail microkernel).
     for r_dummy in range(rows, w_pad):
-        np.testing.assert_array_equal(
-            np.asarray(logits_full[0, r_dummy]).view(np.uint32),
-            np.asarray(logits_full[0, 0]).view(np.uint32),
-        )
+        diff_d0 = float(mx.max(mx.abs(logits_full[0, r_dummy] - logits_full[0, 0])).item())
+        assert diff_d0 < 1e-5, f"rows={rows} (W_pad={w_pad}): dummy row {r_dummy} vs row 0 diff={diff_d0}"
+        assert int(mx.argmax(logits_full[0, r_dummy]).item()) == int(mx.argmax(logits_full[0, 0]).item())
+        if w_pad in (8, 16):
+            np.testing.assert_array_equal(
+                np.asarray(logits_full[0, r_dummy]).view(np.uint32),
+                np.asarray(logits_full[0, 0]).view(np.uint32),
+            )
 
     # 2. Padded (W_pad) vs unpadded (rows) vs verify_reference (rows):
     #    On CPU, Apple Accelerate sgemm chooses M-dependent microkernel tiling (~1e-6 FP32 rounding
@@ -1469,14 +1536,22 @@ def test_dflash2_padded_verify_exact_parity_vs_unpadded_and_reference_cpu(rows: 
 
 
 def test_dflash2_global_n_splits_bucketing_and_params_mx_passthrough(monkeypatch):
-    """Verify _global_n_splits context bands and direct params_mx pass-through in tree_rel_attend_fast."""
+    """Verify _window_n_splits / _global_n_splits bands, row-shared dispatch grids,
+    zero-copy/zero-cast tree_heads_prep_fast, and direct params_mx pass-through."""
     from mtplx.models.inkling.dflash2 import fast_verify as fv
 
-    # 1. Context band bucketing
+    # 1. Context band bucketing (both sliding window and global)
+    assert fv._window_n_splits(0) == 1
+    assert fv._window_n_splits(255) == 1
+    assert fv._window_n_splits(256) == 8
+    assert fv._window_n_splits(1024) == 8
+
     assert fv._global_n_splits(0) == 1
     assert fv._global_n_splits(1) == 1
-    assert fv._global_n_splits(1024) == 1
-    assert fv._global_n_splits(2048) == 1
+    assert fv._global_n_splits(255) == 1
+    assert fv._global_n_splits(256) == 8
+    assert fv._global_n_splits(1024) == 8
+    assert fv._global_n_splits(2048) == 8
     assert fv._global_n_splits(2049) == 16
     assert fv._global_n_splits(8192) == 16
     assert fv._global_n_splits(16384) == 16
@@ -1486,7 +1561,7 @@ def test_dflash2_global_n_splits_bucketing_and_params_mx_passthrough(monkeypatch
     assert fv._global_n_splits(65537) == 64
     assert fv._global_n_splits(200000) == 64
 
-    # 2. Pure-CPU mock dispatch verifying params_mx object identity & fixed grids (zero GPU ops!).
+    # 2. Pure-CPU mock dispatch verifying params_mx object identity & row-shared grids (zero GPU ops!).
     calls: list[tuple[str, dict]] = []
 
     def _fake_kernel(tag: str):
@@ -1513,20 +1588,54 @@ def test_dflash2_global_n_splits_bucketing_and_params_mx_passthrough(monkeypatch
     anc = mx.array(tree.ancestor_masks, dtype=mx.uint32)
     deps = mx.array(tree.depths, dtype=mx.int32)
 
-    # Case A: Sliding window with prebuilt params_win -> single kernel, exact params object identity.
-    params_win = mx.array([3000, 64, 17, 64, 1], dtype=mx.uint32)
-    out_w = tree_rel_attend_fast(
+    # Case A: Sliding window with valid_count < 256 -> row-shared single kernel, exact params identity.
+    params_win1 = mx.array([64, 64, 17, 64, 1], dtype=mx.uint32)
+    out_w1 = tree_rel_attend_fast(
         q, kc, vc, kr, vr, prof, sink, tree,
-        ctx_len=3000, valid_count=64, newest=17, window=64,
+        ctx_len=64, valid_count=64, newest=17, window=64,
         gate_logits=gate, anc_masks_mx=anc, depths_mx=deps,
-        params_mx=params_win, use_metal=True,
+        params_mx=params_win1, use_metal=True,
     )
-    assert tuple(out_w.shape) == (1, w, qh * hd)
+    assert tuple(out_w1.shape) == (1, w, qh * hd)
     assert len(calls) == 1 and calls[0][0] == "single"
-    assert calls[0][1]["inputs"][-1] is params_win
-    assert calls[0][1]["grid"] == (kh * 256, w, 1)
+    assert calls[0][1]["inputs"][-1] is params_win1
+    # w=16 -> rg=8, ng=2 -> row-shared grid (ng * 32 * rg, kh, 1)
+    assert calls[0][1]["grid"] == (2 * (32 * 8), kh, 1)
+    assert calls[0][1]["threadgroup"] == (32 * 8, 1, 1)
+    assert ("RG", 8) in calls[0][1]["template"]
 
-    # Case B: Global with n_splits_override=1 -> single kernel even when ctx_len > split_threshold!
+    # Case A2: Sliding window with valid_count >= 256 -> generalized row-shared split-K (WINDOW=True)!
+    calls.clear()
+    params_win8 = mx.array([3000, 1024, 17, 1024, 8], dtype=mx.uint32)
+    out_w8 = tree_rel_attend_fast(
+        q, kc, vc, kr, vr, prof, sink, tree,
+        ctx_len=3000, valid_count=1024, newest=17, window=1024,
+        gate_logits=gate, anc_masks_mx=anc, depths_mx=deps,
+        params_mx=params_win8, use_metal=True,
+    )
+    assert tuple(out_w8.shape) == (1, w, qh * hd)
+    assert [c[0] for c in calls] == ["partials", "merge"]
+    assert calls[0][1]["inputs"][-1] is params_win8
+    assert ("WINDOW", True) in calls[0][1]["template"]
+    assert calls[0][1]["grid"] == (8 * 2 * (32 * 8), kh, 1)
+    assert calls[0][1]["threadgroup"] == (32 * 8, 1, 1)
+
+    # Case A3: W=12 balanced row-sharing layout -> RG=6, NG=2!
+    calls.clear()
+    w12 = 12
+    tree12 = _make_branching_tree(list(range(w12)), [-1] + [0] * (w12 - 1))
+    tree_rel_attend_fast(
+        q[:, :w12], kc, vc, kr[:, :, :w12], vr[:, :, :w12], prof[:, :w12], sink[:, :w12], tree12,
+        ctx_len=1024, valid_count=1024, newest=17, window=1024,
+        gate_logits=gate[:, :w12], anc_masks_mx=anc[:w12], depths_mx=deps[:w12],
+        params_mx=params_win8, use_metal=True,
+    )
+    assert [c[0] for c in calls] == ["partials", "merge"]
+    assert ("RG", 6) in calls[0][1]["template"] and ("NG", 2) in calls[0][1]["template"]
+    assert calls[0][1]["grid"] == (8 * 2 * (32 * 6), kh, 1)
+    assert calls[0][1]["threadgroup"] == (32 * 6, 1, 1)
+
+    # Case B: Global with n_splits_override=1 -> row-shared single kernel even when ctx_len > split_threshold!
     calls.clear()
     params_g1 = mx.array([5000, 5000, 0, 0, 1], dtype=mx.uint32)
     tree_rel_attend_fast(
@@ -1537,9 +1646,10 @@ def test_dflash2_global_n_splits_bucketing_and_params_mx_passthrough(monkeypatch
     )
     assert len(calls) == 1 and calls[0][0] == "single"
     assert calls[0][1]["inputs"][-1] is params_g1
+    assert calls[0][1]["grid"] == (2 * (32 * 8), kh, 1)
 
-    # Case C: Global with n_splits_override in (16, 32, 64) -> split-K partials + merge with exact grids.
-    for ns in (16, 32, 64):
+    # Case C: Global with n_splits_override in (8, 16, 32, 64) -> split-K partials + merge with exact grids.
+    for ns in (8, 16, 32, 64):
         calls.clear()
         params_gs = mx.array([2500, 2500, 0, 0, ns], dtype=mx.uint32)
         out_s = tree_rel_attend_fast(
@@ -1552,9 +1662,54 @@ def test_dflash2_global_n_splits_bucketing_and_params_mx_passthrough(monkeypatch
         assert [c[0] for c in calls] == ["partials", "merge"]
         assert calls[0][1]["inputs"][-1] is params_gs
         assert calls[1][1]["inputs"][-1] is params_gs
+        assert ("WINDOW", False) in calls[0][1]["template"]
         # w=16 -> rg=8, ng=2
         assert calls[0][1]["grid"] == (ns * 2 * (32 * 8), kh, 1)
         assert calls[1][1]["grid"] == (hd * qh, w, 1)
+
+    # Case D: tree_heads_prep_fast passes strided 3D slices & BF16 scales directly (0 copy/cast launches!).
+    hp_calls: list[dict] = []
+
+    def _fake_hp(**kw):
+        hp_calls.append(kw)
+        return [mx.zeros(shape, dtype=dt) for shape, dt in zip(kw["output_shapes"], kw["output_dtypes"])]
+
+    monkeypatch.setattr(fv, "_tree_heads_prep_kernel", lambda: _fake_hp)
+    joined = mx.zeros((1, 8, qh * hd + qh * 4 + 2 * kh * hd), dtype=mx.bfloat16)
+    q_slice = joined[..., : qh * hd]
+    r_slice = joined[..., qh * hd : qh * hd + qh * 4]
+    k_c = mx.zeros((1, 8, kh * hd), dtype=mx.bfloat16)
+    v_c = mx.zeros((1, 8, kh * hd), dtype=mx.bfloat16)
+    q_sc = mx.ones((qh, hd), dtype=mx.bfloat16)
+    r_sc = mx.ones((qh, 4), dtype=mx.bfloat16)
+    fake_layer = SimpleNamespace(
+        cfg={
+            "qk_l2_clip_threshold": 10.0,
+            "rel_l2_clip_threshold": 10.0,
+            "use_value_norm_no_gamma": True,
+            "log_scaling_n_floor": 512,
+            "log_scaling_alpha": 0.1,
+        },
+        q_scale=q_sc,
+        r_scale=r_sc,
+        sliding=False,
+        eps=1e-6,
+    )
+    tree_heads_prep_fast(
+        fake_layer, q_slice, r_slice, k_c, v_c,
+        mx.zeros((8,), dtype=mx.int32), mx.array(100, dtype=mx.uint32), use_metal=True,
+    )
+    assert len(hp_calls) == 1
+    hp_in = hp_calls[0]["inputs"]
+    # Exact object identity -> zero reshape copy on strided slices, zero float32 cast on BF16 scales!
+    assert hp_in[0] is q_slice
+    assert hp_in[1] is r_slice
+    assert hp_in[2] is k_c
+    assert hp_in[3] is v_c
+    assert hp_in[4] is q_sc and hp_in[4].dtype == mx.bfloat16
+    assert hp_in[5] is r_sc and hp_in[5].dtype == mx.bfloat16
+    assert ("SQ", mx.bfloat16) in hp_calls[0]["template"]
+    assert ("SR", mx.bfloat16) in hp_calls[0]["template"]
 
 
 def test_dflash2_mock_replay_site_integration_and_fallbacks(monkeypatch):
@@ -1646,7 +1801,7 @@ def test_dflash2_mock_replay_site_integration_and_fallbacks(monkeypatch):
     assert tuple(w_logits.shape) == (6, model.config["vocab_size"])
     assert len(mock_site.plan_calls) == 1
     assert len(mock_site.begin_calls) == 0
-    geom6 = (8, 1, tuple(model.capture_ids), engine_site.identity(rt))
+    geom6 = (8, 1, 1, tuple(model.capture_ids), engine_site.identity(rt))
     assert mock_site.plan_calls[0] == (geom6, geom6)
     assert verifier.mlx_replay_rounds == 1
     assert verifier.native_rounds == 0
@@ -1662,14 +1817,16 @@ def test_dflash2_mock_replay_site_integration_and_fallbacks(monkeypatch):
     assert len(mock_site.begin_calls) == 1
     b_geom, b_inputs, b_planned = mock_site.begin_calls[0]
     assert b_geom == geom6 and b_planned is True
-    # Inputs layout: [ids_pad, hist_idx_pad, anc_masks_pad, depths_pad, params_win, params_glob, *state_in]
-    assert len(b_inputs) == 6 + 3 + 6 * num_visits
+    # Inputs layout: [ids_pad, hist_idx_pad, anc_masks_pad, depths_pad, params_win, params_glob, pos, *kv_and_tails]
+    # Unused newest_a/count_a scalars are omitted so every input is bound (prevents site._dump KeyError(-1)).
+    assert len(b_inputs) == 7 + 6 * num_visits
     assert tuple(b_inputs[0].shape) == (8,) and b_inputs[0].dtype == mx.int32
     assert tuple(b_inputs[1].shape) == (8, 4) and b_inputs[1].dtype == mx.int32
     assert tuple(b_inputs[2].shape) == (8,) and b_inputs[2].dtype == mx.uint32
     assert tuple(b_inputs[3].shape) == (8,) and b_inputs[3].dtype == mx.int32
     assert tuple(b_inputs[4].shape) == (5,) and b_inputs[4].dtype == mx.uint32
     assert tuple(b_inputs[5].shape) == (5,) and b_inputs[5].dtype == mx.uint32
+    assert b_inputs[6].dtype == mx.uint32
     rec_ticket = mock_site.tickets[-1]
     assert rec_ticket.finished_outputs is not None
     assert len(rec_ticket.finished_outputs) == 1 + n_cap + 6 * num_visits
@@ -1791,7 +1948,7 @@ def test_dflash2_mock_replay_site_integration_and_fallbacks(monkeypatch):
     assert st["reference_rounds"] == 1
     assert st["replay_buckets"] == {8: 3}
 
-    # 8. warm() skips cleanly when disabled or on CPU.
+    # 8. warm() skips cleanly when disabled or on CPU, and measures verify_ms across (4, 8, 12, 16) when live.
     monkeypatch.setenv(fv.NATIVE_REPLAY_ENV, "0")
     w_rep = fv.warm(rt)
     assert w_rep["skipped"] == "disabled"
@@ -1799,6 +1956,118 @@ def test_dflash2_mock_replay_site_integration_and_fallbacks(monkeypatch):
     monkeypatch.setattr(fv, "_replay_ready", lambda _um: False)
     w_rep_cpu = fv.warm(rt)
     assert w_rep_cpu["skipped"] == "no_gpu"
+
+    # Mock live warm() pass on CPU verifying (4, 8, 12, 16) recording + 2 timed native replays!
+    class _WarmMockSite:
+        def __init__(self):
+            self.name = fv.NAME
+            self.counters = {"native": 0}
+            self._seen: dict[tuple, list[mx.array]] = {}
+
+        def declined(self) -> bool:
+            return False
+
+        def plan(self, geometry, **_kw) -> bool:
+            return True
+
+        def begin(self, geometry, inputs, **_kw):
+            if geometry in self._seen:
+                self.counters["native"] += 1
+                return _MockTicket("native", native=True, outputs=self._seen[geometry])
+
+            t = _MockTicket("record", native=False, reason="recording")
+            orig_finish = t.finish
+
+            def _capture(outs):
+                orig_finish(outs)
+                self._seen[geometry] = list(outs)
+
+            t.finish = _capture
+            return t
+
+        def report(self) -> dict:
+            return {"native": self.counters["native"]}
+
+    warm_site = _WarmMockSite()
+    object.__setattr__(rt, fv._ATTRIBUTE, warm_site)
+    monkeypatch.setattr(fv, "_replay_ready", lambda _um: True)
+    monkeypatch.setattr(fv.engine_runtime, "available", lambda: True)
+    monkeypatch.setattr(fv.engine_site, "_synthetic_cache", lambda _rt, _len, _seed: _prefilled_cache())
+    w_live = fv.warm(rt, widths=(4, 8, 12, 16), length=12)
+    assert set(w_live["widths"].keys()) == {4, 8, 12, 16}
+    assert set(w_live["verify_ms"].keys()) == {4, 8, 12, 16}
+    for bw in (4, 8, 12, 16):
+        assert w_live["widths"][bw]["live"] is True
+        assert w_live["widths"][bw]["verify_ms"] == w_live["verify_ms"][bw]
+        assert w_live["verify_ms"][bw] > 0.0
+    # 1 live check + 2 timed native replays per bucket = 12 native calls total.
+    assert warm_site.counters["native"] == 12
+
+
+def test_inkling_runtime_warms_and_calibrates_dflash2_budget(tmp_path: Path, monkeypatch):
+    """InklingRuntime.__init__ calls fast_verify.warm(self, widths=(4, 8, 12, 16)) on GPU fast path
+    and calibrates self.dflash2.budget with measured verify_ms (never blocking load on failure)."""
+    from mtplx.models.inkling.dflash2 import fast_verify as fv
+
+    model, full_cfg = _make_tiny_inkling_model(seed=173)
+    _, raw_dcfg, raw_dweights = _make_tiny_dflash2_drafter(full_cfg["text_config"], seed=179, quant_bits=8)
+
+    model_dir = tmp_path / "inkling_cal_pack"
+    sidecar_dir = model_dir / "drafter"
+    sidecar_dir.mkdir(parents=True)
+    (sidecar_dir / "config.json").write_text(json.dumps(raw_dcfg))
+    mx.save_safetensors(str(sidecar_dir / "model.safetensors"), raw_dweights)
+
+    monkeypatch.setattr(inkling_runtime, "load_target", lambda _p: (model, {}, full_cfg))
+    monkeypatch.setattr(inkling_runtime, "VisionTower", lambda _cfg, _vis: SimpleNamespace(cfg={}, resident=False, nbytes=0))
+    monkeypatch.setattr(inkling_runtime, "Drafter", lambda _p, _cfg, _m: None)
+    monkeypatch.setattr(inkling_runtime, "_load_tokenizer_resilient", lambda _p, _cfg: _StubTokenizer())
+    monkeypatch.setattr(inkling_runtime.prompt_flash, "prove_at_load", lambda: {})
+    monkeypatch.setattr(inkling_runtime.expert_fusion, "bind", lambda _m, _p: None)
+    monkeypatch.setattr(inkling_runtime, "make_weights_resident", lambda *_a, **_k: None)
+    monkeypatch.setattr(inkling_runtime, "FastDecoder", lambda _rt: _StubFastDecoder())
+    monkeypatch.setattr(inkling_runtime._buffer_limits, "enable", lambda _n: None)
+    monkeypatch.setattr(inkling_runtime.InklingRuntime, "measure_load_extra_bytes", lambda _self: 0)
+    monkeypatch.setattr(inkling_runtime, "fast_enabled", lambda: True)
+    monkeypatch.setattr(inkling_runtime, "wide_copy_widths", lambda _m: ())
+    monkeypatch.setattr(inkling_runtime.engine_site, "warm", lambda _rt, **_k: {"widths": {}})
+    monkeypatch.setattr(inkling_runtime.engine_site, "health", lambda: {"executor": {"pool_bytes": 0}})
+    monkeypatch.setattr(inkling_runtime._engine_runtime, "release_idle_temporaries", lambda: 0)
+    # Pretend GPU is active ONLY inside runtime.py's module-level mx checks without dispatching any Metal kernels!
+    fake_mx = SimpleNamespace(
+        default_device=lambda: "gpu_sentinel",
+        gpu="gpu_sentinel",
+        metal=SimpleNamespace(is_available=lambda: True),
+        eval=mx.eval,
+        clear_cache=lambda: None,
+    )
+    monkeypatch.setattr(inkling_runtime, "mx", fake_mx)
+    model.proof_pack = lambda _dev: ({}, None)
+    monkeypatch.delenv(DFLASH2_PATH_ENV, raising=False)
+    monkeypatch.delenv(DFLASH2_MODE_ENV, raising=False)
+
+    warm_calls: list[tuple] = []
+    measured = {4: 24.5, 8: 33.0, 12: 46.0, 16: 60.0}
+
+    def _fake_warm(_rt, widths=(4, 8, 12, 16)):
+        warm_calls.append(tuple(widths))
+        return {"widths": {w: {"live": True, "verify_ms": measured[w]} for w in widths}, "verify_ms": dict(measured)}
+
+    monkeypatch.setattr(fv, "warm", _fake_warm)
+    rt = inkling_runtime.InklingRuntime(model_dir, mtp=True)
+    assert warm_calls == [(4, 8, 12, 16)]
+    assert rt.dflash2 is not None
+    assert rt.dflash2_warm["verify_ms"] == measured
+    assert rt.dflash2.budget.calibrated_buckets == measured
+    assert rt.dflash2.budget._base_ms[8] == pytest.approx(33.0)
+    assert rt.dflash2.budget._base_ms[12] == pytest.approx(46.0)
+    assert rt.dflash2.budget._base_ms[16] == pytest.approx(60.0)
+
+    # Failure during fast_verify.warm must NEVER block model load!
+    monkeypatch.setattr(fv, "warm", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("synthetic warm fail")))
+    rt_err = inkling_runtime.InklingRuntime(model_dir, mtp=True)
+    assert rt_err.dflash2 is not None
+    assert "synthetic warm fail" in rt_err.dflash2_warm["error"]
 
 
 # ---------------------------------------------------------------------------
@@ -1847,7 +2116,7 @@ def test_gpu_metal_fast_verify_kernels_parity():
     sink = mx.array(rng.standard_normal((1, w, qh)).astype(np.float32) * 0.1, dtype=mx.bfloat16)
     gate = mx.array(rng.standard_normal((1, w, qh * hd)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
 
-    # 2a. Sliding window ring (wrapped!)
+    # 2a. Sliding window ring (wrapped!) — both single-pass and split-K
     win = 16
     kc_w = mx.array(rng.standard_normal((1, kh, win, hd)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
     vc_w = mx.array(rng.standard_normal((1, kh, win, hd)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
@@ -1855,12 +2124,49 @@ def test_gpu_metal_fast_verify_kernels_parity():
         q, kc_w, vc_w, kr, vr, prof, sink, tree,
         ctx_len=25, valid_count=win, newest=8, window=win, gate_logits=gate, use_metal=True,
     )
+    att_wm_split = tree_rel_attend_fast(
+        q, kc_w, vc_w, kr, vr, prof, sink, tree,
+        ctx_len=25, valid_count=win, newest=8, window=win, gate_logits=gate,
+        use_metal=True, split_threshold=8,
+    )
     att_wr = tree_rel_attend_fast(
         q, kc_w, vc_w, kr, vr, prof, sink, tree,
         ctx_len=25, valid_count=win, newest=8, window=win, gate_logits=gate, use_metal=False,
     )
-    mx.eval(att_wm, att_wr)
+    mx.eval(att_wm, att_wm_split, att_wr)
     assert float(mx.max(mx.abs(att_wm.astype(mx.float32) - att_wr.astype(mx.float32))).item()) < 3e-2
+    assert float(mx.max(mx.abs(att_wm_split.astype(mx.float32) - att_wr.astype(mx.float32))).item()) < 3e-2
+
+    # 2b. tree_heads_prep_fast on strided slices + BF16 scales (zero copy/cast)
+    rd = 16
+    joined_proj = mx.array(
+        rng.standard_normal((1, w, qh * hd + qh * rd + 2 * kh * hd)).astype(np.float32) * 0.2,
+        dtype=mx.bfloat16,
+    )
+    q_s = joined_proj[..., : qh * hd]
+    r_s = joined_proj[..., qh * hd : qh * hd + qh * rd]
+    k_c = joined_proj[..., qh * hd + qh * rd : qh * hd + qh * rd + kh * hd]
+    v_c = joined_proj[..., qh * hd + qh * rd + kh * hd :]
+    hp_layer = SimpleNamespace(
+        cfg={
+            "qk_l2_clip_threshold": 10.0,
+            "rel_l2_clip_threshold": 10.0,
+            "use_value_norm_no_gamma": True,
+            "log_scaling_n_floor": 16,
+            "log_scaling_alpha": 0.1,
+        },
+        q_scale=mx.array(rng.uniform(0.5, 1.5, size=(qh, hd)).astype(np.float32), dtype=mx.bfloat16),
+        r_scale=mx.array(rng.uniform(0.5, 1.5, size=(qh, rd)).astype(np.float32), dtype=mx.bfloat16),
+        sliding=False,
+        eps=1e-6,
+    )
+    depths_mx = mx.array(tree.depths, dtype=mx.int32)
+    pos_mx = mx.array(64, dtype=mx.uint32)
+    qh_m, rh_m, kh_m, vh_m = tree_heads_prep_fast(hp_layer, q_s, r_s, k_c, v_c, depths_mx, pos_mx, use_metal=True)
+    qh_r, rh_r, kh_r, vh_r = tree_heads_prep_fast(hp_layer, q_s, r_s, k_c, v_c, depths_mx, pos_mx, use_metal=False)
+    mx.eval(qh_m, rh_m, kh_m, vh_m, qh_r, rh_r, kh_r, vh_r)
+    for got_a, ref_a in ((qh_m, qh_r), (rh_m, rh_r), (kh_m, kh_r), (vh_m, vh_r)):
+        assert float(mx.max(mx.abs(got_a.astype(mx.float32) - ref_a.astype(mx.float32))).item()) < 2e-2
 
     # 2b. Global split-K (forced via split_threshold=16)
     ctx_g = 64
