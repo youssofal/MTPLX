@@ -217,15 +217,22 @@ public struct HuggingFaceProbe: Sendable {
         var hasIndexMTPWeights = false
         if !hasSidecar {
             if let indexPath = Self.safetensorsIndexPath(in: paths) {
-                let indexJSON = await fetchRepoJSON(repo: repo, path: indexPath)
-                let indexEvidence = indexJSON.map {
-                    Self.indexHasPublishedMTPWeights(
-                        $0,
-                        indexPath: indexPath,
-                        config: config,
-                        publishedPaths: paths
+                guard let indexJSON = await fetchRepoJSON(repo: repo, path: indexPath) else {
+                    return ForgeSourceProbe(
+                        verdict: .probeFailed,
+                        hfRepo: repo,
+                        sourceFormat: format,
+                        hasMtpWeights: false,
+                        message: tr("Couldn't inspect repository files to verify published weights."),
+                        diagnostic: "index_unavailable"
                     )
-                } ?? false
+                }
+                let indexEvidence = Self.indexHasPublishedMTPWeights(
+                    indexJSON,
+                    indexPath: indexPath,
+                    config: config,
+                    publishedPaths: paths
+                )
                 if !indexEvidence {
                     return ForgeSourceProbe(
                         verdict: .noMtpHeads,

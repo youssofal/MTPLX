@@ -12945,6 +12945,35 @@ final class Lane7AppCLIParityTests: XCTestCase {
             )
         }
 
+        // Custom local folders sharing only a bare official basename (without
+        // official metadata, enclosing `models--Youssofal--...`, or owner-qualified
+        // `Youssofal--...` folder naming) MUST NOT suppress `--unsafe-force-unverified`.
+        let customBasenameFolders = [
+            "Qwen3.8-27B-MTPLX-Optimized-Speed",
+            "Inkling-2-Mini-MTPLX-Optimized-Quality",
+            "Laguna-S-2.1-oQ4e",
+            "alice--Qwen3.8-27B-MTPLX-Optimized-Speed",
+        ]
+        for folderName in customBasenameFolders {
+            let folder = dir.appendingPathComponent("custom-finetunes/\(folderName)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try "{}".write(to: folder.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+            try "{}".write(to: folder.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+            try Data([1]).write(to: folder.appendingPathComponent("model.safetensors"))
+            XCTAssertFalse(
+                MTPLXModelOption.representsOfficialCatalogPack(folder.path),
+                "custom local folder \(folderName) without official metadata must not be treated as an official catalog pack"
+            )
+            let cmd = try builder.buildServeCommand(
+                configuration: MTPLXAppConfiguration(executablePath: fake.path, model: folder.path, profile: "auto"),
+                target: .chat
+            )
+            XCTAssertTrue(
+                cmd.arguments.contains("--unsafe-force-unverified"),
+                "custom local folder \(folderName) should keep --unsafe-force-unverified"
+            )
+        }
+
         let customModels = [
             "mlx-community/Llama-3.3-70B-Instruct-4bit",
             "/models/qwen",

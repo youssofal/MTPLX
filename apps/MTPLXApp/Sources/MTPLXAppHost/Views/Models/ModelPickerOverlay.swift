@@ -806,14 +806,14 @@ struct ModelPickerOverlay: View, Equatable {
     }
 
     /// Validates a user-selected local folder against MTPLX completeness rules.
-    /// Resolves official repo identity from `.mtplx-source.json`, `mtplx-pack.json`,
-    /// `mtplx_runtime.json`, enclosing `models--<owner>--<repo>` cache layout, or
-    /// matching catalog folder name so partial official packs (e.g. Flash-Next
-    /// missing `mtplx_runtime.json` or its shard index) are rejected.
+    /// Official repo identity is inferred strictly from on-disk metadata
+    /// (`.mtplx-source.json`, `mtplx-pack.json`, `mtplx_runtime.json`) or an
+    /// enclosing `models--<owner>--<repo>` HF cache layout — never from a bare
+    /// custom folder basename — so custom local folders sharing a catalog
+    /// basename are never falsely rejected while partial official packs are
+    /// still caught.
     static func isValidLocalFolderInstall(at folder: String) -> Bool {
-        let inferred = MTPLXModelOption.inferredRepoID(at: folder)
-        let expectedRepoID = inferred ?? MTPLXModelOption.option(matching: folder)?.hfModelID
-        return MTPLXModelOption.hasCompleteInstall(at: folder, expectedRepoID: expectedRepoID)
+        MTPLXModelOption.hasCompleteInstall(at: folder)
     }
 
     static func normalizeModelScopedDefaults(

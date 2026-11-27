@@ -578,6 +578,63 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         XCTAssertEqual(result.diagnostic, URLError(.notConnectedToInternet).localizedDescription)
     }
 
+    func testForgeProbeReturnsProbeFailedWhenIndexFetchFailsTransiently() async {
+        let repo = "Qwen/Qwen3.6-27B-Flaky-Index"
+        let configBody = """
+        {
+          "architectures": ["Qwen3NextForCausalLM"],
+          "num_nextn_predict_layers": 1
+        }
+        """
+        let treeBody = """
+        [
+          { "path": "model.safetensors.index.json" },
+          { "path": "model-00001-of-00002.safetensors" },
+          { "path": "model-00002-of-00002.safetensors" }
+        ]
+        """
+
+        // 1. Transport error on index JSON -> .probeFailed (NOT .noMtpHeads).
+        let networkFailure = FakeRunner()
+        networkFailure.install(url: "https://huggingface.co/\(repo)/resolve/main/config.json", body: configBody)
+        networkFailure.install(url: "https://huggingface.co/api/models/\(repo)/tree/main", body: treeBody)
+        networkFailure.errors.insert("https://huggingface.co/\(repo)/resolve/main/model.safetensors.index.json")
+
+        let networkResult = await HuggingFaceProbe(runner: networkFailure.runner()).forgeProbe(repo: repo)
+        XCTAssertEqual(networkResult.verdict, .probeFailed, "transient index network failure must report .probeFailed, not .noMtpHeads")
+        XCTAssertEqual(networkResult.sourceFormat, .bf16Native)
+        XCTAssertEqual(networkResult.diagnostic, "index_unavailable")
+        XCTAssertEqual(networkResult.message, "Couldn't inspect repository files to verify published weights.")
+
+        // 2. Transient HTTP 503 on index JSON -> .probeFailed.
+        let http503 = FakeRunner()
+        http503.install(url: "https://huggingface.co/\(repo)/resolve/main/config.json", body: configBody)
+        http503.install(url: "https://huggingface.co/api/models/\(repo)/tree/main", body: treeBody)
+        http503.install(
+            url: "https://huggingface.co/\(repo)/resolve/main/model.safetensors.index.json",
+            status: 503,
+            body: "Service Unavailable"
+        )
+
+        let http503Result = await HuggingFaceProbe(runner: http503.runner()).forgeProbe(repo: repo)
+        XCTAssertEqual(http503Result.verdict, .probeFailed, "HTTP 503 fetching safetensors index must report .probeFailed")
+        XCTAssertEqual(http503Result.diagnostic, "index_unavailable")
+
+        // 3. Truncated/malformed index response -> .probeFailed.
+        let malformed = FakeRunner()
+        malformed.install(url: "https://huggingface.co/\(repo)/resolve/main/config.json", body: configBody)
+        malformed.install(url: "https://huggingface.co/api/models/\(repo)/tree/main", body: treeBody)
+        malformed.install(
+            url: "https://huggingface.co/\(repo)/resolve/main/model.safetensors.index.json",
+            status: 200,
+            body: "{\"weight_map\":"
+        )
+
+        let malformedResult = await HuggingFaceProbe(runner: malformed.runner()).forgeProbe(repo: repo)
+        XCTAssertEqual(malformedResult.verdict, .probeFailed, "truncated index JSON must report .probeFailed, not .noMtpHeads")
+        XCTAssertEqual(malformedResult.diagnostic, "index_unavailable")
+    }
+
     // MARK: - classifySourceFormat unit (config-only, no IO)
 
     func testClassifySourceFormatPrefersCompressedTensorsOverMlxHints() {

@@ -320,16 +320,37 @@ final class LocalFolderModelTests: XCTestCase {
             .write(to: byPack.appendingPathComponent("mtplx-pack.json"), atomically: true, encoding: .utf8)
         XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: byPack.path))
 
-        // 3. `mtplx_runtime.json` identifies Flash-Next; missing shard index must fail.
+        // 3. `mtplx_runtime.json` identifies Flash-Next; partial sharded download missing shard index must fail.
         let byRuntime = parent.appendingPathComponent("plain-folder-c", isDirectory: true)
         try FileManager.default.createDirectory(at: byRuntime, withIntermediateDirectories: true)
         try "{}".write(to: byRuntime.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         try "{}".write(to: byRuntime.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
         try #"{"served_model_id":"mtplx-flash-next-optimized-speed"}"#
             .write(to: byRuntime.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
-        try Data([1]).write(to: byRuntime.appendingPathComponent("model.safetensors"))
+        try Data([1]).write(to: byRuntime.appendingPathComponent("model-00001-of-00002.safetensors"))
         try Data([2]).write(to: byRuntime.appendingPathComponent("mtp.safetensors"))
         XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: byRuntime.path))
+
+        // 4. Valid single-file official 4B Qwen3 MTPLX checkpoint (`model.safetensors`,
+        //    no shard index) must be accepted.
+        let singleFileQwen = parent.appendingPathComponent("single-file-qwen4b", isDirectory: true)
+        try FileManager.default.createDirectory(at: singleFileQwen, withIntermediateDirectories: true)
+        try "{}".write(to: singleFileQwen.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: singleFileQwen.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        try #"{"public_model_id":"Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed"}"#
+            .write(to: singleFileQwen.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
+        try Data([1]).write(to: singleFileQwen.appendingPathComponent("model.safetensors"))
+        try Data([2]).write(to: singleFileQwen.appendingPathComponent("mtp.safetensors"))
+        XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: singleFileQwen.path))
+
+        // 5. Custom local folder sharing an official basename without official metadata
+        //    must be accepted without requiring `mtplx_runtime.json` or an index.
+        let customBasename = parent.appendingPathComponent("Qwen3.8-27B-MTPLX-Optimized-Speed", isDirectory: true)
+        try FileManager.default.createDirectory(at: customBasename, withIntermediateDirectories: true)
+        try "{}".write(to: customBasename.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: customBasename.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        try Data([1]).write(to: customBasename.appendingPathComponent("model.safetensors"))
+        XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: customBasename.path))
     }
 
     func testCustomHFSnapshotRowMatchesOwnPathWithoutDuplicatePickerIDs() throws {

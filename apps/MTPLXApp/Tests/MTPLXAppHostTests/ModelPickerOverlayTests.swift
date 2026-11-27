@@ -255,15 +255,19 @@ final class ModelPickerOverlayTests: XCTestCase {
         )
 
         // Case 2: Ordinary folder with `mtplx_runtime.json` naming Flash-Next,
-        // single `model.safetensors`, missing `model.safetensors.index.json`. Must be rejected.
+        // partial shard file (`model-00001-of-00002.safetensors`) without
+        // `model.safetensors.index.json`. Must be rejected.
         let missingIndex = root.appendingPathComponent("flash-runtime-no-index", isDirectory: true)
-        try makeCompleteModelFolder(at: missingIndex)
+        try FileManager.default.createDirectory(at: missingIndex, withIntermediateDirectories: true)
+        try "{}".write(to: missingIndex.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: missingIndex.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        try Data([1]).write(to: missingIndex.appendingPathComponent("model-00001-of-00002.safetensors"))
         try Data([1]).write(to: missingIndex.appendingPathComponent("mtp.safetensors"))
         try #"{"public_model_id":"Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed"}"#
             .write(to: missingIndex.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
         XCTAssertFalse(
             ModelPickerOverlay.isValidLocalFolderInstall(at: missingIndex.path),
-            "partial Flash-Next folder missing model.safetensors.index.json must be rejected in Add Folder"
+            "partial sharded Flash-Next folder missing model.safetensors.index.json must be rejected in Add Folder"
         )
 
         // Case 3: Once both `mtplx_runtime.json` and `model.safetensors.index.json`
@@ -271,6 +275,41 @@ final class ModelPickerOverlayTests: XCTestCase {
         try #"{"arch_id":"qwen4-next"}"#
             .write(to: missingRuntime.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
         XCTAssertTrue(ModelPickerOverlay.isValidLocalFolderInstall(at: missingRuntime.path))
+    }
+
+    func testAddLocalFolderAcceptsSingleFileCheckpointsAndCustomBasenameFolders() throws {
+        let root = temporaryDirectory()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. Custom local folder sharing an official Qwen3 MTPLX basename without
+        //    `.mtplx-source.json` or `mtplx_runtime.json` must NOT be falsely rejected.
+        let customQwenBasename = root.appendingPathComponent("Qwen3.8-27B-MTPLX-Optimized-Speed", isDirectory: true)
+        try makeCompleteModelFolder(at: customQwenBasename)
+        XCTAssertTrue(
+            ModelPickerOverlay.isValidLocalFolderInstall(at: customQwenBasename.path),
+            "custom local folder sharing an official basename must be accepted without official metadata"
+        )
+
+        // 2. Valid single-file official 4B Qwen3 MTPLX checkpoint (`model.safetensors`,
+        //    `mtplx_runtime.json`, `mtp.safetensors`, no shard index) must be accepted.
+        let singleFile4B = root.appendingPathComponent("Qwen3.5-4B-MTPLX-Optimized-Speed", isDirectory: true)
+        try makeCompleteModelFolder(at: singleFile4B)
+        try #"{"public_model_id":"Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed"}"#
+            .write(to: singleFile4B.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
+        try Data([1]).write(to: singleFile4B.appendingPathComponent("mtp.safetensors"))
+        XCTAssertTrue(
+            ModelPickerOverlay.isValidLocalFolderInstall(at: singleFile4B.path),
+            "valid single-file official 4B pack must be accepted"
+        )
+
+        // 3. Manual local Laguna folder (`hf download` without `.mtplx-source.json`) must be accepted.
+        let manualLaguna = root.appendingPathComponent("Laguna-S-2.1-oQ4e", isDirectory: true)
+        try makeCompleteModelFolder(at: manualLaguna)
+        XCTAssertTrue(
+            ModelPickerOverlay.isValidLocalFolderInstall(at: manualLaguna.path),
+            "manual local Laguna folder without .mtplx-source.json must be accepted in Add Folder"
+        )
     }
 
     private func temporaryDirectory() -> URL {

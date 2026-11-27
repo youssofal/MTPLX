@@ -341,12 +341,13 @@ public struct MTPLXCommandBuilder: Sendable {
         if let launchID, !launchID.isEmpty {
             arguments.append(contentsOf: ["--app-launch-id", launchID])
         }
-        // Official catalog packs — including local folders claiming or corrupting
-        // an official pack identity — go through real preflight verification on
-        // both App and CLI and never receive `--unsafe-force-unverified`.
-        // Custom HF repos and unregistered local folders that are architecture-
-        // compatible but not release-verified still attempt the real start so
-        // the app surfaces the loader result.
+        // Official catalog packs — verified via catalog id, HF cache parent,
+        // exact catalog candidate path, owner-qualified pull folder, or on-disk
+        // metadata (never bare custom folder basename alone) — go through real
+        // preflight verification on both App and CLI and never receive
+        // `--unsafe-force-unverified`. Custom HF repos and unregistered local
+        // folders that are architecture-compatible but not release-verified still
+        // attempt the real start so the app surfaces the loader result.
         if !MTPLXModelOption.representsOfficialCatalogPack(configuration.model) {
             arguments.append("--unsafe-force-unverified")
         }

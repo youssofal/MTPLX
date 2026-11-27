@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import os
 
@@ -719,9 +720,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             }
         }
 
-        // Pinned Laguna contract (`mtplx/hf_loader.py:795`, `mtplx/models/laguna_config.py`):
-        // require matching `.mtplx-source.json` revision pin, exact shard byte sizes,
-        // and exact sidecar SHA-256 digests before treating any snapshot as ready.
+        // Pinned Laguna contract (`mtplx/hf_loader.py`, `mtplx/models/laguna_config.py`):
+        // verify shard presence/byte sizes and sidecar integrity without requiring
+        // `.mtplx-source.json` (so `hf download` and manual local Laguna installs work
+        // cleanly) and memoize sidecar digests by file stat so scans never re-hash.
         let lagunaSpec = Self.currentLagunaPinnedSpec
         if let effectiveRepoID,
            effectiveRepoID.lowercased() == lagunaSpec.repoID.lowercased()
@@ -735,16 +737,17 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             }
         }
 
-        // Official Qwen / Flash-Next MTPLX packs (`mtplx/hf_loader.py:30,809,1200`):
-        // require `config.json`, `tokenizer.json`, `model.safetensors.index.json`
-        // (with every referenced shard present and non-empty), valid JSON
-        // `mtplx_runtime.json`, AND the MTP sidecar.
+        // Official Qwen / Flash-Next MTPLX packs: require `config.json`,
+        // `tokenizer.json`, a complete weight set (either indexed shards via
+        // `model.safetensors.index.json` OR an unsharded single-file
+        // `model.safetensors`), valid JSON `mtplx_runtime.json`, AND an MTP
+        // sidecar (or embedded MTP tensors).
         if let effectiveRepoID, Self.repoRequiresQwenMTPLXPayload(effectiveRepoID) {
             guard Self.isNonEmptyRegularFile(at: url.appendingPathComponent("tokenizer.json")),
-                  Self.hasCompleteIndexedWeights(at: url, indexName: "model.safetensors.index.json"),
+                  Self.hasCompleteWeightSet(at: url),
                   Self.isNonEmptyRegularFile(at: url.appendingPathComponent("mtplx_runtime.json")),
                   Self.readJSONObject(at: url.appendingPathComponent("mtplx_runtime.json").path) != nil,
-                  Self.hasMTPSidecar(at: url)
+                  Self.indexContainsEmbeddedMTP(at: url) || Self.hasMTPSidecar(at: url)
             else {
                 return false
             }
@@ -763,27 +766,49 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         sourceMarker: [String: Any]?,
         spec: LagunaPinnedSpec
     ) -> Bool {
-        guard let marker = sourceMarker,
-              let recordedRepo = Self.stringValue(marker["repo_id"])?
-                  .trimmingCharacters(in: .whitespacesAndNewlines),
-              recordedRepo.lowercased() == spec.repoID.lowercased(),
-              let recordedRevision = Self.stringValue(marker["revision"])?
-                  .trimmingCharacters(in: .whitespacesAndNewlines),
-              recordedRevision.lowercased() == spec.revision.lowercased()
-        else {
-            return false
-        }
-        if let rawSHA = marker["resolved_sha"], !(rawSHA is NSNull) {
-            guard let sha = rawSHA as? String,
-                  sha.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == spec.revision.lowercased()
-            else {
+        // When `.mtplx-source.json` is present, an explicit repo or revision
+        // mismatch still rejects stale/wrong snapshots. When absent (e.g.
+        // `hf download` or manual local folders), fall through to structural
+        // and cached sidecar checks instead of locking out valid installs.
+        if let marker = sourceMarker {
+            if let recordedRepo = Self.stringValue(marker["repo_id"])?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !recordedRepo.isEmpty,
+               recordedRepo.lowercased() != spec.repoID.lowercased()
+            {
                 return false
             }
+            if let recordedRevision = Self.stringValue(marker["revision"])?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !recordedRevision.isEmpty,
+               recordedRevision.lowercased() != spec.revision.lowercased()
+            {
+                return false
+            }
+            if let rawSHA = marker["resolved_sha"], !(rawSHA is NSNull) {
+                guard let sha = rawSHA as? String else {
+                    return false
+                }
+                let trimmedSHA = sha.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedSHA.isEmpty, trimmedSHA.lowercased() != spec.revision.lowercased() {
+                    return false
+                }
+            }
         }
+        // Fast stat-only structural completeness checks run before any sidecar
+        // hashing so partial downloads fail immediately without reading files.
         for (name, expectedSize) in spec.shardSizes {
             guard Self.regularFileSize(at: url.appendingPathComponent(name)) == expectedSize else {
                 return false
             }
+        }
+        for name in spec.sidecarSHA256.keys {
+            guard Self.isNonEmptyRegularFile(at: url.appendingPathComponent(name)) else {
+                return false
+            }
+        }
+        guard Self.hasCompleteIndexedWeights(at: url, indexName: "model.safetensors.index.json") else {
+            return false
         }
         for (name, expectedSHA256) in spec.sidecarSHA256 {
             guard Self.sha256Hex(of: url.appendingPathComponent(name)) == expectedSHA256 else {
@@ -791,6 +816,35 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             }
         }
         return true
+    }
+
+    private struct FileSHA256CacheKey: Hashable, Sendable {
+        let path: String
+        let dev: Int32
+        let ino: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private struct FileSHA256CacheState: Sendable {
+        var digests: [FileSHA256CacheKey: String] = [:]
+        var computeCount: Int = 0
+    }
+
+    private static let fileSHA256Cache = OSAllocatedUnfairLock<FileSHA256CacheState>(
+        initialState: FileSHA256CacheState()
+    )
+
+    static func resetFileSHA256CacheForTesting() {
+        fileSHA256Cache.withLock { state in
+            state.digests.removeAll()
+            state.computeCount = 0
+        }
+    }
+
+    static var fileSHA256ComputeCountForTesting: Int {
+        fileSHA256Cache.withLock { $0.computeCount }
     }
 
     private static func regularFileSize(at url: URL) -> Int64? {
@@ -811,10 +865,25 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     }
 
     private static func sha256Hex(of url: URL) -> String? {
-        let resolved = url.resolvingSymlinksInPath()
-        guard Self.regularFileSize(at: resolved) != nil,
-              let handle = try? FileHandle(forReadingFrom: resolved)
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        var st = stat()
+        guard Darwin.lstat(resolved.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG
         else {
+            return nil
+        }
+        let cacheKey = FileSHA256CacheKey(
+            path: resolved.path,
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
+        if let cached = fileSHA256Cache.withLock({ $0.digests[cacheKey] }) {
+            return cached
+        }
+        guard let handle = try? FileHandle(forReadingFrom: resolved) else {
             return nil
         }
         defer { try? handle.close() }
@@ -825,7 +894,15 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             }
             hasher.update(data: chunk)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        fileSHA256Cache.withLock { state in
+            if state.digests.count >= 512 {
+                state.digests.removeAll(keepingCapacity: true)
+            }
+            state.digests[cacheKey] = hex
+            state.computeCount += 1
+        }
+        return hex
     }
 
     private static func sourceMarkerFileList(from marker: [String: Any]?) -> [String] {
@@ -1024,49 +1101,108 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if indexNames.contains(where: { fm.fileExists(atPath: url.appendingPathComponent($0).path) }) {
             return indexNames.contains { Self.hasCompleteIndexedWeights(at: url, indexName: $0) }
         }
+        // A shard-named weight file (`model-00001-of-00002.safetensors`, etc.)
+        // implies an indexed multi-shard checkpoint whose index has not landed
+        // yet — never treat it as a complete unindexed checkpoint.
+        if Self.containsShardNamedWeightFile(at: url) {
+            return false
+        }
         // Unindexed single-file checkpoint.
         let singleWeights = url.appendingPathComponent("model.safetensors")
         return Self.isNonEmptyRegularFile(at: singleWeights)
     }
 
+    private static func containsShardNamedWeightFile(at url: URL) -> Bool {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: url,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        for entry in entries {
+            let name = entry.lastPathComponent.lowercased()
+            guard name.hasSuffix(".safetensors") || name.hasSuffix(".bin") else { continue }
+            if name.range(of: #"-\d{5}-of-\d{5}\.(safetensors|bin)$"#, options: .regularExpression) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
     /// True when `model` identifies an official catalog pack OR a local directory
-    /// representing/corrupting an official catalog pack (via folder name,
-    /// enclosing HF Hub cache `models--<owner>--<repo>` parent directory,
-    /// `.mtplx-source.json`, `mtplx-pack.json`, or `mtplx_runtime.json`), even
-    /// when `packIdentityProblem != nil`. Used to keep official packs on real
-    /// preflight verification rather than emitting `--unsafe-force-unverified`.
+    /// representing/corrupting an official catalog pack (via catalog identifier,
+    /// enclosing HF Hub cache `models--<owner>--<repo>` parent directory, exact
+    /// catalog candidate path, owner-qualified `<owner>--<repo>` pull folder, or
+    /// on-disk `.mtplx-source.json` / `mtplx-pack.json` / `mtplx_runtime.json`),
+    /// even when `packIdentityProblem != nil`. Never matches arbitrary custom local
+    /// folders by bare folder basename alone, so user fine-tunes sharing an official
+    /// basename keep `--unsafe-force-unverified`.
     public static func representsOfficialCatalogPack(_ model: String) -> Bool {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        if officialCatalog.contains(where: { $0.nameMatches(trimmed) }) {
-            return true
+
+        let cacheLookupPath = Self.canonicalFolderPath(trimmed) ?? trimmed
+        if let cacheRepoID = Self.hfCacheRepoID(fromPath: cacheLookupPath) {
+            return officialCatalog.contains(where: { $0.matchesOfficialIdentifier(cacheRepoID) })
         }
-        if let cacheRepoID = Self.hfCacheRepoID(fromPath: trimmed),
-           officialCatalog.contains(where: { $0.nameMatches(cacheRepoID) })
-        {
-            return true
-        }
+
         let expanded = Self.expand(trimmed)
+        let isLocalPath = Self.canonicalFolderPath(trimmed) != nil
+            || trimmed.hasPrefix("./")
+            || trimmed.hasPrefix("../")
+            || FileManager.default.fileExists(atPath: expanded)
+
+        if !isLocalPath {
+            return officialCatalog.contains(where: { $0.matchesOfficialIdentifier(trimmed) })
+        }
+
+        let pathString = Self.canonicalFolderPath(trimmed) ?? expanded
+        let normalizedPath = Self.normalized(pathString)
+        let canonicalPath = Self.normalized(ModelLibrary.canonicalURL(for: pathString).path)
+        for option in officialCatalog {
+            if option.localCandidates.contains(where: { candidate in
+                let expandedCandidate = Self.expand(candidate)
+                if Self.normalized(expandedCandidate) == normalizedPath {
+                    return true
+                }
+                let canonicalCandidate = Self.normalized(ModelLibrary.canonicalURL(for: expandedCandidate).path)
+                return canonicalCandidate == canonicalPath
+            }) {
+                return true
+            }
+        }
+
+        let folderName = URL(fileURLWithPath: pathString).lastPathComponent
+        if folderName.contains("--") {
+            let normalizedFolderName = Self.normalized(folderName)
+            if officialCatalog.contains(where: { Self.normalized($0.hfModelID) == normalizedFolderName }) {
+                return true
+            }
+        }
+
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory),
+        guard FileManager.default.fileExists(atPath: pathString, isDirectory: &isDirectory),
               isDirectory.boolValue
         else {
             return false
         }
-        let url = URL(fileURLWithPath: expanded, isDirectory: true)
+        let url = URL(fileURLWithPath: pathString, isDirectory: true)
         if let source = Self.readJSONObject(at: url.appendingPathComponent(".mtplx-source.json").path),
            let repoID = Self.stringValue(source["repo_id"]),
            !repoID.isEmpty,
-           officialCatalog.contains(where: { $0.nameMatches(repoID) })
+           officialCatalog.contains(where: { $0.matchesOfficialIdentifier(repoID) })
         {
             return true
         }
         if let stamp = Self.readJSONObject(at: url.appendingPathComponent("mtplx-pack.json").path) {
-            if let displayName = Self.stringValue(stamp["display_name"]),
-               !displayName.isEmpty,
-               officialCatalog.contains(where: { $0.nameMatches(displayName) })
-            {
-                return true
+            for key in ["repo_id", "public_model_id", "id", "pack_id", "display_name", "name"] {
+                if let candidate = Self.stringValue(stamp[key]),
+                   !candidate.isEmpty,
+                   officialCatalog.contains(where: { $0.matchesOfficialIdentifier(candidate) })
+                {
+                    return true
+                }
             }
             if let source = Self.stringValue(stamp["source"]),
                let recipe = Self.stringValue(stamp["recipe"])
@@ -1086,14 +1222,36 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             at: url.appendingPathComponent("mtplx_runtime.json").path
         ) {
             for candidate in [
+                Self.stringValue(runtime.rawJSON["repo_id"]),
                 runtime.publicModelID,
                 Self.stringValue(runtime.rawJSON["served_model_id"]),
+                Self.stringValue(runtime.rawJSON["model_id"]),
             ].compactMap({ $0 }) where !candidate.isEmpty {
-                if officialCatalog.contains(where: { $0.nameMatches(candidate) }) {
+                if officialCatalog.contains(where: { $0.matchesOfficialIdentifier(candidate) }) {
                     return true
                 }
             }
         }
+        return false
+    }
+
+    private func matchesOfficialIdentifier(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let effectiveText: String
+        if let urlRepo = Self.canonicalHFURLRepo(trimmed) {
+            effectiveText = urlRepo
+        } else if trimmed.contains("://") {
+            return false
+        } else {
+            effectiveText = trimmed
+        }
+        let normalized = Self.normalized(effectiveText)
+        if normalized == Self.normalized(id) { return true }
+        if normalized == Self.normalized(displayName) { return true }
+        if normalized == Self.normalized(shortName) { return true }
+        if normalized == Self.normalized(hfModelID) { return true }
+        if aliases.contains(where: { Self.normalized($0) == normalized }) { return true }
         return false
     }
 

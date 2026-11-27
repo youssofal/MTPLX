@@ -703,8 +703,9 @@ final class ModelLibraryTests: XCTestCase {
         try writeFullFlashNext(at: bareNew)
         try FileManager.default.removeItem(at: bareNew.appendingPathComponent("mtplx_runtime.json"))
 
-        // Case 2: Flash-Next Optimized Speed — newer `main` snapshot has single `model.safetensors`,
-        // `mtplx_runtime.json`, and `mtp.safetensors`, but is missing `model.safetensors.index.json`.
+        // Case 2: Flash-Next Optimized Speed — newer `main` snapshot has partial
+        // sharded weights (`model-00001-of-00002.safetensors`), `mtplx_runtime.json`,
+        // and `mtp.safetensors`, but is missing `model.safetensors.index.json`.
         // Must fall back to older valid indexed snapshot.
         let speedRepo = "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed"
         let speedDir = hub.appendingPathComponent("models--Youssofal--Qwen3.8-Flash-Next-MTPLX-Optimized-Speed", isDirectory: true)
@@ -718,8 +719,24 @@ final class ModelLibraryTests: XCTestCase {
         try "{}".write(to: speedNew.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         try "{}".write(to: speedNew.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
         try "{}".write(to: speedNew.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
-        try Data([1]).write(to: speedNew.appendingPathComponent("model.safetensors"))
+        try Data([1]).write(to: speedNew.appendingPathComponent("model-00001-of-00002.safetensors"))
         try Data([2]).write(to: speedNew.appendingPathComponent("mtp.safetensors"))
+
+        // Case 4: Valid single-file official 4B Qwen3 MTPLX checkpoint (`model.safetensors`
+        // without a shard index) must be accepted rather than falsely rejected.
+        let singleFile4BRepo = "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed"
+        let singleFile4BDir = hub.appendingPathComponent("models--Youssofal--Qwen3.5-4B-MTPLX-Optimized-Speed/snapshots/singlefile", isDirectory: true)
+        try FileManager.default.createDirectory(at: singleFile4BDir, withIntermediateDirectories: true)
+        try "{}".write(to: singleFile4BDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: singleFile4BDir.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        try #"{"arch_id":"qwen3-next-mtp"}"#
+            .write(to: singleFile4BDir.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
+        try Data([1]).write(to: singleFile4BDir.appendingPathComponent("model.safetensors"))
+        try Data([2]).write(to: singleFile4BDir.appendingPathComponent("mtp.safetensors"))
+        XCTAssertTrue(
+            MTPLXModelOption.hasCompleteInstall(at: singleFile4BDir.path, expectedRepoID: singleFile4BRepo),
+            "valid single-file Qwen3 MTPLX checkpoint must be accepted"
+        )
 
         // Case 3: Flash-Next Optimized Quality — newer `main` snapshot has `model.safetensors.index.json`
         // + `mtplx_runtime.json` + `mtp.safetensors`, but shard 2 is missing. Must fall back.
@@ -850,6 +867,108 @@ final class ModelLibraryTests: XCTestCase {
             )
             let discovered = library.discoverCompleteModels()
             XCTAssertTrue(discovered.contains { $0.reference == lagunaRepo && $0.path == expectedOld })
+        }
+    }
+
+    func testLagunaInstallWorksWithoutSourceMarkerAndCachesSidecarHashes() throws {
+        let root = temporaryDirectory()
+        let primary = root.appendingPathComponent("primary", isDirectory: true)
+        let hfHome = root.appendingPathComponent("hf_home", isDirectory: true)
+        let hub = hfHome.appendingPathComponent("hub", isDirectory: true)
+        try FileManager.default.createDirectory(at: primary, withIntermediateDirectories: true)
+
+        let lagunaRepo = "mlx-community/Laguna-S-2.1-oQ4e"
+        let pinnedRevision = MTPLXModelOption.LagunaPinnedSpec.production.revision
+        let sidecarContents: [String: Data] = [
+            "config.json": Data(#"{"model_type":"laguna"}"#.utf8),
+            "generation_config.json": Data(#"{"eos_token_id":[2,24]}"#.utf8),
+            "chat_template.jinja": Data("{{ messages }}".utf8),
+            "model.safetensors.index.json": Data(#"{"weight_map":{"language_model.embed":"model-00001-of-00001.safetensors"}}"#.utf8),
+            "tokenizer.json": Data(#"{"version":"1.0"}"#.utf8),
+            "tokenizer_config.json": Data(#"{"bos_token":"<s>"}"#.utf8),
+            "special_tokens_map.json": Data(#"{}"#.utf8),
+        ]
+        let shardData = Data(repeating: 0xCD, count: 64)
+        let testSpec = MTPLXModelOption.LagunaPinnedSpec(
+            repoID: lagunaRepo,
+            revision: pinnedRevision,
+            shardSizes: ["model-00001-of-00001.safetensors": Int64(shardData.count)],
+            sidecarSHA256: Dictionary(uniqueKeysWithValues: sidecarContents.map { name, data in
+                let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                return (name, digest)
+            })
+        )
+
+        // Simulates `hf download mlx-community/Laguna-S-2.1-oQ4e` (no `.mtplx-source.json`).
+        let lagunaDir = hub.appendingPathComponent("models--mlx-community--Laguna-S-2.1-oQ4e", isDirectory: true)
+        let hfSnap = lagunaDir.appendingPathComponent("snapshots/\(pinnedRevision)", isDirectory: true)
+        try FileManager.default.createDirectory(at: hfSnap, withIntermediateDirectories: true)
+        for (name, data) in sidecarContents {
+            try data.write(to: hfSnap.appendingPathComponent(name))
+        }
+        try shardData.write(to: hfSnap.appendingPathComponent("model-00001-of-00001.safetensors"))
+
+        // Explicit wrong-revision `.mtplx-source.json` must still fail even when files match.
+        let wrongMarkerSnap = lagunaDir.appendingPathComponent("snapshots/explicitwrongrev", isDirectory: true)
+        try FileManager.default.createDirectory(at: wrongMarkerSnap, withIntermediateDirectories: true)
+        for (name, data) in sidecarContents {
+            try data.write(to: wrongMarkerSnap.appendingPathComponent(name))
+        }
+        try shardData.write(to: wrongMarkerSnap.appendingPathComponent("model-00001-of-00001.safetensors"))
+        try JSONSerialization.data(withJSONObject: [
+            "repo_id": lagunaRepo,
+            "revision": "1111111111111111111111111111111111111111",
+        ]).write(to: wrongMarkerSnap.appendingPathComponent(".mtplx-source.json"))
+
+        try MTPLXModelOption.withLagunaPinnedSpec(testSpec) {
+            MTPLXModelOption.resetFileSHA256CacheForTesting()
+
+            XCTAssertFalse(
+                MTPLXModelOption.hasCompleteInstall(at: wrongMarkerSnap.path, expectedRepoID: lagunaRepo),
+                "explicit wrong revision in .mtplx-source.json must still be rejected"
+            )
+            XCTAssertEqual(
+                MTPLXModelOption.fileSHA256ComputeCountForTesting,
+                0,
+                "revision mismatch must fail before reading/hashing any sidecar files"
+            )
+
+            // First scan hashes the 7 sidecars once.
+            XCTAssertTrue(
+                MTPLXModelOption.hasCompleteInstall(at: hfSnap.path, expectedRepoID: lagunaRepo),
+                "hf download Laguna snapshot without .mtplx-source.json must be accepted"
+            )
+            let countAfterFirstScan = MTPLXModelOption.fileSHA256ComputeCountForTesting
+            XCTAssertEqual(countAfterFirstScan, sidecarContents.count)
+
+            // Repeated scans and library discovery must reuse the stat-keyed cache (zero re-hashing).
+            for _ in 0..<5 {
+                XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: hfSnap.path, expectedRepoID: lagunaRepo))
+            }
+            let library = ModelLibrary(
+                primaryDirectory: primary.path,
+                environment: ["HF_HOME": hfHome.path],
+                includeHuggingFaceCache: true
+            )
+            let lagunaOption = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "laguna-s21-oq4e" })
+            XCTAssertEqual(
+                lagunaOption.installedLocalPath(in: library),
+                ModelLibrary.canonicalURL(for: hfSnap.path).path
+            )
+            XCTAssertEqual(
+                MTPLXModelOption.fileSHA256ComputeCountForTesting,
+                countAfterFirstScan,
+                "repeated scans of an unchanged Laguna snapshot must not re-hash sidecars"
+            )
+
+            // Modifying a sidecar invalidates the stat-keyed cache entry immediately.
+            try Data(#"{"model_type":"laguna","edited":true}"#.utf8)
+                .write(to: hfSnap.appendingPathComponent("config.json"), options: .atomic)
+            XCTAssertFalse(
+                MTPLXModelOption.hasCompleteInstall(at: hfSnap.path, expectedRepoID: lagunaRepo),
+                "tampering a sidecar must invalidate the stat-keyed cache"
+            )
+            XCTAssertGreaterThan(MTPLXModelOption.fileSHA256ComputeCountForTesting, countAfterFirstScan)
         }
     }
 
