@@ -1356,14 +1356,25 @@ def tensor_units():
     return bool(nax_available())
 
 
-def default_tg_m(rows: int, group: int, launch_form: str | None = None) -> int:
+def default_tg_m(
+    rows: int,
+    group: int,
+    launch_form: str | None = None,
+    *,
+    window: int = 0,
+    keys: int = 0,
+) -> int:
     """Default ``TG_M`` (simdgroups per threadgroup): honors ``MTPLX_INKLING_PROMPT_FLASH_TGM`` when
     set; otherwise uses ``TG_M_WIDE = 6`` (32 Q-rows x 3 Q-heads = 96 queries/TG, 2x K/V reuse)
-    on tensor-unit GPUs at ``rows >= TG_M_WIDE_MIN_ROWS`` (1024) when ``TG_M_WIDE % group == 0``."""
+    on tensor-unit GPUs for sliding windows or short global contexts (``keys <= 4096``) at
+    ``rows >= TG_M_WIDE_MIN_ROWS`` (1024) when ``TG_M_WIDE % group == 0``. Long global attention
+    (``window == 0 and keys > 4096``) stays on ``TG_M = 3`` (+7-8% faster at 16K..128K on M5 Max)."""
     raw = os.environ.get("MTPLX_INKLING_PROMPT_FLASH_TGM", "").strip()
     if raw:
         return int(raw)
     effective_form = form() if launch_form is None else launch_form
+    if int(window) == 0 and int(keys) > 4096:
+        return TG_M
     if effective_form == "tensor" and int(rows) >= TG_M_WIDE_MIN_ROWS and group > 0 and TG_M_WIDE % group == 0:
         return TG_M_WIDE
     return TG_M
@@ -1827,7 +1838,7 @@ def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgb
     group = heads // kv_heads
     launch_form = form()
     if tg_m is None:
-        tg_m = default_tg_m(rows, group, launch_form=launch_form)
+        tg_m = default_tg_m(rows, group, launch_form=launch_form, window=int(window), keys=int(keys))
     if tg_m % group:
         raise ValueError("a threadgroup holds whole sets of the heads a key/value head serves")
     tg_rows = (tg_m // group) * 16
