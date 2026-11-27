@@ -518,9 +518,10 @@ STAGE_X_ENV = "MTPLX_INKLING_PROMPT_EXPERTS_STAGE_X"
 
 def stage_x_enabled():
     """Whether M5 NAX ``PRODUCT_WIDE`` cooperatively stages ``x`` and weights in a single-buffered
-    threadgroup tile (15 KB for 2x4 -> 2 TGs/core, 4x fewer ``x`` reads). Default ON;
-    ``MTPLX_INKLING_PROMPT_EXPERTS_STAGE_X=0`` restores double-buffered weights + direct ``x`` reads."""
-    return os.environ.get(STAGE_X_ENV, "1").strip().lower() not in ("0", "off", "false", "no")
+    threadgroup tile (15 KB for 2x4). Default OFF on M5 Max (measured +2.3..4.2 ms/chunk on NVFP4
+    and +1.0..1.1 ms/chunk on MXFP8 vs double-buffered ``decoded[2]`` due to the extra barrier per
+    K-step); set ``MTPLX_INKLING_PROMPT_EXPERTS_STAGE_X=1`` to enable."""
+    return os.environ.get(STAGE_X_ENV, "0").strip().lower() not in ("0", "off", "false", "no", "")
 
 
 PRODUCT_WIDE = """

@@ -754,9 +754,9 @@ def test_stage_x_and_prompt_glue_vec_switches_and_threadgroup_selectors(monkeypa
     from mtplx.models.inkling import expert_fusion as EF, launch_limits
     from mtplx.models.inkling.fast import prompt_experts as PE
 
-    # prompt_experts STAGE_X switch
+    # prompt_experts STAGE_X switch (default OFF after M5 Max hardware A/B showed double-buffered decoded[2] wins)
     monkeypatch.delenv(PE.STAGE_X_ENV, raising=False)
-    assert PE.stage_x_enabled() is True
+    assert PE.stage_x_enabled() is False
     for off in ("0", "off", "false", "no", "FALSE"):
         monkeypatch.setenv(PE.STAGE_X_ENV, off)
         assert PE.stage_x_enabled() is False
