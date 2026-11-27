@@ -4,10 +4,15 @@ import os
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models.cache import (
+    ArraysCache,
+    BatchKVCache,
+    BatchRotatingKVCache,
+    KVCache,
+)
 
-from .cache import WindowCache
-from .model import linear
+from .cache import WindowCache, rollback_batch_kv_cache
+from .model import linear, temporal_order_kv
 from .precision import AffineWeight
 
 DRAFT_HEAD_BITS_ENV = "MTPLX_INKLING_DRAFT_HEAD_BITS"
@@ -98,6 +103,8 @@ def _one_launch_mix(features):
     if len(features) != 4 or mx.default_device() != mx.gpu or not mx.metal.is_available():
         return False
     shape = features[0].shape
+    if shape[0] != 1:
+        return False
     return all(h.shape == shape for h in features)
 
 
@@ -152,15 +159,19 @@ class DraftBlock(nn.Module):
         )
 
     def observe(self, features, entry):
+        is_batched = (
+            isinstance(entry, (BatchKVCache, BatchRotatingKVCache))
+            or getattr(entry, "left_padding", None) is not None
+        )
         pos = entry.offset
-        if self.window and features.shape[1] > self.window:
+        if not is_batched and self.window and features.shape[1] > self.window:
             skip = features.shape[1] - self.window
-            pos += skip
-            entry.offset += skip
+            pos = pos + skip
+            entry.offset = entry.offset + skip
             features = features[:, -self.window :]
         keys = self.normalize(self.heads(features, "k_ctx"), "self_attn.k_norm_ctx")
         keys, values = self.rotate(keys, pos), self.heads(features, "v_ctx")
-        if self.window and features.shape[1] > 1:
+        if not is_batched and self.window and features.shape[1] > 1:
             # Lane F1: several rows straight into the ring the next round rebuilds (the same
             # arrays and counters, no host wait there); the generic path where it declines.
             from .fast.draft_ring import observe_rows
@@ -170,6 +181,45 @@ class DraftBlock(nn.Module):
         entry.update_and_fetch(keys, values)
 
     def attend(self, x, entry):
+        is_batched = (
+            isinstance(entry, (BatchKVCache, BatchRotatingKVCache))
+            or getattr(entry, "left_padding", None) is not None
+        )
+        if is_batched:
+            if self.window:
+                key, value = temporal_order_kv(entry)
+                lp = entry.left_padding
+                if key.shape[2] > self.window:
+                    drop = key.shape[2] - self.window
+                    key = key[:, :, -self.window :]
+                    value = value[:, :, -self.window :]
+                    lp = lp - drop
+            else:
+                key = entry.keys[..., : entry._idx, :]
+                value = entry.values[..., : entry._idx, :]
+                lp = entry.left_padding
+            q = self.rotate(
+                self.normalize(self.heads(x, "q"), "self_attn.q_norm"), entry.offset
+            )
+            k = self.rotate(
+                self.normalize(self.heads(x, "k"), "self_attn.k_norm"), entry.offset
+            )
+            ctx_len = int(key.shape[2])
+            blk_len = int(k.shape[2])
+            valid_ctx = mx.arange(ctx_len, dtype=mx.int32)[None, :] >= lp[:, None]
+            valid_blk = mx.ones((x.shape[0], blk_len), dtype=mx.bool_)
+            mask = mx.concatenate([valid_ctx, valid_blk], axis=1)[:, None, None, :]
+            out = mx.fast.scaled_dot_product_attention(
+                q,
+                mx.concatenate([key, k], axis=2),
+                mx.concatenate([value, self.heads(x, "v")], axis=2),
+                scale=self.cfg["head_dim"] ** -0.5,
+                mask=mask,
+            )
+            return linear(
+                out.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1),
+                self.w["self_attn.o_proj.weight"],
+            )
         key, value = entry.state
         if self.window:
             key = entry._temporal_order(entry.keys)[:, :, -self.window :]
@@ -285,6 +335,24 @@ class Drafter(nn.Module):
             [h[:, -1:] for h in captures], -1, self.markov["dflare_norm.weight"]
         )
 
+    def observe_batch(self, captures, cache, kept_by_row, total: int):
+        """Observe verified target captures for ``B`` concurrent rows with ragged
+        committed counts ``kept_by_row`` (each in ``1..total``)."""
+        kept = [int(k) for k in kept_by_row]
+        for row, block in enumerate(self.blocks):
+            features = self.mix(captures, row, block.w["dflare_norm.weight"])
+            block.observe(features, cache[row])
+            rollback_batch_kv_cache(cache[row], kept, total)
+        if len(set(kept)) == 1:
+            last_idx = kept[0] - 1
+            last_captures = [h[:, last_idx : last_idx + 1, :] for h in captures]
+        else:
+            idx = mx.array([k - 1 for k in kept], dtype=mx.int32)[:, None, None]
+            last_captures = [mx.take_along_axis(h, idx, axis=1) for h in captures]
+        cache[-1][0] = self.mix(
+            last_captures, -1, self.markov["dflare_norm.weight"]
+        )
+
     def fold(self, head):
         if self.folded is None:
             w, b = self.markov["hidden_out.weight"], self.markov["hidden_out.bias"]
@@ -352,3 +420,70 @@ class Drafter(nn.Module):
             )
             guesses.append(prev)
         return mx.stack(guesses, axis=-1)[0]
+
+    def propose_batch(self, target, anchors, cache, count, *, select_tokens=None):
+        """Propose ``count`` draft tokens for ``B`` concurrent rows in one pass.
+
+        Shares all drafter transformer, LM head, and Markov head weight reads
+        across the entire batch. ``anchors`` is a length-``B`` sequence or 1D
+        ``mx.array`` of anchor token ids. When ``select_tokens`` is provided,
+        it is called as ``select_tokens(step_idx, scores_bxv)`` and must return
+        a length-``B`` ``mx.array`` of integer token ids. Returns an
+        ``[B, count]`` ``int32`` array.
+        """
+        if not 1 <= count < self.width:
+            raise ValueError("DSpark proposal count exceeds its trained block")
+        anchor_arr = (
+            anchors.astype(mx.int32).reshape(-1)
+            if isinstance(anchors, mx.array)
+            else mx.array([int(a) for a in anchors], dtype=mx.int32)
+        )
+        batch = int(anchor_arr.shape[0])
+        embed = target.embed_tokens(anchor_arr[:, None])
+        dtype = embed.dtype
+        masks = mx.broadcast_to(self.mask, (batch, self.width - 1, embed.shape[-1]))
+        h, residual = mx.concatenate([embed, masks], axis=1), None
+        for i, block in enumerate(self.blocks):
+            h, residual = block(h, residual, cache[i])
+        h = mx.fast.rms_norm(
+            h.astype(mx.float32) + residual.astype(mx.float32),
+            self.output_norm,
+            self.cfg["rms_norm_eps"],
+        ).astype(dtype)[:, 1 : count + 1]
+        base = linear(h, self.draft_head(target))[..., : self.vocab]
+        rank = self.cfg["markov_rank"]
+        weights = self.markov["rnn_proj.weight"].astype(mx.float32)
+        inputs = mx.concatenate([h, mx.broadcast_to(cache[-1][0], h.shape)], axis=-1)
+        conditioned = linear(
+            inputs.astype(mx.float32), weights[:, 2 * rank :]
+        ) + self.markov["rnn_proj.bias"].astype(mx.float32)
+        folded = self.fold(target.unembed)
+        state, prev = mx.zeros((batch, rank), dtype), anchor_arr
+        guesses = []
+        for i in range(count):
+            step_in = mx.concatenate(
+                [state, self.markov["markov_w1.weight"][prev]], axis=-1
+            )
+            update = (
+                linear(step_in.astype(mx.float32), weights[:, : 2 * rank])
+                + conditioned[:, i]
+            ).astype(dtype)
+            gate, candidate, output = mx.split(update, 3, axis=-1)
+            gate = mx.sigmoid(gate.astype(mx.float32)).astype(dtype)
+            state = gate * state + (1 - gate) * mx.tanh(
+                candidate.astype(mx.float32)
+            ).astype(dtype)
+            signal = mx.tanh(output.astype(mx.float32)).astype(dtype)
+            bias = mx.addmm(folded[:, -1], signal, folded[:, :-1].T)
+            scores = base[:, i] + bias
+            if select_tokens is None:
+                prev = mx.argmax(scores, axis=-1).astype(mx.int32)
+            else:
+                chosen = select_tokens(i, scores)
+                prev = (
+                    chosen.astype(mx.int32).reshape(batch)
+                    if isinstance(chosen, mx.array)
+                    else mx.array([int(t) for t in chosen], dtype=mx.int32)
+                )
+            guesses.append(prev)
+        return mx.stack(guesses, axis=1)

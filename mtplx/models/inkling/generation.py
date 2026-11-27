@@ -41,6 +41,12 @@ from .protocol import completion_text
 from .sampling import NativeDrawsAhead, draw_native, is_native_sampler
 from mtplx.token_ids import token_id_bytes
 from . import default_draft_depth
+from .batch_generation import (
+    InklingBatchRequest,
+    InklingBatchResult,
+    InklingMTPBatchService,
+    generate_batch,
+)
 
 
 def served_proposals(device_ok, draft_temperature, proposals, dspark_tokens, *, draft_config=None):

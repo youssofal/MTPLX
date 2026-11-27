@@ -5,7 +5,13 @@ import contextlib
 import contextvars
 
 import mlx.core as mx
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models.cache import (
+    ArraysCache,
+    BatchKVCache,
+    BatchRotatingKVCache,
+    KVCache,
+    RotatingKVCache,
+)
 
 _PROMPT_ROWS: contextvars.ContextVar = contextvars.ContextVar("inkling_prompt_rows", default=None)
 
@@ -110,3 +116,213 @@ class WindowCache(RotatingKVCache):
                 (self.keep, self.max_size, self.offset, min(self._idx, self.max_size)),
             )
         )
+
+
+def _chronological_batch_rotating(kv: BatchRotatingKVCache):
+    """Return chronological ``(keys, values)`` sliced to the valid prefix of ``kv``."""
+    keys, values = kv.keys, kv.values
+    if kv.rotated and keys.shape[2]:
+        shift = kv._idx % keys.shape[2]
+        if shift:
+            keys = mx.roll(keys, -shift, axis=2)
+            values = mx.roll(values, -shift, axis=2)
+        return keys, values, keys.shape[2]
+    valid = min(int(kv._idx), int(keys.shape[2]))
+    if keys.shape[2] > valid:
+        keys = keys[..., :valid, :]
+        values = values[..., :valid, :]
+    return keys, values, valid
+
+
+def _shift_rows_right(tensor: mx.array, shifts: list[int], width: int) -> mx.array:
+    """Shift each batch row ``b`` right by ``shifts[b]`` within ``tensor[..., :width, :]``.
+
+    Positions ``[0, shifts[b])`` are clamped to index 0 (masked out by
+    ``left_padding`` on every subsequent attention call) and never read wrapped
+    rejected tail entries.
+    """
+    col = mx.arange(width, dtype=mx.int32)[None, :] - mx.array(shifts, dtype=mx.int32)[:, None]
+    idx = mx.maximum(col, 0)
+    return mx.take_along_axis(tensor, idx[:, None, :, None], axis=2)
+
+
+def rollback_batch_kv_cache(kv, kept_by_row, total: int) -> None:
+    """Roll back a batched KV cache per row after verifying ``total`` tokens.
+
+    Each batch row ``b`` retains ``kept_by_row[b]`` tokens (``1 <= kept <= total``)
+    and drops ``rejected[b] = total - kept_by_row[b]`` tokens.
+
+    - Common rejected suffix ``min(rejected)`` is trimmed from the right once.
+    - Rows that rejected more than ``min(rejected)`` shift right behind added
+      ``left_padding``, aligning all rows' newest committed tokens at the right
+      edge of the active logical slice.
+    - ``left_padding`` is materialized on the host so subsequent batched
+      attention or extraction calls never stall on a pending GPU addition.
+    - For ``BatchRotatingKVCache``, negative ``left_padding`` from prior ring
+      wraps is clamped to ``>= 0`` before shifting so wrapped slots can never
+      leak into attention, and the retained ring is bounded to ``kv.max_size``.
+    """
+    total = int(total)
+    kept = [int(k) for k in kept_by_row]
+    if not kept or any(not 1 <= k <= total for k in kept):
+        raise ValueError(
+            f"Each batch row must keep between 1 and {total} verified tokens; got {kept}"
+        )
+    rejected = [total - k for k in kept]
+    if kv.keys is None or kv.values is None:
+        return
+
+    if isinstance(kv, BatchRotatingKVCache):
+        keys, values, valid_len = _chronological_batch_rotating(kv)
+        common = min(rejected)
+        extra = [r - common for r in rejected]
+        new_len = max(0, valid_len - common)
+        if common > 0:
+            keys = keys[..., :new_len, :]
+            values = values[..., :new_len, :]
+        raw_lp = [int(x) for x in kv.left_padding.tolist()]
+        if any(extra) and new_len > 0:
+            keys = _shift_rows_right(keys, extra, new_len)
+            values = _shift_rows_right(values, extra, new_len)
+            lp_after = [max(0, p) + e for p, e in zip(raw_lp, extra)]
+        else:
+            lp_after = [max(0, p) for p in raw_lp]
+        drop = max(0, new_len - int(kv.max_size))
+        if drop > 0:
+            keys = keys[..., drop:, :]
+            values = values[..., drop:, :]
+            new_len -= drop
+            lp_after = [max(0, p - drop) for p in lp_after]
+        kv.keys = keys
+        kv.values = values
+        kv.left_padding = mx.array(lp_after, dtype=kv.left_padding.dtype)
+        if any(rejected):
+            kv.offset = kv.offset - mx.array(rejected, dtype=kv.offset.dtype)
+        kv._idx = new_len
+        kv._offset = new_len
+        kv.rotated = False
+        return
+
+    if isinstance(kv, BatchKVCache):
+        if not any(rejected):
+            return
+        common = min(rejected)
+        extra = [r - common for r in rejected]
+        new_len = max(0, int(kv._idx) - common)
+        if any(extra) and new_len > 0:
+            k_pre = _shift_rows_right(kv.keys[..., :new_len, :], extra, new_len)
+            v_pre = _shift_rows_right(kv.values[..., :new_len, :], extra, new_len)
+            if kv.keys.shape[2] == new_len:
+                kv.keys = k_pre
+                kv.values = v_pre
+            else:
+                kv.keys[..., :new_len, :] = k_pre
+                kv.values[..., :new_len, :] = v_pre
+            raw_lp = [int(x) for x in kv.left_padding.tolist()]
+            kv.left_padding = mx.array(
+                [p + e for p, e in zip(raw_lp, extra)],
+                dtype=kv.left_padding.dtype,
+            )
+        kv._idx = new_len
+        kv.offset = kv.offset - mx.array(rejected, dtype=kv.offset.dtype)
+        return
+
+    raise TypeError(
+        f"Unsupported batched KV cache type for per-row rollback: {type(kv).__name__}"
+    )
+
+
+def rollback_batch_conv_tape(conv, tape, kept_by_row, total: int) -> None:
+    """Restore each row's short-convolution tail at its own committed position.
+
+    ``tape`` maps convolution slot index -> ``[B, prefix + total, width]``
+    float32 history captured during the batched verify forward. Row ``b`` keeps
+    the ``prefix`` rows immediately ending at committed position ``kept[b]``,
+    i.e. ``history[b, kept[b] : kept[b] + prefix, :]``.
+    """
+    if not tape:
+        return
+    total = int(total)
+    kept = [int(k) for k in kept_by_row]
+    uniform = len(set(kept)) == 1
+    for slot, history in tape.items():
+        prefix = int(history.shape[1]) - total
+        if uniform:
+            start = kept[0]
+            conv[slot] = history[:, start : start + prefix, :]
+        else:
+            idx = (
+                mx.array(kept, dtype=mx.int32)[:, None]
+                + mx.arange(prefix, dtype=mx.int32)[None, :]
+            )
+            conv[slot] = mx.take_along_axis(history, idx[:, :, None], axis=1)
+
+
+def merge_inkling_caches(caches):
+    """Merge ``B`` solo Inkling caches into one batched cache list.
+
+    Accepts trunk-only caches (from ``Model.make_cache()``) or full runtime
+    caches (``InklingRuntime.make_cache()``, trunk + drafter).
+    """
+    if not caches:
+        raise ValueError("merge_inkling_caches requires at least one cache")
+    merged = []
+    for entries in zip(*caches):
+        first = entries[0]
+        if isinstance(first, RotatingKVCache):
+            merged.append(BatchRotatingKVCache.merge(list(entries)))
+        elif isinstance(first, KVCache):
+            merged.append(BatchKVCache.merge(list(entries)))
+        elif isinstance(first, ArraysCache):
+            merged.append(ArraysCache.merge(list(entries)))
+        elif isinstance(first, (BatchRotatingKVCache, BatchKVCache)):
+            out = first
+            for other in entries[1:]:
+                out.extend(other)
+            merged.append(out)
+        else:
+            merged.append(type(first).merge(list(entries)))
+    return merged
+
+
+def extend_inkling_batch_cache(dst, src) -> None:
+    """In-place append rows of ``src`` batched cache onto ``dst``."""
+    if len(dst) != len(src):
+        raise ValueError(
+            f"Inkling batch cache length mismatch: {len(dst)} vs {len(src)}"
+        )
+    for d, s in zip(dst, src):
+        d.extend(s)
+
+
+def filter_inkling_batch_cache(cache, keep_indices) -> None:
+    """In-place keep only ``keep_indices`` rows in every entry of ``cache``."""
+    idx = (
+        keep_indices
+        if isinstance(keep_indices, mx.array)
+        else mx.array([int(i) for i in keep_indices], dtype=mx.int32)
+    )
+    for entry in cache:
+        entry.filter(idx)
+
+
+def extract_inkling_batch_cache(cache, idx: int):
+    """Extract row ``idx`` from a batched Inkling cache into a solo cache list.
+
+    Rotating entries are returned as ``WindowCache`` instances so session-bank
+    metadata and one-copy invariants remain intact.
+    """
+    idx = int(idx)
+    solo = []
+    for entry in cache:
+        if isinstance(entry, BatchRotatingKVCache):
+            extracted = entry.extract(idx)
+            win = WindowCache(max_size=int(extracted.max_size))
+            win.keys = extracted.keys
+            win.values = extracted.values
+            win.offset = int(extracted.offset)
+            win._idx = int(extracted._idx)
+            solo.append(win)
+        else:
+            solo.append(entry.extract(idx))
+    return solo

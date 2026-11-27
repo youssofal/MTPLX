@@ -3551,6 +3551,13 @@ def _validate_mtp_batch_settings(args: argparse.Namespace) -> None:
     model_type = (
         str(config.get("model_type") or "").strip().lower() if config is not None else ""
     )
+    if model_type == "inkling2_loop":
+        if str(getattr(args, "generation_mode", "")) != "mtp":
+            raise A3BMTPBatchInstallError("mtp_batch requires generation_mode=mtp")
+        if not bool(getattr(args, "load_mtp", False)):
+            raise A3BMTPBatchInstallError("mtp_batch requires load_mtp=true")
+        _require_mlx_lm_arrays_cache_fix()
+        return
     if model_type and model_type != "qwen3_5_moe":
         raise A3BMTPBatchInstallError(
             "--scheduler-mode mtp_batch serves the Qwen 3.6 35B-A3B packs only, and "
@@ -3991,7 +3998,10 @@ class ServerState:
                 f"admission_cap={HYPER_ADMISSION_CAP} width=1 "
                 "passthrough=serial_b1 (singleton chassis; width seam idle)"
             )
-        if scheduler_config.mode == SchedulerMode.MTP_BATCH:
+        if (
+            scheduler_config.mode == SchedulerMode.MTP_BATCH
+            and getattr(self.runtime, "backend_id", None) != "inkling2_loop"
+        ):
             self.mtp_batch_omit_speculative_bonus = str(
                 os.environ.get("MTPLX_OMIT_SPECULATIVE_BONUS", "")
             ).strip().lower() in {"1", "true", "yes", "on"}
@@ -4472,6 +4482,33 @@ class ServerState:
             if self.mtp_batch_lane is not None
             else None
         )
+        self.inkling_mtp_batch_service = None
+        if (
+            getattr(self.runtime, "backend_id", None) == "inkling2_loop"
+            and getattr(self.runtime, "drafter", None) is not None
+        ):
+            from mtplx.models.inkling.batch_generation import InklingMTPBatchService
+
+            sched_dict = scheduler_config.to_dict()
+            inkling_batch_max = max(
+                2,
+                int(
+                    sched_dict.get("decode_batch_max")
+                    or sched_dict.get("max_active_requests")
+                    or 8
+                ),
+            )
+            self.inkling_mtp_batch_service = InklingMTPBatchService(
+                self,
+                decode_batch_max=inkling_batch_max,
+                batch_wait_s=max(0.005, float(sched_dict.get("batch_wait_ms") or 10.0) / 1000.0),
+                depth=getattr(args, "depth", None),
+            )
+            if scheduler_config.mode == SchedulerMode.MTP_BATCH:
+                _startup_line(
+                    "[5/6] Scheduler: Inkling batched speculative decoding enabled "
+                    f"(decode_batch_max={inkling_batch_max})"
+                )
         self.warmup_status = _run_startup_warmup(self)
 
     def _smart_fan_activity_probe(self) -> bool:
@@ -5073,7 +5110,17 @@ class _BatchedARGenerationService:
                     )
                 )
             return False
-        if not self._cache_supports_batch_history_merge(restored.cache):
+        restored_cache = restored.cache
+        if (
+            getattr(self.state.runtime, "backend_id", None) == "inkling2_loop"
+            and isinstance(restored_cache, list)
+            and hasattr(self.state.runtime, "trunk_entries")
+        ):
+            # InklingRuntime.make_cache() appends drafter entries after the
+            # trunk entries; BatchGenerator calls runtime.model directly, which
+            # expects only the trunk's per-visit (kv, conv) entries.
+            restored_cache = list(restored_cache[: int(self.state.runtime.trunk_entries)])
+        if not self._cache_supports_batch_history_merge(restored_cache):
             # mlx-lm BatchGenerator requires history caches to expose merge().
             # MTPLX's sustained paged KV cache is exact for the serial MTP path
             # but not mergeable in BatchGenerator yet, so AR batching must treat
@@ -5097,7 +5144,7 @@ class _BatchedARGenerationService:
             # tokens. The serial MTP lane owns vision; treat as a miss here.
             job.cache_miss_reason = "ar_batch_vision_keyed_entry"
             return False
-        job.insert_cache = restored.cache
+        job.insert_cache = restored_cache
         job.insert_all_tokens = list(restored.entry.token_ids)
         job.insert_prompt_ids = list(job.prompt_ids[prefix_len:])
         job.cached_tokens = prefix_len
@@ -5132,7 +5179,13 @@ class _BatchedARGenerationService:
         prefix_tokens = list(candidates[0].prompt_ids[:prefix_len])
         if not prefix_tokens:
             return
-        cache = self.state.runtime.make_cache()
+        is_inkling = getattr(self.state.runtime, "backend_id", None) == "inkling2_loop"
+        make_ar_cache = (
+            self.state.runtime.model.make_cache
+            if is_inkling and hasattr(self.state.runtime.model, "make_cache")
+            else self.state.runtime.make_cache
+        )
+        cache = make_ar_cache()
         if not self._cache_supports_batch_history_merge(cache):
             for job in candidates:
                 job.request_observability["ar_batch_shared_prefix_skipped"] = (
@@ -5145,11 +5198,18 @@ class _BatchedARGenerationService:
 
             prefill_started = time.perf_counter()
             with attention_phase("prefill"):
-                logits = self.state.runtime.forward_ar(
-                    mx.array([prefix_tokens]),
-                    cache=cache,
-                    return_hidden=False,
-                )
+                if is_inkling:
+                    logits = self.state.runtime.model(
+                        mx.array([prefix_tokens]),
+                        cache=cache,
+                        return_hidden=False,
+                    )
+                else:
+                    logits = self.state.runtime.forward_ar(
+                        mx.array([prefix_tokens]),
+                        cache=cache,
+                        return_hidden=False,
+                    )
             _owner_settled_eval(logits, [entry.state for entry in cache])
             prefill_s = time.perf_counter() - prefill_started
             snapshot_started = time.perf_counter()
@@ -5168,7 +5228,7 @@ class _BatchedARGenerationService:
             (job for job in candidates if job.session_bank is not None),
             None,
         )
-        if bank_owner is not None:
+        if bank_owner is not None and not is_inkling:
             try:
                 put_snapshot = getattr(bank_owner.session_bank, "put_snapshot", None)
                 if callable(put_snapshot):
@@ -5193,7 +5253,7 @@ class _BatchedARGenerationService:
             if index == 0:
                 job.insert_cache = cache
             else:
-                cloned_cache = self.state.runtime.make_cache()
+                cloned_cache = make_ar_cache()
                 restore_cache(cloned_cache, snapshot)
                 job.insert_cache = cloned_cache
             job.insert_all_tokens = list(prefix_tokens)
@@ -21286,6 +21346,7 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
     mtp_batch_stats: dict[str, Any] = {}
     mtp_batch_lane = getattr(state, "mtp_batch_lane", None)
     mtp_batch_service = getattr(state, "mtp_batch_service", None)
+    inkling_mtp_batch_service = getattr(state, "inkling_mtp_batch_service", None)
     b1_exact_serial = bool(
         config.mode == SchedulerMode.MTP_BATCH
         and getattr(mtp_batch_lane, "numerics_profile", None) == "b1-exact"
@@ -21293,6 +21354,13 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
     if mtp_batch_service is not None and hasattr(mtp_batch_service, "snapshot"):
         try:
             mtp_batch_stats = dict(mtp_batch_service.snapshot())
+        except Exception as exc:
+            mtp_batch_stats = {"error": str(exc)}
+    elif inkling_mtp_batch_service is not None and hasattr(
+        inkling_mtp_batch_service, "snapshot"
+    ):
+        try:
+            mtp_batch_stats = dict(inkling_mtp_batch_service.snapshot())
         except Exception as exc:
             mtp_batch_stats = {"error": str(exc)}
     try:
@@ -32441,7 +32509,287 @@ def _use_live_ar_batch(
 
 def _use_live_mtp_batch(state: ServerState, *, effective_mode: str) -> bool:
     config = _scheduler_config_from_args(state.args)
+    if getattr(getattr(state, "runtime", None), "backend_id", None) == "inkling2_loop":
+        return False
     return config.mode == SchedulerMode.MTP_BATCH and effective_mode == "mtp"
+
+
+def _inkling_mtp_batch_enabled_env() -> bool:
+    raw = os.environ.get("MTPLX_INKLING_MTP_BATCH")
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _use_live_inkling_mtp_batch(
+    state: ServerState,
+    *,
+    effective_mode: str,
+    kwargs: dict[str, Any],
+) -> tuple[bool, bool]:
+    """Return ``(use_inkling_batch, checked_concurrency_window)``.
+
+    Routes Inkling 2 Mini MTP requests through ``state.inkling_mtp_batch_service``
+    when ``--scheduler-mode mtp_batch`` is active, or when concurrent requests
+    arrive under ``ar_batch`` / ``cooperative`` / ``mtp_cohort_experimental``.
+    Lone requests (``B == 1``) remain on the untouched solo fast path.
+    """
+    if not _inkling_mtp_batch_enabled_env():
+        return False, False
+    if getattr(getattr(state, "runtime", None), "backend_id", None) != "inkling2_loop":
+        return False, False
+    if effective_mode != "mtp":
+        return False, False
+    service = getattr(state, "inkling_mtp_batch_service", None)
+    if service is None:
+        return False, False
+    obs = kwargs.get("request_observability") or {}
+    if (
+        bool(obs.get("warmup"))
+        or bool(kwargs.get("background_request"))
+        or kwargs.get("constraint_spec") is not None
+        or kwargs.get("client_controls")
+        or kwargs.get("first_token_logprobs_top_k") is not None
+        or kwargs.get("vision_splice") is not None
+    ):
+        return False, False
+    config = _scheduler_config_from_args(state.args)
+    if config.mode == SchedulerMode.MTP_BATCH:
+        return True, True
+    if config.mode not in {
+        SchedulerMode.AR_BATCH,
+        SchedulerMode.COOPERATIVE,
+        SchedulerMode.MTP_COHORT_EXPERIMENTAL,
+    }:
+        return False, False
+    wait_s = max(0.0, float(config.to_dict()["batch_wait_ms"]) / 1000.0)
+    deadline = time.perf_counter() + wait_s
+    while True:
+        snap: dict[str, Any] = {}
+        if hasattr(service, "snapshot"):
+            try:
+                snap = dict(service.snapshot())
+            except Exception:
+                snap = {}
+        if (
+            _dashboard_in_flight_count(state) > 1
+            or int(snap.get("pending") or 0) > 0
+            or int(snap.get("active") or 0) > 0
+        ):
+            return True, True
+        if time.perf_counter() >= deadline:
+            return False, True
+        time.sleep(0.001)
+
+
+def _finalize_inkling_mtp_batch_generation(
+    state: ServerState,
+    prompt_ids: list[int],
+    generated: dict[str, Any],
+    *,
+    session_id: str | None,
+    request_observability: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Finalize one Inkling request completed inside ``InklingMTPBatchService``."""
+    raw_stats = dict(generated.get("stats") or {})
+    generation_elapsed_s = float(generated.get("elapsed_s") or 0.0)
+    carried_request_elapsed_s = float(
+        generated.get("request_elapsed_s")
+        or raw_stats.get("request_elapsed_s")
+        or generation_elapsed_s
+    )
+    request_started_value = raw_stats.get("request_started_s")
+    request_started_s = (
+        float(request_started_value)
+        if request_started_value is not None
+        else time.perf_counter() - carried_request_elapsed_s
+    )
+    token_times = [float(value) for value in generated.pop("_token_times", [])]
+    generation_limits = dict(generated.pop("_generation_limits", {}) or {})
+    completion_tokens = _effective_completion_tokens(
+        generated_tokens=list(generated.get("tokens") or []),
+        streamed_token_times=token_times,
+    )
+    request_elapsed_s = max(
+        carried_request_elapsed_s,
+        time.perf_counter() - request_started_s,
+    )
+    generated["request_elapsed_s"] = request_elapsed_s
+    raw_stats["request_elapsed_s"] = request_elapsed_s
+    raw_stats.setdefault("elapsed_s", generation_elapsed_s)
+    stats = _repair_streamed_generation_stats(
+        raw_stats,
+        completion_tokens=completion_tokens,
+        elapsed_s=generation_elapsed_s,
+    )
+    spec_depth = int(stats.get("speculative_depth") or 0)
+    session_cache_hit = bool(stats.get("session_cache_hit") or False)
+    cache_miss_reason = None if session_cache_hit else stats.get("cache_miss_reason")
+    session_restore_mode = str(stats.get("session_restore_mode") or "cold")
+    envelope = _metrics_envelope(
+        stats=stats,
+        prompt_tokens=len(prompt_ids),
+        completion_tokens=completion_tokens,
+        request_elapsed_s=request_elapsed_s,
+        token_times=token_times,
+        request_started_s=request_started_s,
+        lock_wait_time_s=float(stats.get("queue_wait_s") or 0.0),
+        session_id=session_id,
+        session_cache_hit=session_cache_hit,
+        cache_miss_reason=cache_miss_reason,
+        session_restore_mode=session_restore_mode,
+        mtp_depth=spec_depth,
+        generation_limits=generation_limits,
+    )
+    envelope.update(
+        {
+            key: stats[key]
+            for key in (
+                "scheduler_lane",
+                "scheduler_mode",
+                "scheduler_policy",
+                "request_id",
+                "queue_wait_s",
+                "active_batch_size",
+                "mtp_batch_real_width",
+                "mtp_disabled_reason",
+                "server_seed",
+            )
+            if key in stats
+        }
+    )
+    envelope["generation_mode"] = "mtp"
+    envelope["requested_mtp_depth"] = spec_depth
+    envelope["requested_speculative_depth"] = spec_depth
+    envelope["speculative_depth"] = spec_depth
+    if request_observability:
+        for k, v in request_observability.items():
+            if k not in {"scheduler_lane", "active_batch_size", "mtp_batch_real_width"}:
+                envelope[k] = v
+    cleanup = _auto_clear_mlx_cache_after_completed_request(
+        state,
+        session_id=session_id,
+        request_observability=request_observability,
+    )
+    if cleanup is not None:
+        envelope["mlx_cache_cleanup"] = cleanup
+    envelope.update(_mlx_allocator_public_stats())
+    stats.update(envelope)
+    stats.update(_generation_truth_stats(state, "mtp"))
+    stats["server_elapsed_s"] = request_elapsed_s
+    stats["server_tok_s"] = (
+        completion_tokens / request_elapsed_s if request_elapsed_s > 0 else 0.0
+    )
+    if not bool(envelope.get("warmup")):
+        _append_metrics_row(state, dict(envelope))
+        state.last_request_at = time.time()
+        state.requests_completed += 1
+    _dashboard_record_completion(state, envelope=envelope, stats=stats)
+    generated["stats"] = _json_safe(stats)
+    generated["completion_tokens"] = completion_tokens
+    generated["tok_s"] = stats.get("decode_tok_s") or generated.get("tok_s") or 0.0
+    generated["end_to_end_tok_s"] = stats["server_tok_s"]
+    return generated
+
+
+def _run_inkling_mtp_batch_generation_dispatched(
+    state: ServerState,
+    prompt_ids: list[int],
+    *,
+    response_id: str | None,
+    kwargs: dict[str, Any],
+) -> dict[str, Any]:
+    from mtplx.models.inkling.batch_generation import InklingBatchRequest
+
+    service = getattr(state, "inkling_mtp_batch_service", None)
+    if service is None:
+        raise RuntimeError("Inkling MTP batch service was not installed at startup")
+    response_max, sampler, generation_limits = _generation_params(
+        state,
+        prompt_token_count=len(prompt_ids),
+        max_tokens=kwargs.get("max_tokens"),
+        temperature=kwargs.get("temperature"),
+        top_p=kwargs.get("top_p"),
+        top_k=kwargs.get("top_k"),
+        presence_penalty=kwargs.get("presence_penalty"),
+        frequency_penalty=kwargs.get("frequency_penalty"),
+        client_controls=kwargs.get("client_controls"),
+    )
+    generation_limits["uncapped_repetition_stop_enabled"] = bool(
+        _repetition_stop_enabled(generation_limits)
+    )
+    generation_seed, _seed_is_explicit = _resolve_seed(state, kwargs.get("seed"))
+    request_observability = dict(kwargs.get("request_observability") or {})
+    request_observability.setdefault("request_started_s", time.perf_counter())
+    solo_kwargs = dict(kwargs)
+    solo_kwargs.pop("mtp_batch_finalize_ownership", None)
+    solo_kwargs["seed"] = generation_seed
+    solo_kwargs["request_observability"] = dict(request_observability)
+    draft_sampler = _resolve_draft_sampler_for_request(
+        state,
+        request_draft_sampler=kwargs.get("draft_sampler"),
+        target_temperature=float(sampler.temperature),
+        target_sampler=sampler,
+        request_observability=request_observability,
+    )
+    cancel_event = kwargs.get("cancel_event") or Event()
+    req_id = response_id or f"inklingbatch-{uuid.uuid4().hex}"
+    req = InklingBatchRequest(
+        request_id=req_id,
+        prompt_ids=tuple(int(t) for t in prompt_ids),
+        max_tokens=response_max,
+        sampler=sampler,
+        draft_sampler=draft_sampler,
+        seed=generation_seed,
+        stop_token_ids=frozenset(_default_stop_tokens(state.runtime.tokenizer)),
+        depth=kwargs.get("depth"),
+        token_callback=kwargs.get("token_callback"),
+        prefill_callback=kwargs.get("prefill_callback"),
+        cancel_event=cancel_event,
+        session_bank=kwargs.get("session_bank"),
+        session_id=kwargs.get("session_id"),
+        session_restore_mode=str(kwargs.get("session_restore_mode") or "cold"),
+        session_template_hash=kwargs.get("session_template_hash"),
+        session_draft_head_identity=kwargs.get("session_draft_head_identity"),
+        session_policy_fingerprint=kwargs.get("session_policy_fingerprint"),
+        thinking_guard=kwargs.get("thinking_guard"),
+        repetition_stop=bool(generation_limits["uncapped_repetition_stop_enabled"]),
+        request_observability=dict(request_observability),
+        generation_limits=dict(generation_limits),
+        solo_runner=lambda: _run_generation(state, prompt_ids, **solo_kwargs),
+        cancel_error=lambda item: _StreamCancelled(
+            f"request {item.request_id} cancelled"
+        ),
+    )
+    smart_fan_lease = _begin_smart_fan_request(
+        state,
+        request_id=_smart_fan_request_id(req_id, "inklingbatch"),
+        request_observability=request_observability,
+    )
+    state.begin_foreground()
+    try:
+        future = service.submit(req)
+        scheduler = getattr(state, "model_scheduler", None)
+        if (
+            scheduler is not None
+            and hasattr(scheduler, "is_owner_thread")
+            and scheduler.is_owner_thread()
+            and hasattr(service, "pump_once")
+        ):
+            service.pump_once()
+        generated = future.result()
+    finally:
+        state.end_foreground()
+        _end_smart_fan_request(state, smart_fan_lease)
+    if bool(generated.pop("_inkling_mtp_batch_solo", False)):
+        return generated
+    return _finalize_inkling_mtp_batch_generation(
+        state,
+        prompt_ids,
+        generated,
+        session_id=kwargs.get("session_id"),
+        request_observability=request_observability,
+    )
 
 
 def _ar_batch_history_bypass_reason(
@@ -34087,6 +34435,18 @@ def _run_generation_dispatched(
                 },
             },
         )
+    use_inkling_mtp_batch, inkling_checked_window = _use_live_inkling_mtp_batch(
+        state,
+        effective_mode=effective_mode,
+        kwargs=kwargs,
+    )
+    if use_inkling_mtp_batch:
+        return _run_inkling_mtp_batch_generation_dispatched(
+            state,
+            prompt_ids,
+            response_id=response_id,
+            kwargs=kwargs,
+        )
     if _use_live_mtp_batch(state, effective_mode=effective_mode):
         return _run_mtp_batch_generation_dispatched(
             state,
@@ -34097,7 +34457,12 @@ def _run_generation_dispatched(
     history_bypass_reason = _ar_batch_history_bypass_reason(
         request_observability_for_lane
     )
-    if kwargs.get("constraint_spec") is not None:
+    if inkling_checked_window:
+        # Solo Inkling MTP request under a concurrency-adaptive scheduler mode:
+        # stay on the untouched solo MTP fast path without waiting a second window.
+        use_ar_batch = False
+        mtp_disabled_reason = None
+    elif kwargs.get("constraint_spec") is not None:
         # Grammar masks only exist on the serial lanes; the batched AR
         # pump's per-job samplers carry no matcher state (issue #186 phase 1).
         # MTP itself stays ON for constrained requests (phase 3 composes the
@@ -40328,6 +40693,9 @@ def create_app(state: ServerState) -> FastAPI:
             mtp_batch_service = getattr(state, "mtp_batch_service", None)
             if mtp_batch_service is not None:
                 mtp_batch_service.shutdown()
+            inkling_mtp_batch_service = getattr(state, "inkling_mtp_batch_service", None)
+            if inkling_mtp_batch_service is not None:
+                inkling_mtp_batch_service.shutdown()
                 # park=True: the process is exiting; a clean owner-thread
                 # exit during interpreter finalization runs mlx's TLS
                 # destructor into _Py_Dealloc (#303).

@@ -20,7 +20,12 @@ from .fast.decoder import (DECLINED, DepthTableCheck, FastDecoder, FastPending, 
                            round_commit_enabled, round_costs, stage_spec)
 from .fast.state import MAX_PANEL
 from .fast.step import wide_rows_exact
-from .cache import settle_bank_steps, size_global_banks
+from .cache import (
+    rollback_batch_conv_tape,
+    rollback_batch_kv_cache,
+    settle_bank_steps,
+    size_global_banks,
+)
 from .layout import cache_footprint
 from .model import load_target, load_vision_weights
 from .vision import VisionTower
@@ -698,3 +703,51 @@ class InklingRuntime(MTPLXRuntime):
         self.drafter.observe(
             [h[:, :kept] for h in features], cache[self.trunk_entries :]
         )
+
+    def verify_batch(self, blocks, cache):
+        """Verify ``B`` concurrent token blocks ``[B, T]`` in one forward pass.
+
+        Shares every layer's weight reads across all ``B`` active requests and
+        records per-visit convolution histories for ragged per-row rollback.
+        """
+        tapes = [{} for _ in self.model.visit_order]
+        ids = (
+            blocks.astype(mx.int32)
+            if isinstance(blocks, mx.array)
+            else mx.array(blocks, dtype=mx.int32)
+        )
+        if ids.ndim != 2:
+            raise ValueError(
+                f"verify_batch expects [B, T] token blocks; got shape {tuple(ids.shape)}"
+            )
+        h, features = self.model.forward(
+            ids,
+            cache[: self.trunk_entries],
+            capture_ids=self.model.capture_ids if self.drafter is not None else (),
+            tapes=tapes,
+        )
+        return self.model.head(h), features, tapes
+
+    def commit_batch(self, cache, features, tapes, kept_by_row, total: int):
+        """Commit ragged per-row verified prefixes across ``B`` concurrent slots.
+
+        Each row ``b`` commits ``kept_by_row[b]`` tokens (anchor + accepted
+        drafts, ``1 <= kept <= total``). Full-attention KV caches, sliding-window
+        ring caches, per-visit short-convolution tails, and drafter caches all
+        roll back independently per row.
+        """
+        total = int(total)
+        kept = [int(k) for k in kept_by_row]
+        if not kept or any(not 1 <= k <= total for k in kept):
+            raise ValueError(
+                "Inkling batched commit requires 1 <= kept <= total for every row"
+            )
+        for visit, tape in enumerate(tapes):
+            kv, conv = cache[2 * visit : 2 * visit + 2]
+            rollback_batch_kv_cache(kv, kept, total)
+            if any(k < total for k in kept):
+                rollback_batch_conv_tape(conv, tape, kept, total)
+        if self.drafter is not None:
+            self.drafter.observe_batch(
+                features, cache[self.trunk_entries :], kept, total
+            )
