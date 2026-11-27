@@ -442,15 +442,25 @@ class AtomicMetalLaunch final : public mx::Primitive {
     }
     // Host-zeroed atomic counter buffer bound at two slots (const read + atomic rw) so
     // builder.py classifies it as Role::Seed (zero GPU fill launches in MLX and native replay).
+    // Allocate a dedicated MTL::Buffer outside MLX's pooled allocator so it can NEVER alias a
+    // freed temporary from an earlier launch in the same recording (which would misclassify
+    // the counter as Role::Temp instead of Role::Seed and leave stale counter values on replay).
     const uint32_t n_cnt = std::max<uint32_t>(1u, counter_uints_);
+    const size_t req_bytes = size_t(n_cnt) * sizeof(uint32_t);
+    MTL::Buffer* raw_cnt =
+        device.mtl_device()->newBuffer(req_bytes, MTL::ResourceStorageModeShared);
+    if (raw_cnt == nullptr) {
+      throw std::runtime_error("launch_atomic: failed to allocate Metal atomic counter buffer");
+    }
+    std::memset(raw_cnt->contents(), 0, size_t(raw_cnt->length()));
     mx::array counter({int32_t(n_cnt)}, mx::uint32, nullptr, {});
-    counter.set_data(mx::allocator::malloc(size_t(n_cnt) * sizeof(uint32_t)));
-    // Zero the entire underlying MTL::Buffer (MLX's allocator rounds allocations up to
-    // slab/page sizes, and the recorder snapshots MTLBuffer.length bytes into the seed).
-    const size_t counter_bytes = std::max<size_t>(
-        size_t(n_cnt) * sizeof(uint32_t),
-        static_cast<size_t>(static_cast<const MTL::Buffer*>(counter.buffer().ptr())->length()));
-    std::memset(counter.buffer().raw_ptr(), 0, counter_bytes);
+    counter.set_data(
+        mx::allocator::Buffer{static_cast<void*>(raw_cnt)},
+        [](mx::allocator::Buffer buf) {
+          if (buf.ptr() != nullptr) {
+            static_cast<MTL::Buffer*>(buf.ptr())->release();
+          }
+        });
     encoder.set_input_array(counter, slot++);
     encoder.set_output_array(counter, slot++);
     encoder.add_temporary(std::move(counter));
