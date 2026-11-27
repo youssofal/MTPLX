@@ -462,13 +462,13 @@ def test_fast_verify_metal_shaders_compile_offline():
             ("fp16_global_nogate_rg4", "using T = half; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = false; constant constexpr bool HAS_GATE = false; constant constexpr int RG = 4; constant constexpr uint SCALE = 0x3db504f3u;"),
         ],
         "tree_rel_attend_split_partials": [
-            ("bf16_split_global", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = false; constant constexpr int RG = 8; constant constexpr int NG = 2; constant constexpr uint SCALE = 0x3db504f3u;"),
-            ("bf16_split_window_rg8", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = true; constant constexpr int RG = 8; constant constexpr int NG = 1; constant constexpr uint SCALE = 0x3db504f3u;"),
-            ("fp16_split_window_rg6", "using T = half; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = true; constant constexpr int RG = 6; constant constexpr int NG = 2; constant constexpr uint SCALE = 0x3db504f3u;"),
+            ("bf16_split_global", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = false; constant constexpr int RG = 8; constant constexpr int NG = 2; constant constexpr int NSPLITS = 16; constant constexpr uint SCALE = 0x3db504f3u;"),
+            ("bf16_split_window_rg8", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = true; constant constexpr int RG = 8; constant constexpr int NG = 1; constant constexpr int NSPLITS = 32; constant constexpr uint SCALE = 0x3db504f3u;"),
+            ("fp16_split_window_rg6", "using T = half; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = true; constant constexpr int RG = 6; constant constexpr int NG = 2; constant constexpr int NSPLITS = 32; constant constexpr uint SCALE = 0x3db504f3u;"),
         ],
         "tree_rel_attend_split_merge": [
-            ("bf16_gated", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int HD = 128; constant constexpr bool HAS_GATE = true;"),
-            ("fp16_nogate", "using T = half; constant constexpr int QH = 24; constant constexpr int HD = 128; constant constexpr bool HAS_GATE = false;"),
+            ("bf16_gated", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int HD = 128; constant constexpr int NSPLITS = 32; constant constexpr bool HAS_GATE = true;"),
+            ("fp16_nogate", "using T = half; constant constexpr int QH = 24; constant constexpr int HD = 128; constant constexpr int NSPLITS = 16; constant constexpr bool HAS_GATE = false;"),
         ],
         "tree_moe_combine_conv": [
             ("bf16_fp4", "using T = bfloat16_t; constant constexpr int MAX_W = 32; constant constexpr int HIDDEN = 2304; constant constexpr int TOP_K = 8; constant constexpr bool FP4 = true; constant constexpr int CONV_FORM = 0; constant constexpr uint DIVISOR = 0x400f5c29u;"),

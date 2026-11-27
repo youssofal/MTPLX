@@ -332,8 +332,13 @@ uint64_t Engine::release_idle_temporaries() {
   return bytes;
 }
 
-void Engine::count_refusal(const std::string& reason) {
+void Engine::count_refusal_locked(const std::string& reason) {
   refusals_[reason] += 1;
+}
+
+void Engine::count_refusal(const std::string& reason) {
+  std::lock_guard lock(mutex_);
+  count_refusal_locked(reason);
 }
 
 std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
@@ -743,6 +748,17 @@ std::string Engine::can_run(
     bool drain,
     bool holders,
     std::vector<int>* grow) {
+  std::lock_guard lock(mutex_);
+  return can_run_locked(program, inputs, settle_inputs, drain, holders, grow);
+}
+
+std::string Engine::can_run_locked(
+    Program& program,
+    const std::vector<const mx::array*>& inputs,
+    bool settle_inputs,
+    bool drain,
+    bool holders,
+    std::vector<int>* grow) {
   if (inputs.size() != program.inputs.size()) {
     return "input_count";
   }
@@ -864,20 +880,18 @@ std::string Engine::can_run(
   // distinct. Recorded aliases must preserve their relative offsets above.
   const size_t n = program.input_buffers.size();
   if (n > 1 && !program.clobbered_inputs.empty()) {
-    // can_run() may execute concurrently without holding mutex_ (with the GIL
-    // released), so keep this scratch thread-local for zero contention and
-    // zero hot-path allocations after warmup.
-    static thread_local std::vector<const void*> seen;
-    seen.clear();
-    if (seen.capacity() < n) {
-      seen.reserve(n);
+    // mutex_ is always held by can_run_locked(), so reuse per-engine scratch
+    // for zero heap allocations on hot replays.
+    seen_scratch_.clear();
+    if (seen_scratch_.capacity() < n) {
+      seen_scratch_.reserve(n);
     }
     for (int b : program.input_buffers) {
-      seen.push_back(inputs[(size_t)program.members[(size_t)b][0]]->buffer().ptr());
+      seen_scratch_.push_back(inputs[(size_t)program.members[(size_t)b][0]]->buffer().ptr());
     }
-    std::sort(seen.begin(), seen.end());
-    for (size_t k = 1; k < seen.size(); ++k) {
-      if (seen[k] == seen[k - 1]) {
+    std::sort(seen_scratch_.begin(), seen_scratch_.end());
+    for (size_t k = 1; k < seen_scratch_.size(); ++k) {
+      if (seen_scratch_[k] == seen_scratch_[k - 1]) {
         return "input_alias";
       }
     }
@@ -1226,11 +1240,11 @@ std::string Engine::bind_run(
     const RunOptions& options) {
   if (flight_.active) {
     // One replay at a time: programs share the working memory.
-    count_refusal("engine_busy");
+    count_refusal_locked("engine_busy");
     return "engine_busy";
   }
   if (stuck_ && !recovered()) {
-    count_refusal("engine_stuck");
+    count_refusal_locked("engine_stuck");
     return "engine_stuck";
   }
   // MLX's queue and ours are not ordered against each other, and a buffer an
@@ -1241,21 +1255,21 @@ std::string Engine::bind_run(
   // drain and the sole-holder test follow (finish_early) before the commit.
   const bool early = options.encode_early && !options.skip_drain;
   if (!early && !options.skip_drain && !wait_for_mlx(wait_floor_ns_)) {
-    count_refusal("mlx_busy");
+    count_refusal_locked("mlx_busy");
     return "mlx_busy";
   }
   grow_.clear();
   grown_now_ = 0;
   grown_now_bytes_ = 0;
   std::string reason =
-      can_run(program, inputs, true, !options.skip_drain && !early, !early, &grow_);
+      can_run_locked(program, inputs, true, !options.skip_drain && !early, !early, &grow_);
   if (!reason.empty()) {
-    count_refusal(reason);
+    count_refusal_locked(reason);
     return reason;
   }
   if (!grow_.empty() && early && !wait_for_mlx(wait_floor_ns_)) {
     // The copy below reads the input's bytes: MLX must have written them.
-    count_refusal("mlx_busy");
+    count_refusal_locked("mlx_busy");
     return "mlx_busy";
   }
 
@@ -1528,7 +1542,7 @@ void Engine::account_run(Program& program, const RunStats& stats, const std::str
     total_.grown += stats.grown;
     total_.grown_bytes += stats.grown_bytes;
   } else {
-    count_refusal("failed");
+    count_refusal_locked("failed");
   }
 }
 
@@ -1609,7 +1623,7 @@ std::string Engine::run(
           if (!declined.empty()) {
             // Encoded and never committed: nothing was touched.
             release_run(program);
-            count_refusal(declined);
+            count_refusal_locked(declined);
             return declined;
           }
         }
@@ -1715,7 +1729,7 @@ std::string Engine::submit(
   if (!failure.empty()) {
     if (failure.rfind("failed:", 0) == 0) {
       release_run(*program);
-      count_refusal("failed");
+      count_refusal_locked("failed");
     }
     return failure;
   }
@@ -1734,7 +1748,7 @@ std::string Engine::submit(
         if (!declined.empty()) {
           release_run(*program);
           flight_ = Flight();
-          count_refusal(declined);
+          count_refusal_locked(declined);
           return declined;
         }
       }
@@ -1849,7 +1863,7 @@ void Engine::give_up() {
   }
   release_run(*keep);
   flight_ = Flight();
-  count_refusal("failed");
+  count_refusal_locked("failed");
 }
 
 Engine::Peek Engine::peek(const Program& program, int index) const {
@@ -1894,7 +1908,7 @@ void Engine::abandon(id<MTLCommandBuffer> buffer, Program& program) {
       made = mx::allocator::Buffer{nullptr};
     }
   }
-  count_refusal("timeout");
+  count_refusal_locked("timeout");
 }
 
 bool Engine::recovered() {
@@ -2016,6 +2030,7 @@ bool Engine::tail_intact(const mx::array& array, uint64_t seed, uint64_t marked)
 }
 
 bool Engine::relax_input(Program& program, int index) {
+  std::lock_guard lock(mutex_);
   if (index < 0 || (size_t)index >= program.inputs.size()) {
     return false;
   }

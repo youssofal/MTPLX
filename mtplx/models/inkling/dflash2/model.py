@@ -256,6 +256,8 @@ class ContextKv:
         self.logical_len: int = 0
         self.stored: int = 0
         self.write_idx: int = 0
+        self._min_rollback_len: int = 0
+        self.missing_window_rows: int = 0
         self._undo: deque[_RingUndoRecord] = deque(maxlen=max(1, int(max_undo_records)))
 
     @property
@@ -403,6 +405,12 @@ class ContextKv:
                     dropped_prefix=dropped_prefix,
                 )
             )
+        else:
+            # An unrecorded append invalidates older undo snapshots; if it overwrote live
+            # ring slots or wrapped/skipped past capacity, forbid rolling back across it.
+            self._undo.clear()
+            if skip > 0 or (prev_stored + n > cap) or (self.logical_len != self.stored):
+                self._min_rollback_len = max(self._min_rollback_len, self.logical_len)
 
     def rollback(self, target_logical_len: int) -> None:
         """Roll back the ring to ``target_logical_len``, restoring overwritten slots bit-for-bit."""
@@ -416,6 +424,11 @@ class ContextKv:
         if target == 0:
             self.reset()
             return
+        if target < self._min_rollback_len:
+            raise ValueError(
+                f"Cannot roll back ContextKv from {self.logical_len} to {target}: "
+                f"unrecorded append invalidated history before logical_len {self._min_rollback_len}"
+            )
 
         # Pre-validate atomically against the undo stack before mutating any state.
         sim_len = self.logical_len
@@ -423,6 +436,11 @@ class ContextKv:
         for rec in reversed(self._undo):
             if sim_len <= target:
                 break
+            if rec.prev_logical_len + rec.appended != sim_len:
+                raise ValueError(
+                    f"Cannot roll back ContextKv from {self.logical_len} to {target}: "
+                    f"undo history is discontinuous at logical_len {sim_len}"
+                )
             if rec.prev_logical_len < target:
                 if rec.dropped_prefix > 0:
                     raise ValueError(
@@ -435,7 +453,7 @@ class ContextKv:
             sim_stored = rec.prev_stored
         if sim_len > target:
             delta = sim_len - target
-            if not (sim_len <= self.capacity and delta <= sim_stored):
+            if not (sim_len <= self.capacity and sim_stored == sim_len and delta <= sim_stored):
                 raise ValueError(
                     f"Rollback from {self.logical_len} to {target} exceeds bounded undo history"
                 )
@@ -580,6 +598,9 @@ class ContextKv:
             raise ValueError("advance_empty is only valid on an empty ContextKv")
         self.logical_len = target
         self.write_idx = 0
+        if target > 0:
+            self._undo.clear()
+            self._min_rollback_len = max(self._min_rollback_len, target)
 
     def reset(self) -> None:
         shape = (1, self.num_kv_heads, self.capacity, self.head_dim)
@@ -588,6 +609,8 @@ class ContextKv:
         self.logical_len = 0
         self.stored = 0
         self.write_idx = 0
+        self._min_rollback_len = 0
+        self.missing_window_rows = 0
         self._undo.clear()
 
     def eval_state(self) -> None:

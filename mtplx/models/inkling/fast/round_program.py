@@ -1943,21 +1943,40 @@ def warm(rt, proposals=None, *, length: int = 1100, seed: int = 20261121, temper
         from . import nucleus as fast_nucleus
 
         extra_widths = tuple(k for k in (1, 2, 3, 4, 5) if k in live)
-        default_filters = mx.array(
-            fast_nucleus.words(top_p=0.95, top_k=20, temperature=1.0, min_p=0.0),
-            mx.uint32,
-        )
         extra_modes = [
-            ("filtered", 1.0, 1.0, default_filters, default_filters),
-            ("greedy", 0.0, 0.0, None, None),
+            ("filtered", 1.0, 1.0, True),
+            ("greedy", 0.0, 0.0, False),
         ]
+        max_k = max(1, vocab - 1)
         extra_report: dict[str, dict[int, bool]] = {}
-        for mode_name, t_tgt, t_dft, flt, dflt in extra_modes:
+        for mode_name, t_tgt, t_dft, use_filters in extra_modes:
             mode_live: dict[int, bool] = {}
             for k in extra_widths:
                 m_native = m_tries = 0
                 while m_tries < _WARM_TRIES and m_native < 1:
                     m_tries += 1
+                    if use_filters:
+                        # Allocate TWO distinct filter arrays with separate backing buffers and
+                        # varying valid parameters so ReplaySite never records an input_alias
+                        # between target and draft filters (or folds filter constants).
+                        tgt_top_p = 0.95 if (m_tries % 2 == 1) else 0.90
+                        tgt_top_k = min(20 if (m_tries % 2 == 1) else 16, max_k)
+                        dft_top_p = 0.92 if (m_tries % 2 == 1) else 0.88
+                        dft_top_k = min(18 if (m_tries % 2 == 1) else 14, max_k)
+                        flt = mx.array(
+                            fast_nucleus.words(
+                                top_p=tgt_top_p, top_k=tgt_top_k, temperature=t_tgt, min_p=0.0
+                            ),
+                            mx.uint32,
+                        )
+                        dflt = mx.array(
+                            fast_nucleus.words(
+                                top_p=dft_top_p, top_k=dft_top_k, temperature=t_dft, min_p=0.0
+                            ),
+                            mx.uint32,
+                        )
+                    else:
+                        flt = dflt = None
                     served = serve(
                         rt,
                         (seed + m_tries * 7919 + k * 13 + (101 if mode_name == "greedy" else 211)) % vocab,

@@ -54,6 +54,11 @@ from .batch_generation import (
 )
 
 
+# Minimum populated DFlash2 sidecar rows required after a prefix restore (when total prompt
+# length reaches this threshold) before routing decode through DFlash2 instead of the bundled drafter.
+MIN_DFLASH2_RESTORED_CTX = 64
+
+
 def served_proposals(device_ok, draft_temperature, proposals, dspark_tokens, *, draft_config=None):
     """The proposal method, temperature and sampled count of the route that served them."""
     if not device_ok:
@@ -235,6 +240,29 @@ def generate(
                 dflash_ctx = None
             else:
                 dflash_ctx.advance_empty(len(prompt_ids))
+    restored_len = int(getattr(prompt, "cached_tokens", 0) or 0)
+    suffix_len = int(getattr(prompt, "suffix_tokens", 0) or 0)
+    missing_window_rows = (
+        int(getattr(dflash_ctx, "missing_window_rows", 0) or 0)
+        if dflash_ctx is not None
+        else 0
+    )
+    if (
+        dflash_ctx is not None
+        and (restored_len > 0 or missing_window_rows > 0)
+        and rt.drafter is not None
+    ):
+        total_prompt_len = max(len(prompt_ids), restored_len + suffix_len)
+        min_ctx = min(total_prompt_len, dflash_ctx.window, MIN_DFLASH2_RESTORED_CTX)
+        if total_prompt_len >= MIN_DFLASH2_RESTORED_CTX:
+            starved = dflash_ctx.stored < min_ctx
+        else:
+            starved = (suffix_len > 0 or missing_window_rows > 0) and dflash_ctx.stored < min_ctx
+        if starved:
+            # Restored prefix without a restored DFlash2 ring left too few populated context
+            # rows (e.g. 4,095 restored + 1 suffix -> stored=1 < 64): fall back cleanly to
+            # the bundled drafter rather than running DFlash2 starved of context.
+            dflash_ctx = None
     use_dflash2 = dflash_ctx is not None
     dflash2_verifier = None
     if use_dflash2:

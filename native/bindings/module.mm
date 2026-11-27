@@ -962,11 +962,15 @@ NB_MODULE(_engine, m) {
       .def(
           "relax_input",
           [](PyEngine& self, PyProgram& program, int index) {
+            nb::gil_scoped_release release;
             return self.engine->relax_input(*program.program, index);
           },
           "program"_a,
           "index"_a)
-      .def("last_short_detail", [](PyEngine& self) { return self.engine->last_short_detail(); })
+      .def("last_short_detail", [](PyEngine& self) {
+        nb::gil_scoped_release release;
+        return self.engine->last_short_detail();
+      })
       .def(
           "set_wait_floor_ms",
           [](PyEngine& self, uint64_t ms) { self.engine->set_wait_floor_ms(ms); },
@@ -1090,7 +1094,10 @@ NB_MODULE(_engine, m) {
             }
             if (arrays.size() == program.program->inputs.size() &&
                 python_holders_exceed(program, kept, 2 + extra_refs)) {
-              self.engine->count_refusal("state_shared");
+              {
+                nb::gil_scoped_release release;
+                self.engine->count_refusal("state_shared");
+              }
               return nb::make_tuple("state_shared", nb::list());
             }
             RunOptions options;
@@ -1173,7 +1180,10 @@ NB_MODULE(_engine, m) {
             }
             if (arrays.size() == program.program->inputs.size() &&
                 python_holders_exceed(program, kept, 2 + extra_refs)) {
-              self.engine->count_refusal("state_shared");
+              {
+                nb::gil_scoped_release release;
+                self.engine->count_refusal("state_shared");
+              }
               return std::string("state_shared");
             }
             RunOptions options;
@@ -1236,7 +1246,10 @@ NB_MODULE(_engine, m) {
             }
             if (arrays.size() == program.program->inputs.size() &&
                 python_holders_exceed(program, kept, 2 + extra_refs)) {
-              self.engine->count_refusal("state_shared");
+              {
+                nb::gil_scoped_release release;
+                self.engine->count_refusal("state_shared");
+              }
               return nb::make_tuple(std::string("state_shared"), nb::list(), nb::none(), nb::none());
             }
             RunOptions options;
@@ -1426,17 +1439,26 @@ NB_MODULE(_engine, m) {
       .def(
           "counters",
           [](PyEngine& self) {
+            uint64_t settle_waits = 0;
+            uint64_t settle_wait_ns = 0;
+            std::unordered_map<std::string, uint64_t> refusals;
+            {
+              nb::gil_scoped_release release;
+              settle_waits = self.engine->settle_waits();
+              settle_wait_ns = self.engine->settle_wait_ns();
+              refusals = self.engine->refusals();
+            }
             nb::dict out = stats_dict(self.engine->total());
             out["runs"] = self.engine->runs();
-            out["settle_waits"] = self.engine->settle_waits();
-            out["settle_wait_ns"] = self.engine->settle_wait_ns();
+            out["settle_waits"] = settle_waits;
+            out["settle_wait_ns"] = settle_wait_ns;
             out["pool_bytes"] = self.engine->pool_bytes();
             out["pool_slots"] = self.engine->pool_slots();
             out["pins"] = self.engine->pin_count();
             out["kernels"] = kernel_count();
             out["pipelines_seen"] = pipelines_seen();
             nb::dict refused;
-            for (const auto& [reason, count] : self.engine->refusals()) {
+            for (const auto& [reason, count] : refusals) {
               refused[reason.c_str()] = count;
             }
             out["refused"] = refused;

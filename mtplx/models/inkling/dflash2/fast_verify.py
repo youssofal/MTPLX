@@ -384,6 +384,7 @@ def tree_short_conv_fast(
     write_history: bool = True,
     form: int = 0,
     use_metal: bool = True,
+    non_recordable: list[str] | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Compiled Metal static/dynamic short convolution along tree ancestors (with exact fallback).
 
@@ -406,6 +407,7 @@ def tree_short_conv_fast(
             else drive.astype(dynamic_weight.dtype) @ dynamic_weight.T
         )
 
+    refused_group = False
     if (
         _gpu_ready(use_metal)
         and x.ndim == 3
@@ -454,8 +456,12 @@ def tree_short_conv_fast(
                 )
                 return out, hist
             except launch_limits.GroupRefused:
-                pass
+                refused_group = True
 
+    if non_recordable is not None and _gpu_ready(use_metal):
+        non_recordable.append(
+            "tree_short_conv_group_refused" if refused_group else "tree_short_conv_host_fallback"
+        )
     out, full_hist = tree_short_conv(
         x,
         prev_tail,
@@ -1649,6 +1655,7 @@ _TREE_REL_ATTEND_SPLIT_PARTIALS_SOURCE = r"""
     // indexing, and 2-key far-key pipelining on global banks.
     // Grid: x = n_splits * NG * (32 * RG), y = KH; Threadgroup = (32 * RG, 1, 1).
     constexpr int DPT = HD / 32;
+    constexpr int n_splits = NSPLITS;
     const int tg_x = int(threadgroup_position_in_grid.x);
     const int split = tg_x / NG;
     const int rgroup = tg_x % NG;
@@ -1657,13 +1664,12 @@ _TREE_REL_ATTEND_SPLIT_PARTIALS_SOURCE = r"""
     const int lane = int(thread_index_in_simdgroup);
     const int rows = int(q_shape[1]);
     const int r = rgroup * RG + rl;
-    if (r >= rows) return;
+    if (r >= rows || split >= n_splits) return;
 
     const int ctx_len = int(params[0]);
     const int valid_cnt = int(params[1]);
     const int newest = int(params[2]);
     const int win = int(params[3]);
-    const int n_splits = int(params[4]);
     const int cap = int(kc_shape[2]);
     const int depth_r = depths[r];
     const uint mask_r = anc_masks[r];
@@ -1863,12 +1869,13 @@ _TREE_REL_ATTEND_SPLIT_MERGE_SOURCE = r"""
     // Grid: x = HD * QH, y = W; Threadgroup = (HD, 1, 1).
     constexpr int MAX_TG_SPLITS = 128;
     constexpr int NSG = (HD + 31) / 32;
+    constexpr int n_splits = NSPLITS;
+    (void)params;
     const int h = int(threadgroup_position_in_grid.x);
     const int r = int(threadgroup_position_in_grid.y);
     const int d = int(thread_position_in_threadgroup.x);
     if (d >= HD) return;
 
-    const int n_splits = int(params[4]);
     const size_t base = (size_t(r) * size_t(QH) + size_t(h)) * size_t(n_splits);
     const float sink_logit = static_cast<float>(sink[int64_t(r) * sink_strides[1] + int64_t(h) * sink_strides[2]]);
 
@@ -1997,6 +2004,7 @@ def tree_rel_attend_fast(
     n_splits_override: int | None = None,
     use_metal: bool = True,
     split_threshold: int = _SPLIT_K_FROM,
+    non_recordable: list[str] | None = None,
 ) -> mx.array:
     """Mask-free compiled Metal relative tree attention over committed KV + tree KV.
 
@@ -2023,6 +2031,7 @@ def tree_rel_attend_fast(
     has_gate = gate_logits is not None
     is_window = int(window) > 0
 
+    refused_group = False
     if (
         _gpu_ready(use_metal)
         and int(q.shape[0]) == 1
@@ -2078,6 +2087,7 @@ def tree_rel_attend_fast(
                         ("WINDOW", is_window),
                         ("RG", rg),
                         ("NG", ng),
+                        ("NSPLITS", int(n_splits)),
                         ("SCALE", scale_bits),
                     ],
                     grid=(n_splits * ng * (32 * rg), kh, 1),
@@ -2091,6 +2101,7 @@ def tree_rel_attend_fast(
                         ("T", dtype),
                         ("QH", qh),
                         ("HD", hd),
+                        ("NSPLITS", int(n_splits)),
                         ("HAS_GATE", has_gate),
                     ],
                     grid=(hd * qh, rows, 1),
@@ -2100,7 +2111,7 @@ def tree_rel_attend_fast(
                 )
                 return out
             except launch_limits.GroupRefused:
-                pass
+                refused_group = True
         else:
             params = (
                 params_mx
@@ -2130,7 +2141,12 @@ def tree_rel_attend_fast(
                 )
                 return out
             except launch_limits.GroupRefused:
-                pass
+                refused_group = True
+
+    if non_recordable is not None and _gpu_ready(use_metal):
+        non_recordable.append(
+            "tree_rel_attend_group_refused" if refused_group else "tree_rel_attend_host_fallback"
+        )
 
     # Exact reference fallback (CPU or refused GPU pipeline):
     # Reconstruct chronological committed KV view -> tree_relative_bias -> SDPA -> optional gate.
@@ -2179,9 +2195,12 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
     const int hidden = int(wo_shape[1]);
     const int width = int(wo_shape[0]);
     const int first = group * 16 + sg * 4;
-    const size_t pitch = size_t(wo_strides[0]);
-    const size_t hg_s1 = size_t(hg_strides[1]);
-    const device T* weights = wo + size_t(first) * pitch;
+    const int64_t wo_s0 = wo_strides[0];
+    const int64_t wo_s1 = wo_strides[1];
+    const int64_t hg_s1 = hg_strides[1];
+    const int64_t hg_s2 = hg_strides[2];
+    const bool unit_stride = (hg_s2 == 1) && (wo_s1 == 1);
+    const device T* weights = wo + int64_t(first) * wo_s0;
 
     threadgroup float tg_hist[16][W + 3];
     if (lane == 0) {
@@ -2205,30 +2224,61 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
                 sum[w][o] = 0.0f;
             }
         }
-        for (int span = 0; span < n_spans; ++span) {
-            const int col = span * 128 + 4 * lane;
-            float gated[RCH][4];
-            for (int w = 0; w < RCH; ++w) {
-                if (FULL_CHUNK || (r0 + w) < W) {
-                    const device T* hp = hg + size_t(r0 + w) * hg_s1 + size_t(col);
-                    for (int k = 0; k < 4; ++k) {
-                        gated[w][k] = static_cast<float>(hp[k]);
+        if (unit_stride) {
+            for (int span = 0; span < n_spans; ++span) {
+                const int col = span * 128 + 4 * lane;
+                float gated[RCH][4];
+                for (int w = 0; w < RCH; ++w) {
+                    if (FULL_CHUNK || (r0 + w) < W) {
+                        const device T* hp = hg + int64_t(r0 + w) * hg_s1 + int64_t(col);
+                        for (int k = 0; k < 4; ++k) {
+                            gated[w][k] = static_cast<float>(hp[k]);
+                        }
+                    } else {
+                        for (int k = 0; k < 4; ++k) {
+                            gated[w][k] = 0.0f;
+                        }
                     }
-                } else {
+                }
+                for (int o = 0; o < 4; ++o) {
+                    const device T* wp = weights + int64_t(o) * wo_s0 + int64_t(col);
+                    T wt[4];
                     for (int k = 0; k < 4; ++k) {
-                        gated[w][k] = 0.0f;
+                        wt[k] = wp[k];
+                    }
+                    for (int w = 0; w < RCH; ++w) {
+                        for (int k = 0; k < 4; ++k) {
+                            sum[w][o] += static_cast<float>(wt[k]) * gated[w][k];
+                        }
                     }
                 }
             }
-            for (int o = 0; o < 4; ++o) {
-                const device T* wp = weights + size_t(o) * pitch + size_t(col);
-                T wt[4];
-                for (int k = 0; k < 4; ++k) {
-                    wt[k] = wp[k];
-                }
+        } else {
+            for (int span = 0; span < n_spans; ++span) {
+                const int col = span * 128 + 4 * lane;
+                float gated[RCH][4];
                 for (int w = 0; w < RCH; ++w) {
+                    if (FULL_CHUNK || (r0 + w) < W) {
+                        const device T* hp = hg + int64_t(r0 + w) * hg_s1;
+                        for (int k = 0; k < 4; ++k) {
+                            gated[w][k] = static_cast<float>(hp[int64_t(col + k) * hg_s2]);
+                        }
+                    } else {
+                        for (int k = 0; k < 4; ++k) {
+                            gated[w][k] = 0.0f;
+                        }
+                    }
+                }
+                for (int o = 0; o < 4; ++o) {
+                    const device T* wp = weights + int64_t(o) * wo_s0;
+                    T wt[4];
                     for (int k = 0; k < 4; ++k) {
-                        sum[w][o] += static_cast<float>(wt[k]) * gated[w][k];
+                        wt[k] = wp[int64_t(col + k) * wo_s1];
+                    }
+                    for (int w = 0; w < RCH; ++w) {
+                        for (int k = 0; k < 4; ++k) {
+                            sum[w][o] += static_cast<float>(wt[k]) * gated[w][k];
+                        }
                     }
                 }
             }
@@ -2319,6 +2369,7 @@ def tree_attn_output_fast(
     boundary: bool,
     form: int = 0,
     use_metal: bool = True,
+    non_recordable: list[str] | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Single-dispatch fused Stage C (chunked ``hg @ wo.T`` + tree ``attn_sconv`` + residual).
 
@@ -2407,6 +2458,7 @@ def tree_attn_output_fast(
         write_history=False,
         form=form,
         use_metal=use_metal,
+        non_recordable=non_recordable,
     )
 
 
@@ -3081,6 +3133,7 @@ def _stage_e_tree_experts(
     dtype: mx.Dtype,
     *,
     use_metal: bool,
+    non_recordable: list[str] | None = None,
 ) -> tuple[mx.array, mx.array]:
     """MoE experts + tree-aware mlp_sconv + residual using fast.experts PANEL on GPU."""
     rows = int(source.shape[1])
@@ -3144,6 +3197,7 @@ def _stage_e_tree_experts(
         out_dtype=dtype,
         write_history=False,
         use_metal=use_metal,
+        non_recordable=non_recordable,
     )
     return out, taps
 
@@ -3164,6 +3218,7 @@ def _run_verify_body(
     n_splits_win: int | None = None,
     n_splits_glob: int | None = None,
     metal_on: bool,
+    non_recordable: list[str] | None = None,
 ) -> tuple[mx.array, list[mx.array], list[TreeVisitDelta]]:
     """Pure read-only 48-visit tree verify body (suitable for native ReplaySite recording)."""
     rows = int(ids.shape[0])
@@ -3248,6 +3303,7 @@ def _run_verify_body(
                 drive=k_in,
                 write_history=False,
                 use_metal=metal_on,
+                non_recordable=non_recordable,
             )
             v_conv, v_taps = tree_short_conv_fast(
                 v_lin,
@@ -3260,6 +3316,7 @@ def _run_verify_body(
                 drive=v_in,
                 write_history=False,
                 use_metal=metal_on,
+                non_recordable=non_recordable,
             )
             q_h, rel_h, k_rows, v_rows = tree_heads_prep_fast(
                 layer, q_lin, r_lin, k_conv, v_conv, depths_mx, pos_u32, use_metal=metal_on
@@ -3305,6 +3362,7 @@ def _run_verify_body(
             params_mx=p_mx,
             n_splits_override=ns_ov,
             use_metal=metal_on,
+            non_recordable=non_recordable,
         )
 
         # Stage C: Fused 1-launch output projection + tree-aware attn_sconv + residual.
@@ -3318,6 +3376,7 @@ def _run_verify_body(
             hist_idx=hist_idx,
             boundary=layer.boundary,
             use_metal=metal_on,
+            non_recordable=non_recordable,
         )
         if layer.boundary:
             closed.append(x)
@@ -3327,7 +3386,15 @@ def _run_verify_body(
 
         # Stage E: MoE experts (PANEL on GPU) + tree-aware mlp_sconv + residual.
         x, mlp_taps = _stage_e_tree_experts(
-            layer, source, partial, state.tail(visit, 3), tree, hist_idx, dtype, use_metal=metal_on
+            layer,
+            source,
+            partial,
+            state.tail(visit, 3),
+            tree,
+            hist_idx,
+            dtype,
+            use_metal=metal_on,
+            non_recordable=non_recordable,
         )
         deltas.append(TreeVisitDelta(k_rows, v_rows, (k_taps, v_taps, attn_taps, mlp_taps)))
 
@@ -3489,10 +3556,19 @@ class FastTreeVerifier:
             inputs.extend(state_in[3:])
             del state_in
             geometry = (w_pad, n_splits_win, n_splits_glob, cap_ids, engine_site.identity(self.rt))
+            non_rec_geoms = getattr(replay, "_mtplx_non_recordable_geometries", None)
+            if non_rec_geoms is None:
+                non_rec_geoms = {}
+                try:
+                    setattr(replay, "_mtplx_non_recordable_geometries", non_rec_geoms)
+                except Exception:
+                    pass
             started = time.perf_counter()
-            if not replay.plan(geometry, family=geometry):
-                reason = replay.last_decline or "declined"
+            if geometry in non_rec_geoms:
+                reason = non_rec_geoms[geometry]
                 del inputs
+                if hasattr(replay, "refuse"):
+                    replay.refuse(reason)
                 logits, captures, deltas = _run_verify_body(
                     model,
                     ids_pad,
@@ -3512,6 +3588,33 @@ class FastTreeVerifier:
                 self.mlx_replay_rounds += 1
                 self.last_route = f"fast_replay_mlx:{reason}"
                 self.last_decline = reason
+            elif not replay.plan(geometry, family=geometry):
+                reason = replay.last_decline or "declined"
+                del inputs
+                non_recordable: list[str] = []
+                logits, captures, deltas = _run_verify_body(
+                    model,
+                    ids_pad,
+                    hist_idx_pad,
+                    anc_masks_pad,
+                    depths_pad,
+                    params_win,
+                    params_glob,
+                    round_state,
+                    padded_tree,
+                    cap_ids,
+                    ctx_len=ctx_len,
+                    n_splits_win=n_splits_win,
+                    n_splits_glob=n_splits_glob,
+                    metal_on=metal_on,
+                    non_recordable=non_recordable,
+                )
+                if non_recordable:
+                    reason = non_recordable[0]
+                    non_rec_geoms[geometry] = reason
+                self.mlx_replay_rounds += 1
+                self.last_route = f"fast_replay_mlx:{reason}"
+                self.last_decline = reason
             else:
                 ticket = replay.begin(geometry, inputs, planned=True, started=started)
                 del inputs
@@ -3523,6 +3626,7 @@ class FastTreeVerifier:
                     self.last_route = f"fast_native_w{w_pad}"
                     self.last_decline = None
                 else:
+                    non_recordable = []
                     logits, captures, deltas = _run_verify_body(
                         model,
                         ids_pad,
@@ -3538,12 +3642,30 @@ class FastTreeVerifier:
                         n_splits_win=n_splits_win,
                         n_splits_glob=n_splits_glob,
                         metal_on=metal_on,
+                        non_recordable=non_recordable,
                     )
-                    ticket.finish(_flatten_outputs(logits, captures, deltas))
-                    reason = ticket.reason or ticket.kind
-                    self.mlx_replay_rounds += 1
-                    self.last_route = f"fast_replay_{ticket.kind}"
-                    self.last_decline = reason if ticket.kind == "fallback" else None
+                    if non_recordable:
+                        # A host-parameterized fallback (e.g. GroupRefused on tree_rel_attend)
+                        # bakes Python valid_count/newest/tree into the MLX graph: NEVER finish
+                        # or seal this ticket, abandon the open recording/check, and refuse!
+                        reason = non_recordable[0]
+                        non_rec_geoms[geometry] = reason
+                        if ticket.kind in ("record", "verify", "shadow") and hasattr(ticket, "abandon"):
+                            ticket.abandon(
+                                reason,
+                                f"{len(non_recordable)} visit(s) fell back to host-parameterized tree ops",
+                            )
+                        if hasattr(replay, "refuse"):
+                            replay.refuse(reason)
+                        self.mlx_replay_rounds += 1
+                        self.last_route = f"fast_replay_mlx:{reason}"
+                        self.last_decline = reason
+                    else:
+                        ticket.finish(_flatten_outputs(logits, captures, deltas))
+                        reason = ticket.reason or ticket.kind
+                        self.mlx_replay_rounds += 1
+                        self.last_route = f"fast_replay_{ticket.kind}"
+                        self.last_decline = reason if ticket.kind == "fallback" else None
 
             logits_out = logits[0, :rows, :] if w_pad != rows else logits[0]
             captures_out = [c[:, :rows, :] if w_pad != rows else c for c in captures]

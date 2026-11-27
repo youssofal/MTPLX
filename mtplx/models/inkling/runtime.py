@@ -130,6 +130,11 @@ def _feed_dflash2_observer(
             return
 
     if obs.stored == 0 and pre > obs.logical_len:
+        expected_start = keep_from if keep_from is not None else obs.logical_len
+        if pre > expected_start:
+            obs.missing_window_rows = int(getattr(obs, "missing_window_rows", 0)) + (
+                pre - expected_start
+            )
         obs.advance_empty(pre)
     if obs.logical_len == pre:
         dflash2.observe_committed(features, obs, first_pos=pre, record_undo=False)

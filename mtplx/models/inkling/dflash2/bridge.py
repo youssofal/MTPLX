@@ -381,70 +381,91 @@ class DFlash2Bridge:
             rng = np.random.default_rng(seed)
 
         t_draft_start = perf_counter()
-        # 1. Parallel 5-layer draft forward + selector candidate lattice.
-        raw_lat = self.drafter.draft_lattice(
-            embed_fn,
-            target_unembed,
-            int(anchor_id),
-            ctx,
-            anchor_pos=ctx.logical_len,
-            edge_weight=edge_weight,
-            use_metal=use_metal,
-        )
-        lattice = CandidateLattice.from_mlx(raw_lat, anchor_id=int(anchor_id))
-
-        # 2. Choose context-aware adaptive tree budget BEFORE drawing stochastic children
-        #    (using deterministic expected preview tree so width selection NEVER conditions
-        #    on realized stochastic draft draws — preserving 100% lossless exactness!).
-        preview_tree = build_draft_tree(
-            lattice,
-            max_width=self.max_tree_width,
-            max_children=self.max_children,
-            temperature=0.0,
-            calib=self.calib,
-        )
-        copy_spliced = False
-        if copy_ids:
-            # Allow temporary room above max_tree_width so best_first_prune(chosen_w)
-            # competes the high-confidence copy chain directly against DFlash2 branches!
-            splice_cap = min(32, preview_tree.width + len(copy_ids))
-            preview_tree = splice_copy_chain(
-                preview_tree, copy_ids, max_width=splice_cap, calib=self.calib
-            )
-            copy_spliced = preview_tree.has_copy_nodes
-
-        chosen_w = self.budget.choose_width(
-            preview_tree,
-            context_len=int(context_len),
+        # 1. Bypass the 5-layer drafter completely when W=1 is already predetermined
+        #    (last remaining token, exponential stall cooldown without copy rescue, or ctx cap <= 1).
+        if self.budget.try_bypass_draft(
+            int(context_len),
             remaining=remaining,
-            copy_active=copy_spliced,
-        )
-
-        # 3. Build active verify tree at the chosen width (greedy prunes in best-first order;
-        #    sampled draws unbiased without-replacement children within chosen_w).
-        if float(temperature) <= 0.0 or chosen_w <= 1:
-            active_tree = preview_tree.best_first_prune(chosen_w)
-            copy_spliced = active_tree.has_copy_nodes
+            copy_active=bool(copy_ids),
+        ):
+            active_tree = DraftTree(
+                tokens=np.array([int(anchor_id)], dtype=np.int32),
+                parents=np.array([-1], dtype=np.int32),
+                depths=np.array([0], dtype=np.int32),
+                ancestor_masks=np.array([1], dtype=np.uint32),
+                children_of=[[]],
+                node_q_cond=np.array([1.0], dtype=np.float32),
+                node_cal_prob=np.array([1.0], dtype=np.float32),
+                node_is_copy=np.array([False], dtype=bool),
+                is_stochastic=False,
+            )
+            copy_spliced = False
         else:
-            copy_reserve = (
-                min(len(copy_ids), max(1, chosen_w // 2))
-                if (copy_ids and chosen_w > 1)
-                else 0
+            # 1b. Parallel 5-layer draft forward + selector candidate lattice.
+            raw_lat = self.drafter.draft_lattice(
+                embed_fn,
+                target_unembed,
+                int(anchor_id),
+                ctx,
+                anchor_pos=ctx.logical_len,
+                edge_weight=edge_weight,
+                use_metal=use_metal,
             )
-            active_tree = build_draft_tree(
+            lattice = CandidateLattice.from_mlx(raw_lat, anchor_id=int(anchor_id))
+
+            # 2. Choose context-aware adaptive tree budget BEFORE drawing stochastic children
+            #    (using deterministic expected preview tree so width selection NEVER conditions
+            #    on realized stochastic draft draws — preserving 100% lossless exactness!).
+            preview_tree = build_draft_tree(
                 lattice,
-                max_width=max(1, chosen_w - copy_reserve),
+                max_width=self.max_tree_width,
                 max_children=self.max_children,
-                temperature=temperature,
+                temperature=0.0,
                 calib=self.calib,
-                rng=rng,
-                seed=None,
             )
+            copy_spliced = False
             if copy_ids:
-                active_tree = splice_copy_chain(
-                    active_tree, copy_ids, max_width=chosen_w, calib=self.calib
+                # Allow temporary room above max_tree_width so best_first_prune(chosen_w)
+                # competes the high-confidence copy chain directly against DFlash2 branches!
+                splice_cap = min(32, preview_tree.width + len(copy_ids))
+                preview_tree = splice_copy_chain(
+                    preview_tree, copy_ids, max_width=splice_cap, calib=self.calib
                 )
-            copy_spliced = active_tree.has_copy_nodes
+                copy_spliced = preview_tree.has_copy_nodes
+
+            chosen_w = self.budget.choose_width(
+                preview_tree,
+                context_len=int(context_len),
+                remaining=remaining,
+                copy_active=copy_spliced,
+                draft_already_ran=True,
+            )
+
+            # 3. Build active verify tree at the chosen width (greedy prunes in best-first order;
+            #    sampled draws unbiased without-replacement children within chosen_w).
+            if float(temperature) <= 0.0 or chosen_w <= 1:
+                active_tree = preview_tree.best_first_prune(chosen_w)
+                copy_spliced = active_tree.has_copy_nodes
+            else:
+                copy_reserve = (
+                    min(len(copy_ids), max(1, chosen_w // 2))
+                    if (copy_ids and chosen_w > 1)
+                    else 0
+                )
+                active_tree = build_draft_tree(
+                    lattice,
+                    max_width=max(1, chosen_w - copy_reserve),
+                    max_children=self.max_children,
+                    temperature=temperature,
+                    calib=self.calib,
+                    rng=rng,
+                    seed=None,
+                )
+                if copy_ids:
+                    active_tree = splice_copy_chain(
+                        active_tree, copy_ids, max_width=chosen_w, calib=self.calib
+                    )
+                copy_spliced = active_tree.has_copy_nodes
         t_verify_start = perf_counter()
 
         # 4. Target verifies all W* tree rows in one parallel forward.

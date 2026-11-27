@@ -899,18 +899,59 @@ class AdaptiveTreeBudget:
         bw = self._bucket_width(width)
         return max(1, (bw + self.kv_tile_width - 1) // self.kv_tile_width)
 
-    def round_cost_ms(self, width: int, context_len: int) -> float:
+    def is_in_cooldown(self) -> bool:
+        """True when exponential stall backoff currently forces a plain W=1 round."""
+        return self._stall_cooldown > 0
+
+    def try_bypass_draft(
+        self,
+        context_len: int,
+        *,
+        remaining: int | None = None,
+        copy_active: bool = False,
+        allow_plain_fallback: bool = True,
+    ) -> bool:
+        """Check before running the drafter whether ``W=1`` is already predetermined.
+
+        When True, consumes one stall-cooldown tick (if applicable), records ``1`` in
+        ``self.choices``, and allows the caller to skip ``draft_lattice`` completely.
+        """
+        if remaining is not None and int(remaining) <= 1:
+            self.choices.append(1)
+            return True
+        has_copy = bool(copy_active)
+        if allow_plain_fallback and not has_copy and self._stall_cooldown > 0:
+            self._stall_cooldown -= 1
+            self.choices.append(1)
+            return True
+        ctx_cap = max_tree_width_for_context(
+            context_len, max_width=self.max_width, nax=self.nax, copy_active=has_copy
+        )
+        if ctx_cap <= 1:
+            self.choices.append(1)
+            return True
+        return False
+
+    def round_cost_ms(
+        self,
+        width: int,
+        context_len: int,
+        *,
+        draft_already_ran: bool = False,
+    ) -> float:
         """Estimated total round wall time in ms for verify width ``width`` at ``context_len``.
 
         At ``context_len >= 8192``, global attention scans ``context_len`` keys
         ``n_row_groups = ceil(bucket(width) / 8)`` times (``W <= 8``: 1 pass; ``W = 9..16``:
         2 passes; ``W > 16``: 4 passes), scaling the long-context KV scan cost accordingly.
+        When ``draft_already_ran=True``, ``draft_cost_ms`` is already sunk and included for
+        ``W == 1`` as well so post-draft width selection compares true marginal verify cost.
         """
         w = max(1, int(width))
         base = self._base_ms[w] if w < len(self._base_ms) else (
             self._base_ms[-1] + 2.0 * (w - (len(self._base_ms) - 1))
         )
-        draft = self.draft_cost_ms if w > 1 else 0.0
+        draft = self.draft_cost_ms if (w > 1 or draft_already_ran) else 0.0
         ctx = max(0, int(context_len))
         ctx_k = ctx / 1024.0
         n_row_groups = self.row_groups_for_width(w)
@@ -960,6 +1001,7 @@ class AdaptiveTreeBudget:
         remaining: int | None = None,
         copy_active: bool | None = None,
         allow_plain_fallback: bool = True,
+        draft_already_ran: bool = False,
     ) -> int:
         """Pick throughput-maximizing tree width ``W*`` in ``[1, min(tree.width, ctx_cap)]``."""
         if remaining is not None and int(remaining) <= 1:
@@ -986,7 +1028,7 @@ class AdaptiveTreeBudget:
         rates: list[tuple[int, float]] = []
         for w in range(start_w, upper + 1):
             exp_toks = 1.0 if w == 1 else self.expected_tokens(tree, w)
-            cost = self.round_cost_ms(w, context_len)
+            cost = self.round_cost_ms(w, context_len, draft_already_ran=draft_already_ran)
             rates.append((w, exp_toks / max(cost, 1e-6)))
 
         # Find true global max throughput, then pick smallest width within tie_margin of max.
@@ -1170,6 +1212,83 @@ def _gpu_metal_available() -> bool:
     return bool(mx.default_device() == mx.gpu and mx.metal.is_available())
 
 
+_FP32_TOP_P_EPS = 5e-5
+_FP32_MIN_P_EPS = 1e-5
+
+
+def _shape_sparse_topk_row_checked(
+    top_ids: np.ndarray,
+    top_vals: np.ndarray,
+    raw_max: float,
+    row_sum_exp: float | None,
+    *,
+    temperature: float,
+    top_p: float,
+    min_p: float,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Exact FP64 shaping on pre-extracted descending top-K ``(ids, logits)`` with boundary audit.
+
+    Preserves exact ``mtplx.sampling.apply_top_p_top_k`` semantics (full-vocab softmax
+    probabilities before ``top_p`` cutoff — never renormalizing ``top_k`` before ``top_p``),
+    followed by ``min_p`` filtering. Returns ``(ids, probs, ambiguous)`` where ``ambiguous``
+    flags rare rows whose FP32 ``row_sum_exp`` or filter threshold lies within FP32 rounding
+    epsilon of a support boundary so callers can recompute ONLY that row via FP64
+    ``shape_target_probs``.
+    """
+    ids = np.asarray(top_ids, dtype=np.int64).reshape(-1)
+    vals = np.asarray(top_vals, dtype=np.float64).reshape(-1)
+    temp = float(temperature)
+    scaled = vals / temp
+    scaled = scaled - float(raw_max) / temp
+    ex = np.exp(scaled)
+    ambiguous = False
+    top_p_f = float(top_p)
+    min_p_f = float(min_p)
+    if row_sum_exp is not None and 0.0 < top_p_f < 1.0:
+        denom = float(row_sum_exp)
+        if not math.isfinite(denom) or denom <= 0.0:
+            raise ValueError("Target logits contain non-finite values")
+        sum_k = float(ex.sum())
+        p_full_k = ex / denom
+        cumulative = np.cumsum(p_full_k)
+        cumulative_before = np.concatenate(([0.0], cumulative[:-1]))
+        if cumulative_before.size > 1:
+            shortfall = (sum_k - denom) / max(sum_k, 1e-30) if denom < sum_k else 0.0
+            top_p_tol = max(_FP32_TOP_P_EPS, shortfall)
+            if bool(np.any(np.abs(cumulative_before[1:] - top_p_f) <= top_p_tol)):
+                ambiguous = True
+        keep = cumulative_before < top_p_f
+        if not np.any(keep):
+            keep[0] = True
+        ids = ids[keep]
+        vals = vals[keep]
+        probs = p_full_k[keep]
+    else:
+        probs = ex
+    total = float(probs.sum())
+    if not math.isfinite(total) or total <= 0.0:
+        ids = ids[:1]
+        vals = vals[:1]
+        probs = np.array([1.0], dtype=np.float64)
+    else:
+        probs = probs / total
+    if min_p_f > 0.0:
+        p_max = float(probs.max())
+        if min_p_f >= 1.0:
+            if probs.size > 1 and bool(np.any((vals[1:] < vals[0]) & (probs[1:] >= p_max * (1.0 - _FP32_MIN_P_EPS)))):
+                ambiguous = True
+            m_keep = vals >= vals[0]
+        else:
+            if probs.size > 1 and bool(np.any(np.abs(probs[1:] - min_p_f * p_max) <= _FP32_MIN_P_EPS * max(p_max, 1e-30))):
+                ambiguous = True
+            m_keep = probs >= min_p_f * p_max
+        if np.any(m_keep):
+            ids = ids[m_keep]
+            probs = probs[m_keep]
+            probs = probs / float(probs.sum())
+    return ids, probs, ambiguous
+
+
 def _shape_sparse_topk_row(
     top_ids: np.ndarray,
     top_vals: np.ndarray,
@@ -1180,43 +1299,16 @@ def _shape_sparse_topk_row(
     top_p: float,
     min_p: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Exact FP64 shaping on pre-extracted descending top-K ``(ids, logits)``.
-
-    Preserves exact ``mtplx.sampling.apply_top_p_top_k`` semantics (full-vocab softmax
-    probabilities before ``top_p`` cutoff — never renormalizing ``top_k`` before ``top_p``),
-    followed by ``min_p`` filtering.
-    """
-    ids = np.asarray(top_ids, dtype=np.int64).reshape(-1)
-    vals = np.asarray(top_vals, dtype=np.float64).reshape(-1)
-    temp = float(temperature)
-    scaled = (vals - float(raw_max)) / temp
-    ex = np.exp(scaled)
-    if row_sum_exp is not None and 0.0 < float(top_p) < 1.0:
-        denom = float(row_sum_exp)
-        if not math.isfinite(denom) or denom <= 0.0:
-            raise ValueError("Target logits contain non-finite values")
-        p_full_k = ex / denom
-        cumulative = np.cumsum(p_full_k)
-        cumulative_before = np.concatenate(([0.0], cumulative[:-1]))
-        keep = cumulative_before < float(top_p)
-        if not np.any(keep):
-            keep[0] = True
-        ids = ids[keep]
-        probs = p_full_k[keep]
-    else:
-        probs = ex
-    total = float(probs.sum())
-    if not math.isfinite(total) or total <= 0.0:
-        ids = ids[:1]
-        probs = np.array([1.0], dtype=np.float64)
-    else:
-        probs = probs / total
-    if float(min_p) > 0.0:
-        m_keep = probs >= float(min_p) * float(probs.max())
-        if np.any(m_keep):
-            ids = ids[m_keep]
-            probs = probs[m_keep]
-            probs = probs / float(probs.sum())
+    """Exact FP64 shaping on pre-extracted descending top-K ``(ids, logits)``."""
+    ids, probs, _ = _shape_sparse_topk_row_checked(
+        top_ids,
+        top_vals,
+        raw_max,
+        row_sum_exp,
+        temperature=temperature,
+        top_p=top_p,
+        min_p=min_p,
+    )
     return ids, probs
 
 
@@ -1367,7 +1459,7 @@ def shape_target_probs_sparse_device(
         row_2d, k, temperature=temperature, top_p=top_p
     )
     t_ids, t_vals = _resolve_topk_row(0, k, vocab, sub_f32, pidx, pvals, kval_np, nge_np, kval_mx)
-    return _shape_sparse_topk_row(
+    ids_out, probs_out, ambiguous = _shape_sparse_topk_row_checked(
         t_ids,
         t_vals,
         float(rmax[0]),
@@ -1376,6 +1468,17 @@ def shape_target_probs_sparse_device(
         top_p=top_p,
         min_p=min_p,
     )
+    if ambiguous:
+        dense = shape_target_probs(
+            np.asarray(row_2d[0].astype(mx.float32), dtype=np.float64),
+            temperature=temperature,
+            top_p=top_p,
+            top_k=k,
+            min_p=min_p,
+        )
+        nz = np.flatnonzero(dense > 0.0).astype(np.int64)
+        return nz, dense[nz]
+    return ids_out, probs_out
 
 
 def _sample_categorical(probs: np.ndarray, rng: np.random.Generator) -> int:
@@ -1678,7 +1781,7 @@ def verify_tree_sampled(
                 n_ge_kth_np,
                 kth_val_mx,
             )
-            target_ids, target_probs = _shape_sparse_topk_row(
+            target_ids, target_probs, ambiguous = _shape_sparse_topk_row_checked(
                 t_ids,
                 t_vals,
                 float(raw_max_np[cur]),
@@ -1687,6 +1790,17 @@ def verify_tree_sampled(
                 top_p=top_p_f,
                 min_p=min_p_f,
             )
+            if ambiguous:
+                row_vec = np.asarray(sub_f32[cur].astype(mx.float32), dtype=np.float64)
+                p_full = shape_target_probs(
+                    row_vec,
+                    temperature=temp_f,
+                    top_p=top_p_f,
+                    top_k=top_k_eff,
+                    min_p=min_p_f,
+                )
+                nz = np.flatnonzero(p_full > 0.0).astype(np.int64)
+                target_ids, target_probs = nz, p_full[nz]
             accepted_child, tok_out = _verify_node_sparse_target(
                 tree, cur, target_ids, target_probs, vocab, rng, outcomes
             )
@@ -1722,23 +1836,63 @@ def verify_tree_sampled(
                     if n_keep < vocab
                     else mx.array(False)
                 )
+                near_lo_mx = (
+                    (mx.abs(cum_before[n_keep - 1] - top_p_f) <= _FP32_TOP_P_EPS)
+                    if n_keep > 1
+                    else mx.array(False)
+                )
+                near_hi_mx = (
+                    (mx.abs(cum_before[n_keep] - top_p_f) <= _FP32_TOP_P_EPS)
+                    if n_keep < vocab
+                    else mx.array(False)
+                )
+                top_p_ambig_mx = has_tie_mx | near_lo_mx | near_hi_mx
                 if n_keep <= 512:
                     top_ids_r = order_r[:n_keep]
-                    top_p_r = sorted_p[:n_keep]
-                    mx.eval(has_tie_mx, top_ids_r, top_p_r)
-                    if not bool(has_tie_mx.item()):
+                    top_logits_r = sub_f32[cur][top_ids_r]
+                    mx.eval(top_p_ambig_mx, top_ids_r, top_logits_r)
+                    if not bool(top_p_ambig_mx.item()):
                         t_ids = np.asarray(top_ids_r, dtype=np.int64)
-                        t_probs = np.asarray(top_p_r, dtype=np.float64)
-                        t_probs = t_probs / float(t_probs.sum())
+                        t_vals = np.asarray(top_logits_r, dtype=np.float64)
+                        v_max = float(t_vals.max())
+                        t_scaled = t_vals / temp_f - v_max / temp_f
+                        t_ex = np.exp(t_scaled)
+                        t_probs = t_ex / float(t_ex.sum())
+                        min_p_ambig = False
                         if min_p_f > 0.0:
-                            m_keep = t_probs >= min_p_f * float(t_probs.max())
-                            if np.any(m_keep):
+                            p_max = float(t_probs.max())
+                            if min_p_f >= 1.0:
+                                if t_probs.size > 1 and bool(
+                                    np.any((t_vals < v_max) & (t_probs >= p_max * (1.0 - _FP32_MIN_P_EPS)))
+                                ):
+                                    min_p_ambig = True
+                                m_keep = t_vals >= v_max
+                            else:
+                                non_max = t_vals < v_max
+                                if bool(
+                                    np.any(
+                                        non_max
+                                        & (np.abs(t_probs - min_p_f * p_max) <= _FP32_MIN_P_EPS * max(p_max, 1e-30))
+                                    )
+                                ):
+                                    min_p_ambig = True
+                                m_keep = t_probs >= min_p_f * p_max
+                            if not min_p_ambig and np.any(m_keep):
                                 t_ids = t_ids[m_keep]
                                 t_probs = t_probs[m_keep]
                                 t_probs = t_probs / float(t_probs.sum())
-                        accepted_child, tok_out = _verify_node_sparse_target(
-                            tree, cur, t_ids, t_probs, vocab, rng, outcomes
-                        )
+                        if min_p_ambig:
+                            row_vec = np.asarray(sub_f32[cur], dtype=np.float64)
+                            p_full = shape_target_probs(
+                                row_vec, temperature=temp_f, top_p=top_p_f, top_k=0, min_p=min_p_f
+                            )
+                            accepted_child, tok_out = _verify_node_dense_np(
+                                tree, cur, p_full, vocab, rng, outcomes
+                            )
+                        else:
+                            accepted_child, tok_out = _verify_node_sparse_target(
+                                tree, cur, t_ids, t_probs, vocab, rng, outcomes
+                            )
                     else:
                         row_vec = np.asarray(sub_f32[cur], dtype=np.float64)
                         p_full = shape_target_probs(
@@ -1748,8 +1902,17 @@ def verify_tree_sampled(
                             tree, cur, p_full, vocab, rng, outcomes
                         )
                 else:
-                    mx.eval(has_tie_mx)
-                    if bool(has_tie_mx.item()):
+                    if 0.0 < min_p_f < 1.0:
+                        min_p_ambig_mx = mx.any(
+                            keep_sorted
+                            & (mx.arange(vocab, dtype=mx.int32) > 0)
+                            & (mx.abs(sorted_p - min_p_f * sorted_p[0]) <= _FP32_MIN_P_EPS * sorted_p[0])
+                        )
+                    else:
+                        min_p_ambig_mx = mx.array(False)
+                    need_fp64_mx = top_p_ambig_mx | min_p_ambig_mx
+                    mx.eval(need_fp64_mx)
+                    if bool(need_fp64_mx.item()):
                         row_vec = np.asarray(sub_f32[cur], dtype=np.float64)
                         p_full = shape_target_probs(
                             row_vec, temperature=temp_f, top_p=top_p_f, top_k=0, min_p=min_p_f
@@ -1758,11 +1921,12 @@ def verify_tree_sampled(
                             tree, cur, p_full, vocab, rng, outcomes
                         )
                     else:
-                        keep_all = (
-                            keep_sorted & (sorted_p >= min_p_f * sorted_p[0])
-                            if min_p_f > 0.0
-                            else keep_sorted
-                        )
+                        if min_p_f >= 1.0:
+                            keep_all = keep_sorted & (sub_f32[cur][order_r] >= raw_max_mx[cur])
+                        elif min_p_f > 0.0:
+                            keep_all = keep_sorted & (sorted_p >= min_p_f * sorted_p[0])
+                        else:
+                            keep_all = keep_sorted
                         kept_p = mx.where(keep_all, sorted_p, mx.array(0.0, dtype=mx.float32))
                         p_vocab = mx.zeros((vocab,), dtype=mx.float32).at[order_r].add(kept_p)
                         p_vocab = p_vocab / mx.sum(p_vocab)
@@ -1819,17 +1983,50 @@ def verify_tree_sampled(
                                     tok_out = int(support_arr[_sample_categorical(p_rem_in, rng)])
             else:
                 # Pure temperature + optional min_p on device (zero full-vocab transfer!).
-                unnorm_r = mx.exp(scaled_r)
-                if min_p_f > 0.0:
-                    keep_r = unnorm_r >= min_p_f
-                    unnorm_r = mx.where(keep_r, unnorm_r, mx.array(0.0, dtype=mx.float32))
-                    log_r = mx.where(keep_r, scaled_r, mx.array(-float("inf"), dtype=mx.float32))
+                ambig_min_p_mx = None
+                if min_p_f >= 1.0:
+                    # Compare raw logits directly against max_logit so FP32 exp() rounding
+                    # (e.g. exp(-2^-26) == 1.0f) never admits strictly sub-maximal tokens.
+                    keep_r = sub_f32[cur] >= raw_max_mx[cur]
+                    unnorm_r = mx.where(
+                        keep_r, mx.array(1.0, dtype=mx.float32), mx.array(0.0, dtype=mx.float32)
+                    )
+                    log_r = mx.where(
+                        keep_r,
+                        mx.array(0.0, dtype=mx.float32),
+                        mx.array(-float("inf"), dtype=mx.float32),
+                    )
                 else:
-                    log_r = scaled_r
+                    unnorm_r = mx.exp(scaled_r)
+                    if min_p_f > 0.0:
+                        ambig_min_p_mx = mx.any(mx.abs(unnorm_r - min_p_f) <= _FP32_MIN_P_EPS)
+                        keep_r = unnorm_r >= min_p_f
+                        unnorm_r = mx.where(keep_r, unnorm_r, mx.array(0.0, dtype=mx.float32))
+                        log_r = mx.where(keep_r, scaled_r, mx.array(-float("inf"), dtype=mx.float32))
+                    else:
+                        log_r = scaled_r
                 children = tree.children_of[cur]
                 if not children:
-                    tok_out, _ = _sample_device_categorical(log_r, rng)
-                    accepted_child = None
+                    if ambig_min_p_mx is not None:
+                        draw_seed = int(rng.integers(0, (1 << 31) - 1))
+                        has_valid = mx.any(mx.isfinite(log_r))
+                        safe_log = mx.where(has_valid, log_r, mx.zeros_like(log_r))
+                        tok_mx = mx.random.categorical(safe_log, key=mx.random.key(draw_seed))
+                        mx.eval(ambig_min_p_mx, has_valid, tok_mx)
+                        if bool(ambig_min_p_mx.item()):
+                            row_vec = np.asarray(sub_f32[cur], dtype=np.float64)
+                            p_full = shape_target_probs(
+                                row_vec, temperature=temp_f, top_p=top_p_f, top_k=0, min_p=min_p_f
+                            )
+                            accepted_child, tok_out = _verify_node_dense_np(
+                                tree, cur, p_full, vocab, rng, outcomes
+                            )
+                        else:
+                            tok_out = int(tok_mx.item())
+                            accepted_child = None
+                    else:
+                        tok_out, _ = _sample_device_categorical(log_r, rng)
+                        accepted_child = None
                 else:
                     support_arr, support_index, has_stochastic_q, q_base_aligned, _ = (
                         _build_node_support(tree, cur, vocab)
@@ -1837,41 +2034,55 @@ def verify_tree_sampled(
                     sup_mx = mx.array(support_arr, dtype=mx.int32)
                     z_r = mx.sum(unnorm_r)
                     sup_unnorm = unnorm_r[sup_mx]
-                    mx.eval(z_r, sup_unnorm)
-                    z_val = float(z_r.item())
-                    p_rem_in = np.asarray(sup_unnorm, dtype=np.float64) / z_val
-                    out_mass = max(0.0, float(1.0 - p_rem_in.sum()))
-                    accepted_child, p_rem_in, out_mass = _run_node_rejection_loop(
-                        tree,
-                        cur,
-                        support_index,
-                        has_stochastic_q,
-                        q_base_aligned,
-                        p_rem_in,
-                        out_mass,
-                        rng,
-                        outcomes,
-                    )
-                    if accepted_child is not None:
-                        tok_out = int(tree.tokens[accepted_child])
+                    if ambig_min_p_mx is not None:
+                        mx.eval(z_r, sup_unnorm, ambig_min_p_mx)
+                        use_fp64_b3 = bool(ambig_min_p_mx.item())
                     else:
-                        in_total = float(p_rem_in.sum())
-                        total = in_total + out_mass
-                        if total <= 1e-15:
-                            tok_out, _ = _sample_device_categorical(log_r, rng)
-                        elif float(rng.random()) * total >= in_total and out_mass > 0.0:
-                            in_sup = mx.zeros((vocab,), dtype=mx.int32).at[sup_mx].add(1) > 0
-                            out_log = mx.where(
-                                in_sup, mx.array(-float("inf"), dtype=mx.float32), log_r
-                            )
-                            tok_dev, ok_dev = _sample_device_categorical(out_log, rng)
-                            tok_out = (
-                                tok_dev
-                                if ok_dev
-                                else int(support_arr[_sample_categorical(p_rem_in, rng)])
-                            )
+                        mx.eval(z_r, sup_unnorm)
+                        use_fp64_b3 = False
+                    if use_fp64_b3:
+                        row_vec = np.asarray(sub_f32[cur], dtype=np.float64)
+                        p_full = shape_target_probs(
+                            row_vec, temperature=temp_f, top_p=top_p_f, top_k=0, min_p=min_p_f
+                        )
+                        accepted_child, tok_out = _verify_node_dense_np(
+                            tree, cur, p_full, vocab, rng, outcomes
+                        )
+                    else:
+                        z_val = float(z_r.item())
+                        p_rem_in = np.asarray(sup_unnorm, dtype=np.float64) / z_val
+                        out_mass = max(0.0, float(1.0 - p_rem_in.sum()))
+                        accepted_child, p_rem_in, out_mass = _run_node_rejection_loop(
+                            tree,
+                            cur,
+                            support_index,
+                            has_stochastic_q,
+                            q_base_aligned,
+                            p_rem_in,
+                            out_mass,
+                            rng,
+                            outcomes,
+                        )
+                        if accepted_child is not None:
+                            tok_out = int(tree.tokens[accepted_child])
                         else:
-                            tok_out = int(support_arr[_sample_categorical(p_rem_in, rng)])
+                            in_total = float(p_rem_in.sum())
+                            total = in_total + out_mass
+                            if total <= 1e-15:
+                                tok_out, _ = _sample_device_categorical(log_r, rng)
+                            elif float(rng.random()) * total >= in_total and out_mass > 0.0:
+                                in_sup = mx.zeros((vocab,), dtype=mx.int32).at[sup_mx].add(1) > 0
+                                out_log = mx.where(
+                                    in_sup, mx.array(-float("inf"), dtype=mx.float32), log_r
+                                )
+                                tok_dev, ok_dev = _sample_device_categorical(out_log, rng)
+                                tok_out = (
+                                    tok_dev
+                                    if ok_dev
+                                    else int(support_arr[_sample_categorical(p_rem_in, rng)])
+                                )
+                            else:
+                                tok_out = int(support_arr[_sample_categorical(p_rem_in, rng)])
 
             emitted.append(tok_out)
             if accepted_child is None:

@@ -397,7 +397,8 @@ class Engine {
   bool relax_input(Program& program, int index);
   // Why the last legality check answered input_buffer_small: which input, the
   // buffer it arrived in and what the program needs ("" when none yet).
-  const std::string& last_short_detail() const {
+  std::string last_short_detail() const {
+    std::lock_guard lock(mutex_);
     return last_short_detail_;
   }
   uint64_t grown_inputs() const {
@@ -438,9 +439,11 @@ class Engine {
     return runs_;
   }
   uint64_t settle_waits() const {
+    std::lock_guard lock(mutex_);
     return settle_waits_;
   }
   uint64_t settle_wait_ns() const {
+    std::lock_guard lock(mutex_);
     return settle_wait_ns_;
   }
   uint64_t pool_bytes() const {
@@ -450,7 +453,8 @@ class Engine {
   size_t pool_slots() const {
     return pool_slots_.load(std::memory_order_relaxed);
   }
-  const std::unordered_map<std::string, uint64_t>& refusals() const {
+  std::unordered_map<std::string, uint64_t> refusals() const {
+    std::lock_guard lock(mutex_);
     return refusals_;
   }
   void count_refusal(const std::string& reason);
@@ -509,6 +513,15 @@ class Engine {
   // launch encoded and committed.  flight_verdict: "" or the command
   // buffer's error, with the GPU time.  build_outputs, release_run,
   // account_run: the arrays, the clean-up, the counters.
+  // Callers already holding mutex_.
+  std::string can_run_locked(
+      Program& program,
+      const std::vector<const mx::array*>& inputs,
+      bool settle,
+      bool drain,
+      bool holders,
+      std::vector<int>* grow);
+  void count_refusal_locked(const std::string& reason);
   std::string bind_run(
       Program& program,
       const std::vector<const mx::array*>& inputs,
@@ -547,7 +560,7 @@ class Engine {
   // on the GPU until the command buffer has left it.
   std::vector<std::shared_ptr<Program>> parked_programs_;
   std::vector<mx::allocator::Buffer> parked_fresh_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::vector<mx::array> pins_;
   std::unordered_map<const void*, int> pin_by_buffer_;
   std::vector<PoolSlot> pool_;
