@@ -278,6 +278,9 @@ _CUT = r"""
     uint C = sizes[1];
     threadgroup ulong cnt[BINS];
     threadgroup ulong mass[BINS];
+    threadgroup uint cut_lo;
+    threadgroup uint cut_hi;
+    threadgroup uint cut_do;
     ulong c = 0, mh = 0, ml = 0;
     for (uint k = 0; k < C; ++k) {
         uint o = ((row * C + k) * BINS + b) * 3;
@@ -339,11 +342,38 @@ _CUT = r"""
         cut[o + 13] = (!none && (cands > ulong(CAP) || cands == 0ul)) ? 3u : 0u;
         cut[o + 14] = none ? 1u : 0u;
         cut[o + 15] = p_on;
+        cut_lo = lo;
+        cut_hi = hi;
+        cut_do = (!none && cands <= ulong(CAP) && cands > 0ul) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (cut_do != 0u) {
+        uint lo_v = cut_lo, hi_v = cut_hi;
+        for (uint k = b; k < C; k += BINS) {
+            uint s = 0u;
+            for (uint bin = lo_v; bin <= hi_v; ++bin) {
+                s += hist[((row * C + k) * BINS + bin) * 3];
+            }
+            chunk_off[row * C + k] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        if (b == 0) {
+            uint acc = 0u;
+            for (uint k = 0; k < C; ++k) {
+                uint v = chunk_off[row * C + k];
+                chunk_off[row * C + k] = acc;
+                acc += v;
+            }
+        }
+    } else {
+        for (uint k = b; k < C; k += BINS) {
+            chunk_off[row * C + k] = 0u;
+        }
     }
 """
 
 # Candidates' scores and ids, and per chunk the exact sums (21-bit limbs) of the whole row's mass and of the
-# entries above the candidates. Outputs are atomic (the slot counter, and the plain stores beside it).
+# entries above the candidates. Deterministic per-chunk offsets from _CUT eliminate global atomics and init_value=0.
 _GATHER = r"""
     uint row = threadgroup_position_in_grid.y;
     uint chunk = threadgroup_position_in_grid.x;
@@ -360,10 +390,15 @@ _GATHER = r"""
     float cap = PRE_CAPPED ? 0.0f : params[2 * row + 1];
     float ih = as_type<float>(words[6]), il = as_type<float>(words[7]);
     threadgroup float xms;
+    threadgroup atomic_uint local_cnt;
     threadgroup uint part[6 * (THREADS / 32)];
-    if (tid == 0) xms = nk_row_max(xmax, row, C);
+    if (tid == 0) {
+        xms = nk_row_max(xmax, row, C);
+        atomic_store_explicit(&local_cnt, 0u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float xm = xms;
+    uint base = gather ? chunk_off[row * C + chunk] : 0u;
     float2 all_mass = float2(0.0f), above_mass = float2(0.0f);
     if (gather) {
         for (uint e = 0; e < PER_THREAD; ++e) {
@@ -372,10 +407,10 @@ _GATHER = r"""
             float x = nk_key(float(scores[row * V + j]), cap);
             uint b = nk_bin((xm - x) * scale);
             if (b >= lo && b <= hi) {
-                uint slot = atomic_fetch_add_explicit(&counter[row], 1u, memory_order_relaxed);
+                uint slot = base + atomic_fetch_add_explicit(&local_cnt, 1u, memory_order_relaxed);
                 if (slot < CAP) {
-                    atomic_store_explicit(&cand[(row * CAP + slot) * 2], as_type<uint>(x), memory_order_relaxed);
-                    atomic_store_explicit(&cand[(row * CAP + slot) * 2 + 1], j, memory_order_relaxed);
+                    cand[(row * CAP + slot) * 2] = as_type<uint>(x);
+                    cand[(row * CAP + slot) * 2 + 1] = j;
                 }
             }
             if (exact) {
@@ -399,7 +434,7 @@ _GATHER = r"""
     if (tid < 6u) {
         uint t = 0;
         for (uint g = 0; g < THREADS / 32; ++g) t += part[tid * (THREADS / 32) + g];
-        atomic_store_explicit(&sums[(row * C + chunk) * 6 + tid], t, memory_order_relaxed);
+        sums[(row * C + chunk) * 6 + tid] = t;
     }
 """
 
@@ -683,9 +718,9 @@ def _kernel(name):
     specs = {
         "xmax": (["scores", "params", "sizes"], ["xmax", "capped"], _XMAX, False),
         "bins": (["scores", "params", "xmax", "words", "sizes"], ["hist"], _BINS, False),
-        "cut": (["hist", "words", "sizes"], ["cut"], _CUT, False),
-        "gather": (["scores", "params", "xmax", "cut", "words", "etab", "sizes"], ["counter", "cand", "sums"],
-                   _GATHER, True),
+        "cut": (["hist", "words", "sizes"], ["cut", "chunk_off"], _CUT, False),
+        "gather": (["scores", "params", "xmax", "cut", "chunk_off", "words", "etab", "sizes"], ["cand", "sums"],
+                   _GATHER, False),
         "select": (["cand", "cut", "sums", "params", "xmax", "words", "etab", "sizes"], ["bound"], _SELECT, False),
         "mask": (["scores", "law", "params", "xmax", "bound", "words", "sizes"], ["out", "stats"], _MASK, False),
         "merge": (["packet", "bound", "sizes"], ["merged"], _MERGE, False),
@@ -792,11 +827,13 @@ def _filtered(scores, law, params, filter_words, store_cap):
     (hist,) = _kernel("bins")(inputs=[keys, params, xmax, filter_words, sizes], template=key_template,
                               grid=grid, threadgroup=tg, output_shapes=[(rows, chunks, BINS, 3)],
                               output_dtypes=[mx.uint32])
-    (cut,) = _kernel("cut")(inputs=[hist, filter_words, sizes], template=t, grid=(BINS * rows, 1, 1),
-                            threadgroup=(BINS, 1, 1), output_shapes=[(rows, 16)], output_dtypes=[mx.uint32])
-    counter, cand, sums = _kernel("gather")(
-        inputs=[keys, params, xmax, cut, filter_words, etab, sizes], template=key_template, grid=grid, threadgroup=tg,
-        output_shapes=[(rows,), (rows, CAP, 2), (rows, chunks, 6)], output_dtypes=[mx.uint32] * 3, init_value=0)
+    cut, chunk_off = _kernel("cut")(inputs=[hist, filter_words, sizes], template=t, grid=(BINS * rows, 1, 1),
+                                    threadgroup=(BINS, 1, 1), output_shapes=[(rows, 16), (rows, chunks)],
+                                    output_dtypes=[mx.uint32, mx.uint32])
+    cand, sums = _kernel("gather")(
+        inputs=[keys, params, xmax, cut, chunk_off, filter_words, etab, sizes], template=key_template,
+        grid=grid, threadgroup=tg, output_shapes=[(rows, CAP, 2), (rows, chunks, 6)],
+        output_dtypes=[mx.uint32] * 2)
     (bound,) = _kernel("select")(inputs=[cand, cut, sums, params, xmax, filter_words, etab, sizes], template=t,
                                  grid=(THREADS * rows, 1, 1), threadgroup=tg, output_shapes=[(rows, 4)],
                                  output_dtypes=[mx.uint32])
