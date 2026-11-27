@@ -312,6 +312,12 @@ def test_native_commit_kv_pair_cpu(dtype, is_ring):
 def test_moe_collapse_switches_and_sources(monkeypatch):
     monkeypatch.delenv("MTPLX_INKLING_MOE_INDIRECT", raising=False)
     monkeypatch.delenv("MTPLX_INKLING_MOE_FUSED_SWIGLU", raising=False)
+    # Measured regressions on M5 Max (10-arm bisect): OFF by default, opt-in via =1.
+    assert experts.moe_indirect_enabled() is False
+    assert experts.moe_fused_swiglu_enabled() is False
+
+    monkeypatch.setenv("MTPLX_INKLING_MOE_INDIRECT", "1")
+    monkeypatch.setenv("MTPLX_INKLING_MOE_FUSED_SWIGLU", "on")
     assert experts.moe_indirect_enabled() is True
     assert experts.moe_fused_swiglu_enabled() is True
 
@@ -362,8 +368,12 @@ def test_moe_indirect_grid_registration():
 
 def test_attend_atomic_switches_and_source(monkeypatch):
     monkeypatch.delenv("MTPLX_INKLING_ATTEND_ATOMIC", raising=False)
-    assert attend.attend_atomic_enabled() is True
+    # Measured -3.0% on M5 Max vs parallel merge: OFF by default, opt-in via =1.
+    assert attend.attend_atomic_enabled() is False
     assert attend.ATOMIC_GLOBAL_MAX_KEYS == 8192
+
+    monkeypatch.setenv("MTPLX_INKLING_ATTEND_ATOMIC", "1")
+    assert attend.attend_atomic_enabled() is True
 
     monkeypatch.setenv("MTPLX_INKLING_ATTEND_ATOMIC", "0")
     assert attend.attend_atomic_enabled() is False
@@ -484,6 +494,9 @@ def test_read_ctrl_mix_and_read_lean_compatibility(monkeypatch):
     assert why is None and isinstance(lean_src, str) and len(lean_src) > 100
 
     monkeypatch.delenv("MTPLX_INKLING_LOOP_FUSED_CTRL", raising=False)
+    # Measured -3.6% on M5 Max (28-buffer register pressure): OFF by default, opt-in via =1.
+    assert read.loop_fused_ctrl_enabled() is False
+    monkeypatch.setenv("MTPLX_INKLING_LOOP_FUSED_CTRL", "1")
     assert read.loop_fused_ctrl_enabled() is True
     monkeypatch.setenv("MTPLX_INKLING_LOOP_FUSED_CTRL", "0")
     assert read.loop_fused_ctrl_enabled() is False

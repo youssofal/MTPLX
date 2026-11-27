@@ -145,8 +145,13 @@ def generate(
         float(getattr(sampler, "presence_penalty", 0.0) or 0.0) != 0.0
         or float(getattr(sampler, "frequency_penalty", 0.0) or 0.0) != 0.0
     )
+    dflash2_env_off = (
+        os.environ.get("MTPLX_INKLING_DFLASH2", "").strip().lower()
+        in ("0", "off", "false", "no")
+    )
     dflash2_eligible = bool(
         dflash2 is not None
+        and not dflash2_env_off
         and constraint is None
         and verify_strategy != "target_prefix"
         and draft_sampler is None

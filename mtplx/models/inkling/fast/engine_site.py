@@ -103,6 +103,7 @@ def site(rt: Any):
             # The step only reads its inputs, so a view (a convolution tail cut from a longer
             # array, a window right after prefill) is replayed as bound, not fenced.
             fence_strided=False,
+            split=0,
         )
         replay.pin_before_each_recording(weight_tables)
     return replay

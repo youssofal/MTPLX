@@ -1328,16 +1328,16 @@ def _nvfp4_lut_enabled():
 
 def moe_indirect_enabled():
     """Metal indirect dispatch for MoE panel products (zero wasted threadgroups for unused
-    experts, fusing ROUTE_PLAN into Launch 1). On by default; ``MTPLX_INKLING_MOE_INDIRECT=0``
-    rolls back to direct dispatch."""
-    return os.environ.get("MTPLX_INKLING_MOE_INDIRECT", "1").strip().lower() not in ("0", "off", "false", "no")
+    experts, fusing ROUTE_PLAN into Launch 1). OFF by default (measured -5.5% vs direct
+    dispatch on M5 Max in 10-arm bisect); ``MTPLX_INKLING_MOE_INDIRECT=1`` opts in."""
+    return os.environ.get("MTPLX_INKLING_MOE_INDIRECT", "0").strip().lower() in ("1", "on", "true", "yes")
 
 
 def moe_fused_swiglu_enabled():
     """Fused SwiGLU epilogue inside PANEL gate_up + inline activation quantization inside PANEL
-    down (eliminating the separate SwiGLU launch on all 48 visits for W=2..32). On by default;
-    ``MTPLX_INKLING_MOE_FUSED_SWIGLU=0`` rolls back to separate SwiGLU."""
-    return os.environ.get("MTPLX_INKLING_MOE_FUSED_SWIGLU", "1").strip().lower() not in ("0", "off", "false", "no")
+    down. OFF by default (measured -40.5% regression on M5 Max due to redundant per-tile
+    re-quantization and register pressure); ``MTPLX_INKLING_MOE_FUSED_SWIGLU=1`` opts in."""
+    return os.environ.get("MTPLX_INKLING_MOE_FUSED_SWIGLU", "0").strip().lower() in ("1", "on", "true", "yes")
 
 
 # ----------------------------------------------------------------------------------------

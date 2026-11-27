@@ -950,10 +950,9 @@ def attend_c_enabled():
 
 def attend_atomic_enabled():
     """Single-pass atomic-merge split-K attention for sliding visits and short global visits
-    (``<= ATOMIC_GLOBAL_MAX_KEYS``): ON by default, cutting attention from 2 core launches to 1
-    while keeping full split-K parallelism and Class A bit-exactness.
-    ``MTPLX_INKLING_ATTEND_ATOMIC=0`` restores the two-launch partials + merge path."""
-    return os.environ.get("MTPLX_INKLING_ATTEND_ATOMIC", "1").strip().lower() not in {"0", "off", "false", "no", ""}
+    (``<= ATOMIC_GLOBAL_MAX_KEYS``): OFF by default on M5 Max (measured -3.0% vs parallel
+    2-launch merge in 10-arm bisect); ``MTPLX_INKLING_ATTEND_ATOMIC=1`` opts in."""
+    return os.environ.get("MTPLX_INKLING_ATTEND_ATOMIC", "0").strip().lower() in {"1", "on", "true", "yes"}
 
 
 def _native_launch_atomic():

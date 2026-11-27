@@ -805,10 +805,10 @@ def _read_ctrl_mix_kernel():
 
 def loop_fused_ctrl_enabled() -> bool:
     """Single-launch fused depth-read + controller down/forget/gain + tanh mix (+ optional norm)
-    on all 24 looped visits: ON by default, ``MTPLX_INKLING_LOOP_FUSED_CTRL=0`` rolls back to
-    separate read(mode=2) + mix."""
-    return os.environ.get("MTPLX_INKLING_LOOP_FUSED_CTRL", "1").strip().lower() not in (
-        "0", "off", "false", "no", ""
+    on all 24 looped visits: OFF by default (measured -3.6% on M5 Max due to 28-buffer
+    register pressure vs read(mode=2) + mix); ``MTPLX_INKLING_LOOP_FUSED_CTRL=1`` opts in."""
+    return os.environ.get("MTPLX_INKLING_LOOP_FUSED_CTRL", "0").strip().lower() in (
+        "1", "on", "true", "yes"
     )
 
 

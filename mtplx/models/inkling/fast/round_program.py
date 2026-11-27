@@ -256,6 +256,7 @@ def site(rt: Any):
             rt, _ATTRIBUTE, NAME,
             weights=_weights, pin_operands=True, names=_named_weights,
             output_names=_output_name, fence_strided=False,
+            split=0,
             # The committing round writes its state in place, so a recording made while the
             # loop's previous work still holds a state array carries MLX's copy of it, and the
             # allocator can hand a constant's buffer to an array the program later writes: two
