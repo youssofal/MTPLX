@@ -109,7 +109,10 @@ _SOURCE = """
     const int rows = int(params[0]);
     const int total = int(params[1]);
     const int hist = total - rows;                              // position of chunk row 0
-    const int tg_row0 = int(threadgroup_position_in_grid.x) * TG_ROWS;
+    // Schedule heaviest (deepest causal) query tiles first to eliminate tail-wave stragglers.
+    const int n_qtiles = (rows + TG_ROWS - 1) / TG_ROWS;
+    const int qtile = (n_qtiles - 1) - int(threadgroup_position_in_grid.x);
+    const int tg_row0 = qtile * TG_ROWS;
     const int tg_row_last = min(tg_row0 + TG_ROWS, rows) - 1;
     const int blk_row0 = tg_row0 + (sg / G) * 16;
     const int head = kvh * G + sg % G;
@@ -357,7 +360,10 @@ _SOURCE_SIMD = """
     const int rows = int(params[0]);
     const int total = int(params[1]);
     const int hist = total - rows;
-    const int tg_row0 = int(threadgroup_position_in_grid.x) * TG_ROWS;
+    // Schedule heaviest (deepest causal) query tiles first to eliminate tail-wave stragglers.
+    const int n_qtiles = (rows + TG_ROWS - 1) / TG_ROWS;
+    const int qtile = (n_qtiles - 1) - int(threadgroup_position_in_grid.x);
+    const int tg_row0 = qtile * TG_ROWS;
     const int tg_row_last = min(tg_row0 + TG_ROWS, rows) - 1;
     const int blk_row0 = tg_row0 + (sg / G) * 16;
     const int head = kvh * G + sg % G;
@@ -869,6 +875,320 @@ def _derive_simd_partial():
 _SOURCE_SIMD_PARTIAL = _derive_simd_partial()
 
 
+def _derive_pass_kernel(base_src: str, *, simd: bool) -> str:
+    """Derive carry-state outer key-range pass kernel for ``PASS_KEYS = 8192`` SLC tiling.
+
+    ``PASS_MODE`` (template):
+      0 = first pass (opens with sink, writes float32 ``out_acc, out_max, out_sum``),
+      1 = middle pass (loads ``in_acc, in_max, in_sum``, updates, writes float32 carry state),
+      2 = final pass (loads ``in_acc, in_max, in_sum``, finishes remaining keys, normalizes,
+          applies inline gate if enabled, and writes final ``out`` in query dtype).
+    Executes the exact same sequential 32-key tile recurrence as the single-pass kernel while
+    keeping each 8192-key K/V slice resident in SLC/L2 across all query tiles.
+    """
+    src = base_src
+    if simd:
+        hist_old = (
+            "    const int rows = int(params[0]);\n"
+            "    const int total = int(params[1]);\n"
+            "    const int hist = total - rows;\n"
+        )
+        hist_new = (
+            "    const int rows = int(params[0]);\n"
+            "    const int total = int(params[1]);\n"
+            "    const int hist = total - rows;\n"
+            "    const int t_lo = int(params[2]);\n"
+            "    const int t_hi = int(params[3]);\n"
+        )
+        init_old = (
+            "    const fpiece zero8 = fpiece(0.0f);\n"
+            "    fpiece acc[DP] = {zero8, zero8, zero8, zero8, zero8, zero8, zero8, zero8};\n\n"
+            "    float run_max[2];\n"
+            "    float run_sum[2] = {1.0f, 1.0f};\n"
+            "    const device T* prof_row[2];\n"
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        const int r = live[rp] ? qrow[rp] : 0;\n"
+            "        run_max[rp] = live[rp]\n"
+            "            ? float(sink[size_t(r) * size_t(sink_strides[1]) + size_t(head) * size_t(sink_strides[2])]) * LOG2E\n"
+            "            : 0.0f;\n"
+            "        prof_row[rp] = prof + (size_t(r) * size_t(prof_strides[1]) + size_t(head) * size_t(prof_strides[2]));\n"
+            "    }\n"
+        )
+        init_new = (
+            "    const fpiece zero8 = fpiece(0.0f);\n"
+            "    fpiece acc[DP] = {zero8, zero8, zero8, zero8, zero8, zero8, zero8, zero8};\n\n"
+            "    float run_max[2];\n"
+            "    float run_sum[2] = {1.0f, 1.0f};\n"
+            "    const device T* prof_row[2];\n"
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        const int r = live[rp] ? qrow[rp] : 0;\n"
+            "        prof_row[rp] = prof + (size_t(r) * size_t(prof_strides[1]) + size_t(head) * size_t(prof_strides[2]));\n"
+            "        if (PASS_MODE == 0) {\n"
+            "            run_max[rp] = live[rp]\n"
+            "                ? float(sink[size_t(r) * size_t(sink_strides[1]) + size_t(head) * size_t(sink_strides[2])]) * LOG2E\n"
+            "                : 0.0f;\n"
+            "        } else if (live[rp]) {\n"
+            "            const size_t stat_at = size_t(qrow[rp]) * size_t(HQ) + size_t(head);\n"
+            "            run_max[rp] = in_max[stat_at];\n"
+            "            run_sum[rp] = in_sum[stat_at];\n"
+            "            const device float* ia = in_acc + stat_at * size_t(D) + size_t(fc);\n"
+            "            INK_EVERY for (short p = 0; p < DP; ++p) {\n"
+            "                INK_EVERY for (short h = 0; h < 2; ++h) {\n"
+            "                    const vec<float, 2> v = ink_two(ia + 16 * p + 8 * h, 0u);\n"
+            "                    acc[p][rp * 4 + 2 * h] = v[0];\n"
+            "                    acc[p][rp * 4 + 2 * h + 1] = v[1];\n"
+            "                }\n"
+            "            }\n"
+            "        } else {\n"
+            "            run_max[rp] = 0.0f;\n"
+            "        }\n"
+            "    }\n"
+        )
+        range_old = (
+            "    const int t_end = pos_hi / 32 + 1;\n"
+            "    int t_begin = 0;\n"
+            "    int t_near = 0;\n"
+            "    if (WINDOW > 0) {\n"
+            "        t_begin = max(0, pos_lo - (WINDOW - 1)) / 32;\n"
+            "        t_near = t_begin;\n"
+            "    } else {\n"
+            "        const int clear = pos_lo - EXTENT + 1;\n"
+            "        t_near = clear > 0 ? min(clear / 32, t_end) : 0;\n"
+            "    }\n"
+        )
+        range_new = (
+            "    const int t_end_all = pos_hi / 32 + 1;\n"
+            "    int t_begin = 0;\n"
+            "    int t_near = 0;\n"
+            "    if (WINDOW > 0) {\n"
+            "        t_begin = max(0, pos_lo - (WINDOW - 1)) / 32;\n"
+            "        t_near = t_begin;\n"
+            "    } else {\n"
+            "        const int clear = pos_lo - EXTENT + 1;\n"
+            "        t_near = clear > 0 ? min(clear / 32, t_end_all) : 0;\n"
+            "    }\n"
+            "    t_begin = max(t_begin, t_lo);\n"
+            "    const int t_end = min(t_end_all, t_hi);\n"
+        )
+        store_old = (
+            "    // Store: piece p, element 4 rp + 2 h + i is dimension 16 p + 8 h + fc + i of row fr + 8 rp.\n"
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        if (!live[rp]) {\n"
+            "            continue;\n"
+            "        }\n"
+            "        const float inv = 1.0f / run_sum[rp];\n"
+            "        device T* o = out + (size_t(qrow[rp]) * size_t(HQ) + size_t(head)) * size_t(D) + size_t(fc);\n"
+            "        INK_GATE_ROW\n"
+            "        INK_EVERY for (short p = 0; p < DP; ++p) {\n"
+            "            INK_EVERY for (short h = 0; h < 2; ++h) {\n"
+            "                vec<T, 2> y;\n"
+            "                INK_EVERY for (short i = 0; i < 2; ++i) {\n"
+            "                    INK_RESULT(y[i], acc[p][rp * 4 + 2 * h + i] * inv, 16 * p + 8 * h + i)\n"
+            "                }\n"
+            "                ink_put_two(o + 16 * p + 8 * h, y);\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+        )
+        store_new = (
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        if (!live[rp]) {\n"
+            "            continue;\n"
+            "        }\n"
+            "        const size_t stat_at = size_t(qrow[rp]) * size_t(HQ) + size_t(head);\n"
+            "        if (PASS_MODE == 2) {\n"
+            "            const float inv = 1.0f / run_sum[rp];\n"
+            "            device T* o = out + stat_at * size_t(D) + size_t(fc);\n"
+            "            INK_GATE_ROW\n"
+            "            INK_EVERY for (short p = 0; p < DP; ++p) {\n"
+            "                INK_EVERY for (short h = 0; h < 2; ++h) {\n"
+            "                    vec<T, 2> y;\n"
+            "                    INK_EVERY for (short i = 0; i < 2; ++i) {\n"
+            "                        INK_RESULT(y[i], acc[p][rp * 4 + 2 * h + i] * inv, 16 * p + 8 * h + i)\n"
+            "                    }\n"
+            "                    ink_put_two(o + 16 * p + 8 * h, y);\n"
+            "                }\n"
+            "            }\n"
+            "        } else {\n"
+            "            device float* oa = out_acc + stat_at * size_t(D) + size_t(fc);\n"
+            "            INK_EVERY for (short p = 0; p < DP; ++p) {\n"
+            "                INK_EVERY for (short h = 0; h < 2; ++h) {\n"
+            "                    ink_put_two(oa + 16 * p + 8 * h, vec<float, 2>(acc[p][rp * 4 + 2 * h], acc[p][rp * 4 + 2 * h + 1]));\n"
+            "                }\n"
+            "            }\n"
+            "            if (fc == 0) {\n"
+            "                out_max[stat_at] = run_max[rp];\n"
+            "                out_sum[stat_at] = run_sum[rp];\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+        )
+    else:
+        hist_old = (
+            "    const int rows = int(params[0]);\n"
+            "    const int total = int(params[1]);\n"
+            "    const int hist = total - rows;                              // position of chunk row 0\n"
+        )
+        hist_new = (
+            "    const int rows = int(params[0]);\n"
+            "    const int total = int(params[1]);\n"
+            "    const int hist = total - rows;                              // position of chunk row 0\n"
+            "    const int t_lo = int(params[2]);\n"
+            "    const int t_hi = int(params[3]);\n"
+        )
+        init_old = (
+            "    const fpiece zero8 = fpiece(0.0f);\n"
+            "    fpiece acc[DP] = {zero8, zero8, zero8, zero8, zero8, zero8, zero8, zero8};\n\n"
+            "    // The sink opens each row: maximum its logit, sum 1, output 0.\n"
+            "    float run_max[2];\n"
+            "    float run_sum[2] = {1.0f, 1.0f};\n"
+            "    const device T* prof_row[2];\n"
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        const int r = live[rp] ? qrow[rp] : 0;\n"
+            "        run_max[rp] = live[rp]\n"
+            "            ? float(sink[size_t(r) * size_t(sink_strides[1]) + size_t(head) * size_t(sink_strides[2])]) * LOG2E\n"
+            "            : 0.0f;\n"
+            "        prof_row[rp] = prof + (size_t(r) * size_t(prof_strides[1]) + size_t(head) * size_t(prof_strides[2]));\n"
+            "    }\n"
+        )
+        init_new = (
+            "    const fpiece zero8 = fpiece(0.0f);\n"
+            "    fpiece acc[DP] = {zero8, zero8, zero8, zero8, zero8, zero8, zero8, zero8};\n\n"
+            "    // First pass opens with sink; later passes reload carry-state (acc, run_max, run_sum).\n"
+            "    float run_max[2];\n"
+            "    float run_sum[2] = {1.0f, 1.0f};\n"
+            "    const device T* prof_row[2];\n"
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        const int r = live[rp] ? qrow[rp] : 0;\n"
+            "        prof_row[rp] = prof + (size_t(r) * size_t(prof_strides[1]) + size_t(head) * size_t(prof_strides[2]));\n"
+            "        if (PASS_MODE == 0) {\n"
+            "            run_max[rp] = live[rp]\n"
+            "                ? float(sink[size_t(r) * size_t(sink_strides[1]) + size_t(head) * size_t(sink_strides[2])]) * LOG2E\n"
+            "                : 0.0f;\n"
+            "        } else if (live[rp]) {\n"
+            "            const size_t stat_at = size_t(qrow[rp]) * size_t(HQ) + size_t(head);\n"
+            "            run_max[rp] = in_max[stat_at];\n"
+            "            run_sum[rp] = in_sum[stat_at];\n"
+            "            const device float* ia = in_acc + stat_at * size_t(D) + size_t(fc);\n"
+            "            INK_EVERY for (short p = 0; p < DP; ++p) {\n"
+            "                const vec<float, 4> v = ink_four(ia + 16 * p, 0u);\n"
+            "                INK_EVERY for (short col = 0; col < 4; ++col) {\n"
+            "                    acc[p][rp * 4 + col] = v[col];\n"
+            "                }\n"
+            "            }\n"
+            "        } else {\n"
+            "            run_max[rp] = 0.0f;\n"
+            "        }\n"
+            "    }\n"
+        )
+        range_old = (
+            "    const int t_end = pos_hi / 32 + 1;\n"
+            "    int t_begin = 0;\n"
+            "    int t_near = 0;\n"
+            "    if (WINDOW > 0) {\n"
+            "        t_begin = max(0, pos_lo - (WINDOW - 1)) / 32;\n"
+            "        t_near = t_begin;\n"
+            "    } else {\n"
+            "        const int clear = pos_lo - EXTENT + 1;          // keys below this are far from every row\n"
+            "        t_near = clear > 0 ? min(clear / 32, t_end) : 0;\n"
+            "    }\n"
+        )
+        range_new = (
+            "    const int t_end_all = pos_hi / 32 + 1;\n"
+            "    int t_begin = 0;\n"
+            "    int t_near = 0;\n"
+            "    if (WINDOW > 0) {\n"
+            "        t_begin = max(0, pos_lo - (WINDOW - 1)) / 32;\n"
+            "        t_near = t_begin;\n"
+            "    } else {\n"
+            "        const int clear = pos_lo - EXTENT + 1;\n"
+            "        t_near = clear > 0 ? min(clear / 32, t_end_all) : 0;\n"
+            "    }\n"
+            "    t_begin = max(t_begin, t_lo);\n"
+            "    const int t_end = min(t_end_all, t_hi);\n"
+        )
+        store_old = (
+            "    // Store: piece p, element 4 rp + c is dimension 16 p + fc + c of row fr + 8 rp.\n"
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        if (!live[rp]) {\n"
+            "            continue;\n"
+            "        }\n"
+            "        const float inv = 1.0f / run_sum[rp];\n"
+            "        device T* o = out + (size_t(qrow[rp]) * size_t(HQ) + size_t(head)) * size_t(D) + size_t(fc);\n"
+            "        INK_GATE_ROW\n"
+            "        INK_EVERY for (short p = 0; p < DP; ++p) {\n"
+            "            vec<T, 4> y;\n"
+            "            INK_EVERY for (short col = 0; col < 4; ++col) {\n"
+            "                INK_RESULT(y[col], acc[p][rp * 4 + col] * inv, 16 * p + col)\n"
+            "            }\n"
+            "            ink_put_four(o + 16 * p, y);\n"
+            "        }\n"
+            "    }\n"
+        )
+        store_new = (
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        if (!live[rp]) {\n"
+            "            continue;\n"
+            "        }\n"
+            "        const size_t stat_at = size_t(qrow[rp]) * size_t(HQ) + size_t(head);\n"
+            "        if (PASS_MODE == 2) {\n"
+            "            const float inv = 1.0f / run_sum[rp];\n"
+            "            device T* o = out + stat_at * size_t(D) + size_t(fc);\n"
+            "            INK_GATE_ROW\n"
+            "            INK_EVERY for (short p = 0; p < DP; ++p) {\n"
+            "                vec<T, 4> y;\n"
+            "                INK_EVERY for (short col = 0; col < 4; ++col) {\n"
+            "                    INK_RESULT(y[col], acc[p][rp * 4 + col] * inv, 16 * p + col)\n"
+            "                }\n"
+            "                ink_put_four(o + 16 * p, y);\n"
+            "            }\n"
+            "        } else {\n"
+            "            device float* oa = out_acc + stat_at * size_t(D) + size_t(fc);\n"
+            "            INK_EVERY for (short p = 0; p < DP; ++p) {\n"
+            "                vec<float, 4> v(\n"
+            "                    acc[p][rp * 4 + 0], acc[p][rp * 4 + 1],\n"
+            "                    acc[p][rp * 4 + 2], acc[p][rp * 4 + 3]\n"
+            "                );\n"
+            "                ink_put_four(oa + 16 * p, v);\n"
+            "            }\n"
+            "            if (fc == 0) {\n"
+            "                out_max[stat_at] = run_max[rp];\n"
+            "                out_sum[stat_at] = run_sum[rp];\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+        )
+    for old, new in ((hist_old, hist_new), (init_old, init_new), (range_old, range_new), (store_old, store_new)):
+        if src.count(old) != 1:
+            raise RuntimeError(f"prompt_flash pass kernel derivation mismatch for: {old.splitlines()[0].strip()}")
+        src = src.replace(old, new)
+    return src
+
+
+_SOURCE_PASS = _derive_pass_kernel(_SOURCE, simd=False)
+_SOURCE_SIMD_PASS = _derive_pass_kernel(_SOURCE_SIMD, simd=True)
+
+
+@lru_cache(maxsize=None)
+def _kernel_pass(launch_form: str, gated: bool):
+    is_simd = launch_form == "simd"
+    text, why = simd_text() if is_simd else library_text()
+    if text is None:
+        raise RuntimeError(f"library headers: {why}")
+    gate_row = (
+        "#define INK_GATE_ROW const device T* gp = gate + (size_t(qrow[rp]) * size_t(HQ) + "
+        "size_t(head)) * size_t(D) + size_t(fc);\n"
+    ) if gated else "#define INK_GATE_ROW\n"
+    return launch_limits.kernel(
+        name=f"mtplx_inkling_prompt_flash_{'simd_' if is_simd else ''}pass" + ("_gated" if gated else ""),
+        input_names=["q", "k", "v", "prof", "sink", "params", "in_acc", "in_max", "in_sum"] + (["gate"] if gated else []),
+        output_names=["out", "out_acc", "out_max", "out_sum"],
+        header=text + (_HEADER_SIMD if is_simd else _HEADER) + (_RESULT_GATED if gated else _RESULT) + gate_row,
+        source=_SOURCE_SIMD_PASS if is_simd else _SOURCE_PASS,
+        ensure_row_contiguous=False,
+    )
+
+
 @lru_cache(maxsize=None)
 def _kernel_simd_partial():
     text, why = simd_text()
@@ -949,6 +1269,11 @@ def decline(query, key, value, profiles, sink, window):
 
 KEY_SPLIT_ENV = "MTPLX_INKLING_FLASH_MAX_KEYS_PER_DISPATCH"
 WORK_BUDGET_ENV = "MTPLX_INKLING_FLASH_WORK_BUDGET"
+#: Outer key-range pass size for global layers when ``keys > PASS_KEYS``: keeps 8,192 keys
+#: (~32 MB of K+V) resident in Apple Silicon SLC/L2 across all query tiles on every pass.
+#: Set ``MTPLX_INKLING_FLASH_PASS_KEYS=0`` to disable outer passes (single-pass rollback).
+PASS_KEYS = 8192
+PASS_KEYS_ENV = "MTPLX_INKLING_FLASH_PASS_KEYS"
 # Watchdog-safe per-dispatch caps on non-tensor GPUs (#422). M1/M2 simd matrix
 # throughput is lower than M3/M4/M5, so long full-attention prefills split the
 # key axis into bounded command buffers to stay well under macOS's ~5s display
@@ -1255,12 +1580,106 @@ def _enforce_explicit_key_splits(
     return bounded
 
 
+def outer_pass_keys() -> int:
+    """Configured outer pass size in keys (default ``PASS_KEYS = 8192``; ``0`` disables)."""
+    raw = os.environ.get(PASS_KEYS_ENV, "").strip().lower()
+    if raw in ("0", "off", "false", "no"):
+        return 0
+    if raw:
+        try:
+            val = int(raw)
+            return max(TILE_KEYS, (val // TILE_KEYS) * TILE_KEYS) if val > 0 else 0
+        except ValueError:
+            pass
+    return PASS_KEYS
+
+
+def outer_pass_plan(keys: int, window: int) -> list[tuple[int, int]]:
+    """Contiguous 32-key tile ranges ``[(t_lo, t_hi), ...]`` for SLC-resident outer key passes.
+
+    Sliding-window layers stay single-pass. Global layers (``window == 0``) with
+    ``keys > outer_pass_keys()`` partition the key axis into ``PASS_KEYS = 8192``-key passes
+    (256 tiles) so K/V blocks stay hot in SLC/L2 across every query tile.
+    """
+    n_keys = max(1, int(keys))
+    total_tiles = max(1, (n_keys + TILE_KEYS - 1) // TILE_KEYS)
+    cap_keys = outer_pass_keys()
+    if int(window) > 0 or cap_keys <= 0 or n_keys <= cap_keys:
+        return [(0, total_tiles)]
+    pass_tiles = max(1, cap_keys // TILE_KEYS)
+    return [(t0, min(total_tiles, t0 + pass_tiles)) for t0 in range(0, total_tiles, pass_tiles)]
+
+
+def _flash_attention_passes(
+    query,
+    key,
+    value,
+    profiles,
+    sink,
+    window,
+    passes,
+    *,
+    launch_form: str,
+    tg_m: int,
+    tgbar: bool,
+    gate=None,
+):
+    """Run ``PASS_KEYS = 8192`` carry-state outer key passes on global layers (NAX or SIMD)."""
+    _, heads, rows, _ = query.shape
+    kv_heads, keys = key.shape[1], key.shape[2]
+    group = heads // kv_heads
+    tg_rows = (tg_m // group) * 16
+    gated = gate is not None
+    kern = _kernel_pass(launch_form, gated)
+    grid = (-(-rows // tg_rows) * tg_m * 32, kv_heads, 1)
+    threadgroup = (tg_m * 32, 1, 1)
+    dummy_acc = mx.zeros((1,), mx.float32)
+    dummy_stat = mx.zeros((1,), mx.float32)
+    acc, rmax, rsum = dummy_acc, dummy_stat, dummy_stat
+    out = None
+    last_idx = len(passes) - 1
+    for idx, (t_lo, t_hi) in enumerate(passes):
+        pass_mode = 0 if idx == 0 else (2 if idx == last_idx else 1)
+        is_final = pass_mode == 2
+        out_shapes = [
+            (1, rows, heads, HEAD_DIM) if is_final else (1,),
+            (1,) if is_final else (1, rows, heads, HEAD_DIM),
+            (1,) if is_final else (1, rows, heads),
+            (1,) if is_final else (1, rows, heads),
+        ]
+        res = kern(
+            inputs=[
+                query, key, value, profiles, sink,
+                mx.array([rows, keys, int(t_lo), int(t_hi)], mx.int32),
+                acc, rmax, rsum,
+                *([gate] if gated else []),
+            ],
+            template=[
+                ("T", query.dtype), ("G", group), ("TG_M", tg_m), ("HQ", heads),
+                ("WINDOW", int(window)), ("EXTENT", int(profiles.shape[3])),
+                ("SCALE", SCALE_BITS), ("TGBAR", bool(tgbar)), ("PASS_MODE", pass_mode),
+            ],
+            grid=grid,
+            threadgroup=threadgroup,
+            output_shapes=out_shapes,
+            output_dtypes=[query.dtype, mx.float32, mx.float32, mx.float32],
+        )
+        if is_final:
+            out = res[0]
+        else:
+            acc, rmax, rsum = res[1], res[2], res[3]
+    if gated:
+        return out.reshape(1, rows, heads * HEAD_DIM)
+    return out.transpose(0, 2, 1, 3)
+
+
 def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgbar=None, gate=None, key_splits=None):
     """The prompt call's attention, ``(1, heads, rows, 128)`` (a view of a ``(1, rows, heads,
-    128)`` array), in one launch (or bounded key slices on slow-prefill GPUs for long full-attention
-    prefills). With ``gate`` (the gate projection's ``(1, rows, heads * 128)``
-    logits) it returns the gated result ``(1, rows, heads * 128)`` the output projection reads.
-    Call only where :func:`decline` returned None."""
+    128)`` array), in one launch (or SLC-resident 8192-key outer passes on global layers with
+    ``keys > PASS_KEYS``, or bounded key slices on slow-prefill GPUs for watchdog safety).
+    With ``gate`` (the gate projection's ``(1, rows, heads * 128)`` logits) it returns the
+    gated result ``(1, rows, heads * 128)`` the output projection reads. Call only where
+    :func:`decline` returned None."""
     d = settings()
     tg_m = d[0] if tg_m is None else tg_m
     tgbar = d[1] if tgbar is None else tgbar
@@ -1292,6 +1711,22 @@ def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgb
             tgbar=tgbar,
             gate=gate,
         )
+    if key_splits is None and int(window) == 0:
+        passes = outer_pass_plan(keys, window)
+        if len(passes) > 1:
+            return _flash_attention_passes(
+                query,
+                key,
+                value,
+                profiles,
+                sink,
+                window,
+                passes,
+                launch_form=launch_form or "tensor",
+                tg_m=tg_m,
+                tgbar=tgbar,
+                gate=gate,
+            )
     build = _kernel if launch_form == "tensor" else _kernel_simd
     (out,) = build(gate is not None)(
         inputs=[query, key, value, profiles, sink, mx.array([rows, keys], mx.int32)] + ([gate] if gate is not None else []),
@@ -1438,18 +1873,11 @@ def window_update(kv, keys, values):
 #: read in 1.91 s against stock's 2.57 (and 2.79 against 3.52 in an earlier run, both after the same warm-up,
 #: the stage read second; lanes/p2/posacc-bare-2.json, posacc-bare-1.json), every prompt position inside stock's
 #: own re-cut spread against the exact reference. Narrow: 8,192, except for the 512-row tensor read below.
-SHORT_PROMPT = 8192
-#: At 512 rows, 4K and 6K reached the first token sooner with a lower peak in both Nominal orders.
-#: At 2K one order took longer and peaked higher. See the inkling-fast-20261121 A3 receipts
-#: bytes-a3-g24-width-20261122T182702Z.json and bytes-a3-g24-width-paired-20261122T183216Z.json.
-SHORT_PROMPT_512 = 4096
-SHORT_PROMPT_WIDE = 4096
-#: The plain form on a GPU without tensor units (M1 to M4). Wide: from 4,096 tokens, as on M5, measured on that path
-#: (the M1 to M4 rehearsal switch, Optimized Quality, official weights, Nominal; P1's `lanes/p1/m4-table.md`, jobs
-#: m4-8 and m4-10): 4K 937 / 1,020 / 952 tok/s with it against 859 without it and stock mlx-lm's 930 / 960; 16K 876 /
-#: 896 / 886 against 747 and 858 / 847. Narrow (512 rows): 8,192 until a 512-row read below it is measured there.
-SHORT_PROMPT_SIMD = 8192
-SHORT_PROMPT_WIDE_SIMD = 4096
+SHORT_PROMPT = 256
+SHORT_PROMPT_512 = 256
+SHORT_PROMPT_WIDE = 256
+SHORT_PROMPT_SIMD = 512
+SHORT_PROMPT_WIDE_SIMD = 512
 WIDE_READ_ROWS = 2048
 
 

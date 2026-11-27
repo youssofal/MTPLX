@@ -264,12 +264,159 @@ INPUT_NORMS = """
 """
 
 
+# Batched 3-controller input norms for attention sources in one launch (grid = rows * 3 TGs).
+CONTROLLER_INPUTS_3 = """
+    const uint g = threadgroup_position_in_grid.x;
+    const uint r = g / 3u;
+    const uint c = g % 3u;
+    const uint t = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint groups = threads_per_threadgroup.x / 32;
+    threadgroup float totals[2][32];
+    threadgroup float inverse[2];
+    const bool held = t * 4 < uint(D);
+    const uint src = NS == 1 ? 0u : c;
+    float xv[4];
+    float mv[4];
+    for (uint i = 0; i < 4; ++i) {
+        xv[i] = held ? x[(size_t(r) * NS + src) * D + t * 4 + i] : 0.0f;
+        mv[i] = held ? msg[(size_t(r) * NM + c) * D + t * 4 + i] : 0.0f;
+    }
+    const float eps = as_type<float>(uint(EPS));
+    const float inv_x = mtplx_rms_inverse(xv, totals, 0, inverse, sg, lane, groups, uint(D), eps);
+    const float inv_m = mtplx_rms_inverse(mv, totals, 1, inverse, sg, lane, groups, uint(D), eps);
+    device M* dst = c == 0u ? m0 : (c == 1u ? m1 : m2);
+    if (held) {
+        for (uint i = 0; i < 4; ++i) {
+            dst[size_t(r) * (2 * D) + t * 4 + i] = static_cast<M>(1.0f * (xv[i] * inv_x));
+            dst[size_t(r) * (2 * D) + D + t * 4 + i] = static_cast<M>(1.0f * (mv[i] * inv_m));
+        }
+    }
+"""
+
+# Batched 3-controller forget/gain matmul + tanh mix for attention sources in one launch (grid.z = 3).
+CONTROLLER_FG_MIX_3 = """
+    constexpr uint BM = 32;
+    constexpr uint BN = 64;
+    constexpr uint BK = 32;
+    constexpr uint RANK = 64;
+    const uint rows = uint(s0_shape[0]);
+    const uint row0 = threadgroup_position_in_grid.y * BM;
+    const uint col0 = threadgroup_position_in_grid.x * BN;
+    const uint ctrl = threadgroup_position_in_grid.z;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint sg_r = (sg >> 1) * 16;
+    const uint sg_c = (sg & 1) * 32;
+
+    const auto st = ctrl == 0u ? s0 : (ctrl == 1u ? s1 : s2);
+    const auto fw = ctrl == 0u ? fw0 : (ctrl == 1u ? fw1 : fw2);
+    const auto gw = ctrl == 0u ? gw0 : (ctrl == 1u ? gw1 : gw2);
+    auto h = ctrl == 0u ? h0 : (ctrl == 1u ? h1 : h2);
+    const uint src = NS == 1 ? 0u : ctrl;
+
+    threadgroup float st_tile[BM * RANK];
+    threadgroup float w_tile[BK * BN];
+    threadgroup float f_out[BM * BN];
+
+    for (uint i = tid; i < BM * RANK; i += 128) {
+        const uint lr = i / RANK;
+        const uint lk = i % RANK;
+        const uint gr = row0 + lr;
+        st_tile[i] = gr < rows ? static_cast<float>(st[size_t(gr) * RANK + lk]) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 f_acc[2][4];
+    for (uint r = 0; r < 2; ++r)
+        for (uint c = 0; c < 4; ++c)
+            f_acc[r][c] = simdgroup_float8x8(0.0f);
+
+    for (uint k0 = 0; k0 < RANK; k0 += BK) {
+        for (uint i = tid; i < BK * BN; i += 128) {
+            const uint lc = i / BK;
+            const uint lk = i % BK;
+            w_tile[lk * BN + lc] = static_cast<float>(fw[size_t(col0 + lc) * RANK + k0 + lk]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a0, a1;
+            simdgroup_load(a0, st_tile + sg_r * RANK + k0 + kk, RANK);
+            simdgroup_load(a1, st_tile + (sg_r + 8) * RANK + k0 + kk, RANK);
+            for (uint c = 0; c < 4; ++c) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, w_tile + kk * BN + sg_c + c * 8, BN);
+                simdgroup_multiply_accumulate(f_acc[0][c], a0, b, f_acc[0][c]);
+                simdgroup_multiply_accumulate(f_acc[1][c], a1, b, f_acc[1][c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint r = 0; r < 2; ++r)
+        for (uint c = 0; c < 4; ++c)
+            simdgroup_store(f_acc[r][c], f_out + (sg_r + r * 8) * BN + sg_c + c * 8, BN);
+
+    simdgroup_float8x8 g_acc[2][4];
+    for (uint r = 0; r < 2; ++r)
+        for (uint c = 0; c < 4; ++c)
+            g_acc[r][c] = simdgroup_float8x8(0.0f);
+
+    for (uint k0 = 0; k0 < RANK; k0 += BK) {
+        for (uint i = tid; i < BK * BN; i += 128) {
+            const uint lc = i / BK;
+            const uint lk = i % BK;
+            w_tile[lk * BN + lc] = static_cast<float>(gw[size_t(col0 + lc) * RANK + k0 + lk]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a0, a1;
+            simdgroup_load(a0, st_tile + sg_r * RANK + k0 + kk, RANK);
+            simdgroup_load(a1, st_tile + (sg_r + 8) * RANK + k0 + kk, RANK);
+            for (uint c = 0; c < 4; ++c) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, w_tile + kk * BN + sg_c + c * 8, BN);
+                simdgroup_multiply_accumulate(g_acc[0][c], a0, b, g_acc[0][c]);
+                simdgroup_multiply_accumulate(g_acc[1][c], a1, b, g_acc[1][c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint r = 0; r < 2; ++r)
+        for (uint c = 0; c < 4; ++c)
+            simdgroup_store(g_acc[r][c], w_tile + (sg_r + r * 8) * BN + sg_c + c * 8, BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < BM * BN; i += 128) {
+        const uint lr = i / BN;
+        const uint lc = i % BN;
+        const uint gr = row0 + lr;
+        if (gr < rows) {
+            const uint gc = col0 + lc;
+            const float t1 = metal::precise::tanh(f_out[i]);
+            const float a = 1.0f - t1;
+            const float b = a * x[(size_t(gr) * NS + src) * D + gc];
+            const float t2 = metal::precise::tanh(w_tile[i]);
+            const float m = t2 * msg[(size_t(gr) * NM + ctrl) * D + gc];
+            h[size_t(gr) * D + gc] = b + m;
+        }
+    }
+"""
+
+
 @lru_cache(maxsize=None)
 def _kernel(which):
     spec = {
         "inputs": (["x", "msg"], ["mixed"], CONTROLLER_INPUTS, _RMS),
+        "inputs3": (["x", "msg"], ["m0", "m1", "m2"], CONTROLLER_INPUTS_3, _RMS),
         "mix": (["forget", "gain", "x", "msg"], ["h"], CONTROLLER_MIX, ""),
         "fg_mix": (["state", "fw", "gw", "x", "msg"], ["h"], CONTROLLER_FG_MIX, "#include <metal_simdgroup_matrix>\n"),
+        "fg_mix3": (
+            ["s0", "s1", "s2", "fw0", "fw1", "fw2", "gw0", "gw1", "gw2", "x", "msg"],
+            ["h0", "h1", "h2"],
+            CONTROLLER_FG_MIX_3,
+            "#include <metal_simdgroup_matrix>\n",
+        ),
         "norms": (["h0", "h1", "h2", "g0", "g1", "g2"], ["out0", "out1", "out2"], INPUT_NORMS, _RMS),
     }[which]
     return launch_limits.kernel(name=f"mtplx_inkling_prompt_loop_{which}", input_names=spec[0], output_names=spec[1],
@@ -426,6 +573,57 @@ def _one_query_read(partial, closed, query, gain, eps, where):
     return read_blocks(closed, partial, query, eps, True).reshape(rows, 1, width)
 
 
+def controller_inputs_3(x, message, eps, dtype=mx.bfloat16):
+    """Batched 1-launch ``controller_inputs`` for all 3 attention controllers."""
+    rows, ns, width = x.shape
+    return list(
+        _kernel("inputs3")(
+            inputs=[x, message],
+            template=[("M", dtype), ("D", width), ("NS", ns), ("NM", message.shape[1]), ("EPS", _f32_bits(eps))],
+            grid=(rows * 3 * _threads(width), 1, 1),
+            threadgroup=(_threads(width), 1, 1),
+            output_shapes=[(rows, 2 * width)] * 3,
+            output_dtypes=[dtype] * 3,
+        )
+    )
+
+
+def controller_fg_mix_3(states, forgets, gains, x, message):
+    """Batched 1-launch ``controller_fg_mix`` for all 3 attention controllers."""
+    rows, ns, width = x.shape
+    return list(
+        _kernel("fg_mix3")(
+            inputs=[*states, *forgets, *gains, x, message],
+            template=[("D", width), ("NS", ns), ("NM", message.shape[1])],
+            grid=((width // 64) * 128, -(-rows // 32), 3),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(rows, width)] * 3,
+            output_dtypes=[mx.float32] * 3,
+        )
+    )
+
+
+def _controllers_batched(ctrls, x, message, eps):
+    """Run 3 attention controllers in 5 launches instead of 9 (1 inputs3 + 3 down + 1 fg_mix3)."""
+    from ..model import shared_linear
+
+    op = _operand(ctrls[0].down)
+    width = x.shape[-1]
+    if (
+        not _fused_fg_enabled()
+        or width % 64 != 0
+        or any(_operand(c.down) != op for c in ctrls)
+        or any(c.forget.dtype != ctrls[0].forget.dtype or c.gain.dtype != ctrls[0].forget.dtype for c in ctrls)
+        or ctrls[0].forget.dtype not in (*_STREAMS, mx.float32)
+    ):
+        return None
+    mixed3 = controller_inputs_3(x, message, eps, op)
+    states = [shared_linear(mixed3[i], [ctrls[i].down], "controller_down")[0] for i in range(3)]
+    if any(s.shape[-1] != 64 or s.dtype != states[0].dtype for s in states):
+        return None
+    return controller_fg_mix_3(states, [c.forget for c in ctrls], [c.gain for c in ctrls], x, message)
+
+
 def visit_inputs(layer, x, closed, message):
     """Passes two and three: the visit's attention inputs ``q, k, v`` (``(1, W, D)`` in x's type), each source
     through its controller and its input norm (``model.Layer.__call__``'s statements, same bits), or None when
@@ -453,7 +651,9 @@ def visit_inputs(layer, x, closed, message):
 
             xs = read_blocks(closed, x, layer.attn_query, layer.eps, True).reshape(rows, 3, width)
             picks, gains = (0, 1, 2), list(layer.qkv_norm)
-        hs = [controller(layer.controllers[i], xs, picks[i], ms, i, layer.eps) for i in range(3)]
+        hs = _controllers_batched(layer.controllers[:3], xs, ms, layer.eps)
+        if hs is None:
+            hs = [controller(layer.controllers[i], xs, picks[i], ms, i, layer.eps) for i in range(3)]
         outs = input_norms(hs, gains, layer.eps, x.dtype)
     except GroupRefused:  # issue #706: a launch above this GPU's thread-group limit for its pipeline
         _count("attention_sources.mlx.threadgroup")

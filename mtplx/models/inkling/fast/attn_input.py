@@ -1072,7 +1072,7 @@ def attention_input(layer, x, closed, k_tail, v_tail, pos, messages=None, messag
     to RC6's one-row step for every row. Raises ``RuntimeError`` when this Mac's convolution
     proof refused the static form (the caller serves RC6's path).
     """
-    from .read import depth_keys, depth_read, message_rows, mix, read
+    from .read import depth_keys, depth_read, message_rows, mix, read, read_ctrl_mix
 
     if x.dtype not in STREAM_TYPES:
         # Every rounding this stage twins is RC6's rounding to the stream's 16-bit type
@@ -1109,11 +1109,23 @@ def attention_input(layer, x, closed, k_tail, v_tail, pos, messages=None, messag
     if rows is None:
         rows = message_rows(messages, message_queries)
     controllers = layer.controllers[:3]
+    gains = [layer.qkv_norm[0]] * 3 if layer.sliding else list(layer.qkv_norm)
+    normed_loop = read_ctrl_mix(
+        x2, closed2, layer.attn_query, layer.eps,
+        messages=rows, read_in=exact,
+        downs=[c.down for c in controllers],
+        forgets=[c.forget for c in controllers],
+        gains_fg=[c.gain for c in controllers],
+        msg_base=0, controllers=3, norm_gains=gains, norm_out=True,
+        f32_stand_in=layer.mlp_query,
+    )
+    if normed_loop is not None:
+        count_route("fused:" + ("window" if layer.sliding else "global") + "_loop_1launch")
+        return project(layer, normed_loop, k_tail, v_tail, pos, form=form, dtype=dtype)
     state, xs, ms = read(x2, closed2, layer.attn_query, layer.eps, mode=2, messages=rows, read_in=exact,
                          downs=[c.down for c in controllers], msg_base=0, controllers=3)
     h, parts = mix(state, xs, ms, [c.forget for c in controllers], [c.gain for c in controllers],
                    parts=True)
-    gains = [layer.qkv_norm[0]] * 3 if layer.sliding else list(layer.qkv_norm)
     return project(layer, None, k_tail, v_tail, pos, raw=(h, parts, gains), form=form, dtype=dtype)
 
 

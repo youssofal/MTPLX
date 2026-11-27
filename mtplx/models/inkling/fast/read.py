@@ -518,6 +518,376 @@ def _mix_kernel():
     )
 
 
+# Single-launch fused depth-read + controller down (64 rows) + BF16/FP16 forget/gain matmul
+# + exact tanh mix + optional input RMS norm for all 24 looped visits (Stage A & Stage D).
+# Preserves Class A bit-exactness: exact bn8 down product, exact 4-lane tree for forget/gain
+# matching _MIX sm8 sn4 shuffle_down(2) + shuffle_down(1), exact precise::tanh mix, and exact
+# rms_single_row input norm. Eliminates intermediate (state, xs, ms, parts) DRAM traffic and
+# cuts 48 launches/round across the 24 looped visits.
+_READ_CTRL_MIX = """
+    constexpr uint NSG = TPG / 32;
+    constexpr uint FULL = D / 1024;
+    constexpr uint LEFT = D - FULL * 1024;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint t = thread_index_in_threadgroup;
+    const uint g = threadgroup_position_in_grid.x;
+    const uint ctrl = g % NC;
+    const uint r = g / NC;
+
+    threadgroup float sums[(S > 2 ? S : 2) + 3][32];
+    threadgroup float inv[(S > 2 ? S : 2) + 3];
+    threadgroup float dots[4 * 5][8];
+    threadgroup float prob[4][8];
+    threadgroup T16 mixed[2 * D];
+    threadgroup float down_part[2][8][4];
+    threadgroup float state_tg[64];
+
+    const bool in_row = t * 4 < D;
+    const uint c4 = t * 4;
+
+    float out[4];
+    if (NOREAD) {
+        for (uint i = 0; i < 4; ++i) out[i] = in_row ? SOURCE(S - 1, r, c4 + i) : 0.0f;
+    } else if (READ_IN) {
+        for (uint i = 0; i < 4; ++i) out[i] = in_row ? rin[(size_t(r) * 3 + ctrl) * D + c4 + i] : 0.0f;
+    } else {
+        float xs_reg[S][4];
+        for (uint s = 0; s < S; ++s) {
+            float acc = 0;
+            for (uint i = 0; i < 4; ++i) {
+                const float xval = in_row ? SOURCE(s, r, c4 + i) : 0.0f;
+                xs_reg[s][i] = xval;
+                acc += xval * xval;
+            }
+            acc = simd_sum(acc);
+            if (lane == 0) sums[s][sg] = acc;
+        }
+        if (sg == 0) {
+            for (uint s = 0; s < S; ++s) {
+                if (lane >= NSG) sums[s][lane] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            for (uint s = 0; s < S; ++s) {
+                const float total = simd_sum(sums[s][lane]);
+                if (lane == 0) inv[s] = metal::precise::rsqrt(total / float(D) + as_type<float>(uint(EPS)));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint sgi = sg; sgi < 8u; sgi += NSG) {
+            float p[S];
+            for (uint s = 0; s < S; ++s) p[s] = 0.0f;
+            for (uint b = 0; b < FULL; ++b) {
+                for (uint co = 0; co < 4; ++co) {
+                    const uint c = b * 1024 + sgi * 128 + lane * 4 + co;
+                    const float qv = queries[c];
+                    for (uint s = 0; s < S; ++s) {
+                        const float key = (b == 0 && sgi == sg)
+                            ? 1.0f * (xs_reg[s][co] * inv[s])
+                            : 1.0f * (SOURCE(s, r, c) * inv[s]);
+                        p[s] += key * qv;
+                    }
+                }
+            }
+            if (LEFT > 0) {
+                const uint c0_ = FULL * 1024 + sgi * 128 + lane * 4;
+                for (uint co = 0; co < 4; ++co) {
+                    const uint c = c0_ + co;
+                    const float qv = (c < D) ? queries[c] : 0.0f;
+                    for (uint s = 0; s < S; ++s) {
+                        const float key = (c < D) ? 1.0f * (SOURCE(s, r, c) * inv[s]) : 0.0f;
+                        p[s] += key * qv;
+                    }
+                }
+            }
+            for (ushort hop = 16; hop != 0; hop /= 2)
+                for (uint s = 0; s < S; ++s) p[s] += simd_shuffle_down(p[s], hop);
+            if (lane == 0)
+                for (uint s = 0; s < S; ++s) dots[s][sgi] = p[s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0) {
+            float slot[4];
+            for (uint i = 0; i < 4; ++i) {
+                const uint s = lane * 4 + i;
+                if (s < S) {
+                    float score = dots[s][0];
+                    for (uint v = 1; v < 8; ++v) score += dots[s][v];
+                    slot[i] = score * as_type<float>(uint(SCALE));
+                } else {
+                    slot[i] = -INFINITY;
+                }
+            }
+            share_four(slot);
+            for (uint i = 0; i < 4; ++i) {
+                const uint s = lane * 4 + i;
+                if (s < S) prob[0][s] = slot[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = 0; i < 4; ++i) {
+            float v0 = 0.0f, v1 = 0.0f;
+            if (in_row) {
+                for (uint s = 0; s < S && s < 4; ++s) {
+                    const float key = 1.0f * (xs_reg[s][i] * inv[s]);
+                    v0 += prob[0][s] * key;
+                }
+                for (uint s = 4; s < S; ++s) {
+                    const float key = 1.0f * (xs_reg[s][i] * inv[s]);
+                    v1 += prob[0][s] * key;
+                }
+            }
+            const float w0 = v0 + 0.0f, w1 = v1 + 0.0f;
+            const float x0 = w0 + 0.0f, x1 = w1 + 0.0f;
+            out[i] = x0 + x1;
+        }
+    }
+
+    // Load cross-pass message for (r, MSG_BASE + ctrl).
+    const device float* mrow = MSEP
+        ? (r == 0 ? m0 : r == 1 ? m1 : r == 2 ? m2 : r == 3 ? m3 : r == 4 ? m4 : r == 5 ? m5 : r == 6 ? m6 : m7)
+        : m0 + size_t(r) * 4 * D;
+    const uint mq = MSG_BASE + ctrl;
+    float msg[4];
+    for (uint i = 0; i < 4; ++i) msg[i] = in_row ? mrow[size_t(mq) * D + c4 + i] : 0.0f;
+
+    // Two gain-free unit-RMS norms into threadgroup T16 mixed[2 * D].
+    {
+        float ax = 0, am = 0;
+        for (uint i = 0; i < 4; ++i) ax += out[i] * out[i];
+        for (uint i = 0; i < 4; ++i) am += msg[i] * msg[i];
+        ax = simd_sum(ax);
+        am = simd_sum(am);
+        if (lane == 0) { sums[S][sg] = ax; sums[S + 1][sg] = am; }
+        if (sg == 0 && lane >= NSG) { sums[S][lane] = 0.0f; sums[S + 1][lane] = 0.0f; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const float sum_x = simd_sum(sums[S][lane]);
+            const float sum_m = simd_sum(sums[S + 1][lane]);
+            if (lane == 0) {
+                inv[S] = metal::precise::rsqrt(sum_x / float(D) + as_type<float>(uint(EPS)));
+                inv[S + 1] = metal::precise::rsqrt(sum_m / float(D) + as_type<float>(uint(EPS)));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (in_row) {
+            for (uint i = 0; i < 4; ++i) {
+                mixed[c4 + i] = static_cast<T16>(1.0f * (out[i] * inv[S]));
+                mixed[D + c4 + i] = static_cast<T16>(1.0f * (msg[i] * inv[S + 1]));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // All 64 rows of controller down product (64 x 2D, T16) in exact bn8 order -> state_tg[64].
+    const device T16* dw = ctrl == 0 ? d0 : (ctrl == 1 ? d1 : d2);
+    constexpr uint K2 = 2 * D;
+    constexpr uint FULL2 = K2 / 1024;
+    constexpr uint LEFT2 = K2 - FULL2 * 1024;
+    for (uint chunk = 0; chunk < 8u; ++chunk) {
+        for (uint sgi = sg; sgi < 16u; sgi += NSG) {
+            const uint blk = sgi / 8u;
+            const uint v = sgi % 8u;
+            const uint row0 = chunk * 8u + blk * 4u;
+            float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint b = 0; b < FULL2; ++b) {
+                const uint c = b * 1024 + v * 128 + lane * 4;
+                float xv[4];
+                for (uint co = 0; co < 4; ++co) xv[co] = static_cast<float>(mixed[c + co]);
+                for (uint ro = 0; ro < 4; ++ro)
+                    for (uint co = 0; co < 4; ++co)
+                        p[ro] += static_cast<float>(dw[size_t(row0 + ro) * K2 + c + co]) * xv[co];
+            }
+            if (LEFT2 > 0) {
+                const uint c = FULL2 * 1024 + v * 128 + lane * 4;
+                float xv[4];
+                for (uint co = 0; co < 4; ++co) xv[co] = (c + co < K2) ? static_cast<float>(mixed[c + co]) : 0.0f;
+                for (uint ro = 0; ro < 4; ++ro)
+                    for (uint co = 0; co < 4; ++co) {
+                        const float w = (c + co < K2) ? static_cast<float>(dw[size_t(row0 + ro) * K2 + c + co]) : 0.0f;
+                        p[ro] += w * xv[co];
+                    }
+            }
+            for (uint ro = 0; ro < 4; ++ro)
+                for (ushort hop = 16; hop != 0; hop /= 2) p[ro] += simd_shuffle_down(p[ro], hop);
+            if (lane == 0)
+                for (uint ro = 0; ro < 4; ++ro) down_part[blk][v][ro] = p[ro];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < 8u) {
+            const uint blk = t / 4u, ro = t % 4u;
+            float total = down_part[blk][0][ro];
+            for (uint v = 1; v < 8u; ++v) total += down_part[blk][v][ro];
+            state_tg[chunk * 8u + t] = static_cast<float>(static_cast<T16>(total));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Inline forget + gain (WT widened directly to FP32, exact 4-lane tree of _MIX sm8 sn4) + tanh mix.
+    const device WT* fw = ctrl == 0 ? f0 : (ctrl == 1 ? f1 : f2);
+    const device WT* gw = ctrl == 0 ? h0 : (ctrl == 1 ? h1 : h2);
+    float hval[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (in_row) {
+        for (uint ci = 0; ci < 4; ++ci) {
+            const uint col = c4 + ci;
+            const device WT* frow = fw + size_t(col) * 64u;
+            const device WT* grow = gw + size_t(col) * 64u;
+            float fl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float gl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint i = 0; i < 4; ++i) {
+                for (uint lc = 0; lc < 4; ++lc) {
+                    const uint kbase = 16u * i + 4u * lc;
+                    for (uint co = 0; co < 4; ++co) {
+                        const float sv = state_tg[kbase + co];
+                        fl[lc] += static_cast<float>(frow[kbase + co]) * sv;
+                        gl[lc] += static_cast<float>(grow[kbase + co]) * sv;
+                    }
+                }
+            }
+            const float fsum = (fl[0] + fl[2]) + (fl[1] + fl[3]);
+            const float gsum = (gl[0] + gl[2]) + (gl[1] + gl[3]);
+            const float t1 = metal::precise::tanh(fsum);
+            const float a = 1.0f - t1;
+            const float b = a * out[ci];
+            const float t2 = metal::precise::tanh(gsum);
+            const float m = t2 * msg[ci];
+            hval[ci] = b + m;
+        }
+    }
+
+    if (NORM_OUT) {
+        float acc = 0.0f;
+        for (uint i = 0; i < 4; ++i) acc += hval[i] * hval[i];
+        acc = simd_sum(acc);
+        if (lane == 0) sums[S + 2][sg] = acc;
+        if (sg == 0 && lane >= NSG) sums[S + 2][lane] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const float total = simd_sum(sums[S + 2][lane]);
+            if (lane == 0) inv[S + 2] = metal::precise::rsqrt(total / float(D) + as_type<float>(uint(EPS)));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float iv = inv[S + 2];
+        const device T16* gain = ctrl == 0 ? g0 : (ctrl == 1 ? g1 : g2);
+        if (in_row) {
+            for (uint i = 0; i < 4; ++i) {
+                const float w = static_cast<float>(gain[c4 + i]);
+                hout[(size_t(r) * NC + ctrl) * D + c4 + i] = static_cast<OUT_T>(static_cast<T16>(w * (hval[i] * iv)));
+            }
+        }
+    } else if (in_row) {
+        for (uint i = 0; i < 4; ++i) {
+            hout[(size_t(r) * NC + ctrl) * D + c4 + i] = static_cast<OUT_T>(hval[i]);
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _read_ctrl_mix_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_fast_read_ctrl_mix",
+        input_names=[
+            "c0", "c1", "c2", "c3", "partial", "queries", "g0", "g1", "g2", "rin",
+            "m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7",
+            "d0", "d1", "d2", "f0", "f1", "f2", "h0", "h1", "h2",
+        ],
+        output_names=["hout"],
+        header=_READ_HEADER,
+        source=_READ_CTRL_MIX,
+    )
+
+
+def loop_fused_ctrl_enabled() -> bool:
+    """Single-launch fused depth-read + controller down/forget/gain + tanh mix (+ optional norm)
+    on all 24 looped visits: ON by default, ``MTPLX_INKLING_LOOP_FUSED_CTRL=0`` rolls back to
+    separate read(mode=2) + mix."""
+    return os.environ.get("MTPLX_INKLING_LOOP_FUSED_CTRL", "1").strip().lower() not in (
+        "0", "off", "false", "no", ""
+    )
+
+
+def read_ctrl_mix(partial, closed, queries, eps, *, messages, downs, forgets, gains_fg,
+                  msg_base=0, controllers=1, read_in=None, norm_gains=(), norm_out=False,
+                  f32_stand_in=None):
+    """Fused 1-launch depth read + low-rank controller + tanh mix (+ optional input RMS norm).
+
+    Returns ``(W, controllers, D)`` in ``stream`` dtype when ``norm_out=True`` or ``float32``
+    when ``norm_out=False``, or ``None`` if unsupported (caller falls back cleanly to
+    ``read(mode=2)`` + ``mix``).
+    """
+    if not loop_fused_ctrl_enabled():
+        return None
+    if any(d.shape[0] != 64 for d in downs):
+        return None
+    noread = queries is None
+    rows, width = partial.shape[-2], partial.shape[-1]
+    if width % 128 or width > 4096 or len(closed) > 4:
+        return None
+    partial = partial.reshape(rows, width)
+    closed = [c.reshape(rows, width) for c in closed]
+    if noread:
+        if f32_stand_in is None:
+            return None
+        queries = f32_stand_in
+    sources = len(closed) + 1
+    nq = 1 if noread else (queries.shape[0] if queries.ndim == 2 else 1)
+    queries = queries.reshape(-1)[: nq * width].reshape(nq, width) if noread else queries.reshape(nq, width)
+    operands = (*norm_gains, *downs, partial, *closed)
+    sixteen = [a for a in operands if a.dtype in _STREAM_TYPES]
+    if (any(a.dtype not in (*_STREAM_TYPES, mx.float32) for a in operands) or not sixteen
+            or any(a.dtype != sixteen[0].dtype for a in sixteen)):
+        return None
+    stream = sixteen[0].dtype
+    stand_16 = sixteen[0]
+    stand_block = partial if partial.dtype == stream else closed[0] if closed else partial
+    pad = closed + [stand_block] * (4 - len(closed))
+    g = list(norm_gains) + [stand_16] * (3 - len(norm_gains))
+    rin = queries if read_in is None else read_in.reshape(rows, 3, width)
+    if isinstance(messages, (list, tuple)):
+        if len(messages) > 8:
+            messages = [mx.concatenate(list(messages), axis=1)]
+        msep = len(messages) > 1
+        m = list(messages) + [messages[0]] * (8 - len(messages))
+    else:
+        msep = False
+        m = [messages] * 8
+    d = list(downs) + [downs[-1]] * (3 - len(downs))
+    f = list(forgets) + [forgets[-1]] * (3 - len(forgets))
+    h = list(gains_fg) + [gains_fg[-1]] * (3 - len(gains_fg))
+    w_dtype = f[0].dtype
+    if any(a.dtype != w_dtype for a in (*f, *h)):
+        w_dtype = mx.float32
+        f = [a if a.dtype == mx.float32 else a.astype(mx.float32) for a in f]
+        h = [a if a.dtype == mx.float32 else a.astype(mx.float32) for a in h]
+    out_dtype = stream if norm_out else mx.float32
+    tpg = _threads(width)
+    groups = rows * controllers
+    try:
+        (out,) = _read_ctrl_mix_kernel()(
+            inputs=[*pad, partial, queries, *g, rin, *m, *d, *f, *h],
+            template=[
+                ("T16", stream), ("WT", w_dtype), ("OUT_T", out_dtype), ("NORM_OUT", bool(norm_out)),
+                ("D", width), ("S", sources), ("TPG", tpg),
+                ("NOREAD", bool(noread)), ("READ_IN", read_in is not None), ("MSEP", msep),
+                ("NC", controllers), ("MSG_BASE", msg_base),
+                ("EPS", _f32_bits(eps)), ("SCALE", _f32_bits(width ** -0.5)),
+            ],
+            grid=(groups * tpg, 1, 1),
+            threadgroup=(tpg, 1, 1),
+            output_shapes=[(rows, controllers, width)],
+            output_dtypes=[out_dtype],
+        )
+        return out
+    except launch_limits.GroupRefused:
+        return None
+
+
 def _threads(width):
     return -(-(width // 4) // 32) * 32
 
@@ -1083,6 +1453,14 @@ def mlp_source(layer, partial, closed, messages=None, message_queries=None, *, r
     if rows is None:
         rows = message_rows(messages, message_queries)
     ctrl = layer.controllers[3]
+    fused = read_ctrl_mix(
+        partial, closed, layer.mlp_query, layer.eps,
+        messages=rows, downs=[ctrl.down], forgets=[ctrl.forget], gains_fg=[ctrl.gain],
+        msg_base=3, controllers=1, norm_out=False,
+    )
+    if fused is not None:
+        count_route("fused:mlp_loop_1launch")
+        return fused.reshape(1, count, width)
     state, xs, ms = read(partial, closed, layer.mlp_query, layer.eps, mode=2, messages=rows,
                          downs=[ctrl.down], msg_base=3, controllers=1)
     (h,) = mix(state, xs, ms, [ctrl.forget], [ctrl.gain], parts=False)
