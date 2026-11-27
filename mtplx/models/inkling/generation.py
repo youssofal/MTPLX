@@ -192,6 +192,142 @@ def generate(
             )
     finally:
         _buffer_limits.prefill_exit()
+    cache, logits, hidden = prompt.trunk_cache, prompt.logits, prompt.hidden
+    rng = np.random.default_rng(seed)
+    native_draw = (os.environ.get("MTPLX_INKLING_NATIVE_DRAW", "candidate") == "candidate"
+                   and is_native_sampler(sampler) and controls is None)
+    # The round is decided on the GPU by the product's ratio law (class B) unless the request
+    # asks for the seed-match rule (verify strategy target_prefix: RC6's host FP64 draw) or
+    # its sampling law needs the host (grammar, penalties): one small read a round.
+    device_ok, device_decline = decision_route(sampler, constraint=constraint, draft_sampler=draft_sampler,
+                                               verify_strategy=verify_strategy)
+    count("decision.device" if device_ok else f"decision.host.{device_decline}")
+    if device_ok and controls is not None:
+        count("decision.device.client_controls")
+    # MTPLX_INKLING_ROUND_PROGRAM=0 keeps every round on the replayed step and the pieces around
+    # it (a diagnostic rollback; round.decline.* counts every round the program does not serve).
+    round_program_on = os.environ.get("MTPLX_INKLING_ROUND_PROGRAM", "on").strip().lower() not in (
+        "0", "off", "false", "no")
+    # The committing round (lane L7): the program also walks its packet with the request's stop
+    # ids and remaining budget and writes the kept rows itself, so the host commits nothing.
+    # MTPLX_INKLING_ROUND_COMMIT=0 keeps the deciding round and the stock commit (diagnostic).
+    round_commit_on = round_commit_enabled()
+    # Copy rounds of 9 to 32 rows decided on the GPU by the point-mass law the 2- to 8-row copy
+    # rounds use, instead of the host's seed-match draw (default on for unfiltered and filtered
+    # requests alike; explicit MTPLX_INKLING_WIDE_DECISION=0 opts out uniformly).
+    wide_decision = fast_round.wide_decision_enabled()
+    round_seed = int(seed) if seed is not None else secrets.randbits(64)
+    target_temperature = float(sampler.temperature or 0.0)
+    draft_temperature = float(draft_sampler.temperature) if draft_sampler is not None else target_temperature
+    filters = nucleus.request_words(sampler) if device_ok else None
+    draft_config = draft_sampler if draft_sampler is not None else sampler
+    draft_filters = (nucleus.request_words(draft_config, min_p=draft_config.min_p or sampler.min_p)
+                     if device_ok else None)
+    # A filtered law includes its min-p floor. Bias, repetition history and
+    # standalone floors still need the shaped rows of the piecewise round.
+    inline_floor = (controls is not None and controls.names == ("min_p",) and filters is not None
+                    and (draft_filters is not None or draft_temperature <= 0))
+    program_decline = "client_controls" if controls is not None and not inline_floor else None
+    device_rounds = device_fallback_rounds = host_rounds = 0
+    stop = (
+        _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
+    )
+    tokens, counts = [], Counter()
+    guard = (
+        ThinkingGuard(thinking_guard)
+        if thinking_guard is not None and getattr(thinking_guard, "enabled", False)
+        else None
+    )
+    guard_close_index = None
+    if guard is not None and guard.config.think_close_token is not None:
+        try:
+            guard_close_index = guard.config.forced_close_ids.index(
+                int(guard.config.think_close_token)
+            )
+        except ValueError:
+            guard_close_index = None
+    proposals = ProposalSampler(draft_sampler, seed)
+    repetition = (
+        RepetitionOutput(token_callback, stop) if repetition_stop and constraint is None else None
+    )
+    accepted = drafted = rounds = rejects = 0
+    device_proposal_rounds = fused_rounds = 0
+    draft_s = verify_s = verify_forward_s = 0.0
+    tree_widths = []
+    copy_spliced_rounds = 0
+    dflash2_metal = bool(mx.default_device() == mx.gpu and mx.metal.is_available())
+    first_logprobs = None
+
+    def guard_overlay(working):
+        if guard is None or not guard.steering_active:
+            return None
+        if (
+            constraint is not None
+            and guard.engaged is not None
+            and not guard.forced_done
+            and not guard._state.in_think
+            and guard_close_index is not None
+        ):
+            # Thinking already closed early (e.g. a grammar prelude cap fired
+            # mid-bridge); never boost pre-close bridge tokens into the answer.
+            index = len(working) - int(guard.engaged_at or 0)
+            if 0 <= index <= guard_close_index:
+                return None
+        return guard.overlay_for(working)
+
+    def draw(row, working=None):
+        if constraint is not None:
+            row = constraint.mask_logits_row(row)
+        overlay = guard_overlay(tokens if working is None else working)
+        if native_draw and overlay is None:
+            token = draw_native(row, rng)
+        elif controls is not None:
+            token = controls.draw(row, rng, token_counts=counts, penalty_overlay=overlay)
+        else:
+            token, _ = _sample_from_logits(
+                row, sampler, rng, token_counts=counts, penalty_overlay=overlay
+            )
+        if constraint is not None:
+            constraint.advance(token)
+        counts[token] += 1
+        return token
+
+    def stream(batch):
+        if repetition is not None:
+            repetition.stream(tokens)
+        elif token_callback:
+            visible = [token for token in batch if token not in stop]
+            if visible:
+                token_callback(visible)
+
+    def device_draw(row_logits, position):
+        token, valid = checked_device_draw(row_logits, position=position, seed=round_seed,
+                                           temperature=target_temperature, controls=controls, filters=filters)
+        if not valid:
+            return draw(row_logits)
+        counts[token] += 1
+        if controls is not None:
+            controls.observe(token)
+        return token
+
+    # Emit token #1 IMMEDIATELY after prefill finishes (before synchronous session-bank
+    # prompt commit and DFlash2 tap seeding) so TTFT pays ZERO post-prefill bookkeeping tax.
+    # ``cache`` remains completely untouched at the exact prompt-end state until the decode
+    # loop begins below, preserving 100% identical session-bank semantics.
+    first_tok_started = perf_counter()
+    if max_tokens and not (abort_check and abort_check()):
+        row = logits.reshape(-1, logits.shape[-1])[-1]
+        use_device = device_ok and (guard is None or not guard.steering_active)
+        tokens.append(device_draw(row, len(prompt_ids)) if use_device else draw(row, tokens))
+        if guard is not None:
+            guard.observe(tokens)
+        if first_token_logprobs_top_k is not None:
+            first_logprobs = first_token_logprobs(
+                row, token_id=tokens[0], top_k=first_token_logprobs_top_k
+            )
+        stream(tokens)
+    first_tok_s = max(0.0, perf_counter() - first_tok_started)
+
     prompt_commit = {}
     if (
         commit_prompt_state_to_bank
@@ -217,7 +353,6 @@ def generate(
             policy_fingerprint=session_policy_fingerprint,
             vision_splice=vision_splice,
         )
-    cache, logits, hidden = prompt.trunk_cache, prompt.logits, prompt.hidden
     if dflash_ctx is not None and dflash_ctx.stored == 0:
         seeded = False
         if hidden is not None and hidden.ndim >= 2:
@@ -271,42 +406,6 @@ def generate(
             from .dflash2.fast_verify import FastTreeVerifier
 
             dflash2_verifier = FastTreeVerifier(rt)
-    rng = np.random.default_rng(seed)
-    native_draw = (os.environ.get("MTPLX_INKLING_NATIVE_DRAW", "candidate") == "candidate"
-                   and is_native_sampler(sampler) and controls is None)
-    # The round is decided on the GPU by the product's ratio law (class B) unless the request
-    # asks for the seed-match rule (verify strategy target_prefix: RC6's host FP64 draw) or
-    # its sampling law needs the host (grammar, penalties): one small read a round.
-    device_ok, device_decline = decision_route(sampler, constraint=constraint, draft_sampler=draft_sampler,
-                                               verify_strategy=verify_strategy)
-    count("decision.device" if device_ok else f"decision.host.{device_decline}")
-    if device_ok and controls is not None:
-        count("decision.device.client_controls")
-    # MTPLX_INKLING_ROUND_PROGRAM=0 keeps every round on the replayed step and the pieces around
-    # it (a diagnostic rollback; round.decline.* counts every round the program does not serve).
-    round_program_on = os.environ.get("MTPLX_INKLING_ROUND_PROGRAM", "on").strip().lower() not in (
-        "0", "off", "false", "no")
-    # The committing round (lane L7): the program also walks its packet with the request's stop
-    # ids and remaining budget and writes the kept rows itself, so the host commits nothing.
-    # MTPLX_INKLING_ROUND_COMMIT=0 keeps the deciding round and the stock commit (diagnostic).
-    round_commit_on = round_commit_enabled()
-    # Copy rounds of 9 to 32 rows decided on the GPU by the point-mass law the 2- to 8-row copy
-    # rounds use, instead of the host's seed-match draw (default on for unfiltered and filtered
-    # requests alike; explicit MTPLX_INKLING_WIDE_DECISION=0 opts out uniformly).
-    wide_decision = fast_round.wide_decision_enabled()
-    round_seed = int(seed) if seed is not None else secrets.randbits(64)
-    target_temperature = float(sampler.temperature or 0.0)
-    draft_temperature = float(draft_sampler.temperature) if draft_sampler is not None else target_temperature
-    filters = nucleus.request_words(sampler) if device_ok else None
-    draft_config = draft_sampler if draft_sampler is not None else sampler
-    draft_filters = (nucleus.request_words(draft_config, min_p=draft_config.min_p or sampler.min_p)
-                     if device_ok else None)
-    # A filtered law includes its min-p floor. Bias, repetition history and
-    # standalone floors still need the shaped rows of the piecewise round.
-    inline_floor = (controls is not None and controls.names == ("min_p",) and filters is not None
-                    and (draft_filters is not None or draft_temperature <= 0))
-    program_decline = "client_controls" if controls is not None and not inline_floor else None
-    device_rounds = device_fallback_rounds = host_rounds = 0
     # With per-round depth selected, the proposal count is chosen before its draws from
     # the yield of earlier rounds, context length, and this Mac's round costs (refined between
     # requests by DepthTableCheck, or timed at load; RC6's table when the fast path is off),
@@ -324,27 +423,8 @@ def generate(
     )
     if depth_control is not None:
         depth_control.follow(prompt_ids)
-    stop = (
-        _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
-    )
-    tokens, counts = [], Counter()
-    guard = (
-        ThinkingGuard(thinking_guard)
-        if thinking_guard is not None and getattr(thinking_guard, "enabled", False)
-        else None
-    )
-    guard_close_index = None
-    if guard is not None and guard.config.think_close_token is not None:
-        try:
-            guard_close_index = guard.config.forced_close_ids.index(
-                int(guard.config.think_close_token)
-            )
-        except ValueError:
-            guard_close_index = None
-    proposals = ProposalSampler(draft_sampler, seed)
-    repetition = (
-        RepetitionOutput(token_callback, stop) if repetition_stop and constraint is None else None
-    )
+        if tokens:
+            depth_control.follow(tokens)
     copy_verify_rows = (
         dflash2.max_tree_width
         if use_dflash2
@@ -365,13 +445,6 @@ def generate(
         image_pad=getattr(vision_splice, "image_pad_token_id", None),
         indexes=SessionPromptIndexes.for_runtime(rt) if session_id else None,
     )
-    accepted = drafted = rounds = rejects = 0
-    device_proposal_rounds = fused_rounds = 0
-    draft_s = verify_s = verify_forward_s = 0.0
-    tree_widths = []
-    copy_spliced_rounds = 0
-    dflash2_metal = bool(mx.default_device() == mx.gpu and mx.metal.is_available())
-    first_logprobs = None
 
     tape = RouteTape()
     eval_rows = settle_owner_work
@@ -456,73 +529,8 @@ def generate(
                 ),
             })
 
-    def guard_overlay(working):
-        if guard is None or not guard.steering_active:
-            return None
-        if (
-            constraint is not None
-            and guard.engaged is not None
-            and not guard.forced_done
-            and not guard._state.in_think
-            and guard_close_index is not None
-        ):
-            # Thinking already closed early (e.g. a grammar prelude cap fired
-            # mid-bridge); never boost pre-close bridge tokens into the answer.
-            index = len(working) - int(guard.engaged_at or 0)
-            if 0 <= index <= guard_close_index:
-                return None
-        return guard.overlay_for(working)
-
-    def draw(row, working=None):
-        if constraint is not None:
-            row = constraint.mask_logits_row(row)
-        overlay = guard_overlay(tokens if working is None else working)
-        if native_draw and overlay is None:
-            token = draw_native(row, rng)
-        elif controls is not None:
-            token = controls.draw(row, rng, token_counts=counts, penalty_overlay=overlay)
-        else:
-            token, _ = _sample_from_logits(
-                row, sampler, rng, token_counts=counts, penalty_overlay=overlay
-            )
-        if constraint is not None:
-            constraint.advance(token)
-        counts[token] += 1
-        return token
-
-    def stream(batch):
-        if repetition is not None:
-            repetition.stream(tokens)
-        elif token_callback:
-            visible = [token for token in batch if token not in stop]
-            if visible:
-                token_callback(visible)
-
-    def device_draw(row_logits, position):
-        token, valid = checked_device_draw(row_logits, position=position, seed=round_seed,
-                                           temperature=target_temperature, controls=controls, filters=filters)
-        if not valid:
-            return draw(row_logits)
-        counts[token] += 1
-        if controls is not None:
-            controls.observe(token)
-        return token
-
-    decode_start = perf_counter()
+    decode_start = perf_counter() - first_tok_s
     _buffer_limits.decode_enter()
-    if max_tokens and not (abort_check and abort_check()):
-        row = logits.reshape(-1, logits.shape[-1])[-1]
-        use_device = device_ok and (guard is None or not guard.steering_active)
-        tokens.append(device_draw(row, len(prompt_ids)) if use_device else draw(row, tokens))
-        if guard is not None:
-            guard.observe(tokens)
-        if depth_control is not None:
-            depth_control.follow(tokens)
-        if first_token_logprobs_top_k is not None:
-            first_logprobs = first_token_logprobs(
-                row, token_id=tokens[0], top_k=first_token_logprobs_top_k
-            )
-        stream(tokens)
     pending = bool(tokens)
     with attention_phase("decode_verify"):
         if use_dflash2:

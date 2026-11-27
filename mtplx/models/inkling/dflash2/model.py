@@ -21,18 +21,64 @@ from ..draft import draft_head_group_size, quantize_draft_head
 from ..precision import AffineWeight
 from . import kernels as dflash2_kernels
 from .config import DFlash2Config, dflash2_quant_bits
-from .kernels import grouped_dynamic_conv, selector_edge_scores, topk_logits_sharded
+from .kernels import (
+    grouped_dynamic_conv,
+    qkv_prep_fused,
+    ring_block_mask_gpu,
+    selector_edge_scores,
+    selector_edge_scores_batch,
+    swiglu_joined,
+    topk_logits_sharded,
+)
 
 DRAFT_REPLAY_ENV = "MTPLX_INKLING_DFLASH2_DRAFT_REPLAY"
+JOINED_PROJ_ENV = "MTPLX_INKLING_DFLASH2_JOINED_PROJ"
+DRAFT_HEAD_BITS_ENV = "MTPLX_INKLING_DFLASH2_DRAFT_HEAD_BITS"
 DRAFT_REPLAY_NAME = "inkling.dflash2_draft"
 _DRAFT_SITE_ATTR = "_mtplx_inkling_dflash2_draft_site"
 _REPLAY_OFF_VALUES = ("0", "off", "false", "no")
+_OFF_HEAD_VALUES = ("", "0", "off", "false", "no", "none")
+_VALID_HEAD_BITS = (4, 6, 8)
 _METAL_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
+_AUTO_DRAFT_HEAD = object()
 
 
 def draft_replay_enabled() -> bool:
     """Whether native 1-CB ReplaySite acceleration for DFlash2 drafting is enabled (default True)."""
     return os.environ.get(DRAFT_REPLAY_ENV, "1").strip().lower() not in _REPLAY_OFF_VALUES
+
+
+def joined_proj_enabled() -> bool:
+    """Whether load-time QKV/KV and Gate+Up joined projections are enabled (default True)."""
+    return os.environ.get(JOINED_PROJ_ENV, "1").strip().lower() not in _REPLAY_OFF_VALUES
+
+
+def dflash2_draft_head_bits(default: int | None = 8) -> int | None:
+    """Resolve Q8 draft-only vocabulary head bit-width for DFlash2 (default 8-bit g64).
+
+    Checks ``MTPLX_INKLING_DFLASH2_DRAFT_HEAD_BITS`` first, then ``MTPLX_INKLING_DRAFT_HEAD_BITS``,
+    defaulting to ``8`` so BF16/FP16 target unembeds are automatically quantized into a draft-only
+    Q8 g64 ``AffineWeight`` (never mutating target weights).
+    """
+    raw = os.environ.get(DRAFT_HEAD_BITS_ENV)
+    if raw is None:
+        raw = os.environ.get("MTPLX_INKLING_DRAFT_HEAD_BITS")
+    if raw is None:
+        return default
+    norm = raw.strip().lower()
+    if norm in _OFF_HEAD_VALUES:
+        return None
+    try:
+        bits = int(norm)
+    except ValueError as exc:
+        raise ValueError(
+            f"{DRAFT_HEAD_BITS_ENV} must be off or one of {_VALID_HEAD_BITS}; got {raw!r}"
+        ) from exc
+    if bits not in _VALID_HEAD_BITS:
+        raise ValueError(
+            f"{DRAFT_HEAD_BITS_ENV} must be off or one of {_VALID_HEAD_BITS}; got {bits}"
+        )
+    return bits
 
 
 def _draft_replay_ready(use_metal: bool) -> bool:
@@ -198,6 +244,87 @@ class DraftLinear(nn.Module):
         if self.affine is not None:
             return self.affine.product(x)
         return x @ self.weight.T
+
+    def slice_rows(self, start: int, end: int) -> DraftLinear:
+        """Return a zero-copy contiguous row view ``[start:end]`` of this projection."""
+        s, e = int(start), int(end)
+        if self.affine is not None:
+            return DraftLinear(
+                AffineWeight(
+                    self.affine.codes[s:e],
+                    self.affine.scales[s:e],
+                    self.affine.biases[s:e],
+                    bits=self.affine.bits,
+                    group_size=self.affine.group_size,
+                )
+            )
+        return DraftLinear(self.weight[s:e])
+
+    @classmethod
+    def join(
+        cls,
+        weights: list[mx.array | AffineWeight],
+        *,
+        bits: int | None = 8,
+        group_size: int = 64,
+        allow_join: bool | None = None,
+    ) -> tuple[DraftLinear | None, list[DraftLinear]]:
+        """Concatenate compatible projections along output rows at load time.
+
+        Supports both dense 2D ``mx.array`` matrices (quantizing once after concatenation)
+        and pre-packed ``AffineWeight`` matrices with identical quantization metadata.
+        Returns ``(joined_linear_or_None, individual_row_views)``.
+        """
+        use_join = joined_proj_enabled() if allow_join is None else bool(allow_join)
+        if not use_join or len(weights) < 2:
+            return None, [cls.from_weight(w, bits=bits, group_size=group_size) for w in weights]
+
+        first = weights[0]
+        if isinstance(first, AffineWeight) and all(
+            isinstance(w, AffineWeight)
+            and int(w.bits) == int(first.bits)
+            and int(w.group_size) == int(first.group_size)
+            and int(w.codes.shape[1]) == int(first.codes.shape[1])
+            and int(w.scales.shape[1]) == int(first.scales.shape[1])
+            and w.codes.dtype == first.codes.dtype
+            and w.scales.dtype == first.scales.dtype
+            and w.biases.dtype == first.biases.dtype
+            for w in weights[1:]
+        ):
+            joined_aff = AffineWeight(
+                mx.concatenate([w.codes for w in weights], axis=0),
+                mx.concatenate([w.scales for w in weights], axis=0),
+                mx.concatenate([w.biases for w in weights], axis=0),
+                bits=int(first.bits),
+                group_size=int(first.group_size),
+            )
+            joined_lin = cls(joined_aff)
+            views: list[DraftLinear] = []
+            at = 0
+            for w in weights:
+                n = int(w.codes.shape[0])
+                views.append(joined_lin.slice_rows(at, at + n))
+                at += n
+            return joined_lin, views
+
+        if isinstance(first, mx.array) and first.ndim == 2 and all(
+            isinstance(w, mx.array)
+            and w.ndim == 2
+            and w.dtype == first.dtype
+            and int(w.shape[1]) == int(first.shape[1])
+            for w in weights[1:]
+        ):
+            cat_w = mx.concatenate(weights, axis=0)
+            joined_lin = cls.from_weight(cat_w, bits=bits, group_size=group_size)
+            views = []
+            at = 0
+            for w in weights:
+                n = int(w.shape[0])
+                views.append(joined_lin.slice_rows(at, at + n))
+                at += n
+            return joined_lin, views
+
+        return None, [cls.from_weight(w, bits=bits, group_size=group_size) for w in weights]
 
 
 @dataclass
@@ -647,22 +774,41 @@ class GroupedDynamicCausalConv(nn.Module):
         dyn_all = self.kernel_projection(normed).reshape(
             bsz, seq_len, 2, self.kernel_size, groups
         )
-        prep_dyn = dyn_all[:, :, 0, :, :]
-        finish_dyn = dyn_all[:, :, 1, :, :]
         out = grouped_dynamic_conv(
-            normed, prep_dyn, self.base_kernel[0], self.group_size, use_metal=use_metal
+            normed,
+            dyn_all,
+            self.base_kernel,
+            self.group_size,
+            stage=0,
+            use_metal=use_metal,
         )
-        return out, finish_dyn
+        return out, dyn_all
 
     def finish(
         self,
         sublayer_out: mx.array,
         finish_dyn: mx.array,
         *,
+        residual: mx.array | None = None,
         use_metal: bool = True,
     ) -> mx.array:
+        if finish_dyn.ndim == 5:
+            return grouped_dynamic_conv(
+                sublayer_out,
+                finish_dyn,
+                self.base_kernel,
+                self.group_size,
+                stage=1,
+                residual=residual,
+                use_metal=use_metal,
+            )
         return grouped_dynamic_conv(
-            sublayer_out, finish_dyn, self.base_kernel[1], self.group_size, use_metal=use_metal
+            sublayer_out,
+            finish_dyn,
+            self.base_kernel[1],
+            self.group_size,
+            residual=residual,
+            use_metal=use_metal,
         )
 
 
@@ -698,37 +844,81 @@ def _build_ring_block_mask(
     anchor_pos_mx: mx.array,
     ctx_meta: mx.array,
     dtype: mx.Dtype,
+    *,
+    bsz: int = 1,
+    use_metal: bool = True,
 ) -> mx.array:
-    """Pure-MLX fixed-shape ``[1, 1, q_len, cap + q_len]`` ring mask for 1-CB ReplaySite.
+    """Fixed-shape ``[B, 1, q_len, cap + q_len]`` ring mask (1 Metal launch on GPU, pure MLX on CPU).
 
     Reads physical ring buffers in place (zero ring-unrotation copy) and matches
     ``ContextKv.ordered_kv(max_tokens=window-1)`` + ``_build_block_mask`` identically for
     every ``stored in [1, cap]``, ``write_idx in [0, cap)``, and arbitrary ``anchor_pos``.
     """
-    base_p = ctx_meta[0]
-    stored_n = ctx_meta[1]
-    write_p = ctx_meta[2]
+    gpu_mask = ring_block_mask_gpu(
+        layer_type,
+        cap,
+        window,
+        q_len,
+        anchor_pos_mx,
+        ctx_meta,
+        dtype,
+        bsz=bsz,
+        use_metal=use_metal,
+    )
+    if gpu_mask is not None:
+        return gpu_mask
+
+    zero = mx.array(0.0, dtype=dtype)
+    ninf = mx.array(-float("inf"), dtype=dtype)
     slots = mx.arange(cap, dtype=mx.int32)
+    q_offsets = mx.arange(q_len, dtype=mx.int32)
+
+    if int(bsz) == 1 and ctx_meta.ndim == 1:
+        base_p = ctx_meta[0]
+        stored_n = ctx_meta[1]
+        write_p = ctx_meta[2]
+        is_full = stored_n >= cap
+        chrono_wrapped = (slots - write_p + cap) % cap
+        chrono = mx.where(is_full, chrono_wrapped, slots)
+        valid_slot = mx.where(is_full, mx.ones((cap,), dtype=mx.bool_), slots < stored_n)
+        if window > 0:
+            min_chrono = mx.maximum(stored_n - (window - 1), 0)
+            valid_slot = valid_slot & (chrono >= min_chrono)
+        slot_pos = base_p + chrono
+        blk_pos = anchor_pos_mx + q_offsets
+        q_pos = blk_pos[:, None]
+        if layer_type == "sliding_attention" and window > 0:
+            ctx_allowed = valid_slot[None, :] & (mx.abs(q_pos - slot_pos[None, :]) < window)
+            blk_allowed = mx.abs(q_pos - blk_pos[None, :]) < window
+        else:
+            ctx_allowed = mx.broadcast_to(valid_slot[None, :], (q_len, cap))
+            blk_allowed = mx.ones((q_len, q_len), dtype=mx.bool_)
+        allowed = mx.concatenate([ctx_allowed, blk_allowed], axis=1)
+        return mx.where(allowed, zero, ninf)[None, None, :, :]
+
+    meta_2d = ctx_meta.reshape(int(bsz), 3)
+    anc_1d = anchor_pos_mx.reshape(int(bsz))
+    base_p = meta_2d[:, 0:1]
+    stored_n = meta_2d[:, 1:2]
+    write_p = meta_2d[:, 2:3]
     is_full = stored_n >= cap
-    chrono_wrapped = (slots - write_p + cap) % cap
-    chrono = mx.where(is_full, chrono_wrapped, slots)
-    valid_slot = mx.where(is_full, mx.ones((cap,), dtype=mx.bool_), slots < stored_n)
+    chrono_wrapped = (slots[None, :] - write_p + cap) % cap
+    chrono = mx.where(is_full, chrono_wrapped, slots[None, :])
+    valid_slot = mx.where(is_full, mx.ones((int(bsz), cap), dtype=mx.bool_), slots[None, :] < stored_n)
     if window > 0:
         min_chrono = mx.maximum(stored_n - (window - 1), 0)
         valid_slot = valid_slot & (chrono >= min_chrono)
-    slot_pos = base_p + chrono
-    blk_pos = anchor_pos_mx + mx.arange(q_len, dtype=mx.int32)
-    q_pos = blk_pos[:, None]
+    slot_pos = base_p + chrono  # [B, cap]
+    blk_pos = anc_1d[:, None] + q_offsets[None, :]  # [B, q_len]
+    q_pos = blk_pos[:, :, None]  # [B, q_len, 1]
     if layer_type == "sliding_attention" and window > 0:
-        ctx_allowed = valid_slot[None, :] & (mx.abs(q_pos - slot_pos[None, :]) < window)
-        blk_allowed = mx.abs(q_pos - blk_pos[None, :]) < window
+        ctx_allowed = valid_slot[:, None, :] & (mx.abs(q_pos - slot_pos[:, None, :]) < window)
+        blk_allowed = mx.abs(q_pos - blk_pos[:, None, :]) < window
     else:
-        ctx_allowed = mx.broadcast_to(valid_slot[None, :], (q_len, cap))
-        blk_allowed = mx.ones((q_len, q_len), dtype=mx.bool_)
-    allowed = mx.concatenate([ctx_allowed, blk_allowed], axis=1)
-    zero = mx.array(0.0, dtype=dtype)
-    ninf = mx.array(-float("inf"), dtype=dtype)
-    return mx.where(allowed, zero, ninf)[None, None, :, :]
+        ctx_allowed = mx.broadcast_to(valid_slot[:, None, :], (int(bsz), q_len, cap))
+        blk_allowed = mx.ones((int(bsz), q_len, q_len), dtype=mx.bool_)
+    allowed = mx.concatenate([ctx_allowed, blk_allowed], axis=2)
+    return mx.where(allowed, zero, ninf)[:, None, :, :]
 
 
 class DFlash2Layer(nn.Module):
@@ -759,24 +949,56 @@ class DFlash2Layer(nn.Module):
         self.q_norm = weights.pop("self_attn.q_norm.weight")
         self.k_norm = weights.pop("self_attn.k_norm.weight")
 
-        self.q_proj = DraftLinear.from_weight(
-            weights.pop("self_attn.q_proj.weight"), bits=quant_bits, group_size=quant_group_size
+        q_w = weights.pop("self_attn.q_proj.weight")
+        k_w = weights.pop("self_attn.k_proj.weight")
+        v_w = weights.pop("self_attn.v_proj.weight")
+        qkv_joined, (q_lin, k_lin, v_lin) = DraftLinear.join(
+            [q_w, k_w, v_w], bits=quant_bits, group_size=quant_group_size
         )
-        self.k_proj = DraftLinear.from_weight(
-            weights.pop("self_attn.k_proj.weight"), bits=quant_bits, group_size=quant_group_size
-        )
-        self.v_proj = DraftLinear.from_weight(
-            weights.pop("self_attn.v_proj.weight"), bits=quant_bits, group_size=quant_group_size
-        )
+        if qkv_joined is not None:
+            # Register only the single joined projection in nn.Module.parameters() so
+            # drafter.nbytes and ReplaySite pins never double-count weight bytes, while
+            # exposing zero-copy DraftLinear views for q_proj/k_proj/v_proj/kv_proj.
+            self.qkv_proj: DraftLinear | None = qkv_joined
+            q_out = q_lin.out_features
+            kv_out = k_lin.out_features + v_lin.out_features
+            object.__setattr__(self, "kv_proj", qkv_joined.slice_rows(q_out, q_out + kv_out))
+            object.__setattr__(self, "q_proj", q_lin)
+            object.__setattr__(self, "k_proj", k_lin)
+            object.__setattr__(self, "v_proj", v_lin)
+        else:
+            self.qkv_proj = None
+            kv_joined, (k_lin2, v_lin2) = DraftLinear.join(
+                [k_w, v_w], bits=quant_bits, group_size=quant_group_size
+            )
+            self.q_proj = q_lin
+            if kv_joined is not None:
+                self.kv_proj: DraftLinear | None = kv_joined
+                object.__setattr__(self, "k_proj", k_lin2)
+                object.__setattr__(self, "v_proj", v_lin2)
+            else:
+                self.kv_proj = None
+                self.k_proj = k_lin2
+                self.v_proj = v_lin2
+
         self.o_proj = DraftLinear.from_weight(
             weights.pop("self_attn.o_proj.weight"), bits=quant_bits, group_size=quant_group_size
         )
-        self.gate_proj = DraftLinear.from_weight(
-            weights.pop("mlp.gate_proj.weight"), bits=quant_bits, group_size=quant_group_size
+
+        gate_w = weights.pop("mlp.gate_proj.weight")
+        up_w = weights.pop("mlp.up_proj.weight")
+        gu_joined, (gate_lin, up_lin) = DraftLinear.join(
+            [gate_w, up_w], bits=quant_bits, group_size=quant_group_size
         )
-        self.up_proj = DraftLinear.from_weight(
-            weights.pop("mlp.up_proj.weight"), bits=quant_bits, group_size=quant_group_size
-        )
+        if gu_joined is not None:
+            self.gate_up_proj: DraftLinear | None = gu_joined
+            object.__setattr__(self, "gate_proj", gate_lin)
+            object.__setattr__(self, "up_proj", up_lin)
+        else:
+            self.gate_up_proj = None
+            self.gate_proj = gate_lin
+            self.up_proj = up_lin
+
         self.down_proj = DraftLinear.from_weight(
             weights.pop("mlp.down_proj.weight"), bits=quant_bits, group_size=quant_group_size
         )
@@ -840,7 +1062,54 @@ class DFlash2Layer(nn.Module):
             0, 2, 1, 3
         )
 
+    def _project_qkv(
+        self,
+        x: mx.array,
+        offset: int | mx.array,
+        *,
+        use_metal: bool = True,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        if self.qkv_proj is not None:
+            qkv = self.qkv_proj(x)
+            return qkv_prep_fused(
+                qkv,
+                self.q_norm,
+                self.k_norm,
+                offset,
+                n_heads=self.n_heads,
+                n_kv_heads=self.n_kv_heads,
+                head_dim=self.head_dim,
+                eps=self.eps,
+                rope_theta=self.rope_theta,
+                use_metal=use_metal,
+            )
+        bsz = int(x.shape[0])
+        if isinstance(offset, mx.array) and offset.ndim == 1 and int(offset.shape[0]) == bsz and bsz > 1:
+            qs = [self._project_q(x[b : b + 1], offset[b]) for b in range(bsz)]
+            ks = [self._project_k(x[b : b + 1], offset[b]) for b in range(bsz)]
+            return mx.concatenate(qs, axis=0), mx.concatenate(ks, axis=0), self._project_v(x)
+        off_arg = offset[0] if (isinstance(offset, mx.array) and offset.ndim == 1) else offset
+        return self._project_q(x, off_arg), self._project_k(x, off_arg), self._project_v(x)
+
     def project_context(self, enc: mx.array, first_pos: int) -> tuple[mx.array, mx.array]:
+        if self.kv_proj is not None:
+            bsz, seq_len, _ = enc.shape
+            kv_dim = self.n_kv_heads * self.head_dim
+            kv = self.kv_proj(enc)
+            k = kv[..., :kv_dim].reshape(bsz, seq_len, self.n_kv_heads, self.head_dim)
+            k = mx.fast.rms_norm(k, self.k_norm, self.eps).transpose(0, 2, 1, 3)
+            k = mx.fast.rope(
+                k,
+                self.head_dim,
+                traditional=False,
+                base=self.rope_theta,
+                scale=1.0,
+                offset=first_pos,
+            )
+            v = kv[..., kv_dim:].reshape(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(
+                0, 2, 1, 3
+            )
+            return k, v
         return self._project_k(enc, first_pos), self._project_v(enc)
 
     def forward_block(
@@ -859,9 +1128,7 @@ class DFlash2Layer(nn.Module):
         else:
             attn_in = normed
 
-        q = self._project_q(attn_in, anchor_pos)
-        bk = self._project_k(attn_in, anchor_pos)
-        bv = self._project_v(attn_in)
+        q, bk, bv = self._project_qkv(attn_in, anchor_pos, use_metal=use_metal)
 
         max_ctx = (self.window - 1) if self.window > 0 else None
         ctx_k, ctx_v, ctx_base = ctx.ordered_kv(self.layer_idx, max_tokens=max_ctx)
@@ -878,8 +1145,11 @@ class DFlash2Layer(nn.Module):
         attn_flat = attn.transpose(0, 2, 1, 3).reshape(bsz, q_len, self.n_heads * self.head_dim)
         o_out = self.o_proj(attn_flat)
         if self.attention_conv is not None and attn_finish_dyn is not None:
-            o_out = self.attention_conv.finish(o_out, attn_finish_dyn, use_metal=use_metal)
-        x = x + o_out
+            x = self.attention_conv.finish(
+                o_out, attn_finish_dyn, residual=x, use_metal=use_metal
+            )
+        else:
+            x = x + o_out
 
         ff_normed = mx.fast.rms_norm(x, self.post_attn_norm, self.eps)
         mlp_finish_dyn = None
@@ -888,11 +1158,17 @@ class DFlash2Layer(nn.Module):
         else:
             mlp_in = ff_normed
 
-        gate = self.gate_proj(mlp_in)
-        up = self.up_proj(mlp_in)
-        mlp_out = self.down_proj(nn.silu(gate) * up)
+        if self.gate_up_proj is not None:
+            mlp_mid = swiglu_joined(self.gate_up_proj(mlp_in), use_metal=use_metal)
+        else:
+            gate = self.gate_proj(mlp_in)
+            up = self.up_proj(mlp_in)
+            mlp_mid = nn.silu(gate) * up
+        mlp_out = self.down_proj(mlp_mid)
         if self.mlp_conv is not None and mlp_finish_dyn is not None:
-            mlp_out = self.mlp_conv.finish(mlp_out, mlp_finish_dyn, use_metal=use_metal)
+            return self.mlp_conv.finish(
+                mlp_out, mlp_finish_dyn, residual=x, use_metal=use_metal
+            )
         return x + mlp_out
 
     def forward_block_ring(
@@ -905,7 +1181,7 @@ class DFlash2Layer(nn.Module):
         *,
         use_metal: bool = True,
     ) -> mx.array:
-        """Pure-array block forward reading fixed-shape physical ring buffers in place."""
+        """Pure-array block forward reading fixed-shape physical ring buffers in place (B >= 1)."""
         bsz, q_len, _ = x.shape
         normed = mx.fast.rms_norm(x, self.input_norm, self.eps)
         attn_finish_dyn = None
@@ -914,9 +1190,7 @@ class DFlash2Layer(nn.Module):
         else:
             attn_in = normed
 
-        q = self._project_q(attn_in, anchor_pos)
-        bk = self._project_k(attn_in, anchor_pos)
-        bv = self._project_v(attn_in)
+        q, bk, bv = self._project_qkv(attn_in, anchor_pos, use_metal=use_metal)
 
         kv_k = mx.concatenate([ctx_k, bk], axis=2)
         kv_v = mx.concatenate([ctx_v, bv], axis=2)
@@ -927,8 +1201,11 @@ class DFlash2Layer(nn.Module):
         attn_flat = attn.transpose(0, 2, 1, 3).reshape(bsz, q_len, self.n_heads * self.head_dim)
         o_out = self.o_proj(attn_flat)
         if self.attention_conv is not None and attn_finish_dyn is not None:
-            o_out = self.attention_conv.finish(o_out, attn_finish_dyn, use_metal=use_metal)
-        x = x + o_out
+            x = self.attention_conv.finish(
+                o_out, attn_finish_dyn, residual=x, use_metal=use_metal
+            )
+        else:
+            x = x + o_out
 
         ff_normed = mx.fast.rms_norm(x, self.post_attn_norm, self.eps)
         mlp_finish_dyn = None
@@ -937,11 +1214,17 @@ class DFlash2Layer(nn.Module):
         else:
             mlp_in = ff_normed
 
-        gate = self.gate_proj(mlp_in)
-        up = self.up_proj(mlp_in)
-        mlp_out = self.down_proj(nn.silu(gate) * up)
+        if self.gate_up_proj is not None:
+            mlp_mid = swiglu_joined(self.gate_up_proj(mlp_in), use_metal=use_metal)
+        else:
+            gate = self.gate_proj(mlp_in)
+            up = self.up_proj(mlp_in)
+            mlp_mid = nn.silu(gate) * up
+        mlp_out = self.down_proj(mlp_mid)
         if self.mlp_conv is not None and mlp_finish_dyn is not None:
-            mlp_out = self.mlp_conv.finish(mlp_out, mlp_finish_dyn, use_metal=use_metal)
+            return self.mlp_conv.finish(
+                mlp_out, mlp_finish_dyn, residual=x, use_metal=use_metal
+            )
         return x + mlp_out
 
 
@@ -1065,6 +1348,7 @@ class CandidateSelector(nn.Module):
                     ],
                     template=[
                         ("T", dt),
+                        ("M", m),
                         ("K", k),
                         ("R", rank),
                         ("AFTER_CORRECTION", 1 if self.softcap_mode == "after_correction" else 0),
@@ -1114,6 +1398,44 @@ class CandidateSelector(nn.Module):
             all_scores = scores0[None, :]
         return [c2, u2, all_scores]
 
+    def score_lattice_batch(
+        self,
+        draft_hidden: mx.array,
+        draft_logits: mx.array,
+        anchor_ids: list[int] | tuple[int, ...] | mx.array,
+        *,
+        edge_weight: float = 1.0,
+        use_metal: bool = True,
+    ) -> dict[str, mx.array]:
+        """Batched candidate lattice scoring for ``B >= 1`` returning ``[B, ...]`` tensors."""
+        vocab_dim = int(draft_logits.shape[-1])
+        pred_rows = int(self.pred_codebook.shape[0])
+        succ_rows = int(self.succ_codebook.shape[0])
+        if vocab_dim > pred_rows or vocab_dim > succ_rows:
+            raise ValueError(
+                f"Selector codebooks ({pred_rows}, {succ_rows}) do not cover logits vocab ({vocab_dim})"
+            )
+        cands, unary = topk_logits_sharded(draft_logits, self.top_k, use_metal=use_metal)
+        h_proj = self.hidden_projection(draft_hidden)
+        scores0, scores_edges = selector_edge_scores_batch(
+            cands,
+            unary,
+            h_proj,
+            self.pred_codebook,
+            self.succ_codebook,
+            anchor_ids,
+            softcap=self.softcap,
+            softcap_mode=self.softcap_mode,
+            edge_weight=edge_weight,
+            use_metal=use_metal,
+        )
+        return {
+            "candidates": cands,
+            "unary": unary,
+            "scores0": scores0,
+            "scores_edges": scores_edges,
+        }
+
 
 class DFlash2Drafter(nn.Module):
     """Complete 5-layer Inkling DFlash2 sidecar drafter with Q8 g64 draft projections."""
@@ -1126,7 +1448,7 @@ class DFlash2Drafter(nn.Module):
         quant_bits: int | None = 8,
         quant_group_size: int = 64,
         target_unembed: mx.array | AffineWeight | None = None,
-        draft_head_bits: int | None = None,
+        draft_head_bits: int | None | object = _AUTO_DRAFT_HEAD,
     ):
         super().__init__()
         self.cfg = config
@@ -1225,9 +1547,14 @@ class DFlash2Drafter(nn.Module):
         self.width = config.block_size
         self.mask_token_id = config.mask_token_id
         self.target_layer_ids = config.target_layer_ids
+        eff_head_bits = (
+            dflash2_draft_head_bits()
+            if draft_head_bits is _AUTO_DRAFT_HEAD
+            else draft_head_bits
+        )
         self.draft_unembed = (
-            quantize_draft_head(target_unembed, bits=draft_head_bits)
-            if target_unembed is not None and draft_head_bits is not None
+            quantize_draft_head(target_unembed, bits=eff_head_bits)
+            if target_unembed is not None and eff_head_bits is not None
             else None
         )
         # Native ReplaySite telemetry (stored via object.__setattr__ so nn.Module never
@@ -1239,6 +1566,10 @@ class DFlash2Drafter(nn.Module):
         object.__setattr__(self, "_draft_replay_last_route", "")
         object.__setattr__(self, "_draft_replay_last_decline", None)
 
+    def draft_head(self, target_unembed: mx.array | AffineWeight) -> mx.array | AffineWeight:
+        """Return the active draft vocabulary head (Q8 draft_unembed when engaged, else target)."""
+        return self.draft_unembed if self.draft_unembed is not None else target_unembed
+
     @classmethod
     def from_pretrained(
         cls,
@@ -1248,7 +1579,7 @@ class DFlash2Drafter(nn.Module):
         quant_bits: int | None = None,
         quant_group_size: int = 64,
         target_unembed: mx.array | AffineWeight | None = None,
-        draft_head_bits: int | None = None,
+        draft_head_bits: int | None | object = _AUTO_DRAFT_HEAD,
     ) -> DFlash2Drafter:
         root = Path(directory)
         target_vocab = (
@@ -1430,6 +1761,8 @@ class DFlash2Drafter(nn.Module):
                     anchor_pos_mx,
                     ctx_meta,
                     x.dtype,
+                    bsz=1,
+                    use_metal=use_metal,
                 )
                 ring_masks[mkey] = rmask
             x = layer.forward_block_ring(
@@ -1673,16 +2006,141 @@ class DFlash2Drafter(nn.Module):
             "scores_edges": scores_edges,
         }
 
+    def draft_lattice_batch(
+        self,
+        embed_fn: Callable[[mx.array], mx.array],
+        target_unembed: mx.array | AffineWeight,
+        anchor_ids: list[int] | tuple[int, ...] | mx.array,
+        ctxs: list[ContextKv] | tuple[ContextKv, ...],
+        *,
+        anchor_positions: list[int] | tuple[int, ...] | None = None,
+        block_size: int | None = None,
+        edge_weight: float = 1.0,
+        use_metal: bool = True,
+    ) -> dict[str, mx.array]:
+        """Batched 5-layer DFlash2 forward + Q8 draft head + selector lattice for ``B >= 1`` lanes.
+
+        Shares every draft layer and draft-head weight read across all ``B`` concurrent slots
+        in one forward pass while preserving exact per-lane ``ContextKv`` ring positions and masks.
+        Returns tensors with leading batch dimension ``B``:
+        ``{"candidates": [B, m, K], "unary": [B, m, K], "scores0": [B, K], "scores_edges": [B, m-1, K, K]}``.
+        """
+        anc_list = (
+            [int(v) for v in anchor_ids.reshape(-1).tolist()]
+            if isinstance(anchor_ids, mx.array)
+            else [int(v) for v in anchor_ids]
+        )
+        bsz = len(anc_list)
+        if bsz == 0 or len(ctxs) != bsz:
+            raise ValueError(f"Mismatched batch anchor_ids ({bsz}) and ctxs ({len(ctxs)})")
+
+        if bsz == 1:
+            pos0 = ctxs[0].logical_len if anchor_positions is None else int(anchor_positions[0])
+            single = self.draft_lattice(
+                embed_fn,
+                target_unembed,
+                anc_list[0],
+                ctxs[0],
+                anchor_pos=pos0,
+                block_size=block_size,
+                edge_weight=edge_weight,
+                use_metal=use_metal,
+            )
+            return {k: v[None] for k, v in single.items()}
+
+        bs = self.cfg.block_size if block_size is None else int(block_size)
+        if bs < 2 or bs > self.cfg.block_size:
+            raise ValueError(f"block_size must be in [2, {self.cfg.block_size}], got {bs}")
+        positions = (
+            [int(c.logical_len) for c in ctxs]
+            if anchor_positions is None
+            else [int(p) for p in anchor_positions]
+        )
+        if len(positions) != bsz:
+            raise ValueError(f"anchor_positions length ({len(positions)}) != batch size ({bsz})")
+
+        cap = int(ctxs[0].capacity)
+        if any(int(c.capacity) != cap for c in ctxs):
+            raise ValueError("All batched ContextKv instances must share the same ring capacity")
+
+        block_ids = mx.array(
+            [[aid] + [self.mask_token_id] * (bs - 1) for aid in anc_list], dtype=mx.int32
+        )
+        x = embed_fn(block_ids).astype(self.hidden_norm.dtype)
+        anchor_pos_mx = mx.array(positions, dtype=mx.int32)
+        ctx_meta = mx.array(
+            [[int(c.base_pos), int(c.stored), int(c.write_idx)] for c in ctxs],
+            dtype=mx.int32,
+        )
+
+        ring_masks: dict[tuple[str, int], mx.array] = {}
+        for li, layer in enumerate(self.layers):
+            mkey = (layer.layer_type, layer.window)
+            rmask = ring_masks.get(mkey)
+            if rmask is None:
+                rmask = _build_ring_block_mask(
+                    layer.layer_type,
+                    cap,
+                    layer.window,
+                    bs,
+                    anchor_pos_mx,
+                    ctx_meta,
+                    x.dtype,
+                    bsz=bsz,
+                    use_metal=use_metal,
+                )
+                ring_masks[mkey] = rmask
+            for c in ctxs:
+                if c._keys[li] is None or c._values[li] is None:
+                    c._ensure_layer_buffers(li, x.dtype)
+            ctx_k_b = mx.concatenate([c._keys[li].astype(x.dtype) for c in ctxs], axis=0)
+            ctx_v_b = mx.concatenate([c._values[li].astype(x.dtype) for c in ctxs], axis=0)
+            x = layer.forward_block_ring(
+                x, ctx_k_b, ctx_v_b, anchor_pos_mx, rmask, use_metal=use_metal
+            )
+
+        blk_hidden = mx.fast.rms_norm(x, self.norm, self.cfg.rms_norm_eps)
+        draft_hidden = blk_hidden[:, 1:, :]
+        logits = self.draft_logits(draft_hidden, target_unembed)
+        if self.selector is not None:
+            return self.selector.score_lattice_batch(
+                draft_hidden,
+                logits,
+                anc_list,
+                edge_weight=edge_weight,
+                use_metal=use_metal,
+            )
+        cands, unary = topk_logits_sharded(
+            logits, k=min(16, int(logits.shape[-1])), use_metal=use_metal
+        )
+        m, k = int(cands.shape[1]), int(cands.shape[2])
+        scores0 = unary[:, 0, :]
+        scores_edges = (
+            mx.broadcast_to(unary[:, 1:, None, :], (bsz, m - 1, k, k))
+            if m > 1
+            else mx.zeros((bsz, 0, k, k), dtype=mx.float32)
+        )
+        return {
+            "candidates": cands,
+            "unary": unary,
+            "scores0": scores0,
+            "scores_edges": scores_edges,
+        }
+
 
 __all__ = [
     "CandidateSelector",
     "ContextKv",
+    "DRAFT_HEAD_BITS_ENV",
     "DRAFT_REPLAY_ENV",
     "DRAFT_REPLAY_NAME",
     "DFlash2Drafter",
     "DFlash2Layer",
     "DraftLinear",
     "GroupedDynamicCausalConv",
+    "JOINED_PROJ_ENV",
+    "dflash2_draft_head_bits",
     "draft_replay_enabled",
     "draft_site",
+    "joined_proj_enabled",
 ]

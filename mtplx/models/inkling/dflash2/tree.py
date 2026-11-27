@@ -67,6 +67,62 @@ def _softmax_1d(scores: np.ndarray, *, temperature: float = 1.0, tau: float = 1.
     return ex / total
 
 
+def _shape_proposal_q(
+    scores: np.ndarray,
+    *,
+    temperature: float = 1.0,
+    tau: float = 1.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.0,
+) -> np.ndarray:
+    """Shape candidate proposal probabilities ``q_base`` with temperature and optional filters.
+
+    Any valid distribution supported on ``candidates`` is 100% mathematically lossless under
+    multi-child without-replacement rejection sampling; matching the target's ``top_k``,
+    ``top_p``, and ``min_p`` filters eliminates wasted out-of-nucleus branches and strictly
+    improves acceptance rate.
+    """
+    q = _softmax_1d(scores, temperature=temperature, tau=tau)
+    if q.size <= 1:
+        return q
+    k_lim = int(top_k or 0)
+    tp = float(top_p)
+    mp = float(min_p)
+    if not ((0 < k_lim < q.size) or (0.0 < tp < 1.0) or mp > 0.0):
+        return q
+
+    order = np.argsort(-q, kind="mergesort")
+    keep = np.ones(q.size, dtype=bool)
+    if 0 < k_lim < q.size:
+        k_mask = np.zeros(q.size, dtype=bool)
+        k_mask[order[:k_lim]] = True
+        keep &= k_mask
+    if 0.0 < tp < 1.0:
+        sorted_q = q[order]
+        cum_before = np.concatenate(([0.0], np.cumsum(sorted_q)[:-1]))
+        p_keep_sorted = cum_before < tp
+        if not np.any(p_keep_sorted):
+            p_keep_sorted[0] = True
+        p_mask = np.zeros(q.size, dtype=bool)
+        p_mask[order[p_keep_sorted]] = True
+        keep &= p_mask
+    if mp > 0.0:
+        p_max = float(q[order[0]])
+        m_mask = q >= mp * p_max
+        if np.any(m_mask & keep):
+            keep &= m_mask
+    if not np.any(keep):
+        keep[order[0]] = True
+    out = np.where(keep, q, 0.0)
+    total = float(out.sum())
+    if not math.isfinite(total) or total <= 0.0:
+        out = np.zeros_like(q)
+        out[order[0]] = 1.0
+        return out
+    return out / total
+
+
 # ---------------------------------------------------------------------------
 # Online Per-Depth Calibration
 # ---------------------------------------------------------------------------
@@ -459,24 +515,37 @@ def build_draft_tree(
     max_children: int = 4,
     temperature: float = 0.0,
     tau: float = 1.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.0,
+    deterministic: bool = False,
+    preview_temperature: float | None = None,
     calib: TreeCalib | None = None,
     rng: np.random.Generator | None = None,
     seed: int | None = None,
 ) -> DraftTree:
     """Build a preorder best-first speculative tree from ``lattice``.
 
-    In greedy mode (``temperature <= 0``), deterministically expands highest-probability
-    nodes. In sampled mode (``temperature > 0``), slot priority depends strictly on
-    already-realized parent distributions (never peeking at the random draw of a newly
-    added child), and each child is drawn **without replacement** from its parent's
-    remaining draft distribution ``q_u^{(r)}`` — preserving 100% unbiasedness for
-    lossless multi-child rejection sampling.
+    In greedy mode (``temperature <= 0`` or ``deterministic=True``), deterministically expands
+    highest-probability nodes (using shaped ``preview_temperature``/``temperature`` ``q_base``
+    when positive so preview width estimation matches the real sampling distribution without
+    consuming RNG!). In sampled mode (``temperature > 0`` and ``not deterministic``), slot
+    priority depends strictly on already-realized parent distributions (never peeking at the
+    random draw of a newly added child), and each child is drawn **without replacement** from
+    its parent's remaining shaped draft distribution ``q_u^{(r)}`` — preserving 100%
+    unbiasedness for lossless multi-child rejection sampling.
     """
     cap_w = max(1, min(int(max_width), 32))
     m = lattice.num_positions
     k = lattice.top_k
     max_ch = max(1, min(int(max_children), k))
-    stochastic = float(temperature) > 0.0
+    temp_pos = float(temperature) > 0.0
+    shape_temp = (
+        float(preview_temperature)
+        if (preview_temperature is not None and float(preview_temperature) > 0.0)
+        else (float(temperature) if temp_pos else 0.0)
+    )
+    stochastic = temp_pos and not bool(deterministic)
     if stochastic and rng is None:
         rng = np.random.default_rng(seed)
     cal = calib if calib is not None else TreeCalib()
@@ -507,9 +576,17 @@ def build_draft_tree(
             if next_depth == 0
             else lattice.scores_edges[next_depth - 1, pred_cand_slot]
         )
-        temp_eff = float(temperature) if stochastic else 1.0
-        q_base = _softmax_1d(scores, temperature=temp_eff, tau=tau)
-        # Deduplicate any repeated token IDs cleanly if vocab < k.
+        if shape_temp > 0.0:
+            q_base = _shape_proposal_q(
+                scores,
+                temperature=shape_temp,
+                tau=tau,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+            )
+        else:
+            q_base = _softmax_1d(scores, temperature=1.0, tau=tau)
         cands_row = lattice.candidates[next_depth].astype(np.int32)
         parent_cands[node_idx] = cands_row
         parent_q[node_idx] = q_base
@@ -548,7 +625,13 @@ def build_draft_tree(
 
         q_u = parent_q[best_u]
         cands_u = parent_cands[best_u]
-        avail = [b for b in range(k) if b not in used_slots[best_u] and int(cands_u[b]) not in used_tokens[best_u]]
+        avail = [
+            b
+            for b in range(k)
+            if b not in used_slots[best_u]
+            and int(cands_u[b]) not in used_tokens[best_u]
+            and float(q_u[b]) > 0.0
+        ]
         if not avail:
             rem_mass[best_u] = 0.0
             continue
@@ -728,6 +811,10 @@ def max_tree_width_for_context(
     return max(2, ctx_cap)
 
 
+DEFAULT_TREE_BUCKETS: tuple[int, ...] = (4, 5, 6, 8, 10, 12, 16, 32)
+_COARSE_ANCHOR_BUCKETS: tuple[int, ...] = (4, 8, 12, 16, 32)
+
+
 class AdaptiveTreeBudget:
     """Principled context-aware throughput maximizer selecting optimal tree width ``W*``.
 
@@ -735,7 +822,8 @@ class AdaptiveTreeBudget:
         ``C(W, L) = c_draft(W>1) + c_base(W) + c_kv_tile * ceil(W / G_kv) * (L/1024)
                     + c_kv_row * W * (L/1024)``
     and chooses ``W* = argmax_{1 <= W <= W_cap(L)} E[tokens(T_W)] / C(W, L)`` with a
-    2% tie preference for smaller ``W`` and exponential backoff on high-entropy stalls.
+    2% tie preference for smaller ``W``, bucket-fill upgrade when padding to a wider
+    bucket is free, and exponential backoff on high-entropy stalls.
     """
 
     def __init__(
@@ -743,8 +831,8 @@ class AdaptiveTreeBudget:
         *,
         max_width: int = 16,
         nax: bool = True,
-        kv_tile_width: int = 8,
-        draft_cost_ms: float = 5.5,
+        kv_tile_width: int | None = None,
+        draft_cost_ms: float | None = None,
         base_verify_ms: Sequence[float] | None = None,
         kv_tile_ms_per_1k: float = 0.55,
         kv_row_ms_per_1k: float = 0.08,
@@ -753,24 +841,31 @@ class AdaptiveTreeBudget:
     ):
         self.max_width = max(2, min(int(max_width), 32))
         self.nax = bool(nax)
-        self.kv_tile_width = max(1, int(kv_tile_width))
-        self.draft_cost_ms = float(draft_cost_ms)
+        self.long_global_tiled = bool(long_global_tiled)
+        if kv_tile_width is None:
+            # 16-row NAX global KV tile width when tiled NAX global attention is active
+            # (so W=6..8 and even W=12 stay inside 1 single NAX global KV pass at 16K & 150K!).
+            self.kv_tile_width = 16 if (self.nax and self.long_global_tiled) else 8
+        else:
+            self.kv_tile_width = max(1, int(kv_tile_width))
+        if draft_cost_ms is None:
+            self.draft_cost_ms = 3.5 if (self.nax and self.long_global_tiled) else 5.5
+        else:
+            self.draft_cost_ms = float(draft_cost_ms)
         self.kv_tile_ms_per_1k = float(kv_tile_ms_per_1k)
         self.kv_row_ms_per_1k = float(kv_row_ms_per_1k)
         self.tie_margin = float(tie_margin)
-        self.long_global_tiled = bool(long_global_tiled)
-        self._buckets: tuple[int, ...] = (4, 8, 12, 16, 32)
+        self._buckets: tuple[int, ...] = DEFAULT_TREE_BUCKETS
         self.calibrated_buckets: dict[int, float] = {}
         if base_verify_ms is not None:
             self._base_ms = [float(x) for x in base_verify_ms]
         else:
-            # Realistic Inkling 2 Mini short-context target forward ladder (ms), W=1..32.
-            # MoE (PANEL_WIDE NVFP4 QMV) + projections scale ~2.2 ms/row on NAX Macs past W=1;
-            # non-NAX Macs step more steeply. Replaced at load by calibrate_from_buckets()
-            # with real measured native replay bucket times.
             ladder = [0.0]
             for w in range(1, 33):
-                if w == 1:
+                if self.nax and self.long_global_tiled:
+                    # Flatter PANEL_V2 + attend_nax marginal scaling on NAX Macs.
+                    cost = 18.0 if w == 1 else (18.5 + 1.35 * (w - 1))
+                elif w == 1:
                     cost = 19.0 if self.nax else 24.0
                 elif self.nax:
                     cost = 20.0 + 2.2 * (w - 1)
@@ -789,16 +884,14 @@ class AdaptiveTreeBudget:
         *,
         draft_cost_ms: float | None = None,
         w1_ms: float | None = None,
-        buckets: Sequence[int] = (4, 8, 12, 16, 32),
+        buckets: Sequence[int] | None = None,
     ) -> None:
         """Calibrate ``_base_ms[1..32]`` directly from real measured native replay bucket times.
 
         Maps every width ``w in 2..32`` to the measured GPU cost of its padded replay bucket
-        (``bucket_ms[_replay_bucket(w)]``), interpolating any unmeasured interior buckets and
-        extrapolating linearly past the widest measured bucket. Because widths inside the same
-        bucket share the exact same replay cost, the budget controller naturally fills a bucket
-        for free extra expected tokens and only crosses to a wider bucket when the extra
-        expected tokens genuinely beat the real measured bucket cost ratio.
+        (``bucket_ms[_replay_bucket(w)]``), cleanly supporting fine buckets such as
+        ``(4, 6, 8, 12)`` or ``(4, 5, 6, 8, 10, 12, 16, 32)`` as well as coarse
+        ``(4, 8, 12, 16, 32)`` buckets.
         """
         cleaned: dict[int, float] = {}
         measured_w1: float | None = None
@@ -843,7 +936,8 @@ class AdaptiveTreeBudget:
         else:
             cost_1 = min(ref_t4 * 0.78, 20.0)
 
-        sorted_buckets = tuple(sorted({int(b) for b in buckets if int(b) >= 2} | set(measured_map.keys())))
+        base_buckets = _COARSE_ANCHOR_BUCKETS if buckets is None else buckets
+        sorted_buckets = tuple(sorted({int(b) for b in base_buckets if int(b) >= 2} | set(measured_map.keys())))
         bucket_cost: dict[int, float] = {}
         for b in sorted_buckets:
             if b in measured_map:
@@ -898,6 +992,52 @@ class AdaptiveTreeBudget:
                 return b
         return int(self._buckets[-1])
 
+    def fill_bucket_width(
+        self,
+        width: int,
+        tree: DraftTree,
+        context_len: int,
+        *,
+        remaining: int | None = None,
+        copy_active: bool = False,
+        replay_buckets: Sequence[int] | None = None,
+    ) -> int:
+        """Upgrade ``width`` to fill its padded replay bucket when positive marginal nodes exist.
+
+        When ``width`` would be padded to bucket ``B`` with dummy copies of root 0, verifying real
+        extra draft branches up to ``min(B, ctx_cap, remaining, tree.width)`` costs the exact same
+        milliseconds while increasing expected accepted tokens.
+        """
+        w = int(width)
+        if w <= 1:
+            return w
+        bucket_b = self._bucket_width(w)
+        if replay_buckets:
+            rb_sorted = sorted(int(b) for b in replay_buckets if int(b) >= 2)
+            if rb_sorted:
+                rb = next((b for b in rb_sorted if w <= b), rb_sorted[-1])
+                bucket_b = max(bucket_b, rb)
+        ctx_cap = max_tree_width_for_context(
+            context_len,
+            max_width=self.max_width,
+            nax=self.nax,
+            copy_active=bool(copy_active),
+            long_global_tiled=self.long_global_tiled,
+        )
+        upper = min(bucket_b, ctx_cap, tree.width)
+        if remaining is not None:
+            upper = min(upper, int(remaining))
+        if upper <= w:
+            return w
+        filled = w
+        best_exp = self.expected_tokens(tree, filled)
+        for cand_w in range(w + 1, upper + 1):
+            exp_c = self.expected_tokens(tree, cand_w)
+            if exp_c > best_exp + 1e-9:
+                filled = cand_w
+                best_exp = exp_c
+        return filled
+
     def row_groups_for_width(self, width: int) -> int:
         """Number of global-KV row-sharing passes (``ceil(bucket(width) / kv_tile_width)``)."""
         bw = self._bucket_width(width)
@@ -950,10 +1090,10 @@ class AdaptiveTreeBudget:
         """Estimated total round wall time in ms for verify width ``width`` at ``context_len``.
 
         At ``context_len >= 8192``, global attention scans ``context_len`` keys
-        ``n_row_groups = ceil(bucket(width) / 8)`` times (``W <= 8``: 1 pass; ``W = 9..16``:
-        2 passes; ``W > 16``: 4 passes), scaling the long-context KV scan cost accordingly.
-        When ``draft_already_ran=True``, ``draft_cost_ms`` is already sunk and included for
-        ``W == 1`` as well so post-draft width selection compares true marginal verify cost.
+        ``n_row_groups = ceil(bucket(width) / kv_tile_width)`` times, scaling the long-context
+        KV scan cost accordingly. When ``draft_already_ran=True``, ``draft_cost_ms`` is already
+        sunk and included for ``W == 1`` as well so post-draft width selection compares true
+        marginal verify cost.
         """
         w = max(1, int(width))
         base = self._base_ms[w] if w < len(self._base_ms) else (
@@ -963,9 +1103,9 @@ class AdaptiveTreeBudget:
         ctx = max(0, int(context_len))
         ctx_k = ctx / 1024.0
         n_row_groups = self.row_groups_for_width(w)
-        if self.long_global_tiled and ctx >= 32_768:
-            # Measured M5 Max tiled matrix-unit global tree attention (tree_rel_attend_long_global):
-            # 173K W=4 -> 13.2ms (0.078ms/1K), W=8 -> 15.5ms (0.091ms/1K), W=12 -> 24.6ms (2 tiles).
+        if self.long_global_tiled and ctx >= 12_288:
+            # Measured M5 Max tiled matrix-unit global tree attention (attend_nax / tiled global):
+            # 16-row NAX tile keeps W=6..8..16 inside 1 single global KV pass across 16K..200K.
             bw = self._bucket_width(w) if self.calibrated_buckets else w
             attn_ms = (n_row_groups * 0.085 + bw * 0.004) * ctx_k
         elif ctx >= 8_192:
@@ -1042,16 +1182,26 @@ class AdaptiveTreeBudget:
             return 1
 
         start_w = 1 if allow_plain_fallback else 2
-        rates: list[tuple[int, float]] = []
+        rates: list[tuple[int, float, float, float]] = []
         for w in range(start_w, upper + 1):
             exp_toks = 1.0 if w == 1 else self.expected_tokens(tree, w)
             cost = self.round_cost_ms(w, context_len, draft_already_ran=draft_already_ran)
-            rates.append((w, exp_toks / max(cost, 1e-6)))
+            rates.append((w, exp_toks / max(cost, 1e-6), exp_toks, cost))
 
         # Find true global max throughput, then pick smallest width within tie_margin of max.
-        max_rate = max(r for _, r in rates)
+        max_rate = max(r for _, r, _, _ in rates)
         threshold = max_rate * (1.0 - self.tie_margin)
-        best_w = next(w for w, r in rates if r >= threshold)
+        best_w, _best_r, best_exp, best_cost = next(item for item in rates if item[1] >= threshold)
+
+        # Never starve a paid-for bucket via tie_margin: if wider widths inside the SAME
+        # replay bucket cost no extra ms and add strictly positive expected tokens, fill them!
+        if best_w > 1 and self.calibrated_buckets:
+            bucket_b = self._bucket_width(best_w)
+            fill_upper = min(bucket_b, upper)
+            for cand_w, _cand_r, cand_exp, cand_cost in rates:
+                if best_w < cand_w <= fill_upper and cand_cost <= best_cost * 1.005 and cand_exp > best_exp + 1e-9:
+                    best_w = cand_w
+                    best_exp = cand_exp
 
         if best_w == 1 and allow_plain_fallback:
             self._stall_cooldown = self._stall_period

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Callable, Iterable, Sequence
@@ -27,17 +28,161 @@ from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
 import numpy as np
 
 from .config import DFlash2Config, resolve_dflash2_dir
-from .model import ContextKv, DFlash2Drafter
+from .kernels import verify_tree_sampled_gpu
+from .model import ContextKv, DFlash2Drafter, _AUTO_DRAFT_HEAD
 from .tree import (
     AdaptiveTreeBudget,
     CandidateLattice,
     DraftTree,
     TreeCalib,
     TreeVerificationResult,
+    _apply_stop_and_budget,
     build_draft_tree,
     splice_copy_chain,
     verify_tree,
 )
+
+GPU_VERIFY_ENV = "MTPLX_INKLING_DFLASH2_GPU_VERIFY"
+_OFF_VALUES = ("0", "off", "false", "no")
+
+
+def gpu_verify_enabled() -> bool:
+    """Whether GPU Metal sampled & greedy tree verification is enabled (default True)."""
+    return os.environ.get(GPU_VERIFY_ENV, "1").strip().lower() not in _OFF_VALUES
+
+
+def _verify_tree_gpu_dispatch(
+    tree: DraftTree,
+    target_logits: Any,
+    *,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    min_p: float,
+    stop_token_ids: Iterable[int],
+    remaining: int | None,
+    rng: np.random.Generator,
+    position: int,
+    use_metal: bool,
+) -> TreeVerificationResult | None:
+    """Attempt zero-host-logits GPU Metal verification with single ``< 2 KB`` read.
+
+    Returns ``TreeVerificationResult`` on success, raises ``ValueError`` on non-finite logits,
+    or returns ``None`` to fall back cleanly to exact CPU/FP64 ``verify_tree``.
+    """
+    if (
+        not use_metal
+        or not gpu_verify_enabled()
+        or not isinstance(target_logits, mx.array)
+        or mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+        or target_logits.ndim != 2
+        or int(target_logits.shape[0]) < tree.width
+    ):
+        return None
+
+    w = tree.width
+    max_c = max(1, max((len(ch) for ch in tree.children_of), default=0))
+    max_k = max(1, max((int(arr.size) for arr in tree.parent_candidates.values()), default=0))
+    if w > 32 or max_c > 16 or max_k > 32:
+        return None
+
+    child_toks_np = np.full((w, max_c), -1, dtype=np.int32)
+    child_rows_np = np.full((w, max_c), -1, dtype=np.int32)
+    child_is_copy_np = np.zeros((w, max_c), dtype=np.int32)
+    child_counts_np = np.zeros((w,), dtype=np.int32)
+    for u in range(w):
+        ch = tree.children_of[u]
+        child_counts_np[u] = len(ch)
+        for i, c in enumerate(ch):
+            child_toks_np[u, i] = int(tree.tokens[c])
+            child_rows_np[u, i] = int(c)
+            child_is_copy_np[u, i] = 1 if bool(tree.node_is_copy[c]) else 0
+
+    cand_ids_np = np.full((w, max_k), -1, dtype=np.int32)
+    q_base_np = np.zeros((w, max_k), dtype=np.float32)
+    cand_counts_np = np.zeros((w,), dtype=np.int32)
+    for u, cands in tree.parent_candidates.items():
+        if u >= w or u not in tree.parent_q_base:
+            continue
+        qb = tree.parent_q_base[u]
+        n_k = min(int(cands.size), int(qb.size), max_k)
+        cand_counts_np[u] = n_k
+        cand_ids_np[u, :n_k] = cands[:n_k].astype(np.int32)
+        q_base_np[u, :n_k] = qb[:n_k].astype(np.float32)
+
+    gpu_seed = int(rng.integers(0, (1 << 63) - 1))
+    gpu_out = verify_tree_sampled_gpu(
+        target_logits[:w],
+        child_toks=mx.array(child_toks_np, dtype=mx.int32),
+        child_rows=mx.array(child_rows_np, dtype=mx.int32),
+        child_is_copy=mx.array(child_is_copy_np, dtype=mx.int32),
+        child_counts=mx.array(child_counts_np, dtype=mx.int32),
+        cand_ids=mx.array(cand_ids_np, dtype=mx.int32),
+        q_base=mx.array(q_base_np, dtype=mx.float32),
+        cand_counts=mx.array(cand_counts_np, dtype=mx.int32),
+        tree_depths=mx.array(tree.depths[:w].astype(np.int32), dtype=mx.int32),
+        temperature=float(temperature),
+        top_p=float(top_p),
+        top_k=int(top_k or 0),
+        min_p=float(min_p),
+        is_stochastic=bool(tree.is_stochastic),
+        seed=gpu_seed,
+        position=int(position),
+        use_metal=True,
+    )
+    if gpu_out is None:
+        return None
+    packet_mx, ch_out_mx, ch_q_mx = gpu_out
+    mx.eval(packet_mx, ch_out_mx, ch_q_mx)
+    packet = np.asarray(packet_mx, dtype=np.int32)
+    status = int(packet[1])
+    if status == 1:
+        raise ValueError("Target logits contain non-finite values")
+    if status != 0:
+        # Rare FP32 boundary ambiguity on top_p/min_p: fall back to exact host FP64 verify_tree.
+        return None
+
+    acc_steps = int(packet[0])
+    raw_path = [int(packet[2 + i]) for i in range(acc_steps + 1)]
+    raw_emitted = [int(packet[2 + w + i]) for i in range(acc_steps + 1)]
+
+    ch_out_np = np.asarray(ch_out_mx, dtype=np.int32)
+    ch_q_np = np.asarray(ch_q_mx, dtype=np.float32)
+    outcomes: list[tuple[int, int, float, bool, bool]] = []
+    for u in raw_path:
+        for i, c in enumerate(tree.children_of[u]):
+            res_flag = int(ch_out_np[u, i])
+            if res_flag == 0:
+                continue
+            q_val = (
+                float(tree.node_q_cond[c])
+                if float(temperature) <= 0.0
+                else float(ch_q_np[u, i])
+            )
+            outcomes.append(
+                (
+                    c,
+                    int(tree.depths[c]),
+                    q_val,
+                    res_flag > 0,
+                    bool(tree.node_is_copy[c]),
+                )
+            )
+            if res_flag > 0:
+                break
+
+    kept_path, final_tokens, stopped, acc_count = _apply_stop_and_budget(
+        raw_path, raw_emitted, stop_token_ids=stop_token_ids, remaining=remaining
+    )
+    return TreeVerificationResult(
+        accepted_count=acc_count,
+        path_rows=kept_path,
+        emitted_tokens=final_tokens,
+        stopped=stopped,
+        kept_rows=len(kept_path),
+        node_outcomes=outcomes,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +454,7 @@ class DFlash2Bridge:
         allow_hf_cache: bool = False,
         quant_bits: int | None = None,
         target_unembed: Any = None,
+        draft_head_bits: int | None | object = _AUTO_DRAFT_HEAD,
         nax: bool = True,
     ) -> DFlash2Bridge | None:
         """Auto-detect and load a compatible DFlash2 sidecar, or return ``None`` if absent."""
@@ -324,6 +470,7 @@ class DFlash2Bridge:
             target_text_config=target_text_config,
             quant_bits=quant_bits,
             target_unembed=target_unembed,
+            draft_head_bits=draft_head_bits,
         )
         return cls(drafter, nax=nax)
 
@@ -419,13 +566,18 @@ class DFlash2Bridge:
             lattice = CandidateLattice.from_mlx(raw_lat, anchor_id=int(anchor_id))
 
             # 2. Choose context-aware adaptive tree budget BEFORE drawing stochastic children
-            #    (using deterministic expected preview tree so width selection NEVER conditions
-            #    on realized stochastic draft draws — preserving 100% lossless exactness!).
+            #    (using deterministic expected preview tree shaped with the real sampling params
+            #    so width selection accurately values multi-branch trees at temperature > 0 while
+            #    NEVER conditioning on realized stochastic draws — preserving 100% exactness!).
             preview_tree = build_draft_tree(
                 lattice,
                 max_width=self.max_tree_width,
                 max_children=self.max_children,
                 temperature=0.0,
+                preview_temperature=float(temperature) if float(temperature) > 0.0 else None,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
                 calib=self.calib,
             )
             copy_spliced = False
@@ -445,9 +597,26 @@ class DFlash2Bridge:
                 copy_active=copy_spliced,
                 draft_already_ran=True,
             )
+            # Fill the padded replay bucket with real extra draft branches whenever positive
+            # marginal nodes exist (padding W=5 -> W=8 with dummy copies costs the exact same ms!).
+            if chosen_w > 1:
+                replay_buckets: tuple[int, ...] | None = None
+                if use_metal:
+                    from . import fast_verify as _fv
+
+                    replay_buckets = _fv._REPLAY_BUCKETS
+                chosen_w = self.budget.fill_bucket_width(
+                    chosen_w,
+                    preview_tree,
+                    context_len=int(context_len),
+                    remaining=remaining,
+                    copy_active=copy_spliced,
+                    replay_buckets=replay_buckets,
+                )
 
             # 3. Build active verify tree at the chosen width (greedy prunes in best-first order;
-            #    sampled draws unbiased without-replacement children within chosen_w).
+            #    sampled draws unbiased without-replacement children within chosen_w using the
+            #    target-aligned shaped proposal distribution).
             if float(temperature) <= 0.0 or chosen_w <= 1:
                 active_tree = preview_tree.best_first_prune(chosen_w)
                 copy_spliced = active_tree.has_copy_nodes
@@ -462,6 +631,9 @@ class DFlash2Bridge:
                     max_width=max(1, chosen_w - copy_reserve),
                     max_children=self.max_children,
                     temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
                     calib=self.calib,
                     rng=rng,
                     seed=None,
@@ -478,7 +650,9 @@ class DFlash2Bridge:
         t_verify_fwd_done = perf_counter()
 
         # 5. 100% mathematically lossless greedy or multi-child without-replacement verification.
-        ver: TreeVerificationResult = verify_tree(
+        #    On Metal GPU (default ON; MTPLX_INKLING_DFLASH2_GPU_VERIFY=0 disables), executes
+        #    target filtering + rejection + walk on GPU with a single < 2 KB read.
+        ver_gpu = _verify_tree_gpu_dispatch(
             active_tree,
             target_logits,
             temperature=temperature,
@@ -488,7 +662,24 @@ class DFlash2Bridge:
             stop_token_ids=stop_token_ids,
             remaining=remaining,
             rng=rng,
-            seed=None,
+            position=int(context_len),
+            use_metal=use_metal,
+        )
+        ver: TreeVerificationResult = (
+            ver_gpu
+            if ver_gpu is not None
+            else verify_tree(
+                active_tree,
+                target_logits,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                stop_token_ids=stop_token_ids,
+                remaining=remaining,
+                rng=rng,
+                seed=None,
+            )
         )
 
         # 6. Commit ONLY the accepted path rows into target KV/conv AND DFlash2 ContextKv.
@@ -566,8 +757,10 @@ Minimal Inkling integration hooks (~20 lines total across runtime.py, model.py, 
 __all__ = [
     "DFlash2Bridge",
     "DFlash2RoundOutput",
+    "GPU_VERIFY_ENV",
     "INTEGRATION_HOOK_GUIDE",
     "compact_tree_kv_and_conv",
+    "gpu_verify_enabled",
     "tree_relative_bias",
     "tree_short_conv",
 ]
