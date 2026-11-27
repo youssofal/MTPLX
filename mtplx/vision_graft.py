@@ -7,11 +7,13 @@ original source checkpoint without touching language or MTP tensors:
 
 - copies the vision tensors byte-for-byte (no dequant round-trip) into a
   ``model-vision.safetensors`` shard, renaming ``model.visual.*`` to
-  ``vision_tower.*`` on the way out,
+  ``vision_tower.*`` (and for Gemma 4, ``model.vision_tower.*`` to
+  ``vision_tower.*`` plus ``model.embed_vision.*`` to ``embed_vision.*``)
+  on the way out,
 - registers the tensors in ``model.safetensors.index.json`` (the runtime
   discovers vision weights only through the index weight_map),
-- restores ``vision_config`` into ``config.json``,
-- copies / synthesizes the preprocessor sidecars.
+- restores ``vision_config`` and vision token ids into ``config.json``,
+- copies / synthesizes the preprocessor / processor sidecars.
 
 Shared by the one-off repair script ``scripts/graft_vision_tower.py`` and
 the forge pipeline (``_ensure_vision_tower`` in ``mtplx/commands/forge.py``).
@@ -44,6 +46,64 @@ _VISION_TOKEN_ID_KEYS = (
     "vision_start_token_id",
     "vision_end_token_id",
 )
+
+# Additional top-level config.json keys used by Gemma 4 multimodal packs.
+_GEMMA4_VISION_TOKEN_ID_KEYS = (
+    "image_token_id",
+    "video_token_id",
+    "boi_token_id",
+    "eoi_token_id",
+    "vision_soft_tokens_per_image",
+)
+
+GEMMA4_VISION_PREFIXES = ("model.vision_tower.", "vision_tower.")
+GEMMA4_EMBED_VISION_PREFIXES = ("model.embed_vision.", "embed_vision.")
+
+_GEMMA4_REQUIRED_VISION_CONFIG_KEYS = (
+    "hidden_size",
+    "intermediate_size",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "head_dim",
+    "patch_size",
+    "pooling_kernel_size",
+    "position_embedding_size",
+)
+
+_GEMMA4_LAYER_TENSOR_SUFFIXES = (
+    "input_layernorm.weight",
+    "mlp.down_proj.linear.weight",
+    "mlp.gate_proj.linear.weight",
+    "mlp.up_proj.linear.weight",
+    "post_attention_layernorm.weight",
+    "post_feedforward_layernorm.weight",
+    "pre_feedforward_layernorm.weight",
+    "self_attn.k_norm.weight",
+    "self_attn.k_proj.linear.weight",
+    "self_attn.o_proj.linear.weight",
+    "self_attn.q_norm.weight",
+    "self_attn.q_proj.linear.weight",
+    "self_attn.v_proj.linear.weight",
+)
+
+_GEMMA4_CLIPPABLE_LINEAR_STEMS = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+)
+
+_GEMMA4_CLIP_BOUND_SUFFIXES = (
+    "input_min",
+    "input_max",
+    "output_min",
+    "output_max",
+)
+
+_VALID_VISION_FLOAT_DTYPES = frozenset({"BF16", "F16", "F32"})
 
 _DTYPE_BITS = {
     "BOOL": 8,
@@ -108,6 +168,10 @@ def _tensor_parameters(info: dict[str, Any]) -> int:
 def _rename_vision_key(key: str) -> str:
     if key.startswith("model.visual."):
         return "vision_tower." + key[len("model.visual.") :]
+    if key.startswith("model.vision_tower."):
+        return "vision_tower." + key[len("model.vision_tower.") :]
+    if key.startswith("model.embed_vision."):
+        return "embed_vision." + key[len("model.embed_vision.") :]
     return key
 
 
@@ -119,15 +183,151 @@ def _normalize_vision_config(vision_config: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def is_gemma4_vision_config(config: dict[str, Any]) -> bool:
+    """Return True when ``config`` describes a Gemma 4 multimodal checkpoint."""
+    model_type = str(config.get("model_type") or "").strip().lower()
+    if model_type == "gemma4":
+        return True
+    vision_config = config.get("vision_config")
+    if isinstance(vision_config, dict):
+        if str(vision_config.get("model_type") or "").strip().lower() == "gemma4_vision":
+            return True
+    return False
+
+
+def _resolve_pair_target_dir(destination: Path) -> Path:
+    """Resolve an assistant-pair root (``mtplx_pair.json``) to its ``target/`` dir."""
+    if (destination / "model.safetensors.index.json").is_file():
+        return destination
+    pair_meta_path = destination / "mtplx_pair.json"
+    if not pair_meta_path.is_file():
+        return destination
+    try:
+        pair_meta = _load_json(pair_meta_path)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return destination
+    if not isinstance(pair_meta, dict):
+        return destination
+    layout = pair_meta.get("layout")
+    target_rel = layout.get("target") if isinstance(layout, dict) else None
+    if isinstance(target_rel, str) and target_rel.strip():
+        candidate = (destination / target_rel).resolve()
+        try:
+            candidate.relative_to(destination.resolve())
+        except ValueError:
+            return destination
+        if (candidate / "model.safetensors.index.json").is_file():
+            return candidate
+    return destination
+
+
+def _resolve_gemma4_prefixes(
+    weight_map: dict[str, Any],
+) -> tuple[str, str | None] | None:
+    """Return ``(vision_prefix, embed_prefix)`` for a Gemma 4 weight map, or None."""
+    vision_prefix: str | None = None
+    for candidate in GEMMA4_VISION_PREFIXES:
+        if any(str(k).startswith(candidate) for k in weight_map):
+            vision_prefix = candidate
+            break
+    if vision_prefix is None:
+        return None
+    embed_prefix: str | None = None
+    for candidate in GEMMA4_EMBED_VISION_PREFIXES:
+        if any(str(k).startswith(candidate) for k in weight_map):
+            embed_prefix = candidate
+            break
+    return vision_prefix, embed_prefix
+
+
+def expected_gemma4_vision_keys(
+    config: dict[str, Any],
+    *,
+    vision_prefix: str = "vision_tower.",
+    embed_prefix: str = "embed_vision.",
+) -> set[str]:
+    """Return the exact set of vision + multimodal-embedder keys expected for Gemma 4.
+
+    Mirrors ``google/gemma-4-31B-it`` and ``mlx_vlm.models.gemma4``:
+    - ``patch_embedder.input_proj.weight``
+    - ``patch_embedder.position_embedding_table``
+    - ``std_bias`` and ``std_scale`` when ``vision_config.standardize`` is True
+    - 13 tensors per encoder layer (plus 28 clip-bound scalars per layer when
+      ``vision_config.use_clipped_linears`` is True)
+    - ``embed_vision.embedding_projection.weight``
+    """
+    vcfg = config.get("vision_config")
+    if not isinstance(vcfg, dict):
+        raise VisionGraftError("Gemma 4 config has no vision_config dictionary")
+    raw_layers = vcfg.get("num_hidden_layers")
+    if not isinstance(raw_layers, int) or raw_layers <= 0:
+        raise VisionGraftError(
+            f"Gemma 4 vision_config has invalid num_hidden_layers: {raw_layers!r}"
+        )
+    expected: set[str] = {
+        f"{vision_prefix}patch_embedder.input_proj.weight",
+        f"{vision_prefix}patch_embedder.position_embedding_table",
+        f"{embed_prefix}embedding_projection.weight",
+    }
+    if bool(vcfg.get("standardize", False)):
+        expected.add(f"{vision_prefix}std_bias")
+        expected.add(f"{vision_prefix}std_scale")
+    use_clipped = bool(vcfg.get("use_clipped_linears", False))
+    for layer_idx in range(raw_layers):
+        base = f"{vision_prefix}encoder.layers.{layer_idx}."
+        for suffix in _GEMMA4_LAYER_TENSOR_SUFFIXES:
+            expected.add(f"{base}{suffix}")
+        if use_clipped:
+            for stem in _GEMMA4_CLIPPABLE_LINEAR_STEMS:
+                for bound in _GEMMA4_CLIP_BOUND_SUFFIXES:
+                    expected.add(f"{base}{stem}.{bound}")
+    return expected
+
+
+def _has_gemma4_processor_sidecar(directory: Path) -> str | None:
+    """Return the name of a valid Gemma 4 image-processor sidecar, or None."""
+    proc_path = directory / "processor_config.json"
+    if proc_path.is_file():
+        try:
+            payload = _load_json(proc_path)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("image_processor"), dict):
+            return "processor_config.json"
+    pre_path = directory / "preprocessor_config.json"
+    if pre_path.is_file():
+        try:
+            payload = _load_json(pre_path)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            payload = None
+        if isinstance(payload, dict):
+            return "preprocessor_config.json"
+    return None
+
+
 def _collect_vision_tensors(
-    source: Path, weight_map: dict[str, str], prefix: str
+    source: Path,
+    weight_map: dict[str, str],
+    prefixes: str | tuple[str, ...],
+    *,
+    skip_clip_bounds: bool = False,
+    skip_rotary_emb: bool = False,
 ) -> list[tuple[str, str, str, dict[str, Any]]]:
     """Return ``(source_key, output_key, shard_name, tensor_info)`` tuples,
     sorted by output key for a deterministic sidecar layout."""
+    prefix_tuple = (prefixes,) if isinstance(prefixes, str) else tuple(prefixes)
     by_file: dict[str, list[str]] = {}
     for key, shard in weight_map.items():
-        if key.startswith(prefix):
-            by_file.setdefault(str(shard), []).append(str(key))
+        key_str = str(key)
+        if not key_str.startswith(prefix_tuple):
+            continue
+        if skip_rotary_emb and "rotary_emb" in key_str:
+            continue
+        if skip_clip_bounds and any(
+            key_str.endswith("." + bound) for bound in _GEMMA4_CLIP_BOUND_SUFFIXES
+        ):
+            continue
+        by_file.setdefault(str(shard), []).append(key_str)
 
     tensors: list[tuple[str, str, str, dict[str, Any]]] = []
     for shard_name, keys in by_file.items():
@@ -136,7 +336,8 @@ def _collect_vision_tensors(
             raise VisionGraftError(
                 f"source shard {shard_name} referenced by the index is missing"
             )
-        _, header = _read_safetensors_header(shard)
+        header_size, header = _read_safetensors_header(shard)
+        shard_size = shard.stat().st_size
         for key in keys:
             info = header.get(key)
             if not isinstance(info, dict):
@@ -148,6 +349,7 @@ def _collect_vision_tensors(
                 or not all(isinstance(item, int) for item in offsets)
                 or offsets[0] < 0
                 or offsets[1] < offsets[0]
+                or 8 + header_size + offsets[1] > shard_size
             ):
                 raise VisionGraftError(
                     f"vision tensor {key} has invalid safetensors offsets in {shard_name}"
@@ -213,20 +415,247 @@ def _write_vision_sidecar(
             tmp.unlink()
 
 
-def _copy_vision_sidecars(source: Path, destination: Path) -> list[str]:
+def _copy_vision_sidecars(
+    source: Path, destination: Path, *, synthesize_processor_fallback: bool = True
+) -> list[str]:
     copied: list[str] = []
     for name in _VISION_SIDECAR_FILES:
         src = source / name
         if src.is_file():
             shutil.copy2(src, destination / name)
             copied.append(name)
-    if "processor_config.json" not in copied:
+    if synthesize_processor_fallback and "processor_config.json" not in copied:
         from mtplx.compressed_tensors import _processor_config_fallback
 
         _processor_config_fallback(destination)
         if (destination / "processor_config.json").exists():
             copied.append("processor_config.json")
     return copied
+
+
+def validate_gemma4_vision_artifact(
+    destination: Path | str,
+    *,
+    expected_dtype: str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed pure-CPU validation of a Gemma 4 multimodal artifact.
+
+    Accepts either a Gemma 4 target directory or an assistant-pair root
+    carrying ``mtplx_pair.json`` (resolved to ``layout.target``). Reads only
+    JSON configs and safetensors headers — never allocates GPU/MLX buffers.
+    """
+    target_dir = _resolve_pair_target_dir(Path(destination))
+    config_path = target_dir / "config.json"
+    if not config_path.is_file():
+        raise VisionGraftError(f"{target_dir} is missing config.json")
+    config = _load_json(config_path)
+    if not isinstance(config, dict) or not is_gemma4_vision_config(config):
+        raise VisionGraftError(f"{target_dir} is not a Gemma 4 config")
+
+    vcfg = config.get("vision_config")
+    if not isinstance(vcfg, dict):
+        raise VisionGraftError(f"{target_dir} has no vision_config in config.json")
+    if str(vcfg.get("model_type") or "").strip().lower() != "gemma4_vision":
+        raise VisionGraftError(
+            f"{target_dir} vision_config.model_type must be 'gemma4_vision', "
+            f"got {vcfg.get('model_type')!r}"
+        )
+    missing_cfg = [
+        k for k in _GEMMA4_REQUIRED_VISION_CONFIG_KEYS if vcfg.get(k) is None
+    ]
+    if missing_cfg:
+        raise VisionGraftError(
+            f"{target_dir} vision_config is missing required keys: {', '.join(missing_cfg)}"
+        )
+    missing_toks = [
+        k for k in ("image_token_id", "boi_token_id", "eoi_token_id") if k not in config
+    ]
+    if missing_toks:
+        raise VisionGraftError(
+            f"{target_dir} config.json is missing Gemma 4 vision token ids: "
+            f"{', '.join(missing_toks)}"
+        )
+
+    sidecar = _has_gemma4_processor_sidecar(target_dir)
+    if sidecar is None:
+        raise VisionGraftError(
+            f"{target_dir} is missing processor_config.json (with image_processor) "
+            "or preprocessor_config.json"
+        )
+
+    index_path = target_dir / "model.safetensors.index.json"
+    if not index_path.is_file():
+        raise VisionGraftError(f"{target_dir} is missing model.safetensors.index.json")
+    index = _load_json(index_path)
+    weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(weight_map, dict):
+        raise VisionGraftError(f"{target_dir} index has no valid weight_map")
+
+    prefixes = _resolve_gemma4_prefixes(weight_map)
+    if prefixes is None:
+        raise VisionGraftError(
+            f"{target_dir} index has no Gemma 4 vision_tower.* tensors"
+        )
+    vision_prefix, embed_prefix = prefixes
+    if embed_prefix is None:
+        raise VisionGraftError(
+            f"{target_dir} index carries {vision_prefix}* tensors but is missing "
+            "embed_vision.embedding_projection.weight"
+        )
+
+    expected_keys = expected_gemma4_vision_keys(
+        config, vision_prefix=vision_prefix, embed_prefix=embed_prefix
+    )
+    missing_keys = sorted(k for k in expected_keys if k not in weight_map)
+    if missing_keys:
+        sample = ", ".join(missing_keys[:5])
+        raise VisionGraftError(
+            f"{target_dir} is missing {len(missing_keys)} expected Gemma 4 vision "
+            f"tensors (e.g. {sample})"
+        )
+
+    # Read safetensors headers only for shards referenced by expected vision keys.
+    shards_to_keys: dict[str, list[str]] = {}
+    for key in sorted(expected_keys):
+        shards_to_keys.setdefault(str(weight_map[key]), []).append(key)
+
+    vision_hidden = int(vcfg["hidden_size"])
+    intermediate_size = int(vcfg["intermediate_size"])
+    patch_size = int(vcfg["patch_size"])
+    pos_embed_size = int(vcfg["position_embedding_size"])
+    num_heads = int(vcfg["num_attention_heads"])
+    num_kv_heads = int(vcfg.get("num_key_value_heads") or num_heads)
+    head_dim = int(vcfg["head_dim"])
+    text_cfg = config.get("text_config")
+    text_hidden = (
+        int(text_cfg["hidden_size"])
+        if isinstance(text_cfg, dict) and isinstance(text_cfg.get("hidden_size"), int)
+        else None
+    )
+
+    expected_shapes: dict[str, list[int]] = {
+        f"{vision_prefix}patch_embedder.input_proj.weight": [
+            vision_hidden,
+            3 * patch_size * patch_size,
+        ],
+        f"{vision_prefix}patch_embedder.position_embedding_table": [
+            2,
+            pos_embed_size,
+            vision_hidden,
+        ],
+    }
+    if bool(vcfg.get("standardize", False)):
+        expected_shapes[f"{vision_prefix}std_bias"] = [vision_hidden]
+        expected_shapes[f"{vision_prefix}std_scale"] = [vision_hidden]
+    if text_hidden is not None:
+        expected_shapes[f"{embed_prefix}embedding_projection.weight"] = [
+            text_hidden,
+            vision_hidden,
+        ]
+
+    dtypes_seen: dict[str, int] = {}
+    for shard_name, keys in shards_to_keys.items():
+        shard_path = target_dir / shard_name
+        if not shard_path.is_file():
+            raise VisionGraftError(
+                f"{target_dir} is missing vision shard {shard_name}"
+            )
+        header_size, header = _read_safetensors_header(shard_path)
+        shard_size = shard_path.stat().st_size
+        for key in keys:
+            info = header.get(key)
+            if not isinstance(info, dict):
+                raise VisionGraftError(
+                    f"Gemma 4 vision tensor {key} missing from shard {shard_name}"
+                )
+            offsets = info.get("data_offsets")
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not all(isinstance(v, int) for v in offsets)
+                or offsets[0] < 0
+                or offsets[1] < offsets[0]
+                or 8 + header_size + offsets[1] > shard_size
+            ):
+                raise VisionGraftError(
+                    f"Gemma 4 vision tensor {key} has invalid offsets in {shard_name}"
+                )
+            dtype = info.get("dtype")
+            shape = info.get("shape")
+            if not isinstance(dtype, str) or not isinstance(shape, list):
+                raise VisionGraftError(
+                    f"Gemma 4 vision tensor {key} has invalid header metadata in {shard_name}"
+                )
+            if dtype not in _VALID_VISION_FLOAT_DTYPES:
+                raise VisionGraftError(
+                    f"Gemma 4 vision tensor {key} has non-float dtype {dtype!r} "
+                    f"(expected one of {sorted(_VALID_VISION_FLOAT_DTYPES)})"
+                )
+            if expected_dtype is not None and dtype != expected_dtype:
+                raise VisionGraftError(
+                    f"Gemma 4 vision tensor {key} has dtype {dtype!r}, "
+                    f"expected {expected_dtype!r}"
+                )
+            dtypes_seen[dtype] = dtypes_seen.get(dtype, 0) + 1
+            want_shape = expected_shapes.get(key)
+            if want_shape is not None and shape != want_shape:
+                raise VisionGraftError(
+                    f"Gemma 4 vision tensor {key} has shape {shape}, expected {want_shape}"
+                )
+            if key.endswith(".self_attn.q_proj.linear.weight") and shape != [
+                num_heads * head_dim,
+                vision_hidden,
+            ]:
+                raise VisionGraftError(
+                    f"Gemma 4 vision tensor {key} has shape {shape}, "
+                    f"expected {[num_heads * head_dim, vision_hidden]}"
+                )
+            if key.endswith(
+                (".self_attn.k_proj.linear.weight", ".self_attn.v_proj.linear.weight")
+            ) and shape != [num_kv_heads * head_dim, vision_hidden]:
+                raise VisionGraftError(
+                    f"Gemma 4 vision tensor {key} has shape {shape}, "
+                    f"expected {[num_kv_heads * head_dim, vision_hidden]}"
+                )
+            if key.endswith(".self_attn.o_proj.linear.weight") and shape != [
+                vision_hidden,
+                num_heads * head_dim,
+            ]:
+                raise VisionGraftError(
+                    f"Gemma 4 vision tensor {key} has shape {shape}, "
+                    f"expected {[vision_hidden, num_heads * head_dim]}"
+                )
+            if key.endswith(
+                (".mlp.gate_proj.linear.weight", ".mlp.up_proj.linear.weight")
+            ) and shape != [intermediate_size, vision_hidden]:
+                raise VisionGraftError(
+                    f"Gemma 4 vision tensor {key} has shape {shape}, "
+                    f"expected {[intermediate_size, vision_hidden]}"
+                )
+            if key.endswith(".mlp.down_proj.linear.weight") and shape != [
+                vision_hidden,
+                intermediate_size,
+            ]:
+                raise VisionGraftError(
+                    f"Gemma 4 vision tensor {key} has shape {shape}, "
+                    f"expected {[vision_hidden, intermediate_size]}"
+                )
+
+    vision_count = sum(1 for k in expected_keys if k.startswith(vision_prefix))
+    embed_count = sum(1 for k in expected_keys if k.startswith(embed_prefix))
+    return {
+        "ok": True,
+        "family": "gemma4",
+        "target_dir": str(target_dir),
+        "vision_prefix": vision_prefix,
+        "embed_prefix": embed_prefix,
+        "vision_tensors": vision_count,
+        "embed_vision_tensors": embed_count,
+        "total_tensors": len(expected_keys),
+        "dtypes": dtypes_seen,
+        "shards": sorted(shards_to_keys),
+        "processor_sidecar": sidecar,
+    }
 
 
 def _verify_strict_load(destination: Path) -> None:
@@ -247,12 +676,16 @@ def graft_vision_tower(
     """Graft the vision tower from ``source`` into ``destination``.
 
     Idempotent: a destination whose index already resolves a vision prefix
-    is left untouched, and a text-only source is a no-op. Returns a report
-    dict whose ``status`` is one of ``grafted``, ``already-present``,
-    ``no-vision-in-source``, or ``dry-run``.
+    is left untouched, and a text-only source is a no-op. Supports Qwen3-VL
+    (``vision_tower.*`` / ``model.visual.*``) and Gemma 4 (``model.vision_tower.*``
+    + ``model.embed_vision.*`` or ``vision_tower.*`` + ``embed_vision.*``),
+    including assistant-pair destinations (resolved via ``mtplx_pair.json`` to
+    ``layout.target``). Returns a report dict whose ``status`` is one of
+    ``grafted``, ``already-present``, ``no-vision-in-source``,
+    ``no-destination-index``, or ``dry-run``.
     """
     source = Path(source)
-    destination = Path(destination)
+    destination = _resolve_pair_target_dir(Path(destination))
     report: dict[str, Any] = {
         "source": str(source),
         "destination": str(destination),
@@ -271,7 +704,10 @@ def graft_vision_tower(
     if not isinstance(dest_weight_map, dict):
         report["status"] = "no-destination-index"
         return report
-    if resolve_vision_prefix(dest_weight_map) is not None:
+    if (
+        resolve_vision_prefix(dest_weight_map) is not None
+        or _resolve_gemma4_prefixes(dest_weight_map) is not None
+    ):
         report["status"] = "already-present"
         return report
 
@@ -284,25 +720,65 @@ def graft_vision_tower(
     if not isinstance(source_weight_map, dict):
         report["status"] = "no-vision-in-source"
         return report
-    prefix = resolve_vision_prefix(source_weight_map)
-    if prefix is None:
-        report["status"] = "no-vision-in-source"
-        return report
 
-    source_config = _load_json(source / "config.json")
+    source_config_path = source / "config.json"
+    source_config = (
+        _load_json(source_config_path) if source_config_path.is_file() else {}
+    )
+    gemma4_source = isinstance(source_config, dict) and is_gemma4_vision_config(
+        source_config
+    )
+
+    embed_prefix: str | None = None
+    if gemma4_source:
+        gemma4_prefixes = _resolve_gemma4_prefixes(source_weight_map)
+        if gemma4_prefixes is None:
+            report["status"] = "no-vision-in-source"
+            return report
+        prefix, embed_prefix = gemma4_prefixes
+        if embed_prefix is None:
+            raise VisionGraftError(
+                f"{source} carries Gemma 4 {prefix}* tensors but is missing "
+                "embed_vision.embedding_projection.weight; refusing an incomplete graft"
+            )
+    else:
+        prefix = resolve_vision_prefix(source_weight_map)
+        if prefix is None:
+            report["status"] = "no-vision-in-source"
+            return report
+
+    if not isinstance(source_config, dict):
+        raise VisionGraftError(f"{source} has invalid config.json")
     source_vision_config = source_config.get("vision_config")
     if not isinstance(source_vision_config, dict):
         raise VisionGraftError(
             f"{source} carries vision tensors but no vision_config; refusing an "
             "inconsistent graft"
         )
-    if not (source / "preprocessor_config.json").is_file():
-        raise VisionGraftError(
-            f"{source} has no preprocessor_config.json; the runtime cannot decode "
-            "images without it"
-        )
 
-    tensors = _collect_vision_tensors(source, source_weight_map, prefix)
+    if gemma4_source:
+        if _has_gemma4_processor_sidecar(source) is None:
+            raise VisionGraftError(
+                f"{source} has neither processor_config.json (with image_processor) "
+                "nor preprocessor_config.json; refusing an incomplete Gemma 4 graft"
+            )
+        collect_prefixes: str | tuple[str, ...] = (prefix, embed_prefix)  # type: ignore[assignment]
+        use_clipped = bool(source_vision_config.get("use_clipped_linears", False))
+        tensors = _collect_vision_tensors(
+            source,
+            source_weight_map,
+            collect_prefixes,
+            skip_clip_bounds=not use_clipped,
+            skip_rotary_emb=True,
+        )
+    else:
+        if not (source / "preprocessor_config.json").is_file():
+            raise VisionGraftError(
+                f"{source} has no preprocessor_config.json; the runtime cannot decode "
+                "images without it"
+            )
+        tensors = _collect_vision_tensors(source, source_weight_map, prefix)
+
     collisions = [key for _, key, _, _ in tensors if key in dest_weight_map]
     if collisions:
         raise VisionGraftError(
@@ -321,6 +797,12 @@ def graft_vision_tower(
             "parameters": vision_parameters,
         }
     )
+    if gemma4_source:
+        report["family"] = "gemma4"
+        report["embed_prefix"] = embed_prefix
+        report["embed_vision_tensors"] = sum(
+            1 for _, out_key, _, _ in tensors if out_key.startswith("embed_vision.")
+        )
 
     if dry_run:
         report["status"] = "dry-run"
@@ -343,18 +825,20 @@ def graft_vision_tower(
     config_path = destination / "config.json"
     config = _load_json(config_path)
     config["vision_config"] = _normalize_vision_config(source_vision_config)
-    for key in _VISION_TOKEN_ID_KEYS:
+    token_id_keys = (
+        _GEMMA4_VISION_TOKEN_ID_KEYS if gemma4_source else _VISION_TOKEN_ID_KEYS
+    )
+    for key in token_id_keys:
         if key not in config and key in source_config:
             config[key] = source_config[key]
     _atomic_write_json(config_path, config)
 
-    report["sidecars"] = _copy_vision_sidecars(source, destination)
+    report["sidecars"] = _copy_vision_sidecars(
+        source,
+        destination,
+        synthesize_processor_fallback=not gemma4_source,
+    )
 
-    spec = vision_spec_for_model_dir(destination)
-    if spec is None:
-        raise VisionGraftError(
-            f"graft finished but {destination} still resolves no vision spec"
-        )
     grafted_index = _load_json(dest_index_path)
     grafted_keys = [
         key
@@ -365,8 +849,25 @@ def graft_vision_tower(
         raise VisionGraftError(
             f"index registers {len(grafted_keys)} vision tensors, expected {len(tensors)}"
         )
-    if verify_load:
-        _verify_strict_load(destination)
-    report["verified"] = {"spec": True, "strict_load": bool(verify_load)}
+
+    if gemma4_source:
+        validation = validate_gemma4_vision_artifact(destination)
+        report["verified"] = {
+            "spec": False,
+            "gemma4_artifact": True,
+            "strict_load": bool(verify_load),
+            "total_tensors": validation["total_tensors"],
+            "dtypes": validation["dtypes"],
+        }
+    else:
+        spec = vision_spec_for_model_dir(destination)
+        if spec is None:
+            raise VisionGraftError(
+                f"graft finished but {destination} still resolves no vision spec"
+            )
+        if verify_load:
+            _verify_strict_load(destination)
+        report["verified"] = {"spec": True, "strict_load": bool(verify_load)}
+
     report["status"] = "grafted"
     return report

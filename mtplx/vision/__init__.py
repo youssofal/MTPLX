@@ -71,6 +71,16 @@ def vision_spec_for_model_dir(path: str | Path) -> VisionSpec | None:
     if not isinstance(vision_config, dict):
         return None
 
+    # Gemma 4 vision packs carry SigLIP/encoder weights under vision_tower.* +
+    # embed_vision.* and require a dedicated Gemma 4 vision adapter plus
+    # bidirectional vision attention masks in gemma4_assistant.py. Never route
+    # them into Qwen3VLVisionTower until that runtime adapter lands.
+    if (
+        str(config.get("model_type") or "").strip().lower() == "gemma4"
+        or str(vision_config.get("model_type") or "").strip().lower() == "gemma4_vision"
+    ):
+        return None
+
     weight_map = checkpoint_weight_map(model_dir)
     if weight_map is None or resolve_vision_prefix(weight_map) is None:
         return None
