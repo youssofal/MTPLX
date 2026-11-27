@@ -434,6 +434,16 @@ class Convolution(nn.Module):
         size = self.size
         change = None if self.dynamic is None else linear(drive, self.dynamic)
         lengths = getattr(cache, "lengths", None)
+        if (
+            self.dynamic is None
+            and tape is None
+            and lengths is None
+            and x.shape[0] == 1
+        ):
+            vec = prompt_glue.short_conv(x, cache[slot], self.weight, add, out_dtype)
+            if vec is not None:
+                out, cache[slot] = vec
+                return out
         fused = (
             None
             if lengths is not None
@@ -766,41 +776,57 @@ class Layer(nn.Module):
                 )
             (k_lin,) = shared_linear(k_input, [self.k], "key_projection", tape)
             (v_lin,) = shared_linear(v_input, [self.v], "value_projection", tape)
-        if tree is not None:
-            from .dflash2.bridge import tree_relative_bias, tree_short_conv
-
-            k_conv, k_hist = tree_short_conv(
-                k_lin,
-                conv[0],
-                self.convs[0].weight,
-                tree,
-                dynamic_weight=self.convs[0].dynamic,
-                drive=k_input,
-            )
-            v_conv, v_hist = tree_short_conv(
-                v_lin,
-                conv[1],
-                self.convs[1].weight,
-                tree,
-                dynamic_weight=self.convs[1].dynamic,
-                drive=v_input,
-            )
-            if tape is not None:
-                tape[0] = k_hist
-                tape[1] = v_hist
-        else:
-            k_conv = self.convs[0](k_lin, conv, 0, k_input, tape)
-            v_conv = self.convs[1](v_lin, conv, 1, v_input, tape)
         is_batched_cache = (
             isinstance(kv, (BatchKVCache, BatchRotatingKVCache))
             or getattr(kv, "left_padding", None) is not None
         )
-        # A prompt chunk's clips, value norm and position scale run as one launch of ours, same bits.
-        joined = (
-            prompt_glue.heads(self, q_lin, r_lin, k_conv, v_conv, kv.offset)
-            if tape is None and tree is None and q_input.shape[0] == 1 and not is_batched_cache
-            else None
-        )
+        # Single-batch prefill fuses k_sconv + v_sconv + heads + conv tail updates into one launch.
+        joined = None
+        if (
+            tape is None
+            and tree is None
+            and q_input.shape[0] == 1
+            and not is_batched_cache
+            and getattr(conv, "lengths", None) is None
+        ):
+            fused_ch = prompt_glue.conv_heads(
+                self, q_lin, r_lin, k_lin, v_lin, k_input, v_input, conv, kv.offset
+            )
+            if fused_ch is not None:
+                q, rel, k, v, conv[0], conv[1] = fused_ch
+                joined = (q, rel, k, v)
+        if joined is None:
+            if tree is not None:
+                from .dflash2.bridge import tree_relative_bias, tree_short_conv
+
+                k_conv, k_hist = tree_short_conv(
+                    k_lin,
+                    conv[0],
+                    self.convs[0].weight,
+                    tree,
+                    dynamic_weight=self.convs[0].dynamic,
+                    drive=k_input,
+                )
+                v_conv, v_hist = tree_short_conv(
+                    v_lin,
+                    conv[1],
+                    self.convs[1].weight,
+                    tree,
+                    dynamic_weight=self.convs[1].dynamic,
+                    drive=v_input,
+                )
+                if tape is not None:
+                    tape[0] = k_hist
+                    tape[1] = v_hist
+            else:
+                k_conv = self.convs[0](k_lin, conv, 0, k_input, tape)
+                v_conv = self.convs[1](v_lin, conv, 1, v_input, tape)
+            # A prompt chunk's clips, value norm and position scale run as one launch of ours, same bits.
+            joined = (
+                prompt_glue.heads(self, q_lin, r_lin, k_conv, v_conv, kv.offset)
+                if tape is None and tree is None and q_input.shape[0] == 1 and not is_batched_cache
+                else None
+            )
         if joined is not None:
             q, rel, k, v = joined
         else:
