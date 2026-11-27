@@ -926,6 +926,7 @@ _TREE_PROJECT_SOURCE = r"""
             continue;
         }
         const device T16* wrow = TP_AS_T16(mat) + size_t(m0) * uint(D) + lane * 4u;
+        constexpr bool FULL_CHUNK = (W % RCH) == 0;
         for (uint rc = 0u; rc < uint(W); rc += uint(RCH)) {
             float acc[4][RCH];
             for (uint ro = 0u; ro < 4u; ++ro)
@@ -935,7 +936,7 @@ _TREE_PROJECT_SOURCE = r"""
                 float wt[4][4];
                 for (uint ro = 0u; ro < 4u; ++ro) tree_load_x4(wrow + size_t(ro) * uint(D) + i * 128u, wt[ro]);
                 for (uint r = 0u; r < uint(RCH); ++r) {
-                    if (rc + r < uint(W)) {
+                    if (FULL_CHUNK || rc + r < uint(W)) {
                         float xv[4];
                         TP_FETCH4(rc + r, col, xv);
                         for (uint ro = 0u; ro < 4u; ++ro)
@@ -1298,7 +1299,16 @@ def tree_project_fast(
         affsum = False
     used_bytes = out_bytes + (asum_bytes if affsum else 0)
     stage = bool(rows * width * 2 + used_bytes <= 31 * 1024)
-    chunk = 8 if rows > 4 else rows
+    # Choose an exact divisor chunk <= 8 when possible so W % RCH == 0 (e.g. W=12 -> RCH=4)
+    # and the Metal compiler keeps acc[4][RCH] in registers instead of spilling to stack.
+    if rows <= 8:
+        chunk = rows if (rows <= 4 or rows == 8) else 4
+    elif rows % 8 == 0:
+        chunk = 8
+    elif rows % 4 == 0:
+        chunk = 4
+    else:
+        chunk = 8
 
     for threads in (512, 256):
         gate_rows_unit = max(32, threads // 4)
@@ -2159,10 +2169,9 @@ def tree_rel_attend_fast(
 
 _TREE_ATTN_OUTPUT_SOURCE = r"""
     // Fused Stage C for DFlash2 tree verify (modeled on fast/attn_output.py):
-    // Chunked RCH = min(W, 8) vectorized projection hg @ wo.T (reads wo once per 8-row chunk;
-    // zero bm64 cliff at W=16!), tree-aware 4-tap static attn_sconv indexed by hist_idx[W, 4]
-    // over threadgroup float tg_hist[16][W + 3] (supports arbitrary branching tree ancestors
-    // across chunks with zero barriers!), plus optional residual add (!BOUNDARY).
+    // Chunked exact-divisor RCH (4 for W=4/12, 8 for W=8/16/32) projection hg @ wo.T
+    // with zero inner-loop branches and T wt[4] (matching fast/attn_output.py register budget),
+    // fused with tree-aware 4-tap static attn_sconv indexed by hist_idx[W, 4] + residual add.
     // Grid: ((OUT_DIM / 16) * 128, 1, 1); Threadgroup: (128, 1, 1).
     const int group = int(threadgroup_position_in_grid.x);
     const int sg = int(simdgroup_index_in_threadgroup);
@@ -2170,13 +2179,9 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
     const int hidden = int(wo_shape[1]);
     const int width = int(wo_shape[0]);
     const int first = group * 16 + sg * 4;
-    const int64_t pitch = wo_strides[0];
-    const int64_t wo_s1 = wo_strides[1];
-    const int64_t hg_s1 = hg_strides[1];
-    const int64_t hg_s2 = hg_strides[2];
-    const bool hg_vec = (hg_s2 == 1) && ((hg_s1 & 3) == 0);
-    const bool wo_vec = (wo_s1 == 1) && ((pitch & 3) == 0);
-    const device T* weights = wo + int64_t(first) * pitch;
+    const size_t pitch = size_t(wo_strides[0]);
+    const size_t hg_s1 = size_t(hg_strides[1]);
+    const device T* weights = wo + size_t(first) * pitch;
 
     threadgroup float tg_hist[16][W + 3];
     if (lane == 0) {
@@ -2194,9 +2199,8 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
     constexpr bool FULL_CHUNK = (W % RCH) == 0;
     const int n_spans = hidden / 128;
     for (int r0 = 0; r0 < W; r0 += RCH) {
-        const int cnt = FULL_CHUNK ? RCH : ((r0 + RCH <= W) ? RCH : (W - r0));
         float sum[RCH][4];
-        for (int w = 0; w < cnt; ++w) {
+        for (int w = 0; w < RCH; ++w) {
             for (int o = 0; o < 4; ++o) {
                 sum[w][o] = 0.0f;
             }
@@ -2204,32 +2208,32 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
         for (int span = 0; span < n_spans; ++span) {
             const int col = span * 128 + 4 * lane;
             float gated[RCH][4];
-            for (int w = 0; w < cnt; ++w) {
-                if (hg_vec) {
-                    tree_load_x4(hg + int64_t(r0 + w) * hg_s1 + col, gated[w]);
+            for (int w = 0; w < RCH; ++w) {
+                if (FULL_CHUNK || (r0 + w) < W) {
+                    const device T* hp = hg + size_t(r0 + w) * hg_s1 + size_t(col);
+                    for (int k = 0; k < 4; ++k) {
+                        gated[w][k] = static_cast<float>(hp[k]);
+                    }
                 } else {
                     for (int k = 0; k < 4; ++k) {
-                        gated[w][k] = static_cast<float>(hg[int64_t(r0 + w) * hg_s1 + int64_t(col + k) * hg_s2]);
+                        gated[w][k] = 0.0f;
                     }
                 }
             }
             for (int o = 0; o < 4; ++o) {
-                float wt[4];
-                if (wo_vec) {
-                    tree_load_x4(weights + int64_t(o) * pitch + col, wt);
-                } else {
-                    for (int k = 0; k < 4; ++k) {
-                        wt[k] = static_cast<float>(weights[int64_t(o) * pitch + int64_t(col + k) * wo_s1]);
-                    }
+                const device T* wp = weights + size_t(o) * pitch + size_t(col);
+                T wt[4];
+                for (int k = 0; k < 4; ++k) {
+                    wt[k] = wp[k];
                 }
-                for (int w = 0; w < cnt; ++w) {
+                for (int w = 0; w < RCH; ++w) {
                     for (int k = 0; k < 4; ++k) {
-                        sum[w][o] += wt[k] * gated[w][k];
+                        sum[w][o] += static_cast<float>(wt[k]) * gated[w][k];
                     }
                 }
             }
         }
-        for (int w = 0; w < cnt; ++w) {
+        for (int w = 0; w < RCH; ++w) {
             for (int o = 0; o < 4; ++o) {
                 for (ushort hop = 16; hop != 0; hop /= 2) {
                     sum[w][o] += simd_shuffle_down(sum[w][o], hop);
@@ -2240,10 +2244,12 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
             for (int o = 0; o < 4; ++o) {
                 const int c = first + o;
                 const int lo_idx = sg * 4 + o;
-                for (int w = 0; w < cnt; ++w) {
-                    const float y = static_cast<float>(static_cast<T>(sum[w][o]));
-                    tg_hist[lo_idx][3 + r0 + w] = y;
-                    rows[size_t(r0 + w) * size_t(width) + size_t(c)] = y;
+                for (int w = 0; w < RCH; ++w) {
+                    if (FULL_CHUNK || (r0 + w) < W) {
+                        const float y = static_cast<float>(static_cast<T>(sum[w][o]));
+                        tg_hist[lo_idx][3 + r0 + w] = y;
+                        rows[size_t(r0 + w) * size_t(width) + size_t(c)] = y;
+                    }
                 }
             }
         }
@@ -2357,7 +2363,14 @@ def tree_attn_output_fast(
             if not has_tail
             else (tail if tail.dtype == mx.float32 else tail.astype(mx.float32))
         )
-        rch = max(1, min(rows, 8))
+        if rows <= 8:
+            rch = rows if (rows <= 4 or rows == 8) else 4
+        elif rows % 8 == 0:
+            rch = 8
+        elif rows % 4 == 0:
+            rch = 4
+        else:
+            rch = 8
         try:
             partial, attn_taps = _tree_attn_output_kernel()(
                 inputs=[hg, out_weight, conv_weight, tail_in, x, h_idx_c],
