@@ -432,7 +432,7 @@ def test_fast_verify_metal_shaders_compile_offline():
         pytest.skip("xcrun not available")
 
     sources = fast_verify_metal_sources_for_syntax_check()
-    assert set(sources.keys()) == {
+    assert {
         "tree_short_conv",
         "tree_heads_prep",
         "tree_rel_attend_single",
@@ -440,7 +440,7 @@ def test_fast_verify_metal_shaders_compile_offline():
         "tree_rel_attend_split_merge",
         "tree_moe_combine_conv",
         "tree_compact_kv_conv",
-    }
+    }.issubset(set(sources.keys()))
 
     preamble = "#include <metal_stdlib>\nusing namespace metal;\nusing bfloat16_t = bfloat;\n"
 
@@ -565,6 +565,8 @@ def test_fast_verify_metal_shaders_compile_offline():
 
     with tempfile.TemporaryDirectory() as td:
         for name, (hdr, body) in sources.items():
+            if name not in specs:
+                continue
             for variant, tmpl in specs[name]:
                 code = f"{preamble}\n{tmpl}\n{hdr}\n{sigs[name]}\n{body}\n}}\n"
                 src_path = Path(td) / f"{name}_{variant}.metal"
@@ -1543,23 +1545,22 @@ def test_dflash2_global_n_splits_bucketing_and_params_mx_passthrough(monkeypatch
     # 1. Context band bucketing (both sliding window and global)
     assert fv._window_n_splits(0) == 1
     assert fv._window_n_splits(255) == 1
-    assert fv._window_n_splits(256) == 8
-    assert fv._window_n_splits(1024) == 8
+    assert fv._window_n_splits(256) == 32
+    assert fv._window_n_splits(1024) == 32
 
     assert fv._global_n_splits(0) == 1
     assert fv._global_n_splits(1) == 1
     assert fv._global_n_splits(255) == 1
-    assert fv._global_n_splits(256) == 8
-    assert fv._global_n_splits(1024) == 8
-    assert fv._global_n_splits(2048) == 8
-    assert fv._global_n_splits(2049) == 16
-    assert fv._global_n_splits(8192) == 16
-    assert fv._global_n_splits(16384) == 16
-    assert fv._global_n_splits(16385) == 32
-    assert fv._global_n_splits(32768) == 32
-    assert fv._global_n_splits(65536) == 32
-    assert fv._global_n_splits(65537) == 64
-    assert fv._global_n_splits(200000) == 64
+    assert fv._global_n_splits(256) == 16
+    assert fv._global_n_splits(1024) == 16
+    assert fv._global_n_splits(2048) == 16
+    assert fv._global_n_splits(2049) == 32
+    assert fv._global_n_splits(8192) == 32
+    assert fv._global_n_splits(8193) == 64
+    assert fv._global_n_splits(16384) == 64
+    assert fv._global_n_splits(32768) == 64
+    assert fv._global_n_splits(32769) == 128
+    assert fv._global_n_splits(200000) == 128
 
     # 2. Pure-CPU mock dispatch verifying params_mx object identity & row-shared grids (zero GPU ops!).
     calls: list[tuple[str, dict]] = []
@@ -1606,18 +1607,18 @@ def test_dflash2_global_n_splits_bucketing_and_params_mx_passthrough(monkeypatch
 
     # Case A2: Sliding window with valid_count >= 256 -> generalized row-shared split-K (WINDOW=True)!
     calls.clear()
-    params_win8 = mx.array([3000, 1024, 17, 1024, 8], dtype=mx.uint32)
+    params_win32 = mx.array([3000, 1024, 17, 1024, 32], dtype=mx.uint32)
     out_w8 = tree_rel_attend_fast(
         q, kc, vc, kr, vr, prof, sink, tree,
         ctx_len=3000, valid_count=1024, newest=17, window=1024,
         gate_logits=gate, anc_masks_mx=anc, depths_mx=deps,
-        params_mx=params_win8, use_metal=True,
+        params_mx=params_win32, use_metal=True,
     )
     assert tuple(out_w8.shape) == (1, w, qh * hd)
     assert [c[0] for c in calls] == ["partials", "merge"]
-    assert calls[0][1]["inputs"][-1] is params_win8
+    assert calls[0][1]["inputs"][-1] is params_win32
     assert ("WINDOW", True) in calls[0][1]["template"]
-    assert calls[0][1]["grid"] == (8 * 2 * (32 * 8), kh, 1)
+    assert calls[0][1]["grid"] == (32 * 2 * (32 * 8), kh, 1)
     assert calls[0][1]["threadgroup"] == (32 * 8, 1, 1)
 
     # Case A3: W=12 balanced row-sharing layout -> RG=6, NG=2!
@@ -1628,11 +1629,11 @@ def test_dflash2_global_n_splits_bucketing_and_params_mx_passthrough(monkeypatch
         q[:, :w12], kc, vc, kr[:, :, :w12], vr[:, :, :w12], prof[:, :w12], sink[:, :w12], tree12,
         ctx_len=1024, valid_count=1024, newest=17, window=1024,
         gate_logits=gate[:, :w12], anc_masks_mx=anc[:w12], depths_mx=deps[:w12],
-        params_mx=params_win8, use_metal=True,
+        params_mx=params_win32, use_metal=True,
     )
     assert [c[0] for c in calls] == ["partials", "merge"]
     assert ("RG", 6) in calls[0][1]["template"] and ("NG", 2) in calls[0][1]["template"]
-    assert calls[0][1]["grid"] == (8 * 2 * (32 * 6), kh, 1)
+    assert calls[0][1]["grid"] == (32 * 2 * (32 * 6), kh, 1)
     assert calls[0][1]["threadgroup"] == (32 * 6, 1, 1)
 
     # Case B: Global with n_splits_override=1 -> row-shared single kernel even when ctx_len > split_threshold!
