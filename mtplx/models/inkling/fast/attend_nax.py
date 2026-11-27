@@ -319,9 +319,8 @@ inline float mtplx_nax_depth_tau(int pos_plus_1, float log_floor, float log_alph
 """
 
 # Shared Metal 4.0 matmul2d(16, 32, 128) + matmul2d(16, 128, 32) core.
-# Uses Apple MPP cooperative_tensor accessors (`get_multidimensional_index`, `is_valid_element`,
-# `reduce_rows`, `store`, `is_compatible_as_left_input`, `get_left_input_cooperative_tensor`)
-# so the kernel is 100% hardware-layout-independent across all Apple NAX GPU generations.
+# Zero threadgroup memory, zero intra-loop barriers, register-direct T x T -> float NAX PV
+# with 2-XOR online softmax and a separate bias-free far-plain loop on global layers.
 _NAX_ATTEND_CORE = r"""
     constexpr int BK_TILE = 32;
     const int split = int(threadgroup_position_in_grid.x);
@@ -330,6 +329,15 @@ _NAX_ATTEND_CORE = r"""
     const int sg = int(simdgroup_index_in_threadgroup);
     const uint lane = thread_index_in_simdgroup;
     const int qhead = kv_head * G + sg;
+
+    // Apple NAX 16x32 / 16x128 cooperative-tensor lane coordinates:
+    // lane holds rows (fm, fm + 8) and 4 consecutive columns (fn .. fn + 3) per 16-wide tile.
+    const short fm = short(((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+    const short fn = short((((lane >> 2) & 2u) | (lane & 1u)) * 4u);
+    const int ra = int(fm);
+    const int rb = int(fm) + 8;
+    const bool oka = (ra < W);
+    const bool okb = (rb < W);
 
     int ctx_len = 0;
     int valid_count = 0;
@@ -358,74 +366,7 @@ _NAX_ATTEND_CORE = r"""
     valid_count = metal::min(valid_count, cap);
     if (valid_count < 0) valid_count = 0;
 
-    // Threadgroup staging per simdgroup (total ~7.5 KB/sg -> 22.5 KB at G=3 <= 32 KB):
-    //   q_tg_raw:  Q[16, D] (zero-padded rows W..15 -> static <D, 16> left operand)
-    //   p_tg:      FP32 P[16, 32] fallback staging only if !is_compatible_as_left_input
-    //   tg_rel:    FP32 rel_h[16, RD] (saves 32 regs/lane when USE_REL_ONFLY=true)
-    //   tg_*[16]:  per-row metadata + online-softmax state (race-free, 1 thread per row)
-    threadgroup uint2 q_tg_raw[G][16 * (D / 4)];
-    threadgroup T* q_sg = reinterpret_cast<threadgroup T*>(q_tg_raw[sg]);
-    threadgroup float p_tg[G][16 * BK_TILE];
-    threadgroup float tg_rel[USE_REL_ONFLY ? G : 1][USE_REL_ONFLY ? 16 : 1][USE_REL_ONFLY ? RD : 1];
-    threadgroup int tg_depth[G][16];
-    threadgroup uint tg_mask[G][16];
-    threadgroup float tg_qk_scale[G][16];
-    threadgroup float tg_bias_scale[G][16];
-    threadgroup float tg_m[G][16];
-    threadgroup float tg_den[G][16];
-    threadgroup float tg_alpha[G][16];
-    threadgroup float tg_tmp[G][16];
-
-    // Stage Q[16, D] cooperatively across all 32 lanes of this simdgroup.
-    {
-        const device T* q_h = q + int64_t(b) * q_strides[0] + int64_t(qhead) * q_strides[2];
-        const int64_t q_s1 = q_strides[1];
-        const int64_t q_s3 = q_strides[3];
-        const bool q_vec = (q_s3 == 1) && ((q_strides[0] & 3) == 0)
-                        && ((q_s1 & 3) == 0) && ((q_strides[2] & 3) == 0);
-        for (int idx = int(lane); idx < 16 * (D / 4); idx += 32) {
-            const int r = idx / (D / 4);
-            const int d0 = (idx % (D / 4)) * 4;
-            vec<T, 4> qv = vec<T, 4>(T(0));
-            if (r < W) {
-                const device T* qr = q_h + int64_t(r) * q_s1;
-                if (q_vec) {
-                    qv = *reinterpret_cast<const device vec<T, 4>*>(qr + d0);
-                } else {
-                    qv = vec<T, 4>(
-                        qr[int64_t(d0 + 0) * q_s3],
-                        qr[int64_t(d0 + 1) * q_s3],
-                        qr[int64_t(d0 + 2) * q_s3],
-                        qr[int64_t(d0 + 3) * q_s3]
-                    );
-                }
-            }
-            *reinterpret_cast<threadgroup vec<T, 4>*>(q_sg + r * D + d0) = qv;
-        }
-    }
-
-    const int64_t rop_s0 = rel_or_prof_strides[0];
-    const int64_t rop_s1 = rel_or_prof_strides[1];
-    const int64_t rop_s2 = rel_or_prof_strides[2];
-    const int64_t rop_s3 = rel_or_prof_strides[3];
-    const device T* rop_bh = rel_or_prof + int64_t(b) * rop_s0 + int64_t(qhead) * rop_s2;
-
-    if constexpr (USE_REL_ONFLY) {
-        for (int idx = int(lane); idx < 16 * RD; idx += 32) {
-            const int r = idx / RD;
-            const int d = idx % RD;
-            tg_rel[sg][r][d] = (r < W)
-                ? static_cast<float>(rop_bh[int64_t(r) * rop_s1 + int64_t(d) * rop_s3])
-                : 0.0f;
-        }
-    } else {
-        (void)tg_rel;
-        (void)rel_basis;
-        (void)rel_basis_strides;
-        (void)REL_BASIS_T;
-    }
-
-    // Initialize per-row metadata & online softmax state (1 lane per row 0..15).
+    // Per-lane tree / causal metadata and global log-scaling tau.
     const float base_scale_log2 = as_type<float>(uint(SCALE_LOG2));
     const float log2e = as_type<float>(uint(LOG2E_BITS));
     if constexpr (!(APPLY_TAU && GLOBAL)) {
@@ -438,159 +379,83 @@ _NAX_ATTEND_CORE = r"""
         (void)depths;
     }
 
-    if (lane < 16u) {
-        const int r = int(lane);
-        int rd_val = 0;
-        uint rm_val = 0u;
-        float qk_sc = base_scale_log2;
-        float b_sc = log2e;
-        float m0 = -INFINITY;
-        float d0 = 0.0f;
-        if (r < W) {
-            if constexpr (TREE) {
-                rd_val = int(depths[b * W + r]);
-                rm_val = anc_masks[b * W + r];
-            } else {
-                rd_val = r;
-            }
-            if constexpr (APPLY_TAU && GLOBAL) {
-                const float log_floor = as_type<float>(uint(LOG_FLOOR));
-                const float log_alpha = as_type<float>(uint(LOG_ALPHA));
-                const float tau = mtplx_nax_depth_tau(ctx_len + rd_val + 1, log_floor, log_alpha);
-                qk_sc = base_scale_log2 * tau;
-                b_sc = log2e * tau;
-            }
-            if (split == 0) {
-                const float sink_l = static_cast<float>(
-                    sink[int64_t(b) * sink_strides[0] + int64_t(r) * sink_strides[1] + int64_t(qhead) * sink_strides[2]]
-                );
-                m0 = sink_l * log2e;
-                d0 = 1.0f;
-            }
-        }
-        tg_depth[sg][r] = rd_val;
-        tg_mask[sg][r] = rm_val;
-        tg_qk_scale[sg][r] = qk_sc;
-        tg_bias_scale[sg][r] = b_sc;
-        tg_m[sg][r] = m0;
-        tg_den[sg][r] = d0;
-        tg_alpha[sg][r] = 1.0f;
+    int dep[2] = {0, 0};
+    uint amask[2] = {0u, 0u};
+    if constexpr (TREE) {
+        if (oka) { dep[0] = int(depths[b * W + ra]); amask[0] = anc_masks[b * W + ra]; }
+        if (okb) { dep[1] = int(depths[b * W + rb]); amask[1] = anc_masks[b * W + rb]; }
+    } else {
+        dep[0] = oka ? ra : 0;
+        dep[1] = okb ? rb : 0;
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Relative-bias evaluator (on-the-fly dot against rel_basis, or precomputed profiles).
-    auto eval_rel_bias = [&](int row, int dist) -> float {
-        if (dist < 0 || dist >= EXTENT) return 0.0f;
-        if constexpr (USE_REL_ONFLY) {
-            const int64_t rb_s_rd = REL_BASIS_T ? rel_basis_strides[1] : rel_basis_strides[0];
-            const int64_t rb_s_dist = REL_BASIS_T ? rel_basis_strides[0] : rel_basis_strides[1];
-            const device TB* rbc = rel_basis + int64_t(dist) * rb_s_dist;
-            float b_acc = 0.0f;
-            if constexpr (REL_BASIS_T) {
-                if (rb_s_rd == 1 && ((rb_s_dist & 3) == 0)) {
-                    #pragma unroll
-                    for (int rd4 = 0; rd4 < RD / 4; ++rd4) {
-                        const vec<TB, 4> bv4 = *reinterpret_cast<const device vec<TB, 4>*>(rbc + rd4 * 4);
-                        b_acc = metal::fma(tg_rel[sg][row][rd4 * 4 + 0], float(bv4[0]), b_acc);
-                        b_acc = metal::fma(tg_rel[sg][row][rd4 * 4 + 1], float(bv4[1]), b_acc);
-                        b_acc = metal::fma(tg_rel[sg][row][rd4 * 4 + 2], float(bv4[2]), b_acc);
-                        b_acc = metal::fma(tg_rel[sg][row][rd4 * 4 + 3], float(bv4[3]), b_acc);
-                    }
-                    for (int rd = (RD / 4) * 4; rd < RD; ++rd) {
-                        b_acc = metal::fma(tg_rel[sg][row][rd], float(rbc[rd]), b_acc);
-                    }
-                    return b_acc;
-                }
-            }
-            #pragma unroll
-            for (int rd = 0; rd < RD; ++rd) {
-                b_acc = metal::fma(tg_rel[sg][row][rd], static_cast<float>(rbc[int64_t(rd) * rb_s_rd]), b_acc);
-            }
-            return b_acc;
-        } else {
-            return static_cast<float>(rop_bh[int64_t(row) * rop_s1 + int64_t(dist) * rop_s3]);
+    float qk_scale[2] = {base_scale_log2, base_scale_log2};
+    float b_scale[2] = {log2e, log2e};
+    if constexpr (APPLY_TAU && GLOBAL) {
+        const float log_floor = as_type<float>(uint(LOG_FLOOR));
+        const float log_alpha = as_type<float>(uint(LOG_ALPHA));
+        if (oka) {
+            const float tau0 = mtplx_nax_depth_tau(ctx_len + dep[0] + 1, log_floor, log_alpha);
+            qk_scale[0] = base_scale_log2 * tau0;
+            b_scale[0] = log2e * tau0;
         }
-    };
+        if (okb) {
+            const float tau1 = mtplx_nax_depth_tau(ctx_len + dep[1] + 1, log_floor, log_alpha);
+            qk_scale[1] = base_scale_log2 * tau1;
+            b_scale[1] = log2e * tau1;
+        }
+    }
 
-    // Metal 4.0 NAX matmul2d descriptors & cooperative tensors.
-    using qtensor = metal::tensor<threadgroup T, metal::extents<int32_t, D, 16>, metal::tensor_inline>;
-    using ptensor = metal::tensor<threadgroup float, metal::extents<int32_t, BK_TILE, 16>, metal::tensor_inline>;
-    using tg1d = metal::tensor<threadgroup float, metal::extents<int32_t, 16>, metal::tensor_inline>;
-    using dtensor = metal::tensor<device T, metal::dextents<int32_t, 2>, metal::tensor_inline>;
-    using k_static_t = metal::tensor<device T, metal::extents<int32_t, D, BK_TILE>, metal::tensor_inline>;
+    // Online softmax state in registers (finite floor -1e30f prevents -inf - (-inf) = NaN on masked tiles).
+    float m[2] = {-1e30f, -1e30f};
+    float den[2] = {0.0f, 0.0f};
+    if (split == 0) {
+        if (oka) {
+            m[0] = static_cast<float>(
+                sink[int64_t(b) * sink_strides[0] + int64_t(ra) * sink_strides[1] + int64_t(qhead) * sink_strides[2]]
+            ) * log2e;
+            den[0] = 1.0f;
+        }
+        if (okb) {
+            m[1] = static_cast<float>(
+                sink[int64_t(b) * sink_strides[0] + int64_t(rb) * sink_strides[1] + int64_t(qhead) * sink_strides[2]]
+            ) * log2e;
+            den[1] = 1.0f;
+        }
+    }
 
-    qtensor tQ(q_sg, metal::extents<int32_t, D, 16>{});
-    ptensor tP(p_tg[sg], metal::extents<int32_t, BK_TILE, 16>{});
-    tg1d tTgTmp(tg_tmp[sg], metal::extents<int32_t, 16>{});
+    // Zero-TG register-resident Q cooperative tensor & NAX matmul2d ops (reduced_precision=true).
+    using ext2 = metal::dextents<int32_t, 2>;
+    using str2 = metal::array<int32_t, 2>;
+    using dtensor = metal::tensor<device T, ext2, metal::tensor_inline>;
+
+    const device T* q_bh = q + int64_t(b) * q_strides[0] + int64_t(qhead) * q_strides[2];
+    dtensor tQ(const_cast<device T*>(q_bh), ext2{D, W}, str2{int32_t(q_strides[3]), int32_t(q_strides[1])});
 
     constexpr auto qk_desc = matmul2d_descriptor(
-        16, BK_TILE, D, false, true, false, matmul2d_descriptor::mode::multiply);
+        16, BK_TILE, D, false, true, true, matmul2d_descriptor::mode::multiply);
     constexpr auto pv_desc = matmul2d_descriptor(
-        16, D, BK_TILE, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+        16, D, BK_TILE, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
     matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
 
-    auto Sc = qk_op.template get_destination_cooperative_tensor<qtensor, k_static_t, float>();
-    auto rtmp = qk_op.template get_row_reduction_destination_cooperative_tensor<qtensor, k_static_t, float>();
-    auto Pc_proto = pv_op.template get_left_input_cooperative_tensor<float, T, float>();
-    auto Oc = pv_op.template get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<decltype(Pc_proto)>, k_static_t, float>();
-
-    #pragma unroll
-    for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
-        if (Oc.is_valid_element(i)) {
-            Oc[i] = 0.0f;
-        }
+    auto Qc = qk_op.template get_left_input_cooperative_tensor<T, T, float>();
+    if constexpr (W == 16) {
+        Qc.load(tQ.template slice<D, 16>(0, 0));
+    } else {
+        Qc.load(tQ.slice(0, 0));
     }
+    using qct_t = metal::remove_addrspace_t<decltype(Qc)>;
+    using kslice_t = decltype(tQ.template slice<D, BK_TILE>(0, 0));
+    using pct_t = decltype(pv_op.template get_left_input_cooperative_tensor<T, T, float>(
+        metal::declval<thread decltype(qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, T>())&>()));
+    auto Oc = pv_op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<pct_t>, kslice_t, float>();
 
-    // Online softmax update (log2 domain) + Oc rescale + FP32 Sc -> PV NAX multiply-accumulate.
-    auto apply_softmax_and_pv = [&](auto vs_slice) {
-        reduce_rows(Sc, rtmp, reduction_operation::max, -INFINITY);
-        rtmp.store(tTgTmp);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane < 16u) {
-            const float m_old = tg_m[sg][lane];
-            const float m_new = metal::max(m_old, tg_tmp[sg][lane]);
-            tg_alpha[sg][lane] = (m_old == -INFINITY)
-                ? 0.0f
-                : ((m_new == m_old) ? 1.0f : metal::fast::exp2(m_old - m_new));
-            tg_m[sg][lane] = m_new;
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma unroll
-        for (uint16_t i = 0; i < Sc.get_capacity(); ++i) {
-            if (Sc.is_valid_element(i)) {
-                const int row = Sc.get_multidimensional_index(i)[1];
-                const float sv = Sc[i];
-                Sc[i] = (sv == -INFINITY) ? 0.0f : metal::fast::exp2(sv - tg_m[sg][row]);
-            }
-        }
-        reduce_rows(Sc, rtmp, reduction_operation::sum, 0.0f);
-        rtmp.store(tTgTmp);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane < 16u) {
-            tg_den[sg][lane] = metal::fma(tg_den[sg][lane], tg_alpha[sg][lane], tg_tmp[sg][lane]);
-        }
-
-        #pragma unroll
-        for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
-            if (Oc.is_valid_element(i)) {
-                const int row = Oc.get_multidimensional_index(i)[1];
-                Oc[i] *= tg_alpha[sg][row];
-            }
-        }
-
-        if (pv_op.template is_compatible_as_left_input<float, T, float>(Sc)) {
-            auto Pc = pv_op.template get_left_input_cooperative_tensor<float, T, float>(Sc);
-            pv_op.run(Pc, vs_slice, Oc);
-        } else {
-            Sc.store(tP);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            pv_op.run(tP, vs_slice, Oc);
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-    };
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
+        Oc[i] = 0.0f;
+    }
 
     // Ring-buffer contiguous segment decomposition for committed keys [0 .. valid_count - 1].
     const int ring_start = (!GLOBAL && cap > 0 && valid_count > 0)
@@ -609,211 +474,377 @@ _NAX_ATTEND_CORE = r"""
     const device T* k_head = kc + int64_t(b) * kc_strides[0] + int64_t(kv_head) * kc_strides[1];
     const device T* v_head = vc + int64_t(b) * vc_strides[0] + int64_t(kv_head) * vc_strides[1];
     const int32_t k_s2 = int32_t(kc_strides[2]);
+    const int32_t k_s3 = int32_t(kc_strides[3]);
     const int32_t v_s2 = int32_t(vc_strides[2]);
+    const int32_t v_s3 = int32_t(vc_strides[3]);
 
-    // 1. Committed history: Segment 1 (and Segment 2 for wrapped sliding rings).
-    constexpr int N_SEGS = GLOBAL ? 1 : 2;
-    for (int seg_id = 0; seg_id < N_SEGS; ++seg_id) {
-        if (seg_id == 1 && seg2_len <= 0) break;
-        const int s_beg = (seg_id == 0) ? kbeg : metal::max(kbeg, seg1_len);
-        const int s_end = (seg_id == 0) ? metal::min(kend, seg1_len) : metal::min(kend, valid_count);
+    // 1A. Dedicated bias-free far-plain loop on global layers (zero rel registers, zero branches!).
+    int seg0_off = 0;
+    if constexpr (GLOBAL) {
+        const int s_beg = kbeg;
+        const int s_end = metal::min(kend, seg1_len);
         const int seg_len = s_end - s_beg;
-        if (seg_len <= 0) continue;
-
-        const int phys_start = (seg_id == 0) ? (ring_start + s_beg) : (s_beg - seg1_len);
-        dtensor tK(const_cast<device T*>(k_head + int64_t(phys_start) * int64_t(k_s2)),
-                   metal::dextents<int32_t, 2>{D, seg_len},
-                   metal::array<int32_t, 2>{1, k_s2});
-        dtensor tV(const_cast<device T*>(v_head + int64_t(phys_start) * int64_t(v_s2)),
-                   metal::dextents<int32_t, 2>{D, seg_len},
-                   metal::array<int32_t, 2>{1, v_s2});
-
-        int off = 0;
-        // Full 32-key tiles (static <D, 32> slice: zero bounds checks!)
-        for (; off + BK_TILE <= seg_len; off += BK_TILE) {
-            auto ks = tK.template slice<D, BK_TILE>(0, off);
-            auto vs = tV.template slice<D, BK_TILE>(0, off);
-            const int log_k0 = s_beg + off;
-            qk_op.run(tQ, ks, Sc);
-
-            if (GLOBAL && (log_k0 + BK_TILE - 1 <= valid_count - EXTENT)) {
-                // PLAIN FAST PATH: every key in this 32-key tile has dist >= EXTENT!
-                #pragma unroll
-                for (uint16_t i = 0; i < Sc.get_capacity(); ++i) {
-                    if (Sc.is_valid_element(i)) {
-                        const int row = Sc.get_multidimensional_index(i)[1];
-                        Sc[i] = (row < W) ? (Sc[i] * tg_qk_scale[sg][row]) : -INFINITY;
+        if (seg_len > 0) {
+            const int plain_keys = metal::min(seg_len, metal::max(0, (valid_count - EXTENT + 1) - s_beg));
+            const int plain_end = (plain_keys / BK_TILE) * BK_TILE;
+            if (plain_end > 0) {
+                dtensor tK(const_cast<device T*>(k_head + int64_t(s_beg) * int64_t(k_s2)),
+                           ext2{D, seg_len}, str2{k_s3, k_s2});
+                dtensor tV(const_cast<device T*>(v_head + int64_t(s_beg) * int64_t(v_s2)),
+                           ext2{D, seg_len}, str2{v_s3, v_s2});
+                for (; seg0_off < plain_end; seg0_off += BK_TILE) {
+                    auto Sc = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, float>();
+                    {
+                        auto ks = tK.template slice<D, BK_TILE>(0, seg0_off);
+                        qk_op.run(Qc, ks, Sc);
                     }
-                }
-            } else {
-                // NEAR / SLIDING FULL 32-KEY TILE
-                #pragma unroll
-                for (uint16_t i = 0; i < Sc.get_capacity(); ++i) {
-                    if (Sc.is_valid_element(i)) {
-                        const auto idx = Sc.get_multidimensional_index(i);
-                        const int k_local = idx[0];
-                        const int row = idx[1];
-                        float s = -INFINITY;
-                        if (row < W) {
-                            const int dist = (valid_count - (log_k0 + k_local)) + tg_depth[sg][row];
-                            if (GLOBAL || (dist >= 0 && dist < win)) {
-                                const float bias = eval_rel_bias(row, dist);
-                                s = metal::fma(Sc[i], tg_qk_scale[sg][row], bias * tg_bias_scale[sg][row]);
-                            }
-                        }
-                        Sc[i] = s;
+                    float mx_[2] = {m[0], m[1]};
+                    float f[2];
+                    float sum[2] = {0.0f, 0.0f};
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < BK_TILE / 2; ++i) {
+                        const int h = (i >> 2) & 1;
+                        const bool okr = (h != 0) ? okb : oka;
+                        const float e = okr ? (Sc[i] * qk_scale[h]) : -INFINITY;
+                        Sc[i] = e;
+                        mx_[h] = metal::max(mx_[h], e);
+                    }
+                    #pragma clang loop unroll(full)
+                    for (int r = 0; r < 2; ++r) {
+                        mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 1));
+                        mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 8));
+                        f[r] = metal::fast::exp2(m[r] - mx_[r]);
+                        m[r] = mx_[r];
+                    }
+                    auto Ph = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, T>();
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < BK_TILE / 2; ++i) {
+                        const int h = (i >> 2) & 1;
+                        const float p = metal::fast::exp2(Sc[i] - mx_[h]);
+                        Ph[i] = T(p);
+                        sum[h] += p;
+                    }
+                    #pragma clang loop unroll(full)
+                    for (int r = 0; r < 2; ++r) {
+                        sum[r] += simd_shuffle_xor(sum[r], 1);
+                        sum[r] += simd_shuffle_xor(sum[r], 8);
+                        den[r] = metal::fma(den[r], f[r], sum[r]);
+                    }
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < D / 2; ++i) {
+                        Oc[i] *= f[(i >> 2) & 1];
+                    }
+                    auto Pc = pv_op.template get_left_input_cooperative_tensor<T, T, float>(Ph);
+                    {
+                        auto vs = tV.template slice<D, BK_TILE>(0, seg0_off);
+                        pv_op.run(Pc, vs, Oc);
                     }
                 }
             }
-            apply_softmax_and_pv(vs);
-        }
-
-        // Tail tile (< 32 keys, dynamic slice: hardware bounds-checked!)
-        if (off < seg_len) {
-            auto ks = tK.slice(0, off);
-            auto vs = tV.slice(0, off);
-            const int log_k0 = s_beg + off;
-            const int tile_len = seg_len - off;
-            qk_op.run(tQ, ks, Sc);
-
-            #pragma unroll
-            for (uint16_t i = 0; i < Sc.get_capacity(); ++i) {
-                if (Sc.is_valid_element(i)) {
-                    const auto idx = Sc.get_multidimensional_index(i);
-                    const int k_local = idx[0];
-                    const int row = idx[1];
-                    float s = -INFINITY;
-                    if (row < W && k_local < tile_len) {
-                        const int dist = (valid_count - (log_k0 + k_local)) + tg_depth[sg][row];
-                        if (GLOBAL || (dist >= 0 && dist < win)) {
-                            const float bias = eval_rel_bias(row, dist);
-                            s = metal::fma(Sc[i], tg_qk_scale[sg][row], bias * tg_bias_scale[sg][row]);
-                        }
-                    }
-                    Sc[i] = s;
-                }
-            }
-            apply_softmax_and_pv(vs);
         }
     }
 
-    // 2. Own / Tree rows [0 .. W - 1] (single dynamic tile since W <= 16 < BK_TILE = 32):
-    //    Executed on the last split (`split == NSPLITS - 1`, which is `0` when `DIRECT == true`).
-    if (split == NSPLITS - 1) {
-        const device T* kr_head = kr + int64_t(b) * kr_strides[0] + int64_t(kv_head) * kr_strides[1];
-        const device T* vr_head = vr + int64_t(b) * vr_strides[0] + int64_t(kv_head) * vr_strides[1];
-        dtensor tKR(const_cast<device T*>(kr_head),
-                    metal::dextents<int32_t, 2>{D, W},
-                    metal::array<int32_t, 2>{1, int32_t(kr_strides[2])});
-        dtensor tVR(const_cast<device T*>(vr_head),
-                    metal::dextents<int32_t, 2>{D, W},
-                    metal::array<int32_t, 2>{1, int32_t(vr_strides[2])});
-        auto ks = tKR.slice(0, 0);
-        auto vs = tVR.slice(0, 0);
-        qk_op.run(tQ, ks, Sc);
+    // Check if this split still has near / sliding / tail committed keys or own/tree rows.
+    const bool has_near_seg0 = (metal::min(kend, seg1_len) - kbeg) > seg0_off;
+    const bool has_near_seg1 = (!GLOBAL) && (seg2_len > 0) && (metal::min(kend, valid_count) > metal::max(kbeg, seg1_len));
+    const bool has_own_rows = (split == NSPLITS - 1);
 
-        #pragma unroll
-        for (uint16_t i = 0; i < Sc.get_capacity(); ++i) {
-            if (Sc.is_valid_element(i)) {
-                const auto idx = Sc.get_multidimensional_index(i);
-                const int kc_idx = idx[0];
-                const int row = idx[1];
-                float s = -INFINITY;
-                if (row < W && kc_idx < W) {
+    if (has_near_seg0 || has_near_seg1 || has_own_rows) {
+        const int64_t rop_s0 = rel_or_prof_strides[0];
+        const int64_t rop_s1 = rel_or_prof_strides[1];
+        const int64_t rop_s2 = rel_or_prof_strides[2];
+        const int64_t rop_s3 = rel_or_prof_strides[3];
+        const device T* rop_bh = rel_or_prof + int64_t(b) * rop_s0 + int64_t(qhead) * rop_s2;
+        const device T* rop_a = rop_bh + int64_t(oka ? ra : 0) * rop_s1;
+        const device T* rop_b = rop_bh + int64_t(okb ? rb : 0) * rop_s1;
+
+        // Register-cached rel_h[2][RD] for on-the-fly relative bias (only live in near loop!).
+        float rel_a[USE_REL_ONFLY ? RD : 1];
+        float rel_b[USE_REL_ONFLY ? RD : 1];
+        if constexpr (USE_REL_ONFLY) {
+            #pragma clang loop unroll(full)
+            for (int rd = 0; rd < RD; ++rd) {
+                rel_a[rd] = oka ? static_cast<float>(rop_a[int64_t(rd) * rop_s3]) : 0.0f;
+                rel_b[rd] = okb ? static_cast<float>(rop_b[int64_t(rd) * rop_s3]) : 0.0f;
+            }
+        } else {
+            (void)rel_a;
+            (void)rel_b;
+            (void)rel_basis;
+            (void)rel_basis_strides;
+            (void)REL_BASIS_T;
+        }
+
+        auto eval_rel_bias = [&](int h, int dist) -> float {
+            if (dist < 0 || dist >= EXTENT) return 0.0f;
+            if constexpr (USE_REL_ONFLY) {
+                const int64_t rb_s_rd = REL_BASIS_T ? rel_basis_strides[1] : rel_basis_strides[0];
+                const int64_t rb_s_dist = REL_BASIS_T ? rel_basis_strides[0] : rel_basis_strides[1];
+                const device TB* rbc = rel_basis + int64_t(dist) * rb_s_dist;
+                float b_acc = 0.0f;
+                if constexpr (REL_BASIS_T && (RD % 4 == 0)) {
+                    if (rb_s_rd == 1 && ((rb_s_dist & 3) == 0)) {
+                        const device vec<TB, 4>* rb4 = reinterpret_cast<const device vec<TB, 4>*>(rbc);
+                        #pragma clang loop unroll(full)
+                        for (int rd4 = 0; rd4 < RD / 4; ++rd4) {
+                            const float4 rv4 = (h != 0)
+                                ? float4(rel_b[rd4 * 4 + 0], rel_b[rd4 * 4 + 1], rel_b[rd4 * 4 + 2], rel_b[rd4 * 4 + 3])
+                                : float4(rel_a[rd4 * 4 + 0], rel_a[rd4 * 4 + 1], rel_a[rd4 * 4 + 2], rel_a[rd4 * 4 + 3]);
+                            b_acc += metal::dot(rv4, float4(rb4[rd4]));
+                        }
+                        return b_acc;
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (int rd = 0; rd < RD; ++rd) {
+                    const float rv = (h != 0) ? rel_b[rd] : rel_a[rd];
+                    b_acc = metal::fma(rv, static_cast<float>(rbc[int64_t(rd) * rb_s_rd]), b_acc);
+                }
+                return b_acc;
+            } else {
+                const device T* pr = (h != 0) ? rop_b : rop_a;
+                return static_cast<float>(pr[int64_t(dist) * rop_s3]);
+            }
+        };
+
+        // 1B. Near / Sliding committed segments.
+        constexpr int N_SEGS = GLOBAL ? 1 : 2;
+        for (int seg_id = 0; seg_id < N_SEGS; ++seg_id) {
+            if (seg_id == 1 && seg2_len <= 0) break;
+            const int s_beg = (seg_id == 0) ? kbeg : metal::max(kbeg, seg1_len);
+            const int s_end = (seg_id == 0) ? metal::min(kend, seg1_len) : metal::min(kend, valid_count);
+            const int seg_len = s_end - s_beg;
+            int off = (seg_id == 0) ? seg0_off : 0;
+            if (off >= seg_len) continue;
+
+            const int phys_start = (seg_id == 0) ? (ring_start + s_beg) : (s_beg - seg1_len);
+            dtensor tK(const_cast<device T*>(k_head + int64_t(phys_start) * int64_t(k_s2)),
+                       ext2{D, seg_len}, str2{k_s3, k_s2});
+            dtensor tV(const_cast<device T*>(v_head + int64_t(phys_start) * int64_t(v_s2)),
+                       ext2{D, seg_len}, str2{v_s3, v_s2});
+
+            for (; off < seg_len; off += BK_TILE) {
+                const bool full = (off + BK_TILE <= seg_len);
+                const int tile_len = full ? BK_TILE : (seg_len - off);
+                const int log_k0 = s_beg + off;
+                auto Sc = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, float>();
+                if (full) {
+                    auto ks = tK.template slice<D, BK_TILE>(0, off);
+                    qk_op.run(Qc, ks, Sc);
+                } else {
+                    auto ks = tK.slice(0, off);
+                    qk_op.run(Qc, ks, Sc);
+                }
+
+                float mx_[2] = {m[0], m[1]};
+                float f[2];
+                float sum[2] = {0.0f, 0.0f};
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < BK_TILE / 2; ++i) {
+                    const int h = (i >> 2) & 1;
+                    const bool okr = (h != 0) ? okb : oka;
+                    const int k_local = (i >> 3) * 16 + int(fn) + (i & 3);
+                    float e = -INFINITY;
+                    if (okr && (full || k_local < tile_len)) {
+                        const int dist = (valid_count - (log_k0 + k_local)) + dep[h];
+                        if (GLOBAL || (dist >= 0 && dist < win)) {
+                            const float bias = eval_rel_bias(h, dist);
+                            e = metal::fma(Sc[i], qk_scale[h], bias * b_scale[h]);
+                        }
+                    }
+                    Sc[i] = e;
+                    mx_[h] = metal::max(mx_[h], e);
+                }
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 2; ++r) {
+                    mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 1));
+                    mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 8));
+                    f[r] = metal::fast::exp2(m[r] - mx_[r]);
+                    m[r] = mx_[r];
+                }
+                auto Ph = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, T>();
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < BK_TILE / 2; ++i) {
+                    const int h = (i >> 2) & 1;
+                    const float p = metal::fast::exp2(Sc[i] - mx_[h]);
+                    Ph[i] = T(p);
+                    sum[h] += p;
+                }
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 2; ++r) {
+                    sum[r] += simd_shuffle_xor(sum[r], 1);
+                    sum[r] += simd_shuffle_xor(sum[r], 8);
+                    den[r] = metal::fma(den[r], f[r], sum[r]);
+                }
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < D / 2; ++i) {
+                    Oc[i] *= f[(i >> 2) & 1];
+                }
+                auto Pc = pv_op.template get_left_input_cooperative_tensor<T, T, float>(Ph);
+                if (full) {
+                    auto vs = tV.template slice<D, BK_TILE>(0, off);
+                    pv_op.run(Pc, vs, Oc);
+                } else {
+                    auto vs = tV.slice(0, off);
+                    pv_op.run(Pc, vs, Oc);
+                }
+            }
+        }
+
+        // 2. Own / Tree rows [0 .. W - 1] (single dynamic tile since W <= 16 < BK_TILE = 32).
+        if (has_own_rows) {
+            const device T* kr_head = kr + int64_t(b) * kr_strides[0] + int64_t(kv_head) * kr_strides[1];
+            const device T* vr_head = vr + int64_t(b) * vr_strides[0] + int64_t(kv_head) * vr_strides[1];
+            dtensor tKR(const_cast<device T*>(kr_head),
+                        ext2{D, W}, str2{int32_t(kr_strides[3]), int32_t(kr_strides[2])});
+            dtensor tVR(const_cast<device T*>(vr_head),
+                        ext2{D, W}, str2{int32_t(vr_strides[3]), int32_t(vr_strides[2])});
+            auto Sc = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, float>();
+            {
+                auto ks = tKR.slice(0, 0);
+                qk_op.run(Qc, ks, Sc);
+            }
+
+            float mx_[2] = {m[0], m[1]};
+            float f[2];
+            float sum[2] = {0.0f, 0.0f};
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < BK_TILE / 2; ++i) {
+                const int h = (i >> 2) & 1;
+                const bool okr = (h != 0) ? okb : oka;
+                const int kc_idx = (i >> 3) * 16 + int(fn) + (i & 3);
+                float e = -INFINITY;
+                if (okr && kc_idx < W) {
                     bool vis = false;
                     int dist = 0;
                     if constexpr (TREE) {
-                        vis = (((tg_mask[sg][row] >> uint(kc_idx)) & 1u) != 0u);
+                        vis = (((amask[h] >> uint(kc_idx)) & 1u) != 0u);
                         if (vis) {
-                            dist = tg_depth[sg][row] - tg_depth[sg][kc_idx];
-                            if (!GLOBAL && (dist < 0 || dist >= win)) {
-                                vis = false;
-                            }
+                            dist = dep[h] - int(depths[b * W + kc_idx]);
+                            if (!GLOBAL && (dist < 0 || dist >= win)) vis = false;
                         }
                     } else {
-                        dist = row - kc_idx;
+                        dist = dep[h] - kc_idx;
                         vis = (dist >= 0) && (GLOBAL || dist < win);
                     }
                     if (vis) {
-                        const float bias = eval_rel_bias(row, dist);
-                        s = metal::fma(Sc[i], tg_qk_scale[sg][row], bias * tg_bias_scale[sg][row]);
+                        const float bias = eval_rel_bias(h, dist);
+                        e = metal::fma(Sc[i], qk_scale[h], bias * b_scale[h]);
                     }
                 }
-                Sc[i] = s;
+                Sc[i] = e;
+                mx_[h] = metal::max(mx_[h], e);
+            }
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 2; ++r) {
+                mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 1));
+                mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 8));
+                f[r] = metal::fast::exp2(m[r] - mx_[r]);
+                m[r] = mx_[r];
+            }
+            auto Ph = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, T>();
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < BK_TILE / 2; ++i) {
+                const int h = (i >> 2) & 1;
+                const float p = metal::fast::exp2(Sc[i] - mx_[h]);
+                Ph[i] = T(p);
+                sum[h] += p;
+            }
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 2; ++r) {
+                sum[r] += simd_shuffle_xor(sum[r], 1);
+                sum[r] += simd_shuffle_xor(sum[r], 8);
+                den[r] = metal::fma(den[r], f[r], sum[r]);
+            }
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < D / 2; ++i) {
+                Oc[i] *= f[(i >> 2) & 1];
+            }
+            auto Pc = pv_op.template get_left_input_cooperative_tensor<T, T, float>(Ph);
+            {
+                auto vs = tVR.slice(0, 0);
+                pv_op.run(Pc, vs, Oc);
             }
         }
-        apply_softmax_and_pv(vs);
     }
 """
 
 _NAX_EPILOGUE_DIRECT = r"""
-    // Direct epilogue (`NSPLITS == 1`): normalize, apply optional exact inline sigmoid(gate),
-    // and store to OUT [B, W, QH * D].
-    if (lane < 16u) {
-        const float d_val = tg_den[sg][lane];
-        tg_tmp[sg][lane] = (d_val > 0.0f) ? (1.0f / d_val) : 0.0f;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    device T* out_bh = out
-        + size_t(b) * size_t(W) * size_t(QH * D)
-        + size_t(qhead) * size_t(D);
+    // Direct epilogue (`NSPLITS == 1`): normalize in registers, apply optional inline sigmoid(gate),
+    // and store via hardware-vectorized cooperative tensor store to OUT [B, W, QH * D].
+    const float inv[2] = {
+        (den[0] > 0.0f) ? (1.0f / den[0]) : 0.0f,
+        (den[1] > 0.0f) ? (1.0f / den[1]) : 0.0f,
+    };
+    auto Oh = pv_op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<pct_t>, kslice_t, T>();
 
     if constexpr (HAS_GATE) {
-        const int64_t g_s0 = gate_strides[0];
-        const int64_t g_s1 = gate_strides[1];
-        const int64_t g_s2 = gate_strides[2];
-        const device T* g_b = gate + int64_t(b) * g_s0;
-        #pragma unroll
-        for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
-            if (Oc.is_valid_element(i)) {
-                const auto idx = Oc.get_multidimensional_index(i);
-                const int col = idx[0];
-                const int row = idx[1];
-                if (row < W) {
-                    const float hv = static_cast<float>(static_cast<T>(Oc[i] * tg_tmp[sg][row]));
-                    const float gx = static_cast<float>(
-                        g_b[int64_t(row) * g_s1 + int64_t(qhead * D + col) * g_s2]
-                    );
-                    out_bh[size_t(row) * size_t(QH * D) + size_t(col)] =
-                        static_cast<T>(hv * mtplx_nax_precise_sigmoid(gx));
-                }
-            }
+        const device T* g_bh = gate
+            + int64_t(b) * gate_strides[0]
+            + int64_t(qhead * D) * gate_strides[2];
+        dtensor tG(const_cast<device T*>(g_bh),
+                   ext2{D, W}, str2{int32_t(gate_strides[2]), int32_t(gate_strides[1])});
+        auto Gc = pv_op.template get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<pct_t>, kslice_t, T>();
+        if constexpr (W == 16) {
+            Gc.load(tG.template slice<D, 16>(0, 0));
+        } else {
+            Gc.load(tG.slice(0, 0));
+        }
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < D / 2; ++i) {
+            const float hv = static_cast<float>(static_cast<T>(Oc[i] * inv[(i >> 2) & 1]));
+            Oh[i] = static_cast<T>(hv * mtplx_nax_precise_sigmoid(static_cast<float>(Gc[i])));
         }
     } else {
         (void)gate;
         (void)gate_strides;
-        #pragma unroll
-        for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
-            if (Oc.is_valid_element(i)) {
-                const auto idx = Oc.get_multidimensional_index(i);
-                const int col = idx[0];
-                const int row = idx[1];
-                if (row < W) {
-                    out_bh[size_t(row) * size_t(QH * D) + size_t(col)] =
-                        static_cast<T>(Oc[i] * tg_tmp[sg][row]);
-                }
-            }
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < D / 2; ++i) {
+            Oh[i] = static_cast<T>(Oc[i] * inv[(i >> 2) & 1]);
         }
+    }
+
+    device T* out_bh = out
+        + size_t(b) * size_t(W) * size_t(QH * D)
+        + size_t(qhead) * size_t(D);
+    dtensor tO(out_bh, ext2{D, W}, str2{1, QH * D});
+    if constexpr (W == 16) {
+        auto os = tO.template slice<D, 16>(0, 0);
+        Oh.store(os);
+    } else {
+        auto os = tO.slice(0, 0);
+        Oh.store(os);
     }
 """
 
 _NAX_EPILOGUE_SPLIT = r"""
     // Split-K epilogue (`NSPLITS > 1`): hardware-vectorized cooperative Oc.store to PART
-    // [B, NSPLITS, W, QH, D] + coalesced float2(m, den) writes to ML [B, NSPLITS, W, QH, 2].
-    using ftensor = metal::tensor<device float, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    // [B, NSPLITS, W, QH, D] + race-free float2(m, den) writes from fn==0 lanes to ML.
+    using ftensor = metal::tensor<device float, ext2, metal::tensor_inline>;
     device float* p_base = part
         + ((size_t(b) * size_t(NSPLITS) + size_t(split)) * size_t(W) * size_t(QH) + size_t(qhead)) * size_t(D);
-    ftensor tPart(p_base,
-                  metal::dextents<int32_t, 2>{D, W},
-                  metal::array<int32_t, 2>{1, int32_t(QH * D)});
-    Oc.store(tPart);
-    if (lane < uint(W)) {
-        const size_t split_row_idx =
-            ((size_t(b) * size_t(NSPLITS) + size_t(split)) * size_t(W) + size_t(lane)) * size_t(QH)
-            + size_t(qhead);
-        *reinterpret_cast<device float2*>(ml + split_row_idx * 2u) =
-            float2(tg_m[sg][lane], tg_den[sg][lane]);
+    ftensor tPart(p_base, ext2{D, W}, str2{1, QH * D});
+    if constexpr (W == 16) {
+        auto ps = tPart.template slice<D, 16>(0, 0);
+        Oc.store(ps);
+    } else {
+        auto ps = tPart.slice(0, 0);
+        Oc.store(ps);
+    }
+    if (fn == 0) {
+        const size_t split_base = (size_t(b) * size_t(NSPLITS) + size_t(split)) * size_t(W);
+        if (oka) {
+            const size_t idx0 = (split_base + size_t(ra)) * size_t(QH) + size_t(qhead);
+            *reinterpret_cast<device float2*>(ml + idx0 * 2u) =
+                float2((den[0] > 0.0f) ? m[0] : -INFINITY, den[0]);
+        }
+        if (okb) {
+            const size_t idx1 = (split_base + size_t(rb)) * size_t(QH) + size_t(qhead);
+            *reinterpret_cast<device float2*>(ml + idx1 * 2u) =
+                float2((den[1] > 0.0f) ? m[1] : -INFINITY, den[1]);
+        }
     }
 """
 
