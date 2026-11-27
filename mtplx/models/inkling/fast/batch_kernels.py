@@ -641,7 +641,7 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
         for (uint j = 0u; j < DPL; ++j) {
             acc[g][j] = 0.0f;
             const uint d = lane * DPL + j;
-            if (HD % 32 == 0 || d < uint(HD)) {
+            if (active_row && (HD % 32 == 0 || d < uint(HD))) {
                 const size_t q_off = size_t(b) * q_strides[0] + size_t(w) * q_strides[1]
                                      + size_t(qh) * q_strides[2] + size_t(d) * q_strides[3];
                 qs[g][j] = scale * static_cast<float>(q[q_off]);
@@ -3359,6 +3359,18 @@ template [[host_name("brel_single_f32")]] kernel void mtplx_inkling_batch_rel_at
     const device int*, const constant int*, const constant int64_t*,
     const device int*, const constant int*, const constant int64_t*,
     device float*, uint3, uint3, uint, uint);
+template [[host_name("brel_single_w9_rg8")]] kernel void mtplx_inkling_batch_rel_attend_single_impl<bfloat16_t, 2, 9, 24, 8, 3, 128, 1024, 1024, 1, 8, 0x3db504f3u>(
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device int*, const constant int*, const constant int64_t*,
+    const device int*, const constant int*, const constant int64_t*,
+    device bfloat16_t*, uint3, uint3, uint, uint);
 """,
     ))
 

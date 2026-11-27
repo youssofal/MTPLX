@@ -644,6 +644,102 @@ def _inkling_slot_fixed_bytes(rt) -> int:
     return 0
 
 
+def resolve_inkling_batch_prefill_chunk(
+    rt,
+    prompt_tokens: int,
+) -> tuple[int, bool, int]:
+    """Resolve ``(admitted_width, explicit, max_exec_rows)`` for one Inkling batch prefill.
+
+    Shared by batch memory admission (``estimate_inkling_batch_kv_bytes``) and
+    slot prefill execution (``_prefill_slot``) so the prefill loop can never
+    execute a wider forward than admission priced:
+    - On roomy Macs where ``admitted_width`` reaches the default wide chunk width
+      and sustained prefill is enabled, ``explicit=False`` preserves trailing
+      tail-coalescing while ``max_exec_rows`` prices that actual coalesced span.
+    - When headroom restricts ``admitted_width`` below default, an explicit
+      override/pin is active, or sustained prefill is off, ``explicit=True``
+      clamps the prefill loop to at most ``admitted_width`` rows.
+    """
+    from mtplx.generation import (
+        _DEFAULT_PREFILL_CHUNK_ROWS,
+        _PREFILL_CHUNK_SIZE_OVERRIDE_EXPLICIT,
+        _prefill_chunk_env_is_pinned,
+        _sustained_prefill_enabled,
+        current_prefill_chunk_override,
+        prefill_max_coalesced_chunk_rows,
+    )
+
+    tokens = max(1, int(prompt_tokens))
+    prior_override = current_prefill_chunk_override()
+    prior_explicit = bool(
+        prior_override is not None and _PREFILL_CHUNK_SIZE_OVERRIDE_EXPLICIT.get()
+    )
+    sustained = _sustained_prefill_enabled()
+    env_pinned = _prefill_chunk_env_is_pinned()
+    chunk_fn = getattr(rt, "prompt_chunk_rows", None)
+    if prior_override is not None:
+        admitted_width = max(1, int(prior_override))
+    elif callable(chunk_fn):
+        admitted_width = max(1, int(chunk_fn(tokens)))
+    else:
+        admitted_width = max(1, int(getattr(rt, "PROMPT_CHUNK_ROWS", 512) or 512))
+
+    default_width = max(1, int(_DEFAULT_PREFILL_CHUNK_ROWS))
+    if not sustained or prior_explicit or env_pinned or admitted_width < default_width:
+        explicit = True
+    else:
+        explicit = False
+    max_exec_rows = min(
+        tokens,
+        prefill_max_coalesced_chunk_rows(tokens, admitted_width, explicit_cap=explicit),
+    )
+    return admitted_width, explicit, max(1, int(max_exec_rows))
+
+
+def estimate_batch_kv_growth_bytes(
+    batch_cache,
+    next_step_tokens: int,
+    *,
+    bank_step: int = 512,
+) -> int:
+    """Return peak transient bytes required if the next decode step grows any global KV bank.
+
+    Returns ``0`` with zero allocations or MLX queries on steady-state rounds
+    where every ``BatchKVCache`` already has capacity for ``next_step_tokens``.
+    """
+    if not batch_cache:
+        return 0
+    step_tokens = max(1, int(next_step_tokens))
+    default_step = max(1, int(bank_step))
+    total_growth_peak = 0
+    for entry in batch_cache:
+        if not isinstance(entry, BatchKVCache):
+            continue
+        keys = getattr(entry, "keys", None)
+        if keys is None:
+            continue
+        cap = int(keys.shape[2])
+        if hasattr(entry, "_mtplx_bank_end"):
+            be = entry._mtplx_bank_end
+            cur_end = max(be) if be else 0
+            step = default_step
+        else:
+            cur_end = int(getattr(entry, "_idx", 0) or 0)
+            step = max(1, int(getattr(entry, "step", 256) or 256))
+        need = cur_end + step_tokens
+        if need <= cap:
+            continue
+        new_cap = _round_up(need, step)
+        kv_b = int(keys.shape[0])
+        kv_h = int(keys.shape[1])
+        kv_d = int(keys.shape[3])
+        itemsize = int(getattr(keys.dtype, "size", 2) or 2)
+        # Concatenate allocates fresh [B, H, new_cap, D] keys + values while the
+        # previous buffers stay live until the async commit evaluates.
+        total_growth_peak += 2 * kv_b * kv_h * new_cap * kv_d * itemsize
+    return int(total_growth_peak)
+
+
 def estimate_inkling_batch_kv_bytes(
     rt,
     new_prompt_lengths,
@@ -682,10 +778,10 @@ def estimate_inkling_batch_kv_bytes(
         working_fn = getattr(rt, "prefill_working_bytes", None)
         if callable(working_fn):
             try:
-                chunk_fn = getattr(rt, "prompt_chunk_rows", None)
-                widest_new = max(new_lens)
-                chunk = int(chunk_fn(widest_new)) if callable(chunk_fn) else 512
-                prefill_scratch = max(0, int(working_fn(min(widest_new, max(1, chunk))) or 0))
+                max_exec = max(
+                    resolve_inkling_batch_prefill_chunk(rt, n)[2] for n in new_lens
+                )
+                prefill_scratch = max(0, int(working_fn(max_exec) or 0))
             except Exception:
                 prefill_scratch = 0
 

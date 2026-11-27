@@ -1565,6 +1565,12 @@ class SessionBank:
         # cancels a key only when this entry is among the ones it frees, so
         # a kept sibling never loses its scheduled durable copy.
         self._persistence_pending: dict[str, "weakref.ref[SessionBankEntry]"] = {}
+        # Unique per-dispatch identity token and pinning flag paired with each key in
+        # ``_persistence_pending``: tokens prevent an async worker that starts before
+        # dispatch returns from leaving a stale pending row behind, and pinning flags
+        # keep ``pins=False`` live-ref jobs from blocking evicted payload release.
+        self._persistence_pending_token: dict[str, object] = {}
+        self._persistence_pending_pins: dict[str, bool] = {}
         # Guards every read-then-write of that map (a job starting, a
         # dispatch, a cancel, a job the dispatcher dropped): a leaf lock,
         # never held while calling out.
@@ -5680,7 +5686,10 @@ class SessionBank:
                 merged_keep = bool(keep_logits) if prev is None else (bool(prev[1]) and bool(keep_logits))
                 self._persistence_deferred_release[entry_id] = (entry, merged_keep)
                 return False
-            if any(ref() is entry for ref in self._persistence_pending.values()):
+            if any(
+                self._persistence_pending_pins.get(k, True) and ref() is entry
+                for k, ref in self._persistence_pending.items()
+            ):
                 return False
         entry.release_evicted_payload(keep_logits=keep_logits)
         return True
@@ -6031,41 +6040,65 @@ class SessionBank:
         key = cold_persistence_key(entry) if key is None else str(key)
         if not self._persistence_generation_current(key, generation):
             return False
-        # A weak reference: the map must not pin what the job itself does
-        # not (a lease spill job carries only token ids and an epoch).
+        # A weak reference: the map and ``pins=False`` jobs must never strongly pin
+        # an entry that can be superseded in RAM (live-ref spill jobs carry only
+        # token ids and an epoch).
         entry_ref = weakref.ref(entry)
+        pinned_entry: SessionBankEntry | None = entry if pins else None
+        job_token = object()
+        pinned_token_ids = entry.token_ids if pins else None
+        pinned_nbytes = (
+            int(
+                getattr(entry, "held_nbytes", 0)
+                or getattr(entry, "oversized_nbytes", 0)
+                or getattr(entry, "nbytes", 0)
+            )
+            if pins
+            else 0
+        )
 
         def job() -> Any:
-            entry_id = id(entry)
+            target = pinned_entry if pinned_entry is not None else entry_ref()
             stale_deferred: tuple[SessionBankEntry, bool] | None = None
             with self._persistence_done_cv:
-                # Atomically transfer queued -> writing under lock so a
-                # concurrent memory-pressure eviction can never observe a gap
-                # and clear the entry's payload while the writer reads it.
-                if self._persistence_pending.get(key) is entry_ref:
+                # Atomically transfer queued -> writing under lock for THIS exact
+                # job token so an async worker can never outrun registration or
+                # retire a newer job filed under the same key.
+                if self._persistence_pending_token.get(key) is job_token:
+                    self._persistence_pending_token.pop(key, None)
+                    self._persistence_pending_pins.pop(key, None)
                     self._persistence_pending.pop(key, None)
-                if (
+                if target is None:
+                    return False
+                target_id = id(target)
+                gen_stale = (
                     generation is not None
                     and int(self._persistence_generation.get(key, 0)) != int(generation)
-                ):
+                )
+                lease_superseded = (
+                    not pins and self._entries.get(target.token_ids) is not target
+                )
+                if gen_stale or lease_superseded:
                     if (
-                        entry_id in self._persistence_deferred_release
-                        and int(self._persistence_active.get(entry_id, 0)) <= 0
+                        target_id in self._persistence_deferred_release
+                        and int(self._persistence_active.get(target_id, 0)) <= 0
                         and not any(
-                            ref() is entry for ref in self._persistence_pending.values()
+                            self._persistence_pending_pins.get(k, True)
+                            and ref() is target
+                            for k, ref in self._persistence_pending.items()
                         )
                     ):
                         stale_deferred = self._persistence_deferred_release.pop(
-                            entry_id, None
+                            target_id, None
                         )
                     stale = True
                 else:
                     stale = False
                     self._persistence_in_flight += 1
-                    self._persistence_active[entry_id] = (
-                        int(self._persistence_active.get(entry_id, 0)) + 1
+                    self._persistence_active[target_id] = (
+                        int(self._persistence_active.get(target_id, 0)) + 1
                     )
-                    self._persistence_active_refs[entry_id] = entry
+                    self._persistence_active_refs[target_id] = target
             if stale:
                 if stale_deferred is not None:
                     deferred_entry, keep_logits = stale_deferred
@@ -6077,18 +6110,20 @@ class SessionBank:
             finally:
                 deferred: tuple[SessionBankEntry, bool] | None = None
                 with self._persistence_done_cv:
-                    remaining = int(self._persistence_active.get(entry_id, 1)) - 1
+                    remaining = int(self._persistence_active.get(target_id, 1)) - 1
                     if remaining > 0:
-                        self._persistence_active[entry_id] = remaining
+                        self._persistence_active[target_id] = remaining
                     else:
-                        self._persistence_active.pop(entry_id, None)
-                        self._persistence_active_refs.pop(entry_id, None)
+                        self._persistence_active.pop(target_id, None)
+                        self._persistence_active_refs.pop(target_id, None)
                         pending_still = any(
-                            ref() is entry for ref in self._persistence_pending.values()
+                            self._persistence_pending_pins.get(k, True)
+                            and ref() is target
+                            for k, ref in self._persistence_pending.items()
                         )
                         if not pending_still:
                             deferred = self._persistence_deferred_release.pop(
-                                entry_id, None
+                                target_id, None
                             )
                 try:
                     if deferred is not None:
@@ -6111,24 +6146,35 @@ class SessionBank:
             # pins nothing extra and cancelling it only loses the SSD copy
             # (a resident main session's persist must survive another
             # session's commit).
-            token_ids = entry.token_ids
-            nbytes = int(entry.held_nbytes or entry.oversized_nbytes or entry.nbytes)
             job.pinned_bytes = lambda: (
-                0 if self._entries.get(token_ids) is entry_ref() else nbytes
+                0 if self._entries.get(pinned_token_ids) is entry_ref() else pinned_nbytes
             )
         else:
             job.pinned_bytes = 0
         dispatch = self.cold_enqueue_dispatch
         if dispatch is None:
             raise RuntimeError("no idle-lane dispatcher")
-        future = dispatch(job)
+        # Register the unique job token BEFORE dispatching so an asynchronous
+        # worker that starts immediately sees and retires its exact token, and
+        # never gets stranded with a late pending entry after completion.
         with self._persistence_pending_lock:
-            if generation is None or int(self._persistence_generation.get(key, 0)) == int(generation):
-                self._persistence_pending[key] = entry_ref
+            if (
+                generation is not None
+                and int(self._persistence_generation.get(key, 0)) != int(generation)
+            ):
+                return False
+            self._persistence_pending[key] = entry_ref
+            self._persistence_pending_token[key] = job_token
+            self._persistence_pending_pins[key] = bool(pins)
+        try:
+            future = dispatch(job)
+        except BaseException:
+            self._retire_persistence_pending(key, entry_ref, job_token=job_token)
+            raise
         # A job the dispatcher drops unrun (its pending-bytes budget, or a
         # newer job under the same key) never reaches its own retirement
         # above: its cancelled future retires it here, only while the map
-        # still names this job's entry (the review of 4c9da1ba: 100 sessions
+        # still names this exact job token (the review of 4c9da1ba: 100 sessions
         # through the budget left 99 dead rows behind).
         add_done_callback = getattr(future, "add_done_callback", None)
         if callable(add_done_callback):
@@ -6137,7 +6183,7 @@ class SessionBank:
 
             def on_done(done: Any) -> None:
                 if done.cancelled():
-                    self._retire_persistence_pending(key, entry_ref)
+                    self._retire_persistence_pending(key, entry_ref, job_token=job_token)
                 with self._persistence_done_cv:
                     self._persistence_futures.discard(done)
                     self._persistence_done_cv.notify_all()
@@ -6146,15 +6192,25 @@ class SessionBank:
         return True
 
     def _retire_persistence_pending(
-        self, key: str, entry_ref: "weakref.ref[SessionBankEntry]"
+        self,
+        key: str,
+        entry_ref: "weakref.ref[SessionBankEntry]",
+        *,
+        job_token: object | None = None,
     ) -> None:
-        """Forget ``key``'s pending job if the map still names ``entry_ref``
-        (a newer job filed under the key keeps its row)."""
+        """Forget ``key``'s pending job if the map still names ``job_token``
+        (or ``entry_ref`` when no token is provided); a newer job keeps its row."""
 
         deferred: tuple[SessionBankEntry, bool] | None = None
         with self._persistence_pending_lock:
-            if self._persistence_pending.get(key) is entry_ref:
+            if job_token is not None:
+                matches = self._persistence_pending_token.get(key) is job_token
+            else:
+                matches = self._persistence_pending.get(key) is entry_ref
+            if matches:
                 self._persistence_pending.pop(key, None)
+                self._persistence_pending_token.pop(key, None)
+                self._persistence_pending_pins.pop(key, None)
             entry = entry_ref()
             if entry is not None:
                 entry_id = id(entry)
@@ -6162,7 +6218,8 @@ class SessionBank:
                     entry_id in self._persistence_deferred_release
                     and int(self._persistence_active.get(entry_id, 0)) <= 0
                     and not any(
-                        ref() is entry for ref in self._persistence_pending.values()
+                        self._persistence_pending_pins.get(k, True) and ref() is entry
+                        for k, ref in self._persistence_pending.items()
                     )
                 ):
                     deferred = self._persistence_deferred_release.pop(entry_id, None)
@@ -6187,12 +6244,15 @@ class SessionBank:
         keys: set[str] = set()
         failures: list[tuple[str, str]] = []
         with self._persistence_pending_lock:
-            pending = list(self._persistence_pending.items())
-        for key, entry_ref in pending:
+            pending = [
+                (k, ref, self._persistence_pending_token.get(k))
+                for k, ref in self._persistence_pending.items()
+            ]
+        for key, entry_ref, job_token in pending:
             entry = entry_ref()
             if entry is None:
                 # Nothing holds it: the job ran or was dropped.
-                self._retire_persistence_pending(key, entry_ref)
+                self._retire_persistence_pending(key, entry_ref, job_token=job_token)
                 continue
             if id(entry) not in released:
                 continue
@@ -6217,7 +6277,7 @@ class SessionBank:
                 continue
             # Cancelled, or no longer queued under the key (it ran, or was
             # dropped): no queued job holds the entry for it any more.
-            self._retire_persistence_pending(key, entry_ref)
+            self._retire_persistence_pending(key, entry_ref, job_token=job_token)
             cancelled += count
             keys.add(key)
         if failures:
@@ -6229,13 +6289,23 @@ class SessionBank:
 
         rows: dict[int, dict[str, Any]] = {}
         with self._persistence_pending_lock:
-            pending = list(self._persistence_pending.items())
-        for key, entry_ref in pending:
+            pending = [
+                (
+                    k,
+                    ref,
+                    self._persistence_pending_token.get(k),
+                    self._persistence_pending_pins.get(k, True),
+                )
+                for k, ref in self._persistence_pending.items()
+            ]
+        for key, entry_ref, job_token, pins_entry in pending:
             entry = entry_ref()
             if entry is None:
                 # Nothing holds the entry any more: its job ran or was
                 # dropped, so the row is only history.
-                self._retire_persistence_pending(key, entry_ref)
+                self._retire_persistence_pending(key, entry_ref, job_token=job_token)
+                continue
+            if not pins_entry:
                 continue
             if self._entries.get(entry.token_ids) is entry:
                 continue

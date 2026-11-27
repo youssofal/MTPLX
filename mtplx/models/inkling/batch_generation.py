@@ -30,10 +30,12 @@ from mtplx.generation import (
     _finish_reason_from_tokens,
     _prefill_chunk_size,
     _sample_from_logits,
+    prefill_chunk_size_override,
     restore_or_prefill_prompt_state,
 )
 from mtplx.one_copy import one_copy_store
 from mtplx.sampling import (
+    NonFiniteLogitsError,
     SamplerConfig,
     SparseDistribution,
     client_controls,
@@ -46,13 +48,22 @@ from mtplx.thinking_guard import ThinkingGuard
 
 from . import default_draft_depth
 from .cache import (
+    estimate_batch_kv_growth_bytes,
     estimate_inkling_batch_kv_bytes,
     extend_inkling_batch_cache,
     filter_inkling_batch_cache,
     materialize_inkling_batch_cache,
     merge_inkling_caches,
     prompt_rows,
+    resolve_inkling_batch_prefill_chunk,
 )
+
+# Relative/absolute tolerance for detecting FP32 nucleus/cutoff boundary rounding
+# (e.g. logits [0, 0, -20] at top_p=0.5 where FP32 rounds 2+exp(-20) to 2.0).
+_FP32_TOP_P_BOUNDARY_EPS = 1e-5
+# Largest top_k kept on the compact host-sparse lane; larger valid top_k values
+# route to the GPU full-vocab lane so huge candidate lists never cross to CPU.
+_MAX_SPARSE_TOPK = 512
 from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import RepetitionOutput
 from .fast.batch_kernels import (
@@ -206,6 +217,11 @@ class _BatchSlot:
         self.finished = False
         self.cancelled = False
         self.callback_error: BaseException | None = None
+        self.slot_error: BaseException | None = None
+        self.isolate_errors: bool = False
+        self.defer_prompt_commit: bool = False
+        self.prefill_chunk_size: int | None = None
+        self._pending_prompt_commit: Any = None
 
     @property
     def remaining(self) -> int:
@@ -284,6 +300,15 @@ class _BatchSlot:
         self.observe_emitted(token)
         return int(token)
 
+    def draw_exact_fp64(
+        self, row_logits: mx.array, *, working: list[int] | None = None
+    ) -> int:
+        """Draw one token using the exact FP64 reference distribution."""
+        probs = self.target_distribution(row_logits, working=working)
+        token = sample_from_distribution(probs, self.rng)
+        self.observe_emitted(token)
+        return int(token)
+
     def observe_emitted(self, token: int) -> None:
         token = int(token)
         if self.request.constraint is not None:
@@ -296,7 +321,13 @@ class _BatchSlot:
         now = time.perf_counter()
         self.token_times.extend([now] * len(emitted))
         if self.repetition is not None:
-            self.repetition.stream(self.tokens)
+            try:
+                self.repetition.stream(self.tokens)
+            except BaseException as exc:
+                self.callback_error = exc
+                self.cancelled = True
+                if self.request.cancel_event is not None:
+                    self.request.cancel_event.set()
         elif self.request.token_callback is not None:
             visible = [t for t in emitted if t not in self.stop]
             if visible:
@@ -309,6 +340,8 @@ class _BatchSlot:
                         self.request.cancel_event.set()
 
     def should_stop(self) -> bool:
+        if self.slot_error is not None or self.callback_error is not None:
+            return True
         if self.cancelled or self.request.cancel_requested():
             self.cancelled = True
             return True
@@ -322,10 +355,40 @@ class _BatchSlot:
             return True
         return False
 
+    def flush_prompt_commit(self, rt: Any) -> None:
+        """Publish a deferred prompt-boundary bank lease once caches are merged/isolated."""
+        prompt = self._pending_prompt_commit
+        self._pending_prompt_commit = None
+        if prompt is None:
+            return
+        req = self.request
+        self.prompt_commit = _commit_ar_prompt_state(
+            rt,
+            self.prompt_ids,
+            prompt,
+            session_bank=req.session_bank,
+            session_id=req.session_id,
+            template_hash=req.session_template_hash,
+            draft_head_identity=req.session_draft_head_identity,
+            policy_fingerprint=req.session_policy_fingerprint,
+            vision_splice=req.vision_splice,
+        )
+
     def finalize(self, rt: Any, *, effective_depth: int) -> InklingBatchResult:
-        if self.repetition is not None:
-            self.repetition.stream(self.tokens, flush=True)
-            if self.guard is not None:
+        if (
+            self.repetition is not None
+            and not self.cancelled
+            and self.callback_error is None
+            and self.slot_error is None
+        ):
+            try:
+                self.repetition.stream(self.tokens, flush=True)
+            except BaseException as exc:
+                self.callback_error = exc
+                self.cancelled = True
+                if self.request.cancel_event is not None:
+                    self.request.cancel_event.set()
+            if self.guard is not None and self.callback_error is None:
                 self.guard.observe(self.tokens)
         control_stats = self.repetition.stats() if self.repetition is not None else {}
         repeated = bool(control_stats)
@@ -374,7 +437,11 @@ class _BatchSlot:
             prompt_tps=self.suffix_tokens / max(self.prompt_eval_time_s, 1e-9),
             cached_tokens=self.cached_tokens,
             new_prefill_tokens=self.suffix_tokens,
-            prefill_chunk_size=_prefill_chunk_size(),
+            prefill_chunk_size=(
+                int(self.prefill_chunk_size)
+                if self.prefill_chunk_size is not None
+                else _prefill_chunk_size()
+            ),
             session_cache_hit=self.cache_hit,
             cache_source=self.cache_source,
             ssd_cache_hit=self.ssd_cache_hit,
@@ -433,9 +500,17 @@ def _prefill_slot(
             return True
         return bool(abort_check is not None and abort_check())
 
+    admitted_width, explicit_width, _max_exec_rows = resolve_inkling_batch_prefill_chunk(
+        rt, len(slot.prompt_ids)
+    )
+    slot.prefill_chunk_size = int(admitted_width)
+
     if getattr(rt, "tokenizer", None) is not None and hasattr(rt, "forward_ar"):
         try:
-            with prompt_rows(len(slot.prompt_ids)):
+            with (
+                prompt_rows(len(slot.prompt_ids)),
+                prefill_chunk_size_override(admitted_width, explicit=explicit_width),
+            ):
                 prompt = restore_or_prefill_prompt_state(
                     rt,
                     slot.prompt_ids,
@@ -471,21 +546,14 @@ def _prefill_slot(
             )
             and not prompt.prefill_store_snapshot.get("stored")
         ):
-            # Re-bank the restored/prefilled prompt boundary BEFORE merging into
-            # a batched cache: ``merge_inkling_caches`` copies into new batch
-            # buffers without mutating ``prompt.trunk_cache``, so the next turn
-            # keeps its warm lease instead of falling back to cold re-prefill.
-            slot.prompt_commit = _commit_ar_prompt_state(
-                rt,
-                slot.prompt_ids,
-                prompt,
-                session_bank=req.session_bank,
-                session_id=req.session_id,
-                template_hash=req.session_template_hash,
-                draft_head_identity=req.session_draft_head_identity,
-                policy_fingerprint=req.session_policy_fingerprint,
-                vision_splice=req.vision_splice,
-            )
+            # Re-bank the restored/prefilled prompt boundary. When batching
+            # multiple slots together (``defer_prompt_commit=True``), defer
+            # publishing the live cache until ``merge_inkling_caches`` has
+            # captured each slot's independent state so a same-session sibling
+            # in the same batch cannot lease and advance this slot's cache first.
+            slot._pending_prompt_commit = prompt
+            if not slot.defer_prompt_commit:
+                slot.flush_prompt_commit(rt)
         slot.cache = prompt.trunk_cache
         logits = prompt.logits
         slot.prompt_eval_time_s = float(prompt.prompt_eval_time_s)
@@ -619,6 +687,11 @@ def _sparse_distribution_from_topk_candidates(
         cum_before[0] = 0.0
         if k > 1:
             np.cumsum(full_probs_k[:-1], out=cum_before[1:])
+            # FP32 sum_exp_full rounding can flip a nucleus boundary tie (e.g.
+            # logits [0, 0, -20] at top_p=0.5); fall back to exact FP64 for
+            # those rare boundary rows only.
+            if bool(np.any(np.abs(cum_before[1:] - top_p) <= _FP32_TOP_P_BOUNDARY_EPS)):
+                return None
         keep = cum_before < top_p
         keep[0] = True
     else:
@@ -723,11 +796,16 @@ def _extract_gpu_topk_target(
 def _gpu_full_probs_from_logits(
     sel: mx.array,
     configs: list[SamplerConfig],
-) -> tuple[mx.array, mx.array]:
-    """Lazily compute exact full-vocab filtered probabilities on GPU for ``top_k == 0``
-    samplers (``temperature > 0``, optional ``top_p < 1.0``, optional ``min_p > 0.0``).
+    *,
+    return_ambiguous: bool = False,
+) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, mx.array]:
+    """Lazily compute exact full-vocab filtered probabilities on GPU for standard
+    samplers (``temperature > 0``, optional ``top_k``, optional ``top_p < 1.0``,
+    optional ``min_p > 0.0``).
 
-    ``sel`` has shape ``[N, V]`` (2D) or ``[N, W, V]`` (3D). Returns ``(probs, row_bad)``.
+    ``sel`` has shape ``[N, V]`` (2D) or ``[N, W, V]`` (3D). Returns ``(probs, row_bad)``,
+    or ``(probs, row_bad, row_ambig)`` when ``return_ambiguous=True`` so rare rows near
+    an FP32 ``top_p`` / ``top_k`` / ``min_p`` cutoff boundary fall back to exact FP64.
     """
     V = int(sel.shape[-1])
     ndim = sel.ndim
@@ -738,28 +816,83 @@ def _gpu_full_probs_from_logits(
     inv_t = mx.array(inv_t_vals, dtype=mx.float32)
     inv_t = inv_t[:, None] if ndim == 2 else inv_t[:, None, None]
     probs = mx.softmax((row_f32 - z_max) * inv_t, axis=-1)
+    row_ambig = mx.zeros(row_bad.shape, dtype=mx.bool_)
 
-    if any(0.0 < float(c.top_p) < 1.0 for c in configs):
-        top_p_arr = mx.array([float(c.top_p) for c in configs], dtype=mx.float32)
-        need_p = mx.array(
-            [0.0 < float(c.top_p) < 1.0 for c in configs], dtype=mx.bool_
-        )
-        if ndim == 2:
-            top_p_arr = top_p_arr[:, None]
-            need_p = need_p[:, None]
-            first_mask = mx.arange(V, dtype=mx.int32)[None, :] == 0
-        else:
-            top_p_arr = top_p_arr[:, None, None]
-            need_p = need_p[:, None, None]
-            first_mask = mx.arange(V, dtype=mx.int32)[None, None, :] == 0
+    need_top_p = any(0.0 < float(c.top_p) < 1.0 for c in configs)
+    need_top_k = any(0 < int(c.top_k or 0) < V for c in configs)
+    if need_top_p or need_top_k:
+        pos_idx = mx.arange(V, dtype=mx.int32)
+        pos_idx = pos_idx[None, :] if ndim == 2 else pos_idx[None, None, :]
         order = mx.argsort(-probs, axis=-1)
         sorted_p = mx.take_along_axis(probs, order, axis=-1)
-        cum_before = mx.cumsum(sorted_p, axis=-1) - sorted_p
-        keep_s = mx.logical_or(first_mask, cum_before < top_p_arr)
+        prev_sorted_p = mx.concatenate([sorted_p[..., :1], sorted_p[..., :-1]], axis=-1)
+        keep_s = mx.ones(probs.shape, dtype=mx.bool_)
+
+        if need_top_k:
+            k_arr = mx.array(
+                [int(c.top_k) if 0 < int(c.top_k or 0) < V else V for c in configs],
+                dtype=mx.int32,
+            )
+            k_arr = k_arr[:, None] if ndim == 2 else k_arr[:, None, None]
+            keep_k = pos_idx < k_arr
+            keep_s = mx.logical_and(keep_s, keep_k)
+            if return_ambiguous:
+                at_k_cut = mx.logical_and(k_arr < V, pos_idx == k_arr)
+                k_tie = mx.any(
+                    mx.logical_and(
+                        at_k_cut,
+                        (prev_sorted_p - sorted_p)
+                        <= _FP32_TOP_P_BOUNDARY_EPS * mx.maximum(prev_sorted_p, 1e-30),
+                    ),
+                    axis=-1,
+                )
+                row_ambig = mx.logical_or(row_ambig, k_tie)
+        else:
+            keep_k = mx.ones(probs.shape, dtype=mx.bool_)
+
+        if need_top_p:
+            top_p_arr = mx.array([float(c.top_p) for c in configs], dtype=mx.float32)
+            need_p = mx.array(
+                [0.0 < float(c.top_p) < 1.0 for c in configs], dtype=mx.bool_
+            )
+            if ndim == 2:
+                top_p_arr = top_p_arr[:, None]
+                need_p = need_p[:, None]
+            else:
+                top_p_arr = top_p_arr[:, None, None]
+                need_p = need_p[:, None, None]
+            first_mask = pos_idx == 0
+            cum_before = mx.cumsum(sorted_p, axis=-1) - sorted_p
+            keep_p = mx.where(
+                need_p, mx.logical_or(first_mask, cum_before < top_p_arr), True
+            )
+            keep_s = mx.logical_and(keep_s, keep_p)
+            if return_ambiguous:
+                after_first = mx.logical_and(keep_k, mx.logical_not(first_mask))
+                near_p_cut = mx.logical_and(
+                    after_first,
+                    mx.abs(cum_before - top_p_arr) <= _FP32_TOP_P_BOUNDARY_EPS,
+                )
+                prev_keep_p = mx.concatenate(
+                    [mx.ones_like(keep_p[..., :1]), keep_p[..., :-1]], axis=-1
+                )
+                at_p_cut = mx.logical_and(
+                    after_first, mx.logical_and(prev_keep_p, mx.logical_not(keep_p))
+                )
+                tie_p_cut = mx.logical_and(
+                    at_p_cut,
+                    (prev_sorted_p - sorted_p)
+                    <= _FP32_TOP_P_BOUNDARY_EPS * mx.maximum(prev_sorted_p, 1e-30),
+                )
+                p_ambig = mx.any(
+                    mx.logical_and(need_p, mx.logical_or(near_p_cut, tie_p_cut)),
+                    axis=-1,
+                )
+                row_ambig = mx.logical_or(row_ambig, p_ambig)
+
         kept_s = mx.where(keep_s, sorted_p, 0.0)
         filtered = mx.put_along_axis(mx.zeros_like(probs), order, kept_s, axis=-1)
-        probs = mx.where(need_p, filtered, probs)
-        probs = probs / mx.maximum(mx.sum(probs, axis=-1, keepdims=True), 1e-38)
+        probs = filtered / mx.maximum(mx.sum(filtered, axis=-1, keepdims=True), 1e-38)
 
     if any(float(getattr(c, "min_p", 0.0) or 0.0) > 0.0 for c in configs):
         min_p_arr = mx.array(
@@ -768,9 +901,22 @@ def _gpu_full_probs_from_logits(
         )
         min_p_arr = min_p_arr[:, None] if ndim == 2 else min_p_arr[:, None, None]
         p_max = mx.max(probs, axis=-1, keepdims=True)
-        probs = mx.where(probs >= min_p_arr * p_max, probs, 0.0)
+        thresh = min_p_arr * p_max
+        if return_ambiguous:
+            near_min_p = mx.any(
+                mx.logical_and(
+                    mx.logical_and(min_p_arr > 0.0, probs > 0.0),
+                    mx.abs(probs - thresh)
+                    <= _FP32_TOP_P_BOUNDARY_EPS * mx.maximum(p_max, 1e-30),
+                ),
+                axis=-1,
+            )
+            row_ambig = mx.logical_or(row_ambig, near_min_p)
+        probs = mx.where(probs >= thresh, probs, 0.0)
         probs = probs / mx.maximum(mx.sum(probs, axis=-1, keepdims=True), 1e-38)
 
+    if return_ambiguous:
+        return probs, row_bad, row_ambig
     return probs, row_bad
 
 
@@ -778,22 +924,30 @@ def _gpu_sample_topk_draft_step(
     scores_2d: mx.array,
     configs: list[SamplerConfig],
     u_vals: list[float],
-) -> tuple[mx.array, mx.array, mx.array]:
+    *,
+    return_bad: bool = False,
+) -> tuple[mx.array, mx.array, mx.array] | tuple[mx.array, mx.array, mx.array, mx.array]:
     """Lazily compute exact top-K (+ top-P / min-P) draft distributions and draw one
     token per row on GPU with ZERO host syncs.
 
-    Returns ``(top_ids [N, k_eff], q_probs [N, k_eff], chosen_tok [N])``.
+    Returns ``(top_ids [N, k_eff], q_probs [N, k_eff], chosen_tok [N])``, or
+    ``(..., row_bad [N])`` when ``return_bad=True`` so non-finite draft rows are
+    caught cleanly without silently emitting token 0.
     """
     N, V = int(scores_2d.shape[0]), int(scores_2d.shape[1])
     k_max = max(int(c.top_k) for c in configs)
     k_eff = min(V, k_max)
 
+    scores_f32 = scores_2d.astype(mx.float32)
+    z_max = mx.max(scores_f32, axis=-1, keepdims=True)
+    raw_bad = mx.logical_or(mx.any(mx.isnan(scores_f32), axis=-1), mx.isinf(z_max[:, 0]))
+
     if k_eff < V:
-        cand_ids = mx.argpartition(-scores_2d, kth=k_eff - 1, axis=-1)[:, :k_eff]
-        cand_vals = mx.take_along_axis(scores_2d, cand_ids, axis=-1).astype(mx.float32)
+        cand_ids = mx.argpartition(-scores_f32, kth=k_eff - 1, axis=-1)[:, :k_eff]
+        cand_vals = mx.take_along_axis(scores_f32, cand_ids, axis=-1)
     else:
         cand_ids = mx.broadcast_to(mx.arange(V, dtype=mx.uint32)[None, :], (N, V))
-        cand_vals = scores_2d.astype(mx.float32)
+        cand_vals = scores_f32
 
     ord_k = mx.argsort(-cand_vals, axis=-1)
     top_ids = mx.take_along_axis(cand_ids, ord_k, axis=-1)
@@ -813,7 +967,7 @@ def _gpu_sample_topk_draft_step(
     if any(0.0 < float(c.top_p) < 1.0 for c in configs):
         top_p_arr = mx.array([float(c.top_p) for c in configs], dtype=mx.float32)[:, None]
         sum_exp = mx.sum(
-            mx.exp((scores_2d.astype(mx.float32) - row_max) * inv_t),
+            mx.exp((scores_f32 - row_max) * inv_t),
             axis=-1,
             keepdims=True,
         )
@@ -833,8 +987,9 @@ def _gpu_sample_topk_draft_step(
     w = mx.where(keep, exp_k, 0.0)
     w_sum = mx.sum(w, axis=-1, keepdims=True)
     valid = mx.logical_and(mx.isfinite(w_sum), w_sum > 0.0)
+    row_bad = mx.logical_or(raw_bad, mx.logical_not(valid[:, 0]))
     fallback_one_hot = mx.where(pos_range == 0, 1.0, 0.0)
-    safe_w = mx.where(valid, w, fallback_one_hot)
+    safe_w = mx.where(mx.logical_not(row_bad[:, None]), w, fallback_one_hot)
     q_probs = safe_w / mx.sum(safe_w, axis=-1, keepdims=True)
 
     # Exact inverse-CDF draw over contiguous positive prefix 0..last_pos using slot.draft_rng.
@@ -848,6 +1003,8 @@ def _gpu_sample_topk_draft_step(
     chosen_tok = mx.take_along_axis(top_ids, chosen_pos[:, None], axis=-1)[:, 0].astype(
         mx.int32
     )
+    if return_bad:
+        return top_ids, q_probs, chosen_tok, row_bad
     return top_ids, q_probs, chosen_tok
 
 
@@ -860,10 +1017,11 @@ def _build_lazy_gpu_draft_selector(
 
     Executes ZERO mid-draft host syncs and transfers ZERO full-vocab draft logits:
     - Copy-override and greedy-draft slots use ``argmax`` (``one_hot``).
-    - Sampled ``top_k > 0`` slots draw lazily from compact ``[N, k_eff]`` distributions.
-    - Sampled ``top_k == 0`` slots draw lazily via GPU categorical from ``[N, V]`` probs
-      that stay on device for GPU-side verification.
-    Each slot draws exclusively from its own independent ``slot.draft_rng``.
+    - Sampled ``0 < top_k <= _MAX_SPARSE_TOPK`` slots draw lazily from compact ``[N, k_eff]`` distributions.
+    - Sampled ``top_k == 0`` or large ``top_k > _MAX_SPARSE_TOPK`` slots draw lazily via GPU categorical
+      from ``[N, V]`` probs that stay on device for GPU-side verification.
+    Each slot draws exclusively from its own independent ``slot.draft_rng`` and tracks
+    a lazy per-slot ``row_bad`` flag carried through the single round sync.
     """
     B = len(active)
     row_kind: list[str] = []
@@ -874,7 +1032,7 @@ def _build_lazy_gpu_draft_selector(
         if draft_modes[b] == "copy" or slot.is_greedy or slot.is_draft_greedy:
             row_kind.append("one_hot")
             one_hot_rows.append(b)
-        elif int(slot.draft_sampler.top_k or 0) > 0:
+        elif 0 < int(slot.draft_sampler.top_k or 0) <= _MAX_SPARSE_TOPK:
             row_kind.append("sparse_topk")
             sparse_rows.append(b)
         else:
@@ -887,8 +1045,10 @@ def _build_lazy_gpu_draft_selector(
         "sparse_pos": {b: i for i, b in enumerate(sparse_rows)},
         "full_rows": full_rows,
         "full_pos": {b: i for i, b in enumerate(full_rows)},
-        "sparse_steps": [],  # list[(top_ids [N_s, k_eff], q_probs [N_s, k_eff])]
-        "full_steps": [],    # list[q_full [N_f, V]]
+        "sparse_steps": [],      # list[(top_ids [N_s, k_eff], q_probs [N_s, k_eff])]
+        "sparse_bad_steps": [],  # list[row_bad [N_s]]
+        "full_steps": [],        # list[q_full [N_f, V]]
+        "full_bad_steps": [],    # list[row_bad [N_f]]
     }
     if not sparse_rows and not full_rows:
         return None, state
@@ -914,20 +1074,26 @@ def _build_lazy_gpu_draft_selector(
     def select_fn(step_idx: int, scores_bxv: mx.array) -> mx.array:
         chosen_by_row: dict[int, mx.array] = {}
         if all_sparse:
-            t_ids, q_probs, chosen = _gpu_sample_topk_draft_step(
-                scores_bxv, sparse_cfgs, sparse_u_steps[step_idx]
+            t_ids, q_probs, chosen, s_bad = _gpu_sample_topk_draft_step(
+                scores_bxv, sparse_cfgs, sparse_u_steps[step_idx], return_bad=True
             )
             state["sparse_steps"].append((t_ids, q_probs))
+            state["sparse_bad_steps"].append(s_bad)
             return chosen
 
         if all_full:
             q_full, row_bad = _gpu_full_probs_from_logits(scores_bxv, full_cfgs)
+            q_sum = mx.sum(q_full, axis=-1)
+            f_bad = mx.logical_or(
+                row_bad, mx.logical_or(mx.logical_not(mx.isfinite(q_sum)), q_sum <= 0.0)
+            )
             safe_q = mx.where(
-                row_bad[:, None],
+                f_bad[:, None],
                 mx.where(mx.arange(int(scores_bxv.shape[-1]), dtype=mx.int32)[None, :] == 0, 1.0, 0.0),
                 q_full,
             )
             state["full_steps"].append(safe_q)
+            state["full_bad_steps"].append(f_bad)
             log_q = mx.where(safe_q > 0.0, mx.log(mx.maximum(safe_q, 1e-45)), -mx.inf)
             toks = [
                 mx.random.categorical(
@@ -940,22 +1106,28 @@ def _build_lazy_gpu_draft_selector(
         # Mixed batch: handle each subset lazily and stitch back into [B].
         if sparse_rows:
             s_scores = scores_bxv[sparse_idx_arr]
-            t_ids, q_probs, s_chosen = _gpu_sample_topk_draft_step(
-                s_scores, sparse_cfgs, sparse_u_steps[step_idx]
+            t_ids, q_probs, s_chosen, s_bad = _gpu_sample_topk_draft_step(
+                s_scores, sparse_cfgs, sparse_u_steps[step_idx], return_bad=True
             )
             state["sparse_steps"].append((t_ids, q_probs))
+            state["sparse_bad_steps"].append(s_bad)
             for i, b in enumerate(sparse_rows):
                 chosen_by_row[b] = s_chosen[i : i + 1]
 
         if full_rows:
             f_scores = scores_bxv[full_idx_arr]
             q_full, row_bad = _gpu_full_probs_from_logits(f_scores, full_cfgs)
+            q_sum = mx.sum(q_full, axis=-1)
+            f_bad = mx.logical_or(
+                row_bad, mx.logical_or(mx.logical_not(mx.isfinite(q_sum)), q_sum <= 0.0)
+            )
             safe_q = mx.where(
-                row_bad[:, None],
+                f_bad[:, None],
                 mx.where(mx.arange(int(scores_bxv.shape[-1]), dtype=mx.int32)[None, :] == 0, 1.0, 0.0),
                 q_full,
             )
             state["full_steps"].append(safe_q)
+            state["full_bad_steps"].append(f_bad)
             log_q = mx.where(safe_q > 0.0, mx.log(mx.maximum(safe_q, 1e-45)), -mx.inf)
             for i, b in enumerate(full_rows):
                 chosen_by_row[b] = mx.random.categorical(
@@ -978,11 +1150,15 @@ def _step_batch_round(
     batch_cache: list[Any],
     *,
     effective_depth: int,
+    isolate_slot_errors: bool = False,
 ) -> tuple[list[_BatchSlot], list[_BatchSlot]]:
     """Run one shared-weight speculative (or AR) round across ``active`` slots.
 
     Returns ``(still_active, newly_finished)``. Mutates ``batch_cache`` in place
     with per-row ragged rollback and filters out any finished/cancelled slots.
+    When ``isolate_slot_errors=True``, per-slot sampling/numerical/callback errors
+    are captured onto ``slot.slot_error`` and that slot is retired cleanly without
+    terminating healthy sibling slots.
     """
     round_started = time.perf_counter()
     B = len(active)
@@ -1010,7 +1186,11 @@ def _step_batch_round(
         for idx, slot in enumerate(active):
             if slot.is_greedy and not slot.steer_active:
                 ar_greedy.append(idx)
-            elif slot.is_standard_sampled and 0 < int(slot.sampler.top_k or 0) < V:
+            elif (
+                slot.is_standard_sampled
+                and 0 < int(slot.sampler.top_k or 0) <= _MAX_SPARSE_TOPK
+                and int(slot.sampler.top_k) < V
+            ):
                 ar_topk.append((idx, slot))
             elif slot.is_standard_sampled:
                 ar_full.append((idx, slot))
@@ -1032,7 +1212,10 @@ def _step_batch_round(
         if ar_full:
             f_idxs = [b for b, _ in ar_full]
             f_sel = logits[:, 0] if (len(f_idxs) == B and f_idxs == list(range(B))) else logits[mx.array(f_idxs, dtype=mx.int32), 0]
-            f_probs, f_bad = _gpu_full_probs_from_logits(f_sel, [s.sampler for _, s in ar_full])
+            f_probs, f_bad_raw, f_ambig = _gpu_full_probs_from_logits(
+                f_sel, [s.sampler for _, s in ar_full], return_ambiguous=True
+            )
+            f_bad = mx.logical_or(f_bad_raw, f_ambig)
             f_log_p = mx.where(f_probs > 0.0, mx.log(mx.maximum(f_probs, 1e-45)), -mx.inf)
             f_toks = []
             for i, (_, slot) in enumerate(ar_full):
@@ -1079,42 +1262,50 @@ def _step_batch_round(
                 slot.finished = True
                 finished.append(slot)
                 continue
-            if idx in ar_topk_pos:
-                ti = ar_topk_pos[idx]
-                dist = (
-                    None
-                    if t_bad_np[ti, 0]
-                    else _sparse_distribution_from_topk_candidates(
-                        t_ids_np[ti, 0],
-                        t_vals_np[ti, 0],
-                        vocab_size=V,
-                        config=slot.sampler,
-                        sum_exp_full=(float(t_se_np[ti, 0]) if t_se_np is not None else None),
+            try:
+                if idx in ar_topk_pos:
+                    ti = ar_topk_pos[idx]
+                    dist = (
+                        None
+                        if t_bad_np[ti, 0]
+                        else _sparse_distribution_from_topk_candidates(
+                            t_ids_np[ti, 0],
+                            t_vals_np[ti, 0],
+                            vocab_size=V,
+                            config=slot.sampler,
+                            sum_exp_full=(float(t_se_np[ti, 0]) if t_se_np is not None else None),
+                        )
                     )
-                )
-                if dist is not None:
-                    tok = sample_from_distribution(dist, slot.rng)
+                    if dist is not None:
+                        tok = sample_from_distribution(dist, slot.rng)
+                        slot.observe_emitted(tok)
+                    else:
+                        tok = slot.draw_exact_fp64(logits[idx, 0], working=slot.tokens)
+                elif idx in ar_full_pos:
+                    fi = ar_full_pos[idx]
+                    if not f_bad_list[fi]:
+                        tok = f_drawn_list[fi]
+                        slot.observe_emitted(tok)
+                    else:
+                        tok = slot.draw_exact_fp64(logits[idx, 0], working=slot.tokens)
+                elif greedy_toks is not None and slot.is_greedy and not slot.steer_active:
+                    tok = greedy_toks[idx]
                     slot.observe_emitted(tok)
                 else:
                     tok = slot.draw_from_logits(logits[idx, 0], working=slot.tokens)
-            elif idx in ar_full_pos:
-                fi = ar_full_pos[idx]
-                if not f_bad_list[fi]:
-                    tok = f_drawn_list[fi]
-                    slot.observe_emitted(tok)
-                else:
-                    tok = slot.draw_from_logits(logits[idx, 0], working=slot.tokens)
-            elif greedy_toks is not None and slot.is_greedy and not slot.steer_active:
-                tok = greedy_toks[idx]
-                slot.observe_emitted(tok)
-            else:
-                tok = slot.draw_from_logits(logits[idx, 0], working=slot.tokens)
-            slot.tokens.append(tok)
-            if slot.guard is not None:
-                slot.guard.observe(slot.tokens)
-            if slot.repetition is not None:
-                slot.repetition.observe(slot.tokens[:-1], [tok])
-            slot.stream([tok])
+                slot.tokens.append(tok)
+                if slot.guard is not None:
+                    slot.guard.observe(slot.tokens)
+                if slot.repetition is not None:
+                    slot.repetition.observe(slot.tokens[:-1], [tok])
+                slot.stream([tok])
+            except Exception as slot_exc:
+                if not (isolate_slot_errors or slot.isolate_errors):
+                    raise
+                slot.slot_error = slot_exc
+                slot.finished = True
+                finished.append(slot)
+                continue
             if slot.should_stop():
                 slot.finished = True
                 finished.append(slot)
@@ -1144,7 +1335,9 @@ def _step_batch_round(
         "full_rows": [],
         "full_pos": {},
         "sparse_steps": [],
+        "sparse_bad_steps": [],
         "full_steps": [],
+        "full_bad_steps": [],
     }
 
     anchor_arr = mx.array(anchors, dtype=mx.int32)
@@ -1206,8 +1399,8 @@ def _step_batch_round(
 
     # Classify each slot's target verification lane:
     #   - "greedy": plain greedy -> mx.argmax on GPU (tens of bytes)
-    #   - "topk": standard sampled with 0 < top_k < V -> compact [N, W, k+4] GPU top-K (~1.5 KB)
-    #   - "full_gpu": standard sampled with top_k == 0 -> GPU softmax/top_p/min_p + residual/bonus draw
+    #   - "topk": standard sampled with 0 < top_k <= _MAX_SPARSE_TOPK < V -> compact [N, W, k+4]
+    #   - "full_gpu": standard sampled with top_k == 0 or large top_k > _MAX_SPARSE_TOPK
     #   - "fallback": constrained / penalized / logit_bias / repetition_penalty / steering
     V = int(logits.shape[-1])
     target_kind: list[str] = []
@@ -1219,7 +1412,11 @@ def _step_batch_round(
         if slot.is_greedy and not slot.steer_active:
             target_kind.append("greedy")
             greedy_rows.append(b)
-        elif slot.is_standard_sampled and 0 < int(slot.sampler.top_k or 0) < V:
+        elif (
+            slot.is_standard_sampled
+            and 0 < int(slot.sampler.top_k or 0) <= _MAX_SPARSE_TOPK
+            and int(slot.sampler.top_k) < V
+        ):
             target_kind.append("topk")
             topk_slots.append((b, slot))
         elif slot.is_standard_sampled:
@@ -1250,6 +1447,37 @@ def _step_batch_round(
 
     # Build ALL GPU-side verification reductions lazily BEFORE the single round sync!
     to_sync: list[mx.array] = []
+
+    # Per-slot non-finite draft flag (1D [B] bool carried in the single round sync).
+    draft_bad_gpu: mx.array | None = None
+    if has_draft_sparse or has_draft_full:
+        sparse_bad_any = (
+            mx.any(mx.stack(draft_state["sparse_bad_steps"], axis=0), axis=0)
+            if has_draft_sparse and len(draft_state["sparse_bad_steps"]) == proposal_k
+            else None
+        )
+        full_bad_any = (
+            mx.any(mx.stack(draft_state["full_bad_steps"], axis=0), axis=0)
+            if has_draft_full and len(draft_state["full_bad_steps"]) == proposal_k
+            else None
+        )
+        false_1 = mx.array([False], dtype=mx.bool_)
+        bad_parts: list[mx.array] = []
+        for b in range(B):
+            dkind_b = draft_state["row_kind"][b]
+            if draft_modes[b] == "copy":
+                bad_parts.append(false_1)
+            elif dkind_b == "sparse_topk" and sparse_bad_any is not None:
+                si = draft_state["sparse_pos"][b]
+                bad_parts.append(sparse_bad_any[si : si + 1])
+            elif dkind_b == "full_gpu" and full_bad_any is not None:
+                fi = draft_state["full_pos"][b]
+                bad_parts.append(full_bad_any[fi : fi + 1])
+            else:
+                bad_parts.append(false_1)
+        draft_bad_gpu = mx.concatenate(bad_parts, axis=0)
+        to_sync.append(draft_bad_gpu)
+
     argmax_arr: mx.array | None = None
     if greedy_rows:
         argmax_arr = mx.argmax(logits, axis=-1)
@@ -1281,7 +1509,7 @@ def _step_batch_round(
                 cross_q_cand_gpu[b] = qc_b
                 to_sync.extend((qd_b, qc_b))
 
-    # Full-vocab GPU verification for standard-sampled top_k == 0 slots.
+    # Full-vocab GPU verification for standard-sampled top_k == 0 and large top_k slots.
     full_p_d_gpu = full_q_d_gpu = full_drawn_gpu = full_bad_gpu = None
     full_pos = {b: i for i, (b, _) in enumerate(full_gpu_slots)}
     if full_gpu_slots:
@@ -1291,9 +1519,10 @@ def _step_batch_round(
             if (len(f_idxs) == B and f_idxs == list(range(B)))
             else logits[mx.array(f_idxs, dtype=mx.int32)]
         )
-        f_probs, full_bad_gpu = _gpu_full_probs_from_logits(
-            f_sel, [s.sampler for _, s in full_gpu_slots]
+        f_probs, full_bad_raw, full_ambig_gpu = _gpu_full_probs_from_logits(
+            f_sel, [s.sampler for _, s in full_gpu_slots], return_ambiguous=True
         )
+        full_bad_gpu = mx.logical_or(full_bad_raw, full_ambig_gpu)
         p_d_rows = []
         q_d_rows = []
         drawn_rows = []
@@ -1369,6 +1598,9 @@ def _step_batch_round(
     settle_owner_work(*to_sync)
     if proposals_list is None:
         proposals_list = [[int(t) for t in row[1:]] for row in blocks.tolist()]
+    draft_bad_list = (
+        [bool(x) for x in draft_bad_gpu.tolist()] if draft_bad_gpu is not None else None
+    )
     argmax_grid = (
         [[int(t) for t in row] for row in argmax_arr.tolist()]
         if argmax_arr is not None
@@ -1395,6 +1627,33 @@ def _step_batch_round(
     }
     verify_forward_s = max(0.0, time.perf_counter() - verify_started)
 
+    def _draft_dist_for_fallback(
+        b_idx: int, pos_idx: int, d_tok_id: int, vocab_sz: int
+    ) -> np.ndarray | SparseDistribution:
+        dk = draft_state["row_kind"][b_idx]
+        if draft_modes[b_idx] == "copy" or dk == "one_hot":
+            return SparseDistribution.one_hot(d_tok_id, vocab_sz)
+        if dk == "sparse_topk" and has_draft_sparse:
+            si_local = draft_state["sparse_pos"][b_idx]
+            if draft_s_ids_np is not None and draft_s_probs_np is not None:
+                d_ids_r = draft_s_ids_np[si_local, pos_idx]
+                d_probs_r = draft_s_probs_np[si_local, pos_idx]
+            else:
+                d_ids_g = draft_sparse_ids_gpu[si_local, pos_idx]
+                d_probs_g = draft_sparse_probs_gpu[si_local, pos_idx]
+                settle_owner_work(d_ids_g, d_probs_g)
+                d_ids_r = np.asarray(d_ids_g, dtype=np.int64)
+                d_probs_r = np.asarray(d_probs_g, dtype=np.float64)
+            d_keep_r = d_probs_r > 0.0
+            return SparseDistribution(d_ids_r[d_keep_r], d_probs_r[d_keep_r], vocab_sz)
+        if dk == "full_gpu" and has_draft_full:
+            if b_idx in fallback_draft_full_np:
+                return fallback_draft_full_np[b_idx][pos_idx]
+            q_row = draft_full_gpu[draft_state["full_pos"][b_idx], pos_idx]
+            settle_owner_work(q_row)
+            return np.asarray(q_row, dtype=np.float64)
+        return SparseDistribution.one_hot(d_tok_id, vocab_sz)
+
     emitted_by_row: list[list[int]] = [[] for _ in range(B)]
     kept_by_row: list[int] = [1] * B
     accepted_by_row: list[int] = [0] * B
@@ -1416,219 +1675,211 @@ def _step_batch_round(
         dkind = draft_state["row_kind"][b]
         has_guard = slot.guard is not None
 
-        for pos in range(proposal_k):
-            if len(slot.tokens) + len(emitted) >= slot.request.max_tokens:
-                stopped_b = True
-                break
-            if slot.request.cancel_requested():
-                slot.cancelled = True
-                stopped_b = True
-                break
-            working = [*slot.tokens, *emitted] if has_guard else None
-            d_tok = guesses[pos]
-            overlay = slot.overlay_for(working) if has_guard else None
-            if slot.is_greedy and overlay is None:
-                t_tok = (
-                    row_argmax[pos]
-                    if row_argmax is not None
-                    else int(mx.argmax(row_logits[pos]).item())
+        try:
+            if draft_bad_list is not None and draft_bad_list[b]:
+                raise NonFiniteLogitsError(
+                    "non-finite logits in batched sampled drafter",
+                    vocab_size=V,
                 )
-                if t_tok == d_tok:
-                    token = d_tok
-                    was_accepted = True
-                else:
-                    token = t_tok
-                    was_accepted = False
-            elif tkind == "topk" and overlay is None:
-                ti = topk_pos[b]
-                target_sp = (
-                    None
-                    if topk_bad_np[ti, pos]
-                    else _sparse_distribution_from_topk_candidates(
-                        topk_ids_np[ti, pos],
-                        topk_vals_np[ti, pos],
-                        vocab_size=V,
-                        config=slot.sampler,
-                        sum_exp_full=(
-                            float(topk_se_np[ti, pos]) if topk_se_np is not None else None
-                        ),
+
+            for pos in range(proposal_k):
+                if len(slot.tokens) + len(emitted) >= slot.request.max_tokens:
+                    stopped_b = True
+                    break
+                if slot.request.cancel_requested():
+                    slot.cancelled = True
+                    stopped_b = True
+                    break
+                working = [*slot.tokens, *emitted] if has_guard else None
+                d_tok = guesses[pos]
+                overlay = slot.overlay_for(working) if has_guard else None
+                if slot.is_greedy and overlay is None:
+                    t_tok = (
+                        row_argmax[pos]
+                        if row_argmax is not None
+                        else int(mx.argmax(row_logits[pos]).item())
                     )
-                )
-                if target_sp is not None:
-                    if b in cross_q_d_np:
-                        q_map = {
-                            int(tid): float(qv)
-                            for tid, qv in zip(
-                                topk_ids_np[ti, pos], cross_q_cand_np[b][pos]
-                            )
-                        }
-                        q_on_t = np.array(
-                            [q_map.get(int(t), 0.0) for t in target_sp.token_ids],
-                            dtype=np.float64,
-                        )
-                        token, was_accepted = _verify_sparse_target_with_q_subset(
-                            target_sp,
-                            float(cross_q_d_np[b][pos]),
-                            q_on_t,
-                            d_tok,
-                            slot.rng,
-                        )
-                    else:
-                        if draft_modes[b] == "copy" or dkind != "sparse_topk" or draft_s_ids_np is None:
-                            draft_q: np.ndarray | SparseDistribution = SparseDistribution.one_hot(
-                                d_tok, V
-                            )
-                        else:
-                            si = draft_state["sparse_pos"][b]
-                            d_ids_row = draft_s_ids_np[si, pos]
-                            d_probs_row = draft_s_probs_np[si, pos]
-                            d_keep = d_probs_row > 0.0
-                            draft_q = SparseDistribution(
-                                d_ids_row[d_keep], d_probs_row[d_keep], V
-                            )
-                        decision = verify_one_token(target_sp, draft_q, d_tok, slot.rng)
-                        token = int(decision.token_id)
-                        was_accepted = bool(decision.accepted)
-                else:
-                    # Rare tie spillover or non-finite row -> exact full-vocab fallback.
-                    target_p = slot.target_distribution(row_logits[pos], working=working)
-                    if draft_modes[b] == "copy" or dkind == "one_hot":
-                        draft_q = SparseDistribution.one_hot(d_tok, len(target_p))
-                    elif dkind == "sparse_topk" and draft_s_ids_np is not None:
-                        si = draft_state["sparse_pos"][b]
-                        d_ids_row = draft_s_ids_np[si, pos]
-                        d_probs_row = draft_s_probs_np[si, pos]
-                        d_keep = d_probs_row > 0.0
-                        draft_q = SparseDistribution(
-                            d_ids_row[d_keep], d_probs_row[d_keep], len(target_p)
-                        )
-                    elif dkind == "full_gpu" and has_draft_full:
-                        q_row = draft_full_gpu[draft_state["full_pos"][b], pos]
-                        settle_owner_work(q_row)
-                        draft_q = np.asarray(q_row, dtype=np.float64)
-                    else:
-                        draft_q = SparseDistribution.one_hot(d_tok, len(target_p))
-                    decision = verify_one_token(target_p, draft_q, d_tok, slot.rng)
-                    token = int(decision.token_id)
-                    was_accepted = bool(decision.accepted)
-            elif tkind == "full_gpu" and overlay is None:
-                fi = full_pos[b]
-                if not full_bad_np[fi, pos]:
-                    p_val = float(full_p_d_np[fi, pos])
-                    q_val = float(full_q_d_np[fi, pos])
-                    if q_val <= 0.0:
-                        accept_p = 1.0 if p_val > 0.0 else 0.0
-                    else:
-                        accept_p = min(1.0, p_val / q_val)
-                    if float(slot.rng.random()) <= accept_p:
+                    if t_tok == d_tok:
                         token = d_tok
                         was_accepted = True
                     else:
-                        token = int(full_drawn_np[fi, pos])
+                        token = t_tok
                         was_accepted = False
+                elif tkind == "topk" and overlay is None:
+                    ti = topk_pos[b]
+                    target_sp = (
+                        None
+                        if topk_bad_np[ti, pos]
+                        else _sparse_distribution_from_topk_candidates(
+                            topk_ids_np[ti, pos],
+                            topk_vals_np[ti, pos],
+                            vocab_size=V,
+                            config=slot.sampler,
+                            sum_exp_full=(
+                                float(topk_se_np[ti, pos]) if topk_se_np is not None else None
+                            ),
+                        )
+                    )
+                    if target_sp is not None:
+                        if b in cross_q_d_np:
+                            q_map = {
+                                int(tid): float(qv)
+                                for tid, qv in zip(
+                                    topk_ids_np[ti, pos], cross_q_cand_np[b][pos]
+                                )
+                            }
+                            q_on_t = np.array(
+                                [q_map.get(int(t), 0.0) for t in target_sp.token_ids],
+                                dtype=np.float64,
+                            )
+                            token, was_accepted = _verify_sparse_target_with_q_subset(
+                                target_sp,
+                                float(cross_q_d_np[b][pos]),
+                                q_on_t,
+                                d_tok,
+                                slot.rng,
+                            )
+                        else:
+                            if draft_modes[b] == "copy" or dkind != "sparse_topk" or draft_s_ids_np is None:
+                                draft_q: np.ndarray | SparseDistribution = SparseDistribution.one_hot(
+                                    d_tok, V
+                                )
+                            else:
+                                si = draft_state["sparse_pos"][b]
+                                d_ids_row = draft_s_ids_np[si, pos]
+                                d_probs_row = draft_s_probs_np[si, pos]
+                                d_keep = d_probs_row > 0.0
+                                draft_q = SparseDistribution(
+                                    d_ids_row[d_keep], d_probs_row[d_keep], V
+                                )
+                            decision = verify_one_token(target_sp, draft_q, d_tok, slot.rng)
+                            token = int(decision.token_id)
+                            was_accepted = bool(decision.accepted)
+                    else:
+                        # Rare tie spillover, FP32 nucleus boundary, or non-finite row -> exact FP64 fallback.
+                        target_p = slot.target_distribution(row_logits[pos], working=working)
+                        draft_q = _draft_dist_for_fallback(b, pos, d_tok, len(target_p))
+                        decision = verify_one_token(target_p, draft_q, d_tok, slot.rng)
+                        token = int(decision.token_id)
+                        was_accepted = bool(decision.accepted)
+                elif tkind == "full_gpu" and overlay is None:
+                    fi = full_pos[b]
+                    if not full_bad_np[fi, pos]:
+                        p_val = float(full_p_d_np[fi, pos])
+                        q_val = float(full_q_d_np[fi, pos])
+                        if q_val <= 0.0:
+                            accept_p = 1.0 if p_val > 0.0 else 0.0
+                        else:
+                            accept_p = min(1.0, p_val / q_val)
+                        if float(slot.rng.random()) <= accept_p:
+                            token = d_tok
+                            was_accepted = True
+                        else:
+                            token = int(full_drawn_np[fi, pos])
+                            was_accepted = False
+                    else:
+                        # Non-finite row OR rare FP32 nucleus/cutoff boundary -> exact FP64 recompute.
+                        target_p = slot.target_distribution(row_logits[pos], working=working)
+                        draft_q = _draft_dist_for_fallback(b, pos, d_tok, len(target_p))
+                        decision = verify_one_token(target_p, draft_q, d_tok, slot.rng)
+                        token = int(decision.token_id)
+                        was_accepted = bool(decision.accepted)
                 else:
-                    # Non-finite target row -> trigger exact NonFiniteLogitsError census.
                     target_p = slot.target_distribution(row_logits[pos], working=working)
-                    draft_q = SparseDistribution.one_hot(d_tok, len(target_p))
+                    draft_q = _draft_dist_for_fallback(b, pos, d_tok, len(target_p))
                     decision = verify_one_token(target_p, draft_q, d_tok, slot.rng)
                     token = int(decision.token_id)
                     was_accepted = bool(decision.accepted)
-            else:
-                target_p = slot.target_distribution(row_logits[pos], working=working)
-                if draft_modes[b] == "copy" or dkind == "one_hot":
-                    draft_q = SparseDistribution.one_hot(d_tok, len(target_p))
-                elif dkind == "sparse_topk" and draft_s_ids_np is not None:
-                    si = draft_state["sparse_pos"][b]
-                    d_ids_row = draft_s_ids_np[si, pos]
-                    d_probs_row = draft_s_probs_np[si, pos]
-                    d_keep = d_probs_row > 0.0
-                    draft_q = SparseDistribution(
-                        d_ids_row[d_keep], d_probs_row[d_keep], len(target_p)
-                    )
-                elif b in fallback_draft_full_np:
-                    draft_q = fallback_draft_full_np[b][pos]
-                else:
-                    draft_q = SparseDistribution.one_hot(d_tok, len(target_p))
-                decision = verify_one_token(target_p, draft_q, d_tok, slot.rng)
-                token = int(decision.token_id)
-                was_accepted = bool(decision.accepted)
 
-            slot.observe_emitted(token)
-            emitted.append(token)
-            repeated = (
-                slot.repetition is not None
-                and slot.repetition.observe(slot.tokens, emitted) is not None
-            )
-            engaged_now = False
-            if has_guard:
-                slot.guard.observe([*slot.tokens, *emitted])
-                engaged_now = slot.guard.steering_active
-            stopping = (
-                repeated
-                or token in slot.stop
-                or (slot.request.constraint is not None and slot.request.constraint.stopped)
-                or len(slot.tokens) + len(emitted) >= slot.request.max_tokens
-            )
-            if was_accepted:
-                if engaged_now and not stopping:
-                    # Thinking-budget steering engaged: leave this final emitted
-                    # token pending (uncommitted in kept_b) so the next round
-                    # feeds it once as anchor with steering active.
+                slot.observe_emitted(token)
+                emitted.append(token)
+                repeated = (
+                    slot.repetition is not None
+                    and slot.repetition.observe(slot.tokens, emitted) is not None
+                )
+                engaged_now = False
+                if has_guard:
+                    slot.guard.observe([*slot.tokens, *emitted])
+                    engaged_now = slot.guard.steering_active
+                stopping = (
+                    repeated
+                    or token in slot.stop
+                    or (slot.request.constraint is not None and slot.request.constraint.stopped)
+                    or len(slot.tokens) + len(emitted) >= slot.request.max_tokens
+                )
+                if was_accepted:
+                    if engaged_now and not stopping:
+                        # Thinking-budget steering engaged: leave this final emitted
+                        # token pending (uncommitted in kept_b) so the next round
+                        # feeds it once as anchor with steering active.
+                        stopped_b = True
+                        break
+                    accepted_b += 1
+                    kept_b += 1
+                else:
+                    rejected_b += 1
                     stopped_b = True
                     break
-                accepted_b += 1
-                kept_b += 1
-            else:
-                rejected_b += 1
-                stopped_b = True
-                break
-            if stopping:
-                stopped_b = True
-                break
+                if stopping:
+                    stopped_b = True
+                    break
 
-        # All proposals accepted without hitting a stop or budget -> draw bonus token.
-        if (
-            not stopped_b
-            and not slot.cancelled
-            and len(slot.tokens) + len(emitted) < slot.request.max_tokens
-        ):
-            working = [*slot.tokens, *emitted] if has_guard else None
-            overlay = slot.overlay_for(working) if has_guard else None
-            if slot.is_greedy and overlay is None and row_argmax is not None:
-                bonus = row_argmax[proposal_k]
-                slot.observe_emitted(bonus)
-            elif tkind == "topk" and overlay is None:
-                ti = topk_pos[b]
-                bonus_sp = (
-                    None
-                    if topk_bad_np[ti, proposal_k]
-                    else _sparse_distribution_from_topk_candidates(
-                        topk_ids_np[ti, proposal_k],
-                        topk_vals_np[ti, proposal_k],
-                        vocab_size=V,
-                        config=slot.sampler,
-                        sum_exp_full=(
-                            float(topk_se_np[ti, proposal_k])
-                            if topk_se_np is not None
-                            else None
-                        ),
-                    )
-                )
-                if bonus_sp is not None:
-                    bonus = sample_from_distribution(bonus_sp, slot.rng)
+            # All proposals accepted without hitting a stop or budget -> draw bonus token.
+            if (
+                not stopped_b
+                and not slot.cancelled
+                and len(slot.tokens) + len(emitted) < slot.request.max_tokens
+            ):
+                working = [*slot.tokens, *emitted] if has_guard else None
+                overlay = slot.overlay_for(working) if has_guard else None
+                if slot.is_greedy and overlay is None and row_argmax is not None:
+                    bonus = row_argmax[proposal_k]
                     slot.observe_emitted(bonus)
+                elif tkind == "topk" and overlay is None:
+                    ti = topk_pos[b]
+                    bonus_sp = (
+                        None
+                        if topk_bad_np[ti, proposal_k]
+                        else _sparse_distribution_from_topk_candidates(
+                            topk_ids_np[ti, proposal_k],
+                            topk_vals_np[ti, proposal_k],
+                            vocab_size=V,
+                            config=slot.sampler,
+                            sum_exp_full=(
+                                float(topk_se_np[ti, proposal_k])
+                                if topk_se_np is not None
+                                else None
+                            ),
+                        )
+                    )
+                    if bonus_sp is not None:
+                        bonus = sample_from_distribution(bonus_sp, slot.rng)
+                        slot.observe_emitted(bonus)
+                    else:
+                        bonus = slot.draw_exact_fp64(row_logits[proposal_k], working=working)
+                elif tkind == "full_gpu" and overlay is None:
+                    if not full_bad_np[full_pos[b], proposal_k]:
+                        bonus = int(full_drawn_np[full_pos[b], proposal_k])
+                        slot.observe_emitted(bonus)
+                    else:
+                        bonus = slot.draw_exact_fp64(row_logits[proposal_k], working=working)
                 else:
                     bonus = slot.draw_from_logits(row_logits[proposal_k], working=working)
-            elif tkind == "full_gpu" and overlay is None and not full_bad_np[full_pos[b], proposal_k]:
-                bonus = int(full_drawn_np[full_pos[b], proposal_k])
-                slot.observe_emitted(bonus)
-            else:
-                bonus = slot.draw_from_logits(row_logits[proposal_k], working=working)
-            emitted.append(bonus)
-            if slot.repetition is not None:
-                slot.repetition.observe(slot.tokens, emitted)
-            if has_guard:
-                slot.guard.observe([*slot.tokens, *emitted])
+                emitted.append(bonus)
+                if slot.repetition is not None:
+                    slot.repetition.observe(slot.tokens, emitted)
+                if has_guard:
+                    slot.guard.observe([*slot.tokens, *emitted])
+        except Exception as slot_exc:
+            if not (isolate_slot_errors or slot.isolate_errors):
+                raise
+            slot.slot_error = slot_exc
+            slot.finished = True
+            emitted_by_row[b] = []
+            kept_by_row[b] = 1
+            accepted_by_row[b] = 0
+            rejected_by_row[b] = 0
+            continue
 
         emitted_by_row[b] = emitted
         kept_by_row[b] = kept_b
@@ -1655,6 +1906,10 @@ def _step_batch_round(
     finished = []
     keep_indices = []
     for b, slot in enumerate(active):
+        if slot.slot_error is not None:
+            slot.finished = True
+            finished.append(slot)
+            continue
         emitted = emitted_by_row[b]
         slot.tokens.extend(emitted)
         slot.rounds += 1
@@ -1680,11 +1935,70 @@ def _step_batch_round(
     return still_active, finished
 
 
+def _check_decode_round_memory(
+    batch_cache: list[Any] | None,
+    next_step_tokens: int,
+    *,
+    pressure_abort_check: Callable[[], bool] | None = None,
+    decode_growth_check: Callable[[int], bool | tuple[bool, Any]] | None = None,
+    state: Any = None,
+) -> None:
+    """Honor sustained-pressure abort and reprice global KV bank growth before a decode round.
+
+    Zero overhead on steady-state rounds: checks only a fast boolean for sustained
+    pressure and integer capacity bounds on global KV banks; calls the memory
+    headroom callback ONLY when at least one global KV bank is about to grow.
+    """
+    if pressure_abort_check is not None and pressure_abort_check():
+        raise MemoryError(
+            "insufficient memory: sustained critical memory pressure during batched decode; "
+            "aborted before exceeding memory budget"
+        )
+    growth_bytes = estimate_batch_kv_growth_bytes(batch_cache, next_step_tokens)
+    if growth_bytes <= 0:
+        return
+    if decode_growth_check is not None:
+        verdict = decode_growth_check(growth_bytes)
+        if isinstance(verdict, tuple):
+            ok = bool(verdict[0])
+            reason = (
+                str(verdict[1].get("reason", "memory_limit"))
+                if isinstance(verdict[1], dict)
+                else str(verdict[1])
+            )
+        else:
+            ok = bool(verdict)
+            reason = "memory_limit"
+        if not ok:
+            raise MemoryError(
+                f"insufficient memory: batched KV bank growth (+{growth_bytes} bytes) "
+                f"refused ({reason}) before exceeding memory budget"
+            )
+        return
+    if state is None or bool(getattr(state, "allow_swap", False)):
+        return
+    caps = getattr(state, "metal_memory_caps", None)
+    limit = int(caps.get("memory_limit_bytes") or 0) if isinstance(caps, dict) else 0
+    if limit <= 0:
+        return
+    try:
+        active = int(mx.get_active_memory())
+    except Exception:
+        active = 0
+    if active > 0 and (active + growth_bytes) > int(limit * 0.97):
+        raise MemoryError(
+            f"insufficient memory: batched KV bank growth (+{growth_bytes} bytes) "
+            f"would exceed memory budget ({limit} bytes)"
+        )
+
+
 def generate_batch(
     rt: Any,
     requests: Sequence[InklingBatchRequest],
     *,
     depth: int | None = None,
+    pressure_abort_check: Callable[[], bool] | None = None,
+    decode_growth_check: Callable[[int], bool | tuple[bool, Any]] | None = None,
 ) -> list[InklingBatchResult]:
     """Run concurrent Inkling 2 Mini requests in one shared-weight speculative batch.
 
@@ -1718,26 +2032,55 @@ def generate_batch(
     results: list[InklingBatchResult | None] = [None] * len(reqs)
     slot_index: dict[int, int] = {id(slot): idx for idx, slot in enumerate(slots)}
     active: list[_BatchSlot] = []
-    for idx, slot in enumerate(slots):
-        _prefill_slot(rt, slot)
-        if slot.finished:
-            slot.cache = None
-            results[idx] = slot.finalize(rt, effective_depth=effective_depth)
-        else:
-            active.append(slot)
-
-    if active:
-        batch_cache = merge_inkling_caches([slot.cache for slot in active])
-        for slot in active:
-            slot.cache = None
-        while active:
-            active, newly_finished = _step_batch_round(
-                rt, active, batch_cache, effective_depth=effective_depth
+    try:
+        for idx, slot in enumerate(slots):
+            slot.defer_prompt_commit = True
+            _prefill_slot(
+                rt,
+                slot,
+                abort_check=pressure_abort_check,
             )
-            for done_slot in newly_finished:
-                results[slot_index[id(done_slot)]] = done_slot.finalize(
-                    rt, effective_depth=effective_depth
+            if slot.finished:
+                if not slot.cancelled and slot.callback_error is None:
+                    slot.flush_prompt_commit(rt)
+                else:
+                    slot._pending_prompt_commit = None
+                slot.cache = None
+                results[idx] = slot.finalize(rt, effective_depth=effective_depth)
+            else:
+                active.append(slot)
+
+        if active:
+            batch_cache = merge_inkling_caches([slot.cache for slot in active])
+            for slot in active:
+                try:
+                    slot.flush_prompt_commit(rt)
+                finally:
+                    slot._pending_prompt_commit = None
+                    slot.cache = None
+            next_step = (
+                1 + effective_depth
+                if (rt.drafter is not None and effective_depth > 0)
+                else 1
+            )
+            while active:
+                _check_decode_round_memory(
+                    batch_cache,
+                    next_step,
+                    pressure_abort_check=pressure_abort_check,
+                    decode_growth_check=decode_growth_check,
                 )
+                active, newly_finished = _step_batch_round(
+                    rt, active, batch_cache, effective_depth=effective_depth
+                )
+                for done_slot in newly_finished:
+                    results[slot_index[id(done_slot)]] = done_slot.finalize(
+                        rt, effective_depth=effective_depth
+                    )
+    finally:
+        for slot in slots:
+            slot._pending_prompt_commit = None
+            slot.cache = None
 
     return [res for res in results if res is not None]
 
@@ -1772,6 +2115,7 @@ class InklingMTPBatchService:
         auto_schedule: bool = True,
         admission_check: Callable[..., bool | tuple[bool, Any]] | None = None,
         pressure_abort_check: Callable[[], bool] | None = None,
+        decode_growth_check: Callable[[int], bool | tuple[bool, Any]] | None = None,
     ) -> None:
         self.state = state
         self.decode_batch_max = max(2, int(decode_batch_max))
@@ -1780,6 +2124,7 @@ class InklingMTPBatchService:
         self.auto_schedule = bool(auto_schedule)
         self._admission_check = admission_check
         self._pressure_abort_check = pressure_abort_check
+        self._decode_growth_check = decode_growth_check
         self._condition = Condition()
         self._pending: list[_ServiceJob] = []
         self._active_count = 0
@@ -1840,7 +2185,11 @@ class InklingMTPBatchService:
                 RuntimeError("Inkling MTP batch service requires model_scheduler")
             )
             return
-        scheduler.submit_foreground(self._pump, batch_key="inkling_mtp_batch.pump")
+        try:
+            scheduler.submit_foreground(self._pump, batch_key="inkling_mtp_batch.pump")
+        except BaseException as exc:
+            self._fail_pending(exc)
+            raise
 
     def _cancel_exc(self, req: InklingBatchRequest) -> BaseException:
         if req.cancel_error is not None:
@@ -2031,9 +2380,19 @@ class InklingMTPBatchService:
         return (active + int(est["total_peak_delta_bytes"])) <= threshold
 
     def _run_continuous(self, initial_jobs: list[_ServiceJob]) -> None:
-        owned_jobs: list[_ServiceJob] = list(initial_jobs)
+        owned_jobs: dict[int, _ServiceJob] = {id(job): job for job in initial_jobs}
         active_pairs: list[tuple[_ServiceJob, _BatchSlot]] = []
         batch_cache: list[Any] | None = None
+
+        def _release_owned(job: _ServiceJob) -> None:
+            owned_jobs.pop(id(job), None)
+
+        def _fail_job(job: _ServiceJob, exc: BaseException) -> None:
+            try:
+                if not job.future.done():
+                    job.future.set_exception(exc)
+            finally:
+                _release_owned(job)
 
         try:
             rt = self.state.runtime
@@ -2051,8 +2410,7 @@ class InklingMTPBatchService:
                 built: list[tuple[_ServiceJob, _BatchSlot]] = []
                 for job in jobs:
                     if job.request.cancel_requested() or job.future.cancelled():
-                        if not job.future.done():
-                            job.future.set_exception(self._cancel_exc(job.request))
+                        _fail_job(job, self._cancel_exc(job.request))
                         continue
                     stops = (
                         default_stops
@@ -2065,6 +2423,8 @@ class InklingMTPBatchService:
                         verify_rows=verify_rows,
                         prompt_indexes=prompt_indexes,
                     )
+                    slot.isolate_errors = True
+                    slot.defer_prompt_commit = True
                     try:
                         _prefill_slot(
                             rt,
@@ -2072,50 +2432,85 @@ class InklingMTPBatchService:
                             abort_check=self._pressure_abort_check,
                         )
                     except BaseException as slot_exc:
+                        slot._pending_prompt_commit = None
                         slot.cache = None
                         if job.request.cancel_requested() or isinstance(
-                            slot_exc, PostcommitAbort
+                            slot_exc, (PostcommitAbort, NonFiniteLogitsError)
                         ):
-                            if not job.future.done():
-                                exc_out = (
-                                    self._cancel_exc(job.request)
-                                    if job.request.cancel_requested()
-                                    else slot_exc
-                                )
-                                job.future.set_exception(exc_out)
+                            exc_out = (
+                                self._cancel_exc(job.request)
+                                if job.request.cancel_requested()
+                                else slot_exc
+                            )
+                            _fail_job(job, exc_out)
                             continue
                         raise
-                    if slot.finished or slot.cancelled or job.request.cancel_requested():
-                        slot.cache = None
-                        if slot.callback_error is not None:
-                            if not job.future.done():
-                                job.future.set_exception(slot.callback_error)
-                        elif slot.cancelled or job.request.cancel_requested():
-                            if not job.future.done():
-                                job.future.set_exception(self._cancel_exc(job.request))
-                        else:
-                            res = slot.finalize(rt, effective_depth=effective_depth)
-                            self._publish_result(job, res)
+                    if (
+                        slot.finished
+                        or slot.cancelled
+                        or slot.callback_error is not None
+                        or slot.slot_error is not None
+                        or job.request.cancel_requested()
+                    ):
+                        try:
+                            if slot.slot_error is not None:
+                                _fail_job(job, slot.slot_error)
+                            elif slot.callback_error is not None:
+                                _fail_job(job, slot.callback_error)
+                            elif slot.cancelled or job.request.cancel_requested():
+                                _fail_job(job, self._cancel_exc(job.request))
+                            else:
+                                slot.flush_prompt_commit(rt)
+                                res = slot.finalize(rt, effective_depth=effective_depth)
+                                if slot.callback_error is not None:
+                                    _fail_job(job, slot.callback_error)
+                                else:
+                                    self._publish_result(job, res)
+                                    _release_owned(job)
+                        except BaseException as done_exc:
+                            _fail_job(job, done_exc)
+                        finally:
+                            slot._pending_prompt_commit = None
+                            slot.cache = None
                     else:
                         built.append((job, slot))
                 return built
 
             active_pairs = build_slots(initial_jobs)
+            initial_jobs = []
             if not active_pairs:
                 return
             with self._condition:
                 self._batched_runs += 1
             batch_cache = merge_inkling_caches([slot.cache for _, slot in active_pairs])
-            for _, slot in active_pairs:
-                slot.cache = None
+            for _, merged_slot in active_pairs:
+                try:
+                    merged_slot.flush_prompt_commit(rt)
+                finally:
+                    merged_slot._pending_prompt_commit = None
+                    merged_slot.cache = None
+            merged_slot = None
+
+            next_step = (
+                1 + effective_depth
+                if (rt.drafter is not None and effective_depth > 0)
+                else 1
+            )
 
             while active_pairs:
                 # Dynamically admit newly arriving requests up to decode_batch_max,
                 # pricing the padded batch merge delta before admitting each arrival.
                 room = self.decode_batch_max - len(active_pairs)
-                if room > 0:
+                if room > 0 and not (
+                    self._pressure_abort_check is not None
+                    and self._pressure_abort_check()
+                ):
                     candidates = self._pop_pending(room, wait=False)
                     if candidates:
+                        # Claim ownership IMMEDIATELY upon dequeue (before admission runs)
+                        # so an admission exception can never strand callers waiting forever.
+                        for cand in candidates:
+                            owned_jobs[id(cand)] = cand
                         cur_max_len = self._batch_cache_max_len(batch_cache, active_pairs)
                         admitted_arrivals: list[_ServiceJob] = []
                         deferred_arrivals: list[_ServiceJob] = []
@@ -2130,20 +2525,53 @@ class InklingMTPBatchService:
                                 deferred_arrivals.append(cand)
                         if deferred_arrivals:
                             self._requeue_front(deferred_arrivals)
+                            for djob in deferred_arrivals:
+                                _release_owned(djob)
                         if admitted_arrivals:
-                            owned_jobs.extend(admitted_arrivals)
                             new_pairs = build_slots(admitted_arrivals)
                             if new_pairs:
                                 new_cache = merge_inkling_caches(
-                                    [slot.cache for _, slot in new_pairs]
+                                    [pair_slot.cache for _, pair_slot in new_pairs]
                                 )
                                 try:
-                                    for _, slot in new_pairs:
-                                        slot.cache = None
+                                    for _pair_job, pair_slot in new_pairs:
+                                        try:
+                                            pair_slot.flush_prompt_commit(rt)
+                                        finally:
+                                            pair_slot._pending_prompt_commit = None
+                                            pair_slot.cache = None
                                     extend_inkling_batch_cache(batch_cache, new_cache)
                                 finally:
                                     new_cache = None
                                 active_pairs.extend(new_pairs)
+                        # Drop transient arrival references from this frame so completed
+                        # arrivals can be garbage-collected while long slots stay active.
+                        candidates = None
+                        cand = None
+                        admitted_arrivals = None
+                        deferred_arrivals = None
+                        djob = None
+                        new_pairs = None
+                        _pair_job = None
+                        pair_slot = None
+
+                # Honor sustained-pressure abort and reprice global KV bank growth
+                # BEFORE dispatching the next decode round.
+                try:
+                    _check_decode_round_memory(
+                        batch_cache,
+                        next_step,
+                        pressure_abort_check=self._pressure_abort_check,
+                        decode_growth_check=self._decode_growth_check,
+                        state=self.state,
+                    )
+                except MemoryError as mem_exc:
+                    with self._condition:
+                        self._last_error = f"{type(mem_exc).__name__}: {mem_exc}"
+                    for active_job, _ in active_pairs:
+                        _fail_job(active_job, mem_exc)
+                    active_pairs = []
+                    break
 
                 B = len(active_pairs)
                 with self._condition:
@@ -2154,34 +2582,53 @@ class InklingMTPBatchService:
                 job_by_slot = {id(slot): job for job, slot in active_pairs}
                 slots_in = [slot for _, slot in active_pairs]
                 still_active, newly_finished = _step_batch_round(
-                    rt, slots_in, batch_cache, effective_depth=effective_depth
+                    rt,
+                    slots_in,
+                    batch_cache,
+                    effective_depth=effective_depth,
                 )
                 with self._condition:
                     self._verify_rounds += 1
                 for done_slot in newly_finished:
                     done_job = job_by_slot[id(done_slot)]
-                    res = done_slot.finalize(rt, effective_depth=effective_depth)
-                    with self._condition:
-                        self._accepted_drafts += int(done_slot.accepted)
-                        self._rejected_drafts += int(done_slot.rejects)
-                    if done_slot.callback_error is not None:
-                        if not done_job.future.done():
-                            done_job.future.set_exception(done_slot.callback_error)
-                    else:
-                        self._publish_result(done_job, res)
+                    try:
+                        if done_slot.slot_error is not None:
+                            _fail_job(done_job, done_slot.slot_error)
+                            continue
+                        if done_slot.callback_error is not None:
+                            _fail_job(done_job, done_slot.callback_error)
+                            continue
+                        res = done_slot.finalize(rt, effective_depth=effective_depth)
+                        with self._condition:
+                            self._accepted_drafts += int(done_slot.accepted)
+                            self._rejected_drafts += int(done_slot.rejects)
+                        if done_slot.callback_error is not None:
+                            _fail_job(done_job, done_slot.callback_error)
+                        else:
+                            self._publish_result(done_job, res)
+                            _release_owned(done_job)
+                    except BaseException as done_exc:
+                        _fail_job(done_job, done_exc)
                 active_pairs = [(job_by_slot[id(s)], s) for s in still_active]
+                done_slot = None
+                done_job = None
+                newly_finished = None
+                job_by_slot = None
+                slots_in = None
+                still_active = None
         except BaseException as exc:
             with self._condition:
                 self._last_error = f"{type(exc).__name__}: {exc}"
-            for job in owned_jobs:
+            for job in list(owned_jobs.values()):
                 if not job.future.done():
                     job.future.set_exception(exc)
             raise
         finally:
             batch_cache = None
             for _, slot in active_pairs:
+                slot._pending_prompt_commit = None
                 slot.cache = None
-            for job in owned_jobs:
+            for job in list(owned_jobs.values()):
                 if not job.future.done():
                     if job.request.cancel_requested():
                         job.future.set_exception(self._cancel_exc(job.request))
@@ -2191,6 +2638,7 @@ class InklingMTPBatchService:
                                 f"Inkling batch job {job.request.request_id} ended without result"
                             )
                         )
+            owned_jobs.clear()
             with self._condition:
                 self._active_count = 0
 
@@ -2198,30 +2646,57 @@ class InklingMTPBatchService:
         jobs = self._pop_pending(self.decode_batch_max, wait=wait)
         if not jobs:
             return False
-        if len(jobs) == 1:
-            self._run_solo(jobs[0])
-            return True
-        # Price the padded batch merge before admitting concurrent slots; any
-        # candidate that would exceed safe memory headroom stays queued to run
-        # serially after the current batch/solo turn finishes.
-        admitted: list[_ServiceJob] = [jobs[0]]
-        deferred: list[_ServiceJob] = []
-        for cand in jobs[1:]:
-            if self._can_admit_concurrent(
-                admitted + [cand],
-                existing_batch_size=0,
-                existing_max_len=0,
-            ):
-                admitted.append(cand)
+        owned: dict[int, _ServiceJob] = {id(job): job for job in jobs}
+        try:
+            if len(jobs) == 1:
+                self._run_solo(jobs[0])
+                owned.pop(id(jobs[0]), None)
+                return True
+            # Price the padded batch merge before admitting concurrent slots; any
+            # candidate that would exceed safe memory headroom stays queued to run
+            # serially after the current batch/solo turn finishes.
+            admitted: list[_ServiceJob] = [jobs[0]]
+            deferred: list[_ServiceJob] = []
+            for cand in jobs[1:]:
+                if self._can_admit_concurrent(
+                    admitted + [cand],
+                    existing_batch_size=0,
+                    existing_max_len=0,
+                ):
+                    admitted.append(cand)
+                else:
+                    deferred.append(cand)
+            if deferred:
+                self._requeue_front(deferred)
+                for djob in deferred:
+                    owned.pop(id(djob), None)
+            if len(admitted) == 1:
+                self._run_solo(admitted[0])
+                owned.pop(id(admitted[0]), None)
             else:
-                deferred.append(cand)
-        if deferred:
-            self._requeue_front(deferred)
-        if len(admitted) == 1:
-            self._run_solo(admitted[0])
-        else:
-            self._run_continuous(admitted)
-        return True
+                self._run_continuous(admitted)
+                for ajob in admitted:
+                    owned.pop(id(ajob), None)
+            return True
+        except BaseException as exc:
+            with self._condition:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+            for job in list(owned.values()):
+                if not job.future.done():
+                    job.future.set_exception(exc)
+            raise
+        finally:
+            for job in list(owned.values()):
+                if not job.future.done():
+                    if job.request.cancel_requested():
+                        job.future.set_exception(self._cancel_exc(job.request))
+                    else:
+                        job.future.set_exception(
+                            RuntimeError(
+                                f"Inkling batch job {job.request.request_id} ended without result"
+                            )
+                        )
+            owned.clear()
 
     def _pump(self) -> None:
         try:

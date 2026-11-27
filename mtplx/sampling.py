@@ -392,17 +392,34 @@ def acceptance_probability(target_p: Distribution, draft_q: Distribution, token_
 def residual_distribution(target_p: Distribution, draft_q: Distribution) -> Distribution:
     if isinstance(target_p, SparseDistribution) or isinstance(draft_q, SparseDistribution):
         if isinstance(target_p, SparseDistribution) and isinstance(draft_q, SparseDistribution):
-            token_ids = np.union1d(target_p.token_ids, draft_q.token_ids).astype(np.int64)
-            residual = np.array(
-                [max(target_p.probability(int(token)) - draft_q.probability(int(token)), 0.0) for token in token_ids],
-                dtype=np.float64,
-            )
+            # max(p(x) - q(x), 0) is strictly zero outside supp(target_p); align
+            # supports via sorted searchsorted in O((|p| + |q|) log |q|) instead of O(|p|*|q|).
+            t_ids = target_p.token_ids
+            t_probs = target_p.probs
+            d_ids = draft_q.token_ids
+            d_probs = draft_q.probs
+            if d_ids.size > 1 and not bool(np.all(d_ids[:-1] <= d_ids[1:])):
+                d_order = np.argsort(d_ids, kind="mergesort")
+                d_ids = d_ids[d_order]
+                d_probs = d_probs[d_order]
+            pos = np.searchsorted(d_ids, t_ids, side="left")
+            in_bounds = pos < d_ids.size
+            safe_pos = np.where(in_bounds, pos, 0)
+            matched = in_bounds & (d_ids[safe_pos] == t_ids)
+            q_on_t = np.where(matched, d_probs[safe_pos], 0.0)
+            residual = np.maximum(t_probs - q_on_t, 0.0)
             residual = np.where(np.isfinite(residual) & (residual > 0), residual, 0.0)
             keep = residual > 0
-            total = residual[keep].sum()
+            total = float(residual[keep].sum())
             if not np.isfinite(total) or total <= 0:
                 return target_p
-            return SparseDistribution(token_ids[keep], residual[keep] / total, _vocab_size(target_p))
+            out_ids = t_ids[keep]
+            out_probs = residual[keep] / total
+            if out_ids.size > 1 and not bool(np.all(out_ids[:-1] <= out_ids[1:])):
+                out_order = np.argsort(out_ids, kind="mergesort")
+                out_ids = out_ids[out_order]
+                out_probs = out_probs[out_order]
+            return SparseDistribution(out_ids, out_probs, _vocab_size(target_p))
 
         dense_target = _as_dense(target_p)
         dense_draft = _as_dense(draft_q)

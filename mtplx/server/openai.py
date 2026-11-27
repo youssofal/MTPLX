@@ -4511,12 +4511,9 @@ class ServerState:
             from mtplx.models.inkling.batch_generation import InklingMTPBatchService
 
             sched_dict = scheduler_config.to_dict()
-            explicit_batch_max = max(
-                int(getattr(args, "decode_batch_max", None) or 0),
-                int(sched_dict.get("decode_batch_max") or 0),
-                int(sched_dict.get("max_active_requests") or 0),
+            inkling_batch_max = _resolve_inkling_decode_batch_max(
+                args, scheduler_config
             )
-            inkling_batch_max = explicit_batch_max if explicit_batch_max >= 2 else 8
             self.inkling_mtp_batch_service = InklingMTPBatchService(
                 self,
                 decode_batch_max=inkling_batch_max,
@@ -4524,6 +4521,9 @@ class ServerState:
                 depth=getattr(args, "depth", None),
                 admission_check=lambda **kw: _inkling_batch_can_admit_memory(self, **kw),
                 pressure_abort_check=lambda: _pressure_abort_requested(self),
+                decode_growth_check=lambda growth_bytes: _inkling_batch_can_grow_decode_memory(
+                    self, growth_bytes=growth_bytes
+                ),
             )
             if scheduler_config.mode == SchedulerMode.MTP_BATCH:
                 _startup_line(
@@ -32921,6 +32921,105 @@ def _finalize_inkling_mtp_batch_generation(
     return generated
 
 
+def _resolve_inkling_decode_batch_max(
+    args: Any,
+    scheduler_config: BatchSchedulerConfig,
+) -> int:
+    """Resolve the Inkling MTP batch cap, honoring explicit CLI limits before defaults.
+
+    When both ``--decode-batch-max`` and ``--max-active-requests`` are explicitly
+    supplied, takes ``min`` so a stricter cap always wins. When only one is
+    explicitly supplied, honors that cap even if a preset (such as ``throughput``)
+    would otherwise default the other limit higher. Applies the Inkling default
+    of 8 only when neither explicit limit was supplied.
+    """
+    explicit_limits: list[int] = []
+    raw_decode_max = getattr(args, "decode_batch_max", None)
+    if raw_decode_max is None:
+        raw_decode_max = getattr(scheduler_config, "decode_batch_max", None)
+    if raw_decode_max is not None and int(raw_decode_max) > 0:
+        explicit_limits.append(int(raw_decode_max))
+
+    raw_active_max = getattr(args, "max_active_requests", None)
+    if raw_active_max is None:
+        raw_active_max = getattr(scheduler_config, "max_active_requests", None)
+    if raw_active_max is not None and int(raw_active_max) > 0:
+        explicit_limits.append(int(raw_active_max))
+
+    if explicit_limits:
+        return max(2, min(explicit_limits))
+
+    sched_dict = scheduler_config.to_dict()
+    preset_limits = [
+        int(v)
+        for v in (
+            sched_dict.get("decode_batch_max"),
+            sched_dict.get("max_active_requests"),
+        )
+        if v is not None and int(v) >= 2
+    ]
+    if preset_limits:
+        return min(preset_limits)
+    return 8
+
+
+def _inkling_batch_can_grow_decode_memory(
+    state: ServerState,
+    *,
+    growth_bytes: int,
+) -> tuple[bool, dict[str, Any]]:
+    """Check engine and macOS memory headroom before growing a batched global KV bank."""
+    needed = max(0, int(growth_bytes))
+    if needed <= 0:
+        return True, {"reason": "no_growth", "needed_bytes": 0}
+    if not _prefill_admission_shed_enabled():
+        return True, {"reason": "admission_disabled", "needed_bytes": needed}
+    if bool(getattr(state, "allow_swap", False)):
+        return True, {"reason": "allow_swap", "needed_bytes": needed}
+    caps = getattr(state, "metal_memory_caps", None)
+    limit = int(caps.get("memory_limit_bytes") or 0) if isinstance(caps, dict) else 0
+    if limit <= 0:
+        return True, {"reason": "no_limit", "needed_bytes": needed}
+    if _pressure_abort_requested(state):
+        return False, {"reason": "pressure_abort", "needed_bytes": needed}
+    stats = _mlx_memory_stats_live()
+    if _allocator_reading_failure(stats) is not None:
+        return True, {"reason": "allocator_reading_unavailable", "needed_bytes": needed}
+    active = int(stats.get("active_memory_bytes") or 0)
+    cache = int(stats.get("cache_memory_bytes") or 0)
+    if active <= 0:
+        return True, {"reason": "no_active_memory", "needed_bytes": needed}
+    live, _fields = _footprint_floor(state, limit=limit, allocator_bytes=active + cache)
+    engine = int(live) - cache
+    threshold = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
+    if engine + needed > threshold:
+        return False, {
+            "reason": "engine_limit",
+            "engine_bytes": engine,
+            "needed_bytes": needed,
+            "threshold_bytes": threshold,
+            "limit_bytes": limit,
+        }
+    reading = _read_system_memory()
+    if reading is not None:
+        short = _system_admission_shortfall_bytes(
+            reading, growth_bytes=needed, floor="shed"
+        )
+        if short > 0:
+            return False, {
+                "reason": "system_memory_short",
+                "shortfall_bytes": int(short),
+                "needed_bytes": needed,
+            }
+    return True, {
+        "reason": "ok",
+        "engine_bytes": engine,
+        "needed_bytes": needed,
+        "threshold_bytes": threshold,
+        "limit_bytes": limit,
+    }
+
+
 def _inkling_batch_can_admit_memory(
     state: ServerState,
     *,
@@ -33101,7 +33200,19 @@ def _run_inkling_mtp_batch_generation_dispatched(
             while not future.done():
                 if not service.pump_once():
                     break
-        generated = future.result()
+        try:
+            generated = future.result()
+        except PostcommitAbort as batch_abort:
+            batch_abort.__traceback__ = None
+            if _pressure_abort_requested(state) and not cancel_event.is_set():
+                raise _allocation_failure_http_exception(
+                    state,
+                    RuntimeError(
+                        "sustained critical memory pressure during batched generation; "
+                        "aborted before the allocator wall"
+                    ),
+                )
+            raise
     finally:
         state.end_foreground()
         _end_smart_fan_request(state, smart_fan_lease)

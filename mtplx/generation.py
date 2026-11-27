@@ -2668,7 +2668,11 @@ def prefill_chunk_size_override(chunk_size: int | None, *, explicit: bool = True
 def _iter_prefill_chunks(token_ids: list[int]) -> list[list[int]]:
     if not token_ids:
         return []
-    if not _sustained_prefill_enabled():
+    has_explicit_override = (
+        _PREFILL_CHUNK_SIZE_OVERRIDE.get() is not None
+        and _PREFILL_CHUNK_SIZE_OVERRIDE_EXPLICIT.get()
+    )
+    if not _sustained_prefill_enabled() and not has_explicit_override:
         return [token_ids]
     chunk_size = _prefill_chunk_size()
     return [
@@ -2713,7 +2717,11 @@ def _iter_prefill_chunk_spans(
 ) -> list[tuple[int, int]]:
     if token_count <= 0:
         return []
-    if chunk_size is None and not _sustained_prefill_enabled():
+    has_explicit_override = (
+        _PREFILL_CHUNK_SIZE_OVERRIDE.get() is not None
+        and _PREFILL_CHUNK_SIZE_OVERRIDE_EXPLICIT.get()
+    )
+    if chunk_size is None and not _sustained_prefill_enabled() and not has_explicit_override:
         return _split_spans_at([(0, token_count)], mandatory_edges)
     resolved_chunk_size = (
         _prefill_chunk_size() if chunk_size is None else max(1, int(chunk_size))
