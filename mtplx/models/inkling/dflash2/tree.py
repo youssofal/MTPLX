@@ -682,6 +682,7 @@ def max_tree_width_for_context(
     max_width: int = 16,
     nax: bool = True,
     copy_active: bool = False,
+    long_global_tiled: bool = False,
 ) -> int:
     """Smooth, monotonic context-aware ceiling on DFlash2 verify tree width ``W``.
 
@@ -692,8 +693,9 @@ def max_tree_width_for_context(
     - ``0 .. 6K``: up to 16 on NAX (8 non-NAX) — full short-context multi-regime win.
     - ``8K``: shrinks to 12 (8 non-NAX).
     - ``16K``: shrinks to 8 (fits inside 1 single 8-row KV-sharing tile!).
-    - ``32K .. 64K``: shrinks smoothly to 6 -> 5.
-    - ``128K .. 200K+``: shrinks to 4 -> 3 (keeping O(1) draft gain without KV thrashing).
+    - ``32K .. 200K+``: with ``long_global_tiled=True`` (Class C tiled matrix-unit
+      global tree attention, 1 KV pass for W<=8), stays at ``<= 8`` across the full
+      window; without tiled long-global attention, shrinks ``6 -> 5 -> 4 -> 3``.
     - When a high-confidence verbatim copy chain is active, permits up to 8 rows at long
       context (1 single KV-sharing tile) so verbatim recall still accelerates.
     """
@@ -708,8 +710,8 @@ def max_tree_width_for_context(
         ctx_cap = hw_cap
     elif ctx < 12_288:
         ctx_cap = min(hw_cap, 12)
-    elif ctx < 24_576:
-        # 16K regime: stay within 1 single 8-row KV-sharing tile!
+    elif ctx < 24_576 or long_global_tiled:
+        # 16K+ with tiled long-global attention: stay within 1 single 8-row KV-sharing tile!
         ctx_cap = min(hw_cap, 8)
     elif ctx < 49_152:
         ctx_cap = min(hw_cap, 6)
@@ -747,6 +749,7 @@ class AdaptiveTreeBudget:
         kv_tile_ms_per_1k: float = 0.55,
         kv_row_ms_per_1k: float = 0.08,
         tie_margin: float = 0.02,
+        long_global_tiled: bool = False,
     ):
         self.max_width = max(2, min(int(max_width), 32))
         self.nax = bool(nax)
@@ -755,6 +758,7 @@ class AdaptiveTreeBudget:
         self.kv_tile_ms_per_1k = float(kv_tile_ms_per_1k)
         self.kv_row_ms_per_1k = float(kv_row_ms_per_1k)
         self.tie_margin = float(tie_margin)
+        self.long_global_tiled = bool(long_global_tiled)
         self._buckets: tuple[int, ...] = (4, 8, 12, 16, 32)
         self.calibrated_buckets: dict[int, float] = {}
         if base_verify_ms is not None:
@@ -925,7 +929,11 @@ class AdaptiveTreeBudget:
             self.choices.append(1)
             return True
         ctx_cap = max_tree_width_for_context(
-            context_len, max_width=self.max_width, nax=self.nax, copy_active=has_copy
+            context_len,
+            max_width=self.max_width,
+            nax=self.nax,
+            copy_active=has_copy,
+            long_global_tiled=self.long_global_tiled,
         )
         if ctx_cap <= 1:
             self.choices.append(1)
@@ -955,7 +963,12 @@ class AdaptiveTreeBudget:
         ctx = max(0, int(context_len))
         ctx_k = ctx / 1024.0
         n_row_groups = self.row_groups_for_width(w)
-        if ctx >= 8_192:
+        if self.long_global_tiled and ctx >= 32_768:
+            # Measured M5 Max tiled matrix-unit global tree attention (tree_rel_attend_long_global):
+            # 173K W=4 -> 13.2ms (0.078ms/1K), W=8 -> 15.5ms (0.091ms/1K), W=12 -> 24.6ms (2 tiles).
+            bw = self._bucket_width(w) if self.calibrated_buckets else w
+            attn_ms = (n_row_groups * 0.085 + bw * 0.004) * ctx_k
+        elif ctx >= 8_192:
             short_k = 8.0
             extra_k = ctx_k - short_k
             attn_ms = (
@@ -1015,7 +1028,11 @@ class AdaptiveTreeBudget:
             return 1
 
         ctx_cap = max_tree_width_for_context(
-            context_len, max_width=self.max_width, nax=self.nax, copy_active=has_copy
+            context_len,
+            max_width=self.max_width,
+            nax=self.nax,
+            copy_active=has_copy,
+            long_global_tiled=self.long_global_tiled,
         )
         upper = min(tree.width, ctx_cap)
         if remaining is not None:

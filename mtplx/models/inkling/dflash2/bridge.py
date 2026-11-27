@@ -287,11 +287,16 @@ class DFlash2Bridge:
         self.max_tree_width = int(max_tree_width)
         self.max_children = int(max_children)
         self.calib = calib if calib is not None else TreeCalib()
-        self.budget = (
-            budget
-            if budget is not None
-            else AdaptiveTreeBudget(max_width=self.max_tree_width, nax=nax)
-        )
+        if budget is not None:
+            self.budget = budget
+        else:
+            from . import fast_verify as _fv
+
+            self.budget = AdaptiveTreeBudget(
+                max_width=self.max_tree_width,
+                nax=nax,
+                long_global_tiled=bool(_fv.long_global_tiled_enabled()),
+            )
         self.capture_ids: tuple[int, ...] = drafter.target_layer_ids
 
     @classmethod

@@ -914,3 +914,30 @@ def test_replay_geometry_uses_tiled_sentinel_for_long_global_bank(monkeypatch):
     assert seen_ns_glob == [0, 0, 0]
     assert len(set(seen_geoms)) == 1
     assert seen_geoms[0][2] == 0
+
+
+def test_long_global_tiled_adaptive_tree_budget_unlocks_w8_at_150k():
+    """With tiled 32K+ global tree attention enabled, AdaptiveTreeBudget keeps W<=8 across
+    32K..200K (1 single tiled KV-sharing pass) and prices 150K KV attention realistically."""
+    from mtplx.models.inkling.dflash2.tree import AdaptiveTreeBudget, max_tree_width_for_context
+
+    for ctx in (16_384, 32_768, 65_536, 150_000, 200_000):
+        assert max_tree_width_for_context(ctx, max_width=16, nax=True, long_global_tiled=True) == 8
+    assert max_tree_width_for_context(2_048, max_width=16, nax=True, long_global_tiled=True) == 16
+    assert max_tree_width_for_context(150_000, max_width=16, nax=True, long_global_tiled=False) == 3
+
+    b_tiled = AdaptiveTreeBudget(max_width=16, nax=True, long_global_tiled=True)
+    b_tiled.calibrate_from_buckets({4: 22.6, 8: 32.3, 12: 46.2, 16: 52.8})
+    # At 173K, W=8 tiled cost should be ~50-60ms (not ~270ms from pre-W7 scalar model!).
+    c4 = b_tiled.round_cost_ms(4, 173_887)
+    c8 = b_tiled.round_cost_ms(8, 173_887)
+    assert 40.0 < c4 < 55.0
+    assert 50.0 < c8 < 70.0
+    assert (c8 - c4) < 15.0
+
+    # High-confidence 8-node tree chooses W>4 at 173K under tiled long-global pricing.
+    tree = _make_tree(list(range(8)), [-1, 0, 1, 2, 3, 4, 5, 6])
+    tree.node_cal_prob = np.array([1.0, 0.85, 0.80, 0.78, 0.76, 0.74, 0.72, 0.70], dtype=np.float32)
+    chosen = b_tiled.choose_width(tree, context_len=173_887)
+    assert 5 <= chosen <= 8
+
