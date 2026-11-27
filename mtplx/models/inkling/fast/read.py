@@ -425,16 +425,29 @@ _MIX = """
             for (uint rr = 0; rr < RC; ++rr) acc[ro][rr] = 0.0f;
         for (uint i = 0; i < 4; ++i) {
             const uint c = 16 * i + 4 * lane_col;
-            float wt[4][4];
-            for (uint ro = 0; ro < 4; ++ro)
-                for (uint co = 0; co < 4; ++co)
-                    wt[ro][co] = static_cast<float>(mat[size_t(row0 + ro) * 64 + c + co]);
+            float4 wt[4];
+            for (uint ro = 0; ro < 4; ++ro) {
+                const vec<WT, 4> wv = *reinterpret_cast<const device vec<WT, 4>*>(
+                    mat + size_t(row0 + ro) * 64 + c
+                );
+                wt[ro] = float4(
+                    static_cast<float>(wv[0]),
+                    static_cast<float>(wv[1]),
+                    static_cast<float>(wv[2]),
+                    static_cast<float>(wv[3])
+                );
+            }
             for (uint rr = 0; rr < RC; ++rr) {
                 if (rc + rr < W) {
-                    float sv[4];
-                    for (uint co = 0; co < 4; ++co) sv[co] = state[(size_t(rc + rr) * NC + ctrl) * 64 + c + co];
-                    for (uint ro = 0; ro < 4; ++ro)
-                        for (uint co = 0; co < 4; ++co) acc[ro][rr] += wt[ro][co] * sv[co];
+                    const float4 sv = *reinterpret_cast<const device float4*>(
+                        state + (size_t(rc + rr) * NC + ctrl) * 64 + c
+                    );
+                    for (uint ro = 0; ro < 4; ++ro) {
+                        acc[ro][rr] += wt[ro].x * sv.x;
+                        acc[ro][rr] += wt[ro].y * sv.y;
+                        acc[ro][rr] += wt[ro].z * sv.z;
+                        acc[ro][rr] += wt[ro].w * sv.w;
+                    }
                 }
             }
         }
@@ -515,6 +528,311 @@ def _mix_kernel():
         input_names=["state", "xs", "ms", "f0", "f1", "f2", "h0", "h1", "h2"],
         output_names=["hout", "parts"],
         source=_MIX,
+    )
+
+
+# Class-A bit-exact shared-weight multi-row controller prep + down projection for W >= 2:
+# Eliminates Wx redundant reads of the 64 x 2D controller down weights (and 8x redundant
+# depth-read/norm work per row) while preserving the exact bn8 summation order bit-for-bit.
+_CTRL_PREP = """
+    constexpr uint NSG = TPG / 32;
+    constexpr uint FULL = D / 1024;
+    constexpr uint LEFT = D - FULL * 1024;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint t = thread_index_in_threadgroup;
+    const uint g = threadgroup_position_in_grid.x;
+    const uint ctrl = g % NC;
+    const uint r = g / NC;
+
+    threadgroup float sums[(S > 2 ? S : 2) + 2][32];
+    threadgroup float inv[(S > 2 ? S : 2) + 2];
+    threadgroup float dots[4 * 5][8];
+    threadgroup float prob[4][8];
+
+    const bool in_row = t * 4 < D;
+    const uint c4 = t * 4;
+
+    float out[4];
+    if (NOREAD) {
+        for (uint i = 0; i < 4; ++i) out[i] = in_row ? SOURCE(S - 1, r, c4 + i) : 0.0f;
+    } else if (READ_IN) {
+        for (uint i = 0; i < 4; ++i) out[i] = in_row ? rin[(size_t(r) * 3 + ctrl) * D + c4 + i] : 0.0f;
+    } else {
+        for (uint s = 0; s < S; ++s) {
+            float acc = 0;
+            for (uint i = 0; i < 4; ++i) {
+                const float xval = in_row ? SOURCE(s, r, c4 + i) : 0.0f;
+                acc += xval * xval;
+            }
+            acc = simd_sum(acc);
+            if (lane == 0) sums[s][sg] = acc;
+        }
+        if (sg == 0) {
+            for (uint s = 0; s < S; ++s) {
+                if (lane >= NSG) sums[s][lane] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            for (uint s = 0; s < S; ++s) {
+                const float total = simd_sum(sums[s][lane]);
+                if (lane == 0) inv[s] = metal::precise::rsqrt(total / float(D) + as_type<float>(uint(EPS)));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg < 8) {
+            for (uint s = 0; s < S; ++s) {
+                const float is = inv[s];
+                float p = 0.0f;
+                for (uint b = 0; b < FULL; ++b) {
+                    for (uint co = 0; co < 4; ++co) {
+                        const uint c = b * 1024 + sg * 128 + lane * 4 + co;
+                        const float key = 1.0f * (SOURCE(s, r, c) * is);
+                        p += key * queries[c];
+                    }
+                }
+                if (LEFT > 0) {
+                    const uint c0_ = FULL * 1024 + sg * 128 + lane * 4;
+                    for (uint co = 0; co < 4; ++co) {
+                        const uint c = c0_ + co;
+                        const float key = (c < D) ? 1.0f * (SOURCE(s, r, c) * is) : 0.0f;
+                        const float qv = (c < D) ? queries[c] : 0.0f;
+                        p += key * qv;
+                    }
+                }
+                for (ushort hop = 16; hop != 0; hop /= 2) p += simd_shuffle_down(p, hop);
+                if (lane == 0) dots[s][sg] = p;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0) {
+            float slot[4];
+            for (uint i = 0; i < 4; ++i) {
+                const uint s = lane * 4 + i;
+                if (s < S) {
+                    float score = dots[s][0];
+                    for (uint v = 1; v < 8; ++v) score += dots[s][v];
+                    slot[i] = score * as_type<float>(uint(SCALE));
+                } else {
+                    slot[i] = -INFINITY;
+                }
+            }
+            share_four(slot);
+            for (uint i = 0; i < 4; ++i) {
+                const uint s = lane * 4 + i;
+                if (s < S) prob[0][s] = slot[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = 0; i < 4; ++i) {
+            const uint c = c4 + i;
+            float v0 = 0.0f, v1 = 0.0f;
+            if (in_row) {
+                for (uint s = 0; s < S && s < 4; ++s) {
+                    const float key = 1.0f * (SOURCE(s, r, c) * inv[s]);
+                    v0 += prob[0][s] * key;
+                }
+                for (uint s = 4; s < S; ++s) {
+                    const float key = 1.0f * (SOURCE(s, r, c) * inv[s]);
+                    v1 += prob[0][s] * key;
+                }
+            }
+            const float w0 = v0 + 0.0f, w1 = v1 + 0.0f;
+            const float x0 = w0 + 0.0f, x1 = w1 + 0.0f;
+            out[i] = x0 + x1;
+        }
+    }
+
+    const device float* mrow = MSEP
+        ? (r == 0 ? m0 : r == 1 ? m1 : r == 2 ? m2 : r == 3 ? m3 : r == 4 ? m4 : r == 5 ? m5 : r == 6 ? m6 : m7)
+        : m0 + size_t(r) * 4 * D;
+    const uint mq = MSG_BASE + ctrl;
+    float msg[4];
+    for (uint i = 0; i < 4; ++i) msg[i] = in_row ? mrow[size_t(mq) * D + c4 + i] : 0.0f;
+
+    float ax = 0.0f, am = 0.0f;
+    for (uint i = 0; i < 4; ++i) ax += out[i] * out[i];
+    for (uint i = 0; i < 4; ++i) am += msg[i] * msg[i];
+    ax = simd_sum(ax);
+    am = simd_sum(am);
+    if (lane == 0) { sums[S][sg] = ax; sums[S + 1][sg] = am; }
+    if (sg == 0 && lane >= NSG) { sums[S][lane] = 0.0f; sums[S + 1][lane] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float sum_x = simd_sum(sums[S][lane]);
+        const float sum_m = simd_sum(sums[S + 1][lane]);
+        if (lane == 0) {
+            inv[S] = metal::precise::rsqrt(sum_x / float(D) + as_type<float>(uint(EPS)));
+            inv[S + 1] = metal::precise::rsqrt(sum_m / float(D) + as_type<float>(uint(EPS)));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (in_row) {
+        const size_t rc_idx = size_t(r) * NC + ctrl;
+        const size_t xbase = rc_idx * D + c4;
+        const size_t mbase = rc_idx * (2u * D) + c4;
+        vec<T16, 4> mx0, mx1;
+        for (uint i = 0; i < 4; ++i) {
+            mx0[i] = static_cast<T16>(1.0f * (out[i] * inv[S]));
+            mx1[i] = static_cast<T16>(1.0f * (msg[i] * inv[S + 1]));
+        }
+        *reinterpret_cast<device vec<T16, 4>*>(mixed_out + mbase) = mx0;
+        *reinterpret_cast<device vec<T16, 4>*>(mixed_out + mbase + D) = mx1;
+        *reinterpret_cast<device float4*>(xs_out + xbase) = float4(out[0], out[1], out[2], out[3]);
+        *reinterpret_cast<device float4*>(ms_out + xbase) = float4(msg[0], msg[1], msg[2], msg[3]);
+    }
+"""
+
+_CTRL_DOWN_PANEL = """
+    // Shared-weight vectorized bn8 controller down product: reads each 64 x 2D down matrix ONCE
+    // across RC = min(W, 8) panel rows simultaneously, bit-identical to _READ mode=2.
+    // Grid: (NC * CHUNKS * 512, 1, 1); Threadgroup: (512, 1, 1) (16 simdgroups = 2 blocks x 8 bn8 slices).
+    constexpr uint K2 = 2u * uint(D);
+    constexpr uint FULL2 = K2 / 1024u;
+    constexpr uint LEFT2 = K2 - FULL2 * 1024u;
+    constexpr uint RC = W < 8 ? uint(W) : 8u;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint t = thread_index_in_threadgroup;
+    const uint g = threadgroup_position_in_grid.x;
+    const uint chunk = g % uint(CHUNKS);
+    const uint ctrl = g / uint(CHUNKS);
+    const uint blk = sg / 8u;
+    const uint v = sg % 8u;
+    const uint row0 = chunk * uint(DROWS) + blk * 4u;
+    const device T16* dw = ctrl == 0u ? d0 : (ctrl == 1u ? d1 : d2);
+
+    threadgroup float down_part[RC][2][8][4];
+
+    for (uint rc = 0u; rc < uint(W); rc += RC) {
+        float p[4][RC];
+        for (uint ro = 0u; ro < 4u; ++ro)
+            for (uint rr = 0u; rr < RC; ++rr) p[ro][rr] = 0.0f;
+
+        for (uint b = 0u; b < FULL2; ++b) {
+            const uint c = b * 1024u + v * 128u + lane * 4u;
+            float4 wt[4];
+            for (uint ro = 0u; ro < 4u; ++ro) {
+                const vec<T16, 4> wv = *reinterpret_cast<const device vec<T16, 4>*>(
+                    dw + size_t(row0 + ro) * K2 + c
+                );
+                wt[ro] = float4(
+                    static_cast<float>(wv[0]),
+                    static_cast<float>(wv[1]),
+                    static_cast<float>(wv[2]),
+                    static_cast<float>(wv[3])
+                );
+            }
+            for (uint rr = 0u; rr < RC; ++rr) {
+                if (rc + rr < uint(W)) {
+                    const vec<T16, 4> xv = *reinterpret_cast<const device vec<T16, 4>*>(
+                        mixed_in + (size_t(rc + rr) * uint(NC) + ctrl) * K2 + c
+                    );
+                    const float4 xf(
+                        static_cast<float>(xv[0]),
+                        static_cast<float>(xv[1]),
+                        static_cast<float>(xv[2]),
+                        static_cast<float>(xv[3])
+                    );
+                    for (uint ro = 0u; ro < 4u; ++ro) {
+                        p[ro][rr] += wt[ro].x * xf.x;
+                        p[ro][rr] += wt[ro].y * xf.y;
+                        p[ro][rr] += wt[ro].z * xf.z;
+                        p[ro][rr] += wt[ro].w * xf.w;
+                    }
+                }
+            }
+        }
+        if (LEFT2 > 0u) {
+            const uint c = FULL2 * 1024u + v * 128u + lane * 4u;
+            if (c < K2) {
+                float4 wt[4];
+                for (uint ro = 0u; ro < 4u; ++ro) {
+                    const vec<T16, 4> wv = *reinterpret_cast<const device vec<T16, 4>*>(
+                        dw + size_t(row0 + ro) * K2 + c
+                    );
+                    wt[ro] = float4(
+                        static_cast<float>(wv[0]),
+                        static_cast<float>(wv[1]),
+                        static_cast<float>(wv[2]),
+                        static_cast<float>(wv[3])
+                    );
+                }
+                for (uint rr = 0u; rr < RC; ++rr) {
+                    if (rc + rr < uint(W)) {
+                        const vec<T16, 4> xv = *reinterpret_cast<const device vec<T16, 4>*>(
+                            mixed_in + (size_t(rc + rr) * uint(NC) + ctrl) * K2 + c
+                        );
+                        const float4 xf(
+                            static_cast<float>(xv[0]),
+                            static_cast<float>(xv[1]),
+                            static_cast<float>(xv[2]),
+                            static_cast<float>(xv[3])
+                        );
+                        for (uint ro = 0u; ro < 4u; ++ro) {
+                            p[ro][rr] += wt[ro].x * xf.x;
+                            p[ro][rr] += wt[ro].y * xf.y;
+                            p[ro][rr] += wt[ro].z * xf.z;
+                            p[ro][rr] += wt[ro].w * xf.w;
+                        }
+                    }
+                }
+            }
+        }
+        for (uint ro = 0u; ro < 4u; ++ro)
+            for (uint rr = 0u; rr < RC; ++rr)
+                for (ushort hop = 16u; hop != 0u; hop /= 2u) p[ro][rr] += simd_shuffle_down(p[ro][rr], hop);
+        if (lane == 0u) {
+            for (uint rr = 0u; rr < RC; ++rr)
+                for (uint ro = 0u; ro < 4u; ++ro)
+                    down_part[rr][blk][v][ro] = p[ro][rr];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = t; idx < RC * uint(DROWS); idx += 512u) {
+            const uint rr = idx / uint(DROWS);
+            const uint drow = idx % uint(DROWS);
+            if (rc + rr < uint(W)) {
+                const uint b_ = drow / 4u, ro_ = drow % 4u;
+                float total = down_part[rr][b_][0][ro_];
+                for (uint vv = 1u; vv < 8u; ++vv) total += down_part[rr][b_][vv][ro_];
+                state_out[(size_t(rc + rr) * uint(NC) + ctrl) * 64u + chunk * uint(DROWS) + drow] =
+                    static_cast<float>(static_cast<T16>(total));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _ctrl_prep_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_fast_ctrl_prep",
+        input_names=["c0", "c1", "c2", "c3", "partial", "queries", "rin",
+                     "m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"],
+        output_names=["mixed_out", "xs_out", "ms_out"],
+        header=_READ_HEADER,
+        source=_CTRL_PREP,
+    )
+
+
+@lru_cache(maxsize=1)
+def _ctrl_down_panel_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_fast_ctrl_down_panel",
+        input_names=["mixed_in", "d0", "d1", "d2"],
+        output_names=["state_out"],
+        source=_CTRL_DOWN_PANEL,
+    )
+
+
+def _ctrl_shared_down_enabled() -> bool:
+    return os.environ.get("MTPLX_INKLING_CTRL_SHARED_DOWN", "1").strip().lower() not in (
+        "0", "off", "false", "no",
     )
 
 
@@ -964,6 +1282,41 @@ def read(partial, closed, queries, eps, *, mode, gains=(), messages=None, read_i
         out0 = {0: (rows, nq, width), 1: (rows, 1, width), 3: (rows, sources, width)}[mode]
         shapes = [out0, (1,), (1,)]
         dtypes = [stream if mode == 0 else mx.float32, mx.float32, mx.float32]
+    if mode == 2 and rows >= 2 and _ctrl_shared_down_enabled() and width % 128 == 0:
+        try:
+            tpg_prep = _threads(width)
+            mixed_out, xs_out, ms_out = _ctrl_prep_kernel()(
+                inputs=[*pad, partial, queries, rin, *m],
+                template=[
+                    ("T16", stream), ("D", width), ("S", sources), ("TPG", tpg_prep),
+                    ("NOREAD", bool(noread)), ("READ_IN", read_in is not None), ("MSEP", msep),
+                    ("NC", controllers), ("MSG_BASE", msg_base),
+                    ("EPS", _f32_bits(eps)), ("SCALE", _f32_bits(width ** -0.5)),
+                ],
+                grid=(rows * controllers * tpg_prep, 1, 1),
+                threadgroup=(tpg_prep, 1, 1),
+                output_shapes=[
+                    (rows, controllers, 2 * width),
+                    (rows, controllers, width),
+                    (rows, controllers, width),
+                ],
+                output_dtypes=[stream, mx.float32, mx.float32],
+            )
+            (state_out,) = _ctrl_down_panel_kernel()(
+                inputs=[mixed_out, *d],
+                template=[
+                    ("T16", stream), ("D", width), ("W", rows),
+                    ("NC", controllers), ("CHUNKS", chunks), ("DROWS", _DOWN_ROWS),
+                ],
+                grid=(controllers * chunks * 512, 1, 1),
+                threadgroup=(512, 1, 1),
+                output_shapes=[(rows, controllers, 64)],
+                output_dtypes=[mx.float32],
+            )
+            return [state_out, xs_out, ms_out]
+        except launch_limits.GroupRefused:
+            pass
+
     tpg = _threads(width)
     # Integration: X1's 16-bit stream type (T16: bf16, float16 on the FP16 packs) in F1's launch shape.
     template = [("T16", stream), ("MODE", mode), ("D", width), ("S", sources), ("NQ", nq), ("TPG", tpg),

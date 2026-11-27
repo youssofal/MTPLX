@@ -2284,7 +2284,6 @@ inline void mtplx_flash_mpp_sg(
     constexpr float LOG2E = 1.4426950408889634f;
     const float scale_log2 = as_type<float>(scale_bits) * LOG2E;
     using ftensor = metal::tensor<device float, metal::dextents<int, 2>, metal::tensor_inline>;
-    using f1tensor = metal::tensor<device float, metal::dextents<int, 1>, metal::tensor_inline>;
     using tg1tensor = metal::tensor<threadgroup float, metal::extents<int, 16>, metal::tensor_inline>;
     const bool q_full = (q0 + 16) <= L;
 
@@ -2615,22 +2614,21 @@ inline void mtplx_flash_mpp_sg(
             out_acc + size_t(head) * size_t(D),
             metal::dextents<int, 2>(D, L),
             metal::array<int, 2>{1, HQ * D});
-        f1tensor tOutMax(
-            out_max + size_t(head),
-            metal::dextents<int, 1>(L),
-            metal::array<int, 1>{HQ});
-        f1tensor tOutSum(
-            out_sum + size_t(head),
-            metal::dextents<int, 1>(L),
-            metal::array<int, 1>{HQ});
         if (q_full) {
             Oc.store(tOutAcc.template slice<D, 16>(0, q0));
-            r_max.store(tOutMax.template slice<16>(q0));
-            r_sum.store(tOutSum.template slice<16>(q0));
         } else {
             Oc.store(tOutAcc.slice(0, q0));
-            r_max.store(tOutMax.slice(q0));
-            r_sum.store(tOutSum.slice(q0));
+        }
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < r_max.get_capacity(); ++i) {
+            if (r_max.is_valid_element(i)) {
+                const int qr = q0 + r_max.get_multidimensional_index(i)[0];
+                if (qr < L) {
+                    const size_t stat_at = size_t(qr) * size_t(HQ) + size_t(head);
+                    out_max[stat_at] = r_max[i];
+                    out_sum[stat_at] = r_sum[i];
+                }
+            }
         }
     } else {
         (void)q_full;
@@ -2845,6 +2843,14 @@ _SOURCE_MPP_PASS = """
 #endif
 
     if (q0 + 16 <= L) {
+        const device float* p_in_acc = nullptr;
+        const device float* p_in_max = nullptr;
+        const device float* p_in_sum = nullptr;
+        if constexpr (PASS_MODE > 0) {
+            p_in_acc = in_acc;
+            p_in_max = in_max;
+            p_in_sum = in_sum;
+        }
         mtplx_flash_mpp_sg<T, HQ, WINDOW, R, DREL, bool(INK_MPP_GATED), PASS_MODE>(
             tQ.template slice<D, 16>(0, q0),
             tK,
@@ -2852,7 +2858,7 @@ _SOURCE_MPP_PASS = """
             tO.template slice<D, 16>(0, q0),
             tG.template slice<D, 16>(0, q0),
             row_scratch[sg],
-            in_acc,
+            p_in_acc,
             out_acc,
             rel_h,
             size_t(rel_h_strides[1]),
@@ -2861,8 +2867,8 @@ _SOURCE_MPP_PASS = """
             sink,
             size_t(sink_strides[1]),
             size_t(sink_strides[2]),
-            in_max,
-            in_sum,
+            p_in_max,
+            p_in_sum,
             out_max,
             out_sum,
             L,
@@ -2874,6 +2880,14 @@ _SOURCE_MPP_PASS = """
             k_lo,
             k_hi_end);
     } else {
+        const device float* p_in_acc = nullptr;
+        const device float* p_in_max = nullptr;
+        const device float* p_in_sum = nullptr;
+        if constexpr (PASS_MODE > 0) {
+            p_in_acc = in_acc;
+            p_in_max = in_max;
+            p_in_sum = in_sum;
+        }
         mtplx_flash_mpp_sg<T, HQ, WINDOW, R, DREL, bool(INK_MPP_GATED), PASS_MODE>(
             tQ.slice(0, q0),
             tK,
@@ -2881,7 +2895,7 @@ _SOURCE_MPP_PASS = """
             tO.slice(0, q0),
             tG.slice(0, q0),
             row_scratch[sg],
-            in_acc,
+            p_in_acc,
             out_acc,
             rel_h,
             size_t(rel_h_strides[1]),
@@ -2890,8 +2904,8 @@ _SOURCE_MPP_PASS = """
             sink,
             size_t(sink_strides[1]),
             size_t(sink_strides[2]),
-            in_max,
-            in_sum,
+            p_in_max,
+            p_in_sum,
             out_max,
             out_sum,
             L,
@@ -3083,8 +3097,8 @@ def flash_attention_mpp(query, key, value, rel_h, rel_basis_t, sink, window, *, 
     passes = outer_pass_plan_mpp(keys, window)
     if len(passes) > 1:
         kern = _kernel_mpp_pass(gated)
-        dummy_acc = mx.zeros((1,), mx.float32)
-        dummy_stat = mx.zeros((1,), mx.float32)
+        dummy_acc = mx.zeros((64,), mx.float32)
+        dummy_stat = mx.zeros((64,), mx.float32)
         acc, rmax, rsum = dummy_acc, dummy_stat, dummy_stat
         out = None
         last_idx = len(passes) - 1

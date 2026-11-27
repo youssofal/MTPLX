@@ -1186,9 +1186,10 @@ DB96_ENV = "MTPLX_INKLING_PROMPT_EXPERTS_DB96"
 
 
 def db96_enabled():
-    """Whether M5 NAX sorted MoE uses the software-pipelined ``PRODUCT_DB96`` (``BM=96, BN=64, BK=64``)
-    kernel by default. Set ``MTPLX_INKLING_PROMPT_EXPERTS_DB96=0`` to roll back to ``PRODUCT_WIDE``."""
-    return os.environ.get(DB96_ENV, "1").strip().lower() not in ("0", "off", "false", "no", "")
+    """Whether M5 NAX sorted MoE uses the experimental ``PRODUCT_DB96`` (``BM=96, BN=64, BK=64``)
+    kernel. Defaults OFF (M5 Max A/B measured 0.42x-0.48x vs ``PRODUCT_WIDE``); set
+    ``MTPLX_INKLING_PROMPT_EXPERTS_DB96=1`` to opt in for benchmarking."""
+    return os.environ.get(DB96_ENV, "0").strip().lower() not in ("0", "off", "false", "no", "")
 
 
 DECODE_RUN32 = """

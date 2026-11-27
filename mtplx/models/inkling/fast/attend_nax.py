@@ -104,7 +104,7 @@ def global_n_splits(ctx_len: int) -> int:
     n = int(ctx_len)
     if n < 256:
         return 1
-    if n <= 2048:
+    if n <= 4096:
         return 8
     if n <= 8192:
         return 16

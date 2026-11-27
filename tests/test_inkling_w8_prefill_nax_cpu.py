@@ -767,6 +767,12 @@ def test_db96_kill_switch_tiling_and_routed_sorted_cpu_dispatch(monkeypatch):
     monkeypatch.delenv(PE.DB96_ENV, raising=False)
     monkeypatch.delenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", raising=False)
 
+    assert PE.db96_enabled() is False
+    assert PE.tiling(512 * 8, 128, n_out=2304) == (64, (2, 2))
+    assert PE.tiling(2048 * 8, 128, n_out=2304) == (64, (2, 4))
+
+    # Opt-in MTPLX_INKLING_PROMPT_EXPERTS_DB96=1 selects DB96 plan
+    monkeypatch.setenv(PE.DB96_ENV, "1")
     assert PE.db96_enabled() is True
     assert PE.tiling(512 * 8, 128, n_out=2304) == (96, (3, 2))
     assert PE.tiling(2048 * 8, 128, n_out=2304) == (96, (3, 2))

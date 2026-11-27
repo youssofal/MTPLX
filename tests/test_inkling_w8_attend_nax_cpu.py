@@ -1051,7 +1051,8 @@ def test_attend_nax_split_k_bands_env_switch_and_m1_m4_fallback(monkeypatch):
     assert attend_nax.global_n_splits(255) == 1
     assert attend_nax.global_n_splits(256) == 8
     assert attend_nax.global_n_splits(2048) == 8
-    assert attend_nax.global_n_splits(2049) == 16
+    assert attend_nax.global_n_splits(4096) == 8
+    assert attend_nax.global_n_splits(4097) == 16
     assert attend_nax.global_n_splits(8192) == 16
     assert attend_nax.global_n_splits(8193) == 32
     assert attend_nax.global_n_splits(16384) == 32

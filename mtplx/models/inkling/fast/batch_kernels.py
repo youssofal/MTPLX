@@ -1843,7 +1843,7 @@ def _try_attend_nax_multi_slot(
     vc: mx.array,
     kr: mx.array,
     vr: mx.array,
-    prof: mx.array,
+    prof: mx.array | None,
     sink: mx.array,
     gate: mx.array,
     hist_start: mx.array,
@@ -1852,6 +1852,8 @@ def _try_attend_nax_multi_slot(
     depths: mx.array,
     *,
     window: int,
+    rel: mx.array | None = None,
+    rel_basis: mx.array | None = None,
     max_hist: int | None = None,
     nsplits: int | None = None,
     gpu: bool,
@@ -1867,6 +1869,8 @@ def _try_attend_nax_multi_slot(
         vc,
         kr,
         vr,
+        rel=rel,
+        rel_basis=rel_basis,
         profiles=prof,
         min_rows=2,
         max_rows=16,
@@ -1894,6 +1898,8 @@ def _try_attend_nax_multi_slot(
             vr,
             sink,
             params_mx,
+            rel=rel,
+            rel_basis=rel_basis,
             profiles=prof,
             gate_logits=gate,
             tree=True,
@@ -1917,7 +1923,7 @@ def batch_tree_rel_attend(
     vc: mx.array,
     kr: mx.array,
     vr: mx.array,
-    prof: mx.array,
+    prof: mx.array | None,
     sink: mx.array,
     gate: mx.array,
     hist_start: mx.array | list[int],
@@ -1926,6 +1932,8 @@ def batch_tree_rel_attend(
     depths: mx.array,
     *,
     window: int,
+    rel: mx.array | None = None,
+    rel_basis: mx.array | None = None,
     max_hist: int | None = None,
     nsplits: int | None = None,
     use_metal: bool | None = None,
@@ -1933,8 +1941,9 @@ def batch_tree_rel_attend(
     """Zero-copy batched tree relative attention + sink + inline ``sigmoid(gate)``.
 
     Dispatches ``attend_nax.attend_nax_multi_slot(..., tree=True)`` when available
-    for ``B <= 4``, otherwise runs the compiled-Metal single-pass / split-K batched
-    tree kernel on GPU or exact per-slot ``tree_relative_bias`` attention on CPU.
+    for ``B <= 4`` (computing relative bias on-the-fly from ``rel + rel_basis`` when supplied),
+    otherwise runs the compiled-Metal single-pass / split-K batched tree kernel on GPU
+    or exact per-slot ``tree_relative_bias`` attention on CPU.
     """
     B, W, q_heads, head_dim = (
         int(q.shape[0]),
@@ -1944,7 +1953,13 @@ def batch_tree_rel_attend(
     )
     kv_heads = int(kr.shape[1])
     group = q_heads // kv_heads
-    extent = int(prof.shape[3])
+    if prof is not None:
+        extent = int(prof.shape[3])
+    elif rel_basis is not None:
+        rd = int(rel.shape[3]) if rel is not None else 16
+        extent = int(rel_basis.shape[0]) if int(rel_basis.shape[1]) == rd else int(rel_basis.shape[1])
+    else:
+        raise ValueError("batch_tree_rel_attend requires prof or (rel, rel_basis)")
     gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
 
     if isinstance(hist_start, mx.array):
@@ -1996,12 +2011,20 @@ def batch_tree_rel_attend(
         anc_arr,
         dep_arr,
         window=int(window),
+        rel=rel,
+        rel_basis=rel_basis,
         max_hist=max_hist,
         nsplits=nsplits,
         gpu=gpu,
     )
     if nax_out is not None:
         return nax_out
+
+    if prof is None:
+        if rel is None or rel_basis is None:
+            raise ValueError("batch_tree_rel_attend fallback requires prof or (rel, rel_basis)")
+        rb_mat = rel_basis.T if int(rel_basis.shape[1]) == int(rel.shape[3]) else rel_basis
+        prof = rel @ rb_mat.astype(rel.dtype)
 
     if (
         gpu
@@ -6499,8 +6522,35 @@ def _batch_tree_verify_flat_forward(
             sink_bxw = sink_lin.reshape(B, W, -1)
             gate_bxw = gate_lin.reshape(B, W, -1)
 
-        # Stage B1: Relative profile projection.
-        if gpu and rel_bxw.dtype == mx.bfloat16:
+        # Stage B1+B2: When Metal 4.0 NAX multi-slot is active (B <= 4), pass rel_bxw +
+        # cached transposed rel_basis_t directly to skip all 48 profile matmuls per round!
+        rb_nax = getattr(layer, "_rel_basis_t", None)
+        if (
+            rb_nax is None
+            or rb_nax.dtype != rel_bxw.dtype
+            or rb_nax.shape != (int(layer.rel_basis.shape[1]), int(layer.rel_basis.shape[0]))
+        ):
+            rb_nax = mx.contiguous(layer.rel_basis.astype(rel_bxw.dtype).T)
+            object.__setattr__(layer, "_rel_basis_t", rb_nax)
+        use_nax_onfly = (
+            _attend_nax_multi_slot_ready(B, gpu=gpu)
+            and callable(getattr(_attend_nax, "eligible", None))
+            and _attend_nax.eligible(
+                q_heads_bxw,
+                kv_keys if int(kv_keys.shape[2]) > 0 else k_rows,
+                kv_values if int(kv_values.shape[2]) > 0 else v_rows,
+                k_rows,
+                v_rows,
+                rel=rel_bxw,
+                rel_basis=rb_nax,
+                min_rows=2,
+                max_rows=16,
+                max_slots=4,
+            )
+        )
+        if use_nax_onfly:
+            prof_bxw = None
+        elif gpu and rel_bxw.dtype == mx.bfloat16:
             from . import nax_profile
 
             prof_bxw = nax_profile.profile(
@@ -6526,6 +6576,8 @@ def _batch_tree_verify_flat_forward(
             anc_masks,
             depths,
             window=window_size if layer.sliding else 0,
+            rel=rel_bxw if use_nax_onfly else None,
+            rel_basis=rb_nax if use_nax_onfly else None,
             nsplits=nsplits_per_visit[visit],
             use_metal=gpu,
         )
