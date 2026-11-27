@@ -812,8 +812,10 @@ def test_cross_wave_hooks_auto_engage_when_present(monkeypatch):
             return True
 
         @staticmethod
-        def attend_nax_multi_slot(q, kc, vc, kr, vr, prof, sink, gate, hs, hc, **kwargs):
-            calls.append((int(q.shape[0]), kwargs.get("tree"), kwargs.get("window")))
+        def attend_nax_multi_slot(q, kc, vc, kr, vr, sink, params_mx, **kwargs):
+            mx.eval(params_mx)
+            win0 = int(params_mx[0, 3].item())
+            calls.append((int(q.shape[0]), kwargs.get("tree"), win0))
             B, W, qh, hd = (int(d) for d in q.shape)
             return mx.zeros((B, W, qh * hd), dtype=q.dtype)
 

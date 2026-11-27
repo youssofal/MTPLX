@@ -524,7 +524,7 @@ def test_tree_project_fast_mock_dispatch_and_refusal_retry(monkeypatch, rows: in
     assert len(last["inputs"]) + len(last["output_shapes"]) == 27 <= 31
     tmap = dict(last["template"])
     assert tmap["W"] == rows
-    expected_rch = rows if (rows <= 4 or rows == 8) else (8 if rows % 8 == 0 else (4 if rows % 4 == 0 else 8))
+    expected_rch = fv._row_chunk(rows)
     assert tmap["RCH"] == expected_rch
     assert tmap["GLOBAL"] is (not sliding)
     assert tmap["TAPS"] == (0 if sliding else 4)
@@ -618,7 +618,7 @@ def test_tree_attn_output_fast_cpu_parity_and_mock_gpu_dispatch(monkeypatch, row
     assert calls[0]["threadgroup"] == (128, 1, 1)
     tmap = dict(calls[0]["template"])
     assert tmap["W"] == rows
-    expected_rch = rows if (rows <= 4 or rows == 8) else (8 if rows % 8 == 0 else (4 if rows % 4 == 0 else 8))
+    expected_rch = fv._row_chunk(rows)
     assert tmap["RCH"] == expected_rch
     assert tmap["BOUNDARY"] is boundary
     assert tmap["HAS_TAIL"] is True

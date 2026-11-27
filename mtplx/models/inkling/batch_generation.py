@@ -1449,7 +1449,12 @@ def _build_batch_ring_block_mask(
     return mx.array(mask_np, dtype=dtype)
 
 
-def _coerce_batch_lattices(raw_batch: Any, anchor_ids: Sequence[int]) -> list[CandidateLattice]:
+def _coerce_batch_lattices(
+    raw_batch: Any,
+    anchor_ids: Sequence[int],
+    *,
+    max_positions: int | None = None,
+) -> list[CandidateLattice]:
     """Normalize return values from an optional ``drafter.draft_lattice_batch`` hook."""
     B = len(anchor_ids)
     if isinstance(raw_batch, dict):
@@ -1462,6 +1467,11 @@ def _coerce_batch_lattices(raw_batch: Any, anchor_ids: Sequence[int]) -> list[Ca
         u_np = np.asarray(unary, dtype=np.float32)
         s0_np = np.asarray(s0, dtype=np.float32)
         se_np = np.asarray(se, dtype=np.float32)
+        if max_positions is not None and int(max_positions) < c_np.shape[1]:
+            m_use = max(1, int(max_positions))
+            c_np = c_np[:, :m_use, :]
+            u_np = u_np[:, :m_use, :]
+            se_np = se_np[:, : max(0, m_use - 1), :, :]
         return [
             CandidateLattice(
                 candidates=c_np[b],
@@ -1476,7 +1486,21 @@ def _coerce_batch_lattices(raw_batch: Any, anchor_ids: Sequence[int]) -> list[Ca
     if len(items) != B:
         raise ValueError(f"draft_lattice_batch returned {len(items)} lattices for batch size {B}")
     if all(isinstance(x, CandidateLattice) for x in items):
-        return items
+        if max_positions is None:
+            return items
+        m_use = max(1, int(max_positions))
+        return [
+            CandidateLattice(
+                candidates=x.candidates[:m_use],
+                unary=x.unary[:m_use],
+                scores0=x.scores0,
+                scores_edges=x.scores_edges[: max(0, m_use - 1)],
+                anchor_id=int(x.anchor_id),
+            )
+            if x.num_positions > m_use
+            else x
+            for x in items
+        ]
     to_eval: list[mx.array] = []
     for d in items:
         for key in ("candidates", "unary", "scores0", "scores_edges"):
@@ -1484,16 +1508,27 @@ def _coerce_batch_lattices(raw_batch: Any, anchor_ids: Sequence[int]) -> list[Ca
                 to_eval.append(d[key])
     if to_eval:
         settle_owner_work(*to_eval)
-    return [
-        CandidateLattice(
-            candidates=np.asarray(items[b]["candidates"], dtype=np.int32),
-            unary=np.asarray(items[b]["unary"], dtype=np.float32),
-            scores0=np.asarray(items[b]["scores0"], dtype=np.float32),
-            scores_edges=np.asarray(items[b]["scores_edges"], dtype=np.float32),
-            anchor_id=int(anchor_ids[b]),
+    out_list: list[CandidateLattice] = []
+    for b in range(B):
+        c_b = np.asarray(items[b]["candidates"], dtype=np.int32)
+        u_b = np.asarray(items[b]["unary"], dtype=np.float32)
+        s0_b = np.asarray(items[b]["scores0"], dtype=np.float32)
+        se_b = np.asarray(items[b]["scores_edges"], dtype=np.float32)
+        if max_positions is not None and int(max_positions) < c_b.shape[0]:
+            m_use = max(1, int(max_positions))
+            c_b = c_b[:m_use]
+            u_b = u_b[:m_use]
+            se_b = se_b[: max(0, m_use - 1)]
+        out_list.append(
+            CandidateLattice(
+                candidates=c_b,
+                unary=u_b,
+                scores0=s0_b,
+                scores_edges=se_b,
+                anchor_id=int(anchor_ids[b]),
+            )
         )
-        for b in range(B)
-    ]
+    return out_list
 
 
 def _draft_lattices_batch(
@@ -1531,7 +1566,7 @@ def _draft_lattices_batch(
                 edge_weight=edge_weight,
                 use_metal=use_metal,
             )
-            return _coerce_batch_lattices(raw, anchor_ids)
+            return _coerce_batch_lattices(raw, anchor_ids, max_positions=max_positions)
         except (TypeError, NotImplementedError):
             pass
 

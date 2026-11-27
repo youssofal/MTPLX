@@ -1852,12 +1852,39 @@ def _try_attend_nax_multi_slot(
     depths: mx.array,
     *,
     window: int,
+    max_hist: int | None = None,
+    nsplits: int | None = None,
     gpu: bool,
 ) -> mx.array | None:
     """Try W8-2 multi-slot NAX tree attention when available for ``B <= 4``."""
     B = int(q.shape[0])
     if not _attend_nax_multi_slot_ready(B, gpu=gpu):
         return None
+    elig = getattr(_attend_nax, "eligible", None)
+    if callable(elig) and not elig(
+        q,
+        kc,
+        vc,
+        kr,
+        vr,
+        profiles=prof,
+        min_rows=2,
+        max_rows=16,
+        max_slots=4,
+    ):
+        return None
+    win = int(window)
+    hc_i = mx.maximum(hist_count.astype(mx.int32).reshape(B), 0)
+    hc_u = hc_i.astype(mx.uint32)
+    if win > 0:
+        cap = max(1, int(kc.shape[2]))
+        hs_i = hist_start.astype(mx.int32).reshape(B)
+        newest_i = mx.where(hc_i > 0, (hs_i + hc_i - 1) % cap, 0)
+        win_u = mx.full((B,), win, dtype=mx.uint32)
+        params_mx = mx.stack([hc_u, hc_u, newest_i.astype(mx.uint32), win_u], axis=-1)
+    else:
+        zeros_u = mx.zeros((B,), dtype=mx.uint32)
+        params_mx = mx.stack([hc_u, hc_u, zeros_u, zeros_u], axis=-1)
     try:
         out = _attend_nax.attend_nax_multi_slot(
             q,
@@ -1865,15 +1892,17 @@ def _try_attend_nax_multi_slot(
             vc,
             kr,
             vr,
-            prof,
             sink,
-            gate,
-            hist_start,
-            hist_count,
-            anc_masks=anc_masks,
-            depths=depths,
-            window=int(window),
+            params_mx,
+            profiles=prof,
+            gate_logits=gate,
             tree=True,
+            global_visit=(win == 0),
+            apply_tau=False,
+            anc_masks_mx=anc_masks,
+            depths_mx=depths,
+            max_hist=max_hist,
+            n_splits=nsplits,
         )
         if out is not None:
             return out
@@ -1967,6 +1996,8 @@ def batch_tree_rel_attend(
         anc_arr,
         dep_arr,
         window=int(window),
+        max_hist=max_hist,
+        nsplits=nsplits,
         gpu=gpu,
     )
     if nax_out is not None:

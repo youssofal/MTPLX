@@ -3897,14 +3897,22 @@ def _run_verify_body(
 
         # Stage B: Mask-free compiled Metal tree relative attention + sink + inline gate.
         # On NAX GPUs (M5+) for W=2..16, attend_nax computes relative bias on the fly from
-        # rel_h + layer.rel_basis, eliminating all 48 profile matmuls per round!
+        # rel_h + contiguous transposed rel_basis_t, eliminating all 48 profile matmuls per round!
         kv = state.cache[2 * visit]
         kc, vc = kv.keys, kv.values
+        rb_nax = getattr(layer, "_rel_basis_t", None)
+        if (
+            rb_nax is None
+            or rb_nax.dtype != rel_h.dtype
+            or rb_nax.shape != (int(layer.rel_basis.shape[1]), int(layer.rel_basis.shape[0]))
+        ):
+            rb_nax = mx.contiguous(layer.rel_basis.astype(rel_h.dtype).T)
+            layer._rel_basis_t = rb_nax
         use_nax_visit = (
             metal_on
             and fast_attend_nax.eligible(
                 q_h, kc, vc, k_rows, v_rows,
-                rel=rel_h, rel_basis=layer.rel_basis,
+                rel=rel_h, rel_basis=rb_nax,
                 min_rows=2, max_rows=16, max_slots=1,
             )
         )
@@ -3945,7 +3953,7 @@ def _run_verify_body(
             window=win_sz,
             gate_logits=gate_lin,
             rel=rel_h,
-            rel_basis=layer.rel_basis,
+            rel_basis=rb_nax,
             anc_masks_mx=anc_masks_mx,
             depths_mx=depths_mx,
             params_mx=p_mx,
