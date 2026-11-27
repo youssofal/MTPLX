@@ -1176,7 +1176,7 @@ def test_gpu_batch_rollback_conv_and_markov_parity():
     """Compiled Metal ``mtplx_inkling_batch_rollback_conv`` and batched Markov RNN / Q8 fold."""
     B, W, keep = 4, 4, 3
     widths = [1024, 1024, 2304, 2304]
-    ks = iter(mx.random.split(mx.random.key(6060), 16))
+    ks = iter(mx.random.split(mx.random.key(6060), 32))
     prevs = [mx.random.normal((B, keep, w), key=next(ks)).astype(mx.float32) for w in widths]
     taps = tuple(mx.random.normal((B, W, w), key=next(ks)).astype(mx.bfloat16) for w in widths)
     kept = mx.array([1, 4, 2, 3], dtype=mx.int32)
