@@ -417,15 +417,15 @@ def test_512_row_tensor_crossover_follows_width_on_every_mac(monkeypatch, ram_gi
     monkeypatch.setattr(mx, "device_info", lambda *args: {"memory_size": ram_gib * 1024**3})
     for length in (64, 128, 255, 256, 512):
         monkeypatch.setenv("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", str(length))
-        assert F.short_prompt(512, width=512) == (length < F.SHORT_PROMPT_512)
+        assert F.short_prompt(64, width=512) == (length < F.SHORT_PROMPT_512)
 
     monkeypatch.setenv("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", "128")
-    assert F.short_prompt(512, width=1024)
-    assert F.short_prompt(512, width=2048)
+    assert F.short_prompt(64, width=1024)
+    assert F.short_prompt(64, width=2048)
     monkeypatch.setenv("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", "384")
-    assert not F.short_prompt(512, width=512)
+    assert not F.short_prompt(64, width=512)
     monkeypatch.setattr(F, "form", lambda: "simd")
-    assert F.short_prompt(512, width=512)
+    assert F.short_prompt(64, width=512)
 
 
 def test_the_crossover_follows_the_reads_width(monkeypatch):

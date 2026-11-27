@@ -94,10 +94,10 @@ def test_gpu_commit_bounds_tails_pair_select_last():
     stops = mx.array([2, 99], mx.int32)
     rem = mx.array([50], mx.int32)
     ke, mk = commit_launches.commit_bounds(packet, rows, stops, rem)
-    ref = fast_round.commit_count(packet, rows, stops, rem)
-    mx.eval(ke, mk, ref)
-    assert int(ke[0].item()) == int(ref.item()) == 4
-    assert int(ke[1].item()) == 3
+    ref_kept, ref_emitted = fast_round.commit_count(packet, rows, stops=stops, remaining=rem)
+    mx.eval(ke, mk, ref_kept, ref_emitted)
+    assert int(ke[0].item()) == int(ref_kept.item()) == 4
+    assert int(ke[1].item()) == int(ref_emitted.item()) == 3
     assert int(mk[0].item()) >= int(ke[0].item())
 
     # tails_pair vs visit_tails
@@ -164,14 +164,14 @@ def test_gpu_moe_4launch_indirect_bit_exact(monkeypatch, mode, dtype, rows):
 
     monkeypatch.setenv("MTPLX_INKLING_MOE_INDIRECT", "0")
     monkeypatch.setenv("MTPLX_INKLING_MOE_FUSED_SWIGLU", "0")
-    ref_out, ref_rows = experts.expert_visit(
-        block, norm_w, conv_w, 4.0, src, partial, tail, 1e-6, dtype=dtype
+    ref_out, ref_rows = experts.expert_visit_parts(
+        block, norm_w, conv_w, src, partial, tail, eps=1e-6, dtype=dtype
     )
 
     monkeypatch.setenv("MTPLX_INKLING_MOE_INDIRECT", "1")
     monkeypatch.setenv("MTPLX_INKLING_MOE_FUSED_SWIGLU", "1")
-    got_out, got_rows = experts.expert_visit(
-        block, norm_w, conv_w, 4.0, src, partial, tail, 1e-6, dtype=dtype
+    got_out, got_rows = experts.expert_visit_parts(
+        block, norm_w, conv_w, src, partial, tail, eps=1e-6, dtype=dtype
     )
     assert _bits_equal(got_out, ref_out)
     assert _bits_equal(got_rows, ref_rows)

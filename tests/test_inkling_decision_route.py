@@ -336,7 +336,7 @@ def test_round_costs_come_from_the_programs_own_warm_rounds_this_load(monkeypatc
 
     asked = []
     monkeypatch.setattr(decoder, "measure_round_costs", _pieces(asked))
-    monkeypatch.delenv("MTPLX_INKLING_ROUND_COMMIT", raising=False)  # deciding round: commit added
+    monkeypatch.setenv("MTPLX_INKLING_ROUND_COMMIT", "0")  # deciding round: commit added
     program = {1: 27.0, 2: 31.2, 3: 35.1, 4: 40.0, 5: 45.2, 6: 50.6, 7: 56.3}
     table, detail = decoder.round_costs(_cost_rt(program))
     assert asked == [[]]  # only the one-row round from the pieces: the program served every count
@@ -411,7 +411,7 @@ def test_a_fresh_loads_table_is_accepted(monkeypatch):
 
     # Bare Speed's fresh load on 93afa7f8 (l0/receipts/depth-93afa7f8.json): served as fitted.
     monkeypatch.setattr(decoder, "measure_round_costs", _pieces([], one_row=16.12, per=4.0, commit=1.87))
-    monkeypatch.delenv("MTPLX_INKLING_ROUND_COMMIT", raising=False)
+    monkeypatch.setenv("MTPLX_INKLING_ROUND_COMMIT", "0")
     program = {1: 20.0, 2: 24.0, 3: 28.0, 4: 31.0, 5: 35.0, 6: 40.0, 7: 44.0}
     table, detail = decoder.round_costs(_cost_rt(program))
     assert detail["source"] == "program_warm" and detail["refused"] == []
